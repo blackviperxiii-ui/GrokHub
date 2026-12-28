@@ -1774,6 +1774,69 @@ fn workspace_prefix(workspace: &Path) -> String {
     }
 }
 
+fn load_gitignore(dir: &Path, file: &Path) -> Option<ignore::gitignore::Gitignore> {
+    if !file.is_file() {
+        return None;
+    }
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
+    let _ = builder.add(file);
+    builder.build().ok()
+}
+
+fn is_ignored_by(matchers: &[ignore::gitignore::Gitignore], path: &Path, is_dir: bool) -> bool {
+    for gi in matchers.iter().rev() {
+        match gi.matched(path, is_dir) {
+            ignore::Match::Ignore(_) => return true,
+            ignore::Match::Whitelist(_) => return false,
+            ignore::Match::None => {}
+        }
+    }
+    false
+}
+
+/// True when `walk_files` + `take_snapshot` would cover `rel` under `ws`
+/// (i.e. not under `.git`, not excluded by `.gitignore` or `.git/info/exclude`,
+/// not a symlink, and not a sensitive path). Paths excluded from snapshots must
+/// retain their explicit `manifest.files` baselines instead of being inferred
+/// as newly created from snapshot absence.
+fn snapshot_covers_rel(ws: &Path, rel: &str, homes: &[String]) -> bool {
+    let Ok(rel_path) = safe_rel_path(rel, "path") else {
+        return false;
+    };
+    let comps: Vec<_> = rel_path.components().collect();
+    if comps.is_empty()
+        || comps
+            .iter()
+            .any(|c| c.as_os_str() == std::ffi::OsStr::new(".git"))
+    {
+        return false;
+    }
+
+    let mut matchers = Vec::new();
+    if let Some(gi) = load_gitignore(ws, &ws.join(".git").join("info").join("exclude")) {
+        matchers.push(gi);
+    }
+    if let Some(gi) = load_gitignore(ws, &ws.join(".gitignore")) {
+        matchers.push(gi);
+    }
+
+    let mut cur = ws.to_path_buf();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        let is_last = idx + 1 == comps.len();
+        if fs::symlink_metadata(&cur).is_ok_and(|m| is_link(&cur, &m)) {
+            return false;
+        }
+        if is_ignored_by(&matchers, &cur, !is_last) {
+            return false;
+        }
+        if !is_last && let Some(gi) = load_gitignore(&cur, &cur.join(".gitignore")) {
+            matchers.push(gi);
+        }
+    }
+    !sensitive(&path_key(&cur), homes)
+}
+
 fn collect_baselines(
     conv: &str,
     workspace: &Path,
@@ -1787,6 +1850,7 @@ fn collect_baselines(
         .unwrap_or_else(|_| workspace.to_path_buf());
     let ws_prefix = workspace_prefix(&ws);
     let objects_dir = root.join("objects");
+    let homes = home_keys();
 
     if let Ok(rd) = fs::read_dir(&root) {
         let mut steps: Vec<u64> = rd
@@ -1818,6 +1882,7 @@ fn collect_baselines(
                 if let Some((snap_step, ref snap_paths, ref left_out)) = snap_known
                     && !snap_paths.contains(&rel)
                     && !left_out.contains(&rel)
+                    && snapshot_covers_rel(&ws, &rel, &homes)
                 {
                     out.insert(
                         rel,
@@ -1905,7 +1970,6 @@ fn collect_baselines(
                 snap.files.iter().map(|f| f.path.as_str()).collect();
             let left_out: std::collections::HashSet<&str> =
                 snap.left_out.iter().map(String::as_str).collect();
-            let homes = home_keys();
             let (walked, _) = walk_files(&ws, SNAPSHOT_MAX_FILES);
             for (abs, rel) in walked {
                 if out.contains_key(&rel)
@@ -3751,6 +3815,69 @@ mod tests {
         let (diff, _) = checkpoint_diff(conv, &ws_a, "app.txt").unwrap();
         assert!(diff.contains("-A-after"), "{diff}");
         assert!(diff.contains("+A-later"), "{diff}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkpoint_preserves_content_baseline_for_gitignored_files_after_snapshot() {
+        let (base, ws, _guard) = scratch("nogit-ignored-after-snap");
+        let conv = "conv-ignored-snap";
+        fs::write(ws.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        fs::write(ws.join("tracked.txt"), "tracked\n").unwrap();
+        let root_log = ws.join("app.log");
+        fs::write(&root_log, "orig-log\n").unwrap();
+        let nested_dir = ws.join("ignored_dir");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let nested_file = nested_dir.join("data.txt");
+        fs::write(&nested_file, "orig-nested\n").unwrap();
+
+        checkpoint_mark_turn(conv).unwrap();
+        let _snap_step = begin_step(conv).unwrap();
+        let count = before_shell(&ws, "echo hi > out.tmp");
+        assert!(count >= 2);
+        ACTIVE.with(|slot| *slot.borrow_mut() = None);
+
+        // Edit both existing .gitignored files in a later step of the same turn.
+        let edit_step = begin_step(conv).unwrap();
+        before_write(&root_log).unwrap();
+        fs::write(&root_log, "edited-log\n").unwrap();
+        before_write(&nested_file).unwrap();
+        fs::write(&nested_file, "edited-nested\n").unwrap();
+        ACTIVE.with(|slot| *slot.borrow_mut() = None);
+
+        let changes = checkpoint_changes(conv, &ws);
+        assert_eq!(
+            changes,
+            vec![
+                CheckpointChangedFile {
+                    path: "app.log".into(),
+                    status: "modified".into(),
+                    step: edit_step,
+                },
+                CheckpointChangedFile {
+                    path: "ignored_dir/data.txt".into(),
+                    status: "modified".into(),
+                    step: edit_step,
+                },
+            ]
+        );
+
+        let (diff, _) = checkpoint_diff(conv, &ws, "app.log").unwrap();
+        assert!(diff.contains("--- a/app.log"), "{diff}");
+        assert!(diff.contains("-orig-log"), "{diff}");
+        assert!(diff.contains("+edited-log"), "{diff}");
+
+        // checkpoint_undo_file must restore app.log (never delete it).
+        checkpoint_undo_file(conv, &ws, "app.log").unwrap();
+        assert_eq!(fs::read_to_string(&root_log).unwrap(), "orig-log\n");
+
+        // checkpoint_undo_all must restore ignored_dir/data.txt (never delete it).
+        let (left, undo) = checkpoint_undo_all(conv, &ws).unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(undo.is_some());
+        assert_eq!(fs::read_to_string(&nested_file).unwrap(), "orig-nested\n");
+        assert!(checkpoint_changes(conv, &ws).is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }
