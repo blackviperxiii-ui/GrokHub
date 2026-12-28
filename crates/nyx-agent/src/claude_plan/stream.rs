@@ -552,6 +552,22 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_and_hidden_thinking_are_marked_streamed_or_whole() {
+        let streamed = [
+            r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"model":"claude-opus-5-6"}}}"#,
+            r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Look."}}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-opus-5-6","content":[{"type":"thinking","thinking":"Look."}]}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-opus-5-6","content":[{"type":"redacted_thinking","data":"sealed"}]}}"#,
+        ];
+        let want = vec![
+            AcpEvent::Thought(Thought::summary("Look.")),
+            AcpEvent::Thought(Thought::redacted()),
+        ];
+        assert_eq!(run(&streamed).0, want);
+        assert_eq!(run(&streamed[2..]).0, want);
+    }
+
+    #[test]
     fn without_partial_messages_the_whole_message_is_the_reply() {
         let (events, _) = run(&[
             r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Hello."}]}}"#,

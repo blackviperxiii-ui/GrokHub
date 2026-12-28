@@ -1403,7 +1403,7 @@ mod tests {
             sink: &mut dyn FnMut(StreamEvent),
         ) -> Result<TurnOutput, ClientError> {
             sink(StreamEvent::ReasoningDelta(Thought::summary("Rain is ")));
-            sink(StreamEvent::ReasoningDelta(Thought::summary("likely.")));
+            sink(StreamEvent::ReasoningDelta(Thought::summary("likely <")));
             sink(StreamEvent::ReasoningDelta(Thought::redacted()));
             sink(StreamEvent::TextDelta("Take a coat.".into()));
             Ok(TurnOutput {
@@ -1448,7 +1448,8 @@ mod tests {
             *seen.lock().expect("page"),
             [
                 serde_json::json!({"kind": "thought", "text": "Rain is ", "source": "summary"}),
-                serde_json::json!({"kind": "thought", "text": "likely.", "source": "summary"}),
+                serde_json::json!({"kind": "thought", "text": "likely ", "source": "summary"}),
+                serde_json::json!({"kind": "thought", "text": "<", "source": "summary"}),
                 serde_json::json!({"kind": "thought", "text": "", "source": "redacted"}),
             ]
         );
@@ -1456,7 +1457,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&shown.lines[1..3]).expect("json"),
             serde_json::json!([
-                {"role": "thought", "text": "Rain is likely.", "source": "summary"},
+                {"role": "thought", "text": "Rain is likely <", "source": "summary"},
                 {"role": "thought", "text": "", "source": "redacted"},
             ])
         );

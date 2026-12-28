@@ -33,6 +33,7 @@ import { SavedCard } from "./SavedCard";
 import { Menu, MenuItem } from "./Menu";
 import { PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useDismiss, useNote } from "./ui";
+import { REDACTED_LABEL } from "./features/trace-tree/trace";
 import { groupOf, whenLabel, type Group } from "./when";
 
 /** A search waits this long after the last key, like the cabin's History. */
@@ -641,7 +642,7 @@ export function History({
                               : "Reply"}
                           :{" "}
                         </strong>
-                        {line.text}
+                        {line.text || (line.source === "redacted" ? REDACTED_LABEL : "")}
                       </p>
                     ))}
                   </div>

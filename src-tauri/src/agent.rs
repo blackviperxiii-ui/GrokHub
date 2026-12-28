@@ -1857,11 +1857,23 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     if !keep_thought_event(show_thinking, code_session) {
                         return;
                     }
+                    // What the filter holds back belongs to the thinking
+                    // it came with.
+                    if *source != thought_source {
+                        let (tail, _) = thought_trailer.finish();
+                        let tail = nyx_core::strip_prompt_echo(&tail, &echo);
+                        if !tail.is_empty() {
+                            emit(UiEvent::Thought {
+                                text: tail,
+                                source: thought_source,
+                            });
+                        }
+                        thought_source = *source;
+                    }
                     if *source == Some(ThoughtSource::Redacted) {
                         emit(ui);
                         return;
                     }
-                    thought_source = *source;
                     *text = thought_trailer.feed(text);
                     *text = nyx_core::strip_prompt_echo(text, &echo);
                     if text.is_empty() {

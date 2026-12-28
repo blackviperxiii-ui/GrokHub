@@ -719,6 +719,7 @@ describe("Projects tree, Pinned group and read-only chats", () => {
       title: "Sketch the harbor wall",
       lines: [
         { role: "user", text: "Sketch the harbor wall" },
+        { role: "thought", text: "", source: "redacted" },
         { role: "assistant", text: "Here is a sketch." },
       ],
       earlier: 0,
@@ -740,6 +741,7 @@ describe("Projects tree, Pinned group and read-only chats", () => {
       name: "Sketch the harbor wall (read only)",
     });
     expect(within(view).getByText("Here is a sketch.")).toBeVisible();
+    expect(within(view).getByText("Some thinking was hidden")).toBeVisible();
     expect(api.viewReadOnlyChat).toHaveBeenCalledWith(
       "0198f2a4-7b1c-7d2e-9a3f-5c6d7e8f9a0b",
     );

@@ -773,7 +773,11 @@ pub enum BackgroundSave {
 
 /// Save a background result into its chat at most once. The message and its
 /// delivery key go into one write.
-pub fn record_background_result(id: &str, key: &str, text: &str) -> Result<BackgroundSave, String> {
+pub fn record_background_result(
+    id: &str,
+    key: &str,
+    text: &str,
+) -> Result<BackgroundSave, String> {
     let id = safe_id(id)?.to_string();
     let path = session_file(&id)?;
     let _lock = file_lock();
@@ -3267,10 +3271,13 @@ mod tests {
         ensure_background_chat(id, "/work", "grok-4.7", "Chat").unwrap();
         let file = session_file(id).unwrap();
         let before = fs::read(&file).unwrap();
-        let tmp = file.parent().unwrap().join(format!(
-            ".{}.background.tmp",
-            file.file_name().unwrap().to_str().unwrap()
-        ));
+        let tmp = file
+            .parent()
+            .unwrap()
+            .join(format!(
+                ".{}.background.tmp",
+                file.file_name().unwrap().to_str().unwrap()
+            ));
 
         // A failed write leaves the chat untouched.
         fs::create_dir(&tmp).unwrap();
@@ -3665,13 +3672,7 @@ mod tests {
         );
         // Forgetting the failed reply takes its mark, or the older one gets it.
         assert_eq!(
-            forget_message(
-                id,
-                Forget::Reply {
-                    ask: Some(("second", 0))
-                }
-            )
-            .unwrap(),
+            forget_message(id, Forget::Reply { ask: Some(("second", 0)) }).unwrap(),
             Forgotten::Removed
         );
         let rows = shown_rows(&load_session(id).unwrap());
@@ -5566,10 +5567,7 @@ mod tests {
         assert_eq!(delete_session("shell-linked"), Ok(()));
 
         assert!(!session_file("shell-linked").unwrap().exists());
-        assert_eq!(
-            fs::read_to_string(outside.join("keep.txt")).unwrap(),
-            "keep"
-        );
+        assert_eq!(fs::read_to_string(outside.join("keep.txt")).unwrap(), "keep");
         let _ = fs::remove_dir_all(&cfg);
     }
 
