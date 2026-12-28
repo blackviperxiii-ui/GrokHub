@@ -911,6 +911,61 @@ describe("LocalAi", () => {
     expect(api.getLocalAi).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    {
+      name: "an outdated engine",
+      hint: "Engine outdated: b12977 is installed; update to b13695",
+      outdated: true,
+    },
+    {
+      name: "an engine whose ROCm libraries are missing",
+      hint: "llama-server is ready · its GPU backend can't load without hipblas.dll",
+      outdated: false,
+    },
+  ])("starts replacing $name once when Local AI opens", async ({ hint, outdated }) => {
+    const engine = {
+      ...READY,
+      hint,
+      button: "Update engine b13695 (28 MB)",
+      needsUpdate: true,
+      outdated,
+    };
+    api.getLocalAi.mockResolvedValue({ ...PROFILES["8 GB GPU"], engine });
+    api.startLocalEngineDownload.mockResolvedValue({
+      ...engine,
+      button: "",
+      progress: {
+        done: 0,
+        total: 32_000_000,
+        verifying: false,
+        line: "Downloading engine b13695: 0 of 32 MB",
+      },
+    });
+    render(<LocalAi />);
+    await waitFor(() => expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1));
+    const panel = await screen.findByLabelText("Local engine");
+    expect(within(panel).getByText(hint)).toBeInTheDocument();
+    expect(await screen.findByText(/Downloading engine b13695/)).toBeInTheDocument();
+
+    engineEvent({
+      state: "ready",
+      progress: null,
+      error: "download failed",
+      message: "download failed",
+    });
+    const update = await screen.findByRole("button", { name: "Update engine b13695 (28 MB)" });
+    expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1);
+    await userEvent.click(update);
+    expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves a current engine alone when Local AI opens", async () => {
+    api.getLocalAi.mockResolvedValue({ ...PROFILES["8 GB GPU"], engine: READY });
+    render(<LocalAi />);
+    expect(await screen.findByText(/llama-server is ready at/)).toBeInTheDocument();
+    expect(api.startLocalEngineDownload).not.toHaveBeenCalled();
+  });
+
   it("a failed engine download shows its error in the error colour and offers Get engine again", async () => {
     api.getLocalAi.mockResolvedValue(PROFILES["8 GB GPU"]);
     api.startLocalEngineDownload.mockResolvedValue({

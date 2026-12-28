@@ -205,7 +205,7 @@ export function Defaults({
       >
         {SHOW_THINKING}
       </Toggle>
-      <p className="note">Hangout shows a Thought process card while a reply is running. Off by default.</p>
+      <p className="note">Hangout shows a Thought process card while a reply is running. On by default.</p>
       {error && (
         <p className="note warn" role="alert">
           {error}

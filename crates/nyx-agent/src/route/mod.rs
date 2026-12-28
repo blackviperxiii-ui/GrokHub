@@ -3011,10 +3011,17 @@ impl Router {
                     rules.push(format!("guard:+{}", input.bump));
                 }
                 rules.extend(pick.rules.iter().cloned());
-                let rung_name = EFFORT_LADDER[pick.rung];
+                let rung = policy::shown_rung(row.class, pick.rung);
+                let mut floor = band.floor;
+                if rung != pick.rung {
+                    rules.push("shown_thinking".into());
+                    // A list with no low goes up to its next level, not back to none.
+                    floor = floor.max(rung);
+                }
+                let rung_name = EFFORT_LADDER[rung];
                 let picked = match menu {
                     Some(menu) => {
-                        let c = ladder::clamp(pick.rung, &menu, pick.moved, band.floor);
+                        let c = ladder::clamp(rung, &menu, pick.moved, floor);
                         if c.as_deref() != Some(rung_name) {
                             rules.push("clamp".into());
                         }
@@ -3024,9 +3031,7 @@ impl Router {
                     None if policy::is_new_provider(reg, sent_model) => None,
                     // With no listing, an xAI reasoning model takes low and up:
                     // "none" exists only where a listing names it.
-                    None if takes_effort => {
-                        Some(EFFORT_LADDER[pick.rung.max(LOW_RUNG)].to_string())
-                    }
+                    None if takes_effort => Some(EFFORT_LADDER[rung.max(LOW_RUNG)].to_string()),
                     None => None,
                 };
                 // `minimal` and `max` are not sent: they go out as low and xhigh.

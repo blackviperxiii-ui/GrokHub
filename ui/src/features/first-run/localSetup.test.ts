@@ -30,6 +30,23 @@ describe("plan", () => {
     });
   });
 
+  it("updates an installed engine that is outdated or uses another backend", () => {
+    const v = view({ engine: "ready" });
+    v.engine.needsUpdate = true;
+    expect(plan(v, library("resume"))).toEqual({
+      kind: "get",
+      id: "gemma-e4b",
+      size: "4.7 GB",
+      engine: true,
+    });
+    expect(plan(v, library("downloaded"))).toEqual({
+      kind: "get",
+      id: "gemma-e4b",
+      size: "",
+      engine: true,
+    });
+  });
+
   it("skips the engine when it is already there", () => {
     expect(plan(view({ engine: "ready" }), library("resume"))).toEqual({
       kind: "get",

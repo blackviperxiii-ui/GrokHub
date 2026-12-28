@@ -527,6 +527,51 @@ pub(crate) mod tests {
         reset_state();
     }
 
+    /// Grok sends its summary live, or only on the finished item.
+    #[test]
+    fn a_proxied_reply_shows_its_reasoning_live_or_from_the_finished_item() {
+        let _lock = TEST_GUARD.lock().unwrap();
+        let item = r#"data: {"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"Say hi."}],"encrypted_content":"enc-1"}}"#;
+        let live = concat!(
+            r#"data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":"Say "}"#,
+            "\n\n",
+            r#"data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":"hi."}"#,
+            "\n\n",
+        );
+        let end = concat!(
+            r#"data: {"type":"response.output_text.delta","delta":"Hi."}"#,
+            "\n\n",
+            r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":2,"output_tokens":3},"output":[]}}"#,
+            "\n\n",
+        );
+        for (deltas, want) in [(live, vec!["Say ", "hi."]), ("", vec!["Say hi."])] {
+            reset_state();
+            let (base, _) = spawn_mock(
+                200,
+                "text/event-stream",
+                &format!("{deltas}{item}\n\n{end}"),
+            );
+            let dir = temp_config();
+            let client = GrokCliProxyClient::new("oauth-tok-test", &dir, Duration::from_secs(5))
+                .with_loopback_base(&base)
+                .unwrap();
+            let mut seen = Vec::new();
+            let turn = client
+                .try_stream(&sample_req(), &CancelToken::new(), &mut |ev| {
+                    if let StreamEvent::ReasoningDelta(t) = ev {
+                        seen.push(t);
+                    }
+                })
+                .expect("proxied reply");
+            assert_eq!(seen, want);
+            assert_eq!(turn.reasoning, "Say hi.");
+            assert_eq!(turn.reasoning_items.len(), 1);
+            assert_eq!(turn.text, "Hi.");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        reset_state();
+    }
+
     #[test]
     fn mocked_307_refuses_location_trips_pause_and_skips_next_ask() {
         let _lock = TEST_GUARD.lock().unwrap();
