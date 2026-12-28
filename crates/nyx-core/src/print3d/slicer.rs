@@ -603,3 +603,187 @@ pub fn slice_repaired(
     }
     slice_headless(binary, req, cancelled)
 }
+
+/// Estimates for one sliced plate. Missing estimates stay `None`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PlateEstimate {
+    pub plate: u32,
+    pub prediction_s: Option<f64>,
+    pub filaments: Vec<crate::creality::ToolNeed>,
+}
+
+fn number(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+}
+
+/// `1d 2h 3m 4s` or `12m 5s`, as slicers write it in G-code comments.
+fn duration_seconds(text: &str) -> Option<f64> {
+    let mut total = 0.0;
+    let mut any = false;
+    for part in text.split_whitespace() {
+        let unit = part.chars().last()?;
+        let scale = match unit {
+            'd' => 86400.0,
+            'h' => 3600.0,
+            'm' => 60.0,
+            's' => 1.0,
+            _ => return None,
+        };
+        total += number(&part[..part.len() - unit.len_utf8()])? * scale;
+        any = true;
+    }
+    any.then_some(total)
+}
+
+fn gcode_time(line: &str) -> Option<f64> {
+    let comment = line.trim().strip_prefix(';')?.trim();
+    if let Some((_, rest)) = comment.split_once("total estimated time:") {
+        return duration_seconds(rest.split(';').next().unwrap_or_default());
+    }
+    let (key, value) = comment.split_once('=')?;
+    (key.trim() == "estimated printing time (normal mode)")
+        .then(|| duration_seconds(value))
+        .flatten()
+}
+
+/// Read predicted time and per-filament weight from a sliced 3MF.
+pub fn read_estimates(path: &Path) -> Result<Vec<PlateEstimate>, String> {
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Read};
+
+    use quick_xml::events::Event;
+
+    const LIMIT: u64 = 1024 * 1024 * 1024;
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let mut plates: BTreeMap<u32, PlateEstimate> = BTreeMap::new();
+    let mut gcodes = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+        let lower = name.to_ascii_lowercase();
+        if let Some(n) = lower
+            .strip_prefix("metadata/plate_")
+            .and_then(|s| s.strip_suffix(".gcode"))
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            gcodes.push((n, name));
+        }
+    }
+    let mut budget = LIMIT;
+    for (plate, name) in gcodes {
+        let entry = archive.by_name(&name).map_err(|e| e.to_string())?;
+        if entry.size() > budget {
+            return Err("The sliced G-code is too large to read its estimates.".into());
+        }
+        budget -= entry.size();
+        let mut reader = BufReader::new(entry.take(LIMIT));
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        let mut time = None;
+        for line in BufReader::new(bytes.as_slice()).split(b'\n') {
+            let line = line.map_err(|e| e.to_string())?;
+            if line.first() == Some(&b';') {
+                if let Some(t) = gcode_time(&String::from_utf8_lossy(&line)) {
+                    time = Some(t);
+                }
+            }
+        }
+        let facts =
+            crate::creality::JobFacts::from_gcode(bytes.as_slice()).map_err(|e| e.to_string())?;
+        plates.insert(
+            plate,
+            PlateEstimate {
+                plate,
+                prediction_s: time,
+                filaments: facts.map(|f| f.tools).unwrap_or_default(),
+            },
+        );
+    }
+
+    let info = match archive.by_name("Metadata/slice_info.config") {
+        Ok(entry) => {
+            let mut xml = String::new();
+            entry
+                .take(4 * 1024 * 1024 + 1)
+                .read_to_string(&mut xml)
+                .map_err(|e| e.to_string())?;
+            if xml.len() > 4 * 1024 * 1024 {
+                return Err("The slice information is too large.".into());
+            }
+            Some(xml)
+        }
+        Err(zip::result::ZipError::FileNotFound) => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Some(xml) = info {
+        let mut reader = quick_xml::Reader::from_str(xml.trim_start_matches('\u{feff}'));
+        let mut current: Option<PlateEstimate> = None;
+        loop {
+            let event = reader.read_event().map_err(|e| e.to_string())?;
+            match &event {
+                Event::Start(tag) if tag.local_name().as_ref() == "plate" => {
+                    current = Some(PlateEstimate::default());
+                }
+                Event::Start(tag) | Event::Empty(tag) => {
+                    if let Some(plate) = current.as_mut() {
+                        let get = |key: &str| -> Result<Option<String>, String> {
+                            super::painted::attr(tag, key).map(|v| {
+                                v.map(|s| {
+                                    quick_xml::escape::unescape(&s)
+                                        .map_or_else(|_| s.to_string(), Into::into)
+                                })
+                            })
+                        };
+                        match tag.local_name().as_ref() {
+                            "metadata" => {
+                                let value = get("value")?.unwrap_or_default();
+                                match get("key")?.as_deref() {
+                                    Some("index") => plate.plate = value.parse().unwrap_or(0),
+                                    Some("prediction") => plate.prediction_s = number(&value),
+                                    _ => {}
+                                }
+                            }
+                            "filament" => {
+                                let id = get("id")?
+                                    .and_then(|s| s.parse::<u8>().ok())
+                                    .filter(|id| *id > 0);
+                                if let Some(id) = id {
+                                    plate.filaments.push(crate::creality::ToolNeed {
+                                        tool: id - 1,
+                                        material: get("type")?,
+                                        color: get("color")?,
+                                        grams: get("used_g")?
+                                            .and_then(|s| number(&s))
+                                            .map(|g| g as f32),
+                                        nozzle_temp: None,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Event::End(tag) if tag.local_name().as_ref() == "plate" => {
+                    if let Some(info) = current.take() {
+                        // Only plates that actually contain G-code were sliced.
+                        if let Some(plate) = plates.get_mut(&info.plate) {
+                            if info.prediction_s.is_some() {
+                                plate.prediction_s = info.prediction_s;
+                            }
+                            if !info.filaments.is_empty() {
+                                plate.filaments = info.filaments;
+                            }
+                        }
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+    Ok(plates.into_values().collect())
+}
