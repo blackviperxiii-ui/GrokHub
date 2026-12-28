@@ -108,7 +108,7 @@ const LEFT_NAMED = 3;
 /** What Undo all says: the files it left alone, and where the undone ones are. */
 function undoneAll({ left, kept }: Undone): string {
   const where = kept ? ` The undone files are kept in ${kept}.` : "";
-  if (left.length === 0) return `Put every file back.${where}`;
+  if (left.length === 0) return `Put every listed file back.${where}`;
   const more = left.length - LEFT_NAMED;
   return `Put the files back, but left these alone: ${left.slice(0, LEFT_NAMED).join(", ")}${
     more > 0 ? ` and ${more} more` : ""
@@ -270,7 +270,7 @@ function RangeFiles({
               {undoing === f.path && (
                 <ConfirmRow
                   question={`Put ${f.path} back?`}
-                  detail="The last reply's change to this file is thrown away."
+                  detail="The last reply's change to this file is undone. A copy is kept in code-undone, in the app's data folder."
                   action="Undo"
                   cancelLabel="Keep it"
                   busy={wait}
@@ -299,7 +299,7 @@ function RangeFiles({
         (undoingAll ? (
           <ConfirmRow
             question="Put every file back?"
-            detail="Everything changed since the last reply started is undone, and new files are removed. A copy of them is kept."
+            detail="Every file in this list goes back to how it was when the last reply started, and new files are removed. A copy of them is kept."
             action="Undo all"
             cancelLabel="Keep them"
             busy={wait}

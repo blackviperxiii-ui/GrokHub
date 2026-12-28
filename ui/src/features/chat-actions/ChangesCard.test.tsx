@@ -129,7 +129,7 @@ describe("Undo all", () => {
     expect(await screen.findByText(NO_CHANGES)).toBeInTheDocument();
     expect(api.chatTurnUndoAll).toHaveBeenCalledExactlyOnceWith(CHAT);
     expect(screen.getByRole("status")).toHaveTextContent(
-      "Put every file back. The undone files are kept in /home/user/.grokhub/code-undone/1.",
+      "Put every listed file back. The undone files are kept in /home/user/.grokhub/code-undone/1.",
     );
   });
 });

@@ -970,19 +970,42 @@ fn nothing_is_undone_when_the_files_cannot_be_kept() {
 }
 
 #[test]
-fn only_the_newest_undos_are_kept() {
+fn an_undo_is_dropped_only_past_the_newest_and_a_week() {
     let Some((root, dir)) = fixture("pruned") else {
         return;
     };
     let config = root.join("cfg");
-    for n in 0..50 {
-        let old = config.join("code-undone").join(format!("{n:013}-000000-1"));
+    // Two old ones, then 49 dated ahead of the clock.
+    for at in (0..2u64).chain(9_000_000_000_000..9_000_000_000_049) {
+        let old = config
+            .join("code-undone")
+            .join(format!("{at:013}-000000-1"));
         std::fs::create_dir_all(old).unwrap();
     }
     let kept = super::undo_all(&config, &dir).unwrap().kept.unwrap();
     let all = undone(&config);
     assert_eq!(all.len(), 50);
-    assert!(all[0].ends_with("0000000000001-000000-1"));
-    assert_eq!(all[49], kept);
+    assert_eq!(all[0], kept);
+    assert_eq!(read(&kept.join("d.txt")), "d1\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_undo_that_cannot_look_again_says_where_the_files_are() {
+    let Some((root, dir)) = fixture("unlisted") else {
+        return;
+    };
+    let config = root.join("cfg");
+    // git refuses to add a repository with no commit; this one is ignored
+    // only until the undo takes the turn's rule away.
+    let empty = dir.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    assert_eq!(git_env(&empty, &["init", "-q"], &[]).unwrap().0, 0);
+    std::fs::write(empty.join("x"), "x\n").unwrap();
+    std::fs::write(dir.join(".gitignore"), "skip.log\nempty/\n").unwrap();
+    let said = undo_all(&config, &dir).unwrap_err();
+    let kept = undone(&config).remove(0);
+    assert!(said.contains(&*kept.to_string_lossy()), "{said}");
+    assert_eq!(read(&kept.join("d.txt")), "d1\n");
     let _ = std::fs::remove_dir_all(root);
 }

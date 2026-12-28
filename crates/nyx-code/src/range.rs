@@ -27,8 +27,10 @@ pub const NOT_KEPT: &str =
 const MARKS: &str = "code-turn-marks.json";
 /// Holds a folder per undo: the files it removed or wrote over.
 const UNDONE: &str = "code-undone";
-/// Undos whose files are kept.
+/// Undos whose files are kept however old they are.
 const UNDONE_KEEP: usize = 50;
+/// How long the files of any undo are kept at least.
+const UNDONE_KEEP_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// Workspaces whose turn mark is kept.
 const MARKS_KEEP: usize = 64;
 /// Bases tried, in order, after `origin/HEAD`.
@@ -665,7 +667,13 @@ fn keep_undone<'a>(
         .map(|e| e.path())
         .collect();
     kept.sort();
-    for old in kept.iter().rev().skip(UNDONE_KEEP) {
+    let week_ago = nyx_core::now_ms().saturating_sub(UNDONE_KEEP_MS);
+    let old = |path: &&PathBuf| {
+        let name = path.file_name().and_then(|n| n.to_str());
+        let at = name.and_then(|n| n.split('-').next()?.parse::<u64>().ok());
+        at.is_some_and(|at| at < week_ago)
+    };
+    for old in kept.iter().rev().skip(UNDONE_KEEP).filter(old) {
         let _ = std::fs::remove_dir_all(old);
     }
     Ok(Some(folder))
@@ -934,7 +942,13 @@ pub fn undo_all(config_dir: &Path, dir: &Path) -> Result<Undone, String> {
             git_env(dir, &args, &[])?;
         }
     }
-    let mut left = changed_since(dir, &mark.tree)?;
+    let still_changed = || {
+        changed_since(dir, &mark.tree).map_err(|e| match &kept {
+            Some(kept) => format!("{e} The undone files are kept in {}.", kept.display()),
+            None => e,
+        })
+    };
+    let mut left = still_changed()?;
     // A file whose old name could not be put back returns to its new one.
     let lost: BTreeSet<&String> = left
         .iter()
@@ -951,7 +965,7 @@ pub fn undo_all(config_dir: &Path, dir: &Path) -> Result<Undone, String> {
             let args = [endings, &restore(&before), &[&spec]].concat();
             git_env(dir, &args, &[])?;
         }
-        left = changed_since(dir, &mark.tree)?;
+        left = still_changed()?;
     }
     Ok(Undone {
         left: left.into_iter().map(|f| f.path).collect(),
