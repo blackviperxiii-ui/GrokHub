@@ -687,6 +687,7 @@ fn live_tuned_slice_reports_progress_and_estimates() {
         purpose: Purpose::Functional,
         supports: true,
         brim: true,
+        ..Tuning::default()
     };
     resolved.tune(tuning, &[Some(0.036)]).unwrap();
     let mut req = SliceRequest {

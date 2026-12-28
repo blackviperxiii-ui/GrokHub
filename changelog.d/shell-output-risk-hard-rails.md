@@ -1,0 +1,1 @@
+- Long shell output is saved in full, destructive PowerShell commands are classified as dangerous, and hard-class actions without backup coverage run only with the user's explicit consent.

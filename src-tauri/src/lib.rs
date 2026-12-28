@@ -4873,6 +4873,13 @@ fn allow_microphone(window: &tauri::WebviewWindow) {
     use webkit2gtk::glib::prelude::{Cast, ObjectExt};
     use webkit2gtk::{PermissionRequestExt, UserMediaPermissionRequest, WebViewExt};
     let _ = window.with_webview(|webview| {
+        // WebKitGTK disables WebRTC by default. The Print Lab chamber camera
+        // receives video; local camera devices remain denied below.
+        if let Some(settings) = WebViewExt::settings(&webview.inner()) {
+            if settings.find_property("enable-webrtc").is_some() {
+                settings.set_property("enable-webrtc", true);
+            }
+        }
         webview.inner().connect_permission_request(|_, request| {
             let Some(media) = request.downcast_ref::<UserMediaPermissionRequest>() else {
                 return false;
@@ -6267,6 +6274,8 @@ pub fn run() {
             print_lab::fleet::print_lab_discover_printers,
             print_lab::print_lab_telemetry,
             print_lab::print_lab_context,
+            print_lab::camera::print_lab_camera_offer,
+            print_lab::camera::print_lab_camera_snapshot,
             print_lab::print_lab_models,
             print_lab::print_lab_preview,
             #[cfg(desktop)]
@@ -6300,6 +6309,11 @@ pub fn run() {
             print_lab::slice::print_lab_slice_start,
             print_lab::slice::print_lab_slice_status,
             print_lab::slice::print_lab_slice_cancel,
+            print_lab::send::print_lab_send_inspect,
+            print_lab::send::print_lab_send_upload,
+            print_lab::send::print_lab_send_prepare_print,
+            print_lab::send::print_lab_send_approve_print,
+            print_lab::send::print_lab_send_discard_card,
             cfs_tray::cfs_tray_prepare,
             cfs_tray::cfs_tray_approve,
             cfs_tray::cfs_tray_discard,

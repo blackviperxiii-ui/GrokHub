@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use super::local::{ChatMessage, LocalRuntime};
 use crate::client::{CancelToken, ResponsesRequest, TurnOutput};
+use crate::prompt::local as lp;
 use crate::route::providers::{openai_body, parse_openai_reply};
 
 /// Runtime that posts to `{base}/v1/chat/completions`.
@@ -503,7 +504,11 @@ impl HttpLocalRuntime {
         }
     }
 
-    fn fetch_n_ctx(&self) -> Option<u64> {
+    fn prompt_key(&self) -> String {
+        crate::prompt::local::server_key(&self.base_url, &self.model, &self.token)
+    }
+
+    fn fetch_props(&self) -> Option<Value> {
         if !self.loopback_ok() {
             return None;
         }
@@ -514,15 +519,19 @@ impl HttpLocalRuntime {
             resolve: Some(nyx_core::http::loopback_only_resolve),
             ..Default::default()
         });
-        let v: Value = agent
+        let v: Option<Value> = agent
             .get(&self.props_url())
             .header("Authorization", &format!("Bearer {}", self.token))
             .call()
             .ok()
-            .and_then(|r| reject_redirect(r).ok())?
-            .into_json()
-            .ok()?;
-        n_ctx_from_props(&v)
+            .and_then(|r| reject_redirect(r).ok())
+            .and_then(|r| r.into_json().ok());
+        crate::prompt::local::remember_props(&self.prompt_key(), v.as_ref(), &self.sample_key());
+        v
+    }
+
+    fn fetch_n_ctx(&self) -> Option<u64> {
+        n_ctx_from_props(&self.fetch_props()?)
     }
 
     /// Prompt budget for tool results: the slot's context minus the reply
@@ -544,12 +553,24 @@ impl HttpLocalRuntime {
         stop: &nyx_core::http::StopSwitch,
         cancel: &CancelToken,
     ) -> Result<Result<nyx_core::http::Response, StatusBody>, String> {
+        let raw = match local_prompt_state() {
+            Some(mut state) if state.prepared.raw => {
+                let raw = crate::prompt::local::raw_completion(body, &mut state.prepared)?;
+                store_local_prompt(state);
+                Some(raw)
+            }
+            _ => None,
+        };
+        let (endpoint, payload) = match &raw {
+            Some(raw) => ("completions", raw),
+            None => ("chat/completions", body),
+        };
         let sent = nyx_core::http::with_stop(stop, || {
             Self::agent()
-                .post(&format!("{}/v1/chat/completions", self.base_url))
+                .post(&format!("{}/v1/{endpoint}", self.base_url))
                 .header("Authorization", &format!("Bearer {}", self.token))
                 .header("Content-Type", "application/json")
-                .send_json(body)
+                .send_json(payload)
         });
         if sent.is_err() && cancel.is_cancelled() {
             return Err("cancelled".into());
@@ -707,12 +728,51 @@ impl LocalRuntime for HttpLocalRuntime {
         // first request that carries that message.
         string_content(&mut body);
         let budget = self.tool_budget(&body);
+        let stop = cancel.stop_switch();
+        let key = self.prompt_key();
+        let mut caps = lp::cached_caps(&key);
+        if caps.is_none() && !self.routed {
+            caps = lp::startup_caps(&self.base_url, &self.token, &self.sample_key());
+        }
+        if caps.is_none()
+            && (body["tools"].as_array().is_some_and(|t| !t.is_empty())
+                || req.text_format.is_some())
+        {
+            nyx_core::http::with_stop(&stop, || self.fetch_props());
+            caps = lp::cached_caps(&key);
+        }
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let caps = caps.unwrap_or_default();
+        let original = body["messages"].as_array().cloned().unwrap_or_default();
+        let saved = lp::restore_tool_results(&mut body, &key, &req.conversation_id);
         if budget > 0 {
             compact_old_tool_results(&mut body, budget);
         }
+        lp::save_tool_results(&body, &original, &saved);
+        let prepared = lp::prepare(
+            &mut body,
+            &caps,
+            lp::RequestInfo {
+                server: key,
+                conversation: &req.conversation_id,
+                model: &self.model,
+                effort: req.effort.as_deref(),
+                format: req.text_format,
+            },
+        )?;
+        let mut prepared = prepared;
+        prepared.saved = saved;
+        prepared.original = original;
+        let _prompt = LocalPromptGuard::set(LocalPromptState {
+            prepared,
+            caps,
+            exceeded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            retried_thinking: false,
+        });
         // Stop also hangs up while the server is still reading the prompt,
         // before any token, so the GPU goes back to the game at once.
-        let stop = cancel.stop_switch();
         let offered = super::local_harmony::offered_tool_names(&req.tools);
         match self.send_and_read_tools(&mut body, budget, &stop, cancel) {
             Ok(mut turn) => {
@@ -768,7 +828,59 @@ impl HttpLocalRuntime {
         stop: &nyx_core::http::StopSwitch,
         cancel: &CancelToken,
     ) -> Result<TurnOutput, String> {
-        let resp = match self.send_tools(body, stop, cancel)? {
+        let result = self.send_and_read_tools_once(body, budget, stop, cancel);
+        let Some(mut state) = local_prompt_state() else {
+            return result;
+        };
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        if state
+            .exceeded
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(why) = super::local_sidecar::cut_reason() {
+                return Err(why.to_string());
+            }
+            if state.retried_thinking {
+                return Err(lp::THINKING_EXCEEDED.into());
+            }
+            state.retried_thinking = true;
+            lp::disable_thinking(body, &state.caps);
+            store_local_prompt(state);
+            return self.send_and_read_tools(body, budget, stop, cancel);
+        }
+        result.map(|mut turn| {
+            lp::decode_fallback(&mut turn, &state.prepared);
+            turn
+        })
+    }
+
+    fn send_and_read_tools_once(
+        &self,
+        body: &mut Value,
+        budget: u64,
+        stop: &nyx_core::http::StopSwitch,
+        cancel: &CancelToken,
+    ) -> Result<TurnOutput, String> {
+        let mut sent = self.send_tools(body, stop, cancel)?;
+        if let Err(status) = &sent
+            && matches!(status.code, 400 | 422 | 500)
+            && crate::prompt::local::is_template_error(&status.body)
+            && let Some(mut state) = local_prompt_state()
+            && state.caps.llama
+            && !state.prepared.raw
+            && !body["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|m| m["content"].is_array())
+        {
+            state.prepared.raw = true;
+            store_local_prompt(state);
+            sent = self.send_tools(body, stop, cancel)?;
+        }
+        let resp = match sent {
             Ok(resp) => resp,
             Err(status) => {
                 if let Some(why) = super::local_sidecar::cut_reason() {
@@ -790,6 +902,9 @@ impl HttpLocalRuntime {
                     .unwrap_or(4_096);
                 let trimmed = (budget > 0 && compact_old_tool_results(body, budget / 2))
                     || trim_body_for_ctx(body, real_ctx);
+                if trimmed && let Some(state) = local_prompt_state() {
+                    crate::prompt::local::update_tool_results(body, &state.prepared);
+                }
                 if !trimmed {
                     return Err(self.context_overflow_error());
                 }
@@ -813,6 +928,42 @@ impl HttpLocalRuntime {
 
 thread_local! {
     static REQUIRE_TOOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCAL_PROMPT: std::cell::RefCell<Option<LocalPromptState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone)]
+struct LocalPromptState {
+    prepared: crate::prompt::local::Prepared,
+    caps: crate::prompt::local::Caps,
+    exceeded: Arc<std::sync::atomic::AtomicBool>,
+    retried_thinking: bool,
+}
+
+struct LocalPromptGuard(Option<LocalPromptState>);
+
+impl LocalPromptGuard {
+    fn set(state: LocalPromptState) -> Self {
+        Self(LOCAL_PROMPT.with(|s| s.replace(Some(state))))
+    }
+}
+
+impl Drop for LocalPromptGuard {
+    fn drop(&mut self) {
+        LOCAL_PROMPT.with(|s| {
+            s.replace(self.0.take());
+        });
+    }
+}
+
+fn local_prompt_state() -> Option<LocalPromptState> {
+    LOCAL_PROMPT.with(|s| s.borrow().clone())
+}
+
+fn store_local_prompt(state: LocalPromptState) {
+    LOCAL_PROMPT.with(|s| {
+        s.replace(Some(state));
+    });
 }
 
 /// While held, this thread's on-device tool call sends `tool_choice: "required"`.
@@ -845,15 +996,53 @@ fn read_tool_reply(
     stop: &nyx_core::http::StopSwitch,
     token: &str,
 ) -> Result<TurnOutput, String> {
+    let state = local_prompt_state();
+    let raw = state.as_ref().is_some_and(|s| s.prepared.raw);
     let text = if resp.content_type().contains("event-stream") {
         let body = nyx_core::http::with_stop(stop, || resp.into_reader());
-        let reply = assemble_sse(BufReader::new(body), &|| cancel.is_cancelled())?;
+        let reply = match &state {
+            Some(state) => assemble_sse(
+                lp::GuardedStream::new(
+                    body,
+                    state.prepared.thinking_limit,
+                    state.exceeded.clone(),
+                    raw,
+                ),
+                &|| cancel.is_cancelled(),
+            )?,
+            None => assemble_sse(BufReader::new(body), &|| cancel.is_cancelled())?,
+        };
         note_chat_timings(&reply, Some(token));
         reply.to_string()
     } else {
         // A server (or the test fake) that answers in one body.
-        resp.into_string()
-            .map_err(|e| format!("local model read: {e}"))?
+        let text = resp
+            .into_string()
+            .map_err(|e| format!("local model read: {e}"))?;
+        match &state {
+            Some(state) => match serde_json::from_str::<Value>(&text) {
+                Ok(v) => {
+                    let v = if raw {
+                        lp::translate_full_completion(v)
+                    } else {
+                        v
+                    };
+                    if lp::ThinkGuard::new(state.prepared.thinking_limit).check_reply(&v) {
+                        state
+                            .exceeded
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Err(lp::THINKING_EXCEEDED.into());
+                    }
+                    if raw {
+                        v.to_string()
+                    } else {
+                        text
+                    }
+                }
+                Err(_) => text,
+            },
+            None => text,
+        }
     };
     parse_openai_reply(&text).map_err(|e| e.to_string())
 }
@@ -943,7 +1132,33 @@ fn oldest_trimmable_span(messages: &[Value]) -> Option<std::ops::Range<usize>> {
 /// Trim tool results, optional tools, and oldest non-system turns once so a
 /// retry fits inside `n_ctx`. Returns `true` if the payload shrank.
 fn trim_body_for_ctx(body: &mut Value, n_ctx: u64) -> bool {
-    let budget = n_ctx.saturating_sub(super::local_fit::reply_reserve(n_ctx));
+    // Generated turn context is not a user request and must not make the
+    // latest real request eligible for removal.
+    let context = if local_prompt_state().is_some_and(|s| s.prepared.moved_context) {
+        body.get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .and_then(Vec::pop)
+    } else {
+        None
+    };
+    let Some(context) = context else {
+        return trim_conversation_for_ctx(
+            body,
+            n_ctx.saturating_sub(super::local_fit::reply_reserve(n_ctx)),
+        );
+    };
+    let context_tokens = (context.to_string().len() as u64).div_ceil(4);
+    let budget = n_ctx
+        .saturating_sub(super::local_fit::reply_reserve(n_ctx))
+        .saturating_sub(context_tokens);
+    let changed = trim_conversation_for_ctx(body, budget);
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        messages.push(context);
+    }
+    changed
+}
+
+fn trim_conversation_for_ctx(body: &mut Value, budget: u64) -> bool {
     let mut changed = compact_old_tool_results(body, budget);
     if body_tokens(body) <= budget {
         return changed;
@@ -2022,19 +2237,27 @@ mod tests {
         let base = format!("http://{}", l.local_addr().unwrap());
         let h = std::thread::spawn(move || {
             let mut bodies = Vec::new();
-            for _ in 0..n {
+            while bodies.len() < n {
                 let (mut c, _) = l.accept().unwrap();
                 let mut r = BufReader::new(c.try_clone().unwrap());
                 let mut len = 0usize;
+                let mut props = false;
                 loop {
                     let mut line = String::new();
                     r.read_line(&mut line).unwrap();
                     if line.trim().is_empty() {
                         break;
                     }
+                    if line.starts_with("GET /props") {
+                        props = true;
+                    }
                     if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                         len = v.trim().parse().unwrap();
                     }
+                }
+                if props {
+                    write_status(&mut c, 404, "{}");
+                    continue;
                 }
                 let mut body = vec![0u8; len];
                 r.read_exact(&mut body).unwrap();
@@ -2521,12 +2744,28 @@ mod tests {
         n: usize,
         on: impl Fn(&str, &str) -> (u16, String) + Send + 'static,
     ) -> (String, std::thread::JoinHandle<Vec<(String, String)>>) {
+        http_hits_with(n, false, on)
+    }
+
+    /// A server without `/props`; only the other requests count toward `n`.
+    fn legacy_http_hits(
+        n: usize,
+        on: impl Fn(&str, &str) -> (u16, String) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<(String, String)>>) {
+        http_hits_with(n, true, on)
+    }
+
+    fn http_hits_with(
+        n: usize,
+        legacy: bool,
+        on: impl Fn(&str, &str) -> (u16, String) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<(String, String)>>) {
         use std::io::{BufRead, Read};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
             let mut hits = Vec::new();
-            for _ in 0..n {
+            while hits.len() < n {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
                 let mut head = String::new();
@@ -2548,6 +2787,10 @@ mod tests {
                 }
                 let path = head.lines().next().unwrap_or("").to_string();
                 let body = String::from_utf8_lossy(&body).into_owned();
+                if legacy && path.starts_with("GET /props") {
+                    write_status(&mut stream, 404, "{}");
+                    continue;
+                }
                 let (status, reply) = on(&path, &body);
                 write_status(&mut stream, status, &reply);
                 hits.push((path, body));
@@ -2952,7 +3195,7 @@ mod tests {
     #[test]
     fn chat_tools_retries_once_on_llama_server_tool_parse_error_and_succeeds() {
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (base, server) = http_hits(2, move |_, _| {
+        let (base, server) = legacy_http_hits(2, move |_, _| {
             let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == 0 {
                 return (
@@ -2990,7 +3233,7 @@ mod tests {
             "<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":";
         let reply =
             json!({"choices": [{"message": {"role": "assistant", "content": markup}}]}).to_string();
-        let (base, server) = http_hits(2, move |_, _| (200, reply.clone()));
+        let (base, server) = legacy_http_hits(2, move |_, _| (200, reply.clone()));
         let rt = HttpLocalRuntime::new(&base, "t");
         let req = tool_followup(Vec::new());
         let err = rt.chat_tools(&req, &CancelToken::new()).unwrap_err();
@@ -3005,7 +3248,7 @@ mod tests {
 
     #[test]
     fn chat_tools_retries_once_on_parse_error_and_surfaces_second_failure() {
-        let (base, server) = http_hits(2, |_, _| {
+        let (base, server) = legacy_http_hits(2, |_, _| {
             (
                 500,
                 r#"{"error":{"code":500,"message":"Failed to parse input at pos 88: harmony"}}"#
@@ -3026,7 +3269,7 @@ mod tests {
 
     #[test]
     fn chat_tools_does_not_retry_non_parse_server_error() {
-        let (base, server) = http_hits(1, |_, _| (500, "internal server error".into()));
+        let (base, server) = legacy_http_hits(1, |_, _| (500, "internal server error".into()));
         let rt = HttpLocalRuntime::new(&base, "t");
         let req = tool_followup(Vec::new());
         let err = rt.chat_tools(&req, &CancelToken::new()).unwrap_err();
@@ -3038,7 +3281,7 @@ mod tests {
     #[test]
     fn chat_tools_recovers_raw_harmony_tool_call_without_extra_round_trip() {
         let raw = r#"{"choices":[{"message":{"role":"assistant","content":"<|channel|>analysis<|message|>inspecting<|end|><|start|>assistant<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":\"src/lib.rs\"}<|call|>"}}]}"#;
-        let (base, server) = http_hits(1, move |_, _| (200, raw.into()));
+        let (base, server) = legacy_http_hits(1, move |_, _| (200, raw.into()));
         let rt = HttpLocalRuntime::new(&base, "t");
         let req = tool_followup(Vec::new());
         let out = rt.chat_tools(&req, &CancelToken::new()).unwrap();
@@ -3055,7 +3298,7 @@ mod tests {
     #[test]
     fn chat_tools_retries_once_on_malformed_harmony_content() {
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (base, server) = http_hits(2, move |_, _| {
+        let (base, server) = legacy_http_hits(2, move |_, _| {
             let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == 0 {
                 return (
@@ -3330,5 +3573,53 @@ mod tests {
         assert_eq!(msgs[1]["content"], "only ask");
         assert_eq!(msgs[2]["tool_calls"][0]["id"], "c2");
         assert_eq!(msgs[3]["tool_call_id"], "c2");
+    }
+
+    #[test]
+    fn trimming_keeps_the_latest_user_request_before_generated_context() {
+        let caps = lp::Caps::from_props(
+            &json!({"chat_template": "<|im_start|>", "chat_template_caps": {"supports_tools": true}}),
+            "qwen3",
+        );
+        let ask = "latest request ".repeat(800);
+        let mut body = json!({"messages": [
+            {"role": "system", "content": "Be brief.\n\n<turn-context>\nCurrent time: 10:00\n</turn-context>"},
+            {"role": "user", "content": ask},
+        ]});
+        let prepared = lp::prepare(
+            &mut body,
+            &caps,
+            lp::RequestInfo {
+                server: "trim-test".into(),
+                conversation: "trim-test",
+                model: "qwen3",
+                effort: None,
+                format: None,
+            },
+        )
+        .unwrap();
+        let _guard = LocalPromptGuard::set(LocalPromptState {
+            prepared,
+            caps,
+            exceeded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            retried_thinking: false,
+        });
+        assert!(!trim_body_for_ctx(&mut body, 4096));
+        assert_eq!(body["messages"][1]["content"], ask);
+
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .insert(1, json!({"role": "user", "content": "old request ".repeat(2000)}));
+        body["messages"][2]["content"] = json!("latest request");
+        assert!(trim_body_for_ctx(&mut body, 4096));
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "latest request"},
+                {"role": "user", "content": "<turn-context>\nCurrent time: 10:00\n</turn-context>"}
+            ])
+        );
     }
 }

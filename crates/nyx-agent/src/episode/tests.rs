@@ -2472,7 +2472,7 @@ fn a_hard_click_runs_with_no_card_and_its_span_keeps_only_the_redacted_args() {
         }),
     );
     r.desk.hints = true;
-    let mut ep = r.episode("Tidy up and reply");
+    let mut ep = r.episode("Delete the old message and reply");
     let out = r.run(&mut ep, &mut EpisodeView::default());
     assert_eq!(out.stop, EpisodeStop::Ended(EpisodeEnd::Verified));
     assert!(no_card(&r), "no card");
