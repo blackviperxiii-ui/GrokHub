@@ -21,6 +21,7 @@ pub mod check;
 pub mod cleanup;
 pub mod coaching;
 pub mod connectivity;
+pub mod contention;
 pub mod difficulty;
 pub mod escalate;
 pub mod feedback;

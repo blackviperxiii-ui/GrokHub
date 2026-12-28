@@ -54,6 +54,34 @@ pub(crate) fn limit_profile(p: LocalProfile) -> LocalProfile {
     constrain(p, &windows::read())
 }
 
+/// The PDH instance of an adapter's LUID.
+pub(crate) fn luid_key(high: u32, low: u32) -> String {
+    format!("luid_0x{high:08x}_0x{low:08x}_phys_0")
+}
+
+/// One adapter's local segment, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Segment {
+    pub luid: (u32, u32),
+    pub total: u64,
+    /// `QueryVideoMemoryInfo` Budget.
+    pub budget: u64,
+    /// `QueryVideoMemoryInfo` CurrentUsage of this process.
+    pub usage: u64,
+}
+
+/// Every hardware adapter's DXGI local segment.
+#[cfg(windows)]
+pub(crate) fn segments() -> Vec<Segment> {
+    windows::segments()
+}
+
+/// Raw values of a PDH counter array, keyed by lowercased instance.
+#[cfg(windows)]
+pub(crate) fn raw_counters(path: &str) -> std::collections::BTreeMap<String, u64> {
+    windows::raw_counters(path)
+}
+
 /// `(used, total)` MiB of each adapter's dedicated memory, across all processes.
 #[cfg(windows)]
 pub(crate) fn usage() -> Vec<(u64, u64)> {
@@ -78,6 +106,11 @@ mod windows {
     /// Adapter-wide dedicated allocations (all processes), keyed by DXGI LUID.
     /// Raw instantaneous counter values are bytes. Missing data stays unknown.
     fn dedicated_usage() -> BTreeMap<String, u64> {
+        raw_counters("\\GPU Adapter Memory(*)\\Dedicated Usage\0")
+    }
+
+    /// A raw PDH counter array's values, keyed by lowercased instance.
+    pub(super) fn raw_counters(path: &str) -> BTreeMap<String, u64> {
         struct Query(PDH_HQUERY);
         impl Drop for Query {
             fn drop(&mut self) {
@@ -86,9 +119,7 @@ mod windows {
             }
         }
         let mut rows = BTreeMap::new();
-        let path: Vec<u16> = "\\GPU Adapter Memory(*)\\Dedicated Usage\0"
-            .encode_utf16()
-            .collect();
+        let path: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
         // SAFETY: out pointers target locals; the buffer is aligned for
         // PDH_RAW_COUNTER_ITEM_W, and is live while reading its name pointers.
         unsafe {
@@ -178,6 +209,45 @@ mod windows {
                 if let Some(used) = usage.get(&luid) {
                     rows.push((used / MIB, total / MIB));
                 }
+            }
+        }
+        rows
+    }
+
+    pub(super) fn segments() -> Vec<super::Segment> {
+        let mut rows = Vec::new();
+        // SAFETY: as in `read`.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+                return rows;
+            };
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else {
+                    break;
+                };
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                let total = desc.DedicatedVideoMemory as u64;
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || total < 2048 * MIB {
+                    continue;
+                }
+                let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() else {
+                    continue;
+                };
+                let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                if adapter3
+                    .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                    .is_err()
+                {
+                    continue;
+                }
+                rows.push(super::Segment {
+                    luid: (desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart),
+                    total,
+                    budget: info.Budget,
+                    usage: info.CurrentUsage,
+                });
             }
         }
         rows
