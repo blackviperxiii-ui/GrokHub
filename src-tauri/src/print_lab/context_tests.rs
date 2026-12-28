@@ -548,3 +548,88 @@ fn extract(sent: &str) -> Value {
         .expect("context JSON");
     serde_json::from_str(line).unwrap()
 }
+
+#[test]
+fn camera_snapshot_info_belongs_only_to_its_printer_and_reaches_chat() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    let t = TestDir::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let offline = Link::Lan {
+        ip: "127.0.0.1".parse().unwrap(),
+        ports: Ports {
+            web: port,
+            moonraker: port,
+            stock: port,
+            halot: port,
+            octoprint: port,
+        },
+    };
+    t.printer("K2 Plus", offline.clone());
+    t.printer("Second K2 Plus", offline);
+    let mut jpeg = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(6, 4)
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .unwrap();
+    let jpeg = jpeg.into_inner();
+    let encoded = STANDARD.encode(&jpeg);
+    let saved = crate::print_lab::camera::save(&t.0, "k2 plus", &encoded).unwrap();
+    assert_eq!((saved.width, saved.height, saved.bytes), (6, 4, jpeg.len()));
+
+    let context = |printer: &str| {
+        value(
+            &collect(
+                &t.0,
+                &ContextRequest {
+                    printer: Some(printer.into()),
+                    ..ContextRequest::default()
+                },
+                true,
+                |_| Ok(snapshot(JobState::Printing)),
+            )
+            .unwrap(),
+        )
+    };
+    let expected = json!({
+        "mime_type": "image/jpeg",
+        "width": 6,
+        "height": 4,
+        "bytes": jpeg.len(),
+        "captured_at_ms": saved.captured_at_ms,
+    });
+    assert_eq!(context("K2 Plus")["camera"]["snapshot"], expected);
+    assert_eq!(context("Second K2 Plus")["camera"].get("snapshot"), None);
+
+    assert!(
+        crate::print_lab::camera::save(&t.0, "K2 Plus", &STANDARD.encode(b"not a jpeg")).is_err()
+    );
+    assert!(crate::print_lab::camera::save(&t.0, "Missing", &encoded).is_err());
+    assert_eq!(context("K2 Plus")["camera"]["snapshot"], expected);
+
+    let sent = crate::turns::with_print_lab(
+        &t.0,
+        "shell-printlab-camera",
+        Some(&ContextRequest {
+            printer: Some("K2 Plus".into()),
+            ..ContextRequest::default()
+        }),
+        "Check the chamber".into(),
+    );
+    assert_eq!(
+        extract(&sent)["print_lab_context"]["camera"]["snapshot"],
+        expected
+    );
+    assert!(!sent.contains(&encoded));
+
+    t.printer(
+        "K2 Plus",
+        Link::Lan {
+            ip: "127.0.0.2".parse().unwrap(),
+            ports: Ports::default(),
+        },
+    );
+    assert_eq!(context("K2 Plus")["camera"].get("snapshot"), None);
+}

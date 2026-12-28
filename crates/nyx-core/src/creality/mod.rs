@@ -47,6 +47,7 @@ pub use control::{
     SlotWatch, StartPermit, UserTap, TAP_TTL,
 };
 pub use discover::{discover, probe_leads, Discovered, Found, MAX_DISCOVERED, SCAN_WINDOW};
+pub use http::camera_offer;
 pub use fleet::{Fleet, FleetPrinter, FLEET_FILE};
 pub use job::{JobFacts, ToolNeed};
 pub use preflight::{

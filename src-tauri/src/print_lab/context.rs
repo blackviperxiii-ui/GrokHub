@@ -167,6 +167,8 @@ pub struct CameraContext {
     pub available: bool,
     pub transport: Option<&'static str>,
     pub snapshot_jpeg_attached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<super::camera::SnapshotInfo>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -333,7 +335,11 @@ fn collect(
         None => (None, None),
     };
     let lan = chosen.is_some_and(|(_, target)| matches!(target.link, Link::Lan { .. }));
-    Ok(assemble(model, printer, snapshot, slice, resin, lan))
+    let mut reply = assemble(model, printer, snapshot, slice, resin, lan);
+    if let Some((name, target)) = chosen {
+        reply.print_lab_context.camera.snapshot = super::camera::latest(config_dir, name, target);
+    }
+    Ok(reply)
 }
 
 fn default_printer(fleet: &[(String, Target)]) -> Option<&(String, Target)> {
@@ -874,6 +880,7 @@ fn assemble(
         available: false,
         transport: None,
         snapshot_jpeg_attached: false,
+        snapshot: None,
     };
     let mut state = None;
     let mut halot = false;

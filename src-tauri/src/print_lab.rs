@@ -16,6 +16,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{capabilities, ShellState};
 
+#[path = "print_lab/camera.rs"]
+pub(crate) mod camera;
 #[path = "print_lab/context.rs"]
 pub(crate) mod context;
 #[path = "print_lab/fleet.rs"]

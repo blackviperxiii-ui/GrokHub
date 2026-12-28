@@ -1,0 +1,1 @@
+- Print Lab: watch the K2 Plus chamber camera over WebRTC and take a JPEG snapshot, with the job thumbnail shown when the camera is unavailable.
