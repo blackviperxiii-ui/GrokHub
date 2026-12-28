@@ -173,6 +173,15 @@ export function SendPanel({
     };
   }, [file, printer, modelsKey, reloadTick]);
 
+  // A card left behind when the file changes could start the wrong print.
+  const openCard = card?.cardId ?? null;
+  useEffect(() => {
+    if (openCard === null) return;
+    return () => {
+      if (!approvedRef.current) void sendDiscardCard(openCard).catch(() => undefined);
+    };
+  }, [openCard]);
+
   if (!file) {
     return (
       <section className="send-panel" aria-label="Send and CFS slot mapping">
@@ -292,17 +301,9 @@ export function SendPanel({
     }
   }
 
-  async function handleDiscard() {
-    const id = card?.cardId ?? null;
-    setCard(null);
+  function handleDiscard() {
     approvedRef.current = false;
-    if (id !== null) {
-      try {
-        await sendDiscardCard(id);
-      } catch {
-        // Card may already have expired; UI closes cleanly.
-      }
-    }
+    setCard(null);
   }
 
   return (
@@ -496,7 +497,7 @@ export function SendPanel({
             <button
               type="button"
               disabled={approving}
-              onClick={() => void handleDiscard()}
+              onClick={handleDiscard}
             >
               Not now
             </button>

@@ -32,4 +32,4 @@
 - `watch_slots` is the one command with no tap of its own: it can only pause, and only a print the person started.
 - Opening a USB port can restart an older board, so nothing opens one before a person presses Connect.
 ## See also
-- [print-alerts](print-alerts.md), [harness](harness.md), [nyx-agent](nyx-agent.md)
+- [print-ledger](print-ledger.md), [print-alerts](print-alerts.md), [harness](harness.md), [nyx-agent](nyx-agent.md)
