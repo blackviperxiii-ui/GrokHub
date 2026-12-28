@@ -116,7 +116,7 @@ fn args(words: impl IntoIterator<Item = impl AsRef<str>>) -> String {
     })
 }
 
-fn check(kind: &'static str, command: String) -> VerifyCommand {
+pub(super) fn check(kind: &'static str, command: String) -> VerifyCommand {
     VerifyCommand {
         kind,
         label: command.clone(),
@@ -254,6 +254,11 @@ fn packages(workspace: &Path) -> Option<Vec<Package>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// True when Cargo builds a single package here, so its tests are the suite.
+pub(super) fn is_only_package(workspace: &Path) -> bool {
+    packages(workspace).is_some_and(|all| all.len() == 1)
+}
+
 /// The packages that own `changed`, or `None` when an edit reaches them all.
 fn owners<'a>(packages: &'a [Package], changed: &[String]) -> Option<Vec<&'a Package>> {
     let mut found: BTreeMap<&str, &Package> = BTreeMap::new();
@@ -350,15 +355,9 @@ fn rust(workspace: &Path, changed: &[String], full: &VerifyCommand) -> Option<Ve
         command: check("cargo-crate", command),
         full: Some(full.clone()),
     }];
-    // nextest doesn't run the examples in doc comments.
-    let has_doc_example = |p: &&&String| {
-        std::fs::read_to_string(workspace.join(p))
-            .is_ok_and(|text| text.contains("/// ```") || text.contains("//! ```"))
-    };
-    if nextest
-        && owners.iter().any(|p| p.has_doctests)
-        && sources.iter().filter(has_doc_example).count() > 0
-    {
+    // nextest doesn't run the examples in doc comments, and one in any file can
+    // use the code that changed.
+    if nextest && owners.iter().any(|p| p.has_doctests) {
         checks.push(EditCheck::whole(check(
             "cargo-crate",
             format!("cargo test --doc{which}"),
@@ -707,8 +706,9 @@ fn go(workspace: &Path, changed: &[String]) -> Option<String> {
     let module = go_mod
         .lines()
         .find_map(|l| l.trim().strip_prefix("module "))?
-        .trim()
-        .trim_matches('"')
+        .split_whitespace()
+        .next()?
+        .trim_matches(['"', '`'])
         .to_string();
     let files = files(workspace)?;
     // A folder with its own go.mod is another module.
@@ -724,10 +724,16 @@ fn go(workspace: &Path, changed: &[String]) -> Option<String> {
         let dir = dir_of(file).to_string();
         packages.insert(dir.clone());
         let text = std::fs::read_to_string(workspace.join(file)).ok()?;
-        for quoted in text.split('"').skip(1).step_by(2) {
-            let Some(rest) = quoted.strip_prefix(&module) else {
+        // Go takes an import path in either kind of quotes.
+        for (at, _) in text.match_indices(&module) {
+            let Some(quote) = text[..at]
+                .chars()
+                .next_back()
+                .filter(|c| matches!(c, '"' | '`'))
+            else {
                 continue;
             };
+            let rest = text[at + module.len()..].split(quote).next().unwrap_or("");
             if rest.is_empty() || rest.starts_with('/') {
                 imported_by
                     .entry(rest.trim_start_matches('/').to_string())
@@ -834,6 +840,32 @@ mod tests {
         assert_eq!(
             plan(dir, &["crates/alpha/tests/api.rs"]),
             ["cargo test -p alpha --test api"]
+        );
+    }
+
+    #[test]
+    fn rust_edits_fall_back_on_every_package() {
+        let dir = rust_project();
+        let dir = dir.path();
+        let checks = plan_edit_checks(dir, &["crates/alpha/src/lib.rs".to_string()]);
+        assert_eq!(checks[0].command.command, "cargo test -p alpha");
+        assert_eq!(checks[0].full.as_ref().unwrap().command, "cargo test");
+        // A shared file outside every package.
+        assert_eq!(
+            plan(dir, &["crates/alpha/src/lib.rs", "fixtures/prices.json"]),
+            ["cargo test"]
+        );
+        // The name Cargo would read, without the comment after it.
+        std::fs::write(
+            dir.join("crates/beta/Cargo.toml"),
+            "[package] # ours\nname = \"beta-core\" # the library\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_command(dir, &["crates/beta/src/lib.rs".to_string()])
+                .unwrap()
+                .command,
+            "cargo test -p beta-core"
         );
     }
 
@@ -1016,8 +1048,11 @@ mod tests {
     #[test]
     fn go_tests_the_changed_packages_and_their_importers() {
         let dir = project(&[
-            ("go.mod", "module example.com/m\n\ngo 1.22\n"),
-            ("main.go", "package main\nimport \"example.com/m/api\"\n"),
+            ("go.mod", "module example.com/m // the app\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\nimport `example.com/m/api`\nvar q = '\"'\n",
+            ),
             (
                 "api/api.go",
                 "package api\nimport (\n\t\"example.com/m/store\"\n)\n",

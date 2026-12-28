@@ -1284,7 +1284,13 @@ pub fn plan_verification(workspace: &Path, modified_paths: &[String]) -> Option<
 /// dependents those tests leave out, and a browser smoke check for UI files.
 pub fn plan_edit_checks(workspace: &Path, modified_paths: &[String]) -> Vec<EditCheck> {
     let mut checks = Vec::new();
-    if let Some(full) = detect_command(workspace, modified_paths) {
+    if let Some(found) = detect_command(workspace, modified_paths) {
+        // One crate's tests are already a guess, not what to fall back on.
+        let full = if found.kind == "cargo-crate" && !scope::is_only_package(workspace) {
+            scope::check("cargo", "cargo test".to_string())
+        } else {
+            found
+        };
         let type_check = (full.kind == "npm-test")
             .then(|| scope::type_check(workspace))
             .flatten();
@@ -1331,12 +1337,17 @@ fn package_name(workspace: &Path, dir: &str) -> String {
     manifest
         .unwrap_or_default()
         .lines()
-        .skip_while(|l| l.trim() != "[package]")
+        .skip_while(|l| !l.trim_start().starts_with("[package]"))
         .skip(1)
         .take_while(|l| !l.trim_start().starts_with('['))
         .filter_map(|l| l.split_once('='))
         .find(|(key, _)| key.trim() == "name")
-        .map(|(_, name)| name.trim().trim_matches(['"', '\'']).to_string())
+        .and_then(|(_, value)| {
+            // A comment may follow the closing quote.
+            let value = value.trim_start();
+            let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            value[1..].split(quote).next().map(str::to_string)
+        })
         .unwrap_or_else(|| dir.rsplit('/').next().unwrap_or(dir).to_string())
 }
 
