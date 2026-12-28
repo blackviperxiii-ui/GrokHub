@@ -161,6 +161,7 @@ fn dispatch(app: &AppHandle, state: &ShellState, id: &str, now: u64) -> Result<(
             mode: None,
             attachments: Vec::new(),
             clock: None,
+            print_lab_view: None,
         };
         let settings = current(&state);
         let stop = chat_turn(app.clone(), &state, say.chat.clone(), turn, settings).await;

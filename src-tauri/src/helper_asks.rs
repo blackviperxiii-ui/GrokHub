@@ -306,6 +306,7 @@ fn wake_idle(app: &AppHandle) {
                 mode: None,
                 attachments: Vec::new(),
                 clock: None,
+                print_lab_view: None,
             };
             let settings = crate::current(&state);
             let _ = crate::chat_turn(app.clone(), &state, chat.clone(), turn, settings).await;

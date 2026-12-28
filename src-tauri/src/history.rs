@@ -314,6 +314,15 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                     continue;
                 }
                 let (reply_to, clean) = nyx_core::chat_meta::parse_reply_context(&text);
+                // The automatic Print Lab snapshot is for the model; the person
+                // sees the message they sent.
+                let hidden;
+                let clean = if crate::turns::is_print_lab_chat(&info.id) {
+                    hidden = crate::turns::without_print_lab(clean);
+                    hidden.as_str()
+                } else {
+                    clean
+                };
                 if clean.trim().is_empty() {
                     continue;
                 }

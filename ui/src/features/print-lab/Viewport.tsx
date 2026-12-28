@@ -1,4 +1,4 @@
-import { useEffect, useImperativeHandle, useMemo, useRef, useState, type DragEvent, type Ref } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type Ref } from "react";
 import { errorText } from "../../errorText";
 import {
   onMeshWorkerProgress,
@@ -14,6 +14,7 @@ import {
   type ModelFile,
   type SplitOutcome,
 } from "./api";
+import { setPrintLabGeometry } from "./contextView";
 import { asModelFormat, decodeBase64, type ModelFormat } from "./decode";
 import { plateInfo, plateSetup, type PlateSetup, type Vec3 } from "./plateApi";
 import { PlateTools } from "./PlateTools";
@@ -210,6 +211,16 @@ function PickedModel({
   }
 
   const fit = useMemo(() => (load.kind === "ready" ? load.scene.checkFit(load.object, pose, volume) : null), [load, pose, volume]);
+  useLayoutEffect(() => {
+    // Unsaved pose changes end when the viewport closes, so its measurement does too.
+    setPrintLabGeometry(
+      model,
+      fit && [fit.size.x, fit.size.y, fit.size.z].every(Number.isFinite)
+        ? { size: { x: fit.size.x, y: fit.size.y, z: fit.size.z }, fitsBuildVolume: fit.verdict === "fits" }
+        : null,
+    );
+    return () => setPrintLabGeometry(model, null);
+  }, [model, fit]);
   const showSplit = model !== "" && (fit?.verdict === "too-big" || fit?.verdict === "outside");
 
   return (

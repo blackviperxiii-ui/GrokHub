@@ -257,6 +257,7 @@ pub(crate) fn start_card_queue(app: AppHandle) {
                     mode: None,
                     attachments: Vec::new(),
                     clock: None,
+                    print_lab_view: None,
                 };
                 let settings = current(&state);
                 let stop = chat_turn(app.clone(), &state, start.chat.clone(), turn, settings).await;

@@ -75,6 +75,20 @@ pub fn begin(history: &[InputItem], recall: &[String], workspace: &Path, depth: 
                                 // task printed, never your words, fenced or not. Nor
                                 // is a tapped panel button: its action id is the
                                 // model's text, which may come from a page it read.
+                                let own = nyx_core::at_context::without_print_lab(text);
+                                if own != *text {
+                                    // Only the attached Print Lab snapshot is outside text.
+                                    add(&mut sets.outside, text);
+                                    let lead = own.trim_start();
+                                    if crate::tools::fence::looks_fenced(&own)
+                                        || lead.starts_with(BACKGROUND_NOTICE)
+                                        || lead.starts_with(nyx_core::panel_spec::PANEL_ACTION_PREFIX)
+                                    {
+                                        continue;
+                                    }
+                                    add_yours(&mut sets.yours, &own);
+                                    continue;
+                                }
                                 let lead = text.trim_start();
                                 if crate::tools::fence::looks_fenced(text)
                                     || lead.starts_with(BACKGROUND_NOTICE)

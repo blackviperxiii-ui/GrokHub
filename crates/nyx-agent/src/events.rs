@@ -267,6 +267,8 @@ impl NativeEngine {
             None => (text, None),
         };
         let anchor = carried.or_else(|| self.card_anchor());
+        let own = nyx_core::at_context::without_print_lab(text);
+        let text = own.as_str();
         let input = crate::brain::BriefInput {
             text,
             files: pictures,
