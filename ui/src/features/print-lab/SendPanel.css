@@ -87,7 +87,7 @@
   border-radius: 4px;
   font-size: 0.72rem;
   background: rgba(231, 233, 234, 0.12);
-  color: var(--fg, #e7e9ea);
+  color: var(--text);
 }
 
 .send-badge-warn {

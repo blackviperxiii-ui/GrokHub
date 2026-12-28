@@ -1,0 +1,1 @@
+Print Lab and other pages now have a bounded, scrollable workspace with room below the last control. Split-pane views retain independent scrolling at wide sizes and stack under a single scroll owner at narrow sizes; Print Lab surfaces use the shared theme and spacing tokens.

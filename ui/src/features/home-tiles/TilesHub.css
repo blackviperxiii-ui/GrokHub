@@ -26,7 +26,7 @@
 
 .tiles-hub-head h3 {
   margin: 0;
-  font-size: var(--font-title, 1.1rem);
+  font-size: var(--font-section);
 }
 
 .tiles-hub-count {
