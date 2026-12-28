@@ -235,8 +235,15 @@ function PickedModel({
   const showSplit = model !== "" && (fit?.verdict === "too-big" || fit?.verdict === "outside");
 
   return (
-    <div className="print-lab-stage">
-      <div className="print-lab-stage-tools">
+    <div className="print-lab-workbench">
+      {load.kind === "ready" && (
+        <div className="print-lab-scene">
+          <PreviewBoundary hint="The size and fit check still work.">
+            <load.scene.ViewportScene object={load.object} pose={pose} volume={volume} onFace={picking && !plateBusy ? face : undefined} />
+          </PreviewBoundary>
+        </div>
+      )}
+      <div className="print-lab-workbench-tools">
         {load.kind === "loading" && <p role="status">Loading the 3D viewport…</p>}
         {load.kind === "failed" && <p role="alert">{load.text}</p>}
         {fit && (
@@ -296,13 +303,6 @@ function PickedModel({
           </>
         )}
       </div>
-      {load.kind === "ready" && (
-        <div className="print-lab-scene">
-          <PreviewBoundary hint="The size and fit check still work.">
-            <load.scene.ViewportScene object={load.object} pose={pose} volume={volume} onFace={picking && !plateBusy ? face : undefined} />
-          </PreviewBoundary>
-        </div>
-      )}
     </div>
   );
 }

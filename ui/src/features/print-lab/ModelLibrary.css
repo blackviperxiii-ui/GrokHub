@@ -213,8 +213,8 @@
   }
 }
 
-.print-lab-stage,
-.print-lab-stage-tools {
+.print-lab-workbench,
+.print-lab-workbench-tools {
   display: contents;
 }
 
@@ -225,34 +225,28 @@
 }
 
 .print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) > .print-lab-library {
-  order: -2;
+  order: -3;
 }
 
 .print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) > [role="alert"],
-.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) .print-lab-stage-tools > [role="alert"] {
-  order: -1;
+.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) .print-lab-workbench-tools > [role="alert"] {
+  order: -2;
 }
 
 .print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) .print-lab-scene {
   order: -1;
-  margin-bottom: 12px;
 }
 
-/* With room for both, the 3D view stands beside the tools that change it. */
+/* With room for both, a loaded 3D view stands beside the tools that change it. */
 @container print-panel (min-width: 1100px) {
-  .print-lab-viewport .print-lab-stage {
+  .print-lab-viewport .print-lab-workbench:has(> .print-lab-scene) {
     display: grid;
-    grid-template-columns: minmax(0, 3fr) minmax(360px, 2fr);
+    grid-template-columns: minmax(0, 1fr) clamp(360px, 38cqi, 680px);
     gap: 16px;
     align-items: start;
   }
 
-  .print-lab-viewport .print-lab-stage-tools {
+  .print-lab-viewport .print-lab-workbench-tools {
     display: block;
-  }
-
-  .print-lab-viewport .print-lab-scene {
-    --print-lab-scene-height: clamp(420px, 55vh, 900px);
-    order: -1;
   }
 }

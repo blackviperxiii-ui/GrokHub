@@ -236,7 +236,7 @@ function measureInPage() {
   // Print Lab's panels reach the right end of the room beside the chat, none
   // is a thin strip, and a printer's panels share a row once two fit.
   for (const row of document.querySelectorAll(
-    ".print-lab-fleet, .print-lab-printer, .gcode-slicer, .ledger, .halot-workspace, .print-lab-stage",
+    ".print-lab-fleet, .print-lab-printer, .gcode-slicer, .ledger, .halot-workspace, .print-lab-workbench",
   )) {
     const cells = Array.from(row.children)
       .map((el) => el.getBoundingClientRect())
@@ -591,7 +591,7 @@ export async function runLayoutSweep({
             await labPage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
             const issues = await labPage.evaluate(measureInPage);
             const panels = await labPage
-              .locator(".print-lab-printer, .gcode-slicer, .ledger, .halot-workspace, .print-lab-stage")
+              .locator(".print-lab-printer, .gcode-slicer, .ledger, .halot-workspace, .print-lab-workbench")
               .count();
             if (panels === 0) issues.push({ rule: "print-lab-empty", element: tab, detail: "the tab showed no panels" });
             checksRun += 1;
