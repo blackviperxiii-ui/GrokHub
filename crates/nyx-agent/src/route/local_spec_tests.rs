@@ -642,6 +642,7 @@ fn every_launch_flag_is_live_in(help: &str) {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     };
     let launches = [
         full(simple),
@@ -673,7 +674,7 @@ fn every_launch_flag_is_live_in(help: &str) {
     let line = crate::route::local_sidecar::llama_args_with_perf(model, "127.0.0.1", 4711, &perf);
     assert_eq!(
         line.join(" "),
-        "-m /m/model.gguf --host 127.0.0.1 --port 4711 --reasoning-format deepseek --jinja -ngl 99 --threads 8 -c 8192 \
+        "-m /m/model.gguf --host 127.0.0.1 --port 4711 --reasoning-format deepseek --jinja -ngl auto --threads 8 -c 8192 \
 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --cache-prompt"
     );
     assert_eq!(not_live(help, &line), Vec::<String>::new());

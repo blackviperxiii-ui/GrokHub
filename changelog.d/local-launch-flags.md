@@ -1,0 +1,2 @@
+- Local models: set prompt batch sizes from available GPU memory, keep batch threads on physical cores, and remove GPU settings when falling back to the CPU.
+- Local models: `manual.threadsBatch` and `manual.nCpuMoe` in `local_ai.json` set advanced prompt-processing threads and MoE expert placement.

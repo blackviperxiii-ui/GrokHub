@@ -280,6 +280,7 @@ mod tests {
             cpu_only: false,
             run: Default::default(),
             projector: None,
+            batch: None,
         }
     }
 

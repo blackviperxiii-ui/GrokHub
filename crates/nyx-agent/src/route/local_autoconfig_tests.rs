@@ -206,11 +206,12 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q8k_q4v() {
             cpu_only: false,
             run: run_with_slots(1),
             projector: None,
+            batch: Some(512),
         }
     );
     assert_eq!(
         a.to_args().join(" "),
-        "-ngl 49 -c 8192 --threads 4 --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on --load-mode mmap+mlock --parallel 1 --no-kv-unified --cache-prompt"
+        "-ngl 49 -c 8192 --threads 4 --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on --batch-size 512 --load-mode mmap+mlock --parallel 1 --no-kv-unified --cache-prompt"
     );
 }
 
@@ -322,14 +323,14 @@ fn moe_on_a_16_gb_gpu_keeps_every_layer_and_moves_experts_to_ram() {
     );
     assert_eq!(
         a.to_args().join(" "),
-        "--fit on -c 16384 --threads 8 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --load-mode mmap+mlock --parallel 2 --kv-unified --cache-prompt"
+        "--fit on -c 16384 --threads 8 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --batch-size 512 --load-mode mmap+mlock --parallel 2 --kv-unified --cache-prompt"
     );
     let fb = fallback_from_fit(&a);
     assert_eq!(
         (fb.fit, fb.placement, fb.ngl, fb.n_cpu_moe),
         (false, Placement::Split, 31, Some(14))
     );
-    // Idle: 90% of memory, every P-core, all threads for prompt batches.
+    // Idle: 90% of memory, every P-core for generation and prompt batches.
     let r = autoconfig(
         &p,
         &moe_26b(),
@@ -341,7 +342,7 @@ fn moe_on_a_16_gb_gpu_keeps_every_layer_and_moves_experts_to_ram() {
     assert!(r.fit);
     assert_eq!(
         (r.fallback_offload, r.threads, r.threads_batch),
-        (Some((31, Some(10))), 16, Some(32))
+        (Some((31, Some(10))), 16, Some(16))
     );
 }
 
@@ -414,6 +415,8 @@ fn overrides_are_clamped_to_the_model_and_the_cpu() {
             ctx: Some(4_096),
             threads: Some(99),
             kv: None,
+            threads_batch: None,
+            n_cpu_moe: None,
         },
         None,
     );
@@ -618,11 +621,11 @@ fn autotune_records_cap_the_next_plan_per_model_device_and_driver() {
     );
     assert_eq!(
         key,
-        "gemma-4-12B-it-Q4_K_M.gguf:7381382944|NVIDIA GeForce RTX 4070|CUDA|580.95.05"
+        "gemma-4-12B-it-Q4_K_M.gguf:7381382944|NVIDIA GeForce RTX 4070|CUDA|580.95.05|b512"
     );
     assert_eq!(
         tune_key(Path::new("/m/x.gguf"), 1, &p, Backend::Cpu),
-        "x.gguf:1|cpu|CPU|580.95.05"
+        "x.gguf:1|cpu|CPU|580.95.05|b512"
     );
     assert!(load_tuned(&dir).is_empty());
     let t = Tuned {
@@ -632,6 +635,7 @@ fn autotune_records_cap_the_next_plan_per_model_device_and_driver() {
         kv: KvType::Q4,
         cpu_only: false,
         clean: 0,
+        batch: None,
     };
     save_tuned(&dir, &key, &t).unwrap();
     assert_eq!(load_tuned(&dir).get(&key), Some(&t));
@@ -767,6 +771,7 @@ fn a_remembered_cpu_fallback_keeps_the_next_start_off_the_gpu() {
         kv: gpu.kv,
         cpu_only: true,
         clean: 0,
+        batch: None,
     };
     save_tuned(&dir, "k", &t).unwrap();
     let next = apply_tuned(gpu, load_tuned(&dir).get("k").unwrap());
@@ -906,6 +911,7 @@ fn whole_gpu_12b() -> LaunchArgs {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     }
 }
 
@@ -1068,6 +1074,7 @@ fn an_out_of_memory_cap_grows_back_a_step_after_two_clean_starts() {
         kv: KvType::Q8,
         cpu_only: false,
         clean: 0,
+        batch: None,
     };
     save_tuned(&dir, "k", &capped).unwrap();
     clean_start(&dir, "k", 31).unwrap();
@@ -1082,6 +1089,7 @@ fn an_out_of_memory_cap_grows_back_a_step_after_two_clean_starts() {
             kv: KvType::Q8,
             cpu_only: false,
             clean: 0,
+            batch: None,
         })
     );
     // Once nothing is capped any more, the record goes.
@@ -1092,6 +1100,7 @@ fn an_out_of_memory_cap_grows_back_a_step_after_two_clean_starts() {
         kv: KvType::Q8,
         cpu_only: false,
         clean: 1,
+        batch: None,
     };
     save_tuned(&dir, "k", &near).unwrap();
     clean_start(&dir, "k", 31).unwrap();
@@ -1276,6 +1285,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
         kv: KvType::Q8,
         cpu_only: false,
         clean: 0,
+        batch: None,
     };
     save_tuned(&dir, &key, &capped).unwrap();
     let (paired, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
@@ -1841,6 +1851,7 @@ fn apply_tuned_preserves_n_cpu_moe_when_ngl_is_at_least_tuned() {
         kv: args.kv,
         cpu_only: false,
         clean: 0,
+        batch: None,
     };
     let out = apply_tuned(args.clone(), &tuned);
     assert_eq!(out.n_cpu_moe, Some(12));
@@ -1904,7 +1915,7 @@ fn s4_ac1_fit_on_for_big_catalog_and_fallback_drops_fit_to_explicit_offload() {
     assert!(!fb.fit);
     assert_eq!(fb.placement, Placement::Split);
     let fb_flags = fb.to_args();
-    assert!(!fb_flags.iter().any(|f| f == "--fit"));
+    assert!(fb_flags.windows(2).any(|w| w == ["--fit", "off"]));
     assert!(fb_flags.windows(2).any(|w| w == ["-ngl", "37"]));
     assert!(fb_flags.iter().any(|f| f == "--n-cpu-moe"));
 }
@@ -2801,3 +2812,7 @@ fn a_dense_split_under_five_tok_s_is_logged_and_a_fast_or_full_gpu_run_is_not() 
     assert_eq!(slow_split_reason(true, model, 6.1), None);
     assert_eq!(slow_split_reason(false, model, 2.0), None);
 }
+
+#[cfg(test)]
+#[path = "local_launch_golden_tests.rs"]
+mod launch_golden_tests;

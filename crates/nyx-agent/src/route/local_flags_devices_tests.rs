@@ -85,6 +85,7 @@ fn launch(backend: Backend, draft: bool) -> LaunchArgs {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     }
 }
 

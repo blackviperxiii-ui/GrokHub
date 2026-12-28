@@ -741,6 +741,7 @@ fn gpu_launch() -> LaunchArgs {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     }
 }
 
@@ -1365,6 +1366,7 @@ fn llama_command_passes_api_key_only_in_child_environment() {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     };
     for args in [
         llama_args(Path::new("/m.gguf"), "127.0.0.1", 4711),
@@ -1399,8 +1401,13 @@ fn llama_args_with_perf_include_gpu_defaults() {
         disk_kind: nyx_core::local_profile::DiskKind::Unknown,
         ram_speed_mhz: None,
     });
-    let args = llama_args_with_perf(Path::new("/m.gguf"), "127.0.0.1", 9, &perf);
-    assert!(args.windows(2).any(|w| w == ["-ngl", "99"]));
+    let dir = crate::harness::test_dir("perf-gguf-layers");
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("m.gguf");
+    std::fs::write(&model, crate::route::local_autoconfig::tests::tiny_gguf()).unwrap();
+    let args = llama_args_with_perf(&model, "127.0.0.1", 9, &perf);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(args.windows(2).any(|w| w == ["-ngl", "17"]));
     assert!(args.windows(2).any(|w| w == ["-c", "16384"]));
     assert!(args.windows(2).any(|w| w == ["--flash-attn", "on"]));
 }
@@ -1431,6 +1438,7 @@ fn s4_ac4_rocm_table_emits_token_embd_cpu_override_and_windows_env() {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     };
     let args = llama_args_with_launch(Path::new("/m.gguf"), "127.0.0.1", 8080, &launch);
     assert!(
