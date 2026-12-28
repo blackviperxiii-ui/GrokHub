@@ -351,7 +351,7 @@ export function SliceForm({ candidates, modelsKey, busy, waste, start = null, on
   if (models.length === 0) {
     return <p>Import an STL, 3MF or OBJ model in Viewport to slice it here.</p>;
   }
-  const source = [model, ...candidates].find((name) => models.some((m) => m.name === name)) ?? models[0].name;
+  const source = [edited?.source, model, ...candidates].find((name) => models.some((m) => m.name === name)) ?? models[0].name;
   const known = catalog.printers.some((p) => machine !== null && p.machines.includes(machine));
   const current = known && machine !== null ? machine : catalog.defaultMachine;
   const printer = catalog.printers.find((p) => p.machines.includes(current));
@@ -366,8 +366,12 @@ export function SliceForm({ candidates, modelsKey, busy, waste, start = null, on
     plate,
     models,
     dispatch: (action) => {
-      setModel(source);
-      setEdited((now) => ({ source, plate: plateReducer(now?.source === source ? now.plate : startPlate(source), action) }));
+      setEdited((now) => {
+        const kept = now && models.some((m) => m.name === now.source) ? now.plate : startPlate(source);
+        const next = plateReducer(kept, action);
+        // The picker follows the first model left on the plate.
+        return { source: next.items[0]?.model ?? source, plate: next };
+      });
     },
     onReset: () => setEdited({ source, plate: startPlate(source) }),
   };
@@ -415,7 +419,7 @@ export function SliceForm({ candidates, modelsKey, busy, waste, start = null, on
           onSlice({
             ...job,
             ...(hasWaste ? { waste } : {}),
-            model: job.layout?.[0]?.model ?? source,
+            model: job.layout?.[0]?.model ?? plate.items[0]?.model ?? source,
             machine: current,
             install: !catalog.slicerInstalled,
           });

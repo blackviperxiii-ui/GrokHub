@@ -126,6 +126,29 @@ describe("SlicerTab", () => {
     expect(await screen.findByLabelText("Filament for part.stl (2)")).toHaveValue("");
   }, 20_000);
 
+  it("slices the model that replaced the first one on the plate", async () => {
+    const user = userEvent.setup();
+    const stl = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 20 0 0\nvertex 0 10 10\nendloop\nendfacet\nendsolid t\n";
+    vi.mocked(api.printLabPreview).mockResolvedValue({ name: "part.stl", format: "stl", bytesBase64: btoa(stl) });
+    const options = await sliceApi.slicerOptions(K2);
+    vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+      ...options,
+      volume: { machine: K2, model: "K2 Plus", min: [0, 0], size: [350, 350, 350] },
+    });
+    render(<SlicerTab picked="part.stl" />);
+    await screen.findByLabelText("Position X (mm)", {}, { timeout: 5000 });
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(await sliceButton()).toBeDisabled();
+    await user.selectOptions(screen.getByLabelText("Add to plate"), "bracket.stl");
+    await user.click(screen.getByRole("button", { name: "Add model" }));
+    expect(await screen.findByLabelText("Position X (mm)", {}, { timeout: 5000 })).toHaveValue(175);
+    await user.click(await sliceButton());
+    const request = vi.mocked(sliceApi.sliceStart).mock.calls[0][0];
+    expect(request.model).toBe("bracket.stl");
+    expect(request.layout).toBeUndefined();
+    expect(screen.getByLabelText("Model")).toHaveValue("bracket.stl");
+  }, 20_000);
+
   it("clears overrides and keeps calibration off for TPU", async () => {
     const user = userEvent.setup();
     vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
