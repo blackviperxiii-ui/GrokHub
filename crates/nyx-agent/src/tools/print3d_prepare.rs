@@ -372,7 +372,11 @@ fn select(profiles: &CrealityProfiles, args: &Value) -> Result<Selection, String
 }
 
 fn stopped(ctx: &ToolCtx<'_>) -> Result<(), String> {
-    if (ctx.stop)() {
+    check_stop(ctx.stop)
+}
+
+fn check_stop(stop: &dyn Fn() -> bool) -> Result<(), String> {
+    if stop() {
         Err("Stopped. Nothing was saved.".into())
     } else {
         Ok(())
@@ -385,7 +389,11 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn worker(ctx: &ToolCtx<'_>, config: &Path, install: bool) -> Result<MeshWorkerClient, String> {
+fn worker(
+    stop: &dyn Fn() -> bool,
+    config: &Path,
+    install: bool,
+) -> Result<MeshWorkerClient, String> {
     #[cfg(test)]
     let forced = TEST_WORKER.with(|slot| slot.borrow().clone());
     #[cfg(not(test))]
@@ -396,7 +404,7 @@ fn worker(ctx: &ToolCtx<'_>, config: &Path, install: bool) -> Result<MeshWorkerC
             static INSTALL: Mutex<()> = Mutex::new(());
             let _guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
             mesh_worker::ensure_installed(config, &mesh_worker::HttpFetch, &mut |_| {})?;
-            stopped(ctx)?;
+            check_stop(stop)?;
             mesh_worker::launch_without_download(config)
                 .ok_or_else(|| mesh_worker::MISSING.to_string())?
         }
@@ -486,14 +494,14 @@ fn stem(name: &str) -> String {
 
 /// Publish a finished file under a new top-level name. Never replaces a file.
 fn publish(
-    ctx: &ToolCtx<'_>,
+    stop: &dyn Fn() -> bool,
     config: &Path,
     staged: &Path,
     source: &str,
     suffix: &str,
     extension: &str,
 ) -> Result<String, String> {
-    stopped(ctx)?;
+    check_stop(stop)?;
     let meta = fs::symlink_metadata(staged)
         .map_err(|_| "The tool didn't write an output file. Nothing was saved.".to_string())?;
     if !meta.is_file() || meta.len() == 0 {
@@ -562,7 +570,7 @@ fn models(config: &Path, args: &Value) -> Result<Value, String> {
 }
 
 fn inspect(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String> {
-    let (name, path) = resolve_model(config, required(args, "model")?)?;
+    let name = required(args, "model")?;
     let overhang = match args.get("overhang_deg") {
         None | Some(Value::Null) => 45.0,
         Some(v) => v
@@ -575,16 +583,30 @@ fn inspect(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, Stri
     } else {
         volume(&CrealityProfiles::bundled()?, args)?
     };
+    inspect_library_model(config, name, build, overhang, ctx.stop)
+}
+
+/// Local Print Lab and agent inspection share the same confined, read-only path.
+pub fn inspect_library_model(
+    config: &Path,
+    model: &str,
+    build: [f64; 3],
+    overhang: f64,
+    stop: &dyn Fn() -> bool,
+) -> Result<Value, String> {
+    validate_build_volume(build)?;
+    check_stop(stop)?;
+    let (name, path) = resolve_model(config, model)?;
     let scratch = Scratch::new()?;
     let input = snapshot(&path, &scratch.0, 0)?;
-    stopped(ctx)?;
-    let mut client = worker(ctx, config, false)?;
+    check_stop(stop)?;
+    let mut client = worker(stop, config, false)?;
     let result = (|| {
         let metrics = client
-            .inspect(&input, build, overhang, TIMEOUT, ctx.stop)
+            .inspect(&input, build, overhang, TIMEOUT, stop)
             .map_err(|e| e.to_string())?;
         let check = client
-            .check(&input, build, overhang, TIMEOUT, ctx.stop)
+            .check(&input, build, overhang, TIMEOUT, stop)
             .map_err(|e| e.to_string())?;
         Ok(json!({
             "model": name,
@@ -599,7 +621,7 @@ fn inspect(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, Stri
 }
 
 fn repair(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String> {
-    let (name, path) = resolve_model(config, required(args, "model")?)?;
+    let name = required(args, "model")?;
     let format = text(args, "format")?.unwrap_or("stl");
     if !matches!(format, "stl" | "3mf" | "obj") {
         return Err("format must be stl, 3mf or obj.".into());
@@ -609,17 +631,53 @@ fn repair(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, Strin
     } else {
         volume(&CrealityProfiles::bundled()?, args)?
     };
+    let result = repair_library_model(config, name, build, format, ctx.stop, true, None)?;
+    if let (Some(source), Some(saved)) = (result["source"].as_str(), result["saved"].as_str()) {
+        notify(&OutputWritten {
+            tool: REPAIR.into(),
+            source: source.into(),
+            name: saved.into(),
+            prediction_s: None,
+        });
+    }
+    Ok(result)
+}
+
+fn validate_build_volume(build: [f64; 3]) -> Result<(), String> {
+    if build.iter().all(|d| d.is_finite() && *d > 0.0) {
+        Ok(())
+    } else {
+        Err("Printer build volume must have three positive finite dimensions.".into())
+    }
+}
+
+/// Repair a snapshot and publish a uniquely named, watertight copy. The caller
+/// owns any install/progress UI; only the agent wrapper notifies its observer.
+pub fn repair_library_model(
+    config: &Path,
+    model: &str,
+    build: [f64; 3],
+    format: &str,
+    stop: &dyn Fn() -> bool,
+    install: bool,
+    max_output_bytes: Option<u64>,
+) -> Result<Value, String> {
+    validate_build_volume(build)?;
+    if !matches!(format, "stl" | "3mf" | "obj") {
+        return Err("format must be stl, 3mf or obj.".into());
+    }
+    let (name, path) = resolve_model(config, model)?;
     let staging = Staging::new(config)?;
     let input = snapshot(&path, &staging.0, 0)?;
     let output = staging.0.join(format!("repaired.{format}"));
-    stopped(ctx)?;
-    let mut client = worker(ctx, config, true)?;
+    check_stop(stop)?;
+    let mut client = worker(stop, config, install)?;
     let result = (|| {
         let before = client
-            .inspect(&input, build, 45.0, TIMEOUT, ctx.stop)
+            .inspect(&input, build, 45.0, TIMEOUT, stop)
             .map_err(|e| e.to_string())?;
         let after = client
-            .repair_for_volume(&input, &output, build, TIMEOUT, ctx.stop)
+            .repair_for_volume(&input, &output, build, TIMEOUT, stop)
             .map_err(|e| e.to_string())?;
         Ok::<_, String>((before, after))
     })();
@@ -628,13 +686,15 @@ fn repair(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, Strin
     if !after.repaired || !after.is_watertight {
         return Err("The repaired mesh isn't watertight. Nothing was saved.".into());
     }
-    let saved = publish(ctx, config, &output, &name, "repaired", format)?;
-    notify(&OutputWritten {
-        tool: REPAIR.into(),
-        source: name.clone(),
-        name: saved.clone(),
-        prediction_s: None,
-    });
+    if let Some(limit) = max_output_bytes {
+        let bytes = fs::symlink_metadata(&output)
+            .map_err(|_| "The tool didn't write an output file. Nothing was saved.")?
+            .len();
+        if bytes > limit {
+            return Err("The repaired STL is too large for the viewport. Nothing was saved; the original is unchanged.".into());
+        }
+    }
+    let saved = publish(stop, config, &output, &name, "repaired", format)?;
     let mut after = json!(after);
     after["output_path"] = json!(library(config).join(&saved));
     let mut out = json!({
@@ -804,7 +864,7 @@ fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String
     };
     let source = &sources[0].0;
     let saved = publish(
-        ctx,
+        ctx.stop,
         config,
         &result.output_3mf,
         source,

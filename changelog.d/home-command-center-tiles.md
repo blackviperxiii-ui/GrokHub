@@ -1,0 +1,1 @@
+- Home: Command Center is the default layout, with one-click reset, drag-to-reorder tiles, and contextual tiles for prints, runs that need attention, and new Pulse ideas.
