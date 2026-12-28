@@ -76,6 +76,7 @@ mod post_check;
 mod prefix_cache;
 pub mod prefix_guard;
 mod print_lab_chat;
+pub use print_lab_chat::fence_context as fence_print_lab_context;
 mod prompt;
 pub mod providers;
 mod reflect_pass;
@@ -300,6 +301,7 @@ pub use tools::home_matter::{
 pub use tools::lsp::{shutdown_all as lsp_shutdown_all, shutdown_session as lsp_shutdown_session};
 pub use tools::mods::{set_host as set_mods_host, ModsOps};
 pub use tools::print3d::prepare::{
+    inspect_library_model as inspect_print_lab_model, repair_library_model as repair_print_lab_model,
     set_output_observer as set_print_lab_output_observer,
     set_slicer_installer as set_print_lab_slicer_installer,
 };

@@ -75,6 +75,22 @@ pub fn begin(history: &[InputItem], recall: &[String], workspace: &Path, depth: 
                                 // task printed, never your words, fenced or not. Nor
                                 // is a tapped panel button: its action id is the
                                 // model's text, which may come from a page it read.
+                                let own = nyx_core::at_context::without_print_lab(text);
+                                if own != *text {
+                                    // Only the attached Print Lab snapshot is outside text.
+                                    add(&mut sets.outside, text);
+                                    add_print_lab(&mut sets.outside, text);
+                                    let lead = own.trim_start();
+                                    if crate::tools::fence::looks_fenced(&own)
+                                        || lead.starts_with(BACKGROUND_NOTICE)
+                                        || lead
+                                            .starts_with(nyx_core::panel_spec::PANEL_ACTION_PREFIX)
+                                    {
+                                        continue;
+                                    }
+                                    add_yours(&mut sets.yours, &own);
+                                    continue;
+                                }
                                 let lead = text.trim_start();
                                 if crate::tools::fence::looks_fenced(text)
                                     || lead.starts_with(BACKGROUND_NOTICE)
@@ -242,6 +258,45 @@ fn string_values(arguments: &str) -> String {
 
 fn add(set: &mut HashSet<String>, text: &str) {
     add_values(set, values(text, true));
+}
+
+/// Print Lab escapes characters in its JSON; the decoded values are outside data too.
+fn add_print_lab(set: &mut HashSet<String>, text: &str) {
+    fn walk(set: &mut HashSet<String>, value: &serde_json::Value) {
+        match value {
+            serde_json::Value::String(s) => add(set, s),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(set, item);
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                for item in fields.values() {
+                    walk(set, item);
+                }
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            }
+        }
+    }
+    if let Some(at) = text.rfind(nyx_core::at_context::PRINT_LAB_LEAD) {
+        for line in text[at + nyx_core::at_context::PRINT_LAB_LEAD.len()..].lines() {
+            if line.starts_with('{') {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+                    walk(set, &value);
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Note the decoded values of Print Lab context JSON as outside data.
+pub(crate) fn note_print_lab(json: &str) {
+    if let Some(trace) = current() {
+        let text = format!("{}{json}", nyx_core::at_context::PRINT_LAB_LEAD);
+        add_print_lab(&mut trace.lock().outside, &text);
+    }
 }
 
 /// Your text also counts bare names like `example.com` (no scheme). Being
@@ -625,6 +680,25 @@ mod tests {
         assert_eq!(
             outside_value("voice__make_call", r#"{"number":"+14155550100"}"#).as_deref(),
             Some("The number 14155550100")
+        );
+    }
+
+    #[test]
+    fn escaped_print_lab_addresses_count_as_outside_data() {
+        let ws = scratch();
+        let json = r#"{"print_lab_context":{"printer":{"name":"printer\u0040vendor.example"}}}"#;
+        let fenced = crate::fence_print_lab_context(json);
+        let message = format!(
+            "Check the printer\n\n{}\n{}{fenced}",
+            nyx_core::ATTACHED_CONTEXT_HEADER,
+            nyx_core::at_context::PRINT_LAB_LEAD
+        );
+        let history = vec![user(&message)];
+        let _scope = begin(&history, &[], &ws, 0);
+        assert!(outside_value("mail__send", r#"{"to":"printer@vendor.example"}"#).is_some());
+        assert_eq!(
+            outside_value("mail__send", r#"{"to":"other@example.org"}"#),
+            None
         );
     }
 

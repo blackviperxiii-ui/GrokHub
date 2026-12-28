@@ -38,6 +38,8 @@ import {
   writeCachedHomePage,
 } from "./features/home-center/snapshot";
 import { grouped } from "./xp";
+import homeTilesCss from "./features/home-tiles/home-tiles-visuals.css?raw";
+import stylesCss from "./styles.css?raw";
 
 const XP: Xp = {
   level: 3,
@@ -441,13 +443,13 @@ describe("Home", () => {
     expect(go.onSettings).not.toHaveBeenCalled();
   });
 
-  it("Edit Home opens the editor under the layout name", async () => {
+  it("Customize opens the Tiles Hub from the Home header", async () => {
     api.getHome.mockResolvedValue(PAGE);
     api.homeCatalog.mockReturnValue(new Promise(() => {}));
     render(<Home {...routes()} remote={false} />);
-    await userEvent.click(await screen.findByRole("button", { name: "Edit Home" }));
-    expect(screen.getByRole("region", { name: "Edit Home" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Edit Home" })).not.toBeInTheDocument();
+    await userEvent.click(await screen.findByRole("button", { name: "Customize" }));
+    expect(screen.getByRole("region", { name: "Tiles Hub" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Customize" })).not.toBeInTheDocument();
   });
 
   it("Frame Rate's Set up runs the setup on the PC, then reads Home again", async () => {
@@ -1414,5 +1416,110 @@ describe("Home", () => {
       }
     }
     expect(exited).toBe(true);
+  });
+
+  it("renders Lucide icons, semantic status pills, all 5 tile states, and centered 1520px visual system CSS", async () => {
+    const fiveStatePage: HomePage = {
+      ...PAGE,
+      slots: [
+        slot({
+          slot: "large",
+          module: "objectives",
+          name: "Objectives",
+          size: "large",
+          tile: {
+            kind: "view",
+            view: view({
+              state: "ready",
+              tag: "LIVE",
+              text: { big: "3 / 4", caption: "Active goals", detail: null, tone: "normal" },
+            }),
+          },
+        }),
+        slot({
+          slot: "medium-0",
+          module: "storage",
+          name: "Storage",
+          size: "medium",
+          tile: {
+            kind: "view",
+            view: view({
+              state: "empty",
+              tag: "Info",
+              text: { big: "No drives", caption: "Connect a drive to track space", detail: null, tone: "quiet" },
+            }),
+          },
+        }),
+        slot({
+          slot: "medium-1",
+          module: "speeds",
+          name: "Speeds",
+          size: "medium",
+          refreshSecs: 60,
+          tile: {
+            kind: "view",
+            view: view({
+              state: "ready",
+              tag: "Pending",
+              updatedMs: Date.now() - 10 * 60_000,
+              text: { big: "220 Mbps", caption: "Down", detail: null, tone: "warn" },
+            }),
+          },
+        }),
+        slot({
+          slot: "small-0",
+          module: "pc_loadout",
+          name: "PC Rig",
+          size: "small",
+          tile: {
+            kind: "view",
+            view: view({
+              state: "ready",
+              tag: "OK",
+              text: { big: "92", caption: "Health", detail: null, tone: "normal" },
+            }),
+          },
+        }),
+      ],
+    };
+    api.getHomeLayout.mockResolvedValue(fiveStatePage);
+    api.getHomeSlot.mockImplementation((module: string) => {
+      if (module === "pc_loadout") return Promise.reject(new Error("Sensor offline"));
+      return Promise.resolve(fiveStatePage.slots.find((s) => s.module === module)!.tile);
+    });
+
+    render(<Home {...routes()} remote={false} />);
+
+    const obj = await screen.findByRole("gridcell", { name: "Objectives" });
+    expect(obj).toHaveAttribute("data-tile-state", "live");
+    expect(obj.querySelector("h3 svg")).toHaveAttribute("aria-hidden", "true");
+    expect(within(obj).getByText("LIVE")).toHaveClass("home-tag", "tag-live");
+
+    const storage = screen.getByRole("gridcell", { name: "Storage" });
+    expect(storage).toHaveAttribute("data-tile-state", "empty");
+    expect(within(storage).getByText("Info")).toHaveClass("home-tag", "tag-info");
+
+    const speeds = screen.getByRole("gridcell", { name: "Speeds" });
+    expect(speeds).toHaveAttribute("data-tile-state", "stale");
+    expect(within(speeds).getByText("Pending")).toHaveClass("home-tag", "tag-warn");
+    expect(within(speeds).getByText(/Updated \d+ min ago/)).toHaveClass("home-stale-pill");
+
+    const pc = screen.getByRole("gridcell", { name: "PC Rig" });
+    await waitFor(() => expect(pc).toHaveAttribute("data-tile-state", "error"));
+    expect(within(pc).getByRole("heading", { name: /PC Rig/ })).toBeInTheDocument();
+    expect(within(pc).getByText("Error")).toHaveClass("home-tag", "tag-error");
+    expect(within(pc).getByRole("button", { name: "Try again" })).toBeVisible();
+
+    // Real CSS checks for Home 7 visual system & ultrawide cap.
+    expect(stylesCss).toContain("max-width: 1520px");
+    expect(stylesCss).not.toContain("grid-template-columns: repeat(6, minmax(0, 1fr))");
+    expect(homeTilesCss).toContain("container-type: inline-size");
+    expect(homeTilesCss).toContain("grid-template-rows: subgrid");
+    expect(homeTilesCss).toContain("font-variant-numeric: tabular-nums");
+    expect(homeTilesCss).toContain("calc(var(--home-tile-inner-r) + 6px)");
+    expect(homeTilesCss).toContain(".home-tag.tag-live");
+    expect(homeTilesCss).toContain(".home-tag.tag-warn");
+    expect(homeTilesCss).toContain(".home-tag.tag-error");
+    expect(homeTilesCss).toContain(".home-tag.tag-info");
   });
 });

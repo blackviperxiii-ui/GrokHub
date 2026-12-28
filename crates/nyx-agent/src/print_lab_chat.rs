@@ -14,6 +14,12 @@ pub(crate) fn is_print_lab(conversation_id: &str) -> bool {
     conversation_id.trim_start().starts_with(PREFIX)
 }
 
+/// Wrap Print Lab context JSON in the agent's untrusted-data fence.
+pub fn fence_context(json: &str) -> String {
+    crate::harness::provenance::note_print_lab(json);
+    crate::tools::fence::fence("print_lab", json)
+}
+
 /// Where a model named in the chat is: the page knows it only by file name.
 pub(crate) fn turn_note(conversation_id: &str) -> Option<String> {
     is_print_lab(conversation_id).then(|| note(&crate::perm::app_config_dir()))

@@ -66,7 +66,13 @@ fn prepare_worker_child() {
             "needs_supports": false,
         });
         let result = match method {
-            "inspect" => metrics,
+            "inspect" => {
+                let input = PathBuf::from(params["path"].as_str().unwrap());
+                if fs::read_to_string(input).is_ok_and(|text| text.contains("stall-inspection")) {
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+                metrics
+            }
             "check" => json!({
                 "ok": fits,
                 "checks": [{
@@ -268,6 +274,89 @@ fn inspection_uses_the_k2_plus_build_volume_and_writes_nothing() {
     assert_eq!(out["ok"], false);
     assert_eq!(lab.files(), ["part.stl", "splits"]);
     lab.original_unchanged();
+    assert!(events().is_empty());
+}
+
+#[test]
+fn desktop_reuses_the_confined_worker_and_publishes_only_a_new_copy() {
+    let lab = Lab::new("desktop");
+    let dir = lab.dir.path();
+    let build = [350.0, 320.0, 310.0];
+    let inspected = inspect_library_model(dir, "part.stl", build, 45.0, &|| false).unwrap();
+    assert_eq!(inspected["build_volume_mm"], json!(build));
+    assert_eq!(inspected["inspection"]["fits_build_volume"], true);
+    let repaired =
+        repair_library_model(dir, "part.stl", build, "stl", &|| false, false, None).unwrap();
+    assert_eq!(repaired["saved"], "part-repaired.stl");
+    assert_eq!(
+        fs::read_to_string(lab.lib("part-repaired.stl")).unwrap(),
+        format!("repaired: {ORIGINAL}")
+    );
+    lab.original_unchanged();
+    assert!(events().is_empty(), "desktop owns its refresh");
+    for call in lab.log().iter().filter(|call| call["method"] != "shutdown") {
+        assert_eq!(call["params"]["build_volume_mm"], json!(build));
+    }
+    assert!(inspect_library_model(dir, "../part.stl", build, 45.0, &|| false).is_err());
+    assert!(repair_library_model(
+        dir,
+        "part.stl",
+        [0.0, 350.0, 350.0],
+        "stl",
+        &|| false,
+        false,
+        None
+    )
+    .is_err());
+    assert_eq!(lab.files(), ["part-repaired.stl", "part.stl", "splits"]);
+}
+
+#[test]
+fn a_cancelled_inspection_never_launches_the_worker() {
+    let lab = Lab::new("desktop-cancel");
+    let result =
+        inspect_library_model(lab.dir.path(), "part.stl", K2_PLUS_BUILD_MM, 45.0, &|| true);
+    assert!(result.unwrap_err().contains("Stopped"));
+    lab.original_unchanged();
+    assert!(!lab.dir.path().join("worker-log.jsonl").exists());
+}
+
+#[test]
+fn cancellation_stops_a_running_inspection_worker() {
+    let lab = Lab::new("running-inspection");
+    let source = lab.lib("part.stl");
+    fs::write(&source, "stall-inspection").unwrap();
+    let log = lab.dir.path().join("worker-log.jsonl");
+    let started = std::time::Instant::now();
+    // The child writes the request before it deliberately stalls, proving the
+    // stop reaches the running worker rather than only a preflight check.
+    let result = inspect_library_model(lab.dir.path(), "part.stl", K2_PLUS_BUILD_MM, 45.0, &|| {
+        log.exists()
+    });
+    assert!(result.unwrap_err().contains("cancelled"));
+    assert!(log.exists());
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(fs::read_to_string(source).unwrap(), "stall-inspection");
+    assert_eq!(lab.files(), ["part.stl", "splits"]);
+}
+
+#[test]
+fn desktop_repair_rejects_an_oversized_output_before_publish() {
+    let lab = Lab::new("desktop-oversize");
+    let dir = lab.dir.path();
+    let err = repair_library_model(
+        dir,
+        "part.stl",
+        K2_PLUS_BUILD_MM,
+        "stl",
+        &|| false,
+        false,
+        Some(3),
+    )
+    .unwrap_err();
+    assert!(err.contains("too large for the viewport"));
+    lab.original_unchanged();
+    assert_eq!(lab.files(), ["part.stl", "splits"]);
     assert!(events().is_empty());
 }
 
