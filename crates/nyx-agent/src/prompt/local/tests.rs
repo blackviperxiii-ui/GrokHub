@@ -72,8 +72,23 @@ fn tool_history_matches_golden_template_for_each_family() {
             Family::Llama,
             include_str!("../fixtures/llama.txt"),
         ),
+        (
+            "<|channel|>",
+            Family::Harmony,
+            include_str!("../fixtures/harmony.txt"),
+        ),
+        (
+            "<atem:function_calls>",
+            Family::Muse,
+            include_str!("../fixtures/muse.txt"),
+        ),
+        (
+            "[SYSTEM_PROMPT]",
+            Family::Mistral,
+            include_str!("../fixtures/mistral.txt"),
+        ),
     ] {
-        let detected = Family::detect(template, "local");
+        let detected = Family::known(template, "local").unwrap();
         assert_eq!(detected, family);
         assert_eq!(
             render(detected, &history()).unwrap(),
@@ -81,6 +96,144 @@ fn tool_history_matches_golden_template_for_each_family() {
         );
         assert_eq!(render(detected, &history()).unwrap().1, golden);
     }
+}
+
+/// A new question after the tool step closes the turn Gemma 4 left open.
+#[test]
+fn gemma4_closes_the_tool_turn_before_the_next_question() {
+    let mut messages = history();
+    messages.push(json!({"role": "assistant", "content": "It is empty."}));
+    messages.push(json!({"role": "user", "content": "Thanks"}));
+    let (_, prompt) = render(Family::Gemma4, &messages).unwrap();
+    assert!(
+        prompt.ends_with(
+            "<tool_response|>It is empty.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n"
+        ),
+        "{prompt}"
+    );
+    messages.remove(4);
+    let (_, prompt) = render(Family::Gemma4, &messages).unwrap();
+    assert!(
+        prompt.ends_with("<tool_response|><turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn a_tool_step_sends_the_thinking_back_and_an_older_turn_does_not() {
+    let details = |text: &str| json!([{"type": "reasoning.text", "text": text}]);
+    let messages = || {
+        let mut messages = history();
+        messages[2]["reasoning_details"] = details("Read it first.");
+        messages.insert(
+            1,
+            json!({"role": "assistant", "content": "Hi.", "reasoning_details": details("Greet.")}),
+        );
+        messages.insert(1, json!({"role": "user", "content": "Hello"}));
+        json!({ "messages": messages })
+    };
+    let send = |template: &str| {
+        let caps = Caps::from_props(&json!({ "chat_template": template }), "local");
+        let mut body = messages();
+        prepare(&mut body, &caps, info()).unwrap();
+        body
+    };
+    let thinking = |body: &Value| {
+        let of = |i: usize| body["messages"][i]["reasoning_content"].clone();
+        (of(2), of(4))
+    };
+
+    let qwen = send("<|im_start|>{{ reasoning_content }}{{ preserve_thinking }}");
+    assert_eq!(thinking(&qwen), (Value::Null, json!("Read it first.")));
+    assert_eq!(qwen["chat_template_kwargs"]["preserve_thinking"], true);
+    assert!(!qwen.to_string().contains("reasoning_details"));
+
+    // This template keeps every turn's thinking by itself.
+    let keeps = send(
+        "<|im_start|>{{ reasoning_content }}{% set preserve_thinking = preserve_thinking | default(true) %}",
+    );
+    assert_eq!(thinking(&keeps), (json!("Greet."), json!("Read it first.")));
+    assert!(keeps["chat_template_kwargs"]
+        .get("preserve_thinking")
+        .is_none());
+
+    let blind = send("<|im_start|>");
+    assert_eq!(thinking(&blind), (Value::Null, Value::Null));
+}
+
+#[test]
+fn harmony_gets_a_call_with_thinking_or_words_and_never_both() {
+    let caps = Caps::from_props(
+        &json!({"chat_template": "<|channel|>{{ thinking }}"}),
+        "local",
+    );
+    let mut messages = history();
+    messages[2]["content"] = json!("Reading it.");
+    messages[2]["reasoning_details"] = json!([{"type": "reasoning.text", "text": "Look first."}]);
+    let mut body = json!({ "messages": messages });
+    prepare(&mut body, &caps, info()).unwrap();
+    assert_eq!(body["messages"][2]["content"], "");
+    assert_eq!(
+        body["messages"][2]["reasoning_content"],
+        "Look first.\n\nReading it."
+    );
+}
+
+#[test]
+fn http_family_reply_streams_its_thinking_and_keeps_it_for_the_next_step() {
+    let (out, _) = run_http(
+        vec![
+            props(true),
+            stream_reply(vec![
+                json!({"content": "Look first.\n</thi"}),
+                json!({"content": "nk>\n\nReading.\n<tool_call>\n<function=read_file>\n"}),
+                json!({"content": "<parameter=path>\nmain.rs\n</parameter>\n</function>\n</tool_call>"}),
+            ]),
+        ],
+        1,
+    );
+    let turn = out[0].as_ref().unwrap();
+    assert_eq!(turn.reasoning, "Look first.");
+    assert_eq!(turn.text, "Reading.");
+    assert_eq!(turn.calls[0].name, "read_file");
+    assert_eq!(turn.calls[0].arguments, r#"{"path":"main.rs"}"#);
+    assert_eq!(turn.reasoning_items.len(), 1);
+
+    // The next step's request, as the agent loop builds it.
+    let mut next = ResponsesRequest {
+        model: "local".into(),
+        effort: None,
+        input: vec![InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText("Read main.rs".into())],
+        }],
+        conversation_id: "http-test".into(),
+        tools: vec![],
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    };
+    next.input.extend(turn.reasoning_items.clone());
+    next.input.push(InputItem::FunctionCall {
+        call_id: turn.calls[0].call_id.clone(),
+        name: turn.calls[0].name.clone(),
+        arguments: turn.calls[0].arguments.clone(),
+    });
+    next.input.push(InputItem::FunctionCallOutput {
+        call_id: turn.calls[0].call_id.clone(),
+        output: "fn main() {}".into(),
+    });
+    let sent = |model: &str| {
+        let mut body = crate::route::providers::openai_body(model, None, &next);
+        let caps = Caps::from_props(
+            &json!({"chat_template": "<|im_start|>{{ reasoning_content }}"}),
+            "local",
+        );
+        prepare(&mut body, &caps, info()).unwrap();
+        body["messages"][1]["reasoning_content"].clone()
+    };
+    assert_eq!(sent("local"), "Look first.");
+    assert_eq!(sent("another-model"), Value::Null);
 }
 
 #[test]

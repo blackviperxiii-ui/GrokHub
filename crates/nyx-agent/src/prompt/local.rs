@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 use crate::client::{FunctionCall, TextFormat, TurnOutput};
 use crate::lru_map::LruMap;
 
+mod family;
+pub(crate) use family::{CallSyntax, Family};
+
 const CACHE_CAP: usize = 256;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -25,90 +28,6 @@ fn digest(text: &str) -> String {
 
 pub(crate) fn server_key(base: &str, model: &str, token: &str) -> String {
     digest(&format!("{base}\0{model}\0{token}"))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Family {
-    Qwen,
-    Gemma,
-    Gemma4,
-    Llama,
-}
-
-impl Family {
-    pub(crate) fn detect(template: &str, model: &str) -> Self {
-        if template.contains("<|turn>") {
-            return Self::Gemma4;
-        }
-        if template.contains("<start_of_turn>") {
-            return Self::Gemma;
-        }
-        if template.contains("<|start_header_id|>") {
-            return Self::Llama;
-        }
-        if template.contains("<|im_start|>") {
-            return Self::Qwen;
-        }
-        let model = model.to_ascii_lowercase();
-        if model.contains("gemma4") || model.contains("gemma-4") {
-            Self::Gemma4
-        } else if model.contains("gemma") {
-            Self::Gemma
-        } else if model.contains("llama") {
-            Self::Llama
-        } else {
-            Self::Qwen
-        }
-    }
-
-    fn template(self) -> &'static str {
-        match self {
-            Self::Qwen => concat!(
-                "{% if message.role == \"tool\" %}<|im_start|>user\n<tool_response>\n{{ message.content }}\n</tool_response><|im_end|>\n",
-                "{% else %}<|im_start|>{{ message.role }}\n{{ message.content }}",
-                "{% for call in message.calls %}\n<tool_call>\n{\"name\": {{ call.name | tojson }}, \"arguments\": {{ call.arguments | tojson }}}\n</tool_call>{% endfor %}",
-                "<|im_end|>\n{% endif %}"
-            ),
-            Self::Gemma => concat!(
-                "{% if message.role == \"assistant\" %}<start_of_turn>model\n{{ message.content }}",
-                "{% for call in message.calls %}\n<tool_call>\n{\"name\": {{ call.name | tojson }}, \"arguments\": {{ call.arguments | tojson }}}\n</tool_call>{% endfor %}",
-                "<end_of_turn>\n",
-                "{% elif message.role == \"tool\" %}<start_of_turn>user\n<tool_response>\n{{ message.content }}\n</tool_response><end_of_turn>\n",
-                "{% else %}<start_of_turn>user\n{{ message.content }}<end_of_turn>\n{% endif %}"
-            ),
-            Self::Gemma4 => concat!(
-                "{% if message.role == \"assistant\" %}<|turn>model\n{{ message.content }}",
-                "{% for call in message.calls %}\n<tool_call>\n{\"name\": {{ call.name | tojson }}, \"arguments\": {{ call.arguments | tojson }}}\n</tool_call>{% endfor %}",
-                "<turn|>\n",
-                "{% elif message.role == \"tool\" %}<|turn>user\n<tool_response>\n{{ message.content }}\n</tool_response><turn|>\n",
-                "{% else %}<|turn>{{ message.role }}\n{{ message.content }}<turn|>\n{% endif %}"
-            ),
-            Self::Llama => concat!(
-                "{% if message.role == \"tool\" %}<|start_header_id|>ipython<|end_header_id|>\n\n{{ message.content }}<|eot_id|>",
-                "{% else %}<|start_header_id|>{{ message.role }}<|end_header_id|>\n\n{{ message.content }}",
-                "{% for call in message.calls %}\n{\"name\": {{ call.name | tojson }}, \"parameters\": {{ call.arguments | tojson }}}{% endfor %}",
-                "<|eot_id|>{% endif %}"
-            ),
-        }
-    }
-
-    fn generation(self) -> &'static str {
-        match self {
-            Self::Qwen => "<|im_start|>assistant\n",
-            Self::Gemma => "<start_of_turn>model\n",
-            Self::Gemma4 => "<|turn>model\n",
-            Self::Llama => "<|start_header_id|>assistant<|end_header_id|>\n\n",
-        }
-    }
-
-    fn stop(self) -> &'static str {
-        match self {
-            Self::Qwen => "<|im_end|>",
-            Self::Gemma => "<end_of_turn>",
-            Self::Gemma4 => "<turn|>",
-            Self::Llama => "<|eot_id|>",
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -301,6 +220,9 @@ fn execute<'a>(nodes: &'a [Node], scope: &mut Scope<'a>, out: &mut String) -> Re
                     match filter.trim() {
                         "trim" => text = text.trim().to_string(),
                         "tojson" => text = value.to_string(),
+                        "xml" => text = family::xml_attribute(&text),
+                        "gemma" => text = family::gemma_arguments(value),
+                        "atem" => text = family::atem_parameters(value),
                         other => return Err(format!("unsupported template filter: {other}")),
                     }
                 }
@@ -367,6 +289,7 @@ fn template_message(message: &Value) -> Result<Value, String> {
     }
     Ok(json!({
         "role": role,
+        "name": message["name"].as_str().unwrap_or("tool"),
         "content": content_text(&message["content"]),
         "calls": calls,
     }))
@@ -395,8 +318,8 @@ fn render_segment(family: Family, message: &Value) -> Result<Arc<String>, String
         return Err("rendered prompt omitted message content".into());
     }
     for call in normalized["calls"].as_array().into_iter().flatten() {
-        let name = call["name"].to_string();
-        if !out.contains(&name) {
+        let name = call["name"].as_str().unwrap_or("");
+        if !out.contains(name) {
             return Err("rendered prompt omitted a tool call".into());
         }
     }
@@ -411,9 +334,51 @@ fn render_family(family: Family, messages: &[Value]) -> Result<String, String> {
     }
     let mut out = String::new();
     let mut previous_user = false;
+    // Which tool each call id asked for: a result names only the id.
+    let mut asked: HashMap<&str, &str> = HashMap::new();
+    // Gemma 4 reads the results inside the turn that made the calls.
+    let mut open_turn = false;
     for message in messages {
-        let segment = render_segment(family, message)?;
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(name)) = (call["id"].as_str(), call["function"]["name"].as_str())
+            {
+                asked.insert(id, name);
+            }
+        }
         let role = message["role"].as_str().unwrap_or("");
+        let name = message["tool_call_id"]
+            .as_str()
+            .and_then(|id| asked.get(id));
+        let named = match name {
+            Some(name) if role == "tool" && message.get("name").is_none() => {
+                let mut named = message.clone();
+                named["name"] = json!(name);
+                std::borrow::Cow::Owned(named)
+            }
+            _ => std::borrow::Cow::Borrowed(message),
+        };
+        let segment = render_segment(family, &named)?;
+        if family == Family::Gemma4 {
+            let calls = message["tool_calls"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty());
+            match role {
+                "tool" => out.push_str(&segment),
+                "assistant" if open_turn => out.push_str(
+                    segment
+                        .strip_prefix(family.generation())
+                        .unwrap_or(&segment),
+                ),
+                _ => {
+                    if open_turn {
+                        out.push_str("<turn|>\n");
+                    }
+                    out.push_str(&segment);
+                }
+            }
+            open_turn = calls || (open_turn && role == "tool");
+            continue;
+        }
         let user = matches!(role, "system" | "user" | "tool");
         if family == Family::Gemma && previous_user && user {
             let boundary = "<end_of_turn>\n";
@@ -433,7 +398,9 @@ fn render_family(family: Family, messages: &[Value]) -> Result<String, String> {
         }
         previous_user = user;
     }
-    out.push_str(family.generation());
+    if !open_turn {
+        out.push_str(family.generation());
+    }
     Ok(out)
 }
 
@@ -475,7 +442,7 @@ impl Caps {
             native_tools: caps["supports_tools"].as_bool(),
             tool_calls: caps["supports_tool_calls"].as_bool(),
             system_role: caps["supports_system_role"].as_bool(),
-            family: Some(Family::detect(t, model)),
+            family: Family::known(t, model),
             template,
             reasoning_levels: thinking.levels,
             thinking_switch: thinking.switch,
@@ -532,6 +499,8 @@ pub(crate) struct Prepared {
     pub(crate) require_tool: bool,
     pub(crate) tools: Vec<Value>,
     pub(crate) family: Family,
+    /// The family this model showed it is, which says how it writes calls.
+    pub(crate) known: Option<Family>,
     pub(crate) raw: bool,
     pub(crate) thinking_limit: usize,
     pub(crate) server: String,
@@ -821,6 +790,63 @@ fn normalize_messages(messages: &mut Vec<Value>, caps: &Caps) {
     }
 }
 
+/// Whether the template writes earlier thinking back into the prompt unasked.
+fn keeps_thinking(template: &str) -> bool {
+    [
+        "preserve_thinking | default(true)",
+        "preserve_thinking is undefined",
+    ]
+    .iter()
+    .any(|mark| template.contains(mark))
+}
+
+/// Gives the model back its own thinking, which the chat only shows folded.
+/// The server's prompt cache holds that text, so a tool step that repeats it
+/// carries on from the cache, and the model keeps its working. Thinking from
+/// before the last question goes, as the templates drop it too.
+fn echo_thinking(body: &mut Value, caps: &Caps, family: Option<Family>) {
+    let template = caps.template.as_deref().unwrap_or("");
+    let reads = caps.llama
+        && ["reasoning", "thinking"]
+            .iter()
+            .any(|w| template.contains(w));
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let from = if keeps_thinking(template) {
+        0
+    } else {
+        messages
+            .iter()
+            .rposition(|m| m["role"] == "user")
+            .map_or(0, |last| last + 1)
+    };
+    for (i, message) in messages.iter_mut().enumerate() {
+        let details = message
+            .as_object_mut()
+            .and_then(|m| m.remove("reasoning_details"));
+        let mut thinking: String = details
+            .iter()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|part| part["text"].as_str())
+            .collect();
+        if !reads || i < from || thinking.trim().is_empty() {
+            continue;
+        }
+        // The Harmony template takes a call with thinking or with words, and
+        // refuses one with both.
+        if family == Some(Family::Harmony) && message.get("tool_calls").is_some() {
+            let words = content_text(&message["content"]);
+            if !words.trim().is_empty() {
+                thinking = format!("{thinking}\n\n{words}");
+                message["content"] = json!("");
+            }
+        }
+        message["reasoning_content"] = json!(thinking);
+    }
+}
+
 pub(crate) struct RequestInfo<'a> {
     pub(crate) server: String,
     pub(crate) conversation: &'a str,
@@ -834,9 +860,8 @@ pub(crate) fn prepare(
     caps: &Caps,
     info: RequestInfo<'_>,
 ) -> Result<Prepared, String> {
-    let family = caps
-        .family
-        .unwrap_or_else(|| Family::detect("", info.model));
+    let known = caps.family.or_else(|| Family::known("", info.model));
+    echo_thinking(body, caps, known);
     let tools = body["tools"].as_array().cloned().unwrap_or_default();
     let require_tool = body["tool_choice"] == "required";
     let mut mode = Mode::Native;
@@ -861,6 +886,15 @@ pub(crate) fn prepare(
             sent.apply(body);
         }
         body["reasoning_budget_tokens"] = json!(thinking_limit);
+        // The turn context goes in as a last user message, and without this
+        // the template takes it for a new question and drops the thinking.
+        let template = caps.template.as_deref().unwrap_or("");
+        if template.contains("preserve_thinking") && !keeps_thinking(template) {
+            if !body["chat_template_kwargs"].is_object() {
+                body["chat_template_kwargs"] = json!({});
+            }
+            body["chat_template_kwargs"]["preserve_thinking"] = json!(true);
+        }
 
         if !tools.is_empty() && body["tool_choice"] != "none" {
             let compiled = compiled_tools(&tools);
@@ -942,7 +976,8 @@ pub(crate) fn prepare(
         mode,
         require_tool,
         tools,
-        family,
+        family: known.unwrap_or(Family::Qwen),
+        known,
         raw,
         thinking_limit,
         server: info.server,
@@ -957,7 +992,7 @@ pub(crate) fn prepare(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         if !messages.is_empty() {
-            let (used, _) = render(family, messages)?;
+            let (used, _) = render(prepared.family, messages)?;
             prepared.family = used;
         }
     }
@@ -1057,18 +1092,13 @@ pub(crate) fn decode_fallback(turn: &mut TurnOutput, prepared: &Prepared) {
     if prepared.mode != Mode::FallbackTools || !turn.calls.is_empty() || turn.truncated {
         return;
     }
-    let mut text = turn.text.trim();
-    if let Some(rest) = text.strip_prefix("<think>")
-        && let Some((thinking, answer)) = rest.split_once("</think>")
-    {
-        if turn.reasoning.is_empty() {
-            turn.reasoning = thinking.trim().to_string();
-        }
-        text = answer.trim();
-    }
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
+    let (thinking, answer) = crate::route::local_calls::split_reply(&turn.text);
+    let Ok(value) = serde_json::from_str::<Value>(answer.trim()) else {
         return;
     };
+    if turn.reasoning.is_empty() {
+        turn.reasoning = thinking;
+    }
     if let Some(reply) = value.get("reply").and_then(Value::as_str) {
         turn.text = reply.to_string();
         return;
@@ -1176,8 +1206,7 @@ pub(crate) struct ThinkGuard {
     words: usize,
     bytes: usize,
     in_word: bool,
-    inline: bool,
-    pending: String,
+    inline: nyx_core::ThinkTagFold,
     pub(crate) exceeded: bool,
 }
 
@@ -1188,8 +1217,7 @@ impl ThinkGuard {
             words: 0,
             bytes: 0,
             in_word: false,
-            inline: false,
-            pending: String::new(),
+            inline: nyx_core::ThinkTagFold::new(),
             exceeded: false,
         }
     }
@@ -1211,46 +1239,6 @@ impl ThinkGuard {
         }
     }
 
-    fn content(&mut self, text: &str) {
-        const TAGS: [(&str, bool); 5] = [
-            ("<think>", true),
-            ("</think>", false),
-            ("<|channel|>analysis<|message|>", true),
-            ("<|channel|>final<|message|>", false),
-            ("<|end|>", false),
-        ];
-        self.pending.push_str(text);
-        loop {
-            let found = TAGS
-                .iter()
-                .filter_map(|(tag, on)| self.pending.find(tag).map(|at| (at, *tag, *on)))
-                .min_by_key(|(at, _, _)| *at);
-            if let Some((at, tag, on)) = found {
-                let before: String = self.pending.drain(..at + tag.len()).collect();
-                if self.inline {
-                    self.count(&before[..at]);
-                }
-                self.inline = on;
-                continue;
-            }
-            let keep = (1..=self.pending.len().min(40))
-                .rev()
-                .find(|&n| {
-                    self.pending.is_char_boundary(self.pending.len() - n)
-                        && TAGS.iter().any(|(tag, _)| {
-                            tag.starts_with(&self.pending[self.pending.len() - n..])
-                        })
-                })
-                .unwrap_or(0);
-            let end = self.pending.len() - keep;
-            let before: String = self.pending.drain(..end).collect();
-            if self.inline {
-                self.count(&before);
-            }
-            break;
-        }
-    }
-
     fn delta(&mut self, delta: &Value) {
         for key in ["reasoning_content", "reasoning"] {
             if let Some(t) = delta[key].as_str() {
@@ -1259,7 +1247,8 @@ impl ThinkGuard {
             }
         }
         if let Some(t) = delta["content"].as_str() {
-            self.content(t);
+            let thought = self.inline.push(t).thought;
+            self.count(&thought);
         }
     }
 

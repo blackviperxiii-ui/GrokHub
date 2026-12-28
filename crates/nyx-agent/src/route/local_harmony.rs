@@ -3,13 +3,12 @@
 //!
 //! `gpt-oss` models speak OpenAI's Harmony channel syntax
 //! (`<|channel|>commentary to=functions.<name> <|constrain|>json<|message|>{...}<|call|>`).
-//! When a model emits a minor Harmony deviation (for example putting `to=functions.X`
-//! on the `analysis` channel, omitting `<|constrain|>json`, ending with `<|end|>`
-//! instead of `<|call|>`, or triggering llama.cpp's PEG parser error), this module
-//! either recovers the structured [`FunctionCall`]s tolerantly or signals a
-//! single clean retry.
+//! The model writes it with small deviations: the recipient before the channel or
+//! on the `analysis` channel, no `<|constrain|>json`, `<|end|>` instead of
+//! `<|call|>`. [`parse_harmony`] reads them all. The retry helpers here serve
+//! every family.
 
-use crate::client::{FunctionCall, TurnOutput};
+use super::local_calls::{push_line, Parsed, Written};
 use serde_json::{json, Value};
 
 /// Retry instruction appended once when a local server fails to parse a tool call.
@@ -24,17 +23,6 @@ pub(crate) const UNREADABLE_TOOL_CALL: &str =
     "the on-device model produced an unreadable tool call";
 
 const MAX_RETRY_TEMPERATURE: f64 = 0.2;
-
-/// Outcome of inspecting a local reply for raw Harmony tool calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HarmonyOutcome {
-    /// No Harmony tool-call markup was present (or the turn already had structured calls).
-    None,
-    /// Recovered `n` valid Harmony tool calls into `turn.calls`.
-    Recovered(usize),
-    /// Found Harmony tool-call markup, but could not parse any valid offered call.
-    Malformed,
-}
 
 /// Extract offered tool names from a `ResponsesRequest`'s tool definitions
 /// (supports both Responses API `{name}` and Chat Completions `{function: {name}}`).
@@ -98,19 +86,25 @@ pub(crate) fn is_tool_parse_error(msg: &str) -> bool {
 /// inline to preserve strict alternating-role chat templates; otherwise pushes
 /// a new `user` message. Also caps `temperature` to [`MAX_RETRY_TEMPERATURE`]
 /// so the retry samples more deterministically.
-pub(crate) fn retry_body_for_parse_failure(body: &Value) -> Value {
+///
+/// `why` says what was wrong with the call, so the model can fix that.
+pub(crate) fn retry_body_for_parse_failure(body: &Value, why: Option<&str>) -> Value {
     let mut next = body.clone();
     let nudge = if body.get("tool_choice").and_then(Value::as_str) == Some("required") {
         PARSE_RETRY_PROMPT_REQUIRED
     } else {
         PARSE_RETRY_PROMPT
     };
+    let nudge = match why {
+        Some(why) => format!("{nudge} The problem: {why}."),
+        None => nudge.to_string(),
+    };
     if let Some(messages) = next.get_mut("messages").and_then(Value::as_array_mut) {
         let merged = match messages.last_mut() {
             Some(last) if last.get("role").and_then(Value::as_str) == Some("user") => {
                 if let Some(content) = last.get("content").and_then(Value::as_str) {
                     let updated = if content.trim().is_empty() {
-                        nudge.to_string()
+                        nudge.clone()
                     } else {
                         format!("{content}\n\n{nudge}")
                     };
@@ -137,264 +131,79 @@ pub(crate) fn retry_body_for_parse_failure(body: &Value) -> Value {
     next
 }
 
-/// Attempt to recover structured tool calls from raw Harmony channel markup in
-/// `turn.text` (and, if none found there, `turn.reasoning`). Either way, a
-/// reply in Harmony channels keeps only its final words: the analysis channel
-/// becomes the turn's thinking.
-pub(crate) fn recover_harmony_turn(
-    turn: &mut TurnOutput,
-    offered_tools: &[&str],
-) -> HarmonyOutcome {
-    if !turn.calls.is_empty() || offered_tools.is_empty() {
-        split_channels(turn, parse_harmony_stream(&turn.text, &[]));
-        return HarmonyOutcome::None;
+/// Takes a reply written in Harmony channels apart, or `None` when it has none.
+/// `analysis` is thinking, `final` is the answer, and `commentary` is either a
+/// call, when it names a recipient, or words for the person.
+pub(super) fn parse_harmony(text: &str) -> Option<Parsed> {
+    const MESSAGE: &str = "<|message|>";
+    const ENDS: [&str; 3] = ["<|call|>", "<|end|>", "<|return|>"];
+    let framed = text.contains("<|channel|>") || text.contains("<|constrain|>");
+    if !(framed || (text.contains("to=functions.") && text.contains(MESSAGE))) {
+        return None;
     }
-
-    let text_parsed = parse_harmony_stream(&turn.text, offered_tools);
-    if !text_parsed.calls.is_empty() {
-        let count = text_parsed.calls.len();
-        turn.calls = text_parsed.calls;
-        turn.text = text_parsed.final_text;
-        if turn.reasoning.trim().is_empty() && !text_parsed.analysis_text.is_empty() {
-            turn.reasoning = text_parsed.analysis_text;
-        }
-        return HarmonyOutcome::Recovered(count);
-    }
-
-    let reasoning_parsed = parse_harmony_stream(&turn.reasoning, offered_tools);
-    if !reasoning_parsed.calls.is_empty() {
-        let count = reasoning_parsed.calls.len();
-        turn.calls = reasoning_parsed.calls;
-        if !reasoning_parsed.analysis_text.is_empty() {
-            turn.reasoning = reasoning_parsed.analysis_text;
-        }
-        return HarmonyOutcome::Recovered(count);
-    }
-
-    if text_parsed.saw_tool_attempt || reasoning_parsed.saw_tool_attempt {
-        HarmonyOutcome::Malformed
-    } else {
-        split_channels(turn, text_parsed);
-        HarmonyOutcome::None
-    }
-}
-
-/// Put a reply written in Harmony channels where it belongs. Text with no
-/// channel in it stays as it came; one cut off in its analysis has no words.
-fn split_channels(turn: &mut TurnOutput, parsed: ParsedHarmony) {
-    if !parsed.final_text.is_empty() {
-        turn.text = parsed.final_text;
-    } else if !parsed.analysis_text.is_empty() {
-        turn.text.clear();
-    }
-    if turn.reasoning.trim().is_empty() {
-        turn.reasoning = parsed.analysis_text;
-    }
-}
-
-#[derive(Default)]
-struct ParsedHarmony {
-    calls: Vec<FunctionCall>,
-    final_text: String,
-    analysis_text: String,
-    saw_tool_attempt: bool,
-}
-
-fn has_harmony_markers(text: &str) -> bool {
-    text.contains("<|channel|>")
-        || text.contains("<|message|>")
-        || text.contains("<|call|>")
-        || text.contains("<|constrain|>")
-}
-
-fn parse_harmony_stream(text: &str, offered_tools: &[&str]) -> ParsedHarmony {
-    let mut out = ParsedHarmony::default();
-    if !has_harmony_markers(text) {
-        return out;
-    }
-
-    let mut pos = 0usize;
-    let mut parsed_any_channel = false;
-
-    while let Some(rel) = text[pos..].find("<|channel|>") {
-        parsed_any_channel = true;
-        let seg_start = pos + rel + "<|channel|>".len();
-        let rest = &text[seg_start..];
-        let next_channel = rest.find("<|channel|>").unwrap_or(rest.len());
-        let segment = &rest[..next_channel];
-        pos = seg_start + next_channel;
-        parse_harmony_segment(segment, offered_tools, &mut out);
-    }
-
-    // Handle a partial Harmony leak where `<|channel|>` was stripped upstream
-    // (e.g. `to=functions.read_file <|constrain|>json<|message|>{...}<|call|>`).
-    if !parsed_any_channel && text.contains("<|message|>") {
-        parse_harmony_segment(text, offered_tools, &mut out);
-    }
-
-    if out.calls.is_empty()
-        && (text.contains("<|call|>")
-            || text.contains("to=functions.")
-            || text.contains("to=tools."))
-    {
-        out.saw_tool_attempt = true;
-    }
-
-    out
-}
-
-fn parse_harmony_segment(segment: &str, offered_tools: &[&str], out: &mut ParsedHarmony) {
-    let Some(msg_at) = segment.find("<|message|>") else {
-        if extract_recipient(segment).is_some() {
-            out.saw_tool_attempt = true;
-        }
-        return;
-    };
-    let header = segment[..msg_at].trim();
-    let after_msg = &segment[msg_at + "<|message|>".len()..];
-    let body_end = earliest_harmony_stop(after_msg);
-    let body = after_msg[..body_end].trim();
-
-    let channel = header
-        .split(|c: char| c.is_whitespace() || c == '<')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if let Some(recipient) = extract_recipient(header) {
-        out.saw_tool_attempt = true;
-        if let Some(tool_name) = match_offered_tool(&recipient, offered_tools) {
-            if let Some(arguments) = parse_harmony_arguments(body) {
-                let id = crate::client::fresh_call_id("harmony_call_");
-                out.calls.push(FunctionCall {
-                    call_id: id,
-                    name: tool_name.to_string(),
-                    arguments,
-                });
-            }
-        }
-        return;
-    }
-
-    if body.is_empty() {
-        return;
-    }
-    if channel == "analysis" {
-        if !out.analysis_text.is_empty() {
-            out.analysis_text.push('\n');
-        }
-        out.analysis_text.push_str(body);
-    } else if channel == "final" {
-        if !out.final_text.is_empty() {
-            out.final_text.push('\n');
-        }
-        out.final_text.push_str(body);
-    }
-}
-
-fn earliest_harmony_stop(s: &str) -> usize {
-    const STOPS: [&str; 5] = [
-        "<|call|>",
-        "<|end|>",
-        "<|return|>",
-        "<|start|>",
-        "<|channel|>",
-    ];
-    STOPS
-        .iter()
-        .filter_map(|tok| s.find(tok))
-        .min()
-        .unwrap_or(s.len())
-}
-
-fn extract_recipient(header: &str) -> Option<String> {
-    let bytes = header.as_bytes();
-    let mut search_from = 0usize;
-    while let Some(rel) = header[search_from..].find("to=") {
-        let start = search_from + rel;
-        let boundary_ok =
-            start == 0 || bytes[start - 1].is_ascii_whitespace() || bytes[start - 1] == b'>';
-        search_from = start + 3;
-        if !boundary_ok {
-            continue;
-        }
-        let after = &header[start + 3..];
-        let end = after
-            .find(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == ',' || c == ';')
+    let mut out = Parsed::default();
+    let mut rest = text;
+    while let Some(at) = rest.find(MESSAGE) {
+        let header = &rest[..at];
+        let after = &rest[at + MESSAGE.len()..];
+        let end = ENDS
+            .iter()
+            .chain(&["<|start|>", "<|channel|>"])
+            .filter_map(|stop| after.find(stop))
+            .min()
             .unwrap_or(after.len());
-        let raw = after[..end].trim_end_matches(':').trim();
-        if !raw.is_empty() {
-            return Some(raw.to_string());
+        let body = after[..end].trim();
+        let (before, channel) = header.rsplit_once("<|channel|>").unwrap_or(("", header));
+        // Words the model wrote before its first channel.
+        let words = before.split("<|").next().unwrap_or("").trim();
+        if !words.contains("to=") && words != "assistant" {
+            push_line(&mut out.text, words);
+        }
+        if let Some(name) = recipient(header) {
+            out.calls.push(Written::new(name, body));
+        } else if channel.trim_start().starts_with("analysis") {
+            push_line(&mut out.thought, body);
+        } else {
+            push_line(&mut out.text, body);
+        }
+        rest = &after[end..];
+        for stop in ENDS {
+            rest = rest.strip_prefix(stop).unwrap_or(rest);
         }
     }
-    None
+    if let Some(name) = recipient(rest) {
+        out.calls.push(Written {
+            arguments: Err("missing: the call is cut off".into()),
+            ..Written::new(name, "")
+        });
+    }
+    Some(out)
 }
 
-fn match_offered_tool<'a>(recipient: &str, offered_tools: &[&'a str]) -> Option<&'a str> {
-    let stripped = recipient
-        .strip_prefix("functions.")
-        .or_else(|| recipient.strip_prefix("tools."))
-        .or_else(|| recipient.strip_prefix("recipient."))
-        .unwrap_or(recipient);
-    offered_tools
-        .iter()
-        .copied()
-        .find(|&tool| tool == stripped || tool == recipient)
-}
-
-fn parse_harmony_arguments(body: &str) -> Option<String> {
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return Some("{}".to_string());
-    }
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if v.is_object() {
-            return serde_json::to_string(&v).ok();
+/// Who a message header (`… to=NAME …`) sends the message to, when that is
+/// not a person.
+pub(super) fn recipient(header: &str) -> Option<&str> {
+    header.match_indices("to=").find_map(|(at, _)| {
+        if !(at == 0 || header[..at].ends_with(|c: char| c.is_whitespace() || c == '>')) {
+            return None;
         }
-    }
-    let slice = extract_balanced_json_object(trimmed)?;
-    let v: Value = serde_json::from_str(slice).ok()?;
-    if v.is_object() {
-        serde_json::to_string(&v).ok()
-    } else {
-        None
-    }
-}
-
-fn extract_balanced_json_object(s: &str) -> Option<&str> {
-    let start = s.find('{')?;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escape = false;
-    for (rel, ch) in s[start..].char_indices() {
-        if in_string {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(&s[start..start + rel + ch.len_utf8()]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+        let name = &header[at + "to=".len()..];
+        let end = name.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';'));
+        let name = name[..end.unwrap_or(name.len())].trim_end_matches(':');
+        (!matches!(name, "" | "assistant" | "user" | "all")).then_some(name)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::{FunctionCall, TurnOutput};
+    use crate::route::local_calls::{settle_turn, Reader, Settled};
+
+    fn settle(turn: &mut TurnOutput, offered: &[&str]) -> Settled {
+        let tools: Vec<Value> = offered.iter().map(|name| json!({"name": name})).collect();
+        settle_turn(turn, &tools, Reader::default())
+    }
 
     #[test]
     fn is_tool_parse_error_matches_llama_server_harmony_and_tool_parse_failures() {
@@ -438,12 +247,9 @@ mod tests {
             ..TurnOutput::default()
         };
 
-        assert_eq!(
-            recover_harmony_turn(&mut turn, &offered),
-            HarmonyOutcome::Recovered(1)
-        );
+        assert_eq!(settle(&mut turn, &offered), Settled::Recovered(1));
         assert_eq!(turn.calls.len(), 1);
-        assert!(turn.calls[0].call_id.starts_with("harmony_call_"));
+        assert!(turn.calls[0].call_id.starts_with("local_call_"));
         assert_eq!(turn.calls[0].name, "read_file");
         assert_eq!(turn.calls[0].arguments, r#"{"target_file":"src/lib.rs"}"#);
         assert_eq!(turn.text, "");
@@ -464,10 +270,7 @@ mod tests {
             ..TurnOutput::default()
         };
 
-        assert_eq!(
-            recover_harmony_turn(&mut turn, &offered),
-            HarmonyOutcome::Recovered(2)
-        );
+        assert_eq!(settle(&mut turn, &offered), Settled::Recovered(2));
         assert_eq!(turn.calls.len(), 2);
         assert_eq!(turn.calls[0].name, "read_file");
         assert_eq!(turn.calls[0].arguments, r#"{"target_file":"Cargo.toml"}"#);
@@ -489,10 +292,7 @@ mod tests {
             ..TurnOutput::default()
         };
 
-        assert_eq!(
-            recover_harmony_turn(&mut turn, &offered),
-            HarmonyOutcome::Recovered(1)
-        );
+        assert_eq!(settle(&mut turn, &offered), Settled::Recovered(1));
         assert_eq!(turn.calls.len(), 1);
         assert_eq!(turn.calls[0].name, "read_file");
         assert_eq!(turn.calls[0].arguments, r#"{"target_file":"README.md"}"#);
@@ -508,8 +308,10 @@ mod tests {
             ..TurnOutput::default()
         };
         assert_eq!(
-            recover_harmony_turn(&mut malformed, &offered),
-            HarmonyOutcome::Malformed
+            settle(&mut malformed, &offered),
+            Settled::Malformed(
+                "the arguments of read_file are not valid JSON (EOF while parsing a value at line 1 column 15)".into()
+            )
         );
         assert!(malformed.calls.is_empty());
 
@@ -517,10 +319,7 @@ mod tests {
             text: "The tests pass.".into(),
             ..TurnOutput::default()
         };
-        assert_eq!(
-            recover_harmony_turn(&mut plain, &offered),
-            HarmonyOutcome::None
-        );
+        assert_eq!(settle(&mut plain, &offered), Settled::None);
         assert_eq!(plain.text, "The tests pass.");
     }
 
@@ -531,7 +330,7 @@ mod tests {
             text: raw.into(),
             ..TurnOutput::default()
         };
-        assert_eq!(recover_harmony_turn(&mut chat, &[]), HarmonyOutcome::None);
+        assert_eq!(settle(&mut chat, &[]), Settled::None);
         assert_eq!(
             (chat.text.as_str(), chat.reasoning.as_str()),
             ("Hello.", "Greet them.")
@@ -547,12 +346,44 @@ mod tests {
             calls: vec![real.clone()],
             ..TurnOutput::default()
         };
-        recover_harmony_turn(&mut with_call, &["read_file"]);
+        settle(&mut with_call, &["read_file"]);
         assert_eq!(with_call.calls, [real]);
         assert_eq!(
             (with_call.text.as_str(), with_call.reasoning.as_str()),
             ("Hello.", "Greet them.")
         );
+    }
+
+    #[test]
+    fn a_recipient_before_the_channel_and_a_preamble_are_both_read() {
+        let mut turn = TurnOutput {
+            text: concat!(
+                "<|channel|>analysis<|message|>Two files.<|end|>",
+                "<|start|>assistant<|channel|>commentary<|message|>Reading both.<|end|>",
+                "<|start|>assistant to=functions.read_file<|channel|>commentary json<|message|>{\"path\":\"a\"}<|call|>",
+                "<|start|>assistant to=functions.read_file<|channel|>commentary json<|message|>{\"path\":<|call|>",
+            )
+            .into(),
+            ..TurnOutput::default()
+        };
+        assert_eq!(settle(&mut turn, &["read_file"]), Settled::Recovered(2));
+        assert_eq!(turn.text, "Reading both.");
+        assert_eq!(turn.reasoning, "Two files.");
+        assert_eq!(turn.calls[0].arguments, r#"{"path":"a"}"#);
+        // The one that can't be read still shows up, and fails as a step.
+        assert_eq!(turn.calls[1].name, "read_file");
+        assert_eq!(turn.calls[1].arguments, r#"{"path":"#);
+    }
+
+    #[test]
+    fn prose_about_harmony_tokens_is_left_alone() {
+        let text = "The <|call|> token ends a call, and `to=functions.x` names it.";
+        let mut turn = TurnOutput {
+            text: text.into(),
+            ..TurnOutput::default()
+        };
+        assert_eq!(settle(&mut turn, &["read_file"]), Settled::None);
+        assert_eq!(turn.text, text);
     }
 
     #[test]
@@ -565,7 +396,7 @@ mod tests {
                 {"role": "user", "content": "fix the bug"}
             ]
         });
-        let retried = retry_body_for_parse_failure(&user_last);
+        let retried = retry_body_for_parse_failure(&user_last, None);
         let msgs = retried["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[1]["role"], "user");
@@ -580,12 +411,19 @@ mod tests {
             "tool_choice": "required",
             "messages": [{"role": "user", "content": "fix the bug"}]
         });
-        let retried_required = retry_body_for_parse_failure(&required);
+        let retried_required = retry_body_for_parse_failure(&required, None);
         assert_eq!(
             retried_required["messages"][0]["content"],
             format!("fix the bug\n\n{PARSE_RETRY_PROMPT_REQUIRED}")
         );
         assert!(!PARSE_RETRY_PROMPT_REQUIRED.contains("plain text"));
+        let told = retry_body_for_parse_failure(&required, Some("the call is cut off"));
+        assert_eq!(
+            told["messages"][0]["content"],
+            format!(
+                "fix the bug\n\n{PARSE_RETRY_PROMPT_REQUIRED} The problem: the call is cut off."
+            )
+        );
 
         let tool_last = json!({
             "model": "local",
@@ -594,7 +432,7 @@ mod tests {
                 {"role": "tool", "tool_call_id": "c1", "content": "ok"}
             ]
         });
-        let retried_tool = retry_body_for_parse_failure(&tool_last);
+        let retried_tool = retry_body_for_parse_failure(&tool_last, None);
         let msgs = retried_tool["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[2]["role"], "user");
