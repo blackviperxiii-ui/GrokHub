@@ -267,7 +267,67 @@ impl DevicePlan {
 /// RX 9070 XT held 13,406 of 16,304 MiB (docs/audits/local-runtime-measured-2026-12.md).
 pub const WINDOWS_DEDICATED_PCT: u64 = 82;
 
+/// Logical prompt batch a launch starts with.
+pub const BATCH_DEFAULT: u32 = 512;
+/// Logical prompt batch on a dedicated GPU with little free memory.
+pub const BATCH_SMALL: u32 = 256;
+/// Logical and physical prompt batches tried on a dedicated GPU in Ramp-up.
+pub const BATCH_LARGE: u32 = 2_048;
+pub const UBATCH_LARGE: u32 = 1_024;
+
+impl CpuInfo {
+    /// Prompt-processing threads without SMT: one per performance core.
+    pub fn batch_threads(&self) -> u32 {
+        self.physical.min(self.p_cores).max(1)
+    }
+}
+
 impl LocalProfile {
+    /// The starting batch for this machine's installed memory, independent
+    /// of what is free right now, so tuning records keep one key.
+    pub fn base_batch(&self, backend: Backend) -> u32 {
+        if backend == Backend::Cpu {
+            return BATCH_DEFAULT;
+        }
+        let plan = self.device_plan();
+        if plan.gpus.is_empty() || plan.unified() {
+            return BATCH_DEFAULT;
+        }
+        let total: u64 = plan.gpus.iter().map(|g| g.vram_mb).sum();
+        if total < 4_096 {
+            BATCH_SMALL
+        } else {
+            BATCH_DEFAULT
+        }
+    }
+
+    /// The starting batch for the memory free now.
+    pub fn batch_size(&self, backend: Backend) -> u32 {
+        let base = self.base_batch(backend);
+        let plan = self.device_plan();
+        if backend != Backend::Cpu
+            && !plan.gpus.is_empty()
+            && !plan.unified()
+            && self.gpu_room_mb() < 4_096
+        {
+            BATCH_SMALL
+        } else {
+            base
+        }
+    }
+
+    /// Whether a dedicated GPU has room to try a larger prompt batch after
+    /// `used_mb` of weights, cache and buffers.
+    pub fn large_batch_fits(&self, backend: Backend, used_mb: u64) -> bool {
+        let plan = self.device_plan();
+        backend != Backend::Cpu
+            && !plan.gpus.is_empty()
+            && !plan.unified()
+            && plan.gpus.iter().all(|g| g.discrete())
+            && self.gpu_room_mb() >= 12_288
+            && self.gpu_room_mb().saturating_sub(used_mb) >= 2_048
+    }
+
     /// VRAM a model can count on in dedicated memory: the plan's GPUs, free
     /// where read and their size where not, capped on Windows at
     /// [`WINDOWS_DEDICATED_PCT`] of each card. Zero on unified memory or

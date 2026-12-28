@@ -640,7 +640,27 @@ pub fn llama_args_with_perf(
     perf: &super::local_perf::RuntimeDefaults,
 ) -> Vec<String> {
     let mut args = base_args(model, host, port);
-    args.extend(super::local_perf::llama_perf_args(perf));
+    let mut perf = perf.clone();
+    let layers = nyx_core::gguf::read_meta(model)
+        .ok()
+        .map(|m| m.block_count)
+        .filter(|n| *n > 0)
+        .map(|n| n.saturating_add(1));
+    if perf.n_gpu_layers > 0
+        && let Some(n) = layers
+    {
+        perf.n_gpu_layers = i32::try_from(n).unwrap_or(i32::MAX);
+    }
+    let mut extra = super::local_perf::llama_perf_args(&perf);
+    if perf.n_gpu_layers > 0
+        && layers.is_none()
+        && let Some(i) = extra.iter().position(|a| a == "-ngl")
+        && i + 1 < extra.len()
+    {
+        // Without a readable header the engine sizes the offload itself.
+        extra[i + 1] = "auto".into();
+    }
+    args.extend(extra);
     args
 }
 
@@ -882,6 +902,10 @@ fn select_launch_args(
 /// Per-launch child environment variables (HIP device pinning and Windows
 /// ROCm SSD-table hints).
 pub fn apply_launch_env(cmd: &mut Command, launch: Option<&LaunchArgs>, windows: bool) {
+    if launch.is_some_and(LaunchArgs::runs_on_cpu) {
+        super::local_flags::clear_gpu_env(cmd);
+        return;
+    }
     if let Some(l) = launch {
         if let Some(p) = autoconfig::profile() {
             cmd.envs(super::local_flags::hip_visible_env(
@@ -972,6 +996,33 @@ fn spawn_llama(
         }
     }
     let device_pin = autoconfig::pin_launch(binary, &mut args, launch, bare_cpu, &options);
+    let cpu = bare_cpu || launch.is_some_and(LaunchArgs::runs_on_cpu);
+    if cpu {
+        if use_router {
+            if let Some(path) = args
+                .windows(2)
+                .find(|w| w[0] == "--models-preset")
+                .map(|w| PathBuf::from(&w[1]))
+            {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("could not read the model preset: {e}"))?;
+                std::fs::write(&path, super::local_flags::cpu_preset(&text))
+                    .map_err(|e| format!("could not write the model preset: {e}"))?;
+            }
+        } else {
+            args = super::local_flags::cpu_args(&args);
+        }
+    } else if !use_router && !options.contains("--fit") {
+        // Older engines without --fit place layers exactly as -ngl says.
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i] == "--fit" && args[i + 1] == "off" {
+                args.drain(i..i + 2);
+            } else {
+                i += 1;
+            }
+        }
+    }
     // The load log names out-of-memory failures; without a file it is dropped.
     let (log, launch_log) = launch_log(binary, port);
     let mut cmd = llama_command(binary, &args, token);
@@ -984,6 +1035,9 @@ fn spawn_llama(
     }));
     apply_launch_env(&mut cmd, launch, cfg!(target_os = "windows"));
     device_pin.apply(&mut cmd);
+    if cpu {
+        super::local_flags::clear_gpu_env(&mut cmd);
+    }
     if run.low_priority {
         super::local_flags::below_normal(&mut cmd);
     }
@@ -1751,6 +1805,7 @@ fn start_planned(
                             kv: l.kv,
                             cpu_only: l.cpu_only || (cpu && backend_of(original) != Backend::Cpu),
                             clean: 0,
+                            batch: l.batch,
                         };
                         let _ = autoconfig::save_tuned(dir, &loaded_key, &tuned);
                     } else {

@@ -778,6 +778,7 @@ mod tests {
             cpu_only: false,
             run: Default::default(),
             projector: None,
+            batch: None,
         };
         let vram = Mem {
             ram_mb: 0,
@@ -820,6 +821,7 @@ mod tests {
             cpu_only: false,
             run: Default::default(),
             projector: None,
+            batch: None,
         };
         // 10 of 40 layers stay off the GPU: a quarter of 8 GB.
         assert_eq!(ram_share(8_000, Some(&gpu), false, false), 2_000);

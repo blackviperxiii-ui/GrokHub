@@ -71,6 +71,7 @@ fn release_checks_model_drafter_mmproj_and_starting() {
             mb: 512,
             off_gpu_flag: true,
         })),
+        batch: None,
     };
 
     let resident = Resident {

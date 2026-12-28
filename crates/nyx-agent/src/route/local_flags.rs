@@ -225,6 +225,173 @@ impl RunFlags {
     }
 }
 
+/// `args` without GPU placement flags, keeping the engine on the CPU with
+/// `-ngl 0 --device none`.
+pub fn cpu_args(args: &[String]) -> Vec<String> {
+    const VALUED: &[&str] = &[
+        "-ngl",
+        "--gpu-layers",
+        "--n-gpu-layers",
+        "-dev",
+        "--device",
+        "-sm",
+        "--split-mode",
+        "-ts",
+        "--tensor-split",
+        "-mg",
+        "--main-gpu",
+        "-ncmoe",
+        "--n-cpu-moe",
+        "-ncffn",
+        "--n-cpu-ffn",
+        "-ot",
+        "--override-tensor",
+        "--moe-cache-mib",
+        "-fit",
+        "--fit",
+        "-fitt",
+        "--fit-target",
+        "-fitc",
+        "--fit-ctx",
+        "--spec-draft-device",
+        "-devd",
+        "--device-draft",
+        "--spec-draft-ngl",
+        "-ngld",
+        "--gpu-layers-draft",
+        "--n-gpu-layers-draft",
+    ];
+    const BARE: &[&str] = &[
+        "-cmoe",
+        "--cpu-moe",
+        "-kvo",
+        "--kv-offload",
+        "--mmproj-offload",
+    ];
+    let mut out = Vec::with_capacity(args.len() + 4);
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if VALUED.contains(&a) {
+            i += 2;
+            continue;
+        }
+        let inline = a
+            .split_once('=')
+            .is_some_and(|(name, _)| VALUED.contains(&name));
+        if !inline && !BARE.contains(&a) {
+            out.push(args[i].clone());
+        }
+        i += 1;
+    }
+    out.extend(["-ngl", "0", "--device", "none"].map(String::from));
+    out
+}
+
+/// A router preset with every model on the CPU.
+pub fn cpu_preset(text: &str) -> String {
+    const GPU_KEYS: &[&str] = &[
+        "ngl",
+        "gpu-layers",
+        "n-gpu-layers",
+        "dev",
+        "device",
+        "sm",
+        "split-mode",
+        "ts",
+        "tensor-split",
+        "mg",
+        "main-gpu",
+        "ncmoe",
+        "n-cpu-moe",
+        "cmoe",
+        "cpu-moe",
+        "ot",
+        "override-tensor",
+        "fit",
+        "fit-target",
+        "fit-ctx",
+        "spec-draft-device",
+        "device-draft",
+        "devd",
+        "spec-draft-ngl",
+        "gpu-layers-draft",
+        "n-gpu-layers-draft",
+        "ngld",
+        "kv-offload",
+        "kvo",
+        "mmproj-offload",
+    ];
+    let mut out = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            out.push_str(line);
+            out.push_str("\nn-gpu-layers = 0\ndevice = none\n");
+            continue;
+        }
+        if let Some((k, _)) = t.split_once('=')
+            && GPU_KEYS.contains(&k.trim())
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Whether a child environment variable configures a GPU backend.
+pub fn is_gpu_env(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    [
+        "HIP_",
+        "HSA_",
+        "ROCR_",
+        "ROCM_",
+        "VK_",
+        "GGML_VK",
+        "GGML_HIP",
+        "GGML_ROCM",
+        "GGML_CUDA",
+        "CUDA_",
+        "GGML_METAL",
+        "GGML_SYCL",
+    ]
+    .iter()
+    .any(|p| n.starts_with(p))
+        || matches!(
+            n.as_str(),
+            "LLAMA_ARG_DEVICE"
+                | "LLAMA_ARG_N_GPU_LAYERS"
+                | "LLAMA_ARG_MAIN_GPU"
+                | "LLAMA_ARG_SPLIT_MODE"
+                | "LLAMA_ARG_TENSOR_SPLIT"
+                | "LLAMA_ARG_N_CPU_MOE"
+                | "LLAMA_ARG_CPU_MOE"
+                | "LLAMA_ARG_OVERRIDE_TENSOR"
+                | "LLAMA_ARG_FIT"
+                | "LLAMA_ARG_FIT_TARGET"
+                | "LLAMA_ARG_FIT_CTX"
+                | "LLAMA_ARG_KV_OFFLOAD"
+                | "LLAMA_ARG_OP_OFFLOAD"
+                | "LLAMA_ARG_MMPROJ_OFFLOAD"
+        )
+}
+
+/// Remove GPU settings from a CPU child's environment, both those this
+/// launch set and those it would inherit.
+pub fn clear_gpu_env(cmd: &mut Command) {
+    let names: BTreeSet<std::ffi::OsString> = std::env::vars_os()
+        .map(|(k, _)| k)
+        .chain(cmd.get_envs().map(|(k, _)| k.to_os_string()))
+        .filter(|k| k.to_str().is_some_and(is_gpu_env))
+        .collect();
+    for k in names {
+        cmd.env_remove(k);
+    }
+}
+
 /// HIP device indices of discrete AMD GPUs among every AMD GPU HIP would
 /// see (probe order). `None` when there is no discrete AMD card.
 pub fn hip_discrete_devices(gpus: &[Gpu]) -> Option<String> {
