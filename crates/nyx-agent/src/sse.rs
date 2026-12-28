@@ -76,7 +76,10 @@ impl SseParser {
                 self.reasoning.len() - 1
             }
         };
-        self.reasoning[at].1.push_str(delta);
+        // Without its spaces: a summary's parts get blank lines between them
+        // that the raw reasoning doesn't have.
+        let words = delta.chars().filter(|c| !c.is_whitespace());
+        self.reasoning[at].1.extend(words);
         let mine = &self.reasoning[at].1;
         !self
             .reasoning
@@ -142,9 +145,12 @@ impl SseParser {
                 .collect();
         }
         // The next part of a summary: its words must not run into the last part's.
-        if kind == "response.reasoning_summary_part.added" && v["summary_index"].as_u64() > Some(0)
-        {
+        if kind == "response.reasoning_summary_part.added" {
             let kind = "response.reasoning_summary_text.delta";
+            let begun = |(k, words): &(String, String)| k == kind && !words.is_empty();
+            if !self.reasoning.iter().any(begun) {
+                return Vec::new();
+            }
             let fresh = self.new_reasoning(kind, "\n\n");
             return fresh
                 .then(|| SseEvent::ReasoningDelta("\n\n".into()))
@@ -606,6 +612,23 @@ mod tests {
                 SseEvent::ReasoningDelta(" Next.".into()),
             ]
         );
+        // A summary in parts has blank lines the raw reasoning doesn't.
+        let mut p = SseParser::new();
+        let mut shown = String::new();
+        for event in [
+            r#"{"type":"response.reasoning_text.delta","delta":"Plan. Act."}"#,
+            r#"{"type":"response.reasoning_summary_part.added","summary_index":0}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"Plan."}"#,
+            r#"{"type":"response.reasoning_summary_part.added","summary_index":1}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"Act."}"#,
+        ] {
+            for ev in p.push(&frame(event)) {
+                if let SseEvent::ReasoningDelta(t) = ev {
+                    shown.push_str(&t);
+                }
+            }
+        }
+        assert_eq!(shown, "Plan. Act.");
     }
 
     #[test]

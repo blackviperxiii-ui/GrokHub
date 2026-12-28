@@ -1,3 +1,4 @@
 - Chat shows the model's thinking while it streams, from every provider: local models, Claude (key or plan), OpenAI (key or plan), OpenRouter, Gemini, Grok and any OpenAI-compatible host. Show thinking is now on by default, and an older off moves to on once.
 - Claude, Gemini and OpenAI get their own thinking back between tool steps, so a long tool run keeps its reasoning.
 - A reopened chat keeps each tool step's arguments, result and status in order with the thoughts.
+- The notes about which tools and playbooks a small-talk reply used now show with its thoughts instead of being filtered out.

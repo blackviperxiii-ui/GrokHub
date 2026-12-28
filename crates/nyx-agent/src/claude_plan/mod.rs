@@ -240,7 +240,7 @@ fn detect_with(cli: &Path, cwd: Option<&Path>) -> ClaudePlan {
 /// models leave it out unless asked, and an older Claude Code quits on a flag
 /// it doesn't know, so it is asked once per installed file. Its help doesn't
 /// list the flag; a command it does run shows it is known. Ask it signed in.
-pub fn shows_thinking(cli: &Path) -> bool {
+pub fn shows_thinking(cli: &Path, cwd: Option<&Path>) -> bool {
     type Seen = std::collections::HashMap<(PathBuf, Option<std::time::SystemTime>), bool>;
     static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
     let at = std::fs::metadata(cli).and_then(|m| m.modified()).ok();
@@ -251,7 +251,12 @@ pub fn shows_thinking(cli: &Path) -> bool {
     }
     let mut args = THINKING_DISPLAY.to_vec();
     args.extend(["auth", "status"]);
-    let shows = ask(cli, &args, None).is_some();
+    let shows = ask(cli, &args, cwd).is_some();
+    // No reply can also be a slow computer or a lapsed sign-in. It is the flag
+    // only when the same command runs without it.
+    if !shows && ask(cli, &["auth", "status"], cwd).is_none() {
+        return false;
+    }
     SEEN.lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_default()
@@ -296,10 +301,16 @@ mod tests {
         );
         let old = write(
             "old",
-            "#!/bin/sh\necho \"error: unknown option '$1'\" >&2\nexit 1\n",
+            "#!/bin/sh\n[ \"$*\" = 'auth status' ] && echo '{}' && exit 0\necho \"error: unknown option '$1'\" >&2\nexit 1\n",
         );
-        assert!(shows_thinking(&new));
-        assert!(!shows_thinking(&old));
+        assert!(shows_thinking(&new, None));
+        assert!(!shows_thinking(&old, None));
+
+        // Signed in only in one folder: the "no" from elsewhere isn't kept.
+        let here = write("here", "#!/bin/sh\n[ -f signed-in ] && echo '{}'\n");
+        std::fs::write(dir.join("signed-in"), "").unwrap();
+        assert!(!shows_thinking(&here, Some(Path::new("/"))));
+        assert!(shows_thinking(&here, Some(&dir)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -214,9 +214,8 @@ pub(super) fn promote_written_calls(text: &str, offered: &[String]) -> Vec<Funct
     nyx_core::tool_tags::written_calls(text)
         .into_iter()
         .filter(|call| offered.iter().any(|name| name == &call.name))
-        .enumerate()
-        .map(|(i, call)| FunctionCall {
-            call_id: format!("written-{i}"),
+        .map(|call| FunctionCall {
+            call_id: crate::client::fresh_call_id("written-"),
             name: call.name,
             arguments: if call.body.trim().is_empty() {
                 "{}".to_string()

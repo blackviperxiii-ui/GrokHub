@@ -265,7 +265,7 @@ fn parse_harmony_segment(segment: &str, offered_tools: &[&str], out: &mut Parsed
         out.saw_tool_attempt = true;
         if let Some(tool_name) = match_offered_tool(&recipient, offered_tools) {
             if let Some(arguments) = parse_harmony_arguments(body) {
-                let id = format!("harmony_call_{}", out.calls.len() + 1);
+                let id = crate::client::fresh_call_id("harmony_call_");
                 out.calls.push(FunctionCall {
                     call_id: id,
                     name: tool_name.to_string(),
@@ -443,7 +443,7 @@ mod tests {
             HarmonyOutcome::Recovered(1)
         );
         assert_eq!(turn.calls.len(), 1);
-        assert_eq!(turn.calls[0].call_id, "harmony_call_1");
+        assert!(turn.calls[0].call_id.starts_with("harmony_call_"));
         assert_eq!(turn.calls[0].name, "read_file");
         assert_eq!(turn.calls[0].arguments, r#"{"target_file":"src/lib.rs"}"#);
         assert_eq!(turn.text, "");

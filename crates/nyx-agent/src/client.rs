@@ -453,6 +453,18 @@ pub struct CompactOutput {
     pub dropped_message_count: u64,
 }
 
+/// An id for a tool call that came without one: `prefix`, then a part no other
+/// call has, so a chat never holds two calls under one id.
+pub(crate) fn fresh_call_id(prefix: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}{now:x}-{next}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     TextDelta(String),
@@ -2126,7 +2138,7 @@ pub(crate) fn classify_transport(msg: String) -> ClientError {
 /// The text in `pending` that is whole UTF-8, leaving the start of a
 /// character a read cut in half for the next read. A byte that can never be
 /// UTF-8 decodes as U+FFFD right away.
-fn take_utf8(pending: &mut Vec<u8>) -> String {
+pub(crate) fn take_utf8(pending: &mut Vec<u8>) -> String {
     // The last character's lead byte sits at most 3 bytes from the end; keep
     // that character back when it is unfinished, whatever came before it.
     let lead = (pending.len().saturating_sub(4)..pending.len())

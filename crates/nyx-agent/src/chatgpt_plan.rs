@@ -436,7 +436,8 @@ pub fn stream_model(
     }
     let token = access_token(config_dir).map_err(ClientError::Protocol)?;
     guard_plan(config_dir, RESPONSES_URL, data).map_err(ClientError::Protocol)?;
-    let draft = crate::route::providers::openai_responses_body(slug, effort, req);
+    let draft =
+        crate::route::providers::openai_responses_body(slug, effort, req, true, &account(slug));
     let body =
         plan_responses_body(slug, draft, req.hosted_search).map_err(ClientError::Protocol)?;
     let raw = serde_json::to_string(&body).map_err(|e| ClientError::Protocol(e.to_string()))?;
@@ -593,6 +594,12 @@ fn stream_error(err: &http::Error) -> ClientError {
 }
 
 /// `slug` is the model's own name: its sealed reasoning goes back to it alone.
+/// Who seals this plan's reasoning: an API key's account can't read it back,
+/// nor the plan a key's.
+fn account(slug: &str) -> String {
+    format!("chatgpt/{slug}")
+}
+
 fn fold_sse(
     mut reader: Box<dyn Read + Send>,
     slug: &str,
@@ -603,6 +610,8 @@ fn fold_sse(
     let mut out = TurnOutput::default();
     let mut buf = [0u8; 4096];
     let mut raw = String::new();
+    // A read can end inside a character: its first bytes wait for the rest.
+    let mut pending = Vec::new();
     loop {
         if cancel.is_cancelled() {
             return Err(ClientError::Cancelled);
@@ -613,7 +622,8 @@ fn fold_sse(
         if n == 0 {
             break;
         }
-        let chunk = String::from_utf8_lossy(&buf[..n]);
+        pending.extend_from_slice(&buf[..n]);
+        let chunk = crate::client::take_utf8(&mut pending);
         raw.push_str(&chunk);
         for ev in parser.push(&chunk) {
             apply_sse(ev, slug, &mut out, sink, &raw)?;
@@ -642,7 +652,7 @@ fn apply_sse(
             sink(StreamEvent::ReasoningDelta(delta));
         }
         SseEvent::ReasoningItem(raw) => {
-            let item = InputItem::reasoning(&raw, slug);
+            let item = InputItem::reasoning(&raw, &account(slug));
             // A search the plan ran also comes this way, and nothing reads it back.
             out.reasoning_items
                 .extend(item.filter(|i| i.reasoning_of("reasoning").is_some()));

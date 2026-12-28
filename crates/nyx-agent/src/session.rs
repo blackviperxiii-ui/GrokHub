@@ -1852,10 +1852,15 @@ fn reply_thoughts(records: &[Record], ask: Option<Slot>, reply: &[Slot]) -> Vec<
             .iter()
             .position(usage)
             .map_or(records.len(), |u| last + u);
-        from..end
+        // Which of its calls failed is saved right after its usage.
+        from..records.len().min(end + 2)
     };
     range
-        .filter(|&i| matches!(records[i], Record::Thought(_)))
+        .filter(|&i| match &records[i] {
+            Record::Thought(_) => true,
+            Record::FailedCalls(_) => matches!(reply.first(), Some(Slot::Top(_))),
+            _ => false,
+        })
         .map(Slot::Top)
         .collect()
 }
@@ -3614,6 +3619,14 @@ mod tests {
             !format!("{:?}", info.input()).contains("failed_calls"),
             "the mark is for the view, not the model"
         );
+        // Forgetting the failed reply takes its mark, or the older one gets it.
+        assert_eq!(
+            forget_message(id, Forget::Reply { ask: Some(("second", 0)) }).unwrap(),
+            Forgotten::Removed
+        );
+        let rows = shown_rows(&load_session(id).unwrap());
+        let failed = |row: &ShownRow| matches!(row, ShownRow::Output { failed: true, .. });
+        assert!(!rows.iter().any(failed), "{rows:?}");
     }
 
     #[test]

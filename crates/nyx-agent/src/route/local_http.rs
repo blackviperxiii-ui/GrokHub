@@ -3373,7 +3373,7 @@ mod tests {
         let req = tool_followup(Vec::new());
         let out = rt.chat_tools(&req, &CancelToken::new()).unwrap();
         assert_eq!(out.calls.len(), 1);
-        assert_eq!(out.calls[0].call_id, "harmony_call_1");
+        assert!(out.calls[0].call_id.starts_with("harmony_call_"));
         assert_eq!(out.calls[0].name, "read_file");
         assert_eq!(out.calls[0].arguments, r#"{"path":"src/lib.rs"}"#);
         assert_eq!(out.text, "");

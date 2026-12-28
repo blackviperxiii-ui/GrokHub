@@ -1656,7 +1656,10 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     halted: Arc::clone(&halted),
                 })
             });
-            plan.set_shows_thinking(nyx_agent::claude_plan::shows_thinking(&cli));
+            plan.set_shows_thinking(nyx_agent::claude_plan::shows_thinking(
+                &cli,
+                Some(&route.workspace),
+            ));
             plan.set_cli(cli);
             // Read-only for a side answer, as the native gate is. It shows
             // no card: each call Claude Code asks about is answered at once

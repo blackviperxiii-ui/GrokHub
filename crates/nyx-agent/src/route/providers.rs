@@ -319,8 +319,10 @@ impl Provider {
     ) -> String {
         use crate::tools::search_route::SearchRoute;
         match route {
-            SearchRoute::OpenAiNative => format!("{}/responses", self.api_root()),
-            SearchRoute::GeminiNative => {
+            SearchRoute::OpenAiNative | SearchRoute::OpenAiLocal => {
+                format!("{}/responses", self.api_root())
+            }
+            SearchRoute::GeminiNative | SearchRoute::GeminiLocal => {
                 let call = if stream {
                     "streamGenerateContent?alt=sse"
                 } else {
@@ -358,7 +360,7 @@ impl Provider {
     ) -> Vec<(String, String)> {
         use crate::tools::search_route::SearchRoute;
         match route {
-            SearchRoute::GeminiNative => vec![
+            SearchRoute::GeminiNative | SearchRoute::GeminiLocal => vec![
                 ("User-Agent".to_string(), USER_AGENT.to_string()),
                 ("Content-Type".into(), "application/json".into()),
                 ("x-goog-api-key".into(), key.to_string()),
@@ -1718,6 +1720,24 @@ pub fn anthropic_body(
     {
         cache_mark(block);
     }
+    ask_for_thinking(&mut body, model, effort);
+    if let Some(e) = effort.filter(|_| takes_effort(model)) {
+        body["output_config"] = json!({"effort": e});
+    }
+    body
+}
+
+/// Whether a Claude model takes `output_config.effort`. Before 4.6 only Opus
+/// 4.5 does; the others refuse a request that has it.
+fn takes_effort(model: &str) -> bool {
+    claude_version(model)
+        .is_none_or(|v| v >= (4, 6) || (v == (4, 5) && model.to_ascii_lowercase().contains("opus")))
+}
+
+/// Turn thinking on in an Anthropic `body`, in the form its model takes
+/// ([`anthropic_thinking`]).
+fn ask_for_thinking(body: &mut Value, model: &str, effort: Option<&str>) {
+    let max_tokens = body["max_tokens"].as_u64().unwrap_or(0);
     if let Some(thinking) = anthropic_thinking(model, effort, max_tokens) {
         // With a budget, a tool step under way must have opened with thinking:
         // one another model began can't be finished with it on.
@@ -1734,10 +1754,6 @@ pub fn anthropic_body(
             body["thinking"] = thinking;
         }
     }
-    if let Some(e) = effort {
-        body["output_config"] = json!({"effort": e});
-    }
-    body
 }
 
 /// A `thinking` or `redacted_thinking` content block.
@@ -1763,7 +1779,17 @@ pub fn request_body(
 }
 
 /// OpenAI Responses API (`/v1/responses`) request body with native `web_search` enabled.
-pub fn openai_responses_body(model: &str, effort: Option<&str>, req: &ResponsesRequest) -> Value {
+///
+/// `hosted`: OpenAI searches the web itself, in place of the app's `web_search`.
+/// `account` is who seals reasoning for this chat ([`InputItem::reasoning_of`]):
+/// only the account that sealed an item can read it back.
+pub fn openai_responses_body(
+    model: &str,
+    effort: Option<&str>,
+    req: &ResponsesRequest,
+    hosted: bool,
+    account: &str,
+) -> Value {
     let mut input: Vec<Value> = Vec::new();
     // OpenAI refuses a reasoning item with nothing after it, so each waits for
     // the words or the call it led to.
@@ -1824,7 +1850,7 @@ pub fn openai_responses_body(model: &str, effort: Option<&str>, req: &ResponsesR
             InputItem::Reasoning { .. } => {
                 let own = item
                     .reasoning_of("reasoning")
-                    .filter(|(_, wrote)| wrote.eq_ignore_ascii_case(model.trim()));
+                    .filter(|(_, wrote)| wrote.eq_ignore_ascii_case(account.trim()));
                 if let Some((v, _)) = own {
                     // Without its id: an id is looked up on OpenAI's side,
                     // while the sealed content needs nothing kept there.
@@ -1840,7 +1866,7 @@ pub fn openai_responses_body(model: &str, effort: Option<&str>, req: &ResponsesR
     let mut tools: Vec<Value> = req
         .tools
         .iter()
-        .filter(|t| !crate::tools::search_route::is_function_web_search(t))
+        .filter(|t| !(hosted && crate::tools::search_route::is_function_web_search(t)))
         .filter_map(function_tool)
         .map(|(name, description, parameters)| {
             json!({
@@ -1851,13 +1877,17 @@ pub fn openai_responses_body(model: &str, effort: Option<&str>, req: &ResponsesR
             })
         })
         .collect();
-    tools.push(json!({"type": "web_search"}));
+    if hosted {
+        tools.push(json!({"type": "web_search"}));
+    }
     let mut body = json!({
         "model": model,
         "stream": false,
         "input": input,
-        "tools": tools,
     });
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools);
+    }
     if let Some(e) = effort
         .map(str::trim)
         .filter(|e| !e.is_empty() && *e != "none")
@@ -1885,8 +1915,9 @@ fn openai_reasons(model: &str) -> bool {
     (gpt >= Some(5) && !id.contains("-chat")) || o_series.is_some()
 }
 
-/// Google Gemini `generateContent` body with `google_search` grounding tool.
-pub fn gemini_body(model: &str, req: &ResponsesRequest) -> Value {
+/// Google Gemini `generateContent` body. `hosted`: Google searches the web
+/// itself (`google_search`), in place of the app's `web_search`.
+pub fn gemini_body(model: &str, req: &ResponsesRequest, hosted: bool) -> Value {
     // Gemini 3 and later refuse a step whose first call lost its signature.
     // Google's documented stand-in covers a call another model made.
     let signs = gemini_version(model) >= Some((3, 0));
@@ -1943,7 +1974,7 @@ pub fn gemini_body(model: &str, req: &ResponsesRequest) -> Value {
                 if let Some(signature) = signature {
                     part["thoughtSignature"] = signature;
                 } else if first && signs {
-                    part["thoughtSignature"] = json!("skip_thought_signature_validator");
+                    part["thoughtSignature"] = json!(NO_SIGNATURE);
                 }
                 push_part(&mut contents, "model", part);
             }
@@ -1977,7 +2008,7 @@ pub fn gemini_body(model: &str, req: &ResponsesRequest) -> Value {
     let fn_decls: Vec<Value> = req
         .tools
         .iter()
-        .filter(|t| !crate::tools::search_route::is_function_web_search(t))
+        .filter(|t| !(hosted && crate::tools::search_route::is_function_web_search(t)))
         .filter_map(function_tool)
         .map(|(name, description, parameters)| {
             json!({
@@ -1987,14 +2018,19 @@ pub fn gemini_body(model: &str, req: &ResponsesRequest) -> Value {
             })
         })
         .collect();
-    let mut tools = vec![json!({"google_search": {}})];
+    let mut tools = Vec::new();
+    if hosted {
+        tools.push(json!({"google_search": {}}));
+    }
     if !fn_decls.is_empty() {
         tools.push(json!({"functionDeclarations": fn_decls}));
     }
     let mut body = json!({
         "contents": contents,
-        "tools": tools,
     });
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools);
+    }
     if gemini_thinks(model) {
         body["generationConfig"] = json!({"thinkingConfig": {"includeThoughts": true}});
     }
@@ -2003,6 +2039,9 @@ pub fn gemini_body(model: &str, req: &ResponsesRequest) -> Value {
     }
     body
 }
+
+/// What Google takes in place of a call's signature.
+const NO_SIGNATURE: &str = "skip_thought_signature_validator";
 
 /// The version in a Gemini id: `gemini-2.5-flash` is (2, 5). `None` when it
 /// has none (`gemini-flash-latest`).
@@ -2045,8 +2084,16 @@ pub fn request_body_for(
         is_function_web_fetch, strip_function_web_fetch, strip_function_web_search, SearchRoute,
     };
     match route {
-        SearchRoute::OpenAiNative => (openai_responses_body(model, effort, req), false),
-        SearchRoute::GeminiNative => (gemini_body(model, req), false),
+        SearchRoute::OpenAiNative | SearchRoute::OpenAiLocal => {
+            let hosted = route.is_native();
+            (
+                openai_responses_body(model, effort, req, hosted, model),
+                false,
+            )
+        }
+        SearchRoute::GeminiNative | SearchRoute::GeminiLocal => {
+            (gemini_body(model, req, route.is_native()), false)
+        }
         SearchRoute::AnthropicNative => {
             let has_fetch = dest == nyx_core::adult_guard::Dest::Anthropic
                 && req.tools.iter().any(is_function_web_fetch);
@@ -2344,6 +2391,14 @@ impl StreamFold for GeminiStream {
             return Err(error_of(status, &v.to_string(), &[], false));
         }
         let cand = &v["candidates"][0];
+        // A blocked question gets a reason and no answer.
+        if let (Some(why), true) = (v["promptFeedback"]["blockReason"].as_str(), cand.is_null()) {
+            return Err(if super::refusal_retry::content_filter_retries() {
+                content_filter_refusal()
+            } else {
+                ClientError::Protocol(format!("Gemini blocked this message ({why})"))
+            });
+        }
         let finish = cand["finishReason"].as_str();
         if matches!(finish, Some("SAFETY" | "PROHIBITED_CONTENT" | "RECITATION"))
             && super::refusal_retry::content_filter_retries()
@@ -2376,7 +2431,7 @@ impl StreamFold for GeminiStream {
                 ));
                 let args = &part["functionCall"]["args"];
                 out.calls.push(FunctionCall {
-                    call_id: format!("{name}:gemini-{}", out.calls.len() + 1),
+                    call_id: crate::client::fresh_call_id(&format!("{name}:gemini-")),
                     name: name.to_string(),
                     arguments: if args.is_null() {
                         "{}".into()
@@ -2808,7 +2863,9 @@ fn anthropic_stream_error(e: &Value) -> ClientError {
 #[derive(Default)]
 struct OpenAiStream {
     out: TurnOutput,
-    tools: BTreeMap<usize, StreamTool>,
+    tools: Vec<StreamTool>,
+    /// Where in `tools` the call each `index` now names is.
+    slots: BTreeMap<u64, usize>,
     details: BTreeMap<usize, serde_json::Map<String, Value>>,
     finish_reason: Option<String>,
     /// The model the chunks say answered (the pick or its backup).
@@ -2816,9 +2873,41 @@ struct OpenAiStream {
     /// The HTTP status an error chunk carried, for the quota ledger.
     error_status: Option<(u16, String)>,
     shown: bool,
+    openrouter: bool,
 }
 
 impl OpenAiStream {
+    /// The call one streamed piece belongs to. Its `index` says, except on
+    /// hosts that leave it out or send 0 for every call: there a new id with a
+    /// name begins the next call.
+    fn tool(&mut self, piece: &Value) -> &mut StreamTool {
+        let index = piece["index"].as_u64();
+        let id = piece["id"].as_str().unwrap_or("");
+        let named = !piece["function"]["name"].as_str().unwrap_or("").is_empty();
+        let next = self.tools.len();
+        let at = match index {
+            Some(i) => self.slots.get(&i).copied(),
+            None => next.checked_sub(1),
+        };
+        let same = at.filter(|&at| {
+            let t = &self.tools[at];
+            let another = if id.is_empty() {
+                index.is_none() && t.id.is_empty()
+            } else {
+                !t.id.is_empty() && t.id != id
+            };
+            !(named && !t.name.is_empty() && another)
+        });
+        let at = same.unwrap_or_else(|| {
+            self.tools.push(StreamTool::default());
+            next
+        });
+        if let Some(i) = index {
+            self.slots.insert(i, at);
+        }
+        &mut self.tools[at]
+    }
+
     fn usage(&mut self, u: &Value) {
         self.out.usage = Usage {
             input_tokens: u64_at(u, &["prompt_tokens"]),
@@ -2863,7 +2952,7 @@ impl OpenAiStream {
             .unwrap_or(502);
         let body = json!({ "error": e }).to_string();
         self.error_status = Some((status, body.clone()));
-        error_of(status, &body, &[], true)
+        error_of(status, &body, &[], self.openrouter)
     }
 
     fn event(&mut self, v: &Value, sink: &mut dyn FnMut(StreamEvent)) -> Result<(), ClientError> {
@@ -2908,9 +2997,8 @@ impl OpenAiStream {
             let at = piece["index"].as_u64().map_or(n, |i| i as usize);
             self.detail(at, piece);
         }
-        for (n, c) in d["tool_calls"].as_array().into_iter().flatten().enumerate() {
-            let at = c["index"].as_u64().map_or(n, |i| i as usize);
-            let tool = self.tools.entry(at).or_default();
+        for c in d["tool_calls"].as_array().into_iter().flatten() {
+            let tool = self.tool(c);
             if let Some(id) = c["id"].as_str().filter(|id| !id.is_empty()) {
                 tool.id = id.to_string();
             }
@@ -2950,7 +3038,7 @@ impl OpenAiStream {
             return Err(content_filter_refusal());
         }
         self.out.calls = std::mem::take(&mut self.tools)
-            .into_values()
+            .into_iter()
             .map(|t| FunctionCall {
                 call_id: t.id,
                 name: t.name,
@@ -3534,7 +3622,31 @@ fn drop_refused_field(body: &mut Value, reply: &str) -> bool {
                 dropped |= blocks.len() < before;
             }
         }
+        // Gemini's sit on the calls, which can't go without one.
+        let contents = fields.get_mut("contents").and_then(Value::as_array_mut);
+        for part in contents
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["parts"].as_array_mut())
+            .flatten()
+        {
+            if let Some(signature) = part.get_mut("thoughtSignature") {
+                dropped |= *signature != NO_SIGNATURE;
+                *signature = json!(NO_SIGNATURE);
+            }
+        }
         if dropped {
+            return true;
+        }
+    }
+    // Reasoning another OpenAI account sealed.
+    if error.contains("encrypted") {
+        let input = fields.get_mut("input").and_then(Value::as_array_mut);
+        if input.is_some_and(|items| {
+            let before = items.len();
+            items.retain(|i| i["type"] != "reasoning");
+            items.len() < before
+        }) {
             return true;
         }
     }
@@ -3552,7 +3664,11 @@ fn drop_refused_field(body: &mut Value, reply: &str) -> bool {
             }
         }
     }
-    if error.contains("stream") {
+    // The field itself: a gateway's error often speaks of its "upstream".
+    if error
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| matches!(word, "stream" | "streaming" | "stream_options"))
+    {
         if fields.remove("stream_options").is_some() {
             return true;
         }
@@ -3629,6 +3745,12 @@ fn prepare_call(
         openrouter_opt_in: openrouter_opt_in(config_dir),
         x_intent: is_x_query(&user_text),
     });
+    let shown = super::policy::shows_thinking(class);
+    let search_route = if shown && !native_failed {
+        with_thoughts(search_route, provider_kind, wire_model)
+    } else {
+        search_route
+    };
     // Nyx stays the assistant persona; the provider model is identified
     // separately so it can be named truthfully when asked.
     super::identity::stamp(&mut req.to_mut().input, model, None, effort);
@@ -3671,11 +3793,16 @@ fn prepare_call(
     }
     // A model that reasons but lists no efforts: ask for the thinking the chat shows.
     let reasons = reg.get(model).and_then(|r| r.meta.reasoning) == Some(true);
-    if openrouter && reasons && effort.is_none() && super::policy::shows_thinking(class) {
+    if openrouter && reasons && effort.is_none() && shown {
         body["reasoning"] = json!({"enabled": true});
     }
+    // The same for a Claude model, which thinks only when asked to.
+    let claude = p.kind == ProviderKind::Anthropic;
+    if claude && effort.is_none() && shown && body["thinking"].is_null() {
+        ask_for_thinking(&mut body, wire_model, Some("low"));
+    }
     // Gemini's stream is its own address, with nothing in the body.
-    if stream && search_route != crate::tools::search_route::SearchRoute::GeminiNative {
+    if stream && !url.contains(":streamGenerateContent") {
         body["stream"] = json!(true);
         // The usage chunk (OpenRouter's cost included) comes last, after the
         // finish reason, and only when asked for.
@@ -3699,6 +3826,34 @@ fn prepare_call(
     })))
 }
 
+/// The route for a turn whose thoughts the chat shows. OpenAI and Gemini hand
+/// thoughts over only on their own API, never on `/chat/completions`, so their
+/// models that think are called there even when the app does the searching.
+fn with_thoughts(
+    route: crate::tools::search_route::SearchRoute,
+    provider: crate::tools::search_route::SearchProvider,
+    wire_model: &str,
+) -> crate::tools::search_route::SearchRoute {
+    use crate::tools::search_route::{SearchProvider, SearchRoute};
+    match (route, provider) {
+        (SearchRoute::LocalChain, SearchProvider::OpenAi) if openai_reasons(wire_model) => {
+            SearchRoute::OpenAiLocal
+        }
+        (SearchRoute::LocalChain, SearchProvider::GoogleGemini) if gemini_thinks(wire_model) => {
+            SearchRoute::GeminiLocal
+        }
+        _ => route,
+    }
+}
+
+/// Whether a failed call may go again over `/chat/completions`: it used the
+/// provider's own API or its hosted search.
+fn has_plainer_route(config_dir: &Path, class: &str, model: &str, req: &ResponsesRequest) -> bool {
+    use nyx_core::adult_guard::Dest;
+    let own_api = matches!(dest(config_dir, model), Dest::OpenAi | Dest::Gemini);
+    req.hosted_search || (own_api && super::policy::shows_thinking(class))
+}
+
 fn note_openrouter_source(route: crate::tools::search_route::SearchRoute, turn: &mut TurnOutput) {
     if route == crate::tools::search_route::SearchRoute::OpenRouterNative
         && !turn.sources.is_empty()
@@ -3714,8 +3869,8 @@ fn parse_turn_for_route(
 ) -> Result<TurnOutput, ClientError> {
     use crate::tools::search_route::SearchRoute;
     let mut turn = match route {
-        SearchRoute::OpenAiNative => parse_openai_responses_reply(body)?,
-        SearchRoute::GeminiNative => parse_gemini_reply(body)?,
+        SearchRoute::OpenAiNative | SearchRoute::OpenAiLocal => parse_openai_responses_reply(body)?,
+        SearchRoute::GeminiNative | SearchRoute::GeminiLocal => parse_gemini_reply(body)?,
         _ => match kind {
             ProviderKind::OpenAiCompatible => parse_openai_reply(body)?,
             ProviderKind::Anthropic => parse_anthropic_reply(body)?,
@@ -3862,10 +4017,15 @@ pub fn call_model(
             .map(|(fallback_turn, _)| fallback_turn)
         }
         Ok((turn, _)) => Ok(turn),
-        Err(err) if req.hosted_search && native_http_fallback_worthy(&err) => call_model_once(
-            config_dir, class, model, effort, req, data, span_id, cancel, true,
-        )
-        .map(|(fallback_turn, _)| fallback_turn),
+        Err(err)
+            if native_http_fallback_worthy(&err)
+                && has_plainer_route(config_dir, class, model, req) =>
+        {
+            call_model_once(
+                config_dir, class, model, effort, req, data, span_id, cancel, true,
+            )
+            .map(|(fallback_turn, _)| fallback_turn)
+        }
         Err(err) => Err(err),
     }
 }
@@ -3958,7 +4118,7 @@ fn stream_model_once(
         return Err(error_of(s.status, &text, &s.headers, ready.openrouter));
     };
     let headers = std::mem::take(&mut s.headers);
-    let mut st = stream_fold(route, ready.p.kind);
+    let mut st = stream_fold(route, ready.p.kind, ready.openrouter);
     let read = read_stream(s.reader, cancel, sink, st.as_mut());
     // An error on the stream is account news like any failed call: the quota
     // ledger stamps it with the status it carried.
@@ -4007,13 +4167,21 @@ fn stream_model_once(
 fn stream_fold(
     route: crate::tools::search_route::SearchRoute,
     kind: ProviderKind,
+    openrouter: bool,
 ) -> Box<dyn StreamFold> {
     use crate::tools::search_route::SearchRoute;
     match (route, kind) {
-        (SearchRoute::OpenAiNative, _) => Box::new(ResponsesStream::default()),
-        (SearchRoute::GeminiNative, _) => Box::new(GeminiStream::default()),
+        (SearchRoute::OpenAiNative | SearchRoute::OpenAiLocal, _) => {
+            Box::new(ResponsesStream::default())
+        }
+        (SearchRoute::GeminiNative | SearchRoute::GeminiLocal, _) => {
+            Box::new(GeminiStream::default())
+        }
         (_, ProviderKind::Anthropic) => Box::new(AnthropicStream::default()),
-        (_, ProviderKind::OpenAiCompatible) => Box::new(OpenAiStream::default()),
+        (_, ProviderKind::OpenAiCompatible) => Box::new(OpenAiStream {
+            openrouter,
+            ..Default::default()
+        }),
     }
 }
 
@@ -4066,7 +4234,11 @@ pub fn stream_model(
             .map(|(fallback_turn, _)| fallback_turn)
         }
         Ok((turn, _)) => Ok(turn),
-        Err(err) if !streamed_any && req.hosted_search && native_http_fallback_worthy(&err) => {
+        Err(err)
+            if !streamed_any
+                && native_http_fallback_worthy(&err)
+                && has_plainer_route(config_dir, class, model, req) =>
+        {
             stream_model_once(
                 config_dir, class, model, effort, req, data, span_id, cancel, sink, true,
             )

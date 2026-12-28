@@ -307,6 +307,12 @@ fn an_older_claude_thinks_on_a_budget_unless_another_model_began_the_step() {
         None
     );
     assert_eq!(body("claude-haiku-4-5", None, &hello).get("thinking"), None);
+    // It takes a budget, never an effort; Opus 4.5 and later take one.
+    assert_eq!(old.get("output_config"), None);
+    for model in ["claude-opus-4-5", "claude-sonnet-4-6"] {
+        let sent = body(model, Some("high"), &hello);
+        assert_eq!(sent["output_config"], json!({"effort": "high"}), "{model}");
+    }
     assert_eq!(
         body("claude-3-5-haiku", Some("high"), &hello).get("thinking"),
         None
@@ -402,9 +408,11 @@ fn openai_summaries_stream_and_the_sealed_reasoning_goes_back_before_its_call() 
         "gpt-5.4",
         None,
         &ResponsesRequest {
-            input: next,
+            input: next.clone(),
             ..hello()
         },
+        true,
+        "gpt-5.4",
     );
     assert!(!other.to_string().contains("enc-1"), "{other}");
 }
@@ -419,7 +427,7 @@ fn an_openai_model_that_does_not_reason_is_not_asked_to() {
         ("gpt-5-chat-latest", false),
         ("omni-moderation-latest", false),
     ] {
-        let body = providers::openai_responses_body(model, None, &hello());
+        let body = providers::openai_responses_body(model, None, &hello(), true, model);
         assert_eq!(body.get("include").is_some(), reasons, "{model}");
         assert_eq!(body.get("reasoning").is_some(), reasons, "{model}");
     }
@@ -470,13 +478,18 @@ fn gemini_thoughts_stream_and_its_signature_goes_back_on_the_call() {
             {"functionCall": {"name": "wind", "args": {}}},
         ])
     );
+    // Each reply's calls get ids of their own: a chat tells its steps apart by them.
+    let again = Host::new("think-gemini-ids", GEMINI, "gemini-3-pro", &[(200, &first)]);
+    let again = again.step(&[ask("weather?")], None, true).1.unwrap();
+    assert_eq!(again.calls[0].name, turn.calls[0].name);
+    assert_ne!(again.calls[0].call_id, turn.calls[0].call_id);
     // A call some other model made has no signature: Google's stand-in goes.
-    let body = providers::gemini_body("gemini-3-pro", &turn_of("high"));
+    let body = providers::gemini_body("gemini-3-pro", &turn_of("high"), true);
     assert_eq!(
         body["contents"][1]["parts"][0]["thoughtSignature"],
         "skip_thought_signature_validator"
     );
-    let older = providers::gemini_body("gemini-2.0-flash", &turn_of("high"));
+    let older = providers::gemini_body("gemini-2.0-flash", &turn_of("high"), true);
     assert!(older.get("generationConfig").is_none(), "{older}");
     assert!(!older.to_string().contains("thoughtSignature"), "{older}");
 }
@@ -676,4 +689,247 @@ fn a_local_reply_that_comes_whole_still_shows_its_thinking_first() {
     let tail = &seen[seen.len() - 2..];
     assert_eq!(tail, ["thought:They said hi.", "text:Hey."], "{seen:?}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A local model whose thinking comes in pieces, as llama-server's does.
+struct ThinksLive;
+
+impl super::super::local::LocalRuntime for ThinksLive {
+    fn classify(&self, _: &str, labels: &[&str]) -> Result<Value, String> {
+        ThinksWhole.classify("", labels)
+    }
+    fn summarize(&self, _: &str, _: u32) -> Result<Value, String> {
+        ThinksWhole.summarize("", 0)
+    }
+    fn difficulty(&self, _: &str) -> Result<Value, String> {
+        ThinksWhole.difficulty("")
+    }
+    fn chat_stream(
+        &self,
+        _: &[super::super::local::ChatMessage],
+        _: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        Err("a chat turn takes its tools".into())
+    }
+    fn chat_tools(&self, _: &ResponsesRequest, _: &CancelToken) -> Result<TurnOutput, String> {
+        Err("nobody sees a thought from here".into())
+    }
+    fn chat_tools_stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> Result<TurnOutput, String> {
+        for piece in ["They ", "said hi."] {
+            on_event(StreamEvent::ReasoningDelta(piece.into()));
+        }
+        ThinksWhole.chat_tools(req, cancel)
+    }
+}
+
+#[test]
+fn an_on_device_chat_shows_each_piece_of_thinking_as_it_comes() {
+    let (dir, _wire) = setup("think-local-live");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let mut reg = fleet();
+    reg.entitlement.credential = Credential::None;
+    save_registry(&dir, &reg).unwrap();
+    let _on = super::super::local::ForceOn::with(Some(Arc::new(ThinksLive)));
+    let mut seen = Vec::new();
+    let out = live::stream_routed(
+        &XaiSignedOut,
+        &chat("think-local-live", &["hey"]),
+        &CancelToken::new(),
+        &mut |ev| match ev {
+            StreamEvent::ReasoningDelta(t) => seen.push(format!("thought:{t}")),
+            StreamEvent::TextDelta(t) => seen.push(format!("text:{t}")),
+            _ => {}
+        },
+        "chat:default",
+    );
+    assert_eq!(out.unwrap().text, "Hey.");
+    let tail = &seen[seen.len() - 3..];
+    assert_eq!(tail, ["thought:They ", "thought:said hi.", "text:Hey."]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A turn whose searches the app runs (small talk, a chat that recalled a
+/// memory, a read-only one) still thinks out loud on OpenAI and Gemini.
+#[test]
+fn openai_and_gemini_show_thoughts_when_the_app_does_the_searching() {
+    let said = sse(&[
+        json!({"type":"response.reasoning_summary_text.delta","delta":"Say hi."}),
+        json!({"type":"response.output_text.delta","delta":"Hi."}),
+        json!({"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"Hi."}]}]}}),
+    ]);
+    let host = Host::new("think-openai-local", OPENAI, "gpt-5.5", &[(200, &said)]);
+    let (seen, turn) = host.step(&[ask("hey")], None, false);
+    assert_eq!(turn.unwrap().text, "Hi.");
+    assert_eq!(seen, ["thought:Say hi.", "text:Hi."]);
+    assert_eq!(host.wire.sent(0).0, "https://api.openai.com/v1/responses");
+    assert_eq!(host.wire.body(0)["reasoning"], json!({"summary": "auto"}));
+    assert!(!host.wire.body(0).to_string().contains("web_search"));
+
+    let said = sse(&[
+        json!({"candidates":[{"content":{"parts":[{"text":"Say hi.","thought":true},{"text":"Hi."}]},"finishReason":"STOP"}]}),
+    ]);
+    let host = Host::new(
+        "think-gemini-local",
+        GEMINI,
+        "gemini-3-pro",
+        &[(200, &said)],
+    );
+    let (seen, turn) = host.step(&[ask("hey")], None, false);
+    assert_eq!(turn.unwrap().text, "Hi.");
+    assert_eq!(seen, ["thought:Say hi.", "text:Hi."]);
+    assert!(!host.wire.body(0).to_string().contains("google_search"));
+
+    // The app's own search tool goes along when the provider isn't searching.
+    let search = json!({"type": "function", "name": "web_search", "description": "d", "parameters": {"type": "object"}});
+    let req = ResponsesRequest {
+        tools: vec![search],
+        ..hello()
+    };
+    let names = |hosted: bool| {
+        let body = providers::openai_responses_body("gpt-5.5", None, &req, hosted, "gpt-5.5");
+        let kinds = body["tools"].as_array().unwrap().iter();
+        kinds
+            .map(|t| t["type"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(false), ["function"]);
+    assert_eq!(names(true), ["web_search"]);
+}
+
+/// An account without the Responses API still gets its answer.
+#[test]
+fn a_refused_responses_call_goes_again_as_a_plain_chat_call() {
+    let plain = sse(&[json!({"choices":[{"delta":{"content":"Hi."},"finish_reason":"stop"}]})]);
+    let host = Host::new(
+        "think-openai-plain",
+        OPENAI,
+        "gpt-5.5",
+        &[
+            (404, r#"{"error":{"message":"no such page"}}"#),
+            (200, &plain),
+        ],
+    );
+    let (seen, turn) = host.step(&[ask("hey")], None, false);
+    assert_eq!(turn.unwrap().text, "Hi.");
+    assert_eq!(seen, ["text:Hi."]);
+    assert_eq!(
+        host.wire.sent(1).0,
+        "https://api.openai.com/v1/chat/completions"
+    );
+}
+
+/// Haiku 4.5 lists no efforts, so nothing else would ask it to think.
+#[test]
+fn a_claude_with_no_efforts_is_asked_to_think_when_the_chat_shows_it() {
+    let host = Host::new(
+        "think-claude-plain",
+        "https://api.anthropic.com",
+        "claude-haiku-4-5",
+        &[(200, &claude_done())],
+    );
+    host.step(&[ask("hey")], None, false).1.unwrap();
+    assert_eq!(
+        host.wire.body(0)["thinking"],
+        json!({"type": "enabled", "budget_tokens": 2048})
+    );
+}
+
+/// Some hosts leave out a call's `index`, or send 0 for every call.
+#[test]
+fn streamed_calls_without_their_own_index_stay_apart() {
+    let call = |index: Option<u64>, id: &str, name: &str, args: &str| {
+        let mut c = json!({"function": {"arguments": args}});
+        if let Some(i) = index {
+            c["index"] = json!(i);
+        }
+        if !id.is_empty() {
+            c["id"] = json!(id);
+            c["function"]["name"] = json!(name);
+        }
+        json!({"choices": [{"delta": {"tool_calls": [c]}}]})
+    };
+    for index in [None, Some(0)] {
+        let said = sse(&[
+            call(index, "c1", "read", r#"{"a":"#),
+            call(index, "", "", "1}"),
+            call(index, "c2", "list", r#"{"b":"#),
+            call(index, "", "", "2}"),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        ]);
+        let host = Host::new(
+            "calls-apart",
+            "https://api.example.com/v1",
+            "m",
+            &[(200, &said)],
+        );
+        let calls = host.step(&[ask("go")], None, false).1.unwrap().calls;
+        let got: Vec<_> = calls
+            .iter()
+            .map(|c| (c.call_id.as_str(), c.name.as_str(), c.arguments.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [("c1", "read", r#"{"a":1}"#), ("c2", "list", r#"{"b":2}"#)],
+            "{index:?}"
+        );
+    }
+}
+
+/// A blocked question is an answer of its own, not a dropped line to retry.
+#[test]
+fn a_question_gemini_blocks_says_so() {
+    let blocked = sse(&[json!({"promptFeedback": {"blockReason": "SAFETY"}})]);
+    let host = Host::new("gemini-blocked", GEMINI, "gemini-3-pro", &[(200, &blocked)]);
+    match host.step(&[ask("hey")], None, true).1 {
+        Err(ClientError::Protocol(m)) => assert_eq!(m, "Gemini blocked this message (SAFETY)"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Reasoning sealed by an account the key no longer belongs to.
+#[test]
+fn reasoning_another_account_sealed_is_left_out_on_the_next_try() {
+    let done = sse(&[
+        json!({"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"4C."}]}]}}),
+    ]);
+    let refused = r#"{"error":{"message":"The encrypted content could not be verified."}}"#;
+    let host = Host::new(
+        "think-other-account",
+        OPENAI,
+        "gpt-5.5",
+        &[(400, refused), (200, &done)],
+    );
+    let sealed = InputItem::reasoning(
+        r#"{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"enc-9"}"#,
+        "gpt-5.5",
+    )
+    .unwrap();
+    let mut input = turn_of("high").input;
+    let at = input
+        .iter()
+        .position(|i| matches!(i, InputItem::FunctionCall { .. }))
+        .unwrap();
+    input.insert(at, sealed);
+    assert_eq!(host.step(&input, None, true).1.unwrap().text, "4C.");
+    assert!(host.wire.body(0).to_string().contains("enc-9"));
+    assert!(!host.wire.body(1).to_string().contains("enc-9"));
+    assert_eq!(host.wire.sent(1).0, "https://api.openai.com/v1/responses");
+}
+
+#[test]
+fn an_error_about_the_upstream_is_not_one_about_streaming() {
+    let refused = r#"{"error":{"message":"upstream rejected the request"}}"#;
+    let host = Host::new(
+        "upstream",
+        "https://api.example.com/v1",
+        "m",
+        &[(400, refused)],
+    );
+    assert!(host.step(&[ask("hey")], None, false).1.is_err());
+    assert_eq!(host.wire.count(), 1);
 }

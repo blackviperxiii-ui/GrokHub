@@ -2069,6 +2069,7 @@ pub(super) fn serve_request_streaming(
         let narrow = super::local_image::only_picture_tool(&req);
         let (fitted, _) = super::local_fit::fit_keeping(&narrow, n_ctx, keep);
         let _force = super::local_image::ForceGuard::set();
+        // Not shown live: when this step fails, the usual one thinks again.
         rt.chat_tools(&fitted, cancel)
     });
     let out = match forced {
@@ -2076,7 +2077,7 @@ pub(super) fn serve_request_streaming(
         Some(Err(e)) if cancel.is_cancelled() => Err(e),
         _ => {
             let (fitted, _) = super::local_fit::fit_keeping(&req, n_ctx, keep);
-            rt.chat_tools(&fitted, cancel)
+            rt.chat_tools_stream(&fitted, cancel, &mut |ev| on_event(Some(ev)))
         }
     };
     note_task_reply(kind, &out, cancel);
