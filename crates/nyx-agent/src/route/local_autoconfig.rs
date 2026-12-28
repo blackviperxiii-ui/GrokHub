@@ -1113,11 +1113,126 @@ pub fn tune_key(model: &Path, model_bytes: u64, p: &LocalProfile, backend: Backe
     format!("{file}:{model_bytes}|{device}|{}|{driver}", backend.label())
 }
 
+/// Rewrite a tuning key (or a performance key built on it) for the backend
+/// that actually loaded the model. Returns `None` for keys of another shape.
+pub(crate) fn key_for_backend(key: &str, backend: Backend) -> Option<String> {
+    let (prefix, rest) = match key.strip_prefix(super::local_tune::LOADED_KEY_PREFIX) {
+        Some(rest) => (super::local_tune::LOADED_KEY_PREFIX, rest),
+        None => ("", key),
+    };
+    let parts: Vec<&str> = rest.splitn(5, '|').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let known = [
+        Backend::Cuda,
+        Backend::Rocm,
+        Backend::Metal,
+        Backend::Vulkan,
+        Backend::Sycl,
+        Backend::Cpu,
+    ];
+    if !known.iter().any(|b| b.label() == parts[2]) {
+        return None;
+    }
+    let device = if backend == Backend::Cpu {
+        "cpu".to_string()
+    } else if parts[1] == "cpu" {
+        profile().map_or_else(|| parts[1].to_string(), |p| device_label(&p, backend))
+    } else {
+        parts[1].to_string()
+    };
+    let mut out = format!(
+        "{prefix}{}|{device}|{}|{}",
+        parts[0],
+        backend.label(),
+        parts[3]
+    );
+    if let Some(mode) = parts.get(4) {
+        out.push('|');
+        out.push_str(mode);
+    }
+    Some(out)
+}
+
+/// Whether a tuning key names `backend` on a GPU.
+pub(crate) fn key_is_gpu_backend(key: &str, backend: Backend) -> bool {
+    let rest = key
+        .strip_prefix(super::local_tune::LOADED_KEY_PREFIX)
+        .unwrap_or(key);
+    let parts: Vec<&str> = rest.splitn(5, '|').collect();
+    parts.len() >= 4 && backend != Backend::Cpu && parts[2] == backend.label()
+}
+
 pub fn load_tuned(dir: &Path) -> BTreeMap<String, Tuned> {
-    std::fs::read_to_string(dir.join(AUTOTUNE_FILE))
+    let all: BTreeMap<String, Tuned> = std::fs::read_to_string(dir.join(AUTOTUNE_FILE))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Older builds saved a CPU fallback under the GPU key it started from.
+    let mut out = BTreeMap::new();
+    let mut moved = Vec::new();
+    for (key, t) in all {
+        let gpu = [
+            Backend::Cuda,
+            Backend::Rocm,
+            Backend::Metal,
+            Backend::Vulkan,
+            Backend::Sycl,
+        ]
+        .into_iter()
+        .any(|b| key_is_gpu_backend(&key, b));
+        match key_for_backend(&key, Backend::Cpu).filter(|_| t.cpu_only && gpu) {
+            Some(cpu) => moved.push((cpu, t)),
+            None => {
+                out.insert(key, t);
+            }
+        }
+    }
+    for (key, t) in moved {
+        out.entry(key).or_insert(t);
+    }
+    out
+}
+
+/// The engine planned on `planned` but loaded the model on the CPU: move the
+/// records saved under `planned` to the CPU. `whole_backend` is true when the
+/// backend library itself didn't load, so every model ran on the CPU.
+pub(crate) fn relabel_cpu_tuning(dir: &Path, key: &str, planned: Backend, whole_backend: bool) {
+    if planned == Backend::Cpu {
+        return;
+    }
+    let model = key.split('|').next().unwrap_or(key);
+    let matches = |k: &str| {
+        let rest = k
+            .strip_prefix(super::local_tune::LOADED_KEY_PREFIX)
+            .unwrap_or(k);
+        key_is_gpu_backend(k, planned) && (whole_backend || rest.split('|').next() == Some(model))
+    };
+    let all = load_tuned(dir);
+    let mut out = BTreeMap::new();
+    let mut moved = Vec::new();
+    for (k, mut t) in all {
+        if matches(&k)
+            && let Some(cpu) = key_for_backend(&k, Backend::Cpu)
+        {
+            t.cpu_only = true;
+            t.ngl = 0;
+            t.n_cpu_moe = None;
+            moved.push((cpu, t));
+        } else {
+            out.insert(k, t);
+        }
+    }
+    if !moved.is_empty() {
+        for (k, t) in moved {
+            out.entry(k).or_insert(t);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&out) {
+            let _ = std::fs::write(dir.join(AUTOTUNE_FILE), json);
+        }
+    }
+    super::local_tune::relabel_cpu(dir, &matches);
 }
 
 pub fn save_tuned(dir: &Path, key: &str, t: &Tuned) -> Result<(), String> {
@@ -1696,7 +1811,7 @@ pub fn note_started(l: &LaunchArgs) {
     }
 }
 
-/// Never score a launch on a different backend, or under an arm whose
+/// The tuning tag under the backend that loaded. Never score an arm whose
 /// flags no longer match after planning/recovery.
 pub(crate) fn observed_tune_tag(
     l: &LaunchArgs,
@@ -1709,12 +1824,18 @@ pub(crate) fn observed_tune_tag(
     } else {
         l.backend
     };
-    (backend == expected
-        && tag.routed == routed
+    if !(tag.routed == routed
         && tag.arm.slots == l.run.seqs()
         && tag.arm.draft == l.draft.is_some()
         && tag.arm.ubatch == l.run.ubatch.unwrap_or(super::local_tune::UBATCH_DEFAULT))
-    .then(|| tag.clone())
+    {
+        return None;
+    }
+    let mut tag = tag.clone();
+    if backend != expected {
+        tag.key = key_for_backend(&tag.key, backend)?;
+    }
+    Some(tag)
 }
 
 pub(crate) fn note_started_loaded(l: &LaunchArgs, backend: Backend) {
@@ -1769,6 +1890,63 @@ pub fn note_slow_gpu(model: &Path, decode_tok_s: f64) -> Option<String> {
     let p = profile()?;
     note_backend_failed(&p, backend, &why);
     Some(why)
+}
+
+/// The Vulkan device to select when another GPU backend failed, so the
+/// engine doesn't pick the failed backend again.
+pub(crate) fn vulkan_device(binary: &Path) -> String {
+    let devices = super::local_flags::list_devices_text(binary);
+    let gpus = profile().map(|p| p.gpus).unwrap_or_default();
+    if let Some(d) = super::local_flags::vulkan_dgpu_device(&gpus, &devices) {
+        return d;
+    }
+    let parsed = super::local_flags::parse_vulkan_devices(&devices);
+    let hardware: Vec<_> = parsed
+        .iter()
+        .filter(|(_, desc)| {
+            let d = desc.to_ascii_lowercase();
+            !(d.contains("llvmpipe") || d.contains("lavapipe") || d.contains("swiftshader"))
+        })
+        .collect();
+    hardware
+        .iter()
+        .find(|(_, desc)| gpus.iter().any(|g| !g.integrated && desc.contains(&g.name)))
+        .or_else(|| hardware.first())
+        .map(|(id, _)| id.clone())
+        .unwrap_or_else(|| "Vulkan0".to_string())
+}
+
+/// Whether `binary` carries a Vulkan backend that hasn't failed recently.
+pub(crate) fn vulkan_available(binary: &Path) -> bool {
+    let files = engine_files(binary);
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    if !local_profile::engine_backends(&files).contains(&Backend::Vulkan) {
+        return false;
+    }
+    match (profile(), tune_dir()) {
+        (Some(p), Some(dir)) => {
+            let build = dir
+                .parent()
+                .and_then(nyx_core::runtime_download::installed_build);
+            !super::local_backend::failed(
+                &dir,
+                &super::local_backend::key(&p, build, Backend::Vulkan),
+                nyx_core::now_ms(),
+            )
+        }
+        _ => true,
+    }
+}
+
+/// `prev` on Vulkan, pinned to a Vulkan device.
+pub(crate) fn on_vulkan(prev: &LaunchArgs, binary: &Path) -> LaunchArgs {
+    let mut next = prev.clone();
+    next.backend = Backend::Vulkan;
+    next.rocm_table = false;
+    next.tensor_split = None;
+    next.device = Some(vulkan_device(binary));
+    next.run.tune = None;
+    next
 }
 
 /// Remember that `backend` failed on this machine and engine, so the next
@@ -1903,6 +2081,14 @@ fn planned_as(
         if args.backend == Backend::Vulkan && !args.cpu_only {
             let devices = super::local_flags::list_devices_text(binary);
             args.device = super::local_flags::vulkan_dgpu_device(&p.gpus, &devices);
+            let files = engine_files(binary);
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let other_gpu = local_profile::engine_backends(&files)
+                .into_iter()
+                .any(|b| !matches!(b, Backend::Cpu | Backend::Vulkan));
+            if args.device.is_none() && other_gpu {
+                args.device = Some(vulkan_device(binary));
+            }
         }
         // The drafter's room check counts the projector too.
         args.projector = projector.cloned().map(Box::new);

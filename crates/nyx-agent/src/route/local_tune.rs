@@ -53,7 +53,7 @@ pub const HEADROOM_TARGET_MB: u64 = 512;
 /// Replies shorter than this say little about decode speed.
 pub const MIN_REPLY_TOKENS: u64 = 32;
 pub const TUNE_FILE: &str = "local_tune.json";
-const LOADED_KEY_PREFIX: &str = "workload-launch-v4|";
+pub(crate) const LOADED_KEY_PREFIX: &str = "workload-launch-v4|";
 
 /// Legacy keys describe the requested backend, so cannot be safely relabeled.
 pub(crate) fn performance_key(key: &str, mode: &str) -> String {
@@ -365,6 +365,33 @@ fn try_load(dir: &Path) -> Result<BTreeMap<String, Record>, String> {
     // ambiguous comparisons rather than transferring their scores.
     all.retain(|key, _| key.starts_with(LOADED_KEY_PREFIX));
     Ok(all)
+}
+
+/// Move performance records that were measured on the CPU under a GPU key.
+pub(crate) fn relabel_cpu(dir: &Path, matches: &dyn Fn(&str) -> bool) {
+    let _lock = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(all) = try_load(dir) else {
+        return;
+    };
+    let mut out = BTreeMap::new();
+    let mut moved = Vec::new();
+    for (key, record) in all {
+        match super::local_autoconfig::key_for_backend(&key, nyx_core::local_profile::Backend::Cpu)
+            .filter(|_| matches(&key))
+        {
+            Some(cpu) => moved.push((cpu, record)),
+            None => {
+                out.insert(key, record);
+            }
+        }
+    }
+    if moved.is_empty() {
+        return;
+    }
+    for (key, record) in moved {
+        out.entry(key).or_insert(record);
+    }
+    let _ = save(dir, &out);
 }
 
 fn save(dir: &Path, all: &BTreeMap<String, Record>) -> Result<(), String> {
