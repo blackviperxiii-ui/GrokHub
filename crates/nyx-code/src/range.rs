@@ -68,6 +68,9 @@ const PATCH_ARGS: &[&str] = &["-U3", "--src-prefix=a/", "--dst-prefix=b/"];
 /// Writes a file with the line endings it has in git.
 const KEEP_LF: &[&str] = &["-c", "core.autocrlf=input"];
 
+/// How a tree marks a repository inside this one.
+const REPO_MODE: &str = "160000";
+
 /// Most paths one git command is given.
 const PATHS_AT_ONCE: usize = 100;
 
@@ -203,9 +206,9 @@ impl Mark {
     /// `rel`, a file the tree doesn't have, may have been there all the same.
     fn may_predate(&self, rel: &str) -> bool {
         self.ignored.as_ref().is_none_or(|paths| {
-            paths
-                .iter()
-                .any(|p| p == rel || (p.ends_with('/') && rel.starts_with(p.as_str())))
+            paths.iter().any(|p| {
+                p.trim_end_matches('/') == rel || (p.ends_with('/') && rel.starts_with(p.as_str()))
+            })
         })
     }
 }
@@ -256,9 +259,15 @@ fn only_copies(
     mark: &Mark,
     changed: &[Changed],
 ) -> Result<BTreeSet<String>, String> {
+    // An ignored file that is gone may live on in any new file, edited since.
+    let gone = mark.ignored.iter().flatten().any(|p| {
+        top.join(p.trim_end_matches('/'))
+            .symlink_metadata()
+            .is_err()
+    });
     let mut only: BTreeSet<String> = changed
         .iter()
-        .filter(|f| f.status == "added" && mark.may_predate(&f.path))
+        .filter(|f| f.status == "added" && (gone || mark.may_predate(&f.path)))
         .map(|f| f.path.clone())
         .collect();
     let moved: Vec<&Changed> = changed
@@ -304,30 +313,33 @@ fn key(dir: &Path) -> String {
 }
 
 /// Mark the start of an agent turn in `dir`: the tree the "Last turn" range
-/// compares with until the next turn starts. When it can't be taken, the last
-/// turn's mark goes too, or Undo would reach back past this turn.
+/// compares with until the next turn starts. The last turn's mark goes first:
+/// when this one can't be taken or saved, Undo must not reach back past it.
 pub fn mark_turn(config_dir: &Path, dir: &Path) -> Result<(), String> {
+    drop_mark(config_dir, dir)?;
     let at = Some(nyx_core::now_ms());
-    let taken = working_tree(dir).and_then(|tree| Ok((entries(dir, &tree)?, tree)));
-    let (entries, tree) = match taken {
-        Ok(taken) => taken,
-        Err(e) => {
-            let mut marks = read_marks_checked(config_dir)?;
-            if marks.remove(&key(dir)).is_some() {
-                write_marks(config_dir, &marks)?;
-            }
-            return Err(e);
-        }
-    };
+    let tree = working_tree(dir)?;
+    let entries = entries(dir, &tree)?;
     let repos = entries
         .into_iter()
-        .filter(|(mode, _, _)| mode == "160000")
+        .filter(|(mode, _, _)| mode == REPO_MODE)
         .map(|(_, _, path)| format!("{path}/"));
     let ignored = ignored_now(dir).map(|mut paths| {
         paths.extend(repos);
         paths
     });
     save_mark(config_dir, dir, Mark { tree, ignored, at })
+}
+
+fn drop_mark(config_dir: &Path, dir: &Path) -> Result<(), String> {
+    let mut marks = read_marks_checked(config_dir)?;
+    if marks.remove(&key(dir)).is_none() {
+        return Ok(());
+    }
+    // A full disk can still delete. That costs the other projects their marks,
+    // so they have nothing to undo until their next turn.
+    write_marks(config_dir, &marks)
+        .or_else(|_| std::fs::remove_file(marks_path(config_dir)).map_err(|e| e.to_string()))
 }
 
 fn save_mark(config_dir: &Path, dir: &Path, mark: Mark) -> Result<(), String> {
@@ -552,27 +564,35 @@ fn line_endings(path: &Path) -> &'static [&'static str] {
 
 /// `git restore` for the working files alone. `submodule.recurse` would reset
 /// a repository inside this one, uncommitted edits included.
-fn restore(mark: &Mark) -> [&str; 7] {
+fn restore(tree: &str) -> [&str; 7] {
     [
         "-c",
         "submodule.recurse=false",
         "restore",
         "--source",
-        &mark.tree,
+        tree,
         "--worktree",
         "--",
     ]
 }
 
-/// Remove `path` when it is a folder with no files anywhere in it.
-fn remove_empty(path: &Path) {
-    if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return;
-    }
+/// `path` is a folder with nothing but folders in it, at any depth, and none
+/// of them is a repository's.
+fn only_folders(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && path.file_name().is_none_or(|name| name != ".git")
+        && std::fs::read_dir(path).is_ok_and(|entries| {
+            entries
+                .into_iter()
+                .all(|entry| entry.is_ok_and(|e| only_folders(&e.path())))
+        })
+}
+
+/// Remove a folder that has [`only_folders`] in it, one empty folder at a time.
+fn remove_folders(path: &Path) {
     for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
-        remove_empty(&entry.path());
+        remove_folders(&entry.path());
     }
-    // Refuses a folder that still has something in it.
     let _ = std::fs::remove_dir(path);
 }
 
@@ -608,7 +628,7 @@ pub fn undo(config_dir: &Path, dir: &Path, rel: &str) -> Result<(), String> {
             Err(_) => Err(UNDO_FAILED.into()),
         };
     }
-    let args = [line_endings(&path), &restore(&mark), &[&spec]].concat();
+    let args = [line_endings(&path), &restore(&mark.tree), &[&spec]].concat();
     match git_env(dir, &args, &[])? {
         (0, _) => Ok(()),
         _ => Err(UNDO_FAILED.into()),
@@ -780,13 +800,23 @@ pub fn undo_all(config_dir: &Path, dir: &Path) -> Result<Vec<String>, String> {
     let top = top(dir)?;
     let only = only_copies(dir, &top, &mark, &files)?;
     files.retain(|f| !only.contains(&f.path));
+    let before = working_tree(dir)?;
+    let ids = |tree: &str| -> Result<BTreeMap<String, (String, String)>, String> {
+        let entries = entries(dir, tree)?.into_iter();
+        Ok(entries.map(|(mode, id, path)| (path, (mode, id))).collect())
+    };
+    let (at_mark, now) = (ids(&mark.tree)?, ids(&before)?);
     let (added, back): (Vec<&Changed>, Vec<&Changed>) =
         files.iter().partition(|f| f.status == "added");
     // New files go first: one may stand where a folder of the turn's start
     // was, or the other way round.
+    let mut removed = Vec::new();
     for f in added {
         if let Ok(path) = one_file(&f.path).and_then(|rel| file_on_disk(&top, rel)) {
-            let _ = std::fs::remove_file(path);
+            let endings = line_endings(&path);
+            if std::fs::remove_file(path).is_ok() {
+                removed.push((&f.path, endings));
+            }
         }
     }
     let (lf, other): (Vec<&Changed>, Vec<&Changed>) = back
@@ -794,21 +824,49 @@ pub fn undo_all(config_dir: &Path, dir: &Path) -> Result<Vec<String>, String> {
         // A name that isn't UTF-8 can't be handed back to git, which would
         // then restore none of the files named with it.
         .filter(|f| !f.path.contains(char::REPLACEMENT_CHARACTER))
+        // git has only the commit of a repository inside this one, so nothing
+        // here can put its files back.
+        .filter(|f| {
+            at_mark
+                .get(&f.path)
+                .is_some_and(|(mode, _)| mode != REPO_MODE)
+        })
         // A folder that still holds a file is not the turn's to remove.
         .filter(|f| {
-            remove_empty(&top.join(&f.path));
+            let path = top.join(&f.path);
+            if only_folders(&path) {
+                remove_folders(&path);
+            }
             file_on_disk(&top, &f.path).is_ok()
         })
         .partition(|f| !line_endings(&top.join(&f.path)).is_empty());
     for (options, group) in [(KEEP_LF, lf), (&[][..], other)] {
         for some in group.chunks(PATHS_AT_ONCE) {
             let specs: Vec<String> = some.iter().map(|f| top_spec(&f.path)).collect();
-            let mut args = [options, &restore(&mark)].concat();
+            let mut args = [options, &restore(&mark.tree)].concat();
             args.extend(specs.iter().map(String::as_str));
             git_env(dir, &args, &[])?;
         }
     }
-    let left = changed_since(dir, &mark.tree)?;
+    let mut left = changed_since(dir, &mark.tree)?;
+    // A file whose old name could not be put back returns to its new one.
+    let lost: BTreeSet<&String> = left
+        .iter()
+        .filter_map(|f| at_mark.get(&f.path).map(|(_, id)| id))
+        .collect();
+    let again: Vec<_> = removed
+        .into_iter()
+        .filter(|(path, _)| now.get(*path).is_some_and(|(_, id)| lost.contains(id)))
+        .filter(|(path, _)| file_on_disk(&top, path).is_ok())
+        .collect();
+    if !again.is_empty() {
+        for (path, endings) in again {
+            let spec = top_spec(path);
+            let args = [endings, &restore(&before), &[&spec]].concat();
+            git_env(dir, &args, &[])?;
+        }
+        left = changed_since(dir, &mark.tree)?;
+    }
     Ok(left.into_iter().map(|f| f.path).collect())
 }
 

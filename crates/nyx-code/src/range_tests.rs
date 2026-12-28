@@ -716,11 +716,11 @@ fn an_ignored_file_the_turn_moved_is_never_deleted_or_written_over() {
     let config = root.join("cfg");
     std::fs::write(dir.join(".gitignore"), "skip.log\ndata/\n").unwrap();
     std::fs::create_dir(dir.join("data")).unwrap();
-    write_old(&dir.join("skip.log"), "only copy\n");
+    write_old(&dir.join("data/only"), "only copy\n");
     write_old(&dir.join("data/one"), "one of many\n");
     write_old(&dir.join("data/two"), "stays\n");
     mark_turn(&config, &dir).unwrap();
-    std::fs::rename(dir.join("skip.log"), dir.join("shown.txt")).unwrap();
+    std::fs::rename(dir.join("data/only"), dir.join("shown.txt")).unwrap();
     std::fs::rename(dir.join("data/one"), dir.join("a.txt")).unwrap();
     std::fs::write(dir.join("new.txt"), "n\n").unwrap();
 
@@ -833,5 +833,74 @@ fn a_turn_that_cannot_be_marked_leaves_no_older_mark_to_undo_to() {
     std::fs::remove_dir_all(&bare).unwrap();
     assert_eq!(undo_all(&config, &dir), Err(NO_TURN.into()));
     assert_eq!(read(&dir.join("d.txt")), "d1\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn undo_all_never_reaches_into_a_repository_inside_this_one() {
+    let Some((root, dir)) = fixture("packed") else {
+        return;
+    };
+    let config = root.join("cfg");
+    let (vendor, gone) = (dir.join("vendor"), dir.join("gone"));
+    repo_inside(&vendor, "a.txt");
+    repo_inside(&gone, "a.txt");
+    std::fs::create_dir_all(vendor.join("logs/empty")).unwrap();
+    mark_turn(&config, &dir).unwrap();
+    std::fs::write(vendor.join("a.txt"), "two\n").unwrap();
+    let commit = [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-qam",
+        "two",
+    ];
+    // Packed refs leave only empty folders under `.git/refs`.
+    for args in [&commit[..], &["pack-refs", "--all", "--prune"]] {
+        assert_eq!(git_env(&vendor, args, &[]).unwrap().0, 0);
+    }
+    std::fs::remove_dir_all(&gone).unwrap();
+    std::fs::write(dir.join("c.txt"), "c3\n").unwrap();
+
+    assert_eq!(undo_all(&config, &dir).unwrap(), ["gone", "vendor"]);
+    let git_dir = git_env(&vendor, &["rev-parse", "--git-dir"], &[]).unwrap();
+    assert_eq!((git_dir.0, git_dir.1.trim()), (0, ".git"));
+    assert!(vendor.join("logs/empty").is_dir());
+    assert_eq!(read(&dir.join("c.txt")), "c2\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn new_files_stay_when_an_ignored_file_is_gone_since_one_may_hold_it() {
+    let Some((root, dir)) = fixture("copied") else {
+        return;
+    };
+    let config = root.join("cfg");
+    mark_turn(&config, &dir).unwrap();
+    std::fs::rename(dir.join("skip.log"), dir.join("moved.txt")).unwrap();
+    std::fs::write(dir.join("moved.txt"), "ignored\nand more\n").unwrap();
+    std::fs::write(dir.join("c.txt"), "c3\n").unwrap();
+    assert_eq!(undo(&config, &dir, "moved.txt"), Err(MAY_PREDATE.into()));
+    assert_eq!(undo_all(&config, &dir).unwrap(), ["moved.txt"]);
+    assert_eq!(read(&dir.join("moved.txt")), "ignored\nand more\n");
+    assert_eq!(read(&dir.join("c.txt")), "c2\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_renamed_file_stays_when_its_old_name_cannot_be_put_back() {
+    let Some((root, dir)) = fixture("blocked") else {
+        return;
+    };
+    let config = root.join("cfg");
+    mark_turn(&config, &dir).unwrap();
+    std::fs::rename(dir.join("b.txt"), dir.join("t")).unwrap();
+    std::fs::create_dir(dir.join("b.txt")).unwrap();
+    std::fs::rename(dir.join("t"), dir.join("b.txt/main")).unwrap();
+    std::fs::write(dir.join("b.txt/skip.log"), "ignored\n").unwrap();
+    assert_eq!(undo_all(&config, &dir).unwrap(), ["b.txt", "b.txt/main"]);
+    assert_eq!(read(&dir.join("b.txt/main")), "b2\n");
     let _ = std::fs::remove_dir_all(root);
 }
