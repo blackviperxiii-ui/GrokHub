@@ -37,9 +37,10 @@ pub enum HomeAxes {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Control {
-    Pause,
-    Resume,
-    Cancel,
+    // Empty struct variants reject unknown fields; unit variants would ignore them.
+    Pause {},
+    Resume {},
+    Cancel {},
     Temps {
         nozzle: Option<f32>,
         bed: Option<f32>,
@@ -59,9 +60,9 @@ pub enum Control {
 impl From<Control> for Action {
     fn from(control: Control) -> Self {
         match control {
-            Control::Pause => Self::Pause,
-            Control::Resume => Self::Resume,
-            Control::Cancel => Self::Cancel,
+            Control::Pause {} => Self::Pause,
+            Control::Resume {} => Self::Resume,
+            Control::Cancel {} => Self::Cancel,
             Control::Temps {
                 nozzle,
                 bed,
