@@ -58,7 +58,9 @@ export function CardChat({
   const chat = own ?? started;
   const [prevChat, setPrevChat] = useState(chat);
   const [lines, setLines] = useState<TranscriptLine[]>([]);
-  const [live, setLive] = useState("");
+  const [reply, setReply] = useState(EMPTY_REPLY);
+  /** When this page sent the running message, for the thinking timer. */
+  const sentAt = useRef<number | undefined>(undefined);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [localDraft, setLocalDraft] = useState("");
@@ -74,7 +76,7 @@ export function CardChat({
     setPrevChat(chat);
     if (prevChat !== null) {
       setLines([]);
-      setLive("");
+      setReply(EMPTY_REPLY);
       setSaid(null);
     }
   }
@@ -103,8 +105,9 @@ export function CardChat({
     let fold = EMPTY_REPLY;
     void onChatEvent(({ conversationId, event }) => {
       if (gone || conversationId !== chat) return;
+      if (fold === EMPTY_REPLY) fold = { ...EMPTY_REPLY, startedAt: sentAt.current };
       fold = foldReply(fold, event);
-      setLive(fold.text);
+      setReply(fold);
       if (event.kind === "done" || event.kind === "error") setReload((n) => n + 1);
     }).then((off) => {
       if (gone) off();
@@ -128,12 +131,14 @@ export function CardChat({
       onPage(nextSaid.page);
       if (draftRef.current === savedDraft) setDraft("");
       setSaid(text || "Work on it");
+      sentAt.current = Date.now();
       await sendChat(nextSaid.conversationId, nextSaid.message);
     } catch (err) {
       if (draftRef.current === "" || draftRef.current === savedDraft) setDraft(savedDraft);
       onError(err);
     } finally {
       sendingRef.current = false;
+      sentAt.current = undefined;
       setSending(false);
       setSaid(null);
       setReload((n) => n + 1);
@@ -156,7 +161,7 @@ export function CardChat({
       placeholder={chatHint(Boolean(chat), done)}
       lines={lines}
       said={said}
-      live={live}
+      reply={reply}
       running={running}
       draft={draft}
       onDraft={setDraft}

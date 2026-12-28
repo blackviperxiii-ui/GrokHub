@@ -197,6 +197,14 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     targetText: "Activity",
   },
   {
+    id: "behavior-thinking-open",
+    section: "behavior",
+    label: "Keep thinking open",
+    help: "Leave finished thinking open instead of folding it when the answer starts.",
+    keywords: ["thinking", "thoughts", "expand", "collapse"],
+    targetText: "Keep thinking open",
+  },
+  {
     id: "behavior-dock-panels",
     section: "behavior",
     label: "Dockable panels",

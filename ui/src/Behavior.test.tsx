@@ -225,7 +225,7 @@ describe("Behavior", () => {
     expect(screen.getByRole("heading", { name: "Housekeeping (automatic)" })).toBeVisible();
     expect(screen.queryByRole("region", { name: "Action backups" })).toBeNull();
 
-    expect(screen.getAllByRole("switch")).toHaveLength(4);
+    expect(screen.getAllByRole("switch")).toHaveLength(5);
     expect(screen.getAllByRole("combobox")).toHaveLength(2);
     expect(screen.getByRole("combobox", { name: "Activity log" })).toHaveValue("all");
     expect(screen.getByLabelText("Quiet hours start")).toBeVisible();

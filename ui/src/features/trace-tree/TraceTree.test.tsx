@@ -1,0 +1,131 @@
+import { act, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { formatToolDetail, previewToolDetail, TOOL_DETAIL_CHAR_CAP } from "./toolDetail";
+import type { TraceItem } from "./trace";
+import { ToolNode, TraceTree } from "./TraceTree";
+
+afterEach(() => vi.useRealTimers());
+
+const tree = (items: TraceItem[], over: Partial<Parameters<typeof TraceTree>[0]> = {}) => (
+  <TraceTree items={items} fold="minimized" live={false} active={false} onFold={() => {}} {...over} />
+);
+
+describe("TraceTree", () => {
+  it("lists thoughts and tools in the order they came", () => {
+    render(
+      tree(
+        [
+          { kind: "thought", text: "Look first." },
+          { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "ok", args: '{"path":"a.rs"}' },
+          { kind: "thought", text: "Now fix it." },
+        ],
+        { fold: "expanded" },
+      ),
+    );
+    expect(screen.getAllByRole("listitem").map((el) => el.textContent)).toEqual([
+      "Look first.",
+      "read_filea.rsDone",
+      "Now fix it.",
+    ]);
+  });
+
+  it("ticks while live and shows a one-line preview", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    render(tree([{ kind: "thought", text: "Weigh it up.", startedAt: 4_000, endedAt: 9_000 }], { live: true, active: true }));
+    expect(screen.getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("6s")).toBeInTheDocument();
+    expect(screen.getByText("Weigh it up.")).toHaveClass("trace-preview");
+    act(() => vi.advanceTimersByTime(2_000));
+    expect(screen.getByText("8s")).toBeInTheDocument();
+  });
+
+  it("draws nothing for a finished thought with no words and no time", () => {
+    const { container } = render(tree([{ kind: "thought", text: "" }]));
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("words the provider kept back show a timer with nothing to open", () => {
+    render(tree([{ kind: "thought", text: "", startedAt: 0, endedAt: 12_000 }]));
+    expect(screen.getByText("Thought for 12s")).toBeVisible();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("labels a summary and hidden thinking, and leaves a local model's words plain", () => {
+    render(
+      tree(
+        [
+          { kind: "thought", text: "Short version.", source: "summary" },
+          { kind: "thought", text: "", source: "redacted" },
+          { kind: "thought", text: "Every word.", source: "raw" },
+        ],
+        { fold: "expanded" },
+      ),
+    );
+    expect(screen.getAllByRole("listitem").map((el) => el.textContent)).toEqual([
+      "Summary of thinkingShort version.",
+      "Some thinking was hidden",
+      "Every word.",
+    ]);
+  });
+
+  it("flags a failed step on the folded line", () => {
+    render(tree([{ kind: "tool", id: "t1", title: "bash", status: "failed", detail: "exit 1" }]));
+    expect(screen.getByText("Failed")).toBeVisible();
+  });
+});
+
+describe("ToolNode", () => {
+  it("a call with no result reads Running in its turn and Stopped after it", () => {
+    const tool = { kind: "tool", id: "t1", title: "bash", status: "in_progress", detail: '{"command":"ls"}' } as const;
+    const view = render(<ToolNode tool={tool} active />);
+    expect(screen.getByText("Running")).toBeVisible();
+    expect(screen.getByText("ls")).toBeVisible();
+    view.rerender(<ToolNode tool={tool} />);
+    expect(screen.getByText("Stopped")).toBeVisible();
+  });
+
+  it("truncates long tool output with Show more and pretty-prints JSON in preview and expanded views", async () => {
+    const longBody = `${"x".repeat(TOOL_DETAIL_CHAR_CAP + 40)}TAIL_MARKER_END`;
+    const { unmount } = render(
+      <ToolNode tool={{ kind: "tool", id: "t1", title: "read_file", status: "completed", detail: longBody }} />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: /read_file/ }));
+    const pre1 = document.querySelector(".card-detail") as HTMLElement;
+    expect(pre1.textContent).not.toContain("TAIL_MARKER_END");
+    expect(pre1.textContent?.endsWith("…")).toBe(true);
+    const showMore1 = screen.getByRole("button", { name: "Show more" });
+    expect(showMore1).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(showMore1);
+    expect(pre1.textContent).toBe(longBody);
+    expect(screen.getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
+    unmount();
+
+    const minifiedJson = JSON.stringify({
+      alpha: 1,
+      beta: "two",
+      gamma: true,
+      delta: [10, 20],
+      epsilon: "five",
+      zeta: "six",
+      eta: "seven",
+      theta: "eight",
+      iota: "nine",
+      kappa: "ten",
+    });
+    const prettyJson = formatToolDetail(minifiedJson);
+    expect(prettyJson).toContain('\n  "alpha": 1,');
+    expect(previewToolDetail(prettyJson).truncated).toBe(true);
+
+    render(<ToolNode tool={{ kind: "tool", id: "t1", title: "fetch_json", status: "completed", detail: minifiedJson }} />);
+    await userEvent.click(screen.getByRole("button", { name: /fetch_json/ }));
+    const pre2 = document.querySelector(".card-detail") as HTMLElement;
+    // Preview is pretty-printed (indented keys and newlines), not minified.
+    expect(pre2.textContent).toContain('\n  "alpha": 1,');
+    expect(pre2.textContent).not.toContain('"kappa"');
+    await userEvent.click(screen.getByRole("button", { name: "Show more" }));
+    expect(pre2.textContent).toBe(prettyJson);
+    expect(pre2.textContent).toContain('\n  "kappa": "ten"');
+  });
+});

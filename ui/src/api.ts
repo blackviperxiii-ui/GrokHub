@@ -190,18 +190,23 @@ export interface TodoWire {
   verification?: { checks?: string[]; verdict: string };
 }
 
+/** What a thought holds: a cloud model's summary, a local model's own words,
+ * or nothing, because the provider hid them. */
+export type ThoughtSource = "summary" | "raw" | "redacted";
+
 export type ChatEvent =
   | { kind: "text"; text: string }
   /** The current attempt's text is dropped. The streaming bubble keeps only
    * text from before that attempt. */
   | { kind: "draftDropped" }
   /** The model's thinking as it streams; never part of the reply. */
-  | { kind: "thought"; text: string }
+  | { kind: "thought"; text: string; source?: ThoughtSource }
   | {
       kind: "tool";
       id: string;
       title: string;
       status: string;
+      /** The call's arguments while it runs, then its output. */
       detail: string;
       /** The picture file a finished image_generate or image_edit made; read it with `chatPicture`. */
       picture?: string;
@@ -1065,6 +1070,8 @@ export interface TranscriptLine {
   text: string;
   /** What each tool of a "tools" line did, in order. */
   steps?: ToolStep[];
+  /** On a "thought" line. */
+  source?: ThoughtSource;
   unverified?: string[];
   id?: string;
   replyTo?: ReplyRef;

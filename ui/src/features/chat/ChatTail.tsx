@@ -1,5 +1,19 @@
-import { useEffect, useRef, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { TranscriptLine } from "../../api";
+import { hiddenRows } from "../activity-density/density";
+import { useActivityDensity, useLocalShowThinking, useStayOpen } from "../trace-tree/prefs";
+import { groupTraceRows, savedTraceItems, traceLabel, traceNodes, type Fold, type TraceItem } from "../trace-tree/trace";
+import { TraceTree } from "../trace-tree/TraceTree";
+import type { ReplyFold } from "./replyFold";
+
+/** What a tree holds and the answer under it. A finished tree keeps the fold
+ * it had while it streamed, though the saved lines around it move. */
+function treeKey(items: readonly TraceItem[], answer: string): string {
+  const steps = traceNodes(items).map((node) => (node.kind === "tool" ? node.tool.title : node.text.trim()));
+  return [...steps, answer.trim()].join("\n");
+}
+
+const LIVE = "live";
 
 /**
  * The end of a chat inside another page: its newest lines, the reply as it
@@ -12,7 +26,7 @@ export function ChatTail({
   placeholder,
   lines,
   said,
-  live,
+  reply,
   running,
   waiting = false,
   draft,
@@ -31,7 +45,8 @@ export function ChatTail({
   lines: TranscriptLine[];
   /** What you just said, until the saved chat has it. */
   said: string | null;
-  live: string;
+  /** The reply as it streams. */
+  reply: ReplyFold;
   running: boolean;
   /** The turn waits for an answer, so it isn't working. */
   waiting?: boolean;
@@ -47,11 +62,46 @@ export function ChatTail({
   /** Cards that go between the lines and the box. */
   children?: ReactNode;
 }) {
+  const live = reply.text;
   const list = useRef<HTMLOListElement>(null);
+  const density = useActivityDensity();
+  const showThinking = useLocalShowThinking() ?? true;
+  const stayOpen = useStayOpen();
+  const [folds, setFolds] = useState<Record<string, Fold | undefined>>({});
+  const [seen, setSeen] = useState(reply);
+  if (reply !== seen) {
+    setSeen(reply);
+    if (seen.trace.length > 0 && reply.trace.length === 0) {
+      setFolds((now) => ({ ...now, [LIVE]: undefined, [treeKey(visible(seen.trace), seen.text)]: now[LIVE] }));
+    }
+  }
+
+  /** The steps Show thinking and the Activity log setting let through. */
+  function visible(items: readonly TraceItem[]): TraceItem[] {
+    const hidden = hiddenRows(items, density);
+    return items.filter((item, i) => !hidden.has(i) && (item.kind !== "thought" || showThinking));
+  }
+
+  function tree(items: readonly TraceItem[], key: string, streaming: boolean, row: string) {
+    const thinking = streaming && reply.thinking;
+    if (items.length === 0 || (!thinking && traceLabel(items) === null)) return null;
+    return (
+      <li key={row} className="work-chat-line trace-line">
+        <TraceTree
+          items={items}
+          fold={folds[key] ?? (stayOpen && !thinking ? "expanded" : "minimized")}
+          live={thinking}
+          active={streaming}
+          onFold={(fold) => setFolds((now) => ({ ...now, [key]: fold }))}
+        />
+      </li>
+    );
+  }
+  const liveTree = tree(visible(reply.trace), LIVE, true, LIVE);
   const atEnd = useRef(true);
   useEffect(() => {
     if (follow && atEnd.current && list.current) list.current.scrollTop = list.current.scrollHeight;
-  }, [follow, lines, said, live]);
+  }, [follow, lines, said, reply]);
 
   function onKey(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
@@ -63,7 +113,7 @@ export function ChatTail({
 
   return (
     <section className="work-chat" aria-label={label}>
-      {(lines.length > 0 || said || live) && (
+      {(lines.length > 0 || said || live || liveTree) && (
         <ol
           ref={list}
           className="work-chat-lines"
@@ -71,7 +121,13 @@ export function ChatTail({
             atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
           }}
         >
-          {lines.map((line, i) => {
+          {groupTraceRows(lines.map(({ role }) => ({ kind: role === "assistant" || role === "user" ? "line" : role }))).map((row) => {
+            if (row.type === "trace") {
+              const items = visible(lines.slice(row.start, row.end + 1).flatMap(savedTraceItems));
+              return tree(items, treeKey(items, lines[row.end + 1]?.text ?? ""), false, `trace-${row.start}`);
+            }
+            const i = row.index;
+            const line = lines[i];
             const latestAssistant = i === lines.length - 1 && line.role === "assistant" && !live && !running;
             return (
               <li key={i} className={`work-chat-line ${line.role}`}>
@@ -86,6 +142,7 @@ export function ChatTail({
             );
           })}
           {said && <li className="work-chat-line user">{said}</li>}
+          {liveTree}
           {live && (
             <li className="work-chat-line assistant">
               <span role="status" aria-live="polite">
@@ -96,7 +153,7 @@ export function ChatTail({
         </ol>
       )}
       {children}
-      {running && !live && !waiting && (
+      {running && !live && !liveTree && !waiting && (
         <p className="card-status" role="status" aria-live="polite">
           Working…
         </p>
