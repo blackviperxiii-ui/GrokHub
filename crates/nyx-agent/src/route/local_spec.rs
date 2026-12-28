@@ -668,7 +668,7 @@ pub fn reply_stats() -> (Option<f64>, Option<f64>) {
 }
 
 /// The test's own servers are gone; the next launch says what runs.
-fn forget_running() {
+pub(super) fn forget_running() {
     if let Ok(mut r) = running().lock() {
         *r = Running::default();
     }

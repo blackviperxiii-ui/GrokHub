@@ -695,6 +695,7 @@ fn speed(p: &Profile, m: &LocalModel, bench: &BenchCache) -> String {
         Memory::Unified => m.tok_s.unified,
         Memory::System => m.tok_s.cpu,
     };
+    let est = bench.estimate(p, m, est);
     format!("about {est} tok/s")
 }
 

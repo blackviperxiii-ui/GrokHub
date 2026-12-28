@@ -218,6 +218,9 @@ pub struct BenchEntry {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BenchCache {
     entries: BTreeMap<String, BenchEntry>,
+    /// How this device's measured speed compares with the catalog's
+    /// estimates. Never saved with the entries.
+    calibration: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -252,7 +255,10 @@ impl<'de> Deserialize<'de> for BenchCache {
                 _ => None,
             })
             .collect();
-        Ok(BenchCache { entries })
+        Ok(BenchCache {
+            entries,
+            calibration: None,
+        })
     }
 }
 
@@ -362,6 +368,35 @@ impl BenchCache {
         self.entry(model_id)
     }
 
+    /// This cache scaling the catalog's estimates for unmeasured models by
+    /// `factor` (1.0 leaves them as published).
+    pub fn with_calibration(mut self, factor: f64) -> Self {
+        self.calibration = (factor.is_finite() && factor > 0.0).then_some(factor);
+        self
+    }
+
+    /// The factor [`Self::with_calibration`] set, for `m` on `p`. A model
+    /// split between the GPU and RAM keeps the catalog's estimate.
+    pub fn calibration_for(&self, p: &Profile, m: &LocalModel) -> f64 {
+        self.calibration
+            .filter(|_| !is_partial_offload(p, m))
+            .unwrap_or(1.0)
+    }
+
+    /// [`speed_here`], calibrated by this device when `m` is unmeasured.
+    pub fn speed(&self, p: &Profile, m: &LocalModel) -> f64 {
+        self.get(m.id)
+            .unwrap_or_else(|| speed_here(p, m, None) * self.calibration_for(p, m))
+    }
+
+    /// The catalog's estimate for `m` on `p`, calibrated and rounded.
+    pub fn estimate(&self, p: &Profile, m: &LocalModel, est: u32) -> u32 {
+        match self.calibration_for(p, m) {
+            1.0 => est,
+            f => (f64::from(est) * f).round() as u32,
+        }
+    }
+
     pub fn get(&self, model_id: &str) -> Option<f64> {
         self.entry(model_id).map(|e| e.decode_tok_s)
     }
@@ -456,6 +491,7 @@ impl FromIterator<(String, BenchEntry)> for BenchCache {
     fn from_iter<T: IntoIterator<Item = (String, BenchEntry)>>(iter: T) -> Self {
         BenchCache {
             entries: iter.into_iter().collect(),
+            calibration: None,
         }
     }
 }
@@ -496,7 +532,8 @@ pub fn score(p: &Profile, catalog: &'static [LocalModel], bench: &BenchCache) ->
         .iter()
         .filter(|m| m.is_chat())
         .map(|m| {
-            let (bucket, reason) = rate(p, m, bench.entry(m.id));
+            let (bucket, reason) =
+                rate_calibrated(p, m, bench.entry(m.id), bench.calibration_for(p, m));
             let partial_offload = bucket != Bucket::WontFit && is_partial_offload(p, m);
             Pick {
                 model: m,
@@ -507,9 +544,7 @@ pub fn score(p: &Profile, catalog: &'static [LocalModel], bench: &BenchCache) ->
             }
         })
         .collect();
-    let best = recommended_default(&picks, quick_floor(p), |m| {
-        speed_here(p, m, bench.get(m.id))
-    });
+    let best = recommended_default(&picks, quick_floor(p), |m| bench.speed(p, m));
     if let Some(top) = picks.iter_mut().find(|x| Some(x.model.id) == best) {
         top.preselected = true;
     }
@@ -640,7 +675,17 @@ fn best_default(pool: Vec<DefaultCandidate>, floor: f64) -> Option<&'static str>
         .map(|r| r.id)
 }
 
+#[cfg(test)]
 fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, String) {
+    rate_calibrated(p, m, bench, 1.0)
+}
+
+fn rate_calibrated(
+    p: &Profile,
+    m: &LocalModel,
+    bench: Option<&BenchEntry>,
+    calibration: f64,
+) -> (Bucket, String) {
     let wont_fit = |why: String| (Bucket::WontFit, why);
     match p.simd {
         CpuSimd::NoAvx => {
@@ -696,6 +741,11 @@ fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, Str
         Memory::Gpu => (m.min_budget.gpu, m.tok_s.gpu),
         Memory::Unified => (m.min_budget.unified, m.tok_s.unified),
         Memory::System => (m.min_budget.cpu, m.tok_s.cpu),
+    };
+    let est = if calibration == 1.0 {
+        est
+    } else {
+        (f64::from(est) * calibration).round() as u32
     };
     let optional = if m.optional {
         crate::brand::filled(" Optional: {product} never picks it for you.")

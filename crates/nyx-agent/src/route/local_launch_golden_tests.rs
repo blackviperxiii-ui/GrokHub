@@ -555,3 +555,62 @@ fn cpu_command_removes_gpu_environment_and_keeps_other_variables() {
         BTreeMap::from([("LLAMA_API_KEY".to_string(), "test-token".to_string())])
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn profiled_presets_launch_with_their_golden_argv() {
+    use crate::route::local_profiler::{self as profiler, Preset};
+    use std::os::unix::fs::PermissionsExt;
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let root = crate::harness::test_dir("profiled-golden");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let binary = root.join("bin").join("llama-server");
+    std::fs::write(root.join("help.txt"), HELP).unwrap();
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\nd=$(dirname \"$0\")\nif [ \"$1\" = \"--help\" ]; then cat \"$d/../help.txt\"; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("bin").join("libggml-cuda.so"), b"").unwrap();
+    let model = root.join("tiny.gguf");
+    std::fs::write(&model, tiny_gguf()).unwrap();
+    let p = machine(
+        vec![gpu(GpuVendor::Nvidia, "Test GPU", 24_576, Some(23_000))],
+        32 * 1024,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    let dir = root.join("local");
+    set_profile(p, dir);
+    set_overrides(Overrides::default());
+    set_state(GovState::Normal);
+
+    let plan = launch_for(&binary, &model).unwrap().expect("planned");
+    let mut actual = BTreeMap::new();
+    for preset in [
+        Preset::Standard,
+        Preset::LargeBatch,
+        Preset::MediumBatch,
+        Preset::CompactBatch,
+    ] {
+        profiler::pin_for_test(&plan, preset);
+        let (tuned, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+        assert_eq!(tuned.run.tune, None, "{preset:?} was not applied");
+        actual.insert(preset.label().to_string(), profiler::golden_argv(&tuned));
+    }
+    forget_profile();
+    let _ = std::fs::remove_dir_all(root);
+    let actual = serde_json::to_value(actual).unwrap();
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/launch_profiled_presets.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        actual,
+        expected,
+        "profiled launch differs; actual:\n{}",
+        serde_json::to_string_pretty(&actual).unwrap()
+    );
+}

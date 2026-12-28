@@ -791,6 +791,11 @@ impl Sidecar {
         loaded_backend(&log, self.routed)
     }
 
+    /// The launch this server runs with.
+    pub(super) fn launch(&self) -> Option<&LaunchArgs> {
+        self.launch.as_ref()
+    }
+
     /// This server runs several models behind one address.
     pub(super) fn routed(&self) -> bool {
         self.routed
@@ -3549,6 +3554,8 @@ fn load_for(
         let (swap, vision, resolved_home, deferred_busy) = match slot.as_ref() {
             Some(side) if !side.alive() => {
                 note_dead_out_of_memory(side);
+                let why = death_reason(&side.log_text(), side.exit_status());
+                health::log_to(config_dir, "crash", why.as_deref(), None);
                 if let Err(e) = local_gov::may_start(unix_ms()) {
                     if let Some(dead) = slot.take() {
                         retire(dead);

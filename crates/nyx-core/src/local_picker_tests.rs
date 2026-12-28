@@ -1257,3 +1257,32 @@ fn partial_offload_flags_spilling_models_honestly_on_16gb_gpu() {
     assert!(!qwen36.partial_offload);
     assert_eq!(qwen36.bucket, R);
 }
+
+#[test]
+fn a_calibrated_device_scales_unmeasured_estimates_only() {
+    let catalogued =
+        crate::local_setup::model_by_id("gemma-4-26b-a4b-it-abliterated-q4_k").unwrap();
+    let mut m = *catalogued;
+    m.min_llama_build = None;
+    m.tok_s.gpu = 20;
+    m.optional = false;
+    let p = gpu(&[65_536], 65_536);
+    assert!(!is_partial_offload(&p, &m));
+
+    let half = BenchCache::new().with_calibration(0.5);
+    assert_eq!(half.speed(&p, &m), 10.0);
+    assert_eq!(half.estimate(&p, &m, 20), 10);
+    let (bucket, why) = rate_calibrated(&p, &m, None, 0.5);
+    assert_eq!(bucket, K);
+    assert!(why.contains("about 10 tok/s"), "{why}");
+
+    let mut measured = half.clone();
+    measured.insert(m.id.to_string(), 17.0);
+    assert_eq!(measured.speed(&p, &m), 17.0);
+    assert_eq!(
+        BenchCache::new().with_calibration(f64::NAN).speed(&p, &m),
+        20.0
+    );
+    // The saved file holds measurements only.
+    assert_eq!(serde_json::to_string(&half).unwrap(), "{}");
+}

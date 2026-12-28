@@ -128,6 +128,7 @@ pub mod local_engine;
 mod local_governor;
 mod local_metrics;
 mod local_model_checks;
+mod local_profiler;
 mod local_use;
 mod mcp_app_frame;
 #[cfg(test)]
@@ -5967,6 +5968,10 @@ pub fn run() {
             commands::models::check_model_file,
             commands::models::run_local_speed_test,
             commands::models::compare_local_engines,
+            local_profiler::get_local_profiler,
+            local_profiler::run_local_profiler,
+            local_profiler::stop_local_profiler,
+            local_profiler::reset_local_profiler,
             commands::models::set_local_keep_loaded,
             commands::models::set_local_preferred,
             commands::models::apply_memory_fix,
