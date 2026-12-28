@@ -11540,7 +11540,7 @@ fn edit_verify_chat_test_uses_shared_plan_and_clears_live_verification() {
     assert_eq!(
         *commands.lock().unwrap(),
         vec![
-            "cargo clippy -p alpha".to_string(),
+            "cargo clippy -p alpha -- -D warnings".to_string(),
             "cargo test -p alpha".to_string()
         ]
     );
@@ -11966,6 +11966,167 @@ fn edit_verify_lint_failure_produces_one_retry_message() {
     // First attempt: lint only (failed). Second: lint + test.
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     drop(seen);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs a turn that writes each of `writes` to `path` and then says "done",
+/// with `answer` standing in for every check.
+fn checked_turn(
+    dir: &std::path::Path,
+    path: &str,
+    writes: usize,
+    answer: impl Fn(&str) -> ToolOutput + Send + 'static,
+) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>, Vec<String>) {
+    let ran = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ran_ref = ran.clone();
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, cmd| {
+        ran_ref.lock().unwrap().push(cmd.kind.to_string());
+        answer(cmd.kind)
+    });
+    let mut turns = Vec::new();
+    for n in 0..writes {
+        let args = serde_json::json!({ "path": path, "content": format!("// {n}\n") });
+        turns.push(ScriptTurn::calls(
+            vec![call(&format!("w{n}"), "write", &args.to_string())],
+            Usage::default(),
+        ));
+        turns.push(ScriptTurn::text("done"));
+    }
+    let script = Script {
+        turns: Mutex::new(turns),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, events) = once_for(
+        &script,
+        dir,
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        12,
+    );
+    let ran = ran.lock().unwrap().clone();
+    (out, history, events, ran)
+}
+
+#[test]
+fn edit_verify_runs_the_tests_once_lint_is_out_of_attempts() {
+    let dir = workspace("edit-verify-lint-exhausted");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    let (out, history, _, ran) = checked_turn(&dir, "src/lib.rs", 2, |kind| {
+        if kind == "cargo-clippy" {
+            ToolOutput::err("error: unused variable: `a`")
+        } else {
+            ToolOutput::ok("ok")
+        }
+    });
+    assert_eq!(ran, ["cargo-clippy", "cargo-clippy", "cargo"]);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(
+        honesty_final_text(&history),
+        "LINT NOT CLEAN: cargo clippy -- -D warnings still failing after 2 attempts\n\ndone"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn node_project(tag: &str) -> std::path::PathBuf {
+    let dir = workspace(tag);
+    for (path, text) in [
+        (
+            "package.json",
+            r#"{"scripts":{"test":"vitest run"},"devDependencies":{"typescript":"5"}}"#,
+        ),
+        ("tsconfig.json", "{}"),
+        ("playwright.config.ts", ""),
+        ("node_modules/.bin/playwright", ""),
+        ("e2e/smoke.spec.ts", "import '@playwright/test';"),
+    ] {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn edit_verify_type_checks_and_opens_the_page_after_the_tests() {
+    let dir = node_project("edit-verify-node");
+    let (out, history, _, ran) = checked_turn(&dir, "src/App.tsx", 1, |_| ToolOutput::ok("ok"));
+    assert_eq!(ran, ["npm-test", "tsc", "e2e"]);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(honesty_final_text(&history), "done");
+
+    // A failure later in the list goes back to the model like any other.
+    let (_, _, events, ran) = checked_turn(&dir, "src/App.tsx", 3, |kind| {
+        if kind == "tsc" {
+            ToolOutput::err("src/App.tsx(3,1): error TS2322: no")
+        } else {
+            ToolOutput::ok("ok")
+        }
+    });
+    assert_eq!(
+        ran,
+        ["npm-test", "tsc", "npm-test", "tsc", "npm-test", "tsc"]
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        LoopEvent::Findings(card) if card.contains("npx tsc --noEmit")
+    )));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_a_browser_that_cannot_start_is_no_failure() {
+    let dir = node_project("edit-verify-no-browser");
+    let (out, history, events, ran) = checked_turn(&dir, "src/style.css", 1, |_| {
+        ToolOutput::err("browserType.launch: Executable doesn't exist at /x")
+    });
+    assert_eq!(ran, ["e2e"]);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(honesty_final_text(&history), "done");
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        LoopEvent::Thought(t)
+            if t == "The browser check could not run: Playwright's browser is not installed."
+    )));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_runs_the_whole_suite_when_the_narrow_one_is_empty() {
+    let dir = node_project("edit-verify-none-related");
+    std::fs::remove_file(dir.join("tsconfig.json")).unwrap();
+    let (_, _, events, ran) = checked_turn(&dir, "src/util.ts", 1, |_| {
+        ToolOutput::ok("No test files found, exiting with code 0")
+    });
+    assert_eq!(ran, ["npm-test", "npm-test"]);
+    let started: Vec<&str> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            LoopEvent::Tool { status, detail, .. } if status == "in_progress" => {
+                Some(detail.as_str())
+            }
+            _ => None,
+        })
+        .filter(|detail| detail.contains("vitest") || detail.contains("npm"))
+        .collect();
+    assert_eq!(
+        started,
+        [
+            "npx vitest related src/util.ts --run --coverage.enabled=false",
+            "npm test"
+        ]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

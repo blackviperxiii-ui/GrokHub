@@ -28,6 +28,7 @@ import {
   useRunOnce,
   type ChatAction,
 } from "./actions";
+import { OutputText } from "../code/OutputText";
 import "./ChatActions.css";
 
 const CONFLICTS_EVENT = "nyx-chat-conflicts";
@@ -169,7 +170,7 @@ function TestCard({
       )}
       <details className="chat-action-output">
         <summary>Output of {result.command}</summary>
-        <pre>{result.output}</pre>
+        <OutputText text={result.output} conversationId={conversationId} />
       </details>
       <div className="card-buttons">
         {result.exit !== 0 && onSend && (

@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 pub const SIG_CAP: usize = 16;
 /// Cap on one signature's display text.
 pub const SIG_MAX: usize = 120;
+/// Cap on the browser-run artifacts kept with the open defects.
+pub const ARTIFACT_CAP: usize = 8;
 /// Cap on the one-line resume / checkpoint summary.
 pub const SUMMARY_MAX: usize = 160;
 
@@ -28,6 +30,8 @@ pub struct DefectEntry {
 pub struct DefectLedger {
     entries: Vec<DefectEntry>,
     prev_sigs: Vec<String>,
+    /// Screenshots, traces and videos the last failed run left on disk.
+    artifacts: Vec<String>,
 }
 
 /// Result of one observation: what cleared, what remains, and whether a
@@ -51,6 +55,12 @@ impl DefectLedger {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.prev_sigs.clear();
+        self.artifacts.clear();
+    }
+
+    /// Paths of the files the last failed browser run left, as it printed them.
+    pub fn artifacts(&self) -> &[String] {
+        &self.artifacts
     }
 
     /// True when the ledger holds no open defects.
@@ -62,6 +72,8 @@ impl DefectLedger {
     /// reason fingerprint). Returns the fixed/remaining delta.
     pub fn observe(&mut self, output: &str, diff_gen: u64) -> DefectDelta {
         let new_sigs = extract_signatures(output);
+        // Each browser run replaces the files of the one before it.
+        self.artifacts = extract_artifacts(output);
         let new_set: BTreeSet<&str> = new_sigs.iter().map(String::as_str).collect();
         let prev_set: BTreeSet<&str> = self.prev_sigs.iter().map(String::as_str).collect();
 
@@ -174,7 +186,7 @@ fn ordinal(n: u32) -> String {
 /// Normalize a failure blob into stable defect signatures.
 ///
 /// Supports cargo test names, rustc/clippy `error[…]` + `file:line`, vitest
-/// FAIL lines, eslint rule@file:line, and a judge `REJECT:` reason. Falls back
+/// FAIL lines, `tsc` errors, Playwright failures, eslint rule@file:line, and a judge `REJECT:` reason. Falls back
 /// to a clipped first meaningful line so identical blobs still match.
 pub fn extract_signatures(output: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -186,6 +198,8 @@ pub fn extract_signatures(output: &str) -> Vec<String> {
 
     push_cargo_tests(output, &mut out, &mut seen);
     push_rustc_clippy(output, &mut out, &mut seen);
+    push_tsc(output, &mut out, &mut seen);
+    push_playwright(output, &mut out, &mut seen);
     push_pytest(output, &mut out, &mut seen);
     if jest {
         push_jest(output, &mut out, &mut seen);
@@ -347,6 +361,91 @@ fn rustc_location(line: &str) -> Option<(String, String)> {
     let file = file.replace('\\', "/");
     let short = file.rsplit('/').next().unwrap_or(file.as_str());
     Some((short.to_string(), line_no.to_string()))
+}
+
+/// `src/a.ts(3,5): error TS2322: …`, or the `--pretty` form
+/// `src/a.ts:3:5 - error TS2322: …`.
+fn push_tsc(output: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+    for line in output.lines() {
+        let Some((at, rest)) = line.trim().split_once("error TS") else {
+            continue;
+        };
+        let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if code.is_empty() {
+            continue;
+        }
+        let at = at.trim_end_matches([' ', '-', ':']);
+        let place = match at.strip_suffix(')').and_then(|a| a.rsplit_once('(')) {
+            Some((file, pos)) => pos.split(',').next().map(|line_no| (file, line_no)),
+            None => at
+                .rsplit_once(':')
+                .and_then(|(file_line, _)| file_line.rsplit_once(':')),
+        };
+        let sig = match place {
+            Some((file, line_no)) => {
+                let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+                format!("tsc:TS{code}@{file}:{line_no}")
+            }
+            None => format!("tsc:TS{code}"),
+        };
+        push_unique(clip(&sig, SIG_MAX), out, seen);
+    }
+}
+
+/// `1) [chromium] › tests/home.spec.ts:3:1 › opens the page ─────`
+fn push_playwright(output: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+    for line in output.lines() {
+        let t = line.trim().trim_end_matches('─').trim_end();
+        let Some((number, rest)) = t.split_once(") ") else {
+            continue;
+        };
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let mut parts = rest.split(" › ").filter(|p| !p.starts_with('['));
+        let Some(file) = parts.next().and_then(|at| at.split(':').next()) else {
+            continue;
+        };
+        let title = parts.collect::<Vec<_>>().join(" › ");
+        if title.is_empty() || !(file.contains(".spec.") || file.contains(".test.")) {
+            continue;
+        }
+        let file = file.replace('\\', "/");
+        push_unique(clip(&format!("e2e:{file} › {title}"), SIG_MAX), out, seen);
+    }
+}
+
+/// Files a Playwright or Cypress run says it saved: screenshots, videos,
+/// traces and Playwright's error context.
+pub fn extract_artifacts(output: &str) -> Vec<String> {
+    const FOLDERS: [&str; 3] = ["test-results/", "cypress/screenshots/", "cypress/videos/"];
+    const ENDINGS: [&str; 6] = [".png", ".jpg", ".webm", ".mp4", ".zip", ".md"];
+    let mut found: Vec<String> = Vec::new();
+    for line in strip_ansi(output).lines() {
+        let line = line.replace('\\', "/");
+        let Some(folder) = FOLDERS.iter().filter_map(|f| line.find(f)).min() else {
+            continue;
+        };
+        let start = line[..folder]
+            .rfind(char::is_whitespace)
+            .map_or(0, |space| space + 1);
+        // The name may hold spaces, so it ends at its extension.
+        let Some(end) = ENDINGS
+            .iter()
+            .filter_map(|e| line[folder..].find(e).map(|at| folder + at + e.len()))
+            .min()
+        else {
+            continue;
+        };
+        let path = line[start..end].to_string();
+        if !found.contains(&path) {
+            found.push(path);
+            if found.len() == ARTIFACT_CAP {
+                break;
+            }
+        }
+    }
+    found
 }
 
 fn push_vitest(output: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
@@ -740,6 +839,46 @@ AssertionError: expected 'hi' to be 'hello'
 
 ✖ 1 problem (1 error, 0 warnings)
 "#;
+
+    #[test]
+    fn tsc_and_playwright_failures_get_their_own_signatures() {
+        assert_eq!(
+            extract_signatures(
+                "src/app.ts(3,5): error TS2322: Type 'string' is not assignable.\n\
+                 C:\\my-app\\src\\b.ts:9:1 - error TS2304: Cannot find name 'x'.\n"
+            ),
+            vec!["tsc:TS2322@app.ts:3", "tsc:TS2304@b.ts:9"]
+        );
+        assert_eq!(
+            extract_signatures(
+                "  1) [chromium] › tests/home.spec.ts:3:1 › home › opens ─────────\n\n    Error: boom\n"
+            ),
+            vec!["e2e:tests/home.spec.ts › home › opens"]
+        );
+    }
+
+    #[test]
+    fn a_browser_failures_files_stay_in_the_ledger_until_it_passes() {
+        let mut ledger = DefectLedger::default();
+        ledger.observe(
+            "  1) [chromium] › tests/home.spec.ts:3:1 › opens ───\n\
+             \x20   attachment #1: screenshot (image/png) ───\n\
+             \x20   test-results/home-opens-chromium/test-failed-1.png\n\
+             \x20       npx playwright show-trace test-results/home-opens-chromium/trace.zip\n\
+             \x20 -  /home/user/my-app/cypress/screenshots/home.cy.js/Home -- opens (failed).png     (1280x720)\n",
+            1,
+        );
+        assert_eq!(
+            ledger.artifacts(),
+            [
+                "test-results/home-opens-chromium/test-failed-1.png",
+                "test-results/home-opens-chromium/trace.zip",
+                "/home/user/my-app/cypress/screenshots/home.cy.js/Home -- opens (failed).png",
+            ]
+        );
+        ledger.clear();
+        assert!(ledger.artifacts().is_empty());
+    }
 
     #[test]
     fn cargo_test_signatures_are_stable_and_differ_by_name() {

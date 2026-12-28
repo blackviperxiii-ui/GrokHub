@@ -86,6 +86,7 @@ import { ChatTabs } from "./ChatTabs";
 import { emptyParked, parkItems, type ParkedRun } from "./features/chat-runs/sessionRuns";
 import { asBusyMode, BusyModeToggle, QueuedTasks, type BusyMode } from "./features/chat-handoff/BusyMode";
 import "./features/chat-handoff/busy-mode.css";
+import { OutputChat } from "./features/code/locateApi";
 import { GoalAsk } from "./features/chat/GoalAsk";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
 import { ProjectFilePicker } from "./features/composer-attach/ProjectFilePicker";
@@ -4570,9 +4571,8 @@ function ChatInner({
 
   // Keyed so turning Objectives beside chat on or off moves the lane instead
   // of mounting a new one: the draft, focus and scroll stay.
-  const lane = (
+  const page = (
     <section
-      key="lane"
       className={`${embedded ? "chat embedded" : "chat"}${attach.dragging ? " dropping" : ""}`}
       aria-label={embedded ? "Agent" : "Chat"}
       onDragOver={attach.onDragOver}
@@ -5065,6 +5065,11 @@ function ChatInner({
         />
       )}
     </section>
+  );
+  const lane = (
+    <OutputChat key="lane" value={conversationId}>
+      {page}
+    </OutputChat>
   );
   if (embedded) return lane;
   // Objectives beside chat (deck slide 10): the objective and recent chats on
