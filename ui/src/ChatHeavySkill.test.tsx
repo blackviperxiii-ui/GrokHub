@@ -164,7 +164,7 @@ describe("heavy skill local confirm card and unverified banner", () => {
     });
   });
 
-  it("renders Unverified banner naming every path and replaces reply text when replacedText is set", async () => {
+  it("renders unconfirmed-files banner naming every path and replaces reply text when replacedText is set", async () => {
     const user = userEvent.setup();
     render(<Chat onOpenSettings={() => {}} />);
     const convId = await startTurn(user, "/qa-walkthrough src/");
@@ -177,11 +177,29 @@ describe("heavy skill local confirm card and unverified banner", () => {
     });
     await finishTurn(convId, "end_turn");
 
-    const banner = await screen.findByRole("status", { name: "Unverified paths" });
-    expect(banner).toHaveTextContent("Unverified");
+    const banner = await screen.findByRole("status", { name: "Unconfirmed files" });
+    expect(banner).toHaveTextContent("Nyx Agent couldn't confirm these files exist:");
     expect(banner).toHaveTextContent("src/fake/ghost.rs:42");
     expect(banner).toHaveTextContent("src/missing/file.ts");
+    expect(banner.textContent).not.toMatch(/unverified repo refs/i);
     expect(screen.getByText("Couldn't ground this walkthrough: read failed.")).toBeInTheDocument();
     expect(screen.queryByText(/Invented bug/)).toBeNull();
+  });
+
+  it("uses singular wording when a single file cannot be confirmed", async () => {
+    const user = userEvent.setup();
+    render(<Chat onOpenSettings={() => {}} />);
+    const convId = await startTurn(user, "/qa-walkthrough src/");
+
+    emit(convId, { kind: "text", text: "Check src/only/missing.ts" });
+    emit(convId, {
+      kind: "unverified",
+      paths: ["src/only/missing.ts"],
+    });
+    await finishTurn(convId, "end_turn");
+
+    const banner = await screen.findByRole("status", { name: "Unconfirmed file" });
+    expect(banner).toHaveTextContent("Nyx Agent couldn't confirm this file exists:");
+    expect(banner).toHaveTextContent("src/only/missing.ts");
   });
 });
