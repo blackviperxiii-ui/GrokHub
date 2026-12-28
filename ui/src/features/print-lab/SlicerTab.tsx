@@ -1,13 +1,13 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { errorText } from "../../errorText";
 import { printLabPreview, type PrintLabOutput } from "./api";
 import { decodeBase64 } from "./decode";
 import { duration } from "./duration";
 import { readClone } from "./ledgerApi";
 import { PreviewBoundary } from "./PreviewBoundary";
-import { SendPanel } from "./SendPanel";
+import { SendPanel, type SendHandle } from "./SendPanel";
 import { DEFAULT_WASTE_REDUCTION, type WasteReduction } from "./sendApi";
-import { SliceForm } from "./SliceForm";
+import { SliceForm, type PlateStart } from "./SliceForm";
 import { SliceJobCard } from "./SliceJobCard";
 import { useSliceJob } from "./useSliceJob";
 import "./GcodePreview.css";
@@ -19,7 +19,7 @@ function isSendable(name: string): boolean {
   return lower.endsWith(".3mf") || lower.endsWith(".gcode.3mf") || lower.endsWith(".gcode");
 }
 
-export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = "", modelsKey = 0 }: {
+export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = "", modelsKey = 0, start = null }: {
   sliced?: PrintLabOutput | null;
   /** A cloned slice to open instead of the last sliced file. */
   clone?: string | null;
@@ -27,6 +27,7 @@ export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = 
   /** The model open in the viewport. */
   picked?: string;
   modelsKey?: number;
+  start?: PlateStart | null;
 }) {
   const slicing = useSliceJob();
   const { job } = slicing;
@@ -38,12 +39,26 @@ export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = 
 
   // What is sent has to be what the preview shows. A file opened from this
   // computer isn't in the library, so it can't be sent.
-  const latest = sliced?.name ?? (job?.state === "done" ? job.saved : null);
+  const done = job?.state === "done" ? job : null;
+  // A slice started here after the last output event is the newest one.
+  const [startedOver, setStartedOver] = useState<{ event: PrintLabOutput | null; after: number } | null>(null);
+  const newer = done !== null && startedOver !== null && startedOver.event === sliced && done.id > startedOver.after;
+  const latest = newer ? done.saved : (sliced?.name ?? done?.saved ?? null);
   const library = clone !== null ? `known-good/${clone}` : (latest ?? (isSendable(picked) ? picked : null));
   const sendFile = selected?.local ? null : library;
 
+  const finished = done !== null && done.saved === latest ? done : null;
+  const slots = useMemo(() => {
+    const named: Record<number, string> = {};
+    for (const f of finished?.filaments ?? []) if (f.slot) named[f.number - 1] = f.slot;
+    return Object.keys(named).length > 0 ? named : undefined;
+  }, [finished]);
+  const send = useRef<SendHandle>(null);
+  const doneId = finished?.id ?? null;
+  const event = doneId === null ? sliced : null;
+
   useEffect(() => {
-    const name = clone ?? sliced?.name;
+    const name = clone ?? latest;
     if (!name) return;
     const current = ++request.current;
     (clone === null ? printLabPreview(name) : readClone(name)).then(
@@ -68,7 +83,7 @@ export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = 
     return () => {
       request.current += 1;
     };
-  }, [sliced, clone]);
+  }, [latest, event, doneId, clone]);
 
   function open(file: File | undefined) {
     if (!file) return;
@@ -94,11 +109,15 @@ export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = 
           modelsKey={modelsKey}
           busy={slicing.starting || job?.state === "running"}
           waste={waste}
-          onSlice={(request) => void slicing.start(request)}
+          start={start}
+          onSlice={(request) => {
+            setStartedOver({ event: sliced, after: job?.id ?? -1 });
+            void slicing.start(request);
+          }}
         />
         {slicing.error && <p role="alert">{slicing.error}</p>}
         {job && <SliceJobCard job={job} stopping={slicing.stopping} onStop={(id) => void slicing.stop(id)} />}
-        {sliced && !(job?.state === "done" && job.saved === sliced.name) && (
+        {sliced && sliced.name === latest && !(job?.state === "done" && job.saved === sliced.name) && (
           <p>
             Saved sliced file {sliced.name}.
             {sliced.predictionS !== null && ` Estimated print time: ${duration(sliced.predictionS)}.`}
@@ -112,6 +131,9 @@ export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = 
           modelsKey={modelsKey}
           waste={waste}
           onWasteChange={setWaste}
+          handle={send}
+          planned={finished?.keepSlots && sendFile === finished.saved ? slots : undefined}
+          skipCalibration={finished !== null && sendFile === finished.saved && !finished.calibration}
         />
         <div
           className="gcode-drop"
@@ -157,7 +179,13 @@ export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = 
         {selected && (
           <PreviewBoundary key={selected.id} hint="Close the preview and open the file again.">
             <Suspense fallback={<p role="status">Loading preview…</p>}>
-              <GcodePreview file={selected.file} />
+              {sendFile && finished && sendFile === finished.saved && (
+                <div className="slice-row">
+                  <button type="button" className="slice-go" onClick={() => send.current?.print()}>Send to printer</button>
+                  <span className="slice-note">You confirm before the printer starts.</span>
+                </div>
+              )}
+              <GcodePreview file={selected.file} slots={sendFile !== null && sendFile === finished?.saved ? slots : undefined} />
             </Suspense>
           </PreviewBoundary>
         )}

@@ -50,6 +50,18 @@ function threeMfModel(root: THREE.Group, unitMm: number, info: PlateInfo | null)
   return model;
 }
 
+/** Whether a 3MF says which filament each of its parts uses. */
+export function hasOwnFilaments(bytes: ArrayBuffer): boolean {
+  let found = false;
+  unzipSync(new Uint8Array(bytes), {
+    filter: ({ name }) => {
+      if (name === "Metadata/model_settings.config") found = true;
+      return false;
+    },
+  });
+  return found;
+}
+
 function threeMfPlateInfo(bytes: ArrayBuffer): PlateInfo | null {
   const entry = unzipSync(new Uint8Array(bytes), {
     filter: ({ name, originalSize }) => name === "Metadata/grokhub-plate.json" && originalSize <= 64 * 1024,

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { AlertTriangle, Play, RefreshCw, Sparkles, Upload } from "lucide-react";
 import { errorText } from "../../errorText";
 import type { FleetCard } from "./api";
@@ -18,6 +18,19 @@ import {
 import "./SendPanel.css";
 
 const SPOOL_HOLDER = "spool";
+
+/** Lets a button beside the preview start the same send as this panel. */
+export interface SendHandle {
+  print: () => void;
+}
+
+/** The printer slot a slot named before slicing stands for. */
+export function plannedSlot(slots: SendSlot[], name: string | undefined): SendSlot | undefined {
+  if (!name) return undefined;
+  const extruder = /^Extruder (\d+)$/.exec(name);
+  if (extruder) return slots[Number(extruder[1]) - 1];
+  return slots.find((s) => s.label.toUpperCase() === name.toUpperCase());
+}
 
 function slotKey(slot: SlotRefDto): string {
   return `${slot.boxId}:${slot.slotId}`;
@@ -116,11 +129,18 @@ export function SendPanel({
   modelsKey = 0,
   waste,
   onWasteChange,
+  planned,
+  skipCalibration = false,
+  handle,
 }: {
   file: string | null;
   modelsKey?: number;
   waste: WasteReduction;
   onWasteChange: (next: WasteReduction) => void;
+  /** Slots picked before slicing, by tool. */
+  planned?: Readonly<Record<number, string>>;
+  skipCalibration?: boolean;
+  handle?: Ref<SendHandle>;
 }) {
   const [printers, setPrinters] = useState<FleetCard[]>([]);
   const [printer, setPrinter] = useState<string>("");
@@ -133,6 +153,8 @@ export function SendPanel({
   const [card, setCard] = useState<SendApprovalCard | null>(null);
   const [approving, setApproving] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
+  const [usePlanned, setUsePlanned] = useState(true);
+  const panel = useRef<HTMLElement>(null);
 
   const reqSeq = useRef(0);
   const approvedRef = useRef(false);
@@ -185,24 +207,14 @@ export function SendPanel({
     };
   }, [openCard]);
 
-  if (!file) {
-    return (
-      <section className="send-panel" aria-label="Send and CFS slot mapping">
-        <div className="send-panel-head">
-          <h3 className="send-panel-title">Send &amp; CFS Slot Mapper</h3>
-        </div>
-        <p className="send-muted">Slice a model or open a .3mf / .gcode file to map colors to CFS slots A1–A4.</p>
-        <WasteToggles waste={waste} onWasteChange={onWasteChange} />
-      </section>
-    );
-  }
-
   const filaments = inspectData?.filaments ?? [];
   const slots = inspectData?.slots ?? [];
   const hasManualOverrides = Object.keys(overrides).length > 0;
 
   function selectedValue(tool: number): string {
     if (overrides[tool] !== undefined) return overrides[tool];
+    const kept = usePlanned ? plannedSlot(slots, planned?.[tool]) : undefined;
+    if (kept) return slotKey(kept);
     const fil = filaments.find((f) => f.tool === tool);
     if (fil?.suggestedSlot) return slotKey(fil.suggestedSlot);
     return "";
@@ -228,6 +240,8 @@ export function SendPanel({
 
   function handleAutoMap() {
     setOverrides({});
+    setUsePlanned(false);
+    setCard(null);
     setStatus("Restored automatic CFS slot mapping.");
   }
 
@@ -270,7 +284,7 @@ export function SendPanel({
         printer,
         mappings,
         useSpoolHolder,
-        skipSelfTest: false,
+        skipSelfTest: skipCalibration,
         waste,
       });
       setCard(prepared);
@@ -309,8 +323,29 @@ export function SendPanel({
     setCard(null);
   }
 
+  const canPrint = Boolean(inspectData?.isSliced && printer && allMapped && !busy);
+  useImperativeHandle(handle, () => ({
+    print: () => {
+      panel.current?.scrollIntoView?.({ block: "nearest" });
+      if (canPrint) void handleUploadAndPrint();
+      else if (!busy) setStatus("Pick a printer and map every filament here to send this print.");
+    },
+  }));
+
+  if (!file) {
+    return (
+      <section className="send-panel" aria-label="Send and CFS slot mapping">
+        <div className="send-panel-head">
+          <h3 className="send-panel-title">Send &amp; CFS Slot Mapper</h3>
+        </div>
+        <p className="send-muted">Slice a model or open a .3mf / .gcode file to map colors to CFS slots A1–A4.</p>
+        <WasteToggles waste={waste} onWasteChange={onWasteChange} />
+      </section>
+    );
+  }
+
   return (
-    <section className="send-panel" aria-label="Send and CFS slot mapping">
+    <section ref={panel} className="send-panel" aria-label="Send and CFS slot mapping">
       <div className="send-panel-head">
         <h3 className="send-panel-title">Send &amp; CFS Slot Mapper</h3>
         <div className="send-panel-controls">
@@ -416,7 +451,7 @@ export function SendPanel({
                     <option value={SPOOL_HOLDER}>Spool holder</option>
                   </select>
                 </label>
-                {(matMismatch || (overrides[fil.tool] === undefined && fil.warning)) && (
+                {(matMismatch || (overrides[fil.tool] === undefined && !(usePlanned && plannedSlot(slots, planned?.[fil.tool])) && fil.warning)) && (
                   <p className="send-filament-warn">
                     <AlertTriangle size={13} aria-hidden="true" />{" "}
                     {matMismatch

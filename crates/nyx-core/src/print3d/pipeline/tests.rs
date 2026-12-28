@@ -93,6 +93,7 @@ impl Bench {
         self.models.push(JobModel {
             path,
             filament: None,
+            transform: None,
         });
     }
 
@@ -286,6 +287,61 @@ fn loose_models_become_a_plate_with_a_filament_for_each() {
     for preset_only in ["name", "inherits", "renamed_from", "compatible_printers"] {
         assert_eq!(settings.get(preset_only), None, "{preset_only}");
     }
+}
+
+#[test]
+fn a_layout_made_on_the_plate_is_sliced_where_it_stands() {
+    let mut bench = Bench::new(&[HYPER, GENERIC], &[[20.0, 10.0, 5.0], [10.0; 3]]);
+    // Twice as big, turned a quarter, and moved to (100, 40).
+    bench.models[0].transform = Some([0., 2., 0., -2., 0., 0., 0., 0., 2., 100., 40., 0.]);
+    bench.models[1].transform = Some([1., 0., 0., 0., 1., 0., 0., 0., 1., 200., 60., 0.]);
+    bench.models[1].filament = Some(2);
+    let project = job::project(&bench.job(), "Creality_Print V7.0.0.0").unwrap();
+    let bounds = crate::print3d::read_3mf_bytes(&project.package)
+        .unwrap()
+        .bounds_mm
+        .unwrap();
+    assert_eq!((bounds.min, bounds.max), ([80., 40., 0.], [210., 80., 10.]));
+    let parts = entry(&project.package, "Metadata/model_settings.config").unwrap();
+    assert!(parts.contains(r#"<metadata key="extruder" value="2"/>"#));
+    let shapes = job::shapes(&bench.job()).unwrap();
+    assert_eq!(
+        job::bounds(&shapes[..1]),
+        Some(([80., 40., 0.], [100., 80., 10.]))
+    );
+
+    bench.models[1].filament = None;
+    let args = bench.args(EngineId::OrcaSlicer, &bench.job());
+    assert!(args.contains(&"--arrange=0".to_string()), "{args:?}");
+    assert_eq!(args.last().map(String::as_str), Some("DIR/job.3mf"));
+
+    bench.models[1].transform = Some([1., 0., 0., 0., 1., 0., 0., 0., 1., 345., 60., 0.]);
+    assert_eq!(
+        bench.refusal(EngineId::CrealityPrint, &bench.job()),
+        "invalid slice request: a model is outside the build volume. Move it back onto the plate or arrange the models"
+    );
+}
+
+#[test]
+fn a_moved_project_keeps_its_paint() {
+    let mut bench = Bench::new(&[HYPER, GENERIC], &[]);
+    let parts = plates_of_one(1);
+    let saved = saved_project(&[[40.0, 50.0]], r#" paint_color="8""#, Some(&parts));
+    bench.add("saved.3mf", &saved);
+    bench.models[0].transform = Some([1., 0., 0., 0., 1., 0., 0., 0., 1., 10., 20., 0.]);
+    let project = job::project(&bench.job(), "Creality_Print V7.0.0.0").unwrap();
+    let model = entry(&project.package, "3D/3dmodel.model").unwrap();
+    assert!(model.contains(r#"paint_color="8""#));
+    assert!(model.contains(r#"transform="1 0 0 0 1 0 0 0 1 50 70 0""#));
+
+    let mut plates = Bench::new(&[HYPER, GENERIC], &[]);
+    let two = saved_project(&[[40.0, 50.0], [460.0, 50.0]], "", Some(&plates_of_one(2)));
+    plates.add("plates.3mf", &two);
+    plates.models[0].transform = Some([1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.]);
+    assert_eq!(
+        plates.refusal(EngineId::CrealityPrint, &plates.job()),
+        "invalid slice request: this file has 2 plates of its own. Reset its place on the plate to keep them"
+    );
 }
 
 #[test]
@@ -1253,6 +1309,7 @@ fn live_engines_slice_two_models() {
             models.push(JobModel {
                 path,
                 filament: (!loose).then_some(n + 1),
+                transform: None,
             });
         }
         let job = SliceJob {

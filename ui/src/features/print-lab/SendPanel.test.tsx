@@ -1,9 +1,9 @@
-import { Activity } from "react";
+import { Activity, createRef } from "react";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as sendApi from "./sendApi";
-import { SendPanel } from "./SendPanel";
+import { SendPanel, type SendHandle } from "./SendPanel";
 
 vi.mock("./sendApi", async () => {
   const actual = await vi.importActual<typeof sendApi>("./sendApi");
@@ -109,6 +109,21 @@ beforeEach(() => {
 });
 
 describe("SendPanel", () => {
+  it("keeps slots and calibration chosen before slicing and still asks before printing", async () => {
+    const handle = createRef<SendHandle>();
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()}
+      planned={{ 0: "A4" }} skipCalibration handle={handle} />);
+    expect(await screen.findByLabelText("Slot for Filament 1")).toHaveValue("1:3");
+    expect(screen.getByLabelText("Slot for Filament 2")).toHaveValue("1:1");
+    act(() => handle.current?.print());
+    expect(await screen.findByRole("group", { name: "Approve print start" })).toBeVisible();
+    expect(sendApi.sendPreparePrint).toHaveBeenCalledWith(expect.objectContaining({
+      skipSelfTest: true,
+      mappings: [{ tool: 0, slot: { boxId: 1, slotId: 3 } }, { tool: 1, slot: { boxId: 1, slotId: 1 } }],
+    }));
+    expect(sendApi.sendApprovePrint).not.toHaveBeenCalled();
+  });
+
   it("renders painted filaments and A1-A4 CFS slot cards", async () => {
     render(
       <SendPanel

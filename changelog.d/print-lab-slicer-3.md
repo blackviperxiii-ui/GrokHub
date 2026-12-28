@@ -1,0 +1,1 @@
+- Print Lab: lay out several models on the Slicer tab plate, map each filament to a slot, apply presets and overrides, scrub the sliced layers with live time and filament use, and send the job to the printer.
