@@ -493,7 +493,7 @@ fn is_http_url(arg: &str) -> bool {
 /// [`run_adoptable`] with no chat and nothing to adopt a slow command, for tests.
 #[cfg(test)]
 pub fn run(workspace: &Path, args: &Value, stop: &dyn Fn() -> bool) -> ToolOutput {
-    run_adoptable(workspace, None, args, stop, None, None)
+    run_adoptable(workspace, None, args, (stop, &|| false), None, None)
 }
 
 /// What [`run_adoptable`] hands a command that outlived its timeout to: the
@@ -502,6 +502,10 @@ pub fn run(workspace: &Path, args: &Value, stop: &dyn Fn() -> bool) -> ToolOutpu
 /// can't take the command (a halted session), and the command is killed as
 /// before.
 pub(crate) type Adopt<'a> = Handover<'a>;
+
+/// Whether to stop the command, and whether everything was halted, which
+/// ends it at once with no time to clean up.
+pub(crate) type StopChecks<'a> = (&'a dyn Fn() -> bool, &'a dyn Fn() -> bool);
 
 /// Where an adopted command's later output goes: its background task.
 pub(crate) type Feed = Arc<dyn Fn(&[u8]) + Send + Sync>;
@@ -515,7 +519,7 @@ pub(crate) fn run_adoptable(
     workspace: &Path,
     session: Option<&str>,
     args: &Value,
-    stop: &dyn Fn() -> bool,
+    stop: StopChecks<'_>,
     adopt: Option<Adopt<'_>>,
     live: Option<&dyn Fn(LiveChunk)>,
 ) -> ToolOutput {
@@ -895,7 +899,7 @@ fn bg_child(child: std::process::Child, pgid: i32) -> BgProc {
         armed: Arc::new(AtomicBool::new(pgid > 1)),
         kill: Arc::new(move || kill_group(pgid)),
         // The task's own thread polls the child, which reaps it.
-        stop: Arc::new(move || stop_group(pgid, &mut || {})),
+        stop: Arc::new(move || stop_group(pgid, &mut || {}, &|| false)),
         wait: Mutex::new(Box::new(move || {
             let mut child = child.lock().unwrap_or_else(|err| err.into_inner());
             match child.try_wait() {
@@ -908,14 +912,23 @@ fn bg_child(child: std::process::Child, pgid: i32) -> BgProc {
 }
 
 /// Stop a process that could not be handed over, and say how it ended.
-fn stop_and_reap(mut proc: BgProc) -> &'static str {
+fn stop_and_reap(mut proc: BgProc, halted: &dyn Fn() -> bool) -> &'static str {
+    let kill = proc.killer();
+    let mut halt = false;
     let stop = proc.stopper();
     let stopping = std::thread::spawn(move || stop());
     while !stopping.is_finished() {
+        if !halt && halted() {
+            halt = true;
+            kill();
+        }
         let _ = proc.poll();
         std::thread::sleep(POLL);
     }
-    let how = stopping.join().unwrap_or_default();
+    let mut how = stopping.join().unwrap_or_default();
+    if halt {
+        how = ENDED_BY_HALT;
+    }
     proc.kill_tree();
     let deadline = Instant::now() + Duration::from_secs(2);
     while matches!(proc.poll(), WaitPoll::Running) && Instant::now() < deadline {
@@ -1199,7 +1212,7 @@ type Handover<'a> = &'a mut dyn FnMut(BgProc) -> Result<(String, Feed), BgProc>;
 fn spawn_and_wait(
     launch: &Launch<'_>,
     timeout_ms: u64,
-    stop: &dyn Fn() -> bool,
+    (stop, halted): StopChecks<'_>,
     mut handover: Option<Handover<'_>>,
     mut live: Live<'_>,
 ) -> Result<ToolOutput, String> {
@@ -1220,9 +1233,10 @@ fn spawn_and_wait(
     let started = Instant::now();
     let limit = Duration::from_millis(timeout_ms);
     let stop_child = |child: &mut std::process::Child| {
-        let how = stop_group(pgid, &mut || {
+        let mut reap = || {
             let _ = child.try_wait();
-        });
+        };
+        let how = stop_group(pgid, &mut reap, halted);
         // One that can't be ended, such as a root process, is not waited for.
         if how != NOT_ENDED {
             let _ = child.wait();
@@ -1247,7 +1261,7 @@ fn spawn_and_wait(
                         let raw = whole_output(stdout, stderr, launch.pty);
                         return Ok(handed_over(timeout_ms, &id, &raw));
                     }
-                    Err(proc) => break Ended::TimedOut(stop_and_reap(proc)),
+                    Err(proc) => break Ended::TimedOut(stop_and_reap(proc, halted)),
                 }
             }
             let how = stop_child(&mut child);
@@ -1519,6 +1533,8 @@ fn live_members(pgid: i32) -> Vec<Member> {
     alive.then_some(member).into_iter().collect()
 }
 
+#[cfg(any(unix, windows))]
+const ENDED_BY_HALT: &str = "ended at once by Halt";
 #[cfg(unix)]
 const ENDED_ON_TERM: &str = "stopped with SIGTERM";
 #[cfg(unix)]
@@ -1535,29 +1551,34 @@ const KILL_SETTLE: Duration = Duration::from_millis(500);
 /// Asks the tree of `pgid` to end with SIGTERM, waits up to [`STOP_GRACE`]
 /// for every process of it to go, then ends what is left with SIGKILL.
 /// `reap` collects the direct child, whose exit would otherwise look like a
-/// running process. The answer says which signal it took.
+/// running process. Once `halted`, SIGKILL comes with no wait. The answer
+/// says which signal it took.
 #[cfg(unix)]
-fn stop_group(pgid: i32, reap: &mut dyn FnMut()) -> &'static str {
-    let deadline = Instant::now() + STOP_GRACE;
-    signal_tree(pgid, libc::SIGTERM);
-    // A paused process only sees SIGTERM once it runs again.
-    signal_tree(pgid, libc::SIGCONT);
-    loop {
-        reap();
-        if live_members(pgid).is_empty() {
-            return ENDED_ON_TERM;
+fn stop_group(pgid: i32, reap: &mut dyn FnMut(), halted: &dyn Fn() -> bool) -> &'static str {
+    let mut halt = halted();
+    if !halt {
+        let deadline = Instant::now() + STOP_GRACE;
+        signal_tree(pgid, libc::SIGTERM);
+        // A paused process only sees SIGTERM once it runs again.
+        signal_tree(pgid, libc::SIGCONT);
+        loop {
+            reap();
+            if live_members(pgid).is_empty() {
+                return ENDED_ON_TERM;
+            }
+            halt = halted();
+            if halt || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(POLL);
         }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(POLL);
     }
     kill_group(pgid);
     let deadline = Instant::now() + KILL_SETTLE;
     loop {
         reap();
         if live_members(pgid).is_empty() {
-            return ENDED_ON_KILL;
+            return if halt { ENDED_BY_HALT } else { ENDED_ON_KILL };
         }
         if Instant::now() >= deadline {
             return NOT_ENDED;
@@ -1714,7 +1735,7 @@ pub(crate) fn run_hook_command(
 fn spawn_and_wait(
     launch: &Launch<'_>,
     timeout_ms: u64,
-    stop: &dyn Fn() -> bool,
+    stop: StopChecks<'_>,
     handover: Option<Handover<'_>>,
     live: Live<'_>,
 ) -> Result<ToolOutput, String> {
@@ -1725,7 +1746,7 @@ fn spawn_and_wait(
 fn spawn_and_wait(
     _launch: &Launch<'_>,
     _timeout_ms: u64,
-    _stop: &dyn Fn() -> bool,
+    _stop: StopChecks<'_>,
     _handover: Option<Handover<'_>>,
     _live: Live<'_>,
 ) -> Result<ToolOutput, String> {
@@ -2259,7 +2280,8 @@ mod tests {
         let live = |chunk: super::LiveChunk| seen.borrow_mut().push_str(&chunk.text);
         let tty = "Write-Output \"redirected=$([Console]::IsOutputRedirected)\"";
         let args = json!({"command": tty, "pty": true, "timeout": 60000});
-        let out = super::run_adoptable(&dir, None, &args, &|| false, None, Some(&live));
+        let out =
+            super::run_adoptable(&dir, None, &args, (&|| false, &|| false), None, Some(&live));
         assert!(out.text.starts_with("exit 0\n"), "{}", out.text);
         assert!(out.text.contains("redirected=False"), "{}", out.text);
         let plain = run(&dir, &json!({"command": tty, "timeout": 60000}), &|| false);
@@ -2273,7 +2295,7 @@ mod tests {
         });
         let begun = std::time::Instant::now();
         let stop = || seen.borrow().contains("started");
-        let out = super::run_adoptable(&dir, None, &args, &stop, None, Some(&live));
+        let out = super::run_adoptable(&dir, None, &args, (&stop, &|| false), None, Some(&live));
         assert!(out.text.starts_with("killed\n"), "{}", out.text);
         assert!(out.text.contains("Ctrl+C"), "{}", out.text);
         assert!(begun.elapsed() < std::time::Duration::from_secs(40));
@@ -2319,7 +2341,7 @@ mod tests {
             &dir,
             None,
             &json!({"command": "echo first; until [ -e seen ]; do sleep 0.02; done; echo second", "timeout": 10000}),
-            &|| false,
+            (&|| false, &|| false),
             None,
             Some(&live),
         );
@@ -2357,7 +2379,10 @@ mod tests {
             &dir,
             None,
             &json!({"command": "bash --norc -ic 'sleep 60 & echo \"pid $! $$\"; wait'", "pty": true, "timeout": 20000}),
-            &|| seen.borrow().contains('\n') && seen.borrow().contains("pid "),
+            (
+                &|| seen.borrow().contains('\n') && seen.borrow().contains("pid "),
+                &|| false,
+            ),
             None,
             Some(&live),
         );
@@ -2414,6 +2439,44 @@ mod tests {
         let pid = std::fs::read_to_string(dir.join("b")).unwrap();
         assert!(!process_alive(pid.trim().parse().unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Halt ends a command that ignores SIGTERM with no wait, also when it
+    /// comes while an ordinary stop still waits.
+    #[cfg(unix)]
+    #[test]
+    fn a_halt_ends_a_command_at_once() {
+        for halt_after in [Duration::ZERO, Duration::from_millis(300)] {
+            let dir = scratch("halt");
+            let ready = dir.join("pid");
+            let stopped = std::cell::Cell::new(None);
+            let stop = || {
+                let written = std::fs::read_to_string(&ready).is_ok_and(|pid| pid.ends_with('\n'));
+                if written && stopped.get().is_none() {
+                    stopped.set(Some(Instant::now()));
+                }
+                written
+            };
+            let halted = || {
+                stopped
+                    .get()
+                    .is_some_and(|at: Instant| at.elapsed() >= halt_after)
+            };
+            let out = super::run_adoptable(
+                &dir,
+                None,
+                &json!({"command": "trap '' TERM; echo $$ > pid; while :; do sleep 0.05; done"}),
+                (&stop, &halted),
+                None,
+                None,
+            );
+            let took = stopped.get().unwrap().elapsed();
+            assert_eq!(out.text, "killed\n(ended at once by Halt)");
+            assert!(took < Duration::from_millis(1500), "{took:?}");
+            let pid = std::fs::read_to_string(&ready).unwrap();
+            assert!(!process_alive(pid.trim().parse().unwrap()));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[cfg(unix)]
@@ -2813,7 +2876,7 @@ mod tests {
             &ws,
             None,
             &json!({"command": "cat out.txt; cat err.txt >&2"}),
-            &|| false,
+            (&|| false, &|| false),
             None,
             None,
         );
@@ -2941,7 +3004,7 @@ mod win {
     };
 
     use super::super::term_text::{Live, TermReader};
-    use super::{CapBuf, Ended, Launch, POLL, PTY_COLS, PTY_ROWS, STOP_GRACE};
+    use super::{CapBuf, Ended, Launch, ENDED_BY_HALT, POLL, PTY_COLS, PTY_ROWS, STOP_GRACE};
 
     /// A plain Windows process has no signal to answer.
     const ENDED_BY_JOB: &str = "ended at once with its whole process tree: Windows has no SIGTERM";
@@ -3036,7 +3099,7 @@ mod win {
     pub fn run(
         launch: &Launch<'_>,
         timeout_ms: u64,
-        stop: &dyn Fn() -> bool,
+        (stop, halted): super::StopChecks<'_>,
         mut handover: Option<super::Handover<'_>>,
         mut live: Live<'_>,
     ) -> Result<super::ToolOutput, String> {
@@ -3051,7 +3114,7 @@ mod win {
         let ended = loop {
             live.tick();
             if stop() {
-                break Ended::Killed(child.stop());
+                break Ended::Killed(child.stop(halted));
             }
             if started.elapsed() >= limit {
                 if let Some(handover) = handover.take() {
@@ -3065,7 +3128,7 @@ mod win {
                             return Ok(super::handed_over(timeout_ms, &id, &raw));
                         }
                         Err(proc) => {
-                            let how = super::stop_and_reap(proc);
+                            let how = super::stop_and_reap(proc, halted);
                             live.finish();
                             let raw = super::whole_output(
                                 super::take_buf(&out_buf),
@@ -3076,7 +3139,7 @@ mod win {
                         }
                     }
                 }
-                break Ended::TimedOut(child.stop());
+                break Ended::TimedOut(child.stop(halted));
             }
             match child.poll() {
                 Poll::Running => thread::sleep(POLL),
@@ -3129,19 +3192,35 @@ mod win {
     }
 
     /// Stops a command that runs in `job` and says how: Ctrl+C first where
-    /// it has a console, then the whole job.
+    /// it has a console, then the whole job. Once `halted`, the job at once.
     ///
     /// # Safety
     /// `job` and `process` are open handles, or null.
-    unsafe fn stop_job(job: HANDLE, process: HANDLE, console: Option<&Console>) -> &'static str {
-        let mut how = ENDED_BY_JOB;
-        if let Some(console) = console {
+    unsafe fn stop_job(
+        job: HANDLE,
+        process: HANDLE,
+        console: Option<&Console>,
+        halted: &dyn Fn() -> bool,
+    ) -> &'static str {
+        let mut how = if halted() {
+            ENDED_BY_HALT
+        } else {
+            ENDED_BY_JOB
+        };
+        if let Some(console) = console.filter(|_| how != ENDED_BY_HALT) {
             console.press_ctrl_c();
-            let grace = u32::try_from(STOP_GRACE.as_millis()).unwrap_or(u32::MAX);
-            how = if unsafe { WaitForSingleObject(process, grace) } == WAIT_OBJECT_0 {
-                ENDED_ON_CTRL_C
-            } else {
-                ENDED_AFTER_CTRL_C
+            let deadline = Instant::now() + STOP_GRACE;
+            let step = u32::try_from(POLL.as_millis()).unwrap_or(1);
+            how = loop {
+                if unsafe { WaitForSingleObject(process, step) } == WAIT_OBJECT_0 {
+                    break ENDED_ON_CTRL_C;
+                }
+                if halted() {
+                    break ENDED_BY_HALT;
+                }
+                if Instant::now() >= deadline {
+                    break ENDED_AFTER_CTRL_C;
+                }
             };
         }
         unsafe { end_job(job, console) };
@@ -3451,10 +3530,10 @@ mod win {
         }
 
         /// [`stop_job`], and a moment for the process to be gone.
-        fn stop(&mut self) -> &'static str {
+        fn stop(&mut self, halted: &dyn Fn() -> bool) -> &'static str {
             // SAFETY: the handles are open until `self` drops.
             unsafe {
-                let how = stop_job(self.job, self.process, self.console.as_ref());
+                let how = stop_job(self.job, self.process, self.console.as_ref(), halted);
                 let _ = WaitForSingleObject(self.process, 2_000);
                 how
             }
@@ -3843,6 +3922,7 @@ mod win {
                 stop_proc.job as HANDLE,
                 stop_proc.process as HANDLE,
                 stop_proc.console.as_ref(),
+                &|| false,
             )
         });
         let wait_proc = Arc::clone(&shared);

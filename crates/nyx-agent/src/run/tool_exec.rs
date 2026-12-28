@@ -1735,7 +1735,7 @@ fn dispatch_tool_call(
     let ctx = ToolCtx {
         workspace: input.workspace,
         desktop: input.desktop,
-        stop: &|| input.cancel.is_cancelled() || stop_for_halt(input),
+        stop: &|| stop_for_halt(input) || input.cancel.is_cancelled(),
         tasks: input.tasks.clone(),
         owner: input.agent_id,
         session: Some(input.conversation_id),

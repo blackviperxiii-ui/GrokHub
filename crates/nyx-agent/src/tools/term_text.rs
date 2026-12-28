@@ -201,8 +201,8 @@ struct Queue {
     bytes: VecDeque<u8>,
     /// Older bytes were dropped since the last [`Waiting::take`].
     cut: bool,
-    /// The cut fell inside a word whose end has not come yet.
-    mid_word: bool,
+    /// The cut fell inside a line whose end has not come yet.
+    mid_line: bool,
 }
 
 impl Waiting {
@@ -213,16 +213,16 @@ impl Waiting {
         if over > 0 {
             queue.bytes.drain(..over);
             queue.cut = true;
-            queue.mid_word = true;
+            queue.mid_line = true;
         }
-        // Text starts again at a whole word: the end of a held secret alone
-        // is nothing the redaction knows.
-        if queue.mid_word {
+        // Text starts again at a line's end: the end of a held secret alone is
+        // nothing the redaction knows, and a passphrase has spaces.
+        if queue.mid_line {
             let mut bytes = queue.bytes.iter();
-            let end = bytes.position(u8::is_ascii_whitespace);
+            let end = bytes.position(|b| matches!(b, b'\n' | b'\r'));
             let rest = end.unwrap_or(queue.bytes.len());
             queue.bytes.drain(..rest);
-            queue.mid_word = end.is_none();
+            queue.mid_line = end.is_none();
         }
     }
 
@@ -360,20 +360,20 @@ mod tests {
     }
 
     #[test]
-    fn a_flooded_stream_starts_again_at_a_whole_word() {
+    fn a_flooded_stream_starts_again_at_the_end_of_a_line() {
         let waiting = Waiting::default();
-        waiting.push(b"key-abcdefgh next ");
+        waiting.push(b"pass correct horse battery\nnext ");
         waiting.push(&vec![b'x'; CHUNK_MAX - 10]);
         let (kept, cut) = waiting.take();
-        assert_eq!(kept.len(), CHUNK_MAX - 10 + " next ".len());
-        assert!(kept.starts_with(b" next x"));
+        assert_eq!(kept.len(), CHUNK_MAX - 10 + "\nnext ".len());
+        assert!(kept.starts_with(b"\nnext x"));
         assert!(cut);
 
-        // A cut inside a word drops the rest of it, however late that comes.
+        // A cut inside a line drops the rest of it, however late that comes.
         waiting.push(&vec![b'x'; CHUNK_MAX + 1]);
         assert_eq!(waiting.take(), (Vec::new(), true));
-        waiting.push(b"still the word");
-        assert_eq!(waiting.take(), (b" the word".to_vec(), false));
+        waiting.push(b"still the line\rnew");
+        assert_eq!(waiting.take(), (b"\rnew".to_vec(), false));
     }
 
     #[test]

@@ -544,6 +544,11 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if !background {
+        // Asking `stop` first lets a halt seen there reach the tasks.
+        let halted = || {
+            (ctx.stop)();
+            ctx.tasks.as_ref().is_some_and(|hub| hub.is_halted())
+        };
         // Where background tasks are on, a command that outlives its timeout
         // keeps running as one instead of being killed.
         let Some(tasks) = ctx.tasks.as_ref() else {
@@ -551,7 +556,7 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
                 ctx.workspace,
                 ctx.session,
                 args,
-                ctx.stop,
+                (ctx.stop, &halted),
                 None,
                 ctx.live,
             );
@@ -566,7 +571,7 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
             ctx.workspace,
             ctx.session,
             args,
-            ctx.stop,
+            (ctx.stop, &halted),
             Some(&mut adopt),
             ctx.live,
         );
@@ -1765,7 +1770,10 @@ mod tests {
             let name = store.file_name().unwrap();
             let sneaky = store.parent().unwrap().join("nope").join("..").join(name);
             let out = write_to(&cfg, &ws, &sneaky);
-            assert!(out.failed, "write tool should refuse to change consent files");
+            assert!(
+                out.failed,
+                "write tool should refuse to change consent files"
+            );
             assert_eq!(out.text, "only your click changes the consent files");
             assert_eq!(std::fs::read_to_string(&store).unwrap(), "{}");
             assert!(!store.parent().unwrap().join("nope").exists());
@@ -1906,9 +1914,15 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&marks).unwrap(), "notes.md\n");
         // A project's own files of these names are fine.
         let out = write_to(&cfg, &ws, &ws.join("trusted_folders.json"));
-        assert!(!out.failed, "write tool should write the project trusted_folders.json");
+        assert!(
+            !out.failed,
+            "write tool should write the project trusted_folders.json"
+        );
         let out = write_to(&cfg, &ws, &ws.join("grokhub/tainted-files"));
-        assert!(!out.failed, "write tool should write the project grokhub/tainted-files");
+        assert!(
+            !out.failed,
+            "write tool should write the project grokhub/tainted-files"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

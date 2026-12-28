@@ -1943,7 +1943,7 @@ mod tests {
             &dir,
             None,
             &args,
-            &|| false,
+            (&|| false, &|| false),
             Some(&mut adopt),
             None,
         );
@@ -2046,7 +2046,7 @@ mod tests {
             &dir,
             None,
             &args,
-            &|| false,
+            (&|| false, &|| false),
             Some(&mut adopt),
             None,
         );

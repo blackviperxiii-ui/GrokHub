@@ -508,8 +508,15 @@ pub(super) fn handle_empty_reply(
     // Last of the checks that can send the run back, so it grades the
     // answer that would go out.
     if !state.judge_done {
-        if let Some(outcome) = run_judge(input, history, last_assistant, kept, state, drive_blocked, on_event)
-        {
+        if let Some(outcome) = run_judge(
+            input,
+            history,
+            last_assistant,
+            kept,
+            state,
+            drive_blocked,
+            on_event,
+        ) {
             return outcome;
         }
     }
@@ -771,7 +778,7 @@ fn run_edit_verification(
             input.workspace,
             Some(input.conversation_id),
             lint,
-            &stop,
+            (&stop, &|| stop_for_halt(input)),
         );
         on_event(LoopEvent::Tool {
             id: lint_id,
@@ -887,7 +894,7 @@ fn run_edit_verification(
             input.workspace,
             Some(input.conversation_id),
             &cmd,
-            &stop,
+            (&stop, &|| stop_for_halt(input)),
         );
         on_event(LoopEvent::Tool {
             id: verify_id,
