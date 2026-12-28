@@ -11,7 +11,7 @@ function desktop() {
   const waiting: (() => void)[] = [];
   const unstaged: string[] = [];
   const io: StageIo = {
-    limit: 1024,
+    limit: () => 1024,
     tooBig: (name) => `${name}: file is too large`,
     fit: async (file) => ({ name: file.name, blob: file }),
     stage: (id, name) =>

@@ -210,6 +210,18 @@ describe("composer attachments", () => {
     expect(api.sendChat).not.toHaveBeenCalled();
   });
 
+  it("a 3D model past the picture limit attaches, and one past Print Lab's does not", async () => {
+    api.stageAttachment.mockResolvedValue(staged("part.STL", { kind: "model", label: "3D model part.STL" }));
+    render(<Chat onOpenSettings={() => {}} />);
+    paste([new File([new Uint8Array(8 * 1024 * 1024 + 1)], "part.STL")]);
+    expect(await screen.findByText("3D model part.STL")).toBeVisible();
+    const huge = new File(["x"], "huge.stl");
+    Object.defineProperty(huge, "size", { value: 32 * 1024 * 1024 + 1 });
+    paste([huge]);
+    expect(await screen.findByText("huge.stl: file is too large")).toBeVisible();
+    expect(api.stageAttachment).toHaveBeenCalledTimes(1);
+  });
+
   it("the web app refuses a file over 700 KB before sending it, and has no +", async () => {
     render(<Chat onOpenSettings={() => {}} remote />);
     expect(screen.queryByRole("button", { name: "Attach files" })).toBeNull();

@@ -9,7 +9,7 @@ export interface Staged {
   /** The copy in the chat's folder; send it back with the message. */
   path: string;
   name: string;
-  kind: "image" | "text" | "document";
+  kind: "image" | "text" | "document" | "model";
   /** "Picture shot.png", "File notes.md". */
   label: string;
   /** The note when the chat's model can't read it; it won't send. */

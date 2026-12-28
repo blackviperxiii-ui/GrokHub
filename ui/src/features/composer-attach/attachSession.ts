@@ -65,8 +65,8 @@ export function fileName(file: File): string {
 }
 
 export interface StageIo {
-  /** The most bytes a file may have once it is ready. */
-  limit: number;
+  /** The most bytes the file `name` may have once it is ready. */
+  limit: (name: string) => number;
   /** Why `name` is refused as too large. */
   tooBig: (name: string) => string;
   /** A picture drawn to fit, or `null` when it can't be decoded. */
@@ -95,7 +95,7 @@ export async function stageFiles(
     // A big picture is drawn smaller to fit; anything else past the limit,
     // or a picture too big to be worth decoding, is refused.
     const picture = file.type.startsWith("image/");
-    if (file.size > (picture ? PICTURE_BYTES_ABSURD : io.limit)) {
+    if (file.size > (picture ? PICTURE_BYTES_ABSURD : io.limit(name))) {
       outcomes.push({ staged: null, error: io.tooBig(name) });
       continue;
     }
@@ -104,7 +104,7 @@ export async function stageFiles(
     let kept = false;
     try {
       const ready = (await io.fit(new File([file], name, { type: file.type }))) ?? { name, blob: file };
-      if (ready.blob.size > io.limit) {
+      if (ready.blob.size > io.limit(ready.name)) {
         outcomes.push({ staged: null, error: io.tooBig(name) });
         continue;
       }

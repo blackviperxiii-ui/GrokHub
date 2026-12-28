@@ -8,6 +8,8 @@ pub enum AttachKind {
     Video,
     Doc,
     Text,
+    /// A 3D model Print Lab opens.
+    Model,
     Other,
 }
 
@@ -28,6 +30,8 @@ pub const TEXT_FILE_CAP: usize = 64 * 1024;
 pub const IMAGE_FILE_CAP: u64 = 8 * 1024 * 1024;
 /// Imagine video / TTS download. A huge body must not fill RAM.
 pub const MEDIA_FILE_CAP: u64 = 64 * 1024 * 1024;
+/// A 3D model, in Print Lab and on the composer.
+pub const MODEL_FILE_CAP: u64 = 32 * 1024 * 1024;
 /// 8K still fits. A tiny PNG that claims 50k×50k must not decode on the UI thread.
 pub const IMAGE_PIXEL_CAP: u64 = 36_000_000;
 
@@ -102,6 +106,7 @@ pub fn attach_kind(path: &str) -> AttachKind {
         | "hpp" | "java" | "rb" | "php" | "sql" | "ini" | "conf" | "lock" | "rst" | "tex" => {
             AttachKind::Text
         }
+        "stl" | "3mf" | "obj" | "glb" => AttachKind::Model,
         _ => AttachKind::Other,
     }
 }
@@ -180,6 +185,7 @@ pub fn attach_prompt_line(kind: AttachKind, name: &str) -> String {
         AttachKind::Video => format!("from video {name}"),
         AttachKind::Doc => format!("from document {name}"),
         AttachKind::Text => format!("from file {name}"),
+        AttachKind::Model => format!("from 3D model {name}"),
         AttachKind::Other => format!("file {name}"),
     }
 }
@@ -197,6 +203,9 @@ pub fn attach_send_line(kind: AttachKind, name: &str, path: &str) -> String {
         AttachKind::Doc if !path.is_empty() => {
             format!("Document {name} is on this computer at {path}. Read it.")
         }
+        AttachKind::Model if !path.is_empty() => {
+            format!("3D model {name} is on this computer at {path}. Use the 3D tools on it, not read_file.")
+        }
         AttachKind::Text | AttachKind::Other if !path.is_empty() => {
             format!("File {name} is on this computer at {path}. Read it yourself. Do not ask for the contents to be pasted.")
         }
@@ -209,6 +218,7 @@ pub fn attach_chip_label(kind: AttachKind, name: &str) -> String {
         AttachKind::Image => "Picture",
         AttachKind::Video => "Video",
         AttachKind::Doc => "Document",
+        AttachKind::Model => "3D model",
         AttachKind::Text | AttachKind::Other => "File",
     };
     format!("{word} {name}")
@@ -273,6 +283,7 @@ pub fn chat_attach_status(kind: AttachKind, name: &str) -> String {
         AttachKind::Video => format!("Video {name} — the agent will read it"),
         AttachKind::Doc => format!("Document {name} — the agent will read it"),
         AttachKind::Text => format!("File {name} — the agent will read it"),
+        AttachKind::Model => format!("3D model {name} — the agent can work on it"),
         AttachKind::Other => format!("File {name} — the agent will read it"),
     }
 }
@@ -389,7 +400,7 @@ fn pending_doc_path(path: &str) -> bool {
     match kind {
         AttachKind::Text => true,
         AttachKind::Doc => path_ext_lower(path) == "pdf",
-        AttachKind::Image | AttachKind::Video | AttachKind::Other => false,
+        AttachKind::Image | AttachKind::Video | AttachKind::Model | AttachKind::Other => false,
     }
 }
 
@@ -414,6 +425,10 @@ pub fn validate_pending_path(path: &str, size_bytes: u64) -> PendingItemStatus {
                 PendingItemStatus::NeedsTranscode
             }
         }
+        AttachKind::Model if size_bytes > MODEL_FILE_CAP => {
+            PendingItemStatus::Invalid(PendingValidateIssue::TooLarge)
+        }
+        AttachKind::Model => PendingItemStatus::Valid(PendingFileRole::Document),
         AttachKind::Text | AttachKind::Doc => {
             if pending_doc_path(path) {
                 PendingItemStatus::Valid(PendingFileRole::Document)
@@ -521,6 +536,17 @@ mod tests {
         assert_eq!(attach_kind("clip.MP4"), AttachKind::Video);
         assert_eq!(attach_kind("/tmp/notes.pdf"), AttachKind::Doc);
         assert_eq!(attach_kind("main.go"), AttachKind::Text);
+        for model in ["part.STL", "plate.3mf", "/tmp/a.obj", "toy.glb"] {
+            assert_eq!(attach_kind(model), AttachKind::Model, "{model}");
+        }
+        assert_eq!(
+            attach_send_line(AttachKind::Model, "part.stl", "/tmp/part.stl"),
+            "3D model part.stl is on this computer at /tmp/part.stl. Use the 3D tools on it, not read_file."
+        );
+        assert_eq!(
+            attach_chip_label(AttachKind::Model, "part.stl"),
+            "3D model part.stl"
+        );
         assert!(
             attach_send_line(AttachKind::Video, "clip.mp4", "/tmp/clip.mp4")
                 .contains("/tmp/clip.mp4")
@@ -658,6 +684,16 @@ mod tests {
                 path: "main.rs",
                 size: 50,
                 expect: PendingItemStatus::Valid(PendingFileRole::Document),
+            },
+            Row {
+                path: "part.stl",
+                size: MODEL_FILE_CAP,
+                expect: PendingItemStatus::Valid(PendingFileRole::Document),
+            },
+            Row {
+                path: "scan.GLB",
+                size: MODEL_FILE_CAP + 1,
+                expect: PendingItemStatus::Invalid(PendingValidateIssue::TooLarge),
             },
             Row {
                 path: "clip.mp4",

@@ -90,6 +90,8 @@ const api = vi.hoisted(() => ({
   chatTabUnarchive: vi.fn(),
   chatTabSoftDelete: vi.fn(),
   chatTabRestoreDeleted: vi.fn(),
+  voicePieces: vi.fn<(text: string) => Promise<string[]>>(),
+  voiceSpeak: vi.fn<(text: string, id?: string | null) => Promise<{ mime: string; audio: string; line: string | null }>>(),
 }));
 
 // The router's no-route wait: the test says when a model is back.
@@ -178,6 +180,9 @@ vi.mock("./api", () => ({
     api.gap = handler;
     return Promise.resolve(() => {});
   },
+  // Reading aloud has its own tests (features/voice/useReadAloud.test.tsx).
+  voicePieces: api.voicePieces,
+  voiceSpeak: api.voiceSpeak,
   // Push to talk has its own tests (Mic.test.tsx).
   transcribe: vi.fn(async () => ({ words: "", line: null })),
   // Attachments have their own tests (AttachChips.test.tsx).
@@ -208,7 +213,6 @@ import {
   itemsFrom,
   MISSION_BUSY,
   newConversationId,
-  OPEN_BUSY,
   PLAN_NEXT,
   previewToolDetail,
   TOOL_DETAIL_CHAR_CAP,
@@ -3328,6 +3332,32 @@ describe("Chat history", () => {
     expect(id).toBeTruthy();
   });
 
+  it("a saved reply in the desktop app has a Listen button that reads it aloud", async () => {
+    const played: string[] = [];
+    vi.stubGlobal(
+      "Audio",
+      class {
+        constructor(src: string) {
+          played.push(src);
+        }
+        play = () => Promise.resolve();
+        pause = () => {};
+      },
+    );
+    api.voicePieces.mockResolvedValue(["Try blue."]);
+    api.voiceSpeak.mockResolvedValue({ mime: "audio/wav", audio: "UklG", line: null });
+    api.loadChat.mockResolvedValue(SAVED);
+    render(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Listen to reply" }));
+    const stop = await screen.findByRole("button", { name: "Stop reading reply aloud" });
+    await waitFor(() => expect(played).toEqual(["data:audio/wav;base64,UklG"]));
+    expect(api.voicePieces).toHaveBeenCalledWith("Try **blue**.");
+    expect(api.voiceSpeak).toHaveBeenCalledWith("Try blue.", "shell-saved");
+    await userEvent.click(stop);
+    expect(screen.getByRole("button", { name: "Listen to reply" })).toBeVisible();
+    vi.unstubAllGlobals();
+  });
+
   it("opening another chat while a reply runs leaves that reply going", async () => {
     const finish = holdTurn();
     api.loadChat.mockResolvedValue(SAVED);
@@ -3336,7 +3366,6 @@ describe("Chat history", () => {
     emit(id, { kind: "text", text: "still writing" });
     rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
     expect(await screen.findByText("pick a paint colour")).toBeVisible();
-    expect(screen.queryByText(OPEN_BUSY)).toBeNull();
     expect(screen.queryByText("hello")).toBeNull();
     expect(api.closeChat).not.toHaveBeenCalled();
     expect(api.loadChat).toHaveBeenCalledWith("shell-saved");
@@ -3356,7 +3385,6 @@ describe("Chat history", () => {
     expect(api.loadChat).toHaveBeenCalledWith("shell-saved");
     await act(async () => finish());
     expect(screen.queryByText("Test back at ya. What's good?")).toBeNull();
-    expect(screen.queryByText(OPEN_BUSY)).toBeNull();
     expect(id).not.toBe("shell-saved");
   });
 
@@ -3425,7 +3453,6 @@ describe("Chat history", () => {
     await act(async () => finish());
     rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
     expect(await screen.findByText("pick a paint colour")).toBeVisible();
-    expect(screen.queryByText(OPEN_BUSY)).toBeNull();
 
     api.sendChat.mockReset().mockRejectedValue("The model stopped answering.");
     await userEvent.type(screen.getByLabelText("Message"), "again{Enter}");
@@ -3433,7 +3460,6 @@ describe("Chat history", () => {
     api.loadChat.mockResolvedValue({ ...SAVED, id: "shell-two", lines: [{ role: "user", text: "second chat" }] });
     rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-two", n: 2 }} />);
     expect(await screen.findByText("second chat")).toBeVisible();
-    expect(screen.queryByText(OPEN_BUSY)).toBeNull();
   });
 
   it("deleting the open chat in History starts a new one; another chat's delete changes nothing", async () => {
