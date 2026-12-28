@@ -99,6 +99,9 @@ const END_OF_FILE: &str = "*** End of File";
 const NO_FORMAT: &str = "the patch is in neither format: start with `*** Begin Patch`, or write a unified diff with `--- a/file` and `+++ b/file` lines";
 
 pub(super) fn parse(patch: &str) -> Result<Vec<Section>, String> {
+    if mixes_endings(patch) {
+        return Err("the patch removes and adds lines with different line endings, and apply_patch keeps a file's own; change those with the shell".into());
+    }
     let lines: Vec<&str> = patch.lines().collect();
     let first = lines.iter().position(|line| !line.trim().is_empty());
     let sections = match first {
@@ -110,6 +113,25 @@ pub(super) fn parse(patch: &str) -> Result<Vec<Section>, String> {
         return Err("the patch changes no file".into());
     }
     Ok(sections)
+}
+
+/// Whether some removed and added lines differ in how they end, as in a diff
+/// that turns CRLF into LF.
+fn mixes_endings(patch: &str) -> bool {
+    let ends = |sign: char, header: &str| {
+        let lines = patch
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'));
+        let mut ends: Vec<bool> = lines
+            .filter(|line| line.starts_with(sign) && !line.starts_with(header))
+            .map(|line| line.ends_with("\r\n"))
+            .collect();
+        ends.sort_unstable();
+        ends.dedup();
+        ends
+    };
+    let (removed, added) = (ends('-', "--- "), ends('+', "+++ "));
+    !removed.is_empty() && added.iter().any(|end| !removed.contains(end))
 }
 
 fn parse_begin_patch(lines: &[&str]) -> Result<Vec<Section>, String> {
@@ -250,7 +272,8 @@ fn push_line(hunk: &mut Hunk, line: &str) -> Result<(), String> {
         Some(' ') => (Op::Keep, &line[1..]),
         Some('-') => (Op::Remove, &line[1..]),
         Some('+') => (Op::Add, &line[1..]),
-        Some('\\') => {
+        // Git translates the words, not the start.
+        Some('\\') if line.starts_with("\\ ") => {
             no_newline(hunk);
             return Ok(());
         }
@@ -305,7 +328,9 @@ struct GitHeader {
 
 fn parse_unified(lines: &[&str]) -> Result<Vec<Section>, String> {
     let mut sections = Vec::new();
-    let mut at = 0;
+    // Every line is read as part of a file or refused: a skipped one could be
+    // a change that is then silently missing.
+    let (mail, mut at) = preamble(lines)?;
     while at < lines.len() {
         let line = lines[at];
         if let Some(names) = line.strip_prefix("diff --git ") {
@@ -323,14 +348,13 @@ fn parse_unified(lines: &[&str]) -> Result<Vec<Section>, String> {
             let (names, hunks, used) = file_diff(&lines[at..])?;
             at += used;
             sections.push(plain_section(names, hunks)?);
-        } else if line.starts_with("@@") || (sections.is_empty() && line.starts_with("*** ")) {
-            return Err(NO_FORMAT.into());
-        } else if sections.is_empty() || line.trim().is_empty() || between_files(line) {
-            // Mail headers and a commit message come before the first file.
+        } else if line.trim().is_empty() || above_file(&lines[at..]) {
             at += 1;
-        } else if line == "-- " && lines[at + 1..].iter().skip(1).all(|l| l.trim().is_empty()) {
-            // A mail's signature: the git version, then nothing.
+        } else if mail && line == "-- " {
+            signature(&lines[at + 1..])?;
             break;
+        } else if sections.is_empty() {
+            return Err(format!("{NO_FORMAT}. This line fits neither: `{line}`"));
         } else if line.starts_with(['+', '-', ' ']) {
             // Past the counted lines: the header's numbers are wrong.
             return Err(format!(
@@ -338,7 +362,7 @@ fn parse_unified(lines: &[&str]) -> Result<Vec<Section>, String> {
             ));
         } else {
             return Err(format!(
-                "`{line}` is not a unified diff line, so nothing was read from it. Write the whole patch in one format"
+                "`{line}` is not a unified diff line apply_patch can use. Write the whole patch in one format, with nothing around it"
             ));
         }
     }
@@ -348,11 +372,56 @@ fn parse_unified(lines: &[&str]) -> Result<Vec<Section>, String> {
     Ok(sections)
 }
 
-/// Lines that `diff -r` and svn write above a file's `---` line.
-fn between_files(line: &str) -> bool {
-    ["diff ", "index ", "Index: ", "====="]
+/// Whether the patch is a mail from `git format-patch`, and the line its
+/// files start at. That mail and `git show` put a commit message first.
+fn preamble(lines: &[&str]) -> Result<(bool, usize), String> {
+    let first = lines.iter().position(|line| !line.trim().is_empty());
+    let first = first.unwrap_or(0);
+    let commit = |name: &str| {
+        lines[first].strip_prefix(name).is_some_and(|rest| {
+            let id = rest.split(' ').next().unwrap_or("");
+            id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    };
+    let mail = commit("From ");
+    if !mail && !commit("commit ") {
+        return Ok((false, first));
+    }
+    let files = lines
         .iter()
-        .any(|start| line.starts_with(start))
+        .position(|line| line.starts_with("diff --git "))
+        .ok_or("the patch changes no file")?;
+    Ok((mail, files))
+}
+
+/// What a mail holds after its `-- ` line: git's version, then nothing.
+fn signature(lines: &[&str]) -> Result<(), String> {
+    let mut rest = lines.iter().filter(|line| !line.trim().is_empty());
+    let version = rest
+        .next()
+        .is_some_and(|line| line.starts_with(|c: char| c.is_ascii_digit()));
+    match rest.next() {
+        None if version => Ok(()),
+        Some(next) if version && next.starts_with("From ") => {
+            Err("the patch holds more than one commit; send them one at a time".into())
+        }
+        _ => Err("the lines after `-- ` are not git's signature, and may be lost changes".into()),
+    }
+}
+
+/// A line that `diff -r` or svn writes above a file's `---` line.
+fn above_file(lines: &[&str]) -> bool {
+    let after = |at: usize| lines.get(at..).is_some_and(file_header);
+    // It must name that very file: a new empty one gets a `diff` line only.
+    let named = |header: &str| {
+        let path = header["+++ ".len()..].split('\t').next().unwrap_or("");
+        lines[0]
+            .trim_end()
+            .ends_with(&format!(" {}", path.trim_end()))
+    };
+    (lines[0].starts_with("diff ") && after(1) && named(lines[2]))
+        || (lines[0].starts_with("Index: ") && after(2))
+        || (lines[0].starts_with("=====") && after(1))
 }
 
 fn file_header(lines: &[&str]) -> bool {
@@ -364,15 +433,19 @@ fn git_header(names: &str, lines: &[&str]) -> Result<(GitHeader, usize), String>
         path: same_name(names),
         ..GitHeader::default()
     };
+    let once = |had: Option<String>| match had {
+        Some(had) => Err(format!("the patch gives a second name for {had}")),
+        None => Ok(()),
+    };
     let mut at = 0;
     while let Some(line) = lines.get(at) {
         if line.starts_with("diff --git ") || file_header(&lines[at..]) {
             break;
         }
         if let Some(path) = line.strip_prefix("rename from ") {
-            git.from = Some(unquoted(path)?);
+            once(git.from.replace(unquoted(path)?))?;
         } else if let Some(path) = line.strip_prefix("rename to ") {
-            git.to = Some(unquoted(path)?);
+            once(git.to.replace(unquoted(path)?))?;
         } else if let Some(mode) = line.strip_prefix("new file mode ") {
             regular(mode)?;
             git.added = true;
@@ -465,13 +538,32 @@ fn file_diff(lines: &[&str]) -> Result<(Names, Vec<Hunk>, usize), String> {
             at += 1 + used;
         } else {
             let (loose, used) = loose_hunks(&lines[at..], |rest| {
-                file_header(rest) || rest[0].starts_with("diff --git ")
+                let counted = rest[0].strip_prefix("@@").and_then(numbers).is_some();
+                counted || file_header(rest) || rest[0].starts_with("diff --git ")
             })?;
             hunks.extend(loose);
             at += used;
         }
     }
+    let all = |op: Op| {
+        !hunks.is_empty()
+            && hunks
+                .iter()
+                .all(|hunk: &Hunk| hunk.lines.iter().all(|line| line.0 == op))
+    };
+    let names = match names {
+        (Some(_), new) if unborn(lines[0]) && all(Op::Add) => (None, new),
+        (old, Some(_)) if unborn(lines[1]) && all(Op::Remove) => (old, None),
+        names => names,
+    };
     Ok((names, hunks, at))
+}
+
+/// `diff -N` dates a file that isn't there to the start of 1970, in local time.
+fn unborn(header: &str) -> bool {
+    header
+        .split_once('\t')
+        .is_some_and(|(_, date)| date.starts_with("1970-01-01 ") || date.starts_with("1969-12-31 "))
 }
 
 /// The hunk whose header gave `counts`: exactly that many lines.
@@ -495,7 +587,7 @@ fn counted_hunk(
         let line = lines.get(at).ok_or_else(wrong)?;
         push_line(&mut hunk, line).map_err(|_| wrong())?;
         at += 1;
-        if line.starts_with('\\') {
+        if line.starts_with("\\ ") {
             continue;
         }
         let (op, _) = hunk.lines.last().ok_or_else(wrong)?;
@@ -506,7 +598,7 @@ fn counted_hunk(
             new_left = new_left.checked_sub(1).ok_or_else(wrong)?;
         }
     }
-    if lines.get(at).is_some_and(|line| line.starts_with('\\')) {
+    if lines.get(at).is_some_and(|line| line.starts_with("\\ ")) {
         no_newline(&mut hunk);
         at += 1;
     }
@@ -538,12 +630,26 @@ fn plain_section(names: Names, hunks: Vec<Hunk>) -> Result<Section, String> {
 }
 
 fn git_section(git: GitHeader, names: Option<Names>, hunks: Vec<Hunk>) -> Result<Section, String> {
+    let agree = |path: &String, to: &String| match &names {
+        Some((old, new)) => {
+            old.as_ref().is_none_or(|old| old == path) && new.as_ref().is_none_or(|new| new == to)
+        }
+        None => true,
+    };
+    let clash = "the patch names two different files for one part";
     match (git.from, git.to) {
         (Some(path), Some(to)) => {
+            if !agree(&path, &to) {
+                return Err(clash.into());
+            }
             let to = Some(to);
             return Ok(Section::Update { path, to, hunks });
         }
-        (None, None) => {}
+        (None, None) => {
+            if git.path.as_ref().is_some_and(|path| !agree(path, path)) {
+                return Err(clash.into());
+            }
+        }
         _ => return Err("a rename needs both `rename from` and `rename to`".into()),
     }
     match (names, git.path) {
@@ -712,6 +818,12 @@ pub(super) fn apply(text: &str, hunks: &[Hunk], fuzz: usize) -> Result<Patched, 
             }
         }
         sites.extend(open.map(|start| run(start, from, out.len())));
+        if hunk.newline_at_end.is_some() && from != file.len() {
+            return Err(unplaced(format!(
+                "hunk {} says the file ends there, but the file goes on.",
+                i + 1
+            )));
+        }
         newline = hunk.newline_at_end.or(newline);
     }
     out.extend(&file[from..]);
@@ -1183,27 +1295,82 @@ mod tests {
 
     #[test]
     fn a_unified_diff_never_drops_a_line_it_does_not_know() {
-        let file = "--- a/f\n+++ b/f\n";
-        for (patch, why) in [
-            (
-                "@@ -1 +1 @@\n-a\n+b\n*** Delete File: z\n",
-                "`*** Delete File: z` is not a unified diff line",
-            ),
-            ("@@ -1 +1 @@\n-a\n+b\nand z too\n", "`and z too` is not"),
-            (
-                "@@ -1 +1 @@\n-a\n+b\n-- \n-c\n-d\n",
-                "`-- ` is past the end",
-            ),
+        let file = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(parse(file).unwrap().len(), 1);
+        for line in [
+            "*** Delete File: z",
+            " *** Delete File: z",
+            "and z too",
+            "-- ",
+            "-- \n*** Delete File: z",
+            "-- \n+- new",
+            "-- \n2.43.0",
+            "-c",
+            "\\section{New}",
+            "Only in new: n.txt",
+            "Binary files a/b.bin and b/b.bin differ",
+            "rename from z\nrename to y",
+            "diff -ruN a/new b/new",
         ] {
-            let err = parse(&format!("{file}{patch}")).unwrap_err();
-            assert!(err.contains(why), "{err}");
+            for patch in [format!("{file}{line}\n"), format!("{line}\n{file}")] {
+                assert!(parse(&patch).is_err(), "{patch}");
+            }
         }
-        let signed = format!("{file}@@ -1 +1 @@\n-a\n+b\n-- \n2.43.0\n\n");
-        assert_eq!(parse(&signed).unwrap().len(), 1);
         let two = format!(
-            "{file}@@ -1 +1 @@\n-a\n+b\ndiff -u a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-a\n+b\n"
+            "diff -u a/g b/g\n{}\ndiff -u a/x b/x\n{file}",
+            file.replace('x', "g")
         );
         assert_eq!(parse(&two).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_mail_or_a_shown_commit_may_have_its_message_first() {
+        let id = "0123456789012345678901234567890123456789";
+        let git = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+        let mail =
+            format!("From {id} Mon Sep 17 00:00:00 2001\nSubject: x\n\n---\n x | 2 +-\n\n{git}");
+        assert_eq!(parse(&format!("{mail}-- \n2.43.0\n\n")).unwrap().len(), 1);
+        assert_eq!(
+            parse(&format!("commit {id}\n\n    x\n\n{git}"))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(parse(&format!("{mail}-- \n*** Delete File: z\n")).is_err());
+        let err = parse(&format!("{mail}-- \n2.43.0\n\n{mail}")).unwrap_err();
+        assert_eq!(
+            err,
+            "the patch holds more than one commit; send them one at a time"
+        );
+    }
+
+    #[test]
+    fn diff_n_adds_and_deletes_whole_files() {
+        let gone = "1970-01-01 00:00:00.000000000 +0000";
+        let patch = format!("--- a/x\t2026-01-02 03:04:05.000000000 +0000\n+++ b/x\t{gone}\n@@ -1 +0,0 @@\n-a\n--- a/y\t{gone}\n+++ b/y\t2026-01-02 03:04:05.000000000 +0000\n@@ -0,0 +1 @@\n+b\n");
+        let sections = parse(&patch).unwrap();
+        assert!(matches!(&sections[0], Section::Delete { path, .. } if path == "x"));
+        assert_eq!(
+            sections[1],
+            Section::Add {
+                path: "y".into(),
+                text: "b\n".into()
+            }
+        );
+    }
+
+    #[test]
+    fn names_that_disagree_and_changed_line_endings_are_refused() {
+        let err = parse("diff --git a/x b/y\nrename from x\nrename to y\n--- a/p\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n").unwrap_err();
+        assert_eq!(err, "the patch names two different files for one part");
+        let err =
+            parse("diff --git a/x b/y\nrename from z\nrename from x\nrename to y\n").unwrap_err();
+        assert_eq!(err, "the patch gives a second name for z");
+        let err = parse("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\r\n+a\n").unwrap_err();
+        assert!(err.contains("different line endings"), "{err}");
+        // A cut-off hunk is refused after a bare `@@` too.
+        let cut = "--- a/x\n+++ b/x\n@@\n-a\n+b\n@@ -5,2 +5,2 @@\n-c\n+d\n";
+        assert!(parse(cut).unwrap_err().contains("don't add up"));
     }
 
     #[test]
@@ -1227,6 +1394,8 @@ mod tests {
         assert!(err.contains("the file has one"), "{err}");
         let err = update("x\n", &format!("+a\n{mark}"), 0).unwrap_err();
         assert!(err.contains("only `+` lines"), "{err}");
+        let err = update("k\nl\n", &format!("@@ k\n+m\n{mark}"), 0).unwrap_err();
+        assert!(err.contains("the file goes on"), "{err}");
         assert_eq!(
             text(update("a\nb", &format!("-a\n+A\n b\n{mark}"), 0)),
             "A\nb"
