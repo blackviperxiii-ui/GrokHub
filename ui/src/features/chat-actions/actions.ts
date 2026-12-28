@@ -134,7 +134,7 @@ export function useRunOnce<T>(key: string, start: RunStart<T>): Run<T> {
 export const NO_TEST_COMMAND = "This project has no test command I can find.";
 
 export async function runTests(conversationId: string): Promise<CodeTestResult> {
-  const plan = await codeTestPlan(null, conversationId);
+  const plan = await codeTestPlan(null, conversationId, true);
   if (!plan.command) throw new Error(NO_TEST_COMMAND);
   return codeTestRun(plan.command, conversationId);
 }

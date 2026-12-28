@@ -111,6 +111,15 @@ pub(super) fn handle_empty_reply(
     if input.depth == 0
         && !state.gate.readonly_session
         && !crate::code_guard::is_chat_only(input.conversation_id)
+    {
+        state
+            .edit_verify
+            .apply_manual_checks(input.workspace, &kept.modified_paths);
+    }
+
+    if input.depth == 0
+        && !state.gate.readonly_session
+        && !crate::code_guard::is_chat_only(input.conversation_id)
         && state.edit_verify.needs_verify()
     {
         match run_edit_verification(
@@ -506,12 +515,38 @@ pub(super) fn handle_empty_reply(
     }
     // The reply may state only results whose row is verified: every ordered
     // helper's row that is not goes on top of it.
+    let mut final_reply = last_assistant.to_string();
+    // The judge may already have put an unmet-criteria banner on the reply.
+    if let Some(InputItem::Message { role, content }) = history.last()
+        && role == "assistant"
+        && !last_assistant.trim().is_empty()
+    {
+        let text: String = content
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::InputText(t) => Some(t.as_str()),
+                ContentPart::InputImage(_) => None,
+            })
+            .collect();
+        if text != last_assistant && text.ends_with(&format!("\n\n{}", last_assistant.trim())) {
+            final_reply = text;
+        }
+    }
     let unverified: Vec<String> = crate::order_check::take_unverified(input.conversation_id)
         .into_iter()
         .filter(|line| !last_assistant.contains(line.as_str()))
         .collect();
     if !unverified.is_empty() {
-        prepend_banner(history, on_event, last_assistant, unverified.join("\n"));
+        let banner = unverified.join("\n");
+        prepend_banner(history, on_event, last_assistant, banner.clone());
+        if !last_assistant.trim_start().starts_with(&banner) {
+            let trimmed = last_assistant.trim();
+            final_reply = if trimmed.is_empty() {
+                banner
+            } else {
+                format!("{banner}\n\n{trimmed}")
+            };
+        }
     }
     if unread_line {
         stop_with_note(
@@ -519,16 +554,61 @@ pub(super) fn handle_empty_reply(
             on_event,
             crate::post_check::NOTHING_READ_LINE.into(),
         );
+        final_reply = format!(
+            "{}\n\n{}",
+            final_reply.trim_end(),
+            crate::post_check::NOTHING_READ_LINE
+        );
     }
     if !crate::code_guard::is_chat_only(input.conversation_id) {
+        let mut capture = |event: LoopEvent| {
+            if let LoopEvent::Unverified {
+                replaced_text: Some(ref replacement),
+                ..
+            } = event
+            {
+                final_reply = replacement.clone();
+            }
+            on_event(event);
+        };
         finalize_grounding(
             last_assistant,
             input.workspace,
             state.heavy_skill_active,
             &state.read_ledger,
             history,
-            on_event,
+            &mut capture,
         );
+    }
+    if input.depth == 0
+        && !state.gate.readonly_session
+        && !crate::code_guard::is_chat_only(input.conversation_id)
+    {
+        // Include a Chat Test that finished while the closing checks ran.
+        state
+            .edit_verify
+            .apply_manual_checks(input.workspace, &kept.modified_paths);
+        if state.edit_verify.needs_verify() {
+            let detected = kept
+                .modified_paths
+                .iter()
+                .any(|p| crate::edit_verify::is_code_path(p))
+                && crate::edit_verify::plan_verification(input.workspace, &kept.modified_paths)
+                    .is_some();
+            if !detected {
+                let paths = if kept
+                    .modified_paths
+                    .iter()
+                    .any(|p| crate::edit_verify::is_code_path(p))
+                {
+                    &kept.modified_paths[..]
+                } else {
+                    state.edit_verify.edited_paths()
+                };
+                let banner = crate::edit_verify::no_detector_banner(paths);
+                prepend_banner(history, on_event, &final_reply, banner);
+            }
+        }
     }
     EmptyReplyOutcome::Finish(StopReason::EndTurn, state.stop_hook_active)
 }
@@ -789,7 +869,10 @@ fn run_edit_verification(
     }
 
     if !skip_test_after_lint
-        && let Some(cmd) = crate::edit_verify::detect_command(input.workspace, modified_paths)
+        && modified_paths
+            .iter()
+            .any(|p| crate::edit_verify::is_code_path(p))
+        && let Some(cmd) = crate::edit_verify::plan_verification(input.workspace, modified_paths)
     {
         let verify_id = format!("edit-verify-{}", state.edit_verify.attempts() + 1);
         on_event(LoopEvent::Tool {

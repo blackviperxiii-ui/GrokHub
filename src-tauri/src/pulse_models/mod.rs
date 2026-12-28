@@ -113,6 +113,24 @@ fn apply(
         card.body = Some(body);
         changed = true;
     }
+    let traits = match index.indexed_model(hash, format) {
+        Ok(model) => nyx_core::pulse_print3d::model_traits(&model.profile, data.tags.as_ref()),
+        // A removed file keeps its card and the traits already on it.
+        Err(_) => match &data.tags {
+            Some(tags) => nyx_core::pulse_print3d::model_traits(
+                &nyx_core::pulse_models::ModelProfile::default(),
+                Some(tags),
+            ),
+            None => card
+                .pulse
+                .traits
+                .iter()
+                .filter(|t| t.starts_with("print3d:"))
+                .cloned()
+                .collect(),
+        },
+    };
+    changed |= nyx_core::pulse_print3d::apply_traits(card, &traits);
     Ok(changed)
 }
 
@@ -466,6 +484,8 @@ pub(crate) async fn pulse_models_tag(
     })
     .await
 }
+
+pub(crate) mod discovery;
 
 #[cfg(test)]
 mod tests;

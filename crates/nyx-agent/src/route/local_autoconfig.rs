@@ -2065,7 +2065,9 @@ fn tune(
         args.placement,
         args.ngl,
         args.n_cpu_moe,
-        args.device,
+        args.device
+            .as_ref()
+            .map(|_| super::local_flags::devices::stable_device_identity(p)),
         args.fit,
         args.threads,
         args.threads_batch,
@@ -2101,6 +2103,18 @@ pub fn is_coding_model(model: &Path) -> bool {
         .is_some_and(|m| local_setup::use_case(m.id) == local_setup::UseCase::Coding)
 }
 
+/// Resolve device pins for the process that is about to start, including
+/// unplanned fallbacks and the router child that runs a draft model.
+pub(crate) fn pin_launch(
+    binary: &Path,
+    args: &mut Vec<String>,
+    launch: Option<&LaunchArgs>,
+    bare_cpu: bool,
+    options: &std::collections::BTreeSet<String>,
+) -> super::local_flags::devices::DevicePin {
+    super::local_flags::devices::pin_launch(binary, args, launch, bare_cpu, options)
+}
+
 /// The catalog row for a model file, for [`next_smaller`].
 pub fn catalog_model_for(model: &Path) -> Option<&'static LocalModel> {
     let name = model.file_name()?.to_str()?;
@@ -2111,4 +2125,4 @@ pub fn catalog_model_for(model: &Path) -> Option<&'static LocalModel> {
 
 #[cfg(test)]
 #[path = "local_autoconfig_tests.rs"]
-mod tests;
+pub(crate) mod tests;

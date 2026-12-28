@@ -2,18 +2,23 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { errorText } from "../../errorText";
 import { printLabPreview, type PrintLabOutput } from "./api";
 import { decodeBase64 } from "./decode";
+import { duration } from "./duration";
 import { PreviewBoundary } from "./PreviewBoundary";
+import { SliceForm } from "./SliceForm";
+import { SliceJobCard } from "./SliceJobCard";
+import { useSliceJob } from "./useSliceJob";
 import "./GcodePreview.css";
 
 const GcodePreview = lazy(() => import("./GcodePreview").then((m) => ({ default: m.GcodePreview })));
 
-function duration(seconds: number): string {
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min`;
-  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
-}
-
-export function SlicerTab({ sliced = null }: { sliced?: PrintLabOutput | null }) {
+export function SlicerTab({ sliced = null, picked = "", modelsKey = 0 }: {
+  sliced?: PrintLabOutput | null;
+  /** The model open in the viewport. */
+  picked?: string;
+  modelsKey?: number;
+}) {
+  const slicing = useSliceJob();
+  const { job } = slicing;
   const [selected, setSelected] = useState<{ file: File; id: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -61,8 +66,16 @@ export function SlicerTab({ sliced = null }: { sliced?: PrintLabOutput | null })
   }
 
   return (
-    <section className="gcode-slicer" aria-label="Slicer preview">
-      {sliced && (
+    <section className="gcode-slicer" aria-label="Slicer">
+      <SliceForm
+        candidates={[picked, sliced?.source ?? "", job?.model ?? ""]}
+        modelsKey={modelsKey}
+        busy={slicing.starting || job?.state === "running"}
+        onSlice={(request) => void slicing.start(request)}
+      />
+      {slicing.error && <p role="alert">{slicing.error}</p>}
+      {job && <SliceJobCard job={job} stopping={slicing.stopping} onStop={(id) => void slicing.stop(id)} />}
+      {sliced && !(job?.state === "done" && job.saved === sliced.name) && (
         <p>
           Saved sliced file {sliced.name}.
           {sliced.predictionS !== null && ` Estimated print time: ${duration(sliced.predictionS)}.`}

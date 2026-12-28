@@ -1,14 +1,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::time::Duration;
 
 use super::uvtools::{
     build_convert_args, build_extract_layers_args, build_issues_args, build_properties_args,
-    collect_extracted_layers, inspect_resin_file, parse_issues_output, parse_properties_output,
-    run_convert, run_extract_layers, run_print_issues, run_print_properties,
+    collect_extracted_layers, parse_issues_output, parse_properties_output,
     validate_uvtools_builds, IssueCheckOptions, ResinIssueKind, UvtoolsBinary, UvtoolsError,
     UVTOOLS, UVTOOLS_VERSION,
+};
+#[cfg(unix)]
+use super::uvtools::{
+    inspect_resin_file, run_convert, run_extract_layers, run_print_issues, run_print_properties,
 };
 
 struct TestDir(PathBuf);
