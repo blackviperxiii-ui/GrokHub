@@ -198,13 +198,15 @@ pub fn variant_for_key(key: &str, backend: &str) -> Option<(Manifest, u32)> {
 
 /// The faster build for this machine: CUDA when an NVIDIA GPU has a new
 /// enough driver, else ROCm when a discrete AMD card is one the ROCm build
-/// targets. A build is skipped when `has_lib` doesn't find a library it
+/// targets and `rocm_ready` holds (HIP libs + Tensile library + target
+/// `gfx` kernels). A build is skipped when `has_lib` doesn't find a library it
 /// [`Manifest::needs`]: without them its GPU backend never loads and every
 /// model runs on the CPU, while the standard (Vulkan) build uses the GPU.
-pub fn faster_engine_for(
+pub fn faster_engine_for_checked(
     key: &str,
     gpus: &[crate::local_profile::Gpu],
     has_lib: &dyn Fn(&str) -> bool,
+    rocm_ready: bool,
 ) -> Option<Manifest> {
     use crate::local_profile::GpuVendor;
     let cuda = variant_for_key(key, "cuda").filter(|(_, min_driver)| {
@@ -212,6 +214,9 @@ pub fn faster_engine_for(
             .any(|g| g.vendor == GpuVendor::Nvidia && driver_major(&g.driver) >= Some(*min_driver))
     });
     let rocm = || {
+        if !rocm_ready {
+            return None;
+        }
         variant_for_key(key, "rocm").filter(|_| {
             gpus.iter()
                 .any(|g| g.vendor == GpuVendor::Amd && !g.integrated && rocm_targets(&g.name))
@@ -221,6 +226,15 @@ pub fn faster_engine_for(
     cuda.filter(loads)
         .or_else(|| rocm().filter(loads))
         .map(|(m, _)| m)
+}
+
+/// The faster build for this machine without running the host ROCm Tensile probe.
+pub fn faster_engine_for(
+    key: &str,
+    gpus: &[crate::local_profile::Gpu],
+    has_lib: &dyn Fn(&str) -> bool,
+) -> Option<Manifest> {
+    faster_engine_for_checked(key, gpus, has_lib, true)
 }
 
 /// AMD cards the pinned ROCm build has kernels for: RDNA1 and newer, so
@@ -239,7 +253,477 @@ fn rocm_targets(name: &str) -> bool {
 }
 
 pub fn faster_engine_for_host(gpus: &[crate::local_profile::Gpu]) -> Option<Manifest> {
-    faster_engine_for(platform_key()?, gpus, &system_lib_found)
+    let key = platform_key()?;
+    let rocm_ready = probe_rocm(gpus).ready;
+    faster_engine_for_checked(key, gpus, &system_lib_found, rocm_ready)
+}
+
+/// Result of probing the Vulkan loader and ICD manifests before download or start.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VulkanProbe {
+    pub loader_found: bool,
+    pub icd_files: Vec<String>,
+    pub missing_package_hint: Option<String>,
+    pub ready: bool,
+}
+
+/// Parse `ID` and `ID_LIKE` from `/etc/os-release` text (quotes stripped).
+pub fn parse_os_release(text: &str) -> (String, String) {
+    let mut id = String::new();
+    let mut id_like = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("ID=") {
+            id = rest.trim_matches(['"', '\'']).to_ascii_lowercase();
+        } else if let Some(rest) = line.strip_prefix("ID_LIKE=") {
+            id_like = rest.trim_matches(['"', '\'']).to_ascii_lowercase();
+        }
+    }
+    (id, id_like)
+}
+
+/// Recommend the missing Vulkan loader/ICD package for the detected OS, distro,
+/// and GPU vendor.
+pub fn missing_vulkan_package(
+    os: &str,
+    distro_id: &str,
+    distro_like: &str,
+    vendor: crate::local_profile::GpuVendor,
+    loader_found: bool,
+) -> Option<String> {
+    use crate::local_profile::GpuVendor;
+    match os {
+        "linux" => {
+            let id = distro_id.trim().to_ascii_lowercase();
+            let like = distro_like.trim().to_ascii_lowercase();
+            let is_arch = matches!(
+                id.as_str(),
+                "cachyos" | "arch" | "manjaro" | "endeavouros" | "garuda" | "artix"
+            ) || like.split_whitespace().any(|t| t == "arch");
+            let is_debian = matches!(id.as_str(), "debian" | "ubuntu" | "pop" | "linuxmint")
+                || like
+                    .split_whitespace()
+                    .any(|t| matches!(t, "debian" | "ubuntu"));
+            let is_fedora = matches!(id.as_str(), "fedora" | "rhel" | "centos" | "bazzite")
+                || like
+                    .split_whitespace()
+                    .any(|t| matches!(t, "fedora" | "rhel"));
+            let is_suse = id.contains("suse") || like.contains("suse");
+            let mut pkgs: Vec<&str> = Vec::new();
+            if is_arch {
+                if !loader_found {
+                    pkgs.push("vulkan-icd-loader");
+                }
+                match vendor {
+                    GpuVendor::Amd => pkgs.push("vulkan-radeon"),
+                    GpuVendor::Intel => pkgs.push("vulkan-intel"),
+                    GpuVendor::Nvidia => pkgs.push("nvidia-utils"),
+                    _ if loader_found => pkgs.push("vulkan-icd-loader"),
+                    _ => {}
+                }
+            } else if is_debian {
+                if !loader_found {
+                    pkgs.push("libvulkan1");
+                }
+                if vendor == GpuVendor::Nvidia {
+                    if loader_found {
+                        pkgs.push("libvulkan1");
+                    }
+                } else {
+                    pkgs.push("mesa-vulkan-drivers");
+                }
+            } else if is_fedora {
+                if !loader_found {
+                    pkgs.push("vulkan-loader");
+                }
+                if vendor == GpuVendor::Nvidia {
+                    if loader_found {
+                        pkgs.push("vulkan-loader");
+                    }
+                } else {
+                    pkgs.push("mesa-vulkan-drivers");
+                }
+            } else if is_suse {
+                if !loader_found {
+                    pkgs.push("libvulkan1");
+                }
+                match vendor {
+                    GpuVendor::Amd => pkgs.push("libvulkan_radeon"),
+                    GpuVendor::Intel => pkgs.push("libvulkan_intel"),
+                    _ if loader_found => pkgs.push("libvulkan1"),
+                    _ => {}
+                }
+            } else {
+                return Some("vulkan-icd-loader and your GPU's Vulkan ICD package".into());
+            }
+            if pkgs.is_empty() {
+                None
+            } else {
+                Some(pkgs.join(" "))
+            }
+        }
+        "windows" => (!loader_found)
+            .then(|| "reinstall or update your graphics driver to restore vulkan-1.dll".into()),
+        _ => None,
+    }
+}
+
+fn is_software_icd(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("lvp_icd") || lower.contains("llvmpipe") || lower.contains("swiftshader")
+}
+
+/// Pure Vulkan readiness evaluation given OS, distro, GPUs, loader status, and ICD filenames.
+pub fn probe_vulkan_with(
+    os: &str,
+    distro_id: &str,
+    distro_like: &str,
+    gpus: &[crate::local_profile::Gpu],
+    loader_found: bool,
+    icd_files: Vec<String>,
+) -> VulkanProbe {
+    let vendor = gpus
+        .iter()
+        .find(|g| g.discrete())
+        .or_else(|| gpus.first())
+        .map(|g| g.vendor)
+        .unwrap_or(crate::local_profile::GpuVendor::Other);
+    let has_hw_icd = icd_files.iter().any(|f| !is_software_icd(f));
+    let ready = match os {
+        "linux" => {
+            loader_found
+                && if !gpus.is_empty() {
+                    has_hw_icd
+                } else {
+                    !icd_files.is_empty()
+                }
+        }
+        "windows" => loader_found,
+        "macos" => true,
+        _ => loader_found,
+    };
+    let missing_package_hint = if ready {
+        None
+    } else {
+        missing_vulkan_package(os, distro_id, distro_like, vendor, loader_found)
+    };
+    VulkanProbe {
+        loader_found,
+        icd_files,
+        missing_package_hint,
+        ready,
+    }
+}
+
+/// Human-readable message explaining what Vulkan package or driver is missing.
+pub fn vulkan_missing_message(probe: &VulkanProbe) -> Option<String> {
+    if probe.ready {
+        return None;
+    }
+    let what = match (probe.loader_found, probe.icd_files.is_empty()) {
+        (false, _) => "Vulkan loader is missing on this computer.",
+        (true, true) => "No Vulkan ICD driver manifest was found on this computer.",
+        (true, false) => "Only a software Vulkan ICD was found; your GPU driver ICD is missing.",
+    };
+    Some(match probe.missing_package_hint.as_deref() {
+        Some(hint) if hint.starts_with("reinstall") => {
+            format!("{what} Please {hint} and rescan to run local models on your GPU.")
+        }
+        Some(pkg) => format!(
+            "{what} Install {pkg} and rescan to run local models on your GPU."
+        ),
+        None => format!("{what} Install your GPU's Vulkan driver and rescan."),
+    })
+}
+
+/// Probe the host OS for a Vulkan loader and ICD manifest files.
+pub fn probe_vulkan(gpus: &[crate::local_profile::Gpu]) -> VulkanProbe {
+    let os = std::env::consts::OS;
+    if os == "windows" {
+        let loader_found = system_lib_found("vulkan-1.dll");
+        return probe_vulkan_with(os, "", "", gpus, loader_found, Vec::new());
+    }
+    if os == "macos" {
+        let loader_found = system_lib_found("libvulkan.1.dylib")
+            || Path::new("/opt/homebrew/lib/libvulkan.1.dylib").is_file()
+            || Path::new("/usr/local/lib/libvulkan.1.dylib").is_file();
+        return probe_vulkan_with(os, "", "", gpus, loader_found, Vec::new());
+    }
+    let (distro_id, distro_like) = fs::read_to_string("/etc/os-release")
+        .map(|s| parse_os_release(&s))
+        .unwrap_or_default();
+    let mut lib_dirs = system_lib_dirs();
+    for d in [
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/lib/x86_64-linux-gnu",
+        "/lib64",
+    ] {
+        lib_dirs.push(PathBuf::from(d));
+    }
+    let loader_found = lib_dirs
+        .iter()
+        .any(|d| d.join("libvulkan.so.1").exists() || d.join("libvulkan.so").exists());
+
+    let mut icd_files = Vec::new();
+    for env_key in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES"] {
+        if let Some(list) = std::env::var_os(env_key) {
+            for p in std::env::split_paths(&list) {
+                if p.is_file() {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        let s = name.to_string();
+                        if !icd_files.contains(&s) {
+                            icd_files.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for dir in [
+        "/usr/share/vulkan/icd.d",
+        "/etc/vulkan/icd.d",
+        "/usr/local/share/vulkan/icd.d",
+    ] {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        let s = name.to_string();
+                        if !icd_files.contains(&s) {
+                            icd_files.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    icd_files.sort();
+    probe_vulkan_with(os, &distro_id, &distro_like, gpus, loader_found, icd_files)
+}
+
+/// Result of probing HIP/ROCm runtime libraries, target `gfx` arch, and Tensile kernels.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RocmProbe {
+    pub hip_path: Option<String>,
+    pub gfx_arch: Option<String>,
+    pub has_hip_libs: bool,
+    pub has_tensile_library: bool,
+    pub has_arch_kernels: bool,
+    pub ready: bool,
+    pub fallback_reason: Option<String>,
+}
+
+/// Decode a Linux KFD `gfx_target_version` property (e.g. `120001` -> `"gfx1201"`, `90010` -> `"gfx90a"`).
+/// Returns `None` for CPU nodes (`0`) or unparseable values.
+pub fn parse_kfd_gfx_target_version(props: &str) -> Option<String> {
+    let val: u32 = props
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("gfx_target_version"))?
+        .trim()
+        .parse()
+        .ok()?;
+    if val == 0 {
+        return None;
+    }
+    let major = val / 10_000;
+    let minor = (val / 100) % 100;
+    let step = val % 100;
+    if step >= 10 {
+        Some(format!("gfx{major}{minor}{step:x}"))
+    } else {
+        Some(format!("gfx{major}{minor}{step}"))
+    }
+}
+
+/// Parse `HSA_OVERRIDE_GFX_VERSION` (e.g. `"12.0.1"` -> `"gfx1201"`, `"11.0.0"` -> `"gfx1100"`).
+pub fn parse_hsa_override(val: &str) -> Option<String> {
+    let mut parts = val.trim().split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    let step: u32 = parts.next()?.parse().ok()?;
+    if step >= 10 {
+        Some(format!("gfx{major}{minor}{step:x}"))
+    } else {
+        Some(format!("gfx{major}{minor}{step}"))
+    }
+}
+
+/// Pure ROCm readiness check verifying HIP libs, Tensile library presence, and
+/// target `gfx` arch kernel coverage. Falls back to Vulkan when any requirement is missing.
+pub fn probe_rocm_with(
+    hip_path: Option<&str>,
+    gfx_arch: Option<&str>,
+    has_hip_libs: bool,
+    tensile_files: &[String],
+) -> RocmProbe {
+    let has_tensile_library = tensile_files.iter().any(|f| {
+        let lower = f.to_ascii_lowercase();
+        lower.starts_with("tensilelibrary")
+            || lower.contains("kernels.so")
+            || lower.ends_with(".co")
+            || lower.ends_with(".dat")
+            || lower.ends_with(".hsaco")
+    });
+    let has_arch_kernels = match gfx_arch {
+        Some(arch) => {
+            let needle = arch.trim().to_ascii_lowercase();
+            tensile_files
+                .iter()
+                .any(|f| f.to_ascii_lowercase().contains(&needle))
+        }
+        None => has_tensile_library,
+    };
+    let ready = has_hip_libs && has_tensile_library && (gfx_arch.is_none() || has_arch_kernels);
+    let fallback_reason = if !has_hip_libs {
+        Some("ROCm/HIP runtime libraries were not found; using Vulkan instead.".into())
+    } else if !has_tensile_library {
+        Some("rocBLAS Tensile library is missing from the HIP/ROCm install; using Vulkan instead.".into())
+    } else {
+        gfx_arch.filter(|_| !has_arch_kernels).map(|arch| {
+            format!(
+                "HIP/ROCm install lacks {arch} kernels in the Tensile library; using Vulkan instead."
+            )
+        })
+    };
+    RocmProbe {
+        hip_path: hip_path.map(str::to_string),
+        gfx_arch: gfx_arch.map(|s| s.to_ascii_lowercase()),
+        has_hip_libs,
+        has_tensile_library,
+        has_arch_kernels,
+        ready,
+        fallback_reason,
+    }
+}
+
+/// Probe the host for HIP/ROCm path, `gfx` arch, HIP libraries, and Tensile kernels.
+pub fn probe_rocm(_gpus: &[crate::local_profile::Gpu]) -> RocmProbe {
+    let mut hip_candidates: Vec<PathBuf> = Vec::new();
+    for var in ["HIP_PATH", "ROCM_PATH"] {
+        if let Some(p) = std::env::var_os(var) {
+            hip_candidates.push(PathBuf::from(p));
+        }
+    }
+    if cfg!(unix) {
+        hip_candidates.push(PathBuf::from("/opt/rocm"));
+    } else if cfg!(windows) {
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            let rocm_root = PathBuf::from(pf).join("AMD").join("ROCm");
+            if let Ok(rd) = fs::read_dir(&rocm_root) {
+                let mut versions: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                versions.sort();
+                versions.reverse();
+                hip_candidates.extend(versions);
+            }
+        }
+    }
+    let hip_dir = hip_candidates.into_iter().find(|p| p.is_dir());
+    let hip_path = hip_dir.as_ref().map(|p| p.display().to_string());
+
+    let gfx_arch = std::env::var("HSA_OVERRIDE_GFX_VERSION")
+        .ok()
+        .and_then(|v| parse_hsa_override(&v))
+        .or_else(|| {
+            let nodes = Path::new("/sys/class/kfd/kfd/topology/nodes");
+            let rd = fs::read_dir(nodes).ok()?;
+            let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            dirs.sort();
+            for d in dirs {
+                if let Ok(props) = fs::read_to_string(d.join("properties")) {
+                    if let Some(arch) = parse_kfd_gfx_target_version(&props) {
+                        return Some(arch);
+                    }
+                }
+            }
+            None
+        });
+
+    let needed_libs: &[&str] = if cfg!(windows) {
+        &["hipblas.dll", "rocblas.dll"]
+    } else {
+        &["libhipblas.so", "librocblas.so"]
+    };
+    let mut lib_search = system_lib_dirs();
+    if let Some(ref d) = hip_dir {
+        lib_search.push(d.join("lib"));
+        lib_search.push(d.join("bin"));
+    }
+    let has_hip_libs = needed_libs.iter().all(|name| {
+        lib_search.iter().any(|dir| {
+            if dir.join(name).exists() {
+                return true;
+            }
+            fs::read_dir(dir).ok().is_some_and(|rd| {
+                rd.flatten().any(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|f| f == *name || f.starts_with(&format!("{name}.")))
+                })
+            })
+        })
+    });
+
+    let mut tensile_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(ref d) = hip_dir {
+        tensile_dirs.push(d.join("lib").join("rocblas").join("library"));
+        tensile_dirs.push(d.join("bin").join("rocblas").join("library"));
+        tensile_dirs.push(d.join("rocblas").join("library"));
+    }
+    for dir in &lib_search {
+        tensile_dirs.push(dir.join("rocblas").join("library"));
+    }
+    let mut tensile_files: Vec<String> = Vec::new();
+    for tdir in tensile_dirs {
+        if let Ok(rd) = fs::read_dir(&tdir) {
+            for entry in rd.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    let s = name.to_string();
+                    if !tensile_files.contains(&s) {
+                        tensile_files.push(s);
+                    }
+                }
+            }
+        }
+    }
+    probe_rocm_with(
+        hip_path.as_deref(),
+        gfx_arch.as_deref(),
+        has_hip_libs,
+        &tensile_files,
+    )
+}
+
+/// Pinned version string for the current host platform, if any.
+pub fn pinned_version_for_host() -> Option<String> {
+    manifest_for_host().map(|m| m.version)
+}
+
+/// Display name for the installed engine backend variant (`"cuda"`, `"rocm"`,
+/// `"vulkan"`, `"metal"`, or `"cpu"`), or `None` when not installed.
+pub fn installed_variant_display(config_dir: &Path) -> Option<String> {
+    if !server_path(config_dir).is_file() {
+        return None;
+    }
+    if let Some(v) = own_engine_variant(config_dir).filter(|s| !s.is_empty()) {
+        return Some(v);
+    }
+    let default = match platform_key() {
+        Some("macos-aarch64") => "metal",
+        Some("macos-x86_64") => "cpu",
+        Some(_) => "vulkan",
+        None => "cpu",
+    };
+    Some(default.to_string())
 }
 
 /// Folders the system loader searches for a library the engine's GPU
@@ -2445,5 +2929,156 @@ mod tests {
             .collect();
         assert_eq!(leftovers, vec![std::ffi::OsString::from("bin")]);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn vulkan_probe_names_missing_icd_and_loader_packages_by_os_and_distro() {
+        use crate::local_profile::{Gpu, GpuVendor};
+        let gpu = |vendor: GpuVendor, name: &str| Gpu {
+            vendor,
+            name: name.into(),
+            vram_mb: 16_304,
+            free_vram_mb: None,
+            integrated: false,
+            unified: false,
+            driver: "25.0".into(),
+        };
+        let amd = [gpu(GpuVendor::Amd, "Radeon RX 9070 XT")];
+        let intel = [gpu(GpuVendor::Intel, "Intel Arc B580")];
+        let nvidia = [gpu(GpuVendor::Nvidia, "GeForce RTX 4070")];
+
+        let (id, like) = parse_os_release("NAME=\"CachyOS\"\nID=cachyos\nID_LIKE=arch\n");
+        assert_eq!((id.as_str(), like.as_str()), ("cachyos", "arch"));
+
+        // CachyOS + AMD with loader but no ICD -> vulkan-radeon.
+        let p = probe_vulkan_with("linux", &id, &like, &amd, true, vec![]);
+        assert!(!p.ready);
+        assert_eq!(p.missing_package_hint.as_deref(), Some("vulkan-radeon"));
+        assert!(vulkan_missing_message(&p)
+            .unwrap()
+            .contains("vulkan-radeon"));
+
+        // Software-only ICD on discrete GPU still reports missing hardware ICD.
+        let p_sw = probe_vulkan_with(
+            "linux",
+            "cachyos",
+            "arch",
+            &amd,
+            true,
+            vec!["lvp_icd.x86_64.json".into()],
+        );
+        assert!(!p_sw.ready);
+        assert_eq!(p_sw.missing_package_hint.as_deref(), Some("vulkan-radeon"));
+
+        // Arch + Intel missing both loader and ICD.
+        let p_intel = probe_vulkan_with("linux", "arch", "", &intel, false, vec![]);
+        assert!(!p_intel.ready);
+        assert_eq!(
+            p_intel.missing_package_hint.as_deref(),
+            Some("vulkan-icd-loader vulkan-intel")
+        );
+
+        // Ubuntu + AMD missing ICD -> mesa-vulkan-drivers.
+        let p_ubuntu = probe_vulkan_with("linux", "ubuntu", "debian", &amd, true, vec![]);
+        assert!(!p_ubuntu.ready);
+        assert_eq!(
+            p_ubuntu.missing_package_hint.as_deref(),
+            Some("mesa-vulkan-drivers")
+        );
+
+        // Fedora + AMD missing loader + ICD.
+        let p_fed = probe_vulkan_with("linux", "fedora", "", &amd, false, vec![]);
+        assert!(!p_fed.ready);
+        assert_eq!(
+            p_fed.missing_package_hint.as_deref(),
+            Some("vulkan-loader mesa-vulkan-drivers")
+        );
+
+        // Hardware ICD present + loader present -> ready.
+        let p_ok = probe_vulkan_with(
+            "linux",
+            "cachyos",
+            "arch",
+            &amd,
+            true,
+            vec!["radeon_icd.x86_64.json".into()],
+        );
+        assert!(p_ok.ready);
+        assert_eq!(vulkan_missing_message(&p_ok), None);
+
+        // Windows missing vulkan-1.dll names driver reinstall hint.
+        let p_win = probe_vulkan_with("windows", "", "", &nvidia, false, vec![]);
+        assert!(!p_win.ready);
+        assert!(vulkan_missing_message(&p_win)
+            .unwrap()
+            .contains("vulkan-1.dll"));
+
+        // macOS uses Metal natively.
+        let p_mac = probe_vulkan_with("macos", "", "", &[], false, vec![]);
+        assert!(p_mac.ready);
+    }
+
+    #[test]
+    fn rocm_probe_requires_hip_tensile_and_matching_gfx_arch_kernels() {
+        use crate::local_profile::{Gpu, GpuVendor};
+        assert_eq!(
+            parse_kfd_gfx_target_version("cpu_cores_count 16\ngfx_target_version 0\n"),
+            None
+        );
+        assert_eq!(
+            parse_kfd_gfx_target_version("simd_count 64\ngfx_target_version 120001\n").as_deref(),
+            Some("gfx1201")
+        );
+        assert_eq!(
+            parse_kfd_gfx_target_version("gfx_target_version 110000\n").as_deref(),
+            Some("gfx1100")
+        );
+        assert_eq!(
+            parse_kfd_gfx_target_version("gfx_target_version 90010\n").as_deref(),
+            Some("gfx90a")
+        );
+        assert_eq!(parse_hsa_override("12.0.1").as_deref(), Some("gfx1201"));
+
+        let ok = probe_rocm_with(
+            Some("/opt/rocm"),
+            Some("gfx1201"),
+            true,
+            &["TensileLibrary_lazy_gfx1201.dat".into()],
+        );
+        assert!(ok.ready);
+        assert_eq!(ok.fallback_reason, None);
+
+        let no_tensile = probe_rocm_with(Some("/opt/rocm"), Some("gfx1201"), true, &[]);
+        assert!(!no_tensile.ready);
+        assert!(no_tensile.fallback_reason.unwrap().contains("Tensile"));
+
+        let wrong_arch = probe_rocm_with(
+            Some("/opt/rocm"),
+            Some("gfx1201"),
+            true,
+            &["TensileLibrary_lazy_gfx1100.dat".into()],
+        );
+        assert!(!wrong_arch.ready);
+        assert!(wrong_arch.fallback_reason.unwrap().contains("gfx1201"));
+
+        // When rocm_ready is false, faster_engine_for_checked skips ROCm so caller uses Vulkan.
+        let amd = [Gpu {
+            vendor: GpuVendor::Amd,
+            name: "AMD Radeon RX 9070 XT".into(),
+            vram_mb: 16_304,
+            free_vram_mb: None,
+            integrated: false,
+            unified: false,
+            driver: "25.0".into(),
+        }];
+        assert_eq!(
+            faster_engine_for_checked("windows-x86_64", &amd, &|_| true, false),
+            None
+        );
+        assert_eq!(
+            faster_engine_for_checked("windows-x86_64", &amd, &|_| true, true)
+                .and_then(|m| m.variant),
+            Some("rocm".into())
+        );
     }
 }
