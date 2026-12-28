@@ -311,13 +311,10 @@ fn collect(
             resin = find_resin(path).unwrap_or_default();
             model = Some(found);
         }
-        pending.map(|handle| {
-            handle.join().unwrap_or_else(|_| {
-                (
-                    chosen.map(|(n, _)| n).expect("chosen printer"),
-                    Err("Couldn't read the printer.".into()),
-                )
-            })
+        chosen.zip(pending).map(|((name, _), handle)| {
+            handle
+                .join()
+                .unwrap_or_else(|_| (name, Err("Couldn't read the printer.".into())))
         })
     });
 
