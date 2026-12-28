@@ -1,6 +1,7 @@
 export interface PrintLabGeometry {
   size: { x: number; y: number; z: number };
   fitsBuildVolume: boolean;
+  poseChanged?: boolean;
 }
 
 /** What the Print Lab page shows, sent with its chat messages. The desktop

@@ -312,12 +312,55 @@ fn context_follows_viewport_changes_and_drops_outdated_slices() {
             z: 0.0,
         },
         fits_build_volume: false,
+        pose_changed: false,
     });
     let changed = value(&read(&t.0, &request).unwrap());
     assert_eq!(changed["stage"], "prepare");
     assert_eq!(changed["model"]["bbox_mm"]["x"], 400.0);
     assert_eq!(changed["model"]["fits_build_volume"], false);
     assert_eq!(changed["slice"], Value::Null);
+
+    // A half turn keeps the dimensions but still changes the pose.
+    request.geometry = Some(ViewGeometry {
+        size: Bbox {
+            x: 10.0,
+            y: 10.0,
+            z: 0.0,
+        },
+        fits_build_volume: true,
+        pose_changed: true,
+    });
+    let turned = value(&read(&t.0, &request).unwrap());
+    assert_eq!(turned["stage"], "prepare");
+    assert_eq!(turned["slice"], Value::Null);
+}
+
+#[test]
+fn context_streams_large_gcode_and_allows_cancelling_a_faulted_print() {
+    let t = Temp::new();
+    t.file("cube.stl", cube_stl());
+    let path = t.file("cube.gcode", GCODE);
+    // A sparse file larger than the model preview limit.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(33 * 1024 * 1024)
+        .unwrap();
+    t.printer("K2 Plus", lan());
+    let v = value(
+        &collect(&t.0, &pick("cube.stl"), true, |_| {
+            Ok(snapshot(JobState::Error))
+        })
+        .unwrap(),
+    );
+    assert_eq!(v["stage"], "sliced");
+    assert_eq!(v["slice"]["slicer"], "OrcaSlicer");
+    assert_eq!(v["slice"]["prediction_s"], 5405);
+    assert_eq!(
+        v["allowed_actions"]["tier2_requires_confirmation"],
+        json!(["cancel_print"])
+    );
 }
 
 #[test]

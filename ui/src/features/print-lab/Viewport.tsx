@@ -216,11 +216,15 @@ function PickedModel({
     setPrintLabGeometry(
       model,
       fit && [fit.size.x, fit.size.y, fit.size.z].every(Number.isFinite)
-        ? { size: { x: fit.size.x, y: fit.size.y, z: fit.size.z }, fitsBuildVolume: fit.verdict === "fits" }
+        ? {
+            size: { x: fit.size.x, y: fit.size.y, z: fit.size.z },
+            fitsBuildVolume: fit.verdict === "fits",
+            ...(JSON.stringify(pose) !== JSON.stringify(ZERO) ? { poseChanged: true } : {}),
+          }
         : null,
     );
     return () => setPrintLabGeometry(model, null);
-  }, [model, fit]);
+  }, [model, fit, pose]);
   const showSplit = model !== "" && (fit?.verdict === "too-big" || fit?.verdict === "outside");
 
   return (

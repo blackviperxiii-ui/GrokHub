@@ -93,6 +93,11 @@ fn bounds_mm(layout: &Layout) -> Result<Option<BoundsMm>, String> {
     }))
 }
 
+/// The unit a `.3mf` declares, without reading any sliced G-code.
+pub fn unit_3mf(bytes: &[u8]) -> Result<String, String> {
+    Ok(Layout::read(bytes, 128 * 1024 * 1024)?.unit().to_string())
+}
+
 /// Read and summarize a `.3mf` archive from memory.
 pub fn read_3mf_bytes(bytes: &[u8]) -> Result<ThreeMfInfo, String> {
     let layout = Layout::read(bytes, INFLATED_MAX)?;

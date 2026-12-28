@@ -36,6 +36,9 @@ pub struct ContextRequest {
 pub struct ViewGeometry {
     pub size: Bbox,
     pub fits_build_volume: bool,
+    /// The viewport moved or turned the model without saving it.
+    #[serde(default)]
+    pub pose_changed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -299,12 +302,19 @@ fn collect(
                 });
                 found.fits_build_volume = Some(view.fits_build_volume);
             }
-            let changed = match (saved, found.bbox_mm) {
-                (Some(a), Some(b)) => {
-                    (a.x - b.x).abs() > 0.05 || (a.y - b.y).abs() > 0.05 || (a.z - b.z).abs() > 0.05
-                }
-                _ => false,
-            };
+            let pose_changed = request
+                .geometry
+                .as_ref()
+                .is_some_and(|view| view.pose_changed);
+            let changed = pose_changed
+                || match (saved, found.bbox_mm) {
+                    (Some(a), Some(b)) => {
+                        (a.x - b.x).abs() > 0.05
+                            || (a.y - b.y).abs() > 0.05
+                            || (a.z - b.z).abs() > 0.05
+                    }
+                    _ => false,
+                };
             if !changed {
                 slice = embedded.clone().or_else(|| find_slice(path));
             }
@@ -366,14 +376,12 @@ fn read_model(name: &str, path: &Path, bytes: &[u8]) -> (ModelContext, Option<Sl
                 let [x, y, z] = bounds.extents;
                 set_size(&mut model, [x, y, z]);
             }
-            if let Ok(info) = threemf::read_3mf_bytes(bytes) {
-                model.units_detected = Some(match info.unit.as_str() {
+            if let Ok(unit) = threemf::unit_3mf(bytes) {
+                model.units_detected = Some(match unit.as_str() {
                     "millimeter" => "mm".to_string(),
                     other => clean(other),
                 });
-                if !info.gcode_entries.is_empty() {
-                    embedded = sliced_3mf(bytes);
-                }
+                embedded = sliced_3mf(bytes);
             }
             if let Ok(painted) = Painted::read(bytes) {
                 let slots: BTreeSet<u16> = painted
@@ -536,21 +544,38 @@ fn siblings(model: &Path, suffixes: &[&str]) -> Vec<PathBuf> {
     found.into_iter().map(|(_, path)| path).collect()
 }
 
+const SLICE_MAX: u64 = 128 * 1024 * 1024;
+
 fn find_slice(model: &Path) -> Option<SliceContext> {
     for path in siblings(model, &["gcode.3mf", "gcode"]) {
-        let Ok(bytes) = read_model_bytes(&path) else {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
+        if !meta.is_file() || meta.len() > SLICE_MAX {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
         if path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.to_ascii_lowercase().ends_with(".3mf"))
         {
+            let mut bytes = Vec::new();
+            if file.take(SLICE_MAX + 1).read_to_end(&mut bytes).is_err()
+                || bytes.len() as u64 > SLICE_MAX
+            {
+                continue;
+            }
             if let Some(slice) = sliced_3mf(&bytes) {
                 return Some(slice);
             }
         } else {
-            return Some(parse_gcode(&mut BufReader::new(bytes.as_slice())));
+            return Some(parse_gcode(&mut BufReader::new(file)));
         }
     }
     None
@@ -992,6 +1017,8 @@ fn assemble(
                     physical.push("pause_print");
                 }
                 physical.push("cancel_print");
+            } else {
+                physical.push("cancel_print");
             }
         } else {
             if state.ready() {
@@ -1021,6 +1048,9 @@ fn assemble(
                 if objects {
                     physical.push("exclude_object");
                 }
+            } else {
+                // Stopping stays possible when the printer reports a fault.
+                physical.push("cancel_print");
             }
         }
     }

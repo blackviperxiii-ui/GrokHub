@@ -16,6 +16,7 @@ pub(crate) fn is_print_lab(conversation_id: &str) -> bool {
 
 /// Wrap Print Lab context JSON in the agent's untrusted-data fence.
 pub fn fence_context(json: &str) -> String {
+    crate::harness::provenance::note_print_lab(json);
     crate::tools::fence::fence("print_lab", json)
 }
 
