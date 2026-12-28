@@ -194,6 +194,14 @@ impl Paint {
         })
     }
 
+    /// Sorted, deduplicated 1-based filament slots referenced by painted leaves.
+    pub fn filament_slots(&self) -> Vec<u16> {
+        let mut slots: Vec<u16> = self.states().filter_map(State::slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
     /// Repaint every piece, keeping the cuts: `f` gets each piece's state.
     pub fn map(&mut self, mut f: impl FnMut(State) -> State) {
         for node in &mut self.nodes {
@@ -373,5 +381,17 @@ mod tests {
         assert_eq!(State::filament(273), None);
         assert_eq!(State::filament(272).unwrap().slot(), Some(272));
         assert_eq!(State::UNPAINTED.slot(), None);
+    }
+
+    #[test]
+    fn filament_slots_lists_unique_sorted_painted_slots() {
+        // Cut tree containing slots 4, unpainted, 2, 3 (from test above).
+        let mixed = Paint::decode("0C80A1C1", Fixed).unwrap();
+        assert_eq!(mixed.filament_slots(), vec![2, 3, 4]);
+        // Whole triangle unpainted.
+        assert_eq!(Paint::solid(State::UNPAINTED).filament_slots(), Vec::<u16>::new());
+        // Duplicate slot leaves deduplicated.
+        let dup = Paint::decode("44043", Fixed).unwrap();
+        assert_eq!(dup.filament_slots(), vec![1]);
     }
 }

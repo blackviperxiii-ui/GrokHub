@@ -1,4 +1,5 @@
 import { call } from "../../transport";
+import type { WasteReduction } from "./sendApi";
 
 export interface SlicerCatalog {
   defaultMachine: string;
@@ -32,6 +33,7 @@ export interface SliceRequest {
   purpose: Purpose;
   supports: boolean;
   brim: boolean;
+  waste?: WasteReduction;
   /** Download the pinned OrcaSlicer first when it is missing. */
   install: boolean;
 }
