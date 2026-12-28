@@ -275,7 +275,7 @@ export interface PrintLabContext {
       slots: {
         slot: string;
         material_id: number | null;
-        state: "empty" | "manual" | "rfid" | "unknown";
+        state: "empty" | "manual" | "rfid" | "unread" | "unknown";
         needs_edit: boolean | null;
         type: string | null;
         name: string | null;

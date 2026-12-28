@@ -796,8 +796,14 @@ fn cfs_context(cfs: Option<&Cfs>) -> CfsContext {
                                             SlotState::Rfid => "rfid",
                                             SlotState::Manual => "manual",
                                             SlotState::Empty => "empty",
+                                            SlotState::Unread => "unread",
                                         },
-                                        needs_edit: Some(kind.is_none() || name.is_none()),
+                                        needs_edit: Some(
+                                            kind.is_none()
+                                                || name.is_none()
+                                                || slot.unread()
+                                                || slot.needs_edit(),
+                                        ),
                                         kind,
                                         name,
                                         percent: slot.percent,

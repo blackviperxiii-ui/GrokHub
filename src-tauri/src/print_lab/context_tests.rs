@@ -76,6 +76,8 @@ fn slot(id: i64, state: SlotState, material: &str, name: &str, percent: Option<f
         min_temp: None,
         max_temp: None,
         selected: false,
+        edit_status: None,
+        vendor: String::new(),
     }
 }
 
@@ -316,6 +318,19 @@ fn context_follows_viewport_changes_and_drops_outdated_slices() {
     assert_eq!(changed["model"]["bbox_mm"]["x"], 400.0);
     assert_eq!(changed["model"]["fits_build_volume"], false);
     assert_eq!(changed["slice"], Value::Null);
+}
+
+#[test]
+fn context_marks_unidentified_and_unedited_filament_for_editing() {
+    let mut cfs = snapshot(JobState::Idle).cfs.unwrap();
+    let slots = &mut cfs.boxes[1].slots;
+    slots[0].state = SlotState::Unread;
+    slots[3].edit_status = Some(0);
+    let v = serde_json::to_value(cfs_context(Some(&cfs))).unwrap();
+    assert_eq!(v["units"][0]["slots"][0]["state"], "unread");
+    assert_eq!(v["units"][0]["slots"][0]["needs_edit"], true);
+    assert_eq!(v["units"][0]["slots"][3]["state"], "manual");
+    assert_eq!(v["units"][0]["slots"][3]["needs_edit"], true);
 }
 
 #[test]
