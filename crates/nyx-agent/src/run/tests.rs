@@ -3063,6 +3063,7 @@ fn helper_run(
         shared_permits: None,
         shared_desktop: None,
     };
+    let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     let requests = script.seen.lock().unwrap().len();
@@ -4107,6 +4108,7 @@ fn once_on(
         shared_permits: None,
         shared_desktop: None,
     };
+    let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let mut events = Vec::new();
     crate::perm::clear_conversation("conv");
@@ -5191,6 +5193,7 @@ fn drive(
         shared_permits: None,
         shared_desktop: None,
     };
+    let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
@@ -15376,5 +15379,141 @@ fn a_missing_folder_never_trips_the_denial_breaker() {
         assert!(output.contains("does not exist on disk"), "{output}");
         assert!(!output.contains(crate::denials::DONT_WORK_AROUND));
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn post_edit_lsp_diagnostics_note_attaches_after_write_batch() {
+    let Some(stub) = crate::tools::lsp::tests::StubServer::new("run-post-edit", "ws") else {
+        return;
+    };
+    let _lsp = crate::tools::lsp::TestResolverGuard::set(stub.owned_resolver());
+    let conv = format!("run-post-edit-{}", std::process::id());
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn::calls(
+                vec![call(
+                    "w1",
+                    "write",
+                    r#"{"path":"src/lib.rs","content":"pub fn compute_magic() -> i32 {\n    \"not_an_int\"\n}\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::calls(
+                vec![call(
+                    "w2",
+                    "write",
+                    r#"{"path":"src/lib.rs","content":"pub fn compute_magic() -> i32 {\n    42\n}\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("Fixed the type error."),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, _events) = drive(
+        &script,
+        &stub.workspace,
+        &conv,
+        "fix src/lib.rs",
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        None,
+    );
+    crate::tools::lsp::shutdown_session(&conv);
+
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let diag_notes: Vec<String> = history
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::Message { role, content } if role == "user" => {
+                content.iter().find_map(|part| match part {
+                    ContentPart::InputText(text) => crate::compact::cabin_note_body(text)
+                        .filter(|body| body.starts_with("LSP diagnostics after edit:"))
+                        .map(str::to_string),
+                    ContentPart::InputImage(_) => None,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        diag_notes.len(),
+        1,
+        "expected exactly one post-edit LSP diagnostics note: {diag_notes:?}"
+    );
+    assert!(
+        diag_notes[0].contains("src/lib.rs:2:5 [error] mismatched types"),
+        "{}",
+        diag_notes[0]
+    );
+
+    // Confirm the model received the diagnostics note before its next step.
+    let seen_requests = script.seen.lock().unwrap();
+    assert!(seen_requests.len() >= 2, "requests={}", seen_requests.len());
+    let second_turn_has_note = seen_requests[1].iter().any(|item| {
+        matches!(
+            item,
+            InputItem::Message { role, content }
+                if role == "user"
+                    && content.iter().any(|part| matches!(
+                        part,
+                        ContentPart::InputText(t)
+                            if t.contains("LSP diagnostics after edit:")
+                                && t.contains("mismatched types")
+                    ))
+        )
+    });
+    assert!(
+        second_turn_has_note,
+        "next model request must include post-edit LSP diagnostics note"
+    );
+}
+
+#[test]
+fn post_edit_lsp_diagnostics_skips_when_no_server_installed() {
+    let dir = workspace("run-post-edit-no-server");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let _lsp = crate::tools::lsp::TestResolverGuard::none();
+    let conv = format!("run-post-edit-none-{}", std::process::id());
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn::calls(
+                vec![call(
+                    "w1",
+                    "write",
+                    r#"{"path":"src/lib.rs","content":"pub fn broken() -> i32 {\n    \"not_an_int\"\n}\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("done"),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, _events) = drive(
+        &script,
+        &dir,
+        &conv,
+        "edit src/lib.rs",
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(notes_with(&history, "LSP diagnostics after edit:"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
