@@ -632,6 +632,9 @@ pub fn call_model(
                 break;
             }
             Err(err) => {
+                if on_provider && live::no_endpoint(&err) {
+                    live::cool_down_for(&dir, &sent.model, &err, nyx_core::now_ms());
+                }
                 out = Err(err);
                 break;
             }
