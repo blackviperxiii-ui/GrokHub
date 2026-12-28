@@ -116,7 +116,7 @@ describe("PrintLab", () => {
     expect(screen.queryByRole("button", { name: /buy|purchase/i })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: "Slicer" }));
-    expect(screen.getByText(/Slicing stays in a later phase/)).toBeVisible();
+    expect(screen.getByLabelText("Open sliced file")).toBeVisible();
 
     await user.click(screen.getByRole("tab", { name: "Printers & CFS" }));
     expect(await screen.findByRole("heading", { name: "K2 Plus" })).toBeVisible();
