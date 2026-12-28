@@ -828,7 +828,12 @@ impl LocalRuntime for HttpLocalRuntime {
         prepared.saved = saved;
         prepared.original = original;
         let prefix = super::local_kv::prefix_key(&body["messages"], &body["tools"]);
-        let chat = super::local_kv::begin_chat(&self.token, &prefix, &|| cancel.is_cancelled());
+        let chat = nyx_core::http::with_stop(&stop, || {
+            super::local_kv::begin_chat(&self.token, &prefix, &|| cancel.is_cancelled())
+        });
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
         if let Some(id) = chat.id() {
             body["id_slot"] = json!(id);
         }

@@ -38,7 +38,7 @@ const PART: &str = "part";
 /// The folder's size cap; the oldest snapshots go first.
 pub const CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const SLOT_TIMEOUT: Duration = Duration::from_secs(15);
-/// A router loads its chat model on the first slot call.
+/// A router loads its chat model on its first call, which can be a restore.
 const ROUTED_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest a save may hold up the app's exit.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -237,7 +237,7 @@ impl Live {
             .find(|path| prefix_of(path, &stem).is_some())
     }
 
-    fn slot_call(&self, action: &str, file: &str, read: Duration) -> Result<Value, SlotError> {
+    fn slot_call(&self, action: &str, file: &str, within: Duration) -> Result<Value, SlotError> {
         let s = &self.server;
         let mut body = json!({ "filename": file });
         if s.routed {
@@ -245,11 +245,7 @@ impl Live {
         }
         let agent = nyx_core::http::agent(nyx_core::http::Opts {
             connect: Duration::from_secs(2),
-            read: Some(if s.routed {
-                read.max(ROUTED_TIMEOUT)
-            } else {
-                read
-            }),
+            overall: Some(within),
             redirects: 0,
             resolve: Some(nyx_core::http::loopback_only_resolve),
             ..Default::default()
@@ -280,7 +276,12 @@ impl Live {
             return false;
         };
         let name = model_name(&file);
-        match self.slot_call("restore", &name, SLOT_TIMEOUT) {
+        let within = if self.server.routed {
+            ROUTED_TIMEOUT
+        } else {
+            SLOT_TIMEOUT
+        };
+        match self.slot_call("restore", &name, within) {
             Ok(v) if v["n_restored"].as_u64().unwrap_or(0) > 0 => {
                 let ms = v["timings"]["restore_ms"]
                     .as_f64()
@@ -296,14 +297,18 @@ impl Live {
                 let _ = std::fs::remove_file(&file);
                 false
             }
-            // A busy slot or a slow server: try again next load.
-            Err(SlotError::Failed) => false,
+            // A busy slot, a slow server or Stop: what the slot holds is
+            // unknown, and the file is still good.
+            Err(SlotError::Failed) => {
+                self.holds = None;
+                false
+            }
         }
     }
 
     /// Write slot 0 beside its last snapshot, then swap it in, so an exit
     /// halfway through a save leaves the last good one.
-    fn save(&mut self, read: Duration) {
+    fn save(&mut self, within: Duration) {
         if !self.chatted || self.pinned {
             return;
         }
@@ -315,7 +320,7 @@ impl Live {
         };
         let part = format!("{stem}-{prefix}.{PART}");
         let saved = self
-            .slot_call("save", &part, read)
+            .slot_call("save", &part, within)
             .ok()
             .filter(|v| v["n_saved"].as_u64().unwrap_or(0) > 0)
             .filter(|_| {
@@ -349,9 +354,9 @@ pub fn save_at_exit(token: &str) {
     }
 }
 
-fn save_within(mut live: MutexGuard<Option<Live>>, token: &str, read: Duration) {
+fn save_within(mut live: MutexGuard<Option<Live>>, token: &str, within: Duration) {
     if let Some(l) = live.as_mut().filter(|l| l.server.token == token) {
-        l.save(read);
+        l.save(within);
     }
 }
 
@@ -433,7 +438,8 @@ impl Drop for ChatSlot {
 
 /// Before a chat request whose prompt opens with `prefix`: take slot 0 when it
 /// is free. The first chat after a load restores its own prefix's snapshot
-/// when the load brought back another's.
+/// when the load brought back another's; call it under the turn's
+/// `http::with_stop`, so Stop ends that restore too.
 pub fn begin_chat(token: &str, prefix: &str, cancelled: &dyn Fn() -> bool) -> ChatSlot {
     let none = ChatSlot { token: None };
     // A restore still running holds the lock; Stop must not wait for it.
@@ -453,6 +459,9 @@ pub fn begin_chat(token: &str, prefix: &str, cancelled: &dyn Fn() -> bool) -> Ch
     if !l.chatted && l.holds.as_deref() != Some(prefix) && !l.restore(Some(prefix)) {
         // Another prefix's restore says nothing about this chat.
         *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    if cancelled() {
+        return none;
     }
     l.chatted = true;
     l.holds = Some(prefix.to_string());

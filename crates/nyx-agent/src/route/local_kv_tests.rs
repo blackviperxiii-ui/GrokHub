@@ -426,6 +426,66 @@ fn an_exit_a_deadline_and_a_stop_do_not_wait_for_a_slot_call() {
     assert_eq!(engine.took(), []);
 }
 
+/// A server that takes a request and never answers.
+fn silent(disk: &Disk, routed: bool) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+    let seen = asked.clone();
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for conn in listener.incoming() {
+            open.push(conn.unwrap());
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    register(
+        Server {
+            base_url: base.clone(),
+            token: base.clone(),
+            binary: disk.0.path().join("engine"),
+            model: disk.model_path(),
+            launch: args(2),
+            routed,
+        },
+        Some(disk.kv()),
+    );
+    (base, asked)
+}
+
+#[test]
+fn a_router_that_stalls_holds_up_the_exit_no_longer_than_any_server() {
+    let disk = Disk::new();
+    let (base, asked) = silent(&disk, true);
+    drop(begin_chat(&base, "p", &|| false));
+    let started = std::time::Instant::now();
+    save_at_exit(&base);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(8), "{took:?}");
+}
+
+#[test]
+fn stop_ends_the_first_chats_restore_and_keeps_the_file() {
+    let disk = Disk::new();
+    first_run(&disk, args(2));
+    let files = disk.files();
+    let prefix = files[0]
+        .trim_end_matches(".kv")
+        .rsplit('-')
+        .next()
+        .unwrap()
+        .to_string();
+    let (base, asked) = silent(&disk, false);
+    let pressed = move || asked.load(std::sync::atomic::Ordering::SeqCst) > 0;
+    let stop = nyx_core::http::StopSwitch::new(pressed.clone());
+    let started = std::time::Instant::now();
+    let chat = nyx_core::http::with_stop(&stop, || begin_chat(&base, &prefix, &pressed));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(chat.id(), None);
+    assert_eq!(disk.files(), files);
+}
+
 #[test]
 fn a_save_cut_off_halfway_leaves_the_last_good_one() {
     let disk = Disk::new();
