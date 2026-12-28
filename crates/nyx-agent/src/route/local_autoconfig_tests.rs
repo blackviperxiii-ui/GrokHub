@@ -11,6 +11,8 @@ fn gpu(vendor: GpuVendor, name: &str, vram_mb: u64, free: Option<u64>) -> Gpu {
         integrated: false,
         unified: false,
         driver: "580.95.05".into(),
+        device_id: None,
+        gfx: None,
     }
 }
 

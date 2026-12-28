@@ -558,7 +558,12 @@ impl Sidecar {
         loaded_backend(&log, self.routed)
     }
 
-    fn verify_backend(&self) -> Option<Backend> {
+    /// This server runs several models behind one address.
+    pub(super) fn routed(&self) -> bool {
+        self.routed
+    }
+
+    pub(super) fn verify_backend(&self) -> Option<Backend> {
         let mut old = self.loaded_backend.lock().ok()?;
         if !self.routed && old.is_some() {
             return *old; // a single-model process cannot change its loaded backend
@@ -1044,6 +1049,7 @@ fn spawn_llama(
     }));
     apply_launch_env(&mut cmd, launch, cfg!(target_os = "windows"));
     device_pin.apply(&mut cmd);
+    super::local_engine_ab::apply_env(&mut cmd, binary);
     if cpu {
         super::local_flags::clear_gpu_env(&mut cmd);
     }
@@ -1190,7 +1196,9 @@ pub fn log_says_compiling_kernels(log: &str) -> bool {
 
 /// Read the latest `llama-server.log` for the engine under `config_dir`, if present.
 pub fn latest_server_log(config_dir: &Path) -> String {
-    find_binary(config_dir)
+    resolve_paths(config_dir)
+        .map(|p| p.binary)
+        .or_else(|| find_binary(config_dir))
         .and_then(|b| std::fs::read_to_string(server_log_path(&b)).ok())
         .unwrap_or_default()
 }
@@ -1530,8 +1538,14 @@ pub fn retry_on_cpu(err: &str, log: &str, launch: Option<&LaunchArgs>, bare_cpu:
     died && on_gpu && !autoconfig::oom_in_log(log)
 }
 
-/// Start llama-server on a fresh loopback port.
+/// Start llama-server on a fresh loopback port, on the engine this computer's
+/// comparison picked (see [`super::local_engine_ab`]).
 pub fn start(paths: &SidecarPaths) -> Result<Sidecar, String> {
+    super::local_engine_ab::start_on_pick(paths, start_engine)
+}
+
+/// [`start`] on exactly the engine in `paths`.
+pub(super) fn start_engine(paths: &SidecarPaths) -> Result<Sidecar, String> {
     let mut planned = autoconfig::launch_for(&paths.binary, &paths.model)?;
     // The one-shot defaults never load a drafter: before the hardware read
     // is done, read it here and plan again.
@@ -1546,6 +1560,10 @@ pub fn start(paths: &SidecarPaths) -> Result<Sidecar, String> {
 /// [`autoconfig::vision_launch_with`]); a start the projector stops runs
 /// without it.
 pub fn start_vision(paths: &SidecarPaths) -> Result<Sidecar, String> {
+    super::local_engine_ab::start_on_pick(paths, start_vision_engine)
+}
+
+fn start_vision_engine(paths: &SidecarPaths) -> Result<Sidecar, String> {
     if autoconfig::profile().is_none() {
         crate::device::read_now();
     }
@@ -2139,7 +2157,9 @@ pub fn health_ok(host: &str, port: u16, token: &str, timeout: Duration) -> bool 
 ///
 /// - `GROKHUB_LLAMA_SERVER`: path to `llama-server`
 /// - `GROKHUB_LOCAL_MODEL`: path to a `.gguf`
-/// - binary else: `{config}/bin/llama-server`, else `llama-server` on `PATH`
+/// - binary else: `{config}/bin/llama-server`, else `llama-server` on `PATH`;
+///   the ROCm engine beside it when it measured faster here
+///   ([`super::local_engine_ab::pick`])
 /// - model else: Auto's best among downloads and added files
 ///   ([`resolve_model_file`]), then the first `*.gguf` in those folders
 pub fn resolve_paths(config_dir: &Path) -> Option<SidecarPaths> {
@@ -2160,7 +2180,10 @@ pub fn resolve_paths(config_dir: &Path) -> Option<SidecarPaths> {
     }
     let paths = find_binary(config_dir)
         .zip(find_model(config_dir))
-        .map(|(binary, model)| SidecarPaths { binary, model });
+        .map(|(binary, model)| SidecarPaths {
+            binary: super::local_engine_ab::pick(config_dir, binary, &model),
+            model,
+        });
     let pin_off = pin_state(config_dir).problem().is_some();
     *cache = Some((
         config_dir.to_path_buf(),
@@ -2183,12 +2206,15 @@ const MISSING_RECHECK: Duration = Duration::from_secs(5);
 struct PathsStamp {
     env: [Option<std::ffi::OsString>; 3],
     mtimes: Vec<Option<std::time::SystemTime>>,
+    /// The engine pick needs the hardware read.
+    hardware_read: bool,
 }
 
 fn paths_stamp(config_dir: &Path) -> PathsStamp {
     let mtime = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let mut looked = vec![
         config_dir.join("bin"),
+        nyx_core::rocm_engine::choice_path(config_dir),
         config_dir.join("local_ai.json"),
         config_dir.join("models"),
         config_dir
@@ -2206,6 +2232,7 @@ fn paths_stamp(config_dir: &Path) -> PathsStamp {
             std::env::var_os("PATH"),
         ],
         mtimes: looked.into_iter().map(mtime).collect(),
+        hardware_read: autoconfig::has_profile(),
     }
 }
 
@@ -3735,6 +3762,7 @@ fn relaunch_warm(
     }
     let generation = WARM_GEN.load(Ordering::SeqCst);
     std::thread::spawn(move || {
+        let paths = super::local_engine_ab::repick(&paths);
         let free = Some(autoconfig::replan_free());
         let planned = if sees_pictures {
             autoconfig::vision_launch_with(&paths.binary, &paths.model, free)

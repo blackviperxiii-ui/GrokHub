@@ -139,6 +139,8 @@ fn the_gpu_reading_prefers_the_biggest_discrete_card() {
         integrated,
         unified: false,
         driver: String::new(),
+        device_id: None,
+        gfx: None,
     };
     let both = [
         gpu("Intel UHD", 0, true),

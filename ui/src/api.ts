@@ -3539,6 +3539,8 @@ export interface LocalAiView {
   loadingModel: boolean;
   /** Active unload/load step when a model transition is in progress. */
   loadingStep?: LocalModelLoadEvent | null;
+  /** Vulkan or ROCm, and why; only on a computer that can compare them. */
+  engineCompare?: string | null;
   /** Quiet badge when this weak client borrows a paired host's GPU. */
   hostGpu?: HostGpuBadge | null;
   /** Actionable recovery buttons for the last load/crash error. */
@@ -3802,6 +3804,11 @@ export function downloadHfGguf(repo: string, path: string): Promise<string> {
 
 export function runLocalSpeedTest(): Promise<string> {
   return invoke<string>("run_local_speed_test");
+}
+
+/** Times the model on Vulkan and ROCm and keeps the faster engine. */
+export function compareLocalEngines(): Promise<string> {
+  return invoke<string>("compare_local_engines");
 }
 
 export function startLocalEngineDownload(): Promise<LocalEngineInfo> {

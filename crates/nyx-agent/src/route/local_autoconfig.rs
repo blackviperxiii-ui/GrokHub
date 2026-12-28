@@ -1614,6 +1614,11 @@ pub fn set_state(s: GovState) {
     }
 }
 
+/// The hardware has been read, so [`profile`] has it.
+pub(super) fn has_profile() -> bool {
+    live().lock().is_ok_and(|l| l.profile.is_some())
+}
+
 /// The governor state launches plan in.
 pub fn state() -> GovState {
     live().lock().map(|l| l.state).unwrap_or_default()
@@ -2083,14 +2088,32 @@ pub fn note_backend_failed(p: &LocalProfile, backend: Backend, why: &str) {
     if backend == Backend::Cpu {
         return;
     }
-    let Some(dir) = tune_dir() else {
-        return;
-    };
+    if let Some((dir, key)) = backend_key(p, backend) {
+        let _ = super::local_backend::mark_failed(&dir, &key, why, nyx_core::now_ms());
+    }
+}
+
+/// Where `backend`'s verdict on this machine is kept, and its key.
+fn backend_key(p: &LocalProfile, backend: Backend) -> Option<(PathBuf, String)> {
+    let dir = tune_dir()?;
     let build = dir
         .parent()
         .and_then(nyx_core::runtime_download::installed_build);
     let key = super::local_backend::key(p, build, backend);
-    let _ = super::local_backend::mark_failed(&dir, &key, why, nyx_core::now_ms());
+    Some((dir, key))
+}
+
+/// `backend` failed on this machine lately, so launches skip it.
+pub(super) fn backend_failed(p: &LocalProfile, backend: Backend) -> bool {
+    backend_key(p, backend)
+        .is_some_and(|(dir, key)| super::local_backend::failed(&dir, &key, nyx_core::now_ms()))
+}
+
+/// Let `backend` be tried again before its failure expires.
+pub(super) fn forget_backend_failed(p: &LocalProfile, backend: Backend) {
+    if let Some((dir, key)) = backend_key(p, backend) {
+        super::local_backend::forget(&dir, &key);
+    }
 }
 
 /// [`draft_plan`] for `model` in the gaming setup, whether a game runs or not.

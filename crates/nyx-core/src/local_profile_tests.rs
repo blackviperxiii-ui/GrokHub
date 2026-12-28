@@ -10,6 +10,8 @@ fn gpu(vendor: GpuVendor, name: &str, vram_mb: u64) -> Gpu {
         integrated: false,
         unified: false,
         driver: String::new(),
+        device_id: None,
+        gfx: None,
     }
 }
 
@@ -322,6 +324,8 @@ fn nvidia_smi_lists_every_gpu_with_free_vram_and_driver() {
             integrated: false,
             unified: false,
             driver: "580.95.05".into(),
+            device_id: None,
+            gfx: None,
         }
     );
     assert_eq!(parse_nvidia_smi_all("NVIDIA-SMI has failed"), vec![]);
@@ -449,6 +453,8 @@ fn main_gpu_prefers_the_biggest_card_over_probe_order() {
         integrated,
         unified: false,
         driver: String::new(),
+        device_id: None,
+        gfx: None,
     };
     let p = machine(
         "linux",
@@ -475,6 +481,59 @@ fn windows_adapters_read_64_bit_memory_and_spot_igpus() {
             (GpuVendor::Intel, 0, true),
             (GpuVendor::Amd, 0, true),
             (GpuVendor::Intel, 12_272, false),
+        ]
+    );
+}
+
+#[test]
+fn windows_adapters_carry_the_card_id_and_a_discrete_radeons_architecture() {
+    let csv = "\"Name\",\"Bytes\",\"Device\"\n\"AMD Radeon RX 9070 XT\",\"17095983104\",\"PCI\\VEN_1002&DEV_7550&REV_C0\"\n\"AMD Radeon(TM) Graphics\",\"536870912\",\"PCI\\VEN_1002&DEV_164E\"\n\"NVIDIA GeForce RTX 4080\",\"17171480576\",\"PCI\\VEN_10DE&DEV_2704\"\n\"AMD Radeon RX 7600\",\"8573157376\",\n";
+    let got: Vec<(u64, Option<String>, Option<String>)> = parse_windows_gpus(csv)
+        .into_iter()
+        .map(|g| (g.vram_mb, g.device_id, g.gfx))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (16_304, Some("0x7550".into()), Some("gfx1201".into())),
+            (0, Some("0x164e".into()), None),
+            (16_376, Some("0x2704".into()), None),
+            (8_176, None, None),
+        ]
+    );
+}
+
+#[test]
+fn the_architecture_is_read_for_the_card_and_never_for_the_igpu() {
+    let card = |device: &str, vram: u64, version: Option<u32>| DrmCard {
+        vendor: "0x1002".into(),
+        driver: "amdgpu".into(),
+        vram_total: Some(vram << 30),
+        device: device.into(),
+        gfx_target_version: version,
+        ..Default::default()
+    };
+    let got: Vec<(Option<String>, Option<String>)> = gpus_from_drm(&[
+        card("0x164e", 4, Some(100_306)),
+        card("0x7550", 16, Some(120_001)),
+        // No kernel report: by PCI id.
+        card("0x73bf", 16, None),
+        // The kernel wins over the table.
+        card("0x744c", 24, Some(110_002)),
+        card("0xfff0", 16, None),
+    ])
+    .into_iter()
+    .map(|g| (g.device_id, g.gfx))
+    .collect();
+    let pair = |id: &str, gfx: Option<&str>| (Some(id.to_string()), gfx.map(String::from));
+    assert_eq!(
+        got,
+        [
+            pair("0x164e", None),
+            pair("0x7550", Some("gfx1201")),
+            pair("0x73bf", Some("gfx1030")),
+            pair("0x744c", Some("gfx1102")),
+            pair("0xfff0", None),
         ]
     );
 }
@@ -766,4 +825,22 @@ fn probe_model_file_read_measures_a_local_file_without_error() {
     assert!(probe.seq_mb_s > 0.0);
     assert!(probe.rand_mb_s > 0.0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_apu_with_an_unlisted_id_and_a_big_carve_out_is_still_an_igpu() {
+    let card = |device: &str, version| DrmCard {
+        vendor: "0x1002".into(),
+        driver: "amdgpu".into(),
+        vram_total: Some(8 * 1_024 * 1_024 * 1_024),
+        device: device.into(),
+        gfx_target_version: Some(version),
+        ..DrmCard::default()
+    };
+    let gpus = gpus_from_drm(&[card("0x1900", 110_003), card("0x7480", 110_002)]);
+    let got: Vec<(bool, Option<&str>)> = gpus
+        .iter()
+        .map(|g| (g.integrated, g.gfx.as_deref()))
+        .collect();
+    assert_eq!(got, [(true, None), (false, Some("gfx1102"))]);
 }
