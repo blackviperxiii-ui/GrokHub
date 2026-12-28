@@ -212,7 +212,8 @@ pub(crate) fn prepare(
     let request: Request = view::files_request(card, &settings)?;
     let list = net.get(&request.url, &request.headers, LIST_CAP)?;
     let file = view::choose_file(card, &String::from_utf8_lossy(&list))?;
-    let bytes = net.get(&file.url, &[], nyx_core::attach::MODEL_FILE_CAP)?;
+    let headers = view::download_headers(card, &settings, &file);
+    let bytes = net.get(&file.url, &headers, nyx_core::attach::MODEL_FILE_CAP)?;
     view::check_model_bytes(&file.name, &bytes)?;
     let name = save(config, &file.name, &bytes)?;
     remember(config, card, &name)?;

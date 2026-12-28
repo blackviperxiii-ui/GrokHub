@@ -139,9 +139,12 @@ function PrintCard({ post, busy, onLike, onLess, onMute, onOpenPrintLab }: CardP
     setError(null);
     try {
       const name = await preparePrintLab(post.id, choose);
-      if (name && live.current) {
-        setHandoffFailed(false);
-        onOpenPrintLab(name);
+      if (name) {
+        void pulseAct(post.id, "opened").catch(() => {});
+        if (live.current) {
+          setHandoffFailed(false);
+          onOpenPrintLab(name);
+        }
       }
     } catch (err) {
       if (live.current) {

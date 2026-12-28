@@ -144,7 +144,7 @@ fn github_model_is_saved_without_overwriting_and_reopened_offline() {
 }
 
 #[test]
-fn thingiverse_token_stays_on_the_file_list_request() {
+fn thingiverse_token_is_sent_only_to_its_api() {
     let t = Temp::new("thingiverse");
     let config = t.config();
     let c = card(
@@ -163,11 +163,30 @@ fn thingiverse_token_stays_on_the_file_list_request() {
     assert!(seen[0]
         .1
         .contains(&("authorization".into(), "Bearer fake-thingiverse".into())));
-    assert!(seen[1].1.is_empty());
+    assert_eq!(
+        seen[1].1,
+        vec![(
+            "authorization".to_string(),
+            "Bearer fake-thingiverse".to_string()
+        )]
+    );
     assert_eq!(
         std::fs::read(library(&config).join("dragon.obj")).unwrap(),
         OBJ
     );
+
+    for url in [
+        "https://cdn.thingiverse.com/dragon.obj",
+        "http://api.thingiverse.com/files/7/download",
+        "https://api.thingiverse.com.example.com/files/7/download",
+        "https://api.thingiverse.com:8443/files/7/download",
+    ] {
+        let file = view::RemoteFile {
+            name: "dragon.obj".into(),
+            url: url.into(),
+        };
+        assert!(view::download_headers(&c, &settings().unwrap(), &file).is_empty());
+    }
 }
 
 #[test]
@@ -321,6 +340,16 @@ fn pulse_page_shows_printer_badges_and_opens_downloaded_models() {
     assert_eq!(large.printers[0].fit, "too_large");
 
     let net = Fake::default();
+    let unrelated = card(
+        Provider::Cults3d,
+        "Dragon",
+        "https://cults3d.com/en/3d-model/art/other-dragon",
+        "fdm",
+    );
+    assert_eq!(
+        prepare(&config, &unrelated, &settings, &net).unwrap(),
+        Prepared::ChooseFile
+    );
     assert_eq!(
         prepare(&config, &locals[0], &settings, &net).unwrap(),
         Prepared::Model("dragon.obj".into())

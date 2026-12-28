@@ -196,10 +196,16 @@ describe("Pulse 3D Prints", () => {
     expect(await within(card).findByRole("alert")).toHaveTextContent("The model download failed (HTTP 404).");
     expect(open).toHaveBeenCalledTimes(1);
 
+    expect(mocks.pulseAct.mock.calls).toEqual([["dragon", "opened"]]);
+
     mocks.preparePrintLab.mockResolvedValueOnce("chosen.3mf");
     await user.click(within(card).getByRole("button", { name: "Choose downloaded file" }));
     await waitFor(() => expect(open).toHaveBeenLastCalledWith("chosen.3mf"));
     expect(mocks.preparePrintLab).toHaveBeenLastCalledWith("dragon", true);
+    expect(mocks.pulseAct.mock.calls).toEqual([
+      ["dragon", "opened"],
+      ["dragon", "opened"],
+    ]);
   });
 
   it("keeps Print Lab on the desktop for a paired browser", async () => {

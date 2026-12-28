@@ -77,8 +77,7 @@ impl LocalIndex {
         Some(Self { index, models })
     }
 
-    /// The downloaded file behind a local card, or a download named exactly
-    /// like a discovered model.
+    /// The downloaded file behind a local card.
     pub fn find(&self, card: &UpdateCard) -> Option<&IndexedModel> {
         if card.source_id.starts_with("model-drop:") {
             let (hash, format) = self.index.card_model(&card.source_id).ok()??;
@@ -97,24 +96,8 @@ impl LocalIndex {
                 .or_else(|| self.models.iter().filter(same).find(|m| m.path.is_file()))
                 .or_else(|| self.models.iter().find(same));
         }
-        card.pulse.print3d.as_ref()?;
-        let title = normalize(&card.title);
-        if title.is_empty() {
-            return None;
-        }
-        self.models.iter().find(|m| {
-            usable(m)
-                && (m
-                    .path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| normalize(s) == title)
-                    || m.profile
-                        .metadata
-                        .as_ref()
-                        .and_then(|meta| meta.title.as_deref())
-                        .is_some_and(|t| normalize(t) == title))
-        })
+        // A discovered model is linked to a file only by an explicit handoff.
+        None
     }
 }
 
@@ -635,6 +618,34 @@ pub fn check_model_bytes(name: &str, bytes: &[u8]) -> Result<(), String> {
         Ok(())
     } else {
         Err("The downloaded or selected file is not a readable 3D model.".into())
+    }
+}
+
+/// Credentials for a file download, sent only to Thingiverse's own API.
+pub fn download_headers(
+    card: &UpdateCard,
+    settings: &Settings,
+    file: &RemoteFile,
+) -> Vec<(String, String)> {
+    let thingiverse = card
+        .pulse
+        .print3d
+        .as_ref()
+        .is_some_and(|i| i.provider == Provider::Thingiverse);
+    let api = url::Url::parse(&file.url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str() == Some("api.thingiverse.com")
+            && u.port().is_none()
+            && u.username().is_empty()
+            && u.password().is_none()
+    });
+    if thingiverse && api && !settings.thingiverse_token.is_empty() {
+        vec![(
+            "authorization".into(),
+            format!("Bearer {}", settings.thingiverse_token.trim()),
+        )]
+    } else {
+        Vec::new()
     }
 }
 
