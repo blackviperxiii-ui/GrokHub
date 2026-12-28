@@ -131,7 +131,7 @@ describe("detectDeveloperSettings", () => {
     resetDeveloperSettingsFlags();
   });
 
-  it("stays false in fresh state and becomes true when a project exists, Code tab opens, or toggle is on", () => {
+  it("stays false in fresh state and becomes true when a project exists, project chat opens, or toggle is on", () => {
     expect(detectDeveloperSettings({})).toBe(false);
     expect(detectDeveloperSettings({ codeProjectsCount: 0, codeTabOpened: false, showDeveloper: false })).toBe(false);
     expect(detectDeveloperSettings({ codeProjectsCount: 1 })).toBe(true);

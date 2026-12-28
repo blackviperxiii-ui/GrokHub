@@ -657,6 +657,10 @@ describe("Settings", () => {
     render(<Settings caps={{ ...BASICS, remote: true }} />);
     expect(await screen.findByText(REMOTE_NOTE)).toBeInTheDocument();
     expect(screen.queryByText(/^Game companion row/)).toBeNull();
+    // Wide pages lay these out in columns, so each heading travels with its own values.
+    const defaults = screen.getByRole("region", { name: "Defaults" });
+    expect(within(defaults).getByRole("heading", { name: "Defaults" })).toBeInTheDocument();
+    expect(within(defaults).getByText("Work folder")).toBeInTheDocument();
   });
 
   // Walks ~15 sections. On Windows CI this runs beside a release-profile
@@ -772,7 +776,7 @@ describe("Settings", () => {
     const onClose = vi.fn();
     const { container } = render(<Settings caps={DESKTOP} onClose={onClose} backTo="Chat" />);
     await openSection("Playbooks");
-    const pane = container.querySelector<HTMLElement>(".settings-pane")!;
+    const pane = container.querySelector<HTMLElement>(".settings-body")!;
     expect(screen.getByRole("heading", { level: 1, name: "Playbooks" })).toBeTruthy();
     pane.scrollTop = 400;
     await openSection("Permissions");
@@ -1096,7 +1100,7 @@ describe("Settings", () => {
     expect(onToast).toHaveBeenCalledWith("success", "Refused-task retry saved", undefined, "Settings");
   });
 
-  it("hides Code and Workflows in fresh state and reveals them via toggle, Code project, or Code tab opened", async () => {
+  it("hides Code and Workflows in fresh state and reveals them via toggle, Code project, or project chat opened", async () => {
     const fresh = render(<Settings caps={DESKTOP} />);
     const devToggle = await screen.findByRole("switch", { name: "Show developer settings" });
     expect(devToggle).toHaveAttribute("aria-checked", "false");

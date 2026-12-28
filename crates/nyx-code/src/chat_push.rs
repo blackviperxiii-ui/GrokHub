@@ -1,5 +1,5 @@
-//! The agent's own `git push` from a Code tab chat, through the same push
-//! guard as the Code tab's Push button (`ship::guard`).
+//! The agent's own `git push` from a project chat, through the same push
+//! guard as the Ship card's Push button (`ship::guard`).
 //!
 //! Every git in a shell command is read before it runs, the way the shell
 //! reads it (`nyx_agent::harness::read_shell`: quotes, `g\\it`,

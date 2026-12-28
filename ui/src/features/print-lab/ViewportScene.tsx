@@ -1,11 +1,12 @@
 import { Canvas, useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import * as THREE from "three";
-import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { Brush, Evaluator, INTERSECTION } from "three-bvh-csg";
 import { BedLayout, boundsMm, meshSizeMm } from "./loadMesh";
 import { DEFAULT_BUILD_VOLUME, fitsBuildVolume, isOnBed, K2_PLUS_VOLUME_MM, type BoundsMm, type BuildVolume as PrinterVolume } from "./volume";
 import { plateInfo, type Vec3 } from "./plateApi";
+import { CameraRig, VIEW_FOV, type CameraScene, type ViewName } from "./viewportCamera";
+import "./ViewportScene.css";
 
 export interface ModelPose {
   rx: number;
@@ -19,30 +20,40 @@ export interface ModelPose {
   dropToBed?: boolean;
 }
 
-function Controls() {
-  const { camera, gl } = useThree();
-  const ref = useRef<OrbitControls | null>(null);
-  useEffect(() => {
-    const controls = new OrbitControls(camera, gl.domElement);
-    controls.enableDamping = true;
-    ref.current = controls;
+function Controls({ scene, rigRef }: { scene: CameraScene; rigRef: RefObject<CameraRig | null> }) {
+  const camera = useThree((state) => state.camera);
+  const element = useThree((state) => state.gl.domElement);
+  // The fiber canvas measures its box with a ResizeObserver.
+  const { width, height } = useThree((state) => state.size);
+  const { model, plate } = scene;
+  useLayoutEffect(() => {
+    if (!(camera instanceof THREE.PerspectiveCamera)) return;
+    const rig = new CameraRig(camera, element);
+    rigRef.current = rig;
     return () => {
-      ref.current = null;
-      controls.dispose();
+      rigRef.current = null;
+      rig.dispose();
     };
-  }, [camera, gl]);
+  }, [camera, element, rigRef]);
+  useLayoutEffect(() => {
+    rigRef.current?.setScene({ model, plate });
+  }, [camera, element, rigRef, model, plate]);
+  useLayoutEffect(() => {
+    rigRef.current?.resize(width, height);
+  }, [camera, element, rigRef, width, height, plate]);
   useFrame(() => {
-    ref.current?.update();
+    rigRef.current?.update();
   });
   return null;
 }
 
 function BuildVolume({ volume }: { volume: PrinterVolume }) {
+  const box = useMemo(() => new THREE.BoxGeometry(...volume.size), [volume]);
   return (
-    <mesh position={[0, 0, volume.size[2] / 2]}>
-      <boxGeometry args={volume.size} />
-      <meshBasicMaterial color="#4c8dff" wireframe transparent opacity={0.45} />
-    </mesh>
+    <lineSegments position={[0, 0, volume.size[2] / 2]}>
+      <edgesGeometry args={[box]} />
+      <lineBasicMaterial color="#4c8dff" transparent opacity={0.45} />
+    </lineSegments>
   );
 }
 
@@ -224,14 +235,7 @@ export function renderedStl(object: THREE.Object3D, pose: ModelPose, volume: Pri
   return btoa(binary);
 }
 
-function ModelMesh({ object, pose, centered = false, volume, onFace }: {
-  object: THREE.Object3D;
-  pose: ModelPose;
-  centered?: boolean;
-  volume: PrinterVolume;
-  onFace?: (normal: Vec3) => void;
-}) {
-  const placed = useMemo(() => placeModel(object, pose, centered, volume), [object, pose, centered, volume]);
+function ModelMesh({ placed, onFace }: { placed: THREE.Group; onFace?: (normal: Vec3) => void }) {
   return (
     <primitive
       key={placed.uuid}
@@ -313,6 +317,13 @@ export function checkFit(object: THREE.Object3D, pose: ModelPose, printer: Print
   return { size, verdict: fitBrushVolume(object, pose, printer) === 0 ? "outside" : "too-big" };
 }
 
+const PRESETS: { view: ViewName; label: string; title: string }[] = [
+  { view: "iso", label: "Iso", title: "View from the front corner" },
+  { view: "top", label: "Top", title: "View from above" },
+  { view: "front", label: "Front", title: "View from the front" },
+  { view: "side", label: "Side", title: "View from the right side" },
+];
+
 export function ViewportScene({ object, pose, artifact = false, volume = DEFAULT_BUILD_VOLUME, onFace }: {
   object: THREE.Object3D;
   pose: ModelPose;
@@ -320,19 +331,83 @@ export function ViewportScene({ object, pose, artifact = false, volume = DEFAULT
   volume?: PrinterVolume;
   onFace?: (normal: Vec3) => void;
 }) {
-  const radius = useMemo(() => Math.max(0.01, new THREE.Box3().setFromObject(object).getBoundingSphere(new THREE.Sphere()).radius), [object]);
-  const distance = artifact ? radius * 3.4 : 420;
+  const stage = useRef<HTMLDivElement>(null);
+  const rig = useRef<CameraRig>(null);
+  const [expanded, setExpanded] = useState(false);
+  const placed = useMemo(() => placeModel(object, pose, artifact, volume), [object, pose, artifact, volume]);
+  const scene = useMemo<CameraScene>(() => ({ model: boundsMm(placed), plate: artifact ? null : volume.size }), [placed, artifact, volume]);
   const [x, y] = volume.size;
+
+  useLayoutEffect(() => {
+    // The top layer gets it past the page's containment without moving the
+    // canvas in the document, which would start WebGL again.
+    if (expanded) stage.current?.showPopover?.();
+  }, [expanded]);
+  useEffect(() => {
+    if (!expanded) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setExpanded(false);
+    };
+    // Nothing can show above the top layer, so make way when a dialog such as
+    // the command palette, or the page behind, takes the focus.
+    const onFocusIn = (event: FocusEvent) => {
+      if (event.target instanceof Node && !stage.current?.contains(event.target)) setExpanded(false);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("focusin", onFocusIn);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("focusin", onFocusIn);
+    };
+  }, [expanded]);
+
+  const show = (view: ViewName) => rig.current?.show(view);
   return (
-    <Canvas
-      camera={{ position: [distance, -distance, distance * 0.67], fov: 40, near: artifact ? radius / 100 : 1, far: artifact ? radius * 100 : 4000 }}
-      style={{ width: "100%", height: artifact ? 240 : 420, background: "#121417", cursor: onFace ? "crosshair" : undefined }}
+    <div
+      ref={stage}
+      className="print-lab-stage"
+      data-artifact={artifact || undefined}
+      data-expanded={expanded || undefined}
+      popover={expanded ? "manual" : undefined}
     >
-      <ambientLight intensity={0.7} />
-      <directionalLight position={[200, -120, 300]} intensity={0.9} />
-      {!artifact && <><gridHelper key={`${x}:${y}`} args={[K2_PLUS_VOLUME_MM, 14, "#3a414c", "#2a3038"]} scale={[x / K2_PLUS_VOLUME_MM, 1, y / K2_PLUS_VOLUME_MM]} rotation={[Math.PI / 2, 0, 0]} /><BuildVolume volume={volume} /></>}
-      <ModelMesh object={object} pose={pose} centered={artifact} volume={volume} onFace={onFace} />
-      <Controls />
-    </Canvas>
+      <Canvas
+        className="print-lab-stage-canvas"
+        camera={{ up: [0, 0, 1], fov: VIEW_FOV }}
+        dpr={[1, 2]}
+        style={{ cursor: onFace ? "crosshair" : undefined }}
+        onDoubleClick={() => show("iso")}
+        onMouseDown={(event) => {
+          // Middle-drag pans, so keep the browser from scrolling the page with it.
+          if (event.button === 1) event.preventDefault();
+        }}
+      >
+        <ambientLight intensity={0.7} />
+        <directionalLight position={[200, -120, 300]} intensity={0.9} />
+        {!artifact && <><gridHelper key={`${x}:${y}`} args={[K2_PLUS_VOLUME_MM, 14, "#5b6675", "#3d4653"]} scale={[x / K2_PLUS_VOLUME_MM, 1, y / K2_PLUS_VOLUME_MM]} rotation={[Math.PI / 2, 0, 0]} /><BuildVolume volume={volume} /></>}
+        <ModelMesh placed={placed} onFace={onFace} />
+        <Controls scene={scene} rigRef={rig} />
+      </Canvas>
+      {!artifact && (
+        <>
+          <div className="print-lab-stage-views" role="group" aria-label="Camera view">
+            <button type="button" title="Reset the view and fit the model (double-click)" onClick={() => show("iso")}>
+              Fit view
+            </button>
+            {PRESETS.map(({ view, label, title }) => (
+              <button key={view} type="button" title={title} onClick={() => show(view)}>
+                {label}
+              </button>
+            ))}
+            <button type="button" aria-pressed={expanded} title={expanded ? "Back to the page (Esc)" : "Fill the window"} onClick={() => setExpanded((now) => !now)}>
+              {expanded ? "Exit full view" : "Expand"}
+            </button>
+          </div>
+          <p className="print-lab-stage-hint">Drag to orbit • Right-drag to pan • Scroll to zoom</p>
+        </>
+      )}
+    </div>
   );
 }

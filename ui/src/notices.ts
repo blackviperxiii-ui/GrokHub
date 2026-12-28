@@ -34,6 +34,8 @@ export interface Notice {
   from?: string;
   /** Optional custom toast lifetime (ms). */
   durationMs?: number;
+  /** Echoes the user's own click (with its Undo): a toast, never kept in the menu. */
+  toastOnly?: boolean;
 }
 
 export interface Notices {
@@ -45,11 +47,20 @@ export interface Notices {
 
 /** The bell keeps this many; the oldest drop. */
 export const NOTICE_CAP = 50;
+/** As many toast-only entries as can be on screen at once. */
+const TOAST_ONLY_CAP = 3;
 
 export const NO_NOTICES: Notices = { items: [], unread: 0, next: 1 };
 
 function sameAction(a?: NoticeAction, b?: NoticeAction): boolean {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+/** Caps history and toast-only entries apart, so clicks never push history out. */
+function capped(items: Notice[]): Notice[] {
+  let toasts = 0;
+  let kept = 0;
+  return items.filter((n) => (n.toastOnly ? ++toasts <= TOAST_ONLY_CAP : ++kept <= NOTICE_CAP));
 }
 
 /** Adds a notification, newest first. The same kind, words, place and button
@@ -64,7 +75,7 @@ export function pushNotice(
   durationMs?: number,
 ): Notices {
   const top = notices.items[0];
-  if (top && top.kind === kind && top.text === text && top.from === from && sameAction(top.action, action)) {
+  if (top && !top.toastOnly && top.kind === kind && top.text === text && top.from === from && sameAction(top.action, action)) {
     const folded: Notice = {
       ...top,
       at: now,
@@ -84,10 +95,24 @@ export function pushNotice(
     ...(durationMs !== undefined ? { durationMs } : {}),
   };
   return {
-    items: [notice, ...notices.items].slice(0, NOTICE_CAP),
+    items: capped([notice, ...notices.items]),
     unread: Math.min(notices.unread + 1, NOTICE_CAP),
     next: notices.next + 1,
   };
+}
+
+/** Shows a toast for something the user just clicked: not unread, not in the menu. */
+export function pushToastOnly(
+  notices: Notices,
+  kind: NoticeKind,
+  text: string,
+  now: number,
+  action?: NoticeAction,
+  from?: string,
+  durationMs?: number,
+): Notices {
+  const notice: Notice = { id: notices.next, kind, text, at: now, count: 1, action, from, durationMs, toastOnly: true };
+  return { ...notices, items: capped([notice, ...notices.items]), next: notices.next + 1 };
 }
 
 /** Opening the menu reads them all. */

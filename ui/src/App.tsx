@@ -61,6 +61,8 @@ import {
   type ActivityItem,
 } from "./activity";
 import { ActivityDock } from "./ActivityDock";
+import { onCreativePicture } from "./features/creative-moments/api";
+import { CreativeMomentsPrompt } from "./features/creative-moments/CreativeMoments";
 import { ProactiveConversationBanner } from "./features/proactive-conversations/ProactiveConversations";
 import { Automations, resultLine, type RunNotice } from "./Automations";
 import { NoticeBell } from "./NoticeBell";
@@ -73,6 +75,7 @@ import {
   markRead,
   NO_NOTICES,
   pushNotice,
+  pushToastOnly,
   spendAction,
   type Notice,
   type NoticeAction,
@@ -622,6 +625,16 @@ export function App() {
       stop?.();
     };
   }, [notify]);
+  // A Creative Moments picture landed in a chat that isn't on screen.
+  useEffect(
+    () =>
+      onCreativePicture(({ conversationId: id }) => {
+        if (remoteRef.current || viewedChatRef.current === id) return;
+        const action: NoticeAction = { kind: "chat", label: "Open picture", id };
+        notify("info", `${PRODUCT_NAME} shared a new picture with you.`, action, "Creative Moments");
+      }),
+    [notify],
+  );
   // A game launch companion ping went out: the bell keeps the same line.
   useEffect(() => {
     let stop: (() => void) | undefined;
@@ -1028,7 +1041,8 @@ export function App() {
               onUndoToast={(message, onUndo, durationMs) => {
                 const id = `home:${++homeUndoSeqRef.current}`;
                 homeUndoRef.current.set(id, onUndo);
-                notify("info", message, { kind: "undoHomeTriage", label: "Undo", id }, "Home", durationMs);
+                const undo: NoticeAction = { kind: "undoHomeTriage", label: "Undo", id };
+                setNotices((now) => pushToastOnly(now, "info", message, Date.now(), undo, "Home", durationMs));
               }}
               onErrorToast={(message) => notify("error", message, undefined, "Home")}
             />
@@ -1450,7 +1464,10 @@ export function App() {
       )}
       <CloseDirtyPrompt />
       {!caps.remote && (
-        <ProactiveConversationBanner onOpen={openSaved} openedId={open?.id} suppressed={modalOpen} />
+        <>
+          <ProactiveConversationBanner onOpen={openSaved} openedId={open?.id} suppressed={modalOpen} />
+          <CreativeMomentsPrompt suppressed={modalOpen} />
+        </>
       )}
       <ToastStack notices={notices} onAction={noticeAction} suppressed={modalOpen} />
     </div>

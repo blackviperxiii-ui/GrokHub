@@ -19,6 +19,7 @@ const api = vi.hoisted(() => ({
   resetLocalAi: vi.fn<() => Promise<LocalAiView>>(),
   checkModelFile: vi.fn<(path: string) => Promise<LocalFileRow>>(),
   runLocalSpeedTest: vi.fn<() => Promise<string>>(),
+  compareLocalEngines: vi.fn<() => Promise<string>>(),
   setLocalKeepLoaded: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
   setLocalPreferred: vi.fn<(preferred: string) => Promise<LocalAiView>>(),
   setLocalDynamic: vi.fn<(on: boolean) => Promise<LocalAiView>>(),
@@ -866,6 +867,53 @@ describe("LocalAi", () => {
     expect(api.saveLocalAi).toHaveBeenLastCalledWith(
       config({ ...saved, manual: { ...config().manual, ngl: 20, denyApps: ["blender"] } }),
     );
+  });
+
+  it("compares Vulkan and ROCm once per click and shows the engine now in use", async () => {
+    const before = {
+      ...PROFILES["8 GB GPU"],
+      engineCompare: "Using Vulkan. ROCm hasn't been compared yet.",
+    };
+    const line = "Using ROCm: 80 tokens/s, Vulkan 40 tokens/s.";
+    api.getLocalAi.mockResolvedValue(before);
+    let finish: (line: string) => void = () => undefined;
+    api.compareLocalEngines.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<LocalAi />);
+    expect(await screen.findByText(before.engineCompare)).toBeInTheDocument();
+    await userEvent.dblClick(screen.getByRole("button", { name: "Compare Vulkan and ROCm" }));
+    expect(api.compareLocalEngines).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Comparing…" })).toBeDisabled();
+
+    api.getLocalAi.mockResolvedValue({ ...before, engineCompare: line });
+    finish(line);
+    expect(await screen.findByRole("status")).toHaveTextContent(line);
+    expect(screen.queryByText(before.engineCompare)).toBeNull();
+    expect(screen.getByRole("button", { name: "Compare Vulkan and ROCm" })).toBeEnabled();
+  });
+
+  it("shows why a comparison stopped, and no button without a second engine", async () => {
+    api.getLocalAi.mockResolvedValue({
+      ...PROFILES["8 GB GPU"],
+      engineCompare: "Using Vulkan. ROCm hasn't been compared yet.",
+    });
+    api.compareLocalEngines.mockRejectedValue(
+      new Error("A game is using the GPU. Compare the engines after it."),
+    );
+    const { unmount } = render(<LocalAi />);
+    await userEvent.click(await screen.findByRole("button", { name: "Compare Vulkan and ROCm" }));
+    expect(
+      await screen.findByText("A game is using the GPU. Compare the engines after it."),
+    ).toBeInTheDocument();
+    unmount();
+
+    api.getLocalAi.mockResolvedValue(PROFILES["8 GB GPU"]);
+    render(<LocalAi />);
+    expect(await screen.findByLabelText("Local engine")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Compare Vulkan and ROCm" })).toBeNull();
   });
 
   it("offers Get engine when the local engine is missing", async () => {

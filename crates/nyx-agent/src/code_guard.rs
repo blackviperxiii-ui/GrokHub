@@ -1,7 +1,7 @@
 //! Per-session tool guards an app adds on top of the permission gate.
 //!
-//! The shell registers one for a Code tab session, so the agent's own
-//! `git push` goes through the Code tab's push guard. A guard sees each tool
+//! The shell registers one for a project chat, so the agent's own
+//! `git push` goes through the project chat push guard. A guard sees each tool
 //! call after the gate and can refuse it or let it run. It never loosens a
 //! refusal.
 //! Helpers (`parent/child` session ids) use their parent chat's guard.

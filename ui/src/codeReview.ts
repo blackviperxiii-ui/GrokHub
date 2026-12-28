@@ -1,4 +1,4 @@
-/** Structured Code tab review output. Mirrors crates/nyx-code/src/review.rs. */
+/** Structured project chat review output. Mirrors crates/nyx-code/src/review.rs. */
 
 import type { DiffRange } from "./features/diff/diffModel";
 

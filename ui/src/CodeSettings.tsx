@@ -7,10 +7,10 @@ import { Toggle } from "./Toggle";
 import "./features/code/Code.css";
 
 export const CODE_SETTINGS_NOTE =
-  "Tests, pushes and PRs run from a chat with a project attached when you click them, with no confirm. The rules below decide what can run.";
+  "Tests, pushes and PRs run from a chat with a project attached. Tests run on the click; commits, pushes and PRs ask first. The rules below decide what can run.";
 
 export const SHIP_SETTINGS_RULES =
-  "Pushes and PRs run with no confirm. main, the repo's default branch and the branches below are never pushed, nothing is force-pushed, and no branch is deleted.";
+  "main, the repo's default branch and the branches below are never pushed, nothing is force-pushed, and no branch is deleted.";
 
 /** Settings → Code → Pushes and PRs. */
 export function ShipSettings() {

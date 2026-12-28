@@ -49,6 +49,7 @@ pub mod local_bench;
 pub mod local_crash;
 pub mod local_doctor;
 pub mod local_effort;
+pub mod local_engine_ab;
 pub mod local_fit;
 pub mod local_flags;
 pub mod local_game_reload;
@@ -761,7 +762,7 @@ pub struct RouteInput<'a> {
     pub probation_canary: Option<&'a str>,
     /// Active voice session reply source preference (`None` = Auto).
     pub voice_reply: Option<voice_route::ReplyPref>,
-    /// Code tab "Local models only and nonstop coding" is enabled for this project.
+    /// Project chat "Local models only and nonstop coding" is enabled for this project.
     pub code_local_only: bool,
     /// Run invokes a `needs: deep-tools` heavy skill (needs strong local model or confirmation).
     pub heavy_skill: bool,
@@ -771,7 +772,7 @@ pub struct RouteInput<'a> {
     pub user_bench: user_bench::UserBench,
     /// Chat surface: online-first always (never warm-local default or coding-first).
     pub chat_online_first: bool,
-    /// A Code tab session currently holds the loaded local sidecar.
+    /// A project chat currently holds the loaded local sidecar.
     pub code_holds_local: bool,
     /// Legacy field: parallel local models are never permitted.
     pub chat_local_fits_beside_code: bool,
@@ -2524,7 +2525,7 @@ impl Router {
                 }
             }
         } else if input.code_local_only {
-            // Code tab "Local models only and nonstop coding": coding-tagged
+            // Project chat "Local models only and nonstop coding": coding-tagged
             // local models via Light <-> Standard ladder (never cloud / silent Hermes).
             let any_local_candidates: Vec<&str> = if input.heavy_skill {
                 let elig_ok = local::eligible(&code_local_gate, input.class, input.ctx_tokens);

@@ -305,7 +305,7 @@ pub fn event_from(rec: &RouteRecord, project: &str, ts_ms: u64, cost_usd: f64) -
     }
 }
 
-/// Project key for a chat: Code tab binding when present, else [`APP_PROJECT`].
+/// Project key for a chat: project chat binding when present, else [`APP_PROJECT`].
 pub fn project_for_session(session: &str, episode: &str) -> String {
     let id = if !session.is_empty() {
         session

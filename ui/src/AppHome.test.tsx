@@ -64,6 +64,13 @@ vi.mock("./api", async () => {
   const { chatTabApiStubs } = await import("./chatTabApiStubs");
   return { ...chatTabApiStubs(), ...api };
 });
+const homeCenter = vi.hoisted(() => ({ getHomeCenter: vi.fn<() => Promise<unknown>>() }));
+vi.mock("./features/home-center/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./features/home-center/api")>()),
+  getHomeCenter: homeCenter.getHomeCenter,
+  getHomeCenterSnapshot: () => Promise.resolve(null),
+  dismissHomeOpenLoop: () => Promise.resolve(),
+}));
 vi.mock("./Chat", () => ({
   newConversationId: () => "shell-new",
   Chat: ({ onOpenView, prefill, open }: { onOpenView?: (view: string) => void; prefill?: { text: string; send?: boolean }; open?: { id: string } }) => (
@@ -104,6 +111,7 @@ vi.mock("./Imagine", () => ({ Imagine: () => null }));
 vi.mock("./Settings", () => ({ Settings: ({ goTo }: { goTo?: { section: string } }) => <p>Settings page {goTo?.section}</p> }));
 
 import { App } from "./App";
+import type { HomeCenterSnapshot } from "./features/home-center/api";
 import { clearHomeSnapshotCache } from "./features/home-center/snapshot";
 
 const WEB: Capabilities = { ...api.CORE_ONLY, remote: true };
@@ -149,6 +157,7 @@ const tab = (name: string) => within(screen.getByRole("navigation", { name: "Vie
 
 describe("where Home and the chat can take you", () => {
   beforeEach(() => {
+    homeCenter.getHomeCenter.mockReset().mockRejectedValue(new Error("no home center"));
     clearHomeSnapshotCache();
     api.getCapabilities.mockReset();
     api.getHome.mockReset().mockResolvedValue(PAGE);
@@ -349,5 +358,98 @@ describe("Home deep links", () => {
     expect(tab("Home")).toHaveAttribute("aria-current", "page");
     expect(screen.queryByText(/Print Lab page/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Print Lab · Printers" })).toBeNull();
+  });
+});
+
+describe("Home triage and the Notifications drawer", () => {
+  const post = (id: string, title: string) => ({
+    id,
+    badge: "new",
+    source: "pulse",
+    title,
+    summary: "",
+    ago: null,
+    targetView: "pulse",
+    targetId: id,
+    risk: "low",
+  });
+  const SNAPSHOT = {
+    version: 1,
+    updatedAtMs: 1,
+    stale: false,
+    payload: {
+      needsAttention: {
+        total: 1,
+        counts: { decisions: 0, workboard: 0, openLoops: 1, helperQuestions: 0, printerAlerts: 0 },
+        items: [
+          {
+            id: "open_loop:check-logs",
+            source: "open_loop",
+            title: "Check gateway logs",
+            detail: "Open loop",
+            severity: "normal",
+            targetView: "chat",
+            targetId: "check-logs",
+            createdAtMs: 1,
+            actions: [{ id: "dismiss", label: "Dismiss", kind: "dismiss", risk: "low" }],
+          },
+        ],
+      },
+      live: { activeCount: 0, printers: [], bgRuns: { liveCount: 0, jobs: [] }, routines: [] },
+      whatsNew: {
+        items: [post("pulse:p-1", "First post"), post("pulse:p-2", "Second post"), post("pulse:p-3", "Third post")],
+        pulsePosts: [],
+        ideas: [],
+        appUpdate: {
+          version: "3.16.0",
+          channel: "beta",
+          updatable: true,
+          phase: "idle",
+          targetVersion: null,
+          downloadPct: null,
+          note: null,
+          checkFailed: null,
+        },
+        updatesTile: { headline: "", caption: "", detail: null, tone: "normal", checked: true, waitingCount: 0 },
+        modelDrops: [],
+      },
+      quickActions: [],
+    },
+  } as HomeCenterSnapshot;
+
+  it("Dismiss and Mark all seen show a toast with Undo but leave the drawer empty", async () => {
+    clearHomeSnapshotCache();
+    window.localStorage.clear();
+    api.pulseAct.mockClear();
+    api.getCapabilities.mockReset().mockResolvedValue({ ...DESKTOP, pulse: true });
+    api.getHomeLayout.mockReset().mockResolvedValue(PAGE);
+    api.quickChips.mockReset().mockResolvedValue([]);
+    homeCenter.getHomeCenter.mockReset().mockResolvedValue(SNAPSHOT);
+    render(<App />);
+    const whatsNew = await screen.findByRole("region", { name: "What's new" });
+    const toasts = () => screen.getByRole("list", { name: "Recent notifications" });
+
+    await userEvent.click(
+      within(screen.getByRole("region", { name: "Needs attention" })).getByRole("button", { name: "Dismiss" }),
+    );
+    expect(within(toasts()).getByText("Dismissed: Check gateway logs")).toBeInTheDocument();
+    await userEvent.click(
+      within(within(whatsNew).getByText("First post").closest("li")!).getByRole("button", { name: "Dismiss" }),
+    );
+    expect(within(toasts()).getByText("Dismissed: First post")).toBeInTheDocument();
+    await userEvent.click(within(whatsNew).getByRole("button", { name: "Mark all seen" }));
+    const marked = within(toasts()).getByText("Marked 2 items seen");
+
+    // No unread number on the bell, and nothing in the menu.
+    await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+    const drawer = screen.getByRole("region", { name: "Notifications" });
+    expect(within(drawer).queryAllByRole("listitem")).toHaveLength(0);
+    expect(drawer).toHaveTextContent("Nothing new.");
+
+    // The toast's Undo still works.
+    await userEvent.click(within(marked.closest("li")!).getByRole("button", { name: "Undo" }));
+    expect(within(whatsNew).getByText("Second post")).toBeInTheDocument();
+    expect(within(whatsNew).queryByText("First post")).toBeNull();
+    expect(api.pulseAct).not.toHaveBeenCalled();
   });
 });

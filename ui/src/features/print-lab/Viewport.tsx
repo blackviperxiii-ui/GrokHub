@@ -235,69 +235,75 @@ function PickedModel({
   const showSplit = model !== "" && (fit?.verdict === "too-big" || fit?.verdict === "outside");
 
   return (
-    <>
-      {load.kind === "loading" && <p role="status">Loading the 3D viewport…</p>}
-      {load.kind === "failed" && <p role="alert">{load.text}</p>}
-      {fit && (
-        <p aria-live="polite">
-          Bounding box {formatSize(fit.size)}. {fitNote(fit.verdict, volume, pose.offset !== undefined)}
-        </p>
-      )}
-      {showSplit && (
-        <p>
-          <button type="button" onClick={onSplit} disabled={disabled || split.kind === "busy" || plateBusy}>
-            {split.kind === "busy" ? "Splitting…" : "Split for K2 Plus"}
-          </button>
-        </p>
-      )}
-      {split.kind === "busy" && <p role="status">{downloadNote(split.progress)}</p>}
-      {split.kind === "failed" && (
-        <p role="alert">
-          {split.text}{" "}
-          <button type="button" onClick={onSplit} disabled={disabled}>
-            Retry
-          </button>
-        </p>
-      )}
-      {split.kind === "done" && <p role="status">{split.text}</p>}
+    <div className="print-lab-workbench">
       {load.kind === "ready" && (
-        <>
-          {model && (
-            <MeshHealthBadge key={volume.size.join(":")} model={model} object={load.object} volume={volume} disabled={disabled} repairing={repairing} onRepair={() => onRepair(volume)} />
-          )}
-          <PlateTools
-            model={model}
-            format={load.format}
-            object={load.object}
-            scene={load.scene}
-            pose={pose}
-            onPose={change}
-            onEditEnd={endEdit}
-            onUndo={undo}
-            onRedo={redo}
-            onReset={() => change(ZERO)}
-            canUndo={history.past.length > 0}
-            canRedo={history.future.length > 0}
-            volume={volume}
-            setup={setup}
-            onSetup={onSetup}
-            onVolume={(next) => { setCopyPrinter(null); onVolume(next); }}
-            picking={picking}
-            onPicking={setPicking}
-            models={models}
-            info={info}
-            source={load.source}
-            disabled={disabled}
-            onBusy={onBusy}
-            onSaved={onSaved}
-            onOriginal={onOriginal}
-          />
+        <div className="print-lab-scene">
           <PreviewBoundary hint="The size and fit check still work.">
             <load.scene.ViewportScene object={load.object} pose={pose} volume={volume} onFace={picking && !plateBusy ? face : undefined} />
           </PreviewBoundary>
-        </>
+        </div>
       )}
-    </>
+      <div className="print-lab-workbench-tools">
+        {load.kind === "loading" && <p role="status">Loading the 3D viewport…</p>}
+        {load.kind === "failed" && <p role="alert">{load.text}</p>}
+        {fit && (
+          <p aria-live="polite">
+            Bounding box {formatSize(fit.size)}. {fitNote(fit.verdict, volume, pose.offset !== undefined)}
+          </p>
+        )}
+        {showSplit && (
+          <p>
+            <button type="button" onClick={onSplit} disabled={disabled || split.kind === "busy" || plateBusy}>
+              {split.kind === "busy" ? "Splitting…" : "Split for K2 Plus"}
+            </button>
+          </p>
+        )}
+        {split.kind === "busy" && <p role="status">{downloadNote(split.progress)}</p>}
+        {split.kind === "failed" && (
+          <p role="alert">
+            {split.text}{" "}
+            <button type="button" onClick={onSplit} disabled={disabled}>
+              Retry
+            </button>
+          </p>
+        )}
+        {split.kind === "done" && <p role="status">{split.text}</p>}
+        {load.kind === "ready" && (
+          <>
+            {model && (
+              <MeshHealthBadge key={volume.size.join(":")} model={model} object={load.object} volume={volume} disabled={disabled} repairing={repairing} onRepair={() => onRepair(volume)} />
+            )}
+            <PlateTools
+              model={model}
+              format={load.format}
+              object={load.object}
+              scene={load.scene}
+              pose={pose}
+              onPose={change}
+              onEditEnd={endEdit}
+              onUndo={undo}
+              onRedo={redo}
+              onReset={() => change(ZERO)}
+              canUndo={history.past.length > 0}
+              canRedo={history.future.length > 0}
+              volume={volume}
+              setup={setup}
+              onSetup={onSetup}
+              onVolume={(next) => { setCopyPrinter(null); onVolume(next); }}
+              picking={picking}
+              onPicking={setPicking}
+              models={models}
+              info={info}
+              source={load.source}
+              disabled={disabled}
+              onBusy={onBusy}
+              onSaved={onSaved}
+              onOriginal={onOriginal}
+            />
+          </>
+        )}
+      </div>
+    </div>
   );
 }
 
