@@ -1,0 +1,1 @@
+- Model index: skip rereading unchanged files, limit mesh parsing, and resolve 3MF filaments per object.

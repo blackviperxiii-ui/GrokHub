@@ -512,3 +512,184 @@ fn geometry_detects_overhangs_and_dense_miniatures() {
     assert!(analyze(&[]).is_err());
     assert!(analyze(&[[[f64::NAN, 0.0, 0.0]; 3]]).is_err());
 }
+
+#[test]
+fn background_scans_skip_unchanged_files_and_detect_rewrites() {
+    let t = Temp::new();
+    let downloads = t.0.join("Downloads");
+    let file = t.write(&["Downloads", "part.stl"], &cube(10.0));
+    // Let filesystem timestamps settle so the scan can record them.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let first = ModelIndex::scan_configured_in(&t.0, Some(&downloads)).unwrap();
+    assert_eq!((first.processed, first.cached), (1, 0));
+
+    let index = ModelIndex::open(&t.0.join(DB_FILE)).unwrap();
+    let stamps: i64 = index
+        .conn
+        .query_row("SELECT count(*) FROM pulse_model_stamps", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stamps, 1);
+    // A sentinel hash reveals whether the next scan reads the file again.
+    index
+        .conn
+        .execute_batch(
+            "INSERT INTO pulse_model_profiles (hash, format, profile)
+                 SELECT 'sentinel', format, profile FROM pulse_model_profiles;
+             UPDATE pulse_model_files SET hash = 'sentinel';",
+        )
+        .unwrap();
+    drop(index);
+
+    let second = ModelIndex::scan_configured_in(&t.0, Some(&downloads)).unwrap();
+    assert_eq!((second.processed, second.cached), (0, 1));
+    let index = ModelIndex::open(&t.0.join(DB_FILE)).unwrap();
+    assert_eq!(index.models().unwrap()[0].hash, "sentinel");
+    drop(index);
+
+    let original_time = fs::metadata(&file).unwrap().modified().unwrap();
+    fs::write(&file, cube(20.0)).unwrap();
+    #[cfg(unix)]
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(original_time)
+        .unwrap();
+    #[cfg(not(unix))]
+    let _ = original_time;
+
+    let third = ModelIndex::scan_configured_in(&t.0, Some(&downloads)).unwrap();
+    assert_eq!((third.processed, third.cached), (1, 0));
+    let index = ModelIndex::open(&t.0.join(DB_FILE)).unwrap();
+    let saved = index.models().unwrap();
+    assert_eq!(
+        saved[0].hash,
+        blake3::hash(&cube(20.0)).to_hex().to_string()
+    );
+    assert_eq!(
+        saved[0].profile.geometry.as_ref().unwrap().bounds.extents,
+        [20.0, 20.0, 20.0]
+    );
+
+    // Profiles from an older version are extracted again.
+    index
+        .conn
+        .execute("DELETE FROM pulse_model_version", [])
+        .unwrap();
+    drop(index);
+    let upgraded = ModelIndex::scan_configured_in(&t.0, Some(&downloads)).unwrap();
+    assert_eq!((upgraded.processed, upgraded.cached), (1, 0));
+
+    fs::remove_file(&file).unwrap();
+    let empty = ModelIndex::scan_configured_in(&t.0, Some(&downloads)).unwrap();
+    assert!(empty.entries.is_empty());
+    let index = ModelIndex::open(&t.0.join(DB_FILE)).unwrap();
+    let stamps: i64 = index
+        .conn
+        .query_row("SELECT count(*) FROM pulse_model_stamps", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stamps, 0);
+}
+
+#[test]
+fn mesh_parsers_stop_at_the_triangle_limit() {
+    let obj = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n";
+    assert_eq!(
+        model_drop::parse_obj_limited(obj, 2)
+            .unwrap()
+            .unwrap()
+            .tris
+            .len(),
+        2
+    );
+    assert_eq!(
+        model_drop::parse_obj_limited(obj, 1).unwrap_err(),
+        "the model has too many triangles to profile"
+    );
+    let negative = "v 0 0 0\nv 1 0 0\nv 1 1 0\nf -3/1 invalid -2 -1\n";
+    assert_eq!(
+        model_drop::parse_obj(negative).unwrap().tris,
+        vec![[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]]
+    );
+
+    let binary = cube(10.0);
+    assert_eq!(
+        model_drop::parse_stl_limited(&binary, 12)
+            .unwrap()
+            .unwrap()
+            .tris
+            .len(),
+        12
+    );
+    assert_eq!(
+        model_drop::parse_stl_limited(&binary, 11).unwrap_err(),
+        "the model has too many triangles to profile"
+    );
+    let ascii = "solid t\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 0 1\nendsolid t\n";
+    assert_eq!(
+        model_drop::parse_stl_limited(ascii.as_bytes(), 2)
+            .unwrap()
+            .unwrap()
+            .tris
+            .len(),
+        2
+    );
+    assert_eq!(
+        model_drop::parse_stl_limited(ascii.as_bytes(), 1).unwrap_err(),
+        "the model has too many triangles to profile"
+    );
+}
+
+#[test]
+fn threemf_resolves_unpainted_filaments_for_each_object() {
+    let main = r#"<model xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+      <resources>
+        <object id="10"><components><component p:path="/3D/Objects/parts.model" objectid="1"/></components></object>
+        <object id="20"><components><component p:path="/3D/Objects/parts.model" objectid="2"/></components></object>
+      </resources>
+      <build><item objectid="10"/><item objectid="20"/></build>
+    </model>"#;
+    let parts = format!(
+        "<model><resources>{}{}</resources></model>",
+        mesh_xml(1, [r#"paint_color="8""#, r#"paint_color="8""#]),
+        mesh_xml(2, ["", ""])
+    );
+    let settings = |second: u16| {
+        format!(
+            r#"<config>
+              <object id="10"><metadata key="extruder" value="1"/></object>
+              <object id="20"><metadata key="extruder" value="{second}"/></object>
+            </config>"#
+        )
+    };
+    let parse = |settings: &str| {
+        profile_3mf(&archive(&[
+            ("3D/3dmodel.model", main.as_bytes()),
+            ("3D/Objects/parts.model", parts.as_bytes()),
+            ("Metadata/model_settings.config", settings.as_bytes()),
+        ]))
+        .unwrap()
+        .colors
+    };
+
+    let same = parse(&settings(2));
+    assert_eq!(same.filaments, vec![2]);
+    assert!(same.painted);
+    assert!(!same.multicolor);
+    assert_eq!(same.painted_triangles, 2);
+
+    let different = parse(&settings(3));
+    assert_eq!(different.filaments, vec![2, 3]);
+    assert!(different.multicolor);
+
+    let overridden = parse(
+        r#"<config>
+          <object id="10"><metadata key="extruder" value="1"/></object>
+          <object id="20"><metadata key="extruder" value="3"/>
+            <part id="2"><metadata key="extruder" value="2"/></part>
+          </object>
+        </config>"#,
+    );
+    assert_eq!(overridden.filaments, vec![2]);
+    assert!(!overridden.multicolor);
+}
