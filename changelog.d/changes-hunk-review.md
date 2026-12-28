@@ -1,0 +1,1 @@
+- Chat Changes: accept, reject or skip one change at a time, undo a whole reply with one confirm (a copy of every undone file is kept), compare the branch with its base, switch diffs between one column and side by side, and restore a saved `/rewind` step.

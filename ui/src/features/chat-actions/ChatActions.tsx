@@ -5,8 +5,6 @@ import {
   codeShipRun,
   shipCommit,
   shipStatus,
-  type CodeDiff,
-  type CodeRangeChanges,
   type CodeShipAction,
   type CodeShipPlan,
   type CodeShipped,
@@ -15,8 +13,7 @@ import {
 } from "../../api";
 import { errorText } from "../../errorText";
 import { ConfirmRow } from "../../ui";
-import { DiffView, readDiffLayout } from "../diff/DiffView";
-import { chatTurnChanges, chatTurnDiff, chatTurnKeep, chatTurnMark, chatTurnUndo } from "./api";
+import { ChangesCard } from "./ChangesCard";
 import {
   CHAT_ACTIONS,
   awaitReview,
@@ -57,7 +54,7 @@ export function ChatActionCard({
   onSend,
 }: {
   item: ChatActionItem;
-  /** A turn is running in this chat, so Fix waits. */
+  /** A turn is running in this chat, so Fix and the Changes buttons wait. */
   busy?: boolean;
   /** Sends a fix prompt as the next turn in this chat. */
   onSend?: (text: string) => void;
@@ -66,137 +63,11 @@ export function ChatActionCard({
   return (
     <div className="card chat-action-card" role="group" aria-label={label}>
       <span className="card-title">{label}</span>
-      {item.action === "changes" && <ChangesCard conversationId={item.conversationId} />}
+      {item.action === "changes" && <ChangesCard conversationId={item.conversationId} busy={busy} />}
       {item.action === "test" && <TestCard item={item} busy={busy} onSend={onSend} />}
       {item.action === "review" && <ReviewCard item={item} busy={busy} onSend={onSend} />}
       {item.action === "ship" && <ShipCard conversationId={item.conversationId} />}
     </div>
-  );
-}
-
-export const NO_CHANGES = "Nothing changed since the last reply started.";
-
-const STATUS_WORDS: Record<string, string> = {
-  added: "new",
-  untracked: "new",
-  deleted: "deleted",
-  renamed: "renamed",
-};
-
-function ChangesCard({ conversationId }: { conversationId: string }) {
-  const [list, setList] = useState<CodeRangeChanges | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [diffs, setDiffs] = useState<Record<string, CodeDiff>>({});
-  const [undoing, setUndoing] = useState<string | null>(null);
-  const [working, setWorking] = useState(false);
-  const [reads, setReads] = useState(0);
-
-  useEffect(() => {
-    let cancelled = false;
-    chatTurnChanges(conversationId).then(
-      (next) => {
-        if (cancelled) return;
-        setList(next);
-        setError(null);
-      },
-      (err) => {
-        if (!cancelled) setError(errorText(err));
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [conversationId, reads]);
-
-  /** Runs a Keep or Undo, then drops the diffs it made stale: `path`'s,
-   * or every one when it names none. */
-  async function act(step: () => Promise<void>, path?: string) {
-    setWorking(true);
-    try {
-      await step();
-      setError(null);
-    } catch (err) {
-      setError(errorText(err));
-    }
-    setDiffs((now) => {
-      if (path === undefined) return {};
-      const { [path]: _, ...rest } = now;
-      return rest;
-    });
-    setReads((n) => n + 1);
-    setWorking(false);
-  }
-
-  async function toggle(path: string) {
-    if (diffs[path]) {
-      setDiffs(({ [path]: _, ...rest }) => rest);
-      return;
-    }
-    try {
-      const diff = await chatTurnDiff(conversationId, path);
-      setDiffs((now) => ({ ...now, [path]: diff }));
-    } catch (err) {
-      setError(errorText(err));
-    }
-  }
-
-  if (error && !list) return <p className="card-detail-line plain">{error}</p>;
-  if (!list) return <p className="card-detail-line plain">Reading the changes…</p>;
-  return (
-    <>
-      {error && <p className="card-detail-line plain">{error}</p>}
-      {list.files.length === 0 ? (
-        <p className="card-detail-line plain">{NO_CHANGES}</p>
-      ) : (
-        <ul className="chat-action-files">
-          {list.files.map((f) => (
-            <li key={f.path}>
-              <div className="chat-action-file">
-                <code>{f.path}</code>
-                {STATUS_WORDS[f.status] && <span className="chat-action-tag">{STATUS_WORDS[f.status]}</span>}
-                <button type="button" className="link" onClick={() => void toggle(f.path)}>
-                  {diffs[f.path] ? "Hide" : "Show"}
-                </button>
-                <button
-                  type="button"
-                  className="link"
-                  disabled={working}
-                  onClick={() => void act(() => chatTurnKeep(conversationId, f.path), f.path)}
-                >
-                  Keep
-                </button>
-                <button type="button" className="link" disabled={working} onClick={() => setUndoing(f.path)}>
-                  Undo
-                </button>
-              </div>
-              {undoing === f.path && (
-                <ConfirmRow
-                  question={`Put ${f.path} back?`}
-                  detail="The last reply's change to this file is thrown away."
-                  action="Undo"
-                  cancelLabel="Keep it"
-                  busy={working}
-                  onConfirm={() => {
-                    setUndoing(null);
-                    void act(() => chatTurnUndo(conversationId, f.path), f.path);
-                  }}
-                  onCancel={() => setUndoing(null)}
-                />
-              )}
-              {diffs[f.path] && <DiffView diff={diffs[f.path]} layout={readDiffLayout()} />}
-            </li>
-          ))}
-        </ul>
-      )}
-      {list.more && <p className="card-detail-line plain">More files changed than fit here.</p>}
-      {list.files.length > 0 && (
-        <div className="card-buttons">
-          <button type="button" disabled={working} onClick={() => void act(() => chatTurnMark(conversationId))}>
-            Keep all
-          </button>
-        </div>
-      )}
-    </>
   );
 }
 

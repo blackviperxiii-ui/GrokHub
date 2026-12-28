@@ -293,6 +293,13 @@
   overflow-wrap: anywhere;
 }
 
+.diff-hunk-actions {
+  display: inline-flex;
+  gap: var(--space-8);
+  margin-inline-start: var(--space-8);
+  white-space: nowrap;
+}
+
 .diff-num {
   padding: 0 var(--space-8);
   min-inline-size: 3ch;

@@ -5,7 +5,25 @@
   padding: 4px 0;
 }
 
+.chat-action-views {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-action-choice {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.chat-action-choice button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  font-weight: 600;
+}
+
 .chat-action-files,
+.chat-action-steps,
 .chat-action-failed,
 .chat-action-findings,
 .chat-action-blocked {
