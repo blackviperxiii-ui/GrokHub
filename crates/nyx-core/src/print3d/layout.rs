@@ -185,6 +185,17 @@ impl Layout {
     }
 }
 
+/// The package entry that holds the build items.
+pub(super) fn main_entry(package: &[u8]) -> Result<String, String> {
+    let mut archive = open(package)?;
+    let mut budget = 128 * 1024 * 1024;
+    let main = match read_named(&mut archive, "_rels/.rels", &mut budget)? {
+        Some(rels) => main_model(&rels)?,
+        None => None,
+    };
+    Ok(main.unwrap_or_else(|| "3D/3dmodel.model".into()))
+}
+
 /// The main model's name, from the package's relationships.
 fn main_model(rels: &str) -> Result<Option<String>, String> {
     let mut reader = quick_xml::Reader::from_str(rels);

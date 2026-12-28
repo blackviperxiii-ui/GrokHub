@@ -10,6 +10,7 @@
 
 ## Key files
 - `crates/nyx-core/src/print3d/slicer.rs`: `ORCA_SLICER`, `build_cli_args`, `slice_headless`, `export_stls`.
+- `crates/nyx-core/src/print3d/plate.rs`: reversible plate copies. `src-tauri/src/print_lab/plate.rs` saves them to the library; `ui/src/features/print-lab/PlateTools.tsx` provides Move, Rotate, Scale, Lay on face, Auto-Orient, Arrange and Convert units.
 - `crates/nyx-core/src/print3d/split.rs`: `FALLBACK_ORDER`, `split_oversized`, `split_on_host`.
 - `crates/nyx-core/src/print3d/threemf.rs`: `read_3mf`, `write_3mf`, `read_stl`, `stl_to_3mf`. `read_3mf` sizes files with `Layout` in `crates/nyx-core/src/print3d/layout.rs`, the parts of a 3MF and where each sits.
 - `crates/nyx-core/src/print3d/mesh_worker.rs`, `crates/nyx-core/data/mesh_worker_sidecar.json`, `scripts/build-mesh-worker.py`, `.github/workflows/mesh-worker.yml`. Print Lab and CAD call `ensure_installed` to fetch the pinned archive, check SHA-256, then seal. Only a sealed install counts as ready. Print Lab Split tries the routes that do not need the worker first, then downloads. Python (`dev_python`) still runs the worker from a source checkout. Tests use `crates/nyx-core/src/test_support/mesh_worker.rs`.

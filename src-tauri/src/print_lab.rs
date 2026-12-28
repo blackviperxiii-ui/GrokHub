@@ -16,6 +16,8 @@ use crate::{capabilities, ShellState};
 
 #[path = "print_lab/library.rs"]
 pub(crate) mod library;
+#[path = "print_lab/plate.rs"]
+pub(crate) mod plate;
 
 pub const MODELS_DIR: &str = "print-lab";
 pub const LEDGER_FILE: &str = "print-lab-filament.json";

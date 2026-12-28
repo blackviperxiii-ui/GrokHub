@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type DragEvent, type Ref } from "react";
 import { errorText } from "../../errorText";
 import {
   onMeshWorkerProgress,
@@ -14,26 +14,56 @@ import {
   type ModelFile,
   type SplitOutcome,
 } from "./api";
-import { asModelFormat, decodeBase64 } from "./decode";
+import { asModelFormat, decodeBase64, type ModelFormat } from "./decode";
+import { plateInfo, plateSetup, type PlateSetup, type Vec3 } from "./plateApi";
+import { PlateTools } from "./PlateTools";
 import { ModelLibrary } from "./ModelLibrary";
 import { clearModelThumbnails } from "./thumbnail";
 import { PreviewBoundary } from "./PreviewBoundary";
-import { formatSize, K2_PLUS_VOLUME_MM } from "./volume";
+import { DEFAULT_BUILD_VOLUME, formatSize, type BuildVolume } from "./volume";
 import type { Object3D } from "three";
 import type { FitVerdict, ModelPose } from "./ViewportScene";
 
 const STEP = Math.PI / 2;
 
-const FIT_NOTES: Record<FitVerdict, string> = {
-  fits: `Fits the K2 Plus ${K2_PLUS_VOLUME_MM} mm cube.`,
-  "off-bed": "As saved, part of it is off the K2 Plus bed. Arrange it again in your slicer.",
-  "too-big": `Too big for the K2 Plus ${K2_PLUS_VOLUME_MM} mm cube.`,
-  outside: `Does not overlap the K2 Plus ${K2_PLUS_VOLUME_MM} mm cube.`,
-};
+const ZERO: ModelPose = { rx: 0, ry: 0, rz: 0 };
+
+function fitNote(verdict: FitVerdict, volume: BuildVolume, moved: boolean): string {
+  const printer = volume.model;
+  const [x, y, z] = volume.size;
+  const shape = x === y && y === z ? `${x} mm cube` : `${x} × ${y} × ${z} mm build volume`;
+  switch (verdict) {
+    case "fits":
+      return `Fits the ${printer} ${shape}.`;
+    case "off-bed":
+      return moved
+        ? `Part of it is outside the ${printer} build volume. Move it back or arrange it.`
+        : `As saved, part of it is off the ${printer} bed. Arrange it again in your slicer.`;
+    case "too-big":
+      return `Too big for the ${printer} ${shape}.`;
+    case "outside":
+      return `Does not overlap the ${printer} ${shape}.`;
+    default: {
+      const exhaustive: never = verdict;
+      return exhaustive;
+    }
+  }
+}
+
+interface PlateActions {
+  turn: (axis: "rx" | "ry" | "rz") => void;
+  resetOrientation: () => void;
+}
+
+interface History {
+  past: ModelPose[];
+  present: ModelPose;
+  future: ModelPose[];
+}
 
 type Load =
   | { kind: "loading" }
-  | { kind: "ready"; object: Object3D; scene: typeof import("./ViewportScene") }
+  | { kind: "ready"; object: Object3D; scene: typeof import("./ViewportScene"); format: ModelFormat; source: ArrayBuffer }
   | { kind: "failed"; text: string };
 
 type SplitState =
@@ -72,17 +102,30 @@ function splitSummary(name: string, outcome: SplitOutcome): string {
 /** One model from its file: its size and fit, what a split said about it, and
  * the 3D view. Key it by model, so a new pick never shows the freed one. */
 function PickedModel({
-  model,
-  pose,
-  split,
-  onSplit,
+  model, split, onSplit, actions, models, setup, onSetup,
+  selectedVolume, onVolume, disabled, plateBusy, onBusy, onSaved, onOriginal,
 }: {
   model: string;
-  pose: ModelPose;
   split: SplitState;
   onSplit: () => void;
+  actions: Ref<PlateActions>;
+  models: ModelFile[];
+  setup: PlateSetup | null;
+  onSetup: (setup: PlateSetup) => void;
+  selectedVolume: BuildVolume;
+  onVolume: (volume: BuildVolume) => void;
+  disabled: boolean;
+  plateBusy: boolean;
+  onBusy: (busy: boolean) => void;
+  onSaved: (saved: ModelFile) => Promise<void>;
+  onOriginal: (name: string) => void;
 }) {
   const [load, setLoad] = useState<Load>({ kind: "loading" });
+  const [history, setHistory] = useState<History>(() => ({ past: [], present: ZERO, future: [] }));
+  const editGroup = useRef<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [copyPrinter, setCopyPrinter] = useState<string | null>(null);
+  const pose = history.present;
 
   useEffect(() => {
     let live = true;
@@ -92,13 +135,16 @@ function PickedModel({
         if (!live) return;
         const format = asModelFormat(asset.format);
         if (!format) throw new Error("Print Lab opens STL, 3MF, OBJ and GLB files.");
-        const object = await loader.loadMesh(format, decodeBase64(asset.bytesBase64));
+        const source = decodeBase64(asset.bytesBase64);
+        const object = await loader.loadMesh(format, source);
         dispose = () => loader.disposeMesh(object);
         if (!live) {
           dispose();
           return;
         }
-        setLoad({ kind: "ready", object, scene });
+        const info = plateInfo(object.userData.plate);
+        setCopyPrinter(info?.printer ?? null);
+        setLoad({ kind: "ready", object, scene, format, source });
       })
       .catch((err) => {
         if (live) setLoad({ kind: "failed", text: errorText(err) });
@@ -109,7 +155,61 @@ function PickedModel({
     };
   }, [model]);
 
-  const fit = useMemo(() => (load.kind === "ready" ? load.scene.checkFit(load.object, pose) : null), [load, pose]);
+  const volume = (copyPrinter && setup?.printers.find((p) => p.machine === copyPrinter)) || selectedVolume;
+  const info = load.kind === "ready" ? plateInfo(load.object.userData.plate) : null;
+
+  function change(next: ModelPose | ((now: ModelPose) => ModelPose), group?: string) {
+    const merge = group !== undefined && editGroup.current === group;
+    editGroup.current = group ?? null;
+    setHistory((now) => {
+      const present = typeof next === "function" ? next(now.present) : next;
+      if (JSON.stringify(present) === JSON.stringify(now.present)) return now;
+      return {
+        past: merge ? now.past : [...now.past, now.present].slice(-100),
+        present,
+        future: [],
+      };
+    });
+  }
+
+  function endEdit() {
+    editGroup.current = null;
+  }
+
+  useImperativeHandle(actions, () => ({
+    turn: (axis) => {
+      if (!plateBusy) change((now) => ({ ...now, [axis]: now[axis] + STEP }));
+    },
+    resetOrientation: () => {
+      if (!plateBusy) change((now) => ({ ...now, rx: 0, ry: 0, rz: 0 }));
+    },
+  }));
+
+  function undo() {
+    endEdit();
+    setHistory((now) => now.past.length === 0 ? now : {
+      past: now.past.slice(0, -1),
+      present: now.past[now.past.length - 1],
+      future: [now.present, ...now.future],
+    });
+  }
+
+  function redo() {
+    endEdit();
+    setHistory((now) => now.future.length === 0 ? now : {
+      past: [...now.past, now.present],
+      present: now.future[0],
+      future: now.future.slice(1),
+    });
+  }
+
+  function face(normal: Vec3) {
+    if (load.kind !== "ready" || plateBusy) return;
+    change(load.scene.layOnFace(pose, normal));
+    setPicking(false);
+  }
+
+  const fit = useMemo(() => (load.kind === "ready" ? load.scene.checkFit(load.object, pose, volume) : null), [load, pose, volume]);
   const showSplit = model !== "" && (fit?.verdict === "too-big" || fit?.verdict === "outside");
 
   return (
@@ -117,13 +217,13 @@ function PickedModel({
       {load.kind === "loading" && <p role="status">Loading the 3D viewport…</p>}
       {load.kind === "failed" && <p role="alert">{load.text}</p>}
       {fit && (
-        <p>
-          Bounding box {formatSize(fit.size)}. {FIT_NOTES[fit.verdict]}
+        <p aria-live="polite">
+          Bounding box {formatSize(fit.size)}. {fitNote(fit.verdict, volume, pose.offset !== undefined)}
         </p>
       )}
       {showSplit && (
         <p>
-          <button type="button" onClick={onSplit} disabled={split.kind === "busy"}>
+          <button type="button" onClick={onSplit} disabled={split.kind === "busy" || plateBusy}>
             {split.kind === "busy" ? "Splitting…" : "Split for K2 Plus"}
           </button>
         </p>
@@ -139,9 +239,38 @@ function PickedModel({
       )}
       {split.kind === "done" && <p role="status">{split.text}</p>}
       {load.kind === "ready" && (
-        <PreviewBoundary hint="The size and fit check still work.">
-          <load.scene.ViewportScene object={load.object} pose={pose} />
-        </PreviewBoundary>
+        <>
+          <PlateTools
+            model={model}
+            format={load.format}
+            object={load.object}
+            scene={load.scene}
+            pose={pose}
+            onPose={change}
+            onEditEnd={endEdit}
+            onUndo={undo}
+            onRedo={redo}
+            onReset={() => change(ZERO)}
+            canUndo={history.past.length > 0}
+            canRedo={history.future.length > 0}
+            volume={volume}
+            setup={setup}
+            onSetup={onSetup}
+            onVolume={(next) => { setCopyPrinter(null); onVolume(next); }}
+            picking={picking}
+            onPicking={setPicking}
+            models={models}
+            info={info}
+            source={load.source}
+            disabled={disabled}
+            onBusy={onBusy}
+            onSaved={onSaved}
+            onOriginal={onOriginal}
+          />
+          <PreviewBoundary hint="The size and fit check still work.">
+            <load.scene.ViewportScene object={load.object} pose={pose} volume={volume} onFace={picking && !plateBusy ? face : undefined} />
+          </PreviewBoundary>
+        </>
       )}
     </>
   );
@@ -163,7 +292,10 @@ export function Viewport({
   const picked = controlledPicked ?? localPicked;
   const currentPicked = useRef(picked);
   currentPicked.current = picked;
-  const [pose, setPose] = useState<ModelPose>({ rx: 0, ry: 0, rz: 0 });
+  const actions = useRef<PlateActions>(null);
+  const [setup, setSetup] = useState<PlateSetup | null>(null);
+  const [selectedVolume, setSelectedVolume] = useState<BuildVolume>(DEFAULT_BUILD_VOLUME);
+  const [plateBusy, setPlateBusy] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [split, setSplit] = useState<SplitState>({ kind: "idle" });
@@ -218,7 +350,19 @@ export function Viewport({
     };
   }, [modelsKey]);
 
-  const turn = (axis: keyof ModelPose) => setPose((now) => ({ ...now, [axis]: now[axis] + STEP }));
+  useEffect(() => {
+    let live = true;
+    plateSetup().then(
+      (value) => { if (live && value && Array.isArray(value.printers)) setSetup(value); },
+      () => { /* The default K2 Plus volume remains available without printer profiles. */ },
+    );
+    return () => { live = false; };
+  }, []);
+
+  const turn = (axis: "rx" | "ry" | "rz") => {
+    if (plateBusy) return;
+    actions.current?.turn(axis);
+  };
 
   async function splitForK2Plus() {
     if (!picked || splitHere.kind === "busy") return;
@@ -245,12 +389,21 @@ export function Viewport({
     onPickedChange?.(next);
   }
 
+  async function savedCopy(saved: ModelFile, from: string) {
+    changedModels();
+    await refreshModels();
+    setNotice(`Saved ${saved.name}. The original model is unchanged.`);
+    if (currentPicked.current === from) {
+      pickModel(saved.name);
+    }
+  }
+
   function changedModels() {
     clearModelThumbnails();
     setRevision((n) => n + 1);
   }
 
-  const busy = importing || mutating || split.kind === "busy";
+  const busy = importing || mutating || plateBusy || split.kind === "busy";
 
   async function importModel() {
     if (importing || mutating) return;
@@ -411,7 +564,10 @@ export function Viewport({
         <button type="button" onClick={() => turn("rz")}>
           Rotate Z
         </button>
-        <button type="button" onClick={() => setPose({ rx: 0, ry: 0, rz: 0 })}>
+        <button type="button" onClick={() => {
+          if (plateBusy) return;
+          actions.current?.resetOrientation();
+        }}>
           Reset orientation
         </button>
         <button type="button" onClick={() => void importModel()} disabled={busy}>
@@ -427,7 +583,23 @@ export function Viewport({
         <p>No saved models yet. Import an STL, 3MF, OBJ, or GLB, or open the Print Lab folder.</p>
       )}
       {listError && <p role="alert">{listError}</p>}
-      <PickedModel key={`${modelsKey}:${previewRevision}:${picked}`} model={picked} pose={pose} split={splitHere} onSplit={() => void splitForK2Plus()} />
+      <PickedModel
+        key={`${modelsKey}:${previewRevision}:${picked}`}
+        model={picked}
+        split={splitHere}
+        onSplit={() => void splitForK2Plus()}
+        actions={actions}
+        models={models}
+        setup={setup}
+        onSetup={setSetup}
+        selectedVolume={selectedVolume}
+        onVolume={setSelectedVolume}
+        disabled={busy}
+        plateBusy={plateBusy}
+        onBusy={setPlateBusy}
+        onSaved={(saved) => savedCopy(saved, picked)}
+        onOriginal={pickModel}
+      />
     </div>
   );
 }
