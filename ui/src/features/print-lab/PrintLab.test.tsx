@@ -117,13 +117,13 @@ describe("PrintLab", () => {
     expect(screen.queryByRole("button", { name: /buy|purchase/i })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: "Slicer" }));
-    expect(screen.getByText(/Ask Nyx in the Print Lab chat to slice a model/)).toBeVisible();
+    expect(screen.getByLabelText("Open sliced file")).toBeVisible();
 
     await user.click(screen.getByRole("tab", { name: "Printers & CFS" }));
     expect(await screen.findByRole("heading", { name: "K2 Plus" })).toBeVisible();
     expect(screen.queryByText("Webcam placeholder")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("K2 Plus webcam")).not.toBeInTheDocument();
-    expect(await screen.findByText(/Box 1 slot 1: PLA/)).toBeVisible();
+    expect(await screen.findByRole("listitem", { name: "A1 slot" })).toHaveTextContent("PLA");
 
     await user.click(screen.getByRole("tab", { name: "Filament Ledger" }));
     expect(await screen.findByText(/PLA #112233/)).toBeVisible();
@@ -495,7 +495,9 @@ describe("PrintLab", () => {
     ]);
     act(() => emit({ tool: "print3d_slice", source: "bracket.stl", name: "bracket-sliced.gcode.3mf", predictionS: 3723 }));
     expect(await screen.findByText(/Saved sliced file bracket-sliced\.gcode\.3mf\. Estimated print time: 1 h 2 min\./)).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "Open in Viewport" }));
+    await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledWith("bracket-sliced.gcode.3mf"));
+    expect(await screen.findByText("bracket-sliced.gcode.3mf")).toBeVisible();
+    await user.click(screen.getByRole("tab", { name: "Viewport" }));
     expect(await screen.findByRole("button", { name: "Open bracket-sliced.gcode.3mf" })).toHaveAttribute("aria-pressed", "true");
     await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledWith("bracket-sliced.gcode.3mf"));
 

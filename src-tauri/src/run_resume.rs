@@ -45,6 +45,14 @@ pub fn live_count() -> usize {
     live().len()
 }
 
+/// Running resumed workboard runs right now as `(card_id, title)` pairs.
+pub fn active_runs() -> Vec<(String, String)> {
+    live()
+        .iter()
+        .map(|(id, (title, _))| (id.clone(), title.clone()))
+        .collect()
+}
+
 /// `/bg`'s lines for resumed runs going now.
 pub fn status_lines() -> Vec<String> {
     live()

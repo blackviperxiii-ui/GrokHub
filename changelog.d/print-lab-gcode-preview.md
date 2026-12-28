@@ -1,0 +1,1 @@
+- Print Lab: preview sliced `.gcode` and `.gcode.3mf` files in the Slicer tab by layer and move, with color modes and per-filament usage.

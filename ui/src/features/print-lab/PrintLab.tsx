@@ -8,6 +8,7 @@ import { onPrintLabOutput, printLabFilament, printLabImportArtifact, type PrintL
 import { HeadlessPreviews } from "./HeadlessPreviews";
 import { PrintersTab } from "./PrintersTab";
 import { PrintLabChat, PrintLabChatToggle } from "./PrintLabChat";
+import { SlicerTab } from "./SlicerTab";
 import { useLoad } from "./useLoad";
 import { Viewport } from "./Viewport";
 import "./PrintLab.css";
@@ -21,32 +22,6 @@ export const TAB_LABELS: Record<PrintLabTab, string> = {
   printers: "Printers & CFS",
   filament: "Filament Ledger",
 };
-
-function duration(seconds: number): string {
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min`;
-  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
-}
-
-function SlicerTab({ sliced, onOpen }: { sliced: PrintLabOutput | null; onOpen: (name: string) => void }) {
-  return (
-    <div>
-      {sliced ? (
-        <>
-          <p>
-            Saved sliced file {sliced.name}.
-            {sliced.predictionS !== null && ` Estimated print time: ${duration(sliced.predictionS)}.`}
-          </p>
-          <button type="button" onClick={() => onOpen(sliced.name)}>
-            Open in Viewport
-          </button>
-        </>
-      ) : (
-        <p>Ask Nyx in the Print Lab chat to slice a model. Pick a model on Viewport and check that it fits the build volume first.</p>
-      )}
-    </div>
-  );
-}
 
 /** One tab's data: a Refresh button over a loading line, an error with Retry, or the content. */
 function LoadedTab<T>({
@@ -199,15 +174,7 @@ export function PrintLab({
               <HeadlessPreviews model={pickedModel || undefined} reloadKey={previewReload} />
             </>
           )}
-          {tab === "slicer" && (
-            <SlicerTab
-              sliced={sliced}
-              onOpen={(name) => {
-                setPickedModel(name);
-                setTab("viewport");
-              }}
-            />
-          )}
+          {tab === "slicer" && <SlicerTab sliced={sliced} />}
           {tab === "printers" && <PrintersTab />}
           {tab === "filament" && <FilamentTab />}
         </div>

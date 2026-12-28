@@ -92,6 +92,7 @@ vi.mock("./Imagine", () => ({ Imagine: () => null }));
 vi.mock("./Settings", () => ({ Settings: () => null }));
 
 import { App } from "./App";
+import { clearHomeSnapshotCache } from "./features/home-center/snapshot";
 
 const WEB: Capabilities = { ...api.CORE_ONLY, remote: true };
 const DESKTOP: Capabilities = { ...api.CORE_ONLY, desktopControl: true };
@@ -136,6 +137,7 @@ const tab = (name: string) => within(screen.getByRole("navigation", { name: "Vie
 
 describe("where Home and the chat can take you", () => {
   beforeEach(() => {
+    clearHomeSnapshotCache();
     api.getCapabilities.mockReset();
     api.getHome.mockReset().mockResolvedValue(PAGE);
     api.getHomeLayout.mockReset().mockResolvedValue(PAGE);
