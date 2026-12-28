@@ -276,4 +276,140 @@ describe("HalotTab", () => {
     render(<HalotTab />);
     expect(await screen.findByText(/No Halot resin printer found/)).toBeVisible();
   });
+
+  it("inspects a resin file for islands and suction cups and surfaces missing UVtoolsCmd", async () => {
+    const base = vi.mocked(call).getMockImplementation()!;
+    vi.mocked(call).mockImplementation(async (command, args) => {
+      if (command === "print_lab_resin_inspect") {
+        return {
+          fileId: "file-1",
+          fileName: "cube.ctb",
+          format: "ctb",
+          properties: {
+            format: "ctb",
+            layerCount: 3,
+            layerHeightMm: 0.05,
+            bottomLayerCount: 4,
+            exposureTimeS: 2.5,
+            bottomExposureTimeS: 25,
+            resolutionX: 4096,
+            resolutionY: 2560,
+            printTimeS: 3720,
+            resinVolumeMl: 12.4,
+            machineName: "HALOT-MAGE",
+            rawProperties: {},
+          },
+          issues: {
+            islands: 2,
+            suctionCups: 1,
+            resinTraps: 0,
+            overhangs: 0,
+            totalIssues: 3,
+            layersWithIssues: [2, 3],
+            items: [
+              { kind: "island", layer: 2, summary: "Layer 2: Island detected" },
+              { kind: "suction_cup", layer: 3, summary: "Layer 3: Suction cup detected" },
+            ],
+          },
+        };
+      }
+      return base(command, args);
+    });
+
+    const user = await open();
+    await choose("cube.ctb");
+    await screen.findByText("cube.ctb · 6 B");
+
+    await user.click(screen.getByRole("button", { name: "Inspect file" }));
+    const panel = await screen.findByRole("region", { name: "Resin inspection" });
+    expect(within(panel).getByText("Islands: 2")).toBeVisible();
+    expect(within(panel).getByText("Suction cups: 1")).toBeVisible();
+    expect(within(panel).getByText("Resin traps: 0")).toBeVisible();
+    expect(within(panel).getByText("4096×2560")).toBeVisible();
+    expect(within(panel).getByText("1h 2m")).toBeVisible();
+    expect(within(panel).getByText("Layer 2: Island detected")).toBeVisible();
+    expect(call).toHaveBeenCalledWith("print_lab_resin_inspect", { fileId: "file-1" });
+
+    vi.mocked(call).mockImplementationOnce(async () => {
+      throw new Error("UVtoolsCmd isn't installed.");
+    });
+    await user.click(screen.getByRole("button", { name: "Inspect file" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("UVtoolsCmd isn't installed.");
+  });
+
+  it("extracts layers and scrubs PNG previews with issue-layer jumps", async () => {
+    const base = vi.mocked(call).getMockImplementation()!;
+    vi.mocked(call).mockImplementation(async (command, args) => {
+      if (command === "print_lab_resin_extract_layers") {
+        return {
+          fileId: "file-1",
+          totalLayers: 3,
+          layersWithIssues: [3],
+        };
+      }
+      if (command === "print_lab_resin_layer") {
+        const layer = Number(args?.layer ?? 0);
+        return {
+          index: layer,
+          totalLayers: 3,
+          pngBase64: `UE5HX0xBWUVSXz${layer}`,
+          issues:
+            layer === 2
+              ? [{ kind: "suction_cup", layer: 3, summary: "Layer 3: Suction cup" }]
+              : [],
+        };
+      }
+      return base(command, args);
+    });
+
+    const user = await open();
+    await choose("cube.ctb");
+    await screen.findByText("cube.ctb · 6 B");
+
+    await user.click(screen.getByRole("button", { name: "Preview layers" }));
+    const preview = await screen.findByRole("region", { name: "Layer preview" });
+    expect(await within(preview).findByRole("img", { name: "Layer 1 of 3" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,UE5HX0xBWUVSXz0",
+    );
+    expect(within(preview).getByRole("button", { name: "Previous layer" })).toBeDisabled();
+
+    await user.click(within(preview).getByRole("button", { name: "Next layer" }));
+    expect(await within(preview).findByRole("img", { name: "Layer 2 of 3" })).toBeVisible();
+
+    await user.click(within(preview).getByRole("button", { name: "Next issue layer" }));
+    expect(await within(preview).findByRole("img", { name: "Layer 3 of 3" })).toBeVisible();
+    expect(within(preview).getByText("Layer 3: Suction cup")).toBeVisible();
+
+    fireEvent.change(within(preview).getByLabelText("Layer scrubber"), { target: { value: "1" } });
+    expect(await within(preview).findByRole("img", { name: "Layer 1 of 3" })).toBeVisible();
+    expect(call).toHaveBeenCalledWith("print_lab_resin_layer", { fileId: "file-1", layer: 0 });
+  });
+
+  it("converts a resin file and selects the converted output", async () => {
+    const base = vi.mocked(call).getMockImplementation()!;
+    vi.mocked(call).mockImplementation(async (command, args) => {
+      if (command === "print_lab_resin_convert") {
+        return {
+          file: { id: "file-2", name: "cube.cxdlpv4", size: 12 },
+          targetFormat: args?.targetFormat,
+          bytesLen: 12,
+        };
+      }
+      return base(command, args);
+    });
+
+    const user = await open();
+    await choose("cube.ctb");
+    await screen.findByText("cube.ctb · 6 B");
+
+    expect(screen.getByLabelText("Convert format")).toHaveValue("cxdlpv4");
+    await user.click(screen.getByRole("button", { name: "Convert" }));
+    expect(await screen.findByText("Converted to cube.cxdlpv4.")).toBeVisible();
+    expect(screen.getByText("cube.cxdlpv4 · 12 B")).toBeVisible();
+    expect(call).toHaveBeenCalledWith("print_lab_resin_convert", {
+      fileId: "file-1",
+      targetFormat: "cxdlpv4",
+    });
+  });
 });

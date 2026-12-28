@@ -133,3 +133,93 @@ export function setHalotCredential(printer: string, secret: string): Promise<voi
 export function onHalotProgress(handler: (progress: HalotProgress) => void): Promise<() => void> {
   return subscribe<HalotProgress>("print-lab://halot-progress", handler);
 }
+
+export type ResinFormat = "cxdlp" | "cxdlpv4" | "ctb";
+export const RESIN_FORMATS: readonly ResinFormat[] = ["cxdlp", "cxdlpv4", "ctb"];
+
+export interface UvtoolsStatus {
+  available: boolean;
+  version: string;
+  managed: boolean;
+  path: string | null;
+}
+
+export interface ResinProperties {
+  format: string | null;
+  layerCount: number | null;
+  layerHeightMm: number | null;
+  bottomLayerCount: number | null;
+  exposureTimeS: number | null;
+  bottomExposureTimeS: number | null;
+  resolutionX: number | null;
+  resolutionY: number | null;
+  printTimeS: number | null;
+  resinVolumeMl: number | null;
+  machineName: string | null;
+  rawProperties: Record<string, string>;
+}
+
+export type ResinIssueKind = "island" | "suction_cup" | "resin_trap" | "overhang" | "other";
+
+export interface ResinIssueItem {
+  kind: ResinIssueKind;
+  layer: number | null;
+  summary: string;
+}
+
+export interface ResinIssueReport {
+  islands: number;
+  suctionCups: number;
+  resinTraps: number;
+  overhangs: number;
+  totalIssues: number;
+  layersWithIssues: number[];
+  items: ResinIssueItem[];
+}
+
+export interface ResinInspectionView {
+  fileId: string;
+  fileName: string;
+  format: string | null;
+  properties: ResinProperties;
+  issues: ResinIssueReport;
+}
+
+export interface ResinLayersView {
+  fileId: string;
+  totalLayers: number;
+  layersWithIssues: number[];
+}
+
+export interface ResinLayerImage {
+  index: number;
+  totalLayers: number;
+  pngBase64: string;
+  issues: ResinIssueItem[];
+}
+
+export interface ConvertResinResult {
+  file: HalotFile;
+  targetFormat: string;
+  bytesLen: number;
+}
+
+export function uvtoolsStatus(): Promise<UvtoolsStatus> {
+  return call("print_lab_uvtools_status");
+}
+
+export function inspectResinFile(fileId: string): Promise<ResinInspectionView> {
+  return call("print_lab_resin_inspect", { fileId });
+}
+
+export function extractResinLayers(fileId: string): Promise<ResinLayersView> {
+  return call("print_lab_resin_extract_layers", { fileId });
+}
+
+export function resinLayerImage(fileId: string, layer: number): Promise<ResinLayerImage> {
+  return call("print_lab_resin_layer", { fileId, layer });
+}
+
+export function convertResinFile(fileId: string, targetFormat: ResinFormat): Promise<ConvertResinResult> {
+  return call("print_lab_resin_convert", { fileId, targetFormat });
+}
