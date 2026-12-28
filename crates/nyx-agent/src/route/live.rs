@@ -3119,6 +3119,7 @@ pub(crate) fn stream_routed_for_turn(
                 )));
             }
             let mut fleet_streamed = false;
+            let mut thought_streamed = false;
             // Light chat on a loaded heavy home must still be free to step
             // down to the small warm model (start-light-work-up).
             let step_out =
@@ -3130,15 +3131,10 @@ pub(crate) fn stream_routed_for_turn(
                             ));
                         }
                     }
-                    Some(delta) => {
-                        if !delta.is_empty() {
-                            fleet_streamed = true;
-                            super::adult::guard(
-                                &mut reply,
-                                &mut *sink,
-                                StreamEvent::TextDelta(delta.to_string()),
-                            );
-                        }
+                    Some(ev) => {
+                        fleet_streamed |= matches!(ev, StreamEvent::TextDelta(_));
+                        thought_streamed |= matches!(ev, StreamEvent::ReasoningDelta(_));
+                        super::adult::guard(&mut reply, &mut *sink, ev);
                     }
                 });
             let step_out = match (step_out, refused.take()) {
@@ -3265,6 +3261,9 @@ pub(crate) fn stream_routed_for_turn(
                 break;
             }
             if let Ok(turn) = &step_out {
+                if !thought_streamed && !turn.reasoning.is_empty() {
+                    sink(StreamEvent::ReasoningDelta(turn.reasoning.clone()));
+                }
                 if !fleet_streamed && !turn.text.is_empty() {
                     super::adult::guard(
                         &mut reply,

@@ -27,7 +27,7 @@ use nyx_core::local_governor::Level;
 
 use super::local::{ChatMessage, LocalRuntime};
 use super::local_resident::Mem;
-use crate::client::{CancelToken, ResponsesRequest, TurnOutput};
+use crate::client::{CancelToken, ResponsesRequest, StreamEvent, TurnOutput};
 
 /// Free memory kept on top of the worker's own need before it loads.
 pub const MARGIN_MB: u64 = 1_024;
@@ -633,11 +633,11 @@ impl LocalRuntime for Gated {
         &self,
         req: &ResponsesRequest,
         cancel: &CancelToken,
-        on_delta: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, String> {
         let _turn = self.turn_or_stop(cancel)?;
         super::local_sidecar::safety::with_cancel(self.server.as_ref(), cancel, || {
-            self.rt.chat_tools_stream(req, cancel, on_delta)
+            self.rt.chat_tools_stream(req, cancel, on_event)
         })
     }
 }
@@ -859,9 +859,9 @@ impl LocalRuntime for Running {
         &self,
         req: &ResponsesRequest,
         cancel: &CancelToken,
-        on_delta: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, String> {
-        self.http.chat_tools_stream(req, cancel, on_delta)
+        self.http.chat_tools_stream(req, cancel, on_event)
     }
 }
 

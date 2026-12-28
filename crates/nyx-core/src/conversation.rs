@@ -203,31 +203,6 @@ const MACHINERY: [&str; 18] = [
     "cabin note",
 ];
 
-/// More machinery words a casual turn's thoughts drop, on top of
-/// [`MACHINERY`] and [`PROCESS`], unless the person used the word themselves.
-const THOUGHT_MACHINERY: [&str; 20] = [
-    "tool",
-    "tools",
-    "terminal",
-    "browser",
-    "cabin",
-    "router",
-    "routing",
-    "system prompt",
-    "switch models",
-    "switching models",
-    "model switch",
-    "another model",
-    "model i was using",
-    "carrying on with another",
-    "chip",
-    "chips",
-    "hidden block",
-    "personality",
-    "persona",
-    "turn-end rule",
-];
-
 /// `phrase` in `text` as whole words: no letter, digit or `_` either side.
 fn has_word(text: &str, phrase: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -290,69 +265,6 @@ pub fn takes_credit(reply: &str) -> bool {
 pub fn admits_empty(reply: &str) -> bool {
     let text = plain(reply);
     CAME_UP_EMPTY_WORDS.iter().any(|p| text.contains(p))
-}
-
-/// One thought sentence of a casual turn narrates the app's machinery: tool
-/// names, the terminal or browser tool, the cabin, playbooks, the router or a
-/// model switch. A word `asked` used is theirs, so it stays.
-pub fn narrates_machinery(chunk: &str, asked: &str) -> bool {
-    let text = plain(chunk);
-    let asked = plain(asked);
-    let named = |p: &&str| has_word(&text, p) && !has_word(&asked, p);
-    MACHINERY.iter().any(|p| has_word(&text, p))
-        || PROCESS.iter().any(|p| text.contains(p))
-        || THOUGHT_MACHINERY.iter().any(named)
-        || words(&text)
-            .iter()
-            .any(|w| snake_name(w) && !asked.contains(w.as_str()))
-}
-
-/// `browser_navigate`, `todo_write`: a tool's own name.
-fn snake_name(w: &str) -> bool {
-    w.contains('_')
-        && w.split('_')
-            .all(|p| !p.is_empty() && p.chars().all(char::is_alphabetic))
-}
-
-/// A casual turn's thinking as it streams, held back a sentence at a time so
-/// a sentence that narrates machinery ([`narrates_machinery`]) never shows.
-#[derive(Debug, Default)]
-pub struct CasualThoughts {
-    asked: String,
-    held: String,
-}
-
-impl CasualThoughts {
-    pub fn new(asked: &str) -> Self {
-        Self {
-            asked: asked.to_string(),
-            held: String::new(),
-        }
-    }
-
-    /// The finished sentences of `delta` to show now; the rest waits.
-    pub fn push(&mut self, delta: &str) -> String {
-        self.held.push_str(delta);
-        let Some(end) = self.held.rfind(['.', '!', '?', '\n']) else {
-            return String::new();
-        };
-        let rest = self.held.split_off(end + 1);
-        let done = std::mem::replace(&mut self.held, rest);
-        self.keep(&done)
-    }
-
-    /// What is still held, at the end of the thinking.
-    pub fn finish(&mut self) -> String {
-        let done = std::mem::take(&mut self.held);
-        self.keep(&done)
-    }
-
-    fn keep(&self, text: &str) -> String {
-        crate::chat_view::split_thought_chunks(text)
-            .into_iter()
-            .filter(|c| !narrates_machinery(c, &self.asked))
-            .collect()
-    }
 }
 
 const SLOP: [&str; 10] = [
@@ -882,44 +794,6 @@ mod tests {
         ));
         assert!(admits_empty("The search came up empty, sorry."));
         assert!(!admits_empty("Found it: the patch shipped on Tuesday."));
-    }
-
-    #[test]
-    fn a_casual_thought_drops_chip_and_personality_words() {
-        let mut thoughts = CasualThoughts::new("been sick since friday");
-        let leaked = thoughts.push(
-            "I should follow the chip format and the Sarcastic Sidekick rules. Rough week, sorry you're sick.",
-        );
-        assert_eq!(leaked.trim(), "Rough week, sorry you're sick.");
-    }
-
-    #[test]
-    fn a_casual_turns_thoughts_drop_machinery_sentences_as_they_stream() {
-        let mut f = CasualThoughts::new("lol my day was rough, how was yours?");
-        let mut shown = String::new();
-        for delta in [
-            "They had a rough day. ",
-            "The playbook says to match ",
-            "their energy. I could use the brow",
-            "ser tool but it's small talk. Per the cabin ",
-            "rules, no tools. Maybe a todo_write? ",
-            "Something warm and short",
-        ] {
-            shown.push_str(&f.push(delta));
-        }
-        shown.push_str(&f.finish());
-        assert_eq!(shown, "They had a rough day. Something warm and short");
-        // A word they used themselves is their own, not the app's.
-        let mut own = CasualThoughts::new("my browser crashed lol");
-        assert_eq!(
-            own.push("Their browser crashed. The router picked a model. "),
-            "Their browser crashed."
-        );
-        assert_eq!(
-            own.push("The model I was using stopped, so I'm carrying on with another one. "),
-            ""
-        );
-        assert_eq!(own.push("Be kind. "), " Be kind.");
     }
 
     #[test]

@@ -18,7 +18,9 @@ use nyx_core::model_registry::{CatalogSource, Listing, ModelMeta, Prices, Source
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::client::{CancelToken, ClientError, ResponsesRequest, StreamEvent, TurnOutput, Usage};
+use crate::client::{
+    CancelToken, ClientError, InputItem, ResponsesRequest, StreamEvent, TurnOutput,
+};
 use crate::harness::{self as hx, ConsentLedger, DataClass};
 use crate::loopback;
 #[cfg(test)]
@@ -434,12 +436,24 @@ pub fn stream_model(
     }
     let token = access_token(config_dir).map_err(ClientError::Protocol)?;
     guard_plan(config_dir, RESPONSES_URL, data).map_err(ClientError::Protocol)?;
-    let draft = crate::route::providers::openai_responses_body(slug, effort, req);
-    let body =
+    let draft =
+        crate::route::providers::openai_responses_body(slug, effort, req, true, &account(slug));
+    let mut body =
         plan_responses_body(slug, draft, req.hosted_search).map_err(ClientError::Protocol)?;
     let raw = serde_json::to_string(&body).map_err(|e| ClientError::Protocol(e.to_string()))?;
-    let resp = post_stream(RESPONSES_URL, &token, &raw)?;
-    fold_sse(resp, cancel, sink)
+    let mut resp = post_stream(RESPONSES_URL, &token, &raw);
+    // Reasoning sealed by an account signed in here before this one.
+    let unread =
+        matches!(&resp, Err(e) if e.to_string().to_ascii_lowercase().contains("encrypted"));
+    if unread
+        && body
+            .as_object_mut()
+            .is_some_and(crate::route::providers::drop_sealed_reasoning)
+    {
+        resp = post_stream(RESPONSES_URL, &token, &body.to_string());
+    }
+    let resp = resp?;
+    fold_sse(resp, slug, cancel, sink)
 }
 
 fn guard_plan(config_dir: &Path, url: &str, data: &[DataClass]) -> Result<(), String> {
@@ -571,6 +585,10 @@ fn stream_error(err: &http::Error) -> ClientError {
             }
             let message = format!("ChatGPT plan request failed ({code}).");
             match *code {
+                // Kept in words: the caller sends the turn again without it.
+                400 if body.to_ascii_lowercase().contains("encrypted") => ClientError::Protocol(
+                    "Your ChatGPT plan can't read this chat's encrypted reasoning.".into(),
+                ),
                 401 | 403 => ClientError::Auth {
                     status: *code,
                     message,
@@ -590,17 +608,25 @@ fn stream_error(err: &http::Error) -> ClientError {
     }
 }
 
+/// Who seals this plan's reasoning: an API key's account can't read it back,
+/// nor the plan a key's.
+fn account(slug: &str) -> String {
+    format!("chatgpt/{slug}")
+}
+
+/// `slug` is the model's own name: its sealed reasoning goes back to it alone.
 fn fold_sse(
     mut reader: Box<dyn Read + Send>,
+    slug: &str,
     cancel: &CancelToken,
     sink: &mut dyn FnMut(StreamEvent),
 ) -> Result<TurnOutput, ClientError> {
     let mut parser = SseParser::new();
-    let mut text = String::new();
-    let mut calls = Vec::new();
-    let mut usage = Usage::default();
+    let mut out = TurnOutput::default();
     let mut buf = [0u8; 4096];
     let mut raw = String::new();
+    // A read can end inside a character: its first bytes wait for the rest.
+    let mut pending = Vec::new();
     loop {
         if cancel.is_cancelled() {
             return Err(ClientError::Cancelled);
@@ -611,43 +637,47 @@ fn fold_sse(
         if n == 0 {
             break;
         }
-        let chunk = String::from_utf8_lossy(&buf[..n]);
+        pending.extend_from_slice(&buf[..n]);
+        let chunk = crate::client::take_utf8(&mut pending);
         raw.push_str(&chunk);
         for ev in parser.push(&chunk) {
-            apply_sse(ev, &mut text, &mut calls, &mut usage, sink, &raw)?;
+            apply_sse(ev, slug, &mut out, sink, &raw)?;
         }
     }
     for ev in parser.finish()? {
-        apply_sse(ev, &mut text, &mut calls, &mut usage, sink, &raw)?;
+        apply_sse(ev, slug, &mut out, sink, &raw)?;
     }
-    Ok(TurnOutput {
-        text,
-        calls,
-        usage,
-        ..TurnOutput::default()
-    })
+    Ok(out)
 }
 
 fn apply_sse(
     ev: SseEvent,
-    text: &mut String,
-    calls: &mut Vec<crate::client::FunctionCall>,
-    usage: &mut Usage,
+    slug: &str,
+    out: &mut TurnOutput,
     sink: &mut dyn FnMut(StreamEvent),
     raw: &str,
 ) -> Result<(), ClientError> {
     match ev {
         SseEvent::TextDelta(delta) => {
-            text.push_str(&delta);
+            out.text.push_str(&delta);
             sink(StreamEvent::TextDelta(delta));
         }
-        SseEvent::ReasoningDelta(delta) => sink(StreamEvent::ReasoningDelta(delta)),
-        SseEvent::FunctionCall(call) => calls.push(call),
-        SseEvent::Completed { usage: got, .. } => *usage = got,
+        SseEvent::ReasoningDelta(delta) => {
+            out.reasoning.push_str(&delta);
+            sink(StreamEvent::ReasoningDelta(delta));
+        }
+        SseEvent::ReasoningItem(raw) => {
+            let item = InputItem::reasoning(&raw, &account(slug));
+            // A search the plan ran also comes this way, and nothing reads it back.
+            out.reasoning_items
+                .extend(item.filter(|i| i.reasoning_of("reasoning").is_some()));
+        }
+        SseEvent::FunctionCall(call) => out.calls.push(call),
+        SseEvent::Completed { usage: got, .. } => out.usage = got,
         SseEvent::Error(message) => {
             return Err(map_stream_client_error(&format!("{message}\n{raw}")));
         }
-        SseEvent::ReasoningItem(_) | SseEvent::Sources(_) | SseEvent::Hosted(_) => {}
+        SseEvent::Sources(_) | SseEvent::Hosted(_) => {}
     }
     Ok(())
 }
@@ -755,6 +785,14 @@ fn fake_stream(_url: &str, body: &str) -> Option<Result<Box<dyn Read + Send>, Cl
         return Some(Err(ClientError::Protocol(
             "plan body was not sanitized".into(),
         )));
+    }
+    if body.contains("enc-other-account") {
+        return Some(Err(stream_error(&http::Error::Status {
+            code: 400,
+            body: r#"{"error":{"message":"The encrypted content could not be verified."}}"#.into(),
+            retry_after: None,
+            message: "status code 400".into(),
+        })));
     }
     let sse = TEST_STREAM
         .lock()
