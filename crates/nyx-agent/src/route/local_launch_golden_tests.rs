@@ -302,6 +302,34 @@ fn earlier_memory_caps_move_to_the_batch_key() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn cpu_fallback_moves_batch_tuning_keys_to_the_cpu_batch() {
+    let dir = crate::harness::test_dir("batch-key-cpu");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut p = rx9070("linux");
+    p.gpus[0].vram_mb = 3_072;
+    let model = Path::new("/models/chat.gguf");
+    let gpu = tune_key(model, 10, &p, Backend::Rocm);
+    let cpu = tune_key(model, 10, &p, Backend::Cpu);
+    assert_eq!(
+        gpu,
+        "chat.gguf:10|AMD Radeon RX 9070 XT|ROCm|580.95.05|b256"
+    );
+    assert_eq!(cpu, "chat.gguf:10|cpu|CPU|580.95.05|b512");
+    assert_eq!(key_for_backend(&gpu, Backend::Cpu), Some(cpu.clone()));
+    let perf = crate::route::local_tune::performance_key(&gpu, "normal");
+    assert_eq!(
+        key_for_backend(&perf, Backend::Cpu),
+        Some(crate::route::local_tune::performance_key(&cpu, "normal"))
+    );
+    let t: Tuned =
+        serde_json::from_str(r#"{"ngl":0,"ctx":8192,"kv":"q8","cpu_only":true}"#).unwrap();
+    save_tuned(&dir, &legacy_tune_key(model, 10, &p, Backend::Rocm), &t).unwrap();
+    migrate_tuned(&dir, &legacy_tune_key(model, 10, &p, Backend::Cpu), &cpu);
+    assert_eq!(load_tuned(&dir).get(&cpu), Some(&t));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn planned_ramp_up_uses_a_larger_batch_only_after_measurement() {

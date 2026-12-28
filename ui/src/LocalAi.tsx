@@ -31,6 +31,7 @@ import {
   type LocalManual,
   type LocalModelLoadEvent,
 } from "./api";
+import { GpuFallbackNotice } from "./features/gpu-fallback/GpuFallback";
 import { ModelLibrary, type LibraryFocus } from "./ModelLibrary";
 import { DownloadProgress, GlowBar, pctOf } from "./Progress";
 import { Toggle } from "./Toggle";
@@ -344,6 +345,9 @@ export function LocalAi({
     let stop: (() => void) | undefined;
     let dropped = false;
     void onLocalModelLoad?.((event) => {
+      if ((event.phase as string) === "gpu_fallback") {
+        return;
+      }
       if (event.phase === "idle") {
         setLiveLoadStep(null);
       } else {
@@ -944,6 +948,7 @@ export function LocalAi({
       )}
       <div className="local-engine" aria-label="Local engine">
         <h3>Local engine</h3>
+        <GpuFallbackNotice view={view} />
         <p className="note">{engine.hint || "Checking the local engine…"}</p>
         {engine.progress && (
           <DownloadProgress

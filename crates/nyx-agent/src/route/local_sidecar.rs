@@ -16,6 +16,9 @@ pub(crate) use rand_token::random_token;
 
 #[path = "local_sidecar_pin.rs"]
 mod pin;
+#[path = "local_sidecar_gpu.rs"]
+mod gpu;
+pub use gpu::{clear as clear_gpu_notice, notice as gpu_notice, GpuNotice};
 #[path = "local_sidecar_safety.rs"]
 pub(crate) mod safety;
 pub use pin::{pin_state, restore_quarantined, FileTrouble, PinState, Restored};
@@ -555,6 +558,31 @@ impl Sidecar {
         if *old != actual {
             *old = actual;
             super::local_tune::clear_for(&self.token);
+            // A router can load its chat model only on the first request.
+            // Record the failure and restart on the next backend when idle.
+            if self.routed
+                && actual.is_some()
+                && let Some(l) = self.launch.as_ref()
+                && let Some((failed, why)) =
+                    gpu::mismatch(Some(l), self.bare_cpu, &self.log_text(), true)
+            {
+                health::log("gpu_backend_unloaded", Some(&why));
+                if let Some(p) = autoconfig::profile() {
+                    autoconfig::note_backend_failed(&p, failed, &why);
+                    if actual == Some(Backend::Cpu)
+                        && let Some(dir) = autoconfig::tune_dir()
+                    {
+                        let bytes = nyx_core::gguf::model_bytes(&self.model);
+                        let key = autoconfig::tune_key(&self.model, bytes, &p, failed);
+                        let whole = unloaded_backends(&self.log_text())
+                            .iter()
+                            .any(|(b, _)| *b == failed);
+                        autoconfig::relabel_cpu_tuning(&dir, &key, failed, whole);
+                    }
+                    local_gov::request_restart();
+                }
+                gpu::publish(actual == Some(Backend::Vulkan), &why);
+            }
             if let (Some(b), Some(l)) = (actual, self.launch.as_ref()) {
                 autoconfig::note_started_loaded(l, b);
                 if let (Some(tag), Some(dir)) = (
@@ -1284,7 +1312,8 @@ pub fn death_reason(log: &str, status: Option<std::process::ExitStatus>) -> Opti
     ) {
         return Some(format!("it refused how it was started ({line})"));
     }
-    // A backend names itself on every start, so only its error lines count.
+    // Prefer an explicit GPU error; otherwise the last GPU initialization
+    // line names the backend that was starting when the engine died.
     let gpu_error = log.lines().find(|l| {
         let l = l.to_ascii_lowercase();
         ["hip", "rocblas", "rocm", "cuda", "vulkan", "vk::"]
@@ -1324,11 +1353,48 @@ pub fn death_reason(log: &str, status: Option<std::process::ExitStatus>) -> Opti
         .find(|l| !l.trim().is_empty())
         .map(clip_line);
     let how = status.and_then(exit_words);
+    if let Some((backend, line)) = log.lines().rev().find_map(|l| gpu_init(l).map(|b| (b, l))) {
+        let init = clip_line(line);
+        return Some(match how {
+            Some(how) => format!("the {} GPU backend failed: {how} ({init})", backend.label()),
+            None => format!("the {} GPU backend failed ({init})", backend.label()),
+        });
+    }
     match (how, last) {
         (Some(how), Some(last)) => Some(format!("{how} (last log line: {last})")),
         (Some(how), None) => Some(how),
         (None, Some(last)) => Some(format!("it exited (last log line: {last})")),
         (None, None) => None,
+    }
+}
+
+/// The GPU backend a log line says the engine initialized.
+fn gpu_init(line: &str) -> Option<Backend> {
+    let l = line.to_ascii_lowercase();
+    let init = [
+        "init",
+        "found ",
+        "loaded ",
+        "loading ",
+        "using device",
+        "using ",
+        "device ",
+        "devices",
+    ]
+    .iter()
+    .any(|k| l.contains(k));
+    if !init {
+        return None;
+    }
+    if l.contains("rocm") || l.contains("ggml-hip") || l.contains("ggml_hip") || l.contains("hip ")
+    {
+        Some(Backend::Rocm)
+    } else if l.contains("cuda") {
+        Some(Backend::Cuda)
+    } else if l.contains("vulkan") || l.contains("ggml_vk") {
+        Some(Backend::Vulkan)
+    } else {
+        None
     }
 }
 
@@ -1530,6 +1596,11 @@ fn start_planned(
     let mut router_ok = true;
     let mut retry = false;
     let mut conflicted_ports: Vec<u16> = Vec::new();
+    let mut vulkan_tried = false;
+    // GPU backends that failed during this start, remembered once a fallback
+    // server is up.
+    let mut failed_backends: Vec<(Backend, String)> = Vec::new();
+    let mut first_gpu_failure: Option<String> = None;
     loop {
         // A fallback may change the engine mode, the drafter, memory layout
         // or placement. It is a safety recovery, not a trial of the arm.
@@ -1581,6 +1652,47 @@ fn start_planned(
         }
         let err = match side.wait_healthy() {
             Ok(()) => {
+                let start_log = side.log_text();
+                // A healthy server can still have loaded the model on the
+                // CPU. Never serve it as the GPU start that was planned.
+                if let Some((failed, why)) =
+                    gpu::mismatch(launch.as_ref(), bare_cpu, &start_log, routed)
+                {
+                    side.stop();
+                    drop(side);
+                    health::log("gpu_backend_unloaded", Some(&why));
+                    if let Some((_, key, dir)) = planned.as_ref()
+                        && loaded_backend(&start_log, routed) == Some(Backend::Cpu)
+                    {
+                        let whole = unloaded_backends(&start_log)
+                            .iter()
+                            .any(|(b, _)| *b == failed);
+                        autoconfig::relabel_cpu_tuning(dir, key, failed, whole);
+                    }
+                    failed_backends.push((failed, why.clone()));
+                    first_gpu_failure.get_or_insert_with(|| why.clone());
+                    vulkan_tried |= failed == Backend::Vulkan;
+                    let vulkan_failed = unloaded_backends(&start_log)
+                        .iter()
+                        .any(|(b, _)| *b == Backend::Vulkan);
+                    if !vulkan_tried
+                        && !vulkan_failed
+                        && let Some(l) = launch.as_ref()
+                        && autoconfig::vulkan_available(&paths.binary)
+                    {
+                        vulkan_tried = true;
+                        health::log("vulkan_fallback", Some(&why));
+                        launch = Some(autoconfig::on_vulkan(l, &paths.binary));
+                    } else {
+                        gpu_err = Some(first_gpu_failure.clone().unwrap_or(why));
+                        gpu_backend = Some(failed);
+                        match launch.as_ref() {
+                            Some(l) => launch = Some(autoconfig::on_cpu(l)),
+                            None => bare_cpu = true,
+                        }
+                    }
+                    continue;
+                }
                 // Free VRAM with the model loaded: the governor's drop baseline.
                 autoconfig::mark_resident();
                 // The router sizes local turns by the context this server
@@ -1606,9 +1718,16 @@ fn start_planned(
                         let why: String = why.chars().take(200).collect();
                         autoconfig::note_backend_failed(&p, b, &why);
                     }
-                } else {
-                    // A GPU backend that didn't load leaves a healthy start
-                    // on the CPU: say so, and plan the next start for it.
+                }
+                if let Some(p) = autoconfig::profile() {
+                    for (b, why) in &failed_backends {
+                        let why: String = why.chars().take(200).collect();
+                        autoconfig::note_backend_failed(&p, *b, &why);
+                    }
+                }
+                if gpu_err.is_none() {
+                    // An optional backend that didn't load doesn't affect a
+                    // model that loaded on its planned backend.
                     let log = side.log_text();
                     for (b, why) in unloaded_backends(&log) {
                         health::log("gpu_backend_unloaded", Some(&why));
@@ -1616,6 +1735,30 @@ fn start_planned(
                             autoconfig::note_backend_failed(&p, b, &why);
                         }
                     }
+                }
+                let on_cpu = match launch.as_ref() {
+                    Some(l) => {
+                        l.cpu_only || l.backend == Backend::Cpu || (!l.fit && l.ngl == 0)
+                    }
+                    None => bare_cpu,
+                };
+                if let Some(why) = first_gpu_failure.as_deref().or(gpu_err.as_deref()) {
+                    let cpu = on_cpu || side.backend_from_log() == Some(Backend::Cpu);
+                    gpu::publish(!cpu, why);
+                } else if on_cpu {
+                    match gpu::remembered_failure(launch.as_ref()) {
+                        Some(why) => gpu::publish(false, &why),
+                        None => gpu::clear(),
+                    }
+                } else if let Some(l) = launch.as_ref()
+                    && l.backend == Backend::Vulkan
+                    && let Some(why) = gpu::remembered_failure(Some(&autoconfig::on_cpu(l)))
+                {
+                    // A later start planned on Vulkan because the preferred
+                    // backend failed earlier.
+                    gpu::publish(true, &why);
+                } else {
+                    gpu::clear();
                 }
                 if dropped_draft {
                     super::local_spec::draft_broke_start();
@@ -1636,21 +1779,36 @@ fn start_planned(
                     super::local_oom::ran(&paths.model);
                 }
                 if !routed
-                    && let (Some(l), Some((_, key, dir))) = (launch.as_ref(), planned.as_ref())
+                    && let (Some(l), Some((original, key, dir))) =
+                        (launch.as_ref(), planned.as_ref())
                 {
-                    if attempt > 0 || gpu_err.is_some() {
+                    let backend_of = |a: &LaunchArgs| {
+                        if a.cpu_only || (!a.fit && a.ngl == 0) {
+                            Backend::Cpu
+                        } else {
+                            a.backend
+                        }
+                    };
+                    let actual = side.backend_from_log().unwrap_or_else(|| backend_of(l));
+                    let loaded_key = if actual != backend_of(original) {
+                        autoconfig::key_for_backend(key, actual).unwrap_or_else(|| key.clone())
+                    } else {
+                        key.clone()
+                    };
+                    if attempt > 0 || gpu_err.is_some() || !failed_backends.is_empty() {
+                        let cpu = actual == Backend::Cpu;
                         let tuned = autoconfig::Tuned {
-                            ngl: l.ngl,
-                            n_cpu_moe: l.n_cpu_moe,
+                            ngl: if cpu { 0 } else { l.ngl },
+                            n_cpu_moe: if cpu { None } else { l.n_cpu_moe },
                             ctx: l.ctx,
                             kv: l.kv,
-                            cpu_only: l.cpu_only,
+                            cpu_only: l.cpu_only || (cpu && backend_of(original) != Backend::Cpu),
                             clean: 0,
                             batch: l.batch,
                         };
-                        let _ = autoconfig::save_tuned(dir, key, &tuned);
+                        let _ = autoconfig::save_tuned(dir, &loaded_key, &tuned);
                     } else {
-                        let _ = autoconfig::clean_start(dir, key, l.all_layers);
+                        let _ = autoconfig::clean_start(dir, &loaded_key, l.all_layers);
                     }
                 }
                 return Ok(side);
@@ -1697,6 +1855,26 @@ fn start_planned(
             router_ok = false;
             continue;
         }
+        // A death attributed to the GPU backend goes to Vulkan before the
+        // projector or drafter is blamed for it.
+        if gpu_err.is_none()
+            && !vulkan_tried
+            && engine_died(&err)
+            && !autoconfig::oom_in_log(&log)
+            && err.contains("GPU backend failed")
+            && let Some(l) = launch.as_ref()
+            && !l.cpu_only
+            && !matches!(l.backend, Backend::Cpu | Backend::Vulkan)
+            && (l.fit || l.ngl > 0)
+            && autoconfig::vulkan_available(&paths.binary)
+        {
+            vulkan_tried = true;
+            health::log("vulkan_fallback", Some(&err));
+            failed_backends.push((l.backend, err.clone()));
+            first_gpu_failure.get_or_insert_with(|| err.clone());
+            launch = Some(autoconfig::on_vulkan(l, &paths.binary));
+            continue;
+        }
         let taken = launch
             .as_mut()
             .and_then(|l| shed(l, autoconfig::oom_in_log(&log)));
@@ -1721,11 +1899,44 @@ fn start_planned(
             launch = Some(autoconfig::fallback_from_fit(prev));
             continue;
         }
-        if gpu_err.is_none() && retry_on_cpu(&err, &log, launch.as_ref(), bare_cpu) {
-            gpu_err = Some(err);
+        // A Vulkan retry that timed out after another GPU backend failed
+        // still gets an explicit CPU start.
+        let vulkan_retry_failed = vulkan_tried
+            && first_gpu_failure.is_some()
+            && launch
+                .as_ref()
+                .is_some_and(|l| l.backend == Backend::Vulkan && !l.cpu_only)
+            && !autoconfig::oom_in_log(&log);
+        if gpu_err.is_none()
+            && (retry_on_cpu(&err, &log, launch.as_ref(), bare_cpu) || vulkan_retry_failed)
+        {
+            if !vulkan_tried
+                && let Some(l) = launch.as_ref()
+                && l.backend != Backend::Cpu
+                && l.backend != Backend::Vulkan
+                && autoconfig::vulkan_available(&paths.binary)
+            {
+                vulkan_tried = true;
+                health::log("vulkan_fallback", Some(&err));
+                failed_backends.push((l.backend, err.clone()));
+                first_gpu_failure.get_or_insert_with(|| err.clone());
+                launch = Some(autoconfig::on_vulkan(l, &paths.binary));
+                continue;
+            }
+            if let Some(first) = first_gpu_failure.clone() {
+                if let Some(l) = launch.as_ref() {
+                    gpu_backend = Some(l.backend);
+                    failed_backends.push((l.backend, err));
+                }
+                gpu_err = Some(first);
+            } else {
+                gpu_err = Some(err);
+            }
             match launch.as_ref() {
                 Some(l) => {
-                    gpu_backend = Some(l.backend);
+                    // The first failure is recorded separately when a later
+                    // fallback also failed.
+                    gpu_backend = first_gpu_failure.is_none().then_some(l.backend);
                     launch = Some(autoconfig::on_cpu(l));
                 }
                 None => bare_cpu = true,
@@ -2011,6 +2222,22 @@ fn emit_load_step(phase: &str, model: &str, label: String) {
         .clone();
     if let Some(cb) = obs {
         cb(&step);
+    }
+}
+
+/// Tell the UI about a GPU backend failure without changing the load step.
+fn notify_gpu_notice() {
+    let n = gpu::notice();
+    let obs = LOAD_OBSERVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(cb) = obs {
+        cb(&LoadStep {
+            phase: "gpu_fallback".into(),
+            model: String::new(),
+            label: serde_json::to_string(&n).unwrap_or_default(),
+        });
     }
 }
 
@@ -5261,3 +5488,7 @@ mod tests;
 #[cfg(test)]
 #[path = "local_sidecar_pin_tests.rs"]
 mod pin_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "local_sidecar_gpu_tests.rs"]
+mod gpu_tests;

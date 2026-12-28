@@ -2122,7 +2122,19 @@ fn a_death_names_its_reason_from_the_log_and_the_exit() {
             signal(11)
         )
         .as_deref(),
-        Some("it crashed (segmentation fault) (last log line: load_tensors: loading model)")
+        Some("the Vulkan GPU backend failed: it crashed (segmentation fault) (ggml_vulkan: Found 1 Vulkan devices:)")
+    );
+    assert_eq!(
+        death_reason(
+            "ggml_cuda_init: found 1 ROCm devices (Total VRAM: 16368 MiB):\n",
+            code(1)
+        )
+        .as_deref(),
+        Some("the ROCm GPU backend failed: it exited with code 1 (ggml_cuda_init: found 1 ROCm devices (Total VRAM: 16368 MiB):)")
+    );
+    assert_eq!(
+        death_reason("ggml_cuda_init: found 1 CUDA devices:\n", None).as_deref(),
+        Some("the CUDA GPU backend failed (ggml_cuda_init: found 1 CUDA devices:)")
     );
     assert_eq!(
         death_reason("gguf_init_from_file: invalid magic characters 'xxxx'\n", code(1)).as_deref(),

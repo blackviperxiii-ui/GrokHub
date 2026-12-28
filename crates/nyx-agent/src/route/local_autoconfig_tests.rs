@@ -2840,7 +2840,14 @@ fn only_the_expected_loaded_backend_and_exact_arm_supply_timing() {
             .arm,
         arm
     );
-    assert!(observed_tune_tag(&launch, Backend::Cpu, false).is_none());
+    assert_eq!(
+        observed_tune_tag(&launch, Backend::Cpu, false).unwrap().key,
+        format!(
+            "workload-launch-v4|model.gguf:{}|cpu|CPU|{}|Normal",
+            gguf::model_bytes(&model),
+            p.gpus[0].driver
+        )
+    );
     assert!(observed_tune_tag(&launch, Backend::Rocm, true).is_none());
     launch.run.ubatch = Some(256);
     assert!(observed_tune_tag(&launch, Backend::Rocm, false).is_none());
@@ -2861,3 +2868,17 @@ fn a_dense_split_under_five_tok_s_is_logged_and_a_fast_or_full_gpu_run_is_not() 
 #[cfg(test)]
 #[path = "local_launch_golden_tests.rs"]
 mod launch_golden_tests;
+
+pub(crate) fn rx_9070_xt_for_sidecar() -> LocalProfile {
+    machine(
+        vec![gpu(
+            GpuVendor::Amd,
+            "AMD Radeon RX 9070 XT",
+            16_384,
+            Some(16_000),
+        )],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    )
+}
