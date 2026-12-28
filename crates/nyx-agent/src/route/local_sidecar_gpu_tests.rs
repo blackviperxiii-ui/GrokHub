@@ -151,7 +151,6 @@ impl Fixture {
                 kv: autoconfig::KvType::Q8,
                 cpu_only: false,
                 clean: 0,
-        batch: None,
                 batch: None,
             },
         )
@@ -304,6 +303,7 @@ fn old_cpu_tuning_under_a_gpu_key_moves_to_the_cpu_key() {
         kv: autoconfig::KvType::Q8,
         cpu_only: true,
         clean: 0,
+        batch: None,
     };
     let raw = std::collections::BTreeMap::from([(f.key(Backend::Rocm), old.clone())]);
     std::fs::write(
