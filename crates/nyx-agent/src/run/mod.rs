@@ -66,7 +66,7 @@ pub(crate) fn repeat_refusal(name: &str) -> String {
         "run_terminal_command" => {
             "work from the output it already gave, errors included. Run it again only after you change a file it reads"
         }
-        "write" | "search_replace" => {
+        n if crate::tools::file_ops::is_file_change(n) => {
             "call read_file on that file to see what it holds now, then make a different edit or go on to the next step"
         }
         n if crate::gate::is_readonly(n) || crate::gate::is_web_lookup(n) => {
@@ -546,6 +546,7 @@ struct TurnState {
     judge_done: bool,
     written_handled: bool,
     edit_verify: crate::edit_verify::EditVerifyState,
+    lsp_diagnostics_seen: std::collections::HashMap<String, std::collections::HashSet<String>>,
     verify_escalated: bool,
     verify_exhausted_noted: bool,
     read_ledger: crate::grounding::ReadLedger,
@@ -684,6 +685,7 @@ impl TurnState {
             judge_done: false,
             written_handled: false,
             edit_verify: crate::edit_verify::EditVerifyState::default(),
+            lsp_diagnostics_seen: std::collections::HashMap::new(),
             verify_escalated: false,
             verify_exhausted_noted: false,
             read_ledger: crate::grounding::ReadLedger::default(),
@@ -1247,6 +1249,12 @@ fn run_turn(
                 on_event(LoopEvent::Todos(rows));
             }
         }
+        finalize::attach_post_edit_lsp_diagnostics(
+            input,
+            history,
+            &kept.ran[step_ran_start.min(kept.ran.len())..],
+            &mut state,
+        );
         if let Some(stop) = repeats::after_tool_batch(
             input,
             history,

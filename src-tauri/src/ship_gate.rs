@@ -3,12 +3,15 @@
 //! Push and Open PR for the commit made there. The checks and the steps
 //! themselves are `nyx_code::commit`'s and `nyx_code::push`'s; this
 //! adds what only the shell knows, which is whether a turn of the session
-//! runs now. While one runs, nothing is committed, waived, pushed or opened.
+//! runs now. While one runs, nothing is committed, waived, pushed or opened,
+//! no commit is reverted and no conflict is resolved.
 
 use std::path::Path;
 
 use crate::code_commit::{self, Committed, Draft, ShipStatus};
+use crate::code_conflict::{self, Conflicts, Pick, Picked};
 use crate::code_push;
+use crate::code_rollback::{self, RevertPlan, Reverted, Seen};
 use crate::code_secrets::Keychain;
 use crate::code_ship::{self, Action, CodeShip, Plan};
 
@@ -119,6 +122,67 @@ pub fn push(
     if let Some(opened) = pr_opened {
         crate::board_watch_cmd::pr_opened(config_dir, conversation_id, &opened.output);
     }
+    crate::task_feed::touch(conversation_id);
+    done
+}
+
+/// What reverting the commit `sha` would run. Read only.
+pub fn revert_plan(
+    config_dir: &Path,
+    folder: &Path,
+    conversation_id: &str,
+    cfg: &CodeShip,
+    sha: &str,
+) -> RevertPlan {
+    let mut plan = code_rollback::plan(config_dir, folder, cfg, sha);
+    if crate::helper_asks::in_turn(conversation_id) {
+        plan.blocked = Some(IN_TURN.into());
+    }
+    plan
+}
+
+/// Revert the commit `sha`, after the person's yes to what `seen` holds.
+pub fn revert(
+    config_dir: &Path,
+    folder: &Path,
+    conversation_id: &str,
+    cfg: &CodeShip,
+    sha: &str,
+    confirmed: bool,
+    seen: &Seen,
+) -> Result<Reverted, String> {
+    if crate::helper_asks::in_turn(conversation_id) {
+        return Err(IN_TURN.into());
+    }
+    let done = code_rollback::revert(config_dir, folder, cfg, sha, confirmed, seen);
+    crate::task_feed::touch(conversation_id);
+    done
+}
+
+/// Write one version of a file in conflict.
+pub fn conflict_pick(
+    config_dir: &Path,
+    folder: &Path,
+    conversation_id: &str,
+    path: &str,
+    pick: Pick,
+) -> Result<Picked, String> {
+    if crate::helper_asks::in_turn(conversation_id) {
+        return Err(IN_TURN.into());
+    }
+    code_conflict::pick(config_dir, folder, path, pick)
+}
+
+/// Mark one file in conflict resolved.
+pub fn conflict_resolved(
+    folder: &Path,
+    conversation_id: &str,
+    path: &str,
+) -> Result<Conflicts, String> {
+    if crate::helper_asks::in_turn(conversation_id) {
+        return Err(IN_TURN.into());
+    }
+    let done = code_conflict::mark_resolved(folder, path);
     crate::task_feed::touch(conversation_id);
     done
 }
@@ -252,6 +316,52 @@ mod tests {
                     Err(none.to_string())
                 );
             }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_revert_and_a_conflict_pick_wait_for_the_turn() {
+        let base = std::env::temp_dir().join(format!(
+            "gh-ship-gate-revert-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        let folder = base.join("plain");
+        std::fs::create_dir_all(&folder).unwrap();
+        let cfg = base.join("cfg");
+        let chat = format!("ship-gate-revert-{}", nyx_core::now_ms());
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let seen: Seen = serde_json::from_value(serde_json::json!({
+            "revertCommand": format!("git revert --no-edit {sha}"),
+            "pushCommand": null,
+            "backup": "nyx-backup/fix-0123456789ab",
+        }))
+        .unwrap();
+        let ship = CodeShip::default();
+        let revert_it = || revert(&cfg, &folder, &chat, &ship, sha, true, &seen);
+        let pick_it = || conflict_pick(&cfg, &folder, &chat, "a.txt", Pick::Ours);
+        let resolve_it = || conflict_resolved(&folder, &chat, "a.txt");
+        let wait = Err("Wait for the agent to finish its turn.".to_string());
+        crate::helper_asks::turn_started(&chat);
+        assert_eq!(
+            revert_plan(&cfg, &folder, &chat, &ship, sha)
+                .blocked
+                .as_deref(),
+            Some("Wait for the agent to finish its turn.")
+        );
+        assert_eq!(revert_it().map(|_| ()), wait);
+        assert_eq!(pick_it().map(|_| ()), wait);
+        assert_eq!(resolve_it().map(|_| ()), wait);
+        crate::helper_asks::turn_ended(&chat);
+        // The turn is over, so the folder itself is what refuses now.
+        for refused in [
+            revert_it().map(|_| ()),
+            pick_it().map(|_| ()),
+            resolve_it().map(|_| ()),
+        ] {
+            assert!(refused.is_err());
+            assert_ne!(refused, wait);
         }
         let _ = std::fs::remove_dir_all(&base);
     }

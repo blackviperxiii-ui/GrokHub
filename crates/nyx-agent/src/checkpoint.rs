@@ -30,6 +30,7 @@ use nyx_core::talk::TalkStyle;
 use crate::brain::{Brief, Care, Intent};
 use crate::lru_map::LruMap;
 use crate::session_tools::TodoItem;
+use crate::tools::file_ops::Leaves;
 
 // File shadow checkpoints live in `file_checkpoint` (this module is Brain 2
 // verify gaps). Re-export so call sites can use `checkpoint::before_write`.
@@ -452,23 +453,33 @@ fn is_code(path: &str) -> bool {
 fn classify(name: &str, args: &Value) -> Vec<Step> {
     let one = |step| vec![step];
     match name {
-        "write" | "search_replace" => {
-            let path = path_arg(args, &["path", "file_path", "target_file"]);
-            let lower = path.to_ascii_lowercase();
-            // A copy written next to a system file (`/etc/fstab.bak`) is a backup;
-            // other workspace files are ordinary changes, whatever their name.
-            if (lower.ends_with(".bak") || lower.ends_with(".orig")) && system_path(&lower) {
-                return one(Step::Backup);
-            }
-            one(Step::Change {
-                system: system_path(&path),
-                needs: if is_code(&path) {
-                    Needs::Run
-                } else {
-                    Needs::Reread
-                },
-                what: path,
-            })
+        n if crate::tools::file_ops::is_file_change(n) => {
+            crate::tools::file_ops::changes(n, args)
+                .into_iter()
+                .map(|(path, leaves)| {
+                    let lower = path.to_ascii_lowercase();
+                    // A copy written next to a system file (`/etc/fstab.bak`) is a backup;
+                    // other workspace files are ordinary changes, whatever their name.
+                    if leaves == Leaves::File
+                        && (lower.ends_with(".bak") || lower.ends_with(".orig"))
+                        && system_path(&lower)
+                    {
+                        return Step::Backup;
+                    }
+                    Step::Change {
+                        system: system_path(&path),
+                        needs: if is_code(&path) {
+                            Needs::Run
+                        } else if leaves == Leaves::File {
+                            Needs::Reread
+                        } else {
+                            // Nothing is there to read again.
+                            Needs::Look
+                        },
+                        what: path,
+                    }
+                })
+                .collect()
         }
         "read_file" => one(Step::Reread(path_arg(
             args,
@@ -1456,6 +1467,29 @@ mod tests {
     /// The changes still waiting on a check, oldest first.
     fn names(f: &Fresh) -> Vec<&str> {
         f.unchecked().iter().map(|(w, _)| w.as_str()).collect()
+    }
+
+    #[test]
+    fn a_removed_file_is_checked_by_a_look_not_a_re_read() {
+        let mut f = Fresh::default();
+        f.note("delete_file", &json!({ "path": "old.md" }));
+        f.note("rename_path", &json!({ "from": "a.md", "to": "b.md" }));
+        assert_eq!(
+            f.unchecked(),
+            [
+                ("old.md".to_string(), Needs::Look),
+                ("a.md".to_string(), Needs::Look),
+                ("b.md".to_string(), Needs::Reread),
+            ]
+        );
+        f.note("run_terminal_command", &json!({ "command": "ls" }));
+        assert_eq!(names(&f), ["b.md"]);
+        f.note("read_file", &json!({ "path": "b.md" }));
+        assert_eq!(names(&f), Vec::<&str>::new());
+        // Code still needs a run, moved or not.
+        f.note("rename_path", &json!({ "from": "a.rs", "to": "b.rs" }));
+        assert!(f.unchecked().iter().all(|(_, needs)| *needs == Needs::Run));
+        assert_eq!(names(&f), ["a.rs", "b.rs"]);
     }
 
     #[test]

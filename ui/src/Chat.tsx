@@ -141,6 +141,7 @@ import {
   shouldRequest,
 } from "./composerGhost";
 import { needsSettings } from "./ui";
+import { errorText } from "./errorText";
 import { SavedCard } from "./SavedCard";
 import { settingAsk } from "./autoSetupApi";
 import { Episode } from "./Episode";
@@ -1096,7 +1097,7 @@ const ChatToolMedia = memo(function ChatToolMedia({
       await saveChatMediaToLibrary(mediaPath, title);
       setSaved(true);
     } catch (err) {
-      setSaveErr(String(err));
+      setSaveErr(errorText(err));
     } finally {
       setSaving(false);
     }
@@ -2182,7 +2183,7 @@ function ChatInner({
     } catch (err) {
       if (openNow.current !== targetConv || reactionSeqRef.current.get(key) !== seq) return;
       setItems(toggleItems);
-      setError(String(err));
+      setError(errorText(err));
     }
   }
 
@@ -2202,7 +2203,7 @@ function ChatInner({
       if (removed) setItems((now) => withoutCut(now, cut));
       else setError("That message wasn't saved yet, so it couldn't be deleted.");
     } catch (err) {
-      if (openNow.current === targetConv) setError(String(err));
+      if (openNow.current === targetConv) setError(errorText(err));
     }
   }
 
@@ -2577,7 +2578,7 @@ function ChatInner({
         if (opening.current === pick) show(transcript);
       },
       (err) => {
-        if (opening.current === pick) setError(String(err));
+        if (opening.current === pick) setError(errorText(err));
       },
     );
   }
@@ -2651,7 +2652,7 @@ function ChatInner({
         }
       },
       (err) => {
-        if (openNow.current === id) setError(String(err));
+        if (openNow.current === id) setError(errorText(err));
       },
     );
   });
@@ -2672,7 +2673,7 @@ function ChatInner({
         return;
       show(loaded);
     } catch (err) {
-      if (openNow.current === target) setError(String(err));
+      if (openNow.current === target) setError(errorText(err));
     }
   }
 
@@ -3483,10 +3484,10 @@ function ChatInner({
             ? sendChat(from, text, runs, paths)
             : sendChat(from, text, runs));
     } catch (err) {
-      if (openNow.current === from) setError(String(err));
+      if (openNow.current === from) setError(errorText(err));
       else {
         const run = parkedRuns.current.get(from) ?? emptyParked<Item>();
-        run.error = String(err);
+        run.error = errorText(err);
         parkedRuns.current.set(from, run);
       }
     }
@@ -3779,7 +3780,7 @@ function ChatInner({
     } catch (err) {
       // It never reached the agent, which is still asking: give the card back.
       mark(action, null);
-      setError(String(err));
+      setError(errorText(err));
     }
   }
 
@@ -3828,7 +3829,7 @@ function ChatInner({
       }
       else void deliver(told.text, [], false, "chat");
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     }
   }
 
@@ -3895,7 +3896,7 @@ function ChatInner({
       slashing.current.delete(line);
       if (openNow.current === targetConv) {
         setAck((now) => (now === SLASH_RUNNING ? null : now));
-        setError(String(err));
+        setError(errorText(err));
       }
       return;
     }
@@ -3973,7 +3974,7 @@ function ChatInner({
             setItems((now) =>
               now.map((it) =>
                 it.kind === "media" && it.id === mediaId
-                  ? { ...it, status: "error", error: String(err) }
+                  ? { ...it, status: "error", error: errorText(err) }
                   : it,
               ),
             );
@@ -3990,7 +3991,7 @@ function ChatInner({
           await downloadModels([effect.id]);
           setItems((now) => [...now, { kind: "slash", command, text: downloadingLine(effect.name) }]);
         } catch (err) {
-          setItems((now) => [...now, { kind: "slash", command, text: String(err) }]);
+          setItems((now) => [...now, { kind: "slash", command, text: errorText(err) }]);
         }
         break;
       case "import": {
@@ -4011,7 +4012,7 @@ function ChatInner({
               : await exportChat(conversationId, effect.format);
           setItems((now) => [...now, { kind: "saved", saved }]);
         } catch (err) {
-          setError(String(err));
+          setError(errorText(err));
         }
         break;
       case "retry": {
@@ -4072,7 +4073,7 @@ function ChatInner({
           setItems((now) => [...now, { kind: "slash", command, text: `Scheduled: ${effect.seed}` }]);
           onOpenView?.("automations");
         } catch (err) {
-          setItems((now) => [...now, { kind: "slash", command, text: String(err) }]);
+          setItems((now) => [...now, { kind: "slash", command, text: errorText(err) }]);
         }
         break;
       case "openNote":
@@ -4527,7 +4528,7 @@ function ChatInner({
         />
       )}
       {!remote && !embedded && <ProjectHeader state={project} />}
-      {actionsIn && <ChatActionBar busy={busy} onRun={(action) => runChatAction(action, actionsIn)} />}
+      {actionsIn && <ChatActionBar conversationId={actionsIn} busy={busy} onRun={(action) => runChatAction(action, actionsIn)} />}
       <QuickChips
         chips={stripChips}
         busy={busy || shot.busy}
@@ -4793,7 +4794,7 @@ function ChatInner({
                 onAddToBoard={() => {
                   void workboardAddFromSession(conversationId).then(
                     () => setBoardSent(conversationId),
-                    (err) => setError(String(err)),
+                    (err) => setError(errorText(err)),
                   );
                 }}
                 onError={setError}
@@ -4971,7 +4972,7 @@ function ChatInner({
               onAddToBoard={() => {
                 void workboardAddFromSession(conversationId).then(
                   () => setBoardSent(conversationId),
-                  (err) => setError(String(err)),
+                  (err) => setError(errorText(err)),
                 );
               }}
               onError={setError}

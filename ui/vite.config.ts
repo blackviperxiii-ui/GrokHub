@@ -102,6 +102,7 @@ export default defineConfig(({ command, mode }) => {
     // the toast tests read the toast sheet, and Settings.provider-form.test.ts reads Settings.css.
     css: {
       include: [
+        /\.css\?raw$/,
         /styles\.css/,
         /nyx-desk\.css/,
         /Toasts\.css/,

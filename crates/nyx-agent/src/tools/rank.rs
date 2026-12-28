@@ -98,7 +98,16 @@ fn matches_connector(name: &str, connector: &str) -> bool {
 fn is_session_preferred(name: &str, kind: SessionKind) -> bool {
     match kind {
         SessionKind::Code | SessionKind::Helper => {
-            matches!(name, "lsp" | "subagent_wait" | "session_search")
+            matches!(
+                name,
+                "lsp"
+                    | "subagent_wait"
+                    | "session_search"
+                    | "multi_edit"
+                    | "apply_patch"
+                    | "delete_file"
+                    | "rename_path"
+            )
         }
         SessionKind::Chat => {
             matches!(
@@ -416,11 +425,15 @@ mod tests {
         assert_eq!(res.parked.len(), 8);
     }
     #[test]
-    fn coding_ranker_does_not_prefer_unavailable_patch_tools() {
+    fn coding_ranker_prefers_the_file_change_tools_that_exist() {
         for kind in [SessionKind::Code, SessionKind::Helper] {
             let candidates = [
-                "apply_patch",
                 "patch",
+                "other",
+                "apply_patch",
+                "multi_edit",
+                "delete_file",
+                "rename_path",
                 "lsp",
                 "subagent_wait",
                 "session_search",
@@ -432,13 +445,28 @@ mod tests {
                 candidates,
                 &RankCtx {
                     session_kind: kind,
-                    cap: 3,
+                    cap: 7,
                     ..Default::default()
                 },
             );
             let kept: Vec<_> = res.kept.iter().filter_map(tool_name).collect();
-            assert_eq!(kept, ["lsp", "subagent_wait", "session_search"]);
-            assert_eq!(res.parked, ["apply_patch", "patch"]);
+            assert_eq!(
+                kept,
+                [
+                    "apply_patch",
+                    "multi_edit",
+                    "delete_file",
+                    "rename_path",
+                    "lsp",
+                    "subagent_wait",
+                    "session_search"
+                ]
+            );
+            assert_eq!(res.parked, ["patch", "other"]);
+        }
+        // Every name preferred for coding is a tool the app ships.
+        for name in ["apply_patch", "multi_edit", "delete_file", "rename_path"] {
+            assert!(super::super::native_schema(name).is_some(), "{name}");
         }
     }
 }

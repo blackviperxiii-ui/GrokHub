@@ -73,6 +73,16 @@ export interface HomeRoutes {
   onOpenChannels?: () => void;
   /** Opens a module's details sheet (PC Rig → Details). */
   onDetails?: (module: string) => void;
+  /** Says a click failed, over whichever page is open; the bell keeps nothing. */
+  onClickFailed?: (message: string) => void;
+}
+
+/** Marks a Pulse idea as taken. The idea's own text opens in Chat at once, so
+ * a failure shows as a toast there; a line on Home would be out of sight. */
+function takeIdea(id: string, go: HomeRoutes, say: (text: string) => void) {
+  void pulseAct(id, "accept").catch((err) =>
+    (go.onClickFailed ?? say)(`Pulse couldn't mark that idea as taken: ${errorText(err)}`),
+  );
 }
 
 function openLink(go: HomeRoutes, link: HomeDeepLink) {
@@ -112,9 +122,7 @@ export function runAction(
     case "ask":
       return go.onAskNow(a.ask);
     case "draftIdea":
-      void pulseAct(a.id, "accept").catch((err) =>
-        say(errorText(err, "Couldn't record that you took this idea.")),
-      );
+      takeIdea(a.id, go, say);
       return go.onAsk(a.text);
     case "openChat":
       return openLink(go, { tab: "chat", entityId: a.id, action: "open" });
@@ -534,7 +542,7 @@ function body(
                   return;
                 }
                 // Taking the idea is its accept, as in Pulse; the box still waits on Send.
-                void pulseAct(idea.id, "accept").catch(() => {});
+                takeIdea(idea.id, go, say);
                 go.onAsk(idea.action);
               }}
             >

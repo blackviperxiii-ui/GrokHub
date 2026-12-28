@@ -182,11 +182,20 @@ export function PageHead({ title, children }: { title: string; children?: ReactN
   );
 }
 
-/** The note under a page's buttons, in the error colour when it is one. */
-export function StatusLine({ note, className = "status" }: { note: Note; className?: string }) {
+/** The note under a page's buttons, in the error colour when it is one.
+ * `errorRole="alert"` has a screen reader say a failure at once. */
+export function StatusLine({
+  note,
+  className = "status",
+  errorRole = "status",
+}: {
+  note: Note;
+  className?: string;
+  errorRole?: "status" | "alert";
+}) {
   if (!note) return null;
   return (
-    <p className={`${className} ${note.error ? "status--error" : "status--ok"}`} role="status">
+    <p className={`${className} ${note.error ? "status--error" : "status--ok"}`} role={note.error ? errorRole : "status"}>
       {note.text}
     </p>
   );

@@ -4,6 +4,7 @@
 // the window is still alive. A beforeunload warn covers a browser refresh.
 import { useEffect, useRef, useState } from "react";
 import { currentWindow, inShell } from "../../transport";
+import { errorText } from "../../errorText";
 import { useModalFocus } from "../../ui";
 import {
   canSaveAllDirty,
@@ -158,7 +159,7 @@ export function CloseDirtyPrompt() {
       setAsking(false);
       await finishAfterClean();
     } catch (err) {
-      setSaveError(String(err));
+      setSaveError(errorText(err));
     } finally {
       savingRef.current = false;
       setSaving(false);

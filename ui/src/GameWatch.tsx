@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { getGameWatch, setGameWatch } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { Toggle } from "./Toggle";
+import { StatusLine, useNote } from "./ui";
 
 /** The cabin's words for Settings → Behavior → Game watcher. */
 export const GAME_WATCH_TITLE = "Game watcher (Counter-Strike 2, Dota 2)";
@@ -14,7 +15,7 @@ export const GAME_WATCH_HELP =
  */
 export function GameWatch({ compact = false }: { compact?: boolean }) {
   const [on, setOn] = useState<boolean | null>(null);
-  const [note, setNote] = useState<string | null>(null);
+  const { note, ok, fail, clear } = useNote();
   const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -23,14 +24,14 @@ export function GameWatch({ compact = false }: { compact?: boolean }) {
       (view) => {
         setLoadFailed(false);
         setOn(view.on);
-        setNote(view.note || null);
+        ok(view.note);
       },
       (err) => {
         setLoadFailed(true);
-        setNote(String(err));
+        fail(err);
       },
     );
-  }, []);
+  }, [ok, fail]);
 
   useEffect(() => {
     load();
@@ -38,7 +39,7 @@ export function GameWatch({ compact = false }: { compact?: boolean }) {
 
   function retry() {
     setLoadFailed(false);
-    setNote(null);
+    clear();
     load();
   }
 
@@ -47,9 +48,9 @@ export function GameWatch({ compact = false }: { compact?: boolean }) {
     try {
       const view = await setGameWatch(next);
       setOn(view.on);
-      setNote(view.note || null);
+      ok(view.note);
     } catch (err) {
-      setNote(String(err));
+      fail(err);
     } finally {
       setBusy(false);
     }
@@ -68,11 +69,7 @@ export function GameWatch({ compact = false }: { compact?: boolean }) {
             Try again
           </button>
         )}
-        {note && (
-          <p className="note" role="status">
-            {note}
-          </p>
-        )}
+        <StatusLine note={note} className="note" errorRole="alert" />
       </div>
     );
   }
@@ -91,11 +88,7 @@ export function GameWatch({ compact = false }: { compact?: boolean }) {
         </button>
       )}
       <p className="note">{GAME_WATCH_HELP}</p>
-      {note && (
-        <p className="note" role="status">
-          {note}
-        </p>
-      )}
+      <StatusLine note={note} className="note" errorRole="alert" />
     </div>
   );
 }

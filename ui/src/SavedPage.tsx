@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { pulseRestoreSaved, pulseSaved, pulseUnsave, type SavedFind } from "./api";
 import { fullDate, Snippet, SkeletonRows } from "./FeedCard";
+import { usePoll } from "./features/poll/usePoll";
 import { Menu, MenuItem } from "./Menu";
 import { ExternalLink, useDismiss } from "./ui";
 
@@ -119,14 +120,14 @@ export function SavedPage({
   useEffect(() => {
     live.current = true;
     const active = timers.current;
-    const clock = setInterval(() => setNow(Date.now()), 60_000);
     return () => {
       live.current = false;
       active.forEach(clearTimeout);
       active.clear();
-      clearInterval(clock);
     };
   }, []);
+
+  usePoll(() => setNow(Date.now()), { intervalMs: 60_000 });
 
   function dismissUndo(url: string) {
     clearTimeout(timers.current.get(url));

@@ -1100,3 +1100,48 @@ fn finalize_grounding(
         });
     }
 }
+
+/// Attaches a capped cabin note with newly introduced LSP diagnostics (<= 3 s)
+/// for files successfully written in the tool batch that just ran. Skips when
+/// the turn is read-only, chat-only, cancelled, halted, wrote no files, or no
+/// language server is available.
+pub(super) fn attach_post_edit_lsp_diagnostics(
+    input: &LoopIn<'_>,
+    history: &mut Vec<InputItem>,
+    step_ran: &[crate::post_check::Ran],
+    state: &mut super::TurnState,
+) {
+    if state.gate.readonly_session
+        || crate::code_guard::is_chat_only(input.conversation_id)
+        || input.cancel.is_cancelled()
+        || stop_for_halt(input)
+    {
+        return;
+    }
+    let mut edited: Vec<String> = Vec::new();
+    for ran in step_ran {
+        if !ran.ok {
+            continue;
+        }
+        let args = serde_json::from_str(&ran.args).unwrap_or_default();
+        for (path, leaves) in crate::tools::file_ops::changes(&ran.name, &args) {
+            // A deleted or moved file has nothing left to check there.
+            if leaves == crate::tools::file_ops::Leaves::File && !edited.contains(&path) {
+                edited.push(path);
+            }
+        }
+    }
+    if edited.is_empty() {
+        return;
+    }
+    let session = (!input.conversation_id.is_empty()).then_some(input.conversation_id);
+    if let Some(note) = crate::tools::lsp::post_edit_diagnostics(
+        input.workspace,
+        session,
+        &edited,
+        crate::tools::lsp::POST_EDIT_DIAGNOSTICS_BUDGET,
+        &mut state.lsp_diagnostics_seen,
+    ) {
+        history.push(cabin_note(&note));
+    }
+}

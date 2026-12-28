@@ -1,6 +1,7 @@
 .print-lab.page-shell {
   overflow-y: auto;
   scrollbar-gutter: stable;
+  padding-bottom: var(--space-24);
 }
 
 .print-lab-bar {
@@ -8,20 +9,21 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  margin: 12px 0 16px;
+  gap: var(--space-8);
+  margin: 0;
 }
 
 .print-lab-tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--space-8);
 }
 
 .print-lab-body {
   display: grid;
+  flex: 0 0 auto;
   grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
+  gap: var(--space-16);
   align-items: start;
 }
 
@@ -40,18 +42,19 @@
 .print-lab-chat {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--space-12);
   min-width: 0;
-  padding: 12px;
-  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
-  border-radius: 10px;
+  padding: var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
 }
 
 .print-lab-chat-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-8);
 }
 
 .print-lab-chat-head h2 {
@@ -62,7 +65,7 @@
 .print-lab-chat-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--space-8);
 }
 
 .print-lab-chat .work-chat-lines {
@@ -76,7 +79,7 @@
 .print-lab-toolbar {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: var(--space-8);
   align-items: end;
   margin-bottom: 12px;
 }
@@ -90,13 +93,14 @@
 .print-lab-fleet {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 640px), 1fr));
-  gap: 12px;
+  gap: var(--space-12);
 }
 
 .print-lab-card {
-  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
-  border-radius: 10px;
-  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  padding: var(--space-12);
 }
 
 .print-lab-thumb {
@@ -104,7 +108,7 @@
   width: 100%;
   height: auto;
   margin: 8px 0;
-  background: color-mix(in srgb, currentColor 8%, transparent);
+  background: var(--surface);
 }
 
 .print-lab-slots {
@@ -120,7 +124,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-8);
 }
 
 .print-lab-previews-head h3 {
@@ -130,7 +134,7 @@
 .print-lab-preview-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 12px;
+  gap: var(--space-12);
   margin: 8px 0 0;
   padding: 0;
   list-style: none;
@@ -140,12 +144,13 @@
   display: block;
   width: 100%;
   height: auto;
-  background: color-mix(in srgb, currentColor 8%, transparent);
+  background: var(--surface);
 }
 
 .print-lab-mesh-health {
-  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
-  border-radius: 10px;
-  padding: var(--space-3);
-  margin-bottom: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  padding: var(--space-12);
+  margin-bottom: var(--space-12);
 }

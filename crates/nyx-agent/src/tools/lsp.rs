@@ -3,7 +3,8 @@
 //! `diagnostics`, `definition`, `references`, and `hover` with capped output.
 //! The server starts in the folder with everything the folder configures.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,25 @@ pub const OUTPUT_BYTES: usize = 40_000;
 const MAX_LOCATIONS: usize = 200;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const WARMUP_WINDOW: Duration = Duration::from_secs(20);
+/// Maximum open documents per language server before evicting the LRU entry
+/// via `textDocument/didClose`.
+const MAX_OPEN_DOCS: usize = 32;
+/// Consecutive request timeouts before hard-killing and restarting a hung server.
+const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
+/// Cap on buffered JSON-RPC responses so late responses for timed-out requests
+/// never grow memory without bound.
+const MAX_PENDING_RESPONSES: usize = 64;
+/// Cap on cached `publishDiagnostics` entries per client.
+const MAX_CACHED_DIAGNOSTICS: usize = 128;
+/// Total wall-clock budget for post-edit LSP diagnostics after a write batch.
+pub(crate) const POST_EDIT_DIAGNOSTICS_BUDGET: Duration = Duration::from_secs(3);
+/// Maximum number of new diagnostic lines attached after a write batch.
+const POST_EDIT_MAX_DIAGNOSTICS: usize = 20;
+/// Maximum UTF-8 bytes for the post-edit LSP diagnostics note.
+const POST_EDIT_OUTPUT_BYTES: usize = 4_000;
+/// How long an empty `publishDiagnostics` settles during post-edit checks
+/// before treating the edited file as clean.
+const POST_EDIT_EMPTY_SETTLE: Duration = Duration::from_millis(600);
 /// How long an empty `publishDiagnostics` must stand, with no newer publish for
 /// the file, before a warm server's empty list counts as the answer: some
 /// servers publish a quick syntax pass before the type check
@@ -34,7 +54,7 @@ pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": NAME,
-        "description": "Read-only Language Server Protocol lookup for diagnostics, definition, references, and hover using an already-installed server (rust-analyzer, typescript-language-server, pyright-langserver). Falls back to grep/repo_map if no server is installed.",
+        "description": "Read-only Language Server Protocol lookup for diagnostics, definition, references, and hover using an already-installed server (rust-analyzer, typescript-language-server, pyright-langserver, gopls). Falls back to grep/repo_map if no server is installed.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -66,6 +86,7 @@ pub enum ServerKind {
     Rust,
     TypeScript,
     Python,
+    Go,
 }
 
 impl ServerKind {
@@ -75,6 +96,7 @@ impl ServerKind {
             "rs" => Some(Self::Rust),
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(Self::TypeScript),
             "py" | "pyi" => Some(Self::Python),
+            "go" => Some(Self::Go),
             _ => None,
         }
     }
@@ -84,13 +106,14 @@ impl ServerKind {
             Self::Rust => "rust-analyzer",
             Self::TypeScript => "typescript-language-server",
             Self::Python => "pyright-langserver",
+            Self::Go => "gopls",
         }
     }
 
     pub fn args(self) -> &'static [&'static str] {
         match self {
             Self::Rust => &[],
-            Self::TypeScript | Self::Python => &["--stdio"],
+            Self::TypeScript | Self::Python | Self::Go => &["--stdio"],
         }
     }
 
@@ -109,6 +132,7 @@ impl ServerKind {
                 _ => "typescript",
             },
             Self::Python => "python",
+            Self::Go => "go",
         }
     }
 }
@@ -125,7 +149,39 @@ struct PendingMap {
     responses: HashMap<i64, Value>,
     /// The latest `publishDiagnostics` per [`canonical_uri_key`], with when it came.
     diagnostics: HashMap<String, (Instant, Vec<Value>)>,
+    consecutive_timeouts: u32,
     closed: bool,
+}
+
+impl PendingMap {
+    fn insert_response(&mut self, id: i64, msg: Value) {
+        if !self.responses.contains_key(&id) {
+            while self.responses.len() >= MAX_PENDING_RESPONSES {
+                let Some(&oldest) = self.responses.keys().min() else {
+                    break;
+                };
+                self.responses.remove(&oldest);
+            }
+        }
+        self.responses.insert(id, msg);
+    }
+
+    fn insert_diagnostics(&mut self, key: String, at: Instant, diags: Vec<Value>) {
+        if !self.diagnostics.contains_key(&key) {
+            while self.diagnostics.len() >= MAX_CACHED_DIAGNOSTICS {
+                let Some(oldest) = self
+                    .diagnostics
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.diagnostics.remove(&oldest);
+            }
+        }
+        self.diagnostics.insert(key, (at, diags));
+    }
 }
 
 struct SharedState {
@@ -140,6 +196,7 @@ impl SharedState {
                 next_id: 1,
                 responses: HashMap::new(),
                 diagnostics: HashMap::new(),
+                consecutive_timeouts: 0,
                 closed: false,
             }),
             cv: Condvar::new(),
@@ -147,11 +204,41 @@ impl SharedState {
     }
 }
 
+struct OpenedDoc {
+    version: i32,
+    text: String,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct OpenedDocs {
+    tick: u64,
+    docs: HashMap<String, OpenedDoc>,
+}
+
+enum RequestError {
+    TimedOut { msg: String, hung: bool },
+    Closed(String),
+    Other(String),
+}
+
+impl RequestError {
+    fn into_message(self) -> String {
+        match self {
+            Self::TimedOut { msg, .. } | Self::Closed(msg) | Self::Other(msg) => msg,
+        }
+    }
+
+    fn needs_hard_restart(&self) -> bool {
+        matches!(self, Self::TimedOut { hung: true, .. } | Self::Closed(_))
+    }
+}
+
 struct LspClient {
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
     state: Arc<SharedState>,
-    opened: Mutex<HashMap<String, (i32, String)>>,
+    opened: Mutex<OpenedDocs>,
     started_at: Instant,
 }
 
@@ -169,6 +256,10 @@ fn missing_server_message(cmd: &str) -> String {
 /// Locate an executable binary on `PATH` without spawning a shell or installing anything.
 pub fn find_binary(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
+    find_binary_in_paths(name, &path_var)
+}
+
+fn find_binary_in_paths(name: &str, path_var: &OsStr) -> Option<PathBuf> {
     let candidates: Vec<String> = if cfg!(windows) {
         let lower = name.to_ascii_lowercase();
         if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
@@ -184,7 +275,7 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
     } else {
         vec![name.to_string()]
     };
-    for dir in std::env::split_paths(&path_var) {
+    for dir in std::env::split_paths(path_var) {
         for cand in &candidates {
             let full = dir.join(cand);
             if full.is_file() {
@@ -258,6 +349,7 @@ impl LspClient {
         args: &[&str],
         workspace: &Path,
         started_at: Instant,
+        init_timeout: Duration,
     ) -> Result<Arc<Self>, String> {
         let mut cmd = nyx_core::proc_util::command(bin);
         cmd.args(args)
@@ -295,7 +387,7 @@ impl LspClient {
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
             state: SharedState::new(),
-            opened: Mutex::new(HashMap::new()),
+            opened: Mutex::new(OpenedDocs::default()),
             started_at,
         });
 
@@ -342,9 +434,11 @@ impl LspClient {
                                     .unwrap_or_default();
                                 let mut inner =
                                     strong.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                                inner
-                                    .diagnostics
-                                    .insert(canonical_uri_key(uri), (Instant::now(), diags));
+                                inner.insert_diagnostics(
+                                    canonical_uri_key(uri),
+                                    Instant::now(),
+                                    diags,
+                                );
                                 strong.state.cv.notify_all();
                             }
                         }
@@ -353,7 +447,7 @@ impl LspClient {
                     if let Some(id) = msg.get("id").and_then(Value::as_i64) {
                         let mut inner =
                             strong.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        inner.responses.insert(id, msg);
+                        inner.insert_response(id, msg);
                         strong.state.cv.notify_all();
                     }
                 }
@@ -365,8 +459,27 @@ impl LspClient {
             })
             .map_err(|e| format!("failed to spawn LSP reader thread: {e}"))?;
 
-        client.initialize(workspace)?;
+        client.initialize(workspace, init_timeout)?;
         Ok(client)
+    }
+
+    /// True only when the protocol stream is open, consecutive timeouts are
+    /// below [`MAX_CONSECUTIVE_TIMEOUTS`], and `try_wait` confirms the child
+    /// process has not exited.
+    fn is_alive(&self) -> bool {
+        let open = self
+            .state
+            .inner
+            .lock()
+            .map(|s| !s.closed && s.consecutive_timeouts < MAX_CONSECUTIVE_TIMEOUTS)
+            .unwrap_or(false);
+        if !open {
+            return false;
+        }
+        let Ok(mut child) = self.child.lock() else {
+            return false;
+        };
+        matches!(child.try_wait(), Ok(None))
     }
 
     fn send_notification(&self, method: &str, params: Value) -> Result<(), String> {
@@ -380,21 +493,31 @@ impl LspClient {
             .stdin
             .lock()
             .map_err(|_| "lsp stdin mutex poisoned".to_string())?;
-        stdin
-            .write_all(&bytes)
-            .and_then(|()| stdin.flush())
-            .map_err(|e| format!("lsp write error: {e}"))
+        if let Err(e) = stdin.write_all(&bytes).and_then(|()| stdin.flush()) {
+            if let Ok(mut inner) = self.state.inner.lock() {
+                inner.closed = true;
+                self.state.cv.notify_all();
+            }
+            return Err(format!("lsp write error: {e}"));
+        }
+        Ok(())
     }
 
-    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+    fn request_checked(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        count_timeout: bool,
+    ) -> Result<Value, RequestError> {
         let id = {
             let mut inner = self
                 .state
                 .inner
                 .lock()
-                .map_err(|_| "lsp state mutex poisoned".to_string())?;
+                .map_err(|_| RequestError::Other("lsp state mutex poisoned".to_string()))?;
             if inner.closed {
-                return Err("language server exited".into());
+                return Err(RequestError::Closed("language server exited".into()));
             }
             let id = inner.next_id;
             inner.next_id += 1;
@@ -406,16 +529,19 @@ impl LspClient {
             "method": method,
             "params": params,
         });
-        let bytes = encode_lsp_message(&msg)?;
+        let bytes = encode_lsp_message(&msg).map_err(RequestError::Other)?;
         {
             let mut stdin = self
                 .stdin
                 .lock()
-                .map_err(|_| "lsp stdin mutex poisoned".to_string())?;
-            stdin
-                .write_all(&bytes)
-                .and_then(|()| stdin.flush())
-                .map_err(|e| format!("lsp write error: {e}"))?;
+                .map_err(|_| RequestError::Other("lsp stdin mutex poisoned".to_string()))?;
+            if let Err(e) = stdin.write_all(&bytes).and_then(|()| stdin.flush()) {
+                if let Ok(mut inner) = self.state.inner.lock() {
+                    inner.closed = true;
+                    self.state.cv.notify_all();
+                }
+                return Err(RequestError::Closed(format!("lsp write error: {e}")));
+            }
         }
 
         let deadline = Instant::now() + timeout;
@@ -423,39 +549,77 @@ impl LspClient {
             .state
             .inner
             .lock()
-            .map_err(|_| "lsp state mutex poisoned".to_string())?;
+            .map_err(|_| RequestError::Other("lsp state mutex poisoned".to_string()))?;
         loop {
             if let Some(resp) = inner.responses.remove(&id) {
+                inner.consecutive_timeouts = 0;
                 if let Some(err) = resp.get("error") {
                     let detail = err
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown LSP error");
-                    return Err(format!("LSP error ({method}): {detail}"));
+                    return Err(RequestError::Other(format!(
+                        "LSP error ({method}): {detail}"
+                    )));
                 }
                 return Ok(resp.get("result").cloned().unwrap_or(Value::Null));
             }
             if inner.closed {
-                return Err(format!("language server closed during `{method}`"));
+                return Err(RequestError::Closed(format!(
+                    "language server closed during `{method}`"
+                )));
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(format!("LSP request `{method}` timed out"));
+                let hung = if count_timeout {
+                    inner.consecutive_timeouts = inner.consecutive_timeouts.saturating_add(1);
+                    let tripped = inner.consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS;
+                    if tripped {
+                        inner.closed = true;
+                        self.state.cv.notify_all();
+                    }
+                    tripped
+                } else {
+                    false
+                };
+                return Err(RequestError::TimedOut {
+                    msg: format!("LSP request `{method}` timed out"),
+                    hung,
+                });
             }
             let wait = deadline - now;
             let (guard, timed) = self
                 .state
                 .cv
                 .wait_timeout(inner, wait)
-                .map_err(|_| "lsp condvar error".to_string())?;
+                .map_err(|_| RequestError::Other("lsp condvar error".to_string()))?;
             inner = guard;
             if timed.timed_out() && !inner.responses.contains_key(&id) {
-                return Err(format!("LSP request `{method}` timed out"));
+                let hung = if count_timeout {
+                    inner.consecutive_timeouts = inner.consecutive_timeouts.saturating_add(1);
+                    let tripped = inner.consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS;
+                    if tripped {
+                        inner.closed = true;
+                        self.state.cv.notify_all();
+                    }
+                    tripped
+                } else {
+                    false
+                };
+                return Err(RequestError::TimedOut {
+                    msg: format!("LSP request `{method}` timed out"),
+                    hung,
+                });
             }
         }
     }
 
-    fn initialize(&self, workspace: &Path) -> Result<(), String> {
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        self.request_checked(method, params, timeout, true)
+            .map_err(RequestError::into_message)
+    }
+
+    fn initialize(&self, workspace: &Path, timeout: Duration) -> Result<(), String> {
         let root_uri = path_to_uri(workspace);
         let name = workspace
             .file_name()
@@ -476,20 +640,29 @@ impl LspClient {
                 }
             }
         });
-        let _ = self.request("initialize", params, REQUEST_TIMEOUT)?;
+        let _ = self.request("initialize", params, timeout)?;
         self.send_notification("initialized", json!({}))
     }
 
-    fn sync_file(&self, uri: &str, language_id: &str, text: &str) -> Result<(), String> {
+    fn sync_file(
+        &self,
+        uri: &str,
+        language_id: &str,
+        text: &str,
+        send_save_on_open: bool,
+    ) -> Result<(), String> {
         let mut opened = self
             .opened
             .lock()
             .map_err(|_| "lsp opened mutex poisoned".to_string())?;
-        if let Some((ver, prev)) = opened.get_mut(uri) {
-            if prev != text {
-                *ver += 1;
-                *prev = text.to_string();
-                let next_ver = *ver;
+        opened.tick = opened.tick.saturating_add(1);
+        let tick = opened.tick;
+        if let Some(doc) = opened.docs.get_mut(uri) {
+            doc.last_used = tick;
+            if doc.text != text {
+                doc.version += 1;
+                doc.text = text.to_string();
+                let next_ver = doc.version;
                 drop(opened);
                 self.state
                     .inner
@@ -504,12 +677,53 @@ impl LspClient {
                         "contentChanges": [{ "text": text }]
                     }),
                 )?;
+                self.send_notification(
+                    "textDocument/didSave",
+                    json!({
+                        "textDocument": { "uri": uri },
+                        "text": text,
+                    }),
+                )?;
             }
             return Ok(());
         }
-        opened.insert(uri.to_string(), (1, text.to_string()));
+        opened.docs.insert(
+            uri.to_string(),
+            OpenedDoc {
+                version: 1,
+                text: text.to_string(),
+                last_used: tick,
+            },
+        );
+        let mut evicted: Vec<String> = Vec::new();
+        while opened.docs.len() > MAX_OPEN_DOCS {
+            let Some(lru_uri) = opened
+                .docs
+                .iter()
+                .filter(|(k, _)| k.as_str() != uri)
+                .min_by_key(|(_, doc)| doc.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            opened.docs.remove(&lru_uri);
+            evicted.push(lru_uri);
+        }
         drop(opened);
-        self.send_notification(
+
+        for old_uri in evicted {
+            if let Ok(mut inner) = self.state.inner.lock() {
+                inner.diagnostics.remove(&canonical_uri_key(&old_uri));
+            }
+            self.send_notification(
+                "textDocument/didClose",
+                json!({
+                    "textDocument": { "uri": old_uri }
+                }),
+            )?;
+        }
+
+        if let Err(e) = self.send_notification(
             "textDocument/didOpen",
             json!({
                 "textDocument": {
@@ -519,16 +733,39 @@ impl LspClient {
                     "text": text,
                 }
             }),
-        )
+        ) {
+            if let Ok(mut opened) = self.opened.lock() {
+                opened.docs.remove(uri);
+            }
+            return Err(e);
+        }
+        if send_save_on_open {
+            self.send_notification(
+                "textDocument/didSave",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "text": text,
+                }),
+            )?;
+        }
+        Ok(())
     }
 
-    fn shutdown(&self) {
-        let _ = self.request("shutdown", Value::Null, Duration::from_millis(500));
-        let _ = self.send_notification("exit", Value::Null);
+    fn hard_kill(&self) {
+        if let Ok(mut inner) = self.state.inner.lock() {
+            inner.closed = true;
+            self.state.cv.notify_all();
+        }
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    fn shutdown(&self) {
+        let _ = self.request_checked("shutdown", Value::Null, Duration::from_millis(500), false);
+        let _ = self.send_notification("exit", Value::Null);
+        self.hard_kill();
     }
 }
 
@@ -764,6 +1001,23 @@ fn format_hover(value: &Value) -> String {
     }
 }
 
+fn pool_key(session: Option<&str>, workspace: &Path, kind: ServerKind) -> PoolKey {
+    PoolKey {
+        session: session.unwrap_or("default").to_string(),
+        workspace: strip_verbatim(workspace),
+        kind,
+    }
+}
+
+fn evict_and_kill(key: &PoolKey, client: &Arc<LspClient>) {
+    if let Ok(mut map) = pool().lock() {
+        if map.get(key).is_some_and(|cur| Arc::ptr_eq(cur, client)) {
+            map.remove(key);
+        }
+    }
+    client.hard_kill();
+}
+
 fn get_or_spawn(
     session: Option<&str>,
     workspace: &Path,
@@ -771,31 +1025,32 @@ fn get_or_spawn(
     bin: &Path,
     extra_args: &[String],
 ) -> Result<Arc<LspClient>, String> {
-    let key = PoolKey {
-        session: session.unwrap_or("default").to_string(),
-        workspace: strip_verbatim(workspace),
-        kind,
-    };
+    get_or_spawn_with_timeout(session, workspace, kind, bin, extra_args, REQUEST_TIMEOUT)
+}
+
+fn get_or_spawn_with_timeout(
+    session: Option<&str>,
+    workspace: &Path,
+    kind: ServerKind,
+    bin: &Path,
+    extra_args: &[String],
+    init_timeout: Duration,
+) -> Result<Arc<LspClient>, String> {
+    let key = pool_key(session, workspace, kind);
     let replaced = {
         let mut map = pool().lock().map_err(|_| "lsp pool mutex".to_string())?;
         if let Some(client) = map.get(&key) {
-            let alive = client
-                .state
-                .inner
-                .lock()
-                .map(|s| !s.closed)
-                .unwrap_or(false);
-            if alive {
+            if client.is_alive() {
                 return Ok(Arc::clone(client));
             }
         }
         map.remove(&key)
     };
     if let Some(old) = replaced {
-        old.shutdown();
+        old.hard_kill();
     }
     let arg_refs: Vec<&str> = extra_args.iter().map(String::as_str).collect();
-    let client = LspClient::spawn(bin, &arg_refs, workspace, Instant::now())?;
+    let client = LspClient::spawn(bin, &arg_refs, workspace, Instant::now(), init_timeout)?;
     let displaced = {
         let mut map = pool().lock().map_err(|_| "lsp pool mutex".to_string())?;
         map.insert(key, Arc::clone(&client))
@@ -842,11 +1097,220 @@ pub fn shutdown_all() {
     }
 }
 
+#[cfg(test)]
+type BoxedResolver = Box<dyn Fn(ServerKind) -> Option<(PathBuf, Vec<String>)> + Send + 'static>;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_RESOLVER: std::cell::RefCell<Option<BoxedResolver>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_TIMEOUT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestResolverGuard(Option<BoxedResolver>);
+
+#[cfg(test)]
+impl TestResolverGuard {
+    pub(crate) fn set(
+        resolver: impl Fn(ServerKind) -> Option<(PathBuf, Vec<String>)> + Send + 'static,
+    ) -> Self {
+        let prev = TEST_RESOLVER.with(|slot| slot.borrow_mut().replace(Box::new(resolver)));
+        Self(prev)
+    }
+
+    pub(crate) fn none() -> Self {
+        Self::set(|_| None)
+    }
+
+    /// Disables PATH-based LSP discovery on this thread only when no test
+    /// resolver is already installed (keeps unrelated `run` tests fast and
+    /// deterministic on machines with `rust-analyzer` installed).
+    pub(crate) fn disable_unless_set() -> Option<Self> {
+        let already_set = TEST_RESOLVER.with(|slot| slot.borrow().is_some());
+        if already_set {
+            None
+        } else {
+            Some(Self::none())
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestResolverGuard {
+    fn drop(&mut self) {
+        TEST_RESOLVER.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestTimeoutGuard(Option<Duration>);
+
+#[cfg(test)]
+impl TestTimeoutGuard {
+    pub(crate) fn set(timeout: Duration) -> Self {
+        let prev = TEST_TIMEOUT.with(|slot| slot.replace(Some(timeout)));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTimeoutGuard {
+    fn drop(&mut self) {
+        TEST_TIMEOUT.with(|slot| slot.set(self.0));
+    }
+}
+
+fn effective_request_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(t) = TEST_TIMEOUT.with(|slot| slot.get()) {
+        return t;
+    }
+    REQUEST_TIMEOUT
+}
+
+fn resolve_default(kind: ServerKind) -> Option<(PathBuf, Vec<String>)> {
+    #[cfg(test)]
+    {
+        let overridden = TEST_RESOLVER.with(|slot| slot.borrow().as_ref().map(|f| f(kind)));
+        if let Some(res) = overridden {
+            return res;
+        }
+    }
+    find_binary(kind.command())
+        .map(|bin| (bin, kind.args().iter().map(|s| (*s).to_string()).collect()))
+}
+
 pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput {
-    run_with_resolver(workspace, session, args, &|kind| {
-        find_binary(kind.command())
-            .map(|bin| (bin, kind.args().iter().map(|s| (*s).to_string()).collect()))
-    })
+    run_with_resolver(workspace, session, args, &resolve_default)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_op(
+    client: &Arc<LspClient>,
+    workspace: &Path,
+    op: &str,
+    rel_path: &str,
+    uri: &str,
+    uri_key: &str,
+    args: &Value,
+) -> Result<String, RequestError> {
+    let req_timeout = effective_request_timeout();
+    match op {
+        "definition" | "references" => {
+            let (line, character) = parse_pos(args).map_err(RequestError::Other)?;
+            let method = if op == "definition" {
+                "textDocument/definition"
+            } else {
+                "textDocument/references"
+            };
+            let mut params = json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character }
+            });
+            if op == "references" {
+                params["context"] = json!({ "includeDeclaration": true });
+            }
+            let deadline = Instant::now() + WARMUP_WINDOW;
+            loop {
+                let res = match client.request_checked(method, params.clone(), req_timeout, true) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if e.needs_hard_restart() {
+                            return Err(e);
+                        }
+                        if Instant::now() < deadline && client.started_at.elapsed() < WARMUP_WINDOW
+                        {
+                            std::thread::sleep(Duration::from_millis(250));
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                };
+                let locs = format_locations(workspace, &res);
+                if !locs.is_empty()
+                    || client.started_at.elapsed() >= WARMUP_WINDOW
+                    || Instant::now() >= deadline
+                {
+                    return Ok(if locs.is_empty() {
+                        format!("No {op} found at {rel_path}:{}:{}", line + 1, character + 1)
+                    } else {
+                        locs.join("\n")
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        "hover" => {
+            let (line, character) = parse_pos(args).map_err(RequestError::Other)?;
+            let params = json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character }
+            });
+            let res = client.request_checked("textDocument/hover", params, req_timeout, true)?;
+            let h = format_hover(&res);
+            Ok(if h.is_empty() {
+                format!(
+                    "No hover information at {rel_path}:{}:{}",
+                    line + 1,
+                    character + 1
+                )
+            } else {
+                h
+            })
+        }
+        "diagnostics" => {
+            let pull_timeout = req_timeout.min(Duration::from_secs(5));
+            let pulled = match client.request_checked(
+                "textDocument/diagnostic",
+                json!({ "textDocument": { "uri": uri } }),
+                pull_timeout,
+                false,
+            ) {
+                Ok(v) => v.get("items").and_then(Value::as_array).cloned(),
+                Err(e) if e.needs_hard_restart() => return Err(e),
+                Err(_) => None,
+            };
+            let warm = client.started_at.elapsed() >= WARMUP_WINDOW;
+            // A warm server that answered the pull gets no wait for a push,
+            // only a look at one it already sent. A cold server can answer an
+            // empty pull before its workspace has loaded.
+            let wait = if warm && pulled.is_some() {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(12)
+            };
+            let mut items = pulled.unwrap_or_default();
+            if items.is_empty() {
+                let deadline = Instant::now() + wait;
+                loop {
+                    {
+                        let inner = client.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((published_at, published)) = inner.diagnostics.get(uri_key) {
+                            if !published.is_empty()
+                                || (warm && published_at.elapsed() >= EMPTY_PUBLISH_SETTLE)
+                            {
+                                items = published.clone();
+                                break;
+                            }
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            let lines = format_diagnostics(rel_path, &items);
+            Ok(if lines.is_empty() {
+                format!("No diagnostics for {rel_path}.")
+            } else {
+                lines.join("\n")
+            })
+        }
+        _ => unreachable!(),
+    }
 }
 
 pub(crate) fn run_with_resolver(
@@ -884,135 +1348,217 @@ pub(crate) fn run_with_resolver(
         Ok(t) => t,
         Err(e) => return ToolOutput::err(format!("failed to read `{rel_path}`: {e}")),
     };
-    let client = match get_or_spawn(session, workspace, kind, &bin, &extra_args) {
-        Ok(c) => c,
-        Err(e) => return ToolOutput::err(e),
-    };
     let uri = path_to_uri(&file_path);
     let uri_key = canonical_uri_key(&uri);
-    if let Err(e) = client.sync_file(&uri, kind.language_id(&file_path), &text) {
-        return ToolOutput::err(e);
+    let key = pool_key(session, workspace, kind);
+
+    for attempt in 0..2 {
+        let client = match get_or_spawn(session, workspace, kind, &bin, &extra_args) {
+            Ok(c) => c,
+            Err(e) => return ToolOutput::err(e),
+        };
+        if let Err(e) = client.sync_file(&uri, kind.language_id(&file_path), &text, false) {
+            evict_and_kill(&key, &client);
+            if attempt == 0 {
+                continue;
+            }
+            return ToolOutput::err(e);
+        }
+        match execute_op(&client, workspace, &op, &rel_path, &uri, &uri_key, args) {
+            Ok(raw_out) => return ToolOutput::ok(cap_output(&raw_out, OUTPUT_BYTES)),
+            Err(e) if e.needs_hard_restart() => {
+                evict_and_kill(&key, &client);
+                if attempt == 0 {
+                    continue;
+                }
+                return ToolOutput::err(e.into_message());
+            }
+            Err(e) => return ToolOutput::err(e.into_message()),
+        }
+    }
+    ToolOutput::err("LSP request failed after restart")
+}
+
+/// Collects capped, newly introduced LSP diagnostics for `rel_paths` edited in
+/// a write batch within `budget` (<= 3 s). Skips silently when no language
+/// server is configured or installed, or when no new diagnostics arrive before
+/// the deadline.
+pub(crate) fn post_edit_diagnostics(
+    workspace: &Path,
+    session: Option<&str>,
+    rel_paths: &[String],
+    budget: Duration,
+    seen: &mut HashMap<String, HashSet<String>>,
+) -> Option<String> {
+    post_edit_diagnostics_with_resolver(
+        workspace,
+        session,
+        rel_paths,
+        budget,
+        seen,
+        &resolve_default,
+    )
+}
+
+pub(crate) fn post_edit_diagnostics_with_resolver(
+    workspace: &Path,
+    session: Option<&str>,
+    rel_paths: &[String],
+    budget: Duration,
+    seen: &mut HashMap<String, HashSet<String>>,
+    resolver: &dyn Fn(ServerKind) -> Option<(PathBuf, Vec<String>)>,
+) -> Option<String> {
+    if rel_paths.is_empty() || budget.is_zero() {
+        return None;
+    }
+    let deadline = Instant::now() + budget;
+    let mut new_lines: Vec<String> = Vec::new();
+
+    for rel_path in rel_paths {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Ok(file_path) = reach(workspace, rel_path) else {
+            continue;
+        };
+        let Some(kind) = ServerKind::from_path(&file_path) else {
+            continue;
+        };
+        let Some((bin, extra_args)) = resolver(kind) else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(&file_path) else {
+            continue;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok(client) =
+            get_or_spawn_with_timeout(session, workspace, kind, &bin, &extra_args, remaining)
+        else {
+            continue;
+        };
+        let uri = path_to_uri(&file_path);
+        let uri_key = canonical_uri_key(&uri);
+        let key = pool_key(session, workspace, kind);
+
+        // Seed baseline from any pre-edit diagnostics already cached on the server.
+        if !seen.contains_key(&uri_key) {
+            if let Ok(inner) = client.state.inner.lock() {
+                if let Some((_, existing)) = inner.diagnostics.get(&uri_key) {
+                    let prev_set: HashSet<String> =
+                        format_diagnostics(rel_path, existing).into_iter().collect();
+                    seen.insert(uri_key.clone(), prev_set);
+                }
+            }
+        }
+
+        if client
+            .sync_file(&uri, kind.language_id(&file_path), &text, true)
+            .is_err()
+        {
+            evict_and_kill(&key, &client);
+            continue;
+        }
+
+        let rem_for_pull = deadline.saturating_duration_since(Instant::now());
+        if rem_for_pull.is_zero() {
+            break;
+        }
+        let pulled = match client.request_checked(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": uri } }),
+            rem_for_pull.min(Duration::from_secs(1)),
+            false,
+        ) {
+            Ok(v) => v.get("items").and_then(Value::as_array).cloned(),
+            Err(e) if e.needs_hard_restart() => {
+                evict_and_kill(&key, &client);
+                continue;
+            }
+            Err(_) => None,
+        };
+
+        let (got_fresh, items) = if let Some(items) = pulled {
+            if !items.is_empty() {
+                (true, items)
+            } else {
+                wait_for_post_edit_push(&client, &uri_key, deadline)
+                    .map(|p| (true, p))
+                    .unwrap_or((true, Vec::new()))
+            }
+        } else {
+            match wait_for_post_edit_push(&client, &uri_key, deadline) {
+                Some(p) => (true, p),
+                None => (false, Vec::new()),
+            }
+        };
+
+        if !got_fresh {
+            continue;
+        }
+
+        let current_lines = format_diagnostics(rel_path, &items);
+        let prev = seen.get(&uri_key);
+        for line in &current_lines {
+            if !prev.is_some_and(|p| p.contains(line)) {
+                new_lines.push(line.clone());
+            }
+        }
+        seen.insert(uri_key, current_lines.into_iter().collect());
     }
 
-    let raw_out = match op.as_str() {
-        "definition" | "references" => {
-            let (line, character) = match parse_pos(args) {
-                Ok(p) => p,
-                Err(e) => return ToolOutput::err(e),
-            };
-            let method = if op == "definition" {
-                "textDocument/definition"
-            } else {
-                "textDocument/references"
-            };
-            let mut params = json!({
-                "textDocument": { "uri": uri },
-                "position": { "line": line, "character": character }
-            });
-            if op == "references" {
-                params["context"] = json!({ "includeDeclaration": true });
-            }
-            let deadline = Instant::now() + WARMUP_WINDOW;
-            loop {
-                let res = match client.request(method, params.clone(), REQUEST_TIMEOUT) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if Instant::now() < deadline && client.started_at.elapsed() < WARMUP_WINDOW
-                        {
-                            std::thread::sleep(Duration::from_millis(250));
-                            continue;
-                        }
-                        return ToolOutput::err(e);
-                    }
-                };
-                let locs = format_locations(workspace, &res);
-                if !locs.is_empty()
-                    || client.started_at.elapsed() >= WARMUP_WINDOW
-                    || Instant::now() >= deadline
-                {
-                    break if locs.is_empty() {
-                        format!("No {op} found at {rel_path}:{}:{}", line + 1, character + 1)
-                    } else {
-                        locs.join("\n")
-                    };
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            }
-        }
-        "hover" => {
-            let (line, character) = match parse_pos(args) {
-                Ok(p) => p,
-                Err(e) => return ToolOutput::err(e),
-            };
-            let params = json!({
-                "textDocument": { "uri": uri },
-                "position": { "line": line, "character": character }
-            });
-            let res = match client.request("textDocument/hover", params, REQUEST_TIMEOUT) {
-                Ok(v) => v,
-                Err(e) => return ToolOutput::err(e),
-            };
-            let h = format_hover(&res);
-            if h.is_empty() {
-                format!(
-                    "No hover information at {rel_path}:{}:{}",
-                    line + 1,
-                    character + 1
-                )
-            } else {
-                h
-            }
-        }
-        "diagnostics" => {
-            let pulled = client
-                .request(
-                    "textDocument/diagnostic",
-                    json!({ "textDocument": { "uri": uri } }),
-                    Duration::from_secs(5),
-                )
-                .ok()
-                .and_then(|v| v.get("items").and_then(Value::as_array).cloned());
-            let warm = client.started_at.elapsed() >= WARMUP_WINDOW;
-            // A warm server that answered the pull gets no wait for a push,
-            // only a look at one it already sent. A cold server can answer an
-            // empty pull before its workspace has loaded.
-            let wait = if warm && pulled.is_some() {
-                Duration::ZERO
-            } else {
-                Duration::from_secs(12)
-            };
-            let mut items = pulled.unwrap_or_default();
-            if items.is_empty() {
-                let deadline = Instant::now() + wait;
-                loop {
-                    {
-                        let inner = client.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some((published_at, published)) = inner.diagnostics.get(&uri_key) {
-                            if !published.is_empty()
-                                || (warm && published_at.elapsed() >= EMPTY_PUBLISH_SETTLE)
-                            {
-                                items = published.clone();
-                                break;
-                            }
-                        }
-                    }
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-            let lines = format_diagnostics(&rel_path, &items);
-            if lines.is_empty() {
-                format!("No diagnostics for {rel_path}.")
-            } else {
-                lines.join("\n")
-            }
-        }
-        _ => unreachable!(),
-    };
+    if new_lines.is_empty() {
+        return None;
+    }
+    let total = new_lines.len();
+    let mut body: Vec<String> = new_lines
+        .into_iter()
+        .take(POST_EDIT_MAX_DIAGNOSTICS)
+        .collect();
+    if total > POST_EDIT_MAX_DIAGNOSTICS {
+        body.push(format!(
+            "... (+{} more diagnostics)",
+            total - POST_EDIT_MAX_DIAGNOSTICS
+        ));
+    }
+    let note = format!("LSP diagnostics after edit:\n{}", body.join("\n"));
+    Some(cap_output(&note, POST_EDIT_OUTPUT_BYTES))
+}
 
-    ToolOutput::ok(cap_output(&raw_out, OUTPUT_BYTES))
+fn wait_for_post_edit_push(
+    client: &LspClient,
+    uri_key: &str,
+    deadline: Instant,
+) -> Option<Vec<Value>> {
+    let Ok(mut inner) = client.state.inner.lock() else {
+        return None;
+    };
+    loop {
+        if let Some((published_at, published)) = inner.diagnostics.get(uri_key) {
+            if !published.is_empty() {
+                return Some(published.clone());
+            }
+            let settle_at = (*published_at + POST_EDIT_EMPTY_SETTLE).min(deadline);
+            let now = Instant::now();
+            if now >= settle_at {
+                return Some(Vec::new());
+            }
+            let (guard, _) = client.state.cv.wait_timeout(inner, settle_at - now).ok()?;
+            inner = guard;
+            continue;
+        }
+        if inner.closed {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let (guard, _) = client.state.cv.wait_timeout(inner, deadline - now).ok()?;
+        inner = guard;
+    }
 }
 
 #[cfg(test)]
@@ -1128,13 +1674,22 @@ from urllib.parse import quote, unquote, urlparse
 
 with open(sys.argv[1], "a") as started:
     started.write(f"{os.getpid()}\n")
+with open(sys.argv[1], "r") as started:
+    start_num = len(started.read().splitlines())
 
 def record(entry):
     with open(sys.argv[1] + ".launches", "a") as launches:
         launches.write(json.dumps(entry) + "\n")
+
+def record_notif(entry):
+    with open(sys.argv[1] + ".notifications", "a") as notifs:
+        notifs.write(json.dumps(entry) + "\n")
+
 syntax_pass = "syntax-pass" in sys.argv[2:]
 check_delay = 4.0 if "slow-check" in sys.argv[2:] else 0.3
 pull = "pull" in sys.argv[2:]
+hang_first = "hang-first" in sys.argv[2:] and start_num == 1
+flood_responses = "flood-responses" in sys.argv[2:]
 texts = {}
 out_lock = threading.Lock()
 
@@ -1166,13 +1721,27 @@ def publication(uri, diagnostics):
             "params": {"uri": server_uri(uri), "diagnostics": diagnostics}}
 
 def diagnostics_for(text):
-    if "not_an_int" not in text:
-        return []
-    return [{
-        "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 16}},
-        "severity": 1,
-        "message": "mismatched types: expected `i32`, found `&str`",
-    }]
+    out = []
+    if "not_an_int" in text:
+        out.append({
+            "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 16}},
+            "severity": 1,
+            "message": "mismatched types: expected `i32`, found `&str`",
+        })
+    if "second_error" in text:
+        out.append({
+            "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 12}},
+            "severity": 1,
+            "message": "cannot find value `missing` in this scope",
+        })
+    if "many_errors" in text:
+        for idx in range(30):
+            out.append({
+                "range": {"start": {"line": idx, "character": 0}, "end": {"line": idx, "character": 4}},
+                "severity": 1,
+                "message": f"synthetic error #{idx + 1}",
+            })
+    return out
 
 def publish(uri, text):
     texts[uri] = text
@@ -1208,15 +1777,34 @@ while True:
         send({"jsonrpc": "2.0", "id": "configuration", "method": "workspace/configuration",
               "params": {"items": [{"section": section} for section in sections]}})
     if method == "textDocument/didOpen":
+        record_notif({
+            "method": method,
+            "uri": params["textDocument"]["uri"],
+            "languageId": params["textDocument"].get("languageId"),
+        })
         publish(params["textDocument"]["uri"], params["textDocument"]["text"])
     elif method == "textDocument/didChange":
+        record_notif({"method": method, "uri": params["textDocument"]["uri"]})
         publish(params["textDocument"]["uri"], params["contentChanges"][-1]["text"])
+    elif method == "textDocument/didSave":
+        record_notif({
+            "method": method,
+            "uri": params["textDocument"]["uri"],
+            "text": params.get("text"),
+        })
+    elif method == "textDocument/didClose":
+        record_notif({"method": method, "uri": params["textDocument"]["uri"]})
     if "id" not in msg:
         continue
     reply = {"jsonrpc": "2.0", "id": msg["id"], "result": None}
     if method == "initialize":
         reply["result"] = {"capabilities": {"hoverProvider": True, "definitionProvider": True}}
     elif method == "textDocument/hover":
+        if hang_first:
+            continue
+        if flood_responses:
+            for fake_id in range(10000, 10100):
+                send({"jsonrpc": "2.0", "id": fake_id, "result": {"flood": fake_id}})
         reply["result"] = {"contents": "stub hover"}
     elif method == "textDocument/definition":
         reply["result"] = [{
@@ -1278,6 +1866,20 @@ while True:
             self.resolver_with(&[])
         }
 
+        pub(crate) fn owned_resolver(
+            &self,
+        ) -> impl Fn(ServerKind) -> Option<(PathBuf, Vec<String>)> + Send + 'static {
+            let python = self.python.clone();
+            let script = self.script.to_string_lossy().into_owned();
+            let started = self.started.to_string_lossy().into_owned();
+            move |_| {
+                Some((
+                    python.clone(),
+                    vec!["-u".to_string(), script.clone(), started.clone()],
+                ))
+            }
+        }
+
         fn resolver_with<'a>(
             &'a self,
             flags: &'a [&str],
@@ -1309,6 +1911,15 @@ while True:
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect()
         }
+
+        /// Document lifecycle notifications received by the stub server.
+        fn notifications(&self) -> Vec<Value> {
+            fs::read_to_string(self.started.with_extension("notifications"))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
     }
 
     impl Drop for StubServer {
@@ -1332,7 +1943,8 @@ while True:
         let (bin, args) = stub.resolver_with(flags)(ServerKind::Rust).unwrap();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let started_at = Instant::now().checked_sub(WARMUP_WINDOW).unwrap();
-        let client = LspClient::spawn(&bin, &args, &stub.workspace, started_at).unwrap();
+        let client =
+            LspClient::spawn(&bin, &args, &stub.workspace, started_at, REQUEST_TIMEOUT).unwrap();
         let key = PoolKey {
             session: session.to_string(),
             workspace: strip_verbatim(&stub.workspace),
@@ -1342,13 +1954,13 @@ while True:
     }
 
     fn server_of(session: &str) -> Arc<LspClient> {
-        pool()
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(key, _)| key.session == session)
-            .map(|(_, client)| Arc::clone(client))
-            .unwrap()
+        let found = {
+            let map = pool().lock().unwrap();
+            map.iter()
+                .find(|(key, _)| key.session == session)
+                .map(|(_, client)| Arc::clone(client))
+        };
+        found.unwrap_or_else(|| panic!("no LSP server in pool for session `{session}`"))
     }
 
     /// Any folder gets the full server: it runs in the folder, with the
@@ -1711,5 +2323,398 @@ while True:
 
         shutdown_session(&session);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_sends_did_save_after_change() {
+        let Some(stub) = StubServer::new("didsave", "ws") else {
+            return;
+        };
+        let session = format!("lsp-didsave-{}", std::process::id());
+        let hover = json!({ "operation": "hover", "path": "src/lib.rs", "line": 1 });
+        let out1 = run_with_resolver(&stub.workspace, Some(&session), &hover, &stub.resolver());
+        assert_eq!(out1.text, "stub hover");
+
+        let updated = "pub fn compute_magic() -> i32 { 42 }\n";
+        fs::write(stub.workspace.join("src/lib.rs"), updated).unwrap();
+        let out2 = run_with_resolver(&stub.workspace, Some(&session), &hover, &stub.resolver());
+        assert_eq!(out2.text, "stub hover");
+        shutdown_session(&session);
+
+        let notifs = stub.notifications();
+        let methods: Vec<&str> = notifs
+            .iter()
+            .filter_map(|n| n.get("method").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "textDocument/didOpen",
+                "textDocument/didChange",
+                "textDocument/didSave"
+            ],
+            "expected didSave right after didChange: {notifs:?}"
+        );
+        assert_eq!(notifs[2]["text"].as_str(), Some(updated));
+    }
+
+    #[test]
+    fn lru_evicts_and_sends_did_close_when_open_docs_exceed_32() {
+        let Some(stub) = StubServer::new("lru-close", "ws") else {
+            return;
+        };
+        for i in 0..33 {
+            fs::write(
+                stub.workspace.join(format!("src/f{i:02}.rs")),
+                format!("pub fn f{i}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        let session = format!("lsp-lru-{}", std::process::id());
+        for i in 0..32 {
+            let out = run_with_resolver(
+                &stub.workspace,
+                Some(&session),
+                &json!({ "operation": "hover", "path": format!("src/f{i:02}.rs"), "line": 1 }),
+                &stub.resolver(),
+            );
+            assert_eq!(out.text, "stub hover");
+        }
+        // Touch f00 so it becomes most recently used; f01 is now the LRU.
+        let touch = run_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &json!({ "operation": "hover", "path": "src/f00.rs", "line": 1 }),
+            &stub.resolver(),
+        );
+        assert_eq!(touch.text, "stub hover");
+
+        let closes_before = stub
+            .notifications()
+            .into_iter()
+            .filter(|n| n["method"] == "textDocument/didClose")
+            .count();
+        assert_eq!(closes_before, 0);
+
+        // Opening the 33rd file must evict f01 (the LRU), not f00.
+        let out33 = run_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &json!({ "operation": "hover", "path": "src/f32.rs", "line": 1 }),
+            &stub.resolver(),
+        );
+        assert_eq!(out33.text, "stub hover");
+        shutdown_session(&session);
+
+        let closed_uris: Vec<String> = stub
+            .notifications()
+            .into_iter()
+            .filter(|n| n["method"] == "textDocument/didClose")
+            .filter_map(|n| n["uri"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(closed_uris.len(), 1, "expected 1 didClose: {closed_uris:?}");
+        assert!(
+            closed_uris[0].ends_with("/src/f01.rs"),
+            "expected LRU f01.rs closed, got: {closed_uris:?}"
+        );
+    }
+
+    #[test]
+    fn get_or_spawn_uses_try_wait_to_replace_exited_process() {
+        let Some(stub) = StubServer::new("trywait", "ws") else {
+            return;
+        };
+        let session = format!("lsp-trywait-{}", std::process::id());
+        let hover = json!({ "operation": "hover", "path": "src/lib.rs", "line": 1 });
+        let out1 = run_with_resolver(&stub.workspace, Some(&session), &hover, &stub.resolver());
+        assert_eq!(out1.text, "stub hover");
+        assert_eq!(stub.starts(), 1);
+
+        // Kill the process and force `closed = false` to simulate try_wait
+        // detecting an exited child before stdout EOF flips `closed`.
+        let client = server_of(&session);
+        {
+            let mut child = client.child.lock().unwrap();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        client.state.inner.lock().unwrap().closed = false;
+
+        let out2 = run_with_resolver(&stub.workspace, Some(&session), &hover, &stub.resolver());
+        shutdown_session(&session);
+
+        assert!(
+            !out2.failed,
+            "expected respawn after exit, got: {}",
+            out2.text
+        );
+        assert_eq!(out2.text, "stub hover");
+        assert_eq!(stub.starts(), 2);
+    }
+
+    #[test]
+    fn responses_map_is_capped_on_flood() {
+        let Some(stub) = StubServer::new("flood", "ws") else {
+            return;
+        };
+        let session = format!("lsp-flood-{}", std::process::id());
+        let hover = json!({ "operation": "hover", "path": "src/lib.rs", "line": 1 });
+        let out = run_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &hover,
+            &stub.resolver_with(&["flood-responses"]),
+        );
+        assert_eq!(out.text, "stub hover");
+        let len = server_of(&session)
+            .state
+            .inner
+            .lock()
+            .unwrap()
+            .responses
+            .len();
+        shutdown_session(&session);
+        assert!(
+            len <= MAX_PENDING_RESPONSES,
+            "expected responses map capped at <= {MAX_PENDING_RESPONSES}, got {len}"
+        );
+    }
+
+    #[test]
+    fn pending_responses_evicts_oldest_when_capped() {
+        let mut pending = PendingMap {
+            next_id: 1,
+            responses: HashMap::new(),
+            diagnostics: HashMap::new(),
+            consecutive_timeouts: 0,
+            closed: false,
+        };
+        for id in 1..=200 {
+            pending.insert_response(id, json!({ "id": id }));
+        }
+        assert_eq!(pending.responses.len(), MAX_PENDING_RESPONSES);
+        let min_kept = 200 - (MAX_PENDING_RESPONSES as i64) + 1;
+        assert!(!pending.responses.contains_key(&1));
+        assert!(!pending.responses.contains_key(&(min_kept - 1)));
+        assert!(pending.responses.contains_key(&min_kept));
+        assert!(pending.responses.contains_key(&200));
+    }
+
+    #[test]
+    fn hung_server_hard_restarts_after_consecutive_timeouts() {
+        let Some(stub) = StubServer::new("hang-restart", "ws") else {
+            return;
+        };
+        let _timeout = TestTimeoutGuard::set(Duration::from_millis(150));
+        let session = format!("lsp-hang-{}", std::process::id());
+        let hover = json!({ "operation": "hover", "path": "src/lib.rs", "line": 1 });
+        let resolver = stub.resolver_with(&["hang-first"]);
+
+        // Timeouts 1 and 2 fail without restarting yet.
+        let r1 = run_with_resolver(&stub.workspace, Some(&session), &hover, &resolver);
+        assert!(r1.failed && r1.text.contains("timed out"), "r1={}", r1.text);
+        let first_server = server_of(&session);
+        assert_eq!(stub.starts(), 1);
+
+        let r2 = run_with_resolver(&stub.workspace, Some(&session), &hover, &resolver);
+        assert!(r2.failed && r2.text.contains("timed out"), "r2={}", r2.text);
+        assert_eq!(stub.starts(), 1);
+
+        // Timeout 3 reaches MAX_CONSECUTIVE_TIMEOUTS: hard-kills the hung server,
+        // spawns a fresh one, and succeeds on the retry.
+        let r3 = run_with_resolver(&stub.workspace, Some(&session), &hover, &resolver);
+        assert!(!r3.failed, "expected restart recovery, got: {}", r3.text);
+        assert_eq!(r3.text, "stub hover");
+        assert_eq!(stub.starts(), 2);
+        assert!(
+            first_server
+                .child
+                .lock()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_some(),
+            "hung server process must be hard-killed"
+        );
+
+        // Subsequent request reuses the healthy restarted server.
+        let r4 = run_with_resolver(&stub.workspace, Some(&session), &hover, &resolver);
+        shutdown_session(&session);
+        assert_eq!(r4.text, "stub hover");
+        assert_eq!(stub.starts(), 2);
+    }
+
+    #[test]
+    fn go_files_map_to_gopls_stdio_and_discover_from_path() {
+        let go_path = Path::new("cmd/server/main.go");
+        assert_eq!(ServerKind::from_path(go_path), Some(ServerKind::Go));
+        assert_eq!(ServerKind::Go.command(), "gopls");
+        assert_eq!(ServerKind::Go.args(), &["--stdio"]);
+        assert_eq!(ServerKind::Go.language_id(go_path), "go");
+
+        // Verify PATH discovery finds `gopls` without spawning a shell.
+        let bin_dir = std::env::temp_dir().join(format!(
+            "grokhub-gopls-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_name = if cfg!(windows) { "gopls.exe" } else { "gopls" };
+        let fake_gopls = bin_dir.join(fake_name);
+        fs::write(&fake_gopls, "").unwrap();
+        let found = find_binary_in_paths("gopls", bin_dir.as_os_str());
+        assert_eq!(found.as_deref(), Some(fake_gopls.as_path()));
+        let _ = fs::remove_dir_all(&bin_dir);
+
+        // Verify a `.go` file routes to ServerKind::Go and opens with languageId "go".
+        let Some(stub) = StubServer::new("gopls", "ws") else {
+            return;
+        };
+        fs::write(
+            stub.workspace.join("main.go"),
+            "package main\nfunc main() {}\n",
+        )
+        .unwrap();
+        let session = format!("lsp-gopls-{}", std::process::id());
+        let seen_kind = Mutex::new(None);
+        let out = run_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &json!({ "operation": "hover", "path": "main.go", "line": 1 }),
+            &|kind| {
+                *seen_kind.lock().unwrap() = Some(kind);
+                stub.resolver()(kind)
+            },
+        );
+        shutdown_session(&session);
+        assert_eq!(out.text, "stub hover");
+        assert_eq!(*seen_kind.lock().unwrap(), Some(ServerKind::Go));
+        let open_notif = stub
+            .notifications()
+            .into_iter()
+            .find(|n| n["method"] == "textDocument/didOpen")
+            .expect("didOpen recorded");
+        assert_eq!(open_notif["languageId"], "go");
+    }
+
+    #[test]
+    fn post_edit_diagnostics_attaches_capped_new_diagnostics_within_budget_and_skips_without_server(
+    ) {
+        let Some(stub) = StubServer::new("post-edit", "ws") else {
+            return;
+        };
+        let session = format!("lsp-post-edit-{}", std::process::id());
+        let mut seen = HashMap::new();
+
+        // 1. No server installed -> skips immediately with None.
+        fs::write(stub.workspace.join("src/lib.rs"), BROKEN_LIB).unwrap();
+        let skipped = post_edit_diagnostics_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &["src/lib.rs".to_string()],
+            POST_EDIT_DIAGNOSTICS_BUDGET,
+            &mut seen,
+            &|_| None,
+        );
+        assert!(skipped.is_none());
+
+        // 2. First broken edit -> attaches the new diagnostic and sends didSave.
+        let note1 = post_edit_diagnostics_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &["src/lib.rs".to_string()],
+            POST_EDIT_DIAGNOSTICS_BUDGET,
+            &mut seen,
+            &stub.resolver(),
+        )
+        .expect("expected post-edit diagnostics note");
+        assert!(
+            note1.starts_with("LSP diagnostics after edit:\n"),
+            "{note1}"
+        );
+        assert!(note1.contains(BROKEN_LIB_ERROR), "{note1}");
+
+        // 3. Re-edit keeping the exact same diagnostic -> no new diagnostics.
+        fs::write(
+            stub.workspace.join("src/lib.rs"),
+            format!("{BROKEN_LIB}// comment\n"),
+        )
+        .unwrap();
+        let note2 = post_edit_diagnostics_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &["src/lib.rs".to_string()],
+            POST_EDIT_DIAGNOSTICS_BUDGET,
+            &mut seen,
+            &stub.resolver(),
+        );
+        assert!(note2.is_none(), "expected no duplicate note: {note2:?}");
+
+        // 4. Edit introducing a second error -> only the newly added error appears.
+        fs::write(
+            stub.workspace.join("src/lib.rs"),
+            format!("{BROKEN_LIB}// second_error\n"),
+        )
+        .unwrap();
+        let note3 = post_edit_diagnostics_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &["src/lib.rs".to_string()],
+            POST_EDIT_DIAGNOSTICS_BUDGET,
+            &mut seen,
+            &stub.resolver(),
+        )
+        .expect("expected note for second error");
+        assert!(
+            note3.contains("cannot find value `missing`"),
+            "missing second error: {note3}"
+        );
+        assert!(
+            !note3.contains("mismatched types"),
+            "already-seen error must not repeat: {note3}"
+        );
+
+        // 5. Many errors -> capped at POST_EDIT_MAX_DIAGNOSTICS with overflow line.
+        fs::write(stub.workspace.join("src/lib.rs"), "// many_errors\n").unwrap();
+        let note4 = post_edit_diagnostics_with_resolver(
+            &stub.workspace,
+            Some(&session),
+            &["src/lib.rs".to_string()],
+            POST_EDIT_DIAGNOSTICS_BUDGET,
+            &mut seen,
+            &stub.resolver(),
+        )
+        .expect("expected capped note");
+        assert!(note4.len() <= POST_EDIT_OUTPUT_BYTES, "len={}", note4.len());
+        assert!(
+            note4.contains("... (+10 more diagnostics)"),
+            "expected cap summary: {note4}"
+        );
+
+        shutdown_session(&session);
+
+        // 6. Slow server past the budget returns within budget without hanging.
+        let slow_session = format!("lsp-post-edit-slow-{}", std::process::id());
+        let mut slow_seen = HashMap::new();
+        fs::write(stub.workspace.join("src/lib.rs"), BROKEN_LIB).unwrap();
+        let started = Instant::now();
+        let slow_note = post_edit_diagnostics_with_resolver(
+            &stub.workspace,
+            Some(&slow_session),
+            &["src/lib.rs".to_string()],
+            Duration::from_millis(800),
+            &mut slow_seen,
+            &stub.resolver_with(&["slow-check"]),
+        );
+        let elapsed = started.elapsed();
+        shutdown_session(&slow_session);
+        assert!(slow_note.is_none());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "post-edit check exceeded budget: {elapsed:?}"
+        );
     }
 }

@@ -13,12 +13,14 @@ export type StartPollOptions = {
  * Runs `tick` every `intervalMs` while the document is visible. Clears the
  * timer when hidden or minimized to the tray. On becoming visible again,
  * flushes one tick immediately, then waits a full interval for the next.
- * The first start does not flush: the first tick is after `intervalMs`.
+ * The first start does not flush: the first tick is after `intervalMs`, or
+ * on becoming visible when it started hidden.
  * Returns a stop function that clears the timer and drops the listener.
  */
 export function startPoll(tick: () => void, { intervalMs }: StartPollOptions): () => void {
   let timer: number | undefined;
-  let pausedByHide = false;
+  let pausedByHide = !documentIsVisible();
+  let stopped = false;
 
   function clear() {
     if (timer !== undefined) {
@@ -29,7 +31,8 @@ export function startPoll(tick: () => void, { intervalMs }: StartPollOptions): (
 
   function arm() {
     clear();
-    if (!documentIsVisible()) return;
+    // The tick before this may have stopped the poll.
+    if (stopped || !documentIsVisible()) return;
     timer = window.setInterval(() => {
       if (!documentIsVisible()) {
         pausedByHide = true;
@@ -56,6 +59,7 @@ export function startPoll(tick: () => void, { intervalMs }: StartPollOptions): (
   arm();
   document.addEventListener("visibilitychange", onVisibility);
   return () => {
+    stopped = true;
     document.removeEventListener("visibilitychange", onVisibility);
     clear();
   };
