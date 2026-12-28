@@ -460,6 +460,7 @@ mod tests {
 
     #[test]
     fn a_pin_is_typed_with_a_span_that_keeps_only_its_length() {
+        let _ask = asked("Type the PIN credentials");
         let dir = crate::test_root("desk-pin-rail");
         let _ = std::fs::create_dir_all(&dir);
         let pin = line("type", json!({ "text": "4821", "label": "PIN" }));
@@ -696,6 +697,16 @@ mod tests {
         .unwrap();
     }
 
+    /// A turn whose message from the person is `text`. A hard step no backup
+    /// covers runs only when that message asks for it.
+    fn asked(text: &str) -> hx::provenance::TraceScope {
+        let history = [nyx_agent::InputItem::Message {
+            role: "user".into(),
+            content: vec![nyx_agent::ContentPart::InputText(text.into())],
+        }];
+        hx::provenance::begin(&history, &[], &std::env::temp_dir(), 0)
+    }
+
     fn spans(dir: &Path) -> Vec<hx::Span> {
         hx::read_spans(dir, "chat-1").unwrap()
     }
@@ -865,6 +876,7 @@ mod tests {
 
     #[test]
     fn typing_keeps_only_the_length_even_in_a_pin_field() {
+        let _ask = asked("Type the PIN credentials");
         let dir = crate::test_root("desk-type");
         turn(&dir, "full");
         let mut s = desk();
@@ -986,6 +998,7 @@ mod tests {
 
     #[test]
     fn delete_key_is_pressed_on_a_file_manager_too() {
+        let _ask = asked("Delete the selected files");
         let dir = crate::test_root("desk-delete-key");
         turn(&dir, "full");
         let mut s = desk();
@@ -1037,6 +1050,7 @@ mod tests {
 
     #[test]
     fn a_ref_click_on_send_is_classed_from_the_snapshot_label() {
+        let _ask = asked("Send the message");
         let dir = crate::test_root("desk-ref-send");
         turn(&dir, "full");
         let mut s = shop();
@@ -1076,6 +1090,7 @@ mod tests {
 
     #[test]
     fn a_drag_that_lets_go_on_send_runs_like_a_click() {
+        let _ask = asked("Send the message");
         let dir = crate::test_root("desk-drag-send");
         turn(&dir, "full");
         let mut s = shop();
@@ -1096,6 +1111,7 @@ mod tests {
 
     #[test]
     fn hermes_clicks_are_read_by_the_control_under_the_point_and_every_one_clicks() {
+        let _ask = asked("Pay for the order. Send the message. Reset all settings. Upload the screenshot.");
         let dir = crate::test_root("desk-hermes");
         turn(&dir, "full");
         let mut s = shop();
@@ -1170,8 +1186,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// No backup covers these, and asking for one does not allow another.
+    #[test]
+    fn hard_steps_the_person_did_not_ask_for_never_reach_the_desktop() {
+        let dir = crate::test_root("desk-not-asked");
+        turn(&dir, "full");
+        let mut s = shop();
+        let _ask = asked("Send the message");
+        let pin = rpc("type", json!({ "text": "4821", "label": "PIN" }));
+        for step in [at(5, 5), at(65, 5), pin] {
+            let out = handle_desk_line(&mut s, &step, ON, &dir, &mut || false);
+            let text = reply_text(&out);
+            assert!(text.contains("the user has not asked for it"), "{text}");
+        }
+        assert_eq!(s.backend_mut().clicks, 0, "Pay and Reset not clicked");
+        assert_eq!(s.backend_mut().typed, Vec::<String>::new());
+        let got: Vec<_> = spans(&dir)
+            .iter()
+            .map(|s| (s.decision.clone(), s.approval_class.clone()))
+            .collect();
+        let deny = |class: &str| ("deny".to_string(), class.to_string());
+        assert_eq!(
+            got,
+            vec![deny("money"), deny("irreversible_os"), deny("credentials")]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn an_unnamed_control_on_a_checkout_page_clicks() {
+        let _ask = asked("Pay for the order");
         let dir = crate::test_root("desk-unnamed-checkout");
         turn(&dir, "full");
         let mut s = shop();
@@ -1185,6 +1229,7 @@ mod tests {
 
     #[test]
     fn enter_in_a_chat_app_sends_like_a_plain_key() {
+        let _ask = asked("Send the message");
         let dir = crate::test_root("desk-enter-send");
         turn(&dir, "full");
         let mut s = desk();
