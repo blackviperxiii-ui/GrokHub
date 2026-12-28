@@ -984,7 +984,14 @@ fn load_flags_follow_the_os_the_backend_and_the_room_in_ram() {
             ..machine(gpus, ram, Some(free), cpu())
         };
         let state = GovState::Normal;
-        load_flags(&autoconfig(&p, meta, backend, state, &Overrides::default(), None))
+        load_flags(&autoconfig(
+            &p,
+            meta,
+            backend,
+            state,
+            &Overrides::default(),
+            None,
+        ))
     };
     let (small, big) = (dense_4b(), moe_26b());
     let desk = (65_536, 50_000);
@@ -992,20 +999,41 @@ fn load_flags_follow_the_os_the_backend_and_the_room_in_ram() {
     let amd = || card(GpuVendor::Amd);
     let arc = || card(GpuVendor::Intel);
     // Wholly on the GPU.
-    assert_eq!(flags("windows", nv(), Backend::Cuda, &small, desk), "--load-mode none");
-    assert_eq!(flags("windows", arc(), Backend::Vulkan, &small, desk), "--load-mode none");
+    assert_eq!(
+        flags("windows", nv(), Backend::Cuda, &small, desk),
+        "--load-mode none"
+    );
+    assert_eq!(
+        flags("windows", arc(), Backend::Vulkan, &small, desk),
+        "--load-mode none"
+    );
     assert_eq!(flags("linux", nv(), Backend::Cuda, &small, desk), "");
     assert_eq!(flags("linux", arc(), Backend::Sycl, &small, desk), "");
     assert_eq!(flags("linux", amd(), Backend::Vulkan, &small, desk), "");
-    assert_eq!(flags("linux", amd(), Backend::Rocm, &small, desk), "--load-mode none");
+    assert_eq!(
+        flags("linux", amd(), Backend::Rocm, &small, desk),
+        "--load-mode none"
+    );
     // Experts in RAM, with room to lock them and without.
     for os in ["windows", "linux"] {
         let locked = "--load-mode mmap+mlock";
         assert_eq!(flags(os, nv(), Backend::Cuda, &big, desk), locked, "{os}");
-        assert_eq!(flags(os, nv(), Backend::Cuda, &big, (16_384, 12_000)), "", "{os}");
+        assert_eq!(
+            flags(os, nv(), Backend::Cuda, &big, (16_384, 12_000)),
+            "",
+            "{os}"
+        );
         // The CPU alone, down to a laptop the model doesn't fit.
-        assert_eq!(flags(os, vec![], Backend::Cpu, &small, desk), locked, "{os}");
-        assert_eq!(flags(os, vec![], Backend::Cpu, &small, (8_192, 6_000)), "", "{os}");
+        assert_eq!(
+            flags(os, vec![], Backend::Cpu, &small, desk),
+            locked,
+            "{os}"
+        );
+        assert_eq!(
+            flags(os, vec![], Backend::Cpu, &small, (8_192, 6_000)),
+            "",
+            "{os}"
+        );
         let paged = flags(os, vec![], Backend::Cpu, &small, (8_192, 2_000));
         assert_eq!(paged, "--load-mode mmap", "{os}");
     }
@@ -1016,8 +1044,20 @@ fn load_flags_follow_the_os_the_backend_and_the_room_in_ram() {
             ..gpu(GpuVendor::Apple, "Apple GPU", ram * 7 / 10, None)
         }]
     };
-    assert_eq!(flags("macos", mac(65_536), Backend::Metal, &small, desk), "--load-mode mmap+mlock");
-    assert_eq!(flags("macos", mac(16_384), Backend::Metal, &small, (16_384, 9_000)), "");
+    assert_eq!(
+        flags("macos", mac(65_536), Backend::Metal, &small, desk),
+        "--load-mode mmap+mlock"
+    );
+    assert_eq!(
+        flags(
+            "macos",
+            mac(16_384),
+            Backend::Metal,
+            &small,
+            (16_384, 9_000)
+        ),
+        ""
+    );
 }
 
 #[test]
