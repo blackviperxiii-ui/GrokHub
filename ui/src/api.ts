@@ -3127,7 +3127,7 @@ export type TileState =
 export type TileAction =
   | { kind: "ask"; ask: string }
   | { kind: "openChat"; id: string }
-  | { kind: "nav"; page: string }
+  | { kind: "nav"; page: string; entityId?: string; anchorId?: string }
   | { kind: "settings"; section: string }
   | { kind: "runPlaybook"; id: string }
   | { kind: "review"; id: string }

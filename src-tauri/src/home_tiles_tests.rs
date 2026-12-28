@@ -498,7 +498,8 @@ fn todays_pick_sends_a_skill_idea_to_pulse_instead_of_a_chat() {
     let skill = daily_drop_view(&page(true));
     assert_eq!(skill.buttons.len(), 1);
     assert_eq!(skill.buttons[0].label, "Open Pulse");
-    assert_eq!(skill.buttons[0].action, TileAction::nav("pulse"));
+    assert_eq!(skill.buttons[0].action, TileAction::nav_to("pulse", "i1"));
+    assert_eq!(skill.tap, Some(TileAction::nav_to("pulse", "i1")));
     let plain = daily_drop_view(&page(false));
     assert_eq!(plain.buttons[0].label, "Let's do it");
     assert_eq!(
