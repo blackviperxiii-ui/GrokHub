@@ -979,3 +979,281 @@ pub fn upload(target: &Target, name: &str, bytes: &[u8]) -> Result<(), ControlEr
         )),
     }
 }
+
+/// A checked edit waiting for the user's approval. Preparing it writes nothing.
+#[derive(Debug)]
+pub struct MaterialDraft {
+    target: Target,
+    seen: Snapshot,
+    at: SlotRef,
+    before: Slot,
+    edit: super::MaterialEdit,
+    shown: Instant,
+}
+
+impl MaterialDraft {
+    pub fn prepare(
+        target: Target,
+        at: SlotRef,
+        edit: super::MaterialEdit,
+    ) -> Result<Self, ControlError> {
+        let edit = edit.validated().map_err(ControlError::refused)?;
+        if matches!(target.link, Link::Usb { .. }) {
+            return Err(ControlError::refused(
+                "CFS spools are edited over the printer's network connection",
+            ));
+        }
+        let seen = snapshot(&target).map_err(ControlError::not_sent)?;
+        if !seen.fingerprint.creality_ws {
+            return Err(ControlError::refused(
+                "this printer has no Creality connection for the CFS",
+            ));
+        }
+        material_ready(&seen)?;
+        let cfs = seen
+            .cfs
+            .as_ref()
+            .ok_or_else(|| ControlError::refused("the printer didn't report a CFS"))?;
+        let before = super::cfs::editable_slot(cfs, at)
+            .map_err(ControlError::refused)?
+            .clone();
+        material_temps(&edit, seen.telemetry.limits)?;
+        Ok(Self {
+            target,
+            seen,
+            at,
+            before,
+            edit,
+            shown: Instant::now(),
+        })
+    }
+
+    pub fn before(&self) -> &Slot {
+        &self.before
+    }
+
+    pub fn edit(&self) -> &super::MaterialEdit {
+        &self.edit
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    pub fn expired(&self) -> bool {
+        self.shown.elapsed() > TAP_TTL
+    }
+
+    /// One tap on the card that showed this draft makes one permit.
+    pub fn approve(self) -> Result<MaterialPermit, ControlError> {
+        let tap = UserTap::on_card(self.shown);
+        tap.check()?;
+        Ok(MaterialPermit { draft: self, tap })
+    }
+}
+
+/// Leave to write one CFS spool once.
+#[derive(Debug)]
+pub struct MaterialPermit {
+    draft: MaterialDraft,
+    tap: UserTap,
+}
+
+fn rfid_read_fault(message: Option<&str>) -> bool {
+    message.is_some_and(|m| {
+        let upper = m.to_ascii_uppercase();
+        upper.contains("2843") || upper.contains("2860")
+    })
+}
+
+fn material_ready(now: &Snapshot) -> Result<(), ControlError> {
+    let t = &now.telemetry;
+    if t.state.ready() {
+        return Ok(());
+    }
+    // An RFID read error is one reason to enter a spool by hand. The write
+    // checks the raw printer state again on its own connection.
+    if t.state == JobState::Error && rfid_read_fault(t.message.as_deref()) {
+        return Ok(());
+    }
+    Err(ControlError::refused(format!(
+        "the printer is {}. Edit CFS spools when it is idle",
+        t.state.label()
+    )))
+}
+
+fn material_temps(edit: &super::MaterialEdit, limits: Limits) -> Result<(), ControlError> {
+    let max = cap(limits.nozzle, HOTTEST.0);
+    if edit.max_temp > f64::from(max) {
+        return Err(ControlError::refused(format!(
+            "the nozzle takes up to {max:.0} °C"
+        )));
+    }
+    Ok(())
+}
+
+fn material_session_ready(ws: &stock::Session) -> Result<(), ControlError> {
+    let n = |key: &str| ws.field(key).and_then(super::telemetry::num);
+    let t = ws.telemetry();
+    if !t.state.ready() {
+        let fault = ws.fault();
+        let idle_with_read_error = t.state == JobState::Error
+            && rfid_read_fault(fault.as_deref())
+            && matches!(n("state"), Some(0.0 | 2.0 | 4.0));
+        if !idle_with_read_error {
+            return Err(ControlError::refused(format!(
+                "the printer is {}. Edit CFS spools when it is idle",
+                t.state.label()
+            )));
+        }
+    }
+    if ws.field("deviceState").is_some() && n("deviceState") != Some(0.0) {
+        return Err(ControlError::refused(
+            "the printer is busy. Edit CFS spools when it is idle",
+        ));
+    }
+    if ws.field("feedState").is_some() && !matches!(n("feedState"), Some(0.0 | 3.0 | 14.0)) {
+        return Err(ControlError::refused(
+            "filament is moving. Edit the spool when it stops",
+        ));
+    }
+    Ok(())
+}
+
+/// Write one approved non-RFID spool over `:9999`, once.
+pub fn modify_material(permit: MaterialPermit, confirm: Duration) -> Result<Sent, ControlError> {
+    let MaterialPermit { draft, tap } = permit;
+    let MaterialDraft {
+        target,
+        seen,
+        at,
+        before,
+        edit,
+        ..
+    } = draft;
+    tap.check()?;
+    let now = recheck(&target, &seen.fingerprint)?;
+    same_job(&seen.telemetry, &now.telemetry)?;
+    material_ready(&now)?;
+    let Link::Lan { ip, ports } = &target.link else {
+        return Err(ControlError::refused("the printer is not on the network"));
+    };
+    let mut ws = stock::Session::open(*ip, ports.stock).map_err(ControlError::not_sent)?;
+    let cfs = ws
+        .cfs()
+        .ok_or_else(|| ControlError::not_sent("the printer didn't report its CFS"))?;
+    same_job(&seen.telemetry, &ws.telemetry())?;
+    material_session_ready(&ws)?;
+    let current = super::cfs::editable_slot(&cfs, at).map_err(ControlError::refused)?;
+    if !super::cfs::same_spool(&before, current) {
+        return Err(ControlError::refused(
+            "the spool changed since the card was up. Check it and edit it again",
+        ));
+    }
+    material_temps(&edit, ws.telemetry().limits)?;
+
+    let n = |v: &Value, key: &str| v.get(key).and_then(super::telemetry::num);
+    let unit = ws
+        .field("boxsInfo")
+        .and_then(|b| b.get("materialBoxs"))
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.iter().find(|b| n(b, "id") == Some(at.box_id as f64)))
+        .ok_or_else(|| ControlError::not_sent("the printer didn't report that CFS unit"))?;
+    let raw = unit
+        .get("materials")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.iter().find(|m| n(m, "id") == Some(at.slot_id as f64)))
+        .ok_or_else(|| ControlError::not_sent("the printer didn't report that CFS slot"))?;
+
+    let mut payload = json!({
+        "boxId": at.box_id,
+        "id": at.slot_id,
+        "vendor": edit.vendor,
+        "type": edit.material,
+        "name": edit.name,
+        "color": edit.wire_color(),
+        // The firmware reads these as text and needs a decimal point.
+        "minTemp": edit.min_temp + 0.00000001,
+        "maxTemp": edit.max_temp + 0.00000001,
+        "editStatus": 1,
+    });
+    // Keep the material library entry only while the filament is the same one.
+    if current.material.eq_ignore_ascii_case(&edit.material)
+        && current.name == edit.name
+        && raw.get("vendor").and_then(Value::as_str).map(str::trim) == Some(edit.vendor.as_str())
+    {
+        if let Some(id) = raw
+            .get("rfid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != "0")
+        {
+            payload["rfid"] = json!(id);
+        }
+    }
+    if current.material.eq_ignore_ascii_case(&edit.material) {
+        if let Some(pressure) = n(raw, "pressure").filter(|p| (0.0..=1.0).contains(p)) {
+            payload["pressure"] = json!(pressure);
+        }
+    } else {
+        // A different material must not keep the previous material's library id.
+        payload["rfid"] = json!("0");
+        payload["pressure"] = json!(0.04);
+    }
+    if n(unit, "type") == Some(2.0) {
+        payload["boxType"] = json!(2);
+    }
+
+    tap.check()?;
+    ws.forget("modifyMaterial");
+    ws.forget("boxsInfo");
+    let old_fault = ws.fault();
+    ws.clear_fault();
+    ws.set(json!({"modifyMaterial": payload}))?;
+
+    let waited = ws.pump(confirm, |s| {
+        s.field("modifyMaterial").is_some()
+            || s.fault().is_some_and(|f| Some(&f) != old_fault.as_ref())
+            || s.field("boxsInfo")
+                .and_then(super::Cfs::parse)
+                .and_then(|c| c.slot(at).cloned())
+                .is_some_and(|s| edit.matches(&s))
+    });
+    if let Some(code) = ws.field("modifyMaterial") {
+        match super::telemetry::num(code) {
+            Some(0.0) => {}
+            Some(code) => {
+                return Err(ControlError::refused(format!(
+                    "the printer turned the spool edit down (code {code})"
+                )))
+            }
+            None => {
+                return Err(ControlError::unknown(format!(
+                    "the printer answered the spool edit with {code}"
+                )))
+            }
+        }
+    }
+    if let Some(fault) = ws.fault().filter(|f| Some(f) != old_fault.as_ref()) {
+        return Err(ControlError::unknown(format!(
+            "the printer then reported a {fault}"
+        )));
+    }
+    if waited.is_err() {
+        return Err(ControlError::unknown(
+            "the connection closed after the spool edit was sent",
+        ));
+    }
+    // Read back once; never send the edit again to find out.
+    let pushed = ws
+        .field("boxsInfo")
+        .and_then(super::Cfs::parse)
+        .and_then(|c| c.slot(at).cloned())
+        .is_some_and(|s| edit.matches(&s));
+    let confirmed = pushed
+        || ws
+            .cfs()
+            .and_then(|c| c.slot(at).cloned())
+            .is_some_and(|s| edit.matches(&s));
+    Ok(Sent { confirmed })
+}

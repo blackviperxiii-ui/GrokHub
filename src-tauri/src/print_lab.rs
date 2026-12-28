@@ -61,6 +61,8 @@ pub struct SlotView {
     pub color: Option<String>,
     pub percent: Option<f32>,
     pub selected: bool,
+    #[serde(flatten)]
+    pub details: nyx_core::creality::SlotDetails,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -206,6 +208,7 @@ fn slots_of(cfs: Option<&Cfs>) -> Vec<SlotView> {
                 color: slot.color.clone(),
                 percent: slot.percent,
                 selected: slot.selected,
+                details: slot.into(),
             })
         })
         .collect()
