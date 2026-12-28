@@ -34,7 +34,7 @@ struct Saved {
 static SNAPSHOTS: LazyLock<Mutex<HashMap<(PathBuf, String), Saved>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn printer(dir: &Path, name: &str) -> Result<(String, Target, IpAddr), String> {
+pub(super) fn printer(dir: &Path, name: &str) -> Result<(String, Target, IpAddr), String> {
     let (found, target) = Fleet::load(dir)?
         .known(dir)
         .into_iter()
@@ -61,6 +61,25 @@ pub(super) fn latest(dir: &Path, name: &str, target: &Target) -> Option<Snapshot
 
 pub(super) fn save(dir: &Path, name: &str, jpeg: &str) -> Result<SnapshotInfo, String> {
     let (found, _, ip) = printer(dir, name)?;
+    let (bytes, width, height) = validate(jpeg)?;
+    let info = SnapshotInfo {
+        mime_type: "image/jpeg",
+        width,
+        height,
+        bytes,
+        captured_at_ms: now_ms().unwrap_or(0),
+    };
+    SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        (dir.to_path_buf(), found.to_ascii_lowercase()),
+        Saved {
+            ip,
+            info: info.clone(),
+        },
+    );
+    Ok(info)
+}
+
+pub(super) fn validate(jpeg: &str) -> Result<(usize, u32, u32), String> {
     let invalid = || "The camera snapshot isn't a valid JPEG.".to_string();
     if jpeg.len() > JPEG_MAX.div_ceil(3) * 4 {
         return Err("The camera snapshot is too large.".into());
@@ -79,21 +98,7 @@ pub(super) fn save(dir: &Path, name: &str, jpeg: &str) -> Result<SnapshotInfo, S
     if width == 0 || height == 0 || width > 8192 || height > 8192 {
         return Err(invalid());
     }
-    let info = SnapshotInfo {
-        mime_type: "image/jpeg",
-        width,
-        height,
-        bytes: bytes.len(),
-        captured_at_ms: now_ms().unwrap_or(0),
-    };
-    SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        (dir.to_path_buf(), found.to_ascii_lowercase()),
-        Saved {
-            ip,
-            info: info.clone(),
-        },
-    );
-    Ok(info)
+    Ok((bytes.len(), width, height))
 }
 
 #[tauri::command]

@@ -135,6 +135,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-hub/src/tls.rs", 1, "nyx-hub TLS front proxies decrypted LAN/Tailscale connections to its own loopback inner server"),
     ("src-tauri/src/hub_join.rs", 1, "Join another computer: pairs with and sends the machine card to a hub on this network or this computer only (number address checked before every call), no redirects"),
     ("crates/nyx-core/src/fleet_lan.rs", 1, "default_route_ip binds an ephemeral UDP socket to read the local interface IP via TEST-NET-1 (sends nothing); mDNS discovery stays on link-local LAN"),
+    ("crates/nyx-core/src/print_alerts/vision.rs", 1, "opt-in vision failure guard: loopback-only Obico and vision-model servers, no redirects"),
     ("crates/nyx-core/src/creality/http.rs", 2, "3D printers at an IP on this network only (router::probe's is_lan_ip check runs before every request; camera signaling checks the saved printer's LAN IP and uses a UDP socket only to select the local route), no redirects"),
     ("crates/nyx-core/src/creality/stock.rs", 1, "a 3D printer's WebSocket at an IP on this network only, after the same is_lan_ip check"),
     ("crates/nyx-core/src/blender/bridge.rs", 1, "the Nyx add-on in a Blender the person has open: 127.0.0.1 only, on the port in its session file"),

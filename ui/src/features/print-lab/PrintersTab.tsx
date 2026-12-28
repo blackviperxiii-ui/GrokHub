@@ -18,6 +18,8 @@ import { clearPrintLabPrinter } from "./contextView";
 import { CfsTray } from "./CfsTray";
 import { PrinterControls } from "./PrinterControls";
 import { safePrintThumbnail } from "./thumbnail";
+import { VisionGuard } from "./VisionGuard";
+import { stopVisionMonitor, useVisionMonitor } from "./visionMonitor";
 import "./PrintersTab.css";
 
 export const PRINTER_POLL_MS = 5_000;
@@ -241,6 +243,7 @@ function PrinterCard({
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
   const pollNowRef = useRef<(() => void) | null>(null);
+  const vision = useVisionMonitor(card.name);
 
   useEffect(() => {
     let live = true;
@@ -365,6 +368,7 @@ function PrinterCard({
     setRemoveError(null);
     try {
       const next = await printLabRemovePrinter(card.name);
+      stopVisionMonitor(card.name);
       clearPrintLabPrinter(card.name);
       onRemoved(next);
     } catch (err) {
@@ -469,6 +473,18 @@ function PrinterCard({
       ) : (
         thumb && <img className="print-lab-thumb" src={thumb} alt={`${card.name} print preview`} />
       )}
+      {card.lan &&
+        ((telemetry && (telemetry.reachable ? telemetry.k2Plus : card.k2Plus || lastCameraJob !== null)) ||
+          (vision && vision.phase !== "off")) && (
+          <VisionGuard
+            key={`vision-${card.name}-${card.link}`}
+            printer={card.name}
+            link={card.link}
+            telemetry={telemetry}
+            disabled={!telemetry?.reachable || Boolean(pollError)}
+            onChanged={() => pollNowRef.current?.()}
+          />
+        )}
       {boxes.map((box) => {
         const hasMeta = box.temp !== null || box.humidity !== null;
         return (

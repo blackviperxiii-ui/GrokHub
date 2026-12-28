@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::pulse::PulseMeta;
 use crate::update_feed::{suggestion_card, UpdateCard};
 
+#[path = "print_alerts/vision.rs"]
+pub mod vision;
+
 /// How often the cabin should poll when enabled.
 pub const POLL_EVERY_MS: u64 = 15_000;
 /// No repeat alert for the same printer + kind within this window.

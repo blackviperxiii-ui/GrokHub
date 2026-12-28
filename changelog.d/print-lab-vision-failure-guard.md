@@ -1,0 +1,1 @@
+- Print Lab: optional local vision failure guard for K2 Plus cameras, using a separate Obico detector and an optional local vision model; pausing still requires confirmation.
