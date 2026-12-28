@@ -320,7 +320,7 @@ fn reason(raw: &str) -> String {
         })
         .collect();
     if errors.is_empty() {
-        return lines().last().unwrap_or("no reason given").to_string();
+        return lines().next_back().unwrap_or("no reason given").to_string();
     }
     errors.join(" ").chars().take(400).collect()
 }
