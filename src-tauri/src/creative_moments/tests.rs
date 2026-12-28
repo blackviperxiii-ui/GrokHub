@@ -435,6 +435,41 @@ fn cloud_fallback_requires_opt_in_and_ignores_limits_saved_by_earlier_builds() {
 }
 
 #[test]
+fn rejected_cloud_pictures_wait_an_hour_and_stop_after_four() {
+    let f = Fixture::new();
+    std::fs::remove_file(nyx_core::image_engine::cli_path(&f.dir)).unwrap();
+    f.act(Action::Enable);
+    f.act(Action::CloudOn);
+    f.unsafe_picture.set(true);
+    let mut requests = Vec::new();
+    for _ in 0..6 {
+        assert_eq!(f.run(), None);
+        // Asking again at once sends nothing.
+        assert_eq!(f.run(), None);
+        requests.push(f.cloud_calls.load(Ordering::SeqCst));
+        f.advance(cm::HOUR_MS);
+    }
+    assert_eq!(requests, vec![1, 2, 3, 4, 4, 4]);
+    assert!(f.pictures().is_empty());
+}
+
+#[test]
+fn a_failed_local_picture_uses_cloud_only_when_it_is_on() {
+    let f = Fixture::new();
+    write(&f.engine("fail"), b"");
+    f.act(Action::Enable);
+    assert_eq!(f.run(), None);
+    assert_eq!(f.runs(), 1);
+    assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 0);
+
+    f.act(Action::CloudOn);
+    f.advance(cm::HOUR_MS);
+    assert!(f.run().is_some());
+    assert_eq!(f.runs(), 2);
+    assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn quiet_hours_that_begin_during_generation_prevent_sharing() {
     let f = Fixture::new();
     f.act(Action::Enable);
