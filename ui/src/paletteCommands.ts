@@ -18,6 +18,7 @@ import {
   type SlashHit,
   type SlashSource,
 } from "./features/rail/paletteShell";
+import { type FrecencyStore } from "./features/home-center/frecency";
 import SYNONYMS from "./paletteSynonyms.json";
 
 export type { ChatHit, ChatSource, CommandId, CommandRunners, CommandState, SlashHit, SlashSource };
@@ -31,6 +32,24 @@ export interface PaletteExtras {
   slash: readonly SlashHit[];
   chips?: readonly QuickChip[];
   showDeveloper?: boolean;
+  frecency?: FrecencyStore;
+  frecencyNowMs?: number;
+}
+
+/** Canonical frecency key shared between the Command Palette and Home shortcuts. */
+export function paletteRowFrecencyId(row: PaletteRow): string {
+  switch (row.action.kind) {
+    case "view":
+      return `view:${row.action.view}`;
+    case "chat":
+      return `chat:${row.action.id}`;
+    case "command":
+      return `command:${row.action.id}`;
+    case "settings":
+      return `settings:${row.action.section}`;
+    case "ask":
+      return `ask:${row.action.text}`;
+  }
 }
 
 export function commandRows(caps: Capabilities, state: CommandState): PaletteRow[] {
@@ -77,14 +96,24 @@ export function answersTo(label: string, q: string): boolean {
   return isExactAnswer(label, q) || isSynonymAnswer(label, q);
 }
 
+function stableByScore<T>(rows: readonly T[], score?: (row: T) => number): T[] {
+  if (!score || rows.length < 2) return [...rows];
+  return rows
+    .map((row, idx) => ({ row, idx, s: score(row) }))
+    .sort((a, b) => (b.s !== a.s ? b.s - a.s : a.idx - b.idx))
+    .map((x) => x.row);
+}
+
 /** Rank rows for a non-empty query: exact, then synonym, then match-sorter
  * fuzzy only when neither exact nor synonym hit (true fallback). `synonymOf`
  * adds shell-only synonym hits (Settings section words). Exact equality with
- * `q` sits ahead of other exact hits. */
+ * `q` sits ahead of other exact hits. Optional `score` boosts frequently and
+ * recently used rows within each tier. */
 export function rankPaletteRows<T extends { label: string }>(
   rows: readonly T[],
   q: string,
   synonymOf: (row: T) => boolean = (row) => isSynonymAnswer(row.label, q),
+  score?: (row: T) => number,
 ): T[] {
   const exact: T[] = [];
   const synonym: T[] = [];
@@ -94,10 +123,18 @@ export function rankPaletteRows<T extends { label: string }>(
     else if (synonymOf(row) || isSynonymAnswer(row.label, q)) synonym.push(row);
     else rest.push(row);
   }
-  const equal = exact.filter((row) => row.label.toLowerCase() === q);
-  const otherExact = exact.filter((row) => row.label.toLowerCase() !== q);
-  if (exact.length > 0 || synonym.length > 0) return [...equal, ...otherExact, ...synonym];
+  const equal = stableByScore(
+    exact.filter((row) => row.label.toLowerCase() === q),
+    score,
+  );
+  const otherExact = stableByScore(
+    exact.filter((row) => row.label.toLowerCase() !== q),
+    score,
+  );
+  if (exact.length > 0 || synonym.length > 0) {
+    return [...equal, ...otherExact, ...stableByScore(synonym, score)];
+  }
   // Short queries produce too many MATCHES hits (e.g. "sign" → Settings rows).
   if (q.length < 5) return [];
-  return matchSorter(rest, q, { keys: ["label"] });
+  return stableByScore(matchSorter(rest, q, { keys: ["label"] }), score);
 }

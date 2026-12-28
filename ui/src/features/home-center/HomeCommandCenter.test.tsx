@@ -386,11 +386,11 @@ describe("HomeCommandCenter", () => {
       action: "open",
     });
 
-    // Zone 4: Quick shortcuts bar.
-    const quick = screen.getByRole("navigation", { name: "Quick shortcuts" });
-    await user.click(within(quick).getByRole("button", { name: /New chat/ }));
+    // Zone 4: Quick shortcuts labeled section landmark.
+    const quick = screen.getByRole("region", { name: "Quick shortcuts" });
+    await user.click(within(quick).getByRole("button", { name: "New chat" }));
     expect(onDeepLink).toHaveBeenLastCalledWith({ tab: "chat", action: "newChat" });
-    await user.click(within(quick).getByRole("button", { name: /Print Lab/ }));
+    await user.click(within(quick).getByRole("button", { name: /^Print Lab/ }));
     expect(onDeepLink).toHaveBeenLastCalledWith({
       tab: "print-lab",
       anchorId: "printers",
@@ -613,6 +613,120 @@ describe("HomeCommandCenter", () => {
     });
     expect(within(attention).getByText("Deploy check paused")).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Keep paused" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("uses aria-labelledby landmarks, ranks shortcuts by frecency with Pin and Reset ranking", async () => {
+    const user = userEvent.setup();
+    render(
+      <HomeCommandCenter
+        snapshot={sampleSnapshot()}
+        refreshing={false}
+        activity={[
+          {
+            key: "chat:chat-live",
+            kind: "chat",
+            title: "Build summary",
+            status: "running",
+            detail: "Reading files",
+            steps: 1,
+            at: Date.now(),
+          },
+        ]}
+        remote={false}
+        printLab={true}
+        onDeepLink={vi.fn()}
+        onAsk={vi.fn()}
+        onAskNow={vi.fn()}
+        onReload={vi.fn()}
+      />,
+    );
+
+    // Every zone is a labeled <section aria-labelledby> landmark.
+    for (const name of ["Needs attention", "Live and in motion", "What's new", "Quick shortcuts"]) {
+      const region = screen.getByRole("region", { name });
+      expect(region.tagName).toBe("SECTION");
+      expect(region).toHaveAttribute("aria-labelledby");
+    }
+
+    const quick = screen.getByRole("region", { name: "Quick shortcuts" });
+    // Recent entities included: thread ("Build summary"), model ("bracket.3mf"), objective ("Deploy check paused").
+    expect(within(quick).getByRole("button", { name: "Build summary" })).toBeInTheDocument();
+    expect(within(quick).getByRole("button", { name: "bracket.3mf" })).toBeInTheDocument();
+    expect(within(quick).getByRole("button", { name: "Deploy check paused" })).toBeInTheDocument();
+
+    const firstLabel = () =>
+      quick.querySelector<HTMLButtonElement>(".home-quick-chip")?.textContent?.trim();
+
+    expect(firstLabel()).toBe("New chat");
+    // Using a shortcut boosts it to the top.
+    await user.click(within(quick).getByRole("button", { name: "bracket.3mf" }));
+    expect(firstLabel()).toBe("bracket.3mf");
+
+    // Pinning keeps Updates above higher-count shortcuts.
+    await user.click(within(quick).getByRole("button", { name: "Pin Updates" }));
+    expect(firstLabel()).toContain("Updates");
+    expect(within(quick).getByRole("button", { name: "Unpin Updates" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    // Reset ranking restores default order and hides the Reset button.
+    await user.click(within(quick).getByRole("button", { name: "Reset ranking" }));
+    expect(firstLabel()).toBe("New chat");
+    expect(within(quick).queryByRole("button", { name: "Reset ranking" })).toBeNull();
+  });
+
+  it("scopes J/K and 1-3 triage hotkeys to Needs attention and ignores editable inputs", async () => {
+    const user = userEvent.setup();
+    render(
+      <div>
+        <input aria-label="Search outside" />
+        <HomeCommandCenter
+          snapshot={sampleSnapshot()}
+          refreshing={false}
+          activity={[]}
+          remote={false}
+          printLab={true}
+          onDeepLink={vi.fn()}
+          onAsk={vi.fn()}
+          onAskNow={vi.fn()}
+          onReload={vi.fn()}
+        />
+      </div>,
+    );
+
+    const attention = screen.getByRole("region", { name: "Needs attention" });
+    const rows = within(attention).getAllByRole("listitem");
+    const firstJump = rows[0]!.querySelector<HTMLButtonElement>("[data-triage-jump]")!;
+    const secondJump = rows[1]!.querySelector<HTMLButtonElement>("[data-triage-jump]")!;
+
+    // Outside focus: typing J/1 does nothing.
+    const input = screen.getByLabelText("Search outside");
+    input.focus();
+    await user.keyboard("j1");
+    expect(input).toHaveFocus();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    // Inside Needs attention: J moves down, K moves up, 1 triggers first action pill (Allow -> confirm sheet).
+    firstJump.focus();
+    await user.keyboard("j");
+    expect(secondJump).toHaveFocus();
+    await user.keyboard("k");
+    expect(firstJump).toHaveFocus();
+    await user.keyboard("1");
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Keep waiting" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    // Focus on Quick shortcuts (outside Needs attention): J/1 do not trigger triage actions.
+    const newChatBtn = within(screen.getByRole("region", { name: "Quick shortcuts" })).getByRole(
+      "button",
+      { name: "New chat" },
+    );
+    newChatBtn.focus();
+    await user.keyboard("j1");
+    expect(newChatBtn).toHaveFocus();
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 });

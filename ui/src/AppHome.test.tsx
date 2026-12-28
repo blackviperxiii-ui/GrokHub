@@ -185,14 +185,14 @@ describe("where Home and the chat can take you", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Home" }));
     const stillHome = () => {
       expect(tab("Home")).toHaveAttribute("aria-current", "page");
-      expect(screen.getByRole("listitem", { name: "Game Mode" })).toBeVisible();
+      expect(screen.getByRole("gridcell", { name: "Game Mode" })).toBeVisible();
     };
 
-    await userEvent.click(within(await screen.findByRole("listitem", { name: "Game Mode" })).getByRole("button", { name: "Library" }));
+    await userEvent.click(within(await screen.findByRole("gridcell", { name: "Game Mode" })).getByRole("button", { name: "Library" }));
     stillHome();
-    await userEvent.click(within(screen.getByRole("listitem", { name: "Journal" })).getByRole("button", { name: "Open Journal" }));
+    await userEvent.click(within(screen.getByRole("gridcell", { name: "Journal" })).getByRole("button", { name: "Open Journal" }));
     stillHome();
-    await userEvent.click(within(screen.getByRole("listitem", { name: "Updates" })).getByRole("button", { name: "Open Updates" }));
+    await userEvent.click(within(screen.getByRole("gridcell", { name: "Updates" })).getByRole("button", { name: "Open Updates" }));
     stillHome();
     await userEvent.click(await screen.findByRole("button", { name: "Recent chats" }));
     stillHome();
@@ -223,19 +223,19 @@ describe("where Home and the chat can take you", () => {
     expect(tab("History")).toHaveAttribute("aria-current", "page");
 
     await userEvent.click(tab("Home"));
-    await userEvent.click(within(await screen.findByRole("listitem", { name: "Journal" })).getByRole("button", { name: "Open Journal" }));
+    await userEvent.click(within(await screen.findByRole("gridcell", { name: "Journal" })).getByRole("button", { name: "Open Journal" }));
     expect(await screen.findByText("Journal page")).toBeVisible();
 
     await userEvent.click(tab("Home"));
-    await userEvent.click(within(screen.getByRole("listitem", { name: "Updates" })).getByRole("button", { name: "Open Updates" }));
+    await userEvent.click(within(screen.getByRole("gridcell", { name: "Updates" })).getByRole("button", { name: "Open Updates" }));
     expect(await screen.findByText("Updates page")).toBeVisible();
-    expect(screen.queryByRole("listitem", { name: "Updates" })).toBeNull();
+    expect(screen.queryByRole("gridcell", { name: "Updates" })).toBeNull();
 
     // This desktop has no Library page, so its tile stays on Home.
     await userEvent.click(tab("Home"));
-    await userEvent.click(within(screen.getByRole("listitem", { name: "Game Mode" })).getByRole("button", { name: "Library" }));
+    await userEvent.click(within(screen.getByRole("gridcell", { name: "Game Mode" })).getByRole("button", { name: "Library" }));
     expect(tab("Home")).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("listitem", { name: "Game Mode" })).toBeVisible();
+    expect(screen.getByRole("gridcell", { name: "Game Mode" })).toBeVisible();
     expect(screen.queryByText("Library page")).toBeNull();
   });
 });
@@ -285,11 +285,11 @@ describe("Home deep links", () => {
       ...pages.map(([page]) => navTile(page, page, `Go ${page}`, page)),
       navTile("unknown", "Unknown", "Go unknown", "not-a-page"),
     ]);
-    await screen.findByRole("listitem", { name: "print-lab" });
+    await screen.findByRole("gridcell", { name: "print-lab" });
     expect(tab("Home")).toHaveAttribute("aria-current", "page");
     await screen.findByRole("button", { name: "Print Lab · Printers" });
     for (const [page, text] of pages) {
-      await userEvent.click(within(screen.getByRole("listitem", { name: page })).getByRole("button", { name: `Go ${page}` }));
+      await userEvent.click(within(screen.getByRole("gridcell", { name: page })).getByRole("button", { name: `Go ${page}` }));
       expect(await screen.findByText(text)).toBeVisible();
       await userEvent.click(tab("Home"));
     }
