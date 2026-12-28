@@ -2962,6 +2962,57 @@ fn forced_preferred_pick_never_falls_back_to_smaller_stand_in() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_fallback_chain_walks_past_a_pinned_model_that_runs_out_of_memory() {
+    use super::super::local_oom;
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    local_gov::reset_for_test();
+    super::super::local_scale::clear_room();
+
+    let dir = crate::harness::test_dir("oom-chain");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::write(dir.join("bin").join(llama_server_name()), b"stub").unwrap();
+    let file = |name: &str| {
+        let p = dir.join("models").join(name);
+        std::fs::write(&p, b"GGUF").unwrap();
+        p
+    };
+    let (q4, q3) = (file("my-app-Q4_K_M.gguf"), file("my-app-Q3_K_M.gguf"));
+    let paths = serde_json::json!({ "preferredModel": q4, "ownFiles": [q4, q3] });
+    std::fs::write(dir.join("local_ai.json"), paths.to_string()).unwrap();
+    clear_paths_cache();
+    clear_refusals();
+
+    let tried = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let tried_ref = Arc::clone(&tried);
+    let too_large = q4.clone();
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        tried_ref.lock().unwrap().push(paths.model.clone());
+        if paths.model == too_large {
+            return Err(format!("{OUT_OF_MEMORY} even with fewer GPU layers."));
+        }
+        let mut s = idle_child_sidecar(600, unix_secs());
+        s.binary = paths.binary.clone();
+        s.model = paths.model.clone();
+        Ok(s)
+    }));
+    local_oom::arm_chain_for_test(&[&q4, &q3]);
+    ensure_preferred(&dir).expect("the chain loads a model");
+    assert_eq!(tried.lock().unwrap().as_slice(), &[q4, q3.clone()]);
+    assert_eq!(loaded().expect("resident").model, q3);
+    assert_eq!(
+        local_oom::chain_end(),
+        Some(q3.to_string_lossy().into_owned())
+    );
+
+    stop_global();
+    clear_paths_cache();
+    local_gov::reset_for_test();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A drafter only ever loads inside its model's own server: no file from the
 /// catalog's draft models can be picked as a chat model or a second server's.
 #[test]
