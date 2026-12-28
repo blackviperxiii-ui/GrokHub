@@ -54,8 +54,20 @@ fn matches_sha(path: &Path, want: &str) -> bool {
     path.is_file() && sha256_file(path).is_ok_and(|got| got.eq_ignore_ascii_case(want))
 }
 
+/// The catalog's SHA-256 for `path` in `repo` at `main`. A row pinned to
+/// another revision says nothing about what `main` holds now.
+fn main_pin(repo: &str, path: &str) -> Option<&'static str> {
+    let pin = catalog_pin(repo, path)?;
+    let elsewhere = crate::local_setup::local_models().iter().any(|m| {
+        m.repo == repo
+            && m.revision_or_main() != "main"
+            && (m.remote_name() == path || m.shards.iter().any(|s| s.file == path))
+    });
+    (!elsewhere).then_some(pin)
+}
+
 /// The SHA-256 `path` in `repo` must match. A catalog pin for the same file
-/// has to agree with the Hub's listing.
+/// at `main` has to agree with the Hub's listing.
 fn required_sha(fetch: &dyn Fetch, repo: &str, path: &str) -> Result<String, String> {
     let name = hf_file_name(path)?;
     let listed = sha256_at_retry(fetch, repo, "main", path, name)
@@ -65,7 +77,7 @@ fn required_sha(fetch: &dyn Fetch, repo: &str, path: &str) -> Result<String, Str
             "Couldn't verify Hugging Face checksum: {repo} lists no valid SHA-256 for {name}."
         ));
     }
-    if let Some(pin) = catalog_pin(repo, path)
+    if let Some(pin) = main_pin(repo, path)
         && !pin.eq_ignore_ascii_case(&listed)
     {
         return Err(format!(

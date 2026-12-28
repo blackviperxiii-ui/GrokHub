@@ -386,3 +386,32 @@ fn a_failed_publish_puts_the_moved_parts_back() {
     assert_eq!(part_label(None), "");
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_catalog_pin_binds_the_browse_only_when_it_tracks_main() {
+    let dir = tmp("browse-pin");
+    let mut repo = Repo::new();
+    let pinned = crate::local_setup::model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap();
+    assert_ne!(pinned.revision_or_main(), "main");
+    for (s, tag) in pinned.shards.iter().zip(["new01", "new02"]) {
+        repo.files.insert(s.file.into(), gguf(tag));
+        repo.listed.insert(s.file.into(), sha256_hex(&gguf(tag)));
+    }
+    let got = download_hf(&dir, pinned.repo, pinned.file, &repo, &mut |_| {}).unwrap();
+    assert_eq!(got.parts, 2);
+    assert_eq!(fs::read(&got.entry).unwrap(), gguf("new01"));
+
+    let tracked = crate::local_setup::model_by_id("gemma-4-26b-a4b-it-abliterated-q4_k").unwrap();
+    assert_eq!(tracked.revision_or_main(), "main");
+    repo.listed
+        .insert(tracked.file.into(), sha256_hex(&gguf("other")));
+    let err = download_hf(&dir, tracked.repo, tracked.file, &repo, &mut |_| {}).unwrap_err();
+    assert!(
+        err.starts_with(&format!(
+            "Hugging Face now lists a different file for {}",
+            tracked.file
+        )),
+        "{err}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
