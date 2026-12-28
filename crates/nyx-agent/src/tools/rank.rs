@@ -97,10 +97,9 @@ fn matches_connector(name: &str, connector: &str) -> bool {
 
 fn is_session_preferred(name: &str, kind: SessionKind) -> bool {
     match kind {
-        SessionKind::Code | SessionKind::Helper => matches!(
-            name,
-            "lsp" | "apply_patch" | "patch" | "subagent_wait" | "session_search"
-        ),
+        SessionKind::Code | SessionKind::Helper => {
+            matches!(name, "lsp" | "subagent_wait" | "session_search")
+        }
         SessionKind::Chat => {
             matches!(
                 name,
@@ -415,5 +414,31 @@ mod tests {
         assert_eq!(&names[..3], ["connection_add", "diagnose", "screenshot"]);
         assert_eq!(names[3], "native_00");
         assert_eq!(res.parked.len(), 8);
+    }
+    #[test]
+    fn coding_ranker_does_not_prefer_unavailable_patch_tools() {
+        for kind in [SessionKind::Code, SessionKind::Helper] {
+            let candidates = [
+                "apply_patch",
+                "patch",
+                "lsp",
+                "subagent_wait",
+                "session_search",
+            ]
+            .into_iter()
+            .map(schema)
+            .collect();
+            let res = rank_and_cap(
+                candidates,
+                &RankCtx {
+                    session_kind: kind,
+                    cap: 3,
+                    ..Default::default()
+                },
+            );
+            let kept: Vec<_> = res.kept.iter().filter_map(tool_name).collect();
+            assert_eq!(kept, ["lsp", "subagent_wait", "session_search"]);
+            assert_eq!(res.parked, ["apply_patch", "patch"]);
+        }
     }
 }
