@@ -688,22 +688,23 @@ pub fn args_parse(arguments: &str) -> bool {
 
 /// File and shell tools. A chat with no folder cannot run them.
 pub fn needs_workspace(name: &str) -> bool {
-    file_ops::is_file_change(name) || matches!(
-        name,
-        "read_file"
-            | "list_dir"
-            | "grep"
-            | "glob"
-            | "lsp"
-            | "repo_map"
-            | "code_explore"
-            | "run_terminal_command"
-            | "run_tool_script"
-            | "blender_run_script"
-            | cad::COMPILE
-            | cad::GEN3D
-            | cad::REPAIR_EXPORT
-    )
+    file_ops::is_file_change(name)
+        || matches!(
+            name,
+            "read_file"
+                | "list_dir"
+                | "grep"
+                | "glob"
+                | "lsp"
+                | "repo_map"
+                | "code_explore"
+                | "run_terminal_command"
+                | "run_tool_script"
+                | "blender_run_script"
+                | cad::COMPILE
+                | cad::GEN3D
+                | cad::REPAIR_EXPORT
+        )
 }
 
 /// No folder was picked, or the path is not a directory on disk.

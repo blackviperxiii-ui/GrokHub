@@ -3502,11 +3502,10 @@ mod tests {
             ),
             ["src/a.rs"]
         );
-        assert!(crate::tools::file_ops::changed_paths_in(
-            "read_file",
-            r#"{"path":"src/a.rs"}"#
-        )
-        .is_empty());
+        assert!(
+            crate::tools::file_ops::changed_paths_in("read_file", r#"{"path":"src/a.rs"}"#)
+                .is_empty()
+        );
     }
 
     #[test]

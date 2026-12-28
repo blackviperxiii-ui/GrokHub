@@ -77,9 +77,9 @@ impl Did {
         }
         match name {
             n if crate::tools::file_ops::is_file_change(n) => Self::Changed,
-            crate::tools::control::MERGE_WORK
-            | "spawn_subagent"
-            | "send_subagent_message" => Self::Changed,
+            crate::tools::control::MERGE_WORK | "spawn_subagent" | "send_subagent_message" => {
+                Self::Changed
+            }
             TASK_READ if waited(arguments, &output.text) => Self::Waited,
             "run_terminal_command" => shell(arguments),
             "screenshot" => Self::Looked,
