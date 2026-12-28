@@ -6,7 +6,7 @@
 //! touched; the only write is loose objects, which git's gc collects. A turn
 //! mark is that tree, taken when an agent turn starts and kept per workspace.
 
-use crate::repo::{capped, git_env, inside, status_word, Changed, Diff, FILES_CAP};
+use crate::repo::{capped, git_bytes, git_env, inside, status_word, Changed, Diff, FILES_CAP};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,10 @@ pub const NO_TREE: &str = "git couldn't read the working files.";
 pub const UNDO_FAILED: &str = "git couldn't put this file back.";
 pub const KEEP_FAILED: &str = "git couldn't keep this file.";
 pub const NOT_ONE_FILE: &str = "Undo and Keep work on one file at a time.";
+pub const HUNK_STALE: &str = "This change moved since it was shown. Look at the diff again.";
+pub const HUNK_FAILED: &str = "git couldn't apply this one change. Nothing was changed.";
+pub const UNDO_ALL_FAILED: &str =
+    "git couldn't put every file back. Some may be back already; the list shows what's left.";
 const MARKS: &str = "code-turn-marks.json";
 /// Workspaces whose turn mark is kept.
 const MARKS_KEEP: usize = 64;
@@ -53,6 +57,13 @@ const DIFF_ARGS: &[&str] = &[
     "--no-textconv",
     "--no-renames",
 ];
+
+/// What a patch needs on top of [`DIFF_ARGS`], whatever the person's git
+/// config says: three lines of context and the `a/` and `b/` prefixes.
+const PATCH_ARGS: &[&str] = &["-U3", "--src-prefix=a/", "--dst-prefix=b/"];
+
+/// Most paths one git command is given.
+const PATHS_AT_ONCE: usize = 100;
 
 /// The working files as a tree, untracked ones included and ignored ones
 /// left out. The scratch index starts as a copy of the real one, so git
@@ -243,16 +254,21 @@ pub fn parse_name_status(out: &str) -> Vec<Changed> {
     files
 }
 
+/// Every file under `dir` that differs from the tree `from`, by its path from
+/// the repository's top level.
+fn changed_since(dir: &Path, from: &str) -> Result<Vec<Changed>, String> {
+    let to = working_tree(dir)?;
+    let args = [DIFF_ARGS, &["--name-status", "-z", from, &to, "--", "."]].concat();
+    match git_env(dir, &args, &[])? {
+        (0, out) => Ok(parse_name_status(&out)),
+        _ => Err("git couldn't list the changes.".into()),
+    }
+}
+
 /// The files `range` changed, up to [`FILES_CAP`].
 pub fn changes(config_dir: &Path, dir: &Path, range: Range) -> Result<Changes, String> {
     let (from, base) = start(config_dir, dir, range)?;
-    let to = working_tree(dir)?;
-    let args = [DIFF_ARGS, &["--name-status", "-z", &from, &to]].concat();
-    let (code, out) = git_env(dir, &args, &[])?;
-    if code != 0 {
-        return Err("git couldn't list the changes.".into());
-    }
-    let files = parse_name_status(&out);
+    let files = changed_since(dir, &from)?;
     Ok(Changes {
         more: files.len() > FILES_CAP,
         files: files.into_iter().take(FILES_CAP).collect(),
@@ -264,10 +280,18 @@ pub fn changes(config_dir: &Path, dir: &Path, range: Range) -> Result<Changes, S
 pub fn diff(config_dir: &Path, dir: &Path, rel: &str, range: Range) -> Result<Diff, String> {
     let rel = inside(rel)?;
     let (from, _) = start(config_dir, dir, range)?;
+    let patch = patch_since(dir, &from, rel)?;
+    Ok(capped(rel, String::from_utf8_lossy(&patch).into_owned()))
+}
+
+/// The patch from the tree `from` to the working files, for one file named by
+/// its path from the top level.
+fn patch_since(dir: &Path, from: &str, rel: &str) -> Result<Vec<u8>, String> {
     let to = working_tree(dir)?;
-    let args = [DIFF_ARGS, &[&from, &to, "--", rel]].concat();
-    match git_env(dir, &args, &[])? {
-        (0, text) => Ok(capped(rel, text)),
+    let spec = top_spec(rel);
+    let args = [DIFF_ARGS, PATCH_ARGS, &[from, &to, "--", &spec]].concat();
+    match git_bytes(dir, &args, &[])? {
+        (0, patch) => Ok(patch),
         _ => Err("git couldn't show this file's changes.".into()),
     }
 }
@@ -363,31 +387,173 @@ pub fn keep(config_dir: &Path, dir: &Path, rel: &str) -> Result<(), String> {
     let top = top(dir)?;
     let path = file_on_disk(&top, rel)?;
     file_at_mark(dir, &mark, rel)?;
+    let spec = top_spec(rel);
+    // A file gone from disk leaves the mark too; `add` would refuse a path
+    // that matches no file.
+    let take: &[&str] = if path.symlink_metadata().is_ok() {
+        &["add", "-A", "--"]
+    } else {
+        &["rm", "--cached", "-q", "--ignore-unmatch", "--"]
+    };
+    let tree = edit_tree(dir, &mark, &[take, &[spec.as_str()]].concat(), KEEP_FAILED)?;
+    save_mark(config_dir, dir, tree)
+}
+
+/// The tree `from` after one git command changed it in a scratch index.
+fn edit_tree(dir: &Path, from: &str, change: &[&str], failed: &str) -> Result<String, String> {
     let scratch = private_temp_index("loadout-keep")?;
     let env = [("GIT_INDEX_FILE", scratch.as_os_str())];
-    let spec = top_spec(rel);
-    let tree = git_env(dir, &["read-tree", &mark], &env).and_then(|(code, _)| {
-        if code != 0 {
-            return Err(KEEP_FAILED.to_string());
-        }
-        // A file gone from disk leaves the mark too; `add` would refuse a
-        // path that matches no file.
-        let take: &[&str] = if path.symlink_metadata().is_ok() {
-            &["add", "-A", "--"]
-        } else {
-            &["rm", "--cached", "-q", "--ignore-unmatch", "--"]
-        };
-        match git_env(dir, &[take, &[spec.as_str()]].concat(), &env)? {
-            (0, _) => {}
-            _ => return Err(KEEP_FAILED.to_string()),
-        }
-        match git_env(dir, &["write-tree"], &env)? {
-            (0, out) if !out.trim().is_empty() => Ok(out.trim().to_string()),
-            _ => Err(KEEP_FAILED.to_string()),
-        }
-    });
+    let run = |args: &[&str]| match git_env(dir, args, &env)? {
+        (0, out) => Ok(out),
+        _ => Err(failed.to_string()),
+    };
+    let tree = run(&["read-tree", from])
+        .and_then(|_| run(change))
+        .and_then(|_| run(&["write-tree"]));
     let _ = std::fs::remove_file(&scratch);
-    save_mark(config_dir, dir, tree?)
+    match tree?.trim() {
+        "" => Err(failed.to_string()),
+        tree => Ok(tree.to_string()),
+    }
+}
+
+/// What to do with one hunk of the last turn's diff.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HunkChoice {
+    /// Keep it: the turn mark takes the hunk, so it leaves the diff.
+    Accept,
+    /// Undo it on disk.
+    Reject,
+}
+
+/// Accept or reject one hunk of `rel`'s last-turn diff and touch no other
+/// hunk. `shown` is the hunk as [`diff`] gave it, from its `@@` line on; when
+/// the diff has no such hunk now, nothing changes.
+pub fn hunk(
+    config_dir: &Path,
+    dir: &Path,
+    rel: &str,
+    shown: &str,
+    choice: HunkChoice,
+) -> Result<(), String> {
+    let rel = one_file(rel)?;
+    let mark = turn_mark(config_dir, dir)?;
+    let top = top(dir)?;
+    file_on_disk(&top, rel)?;
+    file_at_mark(dir, &mark, rel)?;
+    let patch = one_hunk_patch(&patch_since(dir, &mark, rel)?, shown, choice)?;
+    let file = private_temp_index("loadout-hunk")?;
+    let done = std::fs::write(&file, patch)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            let name = file.to_string_lossy();
+            // Git config can turn on whitespace fixes, which would change
+            // lines outside the hunk's own edit.
+            let apply = |how: &'static str| {
+                [
+                    "apply",
+                    "--whitespace=nowarn",
+                    "--no-ignore-whitespace",
+                    how,
+                    &name,
+                ]
+            };
+            match choice {
+                HunkChoice::Accept => {
+                    let tree = edit_tree(&top, &mark, &apply("--cached"), HUNK_FAILED)?;
+                    save_mark(config_dir, dir, tree)
+                }
+                HunkChoice::Reject => match git_env(&top, &apply("--reverse"), &[])? {
+                    (0, _) => Ok(()),
+                    _ => Err(HUNK_FAILED.into()),
+                },
+            }
+        });
+    let _ = std::fs::remove_file(&file);
+    done
+}
+
+/// `patch` cut down to its header and the hunk `shown`.
+fn one_hunk_patch(patch: &[u8], shown: &str, choice: HunkChoice) -> Result<Vec<u8>, String> {
+    let mut head: Vec<&[u8]> = Vec::new();
+    let mut hunks: Vec<Vec<&[u8]>> = Vec::new();
+    for line in patch.split_inclusive(|b| *b == b'\n') {
+        if line.starts_with(b"@@ ") {
+            hunks.push(vec![line]);
+        } else if line.starts_with(b"diff --git ") && !head.is_empty() {
+            // A file that became a link is two patches; one hunk of it is no
+            // state the file can be in.
+            return Err(HUNK_FAILED.into());
+        } else if let Some(hunk) = hunks.last_mut() {
+            hunk.push(line);
+        } else if !line.starts_with(b"old mode ") && !line.starts_with(b"new mode ") {
+            head.push(line);
+        }
+    }
+    let shown = shown.trim_end_matches('\n');
+    let hunk = hunks
+        .into_iter()
+        .map(|lines| lines.concat())
+        .find(|h| String::from_utf8_lossy(h).trim_end_matches('\n') == shown)
+        .ok_or(HUNK_STALE)?;
+    let split = hunk.iter().position(|b| *b == b'\n').ok_or(HUNK_STALE)?;
+    let at = String::from_utf8_lossy(&hunk[..split]).into_owned();
+    let mut out = head.concat();
+    out.extend_from_slice(alone(&at, choice).ok_or(HUNK_FAILED)?.as_bytes());
+    out.extend_from_slice(&hunk[split..]);
+    Ok(out)
+}
+
+/// A hunk's `@@` line for a patch that holds only that hunk. git looks for the
+/// hunk where it would sit with every earlier hunk applied. Here none is, so
+/// both sides start where the file being patched has it, or a repeated block
+/// could take the change in the wrong place.
+fn alone(at: &str, choice: HunkChoice) -> Option<String> {
+    let mut parts = at.split(' ');
+    let (old, new) = (parts.nth(1)?, parts.next()?);
+    let side = |s: &str, sign: char| {
+        let s = s.strip_prefix(sign)?;
+        let (from, count) = s.split_once(',').unwrap_or((s, "1"));
+        Some((from.parse::<usize>().ok()?, count.parse::<usize>().ok()?))
+    };
+    let ((old_at, old_n), (new_at, new_n)) = (side(old, '-')?, side(new, '+')?);
+    // An empty side starts at 0 and is the whole file, so nothing shifts.
+    let (old_at, new_at) = match choice {
+        _ if old_n == 0 || new_n == 0 => (old_at, new_at),
+        HunkChoice::Accept => (old_at, old_at),
+        HunkChoice::Reject => (new_at, new_at),
+    };
+    Some(format!("@@ -{old_at},{old_n} +{new_at},{new_n} @@"))
+}
+
+/// Undo every file of the last turn: the project goes back to how the turn
+/// found it, past [`FILES_CAP`] too. The repo's index stays as it is.
+pub fn undo_all(config_dir: &Path, dir: &Path) -> Result<(), String> {
+    let mark = turn_mark(config_dir, dir)?;
+    let files = changed_since(dir, &mark)?;
+    let top = top(dir)?;
+    let (added, back): (Vec<_>, Vec<_>) = files.iter().partition(|f| f.status == "added");
+    // New files go first: one may stand where a folder of the turn's start
+    // was, or the other way round.
+    for f in &added {
+        let path = file_on_disk(&top, one_file(&f.path)?)?;
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(UNDO_ALL_FAILED.into())
+            }
+            _ => {}
+        }
+    }
+    for some in back.chunks(PATHS_AT_ONCE) {
+        let specs: Vec<String> = some.iter().map(|f| top_spec(&f.path)).collect();
+        let mut args = vec!["restore", "--source", &mark, "--worktree", "--"];
+        args.extend(specs.iter().map(String::as_str));
+        if git_env(dir, &args, &[])?.0 != 0 {
+            return Err(UNDO_ALL_FAILED.into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -268,3 +268,223 @@ fn corrupt_marks_json_is_preserved_and_refuses_overwrite() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The hunks of a file's last-turn diff, each from its `@@` line on.
+fn hunks(config: &Path, dir: &Path, rel: &str) -> Vec<String> {
+    let text = diff(config, dir, rel, Range::Turn).unwrap().text;
+    let mut out: Vec<String> = Vec::new();
+    // Not `lines()`, which would drop a CR that belongs to the file.
+    for line in text.trim_end_matches('\n').split('\n') {
+        if line.starts_with("@@ ") {
+            out.push(line.to_string());
+        } else if let Some(hunk) = out.last_mut() {
+            hunk.push('\n');
+            hunk.push_str(line);
+        }
+    }
+    out
+}
+
+/// Eight copies of the same block, so a hunk's context fits in many places.
+fn blocks(edited: &[usize], extra_top: &str) -> String {
+    let mut out = extra_top.to_string();
+    for n in 0..8 {
+        let word = if edited.contains(&n) { "new" } else { "old" };
+        out.push_str(&format!("{{\na\nb\nc\n{word}\nd\ne\nf\n}}\n"));
+    }
+    out
+}
+
+#[test]
+fn rejecting_or_accepting_one_hunk_leaves_the_others() {
+    let Some((root, dir)) = fixture("hunk-one") else {
+        return;
+    };
+    let config = root.join("cfg");
+    let file = dir.join("c.txt");
+    let top = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+    std::fs::write(&file, blocks(&[], "")).unwrap();
+    mark_turn(&config, &dir).unwrap();
+    // The new top shifts every later hunk by nine lines, one whole block.
+    std::fs::write(&file, blocks(&[2, 5], top)).unwrap();
+    let shown = hunks(&config, &dir, "c.txt");
+    assert_eq!(shown.len(), 3, "{shown:#?}");
+
+    hunk(&config, &dir, "c.txt", &shown[1], HunkChoice::Reject).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), blocks(&[5], top));
+
+    let shown = hunks(&config, &dir, "c.txt");
+    assert_eq!(shown.len(), 2, "{shown:#?}");
+    hunk(&config, &dir, "c.txt", &shown[1], HunkChoice::Accept).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        blocks(&[5], top),
+        "accepting changes nothing on disk"
+    );
+    let left = hunks(&config, &dir, "c.txt");
+    assert_eq!(left.len(), 1, "{left:#?}");
+    assert!(left[0].contains("+1\n+2\n+3"), "{}", left[0]);
+    undo(&config, &dir, "c.txt").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        blocks(&[5], ""),
+        "the accepted hunk is out of Undo's reach"
+    );
+    // The repo's own index never moved.
+    let (_, staged) = git_env(&dir, &["diff", "--cached", "--name-only"], &[]).unwrap();
+    assert_eq!(staged, "");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_hunk_that_moved_since_it_was_shown_changes_nothing() {
+    let Some((root, dir)) = fixture("hunk-stale") else {
+        return;
+    };
+    let config = root.join("cfg");
+    let shown = hunks(&config, &dir, "c.txt");
+    std::fs::write(dir.join("c.txt"), "c3\n").unwrap();
+    for choice in [HunkChoice::Reject, HunkChoice::Accept] {
+        assert_eq!(
+            hunk(&config, &dir, "c.txt", &shown[0], choice).unwrap_err(),
+            HUNK_STALE
+        );
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("c.txt")).unwrap(), "c3\n");
+    assert!(hunk(&config, &dir, "../c.txt", &shown[0], HunkChoice::Reject).is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_hunk_of_a_new_or_deleted_file_is_the_whole_file() {
+    let Some((root, dir)) = fixture("hunk-whole") else {
+        return;
+    };
+    let config = root.join("cfg");
+    std::fs::remove_file(dir.join("b.txt")).unwrap();
+    let new = hunks(&config, &dir, "d.txt");
+    hunk(&config, &dir, "d.txt", &new[0], HunkChoice::Reject).unwrap();
+    assert!(!dir.join("d.txt").exists());
+    let gone = hunks(&config, &dir, "b.txt");
+    hunk(&config, &dir, "b.txt", &gone[0], HunkChoice::Reject).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "b2\n");
+
+    std::fs::write(dir.join("d.txt"), "d2\n").unwrap();
+    let new = hunks(&config, &dir, "d.txt");
+    hunk(&config, &dir, "d.txt", &new[0], HunkChoice::Accept).unwrap();
+    assert_eq!(
+        paths(&changes(&config, &dir, Range::Turn).unwrap().files),
+        [("c.txt", "modified")]
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_hunk_applies_in_a_file_that_is_not_utf8_whatever_the_git_config_says() {
+    let Some((root, dir)) = fixture("hunk-bytes") else {
+        return;
+    };
+    let config = root.join("cfg");
+    for (key, value) in [
+        ("diff.noprefix", "true"),
+        ("diff.context", "0"),
+        ("apply.whitespace", "fix"),
+        ("core.autocrlf", "false"),
+    ] {
+        git_env(&dir, &["config", key, value], &[]).unwrap();
+    }
+    let file = dir.join("latin.txt");
+    let body = |first: &str, last: &str| {
+        let mut out = format!("{first}\r\n").into_bytes();
+        out.extend_from_slice(b"caf\xe9 \r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n");
+        out.extend_from_slice(last.as_bytes());
+        out
+    };
+    std::fs::write(&file, body("one", "end")).unwrap();
+    mark_turn(&config, &dir).unwrap();
+    std::fs::write(&file, body("ONE", "END")).unwrap();
+    let shown = hunks(&config, &dir, "latin.txt");
+    assert_eq!(shown.len(), 2, "{shown:#?}");
+    hunk(&config, &dir, "latin.txt", &shown[0], HunkChoice::Reject).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), body("one", "END"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_project_in_a_subfolder_shows_and_undoes_only_its_own_files() {
+    let Some((root, dir)) = fixture("subfolder") else {
+        return;
+    };
+    let config = root.join("cfg");
+    let app = dir.join("app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(app.join("x.txt"), "x1\n").unwrap();
+    mark_turn(&config, &app).unwrap();
+    std::fs::write(app.join("x.txt"), "x2\n").unwrap();
+    std::fs::write(dir.join("a.txt"), "outside\n").unwrap();
+    git_env(&dir, &["add", "a.txt"], &[]).unwrap();
+    let listed = changes(&config, &app, Range::Turn).unwrap();
+    assert_eq!(paths(&listed.files), [("app/x.txt", "modified")]);
+
+    let shown = hunks(&config, &app, "app/x.txt");
+    assert_eq!(shown, ["@@ -1 +1 @@\n-x1\n+x2"]);
+    hunk(&config, &app, "app/x.txt", &shown[0], HunkChoice::Reject).unwrap();
+    assert_eq!(std::fs::read_to_string(app.join("x.txt")).unwrap(), "x1\n");
+
+    std::fs::write(app.join("x.txt"), "x3\n").unwrap();
+    undo_all(&config, &app).unwrap();
+    assert_eq!(std::fs::read_to_string(app.join("x.txt")).unwrap(), "x1\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+        "outside\n"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn undo_all_puts_the_whole_turn_back_past_the_listing_cap() {
+    let Some((root, dir)) = fixture("undo-all") else {
+        return;
+    };
+    let config = root.join("cfg");
+    let many = FILES_CAP + 5;
+    std::fs::create_dir(dir.join("many")).unwrap();
+    for n in 0..many {
+        std::fs::write(dir.join(format!("many/{n}.txt")), "before\n").unwrap();
+    }
+    std::fs::create_dir(dir.join("folder")).unwrap();
+    std::fs::write(dir.join("folder/in.txt"), "in\n").unwrap();
+    std::fs::write(dir.join("plain"), "plain\n").unwrap();
+    mark_turn(&config, &dir).unwrap();
+    let marked = working_tree(&dir).unwrap();
+
+    for n in 0..many {
+        std::fs::write(dir.join(format!("many/{n}.txt")), "after!\n").unwrap();
+    }
+    std::fs::remove_file(dir.join("b.txt")).unwrap();
+    std::fs::write(dir.join("[new].txt"), "new\n").unwrap();
+    // A folder became a file, and a file a folder.
+    std::fs::remove_dir_all(dir.join("folder")).unwrap();
+    std::fs::write(dir.join("folder"), "now a file\n").unwrap();
+    std::fs::remove_file(dir.join("plain")).unwrap();
+    std::fs::create_dir(dir.join("plain")).unwrap();
+    std::fs::write(dir.join("plain/deep.txt"), "deep\n").unwrap();
+    assert!(changes(&config, &dir, Range::Turn).unwrap().more);
+
+    undo_all(&config, &dir).unwrap();
+    assert_eq!(working_tree(&dir).unwrap(), marked);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+        "b2\n",
+        "an edit from before the turn stays"
+    );
+    assert!(
+        dir.join("skip.log").exists(),
+        "ignored files are left alone"
+    );
+    assert_eq!(
+        undo_all(&root.join("other-cfg"), &dir).unwrap_err(),
+        NO_TURN
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
