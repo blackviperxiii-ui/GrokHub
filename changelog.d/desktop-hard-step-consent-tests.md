@@ -1,0 +1,1 @@
+- Tests: the desktop shell checks that a send, delete or raw disk step in Always mode runs only when the person asked for it, and never opens a card.

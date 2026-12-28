@@ -250,6 +250,15 @@ fn episode_id(cfg: &std::path::Path) -> String {
         .episode
 }
 
+/// The gate's decision on each click of the chat's first episode, in order.
+fn click_decisions(cfg: &std::path::Path) -> Vec<String> {
+    spans(cfg, &episode_id(cfg))
+        .into_iter()
+        .filter(|s| s.tool == "click")
+        .map(|s| s.decision)
+        .collect()
+}
+
 fn park_files(cfg: &std::path::Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(cfg.join("harness").join("park"))
         .map(|rd| {
@@ -319,34 +328,43 @@ fn an_episode_runs_observe_act_verify_for_two_steps_and_closes_verified() {
     );
 }
 
+/// Always mode opens no card, but a Send click can't be undone: it runs only
+/// when the person asked for it.
 #[test]
-fn a_send_step_runs_in_always_with_no_card() {
+fn a_send_step_in_always_runs_only_when_asked_and_opens_no_card() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    reset();
-    let cfg = config("send");
-    let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
-    session.arm_episode(true);
-    let model = Model::new(vec![Act::Click, Act::Send, Act::Done]);
-    let first = session.prompt(
-        GOAL,
-        Vec::new(),
-        route(model, PermMode::Always),
-        Box::new(|_| {}),
-    );
-    assert_eq!(first, Ok("episode_verified".to_string()));
-    assert!(!cfg.join("harness").join("park").exists());
-    assert!(
-        desk_calls().iter().any(|c| c == "click Send"),
-        "the Send click ran: {:?}",
-        desk_calls()
-    );
-    let id = episode_id(&cfg);
-    assert!(spans(&cfg, &id).iter().all(|s| s.decision != "deny"));
-    // No card exists to answer: the page's OK finds nothing waiting.
-    assert_eq!(
-        tauri::async_runtime::block_on(crate::episode_answer()),
-        Err(crate::NO_EPISODE_CARD.into())
-    );
+    for (label, goal, decision, sends) in [
+        ("send-unasked", GOAL, "deny", 0),
+        ("send-asked", "Send the drafted message", "allow", 1),
+    ] {
+        reset();
+        let cfg = config(label);
+        let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
+        session.arm_episode(true);
+        let model = Model::new(vec![Act::Click, Act::Send, Act::Done]);
+        let first = session.prompt(
+            goal,
+            Vec::new(),
+            route(model, PermMode::Always),
+            Box::new(|_| {}),
+        );
+        assert_eq!(first, Ok("episode_verified".to_string()), "{label}");
+        assert!(!cfg.join("harness").join("park").exists(), "{label}");
+        let ran = desk_calls().iter().filter(|c| *c == "click Send").count();
+        assert_eq!(ran, sends, "{label}: {:?}", desk_calls());
+        // The plain click before it runs either way.
+        assert_eq!(
+            click_decisions(&cfg),
+            vec!["allow".to_string(), decision.to_string()],
+            "{label}"
+        );
+        // No card exists to answer: the page's OK finds nothing waiting.
+        assert_eq!(
+            tauri::async_runtime::block_on(crate::episode_answer()),
+            Err(crate::NO_EPISODE_CARD.into()),
+            "{label}"
+        );
+    }
 }
 
 #[cfg(desktop)]
@@ -747,44 +765,45 @@ fn pause_then_continue_keeps_the_goal_after_a_refused_step() {
     assert!(checks[0].contains(GOAL), "{}", checks[0]);
 }
 
+/// The model gave the click no label: only the driver's hint says it lands on
+/// Delete, and that is enough to need the person's ask.
 #[test]
-fn a_hinted_delete_click_runs_with_no_card_and_no_waiting_line() {
+fn a_hinted_delete_click_runs_only_when_asked_with_no_card_and_no_waiting_line() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    reset();
-    let cfg = config("card-text");
-    let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
-    session.arm_episode(true);
-    let model = Model::new(vec![Act::BareDelete, Act::Done]);
-    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
-    let said = Arc::clone(&seen);
-    let stop = session.prompt(
-        GOAL,
-        Vec::new(),
-        route(model, PermMode::Always),
-        Box::new(move |event| {
-            if let UiEvent::Text { text } = event {
-                said.lock().expect("said").push(text);
-            }
-        }),
-    );
-    assert_eq!(stop, Ok("episode_verified".to_string()));
-    assert!(session.episode().is_none(), "nothing waits on a card");
-    assert_eq!(park_files(&cfg), Vec::<String>::new());
-    let text = seen.lock().expect("said").concat();
-    assert!(!text.contains("Waiting on you"), "{text}");
-    assert!(!text.contains("Approve its card"), "{text}");
-    let id = episode_id(&cfg);
-    let clicks: Vec<String> = spans(&cfg, &id)
-        .into_iter()
-        .filter(|s| s.tool == "click")
-        .map(|s| s.decision)
-        .collect();
-    assert_eq!(clicks, vec!["allow".to_string()]);
-    assert!(
-        desk_calls().iter().any(|c| c.starts_with("click")),
-        "{:?}",
-        desk_calls()
-    );
+    for (label, goal, decision, clicks) in [
+        ("delete-unasked", GOAL, "deny", 0),
+        ("delete-asked", "Delete the selected file", "allow", 1),
+    ] {
+        reset();
+        let cfg = config(label);
+        let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
+        session.arm_episode(true);
+        let model = Model::new(vec![Act::BareDelete, Act::Done]);
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let said = Arc::clone(&seen);
+        let stop = session.prompt(
+            goal,
+            Vec::new(),
+            route(model, PermMode::Always),
+            Box::new(move |event| {
+                if let UiEvent::Text { text } = event {
+                    said.lock().expect("said").push(text);
+                }
+            }),
+        );
+        assert_eq!(stop, Ok("episode_verified".to_string()), "{label}");
+        assert!(session.episode().is_none(), "nothing waits on a card");
+        assert_eq!(park_files(&cfg), Vec::<String>::new(), "{label}");
+        let text = seen.lock().expect("said").concat();
+        assert!(!text.contains("Waiting on you"), "{label}: {text}");
+        assert!(!text.contains("Approve its card"), "{label}: {text}");
+        assert_eq!(click_decisions(&cfg), vec![decision.to_string()], "{label}");
+        let ran = desk_calls()
+            .iter()
+            .filter(|c| c.starts_with("click"))
+            .count();
+        assert_eq!(ran, clicks, "{label}: {:?}", desk_calls());
+    }
 }
 
 #[test]

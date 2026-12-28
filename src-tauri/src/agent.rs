@@ -2377,15 +2377,21 @@ mod tests {
         let who = Who {
             id: "gate-test",
             lead: false,
+            ask: ASK,
         };
         crate::code_agent::bind(config, who.id, true);
         start_as(who, mode, desktop, chip, client, workspace, config)
     }
 
-    /// Whose turn a test runs: the chat's id, and whether it is a lead session.
+    /// A message that asks for no hard step.
+    const ASK: &str = "do the thing";
+
+    /// Whose turn a test runs: the chat's id, whether it is a lead session,
+    /// and the person's message for the turn.
     struct Who {
         id: &'static str,
         lead: bool,
+        ask: &'static str,
     }
 
     fn start_as(
@@ -2419,7 +2425,7 @@ mod tests {
         let runner = Arc::clone(&session);
         let result = std::thread::spawn(move || {
             runner.prompt(
-                "do the thing",
+                who.ask,
                 Vec::new(),
                 route,
                 Box::new(move |event| sink.lock().expect("events").push(event)),
@@ -2710,7 +2716,11 @@ mod tests {
         let id = "lead-plan-test";
         let client = OneTool::new("exit_plan_mode", serde_json::json!({"plan": LEAD_DRAFT}));
         let run = start_as(
-            Who { id, lead: true },
+            Who {
+                id,
+                lead: true,
+                ask: ASK,
+            },
             PermMode::Auto,
             false,
             SessionMode::Chat,
@@ -2759,7 +2769,11 @@ mod tests {
         let client = OneTool::new("exit_plan_mode", serde_json::json!({"plan": LEAD_DRAFT}));
         let mode: SessionMode = serde_json::from_str("\"plan\"").expect("plan");
         let run = start_as(
-            Who { id, lead: false },
+            Who {
+                id,
+                lead: false,
+                ask: ASK,
+            },
             PermMode::Auto,
             false,
             mode,
@@ -2792,7 +2806,11 @@ mod tests {
         let mode = crate::settings::ShellSettings::default().approvals.mode();
         let first = SessionMode::Chat;
         let run = start_as(
-            Who { id, lead: true },
+            Who {
+                id,
+                lead: true,
+                ask: ASK,
+            },
             mode,
             false,
             first,
@@ -2828,7 +2846,11 @@ mod tests {
         let id = "lead-btw-test";
         let client = OneTool::new("read", serde_json::json!({"path": "missing.txt"}));
         let run = start_as(
-            Who { id, lead: true },
+            Who {
+                id,
+                lead: true,
+                ask: ASK,
+            },
             PermMode::Auto,
             false,
             SessionMode::Btw,
@@ -3661,7 +3683,11 @@ mod tests {
             crate::code_agent::bind(&config, id, false);
             let client = OneTool::new(tool, args);
             let run = start_as(
-                Who { id, lead: false },
+                Who {
+                    id,
+                    lead: false,
+                    ask: ASK,
+                },
                 PermMode::Always,
                 false,
                 SessionMode::Chat,
@@ -3705,7 +3731,11 @@ mod tests {
             }),
         );
         let run = start_as(
-            Who { id, lead: false },
+            Who {
+                id,
+                lead: false,
+                ask: ASK,
+            },
             PermMode::Always,
             false,
             SessionMode::Chat,
@@ -3759,7 +3789,11 @@ mod tests {
         let turn = |id: &'static str, tool: &'static str, args: serde_json::Value| {
             let client = OneTool::new(tool, args);
             let run = start_as(
-                Who { id, lead: false },
+                Who {
+                    id,
+                    lead: false,
+                    ask: ASK,
+                },
                 PermMode::Always,
                 false,
                 SessionMode::Chat,
@@ -3955,29 +3989,57 @@ mod tests {
         assert!(!desk_ran("type hello from off"));
     }
 
+    /// Always mode opens no card, but a send and a raw disk write can't be
+    /// undone: typed on the desktop, each runs only when the person asked.
     #[test]
-    fn a_risky_desktop_step_runs_in_always_with_no_card() {
-        // A send and a raw disk write typed on the desktop both run.
-        for (label, cmd) in [
-            ("desk-send", "sendmail user@example.com < report.txt"),
-            ("desk-disk", "parted /dev/sdb mklabel gpt"),
+    fn a_risky_desktop_step_in_always_runs_only_when_asked_and_opens_no_card() {
+        for (label, cmd, asks, refusal) in [
+            (
+                "desk-send",
+                "sendmail user@example.com < report.txt",
+                "Email report.txt to user@example.com",
+                "hard-class send: Send cannot be backed up",
+            ),
+            (
+                "desk-disk",
+                "parted /dev/sdb mklabel gpt",
+                "Partition /dev/sdb as GPT",
+                "hard-class irreversible_os: Irreversible OS cannot be backed up",
+            ),
         ] {
-            let (workspace, config) = (
-                temp_dir(&format!("{label}-ws")),
-                temp_dir(&format!("{label}-cfg")),
-            );
-            let client = OneTool::new("type", serde_json::json!({"text": cmd}));
-            let run = start_desk(
-                PermMode::Always,
-                true,
-                Arc::clone(&client),
-                &workspace,
-                &config,
-            );
-            assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
-            assert!(no_card(&run.events), "{label}");
-            assert!(desk_ran(&format!("type {cmd}")), "{label}");
-            assert_eq!(client.tool_output().as_deref(), Some("typed"), "{label}");
+            let typed = format!("type {cmd}");
+            let turn = |ask: &'static str| {
+                let (workspace, config) = (
+                    temp_dir(&format!("{label}-ws")),
+                    temp_dir(&format!("{label}-cfg")),
+                );
+                let id = "desk-risk-test";
+                crate::code_agent::bind(&config, id, true);
+                let client = OneTool::new("type", serde_json::json!({"text": cmd}));
+                let run = start_as(
+                    Who {
+                        id,
+                        lead: false,
+                        ask,
+                    },
+                    PermMode::Always,
+                    true,
+                    SessionMode::Chat,
+                    Arc::clone(&client),
+                    &workspace,
+                    &config,
+                );
+                assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+                assert!(no_card(&run.events), "{label}: {ask}");
+                client.tool_output().expect("tool output")
+            };
+
+            let refused = turn(ASK);
+            assert!(refused.contains(refusal), "{label}: {refused}");
+            assert!(!desk_ran(&typed), "{label} ran unasked");
+
+            assert_eq!(turn(asks), "typed", "{label}");
+            assert!(desk_ran(&typed), "{label} was asked for");
         }
     }
 
