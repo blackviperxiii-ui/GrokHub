@@ -1,14 +1,16 @@
 //! Speculative decoding for the sidecar (`nyx_core::local_draft` holds the
 //! pairs and the gates). [`pairing`] finds the model's drafter: its own MTP
 //! heads when the engine can use them, else the catalog drafter (or any GGUF
-//! in `models/drafters/` with the same tokenizer). A paired model loads with
-//! its drafter when both fit; when they don't, [`plan`] turns the drafter off
-//! ([`DRAFT_NO_ROOM`]) and the model starts alone.
-//! [`run_bench`] is that speed test: one reply without the drafter, one with,
-//! and the verdict is stored per device.
+//! in `models/drafters/` with the same tokenizer). A model loads with its
+//! drafter only once [`run_bench`] measured that it helps here, both fit with
+//! room to spare ([`DRAFT_NO_ROOM`] when they don't), and chats don't use
+//! tools ([`TOOLS_OFF`]); otherwise [`plan`] starts it alone.
+//! [`run_bench`] times one reply without the drafter and one with it, and the
+//! verdict is stored under the launch's tune key.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -68,9 +70,9 @@ pub fn pair_need_mb(meta: &GgufMeta, a: &LaunchArgs, drafter: &GgufMeta) -> u64 
 
 /// Whether the drafter fits next to the planned launch: `Some(true)` on the
 /// GPU beside every layer of the model (a mixture of experts may keep some
-/// layers' experts in RAM, `--n-cpu-moe`), `Some(false)` in RAM for a CPU
-/// launch, `None` when there isn't room (a dense model split across GPU and
-/// RAM has none to spare).
+/// layers' experts in RAM, `--n-cpu-moe`) with [`ld::ROOM_MARGIN_MB`] left
+/// over, `Some(false)` in RAM for a CPU launch, `None` when there isn't room
+/// (a dense model split across GPU and RAM has none to spare).
 pub fn fits(
     p: &LocalProfile,
     meta: &GgufMeta,
@@ -88,7 +90,8 @@ pub fn fits(
     let (on_gpu, in_ram) = autoconfig::launch_need_mb(meta, a);
     let experts_fit = (a.n_cpu_moe.is_none() && !a.fit) || in_ram <= ram;
     let proj_mb = a.projector.as_ref().map_or(0, |v| v.mb);
-    (experts_fit && on_gpu + own_need_mb(drafter, a) + proj_mb <= gpu).then_some(true)
+    (experts_fit && on_gpu + own_need_mb(drafter, a) + proj_mb + ld::ROOM_MARGIN_MB <= gpu)
+        .then_some(true)
 }
 
 /// MTP uses the engine's separate draft KV cache, which defaults to F16
@@ -149,7 +152,11 @@ fn mtp_fits(l: &Launch, draft: Option<&GgufMeta>) -> Option<bool> {
     let (gpu, ram) = autoconfig::budgets(l.profile, a.backend, l.state);
     let (on_gpu, in_ram) = autoconfig::launch_need_mb(l.meta, a);
     let experts_fit = (a.n_cpu_moe.is_none() && !a.fit) || in_ram <= ram;
-    (experts_fit && on_gpu.saturating_add(extra).saturating_add(projector) <= gpu).then_some(true)
+    let need = on_gpu
+        .saturating_add(extra)
+        .saturating_add(projector)
+        .saturating_add(ld::ROOM_MARGIN_MB);
+    (experts_fit && need <= gpu).then_some(true)
 }
 
 /// One launch's draft plan.
@@ -316,6 +323,68 @@ pub struct Launch<'a> {
     pub device: &'a str,
 }
 
+/// The file next to [`ld::VERDICTS_FILE`] with the unix time a tool or JSON
+/// request last reached the on-device model.
+const TOOLS_FILE: &str = "draft_tools_seen";
+/// How long after one the drafter stays off.
+const TOOLS_SECS: u64 = 7 * 24 * 3600;
+/// A record this fresh isn't written again.
+const TOOLS_FRESH_SECS: u64 = 24 * 3600;
+
+/// [`TOOLS_FILE`] as this process last read or wrote it, per folder, so an
+/// unwritable folder still counts.
+fn tools_seen_cache() -> &'static Mutex<BTreeMap<PathBuf, u64>> {
+    static C: OnceLock<Mutex<BTreeMap<PathBuf, u64>>> = OnceLock::new();
+    C.get_or_init(Mutex::default)
+}
+
+fn tools_seen_at(tune_dir: &Path) -> Option<u64> {
+    let mut cache = tools_seen_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = cache.get(tune_dir) {
+        return Some(*at);
+    }
+    let at = std::fs::read_to_string(tune_dir.join(TOOLS_FILE))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    cache.insert(tune_dir.to_path_buf(), at);
+    Some(at)
+}
+
+fn tools_seen_within(tune_dir: &Path, now: u64, secs: u64) -> bool {
+    tools_seen_at(tune_dir).is_some_and(|at| now.saturating_sub(at) < secs)
+}
+
+fn note_tools_in(tune_dir: &Path, now: u64) {
+    if tools_seen_within(tune_dir, now, TOOLS_FRESH_SECS) {
+        return;
+    }
+    tools_seen_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(tune_dir.to_path_buf(), now);
+    let _ = std::fs::create_dir_all(tune_dir);
+    if let Err(e) = std::fs::write(tune_dir.join(TOOLS_FILE), now.to_string()) {
+        super::local_health::log("draft_off", Some(&format!("couldn't record tool use: {e}")));
+    }
+}
+
+/// A request with tools or a JSON grammar is about to reach the on-device
+/// model. The engine drafts for a whole server and ignores a request that
+/// asks it not to, so from here launches leave the drafter off, and
+/// `local_sidecar` restarts a server that runs one before it answers.
+pub fn note_tools() {
+    if let Some(dir) = autoconfig::tune_dir() {
+        note_tools_in(&dir, now_secs());
+    }
+}
+
+/// Launches leave the drafter off for tools (see [`note_tools`]).
+pub fn tools_in_use() -> bool {
+    autoconfig::tune_dir().is_some_and(|d| tools_seen_within(&d, now_secs(), TOOLS_SECS))
+}
+
 /// The device part of the verdict key for the gaming setup (CPU, half the
 /// threads), so its speed test never borrows a verdict from the GPU.
 pub const GAMING_DEVICE: &str = "cpu-gaming";
@@ -351,9 +420,10 @@ impl Pairing {
     }
 }
 
-/// The device a verdict was measured on: the hardware label plus the engine
-/// build, so a new engine re-tests the pair instead of trusting a number it
-/// never produced.
+/// Where a verdict was measured: `device` (a draft pair passes the launch's
+/// `autotune.json` key, which names the model file, device, backend and
+/// driver) plus the engine build, so a new engine re-tests the pair instead of
+/// trusting a number it never produced.
 pub fn verdict_device(device: &str, tune_dir: &Path) -> String {
     let build = tune_dir
         .parent()
@@ -364,13 +434,11 @@ pub fn verdict_device(device: &str, tune_dir: &Path) -> String {
     }
 }
 
-/// Machines with this much RAM or less don't load an untested drafter.
+/// Machines with this much RAM or less have none to spare for a drafter.
 pub const LOW_RAM_MB: u64 = 8_192;
 
-/// Why an untested pair stays off this launch, if it does. Only a drafter on
-/// the GPU beside the whole model, on a machine with room to spare, may start
-/// before its speed test; the unattended test and a reply the user forced on
-/// load it regardless.
+/// Why an untested pair is not expected to help, if there is a reason: it
+/// isn't on the GPU beside the whole model, or the machine has little memory.
 fn hold_reason(p: &LocalProfile, on_gpu: Option<bool>) -> Option<&'static str> {
     if on_gpu != Some(true) {
         return Some("it would share the processor with the model");
@@ -379,8 +447,9 @@ fn hold_reason(p: &LocalProfile, on_gpu: Option<bool>) -> Option<&'static str> {
 }
 
 /// Whether the model in `model` pairs: a drafter on disk the engine can run,
-/// with the same tokenizer, that no standing verdict turned off. It ignores
-/// the speed test's plain run, so that run is sized like its drafted one.
+/// with the same tokenizer, that neither a standing verdict nor tool use
+/// turned off. A speed test pairs regardless, its plain run included, so both
+/// runs are sized alike.
 pub fn pairing(
     flags: &DraftFlags,
     model: &Path,
@@ -415,9 +484,15 @@ pub fn pairing(
         .get(&key)
         .copied()
         .filter(|v| v.standing(now_secs()));
-    let forced = force().filter(|f| *f);
-    let verdict = forced.or(stored.map(|v| v.keep));
-    let live_off = forced.is_none() && stored.is_some_and(|v| !v.keep && v.retest_at.is_some());
+    if PLAIN_RUNS.load(Ordering::SeqCst) > 0 {
+        return Pairing::Unpaired(Plan::off("the benchmark is running the model alone"));
+    }
+    let testing = force().is_some();
+    let verdict = if testing {
+        Some(true)
+    } else {
+        stored.map(|v| v.keep)
+    };
     let decision = ld::decide(Check {
         // A drafter file also needs the flag that loads it.
         engine_ok: flags.supports(c.kind)
@@ -427,24 +502,26 @@ pub fn pairing(
         fits: true,
         verdict,
     });
-    let Decision::Off(why) = decision else {
-        return Pairing::Paired(Paired {
-            cand: c,
-            key,
-            verdict,
-        });
-    };
-    // Say which test turned it off.
-    let why = match why {
-        "the speed test found the draft model didn't help" if live_off => {
+    let why = match (decision, stored) {
+        // Say which test turned it off.
+        (Decision::Off(ld::TEST_OFF), Some(v)) if v.regressed() => REGRESSION_OFF,
+        (Decision::Off(ld::TEST_OFF), Some(v)) if v.retest_at.is_some() => {
             // A pair that never ran (it stopped the start) kept no guesses at all.
-            if stored.is_some_and(|v| v.acceptance == 0.0 && v.gain == 0.0) {
+            if v.acceptance == 0.0 && v.gain == 0.0 {
                 START_OFF
             } else {
                 LIVE_OFF
             }
         }
-        w => w,
+        (Decision::Off(w), _) => w,
+        _ if !testing && tools_seen_within(tune_dir, now_secs(), TOOLS_SECS) => TOOLS_OFF,
+        _ => {
+            return Pairing::Paired(Paired {
+                cand: c,
+                key,
+                verdict,
+            })
+        }
     };
     Pairing::Unpaired(Plan {
         decision: Decision::Off(why),
@@ -466,8 +543,9 @@ pub fn plan(l: &Launch) -> Plan {
     plan_with(l, pairing(l.flags, l.model, l.meta, l.tune_dir, l.device))
 }
 
-/// [`plan`] for a [`pairing`] already found: a paired model drafts whenever
-/// both fit, and starts alone ([`DRAFT_NO_ROOM`]) when they don't.
+/// [`plan`] for a [`pairing`] already found: a pair the speed test kept drafts
+/// when both fit. An untested one, or one without room ([`DRAFT_NO_ROOM`]),
+/// starts the model alone.
 pub fn plan_with(l: &Launch, pairing: Pairing) -> Plan {
     if force() == Some(false) {
         return Plan::off("the speed test is timing the model alone");
@@ -498,7 +576,7 @@ pub fn plan_with(l: &Launch, pairing: Pairing) -> Plan {
         (Decision::NoRoom, _) => Decision::Off(DRAFT_NO_ROOM),
         (d, _) => d,
     };
-    let draft = matches!(decision, Decision::On | Decision::NeedsTest).then(|| DraftArgs {
+    let draft = (decision == Decision::On).then(|| DraftArgs {
         kind: p.cand.kind,
         model: p.cand.file.clone(),
         on_gpu: on_gpu.unwrap_or(false),
@@ -526,6 +604,8 @@ struct Running {
     status: Option<(String, Decision)>,
     /// The verdict key and folder while it drafts.
     key: Option<(String, PathBuf)>,
+    /// The model's speed alone in the speed test that kept the pair.
+    plain_tok_s: Option<f64>,
     live: ld::Live,
     /// The last reply's speed, and the guesses drafted and kept since launch.
     tok_s: Option<f64>,
@@ -541,12 +621,19 @@ fn running() -> &'static Mutex<Running> {
 /// A launch went ahead with `plan`: keep what it decided for Settings, and
 /// count its replies when it drafts.
 pub fn launched(plan: &Plan, tune_dir: &Path) {
+    if let (Some(name), Decision::Off(why @ DRAFT_NO_ROOM)) = (&plan.name, plan.decision) {
+        super::local_health::log("draft_off", Some(&format!("{name}: {why}")));
+    }
     if let Ok(mut r) = running().lock() {
         r.status = plan.name.clone().map(|n| (n, plan.decision));
         r.key = match (&plan.draft, &plan.key) {
             (Some(_), Some(k)) => Some((k.clone(), tune_dir.to_path_buf())),
             _ => None,
         };
+        r.plain_tok_s = r
+            .key
+            .as_ref()
+            .and_then(|(k, dir)| ld::load_verdicts(dir).get(k)?.plain_tok_s);
         r.live = ld::Live::default();
         r.tok_s = None;
         r.drafted = 0;
@@ -586,10 +673,17 @@ pub fn draft_status() -> Option<(String, Decision)> {
 }
 
 /// One finished reply's timings. When live replies keep too few of the
-/// drafter's guesses, drafting turns off until a retest, from the next
-/// launch (between requests).
+/// drafter's guesses, or run slower than the model alone did, drafting turns
+/// off until a retest, from the next launch (between requests).
 pub fn note_reply(t: &Timing) {
-    let Some((dir, key, v)) = live_verdict(t, now_secs()) else {
+    // A reply that shared the machine says nothing about the drafter's speed.
+    let shared = super::local_gov::level() == nyx_core::local_governor::Level::Throttle
+        || super::local_sidecar::in_flight() > 1;
+    let t = Timing {
+        reply_tokens: if shared { 0 } else { t.reply_tokens },
+        ..*t
+    };
+    let Some((dir, key, v)) = live_verdict(&t, now_secs()) else {
         return;
     };
     if ld::save_verdict(&dir, &key, v).is_ok() {
@@ -605,16 +699,29 @@ fn live_verdict(t: &Timing, now: u64) -> Option<(PathBuf, String, ld::Verdict)> 
     r.drafted += t.drafted;
     r.accepted += t.accepted.min(t.drafted);
     let (key, dir) = r.key.clone()?;
-    let v = r.live.add(t, now)?;
+    let plain = r.plain_tok_s;
+    let v = r.live.add(t, plain, now)?;
     r.key = None;
     if let Some((_, d)) = r.status.as_mut() {
-        *d = Decision::Off(LIVE_OFF);
+        *d = Decision::Off(if v.regressed() {
+            REGRESSION_OFF
+        } else {
+            LIVE_OFF
+        });
     }
     Some((dir, key, v))
 }
 
 /// Why drafting stopped after live replies.
 pub const LIVE_OFF: &str = "too few of the draft model's guesses were kept in your chats";
+
+/// Why drafting stopped after it measured slower than the model alone
+/// ([`ld::REGRESSION_PCT`]), in the speed test or in live replies.
+pub const REGRESSION_OFF: &str = "replies were slower with it than without it on this computer";
+
+/// Why a model whose chats use tools or JSON replies runs alone.
+pub const TOOLS_OFF: &str =
+    "this model answers tool calls or JSON requests, which run without a draft model";
 
 /// Why drafting stopped after the drafter kept the model from starting.
 pub const START_OFF: &str = "the draft model kept this model from starting, so it runs alone";
@@ -633,16 +740,27 @@ pub fn draft_broke_start() {
     }) else {
         return;
     };
-    let _ = ld::save_verdict(
-        &dir,
-        &key,
+    let _ = turn_off(&dir, &key);
+}
+
+/// Keep the pair `key` off until its retest, without a measurement.
+pub(super) fn turn_off(tune_dir: &Path, key: &str) -> std::io::Result<()> {
+    ld::save_verdict(
+        tune_dir,
+        key,
         ld::Verdict {
             keep: false,
             acceptance: 0.0,
             gain: 0.0,
             retest_at: Some(now_secs() + ld::RETEST_SECS),
+            plain_tok_s: None,
         },
-    );
+    )
+}
+
+/// The verdict key and folder of the pair the current launch drafts with.
+pub(super) fn drafting_pair() -> Option<(String, PathBuf)> {
+    running().lock().ok()?.key.clone()
 }
 
 /// `after_oom` shed the drafter so the main model could fit: mark the live
@@ -817,12 +935,9 @@ pub fn run_gaming_bench(config_dir: &Path, model: PathBuf) -> Option<String> {
 fn bench(paths: &super::local_sidecar::SidecarPaths) -> Option<String> {
     let planned = autoconfig::draft_plan_with(&paths.binary, &paths.model, fresh_free())?;
     match planned.decision {
+        Decision::Off(ld::TEST_OFF | LIVE_OFF | REGRESSION_OFF | TOOLS_OFF) => {}
         // A pair that doesn't fit is off too: the drafted run couldn't start.
-        Decision::Off(r)
-            if r != "the speed test found the draft model didn't help" && r != LIVE_OFF =>
-        {
-            return None
-        }
+        Decision::Off(_) => return None,
         _ => {}
     }
     let (key, name, dir) = (planned.key?, planned.name?, autoconfig::tune_dir()?);
@@ -851,7 +966,7 @@ fn bench(paths: &super::local_sidecar::SidecarPaths) -> Option<String> {
     set_force(None);
     let line = match (plain, with) {
         (Ok((plain, _)), Ok((with, true))) => {
-            let v = ld::judge(&plain, &with);
+            let v = ld::judge(&plain, &with).with_retest(now_secs());
             if let Err(e) = ld::save_verdict(&dir, &key, v) {
                 return Some(format!("Couldn't save the draft model test: {e}"));
             }
@@ -863,7 +978,38 @@ fn bench(paths: &super::local_sidecar::SidecarPaths) -> Option<String> {
         (Err(e), _) | (_, Err(e)) => format!("The draft model test stopped: {e}"),
     };
     forget_running();
-    Some(line)
+    Some(if tools_in_use() {
+        format!("{line} It isn't used for now: {TOOLS_OFF}.")
+    } else {
+        line
+    })
+}
+
+/// How many [`PlainRuns`] are held.
+static PLAIN_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// While held, launches run the model alone and are sized for it alone, so
+/// the benchmark's JSON questions can go to it.
+pub struct PlainRuns(());
+
+impl PlainRuns {
+    /// Stops a loaded model that drafts; the next start loads it alone.
+    pub fn hold() -> Self {
+        PLAIN_RUNS.fetch_add(1, Ordering::SeqCst);
+        if super::local_sidecar::loaded()
+            .and_then(|l| l.launch)
+            .is_some_and(|a| a.draft.is_some())
+        {
+            super::local_sidecar::stop_global();
+        }
+        PlainRuns(())
+    }
+}
+
+impl Drop for PlainRuns {
+    fn drop(&mut self) {
+        PLAIN_RUNS.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn model_file(model: &Path) -> Option<String> {
