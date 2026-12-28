@@ -125,7 +125,7 @@ fn streamed_chat_and_tool_turns_are_metered_and_logged() {
             ]),
         )
     });
-    let rt = HttpLocalRuntime::new(&base, "t");
+    let rt = HttpLocalRuntime::new(&base, "t").with_display_name("My Model");
     let mut during = Vec::new();
     rt.chat_stream(
         &[ChatMessage {
@@ -180,6 +180,16 @@ fn streamed_chat_and_tool_turns_are_metered_and_logged() {
     assert_eq!(logged.len(), 2);
     assert_eq!(logged[0]["ttft_ms"].as_u64(), during[0].ttft_ms);
     assert_eq!(logged[0]["prefill_tps"], json!(250.0));
+    let history = crate::route::local_history::load(&dir);
+    assert_eq!(history.models.len(), 1);
+    assert_eq!(history.models[0].model, "My Model");
+    let rates: Vec<f64> = history.models[0]
+        .runs
+        .iter()
+        .map(|r| r.decode_tps)
+        .collect();
+    assert_eq!(rates, [40.0, 40.0]);
+    assert_eq!(history.models[0].runs[0].ttft_ms, during[0].ttft_ms);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -308,7 +318,7 @@ fn only_a_metered_streams_last_timings_count_as_final() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mid = json!({"choices":[{"delta":{"content":"a"},"finish_reason":null}],"timings":{}});
     assert!(final_timings(&mid));
-    let _r = Request::begin(true);
+    let _r = Request::begin(true, None);
     sent();
     assert!(!final_timings(&mid));
     assert!(final_timings(

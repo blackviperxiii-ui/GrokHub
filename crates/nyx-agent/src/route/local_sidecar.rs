@@ -1290,6 +1290,7 @@ fn spawn_llama(
     if run.low_priority {
         super::local_flags::below_normal(&mut cmd);
     }
+    super::local_diag::note_launch(&cmd);
     // Tied to the app, so a killed app doesn't leave it holding GPU memory.
     let (child, managed) = safety::launch(cmd, binary, host, port, token)?;
     managed.set_routed(use_router);

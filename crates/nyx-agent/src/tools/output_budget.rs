@@ -15,6 +15,9 @@ const CHARS_PER_TOKEN: u64 = 4;
 pub const MIN_CHARS: usize = (MIN_TOKENS * CHARS_PER_TOKEN) as usize;
 /// Smallest explicit context window corresponding to [`MIN_CHARS`] (10% = 1k tokens).
 pub const MIN_CONTEXT_TOKENS: u64 = MIN_TOKENS * 10;
+/// Smallest context window that earns the whole [`MAX_CHARS`]. For a caller that
+/// trims the output itself before a model sees it.
+pub const FULL_CONTEXT_TOKENS: u64 = MAX_CHARS as u64 / CHARS_PER_TOKEN * 10;
 const CONFIG_NAME: &str = "tool_output_budget.toml";
 
 thread_local! {
@@ -119,6 +122,8 @@ mod tests {
         assert!(chars_for_context(8_192) < MAX_CHARS);
         assert_eq!(chars_for_context(131_072), MAX_CHARS);
         assert_eq!(chars_for_context(65_536), MAX_CHARS);
+        assert_eq!(chars_for_context(FULL_CONTEXT_TOKENS), MAX_CHARS);
+        assert_eq!(chars_for_context(FULL_CONTEXT_TOKENS - 10), MAX_CHARS - 4);
         assert_eq!(chars_for_context(0), MIN_CHARS);
         const { assert!(MIN_CHARS < MAX_CHARS) };
     }
