@@ -1,0 +1,1 @@
+- Local AI: bench a model in one click, compare backends, and tune it for this computer's hardware, with saved history, per-device calibration and recent crash counts.

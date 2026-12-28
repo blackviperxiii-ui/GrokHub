@@ -814,6 +814,11 @@ impl Sidecar {
         loaded_backend(&log, self.routed)
     }
 
+    /// The launch this server runs with.
+    pub(super) fn launch(&self) -> Option<&LaunchArgs> {
+        self.launch.as_ref()
+    }
+
     /// The chat model loads only on first use.
     fn lazy(&self) -> bool {
         self.routed && self._pool.is_none()
@@ -3672,6 +3677,8 @@ fn load_for(
         let (swap, vision, resolved_home, deferred_busy) = match slot.as_ref() {
             Some(side) if !side.alive() => {
                 note_dead_out_of_memory(side);
+                let why = death_reason(&side.log_text(), side.exit_status());
+                health::log_to(config_dir, "crash", why.as_deref(), None);
                 if let Err(e) = local_gov::may_start(unix_ms()) {
                     if let Some(dead) = slot.take() {
                         retire(dead);
@@ -5822,7 +5829,10 @@ pub enum ContendedStop {
 /// The running server's pid and whether one is starting, without waiting on
 /// a busy slot.
 pub(crate) fn contention_view() -> (Option<u32>, bool) {
-    let starting = STARTING.load(Ordering::SeqCst) || RELAUNCHING.load(Ordering::SeqCst);
+    // The profiler's trial launches run outside the slot but are ours.
+    let starting = STARTING.load(Ordering::SeqCst)
+        || RELAUNCHING.load(Ordering::SeqCst)
+        || super::local_profiler::running();
     match global_slot().try_lock() {
         Ok(slot) => (
             slot.as_ref().filter(|s| s.alive()).map(Sidecar::pid),

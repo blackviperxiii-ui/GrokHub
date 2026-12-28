@@ -16,6 +16,7 @@ use nyx_core::local_profile::{Backend, DiskKind, LocalProfile};
 use nyx_core::local_setup::Hardware;
 
 use super::local::{self, ChatMessage, LocalRuntime};
+use super::local_profiler;
 
 /// CI floors for the fake-server path (relative thresholds, not GPU numbers).
 pub const CI_MAX_FIRST_TOKEN_MS: u64 = 5_000;
@@ -593,6 +594,11 @@ impl ManagedBenchEngine {
 /// Benchmarks consumed by real picker/status/routing. Capture the backend
 /// and executable from the same live sidecar and reject split observations.
 pub fn verified_cache(config_dir: &Path, machine: &str) -> BenchCache {
+    let loaded = super::local_sidecar::active_loaded_backend();
+    local_profiler::calibrated(config_dir, measured_cache(config_dir, machine), loaded)
+}
+
+fn measured_cache(config_dir: &Path, machine: &str) -> BenchCache {
     let Some((engine, backend)) = super::local_sidecar::active_bench_engine() else {
         return BenchCache::new();
     };
@@ -912,6 +918,7 @@ pub(crate) fn spawn_first_load_bench(
                 {
                     super::local_health::log_to(&config_dir, "slow_split", Some(&why), None);
                 }
+                local_profiler::note_first_load(&config_dir, &profile, backend, &model, speed);
                 let _ = super::local_sidecar::maybe_auto_switch_too_slow(
                     &config_dir,
                     &model,

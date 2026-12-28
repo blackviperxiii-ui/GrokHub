@@ -35,6 +35,7 @@ import {
 import { GpuFallbackNotice } from "./features/gpu-fallback/GpuFallback";
 import { LocalHistoryPanel } from "./features/local-metrics/LocalHistory";
 import { LocalMetricsPanel } from "./features/local-metrics/LocalMetrics";
+import { LocalProfiler } from "./features/local-profiler/LocalProfiler";
 import { ModelLibrary, type LibraryFocus } from "./ModelLibrary";
 import { DownloadProgress, GlowBar, pctOf } from "./Progress";
 import { Toggle } from "./Toggle";
@@ -1140,6 +1141,11 @@ export function LocalAi({
               </p>
             )}
           </div>
+          <LocalProfiler
+            enabled={view.localUse.on}
+            revision={`${view.config.preferredModel ?? ""}:${engine.state}:${view.modelChoices.length}:${JSON.stringify(view.config.manual)}`}
+            onChanged={() => void getLocalAi().then(keepForm).catch(() => undefined)}
+          />
           <VoiceRouteSettings />
         </div>
         <WakeWordSettings />

@@ -170,7 +170,11 @@ fn installed(config_dir: &Path, strong: Option<&LocalModel>) -> Vec<Candidate> {
 
 /// [`plan`] for this machine and its installed models.
 pub(crate) fn plan_here(router: &mut RouterPreset, launch: &LaunchArgs, help: &str) -> bool {
-    if cfg!(test) || (super::gaming::is_active() || super::contention::holds_back()) {
+    // The profiler times the chat model alone.
+    if cfg!(test)
+        || super::local_profiler::measuring()
+        || (super::gaming::is_active() || super::contention::holds_back())
+    {
         return false;
     }
     let Some(profile) = autoconfig::launch_profile() else {
