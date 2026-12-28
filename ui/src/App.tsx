@@ -73,6 +73,7 @@ import {
   markRead,
   NO_NOTICES,
   pushNotice,
+  pushToastOnly,
   spendAction,
   type Notice,
   type NoticeAction,
@@ -1028,7 +1029,8 @@ export function App() {
               onUndoToast={(message, onUndo, durationMs) => {
                 const id = `home:${++homeUndoSeqRef.current}`;
                 homeUndoRef.current.set(id, onUndo);
-                notify("info", message, { kind: "undoHomeTriage", label: "Undo", id }, "Home", durationMs);
+                const undo: NoticeAction = { kind: "undoHomeTriage", label: "Undo", id };
+                setNotices((now) => pushToastOnly(now, "info", message, Date.now(), undo, "Home", durationMs));
               }}
               onErrorToast={(message) => notify("error", message, undefined, "Home")}
             />

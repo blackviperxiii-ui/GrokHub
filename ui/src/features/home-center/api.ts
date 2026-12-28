@@ -91,6 +91,9 @@ export interface LiveSection {
 
 export interface WhatsNewItem {
   id: string;
+  /** This occurrence: a card that reports again keeps its id but gets a new key.
+   * Missing on snapshots cached by older versions. */
+  seenKey?: string;
   badge: "new" | "updated" | "idea" | string;
   source: "pulse" | "idea" | "app_update" | "updates_tile" | "model_drop" | string;
   title: string;

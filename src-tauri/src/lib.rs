@@ -5249,6 +5249,9 @@ pub fn run() {
                     },
                 ));
             }
+            nyx_agent::route::local_engine_ab::set_fetcher(Box::new(|| {
+                Box::new(local_engine::HttpEngineFetch)
+            }));
             print_lab::register_agent_tools(app.handle());
             #[cfg(desktop)]
             home_tiles::start_warmer(app.state::<ShellState>().config_dir.clone());
@@ -5943,6 +5946,7 @@ pub fn run() {
             commands::models::reset_local_ai,
             commands::models::check_model_file,
             commands::models::run_local_speed_test,
+            commands::models::compare_local_engines,
             commands::models::set_local_keep_loaded,
             commands::models::set_local_preferred,
             commands::models::apply_memory_fix,
