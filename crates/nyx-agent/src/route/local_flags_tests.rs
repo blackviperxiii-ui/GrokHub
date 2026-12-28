@@ -104,6 +104,7 @@ fn the_engine_knows_every_slot_and_cache_flag(help: &str) {
         "--no-kv-unified",
         "--cache-reuse",
         "--cache-ram",
+        "--slot-prompt-similarity",
         "--poll",
         "--prio",
         "--ubatch-size",
@@ -126,7 +127,7 @@ fn slots_follow_the_state_and_context_with_one_on_the_cpu_or_a_short_context() {
 fn more_than_one_slot_shares_one_kv_pool_and_the_prompt_cache_is_reused() {
     let o = parse_options(PINNED_HELP);
     let mut f = RunFlags {
-        slots: slots(&o, 2, Some(20_000)),
+        slots: slots(&o, 2, 5_000),
         ..Default::default()
     };
     assert_eq!(
@@ -138,11 +139,14 @@ fn more_than_one_slot_shares_one_kv_pool_and_the_prompt_cache_is_reused() {
             "--cache-reuse",
             "256",
             "--cache-ram",
-            "5000"
+            "5000",
+            "--no-cache-idle-slots",
+            "--slot-prompt-similarity",
+            "0.5"
         ]
     );
     assert_eq!(f.seqs(), 2);
-    f.slots = slots(&o, 1, Some(64_000));
+    f.slots = slots(&o, 1, 0);
     assert_eq!(
         f.to_args(),
         [
@@ -152,19 +156,19 @@ fn more_than_one_slot_shares_one_kv_pool_and_the_prompt_cache_is_reused() {
             "--cache-reuse",
             "256",
             "--cache-ram",
-            "8192"
+            "0",
+            "--slot-prompt-similarity",
+            "0.5"
         ]
     );
-    // An unknown free RAM keeps the engine's own cap.
-    assert_eq!(slots(&o, 1, None).cache_ram_mb, Some(8_192));
     // A build without the flags gets none of them, and one sequence.
     let old = RunFlags {
-        slots: slots(&parse_options(HELP), 4, Some(20_000)),
+        slots: slots(&parse_options(HELP), 4, 5_000),
         ..Default::default()
     };
     assert_eq!(old.to_args(), ["--parallel", "4"]);
     let none = RunFlags {
-        slots: slots(&parse_options("-t, --threads N\n"), 4, None),
+        slots: slots(&parse_options("-t, --threads N\n"), 4, 5_000),
         ..Default::default()
     };
     assert_eq!(none.to_args(), Vec::<String>::new());

@@ -323,9 +323,13 @@ impl LaunchArgs {
 
 /// Whether relaunching `running` as `next` would change anything that
 /// matters: the same flags, or (with every layer on the GPU in both) only
-/// the CPU thread counts differ, which a whole-GPU launch barely uses.
+/// the CPU thread counts differ, which a whole-GPU launch barely uses. The
+/// prompt cache's cap follows free RAM, and a relaunch to move it would drop
+/// the very cache it is for.
 pub fn same_launch(running: &LaunchArgs, next: &LaunchArgs) -> bool {
-    if running == next {
+    let mut next = next.clone();
+    next.run.slots.cache_ram_mb = running.run.slots.cache_ram_mb;
+    if *running == next {
         return true;
     }
     running.whole_on_gpu()
@@ -334,7 +338,7 @@ pub fn same_launch(running: &LaunchArgs, next: &LaunchArgs) -> bool {
             threads: next.threads,
             threads_batch: next.threads_batch,
             ..running.clone()
-        } == *next
+        } == next
 }
 
 /// Exact MoE expert tensor MiB when GGUF parsed them, else `EXPERT_SHARE_PCT` of `file_mb`.
@@ -373,6 +377,30 @@ pub fn launch_need_mb(meta: &GgufMeta, l: &LaunchArgs) -> (u64, u64) {
     (weights_gpu + kv + over, meta.file_mb - weights_gpu + 512)
 }
 
+/// MB of RAM the engine's prompt cache may grow to for launch `l`: from what
+/// `state` lets a launch use of the RAM free now, minus what `l` itself loads
+/// there, its drafter and projector (`beside_mb`) included. A GPU without its
+/// own memory (Apple Silicon, an integrated GPU) takes its share from the
+/// same RAM.
+pub fn prompt_cache_mb(
+    p: &LocalProfile,
+    meta: &GgufMeta,
+    l: &LaunchArgs,
+    state: GovState,
+    beside_mb: u64,
+) -> u64 {
+    let (gpu, ram) = launch_need_mb(meta, l);
+    let own_vram = p.device_plan().gpus.iter().any(|g| !g.unified);
+    let need = if !own_vram {
+        gpu + ram + beside_mb
+    } else if gpu == 0 {
+        ram + beside_mb
+    } else {
+        ram
+    };
+    super::local_flags::cache_ram_mb(budgets(p, Backend::Cpu, state).1, need)
+}
+
 /// RAM a warm relaunch leaves to the OS on top of both servers.
 const BESIDE_RAM_RESERVE_MB: u64 = 2_048;
 
@@ -407,7 +435,15 @@ pub fn on_cpu(prev: &LaunchArgs) -> LaunchArgs {
         cpu_only: true,
         threads: prev.cpu_threads,
         batch: prev.batch.map(|b| b.min(local_profile::BATCH_DEFAULT)),
-        run: run_with_slots(1),
+        run: super::local_flags::RunFlags {
+            slots: super::local_flags::Slots {
+                // The weights just moved into the RAM the cache was sized from.
+                cache_ram_mb: prev.run.slots.cache_ram_mb.map(|_| 0),
+                match_chat: prev.run.slots.match_chat,
+                ..run_with_slots(1).slots
+            },
+            ..Default::default()
+        },
         ..prev.clone()
     }
 }
@@ -2322,7 +2358,7 @@ fn planned_as(
         .run
         .seqs()
         .min(super::local_flags::slot_count(state, args.ctx, on_cpu));
-    let slots = super::local_flags::slots(&options, n, p.free_ram_mb);
+    let slots = super::local_flags::slots(&options, n, 0);
     let shared = state == GovState::Throttle;
     // Kept up under Throttle, it shares the machine: no spinning threads,
     // low priority, and short GPU submissions so other apps' frames wait less.
@@ -2381,6 +2417,11 @@ fn planned_as(
             args.run.ubatch = Some(args.run.ubatch.map_or(b, |u| u.min(b)));
         }
     }
+    // The prompt cache gets RAM last, from what the final launch leaves.
+    if args.run.slots.cache_ram_mb.is_some() {
+        let beside = projector_used + draft_used;
+        args.run.slots.cache_ram_mb = Some(prompt_cache_mb(&p, &meta, &args, state, beside));
+    }
     // With a projector, the whole launch must fit what the state allows. A
     // pair with a drafter file passed its own room check above, the
     // projector counted; a model alone (or with its own heads) is checked
@@ -2418,7 +2459,6 @@ fn tune(
     large: bool,
 ) {
     use super::local_tune::{self as t, Arm};
-    let ram_free_mb = p.free_ram_mb;
     let limit = args.batch.unwrap_or(t::UBATCH_DEFAULT);
     let base = Arm {
         slots: args.run.seqs(),
@@ -2495,7 +2535,7 @@ fn tune(
     .then_some(t::Workload::LongPrefill);
     let arm = t::current_for(dir, &key, &cands, base, work);
     if arm.slots != base.slots {
-        args.run.slots = super::local_flags::slots(options, arm.slots, ram_free_mb);
+        args.run.slots = super::local_flags::slots(options, arm.slots, 0);
     }
     if options.contains("--ubatch-size") {
         args.run.ubatch = Some(arm.ubatch);

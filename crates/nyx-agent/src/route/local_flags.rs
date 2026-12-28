@@ -121,12 +121,30 @@ pub struct Slots {
     pub kv_unified: Option<bool>,
     pub cache_reuse: Option<u32>,
     pub cache_ram_mb: Option<u64>,
+    /// `--no-cache-idle-slots`: a background call leaves the chat's slot
+    /// alone. By default the engine empties every idle slot of a unified pool
+    /// when a request starts, and a second tab or a save then finds nothing.
+    pub keep_idle: bool,
+    /// `--slot-prompt-similarity` [`SAME_CHAT`].
+    pub match_chat: bool,
 }
 
 /// Smallest prompt chunk worth shifting back into place from the cache.
 pub const CACHE_REUSE: u32 = 256;
-/// The engine's own default host prompt cache; never more than a quarter of free RAM.
-pub const CACHE_RAM_MAX_MB: u64 = 8_192;
+/// How much of a prompt a slot must already hold to count as the same chat.
+/// Two tabs share only their system prompt, which the engine's own 0.1 takes
+/// for a match: it then never looks in the RAM cache for the tab's history.
+pub const SAME_CHAT: &str = "0.5";
+/// A smaller prompt cache holds no useful chat, so it is turned off.
+pub const CACHE_RAM_MIN_MB: u64 = 256;
+
+/// `--cache-ram`: half of the RAM a launch may still use (`ram_mb`) once its
+/// weights, KV and buffers (`need_mb`) are in. The engine fills it only as
+/// chats need it; the other half stays with the rest of the machine.
+pub fn cache_ram_mb(ram_mb: u64, need_mb: u64) -> u64 {
+    let half = ram_mb.saturating_sub(need_mb) / 2;
+    if half < CACHE_RAM_MIN_MB { 0 } else { half }
+}
 
 /// Slots for a launch in `state` with `ctx` tokens: one when the machine is
 /// shared, the context is short or the model runs on the CPU; else two, or
@@ -145,14 +163,15 @@ pub fn slot_count(state: GovState, ctx: u32, on_cpu: bool) -> u32 {
 /// [`Slots`] for `n` slots, each flag only when `options` lists it. One slot
 /// keeps its KV to itself; more share one unified pool, so an idle slot's
 /// room goes to the busy one.
-pub fn slots(options: &BTreeSet<String>, n: u32, ram_free_mb: Option<u64>) -> Slots {
+pub fn slots(options: &BTreeSet<String>, n: u32, cache_ram_mb: u64) -> Slots {
     let has = |f: &str| options.contains(f);
     Slots {
         parallel: has("--parallel").then_some(n),
         kv_unified: (has("--kv-unified") && has("--no-kv-unified")).then_some(n > 1),
         cache_reuse: has("--cache-reuse").then_some(CACHE_REUSE),
-        cache_ram_mb: has("--cache-ram")
-            .then(|| ram_free_mb.map_or(CACHE_RAM_MAX_MB, |f| (f / 4).min(CACHE_RAM_MAX_MB))),
+        cache_ram_mb: has("--cache-ram").then_some(cache_ram_mb),
+        keep_idle: n > 1 && has("--no-cache-idle-slots"),
+        match_chat: has("--slot-prompt-similarity"),
     }
 }
 
@@ -207,6 +226,12 @@ impl RunFlags {
         }
         if let Some(mb) = s.cache_ram_mb {
             a.extend(["--cache-ram".to_string(), mb.to_string()]);
+        }
+        if s.keep_idle {
+            a.push("--no-cache-idle-slots".to_string());
+        }
+        if s.match_chat {
+            a.extend(["--slot-prompt-similarity".to_string(), SAME_CHAT.to_string()]);
         }
         a
     }

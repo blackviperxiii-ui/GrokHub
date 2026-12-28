@@ -316,7 +316,10 @@ impl HttpLocalRuntime {
                 content: user.into(),
             },
         ];
-        let text = self.chat_once(&messages, self.background_slot(), Some(lean))?;
+        let slot = self
+            .background_slot()
+            .or_else(|| super::local_kv::side_slot(&self.token, false));
+        let text = self.chat_once(&messages, slot, Some(lean))?;
         parse_json_object(&text).ok_or_else(|| format!("local model did not return JSON: {text}"))
     }
 
@@ -681,7 +684,12 @@ impl LocalRuntime for HttpLocalRuntime {
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<String, String> {
         let _busy = self.call_busy();
-        let resp = self.post_chat(messages, true, effort, None, None)?;
+        let prefix = super::local_kv::prefix_key(
+            &json!([messages.first().map(|m| json!({"role": m.role, "content": m.content}))]),
+            &Value::Null,
+        );
+        let chat = super::local_kv::begin_chat(&self.token, &prefix, &|| false);
+        let resp = self.post_chat(messages, true, effort, chat.id(), None)?;
         if resp.status() >= 300 {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
@@ -802,7 +810,7 @@ impl LocalRuntime for HttpLocalRuntime {
         let original = body["messages"].as_array().cloned().unwrap_or_default();
         let saved = lp::restore_tool_results(&mut body, &key, &req.conversation_id);
         if budget > 0 {
-            compact_old_tool_results(&mut body, budget);
+            shrink_tool_results(&mut body, budget);
         }
         lp::save_tool_results(&body, &original, &saved);
         let prepared = lp::prepare(
@@ -819,6 +827,16 @@ impl LocalRuntime for HttpLocalRuntime {
         let mut prepared = prepared;
         prepared.saved = saved;
         prepared.original = original;
+        let prefix = super::local_kv::prefix_key(&body["messages"], &body["tools"]);
+        let chat = nyx_core::http::with_stop(&stop, || {
+            super::local_kv::begin_chat(&self.token, &prefix, &|| cancel.is_cancelled())
+        });
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        if let Some(id) = chat.id() {
+            body["id_slot"] = json!(id);
+        }
         let _prompt = LocalPromptGuard::set(LocalPromptState {
             prepared,
             caps,
@@ -1328,10 +1346,34 @@ fn body_tokens(body: &Value) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// Shrink a body over `budget` to fit it. Results from before the last tool
+/// step give way first, down to three quarters of `budget`: the steps after
+/// this one then only add to the prompt, so the server keeps its cache up to
+/// the last tool result instead of re-reading from an older one each time.
+fn shrink_tool_results(body: &mut Value, budget: u64) -> bool {
+    if body_tokens(body) <= budget {
+        return false;
+    }
+    let last_step = body["messages"]
+        .as_array()
+        .and_then(|m| {
+            m.iter()
+                .rposition(|m| m["tool_calls"].as_array().is_some_and(|c| !c.is_empty()))
+        })
+        .unwrap_or(0);
+    let older = compact_tool_results(body, budget / 4 * 3, last_step);
+    compact_old_tool_results(body, budget) || older
+}
+
 /// Shrink tool results, oldest first, until the body fits `budget` tokens
 /// with the reply reserve already taken out of `budget`. Returns whether
 /// any result changed.
 fn compact_old_tool_results(body: &mut Value, budget: u64) -> bool {
+    compact_tool_results(body, budget, usize::MAX)
+}
+
+/// [`compact_old_tool_results`] for the results before message `end`.
+fn compact_tool_results(body: &mut Value, budget: u64, end: usize) -> bool {
     let mut changed = false;
     // A result already at the floor cannot get shorter. Skip it and cut the
     // next oldest, instead of stopping the whole pass on that one.
@@ -1350,7 +1392,7 @@ fn compact_old_tool_results(body: &mut Value, budget: u64) -> bool {
             .get("messages")
             .and_then(Value::as_array)
             .and_then(|messages| {
-                messages.iter().enumerate().find_map(|(index, message)| {
+                messages.iter().enumerate().take(end).find_map(|(index, message)| {
                     (!stuck.contains(&index)
                         && message.get("role").and_then(Value::as_str) == Some("tool")
                         && message
@@ -3000,6 +3042,37 @@ mod tests {
             call_timeout: None,
             text_format: None,
         }
+    }
+
+    /// Turns after the first over-budget one must leave every earlier message
+    /// as it was sent, or the server's cache ends at the first changed one.
+    #[test]
+    fn after_a_trim_the_next_tool_steps_only_add_to_the_prompt() {
+        let step = |id: usize| {
+            [
+                json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("c{id}")}]}),
+                json!({"role": "tool", "tool_call_id": format!("c{id}"),
+                       "content": format!("{id}{}", "x".repeat(3_000))}),
+            ]
+        };
+        let mut body = json!({"messages": [{"role": "user", "content": "read these"}]});
+        let budget = 8_000;
+        let mut kept_after_trim = Vec::new();
+        for id in 0..24 {
+            let messages = body["messages"].as_array_mut().unwrap();
+            let sent = messages.clone();
+            messages.extend(step(id));
+            let trimmed = shrink_tool_results(&mut body, budget);
+            assert!(body_tokens(&body) <= budget, "step {id}");
+            let last = body["messages"].as_array().unwrap().last().unwrap();
+            assert!(last["content"].as_str().unwrap().len() > 3_000, "the newest result stays whole");
+            let same = body["messages"].as_array().unwrap()[..sent.len()] == sent[..];
+            assert_eq!(same, !trimmed, "step {id}");
+            kept_after_trim.push(same);
+        }
+        let first = kept_after_trim.iter().position(|k| !k).expect("the budget was hit");
+        // One trim makes room for the next steps.
+        assert_eq!(kept_after_trim[first + 1..first + 3], [true, true]);
     }
 
     fn large_read() -> String {

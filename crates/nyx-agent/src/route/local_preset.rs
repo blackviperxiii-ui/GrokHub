@@ -256,6 +256,17 @@ impl RouterPreset {
                 ),
                 ("cache-ram", l.run.slots.cache_ram_mb.map(|v| v.to_string())),
                 (
+                    "no-cache-idle-slots",
+                    l.run.slots.keep_idle.then(|| "true".into()),
+                ),
+                (
+                    "slot-prompt-similarity",
+                    l.run
+                        .slots
+                        .match_chat
+                        .then(|| super::local_flags::SAME_CHAT.into()),
+                ),
+                (
                     "flash-attn",
                     Some(if l.flash_attn { "on" } else { "off" }.into()),
                 ),
