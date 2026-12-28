@@ -115,7 +115,8 @@ pub(super) fn execute_tool_batch(
             );
             if let Some(why) = malformed {
                 let msg = tools::schema_message(state.schema_repairs >= 1, &why);
-                if state.schema_repairs >= 1 {
+                let give_up = state.schema_repairs >= 1;
+                if give_up {
                     batch_schema_plain = true;
                 } else {
                     batch_schema_repair = true;
@@ -124,6 +125,18 @@ pub(super) fn execute_tool_batch(
                 emit_tool(on_event, &tool_id(call), call, "failed", &output.text, None);
                 push_refusal(history, input.conversation_id, call, output);
                 call_i += 1;
+                if give_up {
+                    // The turn ends here, so nothing later in the reply runs.
+                    abandon_calls(
+                        &calls,
+                        call_i,
+                        tools::SCHEMA_GAVE_UP,
+                        history,
+                        input.conversation_id,
+                        on_event,
+                    );
+                    break;
+                }
                 continue;
             }
         }
@@ -137,6 +150,8 @@ pub(super) fn execute_tool_batch(
                     &mut always,
                     &mut state.repeats,
                     &mut state.stall,
+                    &mut state.stall_tracker,
+                    &mut state.step_model,
                     &mut state.nested_agents,
                     &mut state.evidence,
                     &mut kept.ran,
@@ -148,14 +163,19 @@ pub(super) fn execute_tool_batch(
                     &mut state.usage,
                     on_event,
                 ) {
-                    ReadonlyBatchOutcome::Ran(n) => {
-                        skill_track.note_calls(&calls[call_i..call_i + n]);
-                        call_i += n;
+                    ReadonlyBatchOutcome::Ran { blocked } => {
+                        skill_track.note_calls(&calls[call_i..call_i + run_len]);
+                        call_i += run_len;
                         if input.cancel.is_cancelled() {
                             return BatchStepResult::Stop(StopReason::Cancelled);
                         }
                         if stop_for_halt(input) {
                             return BatchStepResult::Stop(StopReason::Halted);
+                        }
+                        if let Some(msg) = blocked {
+                            return stop_blocked(
+                                &calls, call_i, &msg, history, input, state, on_event,
+                            );
                         }
                         continue;
                     }
@@ -469,20 +489,7 @@ pub(super) fn execute_tool_batch(
         }
         if let Some(msg) = stall_blocked {
             if !cancelled && !halted {
-                call_i += 1;
-                abandon_calls(
-                    &calls,
-                    call_i,
-                    &msg,
-                    history,
-                    input.conversation_id,
-                    on_event,
-                );
-                // Model-facing Blocked text stays out of chat; show a plain line.
-                stop_with_note(history, on_event, nyx_core::FRIENDLY_BLOCKED.to_string());
-                return BatchStepResult::Stop(
-                    state.end(super::EndCause::StallBlocked, StopReason::MaxTurns),
-                );
+                return stop_blocked(&calls, call_i + 1, &msg, history, input, state, on_event);
             }
         }
         if let Some(reason) = stop {
@@ -515,6 +522,23 @@ pub(super) fn execute_tool_batch(
         batch_schema_plain,
         step_ran_start,
     }
+}
+
+/// Ends the turn when stall recovery ran out: the reply's calls from `from`
+/// on get `msg` instead of running.
+fn stop_blocked(
+    calls: &[FunctionCall],
+    from: usize,
+    msg: &str,
+    history: &mut Vec<InputItem>,
+    input: &LoopIn<'_>,
+    state: &mut super::TurnState,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> BatchStepResult {
+    abandon_calls(calls, from, msg, history, input.conversation_id, on_event);
+    // Model-facing Blocked text stays out of chat; show a plain line.
+    stop_with_note(history, on_event, nyx_core::FRIENDLY_BLOCKED.to_string());
+    BatchStepResult::Stop(state.end(super::EndCause::StallBlocked, StopReason::MaxTurns))
 }
 
 enum PreGateOutcome {
@@ -579,8 +603,8 @@ fn check_pre_gate_policy(
     }
     if repeats.count(&key) >= REPEAT_LIMIT {
         // Shown in the chat too, so a stalled step isn't silent.
-        refuse_call(super::REPEAT_REPLAN, history, on_event);
-        return Some(PreGateOutcome::RefusedAndContinue);
+        refuse_call(&super::repeat_refusal(&call.name), history, on_event);
+        return Some(PreGateOutcome::Redirected);
     }
     None
 }
@@ -848,7 +872,8 @@ fn refuse_without_workspace(name: &str, workspace: &Path, decision: Decision) ->
                 || (raw.len() >= 2 && raw.as_bytes()[1] == b':');
             let shown = nyx_core::canonical_session_cwd(&raw, windows);
             Decision::Refuse(format!(
-                "No workspace in this chat: folder `{shown}` does not exist on disk. Pick a folder in Chat or Settings → Workspace (or create it), then try again."
+                "{}: folder `{shown}` does not exist on disk. Pick a folder in Chat or Settings → Workspace (or create it), then try again.",
+                gate::NO_WORKSPACE_START
             ))
         }
     } else {
@@ -1363,7 +1388,10 @@ fn finish_tool_output(
 }
 
 enum ReadonlyBatchOutcome {
-    Ran(usize),
+    /// Every call ran. `blocked` is set when their outputs used up stall recovery.
+    Ran {
+        blocked: Option<String>,
+    },
     Fallback,
     Stop(StopReason),
 }
@@ -1415,6 +1443,8 @@ fn run_readonly_tool_batch(
     always: &mut bool,
     repeats: &mut Repeats,
     stall: &mut crate::stall::Stall,
+    stall_tracker: &mut crate::stall::StallTracker,
+    step_model: &mut Option<String>,
     nested_agents: &mut crate::prompt::NestedAgents,
     evidence: &mut usize,
     ran: &mut Vec<crate::post_check::Ran>,
@@ -1538,6 +1568,7 @@ fn run_readonly_tool_batch(
         tools::dispatch_for_job(&ctx, &call.name, &call.arguments, set.as_ref())
     });
 
+    let mut recovery = None;
     for (slot, (call, id, pre_context)) in prepared.into_iter().enumerate() {
         let output = raw_outputs[slot].clone();
         let (mut output, extra_usage) = finish_tool_output(
@@ -1591,10 +1622,16 @@ fn run_readonly_tool_batch(
         let did = crate::stall::Did::of(&call.name, &call.arguments, &output);
         note_repeat(repeats, input.workspace, call, &output, did);
         stall.note(did, &output);
+        stall_tracker.note_batched_call(&call.name, &call.arguments, did, &output, &mut recovery);
         push_output(history, input.conversation_id, call, output);
     }
 
-    ReadonlyBatchOutcome::Ran(calls.len())
+    let blocked =
+        match recovery.map(|step| escalate_on_stall(stall_tracker, step, input, step_model)) {
+            Some(crate::stall::RecoveryStep::Blocked(msg)) => Some(msg),
+            _ => None,
+        };
+    ReadonlyBatchOutcome::Ran { blocked }
 }
 
 /// Trail span for a structured tool failure. `retried` marks the second attempt
