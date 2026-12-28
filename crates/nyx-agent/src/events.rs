@@ -591,6 +591,9 @@ impl NativeEngine {
         let break_mark = crate::prefix_guard::break_mark();
         let _network = crate::tools::install_network(self.imagine.as_ref(), &self.conversation_id);
         let _origin = crate::harness::OriginScope::enter(self.origin);
+        // Keep the typed message's privacy choice through typo correction and
+        // until the finished turn has been saved.
+        let _memory_turn = crate::temporal_memory::TurnScope::begin(&session, typed);
         let mut meter_used = crate::compact::estimate_input_tokens(&self.history);
         let mut meter_limit = self.context_length;
         let mut shown = crate::held::Shown::new(&session);
@@ -755,6 +758,7 @@ impl NativeEngine {
         crate::mcp::set_workspace(&self.workspace);
         let _network = crate::tools::install_network(self.imagine.as_ref(), &self.conversation_id);
         let _origin = crate::harness::OriginScope::enter(self.origin);
+        let _memory_turn = crate::temporal_memory::TurnScope::begin(&self.conversation_id, text);
         let clock = nyx_core::now_ms;
         let k = KernelIn {
             client: self.client.as_ref(),

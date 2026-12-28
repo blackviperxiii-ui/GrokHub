@@ -53,6 +53,9 @@ pub use job::{JobFacts, ToolNeed};
 pub use preflight::{
     hides, preflight, Check, Feed, Preflight, PreflightAsk, Receipt, SelfTest, Verdict, RECEIPT_TTL,
 };
+pub use preflight::{
+    HalotAction, HalotConfirmation, HalotDraft, HalotFile, HalotOutcome, HALOT_OVERWRITE_WARNING,
+};
 pub use router::{probe, Bucket, Fingerprint, ProbeError};
 pub use stock::format_error;
 pub use telemetry::{

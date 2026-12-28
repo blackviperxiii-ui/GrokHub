@@ -28,6 +28,8 @@ pub(crate) mod library;
 mod mesh_jobs;
 #[path = "print_lab/plate.rs"]
 pub(crate) mod plate;
+#[path = "print_lab/resin.rs"]
+pub(crate) mod resin;
 #[path = "print_lab/trash.rs"]
 pub(crate) mod trash;
 
@@ -609,6 +611,72 @@ pub(crate) async fn print_lab_context(
     require_print_lab()?;
     let dir = state.config_dir.clone();
     tauri::async_runtime::spawn_blocking(move || context::read(&dir, &request.unwrap_or_default()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Availability and version of out-of-process `UVtoolsCmd`.
+#[tauri::command]
+pub(crate) async fn print_lab_uvtools_status(
+    state: State<'_, ShellState>,
+) -> Result<resin::UvtoolsStatusView, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || resin::uvtools_status(&dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Inspect a selected resin file for properties, islands, and suction cups via `UVtoolsCmd`.
+#[tauri::command]
+pub(crate) async fn print_lab_resin_inspect(
+    state: State<'_, ShellState>,
+    file_id: String,
+) -> Result<resin::ResinInspectionView, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || resin::inspect_file(&dir, &file_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Extract resin layer PNG previews using `UVtoolsCmd extract --content Layers`.
+#[tauri::command]
+pub(crate) async fn print_lab_resin_extract_layers(
+    state: State<'_, ShellState>,
+    file_id: String,
+) -> Result<resin::ResinLayersView, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || resin::extract_layers(&dir, &file_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Read one extracted resin layer PNG (0-based index) as base64 along with layer issues.
+#[tauri::command]
+pub(crate) async fn print_lab_resin_layer(
+    state: State<'_, ShellState>,
+    file_id: String,
+    layer: usize,
+) -> Result<resin::ResinLayerImage, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || resin::read_layer_png(&dir, &file_id, layer))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Convert a selected resin file into another Halot-compatible format via `UVtoolsCmd convert`.
+#[tauri::command]
+pub(crate) async fn print_lab_resin_convert(
+    state: State<'_, ShellState>,
+    file_id: String,
+    target_format: String,
+) -> Result<resin::ConvertResinResult, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || resin::convert_file(&dir, &file_id, &target_format))
         .await
         .map_err(|e| e.to_string())?
 }

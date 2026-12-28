@@ -522,6 +522,7 @@ pub fn wipe(workspace: &Path) -> Result<Wiped, String> {
             std::fs::write(&path, format!("# {name}\n")).map_err(|e| e.to_string())?;
         }
     }
+    let temporal_removed = nyx_agent::temporal_memory::wipe(&nyx_agent::perm::config_dir())?;
     nyx_agent::drop_global_copies(&held)?;
     drop(held);
     drop_dream_cards(None)?;
@@ -530,7 +531,7 @@ pub fn wipe(workspace: &Path) -> Result<Wiped, String> {
         p.drop_source(nyx_core::interests::InterestSource::Memory)
     })?;
     Ok(Wiped {
-        removed: report.removed,
+        removed: report.removed + temporal_removed,
         locked: report.locked,
         notes: load(workspace)?,
     })
@@ -1998,6 +1999,50 @@ mod tests {
             forget_plan(&d.workspace, Some("Fabrikam")).unwrap(),
             Plan::Nothing("Nothing in memory mentions Fabrikam.".into())
         );
+    }
+
+    #[test]
+    fn personal_wipe_removes_temporal_memories_and_their_summaries() {
+        use nyx_core::temporal_memory::{Draft, Query, Store};
+        let d = dirs("wipe-temporal");
+        let config = nyx_agent::perm::config_dir();
+        let store = Store::at(&config);
+        let now = nyx_core::now_ms() as i64;
+        let first = store
+            .remember(
+                Draft::new("The user grows orchids", vec!["chat:wipe#1".into()]),
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .remember(
+                Draft::new("The user plays chess", vec!["chat:wipe#2".into()]),
+                now,
+            )
+            .unwrap();
+        assert_eq!(store.consolidate(now).unwrap(), 1);
+        assert_eq!(store.query(&Query::default(), now).unwrap().len(), 3);
+
+        let wiped = wipe(&d.workspace).unwrap();
+        assert_eq!(wiped.removed, 3);
+        let remaining = Store::at(&config)
+            .query(
+                &Query {
+                    include_history: true,
+                    ..Query::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert!(remaining.is_empty(), "{remaining:?}");
+        assert!(store
+            .remember(
+                Draft::new(first.content, vec!["chat:wipe#1".into()]),
+                now + 1
+            )
+            .unwrap()
+            .is_none());
     }
 
     struct RewriteGlobal;

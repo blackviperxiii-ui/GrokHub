@@ -28,6 +28,7 @@ pub struct ContextRequest {
     pub model: Option<String>,
     pub printer: Option<String>,
     pub geometry: Option<ViewGeometry>,
+    pub resin_file: Option<String>,
 }
 
 /// The viewport's measurement, including pose changes that aren't saved yet.
@@ -320,8 +321,22 @@ fn collect(
             if !changed {
                 slice = embedded.clone().or_else(|| find_slice(path));
             }
-            resin = find_resin(path).unwrap_or_default();
+            resin = find_resin(config_dir, path).unwrap_or_default();
             model = Some(found);
+        }
+        if let Some(resin_ref) = request
+            .resin_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            if let Some(found) = super::resin::context_for_file(config_dir, Some(resin_ref)) {
+                resin = found;
+            }
+        } else if resin.file.is_none() {
+            if let Some(found) = super::resin::context_for_file(config_dir, None) {
+                resin = found;
+            }
         }
         chosen.zip(pending).map(|((name, _), handle)| {
             handle
@@ -746,14 +761,13 @@ fn resin_format(file: &str) -> Option<&'static str> {
     RESIN_EXTS.iter().copied().find(|allowed| *allowed == ext)
 }
 
-fn find_resin(model: &Path) -> Option<ResinContext> {
+fn find_resin(config_dir: &Path, model: &Path) -> Option<ResinContext> {
     let path = siblings(model, RESIN_EXTS).into_iter().next()?;
-    let file = path.file_name()?.to_str()?;
-    Some(ResinContext {
-        file: Some(clean(file)),
-        format: resin_format(file).map(str::to_string),
-        ..ResinContext::default()
-    })
+    let mut ctx = super::resin::context_for_path(config_dir, &path);
+    if let Some(file) = ctx.file.as_mut() {
+        *file = clean(file);
+    }
+    Some(ctx)
 }
 
 fn heat(temp: Option<Temp>) -> Option<Heat> {
@@ -913,11 +927,21 @@ fn assemble(
                 };
                 if let Some(file) = t.file.as_deref() {
                     if let Some(format) = resin_format(file) {
+                        let same_file = resin
+                            .file
+                            .as_deref()
+                            .is_some_and(|existing| existing.eq_ignore_ascii_case(file));
+                        let issues = if same_file {
+                            resin.issues.clone()
+                        } else {
+                            ResinIssues::default()
+                        };
+                        let layers = t.layers.or_else(|| same_file.then_some(resin.layers).flatten());
                         resin = ResinContext {
                             file: Some(clean(file)),
                             format: Some(format.to_string()),
-                            layers: t.layers,
-                            issues: ResinIssues::default(),
+                            layers,
+                            issues,
                         };
                     }
                 }

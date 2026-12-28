@@ -409,6 +409,64 @@ fn context_reports_resin_and_requires_confirmation_to_start_it() {
     assert_eq!(v["camera"]["available"], false);
 }
 
+#[cfg(unix)]
+#[test]
+fn uvtools_enriches_resin_context_and_telemetry_preserves_issues() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = TestDir::new();
+    t.file("figure.stl", cube_stl());
+    t.file("figure.cxdlpv4", b"resin");
+    t.printer("Halot", lan());
+
+    let uv_dir = t.0.join("bin").join("uvtools");
+    fs::create_dir_all(&uv_dir).unwrap();
+    let script = r#"#!/bin/sh
+cmd="$1"
+case "$cmd" in
+  print-properties)
+    printf 'FileFormat: cxdlpv4\nLayerCount: 312\n'
+    ;;
+  print-issues)
+    printf 'Islands: 4\nSuction cups: 2\n'
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#;
+    let bin = uv_dir.join("UVtoolsCmd");
+    fs::write(&bin, script).unwrap();
+    let mut perms = fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&bin, perms).unwrap();
+    fs::write(
+        uv_dir.join("version.txt"),
+        nyx_core::print3d::uvtools::UVTOOLS_VERSION,
+    )
+    .unwrap();
+
+    let reply = collect(&t.0, &pick("figure.stl"), true, |_| {
+        let mut s = snapshot(JobState::Printing);
+        s.fingerprint.bucket = Bucket::Halot;
+        s.fingerprint.model = Some("Halot".into());
+        s.telemetry.file = Some("figure.cxdlpv4".into());
+        s.telemetry.layers = None;
+        s.cfs = None;
+        Ok(s)
+    })
+    .unwrap();
+    let v = value(&reply);
+    assert_eq!(
+        v["resin"],
+        json!({
+            "file": "figure.cxdlpv4",
+            "format": "cxdlpv4",
+            "layers": 312,
+            "issues": {"islands": 4, "suction_cups": 2}
+        })
+    );
+}
+
 #[test]
 fn offline_and_usb_printers_leave_unknown_values_and_no_physical_actions() {
     let t = TestDir::new();
