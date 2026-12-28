@@ -30,8 +30,12 @@ pub enum SearchRoute {
     AnthropicNative,
     /// OpenAI Responses API (`web_search`).
     OpenAiNative,
+    /// OpenAI Responses API, with the app's own `web_search`.
+    OpenAiLocal,
     /// Google Gemini native `generateContent` (`google_search` grounding).
     GeminiNative,
+    /// Gemini native `generateContent`, with the app's own `web_search`.
+    GeminiLocal,
     /// OpenRouter `plugins: [{"id": "web"}]` — opt-in only.
     OpenRouterNative,
     /// Keyless/keyed local multi-source chain (#2769 `web_search` function tool).

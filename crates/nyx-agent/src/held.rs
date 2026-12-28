@@ -177,7 +177,7 @@ impl Shown {
                 image,
             } => {
                 self.flush_all(&held, &mut out);
-                self.marks.tool(&id);
+                self.marks.tool(&id, &status);
                 out.push(LoopEvent::Tool {
                     id,
                     name: nyx_core::redact_held_secrets(&name, &held),

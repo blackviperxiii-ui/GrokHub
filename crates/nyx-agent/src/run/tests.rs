@@ -532,34 +532,37 @@ impl ModelClient for Thinks {
     }
 }
 
-fn thought_text(events: &[LoopEvent]) -> String {
-    events
-        .iter()
-        .filter_map(|e| match e {
-            LoopEvent::Thought(t) => Some(t.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
-fn small_talk_thoughts_never_narrate_the_apps_tools_but_work_thoughts_do() {
+fn small_talk_and_work_both_stream_every_thought_as_it_comes() {
     let dir = workspace("casual-thoughts");
     let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
-    let (_, events) = chat_turn(&Thinks, &dir, "loop-casual", "ugh rough day lol", "chat");
-    assert_eq!(thought_text(&events), "They had a rough day. Keep it warm.");
-    // The thinking shows before the reply, as it streamed.
-    let first_text = events.iter().position(|e| matches!(e, LoopEvent::Text(_)));
-    let last_thought = events
-        .iter()
-        .rposition(|e| matches!(e, LoopEvent::Thought(_)));
-    assert!(last_thought < first_text, "{events:?}");
-    // Work keeps every word: the tools are the point there.
-    let (_, events) = chat_turn(&Thinks, &dir, "loop-work", "fix my wifi", "repair");
-    assert_eq!(
-        thought_text(&events),
-        "They had a rough day. I could use the browser tool, but the playbook says no tools for small talk. Keep it warm."
-    );
+    for (conv, ask, lane) in [
+        ("loop-casual", "ugh rough day lol", "chat"),
+        ("loop-work", "fix my wifi", "repair"),
+    ] {
+        let (_, events) = chat_turn(&Thinks, &dir, conv, ask, lane);
+        let thoughts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                LoopEvent::Thought(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        // One event per delta: nothing is held back to the end of a sentence.
+        assert_eq!(
+            thoughts,
+            [
+                "They had a rough day. I could use the brow",
+                "ser tool, but the playbook says no tools for small talk. Keep it warm.",
+            ],
+            "{ask}"
+        );
+        let first_text = events.iter().position(|e| matches!(e, LoopEvent::Text(_)));
+        let last_thought = events
+            .iter()
+            .rposition(|e| matches!(e, LoopEvent::Thought(_)));
+        assert!(last_thought < first_text, "{events:?}");
+    }
     crate::voice_session::forget("loop-casual");
     crate::voice_session::forget("loop-work");
     let _ = std::fs::remove_dir_all(dir);

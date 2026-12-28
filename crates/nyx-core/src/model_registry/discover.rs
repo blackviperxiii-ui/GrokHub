@@ -307,6 +307,20 @@ fn listed_efforts(row: &Value) -> Option<Vec<String>> {
                     .and_then(|e| e.get("levels").or(Some(e))),
             )
         })
+        .or_else(|| anthropic_efforts(caps?.get("effort")?))
+}
+
+/// Anthropic's own form: `{"supported": true, "low": {"supported": true}, …}`.
+/// Its `max` is left out: the app's top level is `xhigh`, and a step up to
+/// `max` would go out as an `xhigh` the model may not take.
+fn anthropic_efforts(effort: &Value) -> Option<Vec<String>> {
+    let takes = |v: &Value| v["supported"] == true;
+    let levels: Vec<String> = ["low", "medium", "high", "xhigh"]
+        .into_iter()
+        .filter(|level| takes(effort) && takes(&effort[*level]))
+        .map(str::to_string)
+        .collect();
+    (!levels.is_empty()).then_some(levels)
 }
 
 /// An OpenAI-compatible `/models` listing (OpenRouter and the like), ids as
@@ -611,6 +625,20 @@ mod tests {
         assert!(!serde_json::to_string(&ModelMeta::bare("grok-4.7"))
             .unwrap()
             .contains("reasoning"));
+    }
+
+    #[test]
+    fn anthropic_efforts_are_read_from_its_nested_form() {
+        let body = r#"{"data":[
+            {"id":"claude-sonnet-4-6","capabilities":{"effort":{"supported":true,
+                "low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},
+                "xhigh":{"supported":false},"max":{"supported":true}}}},
+            {"id":"claude-haiku-4-5","capabilities":{"effort":{"supported":false,"low":{"supported":false}}}}
+        ]}"#;
+        let got = parse_anthropic_catalog("anthropic", body).unwrap();
+        let efforts = got[0].efforts.as_deref().unwrap();
+        assert_eq!(efforts, ["low", "medium", "high"]);
+        assert_eq!(got[1].efforts, None);
     }
 
     #[test]
