@@ -126,7 +126,8 @@ pub(super) fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> 
         token: "t".into(),
         binary: PathBuf::from("llama-server"),
         model: PathBuf::from("m.gguf"),
-        embedding_model: None,
+        embed: None,
+        _embed_hold: None,
         routed: false,
         launch_log: None,
         loaded_backend: Mutex::new(None),
@@ -403,7 +404,9 @@ fn a_picture_loads_a_model_that_can_see_it_and_one_that_can_keeps_it() {
     let mid = file("gemma-4-e4b-it-abliterated-q4_k");
     let small = file("gemma-4-e2b-it-abliterated-q4_k");
     let mid_eyes = file("gemma-4-e4b-it-abliterated-mmproj");
-    file("gemma-4-e2b-it-abliterated-mmproj");
+    let small_eyes = file("gemma-4-e2b-it-abliterated-mmproj");
+    super::super::local_vision::trust_projector(&mid_eyes);
+    super::super::local_vision::trust_projector(&small_eyes);
     let mut side = idle_child_sidecar(600, unix_secs());
     side.model = mid.clone();
     side.binary = binary;
@@ -454,6 +457,7 @@ fn a_picture_loads_a_model_that_can_see_it_and_one_that_can_keeps_it() {
     // waits for it, then loads the model that can, past it.
     side.launch = None;
     std::fs::write(&mid_eyes, b"gguf").unwrap();
+    super::super::local_vision::trust_projector(&mid_eyes);
     let held = busy();
     assert_eq!(in_flight(), 1);
     let _picture = PictureGuard::set(true);
@@ -1021,8 +1025,12 @@ fn a_picture_keeps_the_running_model_when_the_launch_planner_refuses_every_visio
     };
     let mid = place("gemma-4-e4b-it-abliterated-q4_k", Some(&tiny_gguf()));
     let small = place("gemma-4-e2b-it-abliterated-q4_k", Some(&tiny_gguf()));
-    place("gemma-4-e4b-it-abliterated-mmproj", None);
-    place("gemma-4-e2b-it-abliterated-mmproj", None);
+    for id in [
+        "gemma-4-e4b-it-abliterated-mmproj",
+        "gemma-4-e2b-it-abliterated-mmproj",
+    ] {
+        super::super::local_vision::trust_projector(&place(id, None));
+    }
     let mut side = idle_child_sidecar(600, unix_secs());
     side.model = mid.clone();
     side.binary = binary;
@@ -1092,7 +1100,7 @@ fn a_picture_waits_only_while_a_model_that_can_see_it_could_load() {
         p
     };
     let mid = place("gemma-4-e4b-it-abliterated-q4_k");
-    place("gemma-4-e4b-it-abliterated-mmproj");
+    super::super::local_vision::trust_projector(&place("gemma-4-e4b-it-abliterated-mmproj"));
     let mut side = idle_child_sidecar(600, unix_secs());
     side.model = mid.clone();
     side.binary = binary;
@@ -2265,10 +2273,9 @@ fn select_launch_args_only_reports_embedding_model_when_router_mode_launches() {
         "--models-preset PATH",
     );
     assert!(routed_on);
-    assert_eq!(
-        emb_on.as_deref(),
-        Some(super::super::local_preset::SLOT_EMBED)
-    );
+    let emb_on = emb_on.expect("an embeddings slot");
+    assert_eq!(emb_on.id, "embed");
+    assert!(emb_on.room.is_err(), "no room is promised without a plan");
     assert!(args_on.iter().any(|a| a == "--models-preset"));
     assert!(
         args_on.windows(2).any(|w| w == ["--models-max", "1"]),
@@ -2301,6 +2308,36 @@ fn tiny_gguf_bytes() -> Vec<u8> {
     gguf.extend_from_slice(&("llama".len() as u64).to_le_bytes());
     gguf.extend_from_slice(b"llama");
     gguf
+}
+
+#[test]
+fn embeddings_are_refused_with_the_reason_when_the_chat_model_leaves_no_room() {
+    use super::super::local_resident::{Kind, Mem, Slice};
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let ask = || super::super::local_http::embed_local(&["hi".to_string()]);
+    assert_eq!(ask(), Err("no resident local embedding model".to_string()));
+    let mut side = idle_child_sidecar(600, unix_secs());
+    side.embed = Some(EmbedSlot {
+        id: "embed".into(),
+        room: Err("it needs 900 MB and the chat model leaves 300 MB".into()),
+    });
+    *global_slot().lock().unwrap() = Some(side);
+    assert_eq!(
+        ask(),
+        Err("it needs 900 MB and the chat model leaves 300 MB".to_string())
+    );
+    if let Some(side) = global_slot().lock().unwrap().as_mut() {
+        side.embed = Some(EmbedSlot {
+            id: "embed".into(),
+            room: Ok(Slice {
+                kind: Kind::Embeddings,
+                mem: Mem::ram(900),
+            }),
+        });
+    }
+    assert_eq!(sidecar_embedding_endpoint().unwrap().2, "embed");
+    stop_global();
 }
 
 #[test]

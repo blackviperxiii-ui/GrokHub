@@ -1645,6 +1645,7 @@ fn vision_rig(label: &str, mb: u64) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
         .unwrap()
         .set_len(mb * 1024 * 1024)
         .unwrap();
+    super::super::local_vision::trust_projector(&file);
     (root, binary, model, file)
 }
 
@@ -1688,7 +1689,7 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
     );
     assert_eq!(
         vision_fit(&binary, &model, None),
-        Err(Some(PairRefusal {
+        Err(VisionRefusal::Room(PairRefusal {
             pool: Pool::Vram,
             free_mb: Some(400),
             state: GovState::Normal,
@@ -1713,10 +1714,13 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
     super::super::local_vision::note_refused(&binary, &model);
     assert_eq!(
         vision_launch_with(&binary, &model, None),
-        Err(NO_PROJECTOR.to_string())
+        Err("this local engine couldn't load this model's vision projector".to_string())
     );
     assert_eq!(vision_view(&binary, &[]), Vec::<&str>::new());
-    assert_eq!(vision_fit(&binary, &model, None), Err(None));
+    assert_eq!(
+        vision_fit(&binary, &model, None),
+        Err(VisionRefusal::Projector(ProjectorRefusal::EngineRefused))
+    );
     std::fs::remove_file(
         root.join("local")
             .join(super::super::local_vision::REFUSED_FILE),
@@ -1725,7 +1729,7 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
     std::fs::remove_file(&file).unwrap();
     assert_eq!(
         vision_launch_with(&binary, &model, None),
-        Err(NO_PROJECTOR.to_string())
+        Err("this model's vision projector (mmproj-Huihui-gemma-4-E4B-it-abliterated-BF16.gguf) isn't on disk; download it to read pictures".to_string())
     );
     reset_free_probe();
     forget_profile();
@@ -2983,3 +2987,77 @@ fn free_ram_moving_the_prompt_cache_cap_does_not_relaunch_the_model() {
 
 #[path = "local_moe_launch_tests.rs"]
 mod moe_launch_tests;
+
+#[cfg(unix)]
+#[test]
+fn a_vision_launch_refuses_another_models_projector() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, binary, model, file) = vision_rig("vision-mismatch", 200);
+    set_profile(card(8_000, 24_000), root.join("local"));
+    set_free_probe(Arc::new(|| FreeNow {
+        vram_free_mb: Some(8_000),
+        ram_free_mb: Some(24_000),
+    }));
+    assert!(vision_launch_with(&binary, &model, None).is_ok());
+    // The file is swapped for one of another size.
+    std::fs::write(&file, b"another model's projector").unwrap();
+    let mismatch = ProjectorRefusal::Mismatch("mmproj-Huihui-gemma-4-E4B-it-abliterated-BF16.gguf");
+    assert_eq!(
+        vision_launch_with(&binary, &model, None),
+        Err(mismatch.to_string())
+    );
+    assert_eq!(
+        vision_fit(&binary, &model, None),
+        Err(VisionRefusal::Projector(mismatch)),
+        "the running model isn't stopped for it"
+    );
+    // The model itself still starts, without a projector.
+    let (alone, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert_eq!(alone.projector, None);
+    reset_free_probe();
+    forget_profile();
+    forget_draft_status();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_projector_goes_on_the_gpu_only_where_gpu_memory_holds_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    // A 1,000 MB file takes 1,150 MB loaded.
+    let (root, binary, model, _) = vision_rig("vision-tiers", 1_000);
+    let older = root.join("bin").join("older").join("llama-server");
+    std::fs::create_dir_all(older.parent().unwrap()).unwrap();
+    std::fs::write(
+        &older,
+        "#!/bin/sh\ncat <<'EOF'\n--mmproj FILE   path to a multimodal projector file\nEOF\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&older, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(older.with_file_name("libggml-cuda.so"), b"").unwrap();
+    let plan = |engine: &Path, vram: u64| {
+        set_profile(card(vram, 24_000), root.join("local"));
+        set_free_probe(Arc::new(move || FreeNow {
+            vram_free_mb: Some(vram),
+            ram_free_mb: Some(24_000),
+        }));
+        vision_launch_with(engine, &model, None).map(|p| {
+            let args = p.expect("planned").0.to_args();
+            let has = |f: &str| args.iter().any(|a| a == f);
+            (has("--mmproj"), has("--no-mmproj-offload"))
+        })
+    };
+    // 1,000 MB of VRAM free plans for 800: the projector stays in RAM with
+    // the model, and an engine that can't keep it there refuses.
+    assert_eq!(plan(&binary, 1_000), Ok((true, true)));
+    assert_eq!(plan(&older, 1_000), Err(PROJECTOR_NO_ROOM.to_string()));
+    for vram in [4_000, 6_000, 8_000, 12_000, 16_000, 24_000] {
+        assert_eq!(plan(&binary, vram), Ok((true, false)), "{vram} MB free");
+        assert_eq!(plan(&older, vram), Ok((true, false)), "{vram} MB free");
+    }
+    reset_free_probe();
+    forget_profile();
+    forget_draft_status();
+    let _ = std::fs::remove_dir_all(root);
+}

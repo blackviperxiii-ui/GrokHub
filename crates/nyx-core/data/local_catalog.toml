@@ -65,6 +65,9 @@
 # loads it with the model, beside its drafter, only for a chat whose newest
 # message carries a picture; no row claims the `vision` badge, since a
 # picture is read only once the projector is on disk.
+# A projector row's `bytes` is the file's exact size (its LFS size). The
+# launcher refuses a file whose size or SHA-256 isn't the row's, so another
+# model's projector under the same name never loads.
 
 # `skills = { quality, chat, code, reason, write, long, adult }` on a chat
 # row: what it is good at, 0 to 100, from public results for its family
@@ -80,7 +83,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 25
+version = 26
 
 [[model]]
 id = "qwen4-35b-a3b-uncensored-q4_k_m"
@@ -848,6 +851,7 @@ evidence = "published"
 file = "mmproj-Devstral-Small-2-24B-Instruct-2512-BF16.gguf"
 remote_file = "mmproj-BF16.gguf"
 sha256 = "7fbd63a14ed6642370f7a8c276fdb3c1061f3349468dc7bb3a0a9e803e70926b"
+bytes = 879_258_272
 download_mb = 839
 quant = "BF16"
 license = "Apache-2.0"
@@ -875,6 +879,7 @@ evidence = "published"
 file = "mmproj-Ministral-3-14B-Reasoning-2512-BF16.gguf"
 remote_file = "Ministral-3-14B-Reasoning-2512-BF16-mmproj.gguf"
 sha256 = "d2be75b7f374b964656ca69e7f5b0e8a99729c0a3a9e4c163b6de01551558adb"
+bytes = 879_258_784
 download_mb = 839
 quant = "BF16"
 license = "Apache-2.0"
@@ -902,6 +907,7 @@ evidence = "published"
 file = "mmproj-Ministral-3-8B-Reasoning-2512-BF16.gguf"
 remote_file = "Ministral-3-8B-Reasoning-2512-BF16-mmproj.gguf"
 sha256 = "0191ab23bd3904c9d689823c0c5238a86ff4d701ba47404515f0cfba30f419ba"
+bytes = 858_283_168
 download_mb = 819
 quant = "BF16"
 license = "Apache-2.0"
@@ -929,6 +935,7 @@ evidence = "published"
 # Repo ships this name; no remote_file rename (unlike Gemma's mmproj-model-bf16).
 file = "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
 sha256 = "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827"
+bytes = 1_664_293_760
 download_mb = 1_587
 quant = "INT4"
 license = "Apache-2.0"
@@ -956,6 +963,7 @@ repo = "huihui-ai/Huihui-gemma-4-26B-A4B-it-qat-q4_0-unquantized-abliterated-GGU
 file = "mmproj-Huihui-gemma-4-26B-A4B-it-abliterated-BF16.gguf"
 remote_file = "mmproj-model-bf16.gguf"
 sha256 = "966dbada52d2dd1ab1e3a6faa393ca6242df881bb404286a3c4619fd9c760212"
+bytes = 1_194_827_872
 download_mb = 1_140
 quant = "BF16"
 license = "Apache-2.0"
@@ -1033,6 +1041,7 @@ repo = "huihui-ai/Huihui-gemma-4-E4B-it-qat-q4_0-unquantized-abliterated-GGUF"
 file = "mmproj-Huihui-gemma-4-E4B-it-abliterated-BF16.gguf"
 remote_file = "mmproj-model-bf16.gguf"
 sha256 = "ed22c2c5277b72aa4ef5f94e8a081219eb7615bbfb30bc4087c97e2c2b522374"
+bytes = 991_552_000
 download_mb = 946
 quant = "BF16"
 license = "Apache-2.0"
@@ -1058,6 +1067,7 @@ repo = "huihui-ai/Huihui-gemma-4-E2B-it-qat-q4_0-unquantized-abliterated-GGUF"
 file = "mmproj-Huihui-gemma-4-E2B-it-abliterated-BF16.gguf"
 remote_file = "mmproj-model-bf16.gguf"
 sha256 = "d77ea8edb2f703d0bfd2a805d8471b1c99b11340c9ae7749fed4b5f2c9de0c48"
+bytes = 986_833_408
 download_mb = 942
 quant = "BF16"
 license = "Apache-2.0"
@@ -1403,6 +1413,7 @@ evidence = "none"
 file = "mmproj-qwen3.6-35b-a3b-cad-ud-q4_k_m-F16.gguf"
 remote_file = "mmproj-F16.gguf"
 sha256 = "8971ee4f331ff0a4c609374f32984b3d4e6dc086c0aa35f1d637fad1829e887f"
+bytes = 899_283_680
 download_mb = 858
 quant = "F16"
 license = "Apache-2.0"
@@ -1432,6 +1443,7 @@ evidence = "none"
 file = "mmproj-qwen3.6-35b-a3b-cad-ud-iq3_s-F16.gguf"
 remote_file = "mmproj-F16.gguf"
 sha256 = "8971ee4f331ff0a4c609374f32984b3d4e6dc086c0aa35f1d637fad1829e887f"
+bytes = 899_283_680
 download_mb = 858
 quant = "F16"
 license = "Apache-2.0"
@@ -1461,6 +1473,7 @@ evidence = "none"
 file = "mmproj-qwen3.5-9b-cad-q4_k_m-F16.gguf"
 remote_file = "mmproj-F16.gguf"
 sha256 = "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f"
+bytes = 918_166_080
 download_mb = 876
 quant = "F16"
 license = "Apache-2.0"
@@ -1490,6 +1503,7 @@ evidence = "none"
 file = "mmproj-qwen3-vl-8b-instruct-cad-q4_k_m-F16.gguf"
 remote_file = "mmproj-Qwen3VL-8B-Instruct-F16.gguf"
 sha256 = "ca524100ebf825c9a870db1c580d03879e0da0ab2541697e2458e64891cf9d38"
+bytes = 1_159_029_824
 download_mb = 1106
 quant = "F16"
 license = "Apache-2.0"

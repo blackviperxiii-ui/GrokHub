@@ -271,6 +271,20 @@ Each step is its own PR into `beta`, green on Linux and Windows.
      starts the GPU backend on its own). The projector is planned only when
      the engine's `--help` lists `--mmproj`, and the second flag only when
      it lists that.
+   - Pairing: a projector row also pins the file's exact `bytes`. The
+     planner refuses a file of another size (`local_vision::projector_for`),
+     and `verify_projector` checks its SHA-256 once per run, in `vision_fit`
+     before what runs is stopped. `ProjectorRefusal` says which it was; the
+     health log and the Local AI check show it.
+   - A projector that would load on the GPU is refused when the GPU budget
+     can't hold it, spare RAM or not.
+   - Beside the chat model: the router preset's embeddings model gets a
+     memory slice (`local_resident::fit_slices`) from what the chat launch,
+     its drafter and its projector leave. The server holds the slice while
+     it runs (`hold_slice`), so a worker or a picture can't take the room
+     before the embeddings model's first request, and the chat model's
+     `--cache-ram` stops short of it. Without room, an embeddings request is
+     refused with the reason instead of pushing the chat model out.
    - Sizing: a projector takes its file plus 15% (`projector_mb`; the
      catalog's `run_mb` for each projector row says the same). It comes out
      of the room like the drafter (`autoconfig_beside`), the drafter's room

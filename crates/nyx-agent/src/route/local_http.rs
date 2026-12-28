@@ -357,12 +357,10 @@ impl HttpLocalRuntime {
 }
 
 /// Request embeddings from the running sidecar's managed local embeddings slot
-/// (router mode), if an embedding GGUF is resident.
+/// (router mode). `Err` when there is none, or no room for it beside the chat
+/// model.
 pub fn embed_local(inputs: &[String]) -> Result<Vec<Vec<f32>>, String> {
-    let Some((base_url, token, model_id)) = super::local_sidecar::sidecar_embedding_endpoint()
-    else {
-        return Err("no resident local embedding model".into());
-    };
+    let (base_url, token, model_id) = super::local_sidecar::sidecar_embedding_endpoint()?;
     HttpLocalRuntime::new(base_url, token)
         .with_model(model_id.clone())
         .embed(inputs, Some(&model_id))
