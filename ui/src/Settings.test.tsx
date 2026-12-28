@@ -250,6 +250,27 @@ describe("Settings", () => {
     personality.throws = false;
   });
 
+  it("Account shows this week's plan status, and no plan section when there is none", async () => {
+    const planUsage = "In the last 7 days, 6 tasks would have used a model outside your plan.";
+    api.getSettings.mockResolvedValue(shape({ planUsage }));
+    const { unmount } = render(<Settings caps={DESKTOP} goTo={{ section: "account", n: 1 }} />);
+    expect(await screen.findByRole("group", { name: "Your plan" })).toHaveTextContent(planUsage);
+    unmount();
+    api.getSettings.mockResolvedValue(shape({ planUsage: null }));
+    render(<Settings caps={DESKTOP} goTo={{ section: "account", n: 1 }} />);
+    await screen.findByLabelText("API key");
+    expect(screen.queryByRole("group", { name: "Your plan" })).toBeNull();
+  });
+
+  it("a link into Settings while it is already open loads the plan status again", async () => {
+    api.getSettings.mockResolvedValue(shape({ planUsage: null }));
+    const { rerender } = render(<Settings caps={DESKTOP} goTo={{ section: "account", n: 1 }} />);
+    await screen.findByLabelText("API key");
+    api.getSettings.mockResolvedValue(shape({ planUsage: "6 tasks would have used a model outside your plan." }));
+    rerender(<Settings caps={DESKTOP} goTo={{ section: "account", n: 2, targetText: "Your plan" }} />);
+    expect(await screen.findByRole("group", { name: "Your plan" })).toHaveTextContent("6 tasks");
+  });
+
   it("forwards the SOUL and Growth navigation callbacks and indexes only current Personality controls", async () => {
     const onOpenSoul = vi.fn();
     const onOpenGrowth = vi.fn();

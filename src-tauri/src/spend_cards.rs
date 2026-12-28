@@ -1,9 +1,9 @@
-//! The router's money surfaces on the shell: the upgrade nudge card over the
-//! chat box and Settings → Account's SuperGrok line (that xAI's plan gate
-//! turned the sign-in away).
+//! The router's money surfaces on the shell: the upgrade nudge in the
+//! Notifications menu, and Settings → Account's SuperGrok line (that xAI's plan
+//! gate turned the sign-in away) and Your plan lines.
 //!
-//! The shell has no path to credits, top-ups or plans: the nudge's details
-//! name grok.com and open nothing.
+//! The shell has no path to credits, top-ups or plans: Your plan names
+//! grok.com and opens nothing.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -16,9 +16,7 @@ use serde::Serialize;
 /// Settings → Account when xAI's plan gate refused the sign-in.
 pub const ACCOUNT_PLAN_HINT: &str = "Signed in, but xAI says your Grok plan can't take chats from apps right now: it doesn't include app use, or its pool is used up. Check your plan on x.ai, or add an API key.";
 
-const NUDGE_EYEBROW: &str = "Your plan";
-
-/// One card over the chat box.
+/// One notice in the Notifications menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Card {
     /// The upgrade nudge, with its words.
@@ -31,21 +29,9 @@ pub enum Card {
 pub struct CardView {
     /// `nudge`.
     pub key: &'static str,
-    pub eyebrow: &'static str,
     pub title: String,
-    pub note: &'static str,
     pub primary: &'static str,
     pub secondary: &'static str,
-}
-
-/// What a click did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Answered {
-    /// One line for the page.
-    pub status: String,
-    /// The nudge's details, shown in place.
-    pub details: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -72,9 +58,7 @@ pub fn view(card: &Card) -> CardView {
     match card {
         Card::Nudge(text) => CardView {
             key: "nudge",
-            eyebrow: NUDGE_EYEBROW,
             title: text.clone(),
-            note: "Nothing opens until you click.",
             primary: "Details",
             secondary: "Not now",
         },
@@ -85,6 +69,13 @@ pub fn view(card: &Card) -> CardView {
 pub fn current() -> Option<CardView> {
     let c = cards();
     c.card.as_ref().map(view)
+}
+
+/// Settings → Account → Your plan: what the last tally found, or nothing when
+/// your plan covered it all.
+pub fn plan_usage() -> Option<String> {
+    let c = cards();
+    (c.facts.would_upgrade > 0 || c.facts.fails > 0).then(|| budget::nudge_details(&c.facts))
 }
 
 /// A tally landed: the upgrade nudge when its rule allows.
@@ -102,35 +93,20 @@ pub fn landed(config_dir: &Path, facts: NudgeFacts, gate: NudgeGate, tier: Optio
     }
 }
 
-/// A click on the card. `primary` is OK / Keep going / Details.
-pub fn answer(config_dir: &Path, key: &str, primary: bool, now: u64) -> Result<Answered, String> {
+/// A click on the notice: Details (`primary`) or Not now, which mutes the nudge
+/// for 30 days. Either way it is gone.
+pub fn answer(config_dir: &Path, key: &str, primary: bool, now: u64) -> Result<(), String> {
     let mut c = cards();
-    let card = match c.card.take() {
-        Some(card) if view(&card).key == key => card,
-        other => {
-            c.card = other;
-            return Err("That card is gone.".into());
-        }
-    };
-    let said = |status: &str| Answered {
-        status: status.to_string(),
-        details: None,
-    };
-    Ok(match (card, primary) {
-        (Card::Nudge(_), true) => Answered {
-            details: Some(budget::nudge_details(&c.facts)),
-            ..said("")
-        },
-        (Card::Nudge(_), false) => {
-            let mut notes = BudgetNotes::load(config_dir);
-            notes.nudge_muted_until_ms = now + budget::NUDGE_EVERY_MS;
-            notes.save(config_dir);
-            said(&format!(
-                "Not now. {} won't bring this up for 30 days.",
-                nyx_core::brand::product_name()
-            ))
-        }
-    })
+    if c.card.as_ref().is_none_or(|card| view(card).key != key) {
+        return Err("That notice is gone.".into());
+    }
+    c.card = None;
+    if !primary {
+        let mut notes = BudgetNotes::load(config_dir);
+        notes.nudge_muted_until_ms = now + budget::NUDGE_EVERY_MS;
+        notes.save(config_dir);
+    }
+    Ok(())
 }
 
 /// One tally: checks the nudge's facts for the upgrade card.
