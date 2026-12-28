@@ -505,7 +505,7 @@ fn offer(gate: &Gate, cfg: Settings) -> Offer {
     };
     remember_index(&index);
     stable.push(tool_search_schema(&index));
-    stable.push(load_tool_schema_schema(&index));
+    stable.push(load_tool_schema_schema());
     let volatile = loaded_names(&session)
         .iter()
         .filter_map(|name| {
@@ -706,17 +706,16 @@ fn tool_search_schema(index: &str) -> Value {
         "type": "function",
         "name": TOOL_SEARCH,
         "description": format!(
-            "Search deferred native tools by name, blurb, or rare toolset \
-             (cron, image, desktop, print3d, blender, cad). Returns matching index lines; then call \
-             {LOAD_TOOL_SCHEMA} with a name to load its full schema. Empty query \
-             lists rare toolsets ({sets}). Full deferred index:\n{index}"
+            "Search deferred native tools by name, blurb, or toolset; then call \
+             {LOAD_TOOL_SCHEMA} with a name. Empty query lists rare toolsets ({sets}). \
+             Full deferred index:\n{index}"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Substring match against name, blurb, or toolset (e.g. cron, print3d)."
+                    "description": "Substring of name, blurb, or toolset."
                 },
                 "limit": {
                     "type": "integer",
@@ -729,22 +728,20 @@ fn tool_search_schema(index: &str) -> Value {
     })
 }
 
-fn load_tool_schema_schema(index: &str) -> Value {
-    let sets = toolset_summary(index);
+fn load_tool_schema_schema() -> Value {
     json!({
         "type": "function",
         "name": LOAD_TOOL_SCHEMA,
         "description": format!(
-            "Load the full JSON schema for a deferred native tool by name from \
-             {TOOL_SEARCH}. Rare toolsets stay unloaded until loaded here \
-             ({sets}). Loaded schemas join this chat's volatile tools tail."
+            "Load a deferred native tool's full JSON schema by name from \
+             {TOOL_SEARCH} into this chat's tools tail."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "Native tool name from tool_search."
+                    "description": "Tool name."
                 }
             },
             "required": ["name"],

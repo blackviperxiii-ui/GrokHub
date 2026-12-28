@@ -1,0 +1,1 @@
+- Tests: shorten the Print Lab chat skill and tool discovery text, record the guarded mesh-worker download, and refresh evaluation measurements.
