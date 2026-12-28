@@ -1043,10 +1043,10 @@ pub(super) fn plain_name(name: &str) -> bool {
 pub fn upload(target: &Target, name: &str, bytes: &[u8]) -> Result<(), ControlError> {
     let lower = name.to_ascii_lowercase();
     let gcode = lower.ends_with(".gcode");
-    let resin = lower.ends_with(".cxdlp") || lower.ends_with(".cxdlpv4");
+    let resin = halot::resin_file(name);
     if !plain_name(name) || !(gcode || resin) {
         return Err(ControlError::refused(
-            "name the file with plain letters, digits, spaces and . _ - + ( ), ending in .gcode, .cxdlp or .cxdlpv4",
+            "name the file with plain letters, digits, spaces and . _ - + ( ), ending in .gcode, .cxdlp, .cxdlpv4 or .ctb",
         ));
     }
     let now = snapshot(target).map_err(ControlError::not_sent)?;
@@ -1065,7 +1065,7 @@ pub fn upload(target: &Target, name: &str, bytes: &[u8]) -> Result<(), ControlEr
     if now.fingerprint.bucket == Bucket::Halot {
         if !resin {
             return Err(ControlError::refused(
-                "a Halot printer takes a .cxdlp or .cxdlpv4 file",
+                "a Halot printer takes a .cxdlp, .cxdlpv4 or .ctb file",
             ));
         }
     } else if !gcode {

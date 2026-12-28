@@ -23,7 +23,7 @@ describe("tablists use shared roving tabs", () => {
     if (skipPath(path)) continue;
     if (!src.includes('role="tablist"') && !src.includes("role='tablist'")) continue;
     const usesShared =
-      /from ["'].*features\/roving-tabs\/useRovingTabs["']/.test(src) &&
+      /from ["'].*(?:features|\.\.)\/roving-tabs\/useRovingTabs["']/.test(src) &&
       /\b(rovingTabsKeyDown|useRovingTabs)\b/.test(src);
     if (!usesShared) offenders.push(path.replace(/^\.\.\/\.\.\//, "ui/src/").split("?")[0] ?? path);
   }

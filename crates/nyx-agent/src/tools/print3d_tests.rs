@@ -739,10 +739,17 @@ fn taps_are_made_only_here() {
     }
     makers.sort();
     // control.rs makes taps for the Printers tab's CFS and printer control cards.
+    // preflight.rs makes taps for the Halot resin card.
     // print3d_tests.rs and tests.rs are tests.
     assert_eq!(
         makers,
-        ["control.rs", "print3d.rs", "print3d_tests.rs", "tests.rs"]
+        [
+            "control.rs",
+            "preflight.rs",
+            "print3d.rs",
+            "print3d_tests.rs",
+            "tests.rs",
+        ]
     );
 
     // In control.rs, only the two approval methods that consume a draft make a tap.
@@ -773,6 +780,16 @@ fn taps_are_made_only_here() {
         approved_by,
         ["MaterialDraft::approve", "ControlDraft::approve"]
     );
+
+    let preflight =
+        std::fs::read_to_string(crates.join("nyx-core/src/creality/preflight.rs")).unwrap();
+    let (before, halot) = preflight
+        .split_once("impl HalotDraft {")
+        .expect("HalotDraft implementation");
+    assert_eq!(before.matches("UserTap::on_card(").count(), 0);
+    let (_, run) = halot.split_once("pub fn run(").expect("HalotDraft::run");
+    assert_eq!(halot.matches("UserTap::on_card(").count(), 3);
+    assert_eq!(run.matches("UserTap::on_card(").count(), 3);
 }
 
 /// Each operation is otherwise valid for the reported state. A decline,
