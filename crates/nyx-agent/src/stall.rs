@@ -457,6 +457,30 @@ impl StallTracker {
         None
     }
 
+    /// [`Self::note_call`] for one call of a parallel batch, with `recovery` shared
+    /// by the whole batch. Every outcome is recorded, but the ladder moves one rung
+    /// at most: the model wrote these calls together, before it saw any hint.
+    pub fn note_batched_call(
+        &mut self,
+        tool: &str,
+        args: &str,
+        did: Did,
+        output: &ToolOutput,
+        recovery: &mut Option<RecoveryStep>,
+    ) {
+        let rung = self.ladder_rung;
+        let hint = self.pending_hint.clone();
+        let cause = self.last_cause.clone();
+        let step = self.note_call(tool, args, did, output);
+        if recovery.is_none() {
+            *recovery = step;
+        } else if step.is_some() {
+            self.ladder_rung = rung;
+            self.pending_hint = hint;
+            self.last_cause = cause;
+        }
+    }
+
     /// Observe round-end todo counts. Only advances when open todos exist with zero completions.
     pub fn note_round_todos(
         &mut self,

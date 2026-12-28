@@ -1,0 +1,2 @@
+- Routing: share built-in model profiles across lookups to reduce routing latency.
+- Tests: make the SearXNG persistence test independent of DNS and cancel the rate-limit test only after the wait starts.
