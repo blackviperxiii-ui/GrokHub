@@ -262,6 +262,9 @@ function PickedModel({
       {split.kind === "done" && <p role="status">{split.text}</p>}
       {load.kind === "ready" && (
         <>
+          <PreviewBoundary hint="The size and fit check still work.">
+            <load.scene.ViewportScene object={load.object} pose={pose} volume={volume} onFace={picking && !plateBusy ? face : undefined} />
+          </PreviewBoundary>
           {model && (
             <MeshHealthBadge key={volume.size.join(":")} model={model} object={load.object} volume={volume} disabled={disabled} repairing={repairing} onRepair={() => onRepair(volume)} />
           )}
@@ -292,9 +295,6 @@ function PickedModel({
             onSaved={onSaved}
             onOriginal={onOriginal}
           />
-          <PreviewBoundary hint="The size and fit check still work.">
-            <load.scene.ViewportScene object={load.object} pose={pose} volume={volume} onFace={picking && !plateBusy ? face : undefined} />
-          </PreviewBoundary>
         </>
       )}
     </>

@@ -139,6 +139,32 @@ describe("Viewport", () => {
     expect(repair).toBeEnabled();
   });
 
+  it("expands the 3D view to fill the window and goes back with the button or Escape, on the same canvas", async () => {
+    const user = userEvent.setup();
+    const showPopover = vi.fn();
+    HTMLElement.prototype.showPopover = showPopover;
+    try {
+      vi.mocked(loadMesh).mockResolvedValueOnce(boxModel(20, 20, 20).mesh);
+      render(<Viewport />);
+      const scene = await screen.findByTestId("scene");
+      const expand = screen.getByRole("button", { name: "Expand" });
+      expect(expand).toHaveAttribute("aria-pressed", "false");
+      await user.click(expand);
+      expect(showPopover).toHaveBeenCalledTimes(1);
+      // jsdom hides every popover, because it has no top layer to show one in.
+      const exit = screen.getByRole("button", { name: "Exit full view", hidden: true });
+      expect(exit).toHaveAttribute("aria-pressed", "true");
+      await user.click(exit);
+      expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-pressed", "false");
+      await user.click(screen.getByRole("button", { name: "Expand" }));
+      await user.keyboard("{Escape}");
+      expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-pressed", "false");
+      expect(screen.getByTestId("scene")).toBe(scene);
+    } finally {
+      Reflect.deleteProperty(HTMLElement.prototype, "showPopover");
+    }
+  });
+
   it("frees a model when another one is picked and when the page closes", async () => {
     const user = userEvent.setup();
     const sample = boxModel(20, 20, 20);

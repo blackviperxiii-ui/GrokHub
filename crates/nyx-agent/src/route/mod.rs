@@ -49,6 +49,7 @@ pub mod local_bench;
 pub mod local_crash;
 pub mod local_doctor;
 pub mod local_effort;
+pub mod local_engine_ab;
 pub mod local_fit;
 pub mod local_flags;
 pub mod local_game_reload;

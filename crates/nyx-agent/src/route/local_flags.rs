@@ -469,6 +469,7 @@ pub fn list_devices_text(binary: &Path) -> Arc<str> {
     }
     let mut cmd = nyx_core::proc_util::command(binary);
     cmd.arg("--list-devices");
+    crate::route::local_engine_ab::apply_env(&mut cmd, binary);
     let Some(o) = nyx_core::proc_util::capture_within(&mut cmd, PROBE_TIMEOUT, PROBE_CAP) else {
         return Arc::from("");
     };
