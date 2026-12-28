@@ -122,7 +122,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-agent/src/route/local.rs", 1, "Ollama context-window probe: guard_quiet (a model name, no user data) before each /api/tags and /api/show read; loopback unless OLLAMA_HOST names another host"),
     ("crates/nyx-agent/src/route/local_sidecar.rs", 1, "llama-server /health on loopback"),
     ("crates/nyx-agent/src/route/local_sidecar_safety.rs", 1, "Managed::slots reads /slots on loopback only: spawn_llama refuses non-loopback hosts and local_pair uses 127.0.0.1; connects and sends the bearer token only after the OS confirms the app's own server listens on the port"),
-    ("crates/nyx-agent/src/route/local_metrics.rs", 1, "live speed readout: /metrics and /slots of the app's own loaded llama-server on loopback: loopback-only resolver, no redirects"),
+    ("crates/nyx-agent/src/route/local_metrics.rs", 1, "llama-server /metrics and /slots for the live speed readout: loopback_only_resolve and no redirects, so nothing leaves this computer"),
     ("crates/nyx-agent/src/route/local_triage.rs", 1, "router triage: one capped chat/completions call to the idle on-device llama-server (loopback, bearer token)"),
     ("crates/nyx-agent/src/route/local_kv.rs", 2, "llama-server slot save/restore and a one-token warm-up, on its own loopback sidecar"),
     ("crates/nyx-agent/src/route/local_effort.rs", 1, "llama-server /props on loopback (refuses any other host)"),

@@ -10,14 +10,12 @@
 use serde_json::{json, Value};
 
 use super::local_harmony::offered_tool_names;
+use super::local_scan::{spans, Kind, Span};
 use crate::client::{FunctionCall, TurnOutput};
 use crate::prompt::local::{CallSyntax, Family};
 
 /// The name of a call whose own name could not be read.
 const NO_NAME: &str = "unreadable_tool_call";
-
-/// How deep a call's arguments may nest.
-const MAX_DEPTH: usize = 64;
 
 /// What looking for tool calls in a local reply came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,10 +110,11 @@ pub(crate) fn settle_turn(turn: &mut TurnOutput, tools: &[Value], reader: Reader
         add_thought(turn, &parsed.thought);
         return Settled::Recovered(count);
     }
-    // Some models write the call before they close their thinking.
-    if parsed.text.is_empty() {
+    // Some models write the call before they close their thinking. A call in the
+    // reply that can't run is the one the model meant, so it is not replaced.
+    if parsed.text.is_empty() && settled == Ok(None) {
         let inside = if turn.reasoning.trim().is_empty() {
-            unwrap_thinking(&turn.text)
+            &parsed.thought
         } else {
             &turn.reasoning
         };
@@ -133,8 +132,8 @@ pub(crate) fn settle_turn(turn: &mut TurnOutput, tools: &[Value], reader: Reader
                     .join("\n\n");
                 return Settled::Recovered(count);
             }
-            Err(why) if settled.is_ok() => return Settled::Malformed(why),
-            _ => {}
+            Err(why) => return Settled::Malformed(why),
+            Ok(None) => {}
         }
     }
     if let Err(why) = settled {
@@ -196,7 +195,7 @@ fn take_calls(written: &[Written], tools: &[Value]) -> Result<Option<Vec<Functio
 }
 
 /// The offered tool a written name means. Families prefix it their own way.
-fn offered_name<'a>(name: &str, offered: &[&'a str]) -> Option<&'a str> {
+pub(super) fn offered_name<'a>(name: &str, offered: &[&'a str]) -> Option<&'a str> {
     let bare = ["functions.", "tools.", "recipient."]
         .iter()
         .find_map(|prefix| name.strip_prefix(prefix))
@@ -279,7 +278,7 @@ fn split_reply(text: &str) -> (String, String) {
 }
 
 /// How thinking opens and closes in the text formats.
-const PAIRS: [(&str, &str); 3] = [
+pub(super) const PAIRS: [(&str, &str); 3] = [
     ("<think>", "</think>"),
     ("<|channel>thought", "<channel|>"),
     ("[THINK]", "[/THINK]"),
@@ -288,155 +287,171 @@ const PAIRS: [(&str, &str); 3] = [
 /// The opener a closer in `text` is missing, when there is one.
 fn orphan_closer(text: &str) -> Option<&'static str> {
     PAIRS.iter().find_map(|&(open, close)| {
-        // A quoted closer is the model talking about the tag.
-        let at = text.find(close)?;
-        let quoted = text[..at].ends_with(['`', '"', '\'']);
-        let missing = text.matches(close).count() > text.matches(open).count();
-        (missing && !quoted).then_some(open)
+        // A closer between quotes is the model talking about the tag.
+        let quoted = |at: usize| {
+            let quote = text[..at].chars().next_back();
+            matches!(quote, Some('`' | '"' | '\''))
+                && text[at + close.len()..].chars().next() == quote
+        };
+        let closers = text.match_indices(close).filter(|(at, _)| !quoted(*at));
+        (closers.count() > text.matches(open).count()).then_some(open)
     })
 }
 
-/// A reply cut at its first call. Only the part before the call is searched
-/// for thinking: a tag inside an argument belongs to the argument.
-struct BeforeCall {
-    thought: String,
-    /// The words, then the call and all after it as the model wrote it.
-    body: String,
-    /// The thinking was still open where the call starts.
-    open: bool,
-}
+/// Stands for a [`Span`] while the thinking is split out, so that nothing in
+/// the span is taken for the edge of a thought. Unicode never assigns it.
+const HOLD: char = '\u{FDD0}';
 
-/// `starts` are the places where a call may start, in order. One with the end
-/// of a thinking block after it is still inside that block, so it is passed.
-fn cut_at_call(text: &str, starts: &[usize]) -> Option<BeforeCall> {
-    const END: char = '\0';
-    let at = *starts
-        .iter()
-        .find(|&&at| orphan_closer(&text[at..]).is_none())?;
-    let (head, call) = text.split_at(at);
-    let (thought, words) = split_reply(&format!("{head}{END}"));
-    Some(BeforeCall {
-        open: thought.contains(END),
-        thought: thought.replace(END, "").trim().to_string(),
-        body: format!("{}{call}", words.replace(END, "")),
-    })
-}
-
-fn call_starts(text: &str, syntaxes: &[CallSyntax], offered: &[&str]) -> Vec<usize> {
-    let mut marks: Vec<String> = Vec::new();
-    for syntax in syntaxes {
-        match syntax {
-            CallSyntax::Harmony | CallSyntax::Muse => {}
-            CallSyntax::Gemma => {
-                marks.extend(GEMMA_MARKS.iter().map(|(open, _)| open.to_string()));
-            }
-            CallSyntax::Mistral => marks.push(MISTRAL_MARK.into()),
-            CallSyntax::Tags => {
-                marks.extend(["<tool_call>".into(), "<function=".into()]);
-                marks.extend(offered.iter().map(|name| format!("<{name}>")));
-            }
-            CallSyntax::Json => marks.push("<|python_tag|>".into()),
-        }
+/// `text` with the spans `hidden` picks swapped for their number.
+fn hold(text: &str, spans: &[Span], hidden: impl Fn(&Span) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (number, span) in spans.iter().enumerate().filter(|(_, span)| hidden(span)) {
+        out.push_str(&text[from..span.at]);
+        out.push_str(&format!("{HOLD}{number}{HOLD}"));
+        from = span.end;
     }
-    let mut starts: Vec<usize> = marks
-        .iter()
-        .flat_map(|mark| text.match_indices(mark.as_str()).map(|(at, _)| at))
-        .chain(json_starts(text))
-        .filter(|&at| !in_code(text, at))
-        .collect();
-    starts.sort_unstable();
-    starts
+    out.push_str(&text[from..]);
+    out
 }
 
-/// Where a JSON call, or the JSON reply a fallback request asks for, may start.
-fn json_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
-    text.match_indices('{').map(|(at, _)| at).filter(|at| {
-        let inner = text[at + 1..].trim_start();
-        inner.starts_with("\"name\"") || inner.starts_with("\"reply\"")
+/// The words of `held`, and the spans among them in their places.
+fn pieces<'a>(
+    held: &'a str,
+    spans: &'a [Span],
+) -> impl Iterator<Item = Result<&'a str, &'a Span>> + 'a {
+    held.split(HOLD).enumerate().map(|(at, piece)| {
+        let number = (at % 2 == 1).then(|| piece.parse::<usize>().ok()).flatten();
+        number.and_then(|n| spans.get(n)).map_or(Ok(piece), Err)
     })
 }
 
-/// [`split_reply`] for a reply that is one JSON object after the thinking.
+/// `held` with the text of its spans back in place, as the model wrote it.
+fn release(held: &str, text: &str, spans: &[Span]) -> String {
+    pieces(held, spans)
+        .map(|piece| piece.unwrap_or_else(|span| &text[span.at..span.end]))
+        .collect()
+}
+
+/// Splits a reply that is one JSON object after the thinking.
 pub(crate) fn split_json_reply(text: &str) -> (String, String) {
-    let starts: Vec<usize> = json_starts(text).collect();
-    match cut_at_call(text, &starts) {
-        Some(cut) => (cut.thought, cut.body),
-        None => split_reply(text),
-    }
-}
-
-/// `text` without the opener and closer around it, for a reply that is all
-/// thinking.
-fn unwrap_thinking(text: &str) -> &str {
-    let mut text = text.trim();
-    for (open, close) in PAIRS {
-        text = text.strip_prefix(open).unwrap_or(text);
-        text = text.strip_suffix(close).unwrap_or(text);
-    }
-    text.trim()
+    let text = &text.replace(HOLD, "");
+    let spans = spans(text, &[], &[]);
+    let (thought, body) = split_reply(&hold(text, &spans, |_| true));
+    (
+        release(&thought, text, &spans),
+        release(&body, text, &spans),
+    )
 }
 
 fn parse_reply(text: &str, reader: Reader, offered: &[&str]) -> Parsed {
+    let text = &text.replace(HOLD, "");
     let syntaxes = Family::call_syntaxes(reader.family);
-    // These two frame the whole reply, thinking and words included.
+    let spans = spans(text, syntaxes, offered);
+    // These two frame the whole reply, thinking and words included. A frame
+    // inside the arguments of another family's call is not one.
+    let outside = hold(text, &spans, |span| matches!(span.kind, Kind::Calls(_)));
     for syntax in syntaxes {
-        let framed = match syntax {
-            CallSyntax::Harmony => super::local_harmony::parse_harmony(text),
-            CallSyntax::Muse => parse_muse(text),
-            _ => None,
+        let parse = match syntax {
+            CallSyntax::Harmony => super::local_harmony::parse_harmony,
+            CallSyntax::Muse => parse_muse,
+            _ => continue,
         };
-        if let Some(parsed) = framed {
-            return parsed;
-        }
-    }
-    if let Some(cut) = cut_at_call(text, &call_starts(text, syntaxes, offered)) {
-        let mut found = parse_body(&cut.body, syntaxes, reader, offered);
-        if !found.calls.is_empty() {
-            found.thought = cut.thought;
-            if cut.open {
-                let more = std::mem::take(&mut found.text);
-                push_line(&mut found.thought, &more);
+        if parse(&outside).is_some() {
+            if let Some(parsed) = parse(text) {
+                return parsed;
             }
-            return found;
         }
     }
-    let (thought, body) = split_reply(text);
-    Parsed {
-        thought,
-        ..parse_body(&body, syntaxes, reader, offered)
+    let (mut thought, body) = split_reply(&hold(text, &spans, |_| true));
+    let mut calls = unclosed_calls(&mut thought, &body, text, &spans);
+    let thought = release(&thought, text, &spans).trim().to_string();
+    if reader.json_only || syntaxes.contains(&CallSyntax::Json) {
+        if let Some(calls) = json_reply(&body, &spans, reader.json_only, offered) {
+            return Parsed {
+                calls,
+                thought,
+                ..Parsed::default()
+            };
+        }
     }
-}
-
-/// The calls and words of a reply whose thinking is already out.
-fn parse_body(body: &str, syntaxes: &[CallSyntax], reader: Reader, offered: &[&str]) -> Parsed {
-    let mut found = Parsed::default();
-    for syntax in syntaxes {
-        found = match syntax {
-            CallSyntax::Harmony | CallSyntax::Muse => continue,
-            CallSyntax::Gemma => parse_gemma(body),
-            CallSyntax::Mistral => parse_mistral(body),
-            CallSyntax::Tags => parse_tags(body, offered),
-            CallSyntax::Json => parse_json(body, reader.json_only, offered),
+    let mut words = String::new();
+    for piece in pieces(&body, &spans) {
+        match piece {
+            Ok(piece) => words.push_str(piece),
+            Err(span) => match &span.kind {
+                Kind::Calls(written) => calls.extend(written.iter().cloned()),
+                Kind::Json(_) => words.push_str(&text[span.at..span.end]),
+            },
+        }
+    }
+    let words = words.trim();
+    let object = words.strip_prefix('{').map(str::trim_start);
+    if reader.json_only
+        && calls.is_empty()
+        && object.is_some_and(|fields| fields.starts_with("\"name\""))
+    {
+        let why = match json_arguments(words) {
+            Err(why) => format!("the call is {why}"),
+            Ok(_) => "the call has no tool name".into(),
         };
-        if !found.calls.is_empty() {
-            break;
-        }
+        calls.push(Written::broken(&why, words));
     }
-    if found.calls.is_empty() && reader.json_only {
-        found = parse_json(body, true, offered);
+    Parsed {
+        calls,
+        text: words.to_string(),
+        thought,
     }
-    if found.calls.is_empty() {
-        found.text = body.to_string();
-    }
-    found.text = found.text.trim().to_string();
-    found
 }
 
-/// The first JSON value in `text`, and where it ends.
-fn leading_json(text: &str) -> Option<(Value, usize)> {
-    let mut values = serde_json::Deserializer::from_str(text).into_iter::<Value>();
-    let value = values.next()?.ok()?;
-    Some((value, values.byte_offset()))
+/// Takes the calls a reply ends with out of a `thought` that never closed: the
+/// model went on to its call without the closer.
+fn unclosed_calls(thought: &mut String, body: &str, text: &str, spans: &[Span]) -> Vec<Written> {
+    let is_call = |span: &Span| matches!(span.kind, Kind::Calls(_));
+    let ends = spans
+        .last()
+        .is_some_and(|span| text[span.end..].trim().is_empty());
+    if !ends || pieces(body, spans).any(|piece| piece.is_err_and(is_call)) {
+        return Vec::new();
+    }
+    let mut calls = Vec::new();
+    for (number, span) in spans.iter().enumerate().rev() {
+        let Kind::Calls(written) = &span.kind else {
+            break;
+        };
+        let Some(rest) = thought
+            .trim_end()
+            .strip_suffix(&format!("{HOLD}{number}{HOLD}"))
+        else {
+            break;
+        };
+        *thought = rest.trim_end().to_string();
+        calls.splice(0..0, written.iter().cloned());
+    }
+    calls
+}
+
+/// Llama 3, and any request that asked for one JSON object: the reply is JSON
+/// calls and nothing else. Nothing marks them, so unless `only` JSON could
+/// come, each must name an offered tool. Otherwise it is the answer.
+fn json_reply(body: &str, spans: &[Span], only: bool, offered: &[&str]) -> Option<Vec<Written>> {
+    let mut body = body.trim();
+    for end in ["<|eom_id|>", "<|eot_id|>"] {
+        body = body.strip_suffix(end).unwrap_or(body).trim();
+    }
+    let mut calls = Vec::new();
+    for piece in pieces(body, spans) {
+        match piece {
+            Ok(words) if words.chars().all(|c| c == ';' || c.is_whitespace()) => {}
+            Err(Span {
+                kind: Kind::Json(value),
+                ..
+            }) => calls.push(json_call(value)?),
+            _ => return None,
+        }
+    }
+    let known = |call: &Written| offered_name(&call.name, offered).is_some();
+    (!calls.is_empty() && (only || calls.iter().all(known))).then_some(calls)
 }
 
 /// `raw` as one JSON object: the arguments of a call. Text after the object is
@@ -461,7 +476,7 @@ pub(super) fn json_arguments(raw: &str) -> Result<String, String> {
 }
 
 /// `{"name": …, "arguments": …}`, as Hermes, Qwen3, Llama and Mistral write it.
-fn json_call(item: &Value) -> Option<Written> {
+pub(super) fn json_call(item: &Value) -> Option<Written> {
     let name = item["name"].as_str().filter(|name| !name.is_empty())?;
     let arguments = item.get("arguments").or_else(|| item.get("parameters"));
     let raw = match arguments {
@@ -470,112 +485,6 @@ fn json_call(item: &Value) -> Option<Written> {
         Some(arguments) => arguments.to_string(),
     };
     Some(Written::new(name, &raw))
-}
-
-/// Qwen, Hermes and Nemotron. Markup that names no tool (`<some_tag>{…}`) is
-/// left in the text, where the run loop has its own note about it.
-fn parse_tags(text: &str, offered: &[&str]) -> Parsed {
-    let mut filter = nyx_core::tool_tags::ToolTagFilter::new();
-    let mut shown = filter.feed(text);
-    shown.push_str(&filter.finish());
-    let explicit = |name: &str| {
-        offered.contains(&name)
-            || text.contains(&format!("<function={name}>"))
-            || text.contains("<tool_call>")
-    };
-    let mut calls: Vec<Written> = filter
-        .take_calls()
-        .into_iter()
-        .filter(|call| explicit(&call.name))
-        .map(|call| match call.name.as_str() {
-            "tool_call" => Written::broken(&unreadable_tag(&call.body), &call.body),
-            name => Written::new(name, &call.body),
-        })
-        .collect();
-    // What the filter could not read stays in the text it returns.
-    if let Some(at) = open_call(&shown) {
-        calls.push(Written::broken(
-            "the <tool_call> block is cut off or its parameters are not closed",
-            &shown[at..],
-        ));
-        shown.truncate(at);
-    }
-    Parsed {
-        calls,
-        text: shown,
-        ..Parsed::default()
-    }
-}
-
-fn unreadable_tag(body: &str) -> String {
-    match json_arguments(body) {
-        Err(why) => format!("the <tool_call> block is {why}"),
-        Ok(_) => "the <tool_call> block has no tool name".into(),
-    }
-}
-
-/// Where a line starts with a call tag, outside a code block.
-fn open_call(text: &str) -> Option<usize> {
-    let mut at = 0;
-    let mut fenced = false;
-    for line in text.split_inclusive('\n') {
-        let words = line.trim_start();
-        if words.starts_with("```") {
-            fenced = !fenced;
-        } else if !fenced && (words.starts_with("<tool_call>") || words.starts_with("<function=")) {
-            return Some(at + line.len() - words.len());
-        }
-        at += line.len();
-    }
-    None
-}
-
-/// Llama 3, and any request that asked for one JSON object. JSON that nothing
-/// marks as a call is one only when it names an offered tool: it can be the
-/// answer too.
-fn parse_json(text: &str, only: bool, offered: &[&str]) -> Parsed {
-    let mut rest = text.trim();
-    let tagged = rest.strip_prefix("<|python_tag|>");
-    rest = tagged.unwrap_or(rest).trim();
-    for end in ["<|eom_id|>", "<|eot_id|>"] {
-        rest = rest.strip_suffix(end).unwrap_or(rest).trim();
-    }
-    let whole = rest;
-    let marked = tagged.is_some()
-        || (only
-            && whole
-                .strip_prefix('{')
-                .is_some_and(|w| w.trim_start().starts_with("\"name\"")));
-    let mut calls = Vec::new();
-    while !rest.is_empty() {
-        let read = leading_json(rest).and_then(|(item, end)| Some((json_call(&item)?, end)));
-        let Some((call, end)) = read else {
-            calls.clear();
-            if marked {
-                calls.push(Written::broken(
-                    &match json_arguments(whole) {
-                        Err(why) => format!("the call is {why}"),
-                        Ok(_) => "the call has no tool name".into(),
-                    },
-                    whole,
-                ));
-            }
-            break;
-        };
-        calls.push(call);
-        rest = rest[end..].trim_start_matches([';', ' ', '\n', '\r', '\t']);
-    }
-    if !marked
-        && calls
-            .iter()
-            .any(|c| offered_name(&c.name, offered).is_none())
-    {
-        calls.clear();
-    }
-    Parsed {
-        calls,
-        ..Parsed::default()
-    }
 }
 
 /// Where `mark` first stands outside code. In a code block or between
@@ -595,217 +504,6 @@ fn in_code(text: &str, at: usize) -> bool {
         .count();
     let closed = after.lines().next().unwrap_or("").contains('`');
     fences % 2 == 1 || (line.matches('`').count() % 2 == 1 && closed)
-}
-
-const MISTRAL_MARK: &str = "[TOOL_CALLS]";
-
-fn parse_mistral(text: &str) -> Parsed {
-    let Some(at) = find_mark(text, MISTRAL_MARK) else {
-        return Parsed::default();
-    };
-    let mut out = Parsed {
-        text: text[..at].to_string(),
-        ..Parsed::default()
-    };
-    for part in text[at..].split(MISTRAL_MARK).skip(1) {
-        let part = part.trim().trim_end_matches("</s>").trim();
-        if part.starts_with('[') {
-            match leading_json(part) {
-                Some((Value::Array(items), _)) => {
-                    out.calls.extend(items.iter().map(|item| {
-                        json_call(item).unwrap_or_else(|| {
-                            Written::broken("the call has no tool name", &item.to_string())
-                        })
-                    }));
-                }
-                _ => out.calls.push(Written::broken(
-                    "the [TOOL_CALLS] list is not valid JSON",
-                    part,
-                )),
-            }
-            continue;
-        }
-        let args = part.find("[ARGS]");
-        let end = args.or_else(|| part.find('{')).unwrap_or(part.len());
-        let name = part[..end].split("[CALL_ID]").next().unwrap_or("").trim();
-        let raw = part[end..].trim_start_matches("[ARGS]");
-        out.calls.push(if name.is_empty() {
-            Written::broken("the [TOOL_CALLS] call has no tool name", part)
-        } else if raw.trim().is_empty() && args.is_some() {
-            Written {
-                arguments: Err("missing".into()),
-                ..Written::new(name, "")
-            }
-        } else {
-            Written::new(name, raw)
-        });
-    }
-    out
-}
-
-const GEMMA_MARKS: [(&str, &str); 2] = [
-    ("<|tool_call>", "<tool_call|>"),
-    ("<start_function_call>", "<end_function_call>"),
-];
-
-fn parse_gemma(text: &str) -> Parsed {
-    let mut out = Parsed::default();
-    let mut rest = text;
-    loop {
-        let next = GEMMA_MARKS
-            .iter()
-            .filter_map(|&(open, close)| Some((find_mark(rest, open)?, open, close)))
-            .min_by_key(|(at, _, _)| *at);
-        let Some((at, open, close)) = next else {
-            break;
-        };
-        out.text.push_str(&rest[..at]);
-        let inner = &rest[at + open.len()..];
-        let mut reader = GemmaArgs { text: inner, at: 0 };
-        let call = reader.call();
-        // A readable call says where it ends. Otherwise the closer does.
-        let end = match &call {
-            Ok(_) => reader.at,
-            Err(_) => inner.find(close).unwrap_or(inner.len()),
-        };
-        out.calls.push(match call {
-            Ok((name, arguments)) => Written {
-                name,
-                arguments: Ok(arguments.to_string()),
-                raw: inner[..end].trim().to_string(),
-            },
-            Err(why) => Written {
-                name: gemma_name(inner).unwrap_or_default().to_string(),
-                arguments: Err(why),
-                raw: inner[..end].trim().to_string(),
-            },
-        });
-        rest = inner[end..].trim_start();
-        rest = rest.strip_prefix(close).unwrap_or(rest);
-    }
-    out.text.push_str(rest);
-    out
-}
-
-fn gemma_name(text: &str) -> Option<&str> {
-    let text = text.trim_start();
-    let text = text.strip_prefix("call:").unwrap_or(text);
-    let name = text[..text.find('{')?].trim();
-    (!name.is_empty()).then_some(name)
-}
-
-/// Reads `call:NAME{key:value,…}`. Text sits between `<|"|>` (Gemma 4),
-/// `<escape>` (FunctionGemma) or plain quotes.
-struct GemmaArgs<'a> {
-    text: &'a str,
-    at: usize,
-}
-
-impl<'a> GemmaArgs<'a> {
-    fn call(&mut self) -> Result<(String, Value), String> {
-        let name = gemma_name(self.text).ok_or("the call has no tool name or arguments")?;
-        self.at = self.text.find('{').unwrap_or(0);
-        Ok((name.to_string(), self.value(0)?))
-    }
-
-    fn rest(&self) -> &'a str {
-        &self.text[self.at..]
-    }
-
-    fn skip_space(&mut self) {
-        self.at = self.text.len() - self.rest().trim_start().len();
-    }
-
-    /// Steps over `token` when it comes next.
-    fn eat(&mut self, token: &str) -> bool {
-        self.skip_space();
-        let found = self.rest().starts_with(token);
-        if found {
-            self.at += token.len();
-        }
-        found
-    }
-
-    fn value(&mut self, depth: usize) -> Result<Value, String> {
-        if depth > MAX_DEPTH {
-            return Err("nested too deep".into());
-        }
-        if self.eat("{") {
-            let mut fields = serde_json::Map::new();
-            while !self.eat("}") {
-                let key = self.key()?;
-                fields.insert(key, self.value(depth + 1)?);
-                if !self.eat(",") && !self.rest().starts_with('}') {
-                    return Err(self.stuck("a comma or }"));
-                }
-            }
-            return Ok(Value::Object(fields));
-        }
-        if self.eat("[") {
-            let mut items = Vec::new();
-            while !self.eat("]") {
-                items.push(self.value(depth + 1)?);
-                if !self.eat(",") && !self.rest().starts_with(']') {
-                    return Err(self.stuck("a comma or ]"));
-                }
-            }
-            return Ok(Value::Array(items));
-        }
-        if let Some(text) = self.quoted()? {
-            return Ok(Value::String(text));
-        }
-        let end = self.rest().find([',', '}', ']']);
-        let end = end.ok_or_else(|| self.stuck("the end of a value"))?;
-        let bare = self.rest()[..end].trim();
-        self.at += end;
-        Ok(serde_json::from_str(bare).unwrap_or_else(|_| json!(bare)))
-    }
-
-    fn key(&mut self) -> Result<String, String> {
-        let key = match self.quoted()? {
-            Some(key) => key,
-            None => {
-                let end = self.rest().find([':', ',', '{', '}']);
-                let end = end.unwrap_or(self.rest().len());
-                let key = self.rest()[..end].trim().to_string();
-                self.at += end;
-                key
-            }
-        };
-        if key.is_empty() || !self.eat(":") {
-            return Err(self.stuck("a key and a colon"));
-        }
-        Ok(key)
-    }
-
-    fn quoted(&mut self) -> Result<Option<String>, String> {
-        for mark in ["<|\"|>", "<escape>"] {
-            if self.eat(mark) {
-                let end = self.rest().find(mark);
-                let end = end.ok_or_else(|| self.stuck("the end of a text value"))?;
-                let text = self.rest()[..end].to_string();
-                self.at += end + mark.len();
-                return Ok(Some(text));
-            }
-        }
-        if !self.rest().starts_with('"') {
-            return Ok(None);
-        }
-        match leading_json(self.rest()) {
-            Some((Value::String(text), end)) => {
-                self.at += end;
-                Ok(Some(text))
-            }
-            _ => Err(self.stuck("the end of a text value")),
-        }
-    }
-
-    fn stuck(&self, wanted: &str) -> String {
-        format!(
-            "cut off or misplaced: {wanted} was expected at character {}",
-            self.at
-        )
-    }
 }
 
 /// Muse Glimmer: `<|start|>assistant to=WHO<|message|>…<|eom|>`. `self` is
@@ -845,13 +543,11 @@ fn parse_muse(text: &str) -> Option<Parsed> {
             }
         }
         rest = &after[end..];
+        for stop in ["<|eom|>", "<|eot|>"] {
+            rest = rest.strip_prefix(stop).unwrap_or(rest);
+        }
     }
-    if let Some(name) = super::local_harmony::recipient(rest) {
-        out.calls.push(Written {
-            arguments: Err("missing: the call is cut off".into()),
-            ..Written::new(name, "")
-        });
-    }
+    super::local_harmony::after_frames(rest, &mut out);
     Some(out)
 }
 
@@ -1187,6 +883,11 @@ mod tests {
             ("</think>Done.", "", "Done."),
             ("<think>never closed", "never closed", ""),
             ("Close it with `</think>`.", "", "Close it with `</think>`."),
+            (
+                "The user said \"hi\"</think>Done.",
+                "The user said \"hi\"",
+                "Done.",
+            ),
         ] {
             assert_eq!(
                 split_reply(text),
@@ -1207,6 +908,14 @@ mod tests {
             (
                 Family::Gemma4,
                 format!("It writes `<|tool_call>{gemma}` to read a file."),
+            ),
+            (
+                Family::Qwen,
+                format!("It writes `{}` to read a file.", reads("a.rs")),
+            ),
+            (
+                Family::Qwen,
+                "It writes `<function=read_file><parameter=path>a.rs</parameter></function>`.".into(),
             ),
             (
                 Family::Mistral,
@@ -1272,7 +981,7 @@ mod tests {
             ] {
                 let text = format!("{before}{call}{after}");
                 let (settled, turn) = settle(family, &text);
-                if family == Family::Llama && !after.is_empty() {
+                if family == Family::Llama && before == "<think>Look first." {
                     // Nothing marks this JSON as a call, and it stands among
                     // the words of a thought, so it is only thought about.
                     assert_eq!(settled, Settled::None, "{text}");
@@ -1284,6 +993,299 @@ mod tests {
                 assert_eq!(turn.reasoning, thought, "{text}");
                 assert_eq!(turn.text, "", "{text}");
             }
+        }
+    }
+
+    /// `<tool_call>` for `path`, as Qwen writes it.
+    fn reads(path: &str) -> String {
+        format!(r#"<tool_call>{{"name":"read_file","arguments":{{"path":"{path}"}}}}</tool_call>"#)
+    }
+
+    fn paths(turn: &TurnOutput) -> Vec<String> {
+        let path = |call: &FunctionCall| {
+            let arguments: Value = serde_json::from_str(&call.arguments).unwrap();
+            arguments["path"].as_str().unwrap().to_string()
+        };
+        turn.calls.iter().map(path).collect()
+    }
+
+    #[test]
+    fn a_call_that_was_only_thought_about_does_not_run() {
+        let (a, b, c) = (reads("a"), reads("b"), reads("c"));
+        for (text, run, words) in [
+            (format!("<think>Not {a}, use `B`</think>{b}"), vec!["b"], ""),
+            (
+                format!("<think>Not {a}: \"no\"</think>Done."),
+                vec![],
+                "Done.",
+            ),
+            (
+                format!("<think>Not {a}.</think>{}", reads("<think>b")),
+                vec!["<think>b"],
+                "",
+            ),
+            (
+                format!("{a}<think>maybe {c} no</think>{b}"),
+                vec!["a", "b"],
+                "",
+            ),
+            (format!("{a}<think>hidden</think>Done."), vec!["a"], "Done."),
+            (
+                format!("<think>I could write <tool_call>{{\"name\": hm</think>{b}"),
+                vec!["b"],
+                "",
+            ),
+            (format!("<think>```\nfoo</think>{b}"), vec!["b"], ""),
+            (
+                format!("<think>it `s</think>{}", reads("`b`")),
+                vec!["`b`"],
+                "",
+            ),
+        ] {
+            let (_, turn) = settle(Family::Qwen, &text);
+            assert_eq!(paths(&turn), run, "{text}");
+            assert_eq!(turn.text, words, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_call_does_not_stand_in_for_one_that_cannot_run() {
+        let no = r#"[TOOL_CALLS]read_file[ARGS]{"path":"no"}"#;
+        for (call, why) in [
+            (
+                r#"[TOOL_CALLS]read_file[ARGS]{"path": "a"#,
+                "the arguments of read_file are not valid JSON (EOF while parsing a string at line 1 column 11)",
+            ),
+            (
+                "[TOOL_CALLS]open_door[ARGS]{}",
+                "there is no tool named open_door",
+            ),
+        ] {
+            let text = format!("[THINK]Not {no}, too risky.[/THINK]{call}");
+            let (settled, turn) = settle(Family::Mistral, &text);
+            assert_eq!(settled, Settled::Malformed(why.into()), "{text}");
+            assert_eq!(turn.calls, []);
+            // The same with the thinking already split out by the server.
+            let mut turn = TurnOutput {
+                text: call.into(),
+                reasoning: format!("Not {no}, too risky."),
+                ..TurnOutput::default()
+            };
+            let settled = settle_turn(&mut turn, &tools(), Reader::default());
+            assert_eq!(settled, Settled::Malformed(why.into()), "{call}");
+        }
+    }
+
+    #[test]
+    fn a_format_named_in_the_thinking_does_not_swallow_the_call() {
+        let call = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>";
+        for thought in [
+            "Format is <function=write_file> then <parameter=path> for the path.",
+            "<tool_call>\n<function=write_file>\n<parameter=path>\nb",
+            "<tool_call>\n<function=write_file>\n<parameter=path>\nb\n</parameter>\nWait.",
+        ] {
+            for call in [call, &reads("a")] {
+                let text = format!("<think>\n{thought}\n</think>\n\n{call}");
+                let (settled, turn) = settle(Family::Qwen, &text);
+                assert_eq!(settled, Settled::Recovered(1), "{text}");
+                assert_eq!(turn.calls[0].name, "read_file", "{text}");
+                assert_eq!(paths(&turn), ["a"], "{text}");
+                assert_eq!(turn.reasoning, thought, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_code_block_in_the_thinking_ends_with_it() {
+        let fenced = r#"<|tool_call>call:read_file{path:<|"|>a\n```\nb\n```\n<|"|>}<tool_call|>"#
+            .replace("\\n", "\n");
+        for thought in ["1. ```bash\n   ls\n   ```\n2. Go.", "Draft:\n```bash\nls"] {
+            let text = format!("<|channel>thought\n{thought}\n<channel|>{fenced}");
+            let (_, turn) = settle(Family::Gemma4, &text);
+            assert_eq!(paths(&turn), ["a\n```\nb\n```\n"], "{text}");
+        }
+        let text = format!(
+            "<think>\nDraft:\n```bash\nls\n</think>\nExample:\n```\n{}\n```",
+            reads("a")
+        );
+        let (settled, turn) = settle(Family::Qwen, &text);
+        assert_eq!(settled, Settled::None);
+        assert_eq!(turn.text, format!("Example:\n```\n{}\n```", reads("a")));
+    }
+
+    #[test]
+    fn an_example_in_any_code_block_is_not_run() {
+        let call = reads("a");
+        for text in [
+            format!("- ```xml\n  {call}\n  ```"),
+            format!("> ```\n> {call}\n> ```"),
+            format!("~~~\n{call}\n~~~"),
+            format!("````markdown\n```xml\n{call}\n```\n{call}\n````"),
+            format!("Example: ```xml\n{call}\n```\nThat is all."),
+            format!("<think>Show it.</think>```\nIt ends with </think>\n{call}\n```"),
+        ] {
+            let (settled, turn) = settle(Family::Qwen, &text);
+            assert_eq!(settled, Settled::None, "{text}");
+            assert_eq!(turn.calls, [], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_call_after_a_code_block_runs_and_one_inside_does_not() {
+        let (a, b) = (reads("a"), reads("b"));
+        for shown in [
+            format!("```markdown\n# T\n```bash\nls\n```\n{b}\n```\nSaving it."),
+            "```bash\nls\n``` Now I read.".into(),
+            "```bash\nls\n```: that lists.".into(),
+            "``` bash\nls\n```\n```py\nx\n```".into(),
+        ] {
+            let (settled, turn) = settle(Family::Qwen, &format!("{shown}\n{a}"));
+            assert_eq!(settled, Settled::Recovered(1), "{shown}");
+            assert_eq!(paths(&turn), ["a"], "{shown}");
+            assert_eq!(turn.text, shown);
+        }
+    }
+
+    #[test]
+    fn a_call_in_another_familys_shape_is_read_or_reported() {
+        let json = r#"{"name":"read_file","arguments":{"path":"a"}}"#;
+        for (family, text) in [
+            (Family::Mistral, format!("[TOOL_CALLS]{json}")),
+            (Family::Gemma4, format!("<|tool_call>{json}<tool_call|>")),
+            (Family::Qwen, format!("<tool_call>{json}}}\n</tool_call>")),
+        ] {
+            let (settled, turn) = settle(family, &text);
+            assert_eq!(settled, Settled::Recovered(1), "{text}");
+            assert_eq!(paths(&turn), ["a"], "{text}");
+            assert_eq!(turn.text, "", "{text}");
+        }
+        let two = format!("[TOOL_CALLS]{json}\n{json}");
+        assert_eq!(settle(Family::Mistral, &two).0, Settled::Recovered(2));
+        for (family, text) in [
+            (Family::Mistral, "[TOOL_CALLS]read_file(path=\"a\")"),
+            (
+                Family::Mistral,
+                "[TOOL_CALLS]read_file\n```json\n{\"path\":\"a\"}\n```",
+            ),
+            (
+                Family::Gemma4,
+                "<|tool_call>read_file(path=\"a\")<tool_call|>",
+            ),
+        ] {
+            let (settled, _) = settle(family, text);
+            assert!(matches!(settled, Settled::Malformed(_)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_call_after_thinking_that_never_closed_runs() {
+        let text = format!(
+            "Reading it.\n<think>hm, not {}. So:\n{}",
+            reads("b"),
+            reads("a")
+        );
+        let (settled, turn) = settle(Family::Qwen, &text);
+        assert_eq!(settled, Settled::Recovered(1));
+        assert_eq!(paths(&turn), ["a"]);
+        assert_eq!(turn.text, "Reading it.");
+        assert_eq!(turn.reasoning, format!("hm, not {}. So:", reads("b")));
+    }
+
+    #[test]
+    fn a_lone_thinking_tag_in_an_argument_does_not_lose_the_call() {
+        let kept = r#"{"path":"x</think>y"}"#;
+        for (family, text) in [
+            (Family::Qwen, reads("x</think>y")),
+            (
+                Family::Gemma4,
+                r#"<|tool_call>call:read_file{path:<|"|>x</think>y<|"|>}<tool_call|>"#.into(),
+            ),
+            (
+                Family::Mistral,
+                r#"[TOOL_CALLS]read_file[ARGS]{"path":"x</think>y"}"#.into(),
+            ),
+            (
+                Family::Llama,
+                r#"{"name":"read_file","parameters":{"path":"x</think>y"}}"#.into(),
+            ),
+        ] {
+            let (settled, turn) = settle(family, &text);
+            assert_eq!(settled, Settled::Recovered(1), "{text}");
+            assert_eq!(turn.calls[0].arguments, kept, "{text}");
+            assert_eq!(turn.reasoning, "", "{text}");
+        }
+        let reply = r#"{"reply":"Close it with </think> then talk."}"#;
+        assert_eq!(split_json_reply(reply), (String::new(), reply.into()));
+    }
+
+    #[test]
+    fn mistral_calls_end_where_their_json_does() {
+        let call = r#"[TOOL_CALLS]read_file[ARGS]{"path":"a"}"#;
+        let example = format!("\n```\n{call}\n```");
+        let (_, turn) = settle(Family::Mistral, &format!("{call}{example}"));
+        assert_eq!(paths(&turn), ["a"]);
+        assert_eq!(turn.text, example.trim());
+        let inside = r#"[TOOL_CALLS]read_file[ARGS]{"path":"[TOOL_CALLS]read_file{}"}"#;
+        let (_, turn) = settle(Family::Mistral, inside);
+        assert_eq!(paths(&turn), ["[TOOL_CALLS]read_file{}"]);
+        let (_, turn) = settle(Family::Mistral, &format!("{call}{call}"));
+        assert_eq!(paths(&turn), ["a", "a"]);
+    }
+
+    #[test]
+    fn words_about_a_marker_stay_with_and_without_tools() {
+        for (family, text) in [
+            (
+                Family::Mistral,
+                "The [TOOL_CALLS] token starts a list. More words.",
+            ),
+            (Family::Gemma4, "The <|tool_call> token opens a call. {x}"),
+            (Family::Qwen, "The <tool_call> tag wraps a call."),
+            (Family::Qwen, "Inside <tool_call> read_file goes as JSON."),
+        ] {
+            for tools in [tools(), vec![]] {
+                let mut turn = TurnOutput {
+                    text: text.into(),
+                    ..TurnOutput::default()
+                };
+                let reader = Reader {
+                    family: Some(family),
+                    json_only: false,
+                };
+                assert_eq!(settle_turn(&mut turn, &tools, reader), Settled::None);
+                assert_eq!(turn.text, text);
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_inside_an_argument_is_not_the_replys_frame() {
+        let path = "<|channel|>analysis<|message|>x<|end|>";
+        let mut turn = TurnOutput {
+            text: reads(path),
+            ..TurnOutput::default()
+        };
+        let settled = settle_turn(&mut turn, &tools(), Reader::default());
+        assert_eq!(settled, Settled::Recovered(1));
+        assert_eq!(paths(&turn), [path]);
+    }
+
+    #[test]
+    fn words_after_the_last_frame_are_kept() {
+        for (family, text) in [
+            (
+                Family::Harmony,
+                "<|channel|>analysis<|message|>x<|end|>Done, to=5.",
+            ),
+            (
+                Family::Muse,
+                "<|start|>assistant to=self<|message|>x<|eom|>Done, to=5.",
+            ),
+        ] {
+            let (settled, turn) = settle(family, text);
+            assert_eq!(settled, Settled::None, "{text}");
+            assert_eq!(turn.reasoning, "x", "{text}");
+            assert_eq!(turn.text, "Done, to=5.", "{text}");
         }
     }
 

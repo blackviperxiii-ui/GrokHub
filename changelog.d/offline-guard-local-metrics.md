@@ -1,1 +1,0 @@
-- CI: the Offline only guard lists the live local model speed readout, which only reads the loopback engine.
