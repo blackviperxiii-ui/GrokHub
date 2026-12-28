@@ -111,10 +111,14 @@ fn guard_need(g: &LocalModel, room: Option<&Room>) -> Mem {
     }
 }
 
+/// Checks a picture: models folder, picture, guard model, stop signal.
+/// Returns whether the picture is banned.
+pub type Judge<'a> = dyn Fn(&Path, &Path, &LocalModel, &dyn Fn() -> bool) -> Result<bool, String> + 'a;
+
 /// Engines used by one run; tests replace the hardware and the guard.
 pub struct Engines<'a> {
     pub room: &'a dyn Fn() -> Option<Room>,
-    pub judge: &'a dyn Fn(&Path, &Path, &LocalModel, &dyn Fn() -> bool) -> Result<bool, String>,
+    pub judge: &'a Judge<'a>,
 }
 
 fn real_judge(

@@ -78,7 +78,6 @@ fn gemma_12b(tokenizer: Option<String>) -> GgufMeta {
         key_length_swa: 0,
         value_length_swa: 0,
         full_attention_interval: 0,
-        ..GgufMeta::default()
     }
 }
 
@@ -104,7 +103,6 @@ fn gemma_e2b() -> GgufMeta {
         key_length_swa: 0,
         value_length_swa: 0,
         full_attention_interval: 0,
-        ..GgufMeta::default()
     }
 }
 
