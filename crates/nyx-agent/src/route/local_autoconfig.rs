@@ -1142,10 +1142,11 @@ fn offload(
     (u32::try_from(n).unwrap_or(0), None, None)
 }
 
-/// Load-log lines that mean the launch ran out of memory.
+/// Load-log lines that mean the launch ran out of memory. A refused memory
+/// lock says so too, but the engine carries on without it.
 pub fn oom_in_log(log: &str) -> bool {
     let l = log.to_ascii_lowercase();
-    [
+    let keys = [
         "out of memory",
         "failed to allocate",
         "unable to allocate",
@@ -1156,9 +1157,19 @@ pub fn oom_in_log(log: &str) -> bool {
         "bad_alloc",
         "bad allocation",
         "insufficient memory",
-    ]
-    .iter()
-    .any(|k| l.contains(k))
+        "outofmemory",
+        "out_of_memory",
+        "out_of_device_memory",
+        "out_of_host_memory",
+        "cudaerrormemoryallocation",
+        "hiperrormemoryallocation",
+        "cannot allocate memory",
+        "not enough memory",
+        "insufficientmemory",
+    ];
+    l.lines()
+        .filter(|line| !line.contains("failed to mlock") && !line.contains("failed to virtuallock"))
+        .any(|line| keys.iter().any(|k| line.contains(k)))
 }
 
 /// Out-of-memory retries before dropping to a smaller model.

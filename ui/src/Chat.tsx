@@ -180,6 +180,7 @@ import { splitSources } from "./replySources";
 import { SourceChips } from "./SourceChips";
 import { HelperStrip } from "./HelperStrip";
 import { RunPhaseBar } from "./features/run-phase/RunPhaseBar";
+import { LocalMetricsStrip } from "./features/local-metrics/LocalMetrics";
 import { publishRunEvent } from "./features/run-phase/runBus";
 import { ShellUpdateStrip } from "./features/shell-update/ShellUpdateStrip";
 import { useShellUpdate } from "./features/shell-update/useShellUpdate";
@@ -1854,7 +1855,8 @@ function ChatInner({
   const [runSeq, setRunSeq] = useState(0);
   const project = useChatProject(conversationId, busy, !remote && !embedded);
   const bound = project.project;
-  const actionsIn = !remote && !embedded && bound?.isRepo && !bound.missing ? conversationId : undefined;
+  const actionsIn = !remote && !embedded && bound && !bound.missing ? conversationId : undefined;
+  const actionsIsRepo = Boolean(bound?.isRepo);
   const wasBusy = useRef(false);
   const reviewTurn = useRef(false);
   useEffect(() => {
@@ -2031,7 +2033,8 @@ function ChatInner({
   const [noteFor, setNoteFor] = useState<number | null>(null);
   const [noteSaved, setNoteSaved] = useNoteStatus();
   const row = useChipRow({
-    surface: embedded ? "code" : "composer",
+    // "code" is the project-chat chip surface (used both for attached projects and legacy embedded mode).
+    surface: embedded || hasProject ? "code" : "composer",
     // The computer refuses a browser chips for a chat it has not sent in, so
     // the web app's new chat asks for the new-chat row.
     conversationId: remote && !items.some((it) => it.kind === "user") ? undefined : conversationId,
@@ -3933,7 +3936,8 @@ function ChatInner({
   /** Runs a slash line and applies what it did. `box` is what the box held
    * when the line was sent, and `files` what was attached to it. */
   async function slash(line: string, box = line, files: typeof attach.files = []) {
-    const action = actionsIn ? chatActionOf(line) : null;
+    const rawAction = actionsIn ? chatActionOf(line) : null;
+    const action = rawAction && (actionsIsRepo || rawAction !== "ship") ? rawAction : null;
     if (action && actionsIn) {
       setDraft((now) => (now.trim() === box.trim() ? "" : now));
       runChatAction(action, actionsIn);
@@ -4614,7 +4618,14 @@ function ChatInner({
           }}
         />
       )}
-      {actionsIn && <ChatActionBar conversationId={actionsIn} busy={busy} onRun={(action) => runChatAction(action, actionsIn)} />}
+      {actionsIn && (
+        <ChatActionBar
+          conversationId={actionsIn}
+          busy={busy}
+          isRepo={actionsIsRepo}
+          onRun={(action) => runChatAction(action, actionsIn)}
+        />
+      )}
       <QuickChips
         chips={stripChips}
         busy={busy || shot.busy}
@@ -4900,6 +4911,7 @@ function ChatInner({
         />
       )}
       {!remote && <RunPhaseBar conversationId={conversationId} runSeq={runSeq} />}
+      {!remote && <LocalMetricsStrip conversationId={conversationId} busy={busy} />}
       {!remote && <HelperStrip conversationId={conversationId} />}
       {replyTo && (
         <div className="reply-banner" role="region" aria-label="Replying to message">

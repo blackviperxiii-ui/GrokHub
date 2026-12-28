@@ -1,0 +1,1 @@
+- Local AI: when a model runs out of memory, one click loads its next smaller quant or tries smaller models in turn until one fits.
