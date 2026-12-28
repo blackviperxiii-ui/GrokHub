@@ -88,17 +88,19 @@ export function Personality({
       <div className="settings-cards">
         <section className="card persona-overview" aria-label={COMPANION_NAME}>
           {tiles.nyx && <NyxCard className="persona-thumb" url={tiles.nyx.url} path={tiles.nyx.path} />}
-          <h3>{COMPANION_NAME}</h3>
-          <p className="note">{PERSONALITY_NOTE}</p>
-          {nyx && <p className="card-detail-line plain">{nyx.description}</p>}
-          <div className="card-buttons">
-            {onOpenSoul && <button type="button" className="quiet personality-link" onClick={onOpenSoul}>How Nyx responds</button>}
-            {onOpenGrowth && <button type="button" className="quiet personality-link" onClick={onOpenGrowth}>What Nyx Learned &amp; Growth</button>}
-            {getToKnowYou && (
-              <button type="button" className="quiet personality-link" onClick={() => window.dispatchEvent(new Event(OPEN_EVENT))}>
-                {RUN_GET_TO_KNOW}
-              </button>
-            )}
+          <div className="persona-about">
+            <h3>{COMPANION_NAME}</h3>
+            <p className="note">{PERSONALITY_NOTE}</p>
+            {nyx && <p className="card-detail-line plain">{nyx.description}</p>}
+            <div className="card-buttons">
+              {onOpenSoul && <button type="button" className="quiet personality-link" onClick={onOpenSoul}>How Nyx responds</button>}
+              {onOpenGrowth && <button type="button" className="quiet personality-link" onClick={onOpenGrowth}>What Nyx Learned &amp; Growth</button>}
+              {getToKnowYou && (
+                <button type="button" className="quiet personality-link" onClick={() => window.dispatchEvent(new Event(OPEN_EVENT))}>
+                  {RUN_GET_TO_KNOW}
+                </button>
+              )}
+            </div>
           </div>
         </section>
 

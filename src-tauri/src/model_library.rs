@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use nyx_agent::route::local_sidecar;
 #[cfg(test)]
@@ -24,6 +26,9 @@ use tauri::{AppHandle, Emitter};
 use crate::local_engine::{self, Busy, HfFetch, DRAFTER_BUSY};
 
 pub const LIBRARY_EVENT: &str = "model-library";
+/// Progress of a download from the Hugging Face browse, as one line.
+pub const HF_DOWNLOAD_EVENT: &str = "hf-download";
+static HF_BUSY: AtomicBool = AtomicBool::new(false);
 const MIB: u64 = 1_024 * 1_024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -217,6 +222,7 @@ struct Run {
     done: u64,
     total: Option<u64>,
     verifying: bool,
+    part: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -429,11 +435,12 @@ fn status_of(s: &State) -> LibraryStatus {
         job: s.run.as_ref().map(|r| LibraryJob {
             id: r.model.id.into(),
             line: if r.verifying {
-                format!("Checking {}…", r.model.name)
+                format!("Checking {}{}…", r.model.name, md::part_label(r.part))
             } else {
                 format!(
-                    "Downloading {}: {}",
+                    "Downloading {}{}: {}",
                     r.model.name,
+                    md::part_label(r.part),
                     md::progress_line(r.done, r.total)
                 )
             },
@@ -906,6 +913,7 @@ fn fetch_one_inner(
             done: md::partial_bytes(&dir, m).unwrap_or(0),
             total: Some(ls::total_download_mb(m) * MIB),
             verifying: false,
+            part: None,
         });
     }
     emit(app);
@@ -918,8 +926,10 @@ fn fetch_one_inner(
                         if total.is_some() {
                             r.total = total;
                         }
+                        r.verifying = false;
                     }
                     Progress::Verifying => r.verifying = true,
+                    Progress::Part { index, count } => r.part = Some((index, count)),
                 }
             }
         }
@@ -1084,7 +1094,6 @@ pub struct HfFileRow {
 }
 
 const HF_JSON_CAP: u64 = 16 * 1024 * 1024;
-const HF_UNKNOWN_SIZE_CAP: u64 = 64 * 1024 * 1024 * 1024;
 
 fn hf_get_json(url: &str) -> Result<String, String> {
     use std::io::Read;
@@ -1173,81 +1182,60 @@ pub fn hf_files(config_dir: &Path, repo: &str) -> Result<Vec<HfFileRow>, String>
         .collect())
 }
 
-/// Download one GGUF (first path of a group) into the models folder and add it
-/// to the Auto pool (`ownFiles`). No runtime model picker.
-pub fn download_hf(config_dir: &Path, repo: &str, path: &str) -> Result<String, String> {
-    let dest_dir = crate::local_ai::models_dir().unwrap_or_else(|| config_dir.join("models"));
-    download_hf_into(config_dir, &dest_dir, repo, path, &HfFetch)
-}
-
-fn safe_hf_file_name(path: &str) -> Result<&str, String> {
-    if path.contains("..") || path.contains('\\') || path.contains(':') || path.contains('\0') {
-        return Err("That file path isn't allowed.".into());
-    }
-    let name = path.rsplit('/').next().unwrap_or(path);
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains(':')
-        || name.contains('\0')
-    {
-        return Err("That file path isn't allowed.".into());
-    }
-    Ok(name)
-}
-
-/// The models folder already holds `name` from this repo: a file of the same
-/// name that matches the publisher's checksum, or the one saved under this
-/// repo's name after a clash. `None` when nothing of this repo's is there,
-/// with the place to save it (beside a same-named file from another repo,
-/// under this repo's name).
-fn hf_dest(
-    dest_dir: &Path,
+/// Download a GGUF, with every part of its split series, into the models
+/// folder and add it to the Auto pool (`ownFiles`). No runtime model picker.
+pub fn download_hf(
+    app: &AppHandle,
+    config_dir: &Path,
     repo: &str,
     path: &str,
-    fetch: &dyn md::Fetch,
-) -> Result<(PathBuf, bool), String> {
-    let name = safe_hf_file_name(path)?;
-    let plain = dest_dir.join(name);
-    if !plain.exists() {
-        return Ok((plain, false));
-    }
-    let same = fetch
-        .sha256(repo, path)
-        .is_ok_and(|want| md::sha256_file(&plain).is_ok_and(|got| got.eq_ignore_ascii_case(&want)));
-    if same {
-        return Ok((plain, true));
-    }
-    let tag: String = repo
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let named = dest_dir.join(format!("{tag}_{name}"));
-    let there = named.exists();
-    Ok((named, there))
+) -> Result<String, String> {
+    let Some(_busy) = Busy::claim(&HF_BUSY) else {
+        return Err("Another Hugging Face download is still running.".into());
+    };
+    let dest_dir = crate::local_ai::models_dir().unwrap_or_else(|| config_dir.join("models"));
+    let name = md::hf_file_name(path.trim())?.to_string();
+    let mut line = HfLine::new(name);
+    let mut sent: Option<Instant> = None;
+    download_hf_with(config_dir, &dest_dir, repo, path, &HfFetch, &mut |p| {
+        let urgent = !matches!(p, Progress::Bytes { .. });
+        let text = line.update(p);
+        if urgent || sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+            sent = (!urgent).then(Instant::now);
+            let _ = app.emit(HF_DOWNLOAD_EVENT, text);
+        }
+    })
 }
 
-struct PartCleanup<'a> {
-    path: &'a Path,
-    keep: bool,
+/// The progress line of a Hugging Face download.
+struct HfLine {
+    name: String,
+    part: Option<(usize, usize)>,
 }
 
-impl Drop for PartCleanup<'_> {
-    fn drop(&mut self) {
-        if !self.keep {
-            let _ = std::fs::remove_file(self.path);
+impl HfLine {
+    fn new(name: String) -> Self {
+        Self { name, part: None }
+    }
+
+    fn update(&mut self, p: Progress) -> String {
+        if let Progress::Part { index, count } = p {
+            self.part = Some((index, count));
+        }
+        let part = md::part_label(self.part);
+        match p {
+            Progress::Bytes { done, total } => format!(
+                "Downloading {}{part}: {}",
+                self.name,
+                md::progress_line(done, total)
+            ),
+            Progress::Verifying => format!("Checking {}{part}…", self.name),
+            Progress::Part { .. } => format!("Downloading {}{part}…", self.name),
         }
     }
 }
 
+#[cfg(test)]
 fn download_hf_into(
     config_dir: &Path,
     dest_dir: &Path,
@@ -1255,87 +1243,24 @@ fn download_hf_into(
     path: &str,
     fetch: &dyn md::Fetch,
 ) -> Result<String, String> {
-    use std::io::{Read, Write};
-    let repo = repo.trim().trim_matches('/');
-    let path = path.trim().trim_start_matches('/');
-    if !repo.contains('/') || path.is_empty() || !path.to_ascii_lowercase().ends_with(".gguf") {
-        return Err("Pick a .gguf file in a Hugging Face repo.".into());
-    }
-    let name = safe_hf_file_name(path)?;
-    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
-    let (dest, here) = hf_dest(dest_dir, repo, path, fetch)?;
-    let dest_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(name)
-        .to_string();
-    if here {
-        if let Err(why) = nyx_core::gguf_scan::scan_file(&dest) {
-            let _ = nyx_core::gguf_scan::quarantine_named(&dest, dest_dir, &dest_name);
-            return Err(why);
-        }
-        register_own_file(config_dir, &dest)?;
+    download_hf_with(config_dir, dest_dir, repo, path, fetch, &mut |_| {})
+}
+
+fn download_hf_with(
+    config_dir: &Path,
+    dest_dir: &Path,
+    repo: &str,
+    path: &str,
+    fetch: &dyn md::Fetch,
+    on: &mut dyn FnMut(Progress),
+) -> Result<String, String> {
+    let got = md::download_hf(dest_dir, repo, path, fetch, on)?;
+    let series = nyx_core::hf_gguf::split_series(path.trim().trim_start_matches('/'))?;
+    let name = md::hf_file_name(&series[0])?;
+    register_own_file(config_dir, &got.entry)?;
+    if got.already {
         return Ok(format!("{name} is already on this PC. Added to Auto."));
     }
-    let url = nyx_core::hf_gguf::file_url(repo, path);
-    if let Err(err) =
-        md::preflight_gguf_url(fetch, &url, name, nyx_core::gguf::GgufExpect::Llm, None)
-    {
-        return Err(match err {
-            Outcome::Unsafe { why, snippet } => match snippet {
-                Some(s) if !s.is_empty() => format!("{why} ({s})"),
-                _ => why,
-            },
-            Outcome::Failed { why, .. } => why,
-            _ => "This model file failed the safety check.".into(),
-        });
-    }
-    let (mut reader, _, total) = fetch.open(&url, 0)?;
-    let part = {
-        let mut s = dest.as_os_str().to_owned();
-        s.push(".part");
-        PathBuf::from(s)
-    };
-    let mut cleanup = PartCleanup {
-        path: &part,
-        keep: false,
-    };
-    let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; 256 * 1_024];
-    let mut done = 0u64;
-    let max_bytes = total.map_or(HF_UNKNOWN_SIZE_CAP, |t| t.saturating_mul(2));
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        done += n as u64;
-        if done > max_bytes {
-            return Err(if total.is_some() {
-                "Download grew past the size Hugging Face reported.".into()
-            } else {
-                "Download exceeded the maximum allowed size.".into()
-            });
-        }
-    }
-    out.flush().map_err(|e| e.to_string())?;
-    drop(out);
-    let want = fetch
-        .sha256(repo, path)
-        .map_err(|e| format!("Couldn't verify Hugging Face checksum: {e}"))?;
-    let got = md::sha256_file(&part).map_err(|e| e.to_string())?;
-    if !got.eq_ignore_ascii_case(&want) {
-        return Err("The downloaded file didn't match Hugging Face's checksum.".into());
-    }
-    if let Err(why) = nyx_core::gguf_scan::scan_file(&part) {
-        cleanup.keep = true;
-        let _ = nyx_core::gguf_scan::quarantine_named(&part, dest_dir, &dest_name);
-        return Err(why);
-    }
-    std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
-    cleanup.keep = true;
-    register_own_file(config_dir, &dest)?;
     // Auto may pick it up without a restart once assets refresh.
     local_sidecar::clear_paths_cache();
     Ok(format!("Downloaded {name} into Auto."))
@@ -1902,6 +1827,45 @@ mod tests {
                 .to_string()]
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn split_downloads_say_which_part_is_running() {
+        let mut line = HfLine::new("Big-00001-of-00003.gguf".into());
+        assert_eq!(
+            line.update(Progress::Part { index: 2, count: 3 }),
+            "Downloading Big-00001-of-00003.gguf (part 2/3)…"
+        );
+        assert_eq!(
+            line.update(Progress::Bytes {
+                done: MIB,
+                total: Some(2 * MIB)
+            }),
+            format!(
+                "Downloading Big-00001-of-00003.gguf (part 2/3): {}",
+                md::progress_line(MIB, Some(2 * MIB))
+            )
+        );
+        assert_eq!(
+            line.update(Progress::Verifying),
+            "Checking Big-00001-of-00003.gguf (part 2/3)…"
+        );
+        let m = ls::model_by_id(MID).unwrap();
+        let s = State {
+            run: Some(Run {
+                ctl: Arc::new(Control::default()),
+                model: m,
+                done: 0,
+                total: None,
+                verifying: true,
+                part: Some((1, 2)),
+            }),
+            ..State::default()
+        };
+        assert_eq!(
+            status_of(&s).job.unwrap().line,
+            format!("Checking {} (part 1/2)…", m.name)
+        );
     }
 
     #[test]

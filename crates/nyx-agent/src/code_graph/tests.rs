@@ -828,7 +828,6 @@ fn successful_edits_mark_dirty_and_sync_only_those_files() {
     let (ws, cfg, _g) = temp_pair("dirty-only");
     write_file(&ws, "a.rs", "pub fn alpha() {}\n");
     write_file(&ws, "b.rs", "pub fn other() {}\n");
-    write_file(&ws, "c.rs", "pub fn untouched() {}\n");
     super::sync::sync_workspace(&ws, &cfg).unwrap();
     let ctx = crate::tools::ToolCtx {
         workspace: &ws,
@@ -856,14 +855,24 @@ fn successful_edits_mark_dirty_and_sync_only_those_files() {
     assert!(!out.failed, "{}", out.text);
     assert!(super::sync::is_dirty(&ws, Path::new("a.rs")));
 
-    // The workspace watch marks an edit made outside the app dirty too.
-    write_file(&ws, "b.rs", "pub fn external_change() {}\n");
+    // A stale row for b.rs: a sync that looked at b.rs would index it again.
+    let b_hash = || -> String {
+        open_db(&ws, &cfg)
+            .query_row("SELECT hash FROM files WHERE path = 'b.rs'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    open_db(&ws, &cfg)
+        .execute(
+            "UPDATE files SET hash = 'stale', mtime_ns = 0 WHERE path = 'b.rs'",
+            [],
+        )
+        .unwrap();
     let (_, stats) = super::sync::sync_workspace(&ws, &cfg).unwrap();
-    assert_eq!(stats.changed, 2);
-    assert_eq!(
-        symbol_names(&open_db(&ws, &cfg)),
-        vec!["bravo", "external_change", "untouched"]
-    );
+    assert_eq!(stats.changed, 1);
+    assert_eq!(b_hash(), "stale");
+    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["bravo", "other"]);
     assert!(!super::sync::is_dirty(&ws, Path::new("a.rs")));
 
     let out = crate::tools::dispatch(
@@ -876,13 +885,13 @@ fn successful_edits_mark_dirty_and_sync_only_those_files() {
     std::fs::remove_file(ws.join("a.rs")).unwrap();
     let (_, stats) = super::sync::sync_workspace(&ws, &cfg).unwrap();
     assert_eq!(stats.removed, 1);
-    assert_eq!(
-        symbol_names(&open_db(&ws, &cfg)),
-        vec!["external_change", "untouched"]
-    );
+    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["other"]);
 
+    // With nothing marked, the next sync looks at every file.
     let (_, stats) = super::sync::sync_workspace(&ws, &cfg).unwrap();
-    assert_eq!(stats.changed, 0, "nothing is left to pick up");
+    assert_eq!(stats.changed, 1);
+    assert_ne!(b_hash(), "stale");
+    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["other"]);
 
     let out = crate::tools::dispatch(
         &ctx,
@@ -892,9 +901,22 @@ fn successful_edits_mark_dirty_and_sync_only_those_files() {
     assert!(!out.failed, "{}", out.text);
     let (_, stats) = super::sync::sync_workspace(&ws, &cfg).unwrap();
     assert_eq!(stats.indexed, 1);
+    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["created", "other"]);
+
+    // The workspace watch sees an edit made outside the agent, beside one of
+    // the agent's own.
+    let out = crate::tools::dispatch(
+        &ctx,
+        "write",
+        r#"{"path":"new.rs","content":"pub fn created_again() {}\n"}"#,
+    );
+    assert!(!out.failed, "{}", out.text);
+    write_file(&ws, "b.rs", "pub fn external_change() {}\n");
+    let (_, stats) = super::sync::sync_workspace(&ws, &cfg).unwrap();
+    assert_eq!(stats.changed, 2);
     assert_eq!(
         symbol_names(&open_db(&ws, &cfg)),
-        vec!["created", "external_change", "untouched"]
+        vec!["created_again", "external_change"]
     );
     let _ = std::fs::remove_dir_all(ws.parent().unwrap());
 }

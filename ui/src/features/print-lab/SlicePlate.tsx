@@ -1,0 +1,337 @@
+import { useEffect, useMemo, useRef, useState, type Dispatch } from "react";
+import type { Object3D } from "three";
+import { errorText } from "../../errorText";
+import { printLabPreview, type ModelFile } from "./api";
+import { asModelFormat, decodeBase64 } from "./decode";
+import { disposeMesh, hasOwnFilaments, isPainted, loadMesh } from "./loadMesh";
+import { arrange, beside, boundsWarning, checkBounds, footprint, layoutOf, overlaps, sizeOf, type Footprint } from "./plateLayout";
+import { PlateScene, type SceneItem } from "./PlateScene";
+import { MAX_PLATE_MODELS, moved, needsLayout, RESTING, scaled, turned, type PlateAction, type PlateItem, type PlateState } from "./plateState";
+import { NumberField } from "./PlateTools";
+import { PreviewBoundary } from "./PreviewBoundary";
+import type { PlacedModel } from "./sliceApi";
+import { filamentColor } from "./slotMapping";
+import { faceDirections, layOnFace, posedFaceNormal, type ModelPose } from "./ViewportScene";
+import { formatSize, type BuildVolume } from "./volume";
+import "./PlateTools.css";
+import "./SlicePlate.css";
+
+export type PlateReport =
+  | { kind: "as-saved" }
+  | { kind: "loading" }
+  | { kind: "blocked"; reason: string }
+  | { kind: "ready"; layout: PlacedModel[] };
+
+type Tool = "move" | "rotate" | "scale" | "face";
+const TOOLS: { id: Tool; label: string }[] = [
+  { id: "move", label: "Move" },
+  { id: "rotate", label: "Rotate" },
+  { id: "scale", label: "Scale" },
+  { id: "face", label: "Lay on face" },
+];
+const AXES = ["X", "Y", "Z"] as const;
+const ROTATIONS = ["rx", "ry", "rz"] as const;
+
+type Mesh = { kind: "ready"; object: Object3D; ownFilaments: boolean; painted: boolean } | { kind: "failed"; text: string };
+
+/** Each model file on the plate, read once however many copies stand there. */
+function useMeshes(names: string[]): ReadonlyMap<string, Mesh> {
+  const [meshes, setMeshes] = useState<ReadonlyMap<string, Mesh>>(new Map());
+  const asked = useRef(new Set<string>());
+  const owned = useRef<Object3D[]>([]);
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    const mine = owned.current;
+    const seen = asked.current;
+    return () => {
+      live.current = false;
+      for (const object of mine.splice(0)) disposeMesh(object);
+      seen.clear();
+    };
+  }, []);
+  const key = names.join("\n");
+  useEffect(() => {
+    for (const name of key ? key.split("\n") : []) {
+      if (asked.current.has(name)) continue;
+      asked.current.add(name);
+      printLabPreview(name).then(async (asset) => {
+        const format = asModelFormat(asset.format);
+        if (!format) throw new Error("This file can't be shown on the plate.");
+        const bytes = decodeBase64(asset.bytesBase64);
+        const object = await loadMesh(format, bytes);
+        const ownFilaments = format === "3mf" && hasOwnFilaments(bytes);
+        const painted = format === "3mf" && !ownFilaments && isPainted(bytes);
+        if (!live.current) {
+          disposeMesh(object);
+          return;
+        }
+        owned.current.push(object);
+        setMeshes((all) => new Map(all).set(name, { kind: "ready", object, ownFilaments, painted }));
+      }).catch((err) => {
+        if (live.current) setMeshes((all) => new Map(all).set(name, { kind: "failed", text: errorText(err) }));
+      });
+    }
+  }, [key]);
+  return meshes;
+}
+
+function label(items: PlateItem[], item: PlateItem): string {
+  const same = items.filter((i) => i.model === item.model);
+  return same.length > 1 ? `${item.model} (${same.indexOf(item) + 1})` : item.model;
+}
+
+/** The slicer's plate: lay out models, give each a filament, and see what fits. */
+export function SlicePlate({ plate, dispatch, models, volume, filaments, onReport }: {
+  plate: PlateState;
+  dispatch: Dispatch<PlateAction>;
+  models: ModelFile[];
+  volume: BuildVolume;
+  /** One label per job filament. */
+  filaments: string[];
+  onReport: (report: PlateReport) => void;
+}) {
+  const [tool, setTool] = useState<Tool>("move");
+  const [adding, setAdding] = useState("");
+  const [revision, setRevision] = useState(0);
+  const names = [...new Set(plate.items.map((i) => i.model))];
+  const meshes = useMeshes(names);
+  const objects = useMemo(() => {
+    const ready = new Map<string, Object3D>();
+    for (const [name, mesh] of meshes) if (mesh.kind === "ready") ready.set(name, mesh.object);
+    return ready;
+  }, [meshes]);
+
+  const placed = useMemo(() => plate.items.flatMap((item) => {
+    const object = objects.get(item.model);
+    if (!object) return [];
+    const box = footprint(object, item.pose, volume);
+    return [{ item, object, box, verdict: checkBounds(box, volume) }];
+  }), [plate.items, objects, volume]);
+
+  const colors = filaments.length;
+  const sceneItems = useMemo<SceneItem[]>(() => placed.map(({ item, object, box, verdict }) => {
+    const mesh = meshes.get(item.model);
+    const own = placed.length === 1 && mesh?.kind === "ready" && (mesh.ownFilaments || (mesh.painted && item.filament === null));
+    return {
+      id: item.id, object, pose: item.pose, box, outside: verdict !== "fits",
+      color: colors > 1 && !own ? filamentColor((item.filament ?? 1) - 1) : "#c8ccd0",
+    };
+  }), [placed, colors, meshes]);
+
+  const failed = names.flatMap((name) => {
+    const mesh = meshes.get(name);
+    return mesh?.kind === "failed" ? [{ name, text: mesh.text }] : [];
+  });
+  const loading = names.some((name) => !meshes.has(name));
+  const custom = needsLayout(plate);
+  const warnings = placed.flatMap(({ item, verdict }) => {
+    const text = boundsWarning(label(plate.items, item), verdict, volume);
+    return text ? [text] : [];
+  });
+
+  const report = useMemo<PlateReport>(() => {
+    if (!custom) return { kind: "as-saved" };
+    if (plate.items.length === 0) return { kind: "blocked", reason: "Add a model to the plate to slice." };
+    if (failed.length > 0) return { kind: "blocked", reason: "Remove the model that couldn't be shown, or reset the plate." };
+    if (warnings.length > 0) return { kind: "blocked", reason: "Fix the models outside the build volume to slice." };
+    const layout = layoutOf(plate.items, objects, volume);
+    if (!layout) return { kind: "loading" };
+    const only = layout.length === 1 ? meshes.get(layout[0].model) : undefined;
+    if (only?.kind === "ready" && only.ownFilaments) {
+      return { kind: "ready", layout: [{ model: layout[0].model, matrix: layout[0].matrix }] };
+    }
+    return { kind: "ready", layout };
+  }, [custom, plate.items, failed.length, warnings.length, objects, meshes, volume]);
+  useEffect(() => onReport(report), [report, onReport]);
+
+  const current = placed.find(({ item }) => item.id === plate.selected);
+  const selected = plate.items.find((i) => i.id === plate.selected);
+  const currentObject = current?.object;
+  const faces = useMemo(() => (tool === "face" && currentObject ? faceDirections(currentObject) : []), [tool, currentObject]);
+
+  const latest = useRef(plate);
+  useEffect(() => {
+    latest.current = plate;
+  }, [plate]);
+
+  const fresh = useRef(new Set<number>());
+  useEffect(() => {
+    for (const id of fresh.current) {
+      const entry = placed.find(({ item }) => item.id === id);
+      if (!entry) continue;
+      fresh.current.delete(id);
+      const others = placed.filter(({ item }) => item.id !== id).map((p) => p.box);
+      if (!others.some((o) => overlaps(entry.box, o))) continue;
+      const pose = beside(entry.item.pose, entry.box, others, volume);
+      if (pose) dispatch({ type: "pose", id, pose });
+    }
+  }, [placed, volume, dispatch]);
+
+  function setPose(id: number, pose: ModelPose) {
+    dispatch({ type: "pose", id, pose });
+  }
+
+  function drag(id: number, dx: number, dy: number) {
+    const item = latest.current.items.find((i) => i.id === id);
+    if (!item) return;
+    const pose = moved(item.pose, dx, dy);
+    latest.current = { ...latest.current, items: latest.current.items.map((i) => (i.id === id ? { ...i, pose } : i)) };
+    setPose(id, pose);
+  }
+
+  function arrangeAll() {
+    dispatch({ type: "arrange", poses: arrange(placed.map(({ item, box }) => ({ id: item.id, pose: item.pose, box })), volume) });
+    setRevision((n) => n + 1);
+  }
+
+  function duplicate() {
+    if (!current) return;
+    const others: Footprint[] = placed.map((p) => p.box);
+    const pose = beside(current.item.pose, current.box, others, volume) ?? moved(current.item.pose, sizeOf(current.box)[0] + 12, 0);
+    dispatch({ type: "duplicate", id: current.item.id, pose });
+  }
+
+  const toAdd = models.some((m) => m.name === adding) ? adding : (models[0]?.name ?? "");
+  const full = plate.items.length >= MAX_PLATE_MODELS;
+  const selectedMesh = selected ? meshes.get(selected.model) : undefined;
+  const fixed = plate.items.length === 1 && selectedMesh?.kind === "ready" && selectedMesh.ownFilaments;
+
+  return (
+    <section className="slice-plate" aria-label="Build plate">
+      <div className="slice-plate-view">
+        <PreviewBoundary hint="The plate controls below still work.">
+          <PlateScene
+            items={sceneItems}
+            volume={volume}
+            selected={plate.selected}
+            onSelect={(id) => dispatch({ type: "select", id })}
+            onDrag={tool === "move" ? drag : undefined}
+            onFace={tool === "face" ? (id, normal) => {
+              const item = plate.items.find((i) => i.id === id);
+              if (item) setPose(id, layOnFace(item.pose, normal));
+            } : undefined}
+          />
+        </PreviewBoundary>
+        {loading && <p role="status" className="slice-note">Loading models onto the plate…</p>}
+        {failed.map(({ name, text }) => <p key={name} role="alert">Couldn't show {name}: {text}</p>)}
+        <div className="slice-plate-warnings" aria-live="polite">
+          {warnings.map((text) => <p key={text} className="slice-plate-warning">{text}</p>)}
+          {!custom && warnings.length > 0 && (
+            <p className="slice-note">Left as it is, the slicer places this model itself.</p>
+          )}
+        </div>
+      </div>
+
+      <div className="slice-plate-tools">
+        <div className="print-lab-plate-row">
+          <label className="print-lab-plate-field slice-plate-grow">
+            <span>Add to plate</span>
+            <select value={toAdd} onChange={(event) => setAdding(event.target.value)}>
+              {models.map((m) => <option key={m.name}>{m.name}</option>)}
+            </select>
+          </label>
+          <button type="button" disabled={!toAdd || full} onClick={() => {
+            fresh.current.add(plate.nextId);
+            dispatch({ type: "add", model: toAdd });
+          }}>Add model</button>
+          <button type="button" disabled={placed.length === 0 || loading} onClick={arrangeAll}>Auto-arrange</button>
+        </div>
+
+        {plate.items.length === 0 ? <p className="slice-note">The plate is empty.</p> : (
+          <ul className="slice-plate-list" aria-label="Models on the plate">
+            {plate.items.map((item) => (
+              <li key={item.id}>
+                <button type="button" aria-pressed={item.id === plate.selected} onClick={() => dispatch({ type: "select", id: item.id })}>
+                  {filaments.length > 1 && <span className="gcode-swatch" style={{ background: filamentColor((item.filament ?? 1) - 1) }} />}
+                  {label(plate.items, item)}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {selected && (
+          <div className="slice-plate-selected">
+            <div className="print-lab-plate-row" role="group" aria-label="Plate transform">
+              {TOOLS.map(({ id, label: text }) => (
+                <button key={id} type="button" aria-pressed={tool === id} onClick={() => setTool(id)}>{text}</button>
+              ))}
+            </div>
+            {current && (
+              <div className="print-lab-plate-row" key={`${selected.id}:${tool}:${revision}`}>
+                {tool === "move" && AXES.slice(0, 2).map((axis, i) => {
+                  const center = (current.box.min[i] + current.box.max[i]) / 2;
+                  return (
+                    <NumberField key={axis} label={`Position ${axis} (mm)`} value={center + volume.size[i] / 2}
+                      onChange={(value) => {
+                        const by = value - volume.size[i] / 2 - center;
+                        setPose(selected.id, i === 0 ? moved(selected.pose, by, 0) : moved(selected.pose, 0, by));
+                      }} />
+                  );
+                })}
+                {tool === "rotate" && ROTATIONS.map((axis, i) => (
+                  <NumberField key={axis} label={`Rotate ${AXES[i]} (°)`} value={(selected.pose[axis] * 180) / Math.PI}
+                    onChange={(value) => setPose(selected.id, turned(selected.pose, axis, value))} />
+                ))}
+                {tool === "rotate" && (
+                  <button type="button" onClick={() => {
+                    setPose(selected.id, { ...selected.pose, rz: selected.pose.rz + Math.PI / 2 });
+                    setRevision((n) => n + 1);
+                  }}>Turn 90°</button>
+                )}
+                {tool === "scale" && (
+                  <NumberField label="Scale (%)" min={1} value={(selected.pose.scale?.[0] ?? 1) * 100}
+                    onChange={(value) => setPose(selected.id, scaled(selected.pose, Math.min(value, 100_000) / 100))} />
+                )}
+                {tool === "face" && (
+                  <label className="print-lab-plate-field slice-plate-grow">
+                    <span>Face to lay down</span>
+                    <select value="" onChange={(event) => {
+                      const face = faces[Number(event.target.value)];
+                      if (event.target.value !== "" && face) {
+                        setPose(selected.id, layOnFace(selected.pose, posedFaceNormal(current.object, selected.pose, face.normal)));
+                      }
+                    }}>
+                      <option value="">Click a face or choose one…</option>
+                      {faces.map((face, i) => (
+                        <option key={i} value={i}>
+                          Face {i + 1}: {face.normal.map((v) => Math.round(v * 100) / 100).join(", ")} ({Math.round(face.area)} mm²)
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </div>
+            )}
+            {current && (
+              <p className="slice-note">Size {formatSize({ x: sizeOf(current.box)[0], y: sizeOf(current.box)[1], z: sizeOf(current.box)[2] })}</p>
+            )}
+            {filaments.length > 1 && fixed && (
+              <p className="slice-note">This 3MF sets its own filaments. Add them below in the file's order.</p>
+            )}
+            {filaments.length > 1 && !fixed && (
+              <label className="print-lab-plate-field">
+                <span>Filament for {label(plate.items, selected)}</span>
+                <select value={selected.filament ?? ""} onChange={(event) => dispatch({
+                  type: "filament", id: selected.id, filament: event.target.value === "" ? null : Number(event.target.value),
+                })}>
+                  <option value="">{plate.items.length === 1 && selectedMesh?.kind === "ready" && selectedMesh.painted ? "As painted" : `Default (${filaments[0]})`}</option>
+                  {filaments.map((name, i) => <option key={i} value={i + 1}>{name}</option>)}
+                </select>
+              </label>
+            )}
+            <div className="print-lab-plate-row">
+              <button type="button" disabled={!current || full} onClick={duplicate}>Duplicate</button>
+              <button type="button" onClick={() => dispatch({ type: "remove", id: selected.id })}>Delete</button>
+              <button type="button" onClick={() => {
+                setPose(selected.id, RESTING);
+                setRevision((n) => n + 1);
+              }}>Reset model</button>
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

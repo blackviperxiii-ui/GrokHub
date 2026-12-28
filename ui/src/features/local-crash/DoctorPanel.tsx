@@ -60,6 +60,12 @@ export function DoctorPanel({ doctor }: { doctor: DoctorSummary }) {
             </dd>
           </>
         )}
+        {d.hugePages && (
+          <>
+            <dt>Huge pages</dt>
+            <dd>{d.hugePages}</dd>
+          </>
+        )}
         {d.cpuOnGpuPlan && (
           <>
             <dt>Status</dt>

@@ -107,6 +107,8 @@ pub struct RunFlags {
     pub vk_nodes_per_submit: Option<u32>,
     /// Start the child below normal priority (nice 10, `BELOW_NORMAL`).
     pub low_priority: bool,
+    /// `--numa`, when the user set it on a machine with several nodes.
+    pub numa: Option<super::local_load::Numa>,
     /// Server slots and the prompt cache, on every launch.
     pub slots: Slots,
     /// The auto-tune arm this launch runs, when it is tuned.
@@ -191,6 +193,7 @@ pub fn shared(options: &BTreeSet<String>, backend: Backend, on_gpu: bool) -> Run
         ubatch: (on_gpu && has("--ubatch-size")).then_some(SHARED_UBATCH),
         vk_nodes_per_submit: (on_gpu && backend == Backend::Vulkan).then_some(SHARED_VK_NODES),
         low_priority: true,
+        numa: None,
         slots: Slots::default(),
         tune: None,
     }
@@ -211,6 +214,9 @@ impl RunFlags {
         }
         if let Some(u) = self.ubatch {
             a.extend(["--ubatch-size".to_string(), u.to_string()]);
+        }
+        if let Some(n) = self.numa {
+            a.extend(["--numa".to_string(), n.value().to_string()]);
         }
         let s = &self.slots;
         if let Some(n) = s.parallel {
