@@ -2657,7 +2657,9 @@ fn removed_flash_next_shards_no_longer_match_catalog_for() {
     );
 
     // A remaining single-file Big row still joins on_disk / with_own when complete.
-    let m = nyx_core::local_setup::model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap();
+    let m = nyx_core::local_setup::big_models()
+        .find(|m| m.shards.is_empty() && m.parts.is_empty())
+        .unwrap();
     let path = nyx_core::model_download::final_path(&dir, m);
     std::fs::write(&path, b"gguf").unwrap();
     let found = on_disk(std::slice::from_ref(&dir));
