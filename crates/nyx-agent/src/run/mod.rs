@@ -845,6 +845,7 @@ pub(crate) fn run_loop_from(
     mut kept: Kept,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> LoopOut {
+    let _memory_turn = crate::temporal_memory::TurnScope::begin(input.conversation_id, user_text);
     // Every way out of a turn (Stop, Halt, a denied step, an error) can leave
     // calls of the last batch unanswered. Pair them on the way in, for chats
     // saved like that, and on the way out, so no provider ever sees a call

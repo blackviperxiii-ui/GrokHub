@@ -212,6 +212,10 @@ pub fn tick(
     if !shell_may_fire(read_lease(config_dir).as_ref(), pid, now_ms) {
         return Ok(Vec::new());
     }
+    // Consolidation and private local drafts only; no delivery or external changes.
+    if let Err(e) = nyx_agent::temporal_memory::maintain(config_dir, now_ms) {
+        eprintln!("temporal memory: {e}");
+    }
     let goals = Listed(
         pro::CandidateSource::Objectives,
         goal_follow_ups(config_dir, now_ms),

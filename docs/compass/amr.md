@@ -32,4 +32,4 @@
 - Not synced: do not add `amr/` to hub sync. Separate from the native engine's sqlite memory in `crates/nyx-agent/src/memory.rs`. poll_reflect reads an empty `MemoryEdit::next` with a diff as an AMR reflect. AMR `/recall` reads learning.json only for `habit:` and `skip:` lines; the rest were imported.
 - Personal and Learned share AMR cards; user corrections, pause/forget and wipe must remain authoritative. See the detailed controls guide.
 ## See also
-- [nyx-core](nyx-core.md), [slash](slash.md), [Personal memory controls](../personal-memory-controls.md), app-config
+- [nyx-core](nyx-core.md), [slash](slash.md), [Personal memory controls](../personal-memory-controls.md), app-config; [Chat memory, Pulse, and follow-ups](../temporal-memory.md): `crates/nyx-core/src/temporal_memory.rs`, `crates/nyx-agent/src/temporal_memory.rs`

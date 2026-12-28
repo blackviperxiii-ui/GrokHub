@@ -69,6 +69,11 @@ pub const CORE_TOOLS: &[&str] = &[
     "spawn_subagent",
     "web_search",
     "web_fetch",
+    "remember",
+    "forget",
+    "recall_memory",
+    "pulse_read",
+    "follow_up",
 ];
 
 fn tool_name(tool: &Value) -> Option<&str> {

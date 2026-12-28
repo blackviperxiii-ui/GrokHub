@@ -449,9 +449,10 @@ fn offer(gate: &Gate, cfg: Settings) -> Offer {
     // Indexed (not eager): deferred rows, plus the demoted ones on Talk, and
     // this workspace's own changes, frozen for the session.
     let indexed = |def: &ToolDef| {
-        (def.defer && !ws.promotes(def.name))
+        !crate::temporal_memory::is_tool(def.name)
+            && ((def.defer && !ws.promotes(def.name))
             || (talk && talk::is_demoted(def.name))
-            || ws.demotes(def.name)
+            || ws.demotes(def.name))
     };
     let rows = offered_defs(gate, chat_only);
     let mut stable: Vec<Value> = rows
@@ -550,6 +551,12 @@ fn legacy_schemas(gate: &Gate, chat_only: bool) -> Vec<Value> {
     tools.push(crate::subagent::spawn_schema());
     if gate.readonly_session {
         tools.extend(web_lookup_defs().map(|def| (def.schema)()));
+        tools.extend(
+            super::defs::workhorse_defs()
+                .iter()
+                .filter(|def| (def.visible)(gate))
+                .map(|def| (def.schema)()),
+        );
         if !chat_only {
             tools.push(super::board_cards::schema());
         }
@@ -561,7 +568,17 @@ fn legacy_schemas(gate: &Gate, chat_only: bool) -> Vec<Value> {
             tools.push((def.schema)());
         }
     }
-    tools.extend(crate::self_manage::native_schemas());
+    tools.extend(
+        crate::self_manage::native_schemas()
+            .into_iter()
+            .filter(|t| !t["name"].as_str().is_some_and(crate::temporal_memory::is_tool)),
+    );
+    tools.extend(
+        super::defs::workhorse_defs()
+            .iter()
+            .filter(|def| (def.visible)(gate))
+            .map(|def| (def.schema)()),
+    );
     if !chat_only {
         tools.push(super::board_cards::schema());
     }
@@ -585,7 +602,11 @@ fn web_lookup_defs() -> impl Iterator<Item = &'static ToolDef> {
 /// Native rows the gate offers: read-only sessions get the read rows plus web lookups.
 fn offered_defs(gate: &Gate, chat_only: bool) -> Vec<&'static ToolDef> {
     let rows: Vec<&'static ToolDef> = if gate.readonly_session {
-        read_defs().iter().chain(web_lookup_defs()).collect()
+        read_defs()
+            .iter()
+            .chain(web_lookup_defs())
+            .chain(super::defs::workhorse_defs())
+            .collect()
     } else {
         all_defs().collect()
     };
@@ -606,6 +627,7 @@ struct SelfRow {
 fn self_rows() -> Vec<SelfRow> {
     crate::self_manage::native_schemas()
         .into_iter()
+        .filter(|t| !t["name"].as_str().is_some_and(crate::temporal_memory::is_tool))
         .map(|schema| {
             let name = schema["name"].as_str().unwrap_or("").to_string();
             let desc = schema["description"].as_str().unwrap_or("");
@@ -862,6 +884,14 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
             return ToolOutput::err(crate::gate::readonly_refusal(name));
         }
         return finish_load(name, schema);
+    }
+    if crate::temporal_memory::is_tool(name) {
+        if readonly.is_some() && !crate::self_manage::is_read(name) {
+            return ToolOutput::err(crate::gate::readonly_refusal(name));
+        }
+        return ToolOutput::err(format!(
+            "`{name}` is always available with its full schema; load_tool_schema is only for deferred tools"
+        ));
     }
     if crate::self_manage::self_tool(name).is_some() {
         if crate::self_manage::is_read(name) {
@@ -1164,6 +1194,8 @@ mod tests {
     /// chat/agent, +207 plan/ask). `tool_search` and `load_tool_schema` listed
     /// the toolsets three times; once, plus shorter blurbs, pays for them, so no
     /// budget moved.
+    /// Five eager memory, Pulse, and follow-up tools add +3_190 bytes
+    /// (-> chat/agent 20_171, plan/ask +1_164 -> 13_167; background stays under).
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1177,19 +1209,19 @@ mod tests {
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                16_981,
+                20_171,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                16_981,
+                20_171,
             ),
             (
                 "plan/ask",
                 profile(PermMode::Auto, true, true),
                 full,
-                12_003,
+                13_167,
             ),
             (
                 "background",
@@ -1391,6 +1423,11 @@ mod tests {
                 "web_search",
                 "look_at_screen",
                 "board_cards",
+                "remember",
+                "forget",
+                "recall_memory",
+                "pulse_read",
+                "follow_up",
                 "todo_write",
                 "ask_user_question",
                 "report_findings",
@@ -1927,10 +1964,10 @@ mod tests {
             assert!(offered.iter().any(|n| n == name), "{name}: {offered:?}");
         }
         let mcp: Vec<&String> = offered.iter().filter(|n| n.contains("__")).collect();
-        // Eager `connection_find` and core `code_explore` take preferred
-        // slots, so twenty MCP tools leave thirteen `__` names in the
-        // 42-tool payload.
-        assert_eq!(mcp.len(), 13, "{offered:?}");
+        // Eager `connection_find`, core `code_explore`, and the five memory,
+        // Pulse, and follow-up tools take preferred slots, so twenty MCP
+        // tools leave eight `__` names in the 42-tool payload.
+        assert_eq!(mcp.len(), 8, "{offered:?}");
         assert_eq!(&offered[40..], ["search_tool", "use_tool"], "{offered:?}");
         let _ = std::fs::remove_dir_all(dir);
     }

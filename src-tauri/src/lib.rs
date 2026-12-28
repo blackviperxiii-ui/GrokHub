@@ -180,6 +180,8 @@ pub mod pulse_auto;
 pub mod pulse_digests;
 pub mod pulse_feed;
 pub mod pulse_live;
+#[cfg(desktop)]
+pub(crate) mod pulse_models;
 pub mod personal_locations;
 pub mod pulse_weather;
 pub mod queue;
@@ -6266,6 +6268,14 @@ pub fn run() {
             print_lab::print_lab_context,
             print_lab::print_lab_models,
             print_lab::print_lab_preview,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_next,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_save_render,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_render_failed,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_tag,
             print_lab::print_lab_filament,
             print_lab::print_lab_ensure_mesh_worker,
             print_lab::print_lab_inspect_mesh,

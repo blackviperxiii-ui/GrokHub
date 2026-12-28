@@ -113,6 +113,24 @@ impl ModelIndex {
                  bytes INTEGER NOT NULL,
                  pack_dir TEXT
              );
+             CREATE TABLE IF NOT EXISTS pulse_model_visuals (
+                 hash TEXT PRIMARY KEY,
+                 format TEXT NOT NULL,
+                 contact_sheet BLOB,
+                 thumbnail BLOB,
+                 geometry TEXT,
+                 tags TEXT,
+                 render_error TEXT
+             );
+             CREATE TABLE IF NOT EXISTS pulse_model_cards (
+                 source_id TEXT PRIMARY KEY,
+                 hash TEXT NOT NULL,
+                 format TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS pulse_model_visual_state (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS pulse_model_stamps (
                  path TEXT PRIMARY KEY,
                  stamp TEXT NOT NULL
@@ -515,6 +533,9 @@ fn profile_bytes(format: &str, bytes: &[u8]) -> ModelProfile {
             Err(e) => Err(e),
         },
         "step" | "stp" => Err("STEP files are indexed without geometry".into()),
+        // The desktop renderer measures GLB files and stores their geometry
+        // with the rendered preview.
+        "glb" => return profile,
         _ => Err(format!("unsupported model format {format}")),
     };
     match mesh.and_then(|tris| analyze(&tris)) {
@@ -671,6 +692,9 @@ fn union(parents: &mut [usize], a: usize, b: usize) {
         parents[b] = a;
     }
 }
+
+#[path = "pulse_models_visual.rs"]
+pub mod visual;
 
 #[cfg(test)]
 #[path = "pulse_models_tests.rs"]
