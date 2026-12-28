@@ -246,13 +246,45 @@ fn abort(ws: &mut JsonSocket, key: &str, name: &str) {
     ws.close();
 }
 
-/// Copy a `.cxdlp` or `.cxdlpv4` file. Starts nothing.
+pub(super) fn resin_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".cxdlp", ".cxdlpv4", ".ctb"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+pub(super) fn validate_file(name: &str, bytes: &[u8]) -> Result<(), ControlError> {
+    if !super::control::plain_name(name)
+        || !resin_file(name)
+        || name.trim() != name
+        || name.len() > 100
+    {
+        return Err(ControlError::refused(
+            "choose a .cxdlp, .cxdlpv4 or .ctb file with a name of up to 100 plain letters, digits, spaces and . _ - + ( )",
+        ));
+    }
+    file_key(bytes).map(|_| ())
+}
+
+/// Copy a resin file. Starts nothing.
 pub(super) fn upload(
     ip: IpAddr,
     port: u16,
     secret: Option<&str>,
     name: &str,
     bytes: &[u8],
+) -> Result<(), ControlError> {
+    upload_with_progress(ip, port, secret, name, bytes, &mut |_, _| {})
+}
+
+/// Copy a resin file, reporting the bytes the printer has acknowledged.
+pub(super) fn upload_with_progress(
+    ip: IpAddr,
+    port: u16,
+    secret: Option<&str>,
+    name: &str,
+    bytes: &[u8],
+    progress: &mut dyn FnMut(usize, usize),
 ) -> Result<(), ControlError> {
     let key = file_key(bytes)?;
     let size = bytes.len().to_string();
@@ -317,6 +349,7 @@ pub(super) fn upload(
             "the printer asked to resume past the file",
         ));
     }
+    progress(sent, bytes.len());
     while sent < bytes.len() {
         let end = (sent + CHUNK).min(bytes.len());
         let chunk = &bytes[sent..end];
@@ -346,6 +379,7 @@ pub(super) fn upload(
                     return Err(ControlError::unknown("the printer did not take the chunk"));
                 }
                 sent = received.min(bytes.len());
+                progress(sent, bytes.len());
             }
             _ => {
                 abort(&mut ws, &key, name);

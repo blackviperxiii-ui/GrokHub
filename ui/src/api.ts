@@ -10,6 +10,7 @@ import {
   type UnlistenFn,
 } from "./transport";
 import { announcePersonalWrite } from "./features/memory/personalChanges";
+import { printLabViewFor } from "./features/print-lab/contextView";
 import type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme } from "./features/api-types/apiTypes";
 
 export type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme };
@@ -546,6 +547,7 @@ export function sendChat(
     clock: wallClock(),
     ...(untyped.length ? { untyped } : {}),
     ...(replyTo ? { replyTo } : {}),
+    ...printLabViewFor(conversationId),
   });
 }
 
@@ -646,6 +648,7 @@ export function sideChat(
     ask,
     soFar,
     ...(untyped.length ? { untyped } : {}),
+    ...printLabViewFor(conversationId),
   });
 }
 
@@ -946,7 +949,7 @@ export function steerChat(
   conversationId: string,
   text: string,
 ): Promise<boolean> {
-  return invoke<boolean>("steer_chat", { conversationId, text });
+  return invoke<boolean>("steer_chat", { conversationId, text, ...printLabViewFor(conversationId) });
 }
 
 export function loadHeldFollowups(conversationId: string): Promise<string[]> {
@@ -3191,6 +3194,8 @@ export interface HomeSlot {
 }
 
 export interface HomePage {
+  /** Contextual tiles are checked every few seconds, even while none are shown. */
+  dynamicTiles?: boolean;
   /** Desktop-only summary; absent from older shells. */
   phone?: { app: string; lastDoneMs: number | null; problem: boolean } | null;
   preset: string;

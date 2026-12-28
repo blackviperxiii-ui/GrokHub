@@ -569,8 +569,19 @@ fn cold_start_layout_page_is_fast_warming_and_spawns_zero_probes() {
     let elapsed = t0.elapsed();
 
     let modules: Vec<&str> = page.slots.iter().map(|s| s.module.as_str()).collect();
-    assert_eq!(modules, vec!["objectives", "pc_loadout", "up_next"]);
-    let pc = &page.slots[1];
+    assert_eq!(
+        modules,
+        vec![
+            "workboard",
+            "decisions",
+            "pc_loadout",
+            "objectives",
+            "recent_chats",
+            "automations",
+            "up_next"
+        ]
+    );
+    let pc = &page.slots[2];
     match &pc.tile {
         crate::home::Tile::View { view } => {
             assert_eq!(view.state, TileState::Warming);
@@ -708,7 +719,7 @@ fn home_reads_never_hit_network_with_closed_loopback_env() {
 
     let t0 = std::time::Instant::now();
     let page = crate::home::layout_page(&src);
-    assert_eq!(page.slots.len(), 3);
+    assert_eq!(page.slots.len(), 7);
     for m in nyx_core::home::REGISTRY {
         let _ = crate::home::slot_tile(m.id, &src);
     }

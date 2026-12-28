@@ -1,3 +1,4 @@
+import { SlidersHorizontal } from "lucide-react";
 import { useEffect, useEffectEvent, useId, useRef, useState, type ReactNode } from "react";
 import {
   getHomeLayout,
@@ -33,8 +34,10 @@ import type { ActivityItem } from "./activity";
 import { copyText } from "./features/clipboard/copyText";
 import { HomeCommandCenter } from "./features/home-center/HomeCommandCenter";
 import { chunkGridRows, useRovingGrid } from "./features/home-center/useRovingGrid";
+import { semanticTagTone, TileIcon } from "./features/home-tiles/tileVisuals";
 import { UpNextGames } from "./features/home-tiles/UpNextGames";
 import { useReroll } from "./features/home-tiles/useReroll";
+import "./features/home-tiles/home-tiles-visuals.css";
 import { readCachedHomePage, writeCachedHomePage } from "./features/home-center/snapshot";
 import { useHomeCenter } from "./features/home-center/useHomeCenter";
 import { PageShell } from "./LayoutPrimitives";
@@ -50,6 +53,7 @@ export const SETUP_COPIED = "Setup steps copied. Paste them in a terminal.";
 export const SETUP_NOT_COPIED = "Couldn't copy the setup steps. Try again.";
 
 const PRESETS: Record<string, string> = {
+  command_center: "Command Center",
   mission_control: "Mission Control",
   streamer: "Streamer/Social",
   performance: "Performance/Tuning",
@@ -299,7 +303,7 @@ function ViewBody({
   return (
     <div className={`home-stack state-${view.state}`}>
       {tap ? (
-        <Go label={goLabel} onClick={() => run(tap)}>
+        <Go label={goLabel} stretched onClick={() => run(tap)}>
           {head}
         </Go>
       ) : (
@@ -324,7 +328,7 @@ function ViewBody({
           ))}
         </ul>
       )}
-      {stale && <span className="home-muted home-stale">{stale}</span>}
+      {stale && <span className="home-tag tag-warn home-stale-pill">{stale}</span>}
       {buttons.length > 0 && (
         <div className="home-buttons">
           {buttons.map((b) => (
@@ -349,9 +353,27 @@ function away(tile: HomeTile): boolean {
 }
 
 /** A tile's body, a button where the tile goes somewhere. */
-function Go({ label, description, onClick, children }: { label: string; description?: string; onClick: () => void; children: ReactNode }) {
+function Go({
+  label,
+  description,
+  stretched,
+  onClick,
+  children,
+}: {
+  label: string;
+  description?: string;
+  stretched?: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
   return (
-    <button type="button" className="home-go" aria-label={label} aria-description={description} onClick={onClick}>
+    <button
+      type="button"
+      className={stretched ? "home-go home-stretched" : "home-go"}
+      aria-label={label}
+      aria-description={description}
+      onClick={onClick}
+    >
       {children}
     </button>
   );
@@ -805,7 +827,8 @@ export function Home({
 
   // Ask again at the fastest tile's cadence, re-arming only after a read
   // cycle completes so slow probes can never pile up.
-  const every = page ? pollSecs(page.slots) : null;
+  const tileEvery = page ? pollSecs(page.slots) : null;
+  const every = page?.dynamicTiles ? Math.min(tileEvery ?? MIN_POLL_SECS, MIN_POLL_SECS) : tileEvery;
   useEffect(() => {
     if (every === null) return;
     let active = true;
@@ -877,7 +900,20 @@ export function Home({
     >
       <div className="home-head">
         <h2>Home</h2>
-        {page?.xpBar && <XpBar xp={page.xp} full />}
+        <div className="home-head-actions">
+          {page?.xpBar && <XpBar xp={page.xp} full />}
+          {page && !editing && (
+            <button
+              ref={editTriggerRef}
+              type="button"
+              className="home-customize-btn"
+              onClick={() => setEditing(true)}
+            >
+              <SlidersHorizontal size={14} strokeWidth={1.85} aria-hidden="true" focusable={false} />
+              <span>Customize</span>
+            </button>
+          )}
+        </div>
       </div>
       <QuickChips
         chips={engineStripChips(row.chips)}
@@ -909,6 +945,7 @@ export function Home({
       )}
       {editing && (
         <HomeEdit
+          liveTiles={slotTiles}
           onDone={(saved) => {
             setEditing(false);
             if (saved) reload();
@@ -960,33 +997,70 @@ export function Home({
                 <div key={rowIdx} className="home-grid-row" role="row">
                   {rowCells.map(({ item: slot, index }) => {
                     const tile = slotTiles[slot.module] ?? slot.tile;
+                    const refreshing =
+                      SLOW_MODULES.has(slot.module) &&
+                      Boolean(slotPending[slot.module]) &&
+                      slot.module in slotTiles;
                     const pending =
                       SLOW_MODULES.has(slot.module) &&
                       Boolean(slotPending[slot.module]) &&
                       !(slot.module in slotTiles);
                     const err = slotErrors[slot.module];
+                    const isStale =
+                      tile.kind === "view" &&
+                      staleLabel(tile.view.updatedMs, slot.refreshSecs, now) !== null;
+                    const tileState = err
+                      ? "error"
+                      : offline
+                        ? "degraded"
+                        : tile.kind === "view" && tile.view.state === "empty"
+                          ? "empty"
+                          : isStale
+                            ? "stale"
+                            : "live";
+                    const tagText = !pending && !err && tile.kind === "view" ? tile.view.tag : null;
+                    const cachedAge =
+                      offline && tile.kind === "view" && tile.view.updatedMs !== null
+                        ? `Cached · ${ago(tile.view.updatedMs, now)}`
+                        : offline
+                          ? "Cached"
+                          : null;
                     return (
                       <div
                         key={slot.slot}
                         role="gridcell"
                         tabIndex={index === tileGrid.activeIndex ? 0 : -1}
                         data-grid-index={index}
-                        className={`home-tile ${slot.size}${tile.kind === "objectives" ? " objective-tile" : ""}${!pending && !err && away(tile) ? " away" : ""}`}
+                        data-tile-state={tileState}
+                        data-refreshing={refreshing ? "true" : undefined}
+                        className={`home-tile ${slot.size}${tile.kind === "objectives" ? " objective-tile" : ""}${!pending && !err && away(tile) ? " away" : ""}${err ? " is-error" : ""}${offline && !err ? " is-degraded" : ""}`}
                         aria-label={slot.name}
                         onFocus={() => tileGrid.setActiveIndex(index)}
                       >
                         <h3>
-                          {slot.name}
-                          {!pending && !err && tile.kind === "view" && tile.view.tag && (
-                            <span className="home-tag">{tile.view.tag}</span>
+                          <TileIcon moduleId={slot.module} />
+                          <span className="home-tile-heading-text">{slot.name}</span>
+                          {refreshing && (
+                            <span className="home-tile-refresh-dot" aria-hidden="true" />
                           )}
+                          {err ? (
+                            <span className="home-tag tag-error">Error</span>
+                          ) : tagText && tile.kind === "view" ? (
+                            <span
+                              className={`home-tag tag-${semanticTagTone(tagText, tile.view.state, tile.view.text.tone)}`}
+                            >
+                              {tagText}
+                            </span>
+                          ) : cachedAge ? (
+                            <span className="home-tag tag-warn home-stale-pill">{cachedAge}</span>
+                          ) : null}
                         </h3>
                         {err ? (
                           <div className="home-stack state-error">
                             <span className="home-muted">{err}</span>
                             <button
                               type="button"
-                              className="quiet"
+                              className="quiet home-tile-retry"
                               onClick={() => void loadSlot(slot.module, conversationId, genRef.current)}
                             >
                               Try again
@@ -995,7 +1069,20 @@ export function Home({
                         ) : pending ? (
                           <span className="home-muted">Loading…</span>
                         ) : (
-                          body(tile, slot, routes, remote, reload, say, now, page.xpBar, reroll)
+                          <>
+                            {body(tile, slot, routes, remote, reload, say, now, page.xpBar, reroll)}
+                            {offline && (
+                              <div className="home-tile-state-bar">
+                                <button
+                                  type="button"
+                                  className="quiet home-tile-retry"
+                                  onClick={reload}
+                                >
+                                  Retry
+                                </button>
+                              </div>
+                            )}
+                          </>
                         )}
                       </div>
                     );
@@ -1006,7 +1093,10 @@ export function Home({
           </section>
           {!remote && (
             <div className="home-tile home-phone-tile" aria-label="Message me from my phone">
-              <h3>Phone &amp; chat apps</h3>
+              <h3>
+                <TileIcon moduleId="phone" />
+                <span className="home-tile-heading-text">Phone &amp; chat apps</span>
+              </h3>
               <Go
                 label="Message me from my phone"
                 description={[phoneStatus, phoneWarning].filter(Boolean).join(". ")}
@@ -1039,12 +1129,7 @@ export function Home({
             )}
           </div>
           <p className="home-muted home-foot">
-            {PRESETS[page.preset] ?? "Your own"} layout.{" "}
-            {!editing && (
-              <button ref={editTriggerRef} type="button" className="link" onClick={() => setEditing(true)}>
-                Edit Home
-              </button>
-            )}
+            {PRESETS[page.preset] ?? "Your own"} layout.
           </p>
         </>
       )}

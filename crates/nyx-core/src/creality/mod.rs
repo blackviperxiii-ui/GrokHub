@@ -43,14 +43,17 @@ use serde::{Deserialize, Serialize};
 pub use cfs::{BoxKind, Cfs, MaterialBox, MaterialEdit, Slot, SlotDetails, SlotRef, SlotState};
 pub use control::{
     act, allowed, modify_material, slot_fault, start, upload, watch_slots, Action, ActionPermit,
-    Axes, ControlError, MaterialDraft, MaterialPermit, Pace, Sent, SlotPlan, SlotWatch,
-    StartPermit, UserTap, TAP_TTL,
+    Axes, ControlDraft, ControlError, MaterialDraft, MaterialPermit, Pace, Sent, SlotPlan,
+    SlotWatch, StartPermit, UserTap, TAP_TTL,
 };
 pub use discover::{discover, probe_leads, Discovered, Found, MAX_DISCOVERED, SCAN_WINDOW};
 pub use fleet::{Fleet, FleetPrinter, FLEET_FILE};
 pub use job::{JobFacts, ToolNeed};
 pub use preflight::{
     hides, preflight, Check, Feed, Preflight, PreflightAsk, Receipt, SelfTest, Verdict, RECEIPT_TTL,
+};
+pub use preflight::{
+    HalotAction, HalotConfirmation, HalotDraft, HalotFile, HalotOutcome, HALOT_OVERWRITE_WARNING,
 };
 pub use router::{probe, Bucket, Fingerprint, ProbeError};
 pub use stock::format_error;
@@ -121,5 +124,7 @@ impl std::fmt::Debug for Target {
 mod cfs_tests;
 #[cfg(test)]
 mod fake;
+#[cfg(test)]
+mod printer_controls_tests;
 #[cfg(test)]
 mod tests;

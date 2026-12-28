@@ -11,6 +11,13 @@ vi.mock("./api", () => ({
   printLabModels: vi.fn(),
   printLabTrash: vi.fn(() => Promise.resolve([])),
   printLabPreview: vi.fn(),
+  printLabInspectMesh: vi.fn((name: string, build: [number, number, number]) => Promise.resolve({
+    model: name, build_volume_mm: build, ok: true, checks: [],
+    inspection: { is_watertight: true, is_winding_consistent: true, surface_area_mm2: 100,
+      overhang_area_ratio: 0.1, needs_supports: true, fits_build_volume: true },
+  })),
+  printLabCancelMeshInspection: vi.fn(() => Promise.resolve()),
+  printLabRepairMesh: vi.fn(),
   printLabSplit: vi.fn(),
   onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),
   printLabImport: vi.fn(),

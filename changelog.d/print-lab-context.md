@@ -1,0 +1,1 @@
+- Print Lab: every chat message now includes the current model, printer, filament, slice, resin and camera state.

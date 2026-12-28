@@ -703,6 +703,7 @@ struct Job {
     typed: nyx_core::Typed,
     /// Files from the composer (`crate::attach`), in order.
     attachments: Vec<crate::attach::Staged>,
+    print_lab_view: Option<crate::print_lab::context::ContextRequest>,
     route: Route,
     /// When the person sent it: a Halt after this stops the turn.
     asked_ms: u64,
@@ -1026,9 +1027,24 @@ impl Session {
         route: Route,
         emit: Box<dyn FnMut(UiEvent) + Send>,
     ) -> Result<String, String> {
+        self.prompt_with_print_lab(text, typed, attachments, route, None, emit)
+    }
+
+    /// [`Session::prompt_typed`] with the Print Lab selection of this turn.
+    pub(crate) fn prompt_with_print_lab(
+        &self,
+        text: &str,
+        typed: nyx_core::Typed,
+        attachments: Vec<crate::attach::Staged>,
+        route: Route,
+        print_lab_view: Option<crate::print_lab::context::ContextRequest>,
+        emit: Box<dyn FnMut(UiEvent) + Send>,
+    ) -> Result<String, String> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err("Type a message first.".into());
         }
+        let print_lab_view =
+            print_lab_view.or_else(|| crate::turns::print_lab_view(&self.config_dir, &self.id));
         // The resume is the window's own text; anything else the person
         // typed is a new goal step, and either way the resume is spent.
         let resume = self.resume_due.swap(false, Ordering::SeqCst) && text.trim() == RESUME_TEXT;
@@ -1048,6 +1064,7 @@ impl Session {
                 text: text.to_string(),
                 typed,
                 attachments,
+                print_lab_view,
                 route,
                 asked_ms: nyx_core::now_ms(),
                 episode: seed,
@@ -1508,6 +1525,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             text,
             typed,
             attachments,
+            print_lab_view,
             route,
             asked_ms,
             episode,
@@ -1749,7 +1767,24 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             0
         };
         let pictures: Vec<&str> = message.images.iter().map(String::as_str).collect();
-        let ran = engine.prompt_pictures(&message.text, &pictures, &mut |event| {
+        let sent = crate::turns::with_print_lab(
+            &config_dir,
+            &conversation_id,
+            print_lab_view.as_ref(),
+            message.text.clone(),
+        );
+        let ran = engine.prompt_pictures(&sent, &pictures, &mut |event| {
+            let event = match event {
+                AcpEvent::Unsteered(texts) if crate::turns::is_print_lab_chat(&conversation_id) => {
+                    AcpEvent::Unsteered(
+                        texts
+                            .iter()
+                            .map(|t| crate::turns::without_print_lab(t))
+                            .collect(),
+                    )
+                }
+                other => other,
+            };
             if let AcpEvent::Unsteered(texts) = &event {
                 let _ = crate::held_followups::append(&config_dir, &conversation_id, texts);
             }

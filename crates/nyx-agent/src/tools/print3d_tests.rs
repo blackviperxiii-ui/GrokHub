@@ -738,8 +738,58 @@ fn taps_are_made_only_here() {
         }
     }
     makers.sort();
-    // The other two are tests: this file, and the core's.
-    assert_eq!(makers, ["print3d.rs", "print3d_tests.rs", "tests.rs"]);
+    // control.rs makes taps for the Printers tab's CFS and printer control cards.
+    // preflight.rs makes taps for the Halot resin card.
+    // print3d_tests.rs and tests.rs are tests.
+    assert_eq!(
+        makers,
+        [
+            "control.rs",
+            "preflight.rs",
+            "print3d.rs",
+            "print3d_tests.rs",
+            "tests.rs",
+        ]
+    );
+
+    // In control.rs, only the two approval methods that consume a draft make a tap.
+    let control = std::fs::read_to_string(crates.join("nyx-core/src/creality/control.rs")).unwrap();
+    let mut owner = "";
+    let mut function = "";
+    let mut approved_by = Vec::new();
+    for line in control.lines() {
+        if let Some(rest) = line.strip_prefix("impl ") {
+            owner = rest.trim_end_matches(" {");
+        } else if line.starts_with("pub fn ") || line.starts_with("fn ") {
+            owner = "";
+        }
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix("pub fn ")
+            .or_else(|| trimmed.strip_prefix("pub(crate) fn "))
+            .or_else(|| trimmed.strip_prefix("pub(super) fn "))
+            .or_else(|| trimmed.strip_prefix("fn "))
+        {
+            function = rest.split(['(', '<']).next().unwrap_or("");
+        }
+        for _ in line.matches("UserTap::on_card(") {
+            approved_by.push(format!("{owner}::{function}"));
+        }
+    }
+    assert_eq!(
+        approved_by,
+        ["MaterialDraft::approve", "ControlDraft::approve"]
+    );
+
+    let preflight =
+        std::fs::read_to_string(crates.join("nyx-core/src/creality/preflight.rs")).unwrap();
+    let (before, halot) = preflight
+        .split_once("impl HalotDraft {")
+        .expect("HalotDraft implementation");
+    assert_eq!(before.matches("UserTap::on_card(").count(), 0);
+    let (_, run) = halot.split_once("pub fn run(").expect("HalotDraft::run");
+    assert_eq!(halot.matches("UserTap::on_card(").count(), 3);
+    assert_eq!(run.matches("UserTap::on_card(").count(), 3);
 }
 
 /// Each operation is otherwise valid for the reported state. A decline,

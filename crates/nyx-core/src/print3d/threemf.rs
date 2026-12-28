@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::Path;
 
 use base64::Engine as _;
@@ -91,6 +91,11 @@ fn bounds_mm(layout: &Layout) -> Result<Option<BoundsMm>, String> {
             extents: [max[0] - min[0], max[1] - min[1], max[2] - min[2]],
         }
     }))
+}
+
+/// The unit a `.3mf` declares, without reading any sliced G-code.
+pub fn unit_3mf(bytes: &[u8]) -> Result<String, String> {
+    Ok(Layout::read(bytes, 128 * 1024 * 1024)?.unit().to_string())
 }
 
 /// Read and summarize a `.3mf` archive from memory.
@@ -296,6 +301,42 @@ fn parse_ascii_stl(text: &str, name: Option<String>) -> Result<MeshData, String>
         vertices,
         triangles,
     })
+}
+
+/// Read the first plate's sliced G-code and the package's `slice_info.config`.
+/// `None` when the package holds no sliced plate.
+pub fn read_3mf_slice_with<T>(
+    bytes: &[u8],
+    read: impl FnOnce(&mut dyn BufRead) -> T,
+) -> Result<Option<(T, Option<String>)>, String> {
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    let mut archive = super::painted::open(bytes)?;
+    let mut entries = Vec::new();
+    for i in 0..archive.len() {
+        let file = archive.by_index_raw(i).map_err(super::painted::broken)?;
+        let name = file.name().map_err(super::painted::broken)?.into_owned();
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("metadata/plate_") && lower.ends_with(".gcode") {
+            entries.push((name, i));
+        }
+    }
+    entries.sort();
+    let Some((_, index)) = entries.first() else {
+        return Ok(None);
+    };
+    let result = {
+        let file = archive.by_index(*index).map_err(super::painted::broken)?;
+        if file.size() > LIMIT {
+            return Err("The sliced G-code is too large to read safely.".into());
+        }
+        let mut reader = BufReader::new(file.take(LIMIT));
+        read(&mut reader)
+    };
+    let mut budget = 1024 * 1024;
+    let info = super::painted::read_named(&mut archive, "Metadata/slice_info.config", &mut budget)
+        .ok()
+        .flatten();
+    Ok(Some((result, info)))
 }
 
 const PROFILE_INFLATED_MAX: u64 = 256 * 1024 * 1024;

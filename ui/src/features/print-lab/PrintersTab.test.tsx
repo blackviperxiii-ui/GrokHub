@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
@@ -165,7 +165,7 @@ describe("PrintersTab", () => {
     expect(api.printLabTelemetry).toHaveBeenCalledTimes(1);
   });
 
-  it("surfaces raw unknown CFS error text, exclude_object summary, and stays read-only", async () => {
+  it("surfaces raw unknown CFS error text and exclude_object summary, with controls waiting for approval", async () => {
     vi.mocked(api.printLabTelemetry).mockResolvedValue(
       baseTelemetry({
         message: "printer fault: errcode 9501, key KX9501",
@@ -209,7 +209,11 @@ describe("PrintersTab", () => {
     expect(traySlot).toHaveTextContent("80% remaining");
     expect(traySlot).toHaveTextContent("Feeding");
 
-    expect(screen.queryByRole("button", { name: /\b(heat|move|pause|cancel|start|exclude)\b/i })).not.toBeInTheDocument();
+    const controls = screen.getByRole("region", { name: "K2 Plus printer controls" });
+    expect(within(controls).getByRole("button", { name: "Home" })).toBeDisabled();
+    expect(within(controls).getByText("Excluded")).toBeVisible();
+    expect(screen.queryByRole("group", { name: /Approve printer control/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /\bstart\b/i })).not.toBeInTheDocument();
   });
 
   it("supports Add printer with inline errors, Find printers, and inline-confirmed Remove", async () => {
