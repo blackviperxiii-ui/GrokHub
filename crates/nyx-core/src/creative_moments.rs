@@ -16,7 +16,6 @@ pub const BETWEEN_MS: u64 = 6 * HOUR_MS;
 pub const RETRY_MS: u64 = HOUR_MS;
 pub const DAILY_PICTURES: u32 = 2;
 pub const DAILY_ATTEMPTS: u32 = 4;
-pub const SNOOZE_MS: u64 = DAY_MS;
 /// Marks a saved Creative Moments message; the next line is the picture path.
 pub const MARKER: &str = "CREATIVE_MOMENT: ";
 
@@ -32,8 +31,8 @@ pub struct Charge {
 pub struct State {
     pub enabled: bool,
     pub cloud: bool,
-    pub snoozed_until: u64,
     /// Changes whenever the user changes a control, ending any run in flight.
+    /// Zero means they have never answered the Yes/No question.
     pub revision: u64,
     pub daily_cap_cents: u32,
     pub monthly_cap_cents: u32,
@@ -61,7 +60,6 @@ impl Default for State {
         Self {
             enabled: false,
             cloud: false,
-            snoozed_until: 0,
             revision: 0,
             daily_cap_cents: 4,
             monthly_cap_cents: 40,
@@ -82,8 +80,6 @@ impl Default for State {
 pub enum Action {
     Enable,
     Mute,
-    Snooze,
-    Resume,
     CloudOn,
     CloudOff,
 }
@@ -93,31 +89,24 @@ fn month(day: &str) -> &str {
 }
 
 impl State {
-    pub fn apply(&mut self, action: Action, now: u64) {
+    pub fn apply(&mut self, action: Action) {
         match action {
-            Action::Enable => {
-                self.enabled = true;
-                self.snoozed_until = 0;
-            }
-            Action::Mute => {
-                self.enabled = false;
-                self.snoozed_until = 0;
-            }
-            Action::Snooze => self.snoozed_until = now.saturating_add(SNOOZE_MS),
-            Action::Resume => self.snoozed_until = 0,
+            Action::Enable => self.enabled = true,
+            Action::Mute => self.enabled = false,
             Action::CloudOn => self.cloud = true,
             Action::CloudOff => self.cloud = false,
         }
         self.revision = self.revision.wrapping_add(1);
     }
 
-    pub fn active(&self, now: u64) -> bool {
-        self.enabled && now >= self.snoozed_until
+    /// The user has answered Yes or No, so the app doesn't ask again.
+    pub fn answered(&self) -> bool {
+        self.enabled || self.revision > 0
     }
 
     /// The run that started under `revision` may go on.
-    pub fn still_allowed(&self, revision: u64, now: u64) -> bool {
-        self.active(now) && self.revision == revision
+    pub fn still_allowed(&self, revision: u64) -> bool {
+        self.enabled && self.revision == revision
     }
 
     fn today(&self, day: &str) -> bool {
@@ -129,9 +118,6 @@ impl State {
     pub fn hold(&self, now: u64, day: &str) -> Option<&'static str> {
         if !self.enabled {
             return Some("Creative Moments is off");
-        }
-        if now < self.snoozed_until {
-            return Some("Creative Moments is snoozed");
         }
         if self.today(day) {
             if self.delivered_today >= DAILY_PICTURES {
@@ -200,8 +186,8 @@ impl State {
 
     /// Reserve the price before the request. It stays counted if the request
     /// fails, because the provider may still have charged for it.
-    pub fn reserve_cloud(&mut self, revision: u64, now: u64, day: &str) -> Result<(), String> {
-        if !self.still_allowed(revision, now) {
+    pub fn reserve_cloud(&mut self, revision: u64, day: &str) -> Result<(), String> {
+        if !self.still_allowed(revision) {
             return Err("Creative Moments stopped".into());
         }
         if !self.cloud_allowed(day) {

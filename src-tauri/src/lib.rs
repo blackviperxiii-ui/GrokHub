@@ -5606,8 +5606,6 @@ pub fn run() {
             creative_moments::creative_moments,
             #[cfg(desktop)]
             creative_moments::creative_moments_action,
-            #[cfg(desktop)]
-            creative_moments::creative_moments_caps,
             answer_inbox,
             reply_pick,
             cancel_chat,
