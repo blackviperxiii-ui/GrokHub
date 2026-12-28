@@ -59,6 +59,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nyx-profiler-cmd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.json"), r#"{"localModel":false}"#).unwrap();
         assert_eq!(run(&dir, Mode::Tune), Err(LOCAL_OFF.to_string()));
         let view = serde_json::to_value(local_profiler::view(&dir)).unwrap();
         assert_eq!(view["crashesPer10Min"], 0);
