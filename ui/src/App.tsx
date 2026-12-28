@@ -349,9 +349,14 @@ export function App() {
   const [memoryRestored, setMemoryRestored] = useState<{ notes: MemoryNotes; n: number } | null>(null);
   const barAway = useHidingBar(palette !== false || (canHalt && recLive));
   useOverscroll();
-  const notify = useCallback((kind: NoticeKind, text: string, action?: NoticeAction, from?: string) => {
-    setNotices((now) => pushNotice(now, kind, text, Date.now(), action, from));
-  }, []);
+  const homeUndoRef = useRef<Map<string, () => void>>(new Map());
+  const homeUndoSeqRef = useRef(0);
+  const notify = useCallback(
+    (kind: NoticeKind, text: string, action?: NoticeAction, from?: string, durationMs?: number) => {
+      setNotices((now) => pushNotice(now, kind, text, Date.now(), action, from, durationMs));
+    },
+    [],
+  );
   /** Something happened in a chat: the entry names the chat and opens it. */
   const notifyChat = useCallback(
     (kind: NoticeKind, conversationId: string, words: (name: string) => string, label: string) => {
@@ -892,6 +897,13 @@ export function App() {
     }
     else if (action.kind === "automations") setView("automations");
     else if (action.kind === "settings") run({ kind: "settings", section: action.section });
+    else if (action.kind === "undoHomeTriage") {
+      const undo = homeUndoRef.current.get(action.id);
+      if (undo) {
+        homeUndoRef.current.delete(action.id);
+        undo();
+      }
+    }
     else if (action.kind === "undoForget") {
       undoForgetMemoryRow(action.id).then(
         (restored) => {
@@ -1010,6 +1022,13 @@ export function App() {
                 setChannelsFocus((n) => n + 1);
                 openView("connectors");
               }}
+              activity={Object.values(activity)}
+              onUndoToast={(message, onUndo, durationMs) => {
+                const id = `home:${++homeUndoSeqRef.current}`;
+                homeUndoRef.current.set(id, onUndo);
+                notify("info", message, { kind: "undoHomeTriage", label: "Undo", id }, "Home", durationMs);
+              }}
+              onErrorToast={(message) => notify("error", message, undefined, "Home")}
             />
           </Page>
         ) : null;
