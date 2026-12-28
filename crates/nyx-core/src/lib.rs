@@ -118,6 +118,7 @@ pub mod harness_view;
 pub mod health;
 pub mod heartbeat;
 pub mod gpu_arch;
+pub mod gpu_list;
 pub mod heartbeat_throttle;
 pub mod hf_gguf;
 pub mod history;

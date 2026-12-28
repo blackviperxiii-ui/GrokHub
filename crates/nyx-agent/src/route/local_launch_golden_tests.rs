@@ -47,6 +47,7 @@ fn snapshot(p: &LocalProfile, l: &LaunchArgs) -> serde_json::Value {
     let pin = devices::resolve(
         &devices::LaunchContext {
             gpus: &p.gpus,
+            planned: &[],
             launch: Some(l),
             backend: l.backend,
             options: &options,

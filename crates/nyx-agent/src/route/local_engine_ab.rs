@@ -57,7 +57,7 @@ pub fn pick(config_dir: &Path, standard: PathBuf, model: &Path) -> PathBuf {
     if !re::choice_path(config_dir).is_file() || standard != rd::server_path(config_dir) {
         return standard;
     }
-    let Some(p) = autoconfig::profile() else {
+    let Some(p) = autoconfig::launch_profile() else {
         return standard;
     };
     if refused(model) || autoconfig::backend_failed(&p, Backend::Rocm) {
@@ -100,7 +100,7 @@ pub(super) fn start_on_pick(
     };
     let why = match start(&picked) {
         Ok(side) => {
-            let failed = autoconfig::profile()
+            let failed = autoconfig::launch_profile()
                 .is_some_and(|p| autoconfig::backend_failed(&p, Backend::Rocm));
             if !failed {
                 return Ok(side);
@@ -133,7 +133,9 @@ pub(super) fn apply_env(cmd: &mut Command, binary: &Path) {
         return;
     }
     cmd.env_remove(HSA_OVERRIDE);
-    let gpus = autoconfig::profile().map(|p| p.gpus).unwrap_or_default();
+    let gpus = autoconfig::launch_profile()
+        .map(|p| p.gpus)
+        .unwrap_or_default();
     if let Check::Ready(c) = re::check_host(&gpus)
         && let Some(version) = c.gfx_override
     {
@@ -160,7 +162,7 @@ struct Ready {
 
 /// `None` when this computer has nothing to compare.
 fn prepare(config_dir: &Path) -> Option<Result<Ready, String>> {
-    let profile = autoconfig::profile()?;
+    let profile = autoconfig::launch_profile()?;
     let candidate = match re::check_host(&profile.gpus) {
         Check::Ready(c) => *c,
         Check::Blocked(why) => return Some(Err(format!("ROCm can't run here: {why}."))),
@@ -228,7 +230,7 @@ pub fn run(config_dir: &Path, fetch: &dyn rd::Fetch) -> Result<String, String> {
         }
     }
     let _done = Done;
-    if autoconfig::profile().is_none() {
+    if autoconfig::launch_profile().is_none() {
         crate::device::read_now();
     }
     let r = prepare(config_dir)
@@ -424,7 +426,7 @@ fn status(
 /// The self-check's lines: each AMD card's architecture and where the ROCm
 /// engine stands.
 pub fn facts(config_dir: &Path) -> Vec<String> {
-    let Some(p) = autoconfig::profile() else {
+    let Some(p) = autoconfig::launch_profile() else {
         return Vec::new();
     };
     let mut out: Vec<String> = p
