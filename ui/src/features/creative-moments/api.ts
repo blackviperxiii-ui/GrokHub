@@ -1,3 +1,5 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { errorText } from "../../errorText";
 import { call, inShell, subscribe } from "../../transport";
 
 export interface CreativePicture {
@@ -10,36 +12,70 @@ export interface CreativePicture {
 export interface CreativeView {
   enabled: boolean;
   cloud: boolean;
-  snoozedUntil: number;
-  dailyCapCents: number;
-  monthlyCapCents: number;
-  spentTodayCents: number;
-  spentMonthCents: number;
+  /** Yes or No was picked, so the app doesn't ask again. */
+  answered: boolean;
   cloudImageCents: number;
-  latest: CreativePicture | null;
 }
 
-export type CreativeAction = "enable" | "mute" | "snooze" | "resume" | "cloud_on" | "cloud_off";
+export type CreativeAction = "enable" | "mute" | "cloud_on" | "cloud_off";
 
-export const CREATIVE_CHANGED = "creative-moments-changed";
+const CREATIVE_CHANGED = "creative-moments-changed";
 const CREATIVE_EVENT = "creative-moments";
 
-export async function loadCreative(): Promise<CreativeView | null> {
+async function loadCreative(): Promise<CreativeView | null> {
   const view = await call<CreativeView | null>("creative_moments");
   return view && typeof view.enabled === "boolean" ? view : null;
 }
 
-function changed(view: CreativeView): CreativeView {
-  window.dispatchEvent(new CustomEvent<CreativeView>(CREATIVE_CHANGED, { detail: view }));
-  return view;
-}
+/** The saved choices, shared by the Yes/No notification and Settings: a change
+ * in one shows in the other. `view` is null until read, and stays null where
+ * Creative Moments isn't offered. */
+export function useCreativeMoments() {
+  const [view, setView] = useState<CreativeView | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const acting = useRef(false);
 
-export async function actCreative(action: CreativeAction): Promise<CreativeView> {
-  return changed(await call<CreativeView>("creative_moments_action", { action }));
-}
+  useEffect(() => {
+    if (!inShell()) return;
+    // A change that lands while the first read is out is newer than that read.
+    let waiting = true;
+    function sync(event: Event) {
+      waiting = false;
+      setView((event as CustomEvent<CreativeView>).detail);
+    }
+    window.addEventListener(CREATIVE_CHANGED, sync);
+    loadCreative().then(
+      (next) => {
+        if (waiting) setView(next);
+      },
+      () => {
+        // Phones and older desktop builds do not offer Creative Moments.
+      },
+    );
+    return () => {
+      waiting = false;
+      window.removeEventListener(CREATIVE_CHANGED, sync);
+    };
+  }, []);
 
-export async function saveCreativeCaps(dailyCents: number, monthlyCents: number): Promise<CreativeView> {
-  return changed(await call<CreativeView>("creative_moments_caps", { dailyCents, monthlyCents }));
+  const act = useCallback(async (action: CreativeAction) => {
+    if (acting.current) return;
+    acting.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await call<CreativeView>("creative_moments_action", { action });
+      window.dispatchEvent(new CustomEvent<CreativeView>(CREATIVE_CHANGED, { detail: next }));
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      acting.current = false;
+      setBusy(false);
+    }
+  }, []);
+
+  return { view, busy, error, act };
 }
 
 export function onCreativePicture(handler: (picture: CreativePicture) => void): () => void {

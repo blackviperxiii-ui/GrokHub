@@ -361,7 +361,7 @@ impl StallTracker {
     }
 
     /// Move up one rung for a stall the run loop saw outside the tracker, such
-    /// as the Code tab's failure streak or idle clock.
+    /// as project chat's failure streak or idle clock.
     pub fn note_external(&mut self, cause: &str) -> RecoveryStep {
         self.advance(cause, 1)
     }

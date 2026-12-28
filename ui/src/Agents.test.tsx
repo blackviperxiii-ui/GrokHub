@@ -529,7 +529,7 @@ describe("Agents", () => {
     expect(api.getQueue).toHaveBeenCalledTimes(2);
   });
 
-  it("as the Code tab's Tasks panel it has no way out of the tab, and Stop still works", async () => {
+  it("as the Helpers panel it has no way out, and Stop still works", async () => {
     api.getQueue.mockResolvedValue(QUEUE);
     api.stopTask.mockResolvedValue({ ...QUEUE, tasks: QUEUE.tasks.map((t) => ({ ...t, live: false })) });
     render(<Agents conversationId="shell-c1" />);
@@ -1668,7 +1668,7 @@ describe("Agents", () => {
     );
     expect(api.shipCommit.mock.calls).toEqual([["shell-c1", "Add the parser", [], asked]]);
     expect(await screen.findByText("Committed 44444444 to work/one.")).toBeInTheDocument();
-    // The Code tab is told, so its files list is read again.
+    // Project chat is told, so its files list is read again.
     expect(onShipped).toHaveBeenCalledTimes(1);
     // One line says it, and nothing to commit is not listed as in the way.
     expect(screen.queryByText(committedLine(sha))).toBeNull();

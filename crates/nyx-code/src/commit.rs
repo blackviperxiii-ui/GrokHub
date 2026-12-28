@@ -874,7 +874,7 @@ struct Place<'a> {
     branch: &'a str,
 }
 
-/// One line of the Code tab's activity log for this project, of a step the
+/// One line of project chat's activity log for this project, of a step the
 /// person confirmed.
 fn log(
     config_dir: &Path,

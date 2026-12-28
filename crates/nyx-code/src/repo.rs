@@ -1,4 +1,4 @@
-//! Code tab: a read-only look at the workspace's git repo (branch, changed
+//! Project chat: a read-only look at the workspace's git repo (branch, changed
 //! files, one file's diff) and the app's built-in skills. Nothing here writes
 //! to the repo or edits a skill.
 //!

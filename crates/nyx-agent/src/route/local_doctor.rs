@@ -431,6 +431,7 @@ pub fn diagnose(config_dir: &Path) -> Report {
         binary.as_deref(),
         &rd::missing_engine_libs(config_dir),
     ));
+    facts.extend(super::local_engine_ab::facts(config_dir));
     folder_facts(config_dir, &mut facts);
     let added = added_files(config_dir);
     if added > 0 {
@@ -662,6 +663,8 @@ mod tests {
             integrated: false,
             unified: false,
             driver: "25.2.0".into(),
+            device_id: None,
+            gfx: None,
         };
         let input = EnvironmentInput {
             installed_variant: Some("rocm".into()),
@@ -724,6 +727,8 @@ mod tests {
             integrated: false,
             unified: false,
             driver: "25.2.0".into(),
+            device_id: None,
+            gfx: None,
         };
         let input = EnvironmentInput {
             installed_variant: Some("vulkan".into()),

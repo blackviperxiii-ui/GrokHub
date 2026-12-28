@@ -1266,7 +1266,7 @@ impl Run<'_, '_> {
             self.k.workspace,
             self.k.perms,
         );
-        // A Code tab session's own guard (its push guard) after the gate.
+        // A project chat's own guard (its push guard) after the gate.
         match crate::code_guard::apply(
             &self.ep.chat_id,
             &call.name,

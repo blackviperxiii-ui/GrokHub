@@ -6,7 +6,7 @@
 //! start first paint. Never writes to any source store and never opens USB
 //! printers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -33,8 +33,9 @@ pub const SNAPSHOT_FILE: &str = "home_snapshot.json";
 pub const SNAPSHOT_VERSION: u32 = 1;
 const SNAPSHOT_CAP: u64 = 4 * 1024 * 1024;
 const MAX_LAN_PRINTER_PROBES: usize = 4;
-const MAX_PULSE_ITEMS: usize = 6;
-const MAX_DIGEST_ITEMS: usize = 6;
+/// What's New cards Home shows at once. The snapshot carries all of them,
+/// because Home skips the ones already seen there and Pulse still lists them.
+const VISIBLE_DIGEST_ITEMS: usize = 6;
 
 static SNAPSHOT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -161,6 +162,10 @@ pub struct LiveSection {
 #[serde(rename_all = "camelCase")]
 pub struct WhatsNewItem {
     pub id: String,
+    /// This occurrence of the item. Pulse reuses a card's id when the same
+    /// source reports again, so "seen on Home" goes by this and not by `id`.
+    #[serde(default)]
+    pub seen_key: String,
     pub badge: String,
     pub source: String,
     pub title: String,
@@ -816,7 +821,6 @@ fn collect_whats_new(
                         !print_alert_card_ids.contains(&p.id)
                             && !model_drop_ids.contains(p.id.as_str())
                     })
-                    .take(MAX_PULSE_ITEMS)
                     .map(|p| PulseSummaryItem {
                         id: p.id,
                         source: p.source,
@@ -833,7 +837,6 @@ fn collect_whats_new(
                     .ideas
                     .into_iter()
                     .flat_map(|g| g.ideas)
-                    .take(MAX_PULSE_ITEMS)
                     .map(|i| IdeaSummaryItem {
                         id: i.id,
                         title: i.title,
@@ -850,6 +853,12 @@ fn collect_whats_new(
     } else {
         (Vec::new(), Vec::new())
     };
+
+    let created: HashMap<&str, u64> = raw_cards
+        .iter()
+        .map(|c| (c.id.as_str(), c.created_at))
+        .collect();
+    let occurrence = |id: &str| format!("{id}@{}", created.get(id).copied().unwrap_or_default());
 
     let mut items: Vec<WhatsNewItem> = Vec::new();
     if matches!(app_update.phase.as_str(), "ready" | "downloading")
@@ -885,6 +894,13 @@ fn collect_whats_new(
         };
         items.push(WhatsNewItem {
             id: "updates:pending".to_string(),
+            seen_key: format!(
+                "updates:pending@{}",
+                app_update
+                    .target_version
+                    .as_deref()
+                    .unwrap_or(&updates_tile.headline)
+            ),
             badge: "updated".to_string(),
             source: if app_update.phase == "idle" {
                 "updates_tile"
@@ -902,11 +918,9 @@ fn collect_whats_new(
     }
 
     for drop in &model_drops {
-        if items.len() >= MAX_DIGEST_ITEMS {
-            break;
-        }
         items.push(WhatsNewItem {
             id: format!("model_drop:{}", drop.id),
+            seen_key: format!("model_drop:{}", occurrence(&drop.id)),
             badge: "new".to_string(),
             source: "model_drop".to_string(),
             title: drop.title.clone(),
@@ -919,11 +933,9 @@ fn collect_whats_new(
     }
 
     for post in &pulse_posts {
-        if items.len() >= MAX_DIGEST_ITEMS {
-            break;
-        }
         items.push(WhatsNewItem {
             id: format!("pulse:{}", post.id),
+            seen_key: format!("pulse:{}", occurrence(&post.id)),
             badge: "new".to_string(),
             source: "pulse".to_string(),
             title: post.title.clone(),
@@ -936,11 +948,9 @@ fn collect_whats_new(
     }
 
     for idea in &ideas {
-        if items.len() >= MAX_DIGEST_ITEMS {
-            break;
-        }
         items.push(WhatsNewItem {
             id: format!("idea:{}", idea.id),
+            seen_key: format!("idea:{}", occurrence(&idea.id)),
             badge: "idea".to_string(),
             source: "idea".to_string(),
             title: idea.title.clone(),
@@ -976,7 +986,7 @@ fn build_quick_actions(
         None
     };
     let active_printers = live.printers.iter().filter(|p| p.active).count();
-    let new_badge = whats_new.items.len();
+    let new_badge = whats_new.items.len().min(VISIBLE_DIGEST_ITEMS);
 
     vec![
         QuickActionMeta {
@@ -1500,6 +1510,120 @@ mod tests {
         assert_eq!(lab.target_view, "print-lab");
         assert_eq!(lab.badge_count, Some(1));
         assert!(lab.enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Home hides what was seen, and Pulse keeps those cards. So items already
+    /// seen must not take every slot and hold newer kinds back.
+    #[test]
+    fn whats_new_sends_more_than_home_shows_so_seen_items_cannot_starve_it() {
+        let dir = tmp_dir("whats-new-depth");
+        let now = 1_750_000_000_000u64;
+        let mut cards: Vec<UpdateCard> = (0..7u64)
+            .map(|n| {
+                ModelOffer {
+                    file: ModelFile {
+                        path: dir.join(format!("part-{n}.3mf")),
+                        name: format!("part-{n}.3mf"),
+                        bytes: 2048,
+                    },
+                    dims: Some([40.0, 30.0, 12.0]),
+                    thumb: None,
+                }
+                .card(None, now - 400 - n)
+            })
+            .collect();
+        cards.extend((0..30u64).map(|n| {
+            digest_card(
+                &format!("feed:news-{n}"),
+                &format!("Release notes {n} published"),
+                "New improvements landed.",
+                now - 300 - n,
+            )
+        }));
+        cards.push(idea_card(
+            "idea:clean-1",
+            "I can tidy Downloads",
+            "Archive old installers",
+            now - 200,
+        ));
+        std::fs::write(
+            dir.join("updates.json"),
+            serde_json::to_string_pretty(&cards).unwrap(),
+        )
+        .unwrap();
+
+        let fake_telemetry = |name: &str| Err(format!("offline: {name}"));
+        let snap = collect_with(
+            &dir,
+            now,
+            LiveInputs {
+                decisions: Vec::new(),
+                helper_ids: HashSet::new(),
+                bg_jobs: Vec::new(),
+                updates_sources: None,
+                update_phase: UpdatePhase::Idle,
+                print_lab_enabled: false,
+                pulse_enabled: true,
+                telemetry_reader: &fake_telemetry,
+            },
+        );
+
+        let items = &snap.payload.whats_new.items;
+        let count = |source: &str| items.iter().filter(|i| i.source == source).count();
+        assert_eq!(count("model_drop"), 7);
+        assert_eq!(count("pulse"), 30);
+        assert_eq!(count("idea"), 1);
+        // The Pulse shortcut's badge still tops out at what Home shows.
+        let pulse = snap
+            .payload
+            .quick_actions
+            .iter()
+            .find(|q| q.id == "open_pulse")
+            .unwrap();
+        assert_eq!(pulse.badge_count, Some(6));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source that reports again reuses its card id, so only the seen key
+    /// can tell Home that something new happened.
+    #[test]
+    fn a_repeat_on_the_same_card_gets_a_new_seen_key() {
+        use nyx_core::update_feed::automation_failed_card;
+        let dir = tmp_dir("whats-new-seen-key");
+        let now = 1_750_000_000_000u64;
+        let item_at = |created: u64| {
+            let card = automation_failed_card("workflow:w1", "Nightly", "Blocked", created);
+            std::fs::write(
+                dir.join("updates.json"),
+                serde_json::to_string_pretty(&vec![card]).unwrap(),
+            )
+            .unwrap();
+            let fake_telemetry = |name: &str| Err(format!("offline: {name}"));
+            let snap = collect_with(
+                &dir,
+                now,
+                LiveInputs {
+                    decisions: Vec::new(),
+                    helper_ids: HashSet::new(),
+                    bg_jobs: Vec::new(),
+                    updates_sources: None,
+                    update_phase: UpdatePhase::Idle,
+                    print_lab_enabled: false,
+                    pulse_enabled: true,
+                    telemetry_reader: &fake_telemetry,
+                },
+            );
+            snap.payload.whats_new.items[0].clone()
+        };
+        let first = item_at(now - 9_000);
+        let again = item_at(now - 1_000);
+        assert_eq!(first.id, "pulse:fail-workflow:w1");
+        assert_eq!(again.id, first.id);
+        assert_eq!(first.seen_key, "pulse:fail-workflow:w1@1749999991000");
+        assert_eq!(again.seen_key, "pulse:fail-workflow:w1@1749999999000");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

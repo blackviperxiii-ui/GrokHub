@@ -112,6 +112,8 @@ export default defineConfig(({ command, mode }) => {
         /Automations\.css/,
         /run-phase\.css/,
         /home-tiles-visuals\.css/,
+        /PrintLab\.css/,
+        /PrintersTab\.css/,
       ],
     },
     // Workers stay up between files, so each loads vitest, jsdom and the

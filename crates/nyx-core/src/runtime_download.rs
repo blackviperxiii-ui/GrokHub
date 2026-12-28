@@ -37,7 +37,25 @@ struct VariantFile {
     /// computer must have them (`hipblas.dll` from the AMD HIP SDK).
     #[serde(default)]
     needs: Vec<String>,
+    #[serde(flatten)]
+    gpus: VariantGpus,
     assets: Vec<PlatformAsset>,
+}
+
+/// Which AMD cards a ROCm build runs on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct VariantGpus {
+    /// Architectures (`gfx1100`) the build carries kernels for.
+    #[serde(default)]
+    pub gfx: Vec<String>,
+    /// The only `HSA_OVERRIDE_GFX_VERSION` values the app sets: an
+    /// architecture the build lacks → the compatible one it runs as.
+    #[serde(default)]
+    pub gfx_override: std::collections::BTreeMap<String, String>,
+    /// Never the default build: it runs only on a computer where a speed
+    /// comparison found it faster ([`crate::rocm_engine`]).
+    #[serde(default)]
+    pub measure_first: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -196,12 +214,23 @@ pub fn variant_for_key(key: &str, backend: &str) -> Option<(Manifest, u32)> {
     ))
 }
 
+/// The cards the `backend` build for platform `key` runs on.
+pub fn variant_gpus(key: &str, backend: &str) -> Option<VariantGpus> {
+    parse_manifest()
+        .ok()?
+        .variants
+        .into_values()
+        .find(|v| v.platform == key && v.backend == backend)
+        .map(|v| v.gpus)
+}
+
 /// The faster build for this machine: CUDA when an NVIDIA GPU has a new
 /// enough driver, else ROCm when a discrete AMD card is one the ROCm build
 /// targets and `rocm_ready` holds (HIP libs + Tensile library + target
 /// `gfx` kernels). A build is skipped when `has_lib` doesn't find a library it
 /// [`Manifest::needs`]: without them its GPU backend never loads and every
 /// model runs on the CPU, while the standard (Vulkan) build uses the GPU.
+/// A [`VariantGpus::measure_first`] build is never offered here.
 pub fn faster_engine_for_checked(
     key: &str,
     gpus: &[crate::local_profile::Gpu],
@@ -217,9 +246,16 @@ pub fn faster_engine_for_checked(
         if !rocm_ready {
             return None;
         }
+        let cards = variant_gpus(key, "rocm").filter(|c| !c.measure_first)?;
         variant_for_key(key, "rocm").filter(|_| {
-            gpus.iter()
-                .any(|g| g.vendor == GpuVendor::Amd && !g.integrated && rocm_targets(&g.name))
+            gpus.iter().any(|g| {
+                g.vendor == GpuVendor::Amd
+                    && !g.integrated
+                    && match &g.gfx {
+                        Some(gfx) => cards.gfx.contains(gfx),
+                        None => rocm_targets(&g.name),
+                    }
+            })
         })
     };
     let loads = |(m, _): &(Manifest, u32)| m.needs.iter().all(|n| has_lib(n));
@@ -237,7 +273,8 @@ pub fn faster_engine_for(
     faster_engine_for_checked(key, gpus, has_lib, true)
 }
 
-/// AMD cards the pinned ROCm build has kernels for: RDNA1 and newer, so
+/// AMD cards the pinned ROCm build has kernels for, by name, for a card whose
+/// architecture is unknown: RDNA1 and newer, so
 /// Radeon RX 5000 through 9000 and Radeon Pro W6000/W7000. Polaris (RX 400
 /// and 500) and Vega stay on the Vulkan engine.
 fn rocm_targets(name: &str) -> bool {
@@ -519,41 +556,6 @@ pub struct RocmProbe {
     pub fallback_reason: Option<String>,
 }
 
-/// Decode a Linux KFD `gfx_target_version` property (e.g. `120001` -> `"gfx1201"`, `90010` -> `"gfx90a"`).
-/// Returns `None` for CPU nodes (`0`) or unparseable values.
-pub fn parse_kfd_gfx_target_version(props: &str) -> Option<String> {
-    let val: u32 = props
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("gfx_target_version"))?
-        .trim()
-        .parse()
-        .ok()?;
-    if val == 0 {
-        return None;
-    }
-    let major = val / 10_000;
-    let minor = (val / 100) % 100;
-    let step = val % 100;
-    if step >= 10 {
-        Some(format!("gfx{major}{minor}{step:x}"))
-    } else {
-        Some(format!("gfx{major}{minor}{step}"))
-    }
-}
-
-/// Parse `HSA_OVERRIDE_GFX_VERSION` (e.g. `"12.0.1"` -> `"gfx1201"`, `"11.0.0"` -> `"gfx1100"`).
-pub fn parse_hsa_override(val: &str) -> Option<String> {
-    let mut parts = val.trim().split('.');
-    let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = parts.next()?.parse().ok()?;
-    let step: u32 = parts.next()?.parse().ok()?;
-    if step >= 10 {
-        Some(format!("gfx{major}{minor}{step:x}"))
-    } else {
-        Some(format!("gfx{major}{minor}{step}"))
-    }
-}
-
 /// Pure ROCm readiness check verifying HIP libs, Tensile library presence, and
 /// target `gfx` arch kernel coverage. Falls back to Vulkan when any requirement is missing.
 pub fn probe_rocm_with(
@@ -602,8 +604,22 @@ pub fn probe_rocm_with(
     }
 }
 
-/// Probe the host for HIP/ROCm path, `gfx` arch, HIP libraries, and Tensile kernels.
-pub fn probe_rocm(_gpus: &[crate::local_profile::Gpu]) -> RocmProbe {
+/// Probe the host for HIP/ROCm path, HIP libraries, and Tensile kernels for
+/// the first discrete AMD card in `gpus` whose `gfx` arch is known.
+pub fn probe_rocm(gpus: &[crate::local_profile::Gpu]) -> RocmProbe {
+    let arch = gpus
+        .iter()
+        .filter(|g| g.discrete())
+        .find_map(|g| g.gfx.as_deref());
+    probe_rocm_for(arch)
+}
+
+/// The installed ROCm has rocBLAS kernels for `arch` (`gfx1100`).
+pub fn rocm_has_kernels(arch: &str) -> bool {
+    probe_rocm_for(Some(arch)).has_arch_kernels
+}
+
+fn probe_rocm_for(gfx_arch: Option<&str>) -> RocmProbe {
     let mut hip_candidates: Vec<PathBuf> = Vec::new();
     for var in ["HIP_PATH", "ROCM_PATH"] {
         if let Some(p) = std::env::var_os(var) {
@@ -629,24 +645,6 @@ pub fn probe_rocm(_gpus: &[crate::local_profile::Gpu]) -> RocmProbe {
     }
     let hip_dir = hip_candidates.into_iter().find(|p| p.is_dir());
     let hip_path = hip_dir.as_ref().map(|p| p.display().to_string());
-
-    let gfx_arch = std::env::var("HSA_OVERRIDE_GFX_VERSION")
-        .ok()
-        .and_then(|v| parse_hsa_override(&v))
-        .or_else(|| {
-            let nodes = Path::new("/sys/class/kfd/kfd/topology/nodes");
-            let rd = fs::read_dir(nodes).ok()?;
-            let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            dirs.sort();
-            for d in dirs {
-                if let Ok(props) = fs::read_to_string(d.join("properties")) {
-                    if let Some(arch) = parse_kfd_gfx_target_version(&props) {
-                        return Some(arch);
-                    }
-                }
-            }
-            None
-        });
 
     let needed_libs: &[&str] = if cfg!(windows) {
         &["hipblas.dll", "rocblas.dll"]
@@ -697,7 +695,7 @@ pub fn probe_rocm(_gpus: &[crate::local_profile::Gpu]) -> RocmProbe {
     }
     probe_rocm_with(
         hip_path.as_deref(),
-        gfx_arch.as_deref(),
+        gfx_arch,
         has_hip_libs,
         &tensile_files,
     )
@@ -728,7 +726,8 @@ pub fn installed_variant_display(config_dir: &Path) -> Option<String> {
 
 /// Folders the system loader searches for a library the engine's GPU
 /// backend imports, after the engine's own folder: `System32` then `PATH`
-/// on Windows, `LD_LIBRARY_PATH` elsewhere. The engine's own folder doesn't
+/// on Windows, `LD_LIBRARY_PATH` elsewhere, then on Linux the folders in
+/// `/etc/ld.so.conf` and the default ones. The engine's own folder doesn't
 /// count: installing a build clears its libraries.
 fn system_lib_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -743,12 +742,74 @@ fn system_lib_dirs() -> Vec<PathBuf> {
     if let Some(list) = std::env::var_os(search) {
         dirs.extend(std::env::split_paths(&list));
     }
+    if cfg!(target_os = "linux") {
+        dirs.extend(ld_so_conf_dirs(Path::new("/etc/ld.so.conf"), 4));
+        dirs.extend(["/lib64", "/usr/lib64", "/lib", "/usr/lib"].map(PathBuf::from));
+    }
     dirs
+}
+
+/// Library folders a loader config names, following `include` lines (whose
+/// file name may hold one `*`) at most `depth` files deep.
+fn ld_so_conf_dirs(conf: &Path, depth: u8) -> Vec<PathBuf> {
+    let Ok(text) = fs::read_to_string(conf) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let Some(pattern) = line
+            .strip_prefix("include")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        else {
+            if line.starts_with('/') {
+                dirs.push(PathBuf::from(line));
+            }
+            continue;
+        };
+        if depth == 0 {
+            continue;
+        }
+        for pattern in pattern.split_whitespace() {
+            let path = conf.parent().unwrap_or(Path::new("/")).join(pattern);
+            for file in glob_file_name(&path) {
+                dirs.extend(ld_so_conf_dirs(&file, depth - 1));
+            }
+        }
+    }
+    dirs
+}
+
+/// The files `path` names, where its last part may hold one `*`, in order.
+fn glob_file_name(path: &Path) -> Vec<PathBuf> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let Some((start, end)) = name.split_once('*') else {
+        return vec![path.to_path_buf()];
+    };
+    let mut files: Vec<PathBuf> = path
+        .parent()
+        .and_then(|dir| fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.len() >= start.len() + end.len() && n.starts_with(start) && n.ends_with(end)
+        })
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    files
 }
 
 /// `name` (`hipblas.dll`) is where the loader finds it on this computer.
 pub fn system_lib_found(name: &str) -> bool {
-    system_lib_dirs().iter().any(|d| d.join(name).is_file())
+    system_lib_path(name).is_some()
+}
+
+/// The file the loader finds for `name` on this computer.
+pub fn system_lib_path(name: &str) -> Option<PathBuf> {
+    find_in_dirs(system_lib_dirs(), name)
 }
 
 /// Libraries the installed build in `{config}/bin` needs that `has_lib`
@@ -1093,7 +1154,7 @@ pub fn engine_ok(version: &str) -> Result<(), String> {
 
 /// The build number in a `bNNNNN` tag or in `--version` output, which reads
 /// `version: 12963 (abc1234)` or `version: ... (build 12963, commit abc1234)`.
-fn engine_build(text: &str) -> Option<u32> {
+pub fn engine_build(text: &str) -> Option<u32> {
     let text = text.trim();
     if let Some(n) = text.strip_prefix('b').and_then(|n| n.parse().ok()) {
         return Some(n);
@@ -2405,6 +2466,8 @@ mod tests {
             integrated: false,
             unified: false,
             driver: driver.into(),
+            device_id: None,
+            gfx: None,
         }
     }
 
@@ -2507,7 +2570,7 @@ mod tests {
             ),
             None
         );
-        // Linux's ROCm build needs a system ROCm install, so none is pinned.
+        // Linux's ROCm build runs only where a comparison found it faster.
         assert_eq!(
             faster_engine_for(
                 "linux-x86_64",
@@ -2522,6 +2585,67 @@ mod tests {
             faster_engine_for("windows-x86_64", &both, &hip_sdk).and_then(|m| m.variant),
             Some("cuda".into())
         );
+    }
+
+    #[test]
+    fn a_known_architecture_decides_the_windows_rocm_build_over_the_name() {
+        use crate::local_profile::GpuVendor::Amd;
+        let card = |name: &str, gfx: &str| crate::local_profile::Gpu {
+            name: name.into(),
+            gfx: Some(gfx.into()),
+            ..gpu(Amd, "")
+        };
+        let variant =
+            |g| faster_engine_for("windows-x86_64", &[g], &hip_sdk).and_then(|m| m.variant);
+        // A name the list doesn't know, on an architecture the build has.
+        assert_eq!(
+            variant(card("AMD Radeon Graphics Card", "gfx1201")),
+            Some("rocm".into())
+        );
+        // A name that looks right, on one it lacks.
+        assert_eq!(variant(card("AMD Radeon RX 7900 XTX", "gfx1300")), None);
+    }
+
+    #[test]
+    fn the_linux_rocm_build_is_pinned_with_what_it_needs() {
+        let (m, _) = variant_for_key("linux-x86_64", "rocm").expect("rocm");
+        assert_eq!(m.version, "b13468");
+        assert_eq!(
+            m.asset.archive_file_name(),
+            "llama-b13468-bin-ubuntu-rocm-10.0-x64.tar.gz"
+        );
+        assert_eq!(
+            m.needs,
+            ["libamdhip64.so.7", "libhipblas.so.3", "librocblas.so.5"]
+        );
+        assert!(m.extras.is_empty());
+        assert!(variant_gpus("linux-x86_64", "rocm").unwrap().measure_first);
+        let windows = variant_gpus("windows-x86_64", "rocm").unwrap();
+        assert!(!windows.measure_first);
+        assert_eq!(variant_gpus("linux-aarch64", "rocm"), None);
+    }
+
+    #[test]
+    fn loader_folders_come_from_the_config_and_its_includes() {
+        let dir = tmp("ldconf");
+        fs::create_dir_all(dir.join("conf.d")).unwrap();
+        fs::write(
+            dir.join("ld.so.conf"),
+            "# comment\ninclude conf.d/*.conf\n/opt/first/lib # note\nincluded/not/a/dir\n",
+        )
+        .unwrap();
+        fs::write(dir.join("conf.d/b.conf"), "/opt/b/lib\n").unwrap();
+        fs::write(dir.join("conf.d/a.conf"), "/opt/a/lib\n/opt/a/lib64\n").unwrap();
+        fs::write(dir.join("conf.d/skip.txt"), "/opt/skip\n").unwrap();
+        // A config that includes itself ends.
+        fs::write(dir.join("loop.conf"), "/opt/loop\ninclude loop.conf\n").unwrap();
+        assert_eq!(
+            ld_so_conf_dirs(&dir.join("ld.so.conf"), 4),
+            ["/opt/a/lib", "/opt/a/lib64", "/opt/b/lib", "/opt/first/lib"].map(PathBuf::from)
+        );
+        assert_eq!(ld_so_conf_dirs(&dir.join("loop.conf"), 2).len(), 3);
+        assert!(ld_so_conf_dirs(&dir.join("missing"), 4).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn tmp(label: &str) -> PathBuf {
@@ -2942,6 +3066,8 @@ mod tests {
             integrated: false,
             unified: false,
             driver: "25.0".into(),
+            device_id: None,
+            gfx: None,
         };
         let amd = [gpu(GpuVendor::Amd, "Radeon RX 9070 XT")];
         let intel = [gpu(GpuVendor::Intel, "Intel Arc B580")];
@@ -3021,24 +3147,6 @@ mod tests {
     #[test]
     fn rocm_probe_requires_hip_tensile_and_matching_gfx_arch_kernels() {
         use crate::local_profile::{Gpu, GpuVendor};
-        assert_eq!(
-            parse_kfd_gfx_target_version("cpu_cores_count 16\ngfx_target_version 0\n"),
-            None
-        );
-        assert_eq!(
-            parse_kfd_gfx_target_version("simd_count 64\ngfx_target_version 120001\n").as_deref(),
-            Some("gfx1201")
-        );
-        assert_eq!(
-            parse_kfd_gfx_target_version("gfx_target_version 110000\n").as_deref(),
-            Some("gfx1100")
-        );
-        assert_eq!(
-            parse_kfd_gfx_target_version("gfx_target_version 90010\n").as_deref(),
-            Some("gfx90a")
-        );
-        assert_eq!(parse_hsa_override("12.0.1").as_deref(), Some("gfx1201"));
-
         let ok = probe_rocm_with(
             Some("/opt/rocm"),
             Some("gfx1201"),
@@ -3070,6 +3178,8 @@ mod tests {
             integrated: false,
             unified: false,
             driver: "25.0".into(),
+            device_id: None,
+            gfx: None,
         }];
         assert_eq!(
             faster_engine_for_checked("windows-x86_64", &amd, &|_| true, false),
