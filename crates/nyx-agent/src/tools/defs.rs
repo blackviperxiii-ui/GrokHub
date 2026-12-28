@@ -153,7 +153,7 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: repo_map::NAME,
-            blurb: "Ranked tree-sitter symbol map of the workspace",
+            blurb: "Ranked symbol map of the workspace",
             defer: true,
             schema: repo_map::schema,
             visible: always,
@@ -167,14 +167,14 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: lsp::NAME,
-            blurb: "LSP diagnostics, definition, references, and hover via an installed language server",
+            blurb: "Diagnostics, definition, references and hover from a language server",
             defer: true,
             schema: lsp::schema,
             visible: always,
         },
         ToolDef {
             name: session_search::NAME,
-            blurb: "Search earlier chats for something said, no model call",
+            blurb: "Search earlier chats for something said",
             defer: true,
             schema: session_search::schema,
             visible: always,
@@ -230,7 +230,7 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: local_ai::STATUS,
-            blurb: "Diagnose the local model by reading its own folders",
+            blurb: "Diagnose the local model",
             defer: true,
             schema: local_ai::status_schema,
             visible: always,
@@ -244,7 +244,7 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: mods::SEARCH,
-            blurb: "Search mods for a game on its sanctioned sources",
+            blurb: "Search a game's sanctioned mod sources",
             defer: true,
             schema: mods::search_schema,
             visible: mods_on,
@@ -653,28 +653,28 @@ pub fn action_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: print3d::prepare::SLICE,
-            blurb: "Slice a Print Lab model into a new file",
+            blurb: "Slice a Print Lab model",
             defer: true,
             schema: print3d::prepare::slice_schema,
             visible: not_readonly,
         },
         ToolDef {
             name: cad::COMPILE,
-            blurb: "Compile parametric CAD and export watertight 3MF",
+            blurb: "Compile parametric CAD to a 3MF",
             defer: true,
             schema: cad::compile_schema,
             visible: not_readonly,
         },
         ToolDef {
             name: cad::GEN3D,
-            blurb: "Generate local 3D mesh via ComfyUI ROCm and repair",
+            blurb: "Generate a local 3D mesh via ComfyUI",
             defer: true,
             schema: cad::gen3d_schema,
             visible: not_readonly,
         },
         ToolDef {
             name: cad::REPAIR_EXPORT,
-            blurb: "Repair a mesh and export verified watertight 3MF",
+            blurb: "Repair a mesh to a watertight 3MF",
             defer: true,
             schema: cad::repair_export_schema,
             visible: not_readonly,
@@ -828,6 +828,13 @@ pub fn all_defs() -> impl Iterator<Item = &'static ToolDef> {
         .chain(desktop_tail_defs())
         .chain(std::iter::once(board_cards_def()))
         .chain(workhorse_defs())
+}
+
+/// Navigation tools offered up front to a Chat with a project attached.
+pub(crate) fn offers_project_navigation(session: &str, name: &str) -> bool {
+    matches!(name, "repo_map" | "code_explore" | "lsp")
+        && crate::code_guard::is_project_chat(session)
+        && !crate::code_guard::is_chat_only(session)
 }
 
 pub fn find_def(name: &str) -> Option<ToolDef> {

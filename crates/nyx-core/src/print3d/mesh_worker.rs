@@ -138,10 +138,11 @@ pub struct DownloadProgress {
     pub total: Option<u64>,
 }
 
-/// HTTPS GitHub Releases fetch for the pinned mesh-worker archive.
-pub struct HttpFetch;
+/// HTTPS GitHub Releases fetch for the pinned mesh-worker archive. It asks the
+/// caller's egress guard before every hop, which writes the net log line.
+pub struct HttpFetch<G>(pub G);
 
-impl Fetch for HttpFetch {
+impl<G: Fn(&str) -> Result<(), String> + Send + Sync> Fetch for HttpFetch<G> {
     fn open(&self, url: &str) -> Result<Vec<u8>, String> {
         self.open_with_progress(url, &mut |_, _| {})
     }
@@ -151,7 +152,10 @@ impl Fetch for HttpFetch {
         url: &str,
         on: &mut dyn FnMut(u64, Option<u64>),
     ) -> Result<Vec<u8>, String> {
-        runtime_download_url_ok(url)?;
+        let check = |hop: &str| {
+            runtime_download_url_ok(hop)?;
+            (self.0)(hop)
+        };
         let agent = http::agent(Opts {
             connect: Duration::from_secs(20),
             read: Some(Duration::from_secs(120)),
@@ -165,7 +169,7 @@ impl Fetch for HttpFetch {
             &[("user-agent", USER_AGENT)],
             DOWNLOAD_REDIRECTS,
             "while downloading the mesh repair tool",
-            &runtime_download_url_ok,
+            &check,
         )?;
         if !(200..300).contains(&resp.status()) {
             return Err(format!(

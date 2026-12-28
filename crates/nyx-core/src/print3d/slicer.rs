@@ -17,6 +17,7 @@ use crate::runtime_download::{Fetch, Outcome, PlatformAsset};
 use crate::ssrf::runtime_download_url_ok;
 use crate::tool_engine::{Build, Tool};
 
+use super::slice_progress::{ProgressPipe, SliceProgress};
 use super::threemf::{read_3mf, ThreeMfInfo};
 
 /// Pinned OrcaSlicer release version.
@@ -464,7 +465,7 @@ pub fn prepare_copy(
         prepared.inputs.push(copy);
     }
     let args = build_prepare_args(&prepared, operation)?;
-    let result = run_cli(binary, &prepared, args, cancelled)?;
+    let result = run_cli(binary, &prepared, args, cancelled, None)?;
     if let Some(json) = &result.result_json {
         if let Some(code) = json.get("return_code").and_then(serde_json::Value::as_i64) {
             if code != 0 {
@@ -488,7 +489,38 @@ pub fn slice_headless(
     cancelled: impl Fn() -> bool,
 ) -> Result<SliceResult, SliceError> {
     let args = build_cli_args(req)?;
-    run_cli(binary, req, args, cancelled)
+    run_cli(binary, req, args, cancelled, None)
+}
+
+/// [`slice_headless`] that also reports OrcaSlicer's own progress. The CLI
+/// writes it to a named pipe, on Linux only; elsewhere `on` is never called.
+pub fn slice_with_progress(
+    binary: &Path,
+    req: &SliceRequest,
+    cancelled: impl Fn() -> bool,
+    on: &mut dyn FnMut(SliceProgress),
+) -> Result<SliceResult, SliceError> {
+    let mut args = build_cli_args(req)?;
+    let scratch = super::plate::Scratch::new().map_err(SliceError::InvalidRequest)?;
+    let pipe = ProgressPipe::open(&scratch.0);
+    if let Some(pipe) = &pipe {
+        args.splice(
+            0..0,
+            [
+                OsString::from("--pipe"),
+                pipe.path().as_os_str().to_os_string(),
+            ],
+        );
+    }
+    let report = std::cell::RefCell::new((pipe, on));
+    let pump = || {
+        let (pipe, on) = &mut *report.borrow_mut();
+        if let Some(pipe) = pipe {
+            pipe.drain(*on);
+        }
+    };
+    // `run_cli` polls this while it waits, and once more when the CLI ends.
+    run_cli(binary, req, args, cancelled, Some(&pump))
 }
 
 fn run_cli(
@@ -496,7 +528,17 @@ fn run_cli(
     req: &SliceRequest,
     args: Vec<OsString>,
     cancelled: impl Fn() -> bool,
+    pump: Option<&dyn Fn()>,
 ) -> Result<SliceResult, SliceError> {
+    let pump = || {
+        if let Some(pump) = pump {
+            pump();
+        }
+    };
+    let polled = || {
+        pump();
+        cancelled()
+    };
     let out_dir = resolve_output_dir(req);
     if let Some(dir) = &out_dir {
         fs::create_dir_all(dir)
@@ -522,12 +564,13 @@ fn run_cli(
         cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
     }
 
-    let captured = match capture_cancellable(&mut cmd, req.timeout, STDOUT_CAP, cancelled) {
+    let captured = match capture_cancellable(&mut cmd, req.timeout, STDOUT_CAP, polled) {
         CaptureOutcome::Completed(c) => c,
         CaptureOutcome::Cancelled => return Err(SliceError::Cancelled),
         CaptureOutcome::TimedOut => return Err(SliceError::TimedOut),
         CaptureOutcome::SpawnFailed(msg) => return Err(SliceError::SpawnFailed(msg)),
     };
+    pump();
 
     let result_json = out_dir
         .as_ref()

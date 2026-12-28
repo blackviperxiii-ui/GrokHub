@@ -16,6 +16,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{capabilities, ShellState};
 
+#[path = "print_lab/camera.rs"]
+pub(crate) mod camera;
 #[path = "print_lab/context.rs"]
 pub(crate) mod context;
 #[path = "print_lab/fleet.rs"]
@@ -28,6 +30,8 @@ mod mesh_jobs;
 pub(crate) mod plate;
 #[path = "print_lab/resin.rs"]
 pub(crate) mod resin;
+#[path = "print_lab/slice.rs"]
+pub(crate) mod slice;
 #[path = "print_lab/trash.rs"]
 pub(crate) mod trash;
 
@@ -729,7 +733,7 @@ pub(crate) fn register_agent_tools(app: &AppHandle) {
         if dir != config {
             return Err("OrcaSlicer can only be installed in this app's settings folder.".into());
         }
-        plate::install_slicer(dir, stop)
+        plate::install_slicer(dir, stop, &mut |_| {})
     }));
 }
 
@@ -752,7 +756,12 @@ fn ensure_mesh_worker(app: &AppHandle, config_dir: &Path) -> Result<(), String> 
     }
     nyx_core::print3d::mesh_worker::ensure_installed(
         config_dir,
-        &nyx_core::print3d::mesh_worker::HttpFetch,
+        &nyx_core::print3d::mesh_worker::HttpFetch(|hop: &str| {
+            nyx_agent::harness::guard_quiet(
+                config_dir,
+                &nyx_agent::harness::EgressReq::new(hop, &[]),
+            )
+        }),
         &mut |progress| {
             let _ = app.emit(MESH_WORKER_EVENT, progress);
         },

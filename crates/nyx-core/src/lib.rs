@@ -223,6 +223,7 @@ pub mod pulse_auto;
 pub mod pulse_diversity;
 pub mod pulse_ideas;
 pub mod pulse_models;
+pub mod pulse_print3d;
 pub mod pulse_sources;
 pub mod pulse_starter;
 pub mod pulse_weather;

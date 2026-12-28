@@ -3,7 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::time::Duration;
 
 use base64::Engine;
@@ -227,21 +227,37 @@ pub(crate) async fn print_lab_plate_install_slicer(
 ) -> Result<(), String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || install_slicer(&dir, &|| false))
+    tauri::async_runtime::spawn_blocking(move || install_slicer(&dir, &|| false, &mut |_| {}))
         .await
         .map_err(|e| e.to_string())?
 }
 
-/// Install the pinned OrcaSlicer, for the plate tools or the agent's slice tool.
-pub(crate) fn install_slicer(dir: &Path, stop: &dyn Fn() -> bool) -> Result<(), String> {
+/// Install the pinned OrcaSlicer, for the plate tools, the Slicer tab or the
+/// agent's slice tool. `on` gets the percent downloaded, when known.
+pub(crate) fn install_slicer(
+    dir: &Path,
+    stop: &dyn Fn() -> bool,
+    on: &mut dyn FnMut(Option<u8>),
+) -> Result<(), String> {
     require_print_lab()?;
-    let _guard = SLICER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Another install can hold this for minutes; Stop still works meanwhile.
+    let _guard = loop {
+        if stop() {
+            return Err("The OrcaSlicer download stopped.".into());
+        }
+        match SLICER_LOCK.try_lock() {
+            Ok(guard) => break guard,
+            Err(TryLockError::Poisoned(err)) => break err.into_inner(),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
     if slicer::installed(dir) {
         return Ok(());
     }
     nyx_core::offline::refuse()?;
     let key = nyx_core::runtime_download::platform_key()
         .ok_or("OrcaSlicer has no build for this computer.")?;
+    use nyx_core::model_download::Progress;
     use nyx_core::runtime_download::Outcome;
     let control = nyx_core::model_download::Control::default();
     slicer::download(
@@ -249,10 +265,17 @@ pub(crate) fn install_slicer(dir: &Path, stop: &dyn Fn() -> bool) -> Result<(), 
         key,
         &crate::local_engine::HttpEngineFetch,
         &control,
-        &mut |_| {
+        &mut |progress| {
             if stop() {
                 control.cancel();
             }
+            on(match progress {
+                Progress::Bytes {
+                    done,
+                    total: Some(total),
+                } if total > 0 => Some((done.min(total) * 100 / total) as u8),
+                _ => None,
+            });
         },
     )
     .map(|_| ())
