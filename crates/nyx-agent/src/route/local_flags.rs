@@ -247,11 +247,17 @@ pub fn hip_visible_env(
     gpus: &[Gpu],
     is_set: impl Fn(&str) -> bool,
 ) -> Vec<(&'static str, String)> {
-    if backend != Backend::Rocm || is_set("HIP_VISIBLE_DEVICES") {
+    if backend != Backend::Rocm
+        || is_set("HIP_VISIBLE_DEVICES")
+        || is_set("ROCR_VISIBLE_DEVICES")
+    {
         return Vec::new();
     }
     hip_discrete_devices(gpus)
-        .map(|d| vec![("HIP_VISIBLE_DEVICES", d)])
+        .map(|d| {
+            let indices: Vec<u32> = d.split(',').filter_map(|i| i.parse().ok()).collect();
+            devices::hip_pin_env(&indices, cfg!(target_os = "windows"))
+        })
         .unwrap_or_default()
 }
 
@@ -441,6 +447,9 @@ pub fn lower_priority(pid: u32) {
     }
     let _ = pid;
 }
+
+#[path = "local_flags_devices.rs"]
+pub(crate) mod devices;
 
 #[cfg(test)]
 #[path = "local_flags_tests.rs"]
