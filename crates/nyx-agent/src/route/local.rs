@@ -1996,7 +1996,7 @@ pub(super) fn serve_request_streaming(
         }
         return out;
     }
-    if !req.tools.is_empty() {
+    if !req.tools.is_empty() || req.text_format.is_some() {
         super::local_spec::note_tools();
     }
     // After the turn's model choice and surface guards are set, so a switch is

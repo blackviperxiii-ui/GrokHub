@@ -16,6 +16,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{capabilities, ShellState};
 
+#[path = "print_lab/camera.rs"]
+pub(crate) mod camera;
 #[path = "print_lab/context.rs"]
 pub(crate) mod context;
 #[path = "print_lab/fleet.rs"]
@@ -28,6 +30,8 @@ mod mesh_jobs;
 pub(crate) mod plate;
 #[path = "print_lab/resin.rs"]
 pub(crate) mod resin;
+#[path = "print_lab/send.rs"]
+pub(crate) mod send;
 #[path = "print_lab/slice.rs"]
 pub(crate) mod slice;
 #[path = "print_lab/trash.rs"]

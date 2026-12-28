@@ -339,7 +339,18 @@ export interface PrintLabContext {
     layers: number | null;
     issues: { islands: number | null; suction_cups: number | null };
   };
-  camera: { available: boolean; transport: string | null; snapshot_jpeg_attached: boolean };
+  camera: {
+    available: boolean;
+    transport: string | null;
+    snapshot_jpeg_attached: boolean;
+    snapshot?: {
+      mime_type: "image/jpeg";
+      width: number;
+      height: number;
+      bytes: number;
+      captured_at_ms: number;
+    };
+  };
   allowed_actions: {
     tier0: string[];
     tier1: string[];

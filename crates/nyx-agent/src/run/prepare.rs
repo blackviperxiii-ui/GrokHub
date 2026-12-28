@@ -396,6 +396,7 @@ pub(super) fn prepare_turn_context(
     // ROPE / PACT: which addresses, sites and numbers came from you.
     let trace =
         crate::harness::provenance::begin(history, &recall_lines, input.workspace, input.depth);
+    crate::harness::provenance::set_ask(user_text, input.depth);
     // A chat opened again, or a helper that starts from the chat's history,
     // runs on a thread that has fenced nothing yet.
     if holds_outside_text(history) {
@@ -410,7 +411,13 @@ pub(super) fn prepare_turn_context(
     // Where this turn's own items start: its ask, until a compaction moves
     // them, and then where they went (also the sign that it compacted).
     let ask_at = history.len().saturating_sub(1);
-    let state = super::TurnState::new(input, user_text, chat_only_turn, style, recalled, ask_at);
+    let mut state =
+        super::TurnState::new(input, user_text, chat_only_turn, style, recalled, ask_at);
+    if input.depth == 0 && !state.gate.readonly_session && !chat_only_turn {
+        state
+            .edit_verify
+            .register_live(input.conversation_id, input.workspace);
+    }
     if state.pushback {
         if let Some(goal) = pushback_previous_goal(input.conversation_id, &history[..ask_at]) {
             history.push(cabin_note(&format!(

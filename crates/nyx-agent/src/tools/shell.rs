@@ -435,13 +435,24 @@ pub(crate) fn run_adoptable(
     crate::file_checkpoint::before_shell(&cwd, &command);
     // Long output is cut here, where the workspace is known, and saved whole
     // first.
-    let result = spawn_and_wait(&cwd, &command, timeout_ms, stop, adopt).map(|mut output| {
+    OUTPUT_INCOMPLETE.with(|flag| flag.set(false));
+    let result = spawn_and_wait(&cwd, &command, timeout_ms, stop, adopt);
+    let incomplete = OUTPUT_INCOMPLETE.with(|flag| flag.replace(false));
+    let result = result.map(|mut output| {
         let keep = super::spool::Keep {
             workspace: &cwd,
             session,
             outside: false,
         };
-        output.text = cap_output(&output.text, Some(&keep));
+        output.text = if incomplete {
+            let mut text = cap_output(&output.text, None);
+            text.push_str(
+                "\n(part of this output could not be saved to disk; only its beginning and end are shown)",
+            );
+            text
+        } else {
+            cap_output(&output.text, Some(&keep))
+        };
         output
     });
     let note = crate::package_age::lockfile_hint(&command, &cwd);
@@ -577,6 +588,16 @@ struct CapBuf {
     /// Set once the command was handed to a background task: what arrives
     /// from then on goes there.
     forward: Option<Feed>,
+    /// Keep every byte of a long stream in a temporary file while it runs.
+    keep_full: bool,
+    capture: Option<super::spool::Capture>,
+    capture_failed: bool,
+}
+
+thread_local! {
+    /// Set when the command on this thread lost part of its output because
+    /// the temporary file could not be written or read.
+    static OUTPUT_INCOMPLETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl CapBuf {
@@ -589,6 +610,38 @@ impl CapBuf {
             overflow: false,
             dropped: 0,
             forward: None,
+            keep_full: false,
+            capture: None,
+            capture_failed: false,
+        }
+    }
+
+    fn full() -> Self {
+        Self {
+            keep_full: true,
+            ..Self::new()
+        }
+    }
+
+    fn record(&mut self, data: &[u8]) {
+        if !self.keep_full || self.capture_failed {
+            return;
+        }
+        let result = if let Some(capture) = self.capture.as_mut() {
+            capture.write(data)
+        } else if self.head.len().saturating_add(data.len()) > Self::KEEP {
+            super::spool::Capture::create().and_then(|mut capture| {
+                capture.write(&self.head)?;
+                capture.write(data)?;
+                self.capture = Some(capture);
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        if result.is_err() {
+            self.capture = None;
+            self.capture_failed = true;
         }
     }
 
@@ -597,6 +650,7 @@ impl CapBuf {
             forward(data);
             return;
         }
+        self.record(data);
         if !self.overflow {
             let room = Self::KEEP.saturating_sub(self.head.len());
             let n = room.min(data.len());
@@ -621,8 +675,18 @@ impl CapBuf {
         }
     }
 
-    /// Head and tail, with a line between them saying how much fell out.
-    fn bytes(self) -> Vec<u8> {
+    /// The whole stream when it was kept on disk; otherwise head and tail,
+    /// with a line between them saying how much fell out.
+    fn bytes(mut self) -> Vec<u8> {
+        if let Some(capture) = self.capture.take() {
+            match capture.read() {
+                Ok(out) => return out,
+                Err(_) => self.capture_failed = true,
+            }
+        }
+        if self.capture_failed {
+            OUTPUT_INCOMPLETE.with(|flag| flag.set(true));
+        }
         let mut out = self.head;
         if self.dropped > 0 {
             out.extend_from_slice(
@@ -930,8 +994,8 @@ fn spawn_and_wait(
     };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let out_buf = Arc::new(Mutex::new(CapBuf::new()));
-    let err_buf = Arc::new(Mutex::new(CapBuf::new()));
+    let out_buf = Arc::new(Mutex::new(CapBuf::full()));
+    let err_buf = Arc::new(Mutex::new(CapBuf::full()));
     let readers = [
         spawn_reader(stdout, Arc::clone(&out_buf)),
         spawn_reader(stderr, Arc::clone(&err_buf)),
@@ -2067,6 +2131,85 @@ mod tests {
         assert_eq!(small.bytes(), b"abc");
     }
 
+    #[test]
+    fn a_long_stream_is_written_to_disk_while_it_runs() {
+        let mut buf = super::CapBuf::full();
+        let first = vec![b'a'; 96 * 1024];
+        buf.push(&first);
+        assert!(buf.capture.is_none());
+        buf.push(b"middle");
+        let path = buf.capture.as_ref().expect("spooled").path().to_path_buf();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 96 * 1024 + 6);
+        let last = vec![b'z'; 150 * 1024];
+        buf.push(&last);
+        assert_eq!(buf.head.len(), 96 * 1024);
+        assert_eq!(buf.tail.len(), 96 * 1024);
+        let mut expected = first;
+        expected.extend_from_slice(b"middle");
+        expected.extend(last);
+        assert_eq!(buf.bytes(), expected);
+        assert!(!path.exists(), "temporary capture is removed");
+    }
+
+    #[test]
+    fn a_failed_capture_marks_the_output_incomplete() {
+        let mut buf = super::CapBuf::full();
+        buf.push(&vec![b'a'; 250 * 1024]);
+        let path = buf.capture.as_ref().unwrap().path().to_path_buf();
+        // A file opened only for reading cannot take more output.
+        buf.capture.as_mut().unwrap().make_read_only_for_test();
+        buf.push(b"more");
+        super::OUTPUT_INCOMPLETE.with(|flag| flag.set(false));
+        let bytes = buf.bytes();
+        assert!(super::OUTPUT_INCOMPLETE.with(|flag| flag.replace(false)));
+        assert!(String::from_utf8_lossy(&bytes).contains("bytes not kept"));
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_past_the_buffer_is_spooled_whole_from_both_streams() {
+        let root = crate::harness::test_dir("shell-spool-full");
+        let cfg = root.join("cfg");
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        for n in 0..12_000 {
+            stdout.push_str(&format!("stdout line {n:05}\n"));
+        }
+        for n in 0..8_000 {
+            stderr.push_str(&format!("stderr line {n:05}\n"));
+        }
+        assert!(stdout.len() > 192 * 1024 && stderr.len() > 96 * 1024);
+        std::fs::write(ws.join("out.txt"), &stdout).unwrap();
+        std::fs::write(ws.join("err.txt"), &stderr).unwrap();
+        let out = super::run_adoptable(
+            &ws,
+            None,
+            &json!({"command": "cat out.txt; cat err.txt >&2"}),
+            &|| false,
+            None,
+        );
+        assert!(!out.failed, "{}", out.text);
+        let path = out
+            .text
+            .split("The whole output is in `")
+            .nth(1)
+            .and_then(|rest| rest.split('`').next())
+            .expect("the marker names the file");
+        let saved = std::fs::read_to_string(path).unwrap();
+        let expected = format!("exit 0\n{}", format!("{stdout}{stderr}").trim());
+        assert_eq!(saved.len(), expected.len());
+        assert!(
+            saved == expected,
+            "saved output differs from the full output"
+        );
+        assert!(!saved.contains("bytes not kept"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_long_output_is_saved_whole_and_read_file_reads_its_middle() {
@@ -2178,7 +2321,7 @@ mod win {
         env: &[(String, String)],
         timeout: Duration,
     ) -> Result<super::HookProc, String> {
-        let mut child = JobChild::spawn_io(cwd, command, stdin, env)?;
+        let mut child = JobChild::spawn_io(cwd, command, stdin, env, false)?;
         let started = Instant::now();
         let timed_out = loop {
             if started.elapsed() >= timeout {
@@ -2258,7 +2401,7 @@ mod win {
         stop: &dyn Fn() -> bool,
         mut handover: Option<super::Handover<'_>>,
     ) -> Result<super::ToolOutput, String> {
-        let mut child = JobChild::spawn_io(cwd, command, &[], &[])?;
+        let mut child = JobChild::spawn_io(cwd, command, &[], &[], true)?;
         let started = Instant::now();
         let limit = Duration::from_millis(timeout_ms);
         let kind = loop {
@@ -2370,7 +2513,15 @@ mod win {
             command: &str,
             stdin: &[u8],
             env: &[(String, String)],
+            keep_full: bool,
         ) -> Result<Self, String> {
+            let buffer = || {
+                Arc::new(Mutex::new(if keep_full {
+                    CapBuf::full()
+                } else {
+                    CapBuf::new()
+                }))
+            };
             let mut child = Self {
                 job: ptr::null_mut(),
                 process: ptr::null_mut(),
@@ -2382,8 +2533,8 @@ mod win {
                 stdin_read: ptr::null_mut(),
                 stdin_write: ptr::null_mut(),
                 readers: Vec::new(),
-                out_buf: Arc::new(Mutex::new(CapBuf::new())),
-                err_buf: Arc::new(Mutex::new(CapBuf::new())),
+                out_buf: buffer(),
+                err_buf: buffer(),
             };
             unsafe {
                 child.job = CreateJobObjectW(ptr::null(), ptr::null());

@@ -54,7 +54,10 @@ pub use mesh_worker::{
     BrepCompileRequest, BrepCompileResult, CadCapabilities, MeshCheck, MeshCheckItem, MeshInspect,
     MeshRepair, MeshSplit, MeshWorkerClient, SplitRequest, WorkerError, WorkerLaunch,
 };
-pub use profiles::{CrealityProfiles, ResolvedProfiles};
+pub use painted::{
+    extract_plate_gcode, Painted, PaintedFilament, PaintedSummary, SlicedFilament,
+};
+pub use profiles::{CrealityProfiles, ResolvedProfiles, WasteReduction};
 pub use slice_progress::SliceProgress;
 pub use slicer::{
     build_cli_args, export_stls, export_stls_args, slice_headless, slice_repaired,
