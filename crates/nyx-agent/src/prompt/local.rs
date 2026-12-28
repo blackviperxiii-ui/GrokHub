@@ -1017,6 +1017,8 @@ pub(crate) fn raw_completion(body: &Value, prepared: &mut Prepared) -> Result<Va
         "repeat_penalty",
         "id_slot",
         "stream_options",
+        "timings_per_token",
+        "return_progress",
     ] {
         if let Some(v) = body.get(key) {
             out[key] = v.clone();

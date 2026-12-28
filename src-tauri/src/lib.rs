@@ -126,6 +126,7 @@ pub mod local_ai;
 pub mod local_engine;
 #[cfg(desktop)]
 mod local_governor;
+mod local_metrics;
 mod local_model_checks;
 mod local_use;
 mod mcp_app_frame;
@@ -2616,7 +2617,7 @@ fn chip_row(
     let surface = match surface {
         chips::HOME => chips::HOME,
         chips::PALETTE => chips::PALETTE,
-        chips::CODE => chips::CODE,
+        chips::CODE | "project" => chips::CODE,
         _ => chips::COMPOSER,
     };
     let dir = &state.config_dir;
@@ -5955,6 +5956,7 @@ pub fn run() {
             commands::models::save_web_search,
             commands::models::save_brave_key,
             commands::models::get_local_ai,
+            local_metrics::get_local_metrics,
             commands::models::rescan_local_ai,
             commands::models::save_local_ai,
             commands::models::start_local_engine_download,

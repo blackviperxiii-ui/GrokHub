@@ -228,4 +228,38 @@ describe("rewind steps", () => {
     await userEvent.click(screen.getByRole("button", { name: "Rewind steps" }));
     expect(await screen.findByText(NO_STEPS)).toBeInTheDocument();
   });
+
+  it("links changed files to their /rewind step and refreshes steps after Undo", async () => {
+    vi.mocked(api.chatRangeChanges).mockResolvedValue({
+      files: [{ path: "a.txt", status: "modified", staged: false, rewindStep: 1 }],
+      more: false,
+      base: "saved steps (no git)",
+    });
+    vi.mocked(api.chatRewindSteps)
+      .mockResolvedValueOnce(steps)
+      .mockResolvedValueOnce([
+        ...steps,
+        { step: 3, createdAt: 3000, files: ["a.txt"], partial: null },
+      ]);
+    vi.mocked(api.chatTurnUndo).mockResolvedValue();
+
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    // Non-git saved-steps mode renders unified diff without git hunk buttons.
+    const diff = await open("a.txt");
+    expect(within(diff).queryByRole("button", { name: /Reject change/ })).toBeNull();
+    expect(screen.getByText("Compared with saved steps (no git).")).toBeInTheDocument();
+
+    // Clicking the linked Step 1 button opens Rewind steps and highlights Step 1.
+    await userEvent.click(screen.getByRole("button", { name: "View rewind step 1 for a.txt" }));
+    const list = await screen.findByRole("list", { name: "Rewind steps" });
+    const focused = within(list).getByText("Step 1").closest("li");
+    expect(focused).toHaveAttribute("aria-current", "step");
+
+    // Undoing a.txt mentions /rewind step 1 and refreshes Rewind steps to show the new undo step.
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.getByText(/linked to \/rewind step 1/)).toBeInTheDocument();
+    await userEvent.click(screen.getAllByRole("button", { name: "Undo" }).at(-1)!);
+    await waitFor(() => expect(api.chatTurnUndo).toHaveBeenCalledWith(CHAT, "a.txt"));
+    await waitFor(() => expect(screen.getByText("Step 3")).toBeInTheDocument());
+  });
 });

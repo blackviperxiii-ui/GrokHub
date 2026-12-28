@@ -21,8 +21,8 @@ function safeStorage(): Storage | null {
   }
 }
 
-function pageScope(conversationId: string | undefined, remote: boolean): string {
-  return `${remote ? "remote" : "local"}:${conversationId ?? ""}`;
+function pageScope(conversationId: string | undefined): string {
+  return `local:${conversationId ?? ""}`;
 }
 
 export function readCachedHomeCenter(): HomeCenterSnapshot | null {
@@ -62,6 +62,8 @@ export function writeCachedHomeCenter(snapshot: HomeCenterSnapshot): void {
   }
 }
 
+/** The last Home page, for an instant start on this computer. A paired browser
+ * keeps nothing, so there this also removes a copy an older version saved. */
 export function readCachedHomePage(
   conversationId: string | undefined,
   remote: boolean,
@@ -69,13 +71,17 @@ export function readCachedHomePage(
   const store = safeStorage();
   if (!store) return null;
   try {
+    if (remote) {
+      store.removeItem(HOME_PAGE_SNAPSHOT_KEY);
+      return null;
+    }
     const raw = store.getItem(HOME_PAGE_SNAPSHOT_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<CachedHomePageEnvelope> | null;
     if (
       !parsed ||
       parsed.version !== HOME_CENTER_SNAPSHOT_VERSION ||
-      parsed.scope !== pageScope(conversationId, remote) ||
+      parsed.scope !== pageScope(conversationId) ||
       typeof parsed.updatedAtMs !== "number" ||
       !parsed.page ||
       !Array.isArray(parsed.page.slots)
@@ -100,12 +106,13 @@ export function writeCachedHomePage(
   conversationId: string | undefined,
   remote: boolean,
 ): void {
+  if (remote) return;
   const store = safeStorage();
   if (!store) return;
   try {
     const envelope: CachedHomePageEnvelope = {
       version: HOME_CENTER_SNAPSHOT_VERSION,
-      scope: pageScope(conversationId, remote),
+      scope: pageScope(conversationId),
       updatedAtMs: Date.now(),
       page,
       slotTiles,

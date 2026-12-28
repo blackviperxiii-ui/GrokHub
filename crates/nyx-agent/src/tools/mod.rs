@@ -22,7 +22,7 @@ pub(crate) mod home_matter;
 mod html_md;
 mod list_dir;
 pub(crate) mod local_ai;
-mod lock;
+pub(crate) mod lock;
 pub(crate) mod lsp;
 pub(crate) mod media;
 mod models_check;
@@ -65,7 +65,7 @@ pub use registry::Settings as DeferredToolsSettings;
 pub(crate) use schema_check::{
     schema_message, schema_miss, PLAIN_SCHEMA_ERROR, SCHEMA_GAVE_UP, SCHEMA_MISS_START,
 };
-pub use set::{chat_code_tool_refusal, is_code_only_tool};
+pub use set::{chat_code_tool_refusal, is_code_only_tool, is_project_nav_tool, PROJECT_NAV_TOOLS};
 pub use set::{
     schemas_for_job, tool_set_for_kind, tool_set_refusal, ToolSet, CHAT_CODE_TOOL_REFUSED,
     CHAT_FILE_TOOLS, CODE_ONLY_TOOLS, PC_TOOLS, TOOL_SET_OUTSIDE,
@@ -469,7 +469,7 @@ pub fn dispatch_for_job(
         "write" => write::run(ctx.workspace, ctx.session, &args),
         "search_replace" => search_replace::run(ctx.workspace, ctx.session, &args),
         "run_terminal_command" => run_shell_in(ctx, &args),
-        "kill_command_or_subagent" => control::kill(ctx.tasks.as_ref(), &args),
+        "kill_command_or_subagent" => control::kill_in(ctx, &args),
         control::MERGE_WORK => control::merge(ctx, &args),
         "monitor" => control::monitor(ctx, &args),
         "scheduler_create" => control::scheduler_create(&args, ctx.session),

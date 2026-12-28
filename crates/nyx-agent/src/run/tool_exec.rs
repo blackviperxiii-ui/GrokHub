@@ -241,8 +241,8 @@ pub(super) fn execute_tool_batch(
                     call_i += 1;
                     continue;
                 }
-                PreGateOutcome::Redirected => {
-                    state.stall.note_redirected();
+                PreGateOutcome::Redirected(key) => {
+                    state.stall.note_redirected_for(&key);
                     call_i += 1;
                     continue;
                 }
@@ -541,7 +541,7 @@ fn stop_blocked(
 enum PreGateOutcome {
     RefusedAndContinue,
     /// Turned back with the route to take named in the refusal.
-    Redirected,
+    Redirected(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -584,7 +584,7 @@ fn check_pre_gate_policy(
     // and takes no backup or snapshot.
     if let Some(refusal) = scope_refusal(input, call) {
         refuse_call(&refusal, history, on_event);
-        return Some(PreGateOutcome::Redirected);
+        return Some(PreGateOutcome::Redirected(format!("scope:{}", call.name)));
     }
     // Before the gate: a request that would be refused after a yes
     // (a helper's, or one for work the lead may not merge) must not
@@ -601,7 +601,7 @@ fn check_pre_gate_policy(
     if repeats.count(&key) >= REPEAT_LIMIT {
         // Shown in the chat too, so a stalled step isn't silent.
         refuse_call(&super::repeat_refusal(&call.name), history, on_event);
-        return Some(PreGateOutcome::Redirected);
+        return Some(PreGateOutcome::Redirected(format!("repeat:{}", call.name)));
     }
     None
 }

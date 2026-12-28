@@ -323,18 +323,18 @@ pub(super) fn prepare_turn_context(
         || crate::route::orchestration::ask_size(user_text) == crate::route::sizing::TaskSize::Long;
     let lead_block = (input.depth == 0
         && crate::subagent_policy::lead_delegates(input.model, lead_local_only, lead_long))
-        .then(|| {
-            crate::lead::turn_note(input.conversation_id).or_else(|| {
-                crate::route::orchestration::leads_turn(
-                    &crate::perm::app_config_dir(),
-                    input.model,
-                    user_text,
-                    lead_local_only,
-                )
-                .then(crate::lead::note)
-            })
+    .then(|| {
+        crate::lead::turn_note(input.conversation_id).or_else(|| {
+            crate::route::orchestration::leads_turn(
+                &crate::perm::app_config_dir(),
+                input.model,
+                user_text,
+                lead_local_only,
+            )
+            .then(crate::lead::note)
         })
-        .flatten();
+    })
+    .flatten();
     let volatile_intentions = match (volatile_intentions, lead_block) {
         (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
         (a, b) => a.or(b),
@@ -606,7 +606,21 @@ pub(super) fn build_step_request(
             } else {
                 tools::rank::SessionKind::Chat
             };
-            tools::rank::rank_and_cap(
+            let descs: std::collections::HashMap<String, String> = raw_tools
+                .iter()
+                .filter_map(|t| {
+                    let name = t.get("name")?.as_str()?.to_string();
+                    let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                    let blurb = desc.split('.').next().unwrap_or(desc).trim();
+                    let blurb = if blurb.is_empty() {
+                        "parked tool".to_string()
+                    } else {
+                        blurb.to_string()
+                    };
+                    Some((name, blurb))
+                })
+                .collect();
+            let ranked = tools::rank::rank_and_cap(
                 raw_tools,
                 &tools::rank::RankCtx {
                     session_kind,
@@ -616,9 +630,19 @@ pub(super) fn build_step_request(
                     pinned_tools: &pinned,
                     cap: tools::rank::TOOL_CAP,
                 },
-            )
-            .kept
+            );
+            let parked_entries: Vec<(String, String)> = ranked
+                .parked
+                .iter()
+                .map(|name| {
+                    let blurb = descs.get(name).map(String::as_str).unwrap_or("parked tool");
+                    (name.clone(), format!("{name} — {blurb} [parked]"))
+                })
+                .collect();
+            tools::registry::note_parked_tools(input.conversation_id, parked_entries);
+            ranked.kept
         } else {
+            tools::registry::note_parked_tools(input.conversation_id, Vec::new());
             raw_tools
         }
     };

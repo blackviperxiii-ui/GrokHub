@@ -1,6 +1,6 @@
 // Web app smoke test (cross-platform Phase 5): a mocked desktop serves the
 // built UI (ui/dist) and the remote API on one origin, the way GrokHub on
-// your computer will. Chromium opens the pairing link, sends a chat, answers
+// your computer will. Chromium opens the pairing link, lands on Home, sends a chat, answers
 // a tool that runs with no approval card, and gets the reply. Pulse shows a post
 // with its image and takes a Love; an idea's menu holds its three actions and
 // a click on its row puts the action in the chat box. Then it checks the pairing code is in no
@@ -25,6 +25,7 @@ const CODE = "pair-abcdefghijklmnop";
 const PROMPT = "web smoke: say hello";
 const REPLY = "Hello from the web smoke test";
 const TOOL = "write_file";
+const HOME_CHAT = "Web smoke: a recent chat";
 const POST_TITLE = "Web smoke: Pulse reaches the browser";
 const IDEA_TITLE = "Web smoke weekly digest";
 const IDEA_ACTION = "every Friday at 5, gather the week's web smoke news";
@@ -81,6 +82,28 @@ function pulsePage() {
         ],
       },
     ],
+  };
+}
+
+/** Home with one tile: the last chat. */
+function homePage() {
+  const week = { days: Array(7).fill(false), today: 0, active: 0, target: 3, inARow: 0, played: 0, freezes: 0 };
+  return {
+    preset: "custom",
+    xpBar: false,
+    slots: [
+      {
+        slot: "large",
+        size: "large",
+        module: "recent_chats",
+        name: "Recent chats",
+        purpose: "Pick up where you left off.",
+        tile: { kind: "recentChats", chats: [{ id: "web-chat", title: HOME_CHAT, updated: Date.now() - 60000 }] },
+        refreshSecs: null,
+      },
+    ],
+    xp: { level: 1, title: "Rookie", xp: 0, nextLevelXp: 100, frac: 0, today: 0, week },
+    glance: { memories: null, proposed: 0, connectors: 0, connected: 0, failing: 0 },
   };
 }
 
@@ -156,6 +179,7 @@ const COMMANDS = {
     ok: true,
     value: { runner: "Nyx Agent runs automations on their schedule while it is open or in the tray.", nextDue: null, quiet: "No quiet hours", budget: "Daily token budget: Off", rows: [] },
   }),
+  get_home_layout: () => ({ ok: true, value: homePage() }),
   send_chat: sendChat,
   cancel_chat: () => ({ ok: true, value: null }),
   close_chat: () => ({ ok: true, value: null }),
@@ -255,6 +279,10 @@ async function main() {
     });
 
     await page.goto(`${ORIGIN}/#code=${CODE}`);
+    // The app opens on Home; Chat is one click away.
+    await page.getByRole("region", { name: "Home" }).getByText(HOME_CHAT).waitFor({ timeout: 30000 });
+    console.log("home: opens first, with its tiles");
+    await page.locator("nav.rail button", { hasText: "Chat" }).click();
     const box = page.getByRole("textbox", { name: "Message" });
     await box.waitFor({ timeout: 30000 });
     check(!page.url().includes("code="), `the pairing code stayed in the address: ${page.url()}`);
@@ -355,20 +383,20 @@ async function main() {
     console.log("settings: Defaults, Behavior, Privacy & data and Background read-only");
 
     const stores = await page.evaluate(async () => ({
-      local: localStorage.length,
+      local: Object.keys(localStorage),
       session: sessionStorage.length,
       cookie: document.cookie,
       idb: (await indexedDB.databases()).length,
     }));
     console.log(`browser stores: ${JSON.stringify(stores)}`);
     check(
-      stores.local === 0 && stores.session === 0 && stores.cookie === "" && stores.idb === 0,
+      stores.local.length === 0 && stores.session === 0 && stores.cookie === "" && stores.idb === 0,
       "the web app kept something in browser storage",
     );
     check((await context.cookies()).length === 0, "the web app set a cookie");
 
     const commands = STATE.calls.map((c) => c.command);
-    for (const want of ["get_settings", "send_chat", "get_pulse", "pulse_act", "pulse_image"]) {
+    for (const want of ["get_settings", "get_home_layout", "send_chat", "get_pulse", "pulse_act", "pulse_image"]) {
       check(commands.includes(want), `the desktop never got ${want} (${commands.join(", ")})`);
     }
     check(

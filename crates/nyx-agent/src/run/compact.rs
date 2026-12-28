@@ -114,8 +114,11 @@ pub(super) fn maybe_compact_before_step(
         // model is left alone: a second call would slow the run on the
         // same machine.
         if let Some(client) = &input.shared_client {
-            crate::compact::bg::start_unless_fresh(&state.guard_key, history, || {
-                crate::compact::bg::Start {
+            crate::compact::bg::start_unless_fresh_for_model(
+                &state.guard_key,
+                Some(input.model),
+                history,
+                || crate::compact::bg::Start {
                     key: state.guard_key.clone(),
                     client: Arc::clone(client),
                     model: input.model.to_string(),
@@ -124,8 +127,8 @@ pub(super) fn maybe_compact_before_step(
                     history: history.clone(),
                     modified_paths: modified_paths.to_vec(),
                     tools: state.last_tools.clone(),
-                }
-            });
+                },
+            );
         }
     }
     None
@@ -165,12 +168,12 @@ pub(super) fn run_compact_pass(
     let key = crate::prefix_guard::run_key(input.conversation_id, input.depth, input.agent_id);
     // A compaction already made in the background is used first, waiting for
     // it if it is still running; it falls through when it failed or no
-    // longer fits the history.
+    // longer fits the history or active model.
     let background = if crate::compact::bg::has(&key) {
         if input.depth == 0 && !crate::scratch::is_scratch(input.conversation_id) {
             let _ = crate::memory::flush_pending(input.workspace, history);
         }
-        crate::compact::bg::take(&key, history)
+        crate::compact::bg::take_for_model(&key, Some(input.model), history)
     } else {
         None
     };

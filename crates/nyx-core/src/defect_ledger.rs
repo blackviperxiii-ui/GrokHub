@@ -32,6 +32,8 @@ pub struct DefectLedger {
     prev_sigs: Vec<String>,
     /// Screenshots, traces and videos the last failed run left on disk.
     artifacts: Vec<String>,
+    /// Number of unique lower-priority defects dropped when output exceeded [`SIG_CAP`].
+    omitted: usize,
 }
 
 /// Result of one observation: what cleared, what remains, and whether a
@@ -43,12 +45,19 @@ pub struct DefectDelta {
     /// True when at least one remaining signature was seen again with the
     /// same `diff_gen` (no intervening code change).
     pub same_unchanged: bool,
+    /// Number of unique lower-priority defects omitted past [`SIG_CAP`].
+    pub omitted: usize,
 }
 
 impl DefectLedger {
-    /// Open defect entries, oldest first.
+    /// Open defect entries, highest severity first when capped, otherwise oldest first.
     pub fn entries(&self) -> &[DefectEntry] {
         &self.entries
+    }
+
+    /// Number of additional unique defects omitted past [`SIG_CAP`].
+    pub fn omitted(&self) -> usize {
+        self.omitted
     }
 
     /// Clears every open defect (a passing check).
@@ -56,6 +65,7 @@ impl DefectLedger {
         self.entries.clear();
         self.prev_sigs.clear();
         self.artifacts.clear();
+        self.omitted = 0;
     }
 
     /// Paths of the files the last failed browser run left, as it printed them.
@@ -71,9 +81,10 @@ impl DefectLedger {
     /// Records a failure `output` against `diff_gen` (edit generation or a
     /// reason fingerprint). Returns the fixed/remaining delta.
     pub fn observe(&mut self, output: &str, diff_gen: u64) -> DefectDelta {
-        let new_sigs = extract_signatures(output);
+        let (new_sigs, omitted) = extract_signatures_counted(output);
         // Each browser run replaces the files of the one before it.
         self.artifacts = extract_artifacts(output);
+        self.omitted = omitted;
         let new_set: BTreeSet<&str> = new_sigs.iter().map(String::as_str).collect();
         let prev_set: BTreeSet<&str> = self.prev_sigs.iter().map(String::as_str).collect();
 
@@ -105,9 +116,10 @@ impl DefectLedger {
                 });
             }
         }
-        // Preserve order of first appearance; drop cleared entries.
+        // Preserve order of kept signatures; drop cleared entries.
         self.entries = next_entries;
         if self.entries.len() > SIG_CAP {
+            self.omitted = self.omitted.saturating_add(self.entries.len() - SIG_CAP);
             self.entries.truncate(SIG_CAP);
         }
         let remaining: Vec<(String, u32)> = self
@@ -122,6 +134,7 @@ impl DefectLedger {
             fixed,
             remaining,
             same_unchanged,
+            omitted: self.omitted,
         }
     }
 
@@ -142,7 +155,14 @@ impl DefectLedger {
             })
             .collect::<Vec<_>>()
             .join("; ");
-        clip(&format!("Defects: {body}"), SUMMARY_MAX)
+        if self.omitted > 0 {
+            let suffix = format!("; +{} more", self.omitted);
+            let budget = SUMMARY_MAX.saturating_sub(suffix.len());
+            let head = clip(&format!("Defects: {body}"), budget);
+            format!("{head}{suffix}")
+        } else {
+            clip(&format!("Defects: {body}"), SUMMARY_MAX)
+        }
     }
 }
 
@@ -159,7 +179,11 @@ pub fn delta_note(delta: &DefectDelta) -> String {
             .map(|(sig, n)| format!("{sig} ({})", ordinal(*n)))
             .collect::<Vec<_>>()
             .join("; ");
-        parts.push(format!("Still failing: {rem}."));
+        if delta.omitted > 0 {
+            parts.push(format!("Still failing: {rem}; +{} more.", delta.omitted));
+        } else {
+            parts.push(format!("Still failing: {rem}."));
+        }
     } else {
         parts.push("Still failing: (unparsed failure).".into());
     }
@@ -183,12 +207,41 @@ fn ordinal(n: u32) -> String {
     format!("{n}{suffix} time")
 }
 
+/// Severity rank for capping overflow defects (lower = higher severity):
+/// 0: compile/build/type errors (`rustc:`, `rustc@`, `tsc:`, Go compile errors)
+/// 1: failing tests and e2e specs (`test:`, `e2e:`, `pytest:`, `jest:`, `vitest:`, `go:`)
+/// 2: lints, review rejections, and fallback lines (`clippy:`, `eslint:`, `judge:`, `fail:`)
+fn signature_severity(sig: &str) -> u8 {
+    if sig.starts_with("rustc:")
+        || sig.starts_with("rustc@")
+        || sig.starts_with("tsc:")
+        || (sig.starts_with("go:") && sig[3..].contains(": "))
+    {
+        0
+    } else if sig.starts_with("test:")
+        || sig.starts_with("e2e:")
+        || sig.starts_with("pytest:")
+        || sig.starts_with("jest:")
+        || sig.starts_with("vitest:")
+        || sig.starts_with("go:")
+    {
+        1
+    } else {
+        2
+    }
+}
+
 /// Normalize a failure blob into stable defect signatures.
 ///
 /// Supports cargo test names, rustc/clippy `error[…]` + `file:line`, vitest
 /// FAIL lines, `tsc` errors, Playwright failures, eslint rule@file:line, and a judge `REJECT:` reason. Falls back
 /// to a clipped first meaningful line so identical blobs still match.
+/// When more than [`SIG_CAP`] unique defects are present, keeps the highest-severity ones first.
 pub fn extract_signatures(output: &str) -> Vec<String> {
+    extract_signatures_counted(output).0
+}
+
+fn extract_signatures_counted(output: &str) -> (Vec<String>, usize) {
     let mut out: Vec<String> = Vec::new();
     let mut seen = BTreeSet::new();
 
@@ -218,9 +271,22 @@ pub fn extract_signatures(output: &str) -> Vec<String> {
         }
     }
     if out.len() > SIG_CAP {
-        out.truncate(SIG_CAP);
+        let omitted = out.len() - SIG_CAP;
+        let mut ranked: Vec<(u8, usize, String)> = out
+            .into_iter()
+            .enumerate()
+            .map(|(idx, sig)| (signature_severity(&sig), idx, sig))
+            .collect();
+        ranked.sort_by_key(|(sev, idx, _)| (*sev, *idx));
+        let kept = ranked
+            .into_iter()
+            .take(SIG_CAP)
+            .map(|(_, _, sig)| sig)
+            .collect();
+        (kept, omitted)
+    } else {
+        (out, 0)
     }
-    out
 }
 
 fn push_unique(sig: String, out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
@@ -296,18 +362,25 @@ fn push_rustc_clippy(output: &str, out: &mut Vec<String>, seen: &mut BTreeSet<St
     let mut i = 0;
     while i < lines.len() {
         let t = lines[i].trim();
-        let is_error = t.starts_with("error[") || t.starts_with("error:") || t.starts_with("error ");
-        if !is_error {
+        let is_header =
+            |s: &str| s.starts_with("error[") || s.starts_with("error:") || s.starts_with("error ");
+        if !is_header(t) {
             i += 1;
             continue;
         }
-        let window: String = lines
-            .get(i..i.saturating_add(8).min(lines.len()))
+        let mut block = vec![t];
+        for next in lines
+            .get(i + 1..i.saturating_add(8).min(lines.len()))
             .into_iter()
             .flatten()
-            .map(|l| l.trim())
-            .collect::<Vec<_>>()
-            .join("\n");
+        {
+            let trimmed = next.trim();
+            if is_header(trimmed) {
+                break;
+            }
+            block.push(trimmed);
+        }
+        let window = block.join("\n");
         let code = rustc_error_code(&window);
         let loc = window.lines().find_map(rustc_location);
         if let Some(code) = code {
@@ -747,7 +820,11 @@ fn push_eslint(output: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>)
             && !t.contains(' ')
         {
             let short = t.replace('\\', "/");
-            let short = short.rsplit('/').next().unwrap_or(short.as_str()).to_string();
+            let short = short
+                .rsplit('/')
+                .next()
+                .unwrap_or(short.as_str())
+                .to_string();
             current_file = Some(short);
             continue;
         }
@@ -932,12 +1009,18 @@ AssertionError: expected 'hi' to be 'hello'
         let mut ledger = DefectLedger::default();
         let d1 = ledger.observe(CARGO_FAIL, 1);
         assert!(!d1.same_unchanged);
-        assert_eq!(d1.remaining, vec![("test:edit_verify::bar_breaks".into(), 1)]);
+        assert_eq!(
+            d1.remaining,
+            vec![("test:edit_verify::bar_breaks".into(), 1)]
+        );
         assert!(d1.fixed.is_empty());
 
         let d2 = ledger.observe(CARGO_FAIL, 1);
         assert!(d2.same_unchanged);
-        assert_eq!(d2.remaining, vec![("test:edit_verify::bar_breaks".into(), 2)]);
+        assert_eq!(
+            d2.remaining,
+            vec![("test:edit_verify::bar_breaks".into(), 2)]
+        );
     }
 
     #[test]
@@ -951,7 +1034,10 @@ AssertionError: expected 'hi' to be 'hello'
 
         let d2 = ledger.observe(CARGO_FAIL, 2);
         assert_eq!(d2.fixed, vec!["test:edit_verify::other".to_string()]);
-        assert_eq!(d2.remaining, vec![("test:edit_verify::bar_breaks".into(), 2)]);
+        assert_eq!(
+            d2.remaining,
+            vec![("test:edit_verify::bar_breaks".into(), 2)]
+        );
         assert!(!d2.same_unchanged, "diff_gen moved");
         let note = delta_note(&d2);
         assert!(note.contains("Fixed: test:edit_verify::other"), "{note}");
@@ -1059,5 +1145,65 @@ FAIL\texample.com/my-app/other\t[setup failed]
             ),
             vec!["go:main.go:8: undefined: missing"]
         );
+    }
+
+    #[test]
+    fn overflow_keeps_highest_severity_and_reports_more_count() {
+        let mut blob = String::new();
+        // 18 lower-severity clippy lints (exceeds SIG_CAP = 16).
+        for i in 1..=18 {
+            blob.push_str(&format!(
+                "error: lint {i}\n  --> src/lint_{i}.rs:{i}:1\n  = help: for further information visit clippy::lint_{i}\n"
+            ));
+        }
+        // 2 test failures (medium severity).
+        blob.push_str("test suite::alpha ... FAILED\n");
+        blob.push_str("test suite::beta ... FAILED\n");
+        // 2 compile/type errors (highest severity) appearing AFTER all the lints.
+        blob.push_str("error[E0308]: mismatched types\n  --> src/main.rs:42:5\n");
+        blob.push_str(
+            "src/app.ts(10,3): error TS2322: Type 'number' is not assignable to type 'string'.\n",
+        );
+
+        let mut ledger = DefectLedger::default();
+        let delta = ledger.observe(&blob, 1);
+        assert_eq!(delta.remaining.len(), SIG_CAP);
+        // Total unique = 18 + 2 + 2 = 22 -> 6 omitted.
+        assert_eq!(delta.omitted, 6);
+        assert_eq!(ledger.omitted(), 6);
+        // Compile/type errors must be kept at the very front despite appearing last.
+        assert_eq!(delta.remaining[0].0, "rustc:E0308@main.rs:42");
+        assert_eq!(delta.remaining[1].0, "tsc:TS2322@app.ts:10");
+        assert!(
+            delta
+                .remaining
+                .iter()
+                .any(|(s, _)| s == "test:suite::alpha"),
+            "{:?}",
+            delta.remaining
+        );
+        assert!(
+            delta.remaining.iter().any(|(s, _)| s == "test:suite::beta"),
+            "{:?}",
+            delta.remaining
+        );
+
+        let note = delta_note(&delta);
+        assert!(
+            note.contains("+6 more"),
+            "delta_note missing +6 more: {note}"
+        );
+        let summary = ledger.summary_line();
+        assert!(
+            summary.contains("+6 more"),
+            "summary_line missing +6 more: {summary}"
+        );
+        assert!(
+            summary.contains("rustc:E0308@main.rs:42"),
+            "summary_line should prioritize highest severity defect: {summary}"
+        );
+
+        ledger.clear();
+        assert_eq!(ledger.omitted(), 0);
     }
 }
