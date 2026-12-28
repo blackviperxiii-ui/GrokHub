@@ -40,10 +40,11 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub use cfs::{BoxKind, Cfs, MaterialBox, Slot, SlotRef, SlotState};
+pub use cfs::{BoxKind, Cfs, MaterialBox, MaterialEdit, Slot, SlotDetails, SlotRef, SlotState};
 pub use control::{
-    act, allowed, slot_fault, start, upload, watch_slots, Action, ActionPermit, Axes, ControlError,
-    Pace, Sent, SlotPlan, SlotWatch, StartPermit, UserTap, TAP_TTL,
+    act, allowed, modify_material, slot_fault, start, upload, watch_slots, Action, ActionPermit,
+    Axes, ControlError, MaterialDraft, MaterialPermit, Pace, Sent, SlotPlan, SlotWatch,
+    StartPermit, UserTap, TAP_TTL,
 };
 pub use discover::{discover, probe_leads, Discovered, Found, MAX_DISCOVERED, SCAN_WINDOW};
 pub use fleet::{Fleet, FleetPrinter, FLEET_FILE};
@@ -116,6 +117,8 @@ impl std::fmt::Debug for Target {
     }
 }
 
+#[cfg(test)]
+mod cfs_tests;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]
