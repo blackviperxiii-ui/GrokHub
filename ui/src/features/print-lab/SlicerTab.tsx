@@ -109,6 +109,7 @@ export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = 
           candidates={[picked, sliced?.source ?? "", job?.model ?? ""]}
           modelsKey={modelsKey}
           busy={slicing.starting || job?.state === "running"}
+          ended={job !== null && job.state !== "running" ? job.id : null}
           waste={waste}
           start={start}
           onSlice={(request) => {

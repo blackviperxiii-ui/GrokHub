@@ -219,11 +219,24 @@ describe("SlicerTab", () => {
     const catalog = await sliceApi.slicerCatalog();
     vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...catalog, slicerInstalled: false });
     render(<SlicerTab />);
-    await user.click(await screen.findByRole("button", { name: "Download Creality Print and slice" }));
+    await user.click(await screen.findByRole("button", { name: "Download Creality Print engine & slice" }));
     expect(sliceApi.sliceStart).toHaveBeenCalledWith(expect.objectContaining({ install: true }));
     await user.selectOptions(screen.getByLabelText("Printer"), "Creality Ender-5 Max");
     expect(await screen.findByText(/No bundled filament fits this printer and nozzle/)).toBeVisible();
     expect(screen.queryByRole("button", { name: /slice/i })).not.toBeInTheDocument();
+  });
+
+  it("shows Slice after the engine was installed even when that slice stopped", async () => {
+    const user = userEvent.setup();
+    const catalog = await sliceApi.slicerCatalog();
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...catalog, slicer: "OrcaSlicer", slicerInstalled: false });
+    render(<SlicerTab />);
+    const download = await screen.findByRole("button", { name: "Download OrcaSlicer engine & slice" });
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...catalog, slicer: "OrcaSlicer", slicerInstalled: true });
+    await user.click(download);
+    await screen.findByText("Slicing part.stl: Generating walls (16%)");
+    act(() => progress({ id: 4, model: "part.stl", state: "stopped" }));
+    expect(await sliceButton()).toBeEnabled();
   });
 
   it("offers no download this computer can't use", async () => {

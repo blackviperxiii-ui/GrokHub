@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useId, useState, type Dispatch } from "react";
+import { COMPANION_NAME } from "../../brand";
 import { ErrorCard } from "../page-boundary/ErrorCard";
 import { printLabModels, type ModelFile } from "./api";
 import { needsLayout, plateReducer, RESTING, startPlate, type PlateAction, type PlateState } from "./plateState";
@@ -37,6 +38,11 @@ function nozzleLabel(model: string, machine: string): string {
 /** GLB needs a converted copy first, and a sliced file is already done. */
 export function sliceable(model: ModelFile): boolean {
   return model.format !== "glb" && !model.name.toLowerCase().endsWith(".gcode.3mf");
+}
+
+/** `OrcaSlicer engine`, without a second "engine" after `CuraEngine`. */
+function engineName(slicer: string): string {
+  return slicer.toLowerCase().endsWith("engine") ? slicer : `${slicer} engine`;
 }
 
 /** `null` for an empty field, `undefined` for a number the slicer won't take. */
@@ -320,21 +326,27 @@ function MachinePresets({ machine, board, ...rest }: {
 }
 
 /** Pick a saved model, a printer and presets, then slice. */
-export function SliceForm({ candidates, modelsKey, busy, waste, start = null, onSlice }: {
+export function SliceForm({ candidates, modelsKey, busy, ended = null, waste, start = null, onSlice }: {
   /** Models to start on, best first. Names that can't be sliced are passed over. */
   candidates: string[];
   /** Changes when the library gets a new file. */
   modelsKey: number;
   busy: boolean;
+  /** The id of the last slice that ended, however it ended. */
+  ended?: number | null;
   waste?: WasteReduction;
   /** Where the plate starts, when the viewport handed a model over. */
   start?: PlateStart | null;
   onSlice: (request: SliceRequest) => void;
 }) {
+  // The slice that had ended when a download was asked for.
+  const [askedInstall, setAskedInstall] = useState<{ after: number | null } | null>(null);
+  // A slice that downloaded the engine may still fail or stop afterwards.
+  const installedBy = askedInstall !== null && ended !== askedInstall.after ? ended : null;
   const { state, reload } = useLoad(
-    // `modelsKey` makes a new function, so the list is read again.
+    // `modelsKey` and `installedBy` make a new function, so both are read again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    useCallback(() => Promise.all([slicerCatalog(), printLabModels()]), [modelsKey]),
+    useCallback(() => Promise.all([slicerCatalog(), printLabModels()]), [modelsKey, installedBy]),
   );
   const [model, setModel] = useState<string | null>(start?.model ?? null);
   const [machine, setMachine] = useState<string | null>(start?.machine ?? null);
@@ -351,6 +363,8 @@ export function SliceForm({ candidates, modelsKey, busy, waste, start = null, on
   if (models.length === 0) {
     return <p>Import an STL, 3MF or OBJ model in Viewport to slice it here.</p>;
   }
+  const offerDownload = !catalog.slicerInstalled && catalog.slicerProblem === null;
+  const engine = engineName(catalog.slicer);
   const source = [edited?.source, model, ...candidates].find((name) => models.some((m) => m.name === name)) ?? models[0].name;
   const known = catalog.printers.some((p) => machine !== null && p.machines.includes(machine));
   const current = known && machine !== null ? machine : catalog.defaultMachine;
@@ -409,8 +423,9 @@ export function SliceForm({ candidates, modelsKey, busy, waste, start = null, on
         machine={current}
         board={board}
         blocked={busy || catalog.slicerProblem !== null}
-        label={catalog.slicerInstalled || catalog.slicerProblem ? "Slice" : `Download ${catalog.slicer} and slice`}
+        label={offerDownload ? `Download ${engine} & slice` : "Slice"}
         onSlice={(job) => {
+          if (offerDownload) setAskedInstall({ after: ended });
           // The viewport moves on to the sliced copy; this form stays on its source.
           setModel(source);
           const hasWaste = Boolean(
@@ -426,7 +441,9 @@ export function SliceForm({ candidates, modelsKey, busy, waste, start = null, on
         }}
       />
       <p className="slice-note">
-        {catalog.slicerProblem ?? `Slices with ${catalog.slicer}. Pick another under Slicer engines in Settings.`}
+        {catalog.slicerProblem ?? (offerDownload
+          ? `One-time download. The ${engine} runs silently inside ${COMPANION_NAME}. Pick another under Slicer engines in Settings.`
+          : `Slices with ${catalog.slicer}. Pick another under Slicer engines in Settings.`)}
       </p>
     </section>
   );
