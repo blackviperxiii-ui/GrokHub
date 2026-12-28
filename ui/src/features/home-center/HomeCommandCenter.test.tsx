@@ -1,0 +1,618 @@
+import "@testing-library/jest-dom/vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ActivityItem } from "../../activity";
+import type { HomeDeepLink } from "../home-links/homeDeepLink";
+import type { HomeCenterSnapshot } from "./api";
+
+const mocks = vi.hoisted(() => ({
+  answerInbox: vi.fn<() => Promise<string>>(() => Promise.resolve("ok")),
+  pulseAct: vi.fn<() => Promise<Record<string, never>>>(() => Promise.resolve({})),
+  workboardResume: vi.fn<() => Promise<Record<string, never>>>(() => Promise.resolve({})),
+  dismissHomeOpenLoop: vi.fn<(key: string) => Promise<void>>(() => Promise.resolve()),
+}));
+
+vi.mock("../../api", () => ({
+  answerInbox: mocks.answerInbox,
+  pulseAct: mocks.pulseAct,
+  workboardResume: mocks.workboardResume,
+}));
+
+vi.mock("./api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./api")>();
+  return {
+    ...actual,
+    dismissHomeOpenLoop: mocks.dismissHomeOpenLoop,
+  };
+});
+
+import { HomeCommandCenter } from "./HomeCommandCenter";
+import { UNDO_TOAST_MS } from "./triage";
+
+function sampleSnapshot(overrides?: Partial<HomeCenterSnapshot["payload"]>): HomeCenterSnapshot {
+  return {
+    version: 1,
+    updatedAtMs: 1_750_000_000_000,
+    stale: false,
+    payload: {
+      needsAttention: {
+        total: 6,
+        counts: {
+          decisions: 2,
+          workboard: 1,
+          openLoops: 1,
+          helperQuestions: 1,
+          printerAlerts: 1,
+        },
+        items: [
+          {
+            id: "decision_inbox:dec-1",
+            source: "decision_inbox",
+            title: "Allow file write",
+            detail: "Approval waiting",
+            severity: "normal",
+            targetView: "chat",
+            targetId: "chat-1",
+            createdAtMs: null,
+            actions: [
+              { id: "allow", label: "Allow", kind: "approve", risk: "confirm" },
+              { id: "deny", label: "Deny", kind: "deny", risk: "low" },
+            ],
+          },
+          {
+            id: "printer_alert:card-p1",
+            source: "printer_alert",
+            title: "K2 Plus filament runout",
+            detail: "42% done",
+            severity: "high",
+            targetView: "print-lab",
+            targetId: "k2-plus",
+            createdAtMs: 1_750_000_000_000,
+            actions: [
+              { id: "open_print_lab", label: "Open Print Lab", kind: "nav", risk: "low" },
+              { id: "dismiss", label: "Dismiss", kind: "dismiss", risk: "low" },
+              { id: "printer_pause", label: "Pause print", kind: "printerControl", risk: "confirm" },
+            ],
+          },
+          {
+            id: "workboard:wb-1",
+            source: "workboard",
+            title: "Deploy check paused",
+            detail: "Paused",
+            severity: "normal",
+            targetView: "chat",
+            targetId: "chat-wb",
+            createdAtMs: 1_750_000_000_000,
+            actions: [
+              { id: "review", label: "Review", kind: "open", risk: "low" },
+              { id: "resume", label: "Resume run", kind: "resume", risk: "confirm" },
+            ],
+          },
+          {
+            id: "open_loop:check-logs",
+            source: "open_loop",
+            title: "Check gateway logs",
+            detail: "Open loop",
+            severity: "normal",
+            targetView: "chat",
+            targetId: "check-logs",
+            createdAtMs: 1_750_000_000_000,
+            actions: [
+              { id: "continue", label: "Continue", kind: "open", risk: "low" },
+              { id: "dismiss", label: "Dismiss", kind: "dismiss", risk: "low" },
+            ],
+          },
+          {
+            id: "helper_question:h-1",
+            source: "helper_question",
+            title: "Choose build target",
+            detail: "Question waiting",
+            severity: "normal",
+            targetView: "chat",
+            targetId: "chat-2",
+            createdAtMs: null,
+            actions: [
+              { id: "open_chat", label: "Answer in chat", kind: "openChat", risk: "low" },
+              { id: "dismiss", label: "Cancel ask", kind: "cancel", risk: "low" },
+            ],
+          },
+          {
+            id: "decision_inbox:dec-2",
+            source: "decision_inbox",
+            title: "Run cleanup script",
+            detail: "Requires review in chat",
+            severity: "high",
+            targetView: "chat",
+            targetId: "chat-3",
+            createdAtMs: null,
+            actions: [{ id: "open_chat", label: "Open in chat", kind: "openChat", risk: "confirm" }],
+          },
+        ],
+      },
+      live: {
+        activeCount: 2,
+        printers: [
+          {
+            name: "K2 Plus",
+            link: "lan",
+            lan: true,
+            k2Plus: true,
+            reachable: true,
+            active: true,
+            state: "printing",
+            file: "bracket.3mf",
+            progressPct: 42.4,
+            etaSecs: 900,
+            layer: 42,
+            layers: 100,
+            error: null,
+            targetView: "print-lab",
+          },
+        ],
+        bgRuns: {
+          liveCount: 1,
+          jobs: [{ id: "bg:job-7", title: "Index repo", kind: "bg", status: "running" }],
+        },
+        routines: [],
+      },
+      whatsNew: {
+        items: [
+          {
+            id: "updates:pending",
+            badge: "updated",
+            source: "app_update",
+            title: "Update ready: 3.17.0",
+            summary: "Restart when ready.",
+            ago: null,
+            targetView: "updates",
+            targetId: null,
+            risk: "low",
+          },
+          {
+            id: "model_drop:md-1",
+            badge: "new",
+            source: "model_drop",
+            title: "New model: bracket.3mf",
+            summary: "Ready in Print Lab.",
+            ago: null,
+            targetView: "print_lab",
+            targetId: "bracket.3mf",
+            risk: "low",
+          },
+          {
+            id: "pulse:p-1",
+            badge: "new",
+            source: "pulse",
+            title: "Release notes published",
+            summary: "Summary of changes.",
+            ago: "2h ago",
+            targetView: "pulse",
+            targetId: "p-1",
+            risk: "low",
+          },
+          {
+            id: "idea:i-1",
+            badge: "idea",
+            source: "idea",
+            title: "Tidy Downloads",
+            summary: "Sort old archives.",
+            ago: null,
+            targetView: "pulse",
+            targetId: "i-1",
+            risk: "low",
+          },
+        ],
+        pulsePosts: [],
+        ideas: [],
+        appUpdate: {
+          version: "3.16.0",
+          channel: "beta",
+          updatable: true,
+          phase: "ready",
+          targetVersion: "3.17.0",
+          downloadPct: 100,
+          note: null,
+          checkFailed: null,
+        },
+        updatesTile: {
+          headline: "3 updates",
+          caption: "Waiting",
+          detail: null,
+          tone: "normal",
+          checked: true,
+          waitingCount: 3,
+        },
+        modelDrops: [],
+      },
+      quickActions: [
+        {
+          id: "new_chat",
+          label: "New chat",
+          description: "Start a fresh chat.",
+          targetView: "chat",
+          targetId: null,
+          actionKind: "nav",
+          risk: "low",
+          badgeCount: null,
+          enabled: true,
+        },
+        {
+          id: "open_print_lab",
+          label: "Print Lab",
+          description: "Live printers.",
+          targetView: "print_lab",
+          targetId: null,
+          actionKind: "nav",
+          risk: "low",
+          badgeCount: 1,
+          enabled: true,
+        },
+        {
+          id: "open_updates",
+          label: "Updates",
+          description: "Check updates.",
+          targetView: "updates",
+          targetId: null,
+          actionKind: "nav",
+          risk: "low",
+          badgeCount: 3,
+          enabled: true,
+        },
+      ],
+      ...overrides,
+    },
+  };
+}
+
+function emptySnapshot(): HomeCenterSnapshot {
+  return sampleSnapshot({
+    needsAttention: {
+      total: 0,
+      counts: { decisions: 0, workboard: 0, openLoops: 0, helperQuestions: 0, printerAlerts: 0 },
+      items: [],
+    },
+    live: {
+      activeCount: 0,
+      printers: [],
+      bgRuns: { liveCount: 0, jobs: [] },
+      routines: [],
+    },
+    whatsNew: {
+      items: [],
+      pulsePosts: [],
+      ideas: [],
+      appUpdate: {
+        version: "3.16.0",
+        channel: "beta",
+        updatable: true,
+        phase: "idle",
+        targetVersion: null,
+        downloadPct: null,
+        note: null,
+        checkFailed: null,
+      },
+      updatesTile: {
+        headline: "Up to date",
+        caption: "",
+        detail: null,
+        tone: "normal",
+        checked: true,
+        waitingCount: 0,
+      },
+      modelDrops: [],
+    },
+  });
+}
+
+describe("HomeCommandCenter", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("renders all 4 zones, caps Needs Attention at 4 + '+N more', and emits exact HomeDeepLink jumps", async () => {
+    const user = userEvent.setup();
+    const onDeepLink = vi.fn<(link: HomeDeepLink) => void>();
+    const activity: ActivityItem[] = [
+      {
+        key: "chat:chat-live",
+        kind: "chat",
+        title: "Build summary",
+        status: "running",
+        detail: "Reading files",
+        steps: 2,
+        at: Date.now(),
+      },
+    ];
+
+    render(
+      <HomeCommandCenter
+        snapshot={sampleSnapshot()}
+        refreshing={false}
+        activity={activity}
+        remote={false}
+        printLab={true}
+        onDeepLink={onDeepLink}
+        onAsk={vi.fn()}
+        onAskNow={vi.fn()}
+        onReload={vi.fn()}
+      />,
+    );
+
+    // Zone 1: 4 rows initially + "+2 more" toggle.
+    const attention = screen.getByRole("region", { name: "Needs attention" });
+    expect(within(attention).getAllByRole("listitem")).toHaveLength(4);
+    await user.click(within(attention).getByRole("button", { name: "+2 more" }));
+    expect(within(attention).getAllByRole("listitem")).toHaveLength(6);
+
+    // Zone 2: Live printer (progress + ETA), bg job, and activity.ts item.
+    const live = screen.getByRole("region", { name: "Live and in motion" });
+    expect(within(live).getByText(/K2 Plus: bracket\.3mf/)).toBeInTheDocument();
+    expect(within(live).getByText(/42%/)).toBeInTheDocument();
+    expect(within(live).getByText(/15m left/)).toBeInTheDocument();
+    expect(within(live).getByText("Index repo")).toBeInTheDocument();
+    expect(within(live).getByText("Build summary")).toBeInTheDocument();
+
+    await user.click(within(live).getByRole("button", { name: /K2 Plus: bracket\.3mf/ }));
+    expect(onDeepLink).toHaveBeenLastCalledWith({
+      tab: "print-lab",
+      anchorId: "printers",
+      action: "open",
+    });
+
+    await user.click(within(live).getByRole("button", { name: /Build summary/ }));
+    expect(onDeepLink).toHaveBeenLastCalledWith({
+      tab: "chat",
+      entityId: "chat-live",
+      action: "open",
+    });
+
+    // Zone 3: New, Updated, Idea badges + legacy print_lab normalized to print-lab viewport.
+    const whatsNew = screen.getByRole("region", { name: "What's new" });
+    expect(within(whatsNew).getAllByText("New")).toHaveLength(2);
+    expect(within(whatsNew).getByText("Updated")).toBeInTheDocument();
+    expect(within(whatsNew).getByText("Idea")).toBeInTheDocument();
+
+    await user.click(within(whatsNew).getByRole("button", { name: /New model: bracket\.3mf/ }));
+    expect(onDeepLink).toHaveBeenLastCalledWith({
+      tab: "print-lab",
+      anchorId: "viewport",
+      entityId: "bracket.3mf",
+      action: "open",
+    });
+
+    // Zone 4: Quick shortcuts bar.
+    const quick = screen.getByRole("navigation", { name: "Quick shortcuts" });
+    await user.click(within(quick).getByRole("button", { name: /New chat/ }));
+    expect(onDeepLink).toHaveBeenLastCalledWith({ tab: "chat", action: "newChat" });
+    await user.click(within(quick).getByRole("button", { name: /Print Lab/ }));
+    expect(onDeepLink).toHaveBeenLastCalledWith({
+      tab: "print-lab",
+      anchorId: "printers",
+      action: "open",
+    });
+  });
+
+  it("shows calm 'All clear' in Needs Attention, auto-hides Live when idle, and renders purposeful What's New empty state", () => {
+    render(
+      <HomeCommandCenter
+        snapshot={emptySnapshot()}
+        refreshing={false}
+        activity={[]}
+        remote={false}
+        printLab={true}
+        onDeepLink={vi.fn()}
+        onAsk={vi.fn()}
+        onAskNow={vi.fn()}
+        onReload={vi.fn()}
+      />,
+    );
+
+    const attention = screen.getByRole("region", { name: "Needs attention" });
+    expect(within(attention).getByText(/All clear/i)).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Live and in motion" })).toBeNull();
+    const whatsNew = screen.getByRole("region", { name: "What's new" });
+    expect(within(whatsNew).getByText(/all caught up/i)).toBeInTheDocument();
+    expect(within(whatsNew).getByRole("button", { name: "Open Pulse" })).toBeInTheDocument();
+    expect(within(whatsNew).getByRole("button", { name: "Check updates" })).toBeInTheDocument();
+  });
+
+  it("optimistically dismisses reversible items with Undo toast and restores without calling backend when undone", async () => {
+    vi.useFakeTimers();
+    render(
+      <HomeCommandCenter
+        snapshot={sampleSnapshot()}
+        refreshing={false}
+        activity={[]}
+        remote={false}
+        printLab={true}
+        onDeepLink={vi.fn()}
+        onAsk={vi.fn()}
+        onAskNow={vi.fn()}
+        onReload={vi.fn()}
+      />,
+    );
+
+    const attention = screen.getByRole("region", { name: "Needs attention" });
+    const loopRow = within(attention).getByText("Check gateway logs").closest("li")!;
+    fireEvent.click(within(loopRow).getByRole("button", { name: "Dismiss" }));
+
+    expect(within(attention).queryByText("Check gateway logs")).toBeNull();
+    expect(mocks.dismissHomeOpenLoop).not.toHaveBeenCalled();
+
+    const undoBtn = screen.getByRole("button", { name: "Undo" });
+    fireEvent.click(undoBtn);
+
+    expect(within(attention).getByText("Check gateway logs")).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(UNDO_TOAST_MS + 100);
+    });
+    expect(mocks.dismissHomeOpenLoop).not.toHaveBeenCalled();
+  });
+
+  it("commits reversible triage after the Undo toast window expires", async () => {
+    vi.useFakeTimers();
+    const onReload = vi.fn();
+    render(
+      <HomeCommandCenter
+        snapshot={sampleSnapshot()}
+        refreshing={false}
+        activity={[]}
+        remote={false}
+        printLab={true}
+        onDeepLink={vi.fn()}
+        onAsk={vi.fn()}
+        onAskNow={vi.fn()}
+        onReload={onReload}
+      />,
+    );
+
+    const attention = screen.getByRole("region", { name: "Needs attention" });
+    const loopRow = within(attention).getByText("Check gateway logs").closest("li")!;
+    fireEvent.click(within(loopRow).getByRole("button", { name: "Dismiss" }));
+
+    expect(mocks.dismissHomeOpenLoop).not.toHaveBeenCalled();
+    await act(async () => {
+      vi.advanceTimersByTime(UNDO_TOAST_MS);
+    });
+    expect(mocks.dismissHomeOpenLoop).toHaveBeenCalledWith("check-logs");
+    expect(onReload).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports Mark all seen with optimistic clear and Undo restore", async () => {
+    vi.useFakeTimers();
+    render(
+      <HomeCommandCenter
+        snapshot={sampleSnapshot()}
+        refreshing={false}
+        activity={[]}
+        remote={false}
+        printLab={true}
+        onDeepLink={vi.fn()}
+        onAsk={vi.fn()}
+        onAskNow={vi.fn()}
+        onReload={vi.fn()}
+      />,
+    );
+
+    const whatsNew = screen.getByRole("region", { name: "What's new" });
+    fireEvent.click(within(whatsNew).getByRole("button", { name: "Mark all seen" }));
+    expect(within(whatsNew).getByText(/all caught up/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(within(whatsNew).getByText("Release notes published")).toBeInTheDocument();
+
+    await act(async () => {
+      vi.advanceTimersByTime(UNDO_TOAST_MS + 100);
+    });
+    expect(mocks.pulseAct).not.toHaveBeenCalled();
+  });
+
+  it("opens consequence-labeled confirmation sheet for approve & printer actions without optimistic success", async () => {
+    const user = userEvent.setup();
+    let resolveAllow!: (value: string) => void;
+    mocks.answerInbox.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveAllow = resolve;
+        }),
+    );
+
+    render(
+      <HomeCommandCenter
+        snapshot={sampleSnapshot()}
+        refreshing={false}
+        activity={[]}
+        remote={false}
+        printLab={true}
+        onDeepLink={vi.fn()}
+        onAsk={vi.fn()}
+        onAskNow={vi.fn()}
+        onReload={vi.fn()}
+      />,
+    );
+
+    const attention = screen.getByRole("region", { name: "Needs attention" });
+    const allowRow = within(attention).getByText("Allow file write").closest("li")!;
+    await user.click(within(allowRow).getByRole("button", { name: "Allow" }));
+
+    const dialog = screen.getByRole("alertdialog");
+    // Item is NOT optimistically removed.
+    expect(within(attention).getByText("Allow file write")).toBeInTheDocument();
+    // Consequence-labeled buttons only — never Yes/No.
+    expect(within(dialog).queryByRole("button", { name: /^yes$/i })).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: /^no$/i })).toBeNull();
+
+    const confirmBtn = within(dialog).getByRole("button", { name: "Allow action" });
+    expect(within(dialog).getByRole("button", { name: "Keep waiting" })).toBeInTheDocument();
+
+    await user.click(confirmBtn);
+    expect(within(dialog).getByRole("button", { name: "Working…" })).toBeDisabled();
+    expect(mocks.answerInbox).toHaveBeenCalledWith("chat-1", "dec-1", "permission", true);
+
+    await act(async () => {
+      resolveAllow("allowed");
+    });
+
+    await waitFor(() => {
+      expect(within(dialog).getByText("Confirmed")).toBeInTheDocument();
+    });
+    expect(within(dialog).getByText("Allowed: Allow file write")).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("confirms physical printer actions via onAskNow and shows inline alert on confirm failure", async () => {
+    const user = userEvent.setup();
+    const onAskNow = vi.fn();
+    mocks.workboardResume.mockRejectedValueOnce(new Error("Runner busy"));
+
+    render(
+      <HomeCommandCenter
+        snapshot={sampleSnapshot()}
+        refreshing={false}
+        activity={[]}
+        remote={false}
+        printLab={true}
+        onDeepLink={vi.fn()}
+        onAsk={vi.fn()}
+        onAskNow={onAskNow}
+        onReload={vi.fn()}
+      />,
+    );
+
+    const attention = screen.getByRole("region", { name: "Needs attention" });
+
+    // Physical printer pause requires confirmation sheet with consequence-labeled buttons.
+    const printerRow = within(attention).getByText("K2 Plus filament runout").closest("li")!;
+    await user.click(within(printerRow).getByRole("button", { name: "Pause print" }));
+    let dialog = screen.getByRole("alertdialog");
+    expect(within(dialog).queryByRole("button", { name: /^yes$/i })).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: /^no$/i })).toBeNull();
+    expect(within(dialog).getByRole("button", { name: "Keep printing" })).toBeInTheDocument();
+    expect(onAskNow).not.toHaveBeenCalled();
+
+    await user.click(within(dialog).getByRole("button", { name: "Pause print on printer" }));
+    expect(onAskNow).toHaveBeenCalledWith("Pause the current print job on k2-plus.");
+    await waitFor(() => expect(within(dialog).getByText("Confirmed")).toBeInTheDocument());
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+
+    // Failed resume keeps the sheet open with role="alert" and does not remove the item.
+    const wbRow = within(attention).getByText("Deploy check paused").closest("li")!;
+    await user.click(within(wbRow).getByRole("button", { name: "Resume run" }));
+    dialog = screen.getByRole("alertdialog");
+    await user.click(within(dialog).getByRole("button", { name: "Resume paused run" }));
+    await waitFor(() => {
+      expect(within(dialog).getByRole("alert")).toHaveTextContent("Runner busy");
+    });
+    expect(within(attention).getByText("Deploy check paused")).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Keep paused" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+});

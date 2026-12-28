@@ -29,7 +29,9 @@ import { HomeEdit } from "./HomeEdit";
 import { GameNote, useNoteStatus } from "./GameNote";
 import { PcSheet } from "./PcSheet";
 import { openExternal } from "./external";
+import type { ActivityItem } from "./activity";
 import { copyText } from "./features/clipboard/copyText";
+import { HomeCommandCenter } from "./features/home-center/HomeCommandCenter";
 import { readCachedHomePage, writeCachedHomePage } from "./features/home-center/snapshot";
 import { useHomeCenter } from "./features/home-center/useHomeCenter";
 import { PageShell } from "./LayoutPrimitives";
@@ -572,8 +574,18 @@ export function Home({
   conversationId,
   remote,
   printLab = false,
+  activity = [],
+  onUndoToast,
+  onErrorToast,
   ...go
-}: HomeRoutes & { conversationId?: string; remote: boolean; printLab?: boolean }) {
+}: HomeRoutes & {
+  conversationId?: string;
+  remote: boolean;
+  printLab?: boolean;
+  activity?: ActivityItem[];
+  onUndoToast?: (message: string, onUndo: () => void, durationMs: number) => void;
+  onErrorToast?: (message: string) => void;
+}) {
   const [initialSnap] = useState(() => readCachedHomePage(conversationId, remote));
   const [page, setPage] = useState<HomePage | null>(() => initialSnap?.page ?? null);
   const [note, setNote] = useState<string | null>(null);
@@ -600,7 +612,7 @@ export function Home({
 
   const [reads, setReads] = useState(0);
   const reload = () => setReads((n) => n + 1);
-  const { snapshot: homeCenter } = useHomeCenter({
+  const { snapshot: homeCenter, refreshing: homeCenterRefreshing } = useHomeCenter({
     conversationId,
     enabled: !remote,
     refreshKey: reads,
@@ -835,7 +847,20 @@ export function Home({
           {status}
         </p>
       )}
-      {page === null && !note && <HomeSkeleton />}
+      <HomeCommandCenter
+        snapshot={homeCenter}
+        refreshing={homeCenterRefreshing}
+        activity={activity}
+        remote={remote}
+        printLab={printLab}
+        onDeepLink={(link) => openLink(go, link)}
+        onAsk={go.onAsk}
+        onAskNow={go.onAskNow}
+        onReload={reload}
+        onUndoToast={onUndoToast}
+        onErrorToast={onErrorToast}
+      />
+      {page === null && homeCenter === null && !note && <HomeSkeleton />}
       {page && (
         <>
           <ul className="home-grid" aria-label="Tiles">
