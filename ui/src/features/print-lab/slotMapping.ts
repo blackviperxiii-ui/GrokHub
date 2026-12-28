@@ -60,6 +60,13 @@ export function calibratesByDefault(materials: string[], measured: boolean): boo
   return !measured && !materials.some((m) => m.toUpperCase().includes("TPU"));
 }
 
+/** Whether a slice has to turn calibration off. With several filaments the
+ * slicer only looks at the ones used, so one that turns it off asks outright. */
+export function turnsCalibrationOff(materials: string[], measured: boolean, chosen: boolean | null): boolean {
+  if (calibratesByDefault(materials, measured)) return chosen === false;
+  return materials.length > 1;
+}
+
 export function materialOf(options: FilamentOption[], name: string): string {
   return options.find((o) => o.name === name)?.material ?? "";
 }

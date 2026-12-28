@@ -62,6 +62,12 @@ export function hasOwnFilaments(bytes: ArrayBuffer): boolean {
   return found;
 }
 
+/** Whether faces of a 3MF are painted with their own filaments. */
+export function isPainted(bytes: ArrayBuffer): boolean {
+  const models = unzipSync(new Uint8Array(bytes), { filter: ({ name }) => name.endsWith(".model") });
+  return Object.values(models).some((model) => new TextDecoder().decode(model).includes("paint_color="));
+}
+
 function threeMfPlateInfo(bytes: ArrayBuffer): PlateInfo | null {
   const entry = unzipSync(new Uint8Array(bytes), {
     filter: ({ name, originalSize }) => name === "Metadata/grokhub-plate.json" && originalSize <= 64 * 1024,

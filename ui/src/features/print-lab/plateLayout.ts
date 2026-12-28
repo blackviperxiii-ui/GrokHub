@@ -18,9 +18,21 @@ export interface Footprint {
 
 export type BoundsVerdict = "fits" | "off-bed" | "too-big";
 
+/** Measuring walks every point, so dragging one model doesn't measure the rest again. */
+const measured = new WeakMap<THREE.Object3D, { volume: BuildVolume; poses: WeakMap<ModelPose, Footprint> }>();
+
 export function footprint(object: THREE.Object3D, pose: ModelPose, volume: BuildVolume): Footprint {
+  let known = measured.get(object);
+  if (known?.volume !== volume) {
+    known = { volume, poses: new WeakMap() };
+    measured.set(object, known);
+  }
+  const found = known.poses.get(pose);
+  if (found) return found;
   const box = boundsMm(placeModel(object, pose, false, volume));
-  return { min: box.min.toArray(), max: box.max.toArray() };
+  const next: Footprint = { min: box.min.toArray(), max: box.max.toArray() };
+  known.poses.set(pose, next);
+  return next;
 }
 
 export function sizeOf({ min, max }: Footprint): Vec3 {

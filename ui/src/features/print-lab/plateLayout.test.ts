@@ -74,6 +74,7 @@ describe("plate state", () => {
     expect(plate.items.map((i) => [i.id, i.model, i.filament])).toEqual([[1, "a.stl", 3], [2, "a.stl", 3]]);
     expect(plate.selected).toBe(2);
     expect(needsLayout(plate)).toBe(true);
+    expect(plateReducer(plate, { type: "clear-filaments" }).items.map((i) => i.filament)).toEqual([null, null]);
     plate = plateReducer(plate, { type: "filament-removed", filament: 2 });
     expect(plate.items[0].filament).toBe(2);
     plate = plateReducer(plate, { type: "filament-removed", filament: 2 });

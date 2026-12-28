@@ -6,7 +6,7 @@ import { slicerCatalog, slicerOptions, type Purpose, type SliceRequest, type Sli
 import type { PlateReport } from "./SlicePlate";
 import {
   applyPreset, assignSlots, calibratesByDefault, chooseSlot, draftOf, filamentColor, materialOf, nozzleOf,
-  OVERRIDE_FIELDS, PRESETS, readOverrides, SLOT_SYSTEMS, slotNames, type PresetId, type SlotSystem,
+  OVERRIDE_FIELDS, PRESETS, readOverrides, SLOT_SYSTEMS, slotNames, turnsCalibrationOff, type PresetId, type SlotSystem,
 } from "./slotMapping";
 import type { ModelPose } from "./ViewportScene";
 import type { WasteReduction } from "./sendApi";
@@ -98,10 +98,7 @@ function Presets({ options, machine, board, blocked, label, onSlice }: {
   const autoCalibrate = calibratesByDefault(chosen.map((f) => materialOf(options.filaments, f.name)), measured);
   const useCalibration = autoCalibrate && (calibration ?? true);
   const volume = options.volume ?? null;
-  const layoutNeeded = volume !== null && needsLayout({
-    ...board.plate,
-    items: board.plate.items.map((i) => (i.filament !== null && i.filament > filaments.length ? { ...i, filament: null } : i)),
-  });
+  const layoutNeeded = volume !== null && needsLayout(board.plate);
   const layoutReady = !layoutNeeded || report.kind === "ready";
   const ready = process !== "" && chosen.every((f) => f.name !== "" && f.pressureAdvance !== undefined)
     && invalid.length === 0 && layoutReady;
@@ -177,6 +174,7 @@ function Presets({ options, machine, board, blocked, label, onSlice }: {
             {SLOT_SYSTEMS.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
           </select>
         </label>
+        {system === "extruders" && <p className="slice-note">Extruder numbers label each filament. On a CFS printer they map to A1 onward in order.</p>}
       </div>
       {filaments.map((filament, index) => {
         const which = filaments.length > 1 ? ` ${index + 1}` : "";
@@ -291,7 +289,7 @@ function Presets({ options, machine, board, blocked, label, onSlice }: {
             ...(layoutNeeded && report.kind === "ready" ? { layout: report.layout } : {}),
             ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
             ...(mapped ? { slots, keepSlots: true } : {}),
-            ...(autoCalibrate && !useCalibration ? { skipCalibration: true } : {}),
+            ...(turnsCalibrationOff(chosen.map((f) => materialOf(options.filaments, f.name)), measured, calibration) ? { skipCalibration: true } : {}),
             process,
             filaments: chosen.map((f) => ({ name: f.name, pressureAdvance: f.pressureAdvance ?? null })),
             purpose,
@@ -358,6 +356,12 @@ export function SliceForm({ candidates, modelsKey, busy, waste, start = null, on
   const current = known && machine !== null ? machine : catalog.defaultMachine;
   const printer = catalog.printers.find((p) => p.machines.includes(current));
   const plate = edited?.source === source ? edited.plate : startPlate(source, RESTING);
+  function pickMachine(next: string | null) {
+    if (next === current) return;
+    setMachine(next);
+    // Another printer starts over with one filament.
+    setEdited((now) => now && { ...now, plate: plateReducer(now.plate, { type: "clear-filaments" }) });
+  }
   const board: PlateProps = {
     plate,
     models,
@@ -384,14 +388,14 @@ export function SliceForm({ candidates, modelsKey, busy, waste, start = null, on
           <span>Printer</span>
           <select value={printer?.model ?? ""} onChange={(event) => {
             const machines = catalog.printers.find((p) => p.model === event.target.value)?.machines ?? [];
-            setMachine(machines.find((m) => m.endsWith(" 0.4 nozzle")) ?? machines[0] ?? null);
+            pickMachine(machines.find((m) => m.endsWith(" 0.4 nozzle")) ?? machines[0] ?? null);
           }}>
             {catalog.printers.map((p) => <option key={p.model}>{p.model}</option>)}
           </select>
         </label>
         <label className="slice-field">
           <span>Nozzle</span>
-          <select value={current} onChange={(event) => setMachine(event.target.value)}>
+          <select value={current} onChange={(event) => pickMachine(event.target.value)}>
             {printer?.machines.map((m) => <option key={m} value={m}>{nozzleLabel(printer.model, m)}</option>)}
           </select>
         </label>

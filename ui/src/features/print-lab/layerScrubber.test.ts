@@ -31,9 +31,8 @@ describe("layer scrubber", () => {
     const middle = scrub(LAYERS, all, { type: "upper", layer: 1 });
     expect(middle).toEqual({ lower: 0, upper: 1, move: 4 });
     expect(scrub(LAYERS, middle, { type: "lower", layer: 2 })).toEqual({ lower: 2, upper: 2, move: 2 });
-    expect(scrub(LAYERS, middle, { type: "single" })).toEqual({ lower: 1, upper: 1, move: 4 });
-    expect(scrub(LAYERS, { lower: 1, upper: 1, move: 4 }, { type: "step", by: -1 })).toEqual({ lower: 0, upper: 0, move: 4 });
-    expect(scrub(LAYERS, { lower: 1, upper: 1, move: 4 }, { type: "step", by: 1 }).lower).toBe(2);
+    expect(scrub(LAYERS, middle, { type: "single" })).toEqual({ lower: 1, upper: 1, move: 4, single: true });
+    expect(scrub(LAYERS, { lower: 0, upper: 0, move: 4, single: true }, { type: "step", by: 1 })).toEqual({ lower: 1, upper: 1, move: 4, single: true });
     expect(scrub(LAYERS, all, { type: "step", by: 1 })).toEqual(all);
     expect(scrub(LAYERS, middle, { type: "move", move: 99 }).move).toBe(4);
     expect(scrub(LAYERS, middle, { type: "all" })).toEqual(all);

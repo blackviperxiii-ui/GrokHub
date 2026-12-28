@@ -27,6 +27,7 @@ export type PlateAction =
   | { type: "arrange"; poses: ReadonlyMap<number, ModelPose> }
   | { type: "filament"; id: number; filament: number | null }
   | { type: "filament-removed"; filament: number }
+  | { type: "clear-filaments" }
   | { type: "reset"; model: string };
 
 export function startPlate(model: string, pose: ModelPose = RESTING): PlateState {
@@ -74,6 +75,8 @@ export function plateReducer(state: PlateState, action: PlateAction): PlateState
           return { ...item, filament: item.filament === action.filament ? null : item.filament - 1 };
         }),
       };
+    case "clear-filaments":
+      return { ...state, items: state.items.map((item) => ({ ...item, filament: null })) };
     case "reset":
       return startPlate(action.model);
     default: {

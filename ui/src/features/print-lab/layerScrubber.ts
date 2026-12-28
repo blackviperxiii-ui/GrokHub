@@ -5,6 +5,8 @@ export interface Selection {
   lower: number;
   upper: number;
   move: number;
+  /** Stepping carries this one layer along. */
+  single?: boolean;
 }
 
 export type ScrubAction =
@@ -33,18 +35,18 @@ export function scrub(layers: PreviewLayer[], now: Selection, action: ScrubActio
   switch (action.type) {
     case "lower": {
       const lower = clamp(action.layer);
-      return lower > now.upper ? { lower, upper: lower, move: moveCount(layers[lower]) } : { ...now, lower };
+      return lower > now.upper ? { lower, upper: lower, move: moveCount(layers[lower]) } : { lower, upper: now.upper, move: now.move };
     }
     case "upper":
       return toUpper(action.layer);
     case "step": {
       const next = toUpper(now.upper + action.by);
-      return now.lower === now.upper && now.lower > 0 ? { ...next, lower: next.upper } : next;
+      return now.single ? { ...next, lower: next.upper, single: true } : next;
     }
     case "move":
       return { ...now, move: Math.min(Math.max(0, Math.round(action.move)), moveCount(layers[now.upper])) };
     case "single":
-      return { lower: now.upper, upper: now.upper, move: moveCount(layers[now.upper]) };
+      return { lower: now.upper, upper: now.upper, move: moveCount(layers[now.upper]), single: true };
     case "all":
       return allLayers(layers);
     default: {

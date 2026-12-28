@@ -15,6 +15,7 @@ import {
   type SlotRefDto,
   type WasteReduction,
 } from "./sendApi";
+import { slotNames } from "./slotMapping";
 import "./SendPanel.css";
 
 const SPOOL_HOLDER = "spool";
@@ -28,8 +29,9 @@ export interface SendHandle {
 export function plannedSlot(slots: SendSlot[], name: string | undefined): SendSlot | undefined {
   if (!name) return undefined;
   const extruder = /^Extruder (\d+)$/.exec(name);
-  if (extruder) return slots[Number(extruder[1]) - 1];
-  return slots.find((s) => s.label.toUpperCase() === name.toUpperCase());
+  // The list skips empty slots, so an extruder keeps its numbered place.
+  const wanted = extruder ? slotNames("cfs", Number(extruder[1]))[Number(extruder[1]) - 1] : name;
+  return slots.find((s) => s.label.toUpperCase() === wanted?.toUpperCase());
 }
 
 function slotKey(slot: SlotRefDto): string {
@@ -211,10 +213,17 @@ export function SendPanel({
   const slots = inspectData?.slots ?? [];
   const hasManualOverrides = Object.keys(overrides).length > 0;
 
+  function planOf(tool: number): string | undefined {
+    return usePlanned && inspectData?.hasCfs && overrides[tool] === undefined ? planned?.[tool] : undefined;
+  }
+
   function selectedValue(tool: number): string {
     if (overrides[tool] !== undefined) return overrides[tool];
-    const kept = usePlanned ? plannedSlot(slots, planned?.[tool]) : undefined;
-    if (kept) return slotKey(kept);
+    const plan = planOf(tool);
+    if (plan) {
+      const kept = plannedSlot(slots, plan);
+      return kept ? slotKey(kept) : "";
+    }
     const fil = filaments.find((f) => f.tool === tool);
     if (fil?.suggestedSlot) return slotKey(fil.suggestedSlot);
     return "";
@@ -405,6 +414,7 @@ export function SendPanel({
         <div className="send-filaments" aria-label="Filament mappings">
           {filaments.map((fil) => {
             const val = selectedValue(fil.tool);
+            const plan = planOf(fil.tool);
             const chosenSlot = slots.find((s) => slotKey(s) === val);
             const matMismatch =
               chosenSlot !== undefined && !sameMaterial(fil.material, chosenSlot.material);
@@ -430,6 +440,7 @@ export function SendPanel({
                   {overrides[fil.tool] !== undefined && (
                     <span className="send-badge">Manual</span>
                   )}
+                  {plan && <span className="send-badge" title="Picked before slicing">{plan}</span>}
                 </div>
                 <label>
                   <span className="send-filament-meta">Slot </span>
@@ -451,12 +462,14 @@ export function SendPanel({
                     <option value={SPOOL_HOLDER}>Spool holder</option>
                   </select>
                 </label>
-                {(matMismatch || (overrides[fil.tool] === undefined && !(usePlanned && plannedSlot(slots, planned?.[fil.tool])) && fil.warning)) && (
+                {(matMismatch || (plan !== undefined && !val) || (overrides[fil.tool] === undefined && !plan && fil.warning)) && (
                   <p className="send-filament-warn">
                     <AlertTriangle size={13} aria-hidden="true" />{" "}
                     {matMismatch
                       ? `Material mismatch: job needs ${fil.material}, slot ${chosenSlot.label} has ${chosenSlot.material}.`
-                      : fil.warning}
+                      : plan
+                        ? `${plan} isn't loaded on this printer. Pick a slot or use Auto Mapping.`
+                        : fil.warning}
                   </p>
                 )}
               </div>

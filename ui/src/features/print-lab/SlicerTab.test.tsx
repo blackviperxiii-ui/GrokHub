@@ -120,6 +120,10 @@ describe("SlicerTab", () => {
       ["part.stl", undefined, [165, 170, 0]],
       ["part.stl", 2, [165, 192, 0]],
     ]);
+
+    await user.selectOptions(screen.getByLabelText("Nozzle"), "Creality K2 Plus 0.2 nozzle");
+    await user.click(await screen.findByRole("button", { name: "Add filament" }));
+    expect(await screen.findByLabelText("Filament for part.stl (2)")).toHaveValue("");
   }, 20_000);
 
   it("clears overrides and keeps calibration off for TPU", async () => {
@@ -280,6 +284,7 @@ describe("SlicerTab", () => {
     expect(result).toHaveTextContent("Filament cost: 0.84");
     expect(result).toHaveTextContent("/home/user/.config/nyx-agent/print-lab/part-sliced.gcode.3mf");
     expect(result).toHaveTextContent("Calibration: on.");
+    expect(await screen.findByRole("button", { name: "Send to printer" }, { timeout: 5000 })).toBeVisible();
 
     const reads = vi.mocked(api.printLabModels).mock.calls.length;
     const sliced = { tool: "print3d_slice", source: "part.stl", name: "part-sliced.gcode.3mf", predictionS: 2036 };
@@ -291,5 +296,12 @@ describe("SlicerTab", () => {
     const polls = vi.mocked(sliceApi.sliceStatus).mock.calls.length;
     await act(() => vi.advanceTimersByTimeAsync(5000));
     expect(vi.mocked(sliceApi.sliceStatus).mock.calls.length).toBe(polls);
+
+    // The last preview stays up while the next slice loads, without its send button.
+    vi.mocked(api.printLabPreview).mockReturnValue(new Promise(() => {}));
+    act(() => progress({ ...DONE, id: 5, saved: "next-sliced.gcode.3mf" }));
+    rerender(<SlicerTab picked="part.stl" sliced={{ ...sliced, name: "next-sliced.gcode.3mf" }} modelsKey={1} />);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Send to printer" })).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "Close preview" })).toBeVisible();
   });
 });

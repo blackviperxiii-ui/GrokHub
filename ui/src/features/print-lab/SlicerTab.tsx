@@ -31,7 +31,7 @@ export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = 
 }) {
   const slicing = useSliceJob();
   const { job } = slicing;
-  const [selected, setSelected] = useState<{ file: File; id: number; local: boolean } | null>(null);
+  const [selected, setSelected] = useState<{ file: File; id: number; local: boolean; job?: number | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [waste, setWaste] = useState<WasteReduction>(DEFAULT_WASTE_REDUCTION);
@@ -56,6 +56,7 @@ export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = 
   const send = useRef<SendHandle>(null);
   const doneId = finished?.id ?? null;
   const event = doneId === null ? sliced : null;
+  const showsJob = doneId !== null && selected?.job === doneId;
 
   useEffect(() => {
     const name = clone ?? latest;
@@ -67,7 +68,7 @@ export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = 
         try {
           const file = new File([decodeBase64(asset.bytesBase64)], name);
           setError(null);
-          setSelected((previous) => ({ file, id: (previous?.id ?? 0) + 1, local: false }));
+          setSelected((previous) => ({ file, id: (previous?.id ?? 0) + 1, local: false, job: clone === null ? doneId : null }));
         } catch (err) {
           setSelected(null);
           setError(`Couldn't open ${name}: ${errorText(err)}`);
@@ -179,13 +180,13 @@ export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = 
         {selected && (
           <PreviewBoundary key={selected.id} hint="Close the preview and open the file again.">
             <Suspense fallback={<p role="status">Loading preview…</p>}>
-              {sendFile && finished && sendFile === finished.saved && (
+              {showsJob && (
                 <div className="slice-row">
                   <button type="button" className="slice-go" onClick={() => send.current?.print()}>Send to printer</button>
                   <span className="slice-note">You confirm before the printer starts.</span>
                 </div>
               )}
-              <GcodePreview file={selected.file} slots={sendFile !== null && sendFile === finished?.saved ? slots : undefined} />
+              <GcodePreview file={selected.file} slots={showsJob ? slots : undefined} />
             </Suspense>
           </PreviewBoundary>
         )}

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { SendSlot } from "./sendApi";
 import { plannedSlot } from "./SendPanel";
-import { applyPreset, assignSlots, calibratesByDefault, chooseSlot, draftOf, nozzleOf, readOverrides, slotNames } from "./slotMapping";
+import { applyPreset, assignSlots, calibratesByDefault, chooseSlot, draftOf, nozzleOf, readOverrides, slotNames, turnsCalibrationOff } from "./slotMapping";
 
 const PROCESSES = [
   "0.08mm HueForge @K2", "0.12mm Detail @K2", "0.16mm Optimal @K2", "0.20mm Standard @K2",
@@ -31,6 +31,16 @@ describe("slot mapping", () => {
     expect(plannedSlot(slots, "A3")?.slotId).toBe(2);
     expect(plannedSlot(slots, "Extruder 2")?.slotId).toBe(1);
     expect(plannedSlot(slots, "B1")).toBeUndefined();
+    expect(plannedSlot(slots.slice(1), "Extruder 2")?.label).toBe("A2");
+    expect(plannedSlot(slots.slice(1), "Extruder 1")).toBeUndefined();
+  });
+
+  it("turns calibration off whenever the checkbox shows it off", () => {
+    expect(turnsCalibrationOff(["PLA"], false, null)).toBe(false);
+    expect(turnsCalibrationOff(["PLA"], false, false)).toBe(true);
+    expect(turnsCalibrationOff(["TPU"], false, null)).toBe(false);
+    expect(turnsCalibrationOff(["PLA", "TPU"], false, null)).toBe(true);
+    expect(turnsCalibrationOff(["PLA", "PLA"], true, null)).toBe(true);
   });
 });
 

@@ -124,6 +124,15 @@ describe("SendPanel", () => {
     expect(sendApi.sendApprovePrint).not.toHaveBeenCalled();
   });
 
+  it("leaves a filament unmapped when its planned slot isn't loaded", async () => {
+    const user = userEvent.setup();
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} planned={{ 0: "B1" }} />);
+    expect(await screen.findByLabelText("Slot for Filament 1")).toHaveValue("");
+    expect(screen.getByText(/B1 isn't loaded on this printer/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Auto Mapping" }));
+    expect(screen.getByLabelText("Slot for Filament 1")).toHaveValue("1:0");
+  });
+
   it("renders painted filaments and A1-A4 CFS slot cards", async () => {
     render(
       <SendPanel

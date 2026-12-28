@@ -3,7 +3,7 @@ import type { Object3D } from "three";
 import { errorText } from "../../errorText";
 import { printLabPreview, type ModelFile } from "./api";
 import { asModelFormat, decodeBase64 } from "./decode";
-import { disposeMesh, hasOwnFilaments, loadMesh } from "./loadMesh";
+import { disposeMesh, hasOwnFilaments, isPainted, loadMesh } from "./loadMesh";
 import { arrange, beside, boundsWarning, checkBounds, footprint, layoutOf, overlaps, sizeOf, type Footprint } from "./plateLayout";
 import { PlateScene, type SceneItem } from "./PlateScene";
 import { MAX_PLATE_MODELS, moved, needsLayout, RESTING, scaled, turned, type PlateAction, type PlateItem, type PlateState } from "./plateState";
@@ -32,7 +32,7 @@ const TOOLS: { id: Tool; label: string }[] = [
 const AXES = ["X", "Y", "Z"] as const;
 const ROTATIONS = ["rx", "ry", "rz"] as const;
 
-type Mesh = { kind: "ready"; object: Object3D; ownFilaments: boolean } | { kind: "failed"; text: string };
+type Mesh = { kind: "ready"; object: Object3D; ownFilaments: boolean; painted: boolean } | { kind: "failed"; text: string };
 
 /** Each model file on the plate, read once however many copies stand there. */
 function useMeshes(names: string[]): ReadonlyMap<string, Mesh> {
@@ -61,12 +61,13 @@ function useMeshes(names: string[]): ReadonlyMap<string, Mesh> {
         const bytes = decodeBase64(asset.bytesBase64);
         const object = await loadMesh(format, bytes);
         const ownFilaments = format === "3mf" && hasOwnFilaments(bytes);
+        const painted = format === "3mf" && !ownFilaments && isPainted(bytes);
         if (!live.current) {
           disposeMesh(object);
           return;
         }
         owned.current.push(object);
-        setMeshes((all) => new Map(all).set(name, { kind: "ready", object, ownFilaments }));
+        setMeshes((all) => new Map(all).set(name, { kind: "ready", object, ownFilaments, painted }));
       }).catch((err) => {
         if (live.current) setMeshes((all) => new Map(all).set(name, { kind: "failed", text: errorText(err) }));
       });
@@ -81,7 +82,7 @@ function label(items: PlateItem[], item: PlateItem): string {
 }
 
 /** The slicer's plate: lay out models, give each a filament, and see what fits. */
-export function SlicePlate({ plate: given, dispatch, models, volume, filaments, onReport }: {
+export function SlicePlate({ plate, dispatch, models, volume, filaments, onReport }: {
   plate: PlateState;
   dispatch: Dispatch<PlateAction>;
   models: ModelFile[];
@@ -90,11 +91,6 @@ export function SlicePlate({ plate: given, dispatch, models, volume, filaments, 
   filaments: string[];
   onReport: (report: PlateReport) => void;
 }) {
-  const count = filaments.length;
-  // Another printer starts over with one filament.
-  const plate = useMemo(() => given.items.some((i) => i.filament !== null && i.filament > count)
-    ? { ...given, items: given.items.map((i) => (i.filament !== null && i.filament > count ? { ...i, filament: null } : i)) }
-    : given, [given, count]);
   const [tool, setTool] = useState<Tool>("move");
   const [adding, setAdding] = useState("");
   const [revision, setRevision] = useState(0);
@@ -114,10 +110,14 @@ export function SlicePlate({ plate: given, dispatch, models, volume, filaments, 
   }), [plate.items, objects, volume]);
 
   const colors = filaments.length;
-  const sceneItems = useMemo<SceneItem[]>(() => placed.map(({ item, object, box, verdict }) => ({
-    id: item.id, object, pose: item.pose, box, outside: verdict !== "fits",
-    color: colors > 1 ? filamentColor((item.filament ?? 1) - 1) : "#c8ccd0",
-  })), [placed, colors]);
+  const sceneItems = useMemo<SceneItem[]>(() => placed.map(({ item, object, box, verdict }) => {
+    const mesh = meshes.get(item.model);
+    const own = placed.length === 1 && mesh?.kind === "ready" && (mesh.ownFilaments || (mesh.painted && item.filament === null));
+    return {
+      id: item.id, object, pose: item.pose, box, outside: verdict !== "fits",
+      color: colors > 1 && !own ? filamentColor((item.filament ?? 1) - 1) : "#c8ccd0",
+    };
+  }), [placed, colors, meshes]);
 
   const failed = names.flatMap((name) => {
     const mesh = meshes.get(name);
@@ -194,7 +194,6 @@ export function SlicePlate({ plate: given, dispatch, models, volume, filaments, 
 
   const toAdd = models.some((m) => m.name === adding) ? adding : (models[0]?.name ?? "");
   const full = plate.items.length >= MAX_PLATE_MODELS;
-  const is3mf = selected?.model.toLowerCase().endsWith(".3mf") ?? false;
   const selectedMesh = selected ? meshes.get(selected.model) : undefined;
   const fixed = plate.items.length === 1 && selectedMesh?.kind === "ready" && selectedMesh.ownFilaments;
 
@@ -317,7 +316,7 @@ export function SlicePlate({ plate: given, dispatch, models, volume, filaments, 
                 <select value={selected.filament ?? ""} onChange={(event) => dispatch({
                   type: "filament", id: selected.id, filament: event.target.value === "" ? null : Number(event.target.value),
                 })}>
-                  <option value="">{is3mf ? "As in the file" : `Default (${filaments[0]})`}</option>
+                  <option value="">{plate.items.length === 1 && selectedMesh?.kind === "ready" && selectedMesh.painted ? "As painted" : `Default (${filaments[0]})`}</option>
                   {filaments.map((name, i) => <option key={i} value={i + 1}>{name}</option>)}
                 </select>
               </label>
