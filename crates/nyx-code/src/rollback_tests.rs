@@ -79,6 +79,8 @@ fn fixture(tag: &str) -> Fixture {
     );
     sh_git(&work, &["config", "user.name", "t"]);
     sh_git(&work, &["config", "user.email", "t@example.invalid"]);
+    // Whatever the machine's own git config says.
+    sh_git(&work, &["config", "commit.gpgsign", "false"]);
     let f = Fixture {
         root,
         bare,
@@ -114,6 +116,18 @@ fn both_hosts() -> CodeShip {
     }
 }
 
+fn seen(p: &RevertPlan) -> Seen {
+    Seen {
+        revert_command: p.revert_command.clone(),
+        push_command: p.push_command.clone(),
+        backup: p.backup.clone(),
+    }
+}
+
+fn branches(f: &Fixture) -> String {
+    sh_git(&f.work, &["branch", "--format=%(refname:short)"])
+}
+
 fn go(f: &Fixture, cfg: &CodeShip, sha: &str) -> Result<Reverted, String> {
     let p = plan(&f.config, &f.work, cfg, sha);
     revert(
@@ -122,8 +136,7 @@ fn go(f: &Fixture, cfg: &CodeShip, sha: &str) -> Result<Reverted, String> {
         cfg,
         sha,
         true,
-        &p.revert_command,
-        &p.push_command,
+        &seen(&p),
     )
 }
 
@@ -137,9 +150,12 @@ fn a_revert_is_a_new_commit_pushed_through_the_guard() {
     assert_eq!(p.subject, "three");
     assert_eq!(p.revert_command, format!("git revert --no-edit {three}"));
     assert_eq!(
-        p.push_command,
-        "git push --porcelain origin HEAD:refs/heads/fix"
+        p.push_command.as_deref(),
+        Some("git push --porcelain origin HEAD:refs/heads/fix")
     );
+    assert_eq!(p.backup, format!("nyx-backup/fix-{}", &three[..12]));
+    // Reading the plan makes nothing.
+    assert_eq!(branches(&f), "fix\nmain");
 
     let done = go(&f, &both_hosts(), &three).unwrap();
     let now = head(&f);
@@ -149,6 +165,13 @@ fn a_revert_is_a_new_commit_pushed_through_the_guard() {
             "Reverted {short} as new commit {}. Pushed fix to origin.",
             done.commit
         )
+    );
+    // The backup branch holds the commit from before, on this computer only.
+    assert_eq!(done.backup, p.backup);
+    assert_eq!(sh_git(&f.work, &["rev-parse", &p.backup]), three);
+    assert_eq!(
+        sh_git(&f.bare, &["branch", "--format=%(refname:short)"]),
+        "fix\nmain"
     );
     // History is kept: the reverted commit is the new one's parent, and the
     // file is back to what it was before it.
@@ -202,8 +225,7 @@ fn it_always_asks() {
         &cfg,
         &three,
         false,
-        &p.revert_command,
-        &p.push_command,
+        &seen(&p),
     );
     assert_eq!(out, Err("A revert always asks first.".to_string()));
     assert_eq!(head(&f), three);
@@ -221,8 +243,7 @@ fn a_confirm_for_another_commit_or_branch_is_refused() {
         &both_hosts(),
         &three,
         true,
-        &p.revert_command,
-        &p.push_command,
+        &seen(&p),
     );
     assert_eq!(
         wrong,
@@ -235,8 +256,10 @@ fn a_confirm_for_another_commit_or_branch_is_refused() {
         &both_hosts(),
         &three,
         true,
-        &p.revert_command,
-        "git push origin other",
+        &Seen {
+            push_command: Some("git push origin other".into()),
+            ..seen(&p)
+        },
     );
     assert!(other.unwrap_err().starts_with("The branch changed"));
     assert_eq!(head(&f), three);
@@ -303,6 +326,7 @@ fn a_conflict_stops_and_leaves_the_tree_as_it_was() {
         Err("The revert hit a conflict, so it was stopped and nothing changed. Fix it by hand, or revert a newer commit first.".into())
     );
     assert_eq!(head(&f), three);
+    assert_eq!(branches(&f), "fix\nmain");
     assert_eq!(sh_git(&f.work, &["status", "--porcelain"]), "");
     assert!(!f.work.join(".git/REVERT_HEAD").exists());
     assert_eq!(origin_sha(&f, "fix"), three);
@@ -316,4 +340,102 @@ fn commits_lists_the_branch_newest_first() {
     assert_eq!(subjects, ["three", "two", "one"]);
     assert_eq!(list[0].sha, head(&f));
     assert!(list.iter().all(|c| !c.merge && c.short.len() >= 7));
+}
+
+#[test]
+fn a_yes_from_before_a_new_commit_is_refused() {
+    let f = fixture("moved");
+    let three = head(&f);
+    let p = plan(&f.config, &f.work, &both_hosts(), &three);
+    let four = commit(&f, "four\n", "four");
+    sh_git(&f.work, &["push", "-q", "origin", "fix"]);
+    let out = revert(
+        &f.config,
+        &f.work,
+        &both_hosts(),
+        &three,
+        true,
+        &seen(&p),
+    );
+    assert_eq!(
+        out,
+        Err("The branch changed since you confirmed. Check the commands and confirm again.".into())
+    );
+    assert_eq!(head(&f), four);
+    assert_eq!(branches(&f), "fix\nmain");
+}
+
+#[test]
+fn unpushed_commits_keep_the_revert_on_this_computer() {
+    let f = fixture("local");
+    let three = head(&f);
+    let four = commit(&f, "four\n", "four");
+    let p = plan(&f.config, &f.work, &both_hosts(), &four);
+    assert_eq!(p.blocked, None);
+    assert_eq!(p.push_command, None);
+    let done = go(&f, &both_hosts(), &four).unwrap();
+    assert!(
+        done.summary.ends_with(
+            "This branch has commits that aren't on origin, so the revert stays on this computer."
+        ),
+        "{}",
+        done.summary
+    );
+    assert_eq!(sh_git(&f.work, &["rev-parse", "HEAD~1"]), four);
+    assert_eq!(sh_git(&f.work, &["rev-parse", &p.backup]), four);
+    // The unpushed commit never reached origin.
+    assert_eq!(origin_sha(&f, "fix"), three);
+}
+
+#[test]
+fn a_backup_branch_that_holds_another_commit_stops_the_revert() {
+    let f = fixture("taken");
+    let three = head(&f);
+    let p = plan(&f.config, &f.work, &both_hosts(), &three);
+    sh_git(&f.work, &["branch", &p.backup, "main"]);
+    assert_eq!(
+        go(&f, &both_hosts(), &three),
+        Err("The backup branch couldn't be made, so nothing was reverted.".into())
+    );
+    assert_eq!(head(&f), three);
+    assert_eq!(
+        sh_git(&f.work, &["rev-parse", &p.backup]),
+        sh_git(&f.work, &["rev-parse", "main"])
+    );
+}
+
+#[test]
+fn a_repository_that_names_a_merge_program_or_signs_is_refused() {
+    let f = fixture("driver");
+    let three = head(&f);
+    let blocked = || plan(&f.config, &f.work, &both_hosts(), &three).blocked;
+    sh_git(&f.work, &["config", "merge.mine.driver", "touch ran"]);
+    assert_eq!(
+        blocked().as_deref(),
+        Some("This repository's own git config sets merge.mine.driver; push from your terminal.")
+    );
+    sh_git(&f.work, &["config", "--unset", "merge.mine.driver"]);
+    sh_git(&f.work, &["config", "commit.gpgsign", "true"]);
+    assert_eq!(
+        blocked().as_deref(),
+        Some("This repository signs its commits, which the app cannot do; commit from your terminal.")
+    );
+    sh_git(&f.work, &["config", "commit.gpgsign", "false"]);
+    assert_eq!(blocked(), None);
+}
+
+#[test]
+fn a_failure_that_is_no_conflict_is_not_called_one() {
+    let f = fixture("empty");
+    commit(&f, "two\n", "back to two by hand");
+    let three = sh_git(&f.work, &["rev-parse", "HEAD~1"]);
+    let before = head(&f);
+    let why = go(&f, &both_hosts(), &three).unwrap_err();
+    assert!(
+        why.starts_with("git couldn't make the revert, so nothing changed: "),
+        "{why}"
+    );
+    assert_eq!(head(&f), before);
+    assert!(!f.work.join(".git/REVERT_HEAD").exists());
+    assert_eq!(branches(&f), "fix\nmain");
 }

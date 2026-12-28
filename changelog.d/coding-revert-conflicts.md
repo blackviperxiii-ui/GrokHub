@@ -1,0 +1,1 @@
+- Chat with a project: the Ship card can revert a commit after a confirm, keeping the branch as it was in a backup branch. Files in conflict show as a badge on Ship and settle with Ours, Theirs or Manual, then Mark resolved. Commit, Push and Open PR now say what blocks them before you click.

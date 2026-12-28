@@ -47,7 +47,7 @@ const REVIEW_STALE: &str = "Files or commits changed since the review. Review ag
 const TESTS_NOT_RUN: &str = "The tests have not run on this change.";
 const TESTS_STALE: &str = "Files changed since the tests ran. Run them again.";
 const NO_AUTHOR: &str = "Set user.name and user.email in git before you commit.";
-const SIGNED: &str =
+pub(crate) const SIGNED: &str =
     "This repository signs its commits, which the app cannot do; commit from your terminal.";
 const NO_MESSAGE: &str = "Write a commit message.";
 const LONG_SUBJECT: &str = "The first line of the commit message is longer than 200 characters.";
