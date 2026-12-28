@@ -188,19 +188,26 @@ export interface TodoWire {
   verification?: { checks?: string[]; verdict: string };
 }
 
+/** What a thought holds: a cloud model's summary, a local model's own words,
+ * or nothing, because the provider hid them. */
+export type ThoughtSource = "summary" | "raw" | "redacted";
+
 export type ChatEvent =
   | { kind: "text"; text: string }
   /** The current attempt's text is dropped. The streaming bubble keeps only
    * text from before that attempt. */
   | { kind: "draftDropped" }
   /** The model's thinking as it streams; never part of the reply. */
-  | { kind: "thought"; text: string }
+  | { kind: "thought"; text: string; source?: ThoughtSource }
   | {
       kind: "tool";
       id: string;
       title: string;
       status: string;
+      /** The call's arguments while it runs, then its output. */
       detail: string;
+      /** The call's arguments, when they come apart from `detail`. */
+      args?: string;
       /** The picture file a finished image_generate or image_edit made; read it with `chatPicture`. */
       picture?: string;
       /** The video file a finished video_generate/edit/extend made; read it with `chatMedia`. */
@@ -1048,9 +1055,22 @@ export interface DeleteAllResult {
  * "thought": the model's thinking, saved where it was shown. */
 export type LineRole = "user" | "assistant" | "tools" | "thought";
 
+/** One saved tool step. */
+export interface SavedStep {
+  callId?: string;
+  name: string;
+  args?: string;
+  output?: string;
+  status?: string;
+}
+
 export interface TranscriptLine {
   role: LineRole;
   text: string;
+  /** On a "tools" line: its steps in order. Without them, `text` names them. */
+  steps?: SavedStep[];
+  /** On a "thought" line. */
+  source?: ThoughtSource;
   unverified?: string[];
   id?: string;
   replyTo?: ReplyRef;

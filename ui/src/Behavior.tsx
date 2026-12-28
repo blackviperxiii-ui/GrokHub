@@ -10,6 +10,7 @@ import {
   type ActivityDensity,
 } from "./features/activity-density/density";
 import { useSettingSave, type SettingToast } from "./features/settings/useSettingSave";
+import { saveStayOpen, useStayOpen } from "./features/trace-tree/prefs";
 import { ToastStack } from "./features/toasts/ToastStack";
 import { SelfImprove } from "./SelfImprove";
 import { Toggle } from "./Toggle";
@@ -66,6 +67,7 @@ export function Behavior({
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
   const [note, setNote] = useState<string | null>(null);
+  const stayOpen = useStayOpen();
   const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
   const { error, errorScope, localNotices, notifySaved, runSave } = useSettingSave<"chat" | "notifications">(onToast);
   const pageRef = useRef<BehaviorPage | null>(null);
@@ -226,6 +228,16 @@ export function Behavior({
           }}
         />
         <p className="note">{ACTIVITY_DENSITY_NOTE}</p>
+        <Toggle
+          checked={stayOpen}
+          onChange={(on) => {
+            saveStayOpen(on);
+            notifySaved("Keep thinking open saved");
+          }}
+        >
+          Keep thinking open
+        </Toggle>
+        <p className="note">Finished thinking stays open instead of folding to one line when the answer starts.</p>
         {dock && (
           <>
             <h3>Pages</h3>

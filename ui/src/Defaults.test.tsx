@@ -31,6 +31,7 @@ function shape(over: Partial<Settings> = {}): Settings {
     summonHotkey: false,
     notifications: true,
     version: "3.1.0",
+    showThinking: false,
     ...over,
     dockPanels: over.dockPanels ?? false,
     dockLayout: over.dockLayout ?? { panes: [{ tabs: ["chat"], active: 0, share: 1000, id: "pane-1" }], focused: 0 },
@@ -40,6 +41,7 @@ function shape(over: Partial<Settings> = {}): Settings {
 describe("Defaults", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
+    localStorage.clear();
   });
 
   it("has no model or effort to see or pick and no Save button", () => {
@@ -96,13 +98,28 @@ describe("Defaults", () => {
     expect(await screen.findByText("Show thinking saved")).toBeInTheDocument();
   });
 
-  it("saves Show thinking off by default and flips immediately", async () => {
+  it("a computer that never set Show thinking reads as on", () => {
+    render(<Defaults settings={shape({ showThinking: undefined })} />);
+    expect(screen.getByRole("switch", { name: "Show thinking" })).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("the web app keeps its own Show thinking and saves nothing on the computer", async () => {
+    render(<Defaults settings={shape({ showThinking: true })} readOnly />);
+    const toggle = screen.getByRole("switch", { name: "Show thinking" });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    await userEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(localStorage.getItem("shell.showThinking")).toBe("false");
+    expect(api.saveDefaults).not.toHaveBeenCalled();
+  });
+
+  it("saves Show thinking on and flips immediately", async () => {
     api.saveDefaults.mockResolvedValue(shape({ showThinking: true }));
     render(<Defaults settings={shape()} />);
     const toggle = screen.getByRole("switch", { name: "Show thinking" });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     expect(
-      screen.getByText("Hangout shows a Thought process card while a reply is running. Off by default."),
+      screen.getByText("Chat shows thinking and tool steps above each reply."),
     ).toBeInTheDocument();
     await userEvent.click(toggle);
     expect(api.saveDefaults).toHaveBeenCalledWith("", "always", false, true);
@@ -122,14 +139,14 @@ describe("Defaults", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("disk full");
   });
 
-  it("the web app sees them with nothing to change them", () => {
+  it("the web app sees them and can change only what its own browser shows", () => {
     render(<Defaults settings={shape({ approvals: "auto" })} readOnly />);
     expect(screen.getByText("/home/user/GrokHub")).toBeInTheDocument();
     expect(screen.getByText("Skip risky steps")).toBeInTheDocument();
     expect(screen.queryByText("Always collapse")).toBeNull();
-    expect(screen.getByText("Show thinking").nextElementSibling).toHaveTextContent("Off");
     expect(screen.queryByRole("button")).toBeNull();
-    expect(screen.queryByRole("switch")).toBeNull();
+    // Show thinking is this browser's own, so it is the one thing left to change.
+    expect(screen.getAllByRole("switch").map((el) => el.getAttribute("aria-label") ?? el.textContent)).toEqual(["Show thinking"]);
     expect(screen.queryByRole("textbox")).toBeNull();
   });
 

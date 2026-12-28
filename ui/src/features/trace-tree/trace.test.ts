@@ -1,0 +1,256 @@
+import { describe, expect, it } from "vitest";
+import { applyEvent, type Item } from "../../Chat";
+import type { ChatEvent } from "../../api";
+import {
+  argPreview,
+  foldAt,
+  groupTraceRows,
+  onlyFoldsChanged,
+  savedTraceItems,
+  seconds,
+  setFold,
+  stampTrace,
+  thoughtsBefore,
+  thoughtsShown,
+  toolsFromNames,
+  toolState,
+  traceLabel,
+  tracePreview,
+  withThoughts,
+  type TraceItem,
+} from "./trace";
+
+const log: Item[] = [
+  { kind: "user", text: "why?" },
+  { kind: "thought", text: "hmm" },
+  { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "a" },
+  { kind: "assistant", text: "because", streaming: false },
+];
+
+const tool = (title: string, status: string, over: Partial<TraceItem> = {}): TraceItem =>
+  ({ kind: "tool", id: title, title, status, detail: "", ...over }) as TraceItem;
+
+/** Plays events onto a log at given times, as Chat does. */
+function play(items: Item[], events: [number, ChatEvent][]): Item[] {
+  return events.reduce((now, [at, event]) => stampTrace(now, applyEvent(now, event), at), items);
+}
+
+describe("groupTraceRows", () => {
+  it("makes one tree of interleaved thoughts and tools, in order", () => {
+    expect(
+      groupTraceRows([
+        { kind: "user" },
+        { kind: "thought" },
+        { kind: "tool" },
+        { kind: "tool" },
+        { kind: "thought" },
+        { kind: "assistant" },
+      ]),
+    ).toEqual([
+      { type: "single", index: 0 },
+      { type: "trace", start: 1, end: 4 },
+      { type: "single", index: 5 },
+    ]);
+  });
+
+  it("joins a saved tools line with the thought beside it", () => {
+    expect(groupTraceRows([{ kind: "tools" }, { kind: "thought" }])).toEqual([{ type: "trace", start: 0, end: 1 }]);
+  });
+
+  it("leaves a question outside, between two trees", () => {
+    expect(groupTraceRows([{ kind: "tool" }, { kind: "elicit" }, { kind: "tool" }])).toEqual([
+      { type: "trace", start: 0, end: 0 },
+      { type: "single", index: 1 },
+      { type: "trace", start: 2, end: 2 },
+    ]);
+  });
+});
+
+describe("the clock", () => {
+  it("counts the silent pause before the first thought and stops when the answer starts", () => {
+    const items = play([{ kind: "user", text: "why?", at: 1_000 }], [
+      [6_000, { kind: "thought", text: "Hmm. " }],
+      [7_000, { kind: "tool", id: "t1", title: "read_file", status: "in_progress", detail: "{}" }],
+      [8_000, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "ok" }],
+      [9_000, { kind: "text", text: "Be" }],
+      [20_000, { kind: "text", text: "cause" }],
+    ]);
+    expect(traceLabel(items.slice(1, 3) as TraceItem[])).toBe("Thought for 8s · 1 tool");
+  });
+
+  it("a thought that lands mid-reply leaves the time of the reply alone", () => {
+    const items = play([{ kind: "user", text: "why?", at: 0 }], [
+      [1_000, { kind: "text", text: "Let me look." }],
+      [2_000, { kind: "thought", text: "Waiting" }],
+      [5_000, { kind: "thought", text: " still" }],
+    ]);
+    expect(items.map((item) => item.kind)).toEqual(["user", "thought", "assistant"]);
+    expect(items[1]).toMatchObject({ text: "Waiting still", startedAt: 0, endedAt: 5_000 });
+  });
+
+  it("writes seconds and minutes, and nothing under a second", () => {
+    expect([seconds(undefined), seconds(999), seconds(8_900), seconds(65_000)]).toEqual(["", "", "8s", "1m 5s"]);
+  });
+});
+
+describe("traceLabel", () => {
+  it("names thoughts and tools", () => {
+    expect(traceLabel([{ kind: "thought", text: "hmm" }])).toBe("Thought");
+    expect(traceLabel([{ kind: "thought", text: "hmm" }, tool("a", "done"), tool("b", "done")])).toBe("Thought · 2 tools");
+    expect(traceLabel([tool("a", "done")])).toBe("Used 1 tool");
+    expect(traceLabel([{ kind: "tools", text: "read_file, web_search, grep" }])).toBe("Used 3 tools");
+  });
+
+  it("an empty thought is nothing without a time, and its time with one", () => {
+    expect(traceLabel([{ kind: "thought", text: " " }])).toBeNull();
+    expect(traceLabel([{ kind: "thought", text: "", startedAt: 0, endedAt: 400 }])).toBeNull();
+    expect(traceLabel([{ kind: "thought", text: "", startedAt: 0, endedAt: 4_000 }])).toBe("Thought for 4s");
+    expect(traceLabel([{ kind: "thought", text: "" }, tool("a", "done")])).toBe("Used 1 tool");
+    expect(traceLabel([{ kind: "thought", text: "", source: "redacted" }])).toBe("Thought");
+  });
+});
+
+describe("tracePreview", () => {
+  it("shows the newest line of the latest thought without its Markdown", () => {
+    expect(tracePreview([{ kind: "thought", text: "First.\n\n- **Check** the `config`\n" }])).toBe("Check the config");
+  });
+
+  it("names the tool that runs, then goes back to the thought", () => {
+    const thought: TraceItem = { kind: "thought", text: "Look." };
+    expect(tracePreview([thought, tool("read_file", "in_progress")])).toBe("Running read_file…");
+    expect(tracePreview([thought, tool("read_file", "completed")])).toBe("Look.");
+    expect(tracePreview([tool("read_file", "completed")])).toBe("");
+  });
+});
+
+describe("argPreview", () => {
+  it("picks the argument that says what the call was about", () => {
+    expect(argPreview('{"limit":5,"note":"x","path":"src/main.rs"}')).toBe("src/main.rs");
+    expect(argPreview('{"depth":2,"topic":"fans"}')).toBe("fans");
+    expect(argPreview("git log\n  -1")).toBe("git log -1");
+    expect(argPreview('{"path":"src/ma')).toBe('{"path":"src/ma');
+    expect([argPreview("{}"), argPreview(undefined)]).toEqual(["", ""]);
+    expect(argPreview("x".repeat(100))).toBe(`${"x".repeat(79)}…`);
+  });
+
+  it("a finished call keeps the arguments it ran with", () => {
+    const items = play([], [
+      [1, { kind: "tool", id: "t1", title: "read_file", status: "in_progress", detail: '{"path":"a.rs"}' }],
+      [2, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "fn main() {}" }],
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ args: '{"path":"a.rs"}', detail: "fn main() {}", status: "completed" });
+  });
+});
+
+describe("toolState", () => {
+  it("reads every status the engines send", () => {
+    expect(["pending", "running", "in_progress"].map(toolState)).toEqual(["running", "running", "running"]);
+    expect(["failed", "error"].map(toolState)).toEqual(["failed", "failed"]);
+    expect(["done", "completed"].map(toolState)).toEqual(["done", "done"]);
+  });
+});
+
+describe("folds", () => {
+  it("opens one tree and leaves the others", () => {
+    const two = [...log, { kind: "user", text: "and?" }, { kind: "thought", text: "more" }] as Item[];
+    const open = setFold(two, 1, 2, "expanded");
+    expect([foldAt(open, 1, 2), foldAt(open, 5, 5)]).toEqual(["expanded", undefined]);
+    expect(foldAt(setFold(open, 1, 2, "minimized"), 1, 2)).toBe("minimized");
+  });
+
+  it("a choice stays when the step it sits on changes", () => {
+    let items: Item[] = [{ kind: "tool", id: "t1", title: "read_file", status: "running", detail: "" }];
+    items = setFold(items, 0, 0, "expanded");
+    items = applyEvent(items, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "ok" });
+    expect(foldAt(items, 0, 0)).toBe("expanded");
+  });
+});
+
+describe("thoughtsShown", () => {
+  it("shows thoughts by default, and before settings load goes by the last known choice", () => {
+    expect(thoughtsShown(null, { local: null })).toBe(true);
+    expect(thoughtsShown({}, { local: null })).toBe(true);
+    expect(thoughtsShown(null, { local: false })).toBe(false);
+  });
+
+  it("follows Show thinking once settings load", () => {
+    expect(thoughtsShown({ showThinking: false }, { local: true })).toBe(false);
+    expect(thoughtsShown({ showThinking: true }, { local: false })).toBe(true);
+  });
+
+  it("a chat with a project always shows them", () => {
+    expect(thoughtsShown({ showThinking: false }, { local: false, always: true })).toBe(true);
+  });
+
+  it("the web app's own choice wins there", () => {
+    expect(thoughtsShown({ showThinking: false }, { local: true, remote: true })).toBe(true);
+    expect(thoughtsShown({ showThinking: true }, { local: false, remote: true, always: true })).toBe(false);
+    expect(thoughtsShown({ showThinking: false }, { local: null, remote: true })).toBe(false);
+  });
+});
+
+describe("onlyFoldsChanged", () => {
+  it("is true when a fold is the only change", () => {
+    expect(onlyFoldsChanged(log, setFold(log, 1, 2, "expanded"))).toBe(true);
+  });
+
+  it("is false when a row is added, so the log follows the new row", () => {
+    expect(onlyFoldsChanged(log, [...log, { kind: "assistant", text: "more", streaming: false }])).toBe(false);
+  });
+
+  it("is true when a panel is only dismissed, and false when its spec changes", () => {
+    const spec = { title: "CI", elements: [{ type: "text" as const, text: "ok" }] };
+    const shown: Item[] = [...log, { kind: "panel", id: "call-1", spec }];
+    const hidden = shown.map((item) => (item.kind === "panel" ? { ...item, dismissed: true } : item));
+    expect(onlyFoldsChanged(shown, hidden)).toBe(true);
+    const replaced = shown.map((item) =>
+      item.kind === "panel" ? { ...item, spec: { ...spec, title: "CI (green)" } } : item,
+    );
+    expect(onlyFoldsChanged(shown, replaced)).toBe(false);
+  });
+
+  it("is false when a thought or a reply grows in place, or a tool ends", () => {
+    expect(onlyFoldsChanged(log, log.map((item) => (item.kind === "assistant" ? { ...item, text: "because so" } : item)))).toBe(false);
+    expect(onlyFoldsChanged(log, log.map((item) => (item.kind === "thought" ? { ...item, text: "hmm, well" } : item)))).toBe(false);
+    expect(onlyFoldsChanged(log, log.map((item) => (item.kind === "tool" ? { ...item, status: "failed" } : item)))).toBe(false);
+  });
+});
+
+describe("saved lines", () => {
+  it("turns a names-only tools line into one step per name", () => {
+    expect(toolsFromNames("read_file, web_search")).toEqual([
+      { kind: "tool", id: "saved-tool-0-read_file", title: "read_file", status: "done", detail: "" },
+      { kind: "tool", id: "saved-tool-1-web_search", title: "web_search", status: "done", detail: "" },
+    ]);
+  });
+
+  it("turns saved steps into tools with arguments, output and status", () => {
+    expect(
+      savedTraceItems({
+        role: "tools",
+        text: "read_file, bash",
+        steps: [{ callId: "c1", name: "read_file", args: '{"path":"a"}', output: "hi" }, { name: "bash", status: "failed" }],
+      }),
+    ).toEqual([
+      { kind: "tool", id: "c1", title: "read_file", status: "done", detail: "hi", args: '{"path":"a"}' },
+      { kind: "tool", id: "saved-step-1-bash", title: "bash", status: "failed", detail: "" },
+    ]);
+  });
+
+  it("keeps a thought's source and leaves other lines alone", () => {
+    expect(savedTraceItems({ role: "thought", text: "x", source: "summary" })).toEqual([
+      { kind: "thought", text: "x", source: "summary" },
+    ]);
+    expect(savedTraceItems({ role: "user", text: "x" })).toEqual([]);
+  });
+});
+
+describe("copy with thoughts", () => {
+  it("takes the thoughts of that turn only", () => {
+    const two = [...log, { kind: "user", text: "and?" }, { kind: "thought", text: "more" }, { kind: "assistant", text: "so", streaming: false }] as Item[];
+    expect(thoughtsBefore(two, 3)).toBe("hmm");
+    expect(thoughtsBefore(two, 6)).toBe("more");
+    expect(withThoughts("more", "so")).toBe("Thinking:\n\nmore\n\nAnswer:\n\nso");
+  });
+});

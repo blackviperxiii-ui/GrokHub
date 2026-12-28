@@ -1,0 +1,271 @@
+// The thinking-and-tool tree a chat draws between a message and its answer.
+// Pure: which log items make one tree, how long it ran and what its one line
+// says. TraceTree.tsx draws it.
+import type { ChatEvent, ThoughtSource, TranscriptLine } from "../../api";
+import type { Item } from "../../Chat";
+
+/** A tree's fold, once the person chose one. */
+export type Fold = "expanded" | "minimized";
+
+/** When a step first showed and last changed. Only live steps have it. */
+export type TraceClock = { startedAt?: number; endedAt?: number };
+
+export type TraceItem = Extract<Item, { kind: "thought" | "tool" | "tools" }>;
+type ThoughtItem = Extract<Item, { kind: "thought" }>;
+export type ToolItem = Extract<Item, { kind: "tool" }>;
+
+export type TraceNode =
+  | { kind: "thought"; key: string; text: string; source?: ThoughtSource }
+  | { kind: "tool"; key: string; tool: ToolItem };
+
+export type ToolState = "running" | "failed" | "done";
+
+export const LIVE_LABEL = "Thinking…";
+export const SUMMARY_LABEL = "Summary of thinking";
+export const REDACTED_LABEL = "Some thinking was hidden";
+
+export function isTraceItem(item: { kind: string }): item is TraceItem {
+  return item.kind === "thought" || item.kind === "tool" || item.kind === "tools";
+}
+
+export function toolState(status: string): ToolState {
+  const s = status.toLowerCase();
+  if (s === "failed" || s === "error") return "failed";
+  if (s === "pending" || s === "running" || s === "in_progress") return "running";
+  return "done";
+}
+
+/** Whether `event` carries on the thought `above`. A dropped draft, or a
+ * change between a summary and raw thinking, starts a thought of its own. */
+export function joinsThought(
+  above: Item | undefined,
+  event: Extract<ChatEvent, { kind: "thought" }>,
+): above is ThoughtItem {
+  return above?.kind === "thought" && !above.draft && above.source === event.source;
+}
+
+/** A tool step after a new event for it. A call reports its arguments while it
+ * runs and its output when it ends, so the arguments are kept aside. */
+export function updatedTool(was: ToolItem, event: Extract<ChatEvent, { kind: "tool" }>): ToolItem {
+  const args = event.args ?? was.args ?? (toolState(was.status) === "running" ? was.detail : "");
+  return {
+    ...event,
+    ...(args ? { args } : {}),
+    ...(was.fold ? { fold: was.fold } : {}),
+    ...(was.startedAt === undefined ? {} : { startedAt: was.startedAt }),
+  };
+}
+
+/** Times the steps one event touched in the live turn. A tree starts when its
+ * message was sent, so a silent pause before the first thought counts, and
+ * ends when the answer begins. */
+export function stampTrace(before: Item[], after: Item[], now: number): Item[] {
+  if (after === before) return after;
+  let out = after;
+  const put = (i: number, item: Item) => {
+    if (out === after) out = [...after];
+    out[i] = item;
+  };
+  for (let i = after.length - 1; i >= 0 && after[i].kind !== "user"; i--) {
+    const item = after[i];
+    if (before[i] === item || before[i - 1] === item || before[i + 1] === item) continue;
+    const prev = after[i - 1];
+    if (isTraceItem(item)) {
+      const from = prev?.kind === "user" ? prev.at : prev && isTraceItem(prev) ? prev.endedAt : undefined;
+      put(i, { ...item, startedAt: item.startedAt ?? from ?? now, endedAt: now });
+    } else if (after.length > before.length && prev && isTraceItem(prev) && prev.startedAt !== undefined) {
+      put(i - 1, { ...prev, endedAt: now });
+    }
+  }
+  return out;
+}
+
+export type LogViewRow =
+  | { type: "single"; index: number }
+  | { type: "trace"; start: number; end: number };
+
+/** Neighbouring thoughts and tool steps make one tree, in the order they came.
+ * Everything else, a question or a panel too, keeps its own row. */
+export function groupTraceRows(items: readonly { kind: string }[]): LogViewRow[] {
+  const rows: LogViewRow[] = [];
+  for (let i = 0; i < items.length; i++) {
+    if (!isTraceItem(items[i])) {
+      rows.push({ type: "single", index: i });
+      continue;
+    }
+    const start = i;
+    while (i + 1 < items.length && isTraceItem(items[i + 1])) i += 1;
+    rows.push({ type: "trace", start, end: i });
+  }
+  return rows;
+}
+
+/** The fold of the tree at `start..=end`, if the person chose one. */
+export function foldAt(items: readonly Item[], start: number, end: number): Fold | undefined {
+  for (let i = start; i <= end; i++) {
+    const item = items[i];
+    if (isTraceItem(item) && item.fold) return item.fold;
+  }
+  return undefined;
+}
+
+/** Folds or opens only the tree at `start..=end`. The choice sits on the
+ * items, so it stays when a line lands above them or the chat is parked. */
+export function setFold(items: Item[], start: number, end: number, fold: Fold): Item[] {
+  return items.map((item, i) =>
+    i >= start && i <= end && isTraceItem(item) && (i === start || item.fold)
+      ? { ...item, fold: i === start ? fold : undefined }
+      : item,
+  );
+}
+
+/** The same words and steps, whatever their fold or clock. */
+export function sameContent(a: Item, b: Item): boolean {
+  if (a === b) return true;
+  if (a.kind === "thought" && b.kind === "thought") return a.text === b.text;
+  if (a.kind === "tools" && b.kind === "tools") return a.text === b.text;
+  if (a.kind === "tool" && b.kind === "tool") {
+    return a.id === b.id && a.title === b.title && a.status === b.status && a.detail === b.detail;
+  }
+  // Dismiss hides a panel in place: no new content to follow.
+  return a.kind === "panel" && b.kind === "panel" && a.id === b.id && a.spec === b.spec;
+}
+
+/** Nothing new in the log, only trees folded or opened (or the same rows
+ * again): the view stays where the person is reading. */
+export function onlyFoldsChanged(before: readonly Item[], after: readonly Item[]): boolean {
+  return before.length === after.length && after.every((item, i) => sameContent(item, before[i]));
+}
+
+/** A saved "tools" line's names as steps. */
+export function toolsFromNames(text: string): ToolItem[] {
+  return text
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean)
+    .map((title, i) => ({ kind: "tool", id: `saved-tool-${i}-${title}`, title, status: "done", detail: "" }));
+}
+
+/** A saved thought or tools line as log items; none for any other line. */
+export function savedTraceItems(line: TranscriptLine): TraceItem[] {
+  if (line.role === "thought") {
+    return [{ kind: "thought", text: line.text, ...(line.source ? { source: line.source } : {}) }];
+  }
+  if (line.role !== "tools") return [];
+  if (!line.steps?.length) return [{ kind: "tools", text: line.text }];
+  return line.steps.map((step, i) => ({
+    kind: "tool",
+    id: step.callId || `saved-step-${i}-${step.name}`,
+    title: step.name,
+    status: step.status ?? "done",
+    detail: step.output ?? "",
+    ...(step.args ? { args: step.args } : {}),
+  }));
+}
+
+/** What the open tree lists. A thought with no words is left out, unless the
+ * provider says it hid them. */
+export function traceNodes(items: readonly TraceItem[]): TraceNode[] {
+  return items.flatMap((item, i): TraceNode[] => {
+    if (item.kind === "tool") return [{ kind: "tool", key: `${i}-${item.id}`, tool: item }];
+    if (item.kind === "tools") {
+      return toolsFromNames(item.text).map((tool) => ({ kind: "tool", key: `${i}-${tool.id}`, tool }));
+    }
+    if (!item.text.trim() && item.source !== "redacted") return [];
+    return [{ kind: "thought", key: `${i}`, text: item.text, source: item.source }];
+  });
+}
+
+/** How long the tree ran; undefined for a saved one. */
+export function traceMs(items: readonly TraceItem[]): number | undefined {
+  const from = items[0]?.startedAt;
+  const to = items[items.length - 1]?.endedAt;
+  return from === undefined || to === undefined ? undefined : Math.max(0, to - from);
+}
+
+/** "8s", "1m 5s"; empty under a second. */
+export function seconds(ms: number | undefined): string {
+  const s = Math.floor((ms ?? 0) / 1000);
+  if (s < 1) return "";
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
+/** The finished tree's one line, or null when there is nothing to say: no
+ * words, no steps and no time worth naming. */
+export function traceLabel(items: readonly TraceItem[]): string | null {
+  const nodes = traceNodes(items);
+  const tools = nodes.filter((node) => node.kind === "tool").length;
+  const took = seconds(traceMs(items));
+  const count = `${tools} ${tools === 1 ? "tool" : "tools"}`;
+  const thought = items.some((item) => item.kind === "thought") && (nodes.length > tools || took !== "");
+  if (!thought) return tools > 0 ? `Used ${count}` : null;
+  return `${took ? `Thought for ${took}` : "Thought"}${tools > 0 ? ` · ${count}` : ""}`;
+}
+
+/** The line under a live tree: the step that runs now, else the newest words
+ * of the latest thought. */
+export function tracePreview(items: readonly TraceItem[]): string {
+  const nodes = traceNodes(items);
+  const last = nodes[nodes.length - 1];
+  if (last?.kind === "tool" && toolState(last.tool.status) === "running") return `Running ${last.tool.title}…`;
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const node = nodes[i];
+    if (node.kind !== "thought") continue;
+    const lines = node.text.split("\n").map(plain).filter(Boolean);
+    if (lines.length > 0) return lines[lines.length - 1];
+  }
+  return "";
+}
+
+/** A Markdown line without its marks. */
+function plain(line: string): string {
+  return line.replace(/^\s*(?:#{1,6}|>|[-*+])\s+/, "").replace(/\*\*|__|`/g, "").trim();
+}
+
+const KEY_ARGS = ["path", "file_path", "file", "command", "cmd", "query", "pattern", "url", "name", "title"];
+const ARG_PREVIEW_CAP = 80;
+
+/** The one argument that says what a call was about, on one line. */
+export function argPreview(args: string | undefined): string {
+  const raw = args?.trim() ?? "";
+  let value = raw;
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const texts = Object.keys(parsed).filter((key) => typeof parsed[key] === "string" && parsed[key] !== "");
+      const key = KEY_ARGS.find((name) => texts.includes(name)) ?? texts[0];
+      value = key ? String(parsed[key]) : raw === "{}" ? "" : raw;
+    } catch {
+      // Clipped JSON reads as it came.
+    }
+  }
+  const line = value.replace(/\s+/g, " ").trim();
+  return line.length > ARG_PREVIEW_CAP ? `${line.slice(0, ARG_PREVIEW_CAP - 1)}…` : line;
+}
+
+/** Whether chat draws thoughts. In the web app the browser's own choice wins.
+ * A chat with a project always shows them, as the agent always sends them.
+ * Before settings load, the last known choice holds; with none, they show. */
+export function thoughtsShown(
+  settings: { showThinking?: boolean } | null,
+  { local, remote = false, always = false }: { local: boolean | null; remote?: boolean; always?: boolean },
+): boolean {
+  if (remote && local !== null) return local;
+  if (always) return true;
+  return settings ? settings.showThinking !== false : (local ?? true);
+}
+
+/** The words of the thoughts behind the reply at `at`, back to its message. */
+export function thoughtsBefore(items: readonly Item[], at: number): string {
+  const texts: string[] = [];
+  for (let i = at - 1; i >= 0 && items[i].kind !== "user"; i--) {
+    const item = items[i];
+    if (item.kind === "thought" && item.text.trim()) texts.unshift(item.text.trim());
+  }
+  return texts.join("\n\n");
+}
+
+/** What Copy with thoughts puts on the clipboard. */
+export function withThoughts(thoughts: string, answer: string): string {
+  return thoughts ? `Thinking:\n\n${thoughts}\n\nAnswer:\n\n${answer}` : answer;
+}

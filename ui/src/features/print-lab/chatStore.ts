@@ -213,7 +213,7 @@ export function createPrintLabChat() {
       set({
         turn: "here",
         said: message,
-        reply: EMPTY_REPLY,
+        reply: { ...EMPTY_REPLY, startedAt: Date.now() },
         asks: helperAsks(),
         error: null,
         draft: state.draft === text ? "" : state.draft,

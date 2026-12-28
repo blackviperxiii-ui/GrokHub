@@ -308,8 +308,8 @@ describe("Chat media generation and Library Creations", () => {
       });
     });
 
-    const tools = screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement;
-    expect(within(tools).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    const tools = screen.getByRole("button", { name: "Thinking…" }).closest('[data-role="trace"]') as HTMLElement;
+    expect(within(tools).getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
 
     const img = await screen.findByRole("img", { name: "The picture this made" });
     expect(img).toHaveAttribute("src", "data:image/png;base64,IMGDATA");
@@ -326,7 +326,7 @@ describe("Chat media generation and Library Creations", () => {
     expect(api.saveChatMediaToLibrary).toHaveBeenCalledWith(vidPath, "video_generate");
     await waitFor(() => expect(screen.getAllByRole("button", { name: "Saved to Library" })).toHaveLength(2));
 
-    await userEvent.click(within(tools).getByRole("button", { name: "Expand" }));
+    await userEvent.click(within(tools).getByRole("button", { name: "Thinking…" }));
     expect(screen.getAllByRole("img", { name: "The picture this made" })).toHaveLength(1);
     expect(screen.getAllByLabelText("The video this made")).toHaveLength(1);
 

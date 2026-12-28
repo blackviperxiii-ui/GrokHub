@@ -61,6 +61,7 @@ import {
   recordChatFeedback,
   workboardAddFromSession,
   type ChatEvent,
+  type ThoughtSource,
   type ElicitAction,
   type ImagineKind,
   type ImagineTile,
@@ -176,29 +177,28 @@ import { RunPhaseBar } from "./features/run-phase/RunPhaseBar";
 import { publishRunEvent } from "./features/run-phase/runBus";
 import { ShellUpdateStrip } from "./features/shell-update/ShellUpdateStrip";
 import { useShellUpdate } from "./features/shell-update/useShellUpdate";
+import { useLocalShowThinking, useStayOpen, saveShowThinking } from "./features/trace-tree/prefs";
 import {
-  collapseAll,
-  COLLAPSE,
-  expandOne,
-  EXPAND,
-  foldOf,
+  foldAt,
+  groupTraceRows,
+  isTraceItem,
+  joinsThought,
   onlyFoldsChanged,
-  startsCollapsed,
+  sameContent,
+  savedTraceItems,
+  setFold,
+  stampTrace,
+  thoughtsBefore,
   thoughtsShown,
-  THOUGHT_LABEL,
-  THOUGHT_ROW_LABEL,
+  toolState,
+  traceLabel,
+  updatedTool,
+  withThoughts,
   type Fold,
-} from "./thoughts";
-import {
-  groupToolRows,
-  TOOLS_MARKER_FAILED,
-  TOOLS_MARKER_RUNNING,
-  toolsFoldOf,
-  toolsFromNames,
-  toolsMarker,
-  usedToolsLabel,
-  type ToolRow,
-} from "./toolsUsed";
+  type TraceClock,
+  type TraceItem,
+} from "./features/trace-tree/trace";
+import { LiveTimer, TraceTree } from "./features/trace-tree/TraceTree";
 import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
 function escapeMessageId(targetId: string): string {
   return typeof CSS !== "undefined" && typeof CSS.escape === "function"
@@ -239,6 +239,8 @@ export type Item =
       reactions?: ReactionEntry[];
       /** Small copies of the pictures that went with it. */
       pictures?: SentPicture[];
+      /** When it was sent, for the thinking timer. */
+      at?: number;
     }
   | {
       kind: "assistant";
@@ -250,20 +252,23 @@ export type Item =
       reactions?: ReactionEntry[];
     }
   /** The model's thinking before or between replies. `fold` is set once the
-   * person collapses or expands it (thoughts.ts). The chat saves its text,
-   * never its fold. */
+   * person opens or folds the tree it is in (trace.ts). The chat saves its
+   * text, never its fold. */
   /** `draft` marks a reply draft a repair retry dropped: it is kept as a
    * thought, and new thinking starts a thought of its own. */
-  | { kind: "thought"; text: string; fold?: Fold; draft?: true }
-  | {
+  | ({ kind: "thought"; text: string; source?: ThoughtSource; fold?: Fold; draft?: true } & TraceClock)
+  | ({
       kind: "tool";
       id: string;
       title: string;
       status: string;
       detail: string;
+      /** What the call was given, once `detail` holds its output. */
+      args?: string;
       picture?: string;
       video?: string;
-    }
+      fold?: Fold;
+    } & TraceClock)
   | {
       kind: "media";
       id: string;
@@ -275,7 +280,7 @@ export type Item =
       tiles?: ImagineTile[];
     }
   /** A saved chat's tool steps, named on one muted line instead of cards. */
-  | { kind: "tools"; text: string }
+  | ({ kind: "tools"; text: string; fold?: Fold } & TraceClock)
   /** Halt stopped this reply. */
   | { kind: "halted" }
   /** What a slash command did. It stays in the log and never reaches the model. */
@@ -470,8 +475,7 @@ export function itemsFrom(transcript: Transcript): Item[] {
         },
       ];
     }
-    if (line.role === "tools") return [{ kind: "tools", text: line.text }];
-    if (line.role === "thought") return [{ kind: "thought", text: line.text }];
+    if (line.role === "tools" || line.role === "thought") return savedTraceItems(line);
     const text = scrubAssistantText(line.text);
     if (!text.trim()) return [];
     return [
@@ -587,13 +591,12 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
     case "thought": {
       const at = liveStart(items);
       const above = items[at - 1];
-      if (above?.kind === "thought" && !above.draft) {
+      if (joinsThought(above, event)) {
         return [...items.slice(0, at - 1), { ...above, text: above.text + event.text }, ...items.slice(at)];
       }
-      return [...items.slice(0, at), { kind: "thought", text: event.text }, ...items.slice(at)];
+      return [...items.slice(0, at), { ...event }, ...items.slice(at)];
     }
     case "tool": {
-      const card: Item = { ...event };
       let at = -1;
       for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
         const item = items[i];
@@ -602,8 +605,8 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
           break;
         }
       }
-      if (at < 0) return [...items, card];
-      return items.map((item, i) => (i === at ? card : item));
+      if (at < 0) return [...items, { ...event }];
+      return items.map((item, i) => (i === at && item.kind === "tool" ? updatedTool(item, event) : item));
     }
     // Nothing asks for a person's yes: no permission card is drawn.
     case "permission":
@@ -736,11 +739,14 @@ function liveStart(items: Item[]): number {
 }
 
 /** Adds a command's line to the log. A reply that is streaming stays the last
- * item, so its next words join the same bubble, and the thought being written
- * stays last, so its next words join the same thought: the line goes above both. */
+ * item, so its next words join the same bubble, and the tree being written
+ * stays last, so its next step joins the same tree: the line goes above both. */
 function withNotice(items: Item[], notice: Item): Item[] {
   let at = liveStart(items);
-  if (items[at - 1]?.kind === "thought") at -= 1;
+  const last = items[at - 1];
+  if (last?.kind === "thought" || (last?.kind === "tool" && toolState(last.status) === "running")) {
+    while (at > 0 && isTraceItem(items[at - 1])) at -= 1;
+  }
   return [...items.slice(0, at), notice, ...items.slice(at)];
 }
 
@@ -942,6 +948,7 @@ const AssistantBubble = memo(function AssistantBubble({
   onReply,
   onToggleReaction,
   onCopy,
+  onCopyThoughts,
   onRegenerate,
   onSpeak,
 }: {
@@ -956,6 +963,7 @@ const AssistantBubble = memo(function AssistantBubble({
   onReply?: (ref: ReplyRef) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
   onCopy?: (msgId: string, text: string) => void;
+  onCopyThoughts?: (msgId: string, text: string) => void;
   onRegenerate?: (msgId: string, text: string, direction?: RegenDirection) => void;
   onSpeak?: (id: string, text: string) => void;
 }) {
@@ -1012,6 +1020,7 @@ const AssistantBubble = memo(function AssistantBubble({
               onReply={() => onReply({ id: msgId, role: "assistant", text: shown })}
               onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
               onCopy={onCopy ? () => onCopy(msgId, shown) : undefined}
+              onCopyThoughts={onCopyThoughts ? () => onCopyThoughts(msgId, shown) : undefined}
               onRegenerate={
                 onRegenerate
                   ? (direction) => onRegenerate(msgId, shown, direction)
@@ -1044,108 +1053,6 @@ const AssistantBubble = memo(function AssistantBubble({
   );
 });
 
-/** One thought: open with its text and Collapse, or one folded row with Expand. */
-const ThoughtCard = memo(function ThoughtCard({
-  text,
-  fold,
-  onFold,
-}: {
-  text: string;
-  fold: Fold;
-  onFold: (fold: Fold) => void;
-}) {
-  if (fold === "minimized") {
-    return (
-      <div className="thought minimized" data-role="thought">
-        <span className="thought-label">{THOUGHT_ROW_LABEL}</span>
-        <button type="button" className="link thought-fold" aria-expanded={false} onClick={() => onFold("expanded")}>
-          {EXPAND}
-        </button>
-      </div>
-    );
-  }
-  return (
-    <div className="thought" data-role="thought">
-      <div className="thought-head">
-        <span className="thought-label">{THOUGHT_LABEL}</span>
-        <button type="button" className="link thought-fold" aria-expanded={true} onClick={() => onFold("minimized")}>
-          {COLLAPSE}
-        </button>
-      </div>
-      <div className="thought-body">
-        <Markdown text={displayText(text)} />
-      </div>
-    </div>
-  );
-});
-
-/** Consecutive tool calls: one "Used N tools" row, same deck fold as Thought. */
-const ToolsUsedCard = memo(function ToolsUsedCard({
-  tools,
-  fold,
-  onFold,
-}: {
-  tools: readonly ToolRow[];
-  fold: Fold;
-  onFold: (fold: Fold) => void;
-}) {
-  const label = usedToolsLabel(tools.length);
-  const marker = toolsMarker(tools);
-  if (fold === "minimized") {
-    return (
-      <div className="thought tools-used minimized" data-role="tools">
-        <span className="thought-label">{label}</span>
-        {marker === "running" && (
-          <span className="tools-used-marker" data-marker="running">
-            {TOOLS_MARKER_RUNNING}
-          </span>
-        )}
-        {marker === "failed" && (
-          <span className="tools-used-marker" data-marker="failed">
-            {TOOLS_MARKER_FAILED}
-          </span>
-        )}
-        <button type="button" className="link thought-fold" aria-expanded={false} onClick={() => onFold("expanded")}>
-          {EXPAND}
-        </button>
-      </div>
-    );
-  }
-  return (
-    <div className="thought tools-used" data-role="tools">
-      <div className="thought-head">
-        <span className="thought-label">{label}</span>
-        {marker === "running" && (
-          <span className="tools-used-marker" data-marker="running">
-            {TOOLS_MARKER_RUNNING}
-          </span>
-        )}
-        {marker === "failed" && (
-          <span className="tools-used-marker" data-marker="failed">
-            {TOOLS_MARKER_FAILED}
-          </span>
-        )}
-        <button type="button" className="link thought-fold" aria-expanded={true} onClick={() => onFold("minimized")}>
-          {COLLAPSE}
-        </button>
-      </div>
-      <div className="tools-used-body">
-        {tools.map((tool) => (
-          <ToolCard
-            key={tool.id}
-            title={tool.title}
-            status={tool.status}
-            detail={tool.detail}
-            picture={tool.picture}
-            video={tool.video}
-            hideMedia
-          />
-        ))}
-      </div>
-    </div>
-  );
-});
-
 export function makingLine(kind: ImagineKind, count: number): string {
   if (kind === "video") return "Making a video… this can take a few minutes.";
   return count === 1 ? "Making 1 image…" : `Making ${count} images…`;
@@ -1153,39 +1060,6 @@ export function makingLine(kind: ImagineKind, count: number): string {
 
 export const IMAGINE_PROMPT_HINT =
   "Type a prompt after /imagine to generate an image in chat (or /imagine-video for a short video).";
-
-export const TOOL_DETAIL_CHAR_CAP = 320;
-export const TOOL_DETAIL_LINE_CAP = 8;
-
-/** Pretty-prints valid JSON objects or arrays; leaves other tool output unchanged. */
-export function formatToolDetail(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return raw;
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (parsed !== null && typeof parsed === "object") {
-      return JSON.stringify(parsed, null, 2);
-    }
-  } catch {
-    // Non-JSON text stays verbatim.
-  }
-  return raw;
-}
-
-/** Clips formatted tool output to a compact preview with a flag for Show more. */
-export function previewToolDetail(formatted: string): { text: string; truncated: boolean } {
-  const lines = formatted.split("\n");
-  const overLines = lines.length > TOOL_DETAIL_LINE_CAP;
-  const overChars = formatted.length > TOOL_DETAIL_CHAR_CAP;
-  if (!overLines && !overChars) {
-    return { text: formatted, truncated: false };
-  }
-  let clipped = overLines ? lines.slice(0, TOOL_DETAIL_LINE_CAP).join("\n") : formatted;
-  if (clipped.length > TOOL_DETAIL_CHAR_CAP) {
-    clipped = clipped.slice(0, TOOL_DETAIL_CHAR_CAP);
-  }
-  return { text: `${clipped.trimEnd()}…`, truncated: true };
-}
 
 const ChatToolMedia = memo(function ChatToolMedia({
   title,
@@ -1271,50 +1145,6 @@ const ChatToolMedia = memo(function ChatToolMedia({
           video={isVideo}
           onClose={() => setLightbox(false)}
         />
-      )}
-    </div>
-  );
-});
-
-export const ToolCard = memo(function ToolCard({
-  title,
-  status,
-  detail,
-  picture,
-  video,
-  hideMedia,
-}: {
-  title: string;
-  status: string;
-  detail?: string;
-  /** The made picture's file; shown above the detail once it loads. */
-  picture?: string;
-  /** The made video's file; shown above the detail once it loads. */
-  video?: string;
-  hideMedia?: boolean;
-}) {
-  const [detailExpanded, setDetailExpanded] = useState(false);
-  const formattedDetail = detail ? formatToolDetail(detail) : "";
-  const detailView = formattedDetail ? previewToolDetail(formattedDetail) : null;
-  return (
-    <div className="card tool" data-status={status}>
-      <span className="card-title">{title}</span>
-      <span className="card-status">{status}</span>
-      {!hideMedia && <ChatToolMedia title={title} detail={detail} picture={picture} video={video} />}
-      {detailView && (
-        <>
-          <pre className="card-detail">{detailExpanded ? formattedDetail : detailView.text}</pre>
-          {detailView.truncated && (
-            <button
-              type="button"
-              className="quiet"
-              aria-expanded={detailExpanded}
-              onClick={() => setDetailExpanded((v) => !v)}
-            >
-              {detailExpanded ? "Show less" : "Show more"}
-            </button>
-          )}
-        </>
       )}
     </div>
   );
@@ -1423,6 +1253,7 @@ function LogItem({
   onJumpReply,
   onToggleReaction,
   onCopy,
+  onCopyThoughts,
   onRegenerate,
   onSpeak,
   onAnswerCard,
@@ -1433,24 +1264,19 @@ function LogItem({
   onChipPick,
   onAnswerHeavySkill,
   nyxUrl,
-  thoughtsFolded,
-  onFold,
 }: {
   item: Item;
   msgId?: string;
   highlighted?: boolean;
   speaking?: boolean;
   busy: boolean;
-  /** Thoughts start folded (thoughts.ts startsCollapsed). */
-  thoughtsFolded: boolean;
-  /** Collapse or Expand on this item's thought. */
-  onFold: (fold: Fold) => void;
   /** The bubble's Delete message… menu; absent where it can't be offered. */
   onMenu?: MenuAt;
   onReply?: (ref: ReplyRef) => void;
   onJumpReply?: (id: string) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
   onCopy?: (msgId: string, text: string) => void;
+  onCopyThoughts?: (msgId: string, text: string) => void;
   onRegenerate?: (msgId: string, text: string, direction?: RegenDirection) => void;
   onSpeak?: (id: string, text: string) => void;
   /** Nyx's face beside each reply, when Nyx is on. */
@@ -1508,6 +1334,7 @@ function LogItem({
               onReply={busy || item.streaming ? undefined : onReply}
               onToggleReaction={item.streaming ? undefined : onToggleReaction}
               onCopy={busy || item.streaming ? undefined : onCopy}
+              onCopyThoughts={busy || item.streaming ? undefined : onCopyThoughts}
               onRegenerate={busy || item.streaming ? undefined : onRegenerate}
               onSpeak={item.streaming ? undefined : onSpeak}
             />
@@ -1526,23 +1353,17 @@ function LogItem({
           onReply={busy || item.streaming ? undefined : onReply}
           onToggleReaction={item.streaming ? undefined : onToggleReaction}
           onCopy={busy || item.streaming ? undefined : onCopy}
+          onCopyThoughts={busy || item.streaming ? undefined : onCopyThoughts}
           onRegenerate={busy || item.streaming ? undefined : onRegenerate}
           onSpeak={item.streaming ? undefined : onSpeak}
         />
       );
     }
+    // The log draws these together as one tree.
     case "thought":
-      return <ThoughtCard text={item.text} fold={foldOf(item.fold, thoughtsFolded)} onFold={onFold} />;
     case "tool":
-      return (
-        <ToolCard
-          title={item.title}
-          status={item.status}
-          detail={item.detail}
-          picture={item.picture}
-          video={item.video}
-        />
-      );
+    case "tools":
+      return null;
     case "media":
       return <ChatMediaCard item={item} />;
     case "elicit":
@@ -1669,12 +1490,6 @@ function LogItem({
           {item.text}
         </p>
       );
-    case "tools":
-      // Live groups render via ToolsUsedCard in the log map; a saved summary
-      // line still lands here when mapped one-to-one.
-      return (
-        <ToolsUsedCard tools={toolsFromNames(item.text)} fold="minimized" onFold={() => {}} />
-      );
   }
 }
 
@@ -1704,26 +1519,20 @@ export function scrollLogToBottom(log: HTMLElement | null, endEl: HTMLElement | 
 
 type VirtualLogRow =
   | {
-      type: "tools";
+      type: "trace";
       key: string;
       start: number;
       end: number;
-      tools: ToolRow[];
-      afterThought: boolean;
-    }
-  | {
-      type: "savedTools";
-      key: string;
-      index: number;
-      text: string;
-      afterThought: boolean;
+      items: TraceItem[];
+      fold: Fold | undefined;
+      live: boolean;
+      active: boolean;
     }
   | {
       type: "single";
       key: string;
       index: number;
       item: Item;
-      afterThought: boolean;
     };
 
 function buildVirtualRows(
@@ -1731,7 +1540,7 @@ function buildVirtualRows(
   rowMsgIds: readonly (string | undefined)[],
   hidden: ReadonlySet<number>,
   showThinking: boolean,
-  embedded: boolean,
+  busy: boolean,
 ): {
   rows: VirtualLogRow[];
   itemToRow: Map<number, number>;
@@ -1740,88 +1549,62 @@ function buildVirtualRows(
   const rows: VirtualLogRow[] = [];
   const itemToRow = new Map<number, number>();
   const msgIdToRow = new Map<string, number>();
-  let prevWasThought = false;
-  for (const row of groupToolRows(items)) {
-    if (row.type === "tools") {
-      const tools: ToolRow[] = [];
-      let firstId: string | undefined;
+  let turnStart = items.length - 1;
+  while (turnStart >= 0) {
+    const item = items[turnStart];
+    if (item.kind === "user" && !item.steered) break;
+    turnStart -= 1;
+  }
+  let trees = 0;
+  for (const row of groupTraceRows(items)) {
+    if (row.type === "trace") {
+      const shown: TraceItem[] = [];
+      const shownAt: number[] = [];
+      // Counted, not indexed: a line added above the tree keeps its key.
+      const key = `trace-${trees++}`;
       for (let i = row.start; i <= row.end; i++) {
         const item = items[i];
-        if (item.kind !== "tool") continue;
-        if (firstId === undefined) firstId = item.id;
-        if (!hidden.has(i)) tools.push(item);
+        if (!isTraceItem(item) || hidden.has(i) || (item.kind === "thought" && !showThinking)) continue;
+        shownAt.push(i);
+        shown.push(item);
       }
-      if (tools.length === 0) continue;
-      const rowIndex = rows.length;
+      const active = busy && row.start > turnStart;
+      const live = active && row.end === items.length - 1;
+      if (shown.length === 0 || (!live && traceLabel(shown) === null)) continue;
+      shownAt.forEach((i) => itemToRow.set(i, rows.length));
       rows.push({
-        type: "tools",
-        key: `tools-${firstId ?? row.start}`,
+        type: "trace",
+        key,
         start: row.start,
         end: row.end,
-        tools,
-        afterThought: false,
+        items: shown,
+        fold: foldAt(items, row.start, row.end),
+        live,
+        active,
       });
-      for (let i = row.start; i <= row.end; i++) {
-        if (!hidden.has(i)) itemToRow.set(i, rowIndex);
-      }
-      prevWasThought = false;
       continue;
     }
     const i = row.index;
-    const item = items[i];
-    if (hidden.has(i) || (item.kind === "thought" && !showThinking && !embedded)) {
-      continue;
-    }
-    const rowIndex = rows.length;
-    itemToRow.set(i, rowIndex);
+    if (hidden.has(i)) continue;
+    itemToRow.set(i, rows.length);
     const msgId = rowMsgIds[i];
-    if (msgId) msgIdToRow.set(msgId, rowIndex);
-    if (item.kind === "tools") {
-      rows.push({
-        type: "savedTools",
-        key: `saved-${i}-${item.text}`,
-        index: i,
-        text: item.text,
-        afterThought: false,
-      });
-      prevWasThought = false;
-    } else {
-      rows.push({
-        type: "single",
-        key: `row-${i}`,
-        index: i,
-        item,
-        afterThought: prevWasThought && item.kind === "thought",
-      });
-      prevWasThought = item.kind === "thought";
-    }
+    if (msgId) msgIdToRow.set(msgId, rows.length);
+    rows.push({ type: "single", key: `row-${i}`, index: i, item: items[i] });
   }
   return { rows, itemToRow, msgIdToRow };
 }
 
-function estimateVirtualRowHeight(
-  row: VirtualLogRow | undefined,
-  toolFolds: Readonly<Record<string, Fold>>,
-  thoughtsFolded: boolean,
-): number {
+function estimateVirtualRowHeight(row: VirtualLogRow | undefined, stayOpen: boolean): number {
   if (!row) return 60;
-  if (row.type === "tools") {
-    const media = row.tools.filter((tool) => tool.picture || tool.video).length;
-    const base =
-      toolsFoldOf(toolFolds[row.key]) === "minimized"
-        ? 38
-        : Math.max(92, row.tools.length * 46 + 24);
-    return base + media * 280;
-  }
-  if (row.type === "savedTools") {
-    return toolsFoldOf(toolFolds[row.key]) === "minimized" ? 38 : 96;
+  if (row.type === "trace") {
+    const media = row.items.filter((it) => it.kind === "tool" && (it.picture || it.video)).length * 280;
+    if ((row.fold ?? (stayOpen ? "expanded" : "minimized")) === "minimized") return (row.live ? 56 : 38) + media;
+    return row.items.reduce(
+      (sum, it) => sum + (it.kind === "thought" ? Math.ceil((it.text.length || 40) / 70) * 20 + 8 : 28),
+      38 + media,
+    );
   }
   const item = row.item;
-  if (item.kind === "thought") {
-    if (foldOf(item.fold, thoughtsFolded) === "minimized") return 38;
-    const approxLines = Math.max(1, Math.ceil((item.text.length || 40) / 70));
-    return Math.min(260, approxLines * 20 + 46);
-  }
   if (item.kind === "user" || item.kind === "assistant") {
     const lineBreaks = item.text ? item.text.split("\n").length - 1 : 0;
     const approxLines = 1 + lineBreaks + Math.floor((item.text?.length ?? 0) / 72);
@@ -1832,13 +1615,13 @@ function estimateVirtualRowHeight(
 }
 
 type VirtualRowHandlers = {
-  foldThought: (index: number, fold: Fold) => void;
-  foldTools: (key: string, fold: Fold) => void;
+  foldTrace: (start: number, end: number, fold: Fold) => void;
   openMenu: (index: number, x: number, y: number) => void;
   startReply: (ref: ReplyRef) => void;
   jumpReply: (id: string) => void;
   toggleReaction: (msgId: string, emoji: string) => void;
   copyReply: (msgId: string, text: string) => void;
+  copyWithThoughts: (msgId: string, text: string) => void;
   regenerateReply: (msgId: string, text: string, direction?: RegenDirection) => void;
   speak: (id: string, text: string) => void;
   answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
@@ -1858,80 +1641,60 @@ type VirtualRowHandlers = {
   toggleReasoningRemember: (item: Extract<Item, { kind: "reasoningWhereConfirm" }>) => void;
 };
 
-const MemoToolsGroupRow = memo(
-  function MemoToolsGroupRow({
-    rowKey,
+const TraceRow = memo(
+  function TraceRow({
     start,
     end,
-    tools,
+    items,
     fold,
-    onFoldTools,
+    live,
+    active,
+    onFoldTrace,
   }: {
-    rowKey: string;
     start: number;
     end: number;
-    tools: ToolRow[];
+    items: TraceItem[];
     fold: Fold;
-    onFoldTools: (key: string, fold: Fold) => void;
+    live: boolean;
+    active: boolean;
+    onFoldTrace: VirtualRowHandlers["foldTrace"];
   }) {
     return (
       <>
         {Array.from({ length: end - start + 1 }, (_, k) => (
           <span key={start + k} hidden data-row={start + k} />
         ))}
-        <ToolsUsedCard
-          tools={tools}
+        <TraceTree
+          items={items}
           fold={fold}
-          onFold={(nextFold) => onFoldTools(rowKey, nextFold)}
+          live={live}
+          active={active}
+          onFold={(next) => onFoldTrace(start, end, next)}
         />
-        {tools
-          .filter((tool) => tool.picture || tool.video)
-          .map((tool) => (
+        {items.map((item) =>
+          item.kind === "tool" && (item.picture || item.video) ? (
             <ChatToolMedia
-              key={tool.id}
-              title={tool.title}
-              detail={tool.detail}
-              picture={tool.picture}
-              video={tool.video}
+              key={item.id}
+              title={item.title}
+              detail={item.detail}
+              picture={item.picture}
+              video={item.video}
             />
-          ))}
+          ) : null,
+        )}
       </>
     );
   },
   (prev, next) =>
-    prev.rowKey === next.rowKey &&
     prev.start === next.start &&
     prev.end === next.end &&
     prev.fold === next.fold &&
-    prev.onFoldTools === next.onFoldTools &&
-    prev.tools.length === next.tools.length &&
-    prev.tools.every((tool, i) => tool === next.tools[i]),
+    prev.live === next.live &&
+    prev.active === next.active &&
+    prev.onFoldTrace === next.onFoldTrace &&
+    prev.items.length === next.items.length &&
+    prev.items.every((item, i) => item === next.items[i]),
 );
-
-const MemoSavedToolsRow = memo(function MemoSavedToolsRow({
-  rowKey,
-  index,
-  text,
-  fold,
-  onFoldTools,
-}: {
-  rowKey: string;
-  index: number;
-  text: string;
-  fold: Fold;
-  onFoldTools: (key: string, fold: Fold) => void;
-}) {
-  return (
-    <>
-      <span hidden data-row={index} />
-      <ToolsUsedCard
-        tools={toolsFromNames(text)}
-        fold={fold}
-        onFold={(nextFold) => onFoldTools(rowKey, nextFold)}
-      />
-    </>
-  );
-});
 
 const MemoLogItemRow = memo(function MemoLogItemRow({
   index,
@@ -1941,7 +1704,7 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   speaking,
   canSpeak,
   busy,
-  thoughtsFolded,
+  hasThoughts,
   canAct,
   nyxUrl,
   handlers,
@@ -1953,7 +1716,8 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   speaking: boolean;
   canSpeak: boolean;
   busy: boolean;
-  thoughtsFolded: boolean;
+  /** Thoughts show above this reply, so they can be copied with it. */
+  hasThoughts: boolean;
   canAct: boolean;
   nyxUrl?: string;
   handlers: VirtualRowHandlers;
@@ -1968,13 +1732,12 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         highlighted={highlighted}
         speaking={speaking}
         busy={busy}
-        thoughtsFolded={thoughtsFolded}
-        onFold={(fold) => handlers.foldThought(index, fold)}
         onMenu={canAct ? (x, y) => handlers.openMenu(index, x, y) : undefined}
         onReply={canAct ? handlers.startReply : undefined}
         onJumpReply={handlers.jumpReply}
         onToggleReaction={canAct ? handlers.toggleReaction : undefined}
         onCopy={canAct ? handlers.copyReply : undefined}
+        onCopyThoughts={canAct && hasThoughts ? handlers.copyWithThoughts : undefined}
         onRegenerate={canAct ? handlers.regenerateReply : undefined}
         onSpeak={canSpeak ? handlers.speak : undefined}
         nyxUrl={nyxUrl}
@@ -2085,9 +1848,6 @@ function ChatInner({
   const activeTodos = sessionTodos.chat === conversationId ? sessionTodos.todos : [];
   const todoSummary = summarizeTodos(activeTodos);
   const needsYou = collectNeedsYou(items);
-  /** Fold for each "Used N tools" group, keyed by the first tool id (or a
-   * saved summary key). Default collapsed; a hand choice wins until remount. */
-  const [toolFolds, setToolFolds] = useState<Record<string, Fold>>({});
   const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
   const [draft, setDraft] = useState("");
   /** Older lines of a reopened chat not shown yet. */
@@ -2602,6 +2362,12 @@ function ChatInner({
     else parkItems(parkedRuns.current, id, update);
   }
 
+  /** Adds an event as it streams, timed so the thinking tree can say how long it ran. */
+  function applyLive(id: string, event: ChatEvent) {
+    const at = Date.now();
+    applyToChat(id, (now) => stampTrace(now, applyEvent(now, event), at));
+  }
+
   /** A message sent while a reply runs joins that reply at its next step and
    * shows in the chat as sent; it never waits behind it. A reply that ended
    * before the words reached it, or one running in another chat, takes them
@@ -3018,7 +2784,7 @@ function ChatInner({
       pendingText = "";
       pendingFor = "";
       if (!chunk || !target) return;
-      applyToChat(target, (now) => applyEvent(now, { kind: "text", text: chunk }));
+      applyLive(target, { kind: "text", text: chunk });
     };
 
     const queueText = (id: string, piece: string) => {
@@ -3039,7 +2805,7 @@ function ChatInner({
         pendingText = "";
         pendingFor = "";
         if (!chunk || dropped || !target) return;
-        applyToChat(target, (now) => applyEvent(now, { kind: "text", text: chunk }));
+        applyLive(target, { kind: "text", text: chunk });
       });
     };
 
@@ -3128,7 +2894,7 @@ function ChatInner({
       // card eases in, and typing in the box then loses its first letters.
       else {
         flushPendingText();
-        applyToChat(id, (now) => applyEvent(now, event));
+        applyLive(id, event);
       }
     }).then((unlisten) => {
       if (dropped) unlisten();
@@ -3207,17 +2973,25 @@ function ChatInner({
   // query starts on the newest match, as the old app did. `seek` counts typed
   // queries and steps, the only things that move the view onto the match.
   const hidden = useMemo(() => hiddenRows(items, density), [items, density]);
-  // Thoughts start collapsed in every chat, matching Used N tools.
-  const thoughtsFolded = startsCollapsed();
   const rowMsgIds = useMemo(() => computeRowMsgIds(items), [items]);
-  const showThinking = thoughtsShown(settings, embedded);
+  const localShowThinking = useLocalShowThinking();
+  const stayOpen = useStayOpen();
+  const showThinking = thoughtsShown(settings, {
+    local: localShowThinking,
+    remote,
+    always: embedded || Boolean(bound),
+  });
+  const settingsShowThinking = settings ? settings.showThinking !== false : null;
+  useEffect(() => {
+    if (!remote && settingsShowThinking !== null) saveShowThinking(settingsShowThinking);
+  }, [remote, settingsShowThinking]);
   const {
     rows: virtualRows,
     itemToRow,
     msgIdToRow,
   } = useMemo(
-    () => buildVirtualRows(items, rowMsgIds, hidden, showThinking, embedded),
-    [items, rowMsgIds, hidden, showThinking, embedded],
+    () => buildVirtualRows(items, rowMsgIds, hidden, showThinking, busy),
+    [items, rowMsgIds, hidden, showThinking, busy],
   );
   const [find, setFind] = useState<{ query: string; at: Item | null; seek: number } | null>(null);
   const logRef = useRef<HTMLDivElement>(null);
@@ -3227,7 +3001,7 @@ function ChatInner({
     getScrollElement: () => logRef.current,
     getItemKey: (rowIndex) => virtualRows[rowIndex]?.key ?? rowIndex,
     estimateSize: (rowIndex) =>
-      estimateVirtualRowHeight(virtualRows[rowIndex], toolFolds, thoughtsFolded),
+      estimateVirtualRowHeight(virtualRows[rowIndex], stayOpen),
     overscan: 4,
     initialRect: { width: 800, height: 600 },
     observeElementRect: (instance, cb) => {
@@ -3293,9 +3067,8 @@ function ChatInner({
   const pendingMsgJumpRef = useRef<string | null>(null);
   const visibleText = (list: Item[]) => list.map((it, i) => (hidden.has(i) ? "" : itemText(it)));
   const hits = find ? findRows(visibleText(items), find.query) : [];
-  // A folded or opened thought is a new object with the same words.
-  const isAt = (item: Item) =>
-    item === find?.at || (item.kind === "thought" && find?.at?.kind === "thought" && item.text === find.at.text);
+  // Folding a tree makes a new object with the same words.
+  const isAt = (item: Item) => Boolean(find?.at && sameContent(item, find.at));
   const atHit = find?.at ? hits.findIndex((row) => isAt(items[row])) : -1;
   const pick = atHit >= 0 ? atHit : Math.max(hits.length - 1, 0);
   const findOpen = find !== null;
@@ -3670,7 +3443,7 @@ function ChatInner({
       f.thumb ? [{ src: f.thumb, label: f.label.trim() || undefined }] : [],
     );
     if (!again) {
-      const extra = { ...(activeReply ? { replyTo: activeReply } : {}), ...(pictures.length ? { pictures } : {}) };
+      const extra = { at: Date.now(), ...(activeReply ? { replyTo: activeReply } : {}), ...(pictures.length ? { pictures } : {}) };
       applyToChat(from, (now) => [
         ...now,
         label ? { kind: "user", text: said, sent: text, ...extra } : { kind: "user", text: said, ...extra },
@@ -3872,6 +3645,12 @@ function ChatInner({
 
   async function copyReply(msgId: string, text: string) {
     if (!(await copyText(text))) return;
+    void recordChatFeedback(conversationId, msgId, "copy", { replyText: text }).catch(() => {});
+  }
+
+  async function copyWithThoughts(msgId: string, text: string) {
+    const thoughts = thoughtsBefore(items, rowMsgIds.indexOf(msgId));
+    if (!(await copyText(withThoughts(thoughts, text)))) return;
     void recordChatFeedback(conversationId, msgId, "copy", { replyText: text }).catch(() => {});
   }
 
@@ -4486,16 +4265,8 @@ function ChatInner({
     }
   }
 
-  /** Collapse folds every thought in this chat; Expand opens only this one. */
-  function foldThought(at: number, fold: Fold) {
-    if (fold === "minimized") {
-      setItems(collapseAll);
-    } else {
-      setItems((now) => expandOne(now, at));
-    }
-  }
-  function foldTools(key: string, fold: Fold) {
-    setToolFolds((now) => ({ ...now, [key]: fold }));
+  function foldTrace(start: number, end: number, fold: Fold) {
+    setItems((now) => setFold(now, start, end, fold));
   }
   useEffect(() => {
     function onDensity(event: Event) {
@@ -4516,6 +4287,9 @@ function ChatInner({
   const waiting =
     !(last?.kind === "assistant" && last.streaming) &&
     !(last?.kind === "elicit" && last.answer === null);
+  // A live tree has its own timer. Before one starts, the wait shows it, so a
+  // silent pause still counts up.
+  const sentAt = last?.kind === "user" ? last.at : undefined;
 
   const sendNext = useEffectEvent(
     (text: string, as?: SessionMode, files: typeof attach.files = [], shown?: string) =>
@@ -4533,8 +4307,7 @@ function ChatInner({
   }, [nextUp]);
 
   const rawRowHandlersRef = useRef<VirtualRowHandlers>({
-    foldThought,
-    foldTools,
+    foldTrace,
     openMenu: (index, x, y) => setMsgMenu({ i: index, at: { x, y } }),
     startReply,
     jumpReply: jumpToMessage,
@@ -4543,6 +4316,9 @@ function ChatInner({
     },
     copyReply: (msgId, text) => {
       void copyReply(msgId, text);
+    },
+    copyWithThoughts: (msgId, text) => {
+      void copyWithThoughts(msgId, text);
     },
     regenerateReply: (msgId, text, direction) => {
       void regenerateReply(msgId, text, direction);
@@ -4568,8 +4344,7 @@ function ChatInner({
   });
   useLayoutEffect(() => {
     rawRowHandlersRef.current = {
-      foldThought,
-      foldTools,
+      foldTrace,
       openMenu: (index, x, y) => setMsgMenu({ i: index, at: { x, y } }),
       startReply,
       jumpReply: jumpToMessage,
@@ -4578,6 +4353,9 @@ function ChatInner({
       },
       copyReply: (msgId, text) => {
         void copyReply(msgId, text);
+      },
+      copyWithThoughts: (msgId, text) => {
+        void copyWithThoughts(msgId, text);
       },
       regenerateReply: (msgId, text, direction) => {
         void regenerateReply(msgId, text, direction);
@@ -4602,11 +4380,8 @@ function ChatInner({
       toggleReasoningRemember,
     };
   });
-  const stableFoldTools = useCallback((key: string, fold: Fold) => {
-    rawRowHandlersRef.current.foldTools(key, fold);
-  }, []);
-  const stableFoldThought = useCallback((index: number, fold: Fold) => {
-    rawRowHandlersRef.current.foldThought(index, fold);
+  const stableFoldTrace = useCallback((start: number, end: number, fold: Fold) => {
+    rawRowHandlersRef.current.foldTrace(start, end, fold);
   }, []);
   const stableOpenMenu = useCallback((index: number, x: number, y: number) => {
     rawRowHandlersRef.current.openMenu(index, x, y);
@@ -4622,6 +4397,9 @@ function ChatInner({
   }, []);
   const stableCopyReply = useCallback((msgId: string, text: string) => {
     rawRowHandlersRef.current.copyReply(msgId, text);
+  }, []);
+  const stableCopyWithThoughts = useCallback((msgId: string, text: string) => {
+    rawRowHandlersRef.current.copyWithThoughts(msgId, text);
   }, []);
   const stableRegenerateReply = useCallback(
     (msgId: string, text: string, direction?: RegenDirection) => {
@@ -4673,13 +4451,13 @@ function ChatInner({
   );
   const rowHandlers = useMemo<VirtualRowHandlers>(
     () => ({
-      foldThought: stableFoldThought,
-      foldTools: stableFoldTools,
+      foldTrace: stableFoldTrace,
       openMenu: stableOpenMenu,
       startReply: stableStartReply,
       jumpReply: stableJumpReply,
       toggleReaction: stableToggleReaction,
       copyReply: stableCopyReply,
+      copyWithThoughts: stableCopyWithThoughts,
       regenerateReply: stableRegenerateReply,
       speak: stableSpeak,
       answerCard: stableAnswerCard,
@@ -4693,13 +4471,13 @@ function ChatInner({
       toggleReasoningRemember: stableToggleReasoningRemember,
     }),
     [
-      stableFoldThought,
-      stableFoldTools,
+      stableFoldTrace,
       stableOpenMenu,
       stableStartReply,
       stableJumpReply,
       stableToggleReaction,
       stableCopyReply,
+      stableCopyWithThoughts,
       stableRegenerateReply,
       stableSpeak,
       stableAnswerCard,
@@ -4888,27 +4666,19 @@ function ChatInner({
                   ref={virtualizer.measureElement}
                   data-index={virtualRow.index}
                   data-est-size={virtualRow.size}
-                  data-after-thought={row.afterThought ? "true" : undefined}
                   data-last={lastRow ? "true" : undefined}
                   className="log-virtual-row"
                   style={{ transform: `translateY(${virtualRow.start}px)` }}
                 >
-                  {row.type === "tools" ? (
-                    <MemoToolsGroupRow
-                      rowKey={row.key}
+                  {row.type === "trace" ? (
+                    <TraceRow
                       start={row.start}
                       end={row.end}
-                      tools={row.tools}
-                      fold={toolsFoldOf(toolFolds[row.key])}
-                      onFoldTools={stableFoldTools}
-                    />
-                  ) : row.type === "savedTools" ? (
-                    <MemoSavedToolsRow
-                      rowKey={row.key}
-                      index={row.index}
-                      text={row.text}
-                      fold={toolsFoldOf(toolFolds[row.key])}
-                      onFoldTools={stableFoldTools}
+                      items={row.items}
+                      fold={row.fold ?? (stayOpen && !row.live ? "expanded" : "minimized")}
+                      live={row.live}
+                      active={row.active}
+                      onFoldTrace={stableFoldTrace}
                     />
                   ) : (
                     <MemoLogItemRow
@@ -4925,7 +4695,12 @@ function ChatInner({
                       )}
                       canSpeak={remote || !voiced}
                       busy={busy}
-                      thoughtsFolded={thoughtsFolded}
+                      hasThoughts={
+                        row.item.kind === "assistant" &&
+                        showThinking &&
+                        !showsThinking(density, true) &&
+                        thoughtsBefore(items, row.index) !== ""
+                      }
                       canAct={!remote}
                       nyxUrl={nyx?.url}
                       handlers={rowHandlers}
@@ -4939,11 +4714,13 @@ function ChatInner({
         {busy && waiting && showsThinking(density, busy) && (
           <p className="activity-thinking" role="status">
             {THINKING_LABEL}
+            {sentAt !== undefined && <LiveTimer since={sentAt} />}
           </p>
         )}
         {busy && waiting && !showsThinking(density, busy) && (
           <div className="bubble assistant streaming" data-role="assistant">
             <Orb state={orbFor(activity)} label={orbLabel(activity)} />
+            {sentAt !== undefined && <LiveTimer since={sentAt} />}
           </div>
         )}
         <div ref={endRef} data-log-end="" />
