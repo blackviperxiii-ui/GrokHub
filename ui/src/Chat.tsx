@@ -189,6 +189,7 @@ import {
   isTraceItem,
   isNewCall,
   joinsThought,
+  liveTool,
   onlyFoldsChanged,
   sameContent,
   savedTraceItems,
@@ -198,8 +199,10 @@ import {
   thoughtsShown,
   toolState,
   traceLabel,
+  turnTool,
   restartClock,
   updatedTool,
+  withLive,
   withThoughts,
   type Fold,
   type TraceClock,
@@ -273,6 +276,8 @@ export type Item =
       detail: string;
       /** What the call was given, once `detail` holds its output. */
       args?: string;
+      /** The newest output of a shell command that still runs. */
+      live?: string;
       picture?: string;
       video?: string;
       fold?: Fold;
@@ -606,17 +611,14 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       return [...items.slice(0, at), { ...event }, ...items.slice(at)];
     }
     case "tool": {
-      let at = -1;
-      for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
-        const item = items[i];
-        if (item.kind === "tool" && item.id === event.id) {
-          at = i;
-          break;
-        }
-      }
+      const at = turnTool(items, event.id);
       const was = items[at];
       if (was?.kind !== "tool" || isNewCall(was, event)) return [...items, { ...event }];
       return items.map((item, i) => (i === at ? updatedTool(was, event) : item));
+    }
+    case "toolOutput": {
+      const at = liveTool(items, event.id);
+      return at < 0 ? items : items.map((item, i) => (i === at && item.kind === "tool" ? withLive(item, event.chunk) : item));
     }
     // Nothing asks for a person's yes: no permission card is drawn.
     case "permission":
@@ -3876,7 +3878,7 @@ function ChatInner({
       const told = await tellMain(conversationId, side.question, side.answer);
       // The answer is a model's: back in the box, it stays untyped.
       const untyped = [...(untypedOf.current.get(side.question) ?? []), side.answer];
-      if (told.steered) setItems((now) => [...now, { kind: "user", text: told.text }]);
+      if (told.steered) setItems((now) => [...now, { kind: "user", text: told.text, steered: true }]);
       else if (busyRef.current) {
         backUntyped.current.set(told.text, untyped);
         void steerIn(told.text);

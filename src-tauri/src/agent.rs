@@ -267,6 +267,12 @@ pub enum UiEvent {
         /// together (`Findings::do_all`).
         do_all: Option<Vec<String>>,
     },
+    /// Output a running shell command just wrote, for the open tool row `id`.
+    /// The tool event that ends the call replaces it with the whole result.
+    ToolOutput {
+        id: String,
+        chunk: String,
+    },
     /// A panel the agent drew with `show_panel` (generative UI): the checked
     /// spec, keyed by the call that made it. A button on it names an action
     /// the page sends back as a turn; nothing runs from the panel itself.
@@ -586,6 +592,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             stop: stop_reason,
             worked: false,
         },
+        AcpEvent::ToolOutput { id, chunk } => UiEvent::ToolOutput { id, chunk },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
         AcpEvent::Todos(todos) => UiEvent::Todos { todos },
         AcpEvent::Findings(body) => findings_event(&body),
@@ -2303,11 +2310,7 @@ mod tests {
             Self::asked("do the thing", name, arguments)
         }
 
-        fn asked(
-            ask: &'static str,
-            name: &'static str,
-            arguments: serde_json::Value,
-        ) -> Arc<Self> {
+        fn asked(ask: &'static str, name: &'static str, arguments: serde_json::Value) -> Arc<Self> {
             Arc::new(Self {
                 ask,
                 name,
@@ -3263,6 +3266,14 @@ mod tests {
         assert_eq!(
             json,
             serde_json::json!({"kind": "tool", "id": "call-1", "title": "read_file", "status": "completed", "detail": "ok"})
+        );
+        let live = ui_event(AcpEvent::ToolOutput {
+            id: "call-1".into(),
+            chunk: "one\n".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(live).expect("json"),
+            serde_json::json!({"kind": "toolOutput", "id": "call-1", "chunk": "one\n"})
         );
         let clip = if cfg!(windows) {
             r"C:\Users\me\media\video-1.mp4"

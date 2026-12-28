@@ -2286,7 +2286,6 @@ fn select_launch_args_only_reports_embedding_model_when_router_mode_launches() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
 fn tiny_gguf_bytes() -> Vec<u8> {
     let mut gguf = Vec::new();
     gguf.extend_from_slice(b"GGUF");

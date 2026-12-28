@@ -117,13 +117,6 @@ verified = "2026-12-17"
 estimate = false
 
 [[model]]
-key = "deepseek/deepseek-v4.1-flash-1017"
-search = 60
-source = "https://openrouter.ai/docs/guides/features/tool-calling"
-verified = "2026-12-17"
-estimate = true
-
-[[model]]
 key = "z-ai/glm-5.3-flash"
 search = 58
 source = "https://openrouter.ai/docs/guides/features/tool-calling"
@@ -334,13 +327,6 @@ verified = "2026-12-17"
 estimate = false
 
 [[model]]
-key = "recursive/flint-v1.0:free"
-search = 55
-source = "https://openrouter.ai/docs/guides/features/tool-calling"
-verified = "2026-12-17"
-estimate = true
-
-[[model]]
 key = "stealth/crouton-alpha:free"
 search = 0
 source = "https://openrouter.ai/api/v1/models"
@@ -405,13 +391,6 @@ estimate = true
 
 [[model]]
 key = "scaledown/toolcall:free"
-search = 57
-source = "https://openrouter.ai/docs/guides/features/tool-calling"
-verified = "2026-12-17"
-estimate = true
-
-[[model]]
-key = "~recursive/flint-latest:free"
 search = 57
 source = "https://openrouter.ai/docs/guides/features/tool-calling"
 verified = "2026-12-17"

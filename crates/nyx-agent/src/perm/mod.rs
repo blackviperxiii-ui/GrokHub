@@ -461,12 +461,9 @@ fn tool_kind(name: &str) -> Option<Tool> {
 
 fn command_arg(arguments: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    let text = value.get("command")?.as_str()?.trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    let text = crate::tools::shell::command_with_dir(&value)?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn collect_paths(name: &str, arguments: &str) -> Vec<String> {

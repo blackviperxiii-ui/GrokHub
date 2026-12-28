@@ -140,6 +140,7 @@ pub use client::{
     StreamEvent, TextFormat, TurnOutput, Usage, XaiClient, DEFAULT_MODEL, HOSTED_CALLS,
     PRIORITY_SERVICE_TIER_KEY, RESPONSES_URL, USER_AGENT,
 };
+pub use tools::shell::command_with_dir;
 pub use compact::{estimate_input_tokens, message_text};
 pub use config_file::config_warnings;
 pub use dream_model::sleep_dream;

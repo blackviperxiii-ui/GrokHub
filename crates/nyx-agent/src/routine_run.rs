@@ -626,6 +626,7 @@ impl Runner<'_> {
             tasks: None,
             owner: None,
             session: self.session,
+            live: None,
         };
         let out = tools::dispatch(&ctx, tool, arguments);
         let text = nyx_core::redact_secrets(&out.text);

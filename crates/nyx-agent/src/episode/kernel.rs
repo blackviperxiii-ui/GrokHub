@@ -911,6 +911,7 @@ impl Run<'_, '_> {
             tasks: None,
             owner: None,
             session: Some(&self.ep.chat_id),
+            live: None,
         };
         let journal = crate::harness::desktop_journal::begin(
             self.k.config_dir,
