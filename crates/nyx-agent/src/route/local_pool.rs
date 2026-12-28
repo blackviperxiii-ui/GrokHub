@@ -177,7 +177,11 @@ pub(crate) fn plan_here(router: &mut RouterPreset, launch: &LaunchArgs, help: &s
         return false;
     };
     let memory = Memory::of_local(&profile);
-    if !memory.tier().pools() || !willing(launch, router, help) {
+    if !crate::local_harness::known_tier()
+        .unwrap_or_else(|| memory.tier())
+        .pools()
+        || !willing(launch, router, help)
+    {
         return false;
     }
     let strong = router

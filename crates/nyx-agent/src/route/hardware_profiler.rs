@@ -149,6 +149,10 @@ pub fn current() -> Option<HardwarePlan> {
     live().as_ref().map(|l| l.plan.clone())
 }
 
+pub fn tier() -> Option<tier::HardwareTier> {
+    live().as_ref().map(|l| l.plan.tier)
+}
+
 pub fn ctx_ceiling() -> Option<u32> {
     live().as_ref().map(|l| l.plan.ctx_ceiling)
 }
