@@ -364,16 +364,31 @@ fn rust(workspace: &Path, changed: &[String], full: &VerifyCommand) -> Option<Ve
             format!("cargo test --doc{which}"),
         )));
     }
-    // What is built on the changed packages must still compile.
-    let users: Vec<&Package> = all
-        .iter()
-        .filter(|p| !owners.iter().any(|o| o.name == p.name))
-        .filter(|p| p.uses.iter().any(|u| owners.iter().any(|o| o.name == *u)))
-        .collect();
+    // What is built on the changed packages, directly or through others, must
+    // still compile.
+    let mut reached: BTreeSet<&str> = owners.iter().map(|p| p.name.as_str()).collect();
+    let mut users: Vec<&Package> = Vec::new();
+    loop {
+        let more: Vec<&Package> = all
+            .iter()
+            .filter(|p| !reached.contains(p.name.as_str()))
+            .filter(|p| p.uses.iter().any(|u| reached.contains(u.as_str())))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        reached.extend(more.iter().map(|p| p.name.as_str()));
+        users.extend(more);
+    }
     if !users.is_empty() {
+        let which = if users.len() > NAMED_MAX {
+            " --workspace".to_string()
+        } else {
+            package_args(&users)
+        };
         checks.push(EditCheck::whole(check(
             "cargo-dependents",
-            format!("cargo check --tests{}", package_args(&users)),
+            format!("cargo check --tests{which}"),
         )));
     }
     Some(checks)
@@ -565,7 +580,26 @@ fn is_py_test(path: &str) -> bool {
     ext(path) == "py" && (name.starts_with("test_") || name.ends_with("_test.py"))
 }
 
+/// True when the project tells pytest to collect more than `is_py_test` knows.
+fn collects_other_tests(workspace: &Path) -> bool {
+    [
+        "pytest.toml",
+        ".pytest.toml",
+        "pytest.ini",
+        ".pytest.ini",
+        "pyproject.toml",
+        "tox.ini",
+        "setup.cfg",
+    ]
+    .iter()
+    .filter_map(|name| std::fs::read_to_string(workspace.join(name)).ok())
+    .any(|text| text.contains("python_files") || text.contains("--doctest"))
+}
+
 fn python(workspace: &Path, changed: &[String]) -> Option<String> {
+    if collects_other_tests(workspace) {
+        return None;
+    }
     let mut picked: BTreeSet<String> = BTreeSet::new();
     let mut modules: Vec<&String> = Vec::new();
     for path in changed {
@@ -804,6 +838,25 @@ mod tests {
     }
 
     #[test]
+    fn rust_edits_check_what_uses_them_through_another_package() {
+        let dir = rust_project();
+        let dir = dir.path();
+        std::fs::create_dir_all(dir.join("crates/app/src")).unwrap();
+        std::fs::write(dir.join("crates/app/src/lib.rs"), "").unwrap();
+        std::fs::write(dir.join("tool/src/lib.rs"), "pub use alpha::*;\n").unwrap();
+        std::fs::write(
+            dir.join("crates/app/Cargo.toml"),
+            "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\
+             [dependencies]\ntool={path=\"../../tool\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            plan(dir, &["crates/alpha/src/lib.rs"]),
+            ["cargo test -p alpha", "cargo check --tests -p tool -p app"]
+        );
+    }
+
+    #[test]
     fn rust_edits_that_reach_everything_run_the_full_suite() {
         let dir = rust_project();
         let dir = dir.path();
@@ -947,6 +1000,14 @@ mod tests {
         assert_eq!(plan(dir, &["app/log.py"]), ["pytest -q tests/test_log.py"]);
         // Every test loads conftest.py, and so what it imports.
         assert_eq!(plan(dir, &["app/env.py"]), ["pytest -q"]);
+        for config in [
+            "python_files = test_*.py check_*.py",
+            "addopts = --doctest-modules",
+        ] {
+            std::fs::write(dir.join("pytest.ini"), format!("[pytest]\n{config}\n")).unwrap();
+            assert_eq!(plan(dir, &["app/tax.py"]), ["pytest -q"], "{config}");
+        }
+        std::fs::remove_file(dir.join("pytest.ini")).unwrap();
         // A package that passes the module on is imported by its own name.
         std::fs::write(dir.join("app/__init__.py"), "from .log import say\n").unwrap();
         assert_eq!(plan(dir, &["app/log.py"]), ["pytest -q"]);

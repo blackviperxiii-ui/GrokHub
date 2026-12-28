@@ -144,40 +144,48 @@ fn specs(workspace: &Path, runner: Runner) -> Option<Vec<(String, String)>> {
 }
 
 /// Why the browser never got to run a spec, from a failed run's output. That
-/// says something about this computer, not about the edit.
+/// says something about this computer, not about the edit. Only a line that
+/// opens with the message counts: a failed assertion can quote the same words.
 pub(crate) fn could_not_start(output: &str) -> Option<&'static str> {
-    const SIGNS: [(&str, &str); 7] = [
-        (
-            "Executable doesn't exist",
-            "Playwright's browser is not installed",
-        ),
-        (
-            "Host system is missing dependencies",
-            "Playwright's browser is missing system libraries",
-        ),
-        (
-            "Cypress binary is missing",
-            "Cypress's browser is not installed",
-        ),
-        (
-            "No version of Cypress is installed",
-            "Cypress's browser is not installed",
-        ),
-        (
-            "Cypress failed to start",
-            "Cypress can't start on this computer",
-        ),
-        (
-            "Cypress failed to verify that your server is running",
-            "the app's server is not running",
-        ),
-        // A server the config itself starts fails with its own message.
-        ("ERR_CONNECTION_REFUSED", "the app's server is not running"),
-    ];
-    SIGNS
-        .iter()
-        .find(|(sign, _)| output.contains(sign))
-        .map(|(_, why)| *why)
+    let mut why = None;
+    let mut some_passed = false;
+    for line in output.lines() {
+        let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '║');
+        let error = line.strip_prefix("Error: ");
+        let text = error.unwrap_or(line);
+        let found = if text.starts_with("browserType.launch")
+            && text.contains("Executable doesn't exist")
+        {
+            Some("Playwright's browser is not installed")
+        } else if text.starts_with("Host system is missing dependencies") {
+            Some("Playwright's browser is missing system libraries")
+        } else if text.starts_with("Cypress binary is missing")
+            || text.starts_with("No version of Cypress is installed")
+            || (text.starts_with("The cypress npm package") && text.contains("binary is missing"))
+        {
+            Some("Cypress's browser is not installed")
+        } else if text.starts_with("Cypress failed to start") {
+            Some("Cypress can't start on this computer")
+        } else if text.starts_with("Cypress failed to verify that your server is running")
+            // A server the config itself starts fails with its own message.
+            || (text.starts_with("page.goto: ")
+                && (text.contains("CONNECTION_REFUSED") || text.contains("Could not connect")))
+        {
+            Some("the app's server is not running")
+        } else {
+            None
+        };
+        // Another error is a spec that ran and failed.
+        if found.is_none() && error.is_some() && !text.starts_with("browserType.launch") {
+            return None;
+        }
+        some_passed |= line
+            .split_once(" passed")
+            .is_some_and(|(n, _)| n.parse::<u32>().is_ok());
+        why = why.or(found);
+    }
+    // A spec that passed had its browser and its server.
+    why.filter(|_| !some_passed)
 }
 
 #[cfg(test)]
@@ -261,8 +269,33 @@ mod tests {
             could_not_start("Error: browserType.launch: Executable doesn't exist at /x/chrome"),
             Some("Playwright's browser is not installed")
         );
+        let refused = "  1) home.spec.ts:2:1 › opens\n\n    \
+             Error: page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:5173/\n\n  1 failed\n";
+        assert_eq!(
+            could_not_start(refused),
+            Some("the app's server is not running")
+        );
+        assert_eq!(
+            could_not_start(
+                "    Error: browserType.launch: \n    ╔═══╗\n    \
+                 ║ Host system is missing dependencies to run browsers. ║"
+            ),
+            Some("Playwright's browser is missing system libraries")
+        );
+        // The server was there for the first spec.
+        assert_eq!(
+            could_not_start(&format!("{refused}  1 passed (2.1s)")),
+            None
+        );
         assert_eq!(
             could_not_start("Error: expect(locator).toBeVisible()"),
+            None
+        );
+        assert_eq!(
+            could_not_start(
+                "    Error: expect(locator).toHaveText(expected) failed\n\n    \
+                 Expected: \"net::ERR_CONNECTION_REFUSED\"\n    Received: \"ok\""
+            ),
             None
         );
     }
