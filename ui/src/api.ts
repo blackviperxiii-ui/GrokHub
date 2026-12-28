@@ -3456,6 +3456,8 @@ export interface LocalEngineInfo {
   sizeLabel: string;
   hint: string;
   button: string;
+  needsUpdate?: boolean;
+  outdated?: boolean;
   progress: LocalEngineProgress | null;
   error: string | null;
 }

@@ -269,12 +269,12 @@ pub fn system_lib_found(name: &str) -> bool {
 
 /// Libraries the installed build in `{config}/bin` needs that `has_lib`
 /// doesn't find, so its GPU backend can't load. Empty for the standard
-/// build, an unmarked install, or no install.
+/// build or no install.
 fn missing_libs_for(config_dir: &Path, key: &str, has_lib: &dyn Fn(&str) -> bool) -> Vec<String> {
     if !server_path(config_dir).is_file() {
         return Vec::new();
     }
-    let Some((m, _)) = installed_variant(config_dir).and_then(|v| variant_for_key(key, &v)) else {
+    let Some((m, _)) = own_engine_variant(config_dir).and_then(|v| variant_for_key(key, &v)) else {
         return Vec::new();
     };
     m.needs.into_iter().filter(|n| !has_lib(n)).collect()
@@ -441,20 +441,126 @@ pub fn installed_build(config_dir: &Path) -> Option<u32> {
         .or_else(|| manifest_for_host().and_then(|m| engine_build(&m.version)))
 }
 
-/// True when `{config}/bin` has the app's own `llama-server` marked below
-/// `pinned` (a `bNNNNN` tag). Unmarked installs and PATH/env engines are
-/// left alone. Used to background-upgrade without blocking chat.
-pub fn own_engine_below_pin(config_dir: &Path, pinned: &str) -> bool {
-    if !server_path(config_dir).is_file() {
-        return false;
+fn read_mark(config_dir: &Path) -> Option<EngineMark> {
+    let text = fs::read_to_string(bin_dir(config_dir).join(ENGINE_MARK)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The build of the app's own engine, from `engine.json` or, for an unmarked
+/// binary, from running it with `--version`.
+pub fn own_engine_build(config_dir: &Path) -> Option<u32> {
+    let binary = server_path(config_dir);
+    if !binary.is_file() {
+        return None;
     }
-    let Some(have) = installed_version(config_dir).and_then(|v| engine_build(&v)) else {
-        return false;
+    if let Some(build) = installed_version(config_dir).and_then(|v| engine_build(&v)) {
+        return Some(build);
+    }
+    type Probe = (Seen, u64, u64);
+    static PROBED: std::sync::Mutex<Vec<(Probe, Option<u32>)>> = std::sync::Mutex::new(Vec::new());
+    let md = fs::metadata(&binary).ok()?;
+    #[cfg(unix)]
+    let (ino, changed) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            md.ino(),
+            (md.ctime() as u64)
+                .wrapping_mul(1_000_000_000)
+                .wrapping_add(md.ctime_nsec() as u64),
+        )
     };
+    #[cfg(not(unix))]
+    let (ino, changed) = (0, 0);
+    let key: Probe = ((binary.clone(), md.len(), md.modified().ok()), ino, changed);
+    let mut probed = PROBED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, build)) = probed.iter().find(|(k, _)| *k == key) {
+        return *build;
+    }
+    let build = engine_build_for(&binary);
+    probed.retain(|(k, _)| k.0 .0 != binary);
+    probed.push((key, build));
+    build
+}
+
+/// True when `{config}/bin` has the app's own `llama-server` below `pinned`
+/// (a `bNNNNN` tag). PATH/env engines are left alone. Used to
+/// background-upgrade without blocking chat.
+pub fn own_engine_below_pin(config_dir: &Path, pinned: &str) -> bool {
     let Some(want) = engine_build(pinned) else {
         return false;
     };
-    have < want
+    own_engine_build(config_dir).is_some_and(|have| have < want)
+}
+
+fn backend_name(variant: Option<&str>) -> Option<&str> {
+    match variant {
+        None | Some("") | Some("vulkan") | Some("metal") => None,
+        other => other,
+    }
+}
+
+/// The backend recorded for the app's own engine. Unmarked installs are
+/// identified by the backend libraries beside the binary.
+fn own_engine_variant(config_dir: &Path) -> Option<String> {
+    if let Some(mark) = read_mark(config_dir) {
+        return mark.variant;
+    }
+    let bin = bin_dir(config_dir);
+    for (backend, names) in [
+        ("rocm", ["ggml-hip", "ggml-rocm"]),
+        ("cuda", ["ggml-cuda", "ggml-cuda"]),
+    ] {
+        let found = fs::read_dir(&bin)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let path = entry.path();
+                is_runtime_lib(&path)
+                    && entry.file_name().to_str().is_some_and(|n| {
+                        let n = n.strip_prefix("lib").unwrap_or(n);
+                        names.iter().any(|name| n.starts_with(name))
+                    })
+            });
+        if found {
+            return Some(backend.to_string());
+        }
+    }
+    None
+}
+
+/// True when the app's own engine was built for a different backend than
+/// the one selected for this host.
+pub fn own_engine_variant_mismatch(config_dir: &Path, manifest: &Manifest) -> bool {
+    server_path(config_dir).is_file()
+        && backend_name(own_engine_variant(config_dir).as_deref())
+            != backend_name(manifest.variant.as_deref())
+}
+
+/// The replacement for the installed engine. A ROCm install whose host
+/// libraries are missing falls back to the standard Vulkan build.
+pub fn replacement_manifest(
+    config_dir: &Path,
+    selected: (Manifest, Option<&'static str>),
+) -> (Manifest, Option<&'static str>) {
+    replacement_manifest_with(config_dir, selected, &system_lib_found)
+}
+
+fn replacement_manifest_with(
+    config_dir: &Path,
+    selected: (Manifest, Option<&'static str>),
+    has_lib: &dyn Fn(&str) -> bool,
+) -> (Manifest, Option<&'static str>) {
+    let key = &selected.0.platform_key;
+    if server_path(config_dir).is_file()
+        && own_engine_variant(config_dir).as_deref() == Some("rocm")
+        && variant_for_key(key, "rocm").is_some_and(|(m, _)| m.needs.iter().any(|n| !has_lib(n)))
+    {
+        if let Some(vulkan) = manifest_for_key(key) {
+            return (vulkan, None);
+        }
+    }
+    selected
 }
 
 /// `llama-server` is available from env, `{config}/bin`, or `PATH`.
@@ -673,72 +779,186 @@ pub fn download_engine(
             let _ = fs::remove_file(p);
         }
     };
-    let staging = bin.join(format!(".engine-extract-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&staging);
-    let fail = |e: String, staging: &Path, parts: &[PathBuf]| {
-        remove_parts(parts);
-        let _ = fs::remove_dir_all(staging);
-        Outcome::Failed(e)
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // A linked bin folder keeps its staging folder on the same filesystem.
+    let staging_parent = if fs::symlink_metadata(&bin).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::canonicalize(&bin)
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| config_dir.to_path_buf())
+    } else {
+        config_dir.to_path_buf()
     };
-    let mut trees = Vec::new();
-    for (i, (asset, part)) in manifest.assets().zip(&parts).enumerate() {
-        let Some(fmt) = asset.archive_format() else {
-            return fail("unknown engine archive format".into(), &staging, &parts);
+    let staging = loop {
+        let candidate = staging_parent.join(format!(
+            ".engine-extract-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                remove_parts(&parts);
+                return Outcome::Failed(format!("Couldn't create {}: {e}", candidate.display()));
+            }
+        }
+    };
+    let mut keep_backup = false;
+    let result = (|| {
+        let mut trees = Vec::new();
+        for (i, (asset, part)) in manifest.assets().zip(&parts).enumerate() {
+            let fmt = asset
+                .archive_format()
+                .ok_or_else(|| "unknown engine archive format".to_string())?;
+            let tree = staging.join(i.to_string());
+            extract_archive(part, fmt, &tree)?;
+            trees.push(tree);
+        }
+        let server_src = find_server_in_tree(&trees[0], server_binary_name())
+            .ok_or_else(|| "The engine archive did not contain llama-server.".to_string())?;
+        let ready = staging.join("ready");
+        let dest_new = ready.join(server_binary_name());
+        install_server_and_libs(&server_src, &dest_new)?;
+        for tree in &trees[1..] {
+            install_libs_from_tree(tree, &ready)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dest_new, fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("Couldn't set permissions on {}: {e}", dest_new.display()))?;
+        }
+        let mark = EngineMark {
+            version: manifest.version.clone(),
+            variant: manifest.variant.clone(),
         };
-        let tree = staging.join(i.to_string());
-        if let Err(e) = extract_archive(part, fmt, &tree) {
-            return fail(e, &staging, &parts);
-        }
-        trees.push(tree);
-    }
-    let Some(server_src) = find_server_in_tree(&trees[0], server_binary_name()) else {
-        return fail(
-            "The engine archive did not contain llama-server.".into(),
-            &staging,
-            &parts,
-        );
-    };
-    let dest = server_path(config_dir);
-    let dest_new = bin.join(format!("{}.new", server_binary_name()));
-    clear_runtime_libs(&bin);
-    let installed = install_server_and_libs(&server_src, &dest_new).and_then(|()| {
-        trees[1..]
-            .iter()
-            .try_for_each(|tree| install_libs_from_tree(tree, &bin))
-    });
-    if let Err(e) = installed {
-        let _ = fs::remove_file(&dest_new);
-        return fail(e, &staging, &parts);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(mut perms) = fs::metadata(&dest_new).map(|m| m.permissions()) {
-            perms.set_mode(0o755);
-            let _ = fs::set_permissions(&dest_new, perms);
-        }
-    }
-    if let Err(e) = fs::rename(&dest_new, &dest) {
-        let _ = fs::remove_file(&dest_new);
-        return fail(
-            format!("Couldn't install {}: {e}", dest.display()),
-            &staging,
-            &parts,
-        );
-    }
-    let mark = EngineMark {
-        version: manifest.version.clone(),
-        variant: manifest.variant.clone(),
-    };
-    if let Ok(text) = serde_json::to_string(&mark) {
-        let _ = fs::write(bin.join(ENGINE_MARK), text);
-    }
+        let mark_path = ready.join(ENGINE_MARK);
+        let text = serde_json::to_string(&mark)
+            .map_err(|e| format!("Couldn't write {ENGINE_MARK}: {e}"))?;
+        fs::write(&mark_path, text)
+            .map_err(|e| format!("Couldn't write {}: {e}", bin.join(ENGINE_MARK).display()))?;
+        static SWAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _swap = SWAP.lock().unwrap_or_else(|e| e.into_inner());
+        swap_engine(&bin, &ready, &staging.join("backup"), &mut |from, to| {
+            fs::rename(from, to)
+        })
+        .map_err(|e| {
+            keep_backup = e.keep_backup;
+            e.message
+        })
+    })();
     remove_parts(&parts);
-    let _ = fs::remove_dir_all(&staging);
-    Outcome::Done {
-        bytes: total,
-        server: dest,
+    if !keep_backup {
+        let _ = fs::remove_dir_all(&staging);
     }
+    match result {
+        Ok(()) => Outcome::Done {
+            bytes: total,
+            server: server_path(config_dir),
+        },
+        Err(e) => Outcome::Failed(e),
+    }
+}
+
+struct SwapError {
+    message: String,
+    keep_backup: bool,
+}
+
+enum Moved {
+    Saved(std::ffi::OsString),
+    Installed(std::ffi::OsString),
+}
+
+/// Replace only the engine's files: `{config}/bin` also holds other tools.
+fn swap_engine(
+    bin: &Path,
+    ready: &Path,
+    backup: &Path,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), SwapError> {
+    let unchanged = |message: String| SwapError {
+        message,
+        keep_backup: false,
+    };
+    let names = |dir: &Path| -> Result<Vec<std::ffi::OsString>, SwapError> {
+        let entries = fs::read_dir(dir)
+            .and_then(|it| {
+                it.map(|e| e.map(|e| e.file_name()))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|e| unchanged(format!("Couldn't read {}: {e}", dir.display())))?;
+        Ok(entries)
+    };
+    let mut incoming = names(ready)?;
+    // The marker goes in last, after the binary and its libraries.
+    incoming.sort_by_key(|n| {
+        if n == ENGINE_MARK {
+            2
+        } else if n == server_binary_name() {
+            1
+        } else {
+            0
+        }
+    });
+    let mut outgoing = Vec::new();
+    for name in names(bin)? {
+        let path = bin.join(&name);
+        let engine_file = name == server_binary_name() || name == ENGINE_MARK;
+        let old_lib = path.is_file() && is_runtime_lib(&path);
+        if engine_file || old_lib || incoming.contains(&name) {
+            let md = fs::symlink_metadata(&path)
+                .map_err(|e| unchanged(format!("Couldn't read {}: {e}", path.display())))?;
+            if md.is_dir() {
+                return Err(unchanged(format!(
+                    "Couldn't write {}: it is a folder.",
+                    path.display()
+                )));
+            }
+            outgoing.push(name);
+        }
+    }
+    fs::create_dir(backup)
+        .map_err(|e| unchanged(format!("Couldn't create {}: {e}", backup.display())))?;
+
+    let mut moved = Vec::new();
+    let mut apply = || -> Result<(), String> {
+        for name in &outgoing {
+            let from = bin.join(name);
+            rename(&from, &backup.join(name))
+                .map_err(|e| format!("Couldn't move {}: {e}", from.display()))?;
+            moved.push(Moved::Saved(name.clone()));
+        }
+        for name in &incoming {
+            let to = bin.join(name);
+            rename(&ready.join(name), &to)
+                .map_err(|e| format!("Couldn't install {}: {e}", to.display()))?;
+            moved.push(Moved::Installed(name.clone()));
+        }
+        Ok(())
+    };
+    let Err(mut message) = apply() else {
+        return Ok(());
+    };
+    let mut keep_backup = false;
+    for change in moved.iter().rev() {
+        let restored = match change {
+            Moved::Installed(name) => fs::remove_file(bin.join(name)),
+            Moved::Saved(name) => fs::rename(backup.join(name), bin.join(name)),
+        };
+        if let Err(e) = restored {
+            keep_backup = true;
+            message.push_str(&format!("; couldn't restore the previous engine: {e}"));
+        }
+    }
+    if keep_backup {
+        message.push_str(&format!("; previous files are in {}", backup.display()));
+    }
+    Err(SwapError {
+        message,
+        keep_backup,
+    })
 }
 
 /// Download one archive into its `.part` file and check its SHA-256. A part
@@ -823,16 +1043,6 @@ fn stream_asset(
         )));
     }
     Ok(done)
-}
-
-/// Remove the engine libraries in `bin` before a new build goes in.
-fn clear_runtime_libs(bin: &Path) {
-    for entry in fs::read_dir(bin).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_file() && is_runtime_lib(&path) {
-            let _ = fs::remove_file(&path);
-        }
-    }
 }
 
 /// Copy every runtime library anywhere under `tree` into `bin` (a runtime
@@ -1224,7 +1434,7 @@ mod tests {
         fs::write(server_path(&dir), b"x").unwrap();
         assert!(
             !own_engine_below_pin(&dir, "b13368"),
-            "no mark → leave alone"
+            "an unmarked binary that reports no version is left alone"
         );
         let mark = |v: &str| {
             fs::write(
@@ -2040,5 +2250,200 @@ mod tests {
         }
         assert_eq!(found, (true, false));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn seed_old_engine(cfg: &Path) {
+        fs::create_dir_all(bin_dir(cfg)).unwrap();
+        fs::write(server_path(cfg), b"old-server").unwrap();
+        fs::write(bin_dir(cfg).join(lib("ggml-vulkan")), b"old-vulkan").unwrap();
+        fs::write(
+            bin_dir(cfg).join(ENGINE_MARK),
+            br#"{"version":"b12977","variant":null}"#,
+        )
+        .unwrap();
+    }
+
+    fn assert_old_engine(cfg: &Path) {
+        assert_eq!(fs::read(server_path(cfg)).unwrap(), b"old-server");
+        assert_eq!(
+            fs::read(bin_dir(cfg).join(lib("ggml-vulkan"))).unwrap(),
+            b"old-vulkan"
+        );
+        assert_eq!(
+            fs::read(bin_dir(cfg).join(ENGINE_MARK)).unwrap(),
+            br#"{"version":"b12977","variant":null}"#
+        );
+        assert!(!bin_dir(cfg).join(lib("ggml-cuda")).exists());
+        assert!(!bin_dir(cfg).join(lib("cudart")).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marked_and_unmarked_old_engines_upgrade_to_the_pin() {
+        for marked in [true, false] {
+            let dir = tmp(if marked {
+                "upgrade-marked"
+            } else {
+                "upgrade-unmarked"
+            });
+            let cfg = dir.join("cfg");
+            fake_engine(&bin_dir(&cfg), "version: 12977 (abc)");
+            if marked {
+                fs::write(bin_dir(&cfg).join(ENGINE_MARK), r#"{"version":"b12977"}"#).unwrap();
+            }
+            assert!(own_engine_below_pin(&cfg, "b13695"));
+            let body = tgz(&[(server_binary_name(), b"new-server")]);
+            let mut m = test_manifest(&body, ArchiveFormat::TarGz);
+            m.version = "b13695".into();
+            let out = download_engine(
+                &cfg,
+                &m,
+                &FakeServer::new(&body),
+                &Control::default(),
+                &mut |_| {},
+            );
+            assert!(matches!(out, Outcome::Done { .. }), "{out:?}");
+            assert_eq!(fs::read(server_path(&cfg)).unwrap(), b"new-server");
+            assert_eq!(marked_build(&cfg), Some(13695));
+            assert!(!own_engine_below_pin(&cfg, "b13695"));
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        let dir = tmp("unmarked-current");
+        fake_engine(&bin_dir(&dir), "version: 13695 (abc)");
+        assert!(!own_engine_below_pin(&dir, "b13695"));
+        fake_engine(&bin_dir(&dir), "version: 13700 (abc)");
+        assert!(!own_engine_below_pin(&dir, "b13695"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mismatched_vulkan_and_rocm_engines_are_replaced() {
+        use crate::local_profile::GpuVendor::Amd;
+        let dir = tmp("variant-switch");
+        let cfg = dir.join("cfg");
+        let amd = crate::local_profile::Gpu {
+            name: "AMD Radeon RX 9070 XT".into(),
+            ..gpu(Amd, "32.0.21001.9024")
+        };
+        let rocm =
+            selected_manifest_for("windows-x86_64", std::slice::from_ref(&amd), &hip_sdk).unwrap();
+        let vulkan =
+            selected_manifest_for("windows-x86_64", std::slice::from_ref(&amd), &driver_only)
+                .unwrap();
+        assert!(!own_engine_variant_mismatch(&cfg, &rocm.0));
+
+        let install = |selected: &Manifest, backend: &str| {
+            let body = tgz(&[
+                (server_binary_name(), backend.as_bytes()),
+                (&lib(&format!("ggml-{backend}")), backend.as_bytes()),
+            ]);
+            let mut m = test_manifest(&body, ArchiveFormat::TarGz);
+            m.version = selected.version.clone();
+            m.platform_key = selected.platform_key.clone();
+            m.variant = selected.variant.clone();
+            let out = download_engine(
+                &cfg,
+                &m,
+                &FakeServer::new(&body),
+                &Control::default(),
+                &mut |_| {},
+            );
+            assert!(matches!(out, Outcome::Done { .. }), "{out:?}");
+        };
+
+        install(&vulkan.0, "vulkan");
+        assert!(own_engine_variant_mismatch(&cfg, &rocm.0));
+        install(&rocm.0, "hip");
+        assert_eq!(installed_variant(&cfg).as_deref(), Some("rocm"));
+        assert!(!own_engine_variant_mismatch(&cfg, &rocm.0));
+        assert!(!bin_dir(&cfg).join(lib("ggml-vulkan")).exists());
+
+        assert!(own_engine_variant_mismatch(&cfg, &vulkan.0));
+        let (fallback, note) = replacement_manifest_with(&cfg, rocm.clone(), &driver_only);
+        assert_eq!(fallback, vulkan.0);
+        assert_eq!(note, None);
+        assert_eq!(
+            replacement_manifest_with(&cfg, rocm.clone(), &hip_sdk),
+            rocm
+        );
+        install(&fallback, "vulkan");
+        assert_eq!(installed_variant(&cfg), None);
+        assert_eq!(fs::read(server_path(&cfg)).unwrap(), b"vulkan");
+        assert!(!bin_dir(&cfg).join(lib("ggml-hip")).exists());
+        assert!(!own_engine_variant_mismatch(&cfg, &vulkan.0));
+
+        fs::remove_file(bin_dir(&cfg).join(ENGINE_MARK)).unwrap();
+        fs::write(bin_dir(&cfg).join(lib("ggml-hip")), b"legacy").unwrap();
+        assert!(own_engine_variant_mismatch(&cfg, &vulkan.0));
+        assert!(!own_engine_variant_mismatch(&cfg, &rocm.0));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_swaps_restore_the_previous_engine_and_libraries() {
+        // Fail once while saving old files and once while installing new ones.
+        for fail_on_install in [false, true] {
+            let dir = tmp(if fail_on_install {
+                "swap-in"
+            } else {
+                "swap-out"
+            });
+            let cfg = dir.join("cfg");
+            seed_old_engine(&cfg);
+            let bin = bin_dir(&cfg);
+            let ready = dir.join("ready");
+            let backup = dir.join("backup");
+            fs::create_dir_all(&ready).unwrap();
+            fs::write(ready.join(server_binary_name()), b"new-server").unwrap();
+            fs::write(ready.join(lib("ggml-cuda")), b"new-cuda").unwrap();
+            fs::write(ready.join(ENGINE_MARK), b"new-mark").unwrap();
+            let mut failed = false;
+            let result = swap_engine(&bin, &ready, &backup, &mut |from, to| {
+                let trigger = if fail_on_install {
+                    from == ready.join(server_binary_name())
+                } else {
+                    from == bin.join(server_binary_name())
+                };
+                if trigger && !failed {
+                    failed = true;
+                    return Err(std::io::Error::other("injected rename failure"));
+                }
+                fs::rename(from, to)
+            });
+            assert!(failed);
+            let err = result.err().expect("swap must fail");
+            assert!(err.message.contains("injected rename failure"));
+            assert!(!err.keep_backup);
+            assert_old_engine(&cfg);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn an_unwritable_engine_marker_fails_the_download_and_keeps_the_old_engine() {
+        let dir = tmp("bad-marker");
+        let cfg = dir.join("cfg");
+        seed_old_engine(&cfg);
+        let marker = bin_dir(&cfg).join(ENGINE_MARK);
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        let (m, srv) = cuda_like();
+        let out = download_engine(&cfg, &m, &srv, &Control::default(), &mut |_| {});
+        assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
+        assert_eq!(fs::read(server_path(&cfg)).unwrap(), b"old-server");
+        assert_eq!(
+            fs::read(bin_dir(&cfg).join(lib("ggml-vulkan"))).unwrap(),
+            b"old-vulkan"
+        );
+        assert!(marker.is_dir());
+        assert!(!bin_dir(&cfg).join(lib("ggml-cuda")).exists());
+        let leftovers: Vec<_> = fs::read_dir(&cfg)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("bin")]);
+        let _ = fs::remove_dir_all(dir);
     }
 }
