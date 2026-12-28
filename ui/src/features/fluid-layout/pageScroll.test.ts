@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import stylesCss from "./styles.css?raw";
-import printLabCss from "./features/print-lab/PrintLab.css?raw";
+import stylesCss from "../../styles.css?raw";
+import printLabCss from "../print-lab/PrintLab.css?raw";
 
 let sheet: HTMLStyleElement;
 

@@ -1,0 +1,1 @@
+- Agent: a file read during a desktop task keeps its last lines again. Since the output limits changed, a long file was cut to its first 4,000 characters before its start and end were picked out.

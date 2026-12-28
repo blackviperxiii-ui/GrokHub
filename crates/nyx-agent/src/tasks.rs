@@ -2163,6 +2163,8 @@ mod tests {
         // The whole read is saved in the config folder, pinned here.
         let cfg = scratch("chatty-cfg");
         let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        // As a chat with a large window reads it.
+        let _budget = crate::tools::output_budget::bind(131_072);
         let hub = TaskHub::new("chatty");
         remember(&hub);
         let id = hub

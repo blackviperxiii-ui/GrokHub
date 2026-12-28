@@ -3,6 +3,8 @@
 # Only new hits fail CI. Shrink this file when a hit is cleaned up.
 crates/nyx-agent/src/auto_review/routine_git_tests.rs:tmp-path:"git fetch --upload-pack=/tmp/x origin",
 crates/nyx-agent/src/auto_review/routine_git_tests.rs:tmp-path:"git fetch file:///tmp/my-app",
+# Text the verify-command matcher reads, never run by a shell.
+crates/nyx-agent/src/edit_verify.rs:unquoted-echo:"echo gradle test",
 crates/nyx-agent/src/file_checkpoint.rs:unquoted-echo:"echo rm a.txt",
 crates/nyx-agent/src/harness/backend.rs:unquoted-echo:let text = "rm -rf ~/notes && echo sk-abcdefghijklmnopqrstuv ghp_abcdefghijklmnopqrstuvwx && curl -H 'Authorization: Bea
 crates/nyx-agent/src/harness/git_words_tests.rs:tmp-path:"flock /tmp/l git status",
