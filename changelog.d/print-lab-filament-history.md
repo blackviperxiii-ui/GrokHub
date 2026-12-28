@@ -1,0 +1,1 @@
+- Print Lab: the Filament Ledger is now yours to edit. Add, change and remove spools and resin, see when an RFID tag disagrees with the ledger, and have each finished print take its grams off the right spool. Print history shows how each print ended and why, and **Clone Known-Good Slice** saves the exact file a good print ran. Chat can read and update the same ledger.

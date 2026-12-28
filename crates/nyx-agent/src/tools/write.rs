@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::path::Path;
 
 use serde_json::{json, Value};
 
 use super::lock::with_file_lock;
-use super::read_file::{check_edit_size, check_edit_target};
+use super::read_file::{check_edit_size, check_edit_target, read_regular_file};
 use super::{reach, str_field, ToolOutput};
 
 pub fn schema() -> Value {
@@ -57,17 +58,29 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         if super::seen::changed_on_disk(session, &path) {
             return Err(WriteFail::Stale(super::seen::refusal(&raw)));
         }
+        let existing = match read_regular_file(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(WriteFail::Other(format!("could not read file: {err}"))),
+        };
+        let (content, kept_crlf) = preserve_format(&existing, &stored);
+        check_edit_size(content.len() as u64).map_err(WriteFail::Other)?;
         crate::checkpoint::before_write(&path).map_err(WriteFail::Other)?;
-        let bytes = write_at(&config_dir, &path, &stored).map_err(WriteFail::Other)?;
+        let bytes = write_at(&config_dir, &path, &content).map_err(WriteFail::Other)?;
         crate::code_graph::mark_dirty(workspace, std::slice::from_ref(&path));
-        super::seen::note(session, &path, stored.as_bytes());
-        Ok(bytes)
+        super::seen::note(session, &path, content.as_bytes());
+        Ok((bytes, kept_crlf))
     });
     match written {
-        Ok(bytes) => {
+        Ok((bytes, kept_crlf)) => {
             crate::memory::after_model_write(workspace, &path);
             super::taint::after_write(workspace, &path, true);
-            ToolOutput::ok(format!("wrote {bytes} bytes to {raw}{note}"))
+            let endings = if kept_crlf {
+                " (kept CRLF line endings)"
+            } else {
+                ""
+            };
+            ToolOutput::ok(format!("wrote {bytes} bytes to {raw}{note}{endings}"))
         }
         Err(WriteFail::Stale(err)) => ToolOutput::err_kind(
             err,
@@ -76,6 +89,42 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         ),
         Err(WriteFail::Other(err)) => ToolOutput::err(err),
     }
+}
+
+/// Number of CRLF and bare LF line endings.
+pub(super) fn line_ending_counts(bytes: &[u8]) -> (usize, usize) {
+    let mut crlf = 0;
+    let mut lf = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' {
+            if i > 0 && bytes[i - 1] == b'\r' {
+                crlf += 1;
+            } else {
+                lf += 1;
+            }
+        }
+    }
+    (crlf, lf)
+}
+
+/// Keep the existing file's UTF-8 BOM and its CRLF convention when most of
+/// its lines use CRLF.
+fn preserve_format<'a>(existing: &[u8], content: &'a str) -> (Cow<'a, str>, bool) {
+    let has_bom = existing.starts_with("\u{feff}".as_bytes());
+    let (crlf, lf) = line_ending_counts(existing);
+    let kept_crlf = crlf > lf;
+    if !has_bom && !kept_crlf {
+        return (Cow::Borrowed(content), false);
+    }
+    let mut out = if kept_crlf {
+        content.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        content.to_string()
+    };
+    if has_bom && !out.starts_with('\u{feff}') {
+        out.insert(0, '\u{feff}');
+    }
+    (Cow::Owned(out), kept_crlf)
 }
 
 enum WriteFail {
@@ -367,5 +416,57 @@ mod tests {
             assert_ne!(std::fs::metadata(&file).unwrap().ino(), before, "{tool}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoding_write_keeps_crlf_majority_and_bom() {
+        let dir = scratch("encoding-write");
+        let cfg = scratch("encoding-write-cfg");
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let mut context = ctx(&dir);
+        context.session = Some("encoding-write");
+        let write = |name: &str, content: &str| {
+            crate::tools::dispatch(
+                &context,
+                "write",
+                &serde_json::json!({"path": name, "content": content}).to_string(),
+            )
+        };
+        let path = dir.join("win.txt");
+        std::fs::write(&path, "\u{feff}a\r\nb\r\nc\n").unwrap();
+
+        let out = write("win.txt", "one\ntwo\r\nthree");
+        assert!(!out.failed, "{}", out.text);
+        let expected = "\u{feff}one\r\ntwo\r\nthree";
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert!(out.text.contains("CRLF"), "{}", out.text);
+        assert!(
+            out.text
+                .contains(&format!("wrote {} bytes", expected.len())),
+            "{}",
+            out.text
+        );
+
+        let again = write("win.txt", "\u{feff}next\n");
+        assert!(!again.failed, "{}", again.text);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "\u{feff}next\r\n");
+
+        std::fs::write(dir.join("unix.txt"), "a\nb\nc\r\n").unwrap();
+        let unix = write("unix.txt", "x\ny\n");
+        assert!(!unix.failed, "{}", unix.text);
+        assert!(!unix.text.contains("CRLF"), "{}", unix.text);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("unix.txt")).unwrap(),
+            "x\ny\n"
+        );
+
+        let fresh = write("new.txt", "x\ny\n");
+        assert!(!fresh.failed, "{}", fresh.text);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("new.txt")).unwrap(),
+            "x\ny\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }

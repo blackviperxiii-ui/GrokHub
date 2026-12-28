@@ -108,7 +108,7 @@ fn desktop_schema(i: usize) -> Value {
 
 /// Read-only tools, sent first. All eager except `scheduler_list`.
 pub fn read_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 35] = [
+    static DEFS: [ToolDef; 37] = [
         ToolDef {
             name: "read_file",
             blurb: "Read a workspace file",
@@ -313,6 +313,20 @@ pub fn read_defs() -> &'static [ToolDef] {
             visible: print3d_on,
         },
         ToolDef {
+            name: print3d::ledger::READ,
+            blurb: "Read the filament and resin ledger",
+            defer: true,
+            schema: print3d::ledger::read_schema,
+            visible: always,
+        },
+        ToolDef {
+            name: print3d::ledger::HISTORY,
+            blurb: "Read a 3D printer's past prints and why they failed",
+            defer: true,
+            schema: print3d::ledger::history_schema,
+            visible: print3d_on,
+        },
+        ToolDef {
             name: print3d::prepare::MODELS,
             blurb: "List Print Lab models and split parts",
             defer: true,
@@ -361,7 +375,7 @@ pub fn read_defs() -> &'static [ToolDef] {
 /// Mutating and gated tools. Edit and shell stay eager (the general coding set);
 /// scheduler, media, desktop, connection and the rest are deferred.
 pub fn action_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 50] = [
+    static DEFS: [ToolDef; 51] = [
         ToolDef {
             name: "send_subagent_message",
             blurb: "Send a message to a spawned subagent",
@@ -643,6 +657,13 @@ pub fn action_defs() -> &'static [ToolDef] {
             defer: true,
             schema: blender::install_bridge_schema,
             visible: blender_here,
+        },
+        ToolDef {
+            name: print3d::ledger::WRITE,
+            blurb: "Change the filament ledger, or clone a finished print's slice",
+            defer: true,
+            schema: print3d::ledger::write_schema,
+            visible: not_readonly,
         },
         ToolDef {
             name: print3d::prepare::REPAIR,
