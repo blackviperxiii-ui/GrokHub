@@ -134,6 +134,17 @@ describe("SlicerTab", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("3 background tasks are already running.");
   });
 
+  it("drops a failed progress read once the next one works", async () => {
+    vi.mocked(sliceApi.sliceStatus)
+      .mockResolvedValueOnce(RUNNING)
+      .mockRejectedValueOnce("busy")
+      .mockResolvedValue(DONE);
+    render(<SlicerTab />);
+    expect(await screen.findByText("Couldn't read the slicing progress: busy")).toBeVisible();
+    expect(await screen.findByText(/Saved part-sliced\.gcode\.3mf/)).toBeVisible();
+    expect(screen.queryByText(/Couldn't read the slicing progress/)).not.toBeInTheDocument();
+  });
+
   it("shows print time, grams per filament and calibration, and stays on the source model", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });

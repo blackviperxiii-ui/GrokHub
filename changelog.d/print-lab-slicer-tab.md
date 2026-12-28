@@ -1,1 +1,1 @@
-- Print Lab now slices saved models in the Slicer tab: pick any bundled Creality printer, nozzle and presets, watch progress, stop at any time, then see print time and grams per filament. A measured pressure advance is kept, so that print skips calibration.
+- Print Lab now slices saved models in the Slicer tab: pick any bundled Creality printer, nozzle and presets, watch progress, stop at any time, then see print time and grams per filament.

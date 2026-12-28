@@ -186,6 +186,8 @@ fn a_slice_shows_progress_then_time_and_grams_per_filament() {
     asked["filaments"] = json!([
         {"name": HYPER, "pressureAdvance": null},
         {"name": "Generic PLA @K2 Plus-all", "pressureAdvance": null},
+        // Picked, but nothing in the sliced file uses it.
+        {"name": "Generic TPU @K2 Plus-all", "pressureAdvance": 0.05},
     ]);
     let begun = begin(&lab, asked).unwrap();
     assert!(matches!(begun.state, SliceState::Running { .. }));

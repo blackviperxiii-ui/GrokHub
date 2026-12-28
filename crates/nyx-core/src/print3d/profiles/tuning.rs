@@ -8,8 +8,10 @@ use serde_json::{json, Value};
 use super::{string, strings, ResolvedProfiles};
 use crate::creality::{SelfTest, MANUAL_PA_NOTE};
 
-/// What the part is for. The values are the vendor's own K2 Plus 0.20 mm
-/// High Quality speeds and Strength walls, infill and speeds.
+/// What the part is for. The numbers are the vendor's own K2 Plus 0.20 mm
+/// High Quality speeds and Strength walls, infill and speeds. Speeds are upper
+/// limits and strength a lower one, so a slow printer never speeds up and a
+/// dense process never thins out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Purpose {
@@ -24,29 +26,34 @@ pub enum Purpose {
     Articulated,
 }
 
-const DETAIL: &[(&str, &str)] = &[
-    ("outer_wall_speed", "80"),
-    ("inner_wall_speed", "150"),
-    ("top_surface_speed", "150"),
+type Limits = &'static [(&'static str, f64)];
+
+const DETAIL: Limits = &[
+    ("outer_wall_speed", 80.0),
+    ("inner_wall_speed", 150.0),
+    ("top_surface_speed", 150.0),
 ];
 
 impl Purpose {
-    fn overrides(self) -> Vec<(&'static str, &'static str)> {
+    /// The fastest speeds in mm/s.
+    fn at_most(self) -> Limits {
         match self {
-            Self::Standard => Vec::new(),
-            Self::Decorative => DETAIL.to_vec(),
-            Self::Functional => vec![
-                ("wall_loops", "6"),
-                ("sparse_infill_density", "30%"),
-                ("outer_wall_speed", "100"),
-                ("inner_wall_speed", "200"),
-                ("sparse_infill_speed", "250"),
+            Self::Standard => &[],
+            Self::Decorative | Self::Articulated => DETAIL,
+            Self::Functional => &[
+                ("outer_wall_speed", 100.0),
+                ("inner_wall_speed", 200.0),
+                ("sparse_infill_speed", 250.0),
             ],
-            Self::Articulated => {
-                let mut all = DETAIL.to_vec();
-                all.push(("sparse_infill_density", "30%"));
-                all
-            }
+        }
+    }
+
+    /// The fewest walls, and the thinnest infill in percent.
+    fn at_least(self) -> Limits {
+        match self {
+            Self::Standard | Self::Decorative => &[],
+            Self::Functional => &[("wall_loops", 6.0), ("sparse_infill_density", 30.0)],
+            Self::Articulated => &[("sparse_infill_density", 30.0)],
         }
     }
 }
@@ -89,11 +96,27 @@ impl ResolvedProfiles {
             .and_then(|h| h.parse::<f64>().ok())
             .filter(|h| h.is_finite() && *h > 0.0)
             .ok_or("This process has no layer height.")?;
+        let now = |key: &str| -> Option<f64> {
+            string(&self.process, key)?
+                .trim_end_matches('%')
+                .parse()
+                .ok()
+        };
+        let slower = tuning.purpose.at_most().iter().copied();
+        let slower = slower.filter(|(key, limit)| now(key).is_some_and(|v| v > *limit));
+        let stronger = tuning.purpose.at_least().iter().copied();
+        let stronger = stronger.filter(|(key, limit)| now(key).is_none_or(|v| v < *limit));
+        let changes: Vec<(&str, f64)> = slower.chain(stronger).collect();
         let mut set = |key: &str, value: Value| {
             self.process.insert(key.into(), value);
         };
-        for (key, value) in tuning.purpose.overrides() {
-            set(key, json!(value));
+        for (key, value) in changes {
+            let unit = if key == "sparse_infill_density" {
+                "%"
+            } else {
+                ""
+            };
+            set(key, json!(format!("{value}{unit}")));
         }
         set(
             "enable_support",
@@ -193,6 +216,36 @@ mod tests {
             assert_eq!(value(purpose, "sparse_infill_density"), infill);
             assert_eq!(value(purpose, "outer_wall_speed"), outer);
         }
+    }
+
+    #[test]
+    fn purposes_never_speed_up_a_slow_printer_or_thin_out_a_dense_process() {
+        let c = CrealityProfiles::bundled().unwrap();
+        let tuned = |machine: &str, process: &str, purpose| {
+            let mut resolved = c.resolve(machine, Some(process), &[]).unwrap();
+            let tuning = Tuning {
+                purpose,
+                ..Tuning::default()
+            };
+            resolved.tune(tuning, &[]).unwrap();
+            resolved.process
+        };
+        for purpose in [Purpose::Decorative, Purpose::Functional] {
+            let slow = tuned(
+                "Creality Ender-3 V2 0.4 nozzle",
+                "0.20mm Standard @Creality Ender3V2",
+                purpose,
+            );
+            assert_eq!(slow["outer_wall_speed"], "25", "{purpose:?}");
+            assert_eq!(slow["inner_wall_speed"], "40");
+            assert_eq!(slow["sparse_infill_speed"], "50");
+        }
+        let dense = tuned(
+            DEFAULT_MACHINE,
+            "0.08mm HueForge @Creality K2 Plus 0.4 nozzle",
+            Purpose::Articulated,
+        );
+        assert_eq!(dense["sparse_infill_density"], "100");
     }
 
     #[test]

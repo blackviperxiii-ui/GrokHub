@@ -14,6 +14,7 @@ function newer(current: SliceJob | null, next: SliceJob | null): SliceJob | null
 export function useSliceJob() {
   const [job, setJob] = useState<SliceJob | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [stopping, setStopping] = useState<number | null>(null);
   const running = job?.state === "running" ? job.id : null;
@@ -25,10 +26,12 @@ export function useSliceJob() {
       sliceStatus()
         .then(
           (next) => {
-            if (live) setJob((current) => newer(current, next));
+            if (!live) return;
+            setReadError(null);
+            setJob((current) => newer(current, next));
           },
           (err) => {
-            if (live) setError(`Couldn't read the slicing progress: ${errorText(err)}`);
+            if (live) setReadError(`Couldn't read the slicing progress: ${errorText(err)}`);
           },
         )
         .finally(() => {
@@ -65,5 +68,5 @@ export function useSliceJob() {
     }
   }
 
-  return { job, error, starting, stopping: running !== null && stopping === running, start, stop };
+  return { job, error: error ?? readError, starting, stopping: running !== null && stopping === running, start, stop };
 }

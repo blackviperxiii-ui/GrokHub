@@ -2,6 +2,7 @@
 //! library model as a background job with progress and Stop. The slice itself
 //! is the agent tool's ([`nyx_agent::slice_print_lab_models`]).
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -219,9 +220,14 @@ fn start(config: PathBuf, request: SliceStart) -> Result<SliceView, String> {
     let model = request.model.clone();
     let shared = state.clone();
     let handle = bg_runs::start_job(&format!("Slice {model}"), move |cancel| {
-        let result = slice(&config, &request, &profiles, &shared, &|| {
-            cancel.is_cancelled()
+        // A panic must end the job too, or no other model could ever slice.
+        let work = AssertUnwindSafe(|| {
+            slice(&config, &request, &profiles, &shared, &|| {
+                cancel.is_cancelled()
+            })
         });
+        let result = catch_unwind(work)
+            .unwrap_or_else(|_| Err("Slicing crashed. Nothing was saved.".into()));
         let (ended, summary) = match result {
             Ok((done, saved)) => (done, Ok(format!("Saved {saved}"))),
             Err(_) if cancel.is_cancelled() => (SliceState::Stopped, Err(String::new())),
@@ -276,6 +282,18 @@ fn slice(
         stop,
         &mut |p| report(Some(p.percent), p.message),
     )?;
+    // The print start decides from the filaments the file uses, not from every
+    // one that was picked.
+    let materials: Vec<&str> = done
+        .filaments
+        .iter()
+        .filter_map(|f| f.material.as_deref())
+        .collect();
+    let measured = done.filaments.iter().any(|f| {
+        let picked = request.filaments.get(usize::from(f.tool));
+        picked.is_some_and(|c| c.pressure_advance.is_some())
+    });
+    let calibration = SelfTest::for_job(&materials, measured) == SelfTest::On;
     let filaments = done
         .filaments
         .into_iter()
@@ -296,7 +314,7 @@ fn slice(
             prediction_s: done.prediction_s,
             total_grams: done.total_grams,
             filaments,
-            calibration: profiles.self_test() == SelfTest::On,
+            calibration,
         },
         done.saved,
     ))
