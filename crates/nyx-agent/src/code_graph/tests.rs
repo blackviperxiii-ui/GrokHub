@@ -892,23 +892,24 @@ fn successful_edits_mark_dirty_and_sync_only_those_files() {
 
 fn edge_snapshot(conn: &Connection) -> Vec<String> {
     conn.prepare(
-        "SELECT f.path, e.kind, e.dst_name, e.line, COALESCE(df.path, ''), COALESCE(d.name, '')
+        "SELECT f.path, e.kind, e.dst_name, e.line, COALESCE(df.path, ''), COALESCE(d.name, ''), e.soft
          FROM edges e
          JOIN files f ON f.id = e.src_file
          LEFT JOIN symbols d ON d.id = e.dst_symbol
          LEFT JOIN files df ON df.id = d.file_id
-         ORDER BY 1, 2, 3, 4, 5, 6",
+         ORDER BY 1, 2, 3, 4, 5, 6, 7",
     )
     .unwrap()
     .query_map([], |r| {
         Ok(format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, i64>(3)?,
             r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?
+            r.get::<_, String>(5)?,
+            r.get::<_, i64>(6)?
         ))
     })
     .unwrap()
@@ -1042,4 +1043,394 @@ fn graph_cap_keeps_focused_ui_files_and_reports_truncation() {
     let (conn, _) = super::sync::sync_focused(&ws, &cfg, &["b.rs".to_string()], 1).unwrap();
     assert_eq!(symbol_names(&conn), vec!["second"]);
     let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn extract_js_ts_arrow_export_const_and_default() {
+    let (ws, cfg, _g) = temp_pair("js-arrow-default");
+    write_file(
+        &ws,
+        "src/math.ts",
+        r#"
+const internalValue = 10;
+const localArrow = (n: number): number => n + internalValue;
+export const MAX_RETRIES = 3;
+export const computeScore = (x: number): number => {
+  return localArrow(x) * MAX_RETRIES;
+};
+export default function() {
+  return computeScore(2);
+}
+"#,
+    );
+    write_file(
+        &ws,
+        "src/default_arrow.ts",
+        "export default (v: number): number => v * 2;\n",
+    );
+    write_file(
+        &ws,
+        "src/default_obj.js",
+        "export default { timeout: 5000 };\n",
+    );
+    write_file(
+        &ws,
+        "src/default_named.ts",
+        "export default function NamedDefault(): number { return 1; }\n",
+    );
+
+    explore(&ws, &cfg, &req("computeScore")).unwrap();
+    let conn = open_db(&ws, &cfg);
+    let rows: Vec<(String, String, String, bool)> = conn
+        .prepare(
+            "SELECT f.path, s.name, s.kind, s.exported
+             FROM symbols s JOIN files f ON f.id = s.file_id
+             ORDER BY f.path, s.start_line, s.name",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+            ))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+
+    assert!(
+        !rows.iter().any(|r| r.1 == "internalValue"),
+        "non-exported plain const should not be indexed: {rows:?}"
+    );
+    assert!(
+        rows.contains(&(
+            "src/math.ts".into(),
+            "localArrow".into(),
+            "function".into(),
+            false
+        )),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&(
+            "src/math.ts".into(),
+            "MAX_RETRIES".into(),
+            "const".into(),
+            true
+        )),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&(
+            "src/math.ts".into(),
+            "computeScore".into(),
+            "function".into(),
+            true
+        )),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&(
+            "src/math.ts".into(),
+            "default".into(),
+            "function".into(),
+            true
+        )),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&(
+            "src/default_arrow.ts".into(),
+            "default".into(),
+            "function".into(),
+            true
+        )),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&(
+            "src/default_obj.js".into(),
+            "default".into(),
+            "const".into(),
+            true
+        )),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&(
+            "src/default_named.ts".into(),
+            "NamedDefault".into(),
+            "function".into(),
+            true
+        )),
+        "{rows:?}"
+    );
+    assert_eq!(
+        resolved_call_path(&conn, "computeScore").as_deref(),
+        Some("src/math.ts"),
+        "arrow function computeScore must record call to localArrow"
+    );
+    let default_calls_compute: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM edges e
+             JOIN symbols src ON src.id = e.src_symbol
+             JOIN symbols dst ON dst.id = e.dst_symbol
+             WHERE e.kind = 'calls' AND src.name = 'default' AND dst.name = 'computeScore'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        default_calls_compute, 1,
+        "export default fn must call computeScore"
+    );
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn extract_additional_tree_sitter_languages() {
+    let (ws, cfg, _g) = temp_pair("extra-langs");
+    write_file(
+        &ws,
+        "App.java",
+        "public class App extends BaseApp {\n  public void runJava() { helperJava(); }\n  private void helperJava() {}\n}\n",
+    );
+    write_file(
+        &ws,
+        "core.c",
+        "struct Packet { int len; };\nstatic int helper_c(void) { return 1; }\nint entry_c(void) { return helper_c(); }\n",
+    );
+    write_file(
+        &ws,
+        "engine.cpp",
+        "class EngineCpp : public BaseCpp {\npublic:\n  int startCpp() { return helperCpp(); }\n};\nint helperCpp() { return 2; }\n",
+    );
+    write_file(
+        &ws,
+        "Program.cs",
+        "public class ServiceCs : IService {\n  public void RunCs() { HelperCs(); }\n  private void HelperCs() {}\n}\n",
+    );
+    write_file(
+        &ws,
+        "worker.rb",
+        "class WorkerRb < BaseRb\n  def run_rb\n    helper_rb\n  end\nend\ndef helper_rb\n  1\nend\n",
+    );
+    write_file(
+        &ws,
+        "index.php",
+        "<?php\nclass ControllerPhp extends BasePhp {\n  public function handlePhp() { return helper_php(); }\n}\nfunction helper_php() { return 1; }\n",
+    );
+    write_file(
+        &ws,
+        "deploy.sh",
+        "#!/usr/bin/env bash\nhelper_sh() {\n  echo ok\n}\nrun_sh() {\n  helper_sh\n}\n",
+    );
+
+    explore(&ws, &cfg, &req("entry_c")).unwrap();
+    let conn = open_db(&ws, &cfg);
+    let names = symbol_names(&conn);
+    for expected in [
+        "App",
+        "runJava",
+        "helperJava",
+        "Packet",
+        "helper_c",
+        "entry_c",
+        "EngineCpp",
+        "startCpp",
+        "helperCpp",
+        "ServiceCs",
+        "RunCs",
+        "HelperCs",
+        "WorkerRb",
+        "run_rb",
+        "helper_rb",
+        "ControllerPhp",
+        "handlePhp",
+        "helper_php",
+        "helper_sh",
+        "run_sh",
+    ] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing symbol {expected} in {names:?}"
+        );
+    }
+
+    for (caller, callee) in [
+        ("runJava", "helperJava"),
+        ("entry_c", "helper_c"),
+        ("startCpp", "helperCpp"),
+        ("RunCs", "HelperCs"),
+        ("run_rb", "helper_rb"),
+        ("handlePhp", "helper_php"),
+        ("run_sh", "helper_sh"),
+    ] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM edges e
+                 JOIN symbols src ON src.id = e.src_symbol
+                 JOIN symbols dst ON dst.id = e.dst_symbol
+                 WHERE e.kind = 'calls' AND src.name = ?1 AND dst.name = ?2",
+                [caller, callee],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(count >= 1, "expected call edge {caller} -> {callee}");
+    }
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn ambiguous_names_soft_match_same_dir_and_keep_unresolved_callers() {
+    let (ws, cfg, _g) = temp_pair("ambig-callers");
+    write_file(&ws, "pkg_a/def.rs", "pub fn compute() -> i32 { 1 }\n");
+    write_file(
+        &ws,
+        "pkg_a/caller.rs",
+        "pub fn run_a() -> i32 {\n    compute()\n}\n",
+    );
+    write_file(&ws, "pkg_b/def.rs", "pub fn compute() -> i32 { 2 }\n");
+    write_file(
+        &ws,
+        "pkg_c/caller.rs",
+        "pub fn run_c() -> i32 {\n    compute()\n}\n",
+    );
+
+    let mut r = req("compute");
+    r.mode = ExploreMode::Callers;
+    r.path = Some("pkg_a/def.rs".into());
+    let out = explore(&ws, &cfg, &r).unwrap();
+
+    let conn = open_db(&ws, &cfg);
+    assert_eq!(
+        resolved_call_path(&conn, "run_a").as_deref(),
+        Some("pkg_a/def.rs"),
+        "same-directory caller must soft-match pkg_a/def.rs"
+    );
+    assert_eq!(
+        resolved_call_path(&conn, "run_c"),
+        None,
+        "cross-directory ambiguous caller must remain unresolved"
+    );
+    assert!(
+        out.contains("pkg_a/caller.rs:2") && out.contains("[same-dir]"),
+        "expected same-dir soft caller marker in:\n{out}"
+    );
+    assert!(
+        out.contains("pkg_c/caller.rs:2") && out.contains("[unresolved]"),
+        "expected unresolved caller with marker in:\n{out}"
+    );
+    assert_matches_full_resolution(&ws, &cfg);
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn fts_fallback_exact_then_or_then_prefix_ranked_by_callers() {
+    let (ws, cfg, _g) = temp_pair("fts-fallback");
+    write_file(&ws, "src/hot.rs", "fn render_widget_panel() -> i32 { 1 }\n");
+    write_file(
+        &ws,
+        "src/cold.rs",
+        "pub fn render_widget_summary() -> i32 { 2 }\n",
+    );
+    write_file(
+        &ws,
+        "src/c1.rs",
+        "pub fn c1() -> i32 { render_widget_panel() }\n",
+    );
+    write_file(
+        &ws,
+        "src/c2.rs",
+        "pub fn c2() -> i32 { render_widget_panel() }\n",
+    );
+    write_file(
+        &ws,
+        "src/c3.rs",
+        "pub fn c3() -> i32 { render_widget_panel() }\n",
+    );
+    write_file(
+        &ws,
+        "src/tok.rs",
+        "pub fn tokenize_payload() -> i32 { 3 }\n",
+    );
+
+    // Stage 1 (FTS AND quoted): matches both, ranks by callers first (hot > cold despite pub).
+    let out_and = explore(&ws, &cfg, &req("render widget")).unwrap();
+    let hot_pos = out_and
+        .find("render_widget_panel")
+        .expect("hot match in AND FTS");
+    let cold_pos = out_and
+        .find("render_widget_summary")
+        .expect("cold match in AND FTS");
+    assert!(
+        hot_pos < cold_pos,
+        "symbol with more callers must rank ahead of unused pub symbol:\n{out_and}"
+    );
+
+    // Stage 2 (FTS OR quoted): one valid token + one missing token falls back to OR.
+    let out_or = explore(&ws, &cfg, &req("render_widget_panel nonexistent_zebra")).unwrap();
+    assert!(
+        out_or.contains("render_widget_panel"),
+        "OR quoted fallback should match render_widget_panel:\n{out_or}"
+    );
+
+    // Stage 3 (FTS prefix on longest token): neither AND nor OR matches whole token.
+    let out_prefix = explore(&ws, &cfg, &req("ab tokeniz")).unwrap();
+    assert!(
+        out_prefix.contains("tokenize_payload"),
+        "prefix fallback on longest token should match tokenize_payload:\n{out_prefix}"
+    );
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn outline_requires_path_and_allows_empty_query() {
+    let (ws, cfg, _g) = temp_pair("outline-path");
+    write_file(&ws, "src/lib.rs", "pub fn alpha() {}\npub fn beta() {}\n");
+
+    let mut missing = req("src/lib.rs");
+    missing.mode = ExploreMode::Outline;
+    missing.path = None;
+    let err = explore(&ws, &cfg, &missing).unwrap_err();
+    assert!(
+        err.to_ascii_lowercase().contains("path"),
+        "outline without path must error mentioning path, got: {err}"
+    );
+
+    let mut ok_req = req("");
+    ok_req.mode = ExploreMode::Outline;
+    ok_req.path = Some("src/lib.rs".into());
+    let out = explore(&ws, &cfg, &ok_req).unwrap();
+    assert!(out.contains("alpha") && out.contains("beta"), "{out}");
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn sync_skips_unparseable_file_counts_it_and_continues() {
+    let (ws, cfg, _g) = temp_pair("parse-skip");
+    write_file(&ws, "src/good.rs", "pub fn healthy() -> i32 { 42 }\n");
+    write_file(&ws, "src/broken.rs", "fn {{{ @@@ not valid rust\n");
+    std::fs::write(ws.join("src/corrupt.rs"), b"\x00\xff\xfe\xfd").unwrap();
+
+    let (_, stats) = super::sync::sync_workspace(&ws, &cfg).unwrap();
+    assert_eq!(stats.indexed, 1, "good.rs should be indexed: {stats:?}");
+    assert_eq!(
+        stats.skipped, 2,
+        "broken.rs and corrupt.rs should be counted as skipped: {stats:?}"
+    );
+
+    let (ws2, cfg2, _g2) = temp_pair("parse-skip-render");
+    write_file(&ws2, "src/good.rs", "pub fn healthy() -> i32 { 42 }\n");
+    write_file(&ws2, "src/broken.rs", "fn {{{ @@@ not valid rust\n");
+    let out = explore(&ws2, &cfg2, &req("healthy")).unwrap();
+    assert!(out.contains("healthy"), "{out}");
+    assert!(
+        out.contains("skipped 1"),
+        "expected skipped count in:\n{out}"
+    );
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+    let _ = std::fs::remove_dir_all(ws2.parent().unwrap());
 }

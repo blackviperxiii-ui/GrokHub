@@ -17,13 +17,14 @@ use super::schema;
 const MAX_FILES: usize = 50_000;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const HASH_TTL_MS: i64 = 10_000;
-const RESOLVER_VERSION: &str = "2";
+const RESOLVER_VERSION: &str = "3";
 
 #[derive(Debug, Clone, Default)]
 pub struct SyncStats {
     pub indexed: usize,
     pub changed: usize,
     pub removed: usize,
+    pub skipped: usize,
     pub files: usize,
     pub capped: bool,
     pub total_files: usize,
@@ -253,8 +254,18 @@ fn sync_inner(
             }
             continue;
         }
-        let src = String::from_utf8_lossy(&bytes);
-        let parsed = extract::parse_file(&src, *lang).ok_or_else(|| format!("parse {rel}"))?;
+        if bytes.contains(&0) {
+            stats.skipped += 1;
+            continue;
+        }
+        let Ok(src) = std::str::from_utf8(&bytes) else {
+            stats.skipped += 1;
+            continue;
+        };
+        let Some(parsed) = extract::parse_file(src, *lang) else {
+            stats.skipped += 1;
+            continue;
+        };
         if let Some(row) = stored.get(rel) {
             delete_file(&tx, row.id, &mut changes)?;
             stats.changed += 1;
