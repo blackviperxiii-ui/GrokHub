@@ -314,7 +314,7 @@ pub fn hw_tier(config_dir: &std::path::Path) -> Option<&'static str> {
 /// profile and bench cache the way the Local AI page does. Nothing consumes
 /// the result yet (router card 5).
 pub fn hardware_fits(config_dir: &std::path::Path) -> Vec<nyx_core::local_hw_fit::HwFit> {
-    let Some(lp) = super::local_autoconfig::profile() else {
+    let Some(lp) = super::local_autoconfig::launch_profile() else {
         return Vec::new();
     };
     let build = nyx_core::runtime_download::manifest_for_host()

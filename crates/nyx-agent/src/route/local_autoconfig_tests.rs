@@ -407,6 +407,75 @@ fn two_gpus_split_the_31b_by_vram() {
     );
 }
 
+fn mixed_cards() -> LocalProfile {
+    machine(
+        vec![
+            gpu(GpuVendor::Nvidia, "RTX 4090", 24_576, Some(24_000)),
+            gpu(GpuVendor::Nvidia, "RTX 3060", 12_288, Some(12_000)),
+        ],
+        131_072,
+        Some(100_000),
+        CpuInfo::new(32, 16, 0, CpuSimd::Avx2),
+    )
+}
+
+#[test]
+fn uneven_gpus_split_by_their_free_vram() {
+    let a = autoconfig(
+        &mixed_cards(),
+        &dense_31b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(a.tensor_split, Some(vec![24_000, 12_000]));
+    let args = a.to_args().join(" ");
+    assert!(
+        args.contains("--split-mode layer --tensor-split 24000,12000"),
+        "{args}"
+    );
+    // The engine's own fit refuses to run with a split set.
+    let fit = LaunchArgs { fit: true, ..a };
+    let args = fit.to_args().join(" ");
+    assert!(args.contains("--fit on"), "{args}");
+    assert!(!args.contains("--tensor-split"), "{args}");
+    assert!(!args.contains("--split-mode"), "{args}");
+}
+
+#[test]
+fn a_launch_plans_on_the_cards_its_engine_can_drive() {
+    let dir = std::env::temp_dir().join(format!("gh-usable-gpus-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("llama-server");
+    std::fs::write(&bin, b"").unwrap();
+    std::fs::write(dir.join("libggml-cuda.so"), b"").unwrap();
+    let names = |gpus: Vec<Gpu>| gpus.into_iter().map(|g| g.name).collect::<Vec<_>>();
+    // A CUDA engine beside a bigger AMD card.
+    let hybrid = vec![
+        gpu(GpuVendor::Nvidia, "RTX 3060", 12_288, None),
+        gpu(GpuVendor::Amd, "Radeon RX 7900 XTX", 24_576, None),
+    ];
+    assert_eq!(
+        names(usable_gpus(hybrid.clone(), Some(&bin), false)),
+        ["RTX 3060"]
+    );
+    std::fs::write(dir.join("libggml-vulkan.so"), b"").unwrap();
+    assert_eq!(
+        names(usable_gpus(hybrid, Some(&bin), false)),
+        ["RTX 3060", "Radeon RX 7900 XTX"]
+    );
+    // Splitting turned off keeps the biggest card and no split.
+    let mut p = mixed_cards();
+    p.gpus = usable_gpus(p.gpus, Some(&bin), true);
+    assert_eq!(p.gpus.len(), 1);
+    let plan = p.device_plan();
+    assert_eq!(plan.gpus[0].name, "RTX 4090");
+    assert_eq!(plan.tensor_split, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn overrides_are_clamped_to_the_model_and_the_cpu() {
     let a = autoconfig(
@@ -421,6 +490,7 @@ fn overrides_are_clamped_to_the_model_and_the_cpu() {
             kv: None,
             threads_batch: None,
             n_cpu_moe: None,
+            one_gpu: false,
         },
         None,
     );

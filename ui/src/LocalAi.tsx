@@ -1292,6 +1292,14 @@ export function LocalAi({
               />
             </label>
           </div>
+          {view.canSplitGpus && (
+            <Toggle
+              checked={manual.splitGpus !== false}
+              onChange={(on) => setManual({ splitGpus: on })}
+            >
+              Split a model across graphics cards
+            </Toggle>
+          )}
           <h3>Apps</h3>
           <label>
             Never pause for these apps (one per line)

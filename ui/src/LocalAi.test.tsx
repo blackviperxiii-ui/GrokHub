@@ -761,6 +761,29 @@ describe("LocalAi", () => {
     );
   });
 
+  it("offers one switch for splitting a model, only on a computer with two cards that can share it", async () => {
+    const v = PROFILES["16 GB GPU"];
+    api.getLocalAi.mockResolvedValue(v);
+    const first = render(<LocalAi />);
+    await openAdvanced();
+    const name = "Split a model across graphics cards";
+    expect(screen.queryByRole("switch", { name })).toBeNull();
+    first.unmount();
+
+    api.getLocalAi.mockResolvedValue({ ...v, canSplitGpus: true });
+    api.saveLocalAi.mockResolvedValue({ ...v, canSplitGpus: true });
+    render(<LocalAi />);
+    await openAdvanced();
+    const split = await screen.findByRole("switch", { name });
+    expect(split).toBeChecked();
+    await userEvent.click(split);
+    expect(split).not.toBeChecked();
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenCalledWith(
+      config({ manual: { ...config().manual, splitGpus: false } }),
+    );
+  });
+
   it("preserves a legacy saved neverUnload value and disables idle unload input", async () => {
     const legacy = {
       ...PROFILES["16 GB GPU"],

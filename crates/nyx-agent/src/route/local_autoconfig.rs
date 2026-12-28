@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nyx_core::gguf::{self, GgufMeta};
-use nyx_core::local_profile::{self, Backend, LocalProfile};
+use nyx_core::gpu_list;
+use nyx_core::local_profile::{self, Backend, Gpu, LocalProfile};
 use nyx_core::local_setup::{self, LocalModel};
 use serde::{Deserialize, Serialize};
 
@@ -131,6 +132,8 @@ pub struct Overrides {
     pub threads_batch: Option<u32>,
     /// Advanced: MoE layers whose experts stay in RAM.
     pub n_cpu_moe: Option<u32>,
+    /// Keep a model on the biggest GPU instead of splitting it across cards.
+    pub one_gpu: bool,
 }
 
 /// Where weights and experts sit at runtime.
@@ -317,7 +320,9 @@ impl LaunchArgs {
         if let Some(split) = self
             .tensor_split
             .as_ref()
-            .filter(|_| !cpu && (self.fit || self.ngl > 0))
+            // `--fit on` shares the layers out itself and gives up when a
+            // split is set.
+            .filter(|_| !cpu && !self.fit && self.ngl > 0)
         {
             let s: Vec<String> = split.iter().map(u64::to_string).collect();
             a.extend(["--split-mode".into(), "layer".into()]);
@@ -1396,7 +1401,7 @@ pub(crate) fn key_for_backend(key: &str, backend: Backend) -> Option<String> {
     let device = if backend == Backend::Cpu {
         "cpu".to_string()
     } else if parts[1] == "cpu" {
-        profile().map_or_else(|| parts[1].to_string(), |p| device_label(&p, backend))
+        launch_profile().map_or_else(|| parts[1].to_string(), |p| device_label(&p, backend))
     } else {
         parts[1].to_string()
     };
@@ -1416,7 +1421,7 @@ pub(crate) fn key_for_backend(key: &str, backend: Backend) -> Option<String> {
             if backend == Backend::Cpu {
                 Some(local_profile::BATCH_DEFAULT)
             } else {
-                profile().map(|p| p.base_batch(backend))
+                launch_profile().map(|p| p.base_batch(backend))
             }
         } else {
             None
@@ -1763,6 +1768,58 @@ pub(crate) fn forget_profile() {
         l.profile = None;
         l.tune_dir = None;
     }
+}
+
+/// `gpus` as a launch of the engine `binary` uses them: without the
+/// discrete cards that engine can't drive, and only the biggest one when the
+/// user turned splitting off.
+fn usable_gpus(gpus: Vec<Gpu>, binary: Option<&Path>, one_gpu: bool) -> Vec<Gpu> {
+    if gpus.iter().filter(|g| g.discrete()).count() < 2 {
+        return gpus;
+    }
+    let files = binary.map(engine_files).unwrap_or_default();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let gpus = gpu_list::for_engine(gpus, &local_profile::engine_backends(&files));
+    if one_gpu {
+        gpu_list::one_discrete(gpus)
+    } else {
+        gpus
+    }
+}
+
+/// `gpus` as the installed engine and the saved settings use them. For the
+/// model picker, which reads the hardware on its own.
+pub fn launch_gpus(gpus: Vec<Gpu>) -> Vec<Gpu> {
+    if gpus.iter().filter(|g| g.discrete()).count() < 2 {
+        return gpus;
+    }
+    let one_gpu = live().lock().is_ok_and(|l| l.overrides.one_gpu);
+    usable_gpus(gpus, installed_engine().as_deref(), one_gpu)
+}
+
+/// Whether the installed engine could split a model across two or more of
+/// `gpus`, whatever the user chose.
+pub fn can_split(gpus: Vec<Gpu>) -> bool {
+    let usable = usable_gpus(gpus, installed_engine().as_deref(), false);
+    gpu_list::plan_discrete(&usable).len() > 1
+}
+
+fn installed_engine() -> Option<PathBuf> {
+    let dir = tune_dir()?;
+    nyx_core::runtime_download::find_engine(dir.parent()?)
+}
+
+/// [`profile`] with the GPUs a launch uses ([`launch_gpus`]), for planning
+/// and for the keys of records about launches. [`profile`] lists every GPU.
+pub fn launch_profile() -> Option<LocalProfile> {
+    let mut p = profile()?;
+    p.gpus = launch_gpus(p.gpus);
+    Some(p)
+}
+
+/// The GPUs a launch runs on now, in plan order.
+pub(crate) fn launch_gpus_now() -> Vec<Gpu> {
+    launch_profile().map_or_else(Vec::new, |p| p.device_plan().gpus)
 }
 
 /// The cabin's hardware read, once it has one.
@@ -2197,7 +2254,7 @@ pub fn note_slow_gpu(model: &Path, decode_tok_s: f64) -> Option<String> {
     }
     let cpu_est = catalog_model_for(model)?.tok_s.cpu;
     let why = super::local_backend::too_slow_for_a_gpu(backend, decode_tok_s, cpu_est)?;
-    let p = profile()?;
+    let p = launch_profile()?;
     note_backend_failed(&p, backend, &why);
     Some(why)
 }
@@ -2233,7 +2290,7 @@ pub(crate) fn vulkan_available(binary: &Path) -> bool {
     if !local_profile::engine_backends(&files).contains(&Backend::Vulkan) {
         return false;
     }
-    match (profile(), tune_dir()) {
+    match (launch_profile(), tune_dir()) {
         (Some(p), Some(dir)) => {
             let build = dir
                 .parent()
@@ -2316,6 +2373,10 @@ fn planned_as(
             l.overrides.clone(),
             l.free_probe.clone(),
         )
+    };
+    let p = LocalProfile {
+        gpus: usable_gpus(p.gpus, Some(binary), o.one_gpu),
+        ..p
     };
     // Plan against the memory free right now, not the probe's at setup.
     let now = free.unwrap_or_else(|| probe.as_ref().map(|f| f()).unwrap_or_default());
@@ -2417,7 +2478,13 @@ fn planned_as(
         }
         if args.backend == Backend::Vulkan && !args.cpu_only {
             let devices = super::local_flags::list_devices_text(binary);
-            args.device = super::local_flags::vulkan_dgpu_device(&p.gpus, &devices);
+            // A split launch gets all its cards from the engine's list when
+            // it starts (`local_flags::pin_launch`).
+            args.device = args
+                .tensor_split
+                .is_none()
+                .then(|| super::local_flags::vulkan_dgpu_device(&p.gpus, &devices))
+                .flatten();
             let files = engine_files(binary);
             let files: Vec<&str> = files.iter().map(String::as_str).collect();
             let other_gpu = local_profile::engine_backends(&files)

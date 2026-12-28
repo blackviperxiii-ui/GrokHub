@@ -119,6 +119,7 @@ fn run(
     resolve(
         &LaunchContext {
             gpus: &gpus,
+            planned: &[],
             launch,
             backend,
             options: &options,
@@ -662,4 +663,140 @@ mv "$d/captured.tmp" "$d/captured.txt"
 
     autoconfig::forget_profile();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn card(vendor: GpuVendor, name: &str, vram_mb: u64) -> Gpu {
+    Gpu {
+        vendor,
+        ..gpu(name, vram_mb, false)
+    }
+}
+
+/// The args and environment of a launch sized for `planned` with `split`.
+fn multi(
+    backend: Backend,
+    gpus: &[Gpu],
+    planned: &[Gpu],
+    split: Option<Vec<u64>>,
+    probe: &Probe,
+    user: &[&str],
+) -> (Vec<String>, Vec<(&'static str, String)>) {
+    let mut l = launch(backend, false);
+    l.tensor_split = split;
+    let mut args = Vec::new();
+    if let Some(s) = &l.tensor_split {
+        let s: Vec<String> = s.iter().map(u64::to_string).collect();
+        args = strings(&["--split-mode", "layer", "--tensor-split", &s.join(",")]);
+    }
+    let options = ["--device", "--main-gpu"].map(str::to_string).into();
+    let pin = resolve(
+        &LaunchContext {
+            gpus,
+            planned,
+            launch: Some(&l),
+            backend,
+            options: &options,
+            windows: false,
+        },
+        probe,
+        &mut args,
+        &|k| user.contains(&k),
+    );
+    (args, pin.env)
+}
+
+fn two_nvidia() -> Vec<Gpu> {
+    vec![
+        card(GpuVendor::Nvidia, "NVIDIA GeForce RTX 3060", 12_288),
+        card(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4090", 24_564),
+    ]
+}
+
+// CUDA lists the fastest card first, `nvidia-smi` goes by slot.
+const CUDA_TWO: &str = "Available devices:
+  CUDA0: NVIDIA GeForce RTX 4090 (24564 MiB, 24000 MiB free)
+  CUDA1: NVIDIA GeForce RTX 3060 (12288 MiB, 12000 MiB free)
+";
+
+#[test]
+fn a_cuda_split_follows_the_engines_card_order() {
+    let g = two_nvidia();
+    let split = Some(vec![12_000, 24_000]);
+    let (args, env) = multi(Backend::Cuda, &g, &g, split.clone(), &probe(CUDA_TWO), &[]);
+    let v = |f: &str| arg_value(&args, f);
+    assert_eq!(v("--tensor-split"), Some("24000,12000"), "{args:?}");
+    assert_eq!(v("--device"), Some("CUDA0,CUDA1"));
+    assert_eq!(v("--main-gpu"), Some("0"));
+    assert_eq!(env, []);
+
+    // Without the engine's list the order is unknown, so it divides itself.
+    let (args, _) = multi(Backend::Cuda, &g, &g, split.clone(), &probe(""), &[]);
+    assert_eq!(args, strings(&[]));
+
+    // The user's own split or device list wins.
+    for name in ["LLAMA_ARG_TENSOR_SPLIT", "LLAMA_ARG_DEVICE"] {
+        let (args, _) = multi(
+            Backend::Cuda,
+            &g,
+            &g,
+            split.clone(),
+            &probe(CUDA_TWO),
+            &[name],
+        );
+        assert!(!args.iter().any(|a| a == "--tensor-split"), "{name}");
+    }
+}
+
+#[test]
+fn a_model_kept_on_one_card_is_pinned_to_it() {
+    let g = two_nvidia();
+    let (args, _) = multi(Backend::Cuda, &g, &g[1..], None, &probe(CUDA_TWO), &[]);
+    assert_eq!(args, strings(&["--device", "CUDA0", "--main-gpu", "0"]));
+}
+
+#[test]
+fn a_vulkan_split_uses_both_cards_and_leaves_the_igpu_out() {
+    let g = vec![
+        card(GpuVendor::Amd, "AMD Radeon RX 7900 XTX", 24_576),
+        card(GpuVendor::Amd, "AMD Radeon RX 7600", 8_192),
+        gpu("AMD Radeon Graphics", 512, true),
+    ];
+    let vk = "Available devices:
+  Vulkan0: AMD Radeon(TM) Graphics (512 MiB, 512 MiB free)
+  Vulkan1: AMD Radeon RX 7600 (8192 MiB, 8000 MiB free)
+  Vulkan2: AMD Radeon RX 7900 XTX (24576 MiB, 24000 MiB free)
+";
+    let split = Some(vec![24_000, 8_000]);
+    let (args, env) = multi(Backend::Vulkan, &g, &g[..2], split, &probe(vk), &[]);
+    let v = |f: &str| arg_value(&args, f);
+    assert_eq!(v("--device"), Some("Vulkan1,Vulkan2"), "{args:?}");
+    assert_eq!(v("--tensor-split"), Some("8000,24000"));
+    assert_eq!(v("--main-gpu"), Some("1"));
+    assert_eq!(env, []);
+}
+
+#[test]
+fn vulkan_on_mixed_makers_stays_on_the_planned_card() {
+    // Equal memory, so only the maker tells them apart.
+    let g = vec![
+        card(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4080", 16_384),
+        card(GpuVendor::Amd, "AMD Radeon RX 7800 XT", 16_384),
+    ];
+    let vk = "Available devices:
+  Vulkan0: AMD Radeon Pro (16384 MiB, 16000 MiB free)
+  Vulkan1: NVIDIA GeForce RTX 4080 (16384 MiB, 16000 MiB free)
+";
+    let (args, _) = multi(Backend::Vulkan, &g, &g[..1], None, &probe(vk), &[]);
+    assert_eq!(arg_value(&args, "--device"), Some("Vulkan1"), "{args:?}");
+}
+
+#[test]
+fn a_split_card_the_engine_does_not_list_drops_the_split() {
+    let g = two_nvidia();
+    let one = "Available devices:
+  CUDA0: NVIDIA GeForce RTX 4090 (24564 MiB, 24000 MiB free)
+";
+    let split = Some(vec![12_000, 24_000]);
+    let (args, _) = multi(Backend::Cuda, &g, &g, split, &probe(one), &[]);
+    assert_eq!(args, strings(&["--device", "CUDA0", "--main-gpu", "0"]));
 }

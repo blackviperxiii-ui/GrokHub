@@ -360,7 +360,7 @@ pub fn start(config_dir: PathBuf, game: impl Fn() -> Option<bool> + Send + 'stat
             local_gov::set_log_dir(config_dir.join("local"));
             // Every launch plans against the memory free right now.
             local_autoconfig::set_free_probe(std::sync::Arc::new(|| local_autoconfig::FreeNow {
-                vram_free_mb: crate::device::free_vram_now(),
+                vram_free_mb: crate::device::free_vram_now(&local_autoconfig::launch_gpus_now()),
                 ram_free_mb: crate::device::free_ram_now(),
             }));
             run(&config_dir, &game)
@@ -427,12 +427,14 @@ fn run(config_dir: &Path, game: &dyn Fn() -> Option<bool>) {
         }
         let room = sampler.slow().then(|| {
             slow = read_slow();
-            let profile = local_autoconfig::profile();
+            let profile = local_autoconfig::launch_profile();
             // Windows: the OS's dedicated budget for one process (DXGI),
             // which AMD cards there have in place of a driver reading.
             #[cfg(windows)]
             let profile = profile.map(crate::device::windows_vram::limit_profile);
-            let now = crate::device::free_vram_now().or_else(|| os_room_mb(profile.as_ref()));
+            let plan = profile.as_ref().map(|p| p.device_plan().gpus);
+            let now = crate::device::free_vram_now(&plan.unwrap_or_default())
+                .or_else(|| os_room_mb(profile.as_ref()));
             slow.free_ram_mb.map(|free_ram_mb| local_scale::Room {
                 free_vram_mb: room_vram_mb(profile, now, loaded_file_mb()),
                 free_ram_mb,

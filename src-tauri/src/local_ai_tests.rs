@@ -263,6 +263,7 @@ fn values_are_clamped_and_idle_unload_follows_never_unload() {
             deny_apps: vec!["blender".into()],
             threads_batch: None,
             n_cpu_moe: None,
+            split_gpus: false,
         },
         ..LocalAiConfig::default()
     }
@@ -285,6 +286,7 @@ fn values_are_clamped_and_idle_unload_follows_never_unload() {
             kv: Some(local_autoconfig::KvType::Q4),
             threads_batch: None,
             n_cpu_moe: None,
+            one_gpu: true,
         }
     );
     assert_eq!(wild.own_files, ["/m/a.gguf"]);

@@ -3398,6 +3398,8 @@ export interface LocalManual {
   ctx: number | null;
   threads: number | null;
   nCpuMoe?: number | null;
+  /** Off keeps a model on the biggest graphics card. Missing means on. */
+  splitGpus?: boolean;
   /** "auto", "q8" or "q4". */
   kv: string;
   idleMinutes: number;
@@ -3524,6 +3526,8 @@ export interface LocalAiView {
   };
   /** What hardware detection couldn't see. */
   limits: string[];
+  /** Two or more graphics cards can share a model. */
+  canSplitGpus?: boolean;
   maxThreads: number;
   engine: LocalEngineInfo;
   draftOffer: LocalDraftOffer | null;

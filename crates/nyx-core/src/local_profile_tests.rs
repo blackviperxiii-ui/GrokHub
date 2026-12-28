@@ -281,8 +281,7 @@ fn probes_fall_through_to_the_first_reader_that_finds_a_gpu() {
     });
     assert_eq!(p.gpus, vec![gpu(GpuVendor::Amd, "AMD Radeon GPU", 16_384)]);
     // A hybrid laptop without `nvidia-smi`: DRM sees only the iGPU (it skips
-    // NVIDIA), so Vulkan's card wins though Vulkan reads no VRAM; Vulkan drops
-    // software renderers, so without a card the iGPU stays.
+    // NVIDIA) and Vulkan adds the card, though Vulkan reads no VRAM.
     let drm_igpu = Gpus(vec![igpu(GpuVendor::Intel, "Intel iGPU")]);
     let vk_card = Gpus(vec![gpu(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4060", 0)]);
     let vk_none = Gpus(vec![]);
@@ -298,7 +297,10 @@ fn probes_fall_through_to_the_first_reader_that_finds_a_gpu() {
     };
     assert_eq!(
         hybrid(&vk_card),
-        vec![gpu(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4060", 0)]
+        vec![
+            igpu(GpuVendor::Intel, "Intel iGPU"),
+            gpu(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4060", 0)
+        ]
     );
     assert_eq!(hybrid(&vk_none), vec![igpu(GpuVendor::Intel, "Intel iGPU")]);
     assert_eq!((p.cpu.p_cores, p.cpu.e_cores), (8, 8));

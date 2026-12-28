@@ -4,8 +4,8 @@
 //! and tests plug in mocked machines; every field has a conservative default
 //! when a reader finds nothing. The parsers here are pure.
 
-use crate::gpu_arch;
 use crate::local_picker::{self, CpuSimd};
+use crate::{gpu_arch, gpu_list};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GpuVendor {
@@ -210,11 +210,9 @@ pub trait ThermalProbe {
     fn thermal(&self) -> Thermal;
 }
 
-/// The readers for one machine. GPU readers run in order (NVML or
-/// `nvidia-smi`, then DRM / DXGI, then Vulkan); the first that finds a
-/// discrete GPU wins (Vulkan reads no VRAM), else the first that finds any. DRM
-/// skips NVIDIA, so a hybrid laptop without `nvidia-smi` still reaches Vulkan
-/// for its card.
+/// The readers for one machine. Every GPU reader runs, best first (NVML or
+/// `nvidia-smi`, then DRM / DXGI, then Vulkan), and [`gpu_list::merge_gpus`]
+/// makes one list of what they find.
 pub struct Probes<'a> {
     pub gpu: &'a [&'a dyn GpuProbe],
     pub cpu: &'a dyn CpuProbe,
@@ -224,18 +222,7 @@ pub struct Probes<'a> {
 }
 
 pub fn profile(p: &Probes) -> LocalProfile {
-    let mut first = Vec::new();
-    let mut gpus = None;
-    for found in p.gpu.iter().map(|g| g.gpus()) {
-        if found.iter().any(|g| g.discrete()) {
-            gpus = Some(found);
-            break;
-        }
-        if first.is_empty() {
-            first = found;
-        }
-    }
-    let gpus = gpus.unwrap_or(first);
+    let gpus = gpu_list::merge_gpus(p.gpu.iter().map(|g| g.gpus()).collect());
     LocalProfile {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
@@ -370,33 +357,10 @@ impl LocalProfile {
     /// Discrete GPUs of the vendor with the most VRAM (one backend), else the
     /// Apple unified GPU. iGPUs are left out: they share RAM.
     pub fn device_plan(&self) -> DevicePlan {
-        let discrete: Vec<&Gpu> = self.gpus.iter().filter(|g| g.discrete()).collect();
-        let vendor = [
-            GpuVendor::Nvidia,
-            GpuVendor::Amd,
-            GpuVendor::Intel,
-            GpuVendor::Other,
-        ]
-        .into_iter()
-        .enumerate()
-        .filter(|(_, v)| discrete.iter().any(|g| g.vendor == *v))
-        .max_by_key(|(idx, v)| {
-            let vram = discrete
-                .iter()
-                .filter(|g| g.vendor == *v)
-                .map(|g| g.vram_mb)
-                .sum::<u64>();
-            (vram, std::cmp::Reverse(*idx))
-        })
-        .map(|(_, v)| v);
-        let gpus: Vec<Gpu> = match vendor {
-            Some(v) => discrete
-                .into_iter()
-                .filter(|g| g.vendor == v)
-                .cloned()
-                .collect(),
-            None => self.gpus.iter().filter(|g| g.unified).cloned().collect(),
-        };
+        let mut gpus = gpu_list::plan_discrete(&self.gpus);
+        if gpus.is_empty() {
+            gpus = self.gpus.iter().filter(|g| g.unified).cloned().collect();
+        }
         let tensor_split = (gpus.len() > 1)
             .then(|| {
                 gpus.iter()
@@ -474,7 +438,7 @@ impl Backend {
         }
     }
 
-    fn runs_on(self, g: &Gpu) -> bool {
+    pub(crate) fn runs_on(self, g: &Gpu) -> bool {
         match self {
             Backend::Cuda => g.vendor == GpuVendor::Nvidia,
             Backend::Rocm => g.vendor == GpuVendor::Amd && !g.integrated,

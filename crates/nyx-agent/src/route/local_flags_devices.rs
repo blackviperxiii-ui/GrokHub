@@ -343,6 +343,21 @@ fn name_matches(desc: &str, gpu: &Gpu) -> bool {
     g.iter().all(|t| d.contains(t))
 }
 
+/// The engine names another maker than `gpu`'s, so equal memory is no match.
+fn other_vendor(d: &Device, gpu: &Gpu) -> bool {
+    let named = GpuVendor::from_name(&d.desc);
+    named != GpuVendor::Other && gpu.vendor != GpuVendor::Other && named != gpu.vendor
+}
+
+/// The engine lists a discrete card the launch wasn't sized for.
+fn lists_unplanned(ctx: &LaunchContext<'_>, devices: &[Device], pci: &[PciGpu]) -> bool {
+    let cards = devices
+        .iter()
+        .filter(|d| !software(d) && !is_integrated(d, ctx.gpus, pci))
+        .count();
+    !ctx.planned.is_empty() && cards > ctx.planned.len()
+}
+
 fn is_integrated(d: &Device, gpus: &[Gpu], pci: &[PciGpu]) -> bool {
     if let Some(addr) = &d.pci
         && let Some(p) = pci.iter().find(|p| &p.address == addr)
@@ -364,28 +379,35 @@ fn is_integrated(d: &Device, gpus: &[Gpu], pci: &[PciGpu]) -> bool {
 
 /// Match each discrete card to the engine's own enumeration by PCI address,
 /// then name, then VRAM. The profile's probe order is never an engine index.
+///
+/// `planned` are the cards the launch was sized for; empty looks for every
+/// discrete one. Each match comes with its place in `planned`.
 fn select_discrete(
     gpus: &[Gpu],
+    planned: &[Gpu],
     devices: &[Device],
     pci: &[PciGpu],
     amd_only: bool,
-) -> Vec<Device> {
+) -> Vec<(Device, Option<usize>)> {
     let candidates: Vec<&Device> = devices
         .iter()
         .filter(|d| !software(d) && !is_integrated(d, gpus, pci))
         .collect();
-    let mut wanted: Vec<&Gpu> = gpus
+    let pool = if planned.is_empty() { gpus } else { planned };
+    let mut wanted: Vec<(usize, &Gpu)> = pool
         .iter()
-        .filter(|g| g.discrete() && (!amd_only || g.vendor == GpuVendor::Amd))
+        .enumerate()
+        .filter(|(_, g)| g.discrete() && (!amd_only || g.vendor == GpuVendor::Amd))
         .collect();
-    wanted.sort_by_key(|g| std::cmp::Reverse(g.vram_mb));
-    let mut chosen: Vec<Device> = Vec::new();
+    wanted.sort_by_key(|(_, g)| std::cmp::Reverse(g.vram_mb));
+    let mut chosen: Vec<(Device, Option<usize>)> = Vec::new();
 
-    for g in &wanted {
+    for (place, g) in &wanted {
         let free: Vec<&Device> = candidates
             .iter()
             .copied()
-            .filter(|d| !chosen.iter().any(|c| c.id == d.id))
+            .filter(|d| !chosen.iter().any(|(c, _)| c.id == d.id))
+            .filter(|d| !other_vendor(d, g))
             .collect();
         let pci_match = free.iter().copied().find(|d| {
             d.pci.as_ref().is_some_and(|addr| {
@@ -417,7 +439,7 @@ fn select_discrete(
             .copied()
             .min_by_key(|d| d.vram.abs_diff(g.vram_mb));
         if let Some(d) = pci_match.or(named).or(by_memory) {
-            chosen.push(d.clone());
+            chosen.push((d.clone(), (!planned.is_empty()).then_some(*place)));
         }
     }
 
@@ -437,9 +459,9 @@ fn select_discrete(
             .collect();
         rest.sort_by_key(|d| std::cmp::Reverse(d.vram));
         if amd_only && gpus.is_empty() {
-            chosen = rest;
+            chosen = rest.into_iter().map(|d| (d, None)).collect();
         } else if let Some(d) = rest.into_iter().next() {
-            chosen.push(d);
+            chosen.push((d, None));
         }
     }
     chosen
@@ -560,7 +582,11 @@ fn router_chat_is_cpu(text: &str) -> bool {
 }
 
 pub(crate) struct LaunchContext<'a> {
+    /// Every GPU of the computer.
     pub gpus: &'a [Gpu],
+    /// The discrete cards the launch was sized for, in the order of its
+    /// `tensor_split`. Empty without one.
+    pub planned: &'a [Gpu],
     pub launch: Option<&'a LaunchArgs>,
     pub backend: Backend,
     pub options: &'a BTreeSet<String>,
@@ -589,14 +615,20 @@ pub(crate) fn resolve(
     let hip_user = is_set("HIP_VISIBLE_DEVICES") || is_set("ROCR_VISIBLE_DEVICES");
     if ctx.backend == Backend::Rocm && hip_user {
         remove_generated_device(args, ctx.launch);
+        remove_split(args);
         return pin;
     }
     if is_set("LLAMA_ARG_DEVICE") {
         remove_generated_device(args, ctx.launch);
+        remove_split(args);
         return pin;
     }
+    if is_set("LLAMA_ARG_TENSOR_SPLIT") {
+        remove_split(args);
+    }
 
-    let mut selected: Vec<Device>;
+    let split = ctx.launch.and_then(|l| l.tensor_split.as_deref());
+    let mut selected: Vec<(Device, Option<usize>)>;
     match ctx.backend {
         Backend::Rocm => {
             pin.clear_hip = true;
@@ -607,9 +639,9 @@ pub(crate) fn resolve(
                 pin.clear_hip = false;
                 return pin;
             }
-            selected = select_discrete(ctx.gpus, &devices, &probe.pci, true);
-            selected.sort_by_key(|d| d.index);
-            let indices: Vec<u32> = selected.iter().map(|d| d.index).collect();
+            selected = select_discrete(ctx.gpus, ctx.planned, &devices, &probe.pci, true);
+            selected.sort_by_key(|(d, _)| d.index);
+            let indices: Vec<u32> = selected.iter().map(|(d, _)| d.index).collect();
             pin.env = hip_pin_env(&indices, ctx.windows);
         }
         Backend::Vulkan => {
@@ -628,7 +660,7 @@ pub(crate) fn resolve(
             let wanted = if unplanned {
                 source.len() > 1 && amd
             } else {
-                is_hybrid
+                is_hybrid || split.is_some() || lists_unplanned(ctx, source, &probe.pci)
             };
             if !wanted {
                 if is_hybrid || ctx.launch.is_some_and(|l| l.device.is_some()) {
@@ -639,24 +671,48 @@ pub(crate) fn resolve(
                 }
                 return pin;
             }
-            selected = select_discrete(ctx.gpus, source, &probe.pci, false);
-            selected.truncate(1);
-            if listed_empty && let Some(d) = selected.first_mut() {
+            selected = select_discrete(ctx.gpus, ctx.planned, source, &probe.pci, false);
+            if split.is_none() {
+                selected.truncate(1);
+            }
+            selected.sort_by_key(|(d, _)| d.index);
+            if listed_empty && !selected.is_empty() {
                 if is_set("GGML_VK_VISIBLE_DEVICES") {
                     // The engine did not report how the user's filter renumbered devices.
                     selected.clear();
                 } else {
-                    pin.env
-                        .push(("GGML_VK_VISIBLE_DEVICES", d.index.to_string()));
-                    // With only this device visible, the engine calls it Vulkan0.
-                    d.id = "Vulkan0".into();
-                    d.index = 0;
+                    let raw: Vec<String> =
+                        selected.iter().map(|(d, _)| d.index.to_string()).collect();
+                    pin.env.push(("GGML_VK_VISIBLE_DEVICES", raw.join(",")));
+                    // With only these devices visible, the engine numbers
+                    // them from Vulkan0.
+                    for (i, (d, _)) in (0..).zip(selected.iter_mut()) {
+                        d.id = format!("Vulkan{i}");
+                        d.index = i;
+                    }
                 }
             }
         }
-        Backend::Cuda | Backend::Metal | Backend::Sycl | Backend::Cpu => return pin,
+        Backend::Cuda => {
+            // The engine orders cards by speed and `nvidia-smi` by slot, so
+            // a split needs the engine's own order.
+            if devices.is_empty() {
+                remove_split(args);
+                return pin;
+            }
+            if split.is_none() && !lists_unplanned(ctx, &devices, &probe.pci) {
+                return pin;
+            }
+            selected = select_discrete(ctx.gpus, ctx.planned, &devices, &probe.pci, false);
+            selected.sort_by_key(|(d, _)| d.index);
+        }
+        Backend::Metal | Backend::Sycl | Backend::Cpu => return pin,
     }
 
+    match split.and_then(|s| split_for(s, &selected)) {
+        Some(weights) => replace_split(args, &weights),
+        None => remove_split(args),
+    }
     if selected.is_empty() {
         clear_device(args, router.as_deref());
         if router.is_none() {
@@ -675,26 +731,22 @@ pub(crate) fn resolve(
     }
 
     // HIP visibility renumbers the selected devices in the order given.
-    let (device_ids, main): (Vec<String>, usize) = if ctx.backend == Backend::Rocm {
-        let prefix = if selected[0].id.to_ascii_lowercase().starts_with("hip") {
+    let main = selected
+        .iter()
+        .enumerate()
+        .max_by_key(|(i, (d, _))| (d.vram, std::cmp::Reverse(*i)))
+        .map_or(0, |(i, _)| i);
+    let device_ids: Vec<String> = if ctx.backend == Backend::Rocm {
+        let prefix = if selected[0].0.id.to_ascii_lowercase().starts_with("hip") {
             "HIP"
         } else {
             "ROCm"
         };
-        let main = selected
-            .iter()
-            .enumerate()
-            .max_by_key(|(i, d)| (d.vram, std::cmp::Reverse(*i)))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        (
-            (0..selected.len())
-                .map(|i| format!("{prefix}{i}"))
-                .collect(),
-            main,
-        )
+        (0..selected.len())
+            .map(|i| format!("{prefix}{i}"))
+            .collect()
     } else {
-        (vec![selected[0].id.clone()], 0)
+        selected.iter().map(|(d, _)| d.id.clone()).collect()
     };
     let device = device_ids.join(",");
 
@@ -750,6 +802,34 @@ pub(crate) fn resolve(
         args.extend(["--spec-draft-device".into(), device_ids.join(",")]);
     }
     pin
+}
+
+/// The planned `split` in the engine's device order. `None` unless two or
+/// more cards share the model and each is one the split was made for; the
+/// engine then divides the layers by free memory.
+fn split_for(split: &[u64], selected: &[(Device, Option<usize>)]) -> Option<Vec<u64>> {
+    if selected.len() < 2 {
+        return None;
+    }
+    selected
+        .iter()
+        .map(|(_, place)| split.get((*place)?).copied())
+        .collect()
+}
+
+/// Reorder the split a launch carries. One without it (`--fit on`, or no
+/// layers on a GPU) stays without.
+fn replace_split(args: &mut [String], weights: &[u64]) {
+    if let Some(i) = args.iter().position(|a| a == "--tensor-split")
+        && let Some(v) = args.get_mut(i + 1)
+    {
+        let w: Vec<String> = weights.iter().map(u64::to_string).collect();
+        *v = w.join(",");
+    }
+}
+
+fn remove_split(args: &mut Vec<String>) {
+    remove_options(args, &["--split-mode", "--tensor-split"]);
 }
 
 fn remove_generated_device(args: &mut Vec<String>, launch: Option<&LaunchArgs>) {
@@ -894,7 +974,14 @@ pub(crate) fn pin_launch(
     // except hybrid systems whose planned Vulkan device must be refreshed.
     let has_amd = gpus.iter().any(|g| g.vendor == GpuVendor::Amd);
     let planned_device = launch.is_some_and(|l| l.device.is_some());
-    if !has_amd && !planned_device && (launch.is_some() || profile.is_some()) {
+    // Two or more cards: a split needs the engine's order, and a card the
+    // launch wasn't sized for has to stay out.
+    let many = launch.is_some() && gpus.iter().filter(|g| g.discrete()).count() > 1;
+    let planned = match launch {
+        Some(_) if many => super::super::local_autoconfig::launch_gpus_now(),
+        _ => Vec::new(),
+    };
+    if !has_amd && !planned_device && !many && (launch.is_some() || profile.is_some()) {
         return DevicePin::default();
     }
     if profile.is_none() && launch.is_none() {
@@ -930,7 +1017,8 @@ pub(crate) fn pin_launch(
     }
     if backend == Backend::Vulkan
         && backend_devices(&all, Backend::Vulkan).is_empty()
-        && (gpus.is_empty()
+        && (many
+            || gpus.is_empty()
             || (gpus.iter().any(|g| g.integrated) && gpus.iter().any(Gpu::discrete)))
     {
         let mut cmd = nyx_core::proc_util::command("vulkaninfo");
@@ -941,6 +1029,7 @@ pub(crate) fn pin_launch(
     resolve(
         &LaunchContext {
             gpus,
+            planned: &planned,
             launch,
             backend,
             options,
