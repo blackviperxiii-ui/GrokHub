@@ -762,7 +762,7 @@ pub(crate) async fn halot_approve(
 }
 
 #[tauri::command]
-pub(crate) fn halot_discard(state: State<'_, ShellState>, id: String) -> Result<(), String> {
+pub(crate) async fn halot_discard(state: State<'_, ShellState>, id: String) -> Result<(), String> {
     require()?;
     let mut ws = workspace()?;
     if ws
