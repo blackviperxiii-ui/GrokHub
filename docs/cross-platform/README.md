@@ -39,7 +39,7 @@ Each phase is one PR into `beta`, or smaller.
 | 2 | Tauri desktop shell (`src-tauri/`, `ui/`) next to egui: chat, settings, tray | Linux, Windows and macOS bundles build. A tauri-driver smoke test sends a chat to a mocked model server and renders the reply |
 | 3 | Desktop parity: Pulse, Automations, approvals and consent, memory, MCP, computer-use | Approval-gate tests show that risky actions block without an OK on all three desktop OSes |
 | 4 | Android and iOS | Emulator and simulator smoke tests (sign-in mocked, chat round-trip) pass. Capability flags hide desktop-only features |
-| 5 | Web, using the chosen backend | `vite build` passes, a Playwright chat round-trip against the mocked backend passes, and no secret is kept in browser storage |
+| 5 | Web, using the chosen backend | `vite build` passes, a Playwright chat round-trip against the mocked backend passes, and the pairing code is never kept in browser storage |
 | 6 | Release: `cargo xtask bump` and CHANGELOG artifact lines for the new platforms | A tag dry-run produces every artifact, signed where secrets exist |
 | 7 | Rework the open backlog items for the new app | Each open item has a decision (rewrite, merge or close) recorded. The egui QA items were triaged on 2026-10-24 and folded into the recode item |
 
@@ -529,9 +529,15 @@ the browser holds no key.
 - The browser first shows the pairing screen (`ui/src/Pair.tsx`). A pairing
   link `…/#code=<code>` pairs without typing, and the code is taken off the
   address at once.
-- The code lives in memory only, never in localStorage, sessionStorage,
-  IndexedDB or a cookie. Requests use `credentials: "omit"`, and a reload
-  asks to pair again.
+- The pairing code lives in memory only, never in localStorage,
+  sessionStorage, IndexedDB or a cookie. Requests use `credentials: "omit"`.
+- **Remember this phone** on the pairing screen is ticked by default. After
+  pairing, the browser swaps the code for a long-lived token of its own and
+  keeps it in localStorage (`nyx.web.remembered_token`), so a reload connects
+  without asking. Anyone who can use that browser can use the token, so untick
+  the box on a shared or borrowed device. With the box unticked no token is
+  saved, and a reload asks to pair again. The browser deletes the token when
+  the desktop refuses it.
 - The web app gets chat (with tool approvals), automations, memory and
   connectors (`WEB` in `api.ts`). Settings shows the desktop's model, folder,
   approvals and whether a key is saved, read-only. Settings and the key are
@@ -539,8 +545,10 @@ the browser holds no key.
 - `ui/e2e/web.mjs` is the smoke test. A mocked desktop serves `ui/dist` and
   the API on one origin. Chromium opens the pairing link, sends a chat,
   allows the tool the mock asks for, and gets the reply. It then checks the
-  browser stores are empty and that a reload asks to pair again. The shell
-  CI job runs it on Linux.
+  browser stores are empty and that a reload asks to pair again. The mock
+  has no `/remember`, so no token is saved there. The Rust tests in
+  `src-tauri/src/remote.rs` cover remembered phones. The shell CI job runs
+  the smoke test on Linux.
 
 **Remote protocol v1.** The desktop serves the built UI and this API on one
 origin, so there's no CORS.
@@ -549,7 +557,10 @@ origin, so there's no CORS.
 |---------|------|-------|
 | `GET /remote/v1/hello` | none | `{"kind": "grokhub-remote", "version": 1}` |
 | `POST /remote/v1/call/<command>`, a JSON body of the command's arguments (the same names as `invoke`) | `Authorization: Bearer <code>` | `{"ok": true, "value": …, "seq": N}` or `{"ok": false, "error": "<message>", "seq": N}`; 401 for a wrong code |
+| `POST /remote/v1/remember` | `Authorization: Bearer <code>` | `{"ok": true, "token": "<token>", …}`, or `{"ok": true, "alreadyRemembered": true}` when called with a token |
 | `GET /remote/v1/events`, optionally `Last-Event-ID: <id>` | `Authorization: Bearer <code>` | `text/event-stream`; each frame is `id: <n>` then `data: {"event": "chat://event", "payload": …}` |
+
+A remembered phone's token works in place of `<code>` in every row.
 
 Event ids count up from 1. A new stream starts with an id-only frame naming
 the newest id. When a stream drops, the page reopens it every second with
@@ -576,12 +587,20 @@ report).
 - Turning it on serves `ui/dist` (the shell's own embedded UI) and the API
   above over HTTPS on port 4620 of every interface, with a fresh 48-character pairing
   code. Settings shows the LAN and localhost pairing links. The code is never
-  saved, so turning web access off or quitting GrokHub ends every pairing,
-  and the next start needs a new code.
+  saved, so turning web access off or quitting GrokHub ends every pairing
+  made with it, and the next start needs a new code. A remembered phone
+  connects again with its token once web access is back on.
 - After 30 minutes with no paired browser calling, opening a stream or
   getting a chat event, the code is swapped for a new one. That ends every
   stream and forgets the browsers' chats, so each browser pairs again with
-  the new code, which Settings shows (it re-reads every 30 seconds).
+  the new code, which Settings shows (it re-reads every 30 seconds). While
+  any phone is remembered, the code still changes but open streams and chats
+  are kept.
+- Remembered phones are listed on the Devices page, up to 16; past that the
+  least recently used goes. The desktop saves only a SHA-256 hash of each
+  token, in `{config}/web-access/remembered-phones.json`. A token has no
+  expiry date. **Forget** ends one phone's token at once, and signing out
+  every browser ends them all and makes a new code.
 - The code is compared in constant time. Only the commands listed above run;
   the rest get `ok: false`. Pages carry a strict CSP (`connect-src 'self'`,
   `frame-ancestors 'none'`), `nosniff` and `no-referrer`. Bodies are capped

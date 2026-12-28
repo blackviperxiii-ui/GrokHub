@@ -5,7 +5,7 @@
 //!
 //! - Every API call and the event stream need the pairing code, a fresh
 //!   random one each time web access turns on. It's never saved, so quitting
-//!   GrokHub or turning web access off ends every pairing. After [`IDLE`]
+//!   GrokHub or turning web access off ends every pairing made with it. After [`IDLE`]
 //!   with no paired browser using it, the code is swapped for a new one and
 //!   every short-lived browser has to pair again. A remembered phone keeps
 //!   its token, streams, and chats.
