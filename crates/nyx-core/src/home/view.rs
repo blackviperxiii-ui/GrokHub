@@ -107,6 +107,8 @@ pub enum TileState {
 pub enum TileAction {
     /// Start a new chat with this ask (one of the fixed Home asks).
     Ask { ask: String },
+    /// Accept a Pulse idea and open its text as an editable chat draft.
+    DraftIdea { id: String, text: String },
     /// Open an existing chat.
     OpenChat { id: String },
     /// Go to a page: `pulse`, `library`, `board`, `playbooks`...
@@ -347,13 +349,13 @@ pub struct Fit {
     pub buttons: usize,
 }
 
-/// Small shows the text alone; Medium about four rows and two buttons;
-/// Large about eight rows and three buttons.
+/// Small shows two rows or one primary action; Medium about four rows and
+/// two buttons; Large about eight rows and three buttons.
 pub fn fit(size: ModuleSize) -> Fit {
     match size {
         ModuleSize::Small => Fit {
-            rows: 0,
-            buttons: 0,
+            rows: 2,
+            buttons: 1,
         },
         ModuleSize::Medium => Fit {
             rows: 4,
@@ -455,7 +457,8 @@ mod tests {
             fit(ModuleSize::Medium),
             fit(ModuleSize::Large),
         );
-        assert_eq!((s.rows, s.buttons), (0, 0));
+        assert_eq!((s.rows, s.buttons), (2, 1));
+        assert!(s.rows < m.rows && s.buttons < m.buttons);
         assert!(m.rows < l.rows && m.buttons < l.buttons);
     }
 

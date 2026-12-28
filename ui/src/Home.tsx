@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 import {
   getHomeLayout,
   getHomeSlot,
@@ -30,6 +30,8 @@ import { GameNote, useNoteStatus } from "./GameNote";
 import { PcSheet } from "./PcSheet";
 import { openExternal } from "./external";
 import { copyText } from "./features/clipboard/copyText";
+import { UpNextGames } from "./features/home-tiles/UpNextGames";
+import { useReroll } from "./features/home-tiles/useReroll";
 import { readCachedHomePage, writeCachedHomePage } from "./features/home-center/snapshot";
 import { useHomeCenter } from "./features/home-center/useHomeCenter";
 import { PageShell } from "./LayoutPrimitives";
@@ -39,7 +41,7 @@ import { useArtUrl } from "./nyx";
 import type { View } from "./Palette";
 import { isHomeView, type HomeDeepLink } from "./features/home-links/homeDeepLink";
 import type { Section } from "./sections";
-import { NO_STEPS, Weeks, XpBar } from "./xp";
+import { Weeks, XpBar } from "./xp";
 
 export const SETUP_COPIED = "Setup steps copied. Paste them in a terminal.";
 export const SETUP_NOT_COPIED = "Couldn't copy the setup steps. Try again.";
@@ -75,14 +77,14 @@ function openLink(go: HomeRoutes, link: HomeDeepLink) {
 }
 
 /** Where a feature's switch lives when the tile can't turn it on itself. */
-const FEATURE_SECTION: Record<string, Section> = { net_log: "privacy", local_ai: "localAi" };
+const FEATURE_SECTION: Record<string, Section> = { net_log: "pcHelpers", local_ai: "localAi" };
 
 /** Switches a tile turns on in place on the PC (they need nothing else). */
 const TURN_ON_HERE = new Set(["net_log"]);
 
 /** How much of a tile each size shows (core's `fit`). */
 const FIT: Record<SlotSize, { rows: number; buttons: number }> = {
-  small: { rows: 0, buttons: 0 },
+  small: { rows: 2, buttons: 1 },
   medium: { rows: 4, buttons: 2 },
   large: { rows: 8, buttons: 3 },
 };
@@ -96,10 +98,16 @@ export function runAction(
   remote: boolean,
   reload: () => void,
   say: (text: string) => void = () => {},
+  reroll: () => void = reload,
 ) {
   switch (a.kind) {
     case "ask":
       return go.onAskNow(a.ask);
+    case "draftIdea":
+      void pulseAct(a.id, "accept").catch((err) =>
+        say(errorText(err, "Couldn't record that you took this idea.")),
+      );
+      return go.onAsk(a.text);
     case "openChat":
       return openLink(go, { tab: "chat", entityId: a.id, action: "open" });
     case "nav":
@@ -190,8 +198,13 @@ export function runAction(
       }
       return;
     case "reroll":
+      return reroll();
     case "retry":
       return reload();
+    default: {
+      const unknown: never = a;
+      return unknown;
+    }
   }
 }
 
@@ -228,6 +241,7 @@ function ViewBody({
   reload,
   say,
   stale,
+  reroll,
 }: {
   slotName: string;
   view: TileView;
@@ -237,15 +251,26 @@ function ViewBody({
   reload: () => void;
   say: (text: string) => void;
   stale: string | null;
+  reroll: () => void;
 }) {
   const fit = FIT[size];
-  const run = (a: TileAction) => runAction(a, go, remote, reload, say);
-  const rows = view.rows.slice(0, fit.rows);
+  const run = (a: TileAction) => runAction(a, go, remote, reload, say, reroll);
   // A paired browser can't open this computer's Details sheet, so it gets
   // neither the button nor that tap; a Small tile falls back to its button.
   const here = (a: TileAction | null) => (a && !(remote && a.kind === "details") ? a : null);
   const usable = view.buttons.filter((b) => here(b.action));
-  const buttons = usable.slice(0, fit.buttons);
+  // A Small tile shows its first two rows, or its primary action when it has
+  // no rows or the action is the one the tile wants pressed.
+  const primary = usable.find((b) => b.primary);
+  const rows = view.rows.slice(0, fit.rows);
+  const buttons =
+    size === "small"
+      ? primary
+        ? [primary]
+        : rows.length === 0
+          ? usable.slice(0, fit.buttons)
+          : []
+      : usable.slice(0, fit.buttons);
   const head = (
     <>
       <span className={`home-big tone-${view.text.tone}`}>{view.text.big}</span>
@@ -364,29 +389,31 @@ function body(
   say: (text: string) => void,
   now: number,
   xpBar: boolean,
+  reroll: () => void,
 ): ReactNode {
   switch (tile.kind) {
     case "objectives": {
-      const steps = tile.mission?.steps.filter((s) => s.status !== "cancelled") ?? [];
+      const today = tile.today ?? [];
       return (
         <>
           <Go label="Open Objectives" onClick={() => go.onOpen("objectives")}>
-            {tile.mission && steps.length > 0 ? (
+            {today.length > 0 ? (
               <>
                 <span className="home-count">
-                  {tile.mission.done} / {tile.mission.total}
+                  {today.filter((o) => o.done).length} / {today.length}
                 </span>
-                {tile.mission.title && <span className="home-strong">{tile.mission.title}</span>}
+                <span className="home-strong">Today</span>
                 <span className="home-steps">
-                  {steps.slice(0, slot.size === "small" ? 2 : 4).map((s) => (
-                    <span key={s.id} className={s.status === "verified" ? "done" : ""}>
-                      {s.text}
+                  {today.slice(0, slot.size === "small" ? 2 : 4).map((o) => (
+                    <span key={o.id} className={o.done ? "done" : ""}>
+                      {o.title}
+                      {o.detail && <span className="home-muted"> · {o.detail}</span>}
                     </span>
                   ))}
                 </span>
               </>
             ) : (
-              <span className="home-muted">{NO_STEPS}</span>
+              <span className="home-muted">No objectives for today. Add one on Objectives.</span>
             )}
             <XpBar xp={tile.xp} compact={xpBar} />
           </Go>
@@ -397,7 +424,7 @@ function body(
     case "streak":
       return (
         <Go label="Open Objectives" onClick={() => go.onOpen("objectives")}>
-          {!xpBar && <XpBar xp={tile.xp} />}
+          <XpBar xp={tile.xp} compact={xpBar} />
           <Weeks week={tile.xp.week} />
         </Go>
       );
@@ -406,7 +433,7 @@ function body(
         <span className="home-muted">No chats yet.</span>
       ) : (
         <ul className="home-rows">
-          {tile.chats.map((c) => (
+          {tile.chats.slice(0, slot.size === "small" ? 2 : tile.chats.length).map((c) => (
             <li key={c.id}>
               <button type="button" className="home-row" onClick={() => openLink(go, { tab: "chat", entityId: c.id, action: "open" })}>
                 {c.title || "Untitled chat"}
@@ -446,7 +473,7 @@ function body(
             <span className="home-muted">Nothing scheduled.</span>
           ) : (
             <span className="home-rows">
-              {tile.next.map((a) => (
+              {tile.next.slice(0, slot.size === "small" ? 2 : tile.next.length).map((a) => (
                 <span key={a.id}>
                   <span className="home-strong">{a.name}</span>
                   <span className="home-muted">{a.summary}</span>
@@ -499,11 +526,7 @@ function body(
           {tile.games.length === 0 ? (
             <span className="home-muted">No Steam games found.</span>
           ) : (
-            <span className="home-rows">
-              {tile.games.map((g) => (
-                <span key={g.appId}>{g.name}</span>
-              ))}
-            </span>
+            <UpNextGames games={tile.games} size={slot.size} />
           )}
         </Go>
       );
@@ -520,6 +543,7 @@ function body(
           reload={reload}
           say={say}
           stale={tile.view.state === "warming" ? null : staleLabel(tile.view.updatedMs, slot.refreshSecs, now)}
+          reroll={reroll}
         />
       );
   }
@@ -628,6 +652,27 @@ export function Home({
   const inFlightSlots = useRef<Set<string>>(new Set());
   const cycleBusy = useRef(false);
   const genRef = useRef(0);
+  // Counts rerolls so a read that started before one never shows the old pick.
+  const rerolls = useRef(0);
+  // The read cycle whose reroll is still pending.
+  const rerolling = useRef<number | null>(null);
+
+  const reroll = useReroll(
+    rerolls,
+    rerolling,
+    genRef,
+    conversationId,
+    (tile) => {
+      const nextTiles = { ...slotTilesRef.current, what_to_play: tile };
+      slotTilesRef.current = nextTiles;
+      setSlotTiles(nextTiles);
+      if (pageRef.current) {
+        writeCachedHomePage(pageRef.current, nextTiles, conversationId, remote);
+      }
+    },
+    setNow,
+    say,
+  );
 
   const loadSlot = (module: string, convId: string | undefined, gen: number): Promise<void> => {
     if (inFlightSlots.current.has(module)) return Promise.resolve();
@@ -639,11 +684,13 @@ export function Home({
       delete next[module];
       return next;
     });
+    const rerollAtStart = rerolls.current;
     return Promise.resolve()
       .then(() => getHomeSlot(module, convId))
       .then(
         (tile) => {
           if (gen !== genRef.current) return;
+          if (module === "what_to_play" && (rerolling.current === gen || rerollAtStart !== rerolls.current)) return;
           const nextTiles = { ...slotTilesRef.current, [module]: tile };
           slotTilesRef.current = nextTiles;
           setSlotTiles(nextTiles);
@@ -774,6 +821,38 @@ export function Home({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [every, conversationId, reads]);
 
+  // Frame Rate reads only its own slot at its own cadence, so the rest of
+  // Home keeps its slower cycle.
+  const frameRateSecs =
+    page?.slots.find((s) => s.module === "frame_rate")?.refreshSecs ?? null;
+  const readFrameRate = useEffectEvent(() =>
+    loadSlot("frame_rate", conversationId, genRef.current),
+  );
+  useEffect(() => {
+    if (frameRateSecs === null || frameRateSecs <= 0) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      clearTimeout(timer);
+      if (!active || document.visibilityState === "hidden") return;
+      timer = setTimeout(() => {
+        if (!active || document.visibilityState === "hidden") return;
+        void readFrameRate().finally(arm);
+      }, frameRateSecs * 1000);
+    };
+    const onShow = () => {
+      if (document.visibilityState === "hidden") clearTimeout(timer);
+      else arm();
+    };
+    arm();
+    document.addEventListener("visibilitychange", onShow);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onShow);
+    };
+  }, [frameRateSecs, conversationId, reads]);
+
   return (
     <PageShell
       className="home"
@@ -867,7 +946,7 @@ export function Home({
                   ) : pending ? (
                     <span className="home-muted">Loading…</span>
                   ) : (
-                    body(tile, slot, routes, remote, reload, say, now, page.xpBar)
+                    body(tile, slot, routes, remote, reload, say, now, page.xpBar, reroll)
                   )}
                 </li>
               );
