@@ -3,7 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 use base64::Engine;
@@ -234,23 +234,28 @@ pub(crate) async fn print_lab_plate_install_slicer(
 
 /// Install the pinned OrcaSlicer, for the plate tools, the Slicer tab or the
 /// agent's slice tool. `on` gets the percent downloaded, when known.
+/// Wait for the managed OrcaSlicer files. Another install can hold them for
+/// minutes; `None` once `stop` says so.
+pub(crate) fn lock_slicer(stop: &dyn Fn() -> bool) -> Option<MutexGuard<'static, ()>> {
+    loop {
+        if stop() {
+            return None;
+        }
+        match SLICER_LOCK.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(err)) => return Some(err.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+}
+
 pub(crate) fn install_slicer(
     dir: &Path,
     stop: &dyn Fn() -> bool,
     on: &mut dyn FnMut(Option<u8>),
 ) -> Result<(), String> {
     require_print_lab()?;
-    // Another install can hold this for minutes; Stop still works meanwhile.
-    let _guard = loop {
-        if stop() {
-            return Err("The OrcaSlicer download stopped.".into());
-        }
-        match SLICER_LOCK.try_lock() {
-            Ok(guard) => break guard,
-            Err(TryLockError::Poisoned(err)) => break err.into_inner(),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
-        }
-    };
+    let _guard = lock_slicer(stop).ok_or("The OrcaSlicer download stopped.")?;
     if slicer::installed(dir) {
         return Ok(());
     }

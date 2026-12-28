@@ -1,0 +1,1 @@
+- Print Lab: Settings > Your PC > Slicer engines installs, updates, removes and checks Creality Print (the default), PrusaSlicer, Bambu Studio, CuraEngine and OrcaSlicer with one click, finds copies already on the computer, and accepts a path of your own.
