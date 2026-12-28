@@ -258,7 +258,31 @@ fn a_plan_reply_streams_its_thinking_and_keeps_the_sealed_reasoning() {
     let (item, wrote) = out.reasoning_items[0].reasoning_of("reasoning").unwrap();
     assert_eq!(out.reasoning_items.len(), 1);
     assert_eq!(item["encrypted_content"], "enc-1");
-    assert_eq!(wrote, "gpt-plan");
+    assert_eq!(wrote, "chatgpt/gpt-plan");
+    // The plan gets it back; an API key's account couldn't open it.
+    let req = ResponsesRequest {
+        model: "chatgpt/gpt-plan".into(),
+        effort: None,
+        input: vec![
+            out.reasoning_items[0].clone(),
+            InputItem::Message {
+                role: "assistant".into(),
+                content: vec![ContentPart::InputText("Hi.".into())],
+            },
+        ],
+        conversation_id: "c1".into(),
+        tools: Vec::new(),
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    };
+    let sent = |account: &str| {
+        crate::route::providers::openai_responses_body("gpt-plan", None, &req, false, account)
+            .to_string()
+            .contains("enc-1")
+    };
+    assert!(sent(&account("gpt-plan")));
+    assert!(!sent("gpt-plan"));
 }
 
 #[test]

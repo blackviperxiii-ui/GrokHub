@@ -58,6 +58,22 @@ impl ProviderTransport for Replies {
     }
 }
 
+/// Show thinking on, as the app starts with it, until dropped.
+struct Shown;
+
+impl Shown {
+    fn on() -> Self {
+        super::super::policy::set_show_thinking(true);
+        Self
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        super::super::policy::set_show_thinking(false);
+    }
+}
+
 /// One provider in a fresh config dir, with the replies it will give.
 struct Host {
     dir: PathBuf,
@@ -598,13 +614,6 @@ fn a_host_that_refuses_a_thinking_field_gets_the_turn_without_it() {
 /// work, and a chat with it off, keep the level the router picked.
 #[test]
 fn a_light_chat_turn_reasons_at_low_when_its_thoughts_are_shown() {
-    struct Off;
-    impl Drop for Off {
-        fn drop(&mut self) {
-            super::super::policy::set_show_thinking(false);
-        }
-    }
-    let _off = Off;
     let effort = |class: &str, menu: &[&str]| {
         let mut reg = Registry::default();
         let mut model = xai("grok-4.7", 350_000);
@@ -622,7 +631,7 @@ fn a_light_chat_turn_reasons_at_low_when_its_thoughts_are_shown() {
     };
     let full = ["none", "low", "medium", "high"];
     assert_eq!(effort("chat:quick", &full).as_deref(), Some("none"));
-    super::super::policy::set_show_thinking(true);
+    let _shown = Shown::on();
     assert_eq!(effort("chat:quick", &full).as_deref(), Some("low"));
     // A model with no low goes up to its next level.
     assert_eq!(
@@ -633,6 +642,9 @@ fn a_light_chat_turn_reasons_at_low_when_its_thoughts_are_shown() {
         effort("background:classify", &full).as_deref(),
         Some("none")
     );
+    let shows = super::super::policy::shows_thinking;
+    assert!(shows("code:multi-file") && shows("desktop:soft"));
+    assert!(!shows("background:judge") && !shows("routine:fill"));
 }
 
 /// A local model that hands over its whole reply at once, as a paired
@@ -757,6 +769,7 @@ fn an_on_device_chat_shows_each_piece_of_thinking_as_it_comes() {
 /// memory, a read-only one) still thinks out loud on OpenAI and Gemini.
 #[test]
 fn openai_and_gemini_show_thoughts_when_the_app_does_the_searching() {
+    let _shown = Shown::on();
     let said = sse(&[
         json!({"type":"response.reasoning_summary_text.delta","delta":"Say hi."}),
         json!({"type":"response.output_text.delta","delta":"Hi."}),
@@ -804,6 +817,7 @@ fn openai_and_gemini_show_thoughts_when_the_app_does_the_searching() {
 /// An account without the Responses API still gets its answer.
 #[test]
 fn a_refused_responses_call_goes_again_as_a_plain_chat_call() {
+    let _shown = Shown::on();
     let plain = sse(&[json!({"choices":[{"delta":{"content":"Hi."},"finish_reason":"stop"}]})]);
     let host = Host::new(
         "think-openai-plain",
@@ -826,6 +840,7 @@ fn a_refused_responses_call_goes_again_as_a_plain_chat_call() {
 /// Haiku 4.5 lists no efforts, so nothing else would ask it to think.
 #[test]
 fn a_claude_with_no_efforts_is_asked_to_think_when_the_chat_shows_it() {
+    let _shown = Shown::on();
     let host = Host::new(
         "think-claude-plain",
         "https://api.anthropic.com",

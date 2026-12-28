@@ -149,12 +149,14 @@ pub fn set_show_thinking(on: bool) {
     SHOW_THINKING.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether a step in `class` has thoughts the person sees.
+/// Whether a step in `class` has thoughts the person sees: all but the app's
+/// own work.
 pub fn shows_thinking(class: &str) -> bool {
-    class.starts_with("chat:") && SHOW_THINKING.load(std::sync::atomic::Ordering::Relaxed)
+    let own = class.starts_with("background:") || class.starts_with("routine:");
+    !own && SHOW_THINKING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The rung a step in `class` is sent at. A chat whose thoughts are shown
+/// The rung a step in `class` is sent at. One whose thoughts are shown
 /// always reasons a little: `none` would leave the person nothing to read.
 pub fn shown_rung(class: &str, rung: usize) -> usize {
     if shows_thinking(class) {
