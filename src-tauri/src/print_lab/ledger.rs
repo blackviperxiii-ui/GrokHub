@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::BufReader;
-use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -146,43 +146,51 @@ fn read_clone(config: &Path, name: &str) -> Result<PreviewAsset, String> {
 
 // --- When a print starts or ends ---
 
-/// Printers seen printing, by address.
-static PRINTING: Mutex<BTreeMap<IpAddr, bool>> = Mutex::new(BTreeMap::new());
+/// Saved printers seen printing, by name. Two can share one address.
+static PRINTING: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
 
 /// Whether a printer just started or stopped printing.
-fn turned(ip: IpAddr, printing: bool) -> bool {
+fn turned(name: &str, printing: bool) -> bool {
     let mut seen = PRINTING.lock().unwrap_or_else(|e| e.into_inner());
-    seen.insert(ip, printing).unwrap_or(false) != printing
+    seen.insert(name.to_string(), printing).unwrap_or(false) != printing
+}
+
+/// The saved printer that answers at an address, by the port it was read on.
+fn printer_at(config: &Path, at: SocketAddr) -> Option<(String, Target)> {
+    let known = Fleet::load(config).ok()?.known(config);
+    known.into_iter().find(|(_, target)| {
+        matches!(&target.link, Link::Lan { ip, ports }
+            if *ip == at.ip() && [ports.moonraker, ports.octoprint].contains(&at.port()))
+    })
+}
+
+/// [`saw`], for a reader that knows a printer by its address.
+pub(crate) fn saw_at(config: &Path, at: SocketAddr, printing: bool) {
+    if let Some((name, target)) = printer_at(config, at) {
+        saw(config, &name, &target, printing);
+    }
 }
 
 /// Note what a status read said. When a print just ended, count it in the
 /// ledger while the printer still shows why. One just started is noted too, so
 /// a printer with a wrong clock can't misplace it. A miss is caught up the next
 /// time the ledger is opened, because the printer keeps its list.
-pub(crate) fn saw(config: &Path, ip: IpAddr, printing: bool) {
-    if !turned(ip, printing) {
+pub(crate) fn saw(config: &Path, name: &str, target: &Target, printing: bool) {
+    if !turned(name, printing) {
         return;
     }
-    let config = config.to_path_buf();
+    let (config, name, target) = (config.to_path_buf(), name.to_string(), target.clone());
     let _ = std::thread::Builder::new()
         .name("print-ledger".into())
         .spawn(move || {
             // The printer writes its list a moment after the last move.
             std::thread::sleep(Duration::from_secs(5));
-            count_at(&config, ip);
+            count(&config, &name, &target);
         });
 }
 
-fn count_at(config: &Path, ip: IpAddr) {
-    let known = Fleet::load(config).map(|f| f.known(config));
-    let at = |t: &Target| matches!(&t.link, Link::Lan { ip: at, .. } if *at == ip);
-    let Some((name, target)) = known
-        .ok()
-        .and_then(|all| all.into_iter().find(|p| at(&p.1)))
-    else {
-        return;
-    };
-    if let Err(why) = ledger::sync(config, &name, &target, nyx_core::now_ms()) {
+fn count(config: &Path, name: &str, target: &Target) {
+    if let Err(why) = ledger::sync(config, name, target, nyx_core::now_ms()) {
         eprintln!("print ledger: a finished print wasn't counted yet: {why}");
     }
 }

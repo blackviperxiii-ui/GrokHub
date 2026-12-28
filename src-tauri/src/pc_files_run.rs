@@ -621,7 +621,7 @@ pub fn beat(config_dir: &Path, pid: u32, now: u64, run: &mut Run) -> Did {
                     status.state,
                     pa::PrintState::Printing | pa::PrintState::Paused | pa::PrintState::Filament
                 );
-                crate::print_lab::ledger::saw(config_dir, at.ip(), printing);
+                crate::print_lab::ledger::saw_at(config_dir, at, printing);
             }
             Some(status)
         };

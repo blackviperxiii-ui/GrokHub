@@ -199,17 +199,30 @@ fn a_printer_that_is_off_shows_the_prints_saved_before() {
 fn a_print_that_just_ended_is_counted_without_opening_the_ledger() {
     let bench = Bench::new("ended");
     bench.spool();
-    let ip: IpAddr = "192.168.77.77".parse().unwrap();
-    assert!(!turned(ip, false));
-    assert!(turned(ip, true));
-    assert!(!turned(ip, true));
-    assert!(turned(ip, false));
-    assert!(!turned(ip, false));
+    assert!(!turned("Far", false));
+    assert!(turned("Far", true));
+    assert!(!turned("Far", true));
+    assert!(turned("Far", false));
+    assert!(!turned("Far", false));
+
+    // An idle printer on the same host, listed first, isn't mixed up with it.
+    let idle = serve(nyx_core::now_ms() / 1000, Arc::new(Mutex::new(false)));
+    let mut fleet = Fleet::load(&bench.dir).unwrap();
+    let mut desk = fleet.printers[0].clone();
+    desk.name = "Desk".into();
+    let Link::Lan { ports, .. } = &mut desk.link else {
+        unreachable!()
+    };
+    let port = std::mem::replace(&mut ports.moonraker, idle);
+    fleet.printers.insert(0, desk);
+    fleet.save(&bench.dir).unwrap();
+    let found = printer_at(&bench.dir, (Ipv4Addr::LOCALHOST, port).into());
+    assert_eq!(found.unwrap().0, "Shop");
 
     // The status the Printers tab polls is what notices the end.
     *bench.printing.lock().unwrap() = true;
     super::super::telemetry_view(&bench.dir, "Shop").unwrap();
-    count_at(&bench.dir, Ipv4Addr::LOCALHOST.into());
+    super::super::telemetry_view(&bench.dir, "Desk").unwrap();
     assert_eq!(bench.grams(), 500.0);
     *bench.printing.lock().unwrap() = false;
     super::super::telemetry_view(&bench.dir, "Shop").unwrap();

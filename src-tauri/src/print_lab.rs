@@ -367,8 +367,8 @@ pub fn telemetry_view(config_dir: &Path, name: &str) -> Result<TelemetryView, St
         Ok(snap) => {
             let state = snap.telemetry.state;
             // A fault can sit over a paused print, so it doesn't end one.
-            if let (Link::Lan { ip, .. }, true) = (&target.link, state.busy() || state.ready()) {
-                ledger::saw(config_dir, *ip, state.busy());
+            if state.busy() || state.ready() {
+                ledger::saw(config_dir, &found, &target, state.busy());
             }
             Ok(telemetry_from_snapshot(&found, snap))
         }

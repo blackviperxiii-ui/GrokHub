@@ -860,7 +860,7 @@ pub fn clone_slice(
         .ok_or("The printer no longer lists that print.")?;
     std::fs::create_dir_all(folder)
         .map_err(|e| format!("The folder for cloned slices can't be made: {e}"))?;
-    let part = Part(folder.join(format!(".{}.part", new_id("clone")?)));
+    let part = Part(folder.join(format!(".{}.part", new_id("slice")?)));
     let saved = |e: std::io::Error| format!("The cloned slice can't be saved: {e}");
     let mut file = std::fs::File::create_new(&part.0).map_err(saved)?;
     creality::copy_job_file(target, &found, &mut file)?;
