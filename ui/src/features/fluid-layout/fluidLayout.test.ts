@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import printLabCss from "./features/print-lab/PrintLab.css?raw";
-import printersCss from "./features/print-lab/PrintersTab.css?raw";
-import { countTracks } from "./features/home-center/useGridColumns";
-import stylesCss from "./styles.css?raw";
+import printLabCss from "../print-lab/PrintLab.css?raw";
+import printersCss from "../print-lab/PrintersTab.css?raw";
+import { countTracks } from "../home-center/useGridColumns";
+import stylesCss from "../../styles.css?raw";
 
 // jsdom resolves the cascade but does no layout. Real widths, scrollbar
 // positions and breakpoints are measured in a browser by e2e/layout-sweep.mjs.
