@@ -85,7 +85,7 @@ impl Fixture {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let now = nyx_core::now_ms();
-        let noon = now / cm::DAY_MS * cm::DAY_MS + 12 * cm::HOUR_MS;
+        let noon = now / cm::DAY_MS * cm::DAY_MS + 6 * cm::HOUR_MS;
         let f = Self {
             dir,
             now: Cell::new(noon),
