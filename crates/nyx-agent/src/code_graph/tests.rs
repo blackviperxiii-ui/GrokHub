@@ -713,3 +713,333 @@ fn aliased_import_resolves_call_to_original_name() {
         "renamed() must resolve to helper in src/dep.ts"
     );
 }
+
+fn set_mtime(path: &Path, time: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+fn symbol_names(conn: &Connection) -> Vec<String> {
+    conn.prepare("SELECT name FROM symbols ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+}
+
+#[test]
+fn edits_with_same_size_and_mtime_update_symbols() {
+    let (ws, cfg, _g) = temp_pair("same-size-edit");
+    write_file(&ws, "a.rs", "pub fn alpha() {}\n");
+    let path = ws.join("a.rs");
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    set_mtime(&path, old);
+    explore(&ws, &cfg, &req("alpha")).unwrap();
+
+    let ctx = crate::tools::ToolCtx {
+        workspace: &ws,
+        desktop: None,
+        stop: &|| false,
+        tasks: None,
+        owner: None,
+        session: None,
+    };
+    let out = crate::tools::dispatch(
+        &ctx,
+        "write",
+        r#"{"path":"a.rs","content":"pub fn bravo() {}\n"}"#,
+    );
+    assert!(!out.failed, "{}", out.text);
+    set_mtime(&path, old);
+    let found = explore(&ws, &cfg, &req("bravo")).unwrap();
+    assert!(found.contains("bravo"), "{found}");
+    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["bravo"]);
+
+    let out = crate::tools::dispatch(
+        &ctx,
+        "search_replace",
+        r#"{"file_path":"a.rs","old_string":"bravo","new_string":"delta"}"#,
+    );
+    assert!(!out.failed, "{}", out.text);
+    set_mtime(&path, old);
+    let found = explore(&ws, &cfg, &req("delta")).unwrap();
+    assert!(found.contains("delta"), "{found}");
+    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["delta"]);
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+fn expire_hash(ws: &Path, cfg: &Path) {
+    open_db(ws, cfg)
+        .execute(
+            "UPDATE meta SET value = '0' WHERE key = 'last_full_hash_ms'",
+            [],
+        )
+        .unwrap();
+}
+
+#[test]
+fn external_same_size_rewrite_is_detected_after_ttl() {
+    let (ws, cfg, _g) = temp_pair("ttl");
+    write_file(&ws, "a.rs", "pub fn alpha() {}\n");
+    let path = ws.join("a.rs");
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    set_mtime(&path, old);
+    super::sync::sync_workspace(&ws, &cfg).unwrap();
+
+    write_file(&ws, "a.rs", "pub fn bravo() {}\n");
+    set_mtime(&path, old);
+    let last_hash = || -> String {
+        open_db(&ws, &cfg)
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'last_full_hash_ms'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let initial_hash = (last_hash().parse::<i64>().unwrap() - 1_000).to_string();
+    open_db(&ws, &cfg)
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'last_full_hash_ms'",
+            [&initial_hash],
+        )
+        .unwrap();
+    let (_, before) = super::sync::sync_workspace(&ws, &cfg).unwrap();
+    assert_eq!(before.changed, 0);
+    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["alpha"]);
+    // A sync that skipped hashing must not postpone the next full hash.
+    assert_eq!(last_hash(), initial_hash);
+
+    expire_hash(&ws, &cfg);
+    let (_, after) = super::sync::sync_workspace(&ws, &cfg).unwrap();
+    assert_eq!(after.changed, 1);
+    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["bravo"]);
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn successful_edits_mark_dirty_and_sync_only_those_files() {
+    let (ws, cfg, _g) = temp_pair("dirty-only");
+    write_file(&ws, "a.rs", "pub fn alpha() {}\n");
+    write_file(&ws, "b.rs", "pub fn other() {}\n");
+    super::sync::sync_workspace(&ws, &cfg).unwrap();
+    let ctx = crate::tools::ToolCtx {
+        workspace: &ws,
+        desktop: None,
+        stop: &|| false,
+        tasks: None,
+        owner: None,
+        session: None,
+    };
+
+    let failed = crate::tools::dispatch(
+        &ctx,
+        "search_replace",
+        r#"{"file_path":"a.rs","old_string":"missing","new_string":"bravo"}"#,
+    );
+    assert!(failed.failed);
+    assert!(!super::sync::is_dirty(&ws, Path::new("a.rs")));
+
+    let out = crate::tools::dispatch(
+        &ctx,
+        "write",
+        r#"{"path":"a.rs","content":"pub fn bravo() {}\n"}"#,
+    );
+    assert!(!out.failed, "{}", out.text);
+    assert!(super::sync::is_dirty(&ws, Path::new("a.rs")));
+
+    write_file(&ws, "b.rs", "pub fn external_change() {}\n");
+    let (_, stats) = super::sync::sync_workspace(&ws, &cfg).unwrap();
+    assert_eq!(stats.changed, 1);
+    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["bravo", "other"]);
+    assert!(!super::sync::is_dirty(&ws, Path::new("a.rs")));
+
+    let out = crate::tools::dispatch(
+        &ctx,
+        "search_replace",
+        r#"{"file_path":"a.rs","old_string":"bravo","new_string":"delta"}"#,
+    );
+    assert!(!out.failed, "{}", out.text);
+    assert!(super::sync::is_dirty(&ws, Path::new("a.rs")));
+    std::fs::remove_file(ws.join("a.rs")).unwrap();
+    let (_, stats) = super::sync::sync_workspace(&ws, &cfg).unwrap();
+    assert_eq!(stats.removed, 1);
+    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["other"]);
+
+    let (_, stats) = super::sync::sync_workspace(&ws, &cfg).unwrap();
+    assert_eq!(stats.changed, 1);
+    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["external_change"]);
+
+    let out = crate::tools::dispatch(
+        &ctx,
+        "write",
+        r#"{"path":"new.rs","content":"pub fn created() {}\n"}"#,
+    );
+    assert!(!out.failed, "{}", out.text);
+    let (_, stats) = super::sync::sync_workspace(&ws, &cfg).unwrap();
+    assert_eq!(stats.indexed, 1);
+    assert_eq!(
+        symbol_names(&open_db(&ws, &cfg)),
+        vec!["created", "external_change"]
+    );
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+fn edge_snapshot(conn: &Connection) -> Vec<String> {
+    conn.prepare(
+        "SELECT f.path, e.kind, e.dst_name, e.line, COALESCE(df.path, ''), COALESCE(d.name, '')
+         FROM edges e
+         JOIN files f ON f.id = e.src_file
+         LEFT JOIN symbols d ON d.id = e.dst_symbol
+         LEFT JOIN files df ON df.id = d.file_id
+         ORDER BY 1, 2, 3, 4, 5, 6",
+    )
+    .unwrap()
+    .query_map([], |r| {
+        Ok(format!(
+            "{}|{}|{}|{}|{}|{}",
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?
+        ))
+    })
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect()
+}
+
+fn assert_matches_full_resolution(ws: &Path, cfg: &Path) {
+    let conn = open_db(ws, cfg);
+    let incremental = edge_snapshot(&conn);
+    super::resolve::resolve_all(&conn).unwrap();
+    assert_eq!(incremental, edge_snapshot(&conn));
+}
+
+#[test]
+fn incremental_resolution_updates_dependent_edges_only() {
+    let (ws, cfg, _g) = temp_pair("incremental-resolve");
+    write_file(&ws, "dep.ts", "export function helper() {}\n");
+    write_file(
+        &ws,
+        "app.ts",
+        "import { helper as renamed } from './dep';\nexport function run() { renamed(); }\n",
+    );
+    write_file(&ws, "x.ts", "export function unrelated() {}\n");
+    write_file(&ws, "y.ts", "export function caller() { unrelated(); }\n");
+    super::sync::sync_workspace(&ws, &cfg).unwrap();
+
+    let conn = open_db(&ws, &cfg);
+    conn.execute_batch(
+        "CREATE TABLE touched (path TEXT);
+         CREATE TRIGGER record_edge_update AFTER UPDATE OF dst_symbol ON edges
+         BEGIN
+           INSERT INTO touched SELECT path FROM files WHERE id = NEW.src_file;
+         END;",
+    )
+    .unwrap();
+
+    write_file(&ws, "dep.ts", "// moved\nexport function helper() {}\n");
+    super::sync::sync_workspace(&ws, &cfg).unwrap();
+    assert_eq!(resolved_call_path(&conn, "run").as_deref(), Some("dep.ts"));
+    let touched: Vec<String> = conn
+        .prepare("SELECT DISTINCT path FROM touched ORDER BY path")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(touched.contains(&"app.ts".to_string()), "{touched:?}");
+    assert!(!touched.contains(&"y.ts".to_string()), "{touched:?}");
+    assert_matches_full_resolution(&ws, &cfg);
+
+    write_file(&ws, "duplicate.ts", "export function helper() {}\n");
+    super::sync::sync_workspace(&ws, &cfg).unwrap();
+    assert_matches_full_resolution(&ws, &cfg);
+
+    std::fs::remove_file(ws.join("dep.ts")).unwrap();
+    super::sync::sync_workspace(&ws, &cfg).unwrap();
+    assert_eq!(resolved_call_path(&conn, "run"), None);
+    assert_matches_full_resolution(&ws, &cfg);
+
+    write_file(&ws, "dep.ts", "export function different() {}\n");
+    super::sync::sync_workspace(&ws, &cfg).unwrap();
+    assert_matches_full_resolution(&ws, &cfg);
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn generic_references_require_local_or_imported_symbols() {
+    let (ws, cfg, _g) = temp_pair("ambient");
+    write_file(
+        &ws,
+        "dep.ts",
+        "export class imported {}\nexport class ambient {}\n",
+    );
+    write_file(
+        &ws,
+        "app.ts",
+        "import { imported } from './dep';\nclass local {}\nconst values = [imported, ambient, local];\n",
+    );
+    super::sync::sync_workspace(&ws, &cfg).unwrap();
+    let conn = open_db(&ws, &cfg);
+    let target = |name: &str| -> Option<String> {
+        conn.query_row(
+            "SELECT df.path FROM edges e
+             JOIN files f ON f.id = e.src_file
+             JOIN symbols d ON d.id = e.dst_symbol
+             JOIN files df ON df.id = d.file_id
+             WHERE f.path = 'app.ts' AND e.kind = 'references' AND e.dst_name = ?1",
+            [name],
+            |r| r.get(0),
+        )
+        .ok()
+    };
+    let refs: Vec<String> = edge_snapshot(&conn)
+        .into_iter()
+        .filter(|e| e.starts_with("app.ts|references|"))
+        .collect();
+    assert!(
+        refs.iter().any(|e| e.contains("|ambient|")),
+        "fixture must contain an ambient reference: {refs:?}"
+    );
+    assert_eq!(target("imported").as_deref(), Some("dep.ts"), "{refs:?}");
+    assert_eq!(target("ambient"), None, "{refs:?}");
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}
+
+#[test]
+fn graph_cap_keeps_focused_ui_files_and_reports_truncation() {
+    let (ws, cfg, _g) = temp_pair("ranked-graph");
+    write_file(&ws, "a.rs", "pub fn first() {}\n");
+    write_file(&ws, "b.rs", "pub fn second() {}\n");
+    write_file(&ws, "ui/view.ts", "export function view() {}\n");
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for rel in ["a.rs", "b.rs", "ui/view.ts"] {
+        set_mtime(&ws.join(rel), old);
+    }
+    let focus = vec!["ui/view.ts".to_string()];
+    let (conn, stats) = super::sync::sync_focused(&ws, &cfg, &focus, 2).unwrap();
+    assert!(stats.capped);
+    assert_eq!(stats.files, 2);
+    assert_eq!(stats.total_files, 3);
+    assert_eq!(symbol_names(&conn), vec!["first", "view"]);
+    let out = super::query::render(&conn, &ws, &req("view"), &stats).unwrap();
+    assert!(out.contains("truncated to 2 of 3 files"), "{out}");
+
+    super::mark_dirty(&ws, &[ws.join("ui/view.ts")]);
+    let (conn, stats) = super::sync::sync_focused(&ws, &cfg, &focus, 2).unwrap();
+    assert!(stats.capped);
+    assert_eq!(symbol_names(&conn), vec!["first", "view"]);
+
+    let (conn, _) = super::sync::sync_focused(&ws, &cfg, &["b.rs".to_string()], 1).unwrap();
+    assert_eq!(symbol_names(&conn), vec!["second"]);
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}

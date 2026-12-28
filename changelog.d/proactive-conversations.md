@@ -1,0 +1,1 @@
+- The desktop app can start helpful conversations when you are available, with a four-level setting, presence and quiet-hour checks, dismissal backoff, and at most two proactive notifications a day.

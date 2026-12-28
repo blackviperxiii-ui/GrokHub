@@ -67,6 +67,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         check_edit_size(content.len() as u64).map_err(WriteFail::Other)?;
         crate::checkpoint::before_write(&path).map_err(WriteFail::Other)?;
         let bytes = write_at(&config_dir, &path, &content).map_err(WriteFail::Other)?;
+        crate::code_graph::mark_dirty(workspace, std::slice::from_ref(&path));
         super::seen::note(session, &path, content.as_bytes());
         Ok((bytes, kept_crlf))
     });

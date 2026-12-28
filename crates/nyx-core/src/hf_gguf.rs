@@ -157,6 +157,34 @@ pub fn price_groups(
         .collect()
 }
 
+/// Stamp each group with an exact closed-form fit using parsed GGUF metadata.
+pub fn price_groups_with_meta(
+    groups: &[FileGroup],
+    meta: &crate::gguf::GgufMeta,
+    req: &crate::local_fit::FitRequest,
+) -> Vec<FileGroup> {
+    groups
+        .iter()
+        .map(|g| {
+            let mut next = g.clone();
+            let mut m = meta.clone();
+            m.file_mb = g.total_bytes / MIB;
+            next.fit = fit_with_meta(&m, req);
+            next
+        })
+        .collect()
+}
+
+/// Closed-form pre-download fit verdict from parsed GGUF metadata and planned flags.
+pub fn fit_with_meta(meta: &crate::gguf::GgufMeta, req: &crate::local_fit::FitRequest) -> Fit {
+    match crate::local_fit::estimate_fit(meta, req).offload {
+        crate::local_fit::OffloadPlan::FullGpu => Fit::Yes,
+        crate::local_fit::OffloadPlan::PartialOffload { .. }
+        | crate::local_fit::OffloadPlan::CpuOnly => Fit::Tight,
+        crate::local_fit::OffloadPlan::WontFit => Fit::No,
+    }
+}
+
 /// Coarse pre-download verdict from file size alone.
 pub fn rough_fit(total_bytes: u64, usable_vram_mb: u64, ram_available_mb: u64) -> Fit {
     let need_mb = total_bytes / MIB + ROUGH_KV_AND_OVERHEAD_MIB;
@@ -325,5 +353,32 @@ mod tests {
         assert_eq!(quant_label("x-IQ3_XXS.gguf"), "IQ3_XXS");
         assert_eq!(quant_label("weights-F16.gguf"), "F16");
         assert_eq!(quant_label("plain.gguf"), "plain");
+    }
+
+    #[test]
+    fn fit_with_meta_uses_closed_form_estimate() {
+        let preset = crate::local_fit::preset_by_id("qwen3.6-35b-a3b").unwrap();
+        let req = crate::local_fit::FitRequest::for_rx_9070_xt(
+            crate::local_fit::FitBackend::Vulkan,
+            crate::local_fit::TARGET_CTX_16GB,
+            crate::local_fit::KvPlan::Q8_0,
+        );
+        let groups = vec![
+            FileGroup {
+                label: "UD-IQ3_S".into(),
+                paths: vec!["model-UD-IQ3_S.gguf".into()],
+                total_bytes: 13_044 * MIB,
+                fit: Fit::No,
+            },
+            FileGroup {
+                label: "UD-Q4_K_M".into(),
+                paths: vec!["model-UD-Q4_K_M.gguf".into()],
+                total_bytes: 21_110 * MIB,
+                fit: Fit::No,
+            },
+        ];
+        let priced = price_groups_with_meta(&groups, &preset.base_meta, &req);
+        assert_eq!(priced[0].fit, Fit::Yes);
+        assert_eq!(priced[1].fit, Fit::Tight);
     }
 }

@@ -15,6 +15,36 @@
 #[cfg(unix)]
 use std::process::Stdio;
 
+/// Fresh presence reading for proactive conversations.
+pub fn outreach_presence() -> nyx_core::proactive::outreach::Presence {
+    let gaming = crate::game_guard::current().gaming;
+    let power = nyx_agent::device::power_quick();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
+        let mut state = 0;
+        // SAFETY: an out-pointer to a local i32.
+        let notification =
+            (unsafe { SHQueryUserNotificationState(&mut state) } >= 0).then_some(state);
+        let busy = gaming || crate::game_guard::windows_game() != Some(false);
+        nyx_core::proactive::outreach::windows_presence(
+            notification,
+            win_idle_secs(),
+            power.as_ref(),
+            busy,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        nyx_core::proactive::outreach::Presence {
+            busy: gaming,
+            idle_secs: idle_secs(),
+            ..Default::default()
+        }
+        .from_power(power.as_ref())
+    }
+}
+
 /// Seconds since the last keyboard or mouse input.
 pub fn idle_secs() -> Option<u64> {
     #[cfg(windows)]

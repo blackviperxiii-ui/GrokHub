@@ -252,7 +252,14 @@ pub fn build(root: &Path, config: &RepoMapConfig) -> RepoMap {
         .token_budget
         .clamp(MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET);
     let max_files = config.max_files.max(1);
-    let candidates = collect_source_files(root, max_files);
+    let (candidates, total_files) = collect_source_files(root, max_files, &config.focus_files);
+    let notice = (total_files > candidates.len()).then(|| {
+        format!(
+            "Notice: truncated to {} of {} files; focus on a file or directory to see others.\n",
+            candidates.len(),
+            total_files
+        )
+    });
 
     let mut parsed_files = Vec::new();
     let mut parsers: HashMap<u8, Option<Parser>> = HashMap::new();
@@ -285,7 +292,7 @@ pub fn build(root: &Path, config: &RepoMapConfig) -> RepoMap {
     let symbols_total = ranked.len();
 
     if ranked.is_empty() {
-        let mut rendered = String::new();
+        let mut rendered = notice.clone().unwrap_or_default();
         append_warnings(&mut rendered, &warnings);
         return RepoMap {
             estimated_tokens: estimate_tokens(&rendered),
@@ -295,14 +302,15 @@ pub fn build(root: &Path, config: &RepoMapConfig) -> RepoMap {
             symbols_total: 0,
             symbols_included: 0,
             budget_tokens,
-            truncated: false,
+            truncated: notice.is_some(),
         };
     }
 
-    let (mut rendered, symbols_included) = render_within_budget(&ranked, budget_tokens);
+    let (mut rendered, symbols_included) =
+        render_within_budget(&ranked, budget_tokens, notice.as_deref().unwrap_or(""));
     append_warnings(&mut rendered, &warnings);
     let estimated_tokens = estimate_tokens(&rendered);
-    let truncated = symbols_included < symbols_total;
+    let truncated = notice.is_some() || symbols_included < symbols_total;
 
     RepoMap {
         rendered,
@@ -349,7 +357,11 @@ fn append_warnings(rendered: &mut String, warnings: &[String]) {
     }
 }
 
-fn collect_source_files(root: &Path, max_files: usize) -> Vec<(String, std::path::PathBuf, Lang)> {
+fn collect_source_files(
+    root: &Path,
+    max_files: usize,
+    focus_files: &[String],
+) -> (Vec<(String, std::path::PathBuf, Lang)>, usize) {
     let mut out = Vec::new();
     let mut builder = WalkBuilder::new(root);
     builder
@@ -387,8 +399,9 @@ fn collect_source_files(root: &Path, max_files: usize) -> Vec<(String, std::path
     }
 
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    out.truncate(max_files);
-    out
+    let total = out.len();
+    crate::code_graph::sampling::sample(root, &mut out, max_files, focus_files);
+    (out, total)
 }
 
 fn parse_source(parser: &mut Parser, rel_path: &str, src: &str, lang: Lang) -> Option<ParsedFile> {
@@ -923,7 +936,7 @@ fn matches_focus(rel_path: &str, focus_files: &[String]) -> bool {
     })
 }
 
-fn render_within_budget(ranked: &[Symbol], budget_tokens: usize) -> (String, usize) {
+fn render_within_budget(ranked: &[Symbol], budget_tokens: usize, notice: &str) -> (String, usize) {
     let budget_bytes = budget_tokens.saturating_mul(4);
     let mut chosen: Vec<&Symbol> = Vec::new();
     let mut file_order: Vec<&str> = Vec::new();
@@ -940,7 +953,7 @@ fn render_within_budget(ranked: &[Symbol], budget_tokens: usize) -> (String, usi
 
         let body_len = estimate_body_bytes(&file_order, &by_file);
         // Reserve ~88 bytes for `<repo_map ...>\n` and `</repo_map>`.
-        if body_len + 88 > budget_bytes && chosen.len() > 1 {
+        if body_len + 88 + notice.len() > budget_bytes && chosen.len() > 1 {
             // Undo last addition.
             chosen.pop();
             if let Some(vec) = by_file.get_mut(sym.file.as_str()) {
@@ -962,6 +975,7 @@ fn render_within_budget(ranked: &[Symbol], budget_tokens: usize) -> (String, usi
             chosen.len(),
             ranked.len(),
             budget_tokens,
+            notice,
         );
         if estimate_tokens(&rendered) <= budget_tokens || chosen.len() <= 1 {
             return (rendered, chosen.len());
@@ -1009,6 +1023,7 @@ fn format_map(
     included: usize,
     total: usize,
     budget_tokens: usize,
+    notice: &str,
 ) -> String {
     let mut body = String::new();
     for file in file_order {
@@ -1036,10 +1051,10 @@ fn format_map(
         included,
         total
     );
-    let total_bytes = approx_header.len() + body.len() + "</repo_map>".len();
+    let total_bytes = notice.len() + approx_header.len() + body.len() + "</repo_map>".len();
     let used_tokens = total_bytes.div_ceil(4);
     format!(
-        "<repo_map tokens=\"{used_tokens}/{budget_tokens}\" files=\"{}\" symbols=\"{included}/{total}\">\n{body}</repo_map>",
+        "{notice}<repo_map tokens=\"{used_tokens}/{budget_tokens}\" files=\"{}\" symbols=\"{included}/{total}\">\n{body}</repo_map>",
         file_order.len()
     )
 }
@@ -1382,5 +1397,120 @@ mod tests {
         append_warnings(&mut rendered, &warnings);
         assert_eq!(rendered.lines().count(), 3);
         assert_eq!(rendered.lines().nth(1), Some(warnings[0].as_str()));
+    }
+
+    #[test]
+    fn ranked_file_cap_keeps_focused_and_recent_ui_files_with_notice() {
+        let ws = temp_ws("ranked-cap");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let set = |rel: &str, time: std::time::SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(ws.join(rel))
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        for i in 0..400 {
+            let rel = format!("crates/a{i:03}.rs");
+            write_file(&ws, &rel, "pub fn backend() {}\n");
+            set(&rel, old);
+        }
+        write_file(&ws, "ui/focused.ts", "export function focused_ui() {}\n");
+        set("ui/focused.ts", old);
+        write_file(&ws, "ui/recent.ts", "export function recent_ui() {}\n");
+        set("ui/recent.ts", std::time::SystemTime::now());
+
+        let map = build(
+            &ws,
+            &RepoMapConfig {
+                focus_files: vec!["ui/focused.ts".into()],
+                token_budget: 8192,
+                ..Default::default()
+            },
+        );
+        let names: Vec<&str> = map.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(map.files_scanned, 400);
+        assert!(names.contains(&"focused_ui"), "{}", map.rendered);
+        assert!(names.contains(&"recent_ui"), "{}", map.rendered);
+        assert!(map.truncated);
+        assert!(
+            map.rendered.contains("400 of 402 files"),
+            "{}",
+            map.rendered
+        );
+        assert!(estimate_tokens(&map.rendered) <= 8192);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+    #[test]
+    fn ranked_file_cap_uses_git_churn() {
+        let ws = temp_ws("ranked-churn");
+        let git = |args: &[&str]| {
+            let out = nyx_core::git_cmd::git()
+                .current_dir(&ws)
+                .args([
+                    "-c",
+                    "user.name=user",
+                    "-c",
+                    "user.email=user@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        write_file(&ws, "a.rs", "pub fn alpha() {}\n");
+        write_file(&ws, "ui/view.ts", "export function view() {}\n");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "initial"]);
+        write_file(&ws, "ui/view.ts", "export function view() { return 1; }\n");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "update view"]);
+
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for rel in ["a.rs", "ui/view.ts"] {
+            std::fs::File::options()
+                .write(true)
+                .open(ws.join(rel))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        write_file(&ws, "recent.rs", "pub fn recent() {}\n");
+
+        let map = build(
+            &ws,
+            &RepoMapConfig {
+                max_files: 2,
+                ..Default::default()
+            },
+        );
+        let mut names: Vec<&str> = map.symbols.iter().map(|s| s.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["recent", "view"]);
+        assert!(map.rendered.contains("2 of 3 files"), "{}", map.rendered);
+
+        let small = build(
+            &ws,
+            &RepoMapConfig {
+                max_files: 2,
+                token_budget: MIN_TOKEN_BUDGET,
+                ..Default::default()
+            },
+        );
+        assert!(
+            small.rendered.contains("2 of 3 files"),
+            "{}",
+            small.rendered
+        );
+        assert!(estimate_tokens(&small.rendered) <= MIN_TOKEN_BUDGET);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

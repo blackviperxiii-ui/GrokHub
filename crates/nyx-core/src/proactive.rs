@@ -14,6 +14,8 @@
 //! the end of the window) or while you are busy, a 7-day mute per "Not this"
 //! topic, and half the budget for 24 hours after 2 dismissals in a row.
 
+pub mod outreach;
+
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
