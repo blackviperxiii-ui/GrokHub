@@ -1779,6 +1779,8 @@ fn save_manifest(step_dir: &Path, manifest: &Manifest) -> Result<(), String> {
     crate::atomic_write::atomic_write(&manifest_path(step_dir), &raw).map_err(|e| e.to_string())
 }
 
+/// Copy a file. A new one gets the source's mode, so a deleted script comes
+/// back executable; one that is there keeps its own.
 fn copy_file_bytes(src: &Path, dest: &Path) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1786,7 +1788,21 @@ fn copy_file_bytes(src: &Path, dest: &Path) -> Result<(), String> {
         }
     }
     let bytes = fs::read(src).map_err(|e| e.to_string())?;
-    crate::atomic_write::atomic_write(dest, &bytes).map_err(|e| e.to_string())
+    let new = !dest.exists();
+    crate::atomic_write::atomic_write(dest, &bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if new {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(src)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(dest, fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    let _ = new;
+    Ok(())
 }
 
 fn now_secs() -> u64 {

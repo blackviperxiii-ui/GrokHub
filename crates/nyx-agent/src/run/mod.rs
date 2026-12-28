@@ -66,7 +66,7 @@ pub(crate) fn repeat_refusal(name: &str) -> String {
         "run_terminal_command" => {
             "work from the output it already gave, errors included. Run it again only after you change a file it reads"
         }
-        "write" | "search_replace" => {
+        n if crate::tools::file_ops::is_file_change(n) => {
             "call read_file on that file to see what it holds now, then make a different edit or go on to the next step"
         }
         n if crate::gate::is_readonly(n) || crate::gate::is_web_lookup(n) => {

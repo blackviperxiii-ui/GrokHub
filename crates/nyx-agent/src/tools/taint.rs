@@ -32,6 +32,20 @@ pub fn after_write(workspace: &Path, path: &Path, whole_file: bool) {
     }
 }
 
+/// After a file moved: its mark goes along. The old path keeps the mark too,
+/// since an undo puts the same text back there.
+pub(super) fn after_move(workspace: &Path, from: &Path, to: &Path) {
+    if !is_tainted(workspace, from) {
+        return;
+    }
+    if let Some(key) = key(workspace, to) {
+        update(workspace, |marks| {
+            marks.retain(|mark| *mark != key);
+            marks.push(key);
+        });
+    }
+}
+
 /// Whether a read of `path` should be fenced as stored outside text.
 pub fn is_tainted(workspace: &Path, path: &Path) -> bool {
     let Some(key) = key(workspace, path) else {

@@ -10301,6 +10301,23 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             r#"{"file_path":"a.rs","path":"b.rs","old_string":"a","new_string":"b"}"#,
             "a.rs",
         ),
+        (
+            "multi_edit",
+            r#"{"file_path":"a.rs","path":"b.rs","edits":[]}"#,
+            "a.rs",
+        ),
+        (
+            "apply_patch",
+            r#"{"patch":"*** Begin Patch\n*** Update File: a.rs\n*** Move to: b.rs\n*** Delete File: c.rs\n*** End Patch"}"#,
+            "a.rs, b.rs, c.rs",
+        ),
+        ("apply_patch", r#"{"patch":"nothing"}"#, ALL),
+        ("delete_file", r#"{"path":"a.rs"}"#, "a.rs"),
+        (
+            "rename_path",
+            r#"{"from":"a.rs","to":"b.rs","path":"c.rs"}"#,
+            "a.rs, b.rs",
+        ),
         // Commands and the tools that start or stop work.
         (
             "run_terminal_command",
@@ -10669,7 +10686,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 133);
+    assert_eq!(native.len(), 137);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }
@@ -10739,6 +10756,65 @@ fn a_risky_typed_delete_runs_behind_a_backup_with_no_card() {
         Some(crate::harness::HardClass::Delete)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_tools_run_in_the_loop_with_no_card_and_rewind_brings_the_files_back() {
+    let dir = workspace("file-tools");
+    let cfg = workspace("file-tools-cfg");
+    let _guard = crate::perm::ConfigGuard::set(&cfg);
+    std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "bee\n").unwrap();
+    let deny = Answer {
+        answer: PermAnswer::Deny,
+        asks: AtomicUsize::new(0),
+    };
+    let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+ONE\n*** Add File: new.txt\n+fresh\n*** End Patch";
+    let script = scripted(vec![
+        turn(
+            "",
+            vec![
+                call(
+                    "p",
+                    "apply_patch",
+                    &serde_json::json!({ "patch": patch }).to_string(),
+                ),
+                call("d", "delete_file", r#"{"path":"note.txt"}"#),
+                call("r", "rename_path", r#"{"from":"b.txt","to":"sub/c.txt"}"#),
+            ],
+        ),
+        turn("Done.", Vec::new()),
+        turn("Done.", Vec::new()),
+    ]);
+    let (_, history, events) = once(
+        &script,
+        &dir,
+        chat(gate::PermMode::Auto, true, false),
+        None,
+        &deny,
+    );
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, LoopEvent::Permission { .. })));
+    assert_eq!(deny.asks.load(Ordering::SeqCst), 0);
+    let read = |path: &str| std::fs::read_to_string(dir.join(path)).ok();
+    let outputs = tool_outputs(&history);
+    assert_eq!(read("a.txt").as_deref(), Some("ONE\ntwo\n"), "{outputs:?}");
+    assert_eq!(read("new.txt").as_deref(), Some("fresh\n"), "{outputs:?}");
+    assert_eq!(read("note.txt"), None, "{outputs:?}");
+    assert_eq!(read("b.txt"), None, "{outputs:?}");
+    assert_eq!(read("sub/c.txt").as_deref(), Some("bee\n"), "{outputs:?}");
+
+    let steps = crate::file_checkpoint::list_steps("conv");
+    assert_eq!(steps.len(), 1);
+    crate::file_checkpoint::restore_step("conv", steps[0].step).unwrap();
+    assert_eq!(read("a.txt").as_deref(), Some("one\ntwo\n"));
+    assert_eq!(read("new.txt"), None);
+    assert_eq!(read("note.txt").as_deref(), Some("hello native\n"));
+    assert_eq!(read("b.txt").as_deref(), Some("bee\n"));
+    assert_eq!(read("sub/c.txt"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
 }
 
 #[test]
