@@ -22,7 +22,7 @@ pub(super) fn schema() -> Value {
     json!({
         "type": "function",
         "name": APPLY_PATCH,
-        "description": "Apply a patch to one or more files: change, add, delete or move them. All of it applies or none does. Takes a unified diff, or this format:\n*** Begin Patch\n*** Update File: src/a.rs\n*** Move to: src/b.rs\n@@ fn main() {\n context line\n-old line\n+new line\n*** Add File: notes.txt\n+first line\n*** Delete File: old.txt\n*** End Patch\n`*** Move to:` and the text after `@@` are optional. Context and `-` lines must match the file exactly and fit in one place.",
+        "description": "Apply a patch to one or more files: change, add, delete or move them. All of it applies or none does. Takes a unified diff, or this format:\n*** Begin Patch\n*** Update File: src/a.rs\n*** Move to: src/b.rs\n@@ fn main() {\n context line\n-old line\n+new line\n*** Add File: notes.txt\n+first line\n*** Delete File: old.txt\n*** End Patch\n`*** Move to:` and the text after `@@` are optional. Context and `-` lines must match the file exactly and fit in one place; below an `@@` line with text, the first place that fits is used.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -186,7 +186,10 @@ fn plan(
             .iter()
             .filter(touches)
             .any(|other| !(plain(other) && plain(part)));
-        if clash || same_file {
+        if same_file {
+            return Err(file_ops::same_file(&part.raw));
+        }
+        if clash {
             return Err(bad(format!(
                 "{}: the patch names this file in two parts that don't go together",
                 part.raw

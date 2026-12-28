@@ -265,11 +265,16 @@ pub fn before_write(path: &Path) -> Result<(), String> {
         .map_err(|err| format!("could not save an undo copy, so nothing was changed: {err}"))
 }
 
+/// A private file (`~/.ssh`, the app's own settings): steps never copy it.
+pub(crate) fn never_copied(path: &Path) -> bool {
+    let homes = home_keys();
+    sensitive(&path_key(path), &homes) || sensitive(&canonical_key(path), &homes)
+}
+
 fn keep_before_write(path: &Path) -> Result<(), String> {
     let Some(active) = ACTIVE.with(|slot| slot.borrow().clone()) else {
         return Ok(());
     };
-    let homes = home_keys();
     let key = path_key(path);
     if key.is_empty() {
         return Ok(());
@@ -277,7 +282,7 @@ fn keep_before_write(path: &Path) -> Result<(), String> {
     let step_dir = step_dir(&active.conversation, active.step);
     fs::create_dir_all(step_dir.join("blobs")).map_err(|e| e.to_string())?;
     let mut manifest = open_manifest(&step_dir, active.step)?;
-    if sensitive(&key, &homes) || sensitive(&canonical_key(path), &homes) {
+    if never_copied(path) {
         manifest.note_unsaved(Unsaved::PrivateFile);
         return save_manifest(&step_dir, &manifest);
     }

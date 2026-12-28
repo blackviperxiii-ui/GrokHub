@@ -20,7 +20,7 @@ impl Desk {
         std::fs::create_dir(dir.path().join("cfg")).unwrap();
         std::fs::create_dir(dir.path().join("ws")).unwrap();
         let desk = Self {
-            _config: crate::perm::ConfigGuard::set(&dir.path().join("cfg")),
+            _config: crate::perm::ConfigGuard::set(dir.path().join("cfg")),
             chat: format!("file-tools-{}", dir.path().display()),
             dir,
         };
@@ -354,7 +354,7 @@ fn delete_and_rename_refuse_folders_missing_files_and_taken_names() {
         (
             "rename_path",
             json!({"from": "a.txt", "to": "./a.txt"}),
-            "already exists",
+            "are the same file on this disk",
         ),
         (
             "rename_path",
@@ -573,4 +573,54 @@ fn a_read_only_chat_runs_none_of_them() {
         let refused = decide(&Gate::phase_readonly(), name, false, None);
         assert!(matches!(refused, Decision::Refuse(_)), "{name}");
     }
+}
+
+#[test]
+fn a_rename_to_the_same_file_never_says_to_delete_it() {
+    let desk = Desk::new(&[("a.txt", "a\n")]);
+    let patch = "*** Begin Patch\n*** Update File: a.txt\n*** Move to: ./a.txt\n*** End Patch";
+    for (tool, args) in [
+        ("rename_path", json!({"from": "a.txt", "to": "./a.txt"})),
+        ("apply_patch", json!({ "patch": patch })),
+    ] {
+        let out = desk.fails(tool, args);
+        assert!(
+            out.text
+                .contains("a.txt and its new name are the same file on this disk"),
+            "{tool}: {}",
+            out.text
+        );
+        assert!(!out.text.contains("delete the file"), "{}", out.text);
+        desk.holds(&[("a.txt", "a\n")]);
+    }
+}
+
+#[test]
+fn undo_of_a_move_out_of_a_private_folder_never_loses_the_file() {
+    let desk = Desk::new(&[("a.txt", "a\n")]);
+    let home = desk.dir.path().join("home");
+    let private = home.join(".ssh").join("config");
+    std::fs::create_dir_all(private.parent().unwrap()).unwrap();
+    std::fs::write(&private, "Host x\n").unwrap();
+    // Windows reads home from USERPROFILE first.
+    let before = ["HOME", "USERPROFILE"].map(|name| (name, std::env::var_os(name)));
+    for (name, _) in &before {
+        unsafe { std::env::set_var(name, &home) };
+    }
+    let step = file_checkpoint::begin_step(&desk.chat);
+    desk.ok(
+        "rename_path",
+        json!({"from": private.to_str().unwrap(), "to": "config"}),
+    );
+    desk.ok("delete_file", json!({"path": "a.txt"}));
+    desk.undo(step);
+    for (name, value) in before {
+        match value {
+            Some(value) => unsafe { std::env::set_var(name, value) },
+            None => unsafe { std::env::remove_var(name) },
+        }
+    }
+    // No step copies a private file, so the move stays; the rest is undone.
+    desk.holds(&[("a.txt", "a\n"), ("config", "Host x\n")]);
+    assert!(!private.exists());
 }

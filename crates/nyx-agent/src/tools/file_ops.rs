@@ -161,8 +161,17 @@ pub(super) fn commit(
     session: Option<&str>,
     changes: &[Change],
 ) -> Result<(), String> {
-    for path in changes.iter().flat_map(Change::paths) {
-        crate::checkpoint::before_write(path)?;
+    for change in changes {
+        for path in change.paths() {
+            crate::checkpoint::before_write(path)?;
+            // The step keeps no copy of a private file. Were its new place
+            // noted, a rewind would clear that and leave the file nowhere.
+            if matches!(change, Change::Move { from, .. } if from == path)
+                && crate::file_checkpoint::never_copied(path)
+            {
+                break;
+            }
+        }
     }
     let mut undo: Vec<Undo<'_>> = Vec::new();
     for change in changes {
@@ -315,6 +324,7 @@ pub(super) fn target(workspace: &Path, raw: &str) -> Result<PathBuf, Missed> {
 /// [`target`] for a path whose own name appears or goes away. A link is
 /// refused: following it would act on another file than the one named.
 pub(super) fn named(workspace: &Path, raw: &str) -> Result<PathBuf, Missed> {
+    let raw = raw.trim();
     let path = target(workspace, raw)?;
     let written = full_path(raw).unwrap_or_else(|| workspace.join(raw));
     let folder = raw.ends_with(['/', std::path::MAIN_SEPARATOR]) || written.file_name().is_none();
@@ -329,6 +339,16 @@ pub(super) fn named(workspace: &Path, raw: &str) -> Result<PathBuf, Missed> {
         )));
     }
     Ok(path)
+}
+
+/// A rename to the same file, which on Windows and macOS is also one that
+/// only changes upper and lower case.
+pub(super) fn same_file(raw: &str) -> Missed {
+    Missed::kind(
+        format!("{raw} and its new name are the same file on this disk"),
+        ToolErrorKind::BadArguments,
+        "Nothing was changed. To change only upper or lower case, rename it with the shell.",
+    )
 }
 
 /// Refuses a new file where something already is.
@@ -411,6 +431,9 @@ pub(super) fn run_rename(workspace: &Path, session: Option<&str>, args: &Value) 
 fn rename(workspace: &Path, session: Option<&str>, from: &str, to: &str) -> Result<(), Missed> {
     let source = named(workspace, from)?;
     let dest = named(workspace, to)?;
+    if source == dest {
+        return Err(same_file(from));
+    }
     let change = with_file_locks([source.as_path(), dest.as_path()], || {
         let old = load(session, &source, from)?;
         check_free(&dest, to)?;

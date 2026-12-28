@@ -2,7 +2,8 @@
 //! `*** Begin Patch` one and a unified diff) into [`Section`]s, and works out
 //! a file's new text from its [`Hunk`]s. Nothing here touches the disk.
 //!
-//! A hunk lands only where its lines match exactly and in one place. Fuzz is
+//! A hunk lands only where its lines match exactly and in one place, or in
+//! the first place below its `@@` line when it names one. Fuzz is
 //! never tried on its own: the caller passes how many outer context lines may
 //! differ, and the answer says which hunks used it.
 
@@ -45,6 +46,8 @@ pub(super) struct Hunk {
     lines: Vec<(Op, String)>,
     /// The old lines are the file's last ones.
     at_end: bool,
+    /// The patch says the file has no newline at its end now.
+    old_unended: bool,
     /// Whether the new file ends in a newline, when the patch says.
     newline_at_end: Option<bool>,
 }
@@ -263,12 +266,13 @@ fn push_line(hunk: &mut Hunk, line: &str) -> Result<(), String> {
 
 /// `\ No newline at end of file`: about the line just before it.
 fn no_newline(hunk: &mut Hunk) {
-    hunk.at_end = true;
-    match hunk.lines.last() {
-        // The new side may still end in one, unless it gets its own marker.
-        Some((Op::Remove, _)) => hunk.newline_at_end = Some(true),
-        _ => hunk.newline_at_end = Some(false),
-    }
+    // Added lines alone still don't say where in the file they go.
+    hunk.at_end = hunk.lines.iter().any(|(op, _)| *op != Op::Add);
+    let last = hunk.lines.last().map(|(op, _)| *op);
+    hunk.old_unended |= matches!(last, Some(Op::Keep | Op::Remove));
+    // After a removed line, the new side may still end in one, unless it gets
+    // its own marker.
+    hunk.newline_at_end = Some(last == Some(Op::Remove));
 }
 
 /// A start line and a line count.
@@ -321,20 +325,34 @@ fn parse_unified(lines: &[&str]) -> Result<Vec<Section>, String> {
             sections.push(plain_section(names, hunks)?);
         } else if line.starts_with("@@") || (sections.is_empty() && line.starts_with("*** ")) {
             return Err(NO_FORMAT.into());
-        } else if !sections.is_empty() && line.starts_with(['+', '-', ' ']) && line != "-- " {
+        } else if sections.is_empty() || line.trim().is_empty() || between_files(line) {
+            // Mail headers and a commit message come before the first file.
+            at += 1;
+        } else if line == "-- " && lines[at + 1..].iter().skip(1).all(|l| l.trim().is_empty()) {
+            // A mail's signature: the git version, then nothing.
+            break;
+        } else if line.starts_with(['+', '-', ' ']) {
             // Past the counted lines: the header's numbers are wrong.
             return Err(format!(
                 "`{line}` is past the end of its hunk, so the line counts in the `@@` header are wrong. Fix them, or write a bare `@@`"
             ));
         } else {
-            // Mail headers, a commit message, `index` lines.
-            at += 1;
+            return Err(format!(
+                "`{line}` is not a unified diff line, so nothing was read from it. Write the whole patch in one format"
+            ));
         }
     }
     if sections.is_empty() {
         return Err(NO_FORMAT.into());
     }
     Ok(sections)
+}
+
+/// Lines that `diff -r` and svn write above a file's `---` line.
+fn between_files(line: &str) -> bool {
+    ["diff ", "index ", "Index: ", "====="]
+        .iter()
+        .any(|start| line.starts_with(start))
 }
 
 fn file_header(lines: &[&str]) -> bool {
@@ -447,7 +465,7 @@ fn file_diff(lines: &[&str]) -> Result<(Names, Vec<Hunk>, usize), String> {
             at += 1 + used;
         } else {
             let (loose, used) = loose_hunks(&lines[at..], |rest| {
-                file_header(rest) || rest[0].starts_with("diff --git ") || rest[0] == "-- "
+                file_header(rest) || rest[0].starts_with("diff --git ")
             })?;
             hunks.extend(loose);
             at += used;
@@ -641,6 +659,12 @@ pub(super) fn apply(text: &str, hunks: &[Hunk], fuzz: usize) -> Result<Patched, 
             err.why = format!("hunk {} {}", i + 1, err.why);
             err
         })?;
+        if hunk.old_unended && file.last().is_some_and(|line| !line.end.is_empty()) {
+            return Err(unplaced(format!(
+                "hunk {} doesn't fit: it says the file has no newline at its end, but the file has one.",
+                i + 1
+            )));
+        }
         if place.fuzz > 0 {
             fuzzed.push((i + 1, place.fuzz));
         }
@@ -1155,5 +1179,57 @@ mod tests {
         ];
         let moved: Vec<usize> = [0, 2, 3, 5, 6].map(|line| carry(line, &sites)).into();
         assert_eq!(moved, [0, 2, 5, 7, 7]);
+    }
+
+    #[test]
+    fn a_unified_diff_never_drops_a_line_it_does_not_know() {
+        let file = "--- a/f\n+++ b/f\n";
+        for (patch, why) in [
+            (
+                "@@ -1 +1 @@\n-a\n+b\n*** Delete File: z\n",
+                "`*** Delete File: z` is not a unified diff line",
+            ),
+            ("@@ -1 +1 @@\n-a\n+b\nand z too\n", "`and z too` is not"),
+            (
+                "@@ -1 +1 @@\n-a\n+b\n-- \n-c\n-d\n",
+                "`-- ` is past the end",
+            ),
+        ] {
+            let err = parse(&format!("{file}{patch}")).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        }
+        let signed = format!("{file}@@ -1 +1 @@\n-a\n+b\n-- \n2.43.0\n\n");
+        assert_eq!(parse(&signed).unwrap().len(), 1);
+        let two = format!(
+            "{file}@@ -1 +1 @@\n-a\n+b\ndiff -u a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-a\n+b\n"
+        );
+        assert_eq!(parse(&two).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_removed_dash_line_is_not_a_signature() {
+        let mut sections = parse("--- a/f\n+++ b/f\n@@\n-x\n+X\n-- \n").unwrap();
+        let Section::Update { hunks, .. } = sections.remove(0) else {
+            panic!("not an update");
+        };
+        assert!(apply("X\n", &hunks, 0).is_err());
+        let mut sections = parse("--- a/f\n+++ b/f\n@@\n-x\n-- \n+X\n").unwrap();
+        let Section::Update { hunks, .. } = sections.remove(0) else {
+            panic!("not an update");
+        };
+        assert_eq!(apply("x\n- \ny\n", &hunks, 0).unwrap().text, "X\ny\n");
+    }
+
+    #[test]
+    fn a_no_newline_mark_the_file_does_not_bear_out_is_a_miss() {
+        let mark = "\\ No newline at end of file";
+        let err = update("a\nb\n", &format!("-a\n+A\n b\n{mark}"), 0).unwrap_err();
+        assert!(err.contains("the file has one"), "{err}");
+        let err = update("x\n", &format!("+a\n{mark}"), 0).unwrap_err();
+        assert!(err.contains("only `+` lines"), "{err}");
+        assert_eq!(
+            text(update("a\nb", &format!("-a\n+A\n b\n{mark}"), 0)),
+            "A\nb"
+        );
     }
 }
