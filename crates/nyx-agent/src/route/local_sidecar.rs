@@ -2619,7 +2619,7 @@ fn load_for(
     wait_for_speed_test(want);
     tick_idle_unload();
     *LAST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(config_dir.to_path_buf());
-    let mut vram_permit = None;
+    let mut _vram_permit = None;
     loop {
         if local_gov::paused() {
             tick_governor();
@@ -2650,7 +2650,7 @@ fn load_for(
             if STARTING.load(Ordering::SeqCst) || nyx_core::local_governor::VRAM.held_by_other() {
                 continue;
             }
-            vram_permit = Some(permit);
+            _vram_permit = Some(permit);
         }
         if let Some(why) = refused(want) {
             return Err(why.into());
