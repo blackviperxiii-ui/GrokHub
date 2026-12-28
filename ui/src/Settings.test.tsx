@@ -1096,7 +1096,7 @@ describe("Settings", () => {
     expect(onToast).toHaveBeenCalledWith("success", "Refused-task retry saved", undefined, "Settings");
   });
 
-  it("hides Code and Workflows in fresh state and reveals them via toggle, Code project, or Code tab opened", async () => {
+  it("hides Code and Workflows in fresh state and reveals them via toggle, Code project, or project chat opened", async () => {
     const fresh = render(<Settings caps={DESKTOP} />);
     const devToggle = await screen.findByRole("switch", { name: "Show developer settings" });
     expect(devToggle).toHaveAttribute("aria-checked", "false");

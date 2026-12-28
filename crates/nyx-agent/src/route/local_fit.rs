@@ -8,7 +8,7 @@
 //! 1. Tools: keep the core workspace and web tools, `tool_search` (its
 //!    index cut to the names) and `load_tool_schema`, so a deferred tool can
 //!    still be found and loaded, and any the caller must keep (required fields only).
-//! 2. System: drop the optional guidance sections, the Code tab's always-on
+//! 2. System: drop the optional guidance sections, project chat's always-on
 //!    skills last. Safety, memory, the cabin rules, the personality and
 //!    AGENTS.md stay.
 //! 3. Older user turns lose the per-turn cabin notes (the newest keeps them).
@@ -61,7 +61,7 @@ pub const SPARE_TOOLS: &[&str] = &[
 ];
 
 /// System sections that are guidance, not safety, dropped in this order.
-/// The Code tab's always-on skills (about 10k tokens) go last, so they stay
+/// Project chat's always-on skills (about 10k tokens) go last, so they stay
 /// whenever cutting the small sections is enough.
 const OPTIONAL_SECTIONS: &[&str] = &[
     "formatting",

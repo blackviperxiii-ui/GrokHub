@@ -1,6 +1,6 @@
 //! A merge into a protected branch from a Chat that has a project attached.
 //!
-//! A Chat with a project attached codes like a Code tab session, but merging
+//! A Chat with a project attached has full coding power, but merging
 //! into `main`, the repository's default branch or a branch protected in
 //! Settings stays the person's call. This reads every command the agent's
 //! shell would run (`nyx_agent::harness::read_shell`) and hands back the

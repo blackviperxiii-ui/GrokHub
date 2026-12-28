@@ -60,7 +60,7 @@ fn the_attached_folder_is_read_back_from_disk_after_a_restart() {
         .join("chat-restart")
         .join(PROJECT_FILE)
         .is_file());
-    // It is not a Code tab session: no `code` mark.
+    // It is not an old Code session: no `code` mark.
     assert!(!crate::code_sessions::is_code_marked(
         &config,
         "chat-restart"
@@ -240,7 +240,7 @@ fn an_attached_chat_hands_merges_into_main_to_the_person() {
         code_guard::apply(id, "merge_work", "{}", &work, None, Decision::Run),
         Decision::Run
     );
-    // The Code tab's own guard is unchanged: it reads pushes only.
+    // Project chat's own guard is unchanged: it reads pushes only.
     assert_eq!(
         crate::code_agent::check(
             &config,

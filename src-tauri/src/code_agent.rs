@@ -1,10 +1,10 @@
-//! Code tab slice 3: the agent drives a Code tab session.
+//! The agent drives a project chat.
 //!
-//! - The always-on bundled vstack skills are in a Code tab session's rules, so
+//! - The always-on bundled vstack skills are in a project chat's rules, so
 //!   the agent follows them whenever it codes, and the rest are listed by name
 //!   for the skill tool. They can't be switched off and still don't show on
 //!   the Skills tab.
-//! - The agent's own `git push` goes through the Code tab's push guard
+//! - The agent's own `git push` goes through the project chat push guard
 //!   (`nyx_code::chat_push`, on `ship::guard`): never main, the default
 //!   branch or a force-push. A push it lets through runs with no card.
 
@@ -18,15 +18,15 @@ use nyx_code::chat_push::{self, Verdict};
 /// The tools that run a shell command the agent wrote.
 const SHELL_TOOLS: &[&str] = &["run_terminal_command", "monitor"];
 
-pub const SKILLS_HEAD: &str = "## Coding skills (always on in the Code tab)";
-pub const SKILLS_NOTE: &str = "This chat works in a Code tab project. Follow these built-in skills whenever you code here; they are always loaded and can't be switched off.";
+pub const SKILLS_HEAD: &str = "## Coding skills (always on in a project chat)";
+pub const SKILLS_NOTE: &str = "This chat has a project attached. Follow these built-in skills whenever you code here; they are always loaded and can't be switched off.";
 pub const MORE_HEAD: &str = "### More built-in skills";
 pub const MORE_NOTE: &str = "Load one of these with the skill tool when it fits the task.";
 pub const PUSH_NOTE: &str = "Push with `git push origin <branch>` (or `git push origin HEAD`) on its own. The push guard checks every push: never main or the default branch, never a force-push, and a form it can't read is refused.";
 pub const DO_THE_WORK_NOTE: &str = "A card's commands are the task: run them with run_terminal_command and report the output you saw, not what you would expect it to be.";
 pub const BOARD_MCP_NOTE: &str = "When the ask is about the Notion Command Center or a board card assigned to you, call a Notion connector tool first (search or query). Do not search the repo for the card.";
 
-/// Code tab identity: the companion's name, so Assigned-to-you cards are yours.
+/// Project chat identity: the companion's name, so Assigned-to-you cards are yours.
 /// Chat personality tone stays out; only who you are goes in (Order 0.109).
 pub fn code_identity_block() -> String {
     let name = nyx_core::brand::companion_name();
@@ -69,7 +69,7 @@ fn user_only(text: &str) -> bool {
         .any(|line| line.trim() == "disable-model-invocation: true")
 }
 
-/// The block a Code tab session's rules carry: the always-on bundled skills in
+/// The block a project chat's rules carry: the always-on bundled skills in
 /// full, then one line for each other bundled skill the model may load itself.
 /// A skill upstream marks user-only still loads when the user names it.
 pub fn skills_block() -> String {
@@ -110,7 +110,7 @@ pub fn check(config_dir: &Path, name: &str, arguments: &str, workspace: &Path) -
     )
 }
 
-/// Turns the guard on for a Code tab session, or marks normal Chat sessions
+/// Turns the guard on for a project chat, or marks normal Chat sessions
 /// isolated from coding/repo/shell tools and repository context.
 pub fn bind(config_dir: &Path, conversation_id: &str, coding: bool) {
     let guard: Option<code_guard::Guard> = coding.then(|| {
@@ -147,7 +147,7 @@ pub fn merge_check(
     nyx_code::chat_merge::decide(workspace, &cfg, &command).map(Decision::Refuse)
 }
 
-/// Gives a Chat with a project attached a Code tab session's power: the
+/// Gives a Chat with a project attached full coding power: the
 /// coding rules and tools, and git writes through the push guard. Merges
 /// into a protected branch stay with the person.
 pub fn bind_project(config_dir: &Path, conversation_id: &str) {

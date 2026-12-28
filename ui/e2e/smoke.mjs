@@ -423,7 +423,7 @@ async function clickStill(s, el, what) {
  * the turn runs). */
 async function turnOver(s, text) {
   await waitFor(`the reply ${JSON.stringify(text)} and Send`, async () => {
-    // Only the Chat tab's own log and composer: the Code tab's agent window
+    // Only the Chat tab's own log and composer: an embedded chat
     // has a second pair once that tab has opened.
     const replies = await wd("POST", `${s}/elements`, {
       using: "css selector",

@@ -15,9 +15,9 @@ import {
 export const SHIP_TITLE = "Push and PR";
 export const SHIP_NOTE = "Push and Open PR run when you click them, with no confirm.";
 export const SHIP_RULES = "Never pushes main or the default branch, never force-pushes, never deletes a branch.";
-export const SHIP_SKIPS_HOOK = "This repo has a pre-push hook. The Code tab pushes without running it.";
+export const SHIP_SKIPS_HOOK = "This repo has a pre-push hook. Pushes from this chat skip it.";
 export const SHIP_ACTIVITY = "Activity";
-export const SHIP_NO_ACTIVITY = "No pushes or PRs from this tab yet.";
+export const SHIP_NO_ACTIVITY = "No pushes or PRs from this project yet.";
 
 const KIND_LABEL: Record<CodeActivityEntry["kind"], string> = {
   push: "Push",
@@ -33,7 +33,7 @@ const KIND_LABEL: Record<CodeActivityEntry["kind"], string> = {
 };
 
 /** The session as the last argument of a call, when there is one: the
- * Code tab's own card calls exactly as it did before there was a session. */
+ * project chat's own card calls exactly as it did before there was a session. */
 function forSession(conversationId?: string): [] | [string] {
   return conversationId === undefined ? [] : [conversationId];
 }
@@ -43,7 +43,7 @@ export function activityTime(ms: number): string {
   return new Date(ms).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
-/** The Code tab's push, PR and activity section. Every push goes through the guard in the app, and
+/** Project chat's push, PR and activity section. Every push goes through the guard in the app, and
  * nothing asks. `refreshKey` is a counter: a new value reads the plans and the activity list again and
  * keeps the rest. With `conversationId` it is the agent window's Tasks panel: it pushes the commit made
  * there, in that session's folder, after the app's checks. */

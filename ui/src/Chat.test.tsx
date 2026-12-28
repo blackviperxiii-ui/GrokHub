@@ -1415,7 +1415,7 @@ describe("Chat", () => {
     );
   });
 
-  it("Code agent window after a run: thought and Used N tools rows are collapsed, no thought text message", async () => {
+  it("project chat after a run: thought and Used N tools rows are collapsed, no thought text message", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} embedded />);
     await userEvent.type(screen.getByLabelText("Message the agent"), "code run{Enter}");
@@ -3794,7 +3794,7 @@ describe("Chat steering", () => {
     await steerMidTurn("Message", "haha ok and the tests too", "Got it, I'll fold that in after this step");
   });
 
-  it("in the Code agent window a message typed during a reply steers it with no waiting line", async () => {
+  it("in a project chat a message typed during a reply steers it with no waiting line", async () => {
     render(<Chat onOpenSettings={() => {}} embedded />);
     await steerMidTurn(
       AGENT_PLACEHOLDER,
@@ -4013,7 +4013,7 @@ describe("Chat steering", () => {
     expect(api.sendChat).toHaveBeenCalledTimes(1);
   });
 
-  it("as the Code tab's agent window it starts on a new session, not the last chat", async () => {
+  it("as an embedded project chat it starts on a new session, not the last chat", async () => {
     api.getStartChat.mockResolvedValue(SAVED);
     const onConversation = vi.fn();
     const onBusy = vi.fn();

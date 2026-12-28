@@ -49,7 +49,7 @@ export const AGENTS_NO_CHAT =
 
 export const AGENTS_EMPTY = "Nothing running. Background tasks and to-dos from this chat show up here.";
 
-/** The Code tab's Helpers panel, in the Editor window's Helpers tab. */
+/** The Helpers panel of a chat with a project. */
 export const TASKS_NOTE = "The lead's tasks and helpers for this session.";
 export const TASKS_EMPTY = "No tasks yet. The lead's tasks and helpers show up here.";
 
@@ -469,21 +469,21 @@ export function Agents({
 }: {
   /** The chat the window last heard from; none before the first message. */
   conversationId?: string;
-  /** Opens the chat. Without it this is the Code tab's Helpers panel, which
-   * lives in the Editor window's Helpers tab and has nowhere to go. */
+  /** Opens the chat. Without it this is the Helpers panel of a chat
+   * with a project, which has nowhere to go. */
   onOpenChat?: () => void;
   /** False while the panel's tab is not the one on screen: nothing is read. */
   active?: boolean;
   /** Read on the session's change event, not on the {@link POLL_MS} timer. */
   live?: boolean;
   /** Run on a queued job: Chat opens and sends its prompt in its chat. The
-   * Code tab's panel has no Run. */
+   * project chat's panel has no Run. */
   onRun?: (prompt: string, threadId: string) => void;
   /** Sends a message to the session's lead. With it the Tasks panel has a
    * Review section. */
   onAsk?: (text: string) => void;
   /** Told after a commit, push or pull request made from the Tasks panel, so
-   * the Code tab reads the repo again. */
+   * project chat reads the repo again. */
   onShipped?: () => void;
 }) {
   const [queue, setQueue] = useState<Queue | null>(null);

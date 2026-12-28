@@ -210,7 +210,7 @@ pub struct Turn<'a> {
     pub text: &'a str,
     /// Prompt size, in tokens, with the history.
     pub ctx_tokens: u64,
-    /// A coding session or the Code tab drives this turn.
+    /// A coding session or project chat drives this turn.
     pub coding: bool,
     /// The message carries a picture.
     pub picture: bool,

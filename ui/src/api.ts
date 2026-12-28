@@ -119,7 +119,7 @@ export interface Capabilities {
   remote?: boolean;
   /** Auto setup: the first-run window, Settings → Auto setup, text size. */
   autoSetup?: boolean;
-  /** The Code tab: this computer's repos (desktops). */
+  /** Project chat: this computer's repos (desktops). */
   code?: boolean;
   /** The Mods page: this computer's moddable games (desktops). */
   mods?: boolean;
@@ -297,7 +297,7 @@ export type ChatEvent =
   | { kind: "unsteered"; texts: string[] }
   /** A background helper finished; the idle chat is starting a turn to read it. */
   | { kind: "awake" }
-  /** Code tab local-only preflight confirm when a heavy skill would run on a weak local model. */
+  /** Project chat local-only preflight confirm when a heavy skill would run on a weak local model. */
   | {
       kind: "heavySkillConfirm";
       id: string;
@@ -5368,7 +5368,7 @@ export interface QueueTask {
   retry?: string;
 }
 
-/** A to-do as the Code tab's Tasks panel shows it. */
+/** A to-do as project chat's Tasks panel shows it. */
 export type TodoState = "planned" | "running" | "needsYou" | "review" | "notMerged" | "done" | "failed";
 
 /** A to-do Grok wrote in the chat: "pending", "in_progress", "completed" or "cancelled". */
@@ -6455,7 +6455,7 @@ export function runUpdateOffer(offer: UpdateOffer): Promise<string> {
   return invoke<string>("run_update_offer", { offer });
 }
 
-/** Code tab: one changed file in the workspace's repo. */
+/** Project chat: one changed file in the workspace's repo. */
 export interface CodeChanged {
   path: string;
   status:
@@ -6488,7 +6488,7 @@ export interface CodeProjectRule {
   kind: string;
 }
 
-/** Code tab: one project on the project bar. */
+/** One project in the project list. */
 export interface CodeProject {
   id: string;
   name: string;
@@ -6508,7 +6508,7 @@ export interface CodeProject {
   rules?: CodeProjectRule[];
 }
 
-/** Code tab: every project in the list, and the open folder ("" when none is). */
+/** Project chat: every project in the list, and the open folder ("" when none is). */
 export interface CodeProjects {
   bound: string;
   projects: CodeProject[];
@@ -6530,7 +6530,7 @@ export interface CodeRangeChanges {
   base: string | null;
 }
 
-/** Code tab: the test command to show. A run needs no confirm. */
+/** Project chat: the test command to show. A run needs no confirm. */
 export interface CodeTestPlan {
   command: string;
   /** The test command last run in this project. */
@@ -6602,7 +6602,7 @@ export interface CodeShipped {
   summary: string;
 }
 
-/** One line of the Code tab's activity log. */
+/** One line of project chat's activity log. */
 export interface CodeActivityEntry {
   tsMs: number;
   kind:
@@ -6630,7 +6630,7 @@ export interface CodeActivityEntry {
 
 /** The session a push card belongs to: the agent window's Tasks panel,
  * which pushes the commit made there and works in that session's folder.
- * Left out, the Code tab's own card. */
+ * Left out, project chat's own card. */
 function forSession(conversationId?: string): { conversationId?: string } {
   return conversationId === undefined ? {} : { conversationId };
 }
@@ -6672,7 +6672,7 @@ export function saveCodeShip(
   return invoke<CodeShipSettings>("save_code_ship", { ship });
 }
 
-/** One board the Code tab picker can select. */
+/** One board the picker in Settings → Code can select. */
 export interface BoardPick {
   id: string;
   title: string;
@@ -6699,7 +6699,7 @@ export interface BoardStartedCard {
   closed: boolean;
 }
 
-/** Code tab board watcher for the open project. `enabled` defaults off. */
+/** Project chat board watcher for the open project. `enabled` defaults off. */
 export interface BoardWatchView {
   enabled: boolean;
   projectId: string;

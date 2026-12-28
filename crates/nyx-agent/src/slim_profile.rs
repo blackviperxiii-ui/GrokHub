@@ -763,8 +763,8 @@ mod tests {
 
     fn fake_code_skills_block() -> String {
         let mut out = String::from(
-            "## Coding skills (always on in the Code tab)\n\n\
-This chat works in a Code tab project. Follow these built-in skills whenever you code here.\n\n\
+            "## Coding skills (always on in a project chat)\n\n\
+This chat has a project attached. Follow these built-in skills whenever you code here.\n\n\
 Push with `git push origin <branch>` on its own.",
         );
         for name in crate::skills::BUILTIN_ALWAYS_ON {
