@@ -1093,7 +1093,7 @@ pub(crate) fn decode_fallback(turn: &mut TurnOutput, prepared: &Prepared) {
     if prepared.mode != Mode::FallbackTools || !turn.calls.is_empty() || turn.truncated {
         return;
     }
-    let (thinking, answer) = crate::route::local_calls::split_reply(&turn.text);
+    let (thinking, answer) = crate::route::local_calls::split_json_reply(&turn.text);
     let Ok(value) = serde_json::from_str::<Value>(answer.trim()) else {
         return;
     };

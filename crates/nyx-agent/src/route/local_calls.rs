@@ -115,7 +115,7 @@ pub(crate) fn settle_turn(turn: &mut TurnOutput, tools: &[Value], reader: Reader
     // Some models write the call before they close their thinking.
     if parsed.text.is_empty() {
         let inside = if turn.reasoning.trim().is_empty() {
-            &parsed.thought
+            unwrap_thinking(&turn.text)
         } else {
             &turn.reasoning
         };
@@ -258,7 +258,7 @@ fn typed_arguments(arguments: &str, name: &str, tools: &[Value]) -> String {
 /// Splits a whole local reply into its thinking and its words. Unlike the live
 /// fold, it also reads a closer whose opener was in the prompt: templates
 /// open the thinking for the model, so the reply starts inside it.
-pub(crate) fn split_reply(text: &str) -> (String, String) {
+fn split_reply(text: &str) -> (String, String) {
     let mut thoughts: Vec<String> = Vec::new();
     let mut rest = text.trim().to_string();
     loop {
@@ -278,13 +278,15 @@ pub(crate) fn split_reply(text: &str) -> (String, String) {
     }
 }
 
+/// How thinking opens and closes in the text formats.
+const PAIRS: [(&str, &str); 3] = [
+    ("<think>", "</think>"),
+    ("<|channel>thought", "<channel|>"),
+    ("[THINK]", "[/THINK]"),
+];
+
 /// The opener a closer in `text` is missing, when there is one.
 fn orphan_closer(text: &str) -> Option<&'static str> {
-    const PAIRS: [(&str, &str); 3] = [
-        ("<think>", "</think>"),
-        ("<|channel>thought", "<channel|>"),
-        ("[THINK]", "[/THINK]"),
-    ];
     PAIRS.iter().find_map(|&(open, close)| {
         // A quoted closer is the model talking about the tag.
         let at = text.find(close)?;
@@ -292,6 +294,86 @@ fn orphan_closer(text: &str) -> Option<&'static str> {
         let missing = text.matches(close).count() > text.matches(open).count();
         (missing && !quoted).then_some(open)
     })
+}
+
+/// A reply cut at its first call. Only the part before the call is searched
+/// for thinking: a tag inside an argument belongs to the argument.
+struct BeforeCall {
+    thought: String,
+    /// The words, then the call and all after it as the model wrote it.
+    body: String,
+    /// The thinking was still open where the call starts.
+    open: bool,
+}
+
+/// `starts` are the places where a call may start, in order. One with the end
+/// of a thinking block after it is still inside that block, so it is passed.
+fn cut_at_call(text: &str, starts: &[usize]) -> Option<BeforeCall> {
+    const END: char = '\0';
+    let at = *starts
+        .iter()
+        .find(|&&at| orphan_closer(&text[at..]).is_none())?;
+    let (head, call) = text.split_at(at);
+    let (thought, words) = split_reply(&format!("{head}{END}"));
+    Some(BeforeCall {
+        open: thought.contains(END),
+        thought: thought.replace(END, "").trim().to_string(),
+        body: format!("{}{call}", words.replace(END, "")),
+    })
+}
+
+fn call_starts(text: &str, syntaxes: &[CallSyntax], offered: &[&str]) -> Vec<usize> {
+    let mut marks: Vec<String> = Vec::new();
+    for syntax in syntaxes {
+        match syntax {
+            CallSyntax::Harmony | CallSyntax::Muse => {}
+            CallSyntax::Gemma => {
+                marks.extend(GEMMA_MARKS.iter().map(|(open, _)| open.to_string()));
+            }
+            CallSyntax::Mistral => marks.push(MISTRAL_MARK.into()),
+            CallSyntax::Tags => {
+                marks.extend(["<tool_call>".into(), "<function=".into()]);
+                marks.extend(offered.iter().map(|name| format!("<{name}>")));
+            }
+            CallSyntax::Json => marks.push("<|python_tag|>".into()),
+        }
+    }
+    let mut starts: Vec<usize> = marks
+        .iter()
+        .flat_map(|mark| text.match_indices(mark.as_str()).map(|(at, _)| at))
+        .chain(json_starts(text))
+        .filter(|&at| !in_code(text, at))
+        .collect();
+    starts.sort_unstable();
+    starts
+}
+
+/// Where a JSON call, or the JSON reply a fallback request asks for, may start.
+fn json_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    text.match_indices('{').map(|(at, _)| at).filter(|at| {
+        let inner = text[at + 1..].trim_start();
+        inner.starts_with("\"name\"") || inner.starts_with("\"reply\"")
+    })
+}
+
+/// [`split_reply`] for a reply that is one JSON object after the thinking.
+pub(crate) fn split_json_reply(text: &str) -> (String, String) {
+    let starts: Vec<usize> = json_starts(text).collect();
+    match cut_at_call(text, &starts) {
+        Some(cut) => (cut.thought, cut.body),
+        None => split_reply(text),
+    }
+}
+
+/// `text` without the opener and closer around it, for a reply that is all
+/// thinking.
+fn unwrap_thinking(text: &str) -> &str {
+    let mut text = text.trim();
+    for (open, close) in PAIRS {
+        text = text.strip_prefix(open).unwrap_or(text);
+        text = text.strip_suffix(close).unwrap_or(text);
+    }
+    text.trim()
 }
 
 fn parse_reply(text: &str, reader: Reader, offered: &[&str]) -> Parsed {
@@ -307,28 +389,46 @@ fn parse_reply(text: &str, reader: Reader, offered: &[&str]) -> Parsed {
             return parsed;
         }
     }
+    if let Some(cut) = cut_at_call(text, &call_starts(text, syntaxes, offered)) {
+        let mut found = parse_body(&cut.body, syntaxes, reader, offered);
+        if !found.calls.is_empty() {
+            found.thought = cut.thought;
+            if cut.open {
+                let more = std::mem::take(&mut found.text);
+                push_line(&mut found.thought, &more);
+            }
+            return found;
+        }
+    }
     let (thought, body) = split_reply(text);
+    Parsed {
+        thought,
+        ..parse_body(&body, syntaxes, reader, offered)
+    }
+}
+
+/// The calls and words of a reply whose thinking is already out.
+fn parse_body(body: &str, syntaxes: &[CallSyntax], reader: Reader, offered: &[&str]) -> Parsed {
     let mut found = Parsed::default();
     for syntax in syntaxes {
         found = match syntax {
             CallSyntax::Harmony | CallSyntax::Muse => continue,
-            CallSyntax::Gemma => parse_gemma(&body),
-            CallSyntax::Mistral => parse_mistral(&body),
-            CallSyntax::Tags => parse_tags(&body, offered),
-            CallSyntax::Json => parse_json(&body, reader.json_only, offered),
+            CallSyntax::Gemma => parse_gemma(body),
+            CallSyntax::Mistral => parse_mistral(body),
+            CallSyntax::Tags => parse_tags(body, offered),
+            CallSyntax::Json => parse_json(body, reader.json_only, offered),
         };
         if !found.calls.is_empty() {
             break;
         }
     }
     if found.calls.is_empty() && reader.json_only {
-        found = parse_json(&body, true, offered);
+        found = parse_json(body, true, offered);
     }
     if found.calls.is_empty() {
-        found.text = body;
+        found.text = body.to_string();
     }
     found.text = found.text.trim().to_string();
-    found.thought = thought;
     found
 }
 
@@ -497,16 +597,17 @@ fn in_code(text: &str, at: usize) -> bool {
     fences % 2 == 1 || (line.matches('`').count() % 2 == 1 && closed)
 }
 
+const MISTRAL_MARK: &str = "[TOOL_CALLS]";
+
 fn parse_mistral(text: &str) -> Parsed {
-    const MARK: &str = "[TOOL_CALLS]";
-    let Some(at) = find_mark(text, MARK) else {
+    let Some(at) = find_mark(text, MISTRAL_MARK) else {
         return Parsed::default();
     };
     let mut out = Parsed {
         text: text[..at].to_string(),
         ..Parsed::default()
     };
-    for part in text[at..].split(MARK).skip(1) {
+    for part in text[at..].split(MISTRAL_MARK).skip(1) {
         let part = part.trim().trim_end_matches("</s>").trim();
         if part.starts_with('[') {
             match leading_json(part) {
@@ -542,15 +643,16 @@ fn parse_mistral(text: &str) -> Parsed {
     out
 }
 
+const GEMMA_MARKS: [(&str, &str); 2] = [
+    ("<|tool_call>", "<tool_call|>"),
+    ("<start_function_call>", "<end_function_call>"),
+];
+
 fn parse_gemma(text: &str) -> Parsed {
-    const MARKS: [(&str, &str); 2] = [
-        ("<|tool_call>", "<tool_call|>"),
-        ("<start_function_call>", "<end_function_call>"),
-    ];
     let mut out = Parsed::default();
     let mut rest = text;
     loop {
-        let next = MARKS
+        let next = GEMMA_MARKS
             .iter()
             .filter_map(|&(open, close)| Some((find_mark(rest, open)?, open, close)))
             .min_by_key(|(at, _, _)| *at);
@@ -1133,6 +1235,66 @@ mod tests {
             assert_eq!(turn.text, text);
             assert_eq!(turn.calls, []);
         }
+    }
+
+    /// Editing a prompt template puts thinking tags in the file's own text.
+    #[test]
+    fn thinking_tags_inside_an_argument_reach_the_tool() {
+        let kept = r#"{"path":"<think>keep me</think>"}"#;
+        for (family, call) in [
+            (
+                Family::Gemma4,
+                r#"<|tool_call>call:read_file{path:<|"|><think>keep me</think><|"|>}<tool_call|>"#,
+            ),
+            (
+                Family::Qwen,
+                "<tool_call>\n<function=read_file>\n<parameter=path>\n<think>keep me</think>\n</parameter>\n</function>\n</tool_call>",
+            ),
+            (
+                Family::Qwen,
+                r#"<tool_call>{"name":"read_file","arguments":{"path":"<think>keep me</think>"}}</tool_call>"#,
+            ),
+            (
+                Family::Mistral,
+                r#"[TOOL_CALLS]read_file[ARGS]{"path":"<think>keep me</think>"}"#,
+            ),
+            (
+                Family::Llama,
+                r#"{"name":"read_file","parameters":{"path":"<think>keep me</think>"}}"#,
+            ),
+        ] {
+            for (before, after, thought) in [
+                ("", "", ""),
+                ("<think>Look first.</think>", "", "Look first."),
+                ("Look first.</think>", "", "Look first."),
+                ("<think>Look first.", "", "Look first."),
+                ("<think>Look first.", "</think>", "Look first."),
+            ] {
+                let text = format!("{before}{call}{after}");
+                let (settled, turn) = settle(family, &text);
+                if family == Family::Llama && !after.is_empty() {
+                    // Nothing marks this JSON as a call, and it stands among
+                    // the words of a thought, so it is only thought about.
+                    assert_eq!(settled, Settled::None, "{text}");
+                    assert_eq!(turn.calls, [], "{text}");
+                    continue;
+                }
+                assert_eq!(settled, Settled::Recovered(1), "{text}");
+                assert_eq!(turn.calls[0].arguments, kept, "{text}");
+                assert_eq!(turn.reasoning, thought, "{text}");
+                assert_eq!(turn.text, "", "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_json_reply_keeps_the_tags_in_its_values() {
+        let json = r#"{"name":"read_file","arguments":{"path":"<think>keep me</think>"}}"#;
+        assert_eq!(
+            split_json_reply(&format!("<think>Maybe {{\"name\":1}}?</think>{json}")),
+            ("Maybe {\"name\":1}?".into(), json.into())
+        );
+        assert_eq!(split_json_reply(json), (String::new(), json.into()));
     }
 
     #[test]
