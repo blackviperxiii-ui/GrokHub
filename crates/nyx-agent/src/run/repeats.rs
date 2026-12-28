@@ -241,11 +241,23 @@ pub(super) fn after_tool_batch(
         {
             Vec::new()
         } else {
-            crate::checkpoint::uncovered(
-                state.brief.as_ref(),
-                &crate::session_tools::todos_for(input.conversation_id),
-                state.evidence,
-            )
+            let todos = crate::session_tools::todos_for(input.conversation_id);
+            let mut gaps = crate::checkpoint::Gaps {
+                uncovered: crate::checkpoint::uncovered(
+                    state.brief.as_ref(),
+                    &todos,
+                    state.evidence,
+                ),
+                ..Default::default()
+            };
+            if let Some(drive) = state.drive.as_mut() {
+                drive.note_cancelled(state.brief.as_ref(), &todos, "");
+                drive.settle(&mut gaps);
+                if !gaps.uncovered.is_empty() && gaps.uncovered != state.checkpoint_due {
+                    drive.remind(&todos);
+                }
+            }
+            gaps.uncovered
         };
         if !due.is_empty() && due != state.checkpoint_due {
             let gaps = crate::checkpoint::Gaps {
@@ -320,7 +332,7 @@ pub(super) fn after_tool_batch(
         // A status line from the app, not the model's words: it shows as a
         // thought, stays out of the saved reply and never goes back to the
         // model.
-        on_event(LoopEvent::Thought(note));
+        on_event(LoopEvent::Thought(note.into()));
     }
     for note in input.steer.drain() {
         note_steer(input, &note);

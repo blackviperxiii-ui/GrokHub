@@ -50,8 +50,7 @@ fn painted_3mf(with_gcode: Option<&[u8]>) -> Vec<u8> {
         <triangle v1="0" v2="1" v3="2" paint_color="4"/>
         <triangle v1="0" v2="2" v3="3" paint_color="8"/>
     </triangles></mesh></object></model>"#;
-    let settings =
-        br##"{"filament_colour":["#FF0000","#00FF00"],"filament_type":["PLA","PETG"]}"##;
+    let settings = br##"{"filament_colour":["#FF0000","#00FF00"],"filament_type":["PLA","PETG"]}"##;
     let slice_info = br##"<config><plate>
         <metadata key="index" value="1"/>
         <metadata key="prediction" value="1200"/>
@@ -188,7 +187,10 @@ impl MockK2 {
                         .and_then(|s| s.split('"').next())
                         .unwrap_or("bird.gcode")
                         .to_string();
-                    mr_uploads.lock().unwrap().push((name.clone(), SAMPLE_GCODE.len()));
+                    mr_uploads
+                        .lock()
+                        .unwrap()
+                        .push((name.clone(), SAMPLE_GCODE.len()));
                     *uploaded_size.lock().unwrap() = Some(SAMPLE_GCODE.len());
                     json!({"result": {"item": {"path": name, "size": SAMPLE_GCODE.len()}}})
                 } else if url == "/server/info" {

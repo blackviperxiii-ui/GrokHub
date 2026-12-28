@@ -183,8 +183,19 @@ pub(super) fn handle_empty_reply(
     // An online model refused the task in words: the same request runs
     // again on this computer's model, once, and the task stays there. A
     // capability refusal while a tool existed gets its own send-back to the
-    // same model below instead.
+    // same model below instead. Cancelling the Brief's done items as a poor
+    // fit for the ask is no refusal, nor is saying so once the run was sent
+    // back over them.
+    let rubric_doubt = match state.drive.as_mut() {
+        Some(drive) => {
+            let todos = crate::session_tools::todos_for(input.conversation_id);
+            drive.note_cancelled(state.brief.as_ref(), &todos, last_assistant);
+            drive.dropped().any() || drive.rubric_pressed()
+        }
+        None => false,
+    };
     if input.depth == 0
+        && !rubric_doubt
         && !state.refusal_retried
         && !(!state.capability_refus_noted
             && crate::post_check::capability_refusal_finding(
@@ -253,7 +264,7 @@ pub(super) fn handle_empty_reply(
     // existed is dropped and sent back once with the tool index. Hard-limit
     // refusals (money, send, credentials, hard floor, attended-only repair)
     // are left alone.
-    if input.depth == 0 && !state.capability_refus_noted {
+    if input.depth == 0 && !state.capability_refus_noted && !rubric_doubt {
         let offered = offered_tool_names(&state.last_tools);
         let index = crate::tools::registry::deferred_index();
         if let Some(finding) =
@@ -338,6 +349,8 @@ pub(super) fn handle_empty_reply(
         if self_update {
             gaps.uncovered.clear();
         }
+        drive.settle(&mut gaps);
+        let dropped = drive.dropped().all;
         match drive.check_with(&todos, state.evidence, &gaps) {
             crate::drive::Verdict::Push(note) => {
                 // A push that only lists open todos is the checklist, not a
@@ -382,7 +395,7 @@ pub(super) fn handle_empty_reply(
                         crate::brain::Intent::Task | crate::brain::Intent::Repair
                     )
                 });
-                if let Some(text) = change
+                if let Some(text) = (change && !dropped)
                     .then(|| crate::drive::unbacked_done(last_assistant, state.evidence))
                     .flatten()
                 {
@@ -642,7 +655,10 @@ fn run_judge(
     blocked: bool,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Option<EmptyReplyOutcome> {
-    let criteria = crate::judge::criteria(state.brief.as_ref());
+    let mut criteria = crate::judge::criteria(state.brief.as_ref());
+    if let Some(drive) = state.drive.as_ref() {
+        criteria.retain(|item| !drive.dropped().covers(item));
+    }
     if blocked
         || criteria.is_empty()
         || crate::code_guard::is_chat_only(input.conversation_id)
@@ -689,6 +705,9 @@ fn run_judge(
             None
         }
         crate::judge::Verdict::Unmet(unmet) => {
+            if let Some(drive) = state.drive.as_mut() {
+                drive.remind(&crate::session_tools::todos_for(input.conversation_id));
+            }
             crate::route::ladder::note_low_check();
             drop_failed_draft(history, on_event, last_assistant);
             history.push(cabin_note(&crate::judge::send_back_note(&unmet)));
@@ -788,10 +807,13 @@ fn run_edit_verification(
             ) {
                 return VerifyStep::ContinueStep;
             }
-            on_event(LoopEvent::Thought(format!(
-                "Lint (`{}`) is still failing, so the tests run without it.",
-                lint.label
-            )));
+            on_event(LoopEvent::Thought(
+                format!(
+                    "Lint (`{}`) is still failing, so the tests run without it.",
+                    lint.label
+                )
+                .into(),
+            ));
         }
     } else {
         state.edit_verify.clear_lint();
@@ -800,7 +822,7 @@ fn run_edit_verification(
             .any(|p| crate::edit_verify::is_code_path(p))
         {
             on_event(LoopEvent::Thought(
-                crate::edit_verify::LINT_SKIP_NOTE.to_string(),
+                crate::edit_verify::LINT_SKIP_NOTE.into(),
             ));
         }
     }
@@ -818,10 +840,13 @@ fn run_edit_verification(
         if let Some(full) = check.full
             && crate::edit_verify::scope::chose_nothing(&cmd, &out.text)
         {
-            on_event(LoopEvent::Thought(format!(
-                "`{}` found no test for these edits, so the full suite runs.",
-                cmd.label
-            )));
+            on_event(LoopEvent::Thought(
+                format!(
+                    "`{}` found no test for these edits, so the full suite runs.",
+                    cmd.label
+                )
+                .into(),
+            ));
             cmd = full;
             out = match run_check(input, state, "edit_verify", &cmd, on_event) {
                 Ok(out) => out,
@@ -832,9 +857,9 @@ fn run_edit_verification(
             && cmd.kind == "e2e"
             && let Some(why) = crate::edit_verify::e2e::could_not_start(&out.text)
         {
-            on_event(LoopEvent::Thought(format!(
-                "The browser check could not run: {why}."
-            )));
+            on_event(LoopEvent::Thought(
+                format!("The browser check could not run: {why}.").into(),
+            ));
             continue;
         }
         note_check(ran, &cmd, &out);
@@ -862,10 +887,13 @@ fn run_edit_verification(
             attempts,
         } = outcome
         {
-            on_event(LoopEvent::Thought(format!(
-                "Verification (`{}`) still failing after {attempts} attempts.",
-                cmd.label
-            )));
+            on_event(LoopEvent::Thought(
+                format!(
+                    "Verification (`{}`) still failing after {attempts} attempts.",
+                    cmd.label
+                )
+                .into(),
+            ));
             if !state.verify_exhausted_noted {
                 state.verify_exhausted_noted = true;
                 drop_failed_draft(history, on_event, last_assistant);
@@ -985,11 +1013,14 @@ fn send_back(
             );
             state.verify_escalated = true;
             state.edit_verify.reset_attempts_for_escalation();
-            on_event(LoopEvent::Thought(format!(
-                "Local verification (`{}`) failed after {attempts} \
-                 attempts — escalating to frontier model.",
-                cmd.label
-            )));
+            on_event(LoopEvent::Thought(
+                format!(
+                    "Local verification (`{}`) failed after {attempts} \
+                     attempts — escalating to frontier model.",
+                    cmd.label
+                )
+                .into(),
+            ));
             note
         }
     };

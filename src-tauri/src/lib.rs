@@ -72,6 +72,8 @@ pub mod battlenet;
 mod board_watch;
 mod board_watch_cmd;
 pub mod connectors;
+#[cfg(desktop)]
+pub mod creative_moments;
 pub mod credential;
 #[cfg(desktop)]
 pub mod desktop_nyx;
@@ -109,8 +111,6 @@ pub mod hub_join;
 pub mod hub_send;
 #[cfg(desktop)]
 pub mod hub_share;
-#[cfg(desktop)]
-pub mod creative_moments;
 pub mod imagine;
 pub mod inbox;
 #[cfg(desktop)]
@@ -151,6 +151,7 @@ mod priority_tier;
 mod profile;
 mod prompt_tidy;
 pub use nyx_agent::xai_keychain as oauth;
+pub mod cfs_tray;
 pub mod chatgpt_sign_in;
 mod composer_ghost;
 #[cfg(desktop)]
@@ -172,10 +173,10 @@ pub mod pc_files_run;
 pub mod pc_health;
 pub mod pc_helpers;
 pub mod permissions;
+pub mod personal_locations;
 pub mod personality;
 pub mod playbooks;
 pub mod plugins;
-pub mod cfs_tray;
 pub mod print_lab;
 pub mod printer_controls;
 pub mod privacy;
@@ -187,10 +188,9 @@ pub mod pulse_auto;
 pub mod pulse_digests;
 pub mod pulse_feed;
 pub mod pulse_live;
-pub(crate) mod pulse_prints;
 #[cfg(desktop)]
 pub(crate) mod pulse_models;
-pub mod personal_locations;
+pub(crate) mod pulse_prints;
 pub mod pulse_weather;
 pub mod queue;
 pub mod remote;

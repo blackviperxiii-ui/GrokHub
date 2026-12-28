@@ -145,7 +145,11 @@ pub const CACHE_RAM_MIN_MB: u64 = 256;
 /// chats need it; the other half stays with the rest of the machine.
 pub fn cache_ram_mb(ram_mb: u64, need_mb: u64) -> u64 {
     let half = ram_mb.saturating_sub(need_mb) / 2;
-    if half < CACHE_RAM_MIN_MB { 0 } else { half }
+    if half < CACHE_RAM_MIN_MB {
+        0
+    } else {
+        half
+    }
 }
 
 /// Slots for a launch in `state` with `ctx` tokens: one when the machine is
@@ -237,7 +241,10 @@ impl RunFlags {
             a.push("--no-cache-idle-slots".to_string());
         }
         if s.match_chat {
-            a.extend(["--slot-prompt-similarity".to_string(), SAME_CHAT.to_string()]);
+            a.extend([
+                "--slot-prompt-similarity".to_string(),
+                SAME_CHAT.to_string(),
+            ]);
         }
         a
     }
@@ -445,10 +452,7 @@ pub fn hip_visible_env(
     gpus: &[Gpu],
     is_set: impl Fn(&str) -> bool,
 ) -> Vec<(&'static str, String)> {
-    if backend != Backend::Rocm
-        || is_set("HIP_VISIBLE_DEVICES")
-        || is_set("ROCR_VISIBLE_DEVICES")
-    {
+    if backend != Backend::Rocm || is_set("HIP_VISIBLE_DEVICES") || is_set("ROCR_VISIBLE_DEVICES") {
         return Vec::new();
     }
     hip_discrete_devices(gpus)

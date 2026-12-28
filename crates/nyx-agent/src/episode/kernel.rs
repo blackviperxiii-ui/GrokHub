@@ -266,8 +266,8 @@ pub fn run_episode(
             Err(_) if k.halt.halted() || k.cancel.is_cancelled() => continue,
             Err(err) => return run.out(EpisodeStop::Error(err), String::new()),
         };
-        if !turn.reasoning.trim().is_empty() {
-            on_event(LoopEvent::Thought(turn.reasoning.clone()));
+        for thought in turn.thoughts() {
+            on_event(LoopEvent::Thought(thought));
         }
         on_event(LoopEvent::Usage(run.usage.clone()));
         if turn.truncated {
@@ -1086,11 +1086,14 @@ impl Run<'_, '_> {
                     &call.arguments,
                 ) {
                     Ok(manifest) => {
-                        on_event(LoopEvent::Thought(format!(
-                            "Auto-backup {} verified ({}).",
-                            manifest.action_id,
-                            manifest.strategy.label()
-                        )));
+                        on_event(LoopEvent::Thought(
+                            format!(
+                                "Auto-backup {} verified ({}).",
+                                manifest.action_id,
+                                manifest.strategy.label()
+                            )
+                            .into(),
+                        ));
                         if crate::harness::is_typed_delete_tool(&call.name)
                             && manifest.strategy == crate::harness::BackupStrategy::FileSnapshot
                         {

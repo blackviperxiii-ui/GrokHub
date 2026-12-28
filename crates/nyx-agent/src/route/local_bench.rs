@@ -1146,10 +1146,22 @@ mod tests {
         let dir = crate::harness::test_dir("bench-cache-write-failed");
         let blocked = dir.join(nyx_core::local_picker::BENCH_CACHE_FILE);
         std::fs::create_dir_all(&blocked).unwrap();
-        let measure = || Ok(FirstLoadSpeed { decode_tok_s: 8.0, prefill_tok_s: Some(25.0) });
-        assert!(run_first_load_once(&dir, "isolated-machine", "test-model", Some(13368), measure).is_err());
+        let measure = || {
+            Ok(FirstLoadSpeed {
+                decode_tok_s: 8.0,
+                prefill_tok_s: Some(25.0),
+            })
+        };
+        assert!(
+            run_first_load_once(&dir, "isolated-machine", "test-model", Some(13368), measure)
+                .is_err()
+        );
         std::fs::remove_dir(&blocked).unwrap();
-        assert!(run_first_load_once(&dir, "isolated-machine", "test-model", Some(13368), measure).unwrap().is_some());
+        assert!(
+            run_first_load_once(&dir, "isolated-machine", "test-model", Some(13368), measure)
+                .unwrap()
+                .is_some()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

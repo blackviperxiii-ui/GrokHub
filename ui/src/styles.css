@@ -4893,19 +4893,13 @@ textarea.code {
   margin: 0;
   padding-inline-start: 0;
   list-style: none;
-  max-height: 16rem;
+  max-height: 24rem;
   overflow-y: auto;
+  overflow-x: hidden;
   scrollbar-width: thin;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-8);
+  min-width: 0;
   font-size: var(--font-body);
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-
-.work-chat-line.user {
-  font-weight: 600;
 }
 
 .work-chat-say textarea {
@@ -5131,8 +5125,82 @@ span.chip.quiet {
   }
 }
 
+.card.elicit {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.card.elicit > * {
+  min-width: 0;
+}
+
+.elicit-message {
+  margin: 0;
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.card.elicit .answer-options {
+  margin: 0;
+}
+
+.card.elicit button,
+.card.elicit .badge,
+.card.elicit .quick-chip {
+  border-color: var(--border);
+}
+
+.card.elicit .choice:not(.quiet) {
+  background: var(--raised);
+  border-color: var(--muted);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .card.elicit button:hover:not(:disabled) {
+    background: var(--hover);
+    box-shadow: none;
+  }
+}
+
+.card.elicit .card-buttons {
+  flex-wrap: wrap;
+}
+
 .card.elicit .card-buttons input {
-  flex: 1 1 200px;
+  flex: 1 1 160px;
+  min-width: 0;
+  border-color: var(--border);
+}
+
+.elicit-chosen {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+  color: var(--text);
+}
+
+.elicit-check {
+  flex: none;
+  color: var(--accent);
+}
+
+.elicit-chosen .card-answer {
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  font-weight: 500;
+  overflow-wrap: anywhere;
 }
 
 .signed-out {
@@ -7077,11 +7145,6 @@ button.trace-row:hover {
 
 .trace-tool-state[data-state="failed"] {
   color: var(--danger, var(--muted));
-}
-
-/* Card and Print Lab chats keep line breaks as typed; a tree lays out its own. */
-.work-chat-line.trace-line {
-  white-space: normal;
 }
 
 .work-chat-line .thought {

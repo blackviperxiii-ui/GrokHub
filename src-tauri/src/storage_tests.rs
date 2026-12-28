@@ -190,7 +190,10 @@ fn apply_change_updates_root_handles_cancel_and_rejects_invalid_path() {
     assert!(!cancelled.view.can_reset);
 
     let bad = apply_change(&config, Some(Path::new("relative-folder")));
-    assert_eq!(bad.status, "Can't use that folder: pick a full folder path.");
+    assert_eq!(
+        bad.status,
+        "Can't use that folder: pick a full folder path."
+    );
     assert_eq!(user_files::files_root(&config), before);
     assert!(!bad.view.can_reset);
 

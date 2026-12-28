@@ -269,15 +269,7 @@ mod tests {
             retest_at: None,
         };
         save_verdict(&dir, &key, v.clone()).unwrap();
-        save_verdict(
-            &dir,
-            "cpu|a|b",
-            Verdict {
-                keep: false,
-                ..v
-            },
-        )
-        .unwrap();
+        save_verdict(&dir, "cpu|a|b", Verdict { keep: false, ..v }).unwrap();
         let all = load_verdicts(&dir);
         assert_eq!(all.get(&key).map(|x| x.keep), Some(true));
         assert_eq!(all.get("cpu|a|b").map(|x| x.keep), Some(false));

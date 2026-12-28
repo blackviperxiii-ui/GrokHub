@@ -664,9 +664,11 @@ pub(crate) async fn print_lab_resin_convert(
 ) -> Result<resin::ConvertResinResult, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || resin::convert_file(&dir, &file_id, &target_format))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        resin::convert_file(&dir, &file_id, &target_format)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

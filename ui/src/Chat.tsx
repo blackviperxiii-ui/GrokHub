@@ -1,7 +1,5 @@
 import {
-  lazy,
   memo,
-  Suspense,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -13,7 +11,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import { MoreHorizontal, X } from "lucide-react";
+import { X } from "lucide-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   addAutomation,
@@ -102,16 +100,13 @@ import {
   cutFor,
   DELETE_NEEDS_EARLIER,
   DeleteMessageDialog,
-  MESSAGE_MENU_LABEL,
   MessageMenu,
   withoutCut,
 } from "./DeleteMessage";
 import { Lightbox } from "./features/chat/Lightbox";
+import { AssistantBubble, type MenuAt, type SentPicture, UserBubble } from "./features/chat/MessageBubble";
 import type { View } from "./features/views/viewRegistry";
-import { Markdown } from "./Markdown";
-import { displayText } from "./md";
 import { appendDraft, MAX_MS, Mic, REMOTE_MAX_MS } from "./Mic";
-import { Loading } from "./features/loading/Loading";
 import VoiceProvider from "./features/voice/VoiceProvider";
 import { useChatVoice } from "./features/voice/voiceContext";
 
@@ -176,8 +171,6 @@ import { ChatFindBar } from "./ChatFindBar";
 import { findLabel, findRows, findStep, itemText } from "./chatFind";
 import { scrubHeld } from "./heldScrub";
 import { dialogOpen, isChatShortcut } from "./chatKeys";
-import { splitSources } from "./replySources";
-import { SourceChips } from "./SourceChips";
 import { HelperStrip } from "./HelperStrip";
 import { RunPhaseBar } from "./features/run-phase/RunPhaseBar";
 import { LocalMetricsStrip } from "./features/local-metrics/LocalMetrics";
@@ -220,22 +213,7 @@ function escapeMessageId(targetId: string): string {
 
 export { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
 
-const MessageActionBar = lazy(() =>
-  import("./features/chat/EmojiPicker").then((m) => ({ default: m.MessageActionBar })),
-);
-const ReactionPills = lazy(() =>
-  import("./features/chat/EmojiPicker").then((m) => ({ default: m.ReactionPills })),
-);
-
-export interface SentPicture {
-  src: string;
-  label?: string;
-}
-
-export function sentPictureAlt(pic: SentPicture, index: number): string {
-  const label = pic.label?.trim();
-  return label || `Picture ${index + 1} you sent`;
-}
+export { sentPictureAlt, type SentPicture } from "./features/chat/MessageBubble";
 
 export type Item =
   /** `sent` is what went to the model when the bubble shows something else:
@@ -798,259 +776,6 @@ function settleHalted(items: Item[]): Item[] {
   const settled = settle(items, "halted");
   return settled.at(-1)?.kind === "halted" ? settled : [...settled, { kind: "halted" }];
 }
-
-// Typing in the composer re-renders Chat, and a reply streaming in re-renders it
-// on every chunk. These take plain values and are memoized, so only the message
-// that changed repaints and a long conversation stays cheap to type under.
-/** Opens a bubble's menu at a point on the page. */
-type MenuAt = (x: number, y: number) => void;
-
-/** Right-click opens the bubble's menu where the pointer is. */
-function contextMenuAt(onMenu?: MenuAt) {
-  if (!onMenu) return undefined;
-  return (event: React.MouseEvent) => {
-    event.preventDefault();
-    onMenu(event.clientX, event.clientY);
-  };
-}
-
-/** The quiet ··· on a bubble; its menu opens under it. The lucide mark is
- *  aria-hidden so the bubble's text stays the message alone (copy, smoke). */
-function MoreButton({ onMenu }: { onMenu: MenuAt }) {
-  return (
-    <button
-      type="button"
-      className="msg-more"
-      aria-label={MESSAGE_MENU_LABEL}
-      title={MESSAGE_MENU_LABEL}
-      onClick={(event) => {
-        const box = event.currentTarget.getBoundingClientRect();
-        onMenu(box.left, box.bottom);
-      }}
-    >
-      <MoreHorizontal size={16} strokeWidth={1.8} aria-hidden />
-    </button>
-  );
-}
-
-function useLongPressReveal() {
-  const [open, setOpen] = useState(false);
-  const timer = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (timer.current !== null) window.clearTimeout(timer.current);
-    };
-  }, []);
-
-  function onPointerDown(event: React.PointerEvent) {
-    if (event.pointerType === "mouse" && event.button !== 0) return;
-    if (timer.current !== null) window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => {
-      setOpen((was) => !was);
-      timer.current = null;
-    }, 450);
-  }
-
-  function clear() {
-    if (timer.current !== null) {
-      window.clearTimeout(timer.current);
-      timer.current = null;
-    }
-  }
-
-  return { open, onPointerDown, onPointerUp: clear, onPointerCancel: clear, onPointerLeave: clear };
-}
-
-const UserBubble = memo(function UserBubble({
-  text,
-  pictures,
-  steered,
-  msgId,
-  replyTo,
-  reactions,
-  highlighted,
-  onMenu,
-  onReply,
-  onJumpReply,
-  onToggleReaction,
-}: {
-  text: string;
-  pictures?: SentPicture[];
-  steered?: boolean;
-  msgId?: string;
-  replyTo?: ReplyRef;
-  reactions?: ReactionEntry[];
-  highlighted?: boolean;
-  onMenu?: MenuAt;
-  onReply?: (ref: ReplyRef) => void;
-  onJumpReply?: (id: string) => void;
-  onToggleReaction?: (msgId: string, emoji: string) => void;
-}) {
-  "use memo";
-  const longPress = useLongPressReveal();
-  const activeEmojis = reactions?.map((r) => r.emoji) ?? [];
-  return (
-    <div
-      className={`msg-block user${highlighted ? " msg-jump-highlight" : ""}${longPress.open ? " actions-open" : ""}`}
-      data-msg-id={msgId}
-      onPointerDown={longPress.onPointerDown}
-      onPointerUp={longPress.onPointerUp}
-      onPointerCancel={longPress.onPointerCancel}
-      onPointerLeave={longPress.onPointerLeave}
-    >
-      {replyTo && (
-        <button
-          type="button"
-          className="reply-quote"
-          aria-label={`Jump to quoted message: ${replyTo.text}`}
-          onClick={() => onJumpReply?.(replyTo.id)}
-        >
-          <span className="reply-quote-role">{replyTo.role === "assistant" ? "Assistant" : "You"}</span>
-          <span className="reply-quote-text">{replyTo.text}</span>
-        </button>
-      )}
-      <div className="msg-row">
-        <div className="bubble user" data-role="user" onContextMenu={contextMenuAt(onMenu)}>
-          {steered && <span className="steer-badge">Steered</span>}
-          {pictures && pictures.length > 0 && (
-            <span className="sent-pictures">
-              {pictures.map((pic, i) => (
-                <img
-                  key={i}
-                  className="sent-picture"
-                  src={pic.src}
-                  alt={sentPictureAlt(pic, i)}
-                />
-              ))}
-            </span>
-          )}
-          {text}
-          {onMenu && <MoreButton onMenu={onMenu} />}
-        </div>
-        {msgId && onReply && onToggleReaction && (
-          <Suspense fallback={<Loading />}>
-            <MessageActionBar
-              activeEmojis={activeEmojis}
-              onReply={() => onReply({ id: msgId, role: "user", text })}
-              onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
-            />
-          </Suspense>
-        )}
-      </div>
-      {msgId && onToggleReaction && (
-        <Suspense fallback={<Loading />}>
-          <ReactionPills
-            reactions={reactions}
-            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
-          />
-        </Suspense>
-      )}
-    </div>
-  );
-});
-
-const AssistantBubble = memo(function AssistantBubble({
-  text,
-  streaming,
-  unverified,
-  msgId,
-  reactions,
-  highlighted,
-  onMenu,
-  onReply,
-  onToggleReaction,
-  onCopy,
-  onCopyThoughts,
-  onRegenerate,
-}: {
-  text: string;
-  streaming: boolean;
-  unverified?: string[];
-  msgId?: string;
-  reactions?: ReactionEntry[];
-  highlighted?: boolean;
-  onMenu?: MenuAt;
-  onReply?: (ref: ReplyRef) => void;
-  onToggleReaction?: (msgId: string, emoji: string) => void;
-  onCopy?: (msgId: string, text: string) => void;
-  onCopyThoughts?: (msgId: string, text: string) => void;
-  onRegenerate?: (msgId: string, text: string, direction?: RegenDirection) => void;
-}) {
-  "use memo";
-  const longPress = useLongPressReveal();
-  const activeEmojis = reactions?.map((r) => r.emoji) ?? [];
-  // Capped like the cabin's bubble, so a runaway stream can't stall the page.
-  const shown = displayText(text);
-  // A list is only trailing once the reply stops, so it splits after the stream.
-  const split = streaming ? null : splitSources(shown);
-  return (
-    <div
-      className={`msg-block assistant${highlighted ? " msg-jump-highlight" : ""}${longPress.open ? " actions-open" : ""}`}
-      data-msg-id={msgId}
-      onPointerDown={longPress.onPointerDown}
-      onPointerUp={longPress.onPointerUp}
-      onPointerCancel={longPress.onPointerCancel}
-      onPointerLeave={longPress.onPointerLeave}
-    >
-      <div className="msg-row">
-        <div
-          className={`bubble assistant${streaming ? " streaming" : ""}`}
-          data-role="assistant"
-          onContextMenu={contextMenuAt(onMenu)}
-        >
-          {unverified && unverified.length > 0 && (
-            <div
-              className="unverified-banner"
-              role="status"
-              aria-label={unverified.length === 1 ? "Unconfirmed file" : "Unconfirmed files"}
-            >
-              <strong>
-                {unverified.length === 1
-                  ? `${PRODUCT_NAME} couldn't confirm this file exists:`
-                  : `${PRODUCT_NAME} couldn't confirm these files exist:`}
-              </strong>{" "}
-              <span>{unverified.join(", ")}</span>
-            </div>
-          )}
-          {split ? (
-            <>
-              {split.answer && <Markdown text={split.answer} />}
-              <SourceChips sources={split.sources} />
-            </>
-          ) : (
-            <Markdown text={shown} streaming={streaming} />
-          )}
-          {onMenu && <MoreButton onMenu={onMenu} />}
-        </div>
-        {!streaming && msgId && onReply && onToggleReaction && (
-          <Suspense fallback={<Loading />}>
-            <MessageActionBar
-              activeEmojis={activeEmojis}
-              onReply={() => onReply({ id: msgId, role: "assistant", text: shown })}
-              onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
-              onCopy={onCopy ? () => onCopy(msgId, shown) : undefined}
-              onCopyThoughts={onCopyThoughts ? () => onCopyThoughts(msgId, shown) : undefined}
-              onRegenerate={
-                onRegenerate
-                  ? (direction) => onRegenerate(msgId, shown, direction)
-                  : undefined
-              }
-            />
-          </Suspense>
-        )}
-      </div>
-      {msgId && onToggleReaction && (
-        <Suspense fallback={<Loading />}>
-          <ReactionPills
-            reactions={reactions}
-            onToggleReaction={(emoji) => onToggleReaction(msgId, emoji)}
-          />
-        </Suspense>
-      )}
-    </div>
-  );
-});
 
 export function makingLine(kind: ImagineKind, count: number): string {
   if (kind === "video") return "Making a video… this can take a few minutes.";

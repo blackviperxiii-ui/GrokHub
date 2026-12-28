@@ -224,8 +224,7 @@ mod tests {
             session: None,
             live: None,
         };
-        let unbound_out =
-            crate::tools::dispatch(&ctx, "read_file", r#"{"target_file":"big.txt"}"#);
+        let unbound_out = crate::tools::dispatch(&ctx, "read_file", r#"{"target_file":"big.txt"}"#);
         assert_eq!(take_last_dispatch_bound(), Some(false));
         assert!(
             unbound_out.text.len() < 6_000,

@@ -14,7 +14,7 @@ use nyx_agent::{
     AuthKind, CancelToken, DesktopOps, ElicitInbox, ElicitNote, Engine, EngineParts, Gate,
     HaltCheck, ModelClient, NativeEngine, NoCards, PermAnswer, PermMode, PermitWait, SteerQueue,
 };
-use nyx_core::wire::{AcpEvent, ElicitChoice};
+use nyx_core::wire::{AcpEvent, ElicitChoice, Thought, ThoughtSource};
 use serde::Serialize;
 
 /// The cabin's attended chat gate in the mode Settings picked. A soft step
@@ -181,6 +181,9 @@ pub enum UiEvent {
     /// view only (`history::Role::Thought`).
     Thought {
         text: String,
+        /// Set when the words are a provider's summary, or when it hid them.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<ThoughtSource>,
     },
     Tool {
         id: String,
@@ -569,7 +572,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
     Some(match event {
         AcpEvent::Text(text) => UiEvent::Text { text },
         AcpEvent::DraftDropped => UiEvent::DraftDropped,
-        AcpEvent::Thought(text) => UiEvent::Thought { text },
+        AcpEvent::Thought(Thought { text, source }) => UiEvent::Thought { text, source },
         AcpEvent::Tool(card) => UiEvent::Tool {
             picture: made_picture(&card.kind, &card.status, &card.detail),
             video: made_video(&card.kind, &card.status, &card.detail),
@@ -1801,6 +1804,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         let mut trailer = nyx_core::ChipTrailerFilter::default();
         // Thought stream also strips `<chips>` so markup never reaches the UI.
         let mut thought_trailer = nyx_core::ChipTrailerFilter::default();
+        let mut thought_source = None;
         // Game goal lines are read at the end and never shown.
         let mut markers = nyx_core::objectives::MarkerFilter::default();
         // A tool call the model wrote as text never shows (LO-51).
@@ -1900,8 +1904,25 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 // Thinking goes to the page only: the reply, the recap and
                 // the saved chat never see it. Strip chip trailers so raw
                 // `<chips>` markup never lands in the thought process.
-                UiEvent::Thought { text } => {
+                UiEvent::Thought { text, source } => {
                     if !keep_thought_event(show_thinking, code_session) {
+                        return;
+                    }
+                    // What the filter holds back belongs to the thinking
+                    // it came with.
+                    if *source != thought_source {
+                        let (tail, _) = thought_trailer.finish();
+                        let tail = nyx_core::strip_prompt_echo(&tail, &echo);
+                        if !tail.is_empty() {
+                            emit(UiEvent::Thought {
+                                text: tail,
+                                source: thought_source,
+                            });
+                        }
+                        thought_source = *source;
+                    }
+                    if *source == Some(ThoughtSource::Redacted) {
+                        emit(ui);
                         return;
                     }
                     *text = thought_trailer.feed(text);
@@ -1934,7 +1955,10 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     if !thought_tail.is_empty() && keep_thought_event(show_thinking, code_session) {
                         let text = nyx_core::strip_prompt_echo(&thought_tail, &echo);
                         if !text.is_empty() {
-                            emit(UiEvent::Thought { text });
+                            emit(UiEvent::Thought {
+                                text,
+                                source: thought_source,
+                            });
                         }
                     }
                     let (tail, block) = trailer.finish();
@@ -2186,7 +2210,10 @@ mod tests {
     fn show_thinking_off_drops_the_hangout_thought_and_on_keeps_that_one_card() {
         let line = "I should follow the chip format and the Sarcastic Sidekick rules.";
         let events = vec![
-            UiEvent::Thought { text: line.into() },
+            UiEvent::Thought {
+                text: line.into(),
+                source: None,
+            },
             UiEvent::Text {
                 text: "Rough week, sorry you're sick.".into(),
             },
@@ -2202,7 +2229,7 @@ mod tests {
         let thoughts: Vec<_> = on
             .iter()
             .filter_map(|event| match event {
-                UiEvent::Thought { text } => Some(text.as_str()),
+                UiEvent::Thought { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -2270,7 +2297,7 @@ mod tests {
             Vec::new(),
             route,
             Box::new(move |event| {
-                if let UiEvent::Thought { text } = event {
+                if let UiEvent::Thought { text, .. } = event {
                     page.lock().expect("page").push_str(&text);
                     let _ = tx.send(());
                 }
@@ -3402,7 +3429,10 @@ mod tests {
         );
         assert_eq!(
             ui_event(AcpEvent::Thought("hmm".into())),
-            Some(UiEvent::Thought { text: "hmm".into() })
+            Some(UiEvent::Thought {
+                text: "hmm".into(),
+                source: None,
+            })
         );
         assert_eq!(
             ui_event(AcpEvent::Unsteered(vec!["then deploy".into()])),
@@ -3435,7 +3465,11 @@ mod tests {
             serde_json::json!({"kind": "awake"})
         );
         assert_eq!(
-            serde_json::to_value(UiEvent::Thought { text: "hmm".into() }).expect("json"),
+            serde_json::to_value(UiEvent::Thought {
+                text: "hmm".into(),
+                source: None,
+            })
+            .expect("json"),
             serde_json::json!({"kind": "thought", "text": "hmm"})
         );
         let json = serde_json::to_value(UiEvent::Permission {

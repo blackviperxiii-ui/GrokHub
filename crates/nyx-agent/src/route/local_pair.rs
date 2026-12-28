@@ -80,9 +80,7 @@ impl Split {
             Self::Unmeasured => "free memory hasn't been read yet".to_string(),
             Self::NoFile => "its model file isn't on this computer".to_string(),
             Self::NoStart(e) => format!("its server didn't start ({e})"),
-            Self::BenchOff => {
-                "the pair speed test found the worker didn't help".to_string()
-            }
+            Self::BenchOff => "the pair speed test found the worker didn't help".to_string(),
             Self::RoleSplit(reason) => (*reason).to_string(),
             Self::OrderTooBig => {
                 "the order is not size=small with at most one write and eight steps".to_string()

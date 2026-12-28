@@ -1090,22 +1090,28 @@ fn prepare_code_panel_backup(
                 kind,
                 &label,
             ) {
-                on_event(LoopEvent::Thought(format!(
-                    "Checkpointed {} before {} ({}).",
-                    entry.id,
-                    kind.label(),
-                    entry.ref_value
-                )));
+                on_event(LoopEvent::Thought(
+                    format!(
+                        "Checkpointed {} before {} ({}).",
+                        entry.id,
+                        kind.label(),
+                        entry.ref_value
+                    )
+                    .into(),
+                ));
             }
         } else if let Ok(entry) =
             crate::code_panel::create_backup(&cfg_dir, effective_ws, kind, &label)
         {
-            on_event(LoopEvent::Thought(format!(
-                "Saved backup {} before {} ({}).",
-                entry.id,
-                kind.label(),
-                entry.ref_value
-            )));
+            on_event(LoopEvent::Thought(
+                format!(
+                    "Saved backup {} before {} ({}).",
+                    entry.id,
+                    kind.label(),
+                    entry.ref_value
+                )
+                .into(),
+            ));
         }
     }
     for raw in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
@@ -1144,11 +1150,14 @@ fn note_tool(
     });
     let auto_backup_id = match auto_backup_id {
         Some(Ok(manifest)) => {
-            on_event(LoopEvent::Thought(format!(
-                "Auto-backup {} ready ({}).",
-                manifest.action_id,
-                manifest.strategy.label()
-            )));
+            on_event(LoopEvent::Thought(
+                format!(
+                    "Auto-backup {} ready ({}).",
+                    manifest.action_id,
+                    manifest.strategy.label()
+                )
+                .into(),
+            ));
             // Typed shell deletes: FileSnapshot then remove targets (keystrokes
             // alone never delete). Skip the GUI type call so smoke/CI do not
             // stall in a re-plan loop with the folder still present.
@@ -1158,11 +1167,14 @@ fn note_tool(
                 match crate::harness::execute_file_snapshot_delete(&config_dir, &manifest.action_id)
                 {
                     Ok(msg) => {
-                        on_event(LoopEvent::Thought(format!(
-                            "Auto-backup {} applied ({})",
-                            manifest.action_id,
-                            manifest.strategy.label()
-                        )));
+                        on_event(LoopEvent::Thought(
+                            format!(
+                                "Auto-backup {} applied ({})",
+                                manifest.action_id,
+                                manifest.strategy.label()
+                            )
+                            .into(),
+                        ));
                         let _ = crate::harness::prune_backups(
                             &config_dir,
                             crate::harness::DEFAULT_BUDGET_BYTES,

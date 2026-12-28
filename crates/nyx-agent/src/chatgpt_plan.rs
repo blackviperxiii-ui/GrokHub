@@ -663,7 +663,7 @@ fn apply_sse(
             sink(StreamEvent::TextDelta(delta));
         }
         SseEvent::ReasoningDelta(delta) => {
-            out.reasoning.push_str(&delta);
+            out.think(&delta);
             sink(StreamEvent::ReasoningDelta(delta));
         }
         SseEvent::ReasoningItem(raw) => {

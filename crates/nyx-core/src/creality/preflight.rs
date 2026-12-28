@@ -542,13 +542,14 @@ pub fn suggest_cfs_mapping(cfs: &Cfs, tools: &[ToolNeed]) -> Vec<SlotSuggestion>
             None => loaded.iter().collect(),
         };
 
-        let (chosen, material_match, warning) = if let Some(&&slot) = matching.iter().min_by_key(|&&s| {
-            (
-                color_gap(s.color.as_deref(), need.color.as_deref()),
-                u8::from(used.contains(&s.at)),
-                s.at,
-            )
-        }) {
+        let (chosen, material_match, warning) = if let Some(&&slot) =
+            matching.iter().min_by_key(|&&s| {
+                (
+                    color_gap(s.color.as_deref(), need.color.as_deref()),
+                    u8::from(used.contains(&s.at)),
+                    s.at,
+                )
+            }) {
             (slot, want.is_some(), None)
         } else {
             let slot = loaded

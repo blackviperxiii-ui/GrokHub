@@ -288,7 +288,13 @@ fn a_stalled_landing_fails_with_failed_stalled_finding() {
     let _guard = crate::perm::ConfigGuard::set(&cfg);
     let session = sid("stalled");
     send(&session, &order("Fix the parser", ""), "s1", 1);
-    end(&session, "s1", "failed:stalled", "got as far as the lexer", &[]);
+    end(
+        &session,
+        "s1",
+        "failed:stalled",
+        "got as far as the lexer",
+        &[],
+    );
     let row = &todos_for(&session)[0];
     assert_eq!(row.status, "failed");
     assert!(

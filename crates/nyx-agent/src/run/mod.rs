@@ -16,6 +16,8 @@ use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use nyx_core::wire::Thought;
+
 use crate::gate::{Gate, PermitWait};
 use crate::tasks::TaskHub;
 use crate::tools::DesktopOps;
@@ -250,7 +252,7 @@ pub const BUSY_GAVE_UP: &str = "The model is too busy to answer right now, so I 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoopEvent {
     Text(String),
-    Thought(String),
+    Thought(Thought),
     Tool {
         id: String,
         name: String,

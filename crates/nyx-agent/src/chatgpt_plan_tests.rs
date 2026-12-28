@@ -1,6 +1,7 @@
 use super::*;
 use crate::client::{ContentPart, InputItem};
 use crate::harness::{grant_destination, use_key_store_for, MemoryKeyStore, UserClick};
+use nyx_core::wire::Thought;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -247,7 +248,9 @@ fn a_plan_reply_streams_its_thinking_and_keeps_the_sealed_reasoning() {
         "gpt-plan",
         &CancelToken::new(),
         &mut |ev| match ev {
-            StreamEvent::ReasoningDelta(t) => seen.push(format!("thought:{t}")),
+            StreamEvent::ReasoningDelta(Thought { text: t, .. }) => {
+                seen.push(format!("thought:{t}"))
+            }
             StreamEvent::TextDelta(t) => seen.push(format!("text:{t}")),
             _ => {}
         },

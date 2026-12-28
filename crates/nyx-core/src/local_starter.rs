@@ -110,11 +110,9 @@ pub fn raw_skills(bucket: SizeBucket) -> Skills {
 fn peers(file_mb: u64) -> impl Iterator<Item = &'static LocalModel> {
     let bucket = SizeBucket::from_file_mb(file_mb);
     let (lo, hi) = bucket.range_mb();
-    local_models().iter().filter(move |m| {
-        m.is_chat()
-            && m.download_mb >= lo
-            && hi.is_none_or(|h| m.download_mb < h)
-    })
+    local_models()
+        .iter()
+        .filter(move |m| m.is_chat() && m.download_mb >= lo && hi.is_none_or(|h| m.download_mb < h))
 }
 
 /// One under the weakest catalog chat quality in this size bucket, when any.
@@ -171,12 +169,7 @@ mod tests {
                 ("reason", a.reason, b.reason),
                 ("long", a.long, b.long),
             ] {
-                assert!(
-                    hi >= lo,
-                    "{name}: {:?}={lo} then {:?}={hi}",
-                    w[0],
-                    w[1]
-                );
+                assert!(hi >= lo, "{name}: {:?}={lo} then {:?}={hi}", w[0], w[1]);
             }
         }
     }
@@ -186,7 +179,11 @@ mod tests {
         for mb in [0_u64, 2_000, 5_000, 10_000, 20_000] {
             let s = starter_skills(mb);
             if let Some(ceil) = catalog_ceiling(mb) {
-                assert!(s.quality <= ceil, "mb={mb} quality={} ceil={ceil}", s.quality);
+                assert!(
+                    s.quality <= ceil,
+                    "mb={mb} quality={} ceil={ceil}",
+                    s.quality
+                );
                 assert!(s.chat <= ceil);
                 assert!(s.code <= ceil);
                 assert!(s.reason <= ceil);

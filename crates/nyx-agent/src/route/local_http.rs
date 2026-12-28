@@ -289,7 +289,8 @@ impl HttpLocalRuntime {
     }
 
     fn note_chat_load_error(&self, code: u16, body: &str) {
-        if self.routed && self.busy.is_some()
+        if self.routed
+            && self.busy.is_some()
             && self.model == super::local_preset::SLOT_CHAT
             && is_lazy_chat_load_error(code, body)
         {
@@ -650,10 +651,10 @@ fn is_lazy_chat_load_error(code: u16, body: &str) -> bool {
         return false;
     }
     serde_json::from_str::<Value>(body).is_ok_and(|body| {
-        body.pointer("/error/message").and_then(Value::as_str) == Some("model name=chat failed to load")
+        body.pointer("/error/message").and_then(Value::as_str)
+            == Some("model name=chat failed to load")
     })
 }
-
 
 impl LocalRuntime for HttpLocalRuntime {
     fn sees_pictures(&self) -> bool {
@@ -697,7 +698,9 @@ impl LocalRuntime for HttpLocalRuntime {
     ) -> Result<String, String> {
         let _busy = self.call_busy();
         let prefix = super::local_kv::prefix_key(
-            &json!([messages.first().map(|m| json!({"role": m.role, "content": m.content}))]),
+            &json!([messages
+                .first()
+                .map(|m| json!({"role": m.role, "content": m.content}))]),
             &Value::Null,
         );
         let chat = super::local_kv::begin_chat(&self.token, &prefix, &|| false);
@@ -1106,7 +1109,7 @@ fn read_tool_reply(
         if let StreamEvent::TextDelta(text) = &event {
             let thought = inline.push(text).thought;
             if !thought.is_empty() {
-                on_event(StreamEvent::ReasoningDelta(thought));
+                on_event(StreamEvent::ReasoningDelta(thought.into()));
             }
         }
         on_event(event);
@@ -1438,15 +1441,19 @@ fn compact_tool_results(body: &mut Value, budget: u64, end: usize) -> bool {
             .get("messages")
             .and_then(Value::as_array)
             .and_then(|messages| {
-                messages.iter().enumerate().take(end).find_map(|(index, message)| {
-                    (!stuck.contains(&index)
-                        && message.get("role").and_then(Value::as_str) == Some("tool")
-                        && message
-                            .get("content")
-                            .and_then(Value::as_str)
-                            .is_some_and(|text| text.len() > TOOL_RESULT_FLOOR))
-                    .then_some(index)
-                })
+                messages
+                    .iter()
+                    .enumerate()
+                    .take(end)
+                    .find_map(|(index, message)| {
+                        (!stuck.contains(&index)
+                            && message.get("role").and_then(Value::as_str) == Some("tool")
+                            && message
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .is_some_and(|text| text.len() > TOOL_RESULT_FLOOR))
+                        .then_some(index)
+                    })
             })
         else {
             return changed;
@@ -1562,9 +1569,9 @@ fn assemble_sse_deltas(
         }
         // llama-server says `reasoning_content`; Ollama says `reasoning`.
         let thought = super::providers::openai_reasoning(delta);
-        let kept = super::local_repeat::keep_prefix(&mut reason_guard, &thought);
+        let kept = super::local_repeat::keep_prefix(&mut reason_guard, &thought.text);
         if !kept.is_empty() {
-            on_event(StreamEvent::ReasoningDelta(kept.to_string()));
+            on_event(StreamEvent::ReasoningDelta(kept.into()));
             reasoning.push_str(kept);
         }
         for c in delta["tool_calls"].as_array().into_iter().flatten() {
@@ -2233,17 +2240,33 @@ impl LocalRuntime for FleetGpuRuntime {
 mod tests {
     #[test]
     fn only_a_pinned_router_chat_load_failure_is_an_oom_candidate() {
-        let response = |message| serde_json::json!({
-            "error": {"message": message, "type": "server_error"}
-        }).to_string();
-        assert!(is_lazy_chat_load_error(500, &response("model name=chat failed to load")));
-        assert!(!is_lazy_chat_load_error(500, &response("model name=embed failed to load")));
-        assert!(!is_lazy_chat_load_error(503, &response("model name=chat failed to load")));
-        assert!(!is_lazy_chat_load_error(500, &response("inference failed after chat had loaded")));
+        let response = |message| {
+            serde_json::json!({
+                "error": {"message": message, "type": "server_error"}
+            })
+            .to_string()
+        };
+        assert!(is_lazy_chat_load_error(
+            500,
+            &response("model name=chat failed to load")
+        ));
+        assert!(!is_lazy_chat_load_error(
+            500,
+            &response("model name=embed failed to load")
+        ));
+        assert!(!is_lazy_chat_load_error(
+            503,
+            &response("model name=chat failed to load")
+        ));
+        assert!(!is_lazy_chat_load_error(
+            500,
+            &response("inference failed after chat had loaded")
+        ));
     }
 
     use super::*;
     use crate::route::local_sidecar::fake_server::FakeServer;
+    use nyx_core::wire::Thought;
 
     fn assemble_sse(reader: impl BufRead, cancelled: &dyn Fn() -> bool) -> Result<Value, String> {
         assemble_sse_deltas(reader, cancelled, &mut |_| {}).map(|(reply, _)| reply)
@@ -2327,7 +2350,7 @@ mod tests {
                     &tool_followup(vec![("c1", "4C".into())]),
                     &CancelToken::new(),
                     &mut |ev| {
-                        if let StreamEvent::ReasoningDelta(t) = ev {
+                        if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                             seen.push(t);
                             let _ = shown_tx.send(());
                         }
@@ -3125,12 +3148,18 @@ mod tests {
             let trimmed = shrink_tool_results(&mut body, budget);
             assert!(body_tokens(&body) <= budget, "step {id}");
             let last = body["messages"].as_array().unwrap().last().unwrap();
-            assert!(last["content"].as_str().unwrap().len() > 3_000, "the newest result stays whole");
+            assert!(
+                last["content"].as_str().unwrap().len() > 3_000,
+                "the newest result stays whole"
+            );
             let same = body["messages"].as_array().unwrap()[..sent.len()] == sent[..];
             assert_eq!(same, !trimmed, "step {id}");
             kept_after_trim.push(same);
         }
-        let first = kept_after_trim.iter().position(|k| !k).expect("the budget was hit");
+        let first = kept_after_trim
+            .iter()
+            .position(|k| !k)
+            .expect("the budget was hit");
         // One trim makes room for the next steps.
         assert_eq!(kept_after_trim[first + 1..first + 3], [true, true]);
     }
@@ -3911,10 +3940,10 @@ mod tests {
         assert!(!trim_body_for_ctx(&mut body, 4096));
         assert_eq!(body["messages"][1]["content"], ask);
 
-        body["messages"]
-            .as_array_mut()
-            .unwrap()
-            .insert(1, json!({"role": "user", "content": "old request ".repeat(2000)}));
+        body["messages"].as_array_mut().unwrap().insert(
+            1,
+            json!({"role": "user", "content": "old request ".repeat(2000)}),
+        );
         body["messages"][2]["content"] = json!("latest request");
         assert!(trim_body_for_ctx(&mut body, 4096));
         assert_eq!(

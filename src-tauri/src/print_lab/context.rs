@@ -936,7 +936,9 @@ fn assemble(
                         } else {
                             ResinIssues::default()
                         };
-                        let layers = t.layers.or_else(|| same_file.then_some(resin.layers).flatten());
+                        let layers = t
+                            .layers
+                            .or_else(|| same_file.then_some(resin.layers).flatten());
                         resin = ResinContext {
                             file: Some(clean(file)),
                             format: Some(format.to_string()),

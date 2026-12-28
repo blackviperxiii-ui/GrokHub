@@ -1073,14 +1073,7 @@ mod tests {
             .collect();
         assert_eq!(
             slots,
-            [
-                "large",
-                "medium-1",
-                "medium-2",
-                "small-1",
-                "small-3",
-                "small-4"
-            ]
+            ["large", "medium-1", "medium-2", "small-1", "small-3", "small-4"]
         );
         let _ = fs::remove_dir_all(&d);
     }

@@ -203,7 +203,12 @@ fn a_rocm_launch_pins_hip_to_the_discrete_amd_gpus() {
         vec![
             (
                 "HIP_VISIBLE_DEVICES",
-                if cfg!(target_os = "windows") { "1" } else { "0" }.to_string()
+                if cfg!(target_os = "windows") {
+                    "1"
+                } else {
+                    "0"
+                }
+                .to_string()
             ),
             ("ROCR_VISIBLE_DEVICES", "1".to_string())
         ]
