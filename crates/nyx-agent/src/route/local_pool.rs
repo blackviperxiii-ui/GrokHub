@@ -170,10 +170,10 @@ fn installed(config_dir: &Path, strong: Option<&LocalModel>) -> Vec<Candidate> {
 
 /// [`plan`] for this machine and its installed models.
 pub(crate) fn plan_here(router: &mut RouterPreset, launch: &LaunchArgs, help: &str) -> bool {
-    if cfg!(test) || super::gaming::is_active() {
+    if cfg!(test) || (super::gaming::is_active() || super::contention::holds_back()) {
         return false;
     }
-    let Some(profile) = autoconfig::profile() else {
+    let Some(profile) = autoconfig::launch_profile() else {
         return false;
     };
     let memory = Memory::of_local(&profile);
@@ -208,7 +208,10 @@ pub(crate) fn side() -> Option<Arc<dyn LocalRuntime>> {
     if let Some(rt) = SIDE.with(|s| s.borrow().clone()) {
         return Some(rt);
     }
-    if cfg!(test) || !super::local::available() || super::gaming::is_active() {
+    if cfg!(test)
+        || !super::local::available()
+        || (super::gaming::is_active() || super::contention::holds_back())
+    {
         return None;
     }
     let (url, token, busy) = super::local_sidecar::small_endpoint()?;

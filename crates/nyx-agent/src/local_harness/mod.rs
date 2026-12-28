@@ -126,7 +126,7 @@ pub(crate) fn known_tier() -> Option<Tier> {
     if let Some(t) = FORCED.with(std::cell::Cell::get) {
         return Some(t);
     }
-    if let Some(p) = crate::route::local_autoconfig::profile() {
+    if let Some(p) = crate::route::local_autoconfig::launch_profile() {
         return Some(Memory::of_local(&p).tier());
     }
     crate::device::current().map(|d| Memory::of_device(&d).tier())
