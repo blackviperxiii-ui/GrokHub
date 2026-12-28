@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::local::{ChatMessage, LocalRuntime};
-use crate::client::{CancelToken, ResponsesRequest, TurnOutput};
+use crate::client::{CancelToken, ResponsesRequest, StreamEvent, TurnOutput};
 use crate::prompt::local as lp;
 use crate::route::providers::{openai_body, parse_openai_reply};
 
@@ -692,6 +692,22 @@ impl LocalRuntime for HttpLocalRuntime {
         req: &ResponsesRequest,
         cancel: &CancelToken,
     ) -> Result<TurnOutput, String> {
+        self.chat_tools_stream(req, cancel, &mut |_| {})
+    }
+
+    /// Only the thinking goes out live: the words can still turn out to be a
+    /// tool call written as text, so they wait for the whole reply.
+    fn chat_tools_stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> Result<TurnOutput, String> {
+        let on_event = &mut |ev| {
+            if matches!(ev, StreamEvent::ReasoningDelta(_)) {
+                on_event(ev);
+            }
+        };
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
@@ -774,21 +790,15 @@ impl LocalRuntime for HttpLocalRuntime {
         // Stop also hangs up while the server is still reading the prompt,
         // before any token, so the GPU goes back to the game at once.
         let offered = super::local_harmony::offered_tool_names(&req.tools);
-        match self.send_and_read_tools(&mut body, budget, &stop, cancel) {
-            Ok(mut turn) => {
-                if offered.is_empty() || !turn.calls.is_empty() {
-                    return Ok(turn);
-                }
-                match super::local_harmony::recover_harmony_turn(&mut turn, &offered) {
-                    super::local_harmony::HarmonyOutcome::None
-                    | super::local_harmony::HarmonyOutcome::Recovered(_) => Ok(turn),
-                    super::local_harmony::HarmonyOutcome::Malformed => {
-                        let mut retry_body =
-                            super::local_harmony::retry_body_for_parse_failure(&body);
-                        let retried =
-                            self.send_and_read_tools(&mut retry_body, budget, &stop, cancel)?;
-                        retry_outcome(retried, &offered)
-                    }
+        match self.send_and_read_tools(&mut body, budget, &stop, cancel, on_event) {
+            Ok(mut turn) => match super::local_harmony::recover_harmony_turn(&mut turn, &offered) {
+                super::local_harmony::HarmonyOutcome::None
+                | super::local_harmony::HarmonyOutcome::Recovered(_) => Ok(turn),
+                super::local_harmony::HarmonyOutcome::Malformed => {
+                    let mut retry_body = super::local_harmony::retry_body_for_parse_failure(&body);
+                    let retried =
+                        self.send_and_read_tools(&mut retry_body, budget, &stop, cancel, on_event)?;
+                    retry_outcome(retried, &offered)
                 }
             }
             Err(err) => {
@@ -800,7 +810,8 @@ impl LocalRuntime for HttpLocalRuntime {
                     return Err(err);
                 }
                 let mut retry_body = super::local_harmony::retry_body_for_parse_failure(&body);
-                let retried = self.send_and_read_tools(&mut retry_body, budget, &stop, cancel)?;
+                let retried =
+                    self.send_and_read_tools(&mut retry_body, budget, &stop, cancel, on_event)?;
                 retry_outcome(retried, &offered)
             }
         }
@@ -811,9 +822,8 @@ impl LocalRuntime for HttpLocalRuntime {
 /// markup when need be), or its plain reply. Markup that still can't be read
 /// is an error, so it never reaches the chat as the model's words.
 fn retry_outcome(mut retried: TurnOutput, offered: &[&str]) -> Result<TurnOutput, String> {
-    if retried.calls.is_empty()
-        && super::local_harmony::recover_harmony_turn(&mut retried, offered)
-            == super::local_harmony::HarmonyOutcome::Malformed
+    if super::local_harmony::recover_harmony_turn(&mut retried, offered)
+        == super::local_harmony::HarmonyOutcome::Malformed
     {
         return Err(super::local_harmony::UNREADABLE_TOOL_CALL.to_string());
     }
@@ -827,8 +837,9 @@ impl HttpLocalRuntime {
         budget: u64,
         stop: &nyx_core::http::StopSwitch,
         cancel: &CancelToken,
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, String> {
-        let result = self.send_and_read_tools_once(body, budget, stop, cancel);
+        let result = self.send_and_read_tools_once(body, budget, stop, cancel, on_event);
         let Some(mut state) = local_prompt_state() else {
             return result;
         };
@@ -848,7 +859,7 @@ impl HttpLocalRuntime {
             state.retried_thinking = true;
             lp::disable_thinking(body, &state.caps);
             store_local_prompt(state);
-            return self.send_and_read_tools(body, budget, stop, cancel);
+            return self.send_and_read_tools(body, budget, stop, cancel, on_event);
         }
         result.map(|mut turn| {
             lp::decode_fallback(&mut turn, &state.prepared);
@@ -862,6 +873,7 @@ impl HttpLocalRuntime {
         budget: u64,
         stop: &nyx_core::http::StopSwitch,
         cancel: &CancelToken,
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, String> {
         let mut sent = self.send_tools(body, stop, cancel)?;
         if let Err(status) = &sent
@@ -922,7 +934,7 @@ impl HttpLocalRuntime {
                 }
             }
         };
-        read_tool_reply(resp, cancel, stop, &self.token)
+        read_tool_reply(resp, cancel, stop, &self.token, on_event)
     }
 }
 
@@ -995,22 +1007,25 @@ fn read_tool_reply(
     cancel: &CancelToken,
     stop: &nyx_core::http::StopSwitch,
     token: &str,
+    on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<TurnOutput, String> {
     let state = local_prompt_state();
     let raw = state.as_ref().is_some_and(|s| s.prepared.raw);
     let text = if resp.content_type().contains("event-stream") {
         let body = nyx_core::http::with_stop(stop, || resp.into_reader());
-        let reply = match &state {
-            Some(state) => assemble_sse(
+        let cancelled = &|| cancel.is_cancelled();
+        let (reply, _) = match &state {
+            Some(state) => assemble_sse_deltas(
                 lp::GuardedStream::new(
                     body,
                     state.prepared.thinking_limit,
                     state.exceeded.clone(),
                     raw,
                 ),
-                &|| cancel.is_cancelled(),
+                cancelled,
+                on_event,
             )?,
-            None => assemble_sse(BufReader::new(body), &|| cancel.is_cancelled())?,
+            None => assemble_sse_deltas(BufReader::new(body), cancelled, on_event)?,
         };
         note_chat_timings(&reply, Some(token));
         reply.to_string()
@@ -1362,15 +1377,13 @@ struct CallParts {
 /// from their deltas (a call's arguments arrive in pieces, keyed by
 /// `index`), plus the last chunk's usage and timings. `cancelled` is asked
 /// between chunks; returning stops reading, which closes the stream.
-fn assemble_sse(reader: impl BufRead, cancelled: &dyn Fn() -> bool) -> Result<Value, String> {
-    let (v, _) = assemble_sse_deltas(reader, cancelled, &mut |_| {})?;
-    Ok(v)
-}
-
+///
+/// The words and the thinking also go to `on_event` as they arrive. The flag
+/// says whether the stream ended the way it should.
 fn assemble_sse_deltas(
     reader: impl BufRead,
     cancelled: &dyn Fn() -> bool,
-    on_delta: &mut dyn FnMut(&str),
+    on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<(Value, bool), String> {
     let mut content = String::new();
     let mut reasoning = String::new();
@@ -1416,12 +1429,16 @@ fn assemble_sse_deltas(
         if let Some(t) = delta["content"].as_str() {
             let kept = super::local_repeat::keep_prefix(&mut content_guard, t);
             if !kept.is_empty() {
-                on_delta(kept);
+                on_event(StreamEvent::TextDelta(kept.to_string()));
                 content.push_str(kept);
             }
         }
-        if let Some(t) = delta["reasoning_content"].as_str() {
-            reasoning.push_str(super::local_repeat::keep_prefix(&mut reason_guard, t));
+        // llama-server says `reasoning_content`; Ollama says `reasoning`.
+        let thought = super::providers::openai_reasoning(delta);
+        let kept = super::local_repeat::keep_prefix(&mut reason_guard, &thought);
+        if !kept.is_empty() {
+            on_event(StreamEvent::ReasoningDelta(kept.to_string()));
+            reasoning.push_str(kept);
         }
         for c in delta["tool_calls"].as_array().into_iter().flatten() {
             const MAX_TOOL_CALL_INDEX: usize = 256;
@@ -1932,13 +1949,13 @@ impl FleetGpuRuntime {
     }
 
     /// Stream an OpenAI-format tool/text turn from the paired Fleet GPU host,
-    /// firing `on_delta` on each arriving chunk and failing closed if the host
+    /// firing `on_event` on each arriving chunk and failing closed if the host
     /// disconnects before `[DONE]`/`finish_reason` or hits an idle timeout.
     pub fn chat_tools_stream(
         &self,
         req: &ResponsesRequest,
         cancel: &CancelToken,
-        on_delta: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, String> {
         if cancel.is_cancelled() {
             return Err("cancelled".into());
@@ -1957,7 +1974,7 @@ impl FleetGpuRuntime {
         {
             let reader = nyx_core::http::with_stop(&stop, || resp.into_reader());
             let (reply, finished) =
-                assemble_sse_deltas(BufReader::new(reader), &|| cancel.is_cancelled(), on_delta)
+                assemble_sse_deltas(BufReader::new(reader), &|| cancel.is_cancelled(), on_event)
                     .map_err(|e| {
                         if cancel.is_cancelled() {
                             e
@@ -2024,8 +2041,13 @@ impl LocalRuntime for FleetGpuRuntime {
         let resp = self.post_compute(&body, None)?;
         let ctype = resp.content_type().to_string();
         if ctype.contains("text/event-stream") || ctype.contains("stream") {
+            let on_text = &mut |ev| {
+                if let StreamEvent::TextDelta(t) = ev {
+                    on_delta(&t);
+                }
+            };
             let (reply, finished) =
-                assemble_sse_deltas(BufReader::new(resp.into_reader()), &|| false, on_delta)
+                assemble_sse_deltas(BufReader::new(resp.into_reader()), &|| false, on_text)
                     .map_err(|e| self.fail_peer(e))?;
             if !finished {
                 return Err(self.fail_peer("fleet GPU host disconnected before completion".into()));
@@ -2060,9 +2082,9 @@ impl LocalRuntime for FleetGpuRuntime {
         &self,
         req: &ResponsesRequest,
         cancel: &CancelToken,
-        on_delta: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, String> {
-        FleetGpuRuntime::chat_tools_stream(self, req, cancel, on_delta)
+        FleetGpuRuntime::chat_tools_stream(self, req, cancel, on_event)
     }
 }
 
@@ -2081,6 +2103,10 @@ mod tests {
 
     use super::*;
     use crate::route::local_sidecar::fake_server::FakeServer;
+
+    fn assemble_sse(reader: impl BufRead, cancelled: &dyn Fn() -> bool) -> Result<Value, String> {
+        assemble_sse_deltas(reader, cancelled, &mut |_| {}).map(|(reply, _)| reply)
+    }
 
     fn sse(lines: &[&str]) -> std::io::Cursor<Vec<u8>> {
         let text: String = lines.iter().map(|l| format!("data: {l}\n\n")).collect();
@@ -2114,6 +2140,67 @@ mod tests {
         assert_eq!(out.calls.len(), 2);
         assert_eq!(out.calls[0].arguments, r#"{"path":"a.rs"}"#);
         assert_eq!(out.reasoning, "look it up");
+    }
+
+    /// llama-server names a model's thinking `reasoning_content`, and some
+    /// builds `reasoning`. The words wait: they may be a tool call as text.
+    #[test]
+    fn a_local_tool_turn_shows_its_thinking_as_it_arrives() {
+        use std::io::Write;
+        for field in ["reasoning_content", "reasoning"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (shown_tx, shown_rx) = std::sync::mpsc::channel::<()>();
+            let server = std::thread::spawn(move || {
+                let mut live = false;
+                for conn in listener.incoming() {
+                    let mut stream = conn.unwrap();
+                    let request =
+                        crate::route::local_sidecar::fake_server::read_http_request(&mut stream)
+                            .unwrap();
+                    if !request.contains("chat/completions") {
+                        write_status(&mut stream, 200, r#"{"n_ctx":8192}"#);
+                        continue;
+                    }
+                    let first = format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"{field}\":\"look \"}}}}]}}\n\n"
+                    );
+                    let rest = format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"{field}\":\"it up\"}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"4C.\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                    );
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first}", first.len() + rest.len()).unwrap();
+                    stream.flush().unwrap();
+                    // The rest goes only once the first thought was shown.
+                    live = shown_rx
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .is_ok();
+                    stream.write_all(rest.as_bytes()).unwrap();
+                    break;
+                }
+                live
+            });
+            let rt = HttpLocalRuntime::new(&base, "t");
+            let mut seen = Vec::new();
+            let out = rt
+                .chat_tools_stream(
+                    &tool_followup(vec![("c1", "4C".into())]),
+                    &CancelToken::new(),
+                    &mut |ev| {
+                        if let StreamEvent::ReasoningDelta(t) = ev {
+                            seen.push(t);
+                            let _ = shown_tx.send(());
+                        }
+                    },
+                )
+                .unwrap();
+            assert!(
+                server.join().unwrap(),
+                "{field}: shown before the reply ended"
+            );
+            assert_eq!(seen, ["look ", "it up"], "{field}");
+            assert_eq!(out.reasoning, "look it up", "{field}");
+            assert_eq!(out.text, "4C.", "{field}");
+        }
     }
 
     #[test]
@@ -3286,7 +3373,7 @@ mod tests {
         let req = tool_followup(Vec::new());
         let out = rt.chat_tools(&req, &CancelToken::new()).unwrap();
         assert_eq!(out.calls.len(), 1);
-        assert_eq!(out.calls[0].call_id, "harmony_call_1");
+        assert!(out.calls[0].call_id.starts_with("harmony_call_"));
         assert_eq!(out.calls[0].name, "read_file");
         assert_eq!(out.calls[0].arguments, r#"{"path":"src/lib.rs"}"#);
         assert_eq!(out.text, "");

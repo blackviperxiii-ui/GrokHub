@@ -682,6 +682,7 @@ impl NativeEngine {
                 &session, &cwd, &model, &fresh, &thoughts, &delta, meter, typed,
             );
         }
+        let _ = crate::session::note_failed_calls(&session, &shown.marks.failed);
         let stop = match out.stop {
             StopReason::EndTurn => "end_turn".to_string(),
             StopReason::Cancelled => "cancelled".to_string(),

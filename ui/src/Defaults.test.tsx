@@ -96,13 +96,13 @@ describe("Defaults", () => {
     expect(await screen.findByText("Show thinking saved")).toBeInTheDocument();
   });
 
-  it("saves Show thinking off by default and flips immediately", async () => {
+  it("saves Show thinking and flips immediately", async () => {
     api.saveDefaults.mockResolvedValue(shape({ showThinking: true }));
     render(<Defaults settings={shape()} />);
     const toggle = screen.getByRole("switch", { name: "Show thinking" });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     expect(
-      screen.getByText("Hangout shows a Thought process card while a reply is running. Off by default."),
+      screen.getByText("Hangout shows a Thought process card while a reply is running. On by default."),
     ).toBeInTheDocument();
     await userEvent.click(toggle);
     expect(api.saveDefaults).toHaveBeenCalledWith("", "always", false, true);

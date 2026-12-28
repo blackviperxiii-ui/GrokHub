@@ -223,6 +223,18 @@ describe("SendPanel", () => {
     expect(screen.queryByRole("group", { name: "Approve print start" })).not.toBeInTheDocument();
   });
 
+  it("discards an open approval card when the panel goes to another file", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <SendPanel key="a" file="a.gcode" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />,
+    );
+    await user.click(await screen.findByRole("button", { name: /Upload & print/i }));
+    await screen.findByText(/Confirm print start/);
+    rerender(<SendPanel key="b" file="b.gcode" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    expect(sendApi.sendDiscardCard).toHaveBeenCalledWith(CARD.cardId);
+    expect(screen.queryByText(/Confirm print start/)).not.toBeInTheDocument();
+  });
+
   it("disables approve when preflight fails and discards on Not now", async () => {
     const user = userEvent.setup();
     vi.mocked(sendApi.sendPreparePrint).mockResolvedValueOnce({

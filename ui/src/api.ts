@@ -1049,9 +1049,21 @@ export interface DeleteAllResult {
  * "thought": the model's thinking, saved where it was shown. */
 export type LineRole = "user" | "assistant" | "tools" | "thought";
 
+/** One tool call in a saved chat. `arguments` and `output` are cut short.
+ * "unfinished": the chat stopped before the tool gave a result. */
+export interface ToolStep {
+  callId: string;
+  name: string;
+  arguments: string;
+  output: string;
+  status: "completed" | "failed" | "unfinished";
+}
+
 export interface TranscriptLine {
   role: LineRole;
   text: string;
+  /** What each tool of a "tools" line did, in order. */
+  steps?: ToolStep[];
   unverified?: string[];
   id?: string;
   replyTo?: ReplyRef;
@@ -3461,6 +3473,8 @@ export interface LocalEngineInfo {
   sizeLabel: string;
   hint: string;
   button: string;
+  needsUpdate?: boolean;
+  outdated?: boolean;
   progress: LocalEngineProgress | null;
   error: string | null;
 }

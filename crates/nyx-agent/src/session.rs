@@ -96,6 +96,9 @@ enum Record {
     },
     /// A background run's result was saved with this record, in the same atomic replacement.
     BackgroundDelivery(String),
+    /// Ids of saved tool calls that failed: the output's text alone doesn't
+    /// say. For the chat view only, after the turn it is about.
+    FailedCalls(Vec<String>),
 }
 
 /// What produced an assistant message: ids only.
@@ -133,6 +136,8 @@ pub(crate) struct ThoughtMarks {
     /// A draft just became a thought: new thinking starts its own.
     sealed: bool,
     pub(crate) thoughts: Vec<TurnThought>,
+    /// Ids of the calls that ended in a failure, for [`note_failed_calls`].
+    pub(crate) failed: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -181,8 +186,11 @@ impl ThoughtMarks {
     }
 
     /// A tool card; true the first time its id shows.
-    pub(crate) fn tool(&mut self, id: &str) -> bool {
+    pub(crate) fn tool(&mut self, id: &str, status: &str) -> bool {
         self.in_text = false;
+        if status == "failed" && !self.failed.iter().any(|f| f == id) {
+            self.failed.push(id.to_string());
+        }
         self.calls.insert(id.to_string())
     }
 
@@ -222,7 +230,7 @@ impl ThoughtMarks {
             }
             crate::LoopEvent::Thought(delta) => self.thought(delta),
             crate::LoopEvent::Tool { id, .. } => {
-                self.tool(id);
+                self.tool(id, "");
             }
             crate::LoopEvent::DraftDropped => self.draft_dropped(),
             crate::LoopEvent::Meter { .. } => self.end_step(),
@@ -301,6 +309,7 @@ const REPLY_LINK_RECORD: &str = "reply_link";
 const TURN_ROUTE_RECORD: &str = "turn_route";
 const TURN_OPEN_RECORD: &str = "turn_open";
 const BACKGROUND_DELIVERY_RECORD: &str = "background_delivery";
+const FAILED_CALLS_RECORD: &str = "failed_calls";
 
 /// Shown in the chat when a turn was mid-save and the process died.
 pub const INTERRUPTED_HERE: &str = "Interrupted here";
@@ -914,6 +923,18 @@ pub(crate) fn record_turn_with(
     let _ = take_typed_ask(&id);
     bump_history();
     Ok(())
+}
+
+/// Save which of the turn's calls failed, after its items.
+pub(crate) fn note_failed_calls(id: &str, failed: &[String]) -> Result<(), String> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let record = Record::FailedCalls(failed.to_vec());
+    append_lines(
+        safe_id(id)?,
+        format!("{}\n", record_json(&record)).as_bytes(),
+    )
 }
 
 /// Append turn items mid-run without a usage line. When `open` is true, also
@@ -1803,7 +1824,9 @@ fn visible_slots(records: &[Record]) -> Vec<(Slot, InputItem)> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) => {}
+            | Record::TurnOpen { .. }
+            | Record::BackgroundDelivery(_)
+            | Record::FailedCalls(_) => {}
         }
     }
     out
@@ -1829,10 +1852,15 @@ fn reply_thoughts(records: &[Record], ask: Option<Slot>, reply: &[Slot]) -> Vec<
             .iter()
             .position(usage)
             .map_or(records.len(), |u| last + u);
-        from..end
+        // Which of its calls failed is saved right after its usage.
+        from..records.len().min(end + 2)
     };
     range
-        .filter(|&i| matches!(records[i], Record::Thought(_)))
+        .filter(|&i| match &records[i] {
+            Record::Thought(_) => true,
+            Record::FailedCalls(_) => matches!(reply.first(), Some(Slot::Top(_))),
+            _ => false,
+        })
         .map(Slot::Top)
         .collect()
 }
@@ -1969,7 +1997,9 @@ pub fn export_markdown(id: &str) -> Result<String, String> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) => {}
+            | Record::TurnOpen { .. }
+            | Record::BackgroundDelivery(_)
+            | Record::FailedCalls(_) => {}
         }
     }
     Ok(out)
@@ -2040,7 +2070,9 @@ fn replay(records: &[Record]) -> Replay {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) => {}
+            | Record::TurnOpen { .. }
+            | Record::BackgroundDelivery(_)
+            | Record::FailedCalls(_) => {}
             Record::Compaction { items, own, folded } => {
                 let at = match records.get(i + 1) {
                     Some(Record::Usage { at, .. }) => *at,
@@ -2213,21 +2245,57 @@ pub fn compacted_messages(info: &SessionInfo) -> usize {
 }
 
 fn pairs_of(info: &SessionInfo, tools: bool, thoughts: bool) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
+    shown_rows(info)
+        .into_iter()
+        .filter_map(|row| match row {
+            ShownRow::Message { role, text } => Some((role.to_string(), text)),
+            ShownRow::Thought(text) => thoughts.then(|| ("thought".into(), text)),
+            ShownRow::Call {
+                name, arguments, ..
+            } => tools.then(|| ("assistant".into(), format!("Tool {name}\n{arguments}"))),
+            ShownRow::Output { output, .. } => {
+                tools.then(|| ("assistant".into(), format!("Tool result\n{output}")))
+            }
+        })
+        .collect()
+}
+
+/// One thing the chat view shows of a saved turn, in the order it happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShownRow {
+    /// `role` is `user` or `assistant`.
+    Message {
+        role: &'static str,
+        text: String,
+    },
+    Thought(String),
+    Call {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+    Output {
+        call_id: String,
+        output: String,
+        failed: bool,
+    },
+}
+
+/// The saved chat as its view replays it: messages, thoughts, and each tool
+/// call and result where it ran.
+pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
+    let mut rows = Vec::new();
     for record in &visible_records(&info.records) {
         match record {
             Record::Item(InputItem::Message { role, content }) if role != "system" => {
                 let text = visible_text(role, content);
-                if text.trim().is_empty() {
-                    continue;
-                }
                 let role = if role == "assistant" {
                     "assistant"
                 } else {
                     "user"
                 };
                 // Harness steering and discarded stubs stay model-only.
-                if nyx_core::hide_from_transcript(role, &text) {
+                if text.trim().is_empty() || nyx_core::hide_from_transcript(role, &text) {
                     continue;
                 }
                 let text = if role == "assistant" {
@@ -2235,27 +2303,52 @@ fn pairs_of(info: &SessionInfo, tools: bool, thoughts: bool) -> Vec<(String, Str
                 } else {
                     text
                 };
-                if text.trim().is_empty() {
-                    continue;
+                if !text.trim().is_empty() {
+                    rows.push(ShownRow::Message { role, text });
                 }
-                pairs.push((role.to_string(), text));
             }
             Record::Item(InputItem::FunctionCall {
-                name, arguments, ..
-            }) if tools => {
-                pairs.push(("assistant".into(), format!("Tool {name}\n{arguments}")));
+                call_id,
+                name,
+                arguments,
+            }) => rows.push(ShownRow::Call {
+                call_id: call_id.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+            }),
+            Record::Item(InputItem::FunctionCallOutput { call_id, output }) => {
+                rows.push(ShownRow::Output {
+                    call_id: call_id.clone(),
+                    output: output.clone(),
+                    failed: false,
+                });
             }
-            Record::Item(InputItem::FunctionCallOutput { output, .. }) if tools => {
-                pairs.push(("assistant".into(), format!("Tool result\n{output}")));
+            Record::Thought(text) => rows.push(ShownRow::Thought(text.clone())),
+            Record::FailedCalls(ids) => {
+                for id in ids {
+                    // The newest result with this id: some models number
+                    // their calls from one again each turn.
+                    let result = rows.iter_mut().rev().find_map(|row| match row {
+                        ShownRow::Output {
+                            call_id, failed, ..
+                        } if call_id == id => Some(failed),
+                        _ => None,
+                    });
+                    if let Some(failed) = result {
+                        *failed = true;
+                    }
+                }
             }
-            Record::Thought(text) if thoughts => pairs.push(("thought".into(), text.clone())),
             _ => {}
         }
     }
     if turn_was_interrupted(info) {
-        pairs.push(("assistant".into(), INTERRUPTED_HERE.into()));
+        rows.push(ShownRow::Message {
+            role: "assistant",
+            text: INTERRUPTED_HERE.into(),
+        });
     }
-    pairs
+    rows
 }
 
 /// A message as the person saw it: a user turn loses the `<cabin-volatile>`
@@ -2679,6 +2772,14 @@ fn parse_record(value: &Value) -> Option<Record> {
                 arm: opt_string_field(value, "arm"),
             },
         }),
+        FAILED_CALLS_RECORD => Some(Record::FailedCalls(
+            value
+                .get("callIds")?
+                .as_array()?
+                .iter()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect(),
+        )),
         BACKGROUND_DELIVERY_RECORD => Some(Record::BackgroundDelivery(string_field(value, "key"))),
         TURN_OPEN_RECORD => Some(Record::TurnOpen {
             at: value.get("at").and_then(Value::as_u64).unwrap_or(0),
@@ -2697,7 +2798,9 @@ fn replay_items(records: &[Record]) -> Vec<InputItem> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) => {}
+            | Record::TurnOpen { .. }
+            | Record::BackgroundDelivery(_)
+            | Record::FailedCalls(_) => {}
             Record::Compaction { items: rebuilt, .. } => items = rebuilt.clone(),
         }
     }
@@ -2731,7 +2834,9 @@ fn visible_records(records: &[Record]) -> Vec<Record> {
                             | Record::Reaction { .. }
                             | Record::ReplyLink { .. }
                             | Record::TurnRoute { .. }
-                            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_)
+                            | Record::TurnOpen { .. }
+                            | Record::BackgroundDelivery(_)
+                            | Record::FailedCalls(_)
                     )
                 });
                 let first_own = items.len() - own;
@@ -2814,6 +2919,7 @@ fn record_json(record: &Record) -> Value {
             v
         }
         Record::TurnOpen { at } => json!({"type": TURN_OPEN_RECORD, "at": at}),
+        Record::FailedCalls(ids) => json!({"type": FAILED_CALLS_RECORD, "callIds": ids}),
         Record::BackgroundDelivery(key) => json!({"type": BACKGROUND_DELIVERY_RECORD, "key": key}),
     }
 }
@@ -3482,6 +3588,45 @@ mod tests {
                 ("assistant", "Checked: 42."),
             ])
         );
+    }
+
+    #[test]
+    fn a_failed_call_reads_as_failed_after_a_reload_and_a_reused_id_marks_only_the_newest() {
+        let (_dir, _guard) = isolated("failed-calls");
+        let id = "native-failed-calls";
+        let turn = |ask: &str| {
+            let [call, output] = read_call("c1");
+            let items = [user(ask), call, output, assistant("Done.")];
+            record_turn_with(id, "/work", "m", &items, &[], &Usage::default(), "", ask).unwrap();
+        };
+        turn("first");
+        turn("second");
+        let mut marks = ThoughtMarks::default();
+        marks.tool("c1", "failed");
+        marks.tool("c2", "completed");
+        assert_eq!(marks.failed, ["c1"]);
+        note_failed_calls(id, &marks.failed).unwrap();
+        let info = load_session(id).unwrap();
+        let failed: Vec<bool> = shown_rows(&info)
+            .into_iter()
+            .filter_map(|row| match row {
+                ShownRow::Output { failed, .. } => Some(failed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, [false, true]);
+        assert!(
+            !format!("{:?}", info.input()).contains("failed_calls"),
+            "the mark is for the view, not the model"
+        );
+        // Forgetting the failed reply takes its mark, or the older one gets it.
+        assert_eq!(
+            forget_message(id, Forget::Reply { ask: Some(("second", 0)) }).unwrap(),
+            Forgotten::Removed
+        );
+        let rows = shown_rows(&load_session(id).unwrap());
+        let failed = |row: &ShownRow| matches!(row, ShownRow::Output { failed: true, .. });
+        assert!(!rows.iter().any(failed), "{rows:?}");
     }
 
     #[test]
