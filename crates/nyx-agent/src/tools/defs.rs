@@ -830,6 +830,13 @@ pub fn all_defs() -> impl Iterator<Item = &'static ToolDef> {
         .chain(workhorse_defs())
 }
 
+/// Navigation tools offered up front to a Chat with a project attached.
+pub(crate) fn offers_project_navigation(session: &str, name: &str) -> bool {
+    matches!(name, "repo_map" | "code_explore" | "lsp")
+        && crate::code_guard::is_project_chat(session)
+        && !crate::code_guard::is_chat_only(session)
+}
+
 pub fn find_def(name: &str) -> Option<ToolDef> {
     all_defs().find(|d| d.name == name).copied()
 }

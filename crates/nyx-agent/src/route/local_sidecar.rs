@@ -898,6 +898,7 @@ fn spawn_llama(
             ]);
         }
     }
+    let device_pin = autoconfig::pin_launch(binary, &mut args, launch, bare_cpu, &options);
     // The load log names out-of-memory failures; without a file it is dropped.
     let (log, launch_log) = launch_log(binary, port);
     let mut cmd = llama_command(binary, &args, token);
@@ -909,6 +910,7 @@ fn spawn_llama(
         std::env::var_os(k).is_some()
     }));
     apply_launch_env(&mut cmd, launch, cfg!(target_os = "windows"));
+    device_pin.apply(&mut cmd);
     if run.low_priority {
         super::local_flags::below_normal(&mut cmd);
     }
@@ -919,6 +921,27 @@ fn spawn_llama(
         super::local_flags::lower_priority(child.id());
     }
     Ok((child, use_router, embedding_model, launch_log))
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn spawn_and_wait_for_test(
+    binary: &Path,
+    model: &Path,
+    launch: Option<&LaunchArgs>,
+    router_ok: bool,
+) -> bool {
+    let (mut child, _, _, _) = spawn_llama(
+        binary,
+        model,
+        "127.0.0.1",
+        18080,
+        "test-token",
+        launch,
+        false,
+        router_ok,
+    )
+    .unwrap();
+    child.wait().unwrap().success()
 }
 
 /// What [`Sidecar::wait_healthy`] says when the engine exits while loading.

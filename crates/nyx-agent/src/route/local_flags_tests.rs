@@ -193,7 +193,13 @@ fn a_rocm_launch_pins_hip_to_the_discrete_amd_gpus() {
     assert_eq!(hip_discrete_devices(&with_igpu).as_deref(), Some("1"));
     assert_eq!(
         hip_visible_env(Backend::Rocm, &with_igpu, |_| false),
-        vec![("HIP_VISIBLE_DEVICES", "1".to_string())]
+        vec![
+            (
+                "HIP_VISIBLE_DEVICES",
+                if cfg!(target_os = "windows") { "1" } else { "0" }.to_string()
+            ),
+            ("ROCR_VISIBLE_DEVICES", "1".to_string())
+        ]
     );
     // Two discrete cards keep both, comma-joined in probe order.
     let dual = [
@@ -203,7 +209,10 @@ fn a_rocm_launch_pins_hip_to_the_discrete_amd_gpus() {
     assert_eq!(hip_discrete_devices(&dual).as_deref(), Some("0,1"));
     assert_eq!(
         hip_visible_env(Backend::Rocm, &dual, |_| false),
-        vec![("HIP_VISIBLE_DEVICES", "0,1".to_string())]
+        vec![
+            ("HIP_VISIBLE_DEVICES", "0,1".to_string()),
+            ("ROCR_VISIBLE_DEVICES", "0,1".to_string())
+        ]
     );
     // iGPU alone: nothing to pin.
     let igpu = [amd("AMD Radeon Graphics", true)];

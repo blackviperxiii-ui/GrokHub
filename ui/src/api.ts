@@ -6527,8 +6527,12 @@ export interface CodeTestResult {
 }
 
 /** With `conversationId`, for the folder that session works in. */
-export function codeTestPlan(command?: string | null, conversationId?: string): Promise<CodeTestPlan> {
-  return invoke<CodeTestPlan>("code_test_plan", { command: command ?? null, conversationId: conversationId ?? null });
+export function codeTestPlan(command?: string | null, conversationId?: string, shared = false): Promise<CodeTestPlan> {
+  return invoke<CodeTestPlan>("code_test_plan", {
+    command: command ?? null,
+    conversationId: conversationId ?? null,
+    ...(shared ? { shared: true } : {}),
+  });
 }
 
 /** With `conversationId`, in the folder that session works in. */
