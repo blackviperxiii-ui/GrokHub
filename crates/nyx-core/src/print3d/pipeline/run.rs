@@ -48,13 +48,12 @@ impl Run<'_> {
         let pipe = plan
             .pipe_at
             .and_then(|at| Some((at, RefCell::new(ProgressPipe::open(self.dir)?))));
-        let mut cmd = command_for(self.id, self.program, Some(self.dir));
         let mut args = plan.args.clone();
         if let Some((at, pipe)) = &pipe {
             let pipe = pipe.borrow().path().into();
             args.splice(at..at, ["--pipe".into(), pipe]);
         }
-        cmd.args(args);
+        let mut cmd = command_for(self.id, self.program, Some(self.dir), &args);
         let read_pipe = || {
             if let Some((_, pipe)) = &pipe {
                 pipe.borrow_mut().drain(&mut **on.borrow_mut());

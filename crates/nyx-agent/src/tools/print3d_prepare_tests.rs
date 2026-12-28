@@ -510,7 +510,7 @@ fn profiles_default_to_k2_plus_and_reject_incompatible_presets() {
         out["selected"]["build_volume_mm"],
         json!([350.0, 350.0, 350.0])
     );
-    assert_eq!(out["slicer"], "Creality Print");
+    assert_eq!(out["slicer"], "OrcaSlicer");
     assert!(!out.to_string().contains("machine_start_gcode"));
 
     let filtered = lab.ok(PROFILES, json!({"filter": "PETG"}));
@@ -672,7 +672,7 @@ fn slicing_saves_new_copies_with_time_and_filament_estimates() {
 /// and writes G-code.
 #[cfg(unix)]
 #[test]
-fn the_default_slicer_gets_the_filament_of_each_model() {
+fn creality_print_gets_the_filament_of_each_model() {
     use std::os::unix::fs::PermissionsExt;
     let lab = Lab::new("default-slicer");
     let program = lab.dir.path().join("CrealityPrint");
@@ -692,6 +692,7 @@ with open(os.path.join(args[args.index("--outputdir") + 1], "plate_1.gcode"), "w
     let host = Host::current().unwrap();
     let path = program.to_str().unwrap();
     engines::set_custom_path(lab.dir.path(), &host, EngineId::CrealityPrint, path).unwrap();
+    engines::set_default(lab.dir.path(), EngineId::CrealityPrint).unwrap();
     let solid = "solid s\nfacet normal 0 0 0\nouter loop\nvertex 0 0 0\nvertex 0 9 0\nvertex 9 0 0\nendloop\nendfacet\nfacet normal 0 0 0\nouter loop\nvertex 0 0 0\nvertex 9 0 0\nvertex 0 0 9\nendloop\nendfacet\nfacet normal 0 0 0\nouter loop\nvertex 0 0 0\nvertex 0 0 9\nvertex 0 9 0\nendloop\nendfacet\nfacet normal 0 0 0\nouter loop\nvertex 9 0 0\nvertex 0 9 0\nvertex 0 0 9\nendloop\nendfacet\nendsolid s\n";
     fs::write(lab.lib("base.stl"), solid).unwrap();
     fs::write(lab.lib("lid.stl"), solid).unwrap();
@@ -764,7 +765,7 @@ fn slicing_without_a_slicer_saves_nothing() {
     let why = slicer_program(lab.dir.path(), &host, &|| false).unwrap_err();
     assert_eq!(
         why,
-        "Creality Print isn't installed. Install it under Slicer engines in Settings, then slice again."
+        "OrcaSlicer isn't installed. Install it under Slicer engines in Settings, then slice again."
     );
     fs::write(lab.lib("view.glb"), "glb").unwrap();
     let why = lab.fails(SLICE, json!({"model": "view.glb"}));

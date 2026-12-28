@@ -35,11 +35,37 @@ use super::slicer::{ORCA_SLICER, ORCA_VERSION};
 #[serde(rename_all = "kebab-case")]
 pub enum EngineId {
     #[default]
+    OrcaSlicer,
     CrealityPrint,
     PrusaSlicer,
     BambuStudio,
     CuraEngine,
-    OrcaSlicer,
+}
+
+/// Keeps Creality Print off the desktop. Without it the program drops its
+/// other arguments and opens its window.
+pub(in crate::print3d) const CREALITY_CLI: &str = "--cli";
+
+/// The switch every start of an engine begins with, for help and for slicing.
+/// A Creality Print program is kept headless whichever engine it was chosen for.
+fn headless_switch(id: EngineId, program: &Path) -> Option<&'static str> {
+    let named_creality = program
+        .to_string_lossy()
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|file| {
+            let file = file.to_ascii_lowercase();
+            file.starts_with("crealityprint")
+                || file.starts_with("creality-print")
+                || file.starts_with("creality print")
+        });
+    match id {
+        EngineId::CrealityPrint => Some(CREALITY_CLI),
+        EngineId::OrcaSlicer
+        | EngineId::PrusaSlicer
+        | EngineId::BambuStudio
+        | EngineId::CuraEngine => named_creality.then_some(CREALITY_CLI),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +133,23 @@ impl Engine {
 /// Every engine, default first.
 pub const ENGINES: &[Engine] = &[
     Engine {
+        id: EngineId::OrcaSlicer,
+        name: "OrcaSlicer",
+        licence: "AGPL-3.0",
+        source_url: "https://github.com/OrcaSlicer/OrcaSlicer",
+        repo: "OrcaSlicer/OrcaSlicer",
+        tag: ORCA_VERSION,
+        linux: &["orca-slicer", "OrcaSlicer", "orcaslicer"],
+        macos: &["OrcaSlicer"],
+        windows: &["orca-slicer.exe"],
+        folders: &["orcaslicer"],
+        appimage: Some("orcaslicer"),
+        flatpak: Some("com.orcaslicer.OrcaSlicer"),
+        linux_flatpak_only: false,
+        linux_arm: true,
+        help: &["--help"],
+    },
+    Engine {
         id: EngineId::CrealityPrint,
         name: "Creality Print",
         licence: "AGPL-3.0",
@@ -121,8 +164,7 @@ pub const ENGINES: &[Engine] = &[
         flatpak: None,
         linux_flatpak_only: false,
         linux_arm: false,
-        // Without `--cli` it opens its window, which crashes with no display.
-        help: &["--cli", "--help"],
+        help: &[CREALITY_CLI, "--help"],
     },
     Engine {
         id: EngineId::PrusaSlicer,
@@ -176,23 +218,6 @@ pub const ENGINES: &[Engine] = &[
         linux_arm: false,
         help: &["help"],
     },
-    Engine {
-        id: EngineId::OrcaSlicer,
-        name: "OrcaSlicer",
-        licence: "AGPL-3.0",
-        source_url: "https://github.com/OrcaSlicer/OrcaSlicer",
-        repo: "OrcaSlicer/OrcaSlicer",
-        tag: ORCA_VERSION,
-        linux: &["orca-slicer", "OrcaSlicer", "orcaslicer"],
-        macos: &["OrcaSlicer"],
-        windows: &["orca-slicer.exe"],
-        folders: &["orcaslicer"],
-        appimage: Some("orcaslicer"),
-        flatpak: Some("com.orcaslicer.OrcaSlicer"),
-        linux_flatpak_only: false,
-        linux_arm: true,
-        help: &["--help"],
-    },
 ];
 
 const _: () = {
@@ -239,9 +264,25 @@ static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Settings {
-    default: EngineId,
+    /// The engine the person chose; `None` follows [`EngineId::default`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chosen: Option<EngineId>,
+    /// What older files always wrote, Creality Print even when nobody chose it.
+    #[serde(rename = "default", skip_serializing)]
+    legacy: Option<EngineId>,
     custom: BTreeMap<EngineId, PathBuf>,
     checked: BTreeMap<EngineId, Checked>,
+}
+
+impl Settings {
+    fn choice(&self) -> Option<EngineId> {
+        self.chosen
+            .or(self.legacy.filter(|id| *id != EngineId::CrealityPrint))
+    }
+
+    fn engine(&self) -> EngineId {
+        self.choice().unwrap_or_default()
+    }
 }
 
 /// The last start check, kept until the program's path or file changes.
@@ -275,17 +316,18 @@ fn read_settings(config: &Path) -> Settings {
 fn edit_settings(config: &Path, edit: impl FnOnce(&mut Settings)) -> Result<(), String> {
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut settings = read_settings(config);
+    settings.chosen = settings.choice();
     edit(&mut settings);
     let bytes = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
     crate::work_file::write_private_atomic(&config.join(SETTINGS_FILE), &bytes)
 }
 
 pub fn default_engine(config: &Path) -> EngineId {
-    read_settings(config).default
+    read_settings(config).engine()
 }
 
 pub fn set_default(config: &Path, id: EngineId) -> Result<(), String> {
-    edit_settings(config, |s| s.default = id)
+    edit_settings(config, |s| s.chosen = Some(id))
 }
 
 fn custom_path(config: &Path, id: EngineId) -> Option<PathBuf> {
@@ -424,7 +466,7 @@ pub fn list(config: &Path, host: &Host) -> Vec<EngineView> {
                 name: e.name,
                 licence: e.licence,
                 source_url: e.source_url,
-                default: set.default == e.id,
+                default: set.engine() == e.id,
                 offered_version: (host.os != Os::Linux || !e.linux_flatpak_only)
                     .then(|| e.version()),
                 can_install: e.has_build(host.os, host.arm),

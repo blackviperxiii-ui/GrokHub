@@ -61,13 +61,31 @@ pub fn command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
 /// child becomes one cabin error instead of a looping system dialog.
 pub fn hide_windows_console(cmd: &mut Command) {
     silence_windows_hard_errors();
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    no_window(cmd);
+}
+
+/// The Windows process creation flag that starts a program with no console.
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Where Windows process creation flags are set.
+pub(crate) trait CreationFlags {
+    fn set_creation_flags(&mut self, flags: u32);
+}
+
+impl CreationFlags for Command {
+    fn set_creation_flags(&mut self, flags: u32) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            self.creation_flags(flags);
+        }
+        #[cfg(not(windows))]
+        let _ = flags;
     }
-    let _ = cmd;
+}
+
+pub(crate) fn no_window(cmd: &mut impl CreationFlags) {
+    cmd.set_creation_flags(CREATE_NO_WINDOW);
 }
 
 /// Process-wide: do not show Windows critical-error / missing-DLL dialogs.

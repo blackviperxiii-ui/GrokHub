@@ -349,10 +349,11 @@ mod tests {
             tools: None,
         };
         let json = serde_json::to_value(rows(&dir, &host)).unwrap();
-        assert_eq!(json[0]["id"], "creality-print");
+        assert_eq!(json[0]["id"], "orca-slicer");
         assert_eq!(json[0]["default"], true);
-        assert_eq!(json[0]["offeredVersion"], "7.3.3");
+        assert_eq!(json[0]["offeredVersion"], "2.5.4");
         assert_eq!(json[0]["job"], serde_json::Value::Null);
-        assert_eq!(json[4]["id"], "orca-slicer");
+        assert_eq!(json[1]["id"], "creality-print");
+        assert_eq!(json[1]["default"], false);
     }
 }

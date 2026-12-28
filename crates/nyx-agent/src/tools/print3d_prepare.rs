@@ -1120,7 +1120,7 @@ pub fn profiles_schema() -> Value {
 pub fn slice_schema() -> Value {
     schema(
         SLICE,
-        "Tier 1. Slice Print Lab models into a new .gcode.3mf copy with the slicer chosen in Settings (Creality Print unless changed). Returns estimated time, layers per plate, filament grams and length per tool, filament cost in the presets' currency, and the saved path. The original stays unchanged. This never uploads, starts or changes a print.",
+        "Tier 1. Slice Print Lab models into a new .gcode.3mf copy with the slicer chosen in Settings (OrcaSlicer unless changed). Returns estimated time, layers per plate, filament grams and length per tool, filament cost in the presets' currency, and the saved path. The original stays unchanged. This never uploads, starts or changes a print.",
         json!({
             "model": model_arg(),
             "additional_models": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "More Print Lab models to slice on the same plate."},

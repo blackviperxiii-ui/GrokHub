@@ -83,7 +83,7 @@ fn the_picker_lists_every_bundled_printer_and_starts_on_the_k2_plus() {
     let lab = Lab::new("catalog");
     let found = catalog(&lab.0).unwrap();
     assert_eq!(found.default_machine, "Creality K2 Plus 0.4 nozzle");
-    assert_eq!(found.slicer, "Creality Print");
+    assert_eq!(found.slicer, "OrcaSlicer");
     assert_eq!(found.printers.len(), 57);
     let machines: usize = found.printers.iter().map(|p| p.machines.len()).sum();
     assert_eq!(machines, 120);
@@ -111,9 +111,9 @@ fn a_slice_that_cannot_run_is_refused_before_it_starts() {
         let error = begin(&lab, asked).unwrap_err();
         assert!(error.contains(why), "{error}");
     };
-    // This computer may have its own Creality Print.
-    if !installed(&lab.0, EngineId::CrealityPrint) {
-        refuse(&|_| {}, "Download Creality Print to slice this model.");
+    // This computer may have its own OrcaSlicer.
+    if !installed(&lab.0, EngineId::OrcaSlicer) {
+        refuse(&|_| {}, "Download OrcaSlicer to slice this model.");
     }
     refuse(
         &|r| r["model"] = json!("gone.stl"),
