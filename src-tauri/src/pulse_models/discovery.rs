@@ -255,7 +255,7 @@ pub(super) fn run(
         }
         crate::pulse::edit_cards(config, &mut |cards| {
             let mut present = p3::card_fingerprints(cards);
-            for item in chosen {
+            for item in chosen.drain(..) {
                 if !p3::allowed(&item, &current, &signals) {
                     continue;
                 }
