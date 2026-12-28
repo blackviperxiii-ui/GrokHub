@@ -1709,13 +1709,14 @@ pub fn checkpoint_keep_file(
         return Err("No conversation id".into());
     }
     let rel = safe_rel_path(rel_path, "path")?;
-    let key = rel.to_string_lossy().replace('\\', "/");
+    let display_rel = rel.to_string_lossy().replace('\\', "/");
     let mut mark = load_turn_mark(&conv);
     let ws = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
     check_no_symlinks_under(&ws, &rel, false)?;
     let abs = ws.join(&rel);
+    let key = canonical_key(&abs);
     let entry = match fs::read(&abs) {
         Ok(bytes) => {
             let object = sha_hex(&bytes);
@@ -1725,7 +1726,7 @@ pub fn checkpoint_keep_file(
             let dest = objects_dir.join(&object);
             if !holds(&dest, bytes.len() as u64) {
                 write_object(&dest, &bytes)
-                    .map_err(|e| format!("could not store kept copy of {key}: {e}"))?;
+                    .map_err(|e| format!("could not store kept copy of {display_rel}: {e}"))?;
             }
             KeptBaseline {
                 kind: EntryKind::Content,
@@ -1736,7 +1737,7 @@ pub fn checkpoint_keep_file(
             kind: EntryKind::Created,
             object: None,
         },
-        Err(e) => return Err(format!("could not read {key}: {e}")),
+        Err(e) => return Err(format!("could not read {display_rel}: {e}")),
     };
     mark.kept.insert(key, entry);
     save_turn_mark(&conv, &mark)
@@ -1934,14 +1935,18 @@ fn collect_baselines(
         }
     }
 
-    // Apply kept baselines on top so subsequent edits diff against and undo to
-    // the accepted contents (or accepted absence), never back to pre-Keep state.
-    for (rel, kept) in &mark.kept {
-        let step = out.get(rel).map(|b| b.step).unwrap_or(min_step);
+    // Apply kept baselines scoped to this workspace so subsequent edits diff
+    // against and undo to the accepted contents (or accepted absence), never
+    // back to pre-Keep state or across different workspaces in the same chat.
+    for (abs_key, kept) in &mark.kept {
+        let Some(rel) = rel_under_workspace(abs_key, &ws_prefix) else {
+            continue;
+        };
+        let step = out.get(&rel).map(|b| b.step).unwrap_or(min_step);
         match kept.kind {
             EntryKind::Created => {
                 out.insert(
-                    rel.clone(),
+                    rel,
                     Baseline {
                         step,
                         kind: EntryKind::Created,
@@ -1963,7 +1968,7 @@ fn collect_baselines(
                     continue;
                 }
                 out.insert(
-                    rel.clone(),
+                    rel,
                     Baseline {
                         step,
                         kind: EntryKind::Content,
@@ -3710,6 +3715,43 @@ mod tests {
             "undo_all must remove shell-created file"
         );
         assert!(checkpoint_changes(conv, &ws).is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkpoint_keep_is_scoped_to_its_workspace() {
+        let (base, ws_a, _guard) = scratch("nogit-keep-scope");
+        let ws_b = base.join("ws-b");
+        fs::create_dir_all(&ws_b).unwrap();
+        let conv = "conv-keep-scope";
+
+        let file_a = ws_a.join("app.txt");
+        let file_b = ws_b.join("app.txt");
+        fs::write(&file_a, "A-before\n").unwrap();
+        fs::write(&file_b, "B-untouched\n").unwrap();
+
+        checkpoint_mark_turn(conv).unwrap();
+        let _step = begin_step(conv).unwrap();
+        before_write(&file_a).unwrap();
+        fs::write(&file_a, "A-after\n").unwrap();
+        ACTIVE.with(|slot| *slot.borrow_mut() = None);
+
+        // Keep app.txt in workspace A.
+        checkpoint_keep_file(conv, &ws_a, "app.txt").unwrap();
+        assert!(checkpoint_changes(conv, &ws_a).is_empty());
+
+        // Switching to workspace B must not inherit workspace A's kept baseline for app.txt.
+        assert!(
+            checkpoint_changes(conv, &ws_b).is_empty(),
+            "workspace B must not show spurious changes from workspace A's kept file"
+        );
+
+        // Editing workspace A's app.txt still diffs against A-after (kept baseline intact).
+        fs::write(&file_a, "A-later\n").unwrap();
+        let (diff, _) = checkpoint_diff(conv, &ws_a, "app.txt").unwrap();
+        assert!(diff.contains("-A-after"), "{diff}");
+        assert!(diff.contains("+A-later"), "{diff}");
+
         let _ = fs::remove_dir_all(&base);
     }
 }

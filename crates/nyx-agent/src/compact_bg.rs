@@ -41,10 +41,17 @@ enum Shape {
     Other(std::mem::Discriminant<InputItem>),
 }
 
+fn is_image_placeholder(text: &str) -> bool {
+    text == crate::image_budget::OLD_IMAGE_PLACEHOLDER
+        || text == crate::image_budget::IMAGE_COMPACT_PLACEHOLDER
+}
+
 fn text_fingerprint(parts: &[ContentPart]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for part in parts {
-        if let ContentPart::InputText(text) = part {
+        if let ContentPart::InputText(text) = part
+            && !is_image_placeholder(text)
+        {
             text.hash(&mut h);
             0u8.hash(&mut h);
         }
