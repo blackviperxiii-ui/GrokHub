@@ -37,7 +37,10 @@ pub fn toolset_for(name: &str) -> Option<&'static str> {
         "screenshot" | "screen_controls" | "click" | "set_control_text" | "move" | "drag"
         | "scroll" | "type" | "key" => Some("desktop"),
         "print3d_printers" | "print3d_status" | "print3d_preflight" | "print3d_add"
-        | "print3d_upload" | "print3d_start" | "print3d_control" => Some("print3d"),
+        | "print3d_upload" | "print3d_start" | "print3d_control" | "print_lab_models"
+        | "print3d_inspect" | "print3d_repair" | "print3d_profiles" | "print3d_slice" => {
+            Some("print3d")
+        }
         "blender_inspect_scene"
         | "blender_run_script"
         | "blender_render_preview"
@@ -233,6 +236,13 @@ fn remember_gate(gate: &Gate) {
         }
         None => LAST_GATE.with(|cell| cell.set(Some(*gate))),
     }
+}
+
+/// Whether this chat was last offered tools in a read-only mode.
+pub(crate) fn session_is_readonly(session: &str) -> bool {
+    gates_by_session()
+        .get(session)
+        .is_some_and(|gate| gate.readonly_session)
 }
 
 /// The gate this chat's tools were offered under, if they were.

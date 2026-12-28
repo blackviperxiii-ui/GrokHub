@@ -421,6 +421,7 @@ describe("App", () => {
     try {
       render(<App />);
       await screen.findByRole("button", { name: "Pulse" });
+      await openPage("Chat");
       expect(await screen.findByRole("alert")).toHaveTextContent("This page hit a snag. Try again to reload just this page.");
       expect(screen.getByRole("navigation", { name: "Views" })).toBeInTheDocument();
       expect(screen.getByRole("banner")).toBeInTheDocument();
@@ -431,15 +432,14 @@ describe("App", () => {
     }
   });
 
-  it("opens on Chat with Home as the first tab, and Home's tile opens Objectives", async () => {
+  it("opens on Home as the first tab, and Home's tile opens Objectives", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
     await screen.findByRole("button", { name: "Pulse" });
     expect(rail()[0]).toBe("Home");
-    expect(view("Chat")).toHaveAttribute("aria-current", "page");
-    expect(screen.queryByText(/Home page/)).toBeNull();
+    expect(view("Home")).toHaveAttribute("aria-current", "page");
+    expect(view("Chat")).not.toHaveAttribute("aria-current", "page");
     expect(rail()).not.toContain("Objectives");
-    await userEvent.click(screen.getByRole("button", { name: "Home" }));
     expect(await screen.findByText("Home page for the last chat")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Objectives tile" }));
     await userEvent.click(await screen.findByRole("button", { name: "Objectives page" }));
@@ -881,6 +881,7 @@ describe("App", () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
     await screen.findByRole("button", { name: "Pulse" });
+    await openPage("Chat");
     await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
     expect(await screen.findByText("Settings for a desktop at account")).toBeVisible();
   });
@@ -1350,6 +1351,7 @@ describe("App", () => {
     try {
       render(<App />);
       await waitFor(() => expect(chatHandlers.length).toBeGreaterThan(0));
+      await openPage("Chat");
       act(() => viewedChatHandler.current?.("shell-c9"));
       function finish(id: string, worked: boolean, stop = "end_turn") {
         act(() => {
@@ -1383,6 +1385,7 @@ describe("App", () => {
       render(<App />);
       await waitFor(() => expect(remoteHandlers.length).toBeGreaterThan(0));
       await waitFor(() => expect(screen.queryByRole("button", { name: "Halt" })).toBeNull());
+      await openPage("Chat");
       act(() => viewedChatHandler.current?.("shell-c9"));
       function complete(id: string) {
         act(() => {

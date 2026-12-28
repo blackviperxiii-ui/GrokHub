@@ -19,6 +19,7 @@ pub const CONFIG_FILE: &str = "pulse-models.json";
 pub const SMALL_RESIN_BUILD_MM: [f64; 3] = [120.0, 68.0, 155.0];
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TRIANGLES: usize = 2_000_000;
+const PROFILE_VERSION: i64 = 2;
 /// Triangles per cubic centimetre at or above which a small model is detailed
 /// enough to suggest resin printing.
 const RESIN_DETAIL_DENSITY: f64 = 200.0;
@@ -111,9 +112,48 @@ impl ModelIndex {
                  format TEXT NOT NULL,
                  bytes INTEGER NOT NULL,
                  pack_dir TEXT
+             );
+             CREATE TABLE IF NOT EXISTS pulse_model_stamps (
+                 path TEXT PRIMARY KEY,
+                 stamp TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS pulse_model_stale (
+                 hash TEXT NOT NULL,
+                 format TEXT NOT NULL,
+                 PRIMARY KEY (hash, format)
+             );
+             CREATE TABLE IF NOT EXISTS pulse_model_version (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 version INTEGER NOT NULL
              );",
         )
         .map_err(db)?;
+        let mut conn = conn;
+        let tx = conn.transaction().map_err(db)?;
+        let version: Option<i64> = tx
+            .query_row(
+                "SELECT version FROM pulse_model_version WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        if version != Some(PROFILE_VERSION) {
+            tx.execute(
+                "INSERT OR IGNORE INTO pulse_model_stale (hash, format)
+                 SELECT hash, format FROM pulse_model_profiles",
+                [],
+            )
+            .map_err(db)?;
+            tx.execute("DELETE FROM pulse_model_stamps", [])
+                .map_err(db)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO pulse_model_version (id, version) VALUES (1, ?1)",
+                params![PROFILE_VERSION],
+            )
+            .map_err(db)?;
+        }
+        tx.commit().map_err(db)?;
         Ok(Self { conn })
     }
 
@@ -136,7 +176,7 @@ impl ModelIndex {
             Err(e) => return Err(format!("{CONFIG_FILE}: {e}")),
         };
         let mut index = Self::open(&config_dir.join(DB_FILE))?;
-        index.scan(downloads, &config.folders)
+        index.scan_inner(downloads, &config.folders, true)
     }
 
     /// Index the current files. Unchanged content reuses its stored profile.
@@ -144,6 +184,15 @@ impl ModelIndex {
         &mut self,
         downloads: Option<&Path>,
         configured: &[PathBuf],
+    ) -> Result<ScanReport, String> {
+        self.scan_inner(downloads, configured, false)
+    }
+
+    fn scan_inner(
+        &mut self,
+        downloads: Option<&Path>,
+        configured: &[PathBuf],
+        use_stamps: bool,
     ) -> Result<ScanReport, String> {
         let (files, scan_errors) = model_drop::scan_folders(downloads, configured);
         let mut errors: Vec<String> = scan_errors.iter().map(ToString::to_string).collect();
@@ -169,6 +218,38 @@ impl ModelIndex {
                 .and_then(|e| e.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
+            let before = file_stamp(&path);
+            if use_stamps {
+                if let Some(stamp) = before.as_deref() {
+                    let unchanged: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM pulse_model_stamps s
+                             JOIN pulse_model_files f ON f.path = s.path
+                             JOIN pulse_model_profiles p
+                               ON p.hash = f.hash AND p.format = f.format
+                             WHERE s.path = ?1 AND s.stamp = ?2 AND f.format = ?3
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM pulse_model_stale x
+                                 WHERE x.hash = f.hash AND x.format = f.format)",
+                            params![path_text, stamp, format],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .optional()
+                        .map_err(db)?
+                        .is_some();
+                    if unchanged {
+                        tx.execute(
+                            "UPDATE pulse_model_files SET pack_dir = ?2
+                             WHERE path = ?1 AND pack_dir IS NOT ?2",
+                            params![path_text, pack_text],
+                        )
+                        .map_err(db)?;
+                        report.cached += 1;
+                        present.insert(path_text.to_string());
+                        continue;
+                    }
+                }
+            }
             let bytes = match read_model(&path) {
                 Ok(bytes) => bytes,
                 Err(e) => {
@@ -180,7 +261,11 @@ impl ModelIndex {
             let hash = blake3::hash(&bytes).to_hex().to_string();
             let cached: bool = tx
                 .query_row(
-                    "SELECT 1 FROM pulse_model_profiles WHERE hash = ?1 AND format = ?2",
+                    "SELECT 1 FROM pulse_model_profiles p
+                     WHERE hash = ?1 AND format = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM pulse_model_stale x
+                         WHERE x.hash = p.hash AND x.format = p.format)",
                     params![hash, format],
                     |row| row.get::<_, i64>(0),
                 )
@@ -193,8 +278,14 @@ impl ModelIndex {
                 let profile = profile_bytes(&format, &bytes);
                 let json = serde_json::to_string(&profile).map_err(|e| e.to_string())?;
                 tx.execute(
-                    "INSERT INTO pulse_model_profiles (hash, format, profile) VALUES (?1, ?2, ?3)",
+                    "INSERT OR REPLACE INTO pulse_model_profiles (hash, format, profile)
+                     VALUES (?1, ?2, ?3)",
                     params![hash, format, json],
+                )
+                .map_err(db)?;
+                tx.execute(
+                    "DELETE FROM pulse_model_stale WHERE hash = ?1 AND format = ?2",
+                    params![hash, format],
                 )
                 .map_err(db)?;
                 report.processed += 1;
@@ -208,6 +299,20 @@ impl ModelIndex {
                 params![path_text, hash, format, bytes.len() as i64, pack_text],
             )
             .map_err(db)?;
+            let after = file_stamp(&path);
+            if before.is_some() && before == after && settled(&path) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO pulse_model_stamps (path, stamp) VALUES (?1, ?2)",
+                    params![path_text, before],
+                )
+                .map_err(db)?;
+            } else {
+                tx.execute(
+                    "DELETE FROM pulse_model_stamps WHERE path = ?1",
+                    params![path_text],
+                )
+                .map_err(db)?;
+            }
             present.insert(path_text.to_string());
         }
 
@@ -242,6 +347,19 @@ impl ModelIndex {
                  WHERE f.hash = pulse_model_profiles.hash
                    AND f.format = pulse_model_profiles.format
              )",
+            [],
+        )
+        .map_err(db)?;
+        tx.execute(
+            "DELETE FROM pulse_model_stamps WHERE NOT EXISTS (
+                 SELECT 1 FROM pulse_model_files f WHERE f.path = pulse_model_stamps.path)",
+            [],
+        )
+        .map_err(db)?;
+        tx.execute(
+            "DELETE FROM pulse_model_stale WHERE NOT EXISTS (
+                 SELECT 1 FROM pulse_model_profiles p
+                 WHERE p.hash = pulse_model_stale.hash AND p.format = pulse_model_stale.format)",
             [],
         )
         .map_err(db)?;
@@ -294,8 +412,74 @@ fn db(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
+/// Filesystem metadata that changes when a file is written or replaced.
+fn file_stamp(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = time_text(meta.modified().ok()?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "{}:{}:{}:{}:{}.{}",
+            meta.len(),
+            modified,
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let created = meta.created().map(time_text).unwrap_or_default();
+        Some(format!("{}:{}:{}", meta.len(), modified, created))
+    }
+}
+
+fn time_text(time: std::time::SystemTime) -> String {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => format!("{}", d.as_nanos()),
+        Err(e) => format!("-{}", e.duration().as_nanos()),
+    }
+}
+
+/// Recent files are read again on the next scan, because a second write in the
+/// same timestamp interval could otherwise go unnoticed.
+fn settled(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let now = std::time::SystemTime::now();
+    let old = |t: std::time::SystemTime| {
+        now.duration_since(t)
+            .is_ok_and(|d| d >= std::time::Duration::from_secs(2))
+    };
+    let modified = meta.modified().is_ok_and(old);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ctime = u64::try_from(meta.ctime()).ok().and_then(|secs| {
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(
+                secs,
+                u32::try_from(meta.ctime_nsec()).unwrap_or(0),
+            ))
+        });
+        modified && ctime.is_some_and(old)
+    }
+    #[cfg(not(unix))]
+    {
+        modified
+    }
+}
+
 fn read_model(path: &Path) -> Result<Vec<u8>, String> {
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > MAX_FILE_BYTES {
+        return Err("model is too large to profile".into());
+    }
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -307,21 +491,22 @@ fn read_model(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn profile_bytes(format: &str, bytes: &[u8]) -> ModelProfile {
-    let convert = |mesh: Option<model_drop::Mesh>| {
-        mesh.map(|m| {
-            m.tris
-                .into_iter()
-                .map(|t| t.map(|p| p.map(f64::from)))
-                .collect::<Vec<TriangleMm>>()
-        })
-        .ok_or_else(|| format!("the {format} file contains no readable mesh"))
+    let convert = |mesh: Result<Option<model_drop::Mesh>, String>| {
+        mesh?
+            .map(|m| {
+                m.tris
+                    .into_iter()
+                    .map(|t| t.map(|p| p.map(f64::from)))
+                    .collect::<Vec<TriangleMm>>()
+            })
+            .ok_or_else(|| format!("the {format} file contains no readable mesh"))
     };
     let mut profile = ModelProfile::default();
     let mesh = match format {
-        "stl" => convert(model_drop::parse_stl(bytes)),
+        "stl" => convert(model_drop::parse_stl_limited(bytes, MAX_TRIANGLES)),
         "obj" => std::str::from_utf8(bytes)
             .map_err(|_| "the obj file is not UTF-8".to_string())
-            .and_then(|text| convert(model_drop::parse_obj(text))),
+            .and_then(|text| convert(model_drop::parse_obj_limited(text, MAX_TRIANGLES))),
         "3mf" => match profile_3mf_with_mesh(bytes) {
             Ok((metadata, mesh)) => {
                 profile.metadata = Some(metadata);
