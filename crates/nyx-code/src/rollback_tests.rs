@@ -550,3 +550,28 @@ fn a_refused_revert_names_what_was_in_the_way() {
     );
     assert_eq!(reason("\n"), "no reason given");
 }
+
+/// git's file names are bytes. One that isn't UTF-8 can't be looked for by
+/// name, so the revert is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_local_file_with_an_unreadable_name_is_never_written_over() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = fixture("bytes");
+    let path = f.work.join(std::ffi::OsStr::from_bytes(b"caf\xe9.env"));
+    std::fs::write(&path, "old\n").unwrap();
+    sh_git(&f.work, &["add", "-A"]);
+    sh_git(&f.work, &["commit", "-q", "-m", "tracks it"]);
+    sh_git(&f.work, &["rm", "-q", "--cached", "-r", "."]);
+    std::fs::write(f.work.join(".gitignore"), "*.env\n").unwrap();
+    sh_git(&f.work, &["add", "-A"]);
+    sh_git(&f.work, &["commit", "-q", "-m", "untracks it"]);
+    std::fs::write(&path, "mine\n").unwrap();
+    let before = head(&f);
+    assert_eq!(
+        go(&f, &both_hosts(), &before),
+        Err("That commit changes a file whose name the app can't read. Revert it from your terminal.".into())
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
+    assert_eq!(head(&f), before);
+}

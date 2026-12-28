@@ -17,6 +17,7 @@ use crate::ship::{self, Action, CodeShip};
 use nyx_agent::ship_tree;
 use nyx_core::proc_util::hide_windows_console;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -32,6 +33,8 @@ pub const STALE: &str =
 pub const CONFLICT: &str = "The revert hit a conflict, so it was stopped and nothing changed. Fix it by hand, or revert a newer commit first.";
 pub const NOT_PUSHED: &str =
     "This branch has commits that aren't on origin, so the revert stays on this computer.";
+pub const UNREADABLE_NAME: &str =
+    "That commit changes a file whose name the app can't read. Revert it from your terminal.";
 pub const NO_BACKUP: &str = "The backup branch couldn't be made, so nothing was reverted.";
 
 /// One commit on the current branch.
@@ -191,6 +194,12 @@ fn in_the_way(top: &Path, sha: &str) -> Result<Option<String>, String> {
         "--diff-filter=a",
         sha,
     ])?;
+    // Bytes that aren't UTF-8 were replaced, so the file can't be looked for.
+    if touched.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(UNREADABLE_NAME.into());
+    }
+    let tracked = read(&["ls-files", "-z"])?;
+    let tracked: HashSet<&str> = tracked.split('\0').collect();
     for rel in touched.split('\0').filter(|rel| !rel.is_empty()) {
         // The file itself, or a file or link where one of its folders goes.
         let ends = rel.match_indices('/').map(|(at, _)| at).chain([rel.len()]);
@@ -204,7 +213,7 @@ fn in_the_way(top: &Path, sha: &str) -> Result<Option<String>, String> {
             let local = if meta.is_dir() {
                 !read(&["ls-files", "-z", "--others", "--", part])?.is_empty()
             } else {
-                read(&["ls-files", "-z", "--", part])?.is_empty()
+                !tracked.contains(part)
             };
             if local {
                 return Ok(Some(part.to_string()));
