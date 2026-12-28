@@ -1284,7 +1284,7 @@ impl Managed {
     fn confirm_cancelled(&self) -> bool {
         let until = Instant::now() + CANCEL_GRACE;
         loop {
-            if !self.alive() {
+            if self.exited() {
                 return true;
             }
             let others = self.calls.load(Ordering::SeqCst).saturating_sub(1);

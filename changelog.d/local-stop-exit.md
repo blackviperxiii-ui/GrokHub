@@ -1,1 +1,1 @@
-- Pressing Stop on a local model that won't stop generating now returns only once its server has fully exited.
+- Pressing Stop on a local model that won't stop generating now waits for its server to exit.
