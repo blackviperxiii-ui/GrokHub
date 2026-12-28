@@ -119,9 +119,7 @@ fn printer(creality: bool) -> Printer {
         if line == "GET /printer/info" {
             return Some((200, json!({"result": {"hostname": "my-printer"}})));
         }
-        let Some(path) = line.strip_prefix("POST ") else {
-            return None;
-        };
+        let path = line.strip_prefix("POST ")?;
         let code = a.load(Ordering::SeqCst);
         if code != 200 {
             return Some((code, json!({"error": "failed"})));
