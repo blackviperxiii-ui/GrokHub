@@ -220,14 +220,8 @@ fn pulse_page_shows_printer_badges_and_opens_downloaded_models() {
     let huge = downloads.join("wall.obj");
     let big = b"v 0 0 0\nv 400 0 0\nv 400 10 0\nf 1 2 3\n";
     std::fs::write(&huge, big).unwrap();
-    for f in [&file, &huge] {
-        std::fs::File::options()
-            .write(true)
-            .open(f)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
-            .unwrap();
-    }
+    // The index also checks the file's change time, which cannot be backdated.
+    std::thread::sleep(Duration::from_millis(2100));
     let mut index =
         nyx_core::pulse_models::ModelIndex::open(&config.join(nyx_core::pulse_models::DB_FILE))
             .unwrap();
