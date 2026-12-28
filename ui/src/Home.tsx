@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState, type ReactNode } from "react";
 import {
   getHomeLayout,
   getHomeSlot,
@@ -32,6 +32,7 @@ import { openExternal } from "./external";
 import type { ActivityItem } from "./activity";
 import { copyText } from "./features/clipboard/copyText";
 import { HomeCommandCenter } from "./features/home-center/HomeCommandCenter";
+import { chunkGridRows, useRovingGrid } from "./features/home-center/useRovingGrid";
 import { UpNextGames } from "./features/home-tiles/UpNextGames";
 import { useReroll } from "./features/home-tiles/useReroll";
 import { readCachedHomePage, writeCachedHomePage } from "./features/home-center/snapshot";
@@ -641,6 +642,9 @@ export function Home({
     enabled: !remote,
     refreshKey: reads,
   });
+  const tilesHeadingId = useId();
+  const tileRows = chunkGridRows(page?.slots ?? []);
+  const tileGrid = useRovingGrid(page?.slots.length ?? 0, tileRows);
   const [editing, setEditing] = useState(false);
   const editTriggerRef = useRef<HTMLButtonElement>(null);
   const wasEditingRef = useRef(false);
@@ -942,41 +946,64 @@ export function Home({
       {page === null && homeCenter === null && !note && <HomeSkeleton />}
       {page && (
         <>
-          <ul className="home-grid" aria-label="Tiles">
-            {page.slots.map((slot) => {
-              const tile = slotTiles[slot.module] ?? slot.tile;
-              const pending = SLOW_MODULES.has(slot.module) && Boolean(slotPending[slot.module]) && !(slot.module in slotTiles);
-              const err = slotErrors[slot.module];
-              return (
-                <li
-                  key={slot.slot}
-                  className={`home-tile ${slot.size}${tile.kind === "objectives" ? " objective-tile" : ""}${!pending && !err && away(tile) ? " away" : ""}`}
-                  aria-label={slot.name}
-                >
-                  <h3>
-                    {slot.name}
-                    {!pending && !err && tile.kind === "view" && tile.view.tag && <span className="home-tag">{tile.view.tag}</span>}
-                  </h3>
-                  {err ? (
-                    <div className="home-stack state-error">
-                      <span className="home-muted">{err}</span>
-                      <button
-                        type="button"
-                        className="quiet"
-                        onClick={() => void loadSlot(slot.module, conversationId, genRef.current)}
+          <section className="home-zone-tiles" aria-labelledby={tilesHeadingId}>
+            <h3 id={tilesHeadingId} className="sr-only">
+              Tiles
+            </h3>
+            <div
+              className="home-grid"
+              role="grid"
+              aria-labelledby={tilesHeadingId}
+              onKeyDown={tileGrid.onKeyDown}
+            >
+              {tileRows.map((rowCells, rowIdx) => (
+                <div key={rowIdx} className="home-grid-row" role="row">
+                  {rowCells.map(({ item: slot, index }) => {
+                    const tile = slotTiles[slot.module] ?? slot.tile;
+                    const pending =
+                      SLOW_MODULES.has(slot.module) &&
+                      Boolean(slotPending[slot.module]) &&
+                      !(slot.module in slotTiles);
+                    const err = slotErrors[slot.module];
+                    return (
+                      <div
+                        key={slot.slot}
+                        role="gridcell"
+                        tabIndex={index === tileGrid.activeIndex ? 0 : -1}
+                        data-grid-index={index}
+                        className={`home-tile ${slot.size}${tile.kind === "objectives" ? " objective-tile" : ""}${!pending && !err && away(tile) ? " away" : ""}`}
+                        aria-label={slot.name}
+                        onFocus={() => tileGrid.setActiveIndex(index)}
                       >
-                        Try again
-                      </button>
-                    </div>
-                  ) : pending ? (
-                    <span className="home-muted">Loading…</span>
-                  ) : (
-                    body(tile, slot, routes, remote, reload, say, now, page.xpBar, reroll)
-                  )}
-                </li>
-              );
-            })}
-          </ul>
+                        <h3>
+                          {slot.name}
+                          {!pending && !err && tile.kind === "view" && tile.view.tag && (
+                            <span className="home-tag">{tile.view.tag}</span>
+                          )}
+                        </h3>
+                        {err ? (
+                          <div className="home-stack state-error">
+                            <span className="home-muted">{err}</span>
+                            <button
+                              type="button"
+                              className="quiet"
+                              onClick={() => void loadSlot(slot.module, conversationId, genRef.current)}
+                            >
+                              Try again
+                            </button>
+                          </div>
+                        ) : pending ? (
+                          <span className="home-muted">Loading…</span>
+                        ) : (
+                          body(tile, slot, routes, remote, reload, say, now, page.xpBar, reroll)
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          </section>
           {!remote && (
             <div className="home-tile home-phone-tile" aria-label="Message me from my phone">
               <h3>Phone &amp; chat apps</h3>

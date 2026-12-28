@@ -421,3 +421,88 @@
 :root[data-reduce-motion="true"] .home-quick-chip {
   transition: none;
 }
+
+.home-zone-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.home-zone-meta-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.home-kbd-hint {
+  font-size: var(--font-caption);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.home-shortcut-group {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.home-shortcut-group.pinned {
+  border-color: color-mix(in srgb, var(--amber) 65%, var(--border));
+}
+
+.home-shortcut-group .home-quick-chip {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.home-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 7px 0 3px;
+  border: none;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.home-pin-btn[aria-pressed="true"] {
+  color: var(--warn-text);
+}
+
+.home-pin-btn:hover,
+.home-pin-btn:focus-visible {
+  background: var(--hover);
+  color: var(--text);
+  outline: 2px solid var(--red);
+  outline-offset: -2px;
+}
+
+.home-reset-ranking {
+  font-size: var(--font-caption);
+}
+
+.home-zone-tiles {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.home-grid-row {
+  display: contents;
+}
+
+.home-tile:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}

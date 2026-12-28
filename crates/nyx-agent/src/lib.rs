@@ -132,6 +132,7 @@ pub mod xai_keychain;
 pub use agent_message::MAX_MESSAGE as AGENT_MESSAGE_CHARS;
 pub use client::{
     apply_service_tier, is_hosted_call, is_server_tool_output, map_http_status, request_headers,
+    CompactOutput, CompactRequest,
     resource_id_error, responses_body, take_watermarked, xai_resource_path, AuthKind, CancelToken,
     ClientError, ContentPart, FunctionCall, InputItem, ModelClient, ResponsesRequest, ServiceTier,
     StreamEvent, TextFormat, TurnOutput, Usage, XaiClient, DEFAULT_MODEL, HOSTED_CALLS,
@@ -182,7 +183,8 @@ pub use file_checkpoint::{
     before_write, begin_step, format_steps, list_steps, restore_step, StepInfo, MAX_BYTES, MAX_RUNS,
 };
 pub use gate::{
-    ClosedPermits, Gate, NoCards, PermAnswer, PermMode, PermitInbox, PermitNote, PermitWait,
+    background_step_is_readonly, ClosedPermits, Gate, NoCards, PermAnswer, PermMode, PermitInbox,
+    PermitNote, PermitWait,
 };
 pub use harness::{
     AccessMode, ComputerUseBackend, GateOutcome, HardClass, APPROVAL_GATE_VIOLATION,
@@ -237,12 +239,14 @@ pub use retry::{
     TRANSPORT_REBUILD_BACKOFF,
 };
 pub use run::{
+    bind_background_checkpoint, BackgroundCheckpoint, BackgroundCheckpointGuard,
     bind_job_tool_set, clear_job_tool_set, run_loop, run_loop_pictures, EndCause, HaltCheck,
     JobToolSetGuard, LoopEvent, LoopIn, LoopOut, RetryPhase, SteerQueue, StopReason, TurnKept,
     BUSY_GAVE_UP, REPEAT_REPLAN, TRUNCATED_TOOL,
 };
 pub use session::{
     active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,
+    ensure_background_chat, record_background_result, BackgroundSave,
     cancel_session, compacted_messages, delete_forks_of, delete_session, export_markdown,
     forget_message, fork_session, format_cost_ticks, history_generation, list_session_heads,
     list_sessions, load_session, local_title, merge_history, message_pairs, notify_history_changed,
