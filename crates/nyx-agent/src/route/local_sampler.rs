@@ -195,6 +195,7 @@ impl Sampler {
         if slow {
             local_sidecar::tick_prewarm(config_dir);
             local_spec::tick_auto_test(config_dir, &quiet(s, want.is_none()));
+            super::hardware_profiler::tick(config_dir, &quiet(s, want.is_none()));
         }
     }
 }
@@ -445,7 +446,6 @@ fn run(config_dir: &Path, game: &dyn Fn() -> Option<bool>) {
         });
         let s = signals(game(), &slow, total_mb, local::needed());
         sampler.step(config_dir, &s, room.flatten());
-        super::hardware_profiler::tick(config_dir, &quiet(&s, true));
         std::thread::sleep(Duration::from_millis(g::interval_ms(s.power.as_ref())));
     }
 }

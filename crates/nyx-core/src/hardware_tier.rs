@@ -427,7 +427,7 @@ pub fn plan(
         .and_then(|b| {
             let m = catalog.iter().find(|m| m.id == b.model_id)?;
             let est = catalog_speed(d.pool, m);
-            (est > 0.0 && b.decode_tok_s > 0.0).then(|| b.decode_tok_s / est)
+            (est > 0.0 && b.decode_tok_s > 0.0).then_some(b.decode_tok_s / est)
         })
         .unwrap_or(1.0);
     let speed = |m: &LocalModel| match &bench {

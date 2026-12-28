@@ -1985,13 +1985,8 @@ impl Router {
                 .as_ref()
                 .is_none_or(|p| p.moved != ladder::Move::Up);
         let online_ask = input.ask_kind.is_some_and(ask::AskKind::online_only);
-        let over_tier = !input.class.trim().starts_with("background:")
-            && input
-                .escalation_bar
-                .is_some_and(|bar| nyx_core::hardware_tier::escalates(bar, input.d));
         let warm_chat = input.local_warm
             && input.light_chat
-            && !over_tier
             && (!input.needs_image || input.local.sees_pictures)
             && input.episode_model.is_none()
             && calm
@@ -2000,7 +1995,6 @@ impl Router {
         let coding_first = !input.chat_online_first
             && !online_ask
             && input.local_coding_first
-            && !over_tier
             && !input.local.local_verify_failed
             && input.episode_model.is_none()
             && calm
@@ -2375,6 +2369,20 @@ impl Router {
                 }
             }
         };
+        // A turn at the hardware tier's bar skips the device-first defaults,
+        // only while a signed-in cloud model can take it.
+        let over_tier = !is_background
+            && !local_only_mode
+            && !cloud_ids.is_empty()
+            && input
+                .escalation_bar
+                .is_some_and(|bar| nyx_core::hardware_tier::escalates(bar, input.d))
+            && (fit.grok_build
+                || reg.entitlement.credential != Credential::None
+                || cloud_ids.iter().any(|id| {
+                    policy::is_new_provider(reg, id) || crate::chatgpt_plan::is_model(id)
+                }))
+            && cloud_can_answer(reg, profiles, fit.grok_build, &input.spend, now_ms);
         // Failover PR 5, the warm-local rule (corrected 2026-11-07): a model
         // already loaded on the device takes a less challenging turn by
         // default — no cloud spend, no cold start — unless the turn is
@@ -2417,6 +2425,7 @@ impl Router {
         };
         let coding_local = if !input.chat_online_first
             && coding_first
+            && !over_tier
             && ids.iter().any(|id| !local::is_local_model(reg, id))
         {
             if has_named_local_models {

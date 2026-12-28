@@ -130,10 +130,10 @@ pub fn start(home: PathBuf, config_dir: PathBuf) {
         .name("device-read".into())
         .spawn(move || {
             let profile = read_local(&home, &config_dir);
-            crate::route::hardware_profiler::start(&config_dir, &profile);
             let d = super::read_device(&home, &profile);
             apply_to_router(&d, true);
             store(d);
+            crate::route::hardware_profiler::start(&config_dir, &profile);
             loop {
                 std::thread::sleep(RELOOK);
                 relook(&profile);

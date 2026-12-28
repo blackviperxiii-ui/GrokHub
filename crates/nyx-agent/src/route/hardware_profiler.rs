@@ -19,6 +19,9 @@ const BENCH_FOR: Duration = Duration::from_secs(10);
 /// Idle time before the micro-benchmark starts on its own.
 const SETTLE: Duration = Duration::from_secs(20);
 const MAX_TRIES: u8 = 2;
+const YIELDED: &str = "a reply needs the model";
+/// Longest one measurement may take on a slow CPU.
+const MEASURE_SECS: u64 = 60;
 
 struct Live {
     path: PathBuf,
@@ -89,7 +92,8 @@ pub fn load_or_build(
     backends: &[Backend],
     engine: EngineSupport,
 ) -> HardwarePlan {
-    let cached = tier::load_cached(path, profile);
+    let pool = tier::detect(profile, backends).pool;
+    let cached = tier::load_cached(path, profile).filter(|c| c.pool == pool);
     let (bench, headroom) = match cached {
         Some(c) => (c.bench, Some(c.headroom_mb)),
         None => (None, None),
@@ -156,23 +160,37 @@ pub fn model() -> Option<&'static LocalModel> {
 
 /// Keeps the first micro-benchmark result for this hardware.
 pub(super) fn record(config_dir: &Path, bench: MicroBench) {
+    if model_by_id(&bench.model_id).is_none()
+        || !live().as_ref().is_some_and(|l| l.plan.bench.is_none())
+    {
+        return;
+    }
+    // The engine may have been installed since startup.
+    let found = local_sidecar::find_binary(config_dir).map(|b| {
+        (
+            backends_beside(&b),
+            support_from_help(&local_flags::help_text(&b)),
+        )
+    });
     let plan = {
         let mut guard = live();
-        let Some(l) = guard.as_mut() else { return };
-        if l.plan.bench.is_some() || model_by_id(&bench.model_id).is_none() {
+        let Some(l) = guard.as_mut().filter(|l| l.plan.bench.is_none()) else {
             return;
+        };
+        let mut engine = l.plan.engine;
+        if let Some((backends, support)) = found {
+            l.backends = backends;
+            engine = support;
         }
-        let engine = local_sidecar::find_binary(config_dir).map_or(l.plan.engine, |b| {
-            l.backends = backends_beside(&b);
-            support_from_help(&local_flags::help_text(&b))
-        });
+        let headroom = (tier::detect(&l.profile, &l.backends).pool == l.plan.pool)
+            .then_some(l.plan.headroom_mb);
         l.plan = tier::plan(
             &l.profile,
             &l.backends,
             local_models(),
             engine,
             Some(bench),
-            Some(l.plan.headroom_mb),
+            headroom,
         );
         let _ = tier::save_cached(&l.path, &l.plan);
         l.plan.clone()
@@ -190,7 +208,7 @@ pub(super) fn bench_of(model_id: &str, s: local_bench::FirstLoadSpeed) -> Option
 }
 
 fn quiet_enough(q: &Quiet) -> bool {
-    q.calm && !q.on_battery && !q.game && q.in_flight == 0
+    q.calm && !q.on_battery && !q.game && q.in_flight == 0 && q.model_idle_secs >= 15
 }
 
 /// Starts the micro-benchmark in the background when this hardware has
@@ -208,18 +226,24 @@ pub fn tick(config_dir: &Path, q: &Quiet) {
         }
         l.running = true;
         l.tries += 1;
+        // The next try waits about ten minutes.
         l.since = Instant::now() + Duration::from_secs(600);
     }
     let dir = config_dir.to_path_buf();
     let spawned = std::thread::Builder::new()
         .name("hardware-bench".into())
         .spawn(move || {
-            match run_bench(&dir) {
+            let result = run_bench(&dir);
+            let yielded = result.as_ref().is_err_and(|why| why == YIELDED);
+            match result {
                 Ok(bench) => record(&dir, bench),
                 Err(why) => local_health::log_to(&dir, "hardware_bench_skipped", Some(&why), None),
             }
             if let Some(l) = live().as_mut() {
                 l.running = false;
+                if yielded {
+                    l.tries -= 1;
+                }
             }
         });
     if spawned.is_err() {
@@ -246,9 +270,15 @@ pub fn fitted(mut args: autoconfig::LaunchArgs, supported: bool) -> autoconfig::
 
 fn run_bench(config_dir: &Path) -> Result<MicroBench, String> {
     let _gate = local_sidecar::speed_test_gate();
-    if !super::local::switched_on() || local_gov::gpu_contended() || local_sidecar::in_flight() > 0
+    if !super::local::switched_on() {
+        return Err("Local AI is off".into());
+    }
+    if local_gov::gpu_contended()
+        || local_sidecar::in_flight() > 0
+        || super::local_resident::held()
+        || local_sidecar::runtime(config_dir) == local_sidecar::Runtime::Loading
     {
-        return Err("the model is busy".into());
+        return Err(YIELDED.into());
     }
     let _quiet = super::local_history::Quiet::hold();
     if let (Some(end), Some(loaded)) = (local_sidecar::global_endpoint(), local_sidecar::loaded()) {
@@ -263,13 +293,13 @@ fn run_bench(config_dir: &Path) -> Result<MicroBench, String> {
                 || end.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
         };
         let speed = time_for(BENCH_FOR, &stop, &mut || {
-            local_bench::measure_briefly(&end.base_url, &end.token, end.routed, 20)
+            local_bench::measure_briefly(&end.base_url, &end.token, end.routed, MEASURE_SECS)
         })?;
         local_sidecar::confirm_loaded_backend(&end.token).ok_or("the loaded model changed")?;
         return bench_of(id, speed).ok_or_else(|| "no prompt speed was measured".into());
     }
     if local_sidecar::is_loaded_or_loading() {
-        return Err("a model is loading".into());
+        return Err(YIELDED.into());
     }
     let mut paths: SidecarPaths =
         local_sidecar::resolve_paths(config_dir).ok_or("no local model is set up")?;
@@ -285,7 +315,9 @@ fn run_bench(config_dir: &Path) -> Result<MicroBench, String> {
     let speed = time_for(
         BENCH_FOR,
         &local_sidecar::speed_test_wanted_back,
-        &mut || local_bench::measure_briefly(&side.base_url(), &side.token, side.routed(), 20),
+        &mut || {
+            local_bench::measure_briefly(&side.base_url(), &side.token, side.routed(), MEASURE_SECS)
+        },
     )?;
     side.verify_backend()
         .ok_or("the backend could not be verified")?;
@@ -303,7 +335,7 @@ pub fn time_for(
     let mut runs = Vec::new();
     loop {
         if stop() {
-            return Err("a reply needs the model".into());
+            return Err(YIELDED.into());
         }
         match measure() {
             Ok(s) => runs.push(s),

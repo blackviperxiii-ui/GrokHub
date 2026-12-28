@@ -887,7 +887,12 @@ pub(crate) fn spawn_first_load_bench(
             if let Ok(Some(speed)) =
                 run_first_load_once(&config_dir, &machine, &model_id, engine_build, || Ok(speed))
             {
-                if let Some(bench) = super::hardware_profiler::bench_of(&model_id, speed) {
+                let drafted = super::local_sidecar::loaded()
+                    .and_then(|l| l.launch)
+                    .is_some_and(|a| a.draft.is_some());
+                if let Some(bench) =
+                    super::hardware_profiler::bench_of(&model_id, speed).filter(|_| !drafted)
+                {
                     super::hardware_profiler::record(&config_dir, bench);
                 }
                 super::local_sidecar::log_first_load_bench(

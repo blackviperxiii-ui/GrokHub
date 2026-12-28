@@ -553,6 +553,28 @@ fn the_tier_escalation_bar_sends_harder_turns_to_a_frontier_model() {
     down.models.get_mut("grok-4.7").unwrap().state = ModelState::Quarantined;
     let fallback = Router::choose(&coding, &down, &profiles, &table, 10);
     assert_eq!(fallback.model, "local:small", "{:?}", fallback.rule_ids);
+    let mut no_keys = reg.clone();
+    no_keys.entitlement.credential = Credential::None;
+    let mut chat = ask("chat:default", online());
+    chat.d = 0.6;
+    chat.local_warm = true;
+    chat.light_chat = true;
+    chat.size = Some(super::sizing::SizeEstimate {
+        size: super::sizing::TaskSize::Tiny,
+        ..Default::default()
+    });
+    chat.escalation_bar = Some(75);
+    let kept = Router::choose(&chat, &reg, &profiles, &table, 10);
+    assert!(
+        kept.rule_ids.contains(&"size:warm_local".into()),
+        "{:?}",
+        kept.rule_ids
+    );
+    chat.escalation_bar = Some(55);
+    let up = Router::choose(&chat, &reg, &profiles, &table, 10);
+    assert_eq!(up.model, "grok-4.7", "{:?}", up.rule_ids);
+    let fallback = Router::choose(&chat, &no_keys, &profiles, &table, 10);
+    assert_eq!(fallback.model, "local:small", "{:?}", fallback.rule_ids);
 }
 
 #[test]
