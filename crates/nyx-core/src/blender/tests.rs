@@ -156,6 +156,8 @@ fn each_maker_s_card_gets_its_own_cycles_device() {
         integrated,
         unified,
         driver: String::new(),
+        device_id: None,
+        gfx: None,
     };
     let pick = CyclesDevice::for_gpus;
     assert_eq!(

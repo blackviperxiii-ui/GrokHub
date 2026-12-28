@@ -180,6 +180,8 @@ fn amd(name: &str, integrated: bool) -> Gpu {
         integrated,
         unified: false,
         driver: String::new(),
+        device_id: None,
+        gfx: None,
     }
 }
 
@@ -336,6 +338,8 @@ Available devices:
             integrated: true,
             unified: false,
             driver: String::new(),
+            device_id: None,
+            gfx: None,
         },
         Gpu {
             vendor: GpuVendor::Nvidia,
@@ -345,6 +349,8 @@ Available devices:
             integrated: false,
             unified: false,
             driver: "560.94".into(),
+            device_id: None,
+            gfx: None,
         },
     ];
     assert_eq!(
