@@ -459,6 +459,26 @@ fn a_game_on_one_card_shrinks_only_that_cards_share() {
 }
 
 #[test]
+fn an_exhausted_card_takes_no_layers_at_launch() {
+    let free = FreeNow {
+        vram_free_mb: Some(12_000),
+        ram_free_mb: None,
+    };
+    let p = with_free_cards(mixed_cards(), free, Some(&[0, 12_000]));
+    let a = autoconfig(
+        &p,
+        &dense_31b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(a.tensor_split, Some(vec![0, 12_000]));
+    let args = LaunchArgs { fit: false, ..a }.to_args().join(" ");
+    assert!(args.contains("--tensor-split 0,12000"), "{args}");
+}
+
+#[test]
 fn a_launch_plans_on_the_cards_its_engine_can_drive() {
     let dir = std::env::temp_dir().join(format!("gh-usable-gpus-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

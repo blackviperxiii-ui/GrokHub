@@ -363,9 +363,15 @@ impl LocalProfile {
         }
         let tensor_split = (gpus.len() > 1)
             .then(|| {
-                gpus.iter()
-                    .map(|g| g.free_vram_mb.filter(|&m| m > 0).unwrap_or(g.vram_mb))
-                    .collect::<Vec<_>>()
+                let free: Vec<u64> = gpus
+                    .iter()
+                    .map(|g| g.free_vram_mb.unwrap_or(g.vram_mb))
+                    .collect();
+                if free.iter().any(|&mb| mb > 0) {
+                    free
+                } else {
+                    gpus.iter().map(|g| g.vram_mb).collect()
+                }
             })
             .filter(|weights| weights.iter().sum::<u64>() > 0);
         DevicePlan { gpus, tensor_split }

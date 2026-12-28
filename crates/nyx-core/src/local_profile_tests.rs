@@ -695,6 +695,19 @@ fn vulkan_summary_names_devices_and_skips_software_renderers() {
 }
 
 #[test]
+fn an_exhausted_gpu_gets_no_share_of_the_split() {
+    let mut full = gpu(GpuVendor::Nvidia, "RTX 4090", 24_000);
+    full.free_vram_mb = Some(0);
+    let mut open = gpu(GpuVendor::Nvidia, "RTX 3060", 12_000);
+    open.free_vram_mb = Some(12_000);
+    let p = machine("linux", vec![full.clone(), open], 65_536, CpuSimd::Avx2);
+    assert_eq!(p.device_plan().tensor_split, Some(vec![0, 12_000]));
+    let unread = gpu(GpuVendor::Nvidia, "RTX 3060", 12_000);
+    let p = machine("linux", vec![full, unread], 65_536, CpuSimd::Avx2);
+    assert_eq!(p.device_plan().tensor_split, Some(vec![0, 12_000]));
+}
+
+#[test]
 fn vulkan_zero_vram_discrete_gpus_zero_tensor_split_and_unquoted_battery_headers() {
     let vulkan_only = machine(
         "linux",
