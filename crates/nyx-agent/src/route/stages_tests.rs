@@ -1,0 +1,506 @@
+//! The staged router on the live decide path: the loop lock, the hardware
+//! plan's gates, the pins, the way back to the device, and a turn that
+//! strikes out on the device and finishes on a frontier model.
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nyx_core::hardware_tier::{
+    EngineSupport, HardwarePlan, HardwareTier, KvQuant, MicroBench, Pool, CACHE_VERSION,
+};
+use serde_json::{json, Value};
+
+use super::chat_online_first_tests::{
+    non_holdout_session, setup_env, CodeSessionGuard, CountingLocalRt, HolderGuard,
+};
+use super::connectivity::ForceOffline;
+use super::contention::ForceContendedGuard;
+use super::escalate::{self, TurnScope};
+use super::hardware_profiler::PlanForTests;
+use super::live::{self, RouteCall};
+use super::local::{self, ForceOn, LocalRuntime};
+use super::local_sidecar::SidecarHolder;
+use super::{prefs, Route};
+use crate::client::{
+    ClientError, ContentPart, FunctionCall, InputItem, ModelClient, ResponsesRequest, StreamEvent,
+    TurnOutput, Usage,
+};
+use crate::gate::{ClosedPermits, Gate};
+use crate::run::{run_loop, HaltCheck, LoopIn, LoopOut, SteerQueue, StopReason};
+use crate::CancelToken;
+
+const NOW: u64 = 1_000_000;
+
+fn warm_device() -> ForceOn {
+    ForceOn::with(Some(Arc::new(CountingLocalRt {
+        calls: Arc::new(AtomicUsize::new(0)),
+    })))
+}
+
+fn plan(tier: HardwareTier) -> HardwarePlan {
+    HardwarePlan {
+        version: CACHE_VERSION,
+        fingerprint: "test".into(),
+        backend: "test".into(),
+        pool: Pool::Unified,
+        tier,
+        headroom_mb: 0,
+        model_min_b: 1,
+        model_max_b: 8,
+        model_id: None,
+        kv: KvQuant::Q8,
+        ctx_ceiling: tier.band().ctx_max,
+        escalation: tier.band().escalation,
+        fit: true,
+        engine: EngineSupport {
+            q8_kv: true,
+            fit: true,
+        },
+        bench: None,
+    }
+}
+
+/// The running engine's context window, until dropped.
+struct Window(u64);
+
+impl Window {
+    fn set(tokens: u64) -> Self {
+        let before = local::ctx_cap();
+        local::set_ctx_cap(tokens);
+        Self(before)
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        local::set_ctx_cap(self.0);
+    }
+}
+
+/// A code session on a computer with a warm local model and a hardware plan.
+struct Cabin {
+    dir: PathBuf,
+    session: String,
+    _guards: (
+        crate::perm::ConfigGuard,
+        HolderGuard,
+        CodeSessionGuard,
+        PlanForTests,
+    ),
+}
+
+impl Cabin {
+    fn new(name: &str, cloud: bool, plan: HardwarePlan) -> Self {
+        let dir = setup_env(name, cloud, false, false, None);
+        let session = non_holdout_session(name);
+        let guards = (
+            crate::perm::ConfigGuard::set(&dir),
+            HolderGuard::set(Some(SidecarHolder::Code)),
+            CodeSessionGuard::set(&session),
+            PlanForTests::set(plan),
+        );
+        Self {
+            dir,
+            session,
+            _guards: guards,
+        }
+    }
+
+    fn call(&self, turn: u64) -> RouteCall<'_> {
+        RouteCall {
+            turn_id: Some(turn),
+            ..code_call(&self.session)
+        }
+    }
+
+    fn route(&self, call: &RouteCall<'_>) -> Route {
+        live::decide(&self.dir, call, NOW).route
+    }
+}
+
+impl Drop for Cabin {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[track_caller]
+fn on_device(route: &Route, rule: &str) {
+    assert!(!route.no_route, "{:?}", route.rule_ids);
+    assert_eq!(route.model, "local:small", "{:?}", route.rule_ids);
+    assert!(
+        route.rule_ids.iter().any(|r| r == rule),
+        "{:?}",
+        route.rule_ids
+    );
+}
+
+#[track_caller]
+fn on_frontier(route: &Route, rule: &str) {
+    assert!(!route.no_route, "{:?}", route.rule_ids);
+    assert!(!local::is_local(&route.model), "{:?}", route.rule_ids);
+    assert!(
+        route.rule_ids.iter().any(|r| r == rule),
+        "{:?}",
+        route.rule_ids
+    );
+}
+
+fn code_call(session: &str) -> RouteCall<'_> {
+    RouteCall {
+        provider: "xai",
+        class: "code:edit-small",
+        model: "grok-4.3",
+        episode: session,
+        session,
+        turn_id: Some(1),
+        text: "rename helper to parse_line",
+        ctx_tokens: 600,
+        providers: true,
+        needs_tools: true,
+        ..RouteCall::default()
+    }
+}
+
+#[test]
+fn a_tool_loop_stays_on_the_device_model_that_started_it() {
+    let dir = setup_env("stages-loop-lock", true, true, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _holder = HolderGuard::set(Some(SidecarHolder::Code));
+    let _code = CodeSessionGuard::set("stages-loop-lock");
+    let _on = warm_device();
+    let first = live::decide(&dir, &code_call("stages-loop-lock"), NOW).route;
+    assert_eq!(first.model, "local:small", "{:?}", first.rule_ids);
+    for step in 1..4 {
+        let next = live::decide(&dir, &code_call("stages-loop-lock"), NOW + step).route;
+        assert_eq!(next.model, "local:small", "{step}: {:?}", next.rule_ids);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_plan_keeps_a_small_turn_here_and_sends_one_too_big_for_it_away() {
+    let cabin = Cabin::new("stages-plan", true, plan(HardwareTier::Tier0));
+    let _on = warm_device();
+    on_device(&cabin.route(&cabin.call(1)), "stage3:fits");
+    let _window = Window::set(65_536);
+    // 85% of Tier 0's 8,192 tokens is 6,963.
+    let big = RouteCall {
+        ctx_tokens: 7_000,
+        ..cabin.call(2)
+    };
+    on_frontier(&cabin.route(&big), "stage2:context");
+    let guided = RouteCall {
+        guidance_tokens: 6_000,
+        ..RouteCall {
+            turn_id: Some(3),
+            ..big
+        }
+    };
+    on_device(&cabin.route(&guided), "stage3:fits");
+    let picture = RouteCall {
+        needs_image: true,
+        images: 1,
+        ..cabin.call(4)
+    };
+    on_frontier(&cabin.route(&picture), "stage2:images");
+}
+
+#[test]
+fn a_slow_measured_prompt_read_sends_the_turn_away() {
+    let slow = HardwarePlan {
+        bench: Some(MicroBench {
+            model_id: "test".into(),
+            prefill_tok_s: 50.0,
+            decode_tok_s: 5.0,
+        }),
+        ..plan(HardwareTier::Tier0)
+    };
+    let cabin = Cabin::new("stages-prefill", true, slow);
+    let _on = warm_device();
+    on_frontier(&cabin.route(&cabin.call(1)), "stage2:prefill");
+}
+
+#[test]
+fn a_loop_that_outgrows_the_device_still_ends_on_it_and_the_next_turn_leaves() {
+    let cabin = Cabin::new("stages-grow", true, plan(HardwareTier::Tier0));
+    let _on = warm_device();
+    on_device(&cabin.route(&cabin.call(1)), "stage3:fits");
+    let grown = |turn| RouteCall {
+        ctx_tokens: 7_500,
+        ..cabin.call(turn)
+    };
+    on_device(&cabin.route(&grown(1)), "stage3:loop_lock");
+    on_frontier(&cabin.route(&grown(2)), "stage2:context");
+}
+
+#[test]
+fn a_busy_machine_moves_a_running_loop_and_the_next_calm_turn_comes_back() {
+    let cabin = Cabin::new("stages-busy", true, plan(HardwareTier::Tier2));
+    let _on = warm_device();
+    on_device(&cabin.route(&cabin.call(1)), "stage3:fits");
+    let cloud = {
+        let _busy = ForceContendedGuard::set(true);
+        let moved = cabin.route(&cabin.call(1));
+        on_frontier(&moved, "stage1:contended");
+        moved.model
+    };
+    // The turn finishes where it moved to; the next one is judged fresh.
+    let same_turn = cabin.route(&cabin.call(1));
+    on_frontier(&same_turn, "stage3:loop_lock");
+    assert_eq!(same_turn.model, cloud);
+    on_device(&cabin.route(&cabin.call(2)), "stage3:fits");
+}
+
+#[test]
+fn a_long_chat_leaves_its_kept_cloud_model_once_it_fits_the_device() {
+    let cabin = Cabin::new("stages-back", true, plan(HardwareTier::Tier3));
+    let _on = warm_device();
+    let _window = Window::set(32_768);
+    let long = |turn| RouteCall {
+        ctx_tokens: 20_000,
+        ..cabin.call(turn)
+    };
+    {
+        let _busy = ForceContendedGuard::set(true);
+        on_frontier(&cabin.route(&long(1)), "stage1:contended");
+    }
+    on_device(&cabin.route(&long(2)), "stage3:fits");
+}
+
+#[test]
+fn prefer_cloud_holds_until_it_is_turned_off() {
+    let cabin = Cabin::new("stages-prefer", true, plan(HardwareTier::Tier2));
+    let _on = warm_device();
+    prefs::set_prefer_cloud(&cabin.dir, true).unwrap();
+    on_frontier(&cabin.route(&cabin.call(1)), "stage0:prefer_cloud");
+    prefs::set_prefer_cloud(&cabin.dir, false).unwrap();
+    on_device(&cabin.route(&cabin.call(2)), "stage3:fits");
+}
+
+#[test]
+fn retry_on_frontier_covers_one_turn() {
+    let cabin = Cabin::new("stages-retry", true, plan(HardwareTier::Tier2));
+    let _on = warm_device();
+    escalate::retry_on_frontier(&cabin.session);
+    {
+        let _turn = TurnScope::begin(&cabin.session);
+        on_frontier(&cabin.route(&cabin.call(1)), "stage0:retry_frontier");
+    }
+    let _turn = TurnScope::begin(&cabin.session);
+    on_device(&cabin.route(&cabin.call(2)), "stage3:fits");
+}
+
+#[test]
+fn offline_beats_every_cloud_pin() {
+    let cabin = Cabin::new("stages-offline", true, plan(HardwareTier::Tier0));
+    let _on = warm_device();
+    let _offline = ForceOffline::on();
+    prefs::set_prefer_cloud(&cabin.dir, true).unwrap();
+    escalate::retry_on_frontier(&cabin.session);
+    let _turn = TurnScope::begin(&cabin.session);
+    on_device(&cabin.route(&cabin.call(1)), "stage0:local_only");
+    assert!(!live::frontier_ready(&cabin.dir, &cabin.session));
+}
+
+#[test]
+fn with_no_cloud_model_every_gate_still_answers_on_the_device() {
+    let cabin = Cabin::new("stages-no-cloud", false, plan(HardwareTier::Tier0));
+    let _on = warm_device();
+    prefs::set_prefer_cloud(&cabin.dir, true).unwrap();
+    on_device(&cabin.route(&cabin.call(1)), "stage0:prefer_cloud");
+    on_device(&cabin.route(&cabin.call(1)), "stage0:prefer_cloud");
+    prefs::set_prefer_cloud(&cabin.dir, false).unwrap();
+    let hard = RouteCall {
+        ctx_tokens: 50_000,
+        text: "debug the deadlock in the scheduler and refactor the lock order across every crate",
+        class: "code:multi-file",
+        ..cabin.call(2)
+    };
+    let route = cabin.route(&hard);
+    assert!(!route.no_route, "{:?}", route.rule_ids);
+    assert_eq!(route.model, "local:small", "{:?}", route.rule_ids);
+}
+
+/// The whole decision, folder reads included, at p95.
+#[test]
+fn a_staged_decision_takes_under_five_milliseconds() {
+    let cabin = Cabin::new("stages-latency", true, plan(HardwareTier::Tier2));
+    let _on = warm_device();
+    for turn in 0..20 {
+        cabin.route(&cabin.call(turn));
+    }
+    let mut took: Vec<Duration> = (0..200)
+        .map(|turn| {
+            let began = Instant::now();
+            let route = cabin.route(&cabin.call(100 + turn));
+            let took = began.elapsed();
+            on_device(&route, "stage3:fits");
+            took
+        })
+        .collect();
+    took.sort();
+    println!(
+        "p50 {:?}, p95 {:?}, max {:?}",
+        took[100], took[190], took[199]
+    );
+    assert!(took[190] < Duration::from_millis(5), "p95 {:?}", took[190]);
+}
+
+/// A device model that sends the same call every step.
+struct StuckRt {
+    call: (&'static str, &'static str),
+    steps: Arc<AtomicUsize>,
+}
+
+impl LocalRuntime for StuckRt {
+    fn classify(&self, _t: &str, l: &[&str]) -> Result<Value, String> {
+        Ok(json!({ "label": l[0], "score": 0.9 }))
+    }
+    fn summarize(&self, _t: &str, _m: u32) -> Result<Value, String> {
+        Ok(json!({ "summary": "x" }))
+    }
+    fn difficulty(&self, _t: &str) -> Result<Value, String> {
+        Ok(json!({ "d": 0.2 }))
+    }
+    fn chat_tools(
+        &self,
+        _req: &ResponsesRequest,
+        _cancel: &CancelToken,
+    ) -> Result<TurnOutput, String> {
+        let n = self.steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(TurnOutput {
+            calls: vec![FunctionCall {
+                call_id: format!("local-{n}"),
+                name: self.call.0.into(),
+                arguments: self.call.1.into(),
+            }],
+            ..TurnOutput::default()
+        })
+    }
+}
+
+/// The frontier side: answers at once, and keeps what it was sent.
+#[derive(Default)]
+struct Frontier {
+    seen: Mutex<Vec<Vec<InputItem>>>,
+}
+
+impl ModelClient for Frontier {
+    fn stream(
+        &self,
+        req: &ResponsesRequest,
+        _cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<TurnOutput, ClientError> {
+        self.seen.lock().unwrap().push(req.input.clone());
+        sink(StreamEvent::TextDelta("fixed".into()));
+        Ok(TurnOutput {
+            text: "fixed".into(),
+            ..TurnOutput::default()
+        })
+    }
+}
+
+struct NeverHalt;
+impl HaltCheck for NeverHalt {
+    fn halted(&self) -> bool {
+        false
+    }
+}
+
+fn run_turn(cabin: &Cabin, client: &Frontier, history: &mut Vec<InputItem>) -> LoopOut {
+    let cancel = CancelToken::new();
+    let steer = SteerQueue::new();
+    let input = LoopIn {
+        client,
+        workspace: &cabin.dir,
+        model: "grok-4.3",
+        effort: None,
+        system: "sys",
+        conversation_id: &cabin.session,
+        max_turns: 8,
+        usage_base: Usage::default(),
+        cancel: &cancel,
+        steer: &steer,
+        halt: &NeverHalt,
+        gate: Gate::phase_readonly(),
+        desktop: None,
+        permits: &ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    run_loop(
+        &input,
+        history,
+        "rename helper to parse_line",
+        None,
+        &mut |_| {},
+    )
+}
+
+fn escalation_notes(items: &[InputItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::Message { content, .. } => content.iter().find_map(|part| match part {
+                ContentPart::InputText(t) if t.contains("[Escalation Context]") => Some(t.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn two_bad_calls_on_the_device_finish_the_turn_on_a_frontier_model() {
+    let cabin = Cabin::new("stages-strikes", true, plan(HardwareTier::Tier2));
+    let steps = Arc::new(AtomicUsize::new(0));
+    let _on = ForceOn::with(Some(Arc::new(StuckRt {
+        call: ("read_file", r#"{"limit":1}"#),
+        steps: Arc::clone(&steps),
+    })));
+    let cloud = Frontier::default();
+    let mut history = Vec::new();
+    let out = run_turn(&cabin, &cloud, &mut history);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(steps.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let seen = cloud.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let notes = escalation_notes(&seen[0]);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    for part in [
+        "tool calls that don't fit their tool, twice in a row",
+        "The ask: rename helper to parse_line",
+        "missing target_file",
+    ] {
+        assert!(notes[0].contains(part), "{part}: {}", notes[0]);
+    }
+    // Only that turn: the next one starts on the device again.
+    assert_eq!(escalate::frontier_turn(&cabin.session), None);
+}
+
+#[test]
+fn two_bad_calls_with_no_cloud_model_end_the_turn_as_before() {
+    let cabin = Cabin::new("stages-strikes-alone", false, plan(HardwareTier::Tier2));
+    let steps = Arc::new(AtomicUsize::new(0));
+    let _on = ForceOn::with(Some(Arc::new(StuckRt {
+        call: ("read_file", r#"{"limit":1}"#),
+        steps: Arc::clone(&steps),
+    })));
+    let cloud = Frontier::default();
+    let mut history = Vec::new();
+    let out = run_turn(&cabin, &cloud, &mut history);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(steps.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(cloud.seen.lock().unwrap().len(), 0);
+    assert_eq!(escalation_notes(&history), Vec::<String>::new());
+}

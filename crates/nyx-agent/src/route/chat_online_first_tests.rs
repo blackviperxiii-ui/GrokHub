@@ -35,13 +35,13 @@ const LITERAL_CODE_HOLDS_MSG: &str =
 
 static HOLDER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-struct HolderGuard {
+pub(super) struct HolderGuard {
     prev: Option<SidecarHolder>,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 impl HolderGuard {
-    fn set(holder: Option<SidecarHolder>) -> Self {
+    pub(super) fn set(holder: Option<SidecarHolder>) -> Self {
         let lock = HOLDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = local_sidecar::holder();
         match holder {
@@ -61,12 +61,12 @@ impl Drop for HolderGuard {
     }
 }
 
-struct CodeSessionGuard {
+pub(super) struct CodeSessionGuard {
     session: String,
 }
 
 impl CodeSessionGuard {
-    fn set(session: &str) -> Self {
+    pub(super) fn set(session: &str) -> Self {
         let g: code_guard::Guard = Arc::new(|_, _, _| Some(GateDecision::Run));
         code_guard::set(session, Some(g));
         Self {
@@ -81,8 +81,8 @@ impl Drop for CodeSessionGuard {
     }
 }
 
-struct CountingLocalRt {
-    calls: Arc<AtomicUsize>,
+pub(super) struct CountingLocalRt {
+    pub(super) calls: Arc<AtomicUsize>,
 }
 
 impl LocalRuntime for CountingLocalRt {
@@ -179,7 +179,7 @@ fn probe() -> ProbeResult {
     }
 }
 
-fn setup_env(
+pub(super) fn setup_env(
     label: &str,
     with_xai: bool,
     with_or_free: bool,
@@ -234,7 +234,7 @@ fn setup_env(
     dir
 }
 
-fn non_holdout_session(prefix: &str) -> String {
+pub(super) fn non_holdout_session(prefix: &str) -> String {
     let mut s = prefix.to_string();
     while super::guard::in_holdout(&s) {
         s.push('x');

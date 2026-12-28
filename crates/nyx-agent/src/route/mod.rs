@@ -111,6 +111,7 @@ pub mod sizing;
 pub mod skill_metrics;
 pub mod sources;
 pub mod spend;
+pub mod stages;
 pub mod switch_cost;
 pub mod table;
 pub mod task_steer;
@@ -802,6 +803,9 @@ pub struct RouteInput<'a> {
     /// The hardware tier's local-to-frontier bar (0–100): a user turn whose
     /// difficulty reaches it skips the warm local default.
     pub escalation_bar: Option<u8>,
+    /// Where Auto-Route's stages sent this call ([`stages::decide`]). When
+    /// set it decides local or cloud in place of `escalation_bar`.
+    pub stage: Option<stages::Verdict>,
 }
 
 /// The lowest rung an xAI reasoning model takes without a listing that says otherwise.
@@ -950,6 +954,24 @@ fn cloud_can_answer(
             && (policy::approved(reg, id, grok_build, spend)
                 || policy::route_class(reg, id, grok_build, spend) == CostClass::Premium)
     })
+}
+
+/// One of `cloud_ids` is signed in (or has its own key or plan) and up.
+fn cloud_reachable(
+    reg: &Registry,
+    profiles: &BTreeMap<String, ModelProfile>,
+    grok_build: bool,
+    spend: &spend::Spend,
+    cloud_ids: &[&str],
+    now_ms: u64,
+) -> bool {
+    !cloud_ids.is_empty()
+        && (grok_build
+            || reg.entitlement.credential != Credential::None
+            || cloud_ids
+                .iter()
+                .any(|id| policy::is_new_provider(reg, id) || crate::chatgpt_plan::is_model(id)))
+        && cloud_can_answer(reg, profiles, grok_build, spend, now_ms)
 }
 
 /// The 200k gate. From xAI's long-context step every token of a request costs
@@ -1957,8 +1979,20 @@ impl Router {
         // Auto's quality pool drops non-reasoning ones in [`Self::pick_model`].
         // A chat the device answers is trimmed to its window on the way, so
         // the local tier's context length is no bar for it.
+        // The stages judged this turn. They measured its context against the
+        // device's own window, and the send path trims to that window, so its
+        // length is no bar here. A desktop step can't be trimmed (its tools
+        // would go), so it keeps the cap.
+        let judged = input
+            .stage
+            .is_some_and(|v| v.reason != stages::Reason::LocalOnly);
+        let device_tokens = if judged && !input.class.trim().starts_with("desktop:") {
+            0
+        } else {
+            input.ctx_tokens
+        };
         let fit_for = |id: &str| {
-            if local::is_local(id) && local::fits_by_trimming(input.class) {
+            if local::is_local(id) && (local::fits_by_trimming(input.class) || device_tokens == 0) {
                 policy::Fit {
                     ctx_tokens: 0,
                     ..fit
@@ -1967,10 +2001,6 @@ impl Router {
                 fit
             }
         };
-        let throttled = matches!(
-            input.local.capacity.level,
-            nyx_core::local_governor::Level::Throttle
-        );
         // Online the device takes only background work, except a light
         // typed chat while its model is already loaded (the warm-local
         // default below): the gate then admits it as it would offline.
@@ -1982,13 +2012,25 @@ impl Router {
                 .as_ref()
                 .is_none_or(|p| p.moved != ladder::Move::Up);
         let online_ask = input.ask_kind.is_some_and(ask::AskKind::online_only);
+        // The stages found the device free, warm and up to this turn.
+        let stage_fits = input
+            .stage
+            .is_some_and(|v| v.reason == stages::Reason::Fits);
+        let warm_size = stage_fits
+            || sizing::warm_local_default(
+                input.size.map(|s| s.size),
+                matches!(
+                    input.local.capacity.level,
+                    nyx_core::local_governor::Level::Throttle
+                ),
+            );
         let warm_chat = input.local_warm
-            && input.light_chat
+            && (input.light_chat || stage_fits)
             && (!input.needs_image || input.local.sees_pictures)
             && input.episode_model.is_none()
             && calm
             && local::fits_by_trimming(input.class)
-            && sizing::warm_local_default(input.size.map(|s| s.size), throttled);
+            && warm_size;
         let coding_first = !input.chat_online_first
             && !online_ask
             && input.local_coding_first
@@ -2007,19 +2049,19 @@ impl Router {
             .filter(|id| !input.user_bench.matches_model(id))
             .filter(|id| {
                 if local::is_local(id) {
-                    local::admits(&input.local, id, input.class, input.ctx_tokens)
+                    local::admits(&input.local, id, input.class, device_tokens)
                         || ((warm_chat || input.adult)
-                            && local::admits(&warm_gate, id, input.class, input.ctx_tokens))
-                        || (coding_first && local::admits_coding(&warm_gate, id, input.ctx_tokens))
+                            && local::admits(&warm_gate, id, input.class, device_tokens))
+                        || (coding_first && local::admits_coding(&warm_gate, id, device_tokens))
                 } else if local::is_local_model(reg, id) {
-                    local::eligible(&input.local, input.class, input.ctx_tokens)
+                    local::eligible(&input.local, input.class, device_tokens)
                         || ((warm_chat || input.adult)
-                            && local::eligible(&warm_gate, input.class, input.ctx_tokens))
+                            && local::eligible(&warm_gate, input.class, device_tokens))
                         || (coding_first
                             && local::is_coding_local_id(id)
                             && warm_gate.enabled
                             && !warm_gate.hard_tool
-                            && input.ctx_tokens <= local::ctx_cap())
+                            && device_tokens <= local::ctx_cap())
                 } else {
                     true
                 }
@@ -2232,22 +2274,31 @@ impl Router {
                     && policy::is_new_provider(reg, &pick.model))
         };
         let too_hard = local::too_hard_for_local(input.class, input.ctx_tokens, input.d);
-        let elig = local::eligible(&input.local, input.class, input.ctx_tokens);
+        let elig = local::eligible(&input.local, input.class, device_tokens);
         // With no cloud model left, the device takes what it would take offline,
         // never hard or long work.
         let as_offline = local::LocalGate {
             offline: true,
             ..input.local.clone()
         };
-        let any_elig = elig || local::eligible(&as_offline, input.class, input.ctx_tokens);
-        let last_resort = !too_hard && any_elig;
+        // A turn the stages judged stays on the device, however hard, when no
+        // cloud model answers: a weaker reply beats none. Coding turns too.
+        let coding_elig = judged
+            && surface == local_ladder::LocalSurface::Code
+            && as_offline.enabled
+            && !as_offline.hard_tool
+            && !is_background
+            && !connectivity::is_cloud_only(input.class);
+        let any_elig =
+            elig || coding_elig || local::eligible(&as_offline, input.class, device_tokens);
+        let last_resort = (!too_hard || judged) && any_elig;
         // No sign-in or key at all: the device is the only model there is, so it
         // takes hard work too while the step fits its context (the gate still
         // keeps prepare:hard, cloud-only and hard-tool steps off it).
         let no_keys_ok = any_elig;
         let local_id = reg.models.keys().map(String::as_str).find(|id| {
             !input.user_bench.matches_model(id)
-                && local::admits(&as_offline, id, input.class, input.ctx_tokens)
+                && local::admits(&as_offline, id, input.class, device_tokens)
                 && policy::fits(reg, profiles, id, fit_for(id), &input.spend, now_ms)
         });
         let code_local_gate = local::LocalGate {
@@ -2263,7 +2314,8 @@ impl Router {
         let code_local_id = reg.models.keys().map(String::as_str).find(|id| {
             !input.user_bench.matches_model(id)
                 && local::is_code_local_candidate(id)
-                && local::admits(&code_local_gate, id, input.class, input.ctx_tokens)
+                && (local::admits(&code_local_gate, id, input.class, input.ctx_tokens)
+                    || (coding_elig && local::admits_coding(&code_local_gate, id, device_tokens)))
                 && policy::fits(reg, profiles, id, code_local_fit, &input.spend, now_ms)
         });
         let heavy_local_candidates: Vec<&str> = if input.code_local_only && input.heavy_skill {
@@ -2370,16 +2422,26 @@ impl Router {
         // only while a signed-in cloud model can take it.
         let over_tier = !is_background
             && !local_only_mode
-            && !cloud_ids.is_empty()
-            && input
-                .escalation_bar
-                .is_some_and(|bar| nyx_core::hardware_tier::escalates(bar, input.d))
-            && (fit.grok_build
-                || reg.entitlement.credential != Credential::None
-                || cloud_ids.iter().any(|id| {
-                    policy::is_new_provider(reg, id) || crate::chatgpt_plan::is_model(id)
-                }))
-            && cloud_can_answer(reg, profiles, fit.grok_build, &input.spend, now_ms);
+            && match input.stage {
+                Some(v) => v.side == stages::Side::Frontier,
+                None => input
+                    .escalation_bar
+                    .is_some_and(|bar| nyx_core::hardware_tier::escalates(bar, input.d)),
+            }
+            && cloud_reachable(
+                reg,
+                profiles,
+                fit.grok_build,
+                &input.spend,
+                &cloud_ids,
+                now_ms,
+            );
+        // A tool loop keeps the device model that started it.
+        let loop_local = input.episode_model.filter(|m| {
+            input.stage.is_some_and(|v| {
+                v.side == stages::Side::Local && v.reason == stages::Reason::LoopLock
+            }) && !input.user_bench.matches_model(m)
+        });
         // Failover PR 5, the warm-local rule (corrected 2026-11-07): a model
         // already loaded on the device takes a less challenging turn by
         // default — no cloud spend, no cold start — unless the turn is
@@ -2391,14 +2453,14 @@ impl Router {
         // A cloud candidate must exist for the default to be a choice at
         // all: with no cloud route the device is a fallback, and the
         // fallback paths below own the pick (and its cabin note).
-        let warm_local = if (!input.chat_online_first || input.light_chat)
+        let warm_local = if (!input.chat_online_first || input.light_chat || stage_fits)
             && !online_ask
             && !over_tier
             && input.local_warm
             && input.episode_model.is_none()
             && calm
             && ids.iter().any(|id| !local::is_local_model(reg, id))
-            && sizing::warm_local_default(input.size.map(|s| s.size), throttled)
+            && warm_size
         {
             if input.chat_online_first && has_named_local_models {
                 // Light chat on the chat surface uses the model already
@@ -2819,6 +2881,12 @@ impl Router {
                     }
                 },
             }
+        } else if let Some(id) = loop_local {
+            ModelPick {
+                model: id.to_string(),
+                no_route: false,
+                replaced: None,
+            }
         } else if input.fleet_gpu_available && !input.adult && !online_ask {
             rules.push("local:fleet_gpu".into());
             ModelPick {
@@ -2889,6 +2957,7 @@ impl Router {
                 && local::is_local_model(reg, &pick.model)
                 && too_hard
                 && !cloud_benched
+                && !(judged && cloud_down)
             {
                 rules.push("local:escalate_hard".into());
                 let from = pick.model.clone();
@@ -2966,6 +3035,9 @@ impl Router {
         } else {
             chosen
         };
+        if let Some(v) = input.stage {
+            rules.push(v.rule().into());
+        }
         if !chosen.no_route {
             let on_device =
                 local::is_local(&chosen.model) || local::is_local_model(reg, &chosen.model);
@@ -4602,3 +4674,5 @@ mod local_bootstrap_tests;
 
 #[cfg(test)]
 mod chat_online_first_tests;
+#[cfg(test)]
+mod stages_tests;

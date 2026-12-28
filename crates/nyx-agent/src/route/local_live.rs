@@ -275,6 +275,8 @@ pub fn routing_reason(rules: &[String], handoff_rule: Option<&str>) -> &'static 
     let has = |id: &str| rules.iter().any(|r| r == id);
     if has("size:warm_local") {
         "already warm on this computer"
+    } else if has("stage3:loop_lock") {
+        "finishing the task on the model that started it"
     } else if has("local:cloud_benched") {
         "cloud models are benched"
     } else if has("privacy:local_only") {
