@@ -3389,6 +3389,7 @@ export interface LocalManual {
   ngl: number | null;
   ctx: number | null;
   threads: number | null;
+  nCpuMoe?: number | null;
   /** "auto", "q8" or "q4". */
   kv: string;
   idleMinutes: number;
@@ -3540,6 +3541,10 @@ export interface LocalAiView {
   loadingStep?: LocalModelLoadEvent | null;
   /** Quiet badge when this weak client borrows a paired host's GPU. */
   hostGpu?: HostGpuBadge | null;
+  /** Actionable recovery buttons for the last load/crash error. */
+  crashAdvice?: import("./features/local-crash/types").CrashAdvice | null;
+  /** Structured Local Doctor report. */
+  doctor?: import("./features/local-crash/types").DoctorSummary | null;
 }
 
 /** Quiet badge when a paired weak client borrows a T2+ Fleet host's GPU. */
@@ -3588,7 +3593,7 @@ export type LocalDrafterEvent = {
 };
 
 export type LocalModelLoadEvent = {
-  phase: "unloading" | "loading" | "idle";
+  phase: "unloading" | "loading" | "compiling_kernels" | "idle";
   model: string;
   label: string;
 };
