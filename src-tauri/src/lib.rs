@@ -6110,6 +6110,7 @@ pub fn run() {
             home::get_home_slot,
             home_center::get_home_center,
             home_center::get_home_center_snapshot,
+            home_center::dismiss_home_open_loop,
             get_pc_snapshot,
             startup_timing::ui_ready,
             get_mission,
