@@ -720,7 +720,8 @@ pub const LIVE_OFF: &str = "too few of the draft model's guesses were kept in yo
 pub const REGRESSION_OFF: &str = "replies were slower with it than without it on this computer";
 
 /// Why a model whose chats use tools or JSON replies runs alone.
-pub const TOOLS_OFF: &str = "this model answers tool calls or JSON requests, which run without a draft model";
+pub const TOOLS_OFF: &str =
+    "this model answers tool calls or JSON requests, which run without a draft model";
 
 /// Why drafting stopped after the drafter kept the model from starting.
 pub const START_OFF: &str = "the draft model kept this model from starting, so it runs alone";
