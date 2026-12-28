@@ -2843,7 +2843,7 @@ fn only_the_expected_loaded_backend_and_exact_arm_supply_timing() {
     assert_eq!(
         observed_tune_tag(&launch, Backend::Cpu, false).unwrap().key,
         format!(
-            "workload-launch-v4|model.gguf:{}|cpu|CPU|{}|Normal",
+            "workload-launch-v4|model.gguf:{}|cpu|CPU|{}|b512|Normal",
             gguf::model_bytes(&model),
             p.gpus[0].driver
         )
