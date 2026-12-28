@@ -147,6 +147,71 @@ pub fn free_vram_now() -> Option<u64> {
     nvidia_free_vram_now().or_else(drm_free_vram_now)
 }
 
+/// Free VRAM (MB) of the card with the most memory, the one a background
+/// picture is sized for. Memory on separate cards is never added together.
+pub fn single_card_free_vram_now() -> Option<u64> {
+    let nvidia = run(
+        "nvidia-smi",
+        &[
+            "--query-gpu=memory.total,memory.free",
+            "--format=csv,noheader,nounits",
+        ],
+    )
+    .and_then(|text| nvidia_single_card_free(&text));
+    nvidia.or_else(drm_single_card_free)
+}
+
+fn nvidia_single_card_free(text: &str) -> Option<u64> {
+    let mut cards = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let (total, free) = line.split_once(',')?;
+        cards.push((
+            total.trim().parse::<u64>().ok()?,
+            free.trim().parse::<u64>().ok()?,
+        ));
+    }
+    largest_card_free(&cards)
+}
+
+/// `(total, free)` pairs; equal-sized cards give the smaller free amount.
+fn largest_card_free(cards: &[(u64, u64)]) -> Option<u64> {
+    let largest = cards.iter().map(|c| c.0).max()?;
+    cards
+        .iter()
+        .filter(|c| c.0 == largest)
+        .map(|c| c.1.min(c.0))
+        .min()
+}
+
+#[cfg(target_os = "linux")]
+fn drm_single_card_free() -> Option<u64> {
+    let cards: Vec<(u64, u64)> = std::fs::read_dir("/sys/class/drm")
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("card") && !n.contains('-')
+        })
+        .filter_map(|e| {
+            let dev = e.path().join("device");
+            let total = read_u64(dev.join("mem_info_vram_total"))?;
+            let used = read_u64(dev.join("mem_info_vram_used"))?;
+            (total >= DISCRETE_VRAM_BYTES).then(|| {
+                (
+                    total / (1_024 * 1_024),
+                    total.saturating_sub(used) / (1_024 * 1_024),
+                )
+            })
+        })
+        .collect();
+    largest_card_free(&cards)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drm_single_card_free() -> Option<u64> {
+    None
+}
+
 /// Discrete cards carry at least this much VRAM; an APU's carve-out is less.
 const DISCRETE_VRAM_BYTES: u64 = 2 * 1_024 * 1_024 * 1_024;
 
@@ -925,6 +990,21 @@ pub fn startup_apps(home: &Path) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_card_free_vram_does_not_add_cards_together() {
+        assert_eq!(
+            nvidia_single_card_free("8192, 8000\n16384, 1024\n"),
+            Some(1024)
+        );
+        assert_eq!(nvidia_single_card_free("12288, 11000\n"), Some(11000));
+        assert_eq!(
+            nvidia_single_card_free("16384, 12000\n16384, 2000\n"),
+            Some(2000)
+        );
+        assert_eq!(nvidia_single_card_free("16384, N/A\n"), None);
+        assert_eq!(nvidia_single_card_free(""), None);
+    }
 
     #[test]
     fn drm_free_vram_skips_small_carve_outs() {

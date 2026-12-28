@@ -334,6 +334,8 @@ pub fn soft_delete_tab(config_dir: &Path, id: &str, now_ms: u64) -> Result<ChatT
     drop(_lock);
     #[cfg(desktop)]
     crate::proactive::conversations::chats_deleted(config_dir, &[id.to_string()]);
+    #[cfg(desktop)]
+    crate::creative_moments::chats_deleted(config_dir, &[id.to_string()]);
     let row = history::list(config_dir)
         .into_iter()
         .find(|r| r.id == id)
