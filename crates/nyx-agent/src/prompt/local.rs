@@ -291,6 +291,7 @@ fn template_message(message: &Value) -> Result<Value, String> {
         "role": role,
         "name": message["name"].as_str().unwrap_or("tool"),
         "content": content_text(&message["content"]),
+        "thinking": message["reasoning_content"].as_str().unwrap_or(""),
         "calls": calls,
     }))
 }

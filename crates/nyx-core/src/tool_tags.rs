@@ -87,7 +87,7 @@ impl ToolTagFilter {
             State::Inside(name) => {
                 let body = std::mem::take(&mut self.body);
                 if name == "tool_call" {
-                    let inner = calls_in(&body);
+                    let inner = body_calls(&body);
                     if !inner.is_empty() {
                         self.calls.extend(inner);
                     } else if body.trim_start().starts_with(['{', '[']) {
@@ -234,7 +234,7 @@ impl ToolTagFilter {
 
     fn close_tag(&mut self, name: String, body: &str, out: &mut String) {
         if name == "tool_call" {
-            let inner = calls_in(body);
+            let inner = body_calls(body);
             if !inner.is_empty() {
                 self.calls.extend(inner);
                 return;
@@ -382,11 +382,19 @@ fn json_call(item: &Value) -> Option<WrittenCall> {
     })
 }
 
-/// Calls in `text`, without the streaming fence state of a live reply.
-fn calls_in(text: &str) -> Vec<WrittenCall> {
-    if text.trim_start().starts_with(['{', '[']) {
-        return json_calls(text);
+/// The calls in a `<tool_call>` body: JSON, or tags of their own.
+fn body_calls(body: &str) -> Vec<WrittenCall> {
+    let calls = json_calls(body);
+    if calls.is_empty() {
+        written_calls(body)
+    } else {
+        calls
     }
+}
+
+/// The tool calls written into `text`, oldest first. JSON that no tag marks as
+/// a call is the answer.
+pub fn written_calls(text: &str) -> Vec<WrittenCall> {
     if !text.contains('<') {
         return Vec::new();
     }
@@ -405,11 +413,6 @@ pub fn strip_tool_tags(text: &str) -> String {
     let mut out = filter.feed(text);
     out.push_str(&filter.finish());
     out
-}
-
-/// The tool calls written into `text`, oldest first.
-pub fn written_calls(text: &str) -> Vec<WrittenCall> {
-    calls_in(text)
 }
 
 #[cfg(test)]
@@ -434,6 +437,22 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "report_findings");
         assert!(calls[0].body.starts_with("{\"title\""));
+    }
+
+    #[test]
+    fn a_reply_that_starts_with_a_bracket_still_shows_its_call() {
+        let call = one("[Checking]\n<read_file>{\"path\":\"a.rs\"}</read_file>");
+        assert_eq!(call.name, "read_file");
+        assert_eq!(call.body, "{\"path\":\"a.rs\"}");
+    }
+
+    #[test]
+    fn a_json_answer_is_not_a_call() {
+        assert_eq!(written_calls("[{\"name\":\"Alice\"}]"), []);
+        assert_eq!(
+            written_calls("{\"name\":\"read_file\",\"arguments\":{}}"),
+            []
+        );
     }
 
     #[test]

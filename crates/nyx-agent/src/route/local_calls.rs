@@ -478,14 +478,35 @@ fn parse_json(text: &str, only: bool, offered: &[&str]) -> Parsed {
     }
 }
 
+/// Where `mark` first stands outside code. In a code block or between
+/// backticks it is an example, and showing one must never run a tool.
+pub(super) fn find_mark(text: &str, mark: &str) -> Option<usize> {
+    text.match_indices(mark)
+        .map(|(at, _)| at)
+        .find(|&at| !in_code(text, at))
+}
+
+fn in_code(text: &str, at: usize) -> bool {
+    let (before, after) = text.split_at(at);
+    let (above, line) = before.rsplit_once('\n').unwrap_or(("", before));
+    let fences = above
+        .lines()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count();
+    let closed = after.lines().next().unwrap_or("").contains('`');
+    fences % 2 == 1 || (line.matches('`').count() % 2 == 1 && closed)
+}
+
 fn parse_mistral(text: &str) -> Parsed {
     const MARK: &str = "[TOOL_CALLS]";
-    let mut parts = text.split(MARK);
+    let Some(at) = find_mark(text, MARK) else {
+        return Parsed::default();
+    };
     let mut out = Parsed {
-        text: parts.next().unwrap_or("").to_string(),
+        text: text[..at].to_string(),
         ..Parsed::default()
     };
-    for part in parts {
+    for part in text[at..].split(MARK).skip(1) {
         let part = part.trim().trim_end_matches("</s>").trim();
         if part.starts_with('[') {
             match leading_json(part) {
@@ -531,7 +552,7 @@ fn parse_gemma(text: &str) -> Parsed {
     loop {
         let next = MARKS
             .iter()
-            .filter_map(|&(open, close)| rest.find(open).map(|at| (at, open, close)))
+            .filter_map(|&(open, close)| Some((find_mark(rest, open)?, open, close)))
             .min_by_key(|(at, _, _)| *at);
         let Some((at, open, close)) = next else {
             break;
@@ -689,17 +710,17 @@ impl<'a> GemmaArgs<'a> {
 /// thinking, `user` and `commentary` are words, and any other name is a tool.
 fn parse_muse(text: &str) -> Option<Parsed> {
     const MESSAGE: &str = "<|message|>";
-    if text.contains("<|channel|>")
-        || !(text.contains("<atem:") || (text.contains("to=") && text.contains(MESSAGE)))
-    {
+    let has = |mark| find_mark(text, mark).is_some();
+    if has("<|channel|>") || !(has("<atem:") || (has("to=") && has(MESSAGE))) {
         return None;
     }
     let mut out = Parsed::default();
     let mut rest = text;
     if !text.contains(MESSAGE) {
-        out.calls = atem_calls(text);
-        out.text = text[..text.find("<atem:").unwrap_or(0)].trim().to_string();
-        return Some(out);
+        let at = find_mark(text, "<atem:")?;
+        out.calls = atem_calls(&text[at..]);
+        out.text = text[..at].trim().to_string();
+        return (!out.calls.is_empty()).then_some(out);
     }
     while let Some(at) = rest.find(MESSAGE) {
         let to = super::local_harmony::recipient(&rest[..at]).unwrap_or("user");
@@ -1071,6 +1092,66 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_reply_about_the_markup_is_shown_and_runs_nothing() {
+        let gemma = r#"call:read_file{path:<|"|>a.rs<|"|>}<tool_call|>"#;
+        for (family, text) in [
+            (
+                Family::Gemma4,
+                format!("It writes:\n```\n<|tool_call>{gemma}\n```\nThat reads a file."),
+            ),
+            (
+                Family::Gemma4,
+                format!("It writes `<|tool_call>{gemma}` to read a file."),
+            ),
+            (
+                Family::Mistral,
+                "It writes:\n```\n[TOOL_CALLS]read_file[ARGS]{\"path\":\"a.rs\"}\n```".into(),
+            ),
+            (
+                Family::Harmony,
+                "Use `<|channel|>` to select a channel.".into(),
+            ),
+            (
+                Family::Harmony,
+                "Use <|channel|> to select a channel.".into(),
+            ),
+            (
+                Family::Harmony,
+                "It writes `<|channel|>commentary to=functions.read_file<|message|>{}<|call|>` to read a file.".into(),
+            ),
+            (
+                Family::Muse,
+                "Calls start with `<atem:invoke name=\"read_file\">` and end later.".into(),
+            ),
+            (Family::Muse, "The <atem: prefix marks a call.".into()),
+        ] {
+            let (settled, turn) = settle(family, &text);
+            assert_eq!(settled, Settled::None, "{text}");
+            assert_eq!(turn.text, text);
+            assert_eq!(turn.calls, []);
+        }
+    }
+
+    #[test]
+    fn a_call_after_an_example_still_runs() {
+        let call = |path: &str| {
+            format!(r#"<|tool_call>call:read_file{{path:<|"|>{path}<|"|>}}<tool_call|>"#)
+        };
+        let text = format!(
+            "Like this:\n```\n{}\n```\n{}",
+            call("example.rs"),
+            call("a.rs")
+        );
+        let (settled, turn) = settle(Family::Gemma4, &text);
+        assert_eq!(settled, Settled::Recovered(1));
+        assert_eq!(turn.calls[0].arguments, r#"{"path":"a.rs"}"#);
+        assert_eq!(
+            turn.text,
+            format!("Like this:\n```\n{}\n```", call("example.rs"))
+        );
     }
 
     #[test]

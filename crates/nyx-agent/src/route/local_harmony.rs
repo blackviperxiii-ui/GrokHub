@@ -8,7 +8,7 @@
 //! `<|call|>`. [`parse_harmony`] reads them all. The retry helpers here serve
 //! every family.
 
-use super::local_calls::{push_line, Parsed, Written};
+use super::local_calls::{find_mark, push_line, Parsed, Written};
 use serde_json::{json, Value};
 
 /// Retry instruction appended once when a local server fails to parse a tool call.
@@ -137,13 +137,15 @@ pub(crate) fn retry_body_for_parse_failure(body: &Value, why: Option<&str>) -> V
 pub(super) fn parse_harmony(text: &str) -> Option<Parsed> {
     const MESSAGE: &str = "<|message|>";
     const ENDS: [&str; 3] = ["<|call|>", "<|end|>", "<|return|>"];
-    let framed = text.contains("<|channel|>") || text.contains("<|constrain|>");
-    if !(framed || (text.contains("to=functions.") && text.contains(MESSAGE))) {
+    let has = |mark| find_mark(text, mark).is_some();
+    if !(has("<|channel|>") || has("<|constrain|>") || (has("to=functions.") && has(MESSAGE))) {
         return None;
     }
+    let mut framed = false;
     let mut out = Parsed::default();
     let mut rest = text;
     while let Some(at) = rest.find(MESSAGE) {
+        framed = true;
         let header = &rest[..at];
         let after = &rest[at + MESSAGE.len()..];
         let end = ENDS
@@ -177,7 +179,8 @@ pub(super) fn parse_harmony(text: &str) -> Option<Parsed> {
             ..Written::new(name, "")
         });
     }
-    Some(out)
+    // Words that only name a marker are no frame.
+    (framed || !out.calls.is_empty()).then_some(out)
 }
 
 /// Who a message header (`… to=NAME …`) sends the message to, when that is

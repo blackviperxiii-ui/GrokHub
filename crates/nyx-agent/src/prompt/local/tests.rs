@@ -177,6 +177,16 @@ fn harmony_gets_a_call_with_thinking_or_words_and_never_both() {
         body["messages"][2]["reasoning_content"],
         "Look first.\n\nReading it."
     );
+
+    // The raw prompt, for when the server's template fails, keeps both too.
+    let (_, prompt) = render(Family::Harmony, body["messages"].as_array().unwrap()).unwrap();
+    assert!(
+        prompt.contains(concat!(
+            "<|start|>assistant<|channel|>analysis<|message|>Look first.\n\nReading it.<|end|>",
+            "<|start|>assistant to=functions.read_file<|channel|>commentary json<|message|>"
+        )),
+        "{prompt}"
+    );
 }
 
 #[test]
