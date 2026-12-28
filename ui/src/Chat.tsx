@@ -4530,7 +4530,7 @@ function ChatInner({
         />
       )}
       {!remote && !embedded && <ProjectHeader state={project} />}
-      {actionsIn && <ChatActionBar busy={busy} onRun={(action) => runChatAction(action, actionsIn)} />}
+      {actionsIn && <ChatActionBar conversationId={actionsIn} busy={busy} onRun={(action) => runChatAction(action, actionsIn)} />}
       <QuickChips
         chips={stripChips}
         busy={busy || shot.busy}

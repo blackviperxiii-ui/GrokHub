@@ -11,6 +11,7 @@ pub mod chat_merge;
 pub mod chat_push;
 pub mod claude_import;
 pub mod commit;
+pub mod conflict;
 pub mod link;
 pub mod push;
 pub mod range;

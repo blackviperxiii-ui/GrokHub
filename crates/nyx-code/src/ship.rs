@@ -386,7 +386,7 @@ pub fn untrusted_sentence(key: &str) -> String {
 
 /// Refuses when the repository's own git config names a program to run or
 /// redirects a push; read just before the agent window spawns git or gh.
-fn refuse_untrusted(dir: &Path) -> Result<(), String> {
+pub(crate) fn refuse_untrusted(dir: &Path) -> Result<(), String> {
     let (top, _) =
         ship_tree::head(dir).map_err(|err| format!("The repository could not be read: {err}."))?;
     match ship_tree::untrusted_config(&top) {

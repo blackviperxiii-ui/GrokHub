@@ -490,7 +490,7 @@ fn turn_mark(config_dir: &Path, dir: &Path) -> Result<Mark, String> {
 }
 
 /// The repository's top level: the paths a range lists are relative to it.
-fn top(dir: &Path) -> Result<PathBuf, String> {
+pub(crate) fn top(dir: &Path) -> Result<PathBuf, String> {
     match git_env(dir, &["rev-parse", "--show-toplevel"], &[])? {
         (0, out) if !out.trim().is_empty() => Ok(PathBuf::from(out.trim())),
         _ => Err(NO_TREE.into()),
@@ -505,7 +505,7 @@ fn top_spec(rel: &str) -> String {
 /// `rel` as one file path from the top level: plain names only, no `.`/`..`.
 /// git's output is read as text, so a name that isn't valid text comes with
 /// the replacement character and could be the name of another file.
-fn one_file(rel: &str) -> Result<&str, String> {
+pub(crate) fn one_file(rel: &str) -> Result<&str, String> {
     let rel = inside(rel)?;
     if rel.contains(char::REPLACEMENT_CHARACTER) {
         return Err(ODD_NAME.into());
@@ -537,7 +537,7 @@ fn file_at_mark(dir: &Path, mark: &str, rel: &str) -> Result<bool, String> {
 /// `rel` on disk under `top`: never a folder, and never reached through a
 /// linked folder that leads out of the repository. Something else standing
 /// where one of its folders was is refused too: git would remove it.
-fn file_on_disk(top: &Path, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn file_on_disk(top: &Path, rel: &str) -> Result<PathBuf, String> {
     let path = top.join(rel);
     if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return Err(NOT_ONE_FILE.into());
@@ -624,7 +624,7 @@ fn check_copy(dir: &Path, top: &Path, mark: &Mark, rel: &str, there: bool) -> Re
 /// their own under `config_dir`, and return it. git can't always tell a file
 /// the turn made from the last copy of an older one, so nothing is undone
 /// until this worked. `None` when none of `rels` is on disk.
-fn keep_undone<'a>(
+pub(crate) fn keep_undone<'a>(
     config_dir: &Path,
     top: &Path,
     rels: impl IntoIterator<Item = &'a str>,

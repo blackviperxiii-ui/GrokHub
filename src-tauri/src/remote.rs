@@ -2221,6 +2221,12 @@ mod tests {
             "code_projects",
             "code_ship_run",
             "code_new_branch",
+            "code_revert_list",
+            "code_revert_plan",
+            "code_revert_run",
+            "code_conflicts",
+            "code_conflict_pick",
+            "code_conflict_resolved",
             "save_code_ship",
         ] {
             assert!(code.contains(&name), "{name} is missing from {code:?}");
@@ -2242,9 +2248,6 @@ mod tests {
             "claude_sessions_list",
             "claude_session_import",
             "claude_session_pick",
-            "code_revert_list",
-            "code_revert_plan",
-            "code_revert_run",
         ] {
             assert!(
                 !handlers
