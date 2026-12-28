@@ -16,6 +16,8 @@ use nyx_core::runtime_download as rd;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::local_profiler;
+
 pub const LAUNCH_FILE: &str = "local_launch.json";
 const HIDDEN: &str = "[redacted]";
 const LOG_TAIL: usize = 32_000;
@@ -168,7 +170,7 @@ fn ambient() -> impl Iterator<Item = (String, String)> {
 
 /// Keep this launch's arguments and settings for a later export.
 pub(super) fn note_launch(cmd: &Command) {
-    if cfg!(test) {
+    if cfg!(test) || local_profiler::trial() {
         return;
     }
     let launch = launch_of(cmd, ambient(), home().as_deref());

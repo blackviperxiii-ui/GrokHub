@@ -2220,6 +2220,69 @@ pub fn vision_view(binary: &Path, on_disk: &[(&'static LocalModel, PathBuf)]) ->
         .collect()
 }
 
+/// The GPU backends `binary` carries that run on `p`.
+pub(super) fn usable_backends(p: &LocalProfile, binary: &Path) -> Vec<Backend> {
+    let files = engine_files(binary);
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let available = local_profile::engine_backends(&files);
+    let first = backend_for(p, binary);
+    // Only Vulkan can be pinned beside the engine's own pick.
+    let mut out: Vec<Backend> = [first, Backend::Vulkan]
+        .into_iter()
+        .filter(|b| {
+            *b != Backend::Cpu
+                && available.contains(b)
+                && local_profile::choose_backend(p, &[*b], &|_| true) == *b
+        })
+        .collect();
+    out.dedup();
+    out
+}
+
+/// [`backend_for`] for the profiler's view.
+pub(super) fn planned_backend(p: &LocalProfile, binary: &Path) -> Backend {
+    backend_for(p, binary)
+}
+
+/// The presets the profiler may try on `model` now.
+pub(super) fn profiler_candidates(
+    binary: &Path,
+    model: &Path,
+    (base, key, dir): &Planned,
+    calibration: Option<&super::local_profiler::Calibration>,
+) -> Option<Vec<super::local_profiler::Preset>> {
+    let (p, state, overrides, card_probe) = {
+        let l = live().lock().ok()?;
+        (
+            l.profile.clone()?,
+            l.state,
+            l.overrides.clone(),
+            l.card_probe.clone(),
+        )
+    };
+    let p = LocalProfile {
+        gpus: usable_gpus(p.gpus, Some(binary), overrides.one_gpu),
+        ..p
+    };
+    let plan = p.device_plan().gpus;
+    let cards = card_probe
+        .filter(|_| plan.len() > 1)
+        .and_then(|read| read(&plan));
+    let p = with_free_cards(p, free_now(), cards.as_deref());
+    #[cfg(windows)]
+    let p = crate::device::windows_vram::limit_profile(p);
+    let meta = gguf::read_meta(model).ok()?;
+    let options = super::local_flags::engine_options(binary);
+    let env = super::local_profiler::Envelope {
+        options: &options,
+        profile: &p,
+        overrides: &overrides,
+        capped: load_tuned(dir).contains_key(key),
+        spare_mb: super::local_profiler::spare_mb(&p, &meta, base, state, 0),
+    };
+    Some(super::local_profiler::candidates(base, &env, calibration))
+}
+
 /// The backend a launch of `binary` uses on `p`.
 fn backend_for(p: &LocalProfile, binary: &Path) -> Backend {
     let files = engine_files(binary);
@@ -2463,7 +2526,8 @@ fn planned_as(
     #[cfg(windows)]
     let p = crate::device::windows_vram::limit_profile(p);
     let mut meta = gguf::read_meta(model).ok()?;
-    let backend = backend_for(&p, binary);
+    let backend =
+        super::local_profiler::forced_backend().unwrap_or_else(|| backend_for(&p, binary));
     let bytes = gguf::model_bytes(model);
     let key = tune_key(model, bytes, &p, backend);
     migrate_tuned(&dir, &legacy_tune_key(model, bytes, &p, backend), &key);
@@ -2711,7 +2775,27 @@ fn planned_as(
             .is_some_and(|b| b >= local_profile::BATCH_DEFAULT)
         && options.contains("--ubatch-size")
         && p.large_batch_fits(args.backend, gpu_used + projector_used + draft_used);
-    if !shared {
+    let profiled = (!shared && !in_game)
+        .then(|| {
+            let env = super::local_profiler::Envelope {
+                options: &options,
+                profile: &p,
+                overrides: &o,
+                capped,
+                spare_mb: super::local_profiler::spare_mb(
+                    &p,
+                    &meta,
+                    &args,
+                    state,
+                    projector_used + draft_used,
+                ),
+            };
+            super::local_profiler::planned(&dir, &key, &args, &env)
+        })
+        .flatten();
+    if let Some(next) = profiled {
+        args = next;
+    } else if !shared {
         tune(
             &mut args,
             &options,

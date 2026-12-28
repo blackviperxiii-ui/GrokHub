@@ -77,6 +77,7 @@ pub mod local_pin;
 pub(crate) mod local_pool;
 pub mod local_preset;
 pub mod local_prewarm;
+pub mod local_profiler;
 pub mod local_repeat;
 pub mod local_resident;
 pub mod local_sampler;

@@ -1,0 +1,178 @@
+.local-profiler {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  width: 100%;
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.local-profiler p,
+.local-profiler h3,
+.local-profiler h4 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.local-profiler h4 {
+  font-size: inherit;
+}
+
+.local-profiler-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-4) var(--space-8);
+  min-width: 0;
+}
+
+.local-profiler-muted,
+.local-profiler-crashes {
+  color: var(--muted);
+}
+
+.local-profiler-crashes.bad {
+  color: var(--amber);
+}
+
+.local-profiler-actions,
+.local-profiler-wizard {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.local-profiler-actions button {
+  flex: 1 1 auto;
+}
+
+.local-profiler-progress,
+.local-profiler-saved,
+.local-profiler-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  min-width: 0;
+  padding: var(--space-12);
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+}
+
+.local-profiler-progress > button,
+.local-profiler-saved > button {
+  align-self: flex-start;
+}
+
+.local-profiler-wizard {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+}
+
+.local-profiler-wizard li + li::before {
+  content: "›";
+  margin-right: var(--space-8);
+  color: var(--muted);
+}
+
+.local-profiler-wizard .done {
+  color: var(--ok);
+}
+
+.local-profiler-wizard .now {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.local-profiler-bar,
+.local-profiler-meter {
+  display: block;
+  height: 4px;
+  min-width: 2rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border) 50%, transparent);
+}
+
+.local-profiler-bar > span,
+.local-profiler-meter > span {
+  display: block;
+  height: 100%;
+  background: var(--signal);
+}
+
+.local-profiler-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.local-profiler-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4) var(--space-8);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.local-profiler-compare li {
+  display: grid;
+  grid-template-columns: 4rem minmax(2rem, 1fr) 5.5rem;
+}
+
+.local-profiler-compare .local-profiler-num {
+  text-align: right;
+}
+
+.local-profiler-sub {
+  display: block;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.local-profiler-best {
+  font-weight: 600;
+}
+
+.local-profiler-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.local-profiler time {
+  display: block;
+}
+
+.local-profiler-more summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.local-profiler-more[open] > summary {
+  margin-bottom: var(--space-8);
+}
+
+.local-profiler-more[open] > ul + ul {
+  margin-top: var(--space-8);
+}
+
+.local-profiler-argv {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .local-profiler-bar > span {
+    transition: width 240ms ease;
+  }
+}
