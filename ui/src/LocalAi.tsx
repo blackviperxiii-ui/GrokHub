@@ -41,6 +41,9 @@ import { WakeWordSettings } from "./WakeWordSettings";
 import { PRODUCT_NAME } from "./brand";
 import { MemoryFix } from "./features/memory-fix/MemoryFix";
 import { applyMemoryFix, type MemoryFixId } from "./features/memory-fix/memoryFixApi";
+import { CrashAdviceCard } from "./features/local-crash/CrashAdviceCard";
+import { DoctorPanel } from "./features/local-crash/DoctorPanel";
+import type { CrashActionKind } from "./features/local-crash/types";
 import "./features/fleet/Fleet.css";
 import "./features/settings/Settings.css";
 
@@ -600,6 +603,93 @@ export function LocalAi({
     });
   }
 
+  function handleCrashAction(kind: CrashActionKind) {
+    switch (kind) {
+      case "lowerContext":
+        if (view?.memoryFix) {
+          void fixMemory("lowerContext");
+        } else {
+          const cur = viewRef.current?.config;
+          if (!cur) return;
+          const nextCtx = Math.max(4096, Math.floor((cur.manual.ctx ?? 16384) / 2));
+          void runAction("crashFix", async () => {
+            try {
+              const next = await saveLocalAi({
+                ...cur,
+                manual: { ...cur.manual, ctx: nextCtx },
+              });
+              show(next);
+              tell(`Context lowered to ${nextCtx}.`);
+            } catch (err) {
+              fail(cleanBlockedText(err));
+            }
+          });
+        }
+        break;
+      case "moreExpertsInRam":
+        if (view?.memoryFix) {
+          void fixMemory("moreExpertsInRam");
+        } else {
+          const cur = viewRef.current?.config;
+          if (!cur) return;
+          const nextMoe = (cur.manual.nCpuMoe ?? 0) + 4;
+          void runAction("crashFix", async () => {
+            try {
+              const next = await saveLocalAi({
+                ...cur,
+                manual: { ...cur.manual, nCpuMoe: nextMoe },
+              });
+              show(next);
+              tell(`Moved ${nextMoe} MoE layers to RAM.`);
+            } catch (err) {
+              fail(cleanBlockedText(err));
+            }
+          });
+        }
+        break;
+      case "switchSmallerModel":
+        if (view?.memoryFix) {
+          void fixMemory("smallerModel");
+        } else {
+          void pickModel("");
+        }
+        break;
+      case "switchToVulkan":
+        void getEngine();
+        break;
+      case "runOnCpu": {
+        const cur = viewRef.current?.config;
+        if (!cur) return;
+        void runAction("crashFix", async () => {
+          try {
+            const next = await saveLocalAi({
+              ...cur,
+              manual: { ...cur.manual, ngl: 0 },
+            });
+            show(next);
+            tell("Switched to CPU mode (GPU layers set to 0).");
+          } catch (err) {
+            fail(cleanBlockedText(err));
+          }
+        });
+        break;
+      }
+      case "retryStart":
+        if (viewRef.current?.config.preferredModel) {
+          void pickModel(viewRef.current.config.preferredModel);
+        } else {
+          void rescan();
+        }
+        break;
+      case "rescanHardware":
+        void rescan();
+        break;
+      case "backToAuto":
+        void pickModel("");
+        break;
+    }
+  }
+
   function unloadNow() {
     return runAction("unloadNow", async () => {
       try {
@@ -887,7 +977,13 @@ export function LocalAi({
           return (
             <div className="local-preferred-progress">
               <GlowBar
-                frac={activeLoadStep?.phase === "unloading" ? 0.25 : 0.65}
+                frac={
+                  activeLoadStep?.phase === "unloading"
+                    ? 0.25
+                    : activeLoadStep?.phase === "compiling_kernels"
+                      ? 0.8
+                      : 0.65
+                }
                 label={loadStatusText}
                 tone="progress"
               />
@@ -897,13 +993,21 @@ export function LocalAi({
             </div>
           );
         })()}
-        {view.loadError && (
-          <div className="local-preferred-error" role="alert">
-            <p className="note error">{view.loadError}</p>
-            <button type="button" className="quiet" onClick={() => void pickModel("")}>
-              Back to Auto
-            </button>
-          </div>
+        {view.crashAdvice ? (
+          <CrashAdviceCard
+            advice={view.crashAdvice}
+            busy={Boolean(pendingActions.crashFix || pendingActions.memoryFix || pendingActions.engine)}
+            onAction={handleCrashAction}
+          />
+        ) : (
+          view.loadError && (
+            <div className="local-preferred-error" role="alert">
+              <p className="note error">{view.loadError}</p>
+              <button type="button" className="quiet" onClick={() => void pickModel("")}>
+                Back to Auto
+              </button>
+            </div>
+          )
         )}
         {view.memoryFix && (
           <MemoryFix
@@ -949,6 +1053,7 @@ export function LocalAi({
       <div className="local-engine" aria-label="Local engine">
         <h3>Local engine</h3>
         <GpuFallbackNotice view={view} />
+        {view.doctor && <DoctorPanel doctor={view.doctor} />}
         <p className="note">{engine.hint || "Checking the local engine…"}</p>
         {engine.progress && (
           <DownloadProgress
