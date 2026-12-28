@@ -178,6 +178,8 @@ pub mod pulse_auto;
 pub mod pulse_digests;
 pub mod pulse_feed;
 pub mod pulse_live;
+#[cfg(desktop)]
+pub(crate) mod pulse_models;
 pub mod personal_locations;
 pub mod pulse_weather;
 pub mod queue;
