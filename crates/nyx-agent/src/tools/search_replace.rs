@@ -6,6 +6,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::lock::with_file_lock;
+use super::read_file::{check_edit_size, check_edit_target, read_regular_file};
 use super::{reach, str_field, ToolOutput};
 
 pub fn schema() -> Value {
@@ -82,7 +83,6 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         replacement: &redacted,
         replace_all,
     };
-    crate::checkpoint::before_write(&path);
     let replaced = with_file_lock(&path, || apply(&edit));
     match replaced {
         Ok(Edited { count, shown }) => {
@@ -178,7 +178,8 @@ fn apply(edit: &Edit<'_>) -> Result<Edited, Missed> {
     if path.is_dir() {
         return Err(Missed::from("path is a directory".to_string()));
     }
-    let bytes = match std::fs::read(path) {
+    check_edit_target(path)?;
+    let bytes = match read_regular_file(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(Missed {
@@ -233,6 +234,12 @@ fn apply(edit: &Edit<'_>) -> Result<Edited, Missed> {
     } else {
         &positions[..1]
     };
+    // Before the text is built: a short needle can match millions of times.
+    let grown = used
+        .len()
+        .saturating_mul(edit.replacement.len())
+        .saturating_add(match_text.len() - used.len() * edit.needle.len());
+    check_edit_size(grown as u64)?;
     let (new_text, starts) =
         replace_using_positions(&match_text, used, edit.needle, edit.replacement);
     let write_text = if has_crlf {
@@ -240,7 +247,9 @@ fn apply(edit: &Edit<'_>) -> Result<Edited, Missed> {
     } else {
         Cow::Borrowed(new_text.as_str())
     };
-    std::fs::write(path, write_text.as_bytes())
+    check_edit_size(write_text.len() as u64)?;
+    crate::checkpoint::before_write(path)?;
+    crate::atomic_write::atomic_write(path, write_text.as_bytes())
         .map_err(|err| format!("could not write file: {err}"))?;
     // The chat's own edit is what it knows of the file now: its next edit
     // needs no read first.

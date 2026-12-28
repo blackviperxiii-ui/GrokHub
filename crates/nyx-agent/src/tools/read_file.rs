@@ -47,6 +47,30 @@ fn check_read_size(len: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse an edit whose file, or whose new text, is `len` bytes long when that
+/// is past what `read_file` could show again.
+pub(super) fn check_edit_size(len: u64) -> Result<(), String> {
+    if len > MAX_READ_BYTES {
+        const MB: u64 = 1024 * 1024;
+        return Err(format!(
+            "file is too large to edit ({} MB, limit {} MB). Nothing was changed.",
+            len.div_ceil(MB),
+            MAX_READ_BYTES / MB
+        ));
+    }
+    Ok(())
+}
+
+/// What an edit may replace: nothing yet, or a regular file under the cap.
+pub(super) fn check_edit_target(path: &Path) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => Err("not a regular file".into()),
+        Ok(meta) => check_edit_size(meta.len()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("could not read file: {err}")),
+    }
+}
+
 fn check_regular(meta: &Metadata) -> io::Result<()> {
     if !meta.is_file() {
         return Err(io::Error::other("not a regular file"));
@@ -61,7 +85,7 @@ fn read_bounded(reader: impl Read) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
+pub(super) fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
     // Check before opening: special files need not have a meaningful length.
     check_regular(&std::fs::metadata(path)?)?;
     let mut options = OpenOptions::new();
