@@ -94,6 +94,8 @@ enum Record {
     TurnOpen {
         at: u64,
     },
+    /// A background run's result was saved with this record, in the same atomic replacement.
+    BackgroundDelivery(String),
 }
 
 /// What produced an assistant message: ids only.
@@ -298,6 +300,7 @@ const REACTION_RECORD: &str = "reaction";
 const REPLY_LINK_RECORD: &str = "reply_link";
 const TURN_ROUTE_RECORD: &str = "turn_route";
 const TURN_OPEN_RECORD: &str = "turn_open";
+const BACKGROUND_DELIVERY_RECORD: &str = "background_delivery";
 
 /// Shown in the chat when a turn was mid-save and the process died.
 pub const INTERRUPTED_HERE: &str = "Interrupted here";
@@ -730,6 +733,106 @@ fn read_head(path: &Path, fallback_id: &str) -> Option<SessionHead> {
 pub fn load_session(id: &str) -> Result<SessionInfo, String> {
     let _lock = file_lock();
     load_locked(id)
+}
+
+/// Create the originating chat when `/bg` is its first command, so the chat
+/// can be reopened and a later deletion can be told apart from a new chat.
+pub fn ensure_background_chat(id: &str, cwd: &str, model: &str, title: &str) -> Result<(), String> {
+    let id = safe_id(id)?;
+    if tombstoned(id) {
+        return Err("This chat was deleted.".into());
+    }
+    touch(id, cwd, model)?;
+    note_title(id, title)?;
+    bump_history();
+    Ok(())
+}
+
+/// What saving a background result did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundSave {
+    Saved,
+    AlreadySaved,
+    ChatDeleted,
+}
+
+/// Save a background result into its chat at most once. The message and its
+/// delivery key go into one write.
+pub fn record_background_result(
+    id: &str,
+    key: &str,
+    text: &str,
+) -> Result<BackgroundSave, String> {
+    let id = safe_id(id)?.to_string();
+    let path = session_file(&id)?;
+    let _lock = file_lock();
+    if tombstoned(&id) || !path.is_file() {
+        return Ok(BackgroundSave::ChatDeleted);
+    }
+    let info = load_locked(&id)?;
+    if info
+        .records
+        .iter()
+        .any(|r| matches!(r, Record::BackgroundDelivery(k) if k == key))
+    {
+        return Ok(BackgroundSave::AlreadySaved);
+    }
+    let item = InputItem::Message {
+        role: "assistant".into(),
+        content: vec![ContentPart::InputText(text.to_string())],
+    };
+    // Replace the whole file so a crash keeps either all three records or none.
+    let mut bytes = fs::read(&path).map_err(|err| err.to_string())?;
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    for value in [
+        record_json(&Record::Item(redact_reply(&id, &item))),
+        usage_json(&Usage::default(), "", Some(nyx_core::now_ms())),
+        record_json(&Record::BackgroundDelivery(key.to_string())),
+    ] {
+        push_line(&mut bytes, &value)?;
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "session path has no parent".to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session.jsonl");
+    let tmp = parent.join(format!(".{name}.background.tmp"));
+    let written = (|| -> std::io::Result<()> {
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let permissions = fs::metadata(&path)?.permissions();
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.set_permissions(permissions)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    #[cfg(unix)]
+    fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|err| err.to_string())?;
+    bump_history();
+    Ok(BackgroundSave::Saved)
 }
 
 /// [`load_session`] for a caller that holds [`file_lock`].
@@ -1700,7 +1803,7 @@ fn visible_slots(records: &[Record]) -> Vec<(Slot, InputItem)> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } => {}
+            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) => {}
         }
     }
     out
@@ -1866,7 +1969,7 @@ pub fn export_markdown(id: &str) -> Result<String, String> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } => {}
+            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) => {}
         }
     }
     Ok(out)
@@ -1937,7 +2040,7 @@ fn replay(records: &[Record]) -> Replay {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } => {}
+            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) => {}
             Record::Compaction { items, own, folded } => {
                 let at = match records.get(i + 1) {
                     Some(Record::Usage { at, .. }) => *at,
@@ -2576,6 +2679,7 @@ fn parse_record(value: &Value) -> Option<Record> {
                 arm: opt_string_field(value, "arm"),
             },
         }),
+        BACKGROUND_DELIVERY_RECORD => Some(Record::BackgroundDelivery(string_field(value, "key"))),
         TURN_OPEN_RECORD => Some(Record::TurnOpen {
             at: value.get("at").and_then(Value::as_u64).unwrap_or(0),
         }),
@@ -2593,7 +2697,7 @@ fn replay_items(records: &[Record]) -> Vec<InputItem> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } => {}
+            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) => {}
             Record::Compaction { items: rebuilt, .. } => items = rebuilt.clone(),
         }
     }
@@ -2627,7 +2731,7 @@ fn visible_records(records: &[Record]) -> Vec<Record> {
                             | Record::Reaction { .. }
                             | Record::ReplyLink { .. }
                             | Record::TurnRoute { .. }
-                            | Record::TurnOpen { .. }
+                            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_)
                     )
                 });
                 let first_own = items.len() - own;
@@ -2710,6 +2814,7 @@ fn record_json(record: &Record) -> Value {
             v
         }
         Record::TurnOpen { at } => json!({"type": TURN_OPEN_RECORD, "at": at}),
+        Record::BackgroundDelivery(key) => json!({"type": BACKGROUND_DELIVERY_RECORD, "key": key}),
     }
 }
 
@@ -3026,6 +3131,57 @@ mod tests {
         let raw: String = lines.iter().map(|line| format!("{line}\n")).collect();
         fs::write(&file, raw).unwrap();
         assert_eq!(user_turn_times(&load_session(id).unwrap()), vec![None]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_delivery_replaces_the_chat_atomically_and_retries_once() {
+        use std::io::Read;
+        let (_dir, _guard) = isolated("background-atomic");
+        let id = "native-background-atomic";
+        ensure_background_chat(id, "/work", "grok-4.7", "Chat").unwrap();
+        let file = session_file(id).unwrap();
+        let before = fs::read(&file).unwrap();
+        let tmp = file
+            .parent()
+            .unwrap()
+            .join(format!(
+                ".{}.background.tmp",
+                file.file_name().unwrap().to_str().unwrap()
+            ));
+
+        // A failed write leaves the chat untouched.
+        fs::create_dir(&tmp).unwrap();
+        assert!(record_background_result(id, "bg-key", "Ferry at seven.").is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
+        fs::remove_dir(&tmp).unwrap();
+
+        // A crash while writing the replacement leaves only a partial temp file.
+        fs::write(&tmp, b"partial replacement").unwrap();
+        let mut original = fs::File::open(&file).unwrap();
+        assert_eq!(
+            record_background_result(id, "bg-key", "Ferry at seven.").unwrap(),
+            BackgroundSave::Saved
+        );
+        let mut old_contents = Vec::new();
+        original.read_to_end(&mut old_contents).unwrap();
+        assert_eq!(old_contents, before);
+        assert!(!tmp.exists());
+
+        let info = load_session(id).unwrap();
+        assert_eq!(
+            info.records
+                .iter()
+                .filter(|r| matches!(r, Record::BackgroundDelivery(k) if k == "bg-key"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            record_background_result(id, "bg-key", "Ferry at seven.").unwrap(),
+            BackgroundSave::AlreadySaved
+        );
+        let after = fs::read_to_string(&file).unwrap();
+        assert_eq!(after.matches("Ferry at seven.").count(), 1);
     }
 
     #[test]

@@ -1,0 +1,1 @@
+Add frecency-ranked Home shortcuts and `Ctrl+K` Command Palette ranking (`shortcut_frecency`) with Pin and Reset ranking controls, scoped `J`/`K`/`1`–`3` Home triage hotkeys, `<section aria-labelledby>` zone landmarks, and a WAI-ARIA `role="grid"` tile layout with 2D roving `tabindex`.

@@ -107,6 +107,8 @@ pub const WEB_COMMANDS: &[&str] = &[
     // The decision inbox: a browser sees and answers only its own chats' asks.
     "decision_inbox",
     "answer_inbox",
+    "agent_inbox",
+    "agent_inbox_action",
     "reply_pick",
     // Pasted or dropped files only; the picker and paths stay on the computer.
     "stage_attachment",
@@ -2265,11 +2267,13 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 121] = [
+        const REVIEWED: [&str; 124] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
             "add_suggested_automation",
+            "agent_inbox",
+            "agent_inbox_action",
             "answer_elicit",
             "answer_inbox",
             "apply_memory_raw_tidy",
@@ -2339,6 +2343,7 @@ mod tests {
             "pulse_remind",
             "pulse_restore_saved",
             "pulse_saved",
+            "pulse_set_variety",
             "pulse_tidy_move",
             "pulse_tidy_preview",
             "pulse_unsave",
