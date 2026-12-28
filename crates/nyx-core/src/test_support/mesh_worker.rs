@@ -6,7 +6,7 @@
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -122,12 +122,7 @@ fn serve(metrics: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// A Python that can run the real worker from a checkout, if there is one.
 pub fn python_with_mesh_packages() -> Option<PathBuf> {
     let python = dev_python()?;
-    crate::proc_util::command(&python)
-        .args(["-c", "import trimesh, manifold3d, numpy"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-        .then_some(python)
+    let mut probe = crate::proc_util::command(&python);
+    probe.args(["-c", "import trimesh, manifold3d, numpy"]);
+    crate::proc_util::output_within(&mut probe, Duration::from_secs(60), 1024).map(|_| python)
 }

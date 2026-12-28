@@ -6,5 +6,7 @@
 #[cfg(any(test, feature = "test-support"))]
 pub mod data_dir;
 #[cfg(any(test, feature = "test-support"))]
+pub mod http;
+#[cfg(any(test, feature = "test-support"))]
 pub mod mesh_worker;
 pub mod shell;

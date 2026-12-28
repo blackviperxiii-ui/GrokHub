@@ -507,7 +507,7 @@ fn offer(gate: &Gate, cfg: Settings) -> Offer {
     };
     remember_index(&index);
     stable.push(tool_search_schema(&index));
-    stable.push(load_tool_schema_schema(&index));
+    stable.push(load_tool_schema_schema());
     let volatile = loaded_names(&session)
         .iter()
         .filter_map(|name| {
@@ -729,17 +729,16 @@ fn tool_search_schema(index: &str) -> Value {
         "type": "function",
         "name": TOOL_SEARCH,
         "description": format!(
-            "Search deferred native tools by name, blurb, or rare toolset \
-             (cron, image, desktop, print3d, blender, cad). Returns matching index lines; then call \
-             {LOAD_TOOL_SCHEMA} with a name to load its full schema. Empty query \
-             lists rare toolsets ({sets}). Full deferred index:\n{index}"
+            "Search deferred native tools by name, blurb or toolset. Returns matching \
+             index lines; then call {LOAD_TOOL_SCHEMA} with a name to load its full \
+             schema. Empty query lists toolsets ({sets}). Full deferred index:\n{index}"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Substring match against name, blurb, or toolset (e.g. cron, print3d)."
+                    "description": "Substring of a name, blurb or toolset, e.g. cron."
                 },
                 "limit": {
                     "type": "integer",
@@ -752,15 +751,12 @@ fn tool_search_schema(index: &str) -> Value {
     })
 }
 
-fn load_tool_schema_schema(index: &str) -> Value {
-    let sets = toolset_summary(index);
+fn load_tool_schema_schema() -> Value {
     json!({
         "type": "function",
         "name": LOAD_TOOL_SCHEMA,
         "description": format!(
-            "Load the full JSON schema for a deferred native tool by name from \
-             {TOOL_SEARCH}. Rare toolsets stay unloaded until loaded here \
-             ({sets}). Loaded schemas join this chat's volatile tools tail."
+            "Load the full JSON schema for a deferred native tool by name from {TOOL_SEARCH}."
         ),
         "parameters": {
             "type": "object",
@@ -1196,6 +1192,10 @@ mod tests {
     /// (+93 bytes -> chat/agent 16_686, plan/ask 11_930; background stays under).
     /// `cad` adds its tag and four deferred index lines (+295 bytes -> chat/agent 16_981,
     /// +73 bytes -> plan/ask 12_003; background stays under).
+    /// Print Lab's five preparation tools add their index lines (+341 bytes ->
+    /// chat/agent, +207 plan/ask). `tool_search` and `load_tool_schema` listed
+    /// the toolsets three times; once, plus shorter blurbs, pays for them, so no
+    /// budget moved.
     /// Five eager memory, Pulse, and follow-up tools add +3_190 bytes
     /// (-> chat/agent 20_171, plan/ask +1_164 -> 13_167; background stays under).
     /// To raise a budget, rerun this test and name the delta in the PR.
