@@ -1,4 +1,8 @@
+use std::io::Write;
+
 use super::*;
+use crate::client::{ContentPart, InputItem, ResponsesRequest};
+use crate::route::local::LocalRuntime;
 
 fn history() -> Vec<Value> {
     vec![
@@ -299,15 +303,10 @@ fn stream_reply(deltas: Vec<Value>) -> Reply {
     }
 }
 
-/// Serve a fixed sequence of replies and return the requests actually received.
-fn run_http(
-    replies: Vec<Reply>,
-    calls: usize,
-) -> (Vec<Result<TurnOutput, String>>, Vec<(String, Value)>) {
-    use crate::client::{ContentPart, InputItem, ResponsesRequest};
-    use crate::route::local::LocalRuntime;
-    use std::io::Write;
+type HttpRun = (Vec<Result<TurnOutput, String>>, Vec<(String, Value)>);
 
+/// Serve a fixed sequence of replies and return the requests actually received.
+fn run_http(replies: Vec<Reply>, calls: usize) -> HttpRun {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

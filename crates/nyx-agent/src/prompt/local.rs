@@ -224,9 +224,10 @@ fn parse(tokens: &[Token<'_>], pos: &mut usize, stops: &[&str]) -> Result<Vec<No
     }
 }
 
+type TemplateCache = LazyLock<Mutex<HashMap<&'static str, Arc<Vec<Node>>>>>;
+
 fn compile(src: &'static str) -> Result<Arc<Vec<Node>>, String> {
-    static CACHE: LazyLock<Mutex<HashMap<&'static str, Arc<Vec<Node>>>>> =
-        LazyLock::new(Default::default);
+    static CACHE: TemplateCache = LazyLock::new(Default::default);
     let mut cache = lock(&CACHE);
     if let Some(nodes) = cache.get(src) {
         return Ok(nodes.clone());
