@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { initScript } from "./mock-tauri.mjs";
 import { sweep } from "./outlines.mjs";
 import { navButton, runLayoutSweep } from "./layout-sweep.mjs";
+import { runMarketplaceScroll } from "./marketplace-scroll.mjs";
 import { runWorkflowBoardShots } from "./workflow-board-shot.mjs";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
@@ -105,6 +106,7 @@ const UNITS = [
   ...FLUID_KEY_VIEWPORTS.map((vp) => ({ key: `fluid/${vp.name}`, cost: 5 * vp.dpr })),
   { key: "layout", cost: 150 },
   { key: "board", cost: 13 },
+  { key: "scroll", cost: 20 },
 ];
 
 function assignParts(units, parts) {
@@ -384,6 +386,9 @@ async function run() {
 
       if (take("layout")) await runLayoutSweep({ origin: ORIGIN, outDir: OUT, browser });
       if (take("board")) errors.push(...(await runWorkflowBoardShots({ origin: ORIGIN, outDir: OUT, browser })));
+      if (take("scroll")) {
+        errors.push(...(await runMarketplaceScroll({ origin: ORIGIN, outDir: join(OUT, "marketplace-scroll"), browser })));
+      }
     } finally {
       await browser.close();
     }

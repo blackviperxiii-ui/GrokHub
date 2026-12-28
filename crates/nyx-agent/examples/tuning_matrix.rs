@@ -23,6 +23,8 @@ fn gpu(vendor: GpuVendor, name: &str, vram_mb: u64, integrated: bool, unified: b
         integrated,
         unified,
         driver: "580.95.05".into(),
+        device_id: None,
+        gfx: None,
     }
 }
 

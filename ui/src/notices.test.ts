@@ -6,6 +6,7 @@ import {
   NOTICE_CAP,
   noticeAge,
   pushNotice,
+  pushToastOnly,
   shownText,
   spendAction,
   unreadBadge,
@@ -20,6 +21,20 @@ describe("the Notifications menu's model", () => {
     expect(n.unread).toBe(2);
     expect(markRead(n).unread).toBe(0);
     expect(markRead(n).items).toHaveLength(2);
+  });
+
+  it("a toast-only notice is neither unread nor able to push history out", () => {
+    let n = pushNotice(NO_NOTICES, "success", "Digest finished", 1);
+    for (let i = 0; i < NOTICE_CAP + 5; i++) n = pushToastOnly(n, "info", `Dismissed: ${i}`, 2 + i);
+    expect(n.unread).toBe(1);
+    expect(n.items[0]).toMatchObject({ text: `Dismissed: ${NOTICE_CAP + 4}`, toastOnly: true });
+    expect(n.items.filter((i) => !i.toastOnly).map((i) => i.text)).toEqual(["Digest finished"]);
+  });
+
+  it("a real notice never folds into a toast-only one with the same words", () => {
+    const n = pushNotice(pushToastOnly(NO_NOTICES, "info", "Saved", 1), "info", "Saved", 2);
+    expect(n.unread).toBe(1);
+    expect(n.items.map((i) => [i.count, Boolean(i.toastOnly)])).toEqual([[1, false], [1, true]]);
   });
 
   it("folds the same words in a row into one entry", () => {

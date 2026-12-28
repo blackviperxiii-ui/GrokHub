@@ -11,7 +11,9 @@ import { attentionDeepLink } from "./deepLink";
 /** Undo toast window for reversible Home Command Center triage (5–8 s). */
 export const UNDO_TOAST_MS = 6_000;
 
-const SEEN_UPDATES_KEY = "grokhub.home.seenUpdates.v1";
+/** What's new items the user cleared from Home. The name dates from when only updates were kept here. */
+const SEEN_KEY = "grokhub.home.seenUpdates.v1";
+const MAX_SEEN = 1_000;
 
 const CONFIRM_KINDS = new Set([
   "approve",
@@ -200,9 +202,9 @@ export async function commitLowRiskAttentionAction(
   }
 }
 
-export function readSeenUpdates(): Set<string> {
+export function readSeen(): Set<string> {
   try {
-    const raw = window.localStorage.getItem(SEEN_UPDATES_KEY);
+    const raw = window.localStorage.getItem(SEEN_KEY);
     if (!raw) return new Set();
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return new Set();
@@ -212,30 +214,35 @@ export function readSeenUpdates(): Set<string> {
   }
 }
 
-export function writeSeenUpdates(ids: Set<string>): void {
+function writeSeen(ids: Set<string>): void {
   try {
-    window.localStorage.setItem(SEEN_UPDATES_KEY, JSON.stringify([...ids]));
+    window.localStorage.setItem(SEEN_KEY, JSON.stringify([...ids].slice(-MAX_SEEN)));
   } catch {
     // Ignore storage quota or sandbox errors.
   }
 }
 
-export async function commitWhatsNewAction(
-  item: WhatsNewItem,
-  act: "dismiss" | "snooze",
-): Promise<void> {
-  if (item.source === "pulse" || item.source === "idea" || item.source === "model_drop") {
-    await pulseAct(rawWhatsNewCardId(item), act);
-    return;
-  }
-  const seen = readSeenUpdates();
-  seen.add(item.id);
-  writeSeenUpdates(seen);
+export function seenKeyOf(item: WhatsNewItem): string {
+  return item.seenKey || item.id;
 }
 
-export function undoSeenUpdate(id: string): void {
-  const seen = readSeenUpdates();
-  if (seen.delete(id)) writeSeenUpdates(seen);
+/** Clears items from Home's What's new only. Their Pulse cards stay as they are. */
+export function markSeen(keys: string[]): Set<string> {
+  const seen = readSeen();
+  for (const key of keys) seen.add(key);
+  writeSeen(seen);
+  return seen;
+}
+
+export function unmarkSeen(keys: string[]): Set<string> {
+  const seen = readSeen();
+  for (const key of keys) seen.delete(key);
+  writeSeen(seen);
+  return seen;
+}
+
+export async function snoozeWhatsNewItem(item: WhatsNewItem): Promise<void> {
+  await pulseAct(rawWhatsNewCardId(item), "snooze");
 }
 
 export function formatEta(etaSecs: number | null): string | null {

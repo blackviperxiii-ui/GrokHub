@@ -446,6 +446,13 @@ pub(crate) async fn run_local_speed_test(state: State<'_, ShellState>) -> Result
 }
 
 #[tauri::command]
+pub(crate) async fn compare_local_engines(state: State<'_, ShellState>) -> Result<String, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::compare_engines(&dir)).await?
+}
+
+#[tauri::command]
 pub(crate) fn start_local_engine_download(
     app: AppHandle,
     state: State<'_, ShellState>,
