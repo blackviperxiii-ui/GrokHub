@@ -98,7 +98,7 @@ pub fn brim_by_default(material: &str) -> bool {
 }
 
 /// The gap over a support: at least 0.25 mm, in whole layers.
-fn release_gap(layer: f64) -> f64 {
+pub(super) fn release_gap(layer: f64) -> f64 {
     ((0.25 / layer - 1e-9).ceil() * layer * 1000.0).round() / 1000.0
 }
 

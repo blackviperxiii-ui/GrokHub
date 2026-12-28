@@ -2257,7 +2257,7 @@ fn a_chat_with_permission_rules_reads_back_a_long_outputs_cut_lines() {
         desktop: None,
         permits: &permits,
         perms: Some(&policy),
-        context_length: 0,
+        context_length: 131_072,
         tasks: None,
         depth: 0,
         agent_id: None,

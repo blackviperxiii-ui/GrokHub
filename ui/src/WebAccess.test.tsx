@@ -53,7 +53,7 @@ describe("WebAccess", () => {
     expect(screen.getByLabelText("Certificate fingerprint")).toHaveTextContent(PRINT);
     expect(
       screen.getByText(
-        "Web access ends when you turn it off or quit Nyx Agent. After 30 minutes with no browser using it, the code changes and browsers pair again.",
+        "Web access stops when you turn it off or quit Nyx Agent. After 30 minutes with no browser using it, the code changes and browsers pair again. Opening a link or QR code above remembers that browser, so it reconnects without pairing until you forget it on the Devices page.",
       ),
     ).toBeInTheDocument();
 

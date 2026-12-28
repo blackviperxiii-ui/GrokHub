@@ -1169,6 +1169,7 @@ fn thought_chunk_is_attach_noise(chunk: &str) -> bool {
 }
 
 /// One way a model writes its thinking inside the reply text.
+#[derive(Debug)]
 struct ThoughtTag {
     open: &'static str,
     /// Any of these ends the block.
@@ -1176,41 +1177,81 @@ struct ThoughtTag {
     /// Counts only before the reply's own words: `<thought>` is also plain XML
     /// a person can ask for.
     leading: bool,
+    /// A second opener inside the block opens a block of its own, so the
+    /// first closer after it ends only the inner one.
+    nests: bool,
 }
 
 const HARMONY_ANALYSIS: &str = "<|channel|>analysis<|message|>";
 const HARMONY_FINAL: &str = "<|channel|>final<|message|>";
 /// Harmony's own frame tokens, dropped once a reply is known to be Harmony.
-const HARMONY_FRAME: &[&str] = &["<|start|>assistant", "<|end|>", "<|return|>"];
+const HARMONY_FRAME: &[&str] = &[
+    HARMONY_FINAL,
+    "<|channel|>commentary<|message|>",
+    "<|start|>assistant",
+    "<|end|>",
+    "<|return|>",
+];
+const MUSE_SELF: &str = "to=self<|message|>";
+const MUSE_USER: &str = "to=user<|message|>";
+/// Muse Glimmer's frame tokens, dropped once a reply is known to be Muse.
+const MUSE_FRAME: &[&str] = &[
+    MUSE_USER,
+    "to=commentary<|message|>",
+    "<|start|>assistant",
+    "<|eom|>",
+    "<|eot|>",
+];
+/// The markers that say a reply with no thinking is framed, and as what.
+const FRAME_MARKS: &[(&str, &[&str])] = &[(HARMONY_FINAL, HARMONY_FRAME), (MUSE_USER, MUSE_FRAME)];
 
 const THOUGHT_TAGS: &[ThoughtTag] = &[
-    // Hermes, Qwen, DeepSeek.
+    // Hermes, Qwen, Nemotron, DeepSeek.
     ThoughtTag {
         open: "<think>",
         close: &["</think>"],
         leading: false,
+        nests: true,
     },
     ThoughtTag {
         open: "<thought>",
         close: &["</thought>"],
         leading: true,
+        nests: true,
+    },
+    // Mistral, Ministral, Devstral.
+    ThoughtTag {
+        open: "[THINK]",
+        close: &["[/THINK]"],
+        leading: true,
+        nests: true,
     },
     // Gemma 4.
     ThoughtTag {
         open: "<|channel>thought",
         close: &["<channel|>"],
         leading: false,
+        nests: true,
     },
     ThoughtTag {
         open: "<|thought|>",
         close: &["<|/thought|>", "<channel|>", "<|thought|>"],
         leading: false,
+        nests: false,
     },
     // gpt-oss.
     ThoughtTag {
         open: HARMONY_ANALYSIS,
         close: &["<|end|>", HARMONY_FINAL],
         leading: false,
+        nests: false,
+    },
+    // Muse Glimmer.
+    ThoughtTag {
+        open: MUSE_SELF,
+        close: &["<|eom|>", "<|eot|>"],
+        leading: false,
+        nests: false,
     },
 ];
 
@@ -1221,7 +1262,9 @@ fn first_tag<'a>(s: &str, tags: impl IntoIterator<Item = &'a str>) -> Option<(us
         .min_by_key(|(at, _)| *at)
 }
 
-fn split_thought(content: &str) -> (String, String) {
+/// Splits a whole reply into its thinking and its words. Text with no thinking
+/// markup comes back untouched as the words.
+pub fn split_thought(content: &str) -> (String, String) {
     let t = content.trim_start();
     if let Some(rest) = t.strip_prefix("THINKING:") {
         let rest = rest.strip_prefix('\n').unwrap_or(rest);
@@ -1230,36 +1273,15 @@ fn split_thought(content: &str) -> (String, String) {
         }
         return (rest.trim().to_string(), String::new());
     }
-    if t.contains(HARMONY_ANALYSIS) || t.contains(HARMONY_FINAL) {
-        let mut fold = ThinkTagFold::new();
-        let mut out = fold.push(t);
-        let tail = fold.finish();
-        out.thought.push_str(&tail.thought);
-        out.body.push_str(&tail.body);
-        return (out.thought.trim().to_string(), out.body.trim().to_string());
+    let mut fold = ThinkTagFold::new();
+    let mut out = fold.push(t);
+    let tail = fold.finish();
+    if !fold.folded {
+        return (String::new(), content.to_string());
     }
-    let first = THOUGHT_TAGS
-        .iter()
-        .filter_map(|tag| t.find(tag.open).map(|at| (at, tag)))
-        .filter(|(at, tag)| !tag.leading || *at == 0)
-        .min_by_key(|(at, _)| *at);
-    if let Some((start, tag)) = first {
-        let inner = &t[start + tag.open.len()..];
-        if let Some((end, close)) = first_tag(inner, tag.close.iter().copied()) {
-            let thought = inner[..end].trim().to_string();
-            let mut body = t[..start].trim().to_string();
-            let after = inner[end + close.len()..].trim_start();
-            if !body.is_empty() && !after.is_empty() {
-                body.push('\n');
-            }
-            body.push_str(after);
-            return (thought, body);
-        }
-        // Hermes (and similar) often hit the token budget before `</think>`.
-        // Keep the open block in the Thought panel, never in the reply body.
-        return (inner.trim().to_string(), t[..start].trim().to_string());
-    }
-    (String::new(), content.to_string())
+    out.thought.push_str(&tail.thought);
+    out.body.push_str(&tail.body);
+    (out.thought.trim().to_string(), out.body.trim().to_string())
 }
 
 /// Pieces of a streamed reply after `<think>` tags are folded out.
@@ -1271,21 +1293,42 @@ pub struct ThinkTagOut {
     pub body: String,
 }
 
+/// The thinking block being read.
+#[derive(Debug, Clone)]
+struct ThoughtBlock {
+    tag: &'static ThoughtTag,
+    /// Openers still waiting for a closer.
+    depth: usize,
+    /// The block has words, so another opener is nested and not a doubled one
+    /// (a template and the model can both write the first `<think>`).
+    words: bool,
+    /// Text after an inner closer while the outer block still looks open. It
+    /// is thinking if one more closer comes, and the reply if none does.
+    unsure: Option<String>,
+}
+
 /// Folds thinking written into the reply text ([`THOUGHT_TAGS`]) out of a
-/// streaming content path. Tags may arrive split across chunks; an unclosed
-/// block at [`Self::finish`] stays in `thought` and never in `body`.
+/// streaming content path. Tags may arrive split across chunks and may nest;
+/// an unclosed block at [`Self::finish`] stays in `thought` and never in `body`.
 #[derive(Debug, Default, Clone)]
 pub struct ThinkTagFold {
     hold: String,
-    /// What ends the block being read, while inside one.
-    closes: Option<&'static [&'static str]>,
-    /// A block just closed: blank space before the next words is dropped, as
-    /// [`split_thought`] does (Hermes puts a blank line after `</think>`).
+    block: Option<ThoughtBlock>,
+    /// A block just closed: blank space before the next words is dropped
+    /// (Hermes puts a blank line after `</think>`).
     trim: bool,
     /// The reply's own words have started.
     spoke: bool,
-    /// A Harmony channel marker was seen, so its frame tokens are markup.
-    harmony: bool,
+    /// The last reply text ended in the middle of a line.
+    midline: bool,
+    /// A block closed right after a word: the next words start a new line.
+    joint: bool,
+    /// An earlier block had words: the next one starts a new paragraph.
+    thought_before: bool,
+    /// Frame tokens to drop, once a marker showed which family wrote this.
+    frame: &'static [&'static str],
+    /// Some markup was taken out.
+    folded: bool,
 }
 
 impl ThinkTagFold {
@@ -1312,18 +1355,23 @@ impl ThinkTagFold {
     fn drain(&mut self, finish: bool) -> ThinkTagOut {
         let mut out = ThinkTagOut::default();
         loop {
-            if let Some(closes) = self.closes {
-                if let Some((i, close)) = first_tag(&self.hold, closes.iter().copied()) {
-                    out.thought.push_str(&self.hold[..i]);
-                    self.hold.drain(..i + close.len());
-                    self.closes = None;
-                    self.trim = true;
+            if let Some(tag) = self.block.as_ref().map(|b| b.tag) {
+                let nested = tag.nests.then_some(tag.open);
+                let ends = || tag.close.iter().copied().chain(nested);
+                if let Some((at, token)) = first_tag(&self.hold, ends()) {
+                    let text: String = self.hold.drain(..at).collect();
+                    self.hold.drain(..token.len());
+                    self.think(&mut out, &text, true);
+                    self.turn(nested == Some(token));
                     continue;
                 }
-                out.thought
-                    .push_str(&self.release(finish, closes.iter().copied()));
+                let text = self.release(finish, ends());
+                self.think(&mut out, &text, false);
                 if finish {
-                    self.closes = None;
+                    let unsure = self.block.take().and_then(|b| b.unsure);
+                    self.trim = true;
+                    self.joint = self.midline;
+                    self.say(&mut out, unsure.unwrap_or_default().trim_start());
                 }
                 break;
             }
@@ -1332,8 +1380,8 @@ impl ThinkTagFold {
                 self.hold.drain(..skip);
                 self.trim = self.hold.is_empty();
             }
-            let frame = if self.harmony { HARMONY_FRAME } else { &[] };
-            let markup = || std::iter::once(HARMONY_FINAL).chain(frame.iter().copied());
+            let marks = FRAME_MARKS.iter().map(|(mark, _)| *mark);
+            let markup = || marks.clone().chain(self.frame.iter().copied());
             // Words in front of a leading-only tag make it plain text.
             let opener = THOUGHT_TAGS
                 .iter()
@@ -1344,35 +1392,103 @@ impl ThinkTagFold {
                 .min_by_key(|(at, _)| *at);
             let dropped = first_tag(&self.hold, markup());
             match (opener, dropped) {
-                (Some((i, tag)), d) if d.is_none_or(|(at, _)| i < at) => {
-                    self.say(&mut out, i);
+                (Some((at, tag)), d) if d.is_none_or(|(drop, _)| at < drop) => {
+                    let text: String = self.hold.drain(..at).collect();
+                    self.say(&mut out, &text);
                     self.hold.drain(..tag.open.len());
-                    self.harmony |= tag.open == HARMONY_ANALYSIS;
-                    self.closes = Some(tag.close);
+                    match tag.open {
+                        HARMONY_ANALYSIS => self.frame = HARMONY_FRAME,
+                        MUSE_SELF => self.frame = MUSE_FRAME,
+                        _ => {}
+                    }
+                    self.folded = true;
+                    self.block = Some(ThoughtBlock {
+                        tag,
+                        depth: 1,
+                        words: false,
+                        unsure: None,
+                    });
                     continue;
                 }
-                (_, Some((i, token))) => {
-                    self.say(&mut out, i);
+                (_, Some((at, token))) => {
+                    let text: String = self.hold.drain(..at).collect();
+                    self.say(&mut out, &text);
                     self.hold.drain(..token.len());
-                    self.harmony = true;
+                    if let Some((_, frame)) = FRAME_MARKS.iter().find(|(mark, _)| *mark == token) {
+                        self.frame = frame;
+                    }
+                    self.folded = true;
                     continue;
                 }
                 _ => {}
             }
             let opens = THOUGHT_TAGS.iter().map(|tag| tag.open);
-            let text = self.release(finish, opens.chain(markup()));
-            self.spoke |= !text.trim().is_empty();
-            out.body.push_str(&text);
+            let tags: Vec<&str> = opens.chain(markup()).collect();
+            let text = self.release(finish, tags.into_iter());
+            self.say(&mut out, &text);
             break;
         }
         out
     }
 
-    /// Moves the first `n` held bytes into the reply.
-    fn say(&mut self, out: &mut ThinkTagOut, n: usize) {
-        let text: String = self.hold.drain(..n).collect();
-        self.spoke |= !text.trim().is_empty();
-        out.body.push_str(&text);
+    /// Moves one opener or closer through the open block.
+    fn turn(&mut self, opened: bool) {
+        let Some(block) = &mut self.block else {
+            return;
+        };
+        if opened {
+            block.depth += usize::from(block.words);
+            return;
+        }
+        block.depth -= 1;
+        if block.depth > 0 {
+            block.unsure = Some(String::new());
+            return;
+        }
+        self.thought_before |= block.words;
+        self.block = None;
+        self.trim = true;
+        self.joint = self.midline;
+    }
+
+    /// Adds `text` to the thinking. `settled` means a tag followed it, so text
+    /// held as unsure is known to be thinking too.
+    fn think(&mut self, out: &mut ThinkTagOut, text: &str, settled: bool) {
+        let Some(block) = &mut self.block else {
+            return;
+        };
+        let text = match &mut block.unsure {
+            Some(held) => {
+                held.push_str(text);
+                if !settled {
+                    return;
+                }
+                block.unsure.take().unwrap_or_default()
+            }
+            None => text.to_string(),
+        };
+        if !block.words && !text.trim().is_empty() {
+            block.words = true;
+            if self.thought_before {
+                out.thought.push_str("\n\n");
+            }
+        }
+        out.thought.push_str(&text);
+    }
+
+    /// Adds `text` to the reply.
+    fn say(&mut self, out: &mut ThinkTagOut, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if !text.trim().is_empty() {
+            if std::mem::take(&mut self.joint) {
+                out.body.push('\n');
+            }
+            self.spoke = true;
+        }
+        self.midline = self.spoke && !text.ends_with(char::is_whitespace);
+        out.body.push_str(text);
     }
 
     /// Takes what is held, less a tail that may still grow into one of `tags`.
@@ -2176,6 +2292,43 @@ mod tests {
             ),
             // Not Harmony, so its frame tokens are just text.
             ("The <|end|> token closes it.", "", "The <|end|> token closes it."),
+            ("[THINK]plan it[/THINK]Done.", "plan it", "Done."),
+            ("Use [THINK]x[/THINK] here.", "", "Use [THINK]x[/THINK] here."),
+            (
+                " to=self<|message|>plan it<|eom|><|start|>assistant to=user<|message|>Done.<|eot|>",
+                "plan it",
+                "Done.",
+            ),
+            (
+                "<|channel|>analysis<|message|>plan it<|end|><|start|>assistant<|channel|>commentary<|message|>Reading.<|end|><|start|>assistant<|channel|>final<|message|>\nDone.<|return|>",
+                "plan it",
+                "Reading.\nDone.",
+            ),
+            // Nested blocks: the outer closer ends the thinking.
+            (
+                "<think>one <think>two</think> three</think>\nDone.",
+                "one two three",
+                "Done.",
+            ),
+            (
+                "<|channel>thought\none <|channel>thought two<channel|> three<channel|>Done.",
+                "one  two three",
+                "Done.",
+            ),
+            // Nested, with the outer block never closed: the reply survives.
+            (
+                "<think>I may write <think> here.</think>\n\nDone.",
+                "I may write  here.",
+                "Done.",
+            ),
+            // The template and the model both opened the block.
+            ("<think>\n<think>\nplan it</think>Done.", "plan it", "Done."),
+            // More than one block in a reply.
+            (
+                "<think>one</think>First.<think>two</think>\n\nSecond.",
+                "one\n\ntwo",
+                "First.\nSecond.",
+            ),
         ] {
             assert_eq!(strip_thinking(raw), body, "{raw}");
             let whole = vec![raw.to_string()];
@@ -2190,7 +2343,7 @@ mod tests {
                 let out = fold.finish();
                 t.push_str(&out.thought);
                 b.push_str(&out.body);
-                assert_eq!((t.trim(), b.as_str()), (thought, body), "{raw}");
+                assert_eq!((t.trim(), b.trim_start()), (thought, body), "{raw}");
             }
         }
     }

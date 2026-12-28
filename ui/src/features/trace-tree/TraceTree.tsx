@@ -1,21 +1,26 @@
 import { ChevronRight } from "lucide-react";
-import { memo, useLayoutEffect, useRef, useState } from "react";
+import { memo, useId, useLayoutEffect, useRef, useState } from "react";
 import { Markdown } from "../../Markdown";
 import { displayText } from "../../md";
 import { OutputText } from "../code/OutputText";
 import { usePoll } from "../poll/usePoll";
+import { useRovingTabs } from "../roving-tabs/useRovingTabs";
 import { formatToolDetail, previewToolDetail } from "./toolDetail";
 import {
   argPreview,
+  CHANNEL_LABEL,
   LIVE_LABEL,
+  nodeChannel,
   REDACTED_LABEL,
   seconds,
   shownLive,
   SUMMARY_LABEL,
   toolState,
+  traceChannels,
   traceLabel,
   traceNodes,
   tracePreview,
+  type Channel,
   type Fold,
   type ToolItem,
   type TraceItem,
@@ -125,6 +130,52 @@ export function ToolNode({ tool, active = false }: { tool: ToolItem; active?: bo
   );
 }
 
+/** The open tree's steps, with a tab per channel once there is more than one. */
+function TraceSteps({ nodes, active }: { nodes: readonly TraceNode[]; active: boolean }) {
+  const [chosen, setChosen] = useState<Channel | "all">("all");
+  const panel = useId();
+  const roving = useRovingTabs({ onMove: (_index, tab) => tab.click() });
+  const channels = traceChannels(nodes);
+  const shown = chosen !== "all" && channels.includes(chosen) ? chosen : "all";
+  const steps = (
+    <ol className="trace-nodes">
+      {nodes
+        .filter((node) => shown === "all" || nodeChannel(node) === shown)
+        .map((node) =>
+          node.kind === "thought" ? (
+            <ThoughtNode {...node} key={node.key} />
+          ) : (
+            <ToolNode key={node.key} tool={node.tool} active={active} />
+          ),
+        )}
+    </ol>
+  );
+  if (channels.length === 0) return steps;
+  return (
+    <>
+      <div className="trace-channels" role="tablist" aria-label="Channels" onKeyDown={roving.onKeyDown}>
+        {(["all", ...channels] as const).map((channel) => (
+          <button
+            key={channel}
+            type="button"
+            role="tab"
+            id={`${panel}-${channel}`}
+            aria-controls={panel}
+            aria-selected={shown === channel}
+            tabIndex={shown === channel ? 0 : -1}
+            onClick={() => setChosen(channel)}
+          >
+            {channel === "all" ? "All" : CHANNEL_LABEL[channel]}
+          </button>
+        ))}
+      </div>
+      <div className="trace-panel" role="tabpanel" id={panel} aria-labelledby={`${panel}-${shown}`}>
+        {steps}
+      </div>
+    </>
+  );
+}
+
 export type TraceTreeProps = {
   items: readonly TraceItem[];
   fold: Fold;
@@ -170,17 +221,7 @@ export const TraceTree = memo(
           )}
         </div>
         {preview && <p className="trace-preview">{preview}</p>}
-        {open && (
-          <ol className="trace-nodes">
-            {nodes.map((node) =>
-              node.kind === "thought" ? (
-                <ThoughtNode {...node} key={node.key} />
-              ) : (
-                <ToolNode key={node.key} tool={node.tool} active={active} />
-              ),
-            )}
-          </ol>
-        )}
+        {open && <TraceSteps nodes={nodes} active={active} />}
       </div>
     );
   },

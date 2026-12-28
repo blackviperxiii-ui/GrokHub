@@ -1,0 +1,1 @@
+[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]Read main.rs[/INST][TOOL_CALLS]read_file[ARGS]{"path":"main.rs"}</s>[TOOL_RESULTS]fn main() {}[/TOOL_RESULTS]

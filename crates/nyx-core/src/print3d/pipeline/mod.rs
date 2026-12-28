@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use super::engines::{engine, launch::Screen, EngineId};
 use super::estimates::{read_estimates, PlateEstimate};
+use super::plate::{validate_matrix, PlateMatrix};
 use super::profiles::ResolvedProfiles;
 use super::slicer::SliceError;
 
@@ -34,12 +35,14 @@ use super::slicer::SliceError;
 pub use super::slice_progress::SliceProgress;
 
 /// One model file of a job.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JobModel {
     pub path: PathBuf,
     /// The filament it prints with, from 1. `None` keeps what the file says,
     /// or the first filament.
     pub filament: Option<usize>,
+    /// Where the person put it on the bed. `None` leaves the file's own place.
+    pub transform: Option<PlateMatrix>,
 }
 
 /// What to slice, for any engine.
@@ -55,7 +58,15 @@ pub struct SliceJob<'a> {
 }
 
 impl SliceJob<'_> {
+    /// Whether the person laid the models out on the bed.
+    fn placed(&self) -> bool {
+        self.models.iter().any(|m| m.transform.is_some())
+    }
+
     fn arranges(&self) -> bool {
+        if self.placed() {
+            return false;
+        }
         let is_3mf = |m: &JobModel| {
             m.path
                 .extension()
@@ -179,6 +190,9 @@ fn slice_on(
         return Err(invalid(format!(
             "filament {n} is not in this job, which has {filaments}"
         )));
+    }
+    for matrix in job.models.iter().filter_map(|m| m.transform.as_ref()) {
+        validate_matrix(matrix).map_err(invalid)?;
     }
     // The engines split lists of files at semicolons.
     if !dir.is_absolute() || dir.to_str().is_none_or(|s| s.contains(';')) {
