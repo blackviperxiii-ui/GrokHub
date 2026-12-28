@@ -224,11 +224,16 @@ pub(crate) fn current_ask() -> String {
 /// desktop gate in another process. The model writes `arguments`, never `_meta`.
 pub const ASK_META: &str = "com.grokhub/ask";
 
-/// The person's words to send with a call; `None` when they did not start it.
+/// Longest ask sent with a call. The gate reads at most 1 MiB a line, and a
+/// cut ask could lose its "don't", so a longer one is left out whole.
+const MAX_SENT_ASK: usize = 64 * 1024;
+
+/// The person's words to send with a call; `None` when they did not start it
+/// or wrote more than [`MAX_SENT_ASK`].
 pub(crate) fn ask_to_send() -> Option<String> {
     (crate::harness::egress::current_origin() == crate::harness::Origin::User)
         .then(current_ask)
-        .filter(|ask| !ask.trim().is_empty())
+        .filter(|ask| !ask.trim().is_empty() && ask.len() <= MAX_SENT_ASK)
 }
 
 /// Decide one received `tools/call` on the words it carries ([`ASK_META`]).
@@ -852,5 +857,19 @@ mod tests {
             url_host("https://evil.example\\@github.com/"),
             Some("evil.example".to_string())
         );
+    }
+
+    #[test]
+    fn only_words_the_person_wrote_this_turn_are_sent() {
+        assert_eq!(ask_to_send(), None, "outside a run");
+        let send = "Send the message";
+        {
+            let _ask = ask_for_test(send);
+            assert_eq!(ask_to_send().as_deref(), Some(send));
+            let _origin = crate::harness::OriginScope::enter(crate::harness::Origin::Automation);
+            assert_eq!(ask_to_send(), None, "a scheduled run");
+        }
+        let _long = ask_for_test(&"Send it. ".repeat(8 * 1024));
+        assert_eq!(ask_to_send(), None, "left out whole, never cut");
     }
 }

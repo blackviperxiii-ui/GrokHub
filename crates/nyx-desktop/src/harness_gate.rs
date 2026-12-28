@@ -31,9 +31,6 @@ pub(crate) fn handle_desk_line<B: DesktopBackend>(
     dir: &Path,
     halted: &mut dyn FnMut() -> bool,
 ) -> RpcOutcome {
-    let _ask = serde_json::from_str::<Value>(line)
-        .ok()
-        .and_then(|msg| hx::provenance::enter_call_ask(&msg));
     let mut call = parse_call(line);
     let live = gate.enabled && !gate.halted;
     // The game guard answers first: a held call reads no window and reaches
@@ -467,9 +464,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let pin = line("type", json!({ "text": "4821", "label": "PIN" }));
         assert!(matches!(precheck(&pin, ON), Precheck::Refuse(_)), "unasked");
-        let _ask = hx::provenance::enter_call_ask(&json!({
-            "params": { "_meta": { hx::provenance::ASK_META: "Type my door password" } },
-        }));
+        let _ask = in_turn("Type my door password");
         assert_eq!(precheck(&pin, ON), Precheck::Pass);
         write_span(
             &dir,
@@ -685,11 +680,21 @@ mod tests {
         .to_string()
     }
 
-    /// The same call, carrying what the person asked for in this turn.
-    fn asked(call: &str, ask: &str) -> String {
-        let mut v: Value = serde_json::from_str(call).unwrap();
-        v["params"]["_meta"] = json!({ hx::provenance::ASK_META: ask });
-        v.to_string()
+    /// One call in a turn where the person wrote `ask`.
+    fn asked<B: DesktopBackend>(
+        s: &mut DesktopServer<B>,
+        call: &str,
+        ask: &str,
+        dir: &Path,
+    ) -> RpcOutcome {
+        let _ask = in_turn(ask);
+        handle_desk_line(s, call, ON, dir, &mut || false)
+    }
+
+    fn in_turn(ask: &str) -> Option<hx::provenance::AskScope> {
+        hx::provenance::enter_call_ask(&json!({
+            "params": { "_meta": { hx::provenance::ASK_META: ask } },
+        }))
     }
 
     /// The call is refused for want of the person's ask.
@@ -916,8 +921,7 @@ mod tests {
         let pin = rpc("type", json!({ "text": "4821", "label": "PIN" }));
         assert_unasked(&mut s, &pin, &dir);
         assert_eq!(s.backend_mut().typed, vec!["quarterly notes"]);
-        let pin = asked(&pin, "Fill in the password field");
-        let out = handle_desk_line(&mut s, &pin, ON, &dir, &mut || false);
+        let out = asked(&mut s, &pin, "Fill in the password field", &dir);
         assert!(!dir.join("harness").join("park").exists(), "no card");
         assert_eq!(reply_text(&out), "typed");
         assert_eq!(s.backend_mut().typed, vec!["quarterly notes", "4821"]);
@@ -1033,13 +1037,7 @@ mod tests {
         for keys in ["Delete", "Shift_L+Delete", "shift+shift+del", "SHIFT + DEL"] {
             let press = rpc("key", json!({ "keys": keys }));
             assert_unasked(&mut s, &press, &dir);
-            let out = handle_desk_line(
-                &mut s,
-                &asked(&press, "Delete the selected files"),
-                ON,
-                &dir,
-                &mut || false,
-            );
+            let out = asked(&mut s, &press, "Delete the selected files", &dir);
             assert!(
                 !dir.join("harness").join("park").exists(),
                 "{keys}: no card"
@@ -1095,13 +1093,7 @@ mod tests {
         let send = rpc("click", json!({ "ref": "0/1" }));
         assert_unasked(&mut s, &send, &dir);
         assert_eq!(s.backend_mut().clicks, 0);
-        let out = handle_desk_line(
-            &mut s,
-            &asked(&send, "Send the message"),
-            ON,
-            &dir,
-            &mut || false,
-        );
+        let out = asked(&mut s, &send, "Send the message", &dir);
         assert_eq!(reply_text(&out), "clicked");
         let last = spans(&dir)
             .into_iter()
@@ -1125,8 +1117,7 @@ mod tests {
             )
         };
         assert_unasked(&mut s, &drag(25, 5), &dir);
-        let send = asked(&drag(25, 5), "Send the message");
-        let out = handle_desk_line(&mut s, &send, ON, &dir, &mut || false);
+        let out = asked(&mut s, &drag(25, 5), "Send the message", &dir);
         assert!(!dir.join("harness").join("park").exists(), "no card");
         assert_eq!(reply_text(&out), "dragged");
         // Letting go on Save is an ordinary drag.
@@ -1154,14 +1145,13 @@ mod tests {
         }
         assert_unasked(&mut s, &at(25, 25), &dir);
         // Asking for one hard action is not consent for another.
-        assert_unasked(&mut s, &asked(&at(5, 5), "Send the message"), &dir);
+        let out = asked(&mut s, &at(5, 5), "Send the message", &dir);
+        assert!(reply_text(&out).contains("has not asked for it"), "{out:?}");
         assert_eq!(s.backend_mut().clicks, 0, "nothing unasked was clicked");
-        let pay = asked(&at(5, 5), "Pay for the order");
-        let out = handle_desk_line(&mut s, &pay, ON, &dir, &mut || false);
+        let out = asked(&mut s, &at(5, 5), "Pay for the order", &dir);
         assert_eq!(reply_text(&out), "clicked");
         // #4: Send.
-        let send = asked(&at(25, 5), "Send the message");
-        let out = handle_desk_line(&mut s, &send, ON, &dir, &mut || false);
+        let out = asked(&mut s, &at(25, 5), "Send the message", &dir);
         assert_eq!(reply_text(&out), "clicked");
         assert!(!dir.join("harness").join("park").exists(), "no park cards");
         assert_eq!(s.backend_mut().clicks, 2, "Pay and Send were clicked");
@@ -1169,8 +1159,7 @@ mod tests {
         // clicks too, with no card.
         let out = handle_desk_line(&mut s, &at(45, 5), ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "clicked");
-        let reset = asked(&at(65, 5), "Reset all settings");
-        let out = handle_desk_line(&mut s, &reset, ON, &dir, &mut || false);
+        let out = asked(&mut s, &at(65, 5), "Reset all settings", &dir);
         assert_eq!(reply_text(&out), "clicked");
         assert!(
             !dir.join("harness").join("park").exists(),
@@ -1179,8 +1168,7 @@ mod tests {
         // #9: Save and Upload.
         let out = handle_desk_line(&mut s, &at(5, 25), ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "clicked");
-        let upload = asked(&at(25, 25), "Upload the screenshot");
-        let out = handle_desk_line(&mut s, &upload, ON, &dir, &mut || false);
+        let out = asked(&mut s, &at(25, 25), "Upload the screenshot", &dir);
         assert_eq!(reply_text(&out), "clicked");
         assert_eq!(s.backend_mut().clicks, 6, "every control was clicked");
         let got: Vec<_> = spans(&dir)
@@ -1230,8 +1218,7 @@ mod tests {
         s.backend_mut().slow = true;
         assert_unasked(&mut s, &at(5, 5), &dir);
         assert_eq!(s.backend_mut().clicks, 0);
-        let pay = asked(&at(5, 5), "Pay for the order");
-        let out = handle_desk_line(&mut s, &pay, ON, &dir, &mut || false);
+        let out = asked(&mut s, &at(5, 5), "Pay for the order", &dir);
         assert!(!dir.join("harness").join("park").exists(), "no park card");
         assert_eq!(reply_text(&out), "clicked");
         assert_eq!(s.backend_mut().clicks, 1);
@@ -1257,20 +1244,13 @@ mod tests {
             "keyed"
         );
         assert_unasked(&mut s, &enter, &dir);
-        let send = asked(&enter, "Send the message");
-        let out = handle_desk_line(&mut s, &send, ON, &dir, &mut || false);
+        let out = asked(&mut s, &enter, "Send the message", &dir);
         assert!(!dir.join("harness").join("park").exists(), "no card");
         assert_eq!(reply_text(&out), "keyed");
         // A typed newline presses Enter too, so it needs the same ask.
         let typed = rpc("type", json!({ "text": "see you at 5\n" }));
         assert_unasked(&mut s, &typed, &dir);
-        let out = handle_desk_line(
-            &mut s,
-            &asked(&typed, "Send the message"),
-            ON,
-            &dir,
-            &mut || false,
-        );
+        let out = asked(&mut s, &typed, "Send the message", &dir);
         assert!(!dir.join("harness").join("park").exists(), "no card");
         assert_eq!(reply_text(&out), "typed");
         assert_eq!(s.backend_mut().keys, 3, "every asked Enter was pressed");
