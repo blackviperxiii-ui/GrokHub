@@ -8,7 +8,8 @@
 //! Failures feed back into the conversation so the model can fix them, bounded
 //! by [`MAX_ATTEMPTS`]. Missing lint is a logged skip, not a failure.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use serde_json::Value;
 
@@ -78,6 +79,10 @@ pub struct EditVerifyState {
     /// Open defects for this turn; kept across local→frontier escalation.
     ledger: nyx_core::defect_ledger::DefectLedger,
     last_delta: Option<nyx_core::defect_ledger::DefectDelta>,
+    /// Successful manual commands since the last edit, checked against the
+    /// detected verification kind when the turn finishes.
+    manual_candidates: Vec<String>,
+    live: LiveLink,
 }
 
 impl EditVerifyState {
@@ -91,6 +96,13 @@ impl EditVerifyState {
             self.edited_paths.push(trimmed.to_string());
         }
         self.edit_gen += 1;
+        self.manual_candidates.clear();
+        if let Some(live) = &self.live.0 {
+            let mut data = locked(&live.data);
+            data.edit_gen = self.edit_gen;
+            data.edited_paths.clone_from(&self.edited_paths);
+            data.result = None;
+        }
         // A later edit after exhaustion gets one fresh check so a post-exhaustion
         // fix or steer is verified instead of reporting a stale command/output.
         if self.attempts >= MAX_ATTEMPTS {
@@ -101,17 +113,97 @@ impl EditVerifyState {
     /// Records a manual shell command executed by the model during the turn.
     /// A passing test/check command satisfies verification for edits made so far.
     pub fn note_manual_command(&mut self, command: &str, ok: bool) {
-        if ok && self.edit_gen > 0 && is_verify_command(command) {
-            self.verified_gen = self.edit_gen;
-            self.last_outcome = Some(VerifyOutcome::Passed {
-                command: command.trim().to_string(),
-            });
+        if self.edit_gen == 0 {
+            return;
         }
+        if ok && is_verify_command(command) {
+            self.manual_candidates.clear();
+            self.mark_verified(command);
+        } else if ok {
+            // Finalization knows the workspace and compares these with the
+            // check planned for the edited files.
+            if self.manual_candidates.len() >= 16 {
+                self.manual_candidates.remove(0);
+            }
+            self.manual_candidates.push(command.trim().to_string());
+        } else if is_verify_command(command) {
+            self.manual_candidates.clear();
+        }
+    }
+
+    fn mark_verified(&mut self, command: &str) {
+        self.verified_gen = self.edit_gen;
+        self.last_outcome = Some(VerifyOutcome::Passed {
+            command: command.trim().to_string(),
+        });
+    }
+
+    /// Applies manual commands matching the planned check and any Chat Test
+    /// result for this turn.
+    pub(crate) fn apply_manual_checks(&mut self, workspace: &Path, modified_paths: &[String]) {
+        if self.edit_gen == 0 {
+            return;
+        }
+        let detected = plan_verification(workspace, modified_paths)
+            .or_else(|| plan_verification(workspace, &self.edited_paths));
+        let candidates = std::mem::take(&mut self.manual_candidates);
+        for command in candidates {
+            if detected
+                .as_ref()
+                .is_some_and(|d| matches_detected_kind(&command, d))
+            {
+                self.mark_verified(&command);
+            }
+        }
+        let Some(live) = self.live.0.clone() else {
+            return;
+        };
+        let result = locked(&live.data).result.take();
+        if let Some((generation, command, ok)) = result
+            && generation == self.edit_gen
+        {
+            self.note_manual_command(&command, ok);
+            if ok
+                && self.verified_gen != self.edit_gen
+                && (detected
+                    .as_ref()
+                    .is_some_and(|d| matches_detected_kind(&command, d))
+                    || plan_project_check(workspace)
+                        .is_some_and(|d| matches_detected_kind(&command, &d)))
+            {
+                self.mark_verified(&command);
+            }
+        }
+    }
+
+    /// Makes a root turn visible to Chat Test in the same conversation.
+    pub(crate) fn register_live(&mut self, conversation: &str, workspace: &Path) {
+        if conversation.trim().is_empty() {
+            return;
+        }
+        let live = Arc::new(LiveTurn {
+            conversation: conversation.to_string(),
+            workspace: normalize_workspace(workspace),
+            data: Mutex::new(LiveData {
+                edit_gen: self.edit_gen,
+                edited_paths: self.edited_paths.clone(),
+                result: None,
+            }),
+        });
+        let mut turns = locked(&LIVE_TURNS);
+        turns.retain(|t| t.strong_count() > 0);
+        turns.push(Arc::downgrade(&live));
+        self.live = LiveLink(Some(live));
     }
 
     /// True when code edits remain unverified and attempts remain under [`MAX_ATTEMPTS`].
     pub fn needs_verify(&self) -> bool {
         self.edit_gen > self.verified_gen && self.attempts < MAX_ATTEMPTS
+    }
+
+    /// Code files edited during this turn.
+    pub(crate) fn edited_paths(&self) -> &[String] {
+        &self.edited_paths
     }
 
     /// Number of failed automatic verify attempts recorded so far.
@@ -191,8 +283,7 @@ impl EditVerifyState {
         outcome
     }
 
-    /// Builds a defect-delta retry instruction for the model when verification failed.
-    pub fn failure_note(outcome: &VerifyOutcome) -> Option<String> {
+    fn failure_summary(outcome: &VerifyOutcome) -> Option<String> {
         match outcome {
             VerifyOutcome::Failed {
                 command, attempt, ..
@@ -206,14 +297,158 @@ impl EditVerifyState {
         }
     }
 
+    /// Builds a retry instruction with clipped raw output when verification failed.
+    pub fn failure_note(outcome: &VerifyOutcome) -> Option<String> {
+        let mut note = Self::failure_summary(outcome)?;
+        append_failure_output(&mut note, outcome);
+        Some(note)
+    }
+
     /// Like [`failure_note`], but includes the defect delta from the ledger.
     pub fn failure_note_with_delta(&self, outcome: &VerifyOutcome) -> Option<String> {
-        let base = Self::failure_note(outcome)?;
+        let mut note = Self::failure_summary(outcome)?;
         let delta = self.last_delta.as_ref()?;
-        Some(format!(
-            "{base}\n{}",
-            nyx_core::defect_ledger::delta_note(delta)
-        ))
+        note.push('\n');
+        note.push_str(&nyx_core::defect_ledger::delta_note(delta));
+        append_failure_output(&mut note, outcome);
+        Some(note)
+    }
+}
+
+/// Maximum bytes of raw output appended to a failed verification note.
+const FAILURE_OUTPUT_MAX: usize = 2_000;
+
+fn append_failure_output(note: &mut String, outcome: &VerifyOutcome) {
+    let VerifyOutcome::Failed { output, .. } = outcome else {
+        return;
+    };
+    let text = output.trim();
+    let clipped = if text.is_empty() {
+        "(no output)".to_string()
+    } else if text.len() <= FAILURE_OUTPUT_MAX {
+        text.to_string()
+    } else {
+        const SEPARATOR: &str = "\n…\n";
+        let mut head = FAILURE_OUTPUT_MAX / 2;
+        while !text.is_char_boundary(head) {
+            head -= 1;
+        }
+        let mut tail = text.len() - (FAILURE_OUTPUT_MAX - head - SEPARATOR.len());
+        while !text.is_char_boundary(tail) {
+            tail += 1;
+        }
+        format!("{}{SEPARATOR}{}", &text[..head], &text[tail..])
+    };
+    let mut fence = "```".to_string();
+    while clipped.contains(&fence) {
+        fence.push('`');
+    }
+    note.push_str(&format!("\nOutput:\n{fence}\n{clipped}\n{fence}"));
+}
+
+static LIVE_TURNS: Mutex<Vec<Weak<LiveTurn>>> = Mutex::new(Vec::new());
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn normalize_workspace(workspace: &Path) -> PathBuf {
+    workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf())
+}
+
+struct LiveData {
+    edit_gen: u64,
+    edited_paths: Vec<String>,
+    /// Edit generation when the Chat Test started, command, and success.
+    result: Option<(u64, String, bool)>,
+}
+
+struct LiveTurn {
+    conversation: String,
+    workspace: PathBuf,
+    data: Mutex<LiveData>,
+}
+
+/// Connection to the registry. The registry holds only weak references, so a
+/// finished turn disappears when its state is dropped.
+#[derive(Clone, Default)]
+struct LiveLink(Option<Arc<LiveTurn>>);
+
+impl std::fmt::Debug for LiveLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "LiveLink(active)"
+        } else {
+            "LiveLink(none)"
+        })
+    }
+}
+
+impl PartialEq for LiveLink {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for LiveLink {}
+
+fn find_live(conversation: &str, workspace: &Path) -> Option<Arc<LiveTurn>> {
+    let workspace = normalize_workspace(workspace);
+    locked(&LIVE_TURNS)
+        .iter()
+        .rev()
+        .filter_map(Weak::upgrade)
+        .find(|t| t.conversation == conversation && t.workspace == workspace)
+}
+
+/// The check Chat Test should run for a conversation.
+pub fn chat_test_plan(conversation: Option<&str>, workspace: &Path) -> Option<VerifyCommand> {
+    let paths = conversation
+        .and_then(|id| find_live(id, workspace))
+        .map(|t| locked(&t.data).edited_paths.clone())
+        .unwrap_or_default();
+    plan_verification(workspace, &paths).or_else(|| plan_project_check(workspace))
+}
+
+/// A Chat Test started during a live turn. Its result applies only to the
+/// edits that existed when it started.
+pub struct ChatTestTicket {
+    live: Option<Weak<LiveTurn>>,
+    generation: u64,
+}
+
+/// Captures the live turn before Chat Test runs.
+pub fn begin_chat_test(conversation: Option<&str>, workspace: &Path) -> ChatTestTicket {
+    let live = conversation.and_then(|id| find_live(id, workspace));
+    let generation = live.as_ref().map(|t| locked(&t.data).edit_gen).unwrap_or(0);
+    ChatTestTicket {
+        live: live.as_ref().map(Arc::downgrade),
+        generation,
+    }
+}
+
+impl ChatTestTicket {
+    /// Sends the Chat Test result to the live turn, which applies it before
+    /// finishing. A run that changed project files does not verify those files.
+    pub fn finish(self, command: &str, ok: bool, changed_files: bool) {
+        let Some(live) = self.live.and_then(|t| t.upgrade()) else {
+            return;
+        };
+        let mut data = locked(&live.data);
+        if self.generation == 0 || data.edit_gen != self.generation {
+            return;
+        }
+        if changed_files {
+            data.result = None;
+            return;
+        }
+        data.result = Some((self.generation, command.trim().to_string(), ok));
     }
 }
 
@@ -259,6 +494,29 @@ pub fn escalation_note_with_delta(
          {body}\n\
          Fix the failing issue cleanly and verify the fix passes."
     )
+}
+
+/// Banner prepended to the final reply when no verification command was found.
+pub fn no_detector_banner(modified_paths: &[String]) -> String {
+    let files: Vec<&str> = modified_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| is_code_path(p))
+        .collect();
+    if files.is_empty() {
+        return "NOT VERIFIED: no test or build command was found for these code changes."
+            .to_string();
+    }
+    let mut shown = files
+        .iter()
+        .take(5)
+        .map(|p| format!("`{p}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if files.len() > 5 {
+        shown.push_str(&format!(" and {} more", files.len() - 5));
+    }
+    format!("NOT VERIFIED: no test or build command was found for {shown}.")
 }
 
 /// Banner prepended to the final reply when verification retries are exhausted.
@@ -345,10 +603,319 @@ pub fn is_verify_command(command: &str) -> bool {
         "go build",
     ];
     trimmed
-        .split(['&', ';', '|'])
+        .split(['&', ';', '|', '\n'])
         .map(str::trim)
         .filter(|seg| !seg.is_empty())
-        .any(|seg| PREFIXES.iter().any(|p| seg.starts_with(p)))
+        .any(|seg| {
+            if skips_verification(seg) {
+                return false;
+            }
+            PREFIXES.iter().any(|p| seg.starts_with(p)) || classify_check(seg).is_some()
+        })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckKind {
+    Cargo,
+    Rustc,
+    NodeTest,
+    Tsc,
+    Pytest,
+    Go,
+    Dotnet,
+    Maven,
+    Gradle,
+    Make,
+}
+
+/// Normalized words of one shell command, without leading environment
+/// assignments or wrappers.
+fn command_words(seg: &str) -> Vec<String> {
+    let lower = seg.to_ascii_lowercase();
+    let mut words: Vec<String> = lower
+        .split_whitespace()
+        .map(|w| w.trim_matches(['"', '\'']).to_string())
+        .collect();
+    let mut start = 0;
+    while let Some(w) = words.get(start) {
+        let assignment = w.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        });
+        if assignment || w == "env" || w == "time" || w == "command" || w == "call" {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    words.drain(..start);
+    if let Some(first) = words.first_mut() {
+        let base = first.rsplit(['/', '\\']).next().unwrap_or(first);
+        let base = [".exe", ".bat", ".cmd"]
+            .iter()
+            .find_map(|ext| base.strip_suffix(ext))
+            .unwrap_or(base);
+        *first = base.to_string();
+    }
+    words
+}
+
+/// Commands that only list, print help, or simulate a check.
+fn skips_verification(seg: &str) -> bool {
+    let words = command_words(seg);
+    let Some(program) = words.first().map(String::as_str) else {
+        return false;
+    };
+    let args = &words[1..];
+    let own_args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .take_while(|w| *w != "--")
+        .collect();
+    if own_args
+        .iter()
+        .any(|w| matches!(*w, "--help" | "--version"))
+    {
+        return true;
+    }
+    match program {
+        "cargo" | "cargo-nextest" => {
+            if let Some(pos) = words.iter().position(|w| w == "nextest") {
+                let rest = &words[pos + 1..];
+                if rest.iter().any(|w| {
+                    matches!(
+                        w.as_str(),
+                        "list" | "archive" | "self" | "show-config" | "store" | "help"
+                    )
+                }) {
+                    return true;
+                }
+            }
+            false
+        }
+        "make" | "gmake" => own_args.iter().any(|w| {
+            matches!(
+                *w,
+                "-n" | "--dry-run" | "--just-print" | "--recon" | "--question" | "-q"
+            )
+        }),
+        "gradle" | "gradlew" => own_args.iter().any(|w| matches!(*w, "-m" | "--dry-run")),
+        _ => false,
+    }
+}
+
+fn classify_check(seg: &str) -> Option<CheckKind> {
+    if skips_verification(seg) {
+        return None;
+    }
+    let words = command_words(seg);
+    let program = words.first()?.as_str();
+    let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    match program {
+        "cargo" => {
+            let mut i = 0;
+            while let Some(&arg) = args.get(i) {
+                if arg.starts_with('+')
+                    || matches!(
+                        arg,
+                        "--locked"
+                            | "--offline"
+                            | "--frozen"
+                            | "-q"
+                            | "--quiet"
+                            | "-v"
+                            | "-vv"
+                            | "--verbose"
+                    )
+                    || arg.starts_with("--color=")
+                    || arg.starts_with("--config=")
+                {
+                    i += 1;
+                } else if matches!(arg, "--color" | "-Z" | "--config" | "-C") {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            match *args.get(i)? {
+                "test" | "t" | "check" | "c" | "clippy" | "build" | "b" => Some(CheckKind::Cargo),
+                "nextest" => match args.get(i + 1).copied() {
+                    None | Some("run" | "r" | "t" | "test") => Some(CheckKind::Cargo),
+                    Some(flag) if flag.starts_with('-') => Some(CheckKind::Cargo),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        "cargo-nextest" => {
+            let rest = if args.first() == Some(&"nextest") {
+                &args[1..]
+            } else {
+                &args[..]
+            };
+            matches!(rest.first(), Some(&("run" | "r" | "t"))).then_some(CheckKind::Cargo)
+        }
+        "rustc" => Some(CheckKind::Rustc),
+        "dotnet" => {
+            let sub = args.iter().find(|a| !a.starts_with('-')).copied()?;
+            matches!(sub, "test" | "build" | "vstest").then_some(CheckKind::Dotnet)
+        }
+        "mvn" | "mvnw" => args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .any(|a| {
+                let goal = a.rsplit(':').next().unwrap_or(a);
+                matches!(
+                    goal,
+                    "test"
+                        | "verify"
+                        | "package"
+                        | "install"
+                        | "compile"
+                        | "test-compile"
+                        | "integration-test"
+                )
+            })
+            .then_some(CheckKind::Maven),
+        "gradle" | "gradlew" => args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .any(|a| {
+                let task = a.rsplit(':').next().unwrap_or(a);
+                matches!(
+                    task,
+                    "test"
+                        | "check"
+                        | "build"
+                        | "assemble"
+                        | "connectedcheck"
+                        | "integrationtest"
+                        | "testclasses"
+                        | "testdebugunittest"
+                        | "testreleaseunittest"
+                )
+            })
+            .then_some(CheckKind::Gradle),
+        "make" | "gmake" => {
+            let mut i = 0;
+            while let Some(&arg) = args.get(i) {
+                if matches!(
+                    arg,
+                    "-c" | "-f" | "-j" | "--directory" | "--file" | "--jobs" | "-o"
+                ) {
+                    // -j may take an optional number; handle that below.
+                    if arg == "-j" || arg == "--jobs" {
+                        if args
+                            .get(i + 1)
+                            .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+                        {
+                            i += 1;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                } else if !arg.starts_with('-')
+                    && matches!(
+                        arg,
+                        "test"
+                            | "tests"
+                            | "check"
+                            | "verify"
+                            | "build"
+                            | "all"
+                            | "unit-test"
+                            | "unittest"
+                    )
+                {
+                    return Some(CheckKind::Make);
+                }
+                i += 1;
+            }
+            None
+        }
+        "vitest" | "jest" => Some(CheckKind::NodeTest),
+        "tsc" => Some(CheckKind::Tsc),
+        "npm" | "pnpm" | "yarn" | "bun" | "npx" | "bunx" => classify_node(program, &args),
+        "pytest" | "py.test" => Some(CheckKind::Pytest),
+        "python" | "python3" | "py" => {
+            let pos = args.iter().position(|a| *a == "-m")?;
+            matches!(args.get(pos + 1), Some(&("pytest" | "unittest"))).then_some(CheckKind::Pytest)
+        }
+        "uv" | "poetry" | "pipenv" | "pdm" | "hatch" => {
+            let pos = args.iter().position(|a| matches!(*a, "run" | "exec"))?;
+            let rest = args.get(pos + 1..)?;
+            if rest.is_empty() {
+                return None;
+            }
+            classify_check(&rest.join(" "))
+        }
+        "go" => {
+            let sub = args.first().copied()?;
+            matches!(sub, "test" | "build" | "vet").then_some(CheckKind::Go)
+        }
+        _ => None,
+    }
+}
+
+fn classify_node(program: &str, args: &[&str]) -> Option<CheckKind> {
+    let mut i = 0;
+    while let Some(&arg) = args.get(i) {
+        if matches!(
+            arg,
+            "--prefix" | "-c" | "--dir" | "--cwd" | "--filter" | "-f" | "--workspace" | "-w"
+        ) {
+            i += 2;
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let sub = *args.get(i)?;
+    match sub {
+        "test" | "t" | "tst" if !matches!(program, "npx" | "bunx") => Some(CheckKind::NodeTest),
+        "run" | "run-script" => match args.get(i + 1).copied()? {
+            "test" | "check" | "typecheck" => Some(CheckKind::NodeTest),
+            s if s.starts_with("test:") => Some(CheckKind::NodeTest),
+            "type-check" | "tsc" => Some(CheckKind::Tsc),
+            _ => None,
+        },
+        "exec" | "x" | "dlx" => {
+            let rest = args.get(i + 1..)?;
+            classify_node("npx", rest)
+        }
+        "vitest" | "jest" => Some(CheckKind::NodeTest),
+        "tsc" => Some(CheckKind::Tsc),
+        "check" | "typecheck" if matches!(program, "pnpm" | "yarn") => Some(CheckKind::NodeTest),
+        _ => None,
+    }
+}
+
+/// True when a successful command runs the same kind of check as the planned one.
+fn matches_detected_kind(command: &str, detected: &VerifyCommand) -> bool {
+    if command.trim() == detected.command.trim() {
+        return true;
+    }
+    let expected = match detected.kind {
+        "cargo" | "cargo-crate" => CheckKind::Cargo,
+        "rustc-test" => CheckKind::Rustc,
+        "npm-test" => CheckKind::NodeTest,
+        "tsc" => CheckKind::Tsc,
+        "pytest" => CheckKind::Pytest,
+        "go-test" => CheckKind::Go,
+        "dotnet" => CheckKind::Dotnet,
+        "maven" => CheckKind::Maven,
+        "gradle" => CheckKind::Gradle,
+        "make" => CheckKind::Make,
+        _ => return false,
+    };
+    command
+        .split(['&', ';', '|', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|seg| classify_check(seg) == Some(expected))
 }
 
 /// Detects a lint command for `workspace` given the files modified
@@ -492,10 +1059,17 @@ pub fn detect_command(workspace: &Path, modified_paths: &[String]) -> Option<Ver
         })
     {
         if has_real_npm_test(&pkg_json) {
+            let command = if workspace.join("pnpm-lock.yaml").is_file() {
+                "pnpm test"
+            } else if workspace.join("yarn.lock").is_file() {
+                "yarn test"
+            } else {
+                "npm test"
+            };
             return Some(VerifyCommand {
                 kind: "npm-test",
-                command: "npm test".to_string(),
-                label: "npm test".to_string(),
+                command: command.to_string(),
+                label: command.to_string(),
             });
         }
         if workspace.join("tsconfig.json").is_file() {
@@ -530,6 +1104,40 @@ pub fn detect_command(workspace: &Path, modified_paths: &[String]) -> Option<Ver
         });
     }
 
+    None
+}
+
+/// The single planner used by automatic edit verification and Chat Test.
+/// With code edits, selects the check for those files; otherwise selects the
+/// project's test command.
+pub fn plan_verification(workspace: &Path, modified_paths: &[String]) -> Option<VerifyCommand> {
+    if modified_paths.iter().any(|p| is_code_path(p)) {
+        detect_command(workspace, modified_paths)
+    } else {
+        plan_project_check(workspace)
+    }
+}
+
+/// Project-wide test command, using the same detection as edit verification.
+pub fn plan_project_check(workspace: &Path) -> Option<VerifyCommand> {
+    for (manifest, probe) in [
+        ("Cargo.toml", "Cargo.toml"),
+        ("package.json", "package.json"),
+        ("go.mod", "main.go"),
+    ] {
+        if workspace.join(manifest).is_file()
+            && let Some(found) = detect_command(workspace, &[probe.to_string()])
+            && found.kind != "tsc"
+        {
+            return Some(found);
+        }
+    }
+    if workspace.join("pyproject.toml").is_file()
+        || workspace.join("pytest.ini").is_file()
+        || workspace.join("setup.cfg").is_file()
+    {
+        return detect_command(workspace, &["main.py".to_string()]);
+    }
     None
 }
 
@@ -835,8 +1443,8 @@ mod tests {
             "expected defect delta in note, got: {note}"
         );
         assert!(
-            !note.contains("Output:\n```"),
-            "raw dump should not ride the retry note: {note}"
+            note.contains("Output:\n```\nerror: this function has too many arguments"),
+            "retry note must include the raw output: {note}"
         );
         assert!(st.needs_verify());
         assert_eq!(st.attempts(), 1);
@@ -1132,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    fn partly_fixed_failure_note_is_delta_only() {
+    fn partly_fixed_failure_note_includes_delta_and_raw_output() {
         let mut st = EditVerifyState::default();
         st.note_edit("src/lib.rs");
         let both = "---- a::one stdout ----\npanic\ntest a::one ... FAILED\n\
@@ -1148,7 +1756,12 @@ mod tests {
         let n2 = st.failure_note_with_delta(&o2).expect("delta note");
         assert!(n2.contains("Fixed: test:a::one"), "{n2}");
         assert!(n2.contains("Still failing: test:a::two"), "{n2}");
-        assert!(!n2.contains("Output:\n```"), "{n2}");
+        assert!(
+            n2.contains(
+                "Output:\n```\n---- a::two stdout ----\npanic\ntest a::two ... FAILED\n```"
+            ),
+            "{n2}"
+        );
     }
 
     #[test]
@@ -1160,5 +1773,177 @@ mod tests {
         assert_eq!(quoted, "'src/it''s file.ts'");
         #[cfg(not(windows))]
         assert_eq!(quoted, "'src/it'\\''s file.ts'");
+    }
+    #[test]
+    fn recognizes_nextest_dotnet_maven_gradle_and_make_checks() {
+        for command in [
+            "cargo +nightly nextest run --workspace",
+            "cargo --locked nextest run",
+            "cargo nextest r -p alpha",
+            "cargo-nextest nextest run",
+            "RUST_BACKTRACE=1 cargo nextest run",
+            "dotnet test",
+            "dotnet build --no-restore",
+            "mvn -q clean test",
+            "./mvnw verify",
+            "gradle test",
+            "./gradlew :app:test",
+            r".\gradlew.bat check",
+            "make test",
+            "make -C app -j4 check",
+        ] {
+            assert!(is_verify_command(command), "should recognize {command}");
+        }
+        for command in [
+            "cargo nextest list",
+            "cargo nextest archive",
+            "cargo test --help",
+            "dotnet --info",
+            "mvn clean",
+            "gradle tasks",
+            "gradle test --dry-run",
+            "make clean",
+            "make -n test",
+            "echo gradle test",
+        ] {
+            assert!(
+                !is_verify_command(command),
+                "should not recognize {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn successful_command_matching_detected_kind_verifies_edits() {
+        let dir = temp_ws("matching-kind");
+        std::fs::write(dir.join("go.mod"), "module example.com/m\n").unwrap();
+        let paths = vec!["main.go".to_string()];
+        let mut st = EditVerifyState::default();
+        st.note_edit("main.go");
+
+        st.note_manual_command("go vet ./...", false);
+        st.apply_manual_checks(&dir, &paths);
+        assert!(st.needs_verify());
+
+        st.note_manual_command("go env GOPATH", true);
+        st.apply_manual_checks(&dir, &paths);
+        assert!(st.needs_verify());
+
+        st.note_manual_command("go vet ./...", true);
+        st.note_edit("main.go");
+        st.apply_manual_checks(&dir, &paths);
+        assert!(
+            st.needs_verify(),
+            "a later edit invalidates the earlier check"
+        );
+
+        st.note_manual_command("go vet ./...", true);
+        st.apply_manual_checks(&dir, &paths);
+        assert!(!st.needs_verify());
+        assert_eq!(
+            st.last_outcome(),
+            Some(&VerifyOutcome::Passed {
+                command: "go vet ./...".into()
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_test_clears_only_the_live_turns_current_edits() {
+        let dir = temp_ws("chat-test");
+        std::fs::create_dir_all(dir.join("crates/alpha")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(dir.join("crates/alpha/Cargo.toml"), "[package]\n").unwrap();
+        let paths = vec!["crates/alpha/lib.rs".to_string()];
+
+        let mut st = EditVerifyState::default();
+        st.register_live("chat-test-conv", &dir);
+        st.note_edit("crates/alpha/lib.rs");
+        assert_eq!(
+            chat_test_plan(Some("chat-test-conv"), &dir)
+                .unwrap()
+                .command,
+            "cargo test -p alpha"
+        );
+        assert_eq!(chat_test_plan(None, &dir).unwrap().command, "cargo test");
+
+        begin_chat_test(Some("another-conv"), &dir).finish("cargo test", true, false);
+        st.apply_manual_checks(&dir, &paths);
+        assert!(st.needs_verify());
+
+        let stale = begin_chat_test(Some("chat-test-conv"), &dir);
+        st.note_edit("crates/alpha/lib.rs");
+        stale.finish("cargo test -p alpha", true, false);
+        st.apply_manual_checks(&dir, &paths);
+        assert!(st.needs_verify(), "stale test must not verify newer edits");
+
+        begin_chat_test(Some("chat-test-conv"), &dir).finish("cargo test -p alpha", false, false);
+        st.apply_manual_checks(&dir, &paths);
+        assert!(st.needs_verify());
+
+        begin_chat_test(Some("chat-test-conv"), &dir).finish("cargo test -p alpha", true, true);
+        st.apply_manual_checks(&dir, &paths);
+        assert!(
+            st.needs_verify(),
+            "a test that changed files must not verify"
+        );
+
+        begin_chat_test(Some("chat-test-conv"), &dir).finish("cargo test -p alpha", true, false);
+        st.apply_manual_checks(&dir, &paths);
+        assert!(!st.needs_verify());
+        assert_eq!(
+            st.last_outcome(),
+            Some(&VerifyOutcome::Passed {
+                command: "cargo test -p alpha".into()
+            })
+        );
+
+        let late = begin_chat_test(Some("chat-test-conv"), &dir);
+        drop(st);
+        late.finish("cargo test", true, false);
+        assert!(find_live("chat-test-conv", &dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_verification_note_includes_bounded_raw_output() {
+        let mut st = EditVerifyState::default();
+        st.note_edit("app.py");
+        let output = format!("START {} END", "é".repeat(3000));
+        let outcome = VerifyOutcome::Failed {
+            command: "pytest -q".into(),
+            output,
+            attempt: 1,
+        };
+        st.record_result(
+            "pytest -q",
+            false,
+            "FAILED tests/test_app.py::test_one - boom",
+        );
+        for note in [
+            EditVerifyState::failure_note(&outcome).unwrap(),
+            st.failure_note_with_delta(&outcome).unwrap(),
+        ] {
+            let raw = note
+                .split_once("Output:\n```\n")
+                .expect("raw output section")
+                .1
+                .strip_suffix("\n```")
+                .expect("closing fence");
+            assert!(raw.starts_with("START "), "{raw}");
+            assert!(raw.ends_with(" END"), "{raw}");
+            assert!(raw.contains('\n'));
+            assert!(raw.len() <= 2000, "raw output has {} bytes", raw.len());
+        }
+
+        let empty = VerifyOutcome::Failed {
+            command: "pytest -q".into(),
+            output: String::new(),
+            attempt: 1,
+        };
+        assert!(EditVerifyState::failure_note(&empty)
+            .unwrap()
+            .ends_with("Output:\n```\n(no output)\n```"));
     }
 }
