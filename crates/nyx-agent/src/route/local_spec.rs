@@ -827,7 +827,9 @@ pub fn tick_auto_test(config_dir: &Path, q: &ld::Quiet) {
     // With the drafters settled, a model that hasn't had its refusal check
     // gets it next; a pick that can't start with its drafter waits.
     let refusal = !needs && gaming.is_none() && !pick_refused && refusal_due(&paths.model);
-    if !needs && gaming.is_none() && !refusal {
+    // Then Vulkan against ROCm, on a computer that could use either.
+    let engines = !needs && gaming.is_none() && !refusal && super::local_engine_ab::due(config_dir);
+    if !needs && gaming.is_none() && !refusal && !engines {
         return;
     }
     if let Ok(mut a) = auto().lock() {
@@ -838,6 +840,8 @@ pub fn tick_auto_test(config_dir: &Path, q: &ld::Quiet) {
     std::thread::spawn(move || {
         let line = if refusal {
             run_refusal_check(&dir)
+        } else if engines {
+            super::local_engine_ab::run_unattended(&dir)
         } else if let Some(model) = gaming {
             run_gaming_bench(&dir, model)
         } else {
@@ -902,7 +906,7 @@ pub fn run_bench(config_dir: &Path) -> Option<String> {
 /// The model the speed test times: the pick, or the model that started in
 /// its place the last time a start refused it (see
 /// [`super::local_sidecar::stand_in_for_refused`]).
-fn timed_model(paths: &super::local_sidecar::SidecarPaths) -> PathBuf {
+pub(super) fn timed_model(paths: &super::local_sidecar::SidecarPaths) -> PathBuf {
     super::local_sidecar::stand_in_for_refused(&paths.model).unwrap_or_else(|| paths.model.clone())
 }
 

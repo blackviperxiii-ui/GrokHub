@@ -983,6 +983,9 @@ pub struct LocalAiView {
     /// The GPU backend failed and the model runs on another backend.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_notice: Option<local_sidecar::GpuNotice>,
+    /// Vulkan or ROCm, and why. Only on a computer that can compare them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_compare: Option<String>,
     /// Actionable recovery buttons for the last load/crash error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crash_advice: Option<nyx_agent::route::local_crash::CrashAdvice>,
@@ -1524,6 +1527,7 @@ fn view_with(
         loading_model,
         loading_step,
         gpu_notice: local_sidecar::gpu_notice(),
+        engine_compare: nyx_agent::route::local_engine_ab::view(config_dir),
         crash_advice,
         doctor,
         #[cfg(desktop)]
@@ -1572,6 +1576,16 @@ pub fn speed_test(config_dir: &Path) -> Result<String, String> {
         maybe_invalidate_on_load_error(config_dir, err);
     }
     result
+}
+
+/// Time the model on the Vulkan and the ROCm engine and use the faster.
+pub fn compare_engines(config_dir: &Path) -> Result<String, String> {
+    if !crate::local_use::is_on(config_dir) {
+        return Err(
+            "Turn on Use Local AI on this computer first, then compare the engines.".into(),
+        );
+    }
+    nyx_agent::route::local_engine_ab::run(config_dir, &crate::local_engine::HttpEngineFetch)
 }
 
 /// Why the speed test won't run while Use Local AI on this computer is off.

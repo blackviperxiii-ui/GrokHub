@@ -789,6 +789,7 @@ fn capture(cmd: &mut Command, timeout: Duration) -> String {
 pub fn fresh_devices_text(binary: &Path) -> String {
     let mut cmd = nyx_core::proc_util::command(binary);
     cmd.arg("--list-devices");
+    crate::route::local_engine_ab::apply_env(&mut cmd, binary);
     capture(&mut cmd, super::PROBE_TIMEOUT)
 }
 
