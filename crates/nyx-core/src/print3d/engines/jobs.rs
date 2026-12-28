@@ -118,6 +118,14 @@ impl Jobs {
         }
     }
 
+    /// Drop a failure the user has dealt with another way.
+    pub fn dismiss(&self, id: EngineId) {
+        let mut map = self.map();
+        if matches!(map.get(&id), Some(Job::Failed(_))) {
+            map.remove(&id);
+        }
+    }
+
     pub fn view(&self, id: EngineId) -> Option<JobView> {
         Some(match self.map().get(&id)? {
             Job::Running { step, ctl } => JobView::Running {

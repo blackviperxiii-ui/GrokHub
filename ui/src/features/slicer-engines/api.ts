@@ -16,7 +16,7 @@ export interface SlicerEngine {
   licence: string;
   sourceUrl: string;
   default: boolean;
-  /** What Install and Update bring; null where Flathub decides. */
+  /** What Install and Update bring; null where Flathub has only the newest. */
   offeredVersion: string | null;
   canInstall: boolean;
   /** The user's own path, this app's copy, or one already on the computer. */

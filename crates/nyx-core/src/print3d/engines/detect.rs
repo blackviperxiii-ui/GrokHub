@@ -23,6 +23,9 @@ pub struct Host {
     pub roots: Vec<PathBuf>,
     /// Folders that hold Flatpak launchers.
     pub flatpak: Vec<PathBuf>,
+    /// Where the system's own tools are (`hdiutil`); `None` lets the system
+    /// find them.
+    pub tools: Option<PathBuf>,
 }
 
 impl Host {
@@ -69,8 +72,15 @@ impl Host {
                 .unwrap_or_default(),
             roots: roots.into_iter().flatten().collect(),
             flatpak: flatpak.into_iter().flatten().collect(),
+            tools: (os == Os::Macos).then(|| "/usr/bin".into()),
             home,
         })
+    }
+
+    pub(super) fn tool(&self, name: &str) -> PathBuf {
+        self.tools
+            .as_ref()
+            .map_or_else(|| name.into(), |dir| dir.join(name))
     }
 }
 
@@ -110,7 +120,7 @@ fn appimage(engine: &Engine, host: &Host) -> Option<PathBuf> {
         .find(|p| is_appimage_name(p) && plain(p).starts_with(prefix) && p.is_file())
 }
 
-fn in_program_folders(engine: &Engine, host: &Host) -> Option<PathBuf> {
+pub(super) fn in_program_folders(engine: &Engine, host: &Host) -> Option<PathBuf> {
     host.roots
         .iter()
         .flat_map(|root| newest_first(root))
@@ -154,8 +164,8 @@ pub fn find_program(dir: &Path, names: &[&str], depth: usize) -> Option<PathBuf>
     best.map(|(_, p)| p)
 }
 
-/// A folder's entries, highest name first, so `Creality Print 7.0` comes
-/// before `Creality Print 6.0`.
+/// A folder's entries, highest name first, with numbers compared as numbers:
+/// `Cura 5.14` comes before `Cura 5.9`.
 fn newest_first(dir: &Path) -> Vec<PathBuf> {
     let mut all: Vec<_> = fs::read_dir(dir)
         .into_iter()
@@ -163,8 +173,27 @@ fn newest_first(dir: &Path) -> Vec<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .collect();
-    all.sort_by(|a, b| b.cmp(a));
+    all.sort_by_cached_key(|p| std::cmp::Reverse(by_number(p)));
     all
+}
+
+/// A name with each number padded to one width, so text order is number order.
+fn by_number(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut key = String::new();
+    let mut digits = String::new();
+    for c in name.chars().chain(['\0']) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        if !digits.is_empty() {
+            key.push_str(&format!("{digits:0>20}"));
+            digits.clear();
+        }
+        key.push(c);
+    }
+    key
 }
 
 /// A file or folder name in lower case, letters and digits only.

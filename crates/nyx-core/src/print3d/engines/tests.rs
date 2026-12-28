@@ -41,6 +41,7 @@ impl Tmp {
             path: vec![self.0.join("bin-path")],
             roots: vec![self.0.join("apps")],
             flatpak: vec![self.0.join("flatpak")],
+            tools: Some(self.0.join("tools")),
         }
     }
     fn config(&self) -> PathBuf {
@@ -227,6 +228,9 @@ fn the_newest_folder_and_the_console_program_win() {
     assert_eq!(detect(engine(PrusaSlicer), &host), Some(console));
     let v = view(&t.config(), &host, CrealityPrint);
     assert_eq!(v.version.as_deref(), Some("7.0"));
+    t.file("apps/UltiMaker Cura 5.9.0/CuraEngine.exe");
+    let cura = t.file("apps/UltiMaker Cura 5.14.1/CuraEngine.exe");
+    assert_eq!(detect(engine(CuraEngine), &host), Some(cura));
 }
 
 #[test]
@@ -917,4 +921,247 @@ fn settings_gets_the_job_as_flat_camel_case() {
             "state": "running", "step": "downloading", "done": 5, "total": null, "canCancel": true
         })
     );
+}
+
+#[test]
+fn installing_replaces_a_custom_path_that_did_not_work() {
+    let t = Tmp::new("over-custom");
+    let (config, host) = (t.config(), t.host(Os::Windows));
+    let mine = t.file("mine/CrealityPrint.exe");
+    set_custom_path(&config, &host, CrealityPrint, mine.to_str().unwrap()).unwrap();
+    let (end, _) = Try::new("CrealityPrint_7.3.3.zip", windows_zip(b"new")).run(&config, &host);
+    assert_eq!(end, End::Done);
+    let v = view(&config, &host, CrealityPrint);
+    assert_eq!((v.origin, v.custom_path), (Some(Origin::Managed), None));
+    assert!(mine.is_file());
+}
+
+/// Write a script that stands in for a system tool. It runs in the test's own
+/// folder (`$T`) and only ever moves files named here.
+#[cfg(target_os = "linux")]
+fn script(t: &Tmp, rel: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = t.file(rel);
+    fs::write(
+        &p,
+        format!("#!/bin/sh\nset -eu\nT='{}'\n{body}", t.0.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+/// PowerShell running Creality's setup program, which always uses its own
+/// folder, or that folder's uninstaller.
+#[cfg(target_os = "linux")]
+fn fake_setup(t: &Tmp, version: &str) {
+    let body = r#"
+home="$T/apps/Creality/Creality Print 7.0"
+echo "$NYX_SETUP_ARGS" >> "$T/calls"
+case "$NYX_SETUP" in
+  *Uninstall.exe) mv "$home/CrealityPrint.exe" "$T/uninstalled.exe" ;;
+  *) mkdir -p "$home"; printf VERSION > "$home/CrealityPrint.exe"; touch "$home/Uninstall.exe" ;;
+esac
+"#;
+    script(t, "tools/powershell.exe", &body.replace("VERSION", version));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_windows_setup_program_installs_updates_and_uninstalls_in_its_own_folder() {
+    let t = Tmp::new("setup");
+    let (config, host) = (t.config(), t.host(Os::Windows));
+    let home = t.0.join("apps/Creality/Creality Print 7.0");
+    let program = home.join("CrealityPrint.exe");
+    let run = || {
+        Try::new("CrealityPrint_7.3.3.exe", b"setup".to_vec())
+            .run(&config, &host)
+            .0
+    };
+    fake_setup(&t, "old");
+    assert_eq!(run(), End::Done);
+    let v = view(&config, &host, CrealityPrint);
+    assert_eq!(
+        (v.origin, v.path),
+        (Some(Origin::Managed), Some(program.clone()))
+    );
+
+    fake_setup(&t, "new");
+    assert_eq!(run(), End::Done);
+    assert_eq!(fs::read(&program).unwrap(), b"new");
+    assert_eq!(
+        view(&config, &host, CrealityPrint).origin,
+        Some(Origin::Managed)
+    );
+
+    install::remove(&config, &host, CrealityPrint).unwrap();
+    assert_eq!(view(&config, &host, CrealityPrint).origin, None);
+    let calls = fs::read_to_string(t.0.join("calls")).unwrap();
+    assert_eq!(calls, format!("/S\n/S\n/S _?={}\n", home.display()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_declined_setup_is_an_error_and_a_copy_from_before_stays_the_users() {
+    let t = Tmp::new("declined");
+    let (config, host) = (t.config(), t.host(Os::Windows));
+    let program = t.file("apps/Creality/Creality Print 7.0/CrealityPrint.exe");
+    let run = || {
+        Try::new("CrealityPrint_7.3.3.exe", b"setup".to_vec())
+            .run(&config, &host)
+            .0
+    };
+    let declined = "The operation was canceled by the user.";
+    script(
+        &t,
+        "tools/powershell.exe",
+        &format!("echo '{declined}' >&2; exit 1\n"),
+    );
+    assert_eq!(run(), End::Failed(declined.into()));
+
+    fake_setup(&t, "repaired");
+    assert_eq!(run(), End::Done);
+    assert_eq!(
+        view(&config, &host, CrealityPrint).origin,
+        Some(Origin::Found)
+    );
+    install::remove(&config, &host, CrealityPrint).unwrap();
+    assert_eq!(fs::read(&program).unwrap(), b"repaired");
+}
+
+/// Cura's disk image asks for its licence to be accepted, so attaching it
+/// fails until it has been converted.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mac_disk_image_with_a_licence_prompt_still_installs() {
+    let t = Tmp::new("dmg");
+    let (config, host) = (t.config(), t.host(Os::Macos));
+    let hdiutil = r#"
+app="UltiMaker Cura.app"
+case "$1" in
+  attach)
+    case "$7" in *.cdr) ;; *) echo 'attach canceled' >&2; exit 1 ;; esac
+    mkdir -p "$6/$app/Contents/Frameworks"
+    echo engine > "$6/$app/Contents/Frameworks/CuraEngine" ;;
+  convert) cp "$6" "$5" ;;
+  detach) mv "$3/$app" "$T/detached.app" ;;
+esac
+"#;
+    script(&t, "tools/hdiutil", hdiutil);
+    script(&t, "tools/ditto", "cp -R \"$1\" \"$2\"\n");
+    let e = engine(CuraEngine);
+    let body = b"image".to_vec();
+    let json = release_json(e.repo, e.tag, &["UltiMaker-Cura-5.14.1-macos-X64.dmg"])
+        .replace(&"a".repeat(64), &sha256_hex(&body));
+    let ports = Ports {
+        release: &|_| Ok(json.clone()),
+        fetch: &Served { body, cancel: None },
+        check: &healthy,
+        webkit_41: false,
+    };
+    let end = install::install(
+        &config,
+        &host,
+        CuraEngine,
+        &ports,
+        &Control::default(),
+        &|_| {},
+    );
+    assert_eq!(end, End::Done);
+    let program = view(&config, &host, CuraEngine).path.unwrap();
+    assert!(program.ends_with("UltiMaker Cura.app/Contents/Frameworks/CuraEngine"));
+    let left = fs::read_dir(config.join("bin/slicers/curaengine"))
+        .unwrap()
+        .count();
+    assert_eq!(left, 2, "the app and its mark; no mount or image left");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remove_never_uninstalls_a_flatpak_that_was_there_before() {
+    let t = Tmp::new("own-flatpak");
+    let (config, host) = (t.config(), t.host(Os::Linux));
+    let launcher = "home/.local/share/flatpak/exports/bin/com.prusa3d.PrusaSlicer";
+    let app = script(&t, launcher, "echo PrusaSlicer-2.9.8\n");
+    script(&t, "bin-path/flatpak", "echo \"$1\" >> \"$T/calls\"\n");
+    let ports = Ports {
+        release: &|_| panic!("Flathub needs no GitHub release"),
+        fetch: &Served {
+            body: vec![],
+            cancel: None,
+        },
+        check: &install::check,
+        webkit_41: true,
+    };
+    let end = install::install(
+        &config,
+        &host,
+        PrusaSlicer,
+        &ports,
+        &Control::default(),
+        &|_| {},
+    );
+    assert_eq!(end, End::Done);
+    install::remove(&config, &host, PrusaSlicer).unwrap();
+    assert!(app.is_file());
+    let calls = fs::read_to_string(t.0.join("calls")).unwrap();
+    assert_eq!(calls, "remote-add\ninstall\n");
+}
+
+/// OrcaSlicer's downloads are pinned, so the new build is put in the trial
+/// folder by hand: only one that starts replaces the working copy.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_bad_orcaslicer_update_keeps_the_one_the_slicer_tab_runs() {
+    let t = Tmp::new("orca-update");
+    let (config, host) = (t.config(), t.host(Os::Linux));
+    let put = |root: &Path, version: &str, body: &str| {
+        let program = super::super::slicer::cli_path(root);
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::write(&program, body).unwrap();
+        fs::write(program.with_file_name("version.txt"), version).unwrap();
+        program
+    };
+    let live = put(&config, "v2.4.0", "old");
+    let trial = config.join("bin/slicers/orcaslicer/trial");
+    let run = |check: &dyn Fn(EngineId, &Path) -> Health| {
+        put(&trial, "v2.5.4", "new");
+        let ports = Ports {
+            release: &|_| panic!("OrcaSlicer's builds are pinned"),
+            fetch: &Served {
+                body: vec![],
+                cancel: None,
+            },
+            check,
+            webkit_41: true,
+        };
+        install::install(
+            &config,
+            &host,
+            OrcaSlicer,
+            &ports,
+            &Control::default(),
+            &|_| {},
+        )
+    };
+    let why = "OrcaSlicer didn't start: libGL.so.1 is missing";
+    assert_eq!(run(&broken), End::Failed(why.into()));
+    assert_eq!(fs::read(&live).unwrap(), b"old");
+    assert!(view(&config, &host, OrcaSlicer).update);
+
+    assert_eq!(run(&healthy), End::Done);
+    assert_eq!(fs::read(&live).unwrap(), b"new");
+    assert!(!view(&config, &host, OrcaSlicer).update);
+    assert!(!trial.exists() && !config.join("bin/orcaslicer.old").exists());
+}
+
+#[test]
+fn only_a_failure_can_be_dismissed() {
+    let jobs = Arc::new(Jobs::default());
+    let ticket = jobs.begin_install(CrealityPrint).unwrap();
+    jobs.dismiss(CrealityPrint);
+    assert!(jobs.view(CrealityPrint).is_some());
+    ticket.end(End::Failed("no space".into()));
+    jobs.dismiss(CrealityPrint);
+    assert_eq!(jobs.view(CrealityPrint), None);
 }

@@ -170,6 +170,40 @@ describe("SlicerEngines", () => {
     expect(calls().at(-1)).toEqual(["slicer_engines_redetect", { again: true }]);
   });
 
+  it("keeps the first check's result when something is clicked while it runs", async () => {
+    const found = { origin: "found", path: "/usr/bin/prusa-slicer" } as const;
+    const health = { ok: true, version: "2.9.8", detail: null };
+    let finish = (_: SlicerEngine[]) => {};
+    const lists = [[prusa(found)], [prusa({ ...found, health, version: "2.9.8", default: true })]];
+    vi.mocked(call).mockImplementation((command: string) => {
+      if (command === "slicer_engines_list") return Promise.resolve(lists.shift()!);
+      if (command === "slicer_engine_set_default") return Promise.resolve([prusa({ ...found, default: true })]);
+      return new Promise((resolve) => (finish = resolve as typeof finish));
+    });
+    render(<SlicerEngines />);
+    await userEvent.click(await screen.findByRole("button", { name: "Use PrusaSlicer as default" }));
+    const c = await card("PrusaSlicer");
+    expect(await within(c).findByText("Default")).toBeInTheDocument();
+    await act(async () => finish([prusa({ ...found, health })]));
+    expect(await within(c).findByText("2.9.8")).toBeInTheDocument();
+    expect(within(c).getByText("Default")).toBeInTheDocument();
+    expect(calls().map(([command]) => command)).toEqual([
+      "slicer_engines_list",
+      "slicer_engines_redetect",
+      "slicer_engine_set_default",
+      "slicer_engines_list",
+    ]);
+  });
+
+  it("can update a Flathub copy, which has no fixed version to compare", async () => {
+    const health = { ok: true, version: "2.9.8", detail: null };
+    const copy = prusa({ origin: "managed", path: "/x", health, offeredVersion: null });
+    answer({ slicer_engines_list: [[copy]], slicer_engine_install: [[copy]] });
+    render(<SlicerEngines />);
+    await userEvent.click(await screen.findByRole("button", { name: "Update PrusaSlicer" }));
+    expect(calls().at(-1)).toEqual(["slicer_engine_install", { id: "prusa-slicer" }]);
+  });
+
   it("offers an update for its own older copy", async () => {
     answer({ slicer_engines_list: [[installed({ version: "7.0.1", update: true })]], slicer_engine_install: [[installed()]] });
     render(<SlicerEngines />);

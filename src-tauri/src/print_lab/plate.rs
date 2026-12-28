@@ -232,8 +232,6 @@ pub(crate) async fn print_lab_plate_install_slicer(
         .map_err(|e| e.to_string())?
 }
 
-/// Install the pinned OrcaSlicer, for the plate tools, the Slicer tab or the
-/// agent's slice tool. `on` gets the percent downloaded, when known.
 /// Wait for the managed OrcaSlicer files. Another install can hold them for
 /// minutes; `None` once `stop` says so.
 pub(crate) fn lock_slicer(stop: &dyn Fn() -> bool) -> Option<MutexGuard<'static, ()>> {
@@ -249,6 +247,8 @@ pub(crate) fn lock_slicer(stop: &dyn Fn() -> bool) -> Option<MutexGuard<'static,
     }
 }
 
+/// Install the pinned OrcaSlicer, for the plate tools, the Slicer tab or the
+/// agent's slice tool. `on` gets the percent downloaded, when known.
 pub(crate) fn install_slicer(
     dir: &Path,
     stop: &dyn Fn() -> bool,

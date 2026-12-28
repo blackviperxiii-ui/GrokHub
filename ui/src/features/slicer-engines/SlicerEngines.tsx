@@ -34,6 +34,7 @@ export function SlicerEngines() {
   // A slow answer never replaces one that was asked for later.
   const asked = useRef(0);
   const shown = useRef(0);
+  const checking = useRef(false);
 
   async function show(job: () => Promise<SlicerEngine[]>) {
     const turn = ++asked.current;
@@ -41,29 +42,30 @@ export function SlicerEngines() {
     if (turn > shown.current) {
       shown.current = turn;
       setEngines(next);
+      if (!checking.current && next.some((e) => e.origin && !e.health && e.job?.state !== "running")) {
+        void look(false);
+      }
     }
-    return next;
+    return turn === shown.current;
   }
 
   async function look(again: boolean) {
+    checking.current = true;
     setLooking(true);
-    setError(null);
+    if (again) setError(null);
     try {
-      await show(() => redetectEngines(again));
+      // The user may have changed something meanwhile; then its list is old.
+      if (!(await show(() => redetectEngines(again)))) await show(listEngines);
     } catch (err) {
       setError({ id: null, text: errorText(err) });
     } finally {
+      checking.current = false;
       setLooking(false);
     }
   }
 
   function open() {
-    show(listEngines).then(
-      (found) => {
-        if (found.some((e) => e.origin && !e.health)) void look(false);
-      },
-      (err: unknown) => setError({ id: null, text: errorText(err) }),
-    );
+    show(listEngines).catch((err: unknown) => setError({ id: null, text: errorText(err) }));
   }
 
   const act: Act = async (id, job) => {
@@ -112,8 +114,8 @@ export function SlicerEngines() {
       <div className="slicer-engines-head">
         <p className="note">
           A slicer turns a 3D model into a file your printer can print. Each one is a separate program, downloaded from
-          its own makers. For now the Slicer tab always slices with OrcaSlicer; your default is saved for when it can
-          use the others.
+          its own makers. For now the Slicer tab slices only with the OrcaSlicer that {PRODUCT_NAME} installs, on
+          Windows and Linux; your default is saved for when it can use the others.
         </p>
         <button type="button" className="quiet" disabled={looking} onClick={() => void look(true)}>
           {looking ? "Looking…" : "Re-detect"}
@@ -228,6 +230,16 @@ function EngineCard({
             onClick={() => void act(id, () => installEngine(id))}
           >
             Update to{version}
+          </button>
+        )}
+        {!running && origin === "managed" && !engine.offeredVersion && (
+          <button
+            type="button"
+            aria-label={`Update ${name}`}
+            disabled={busy}
+            onClick={() => void act(id, () => installEngine(id))}
+          >
+            Update
           </button>
         )}
         {!engine.default && (

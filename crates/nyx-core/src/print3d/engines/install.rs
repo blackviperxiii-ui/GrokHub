@@ -3,6 +3,9 @@
 //! Each install unpacks into a folder of its own and is started once.
 //! `current.json`, written last, names the folder in use, so a download,
 //! unpack or start that fails leaves the engine that worked before in place.
+//!
+//! A Windows setup program and Flatpak choose their own folder. Those count as
+//! the app's own only when they weren't on the computer before.
 
 use std::fs;
 use std::io::Read;
@@ -16,7 +19,7 @@ use crate::model_download::{Control, Progress};
 use crate::proc_util::{capture_cancellable, capture_within, command, CaptureOutcome, Captured};
 use crate::runtime_download::{self as rd, ArchiveFormat, Fetch, Outcome};
 
-use super::detect::{detect, find_program, Host, FLATPAK_USER_BIN};
+use super::detect::{find_program, in_program_folders, Host, FLATPAK_USER_BIN};
 use super::jobs::{End, Step};
 use super::release::{self, Target};
 use super::{engine, engines_dir, orca_mark, remember_check, Engine, EngineId, Os, ORCA_SLICER};
@@ -42,7 +45,7 @@ pub struct Health {
 /// The app's own copy of an engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mark {
-    /// The release it came from; `None` from Flathub, which updates itself.
+    /// The release it came from; `None` from Flathub, which has only its newest.
     pub tag: Option<String>,
     pub program: PathBuf,
 }
@@ -50,9 +53,24 @@ pub struct Mark {
 #[derive(Serialize, Deserialize)]
 struct Current {
     tag: Option<String>,
-    /// The folder beside this file; `None` for a Flatpak.
-    build: Option<String>,
-    program: PathBuf,
+    place: Place,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum Place {
+    /// `program` inside the folder `build` beside this file.
+    Folder {
+        build: String,
+        program: PathBuf,
+    },
+    /// Where the maker's setup program put it.
+    Setup {
+        program: PathBuf,
+    },
+    Flatpak {
+        id: String,
+    },
 }
 
 fn dir(config: &Path, engine: &Engine) -> PathBuf {
@@ -71,18 +89,19 @@ pub fn managed(config: &Path, host: &Host, id: EngineId) -> Option<Mark> {
         }
     }
     let current = read_current(config, id)?;
-    let program = match &current.build {
-        Some(build) => dir(config, engine(id)).join(build).join(&current.program),
-        None => host
-            .home
-            .as_ref()?
-            .join(FLATPAK_USER_BIN)
-            .join(&current.program),
+    let program = match current.place {
+        Place::Folder { build, program } => dir(config, engine(id)).join(build).join(program),
+        Place::Setup { program } => program,
+        Place::Flatpak { id } => flatpak_launcher(host, &id)?,
     };
     program.is_file().then_some(Mark {
         tag: current.tag,
         program,
     })
+}
+
+fn flatpak_launcher(host: &Host, id: &str) -> Option<PathBuf> {
+    Some(host.home.as_ref()?.join(FLATPAK_USER_BIN).join(id))
 }
 
 /// What an install needs from outside: the release list, the file, and the
@@ -111,7 +130,14 @@ pub fn install(
     } else {
         install_release(config, host, engine, ports, ctl, on)
     };
-    run.err().unwrap_or(End::Done)
+    match run {
+        // The copy just installed is the one to use, not a path that didn't work.
+        Ok(()) => match super::set_custom_path(config, host, id, "") {
+            Ok(()) => End::Done,
+            Err(why) => End::Failed(why),
+        },
+        Err(end) => end,
+    }
 }
 
 fn failed(e: impl std::fmt::Display) -> End {
@@ -145,7 +171,10 @@ fn install_release(
 
     let home = dir(config, engine);
     fs::create_dir_all(&home).map_err(failed)?;
-    let old = read_current(config, engine.id).and_then(|c| c.build);
+    let old = read_current(config, engine.id).and_then(|c| match c.place {
+        Place::Folder { build, .. } => Some(build),
+        _ => None,
+    });
     drop_builds(&home, old.as_deref());
     let part = rd::fetch_asset(&home, &asset, ports.fetch, ctl, &mut |p| {
         on(download_step(p))
@@ -154,6 +183,9 @@ fn install_release(
     go_on(ctl)?;
 
     on(Step::Unpacking);
+    if asset.format == "exe" {
+        return install_setup(config, host, engine, ports, &part, on);
+    }
     let build = format!("{}-{}", engine.version(), crate::now_ms());
     let into = home.join(&build);
     let placed = fs::create_dir_all(&into)
@@ -166,11 +198,13 @@ fn install_release(
         started(engine, &health)?;
         let current = Current {
             tag: Some(engine.tag.to_string()),
-            build: Some(build.clone()),
-            program: program
-                .strip_prefix(&into)
-                .map_err(|e| e.to_string())?
-                .to_path_buf(),
+            place: Place::Folder {
+                build: build.clone(),
+                program: program
+                    .strip_prefix(&into)
+                    .map_err(|e| e.to_string())?
+                    .to_path_buf(),
+            },
         };
         write_current(&home, &current)?;
         remember_check(config, host.os, engine.id, &program, health);
@@ -178,14 +212,46 @@ fn install_release(
     });
     if let Err(why) = ready {
         let _ = fs::remove_dir_all(&into);
-        // A setup program may keep to its own folder; that copy is found there.
-        if asset.format == "exe" && detect(engine, host).is_some() {
-            return Ok(());
-        }
         return Err(End::Failed(why));
     }
     drop_builds(&home, Some(&build));
     Ok(())
+}
+
+/// Run the maker's Windows setup program. It keeps to the folder an earlier
+/// copy was registered in, so it is left to choose, and updates that in place.
+fn install_setup(
+    config: &Path,
+    host: &Host,
+    engine: &Engine,
+    ports: &Ports,
+    part: &Path,
+    on: &dyn Fn(Step),
+) -> Result<(), End> {
+    let ours = managed(config, host, engine.id).is_some();
+    let had = in_program_folders(engine, host).is_some();
+    let setup = with_extension(part, "exe").map_err(End::Failed)?;
+    let ran = run_setup(host, &setup, "/S", true);
+    let _ = fs::remove_file(setup);
+    ran.map_err(End::Failed)?;
+    let program = in_program_folders(engine, host).ok_or_else(|| {
+        End::Failed(format!(
+            "The {} setup finished, but the program isn't in the usual folders. \
+             Choose it under \"Use a copy you already have\".",
+            engine.name
+        ))
+    })?;
+    if ours || !had {
+        let current = Current {
+            tag: Some(engine.tag.to_string()),
+            place: Place::Setup {
+                program: program.clone(),
+            },
+        };
+        write_current(&dir(config, engine), &current).map_err(End::Failed)?;
+    }
+    on(Step::Checking);
+    check_in_place(config, host, engine, ports, &program)
 }
 
 fn started(engine: &Engine, health: &Health) -> Result<(), String> {
@@ -271,11 +337,51 @@ fn install_orca(
     on: &dyn Fn(Step),
 ) -> Result<(), End> {
     let engine = engine(EngineId::OrcaSlicer);
+    if ORCA_SLICER.installed(config) {
+        on(Step::Checking);
+        let program = ORCA_SLICER.program_path(config);
+        return check_in_place(config, host, engine, ports, &program);
+    }
+    // Unpacked and started elsewhere first, so a bad release never replaces
+    // the copy the Slicer tab runs.
+    let trial = dir(config, engine).join("trial");
     let program = ORCA_SLICER
-        .download(config, key, ports.fetch, ctl, &mut |p| on(download_step(p)))
+        .download(&trial, key, ports.fetch, ctl, &mut |p| on(download_step(p)))
         .map_err(|o| download_end(engine, o))?;
     on(Step::Checking);
-    check_in_place(config, host, engine, ports, &program)
+    let health = (ports.check)(engine.id, &program);
+    let placed = started(engine, &health)
+        .and_then(|()| replace(engine, &ORCA_SLICER.dir(&trial), &ORCA_SLICER.dir(config)));
+    let _ = fs::remove_dir_all(&trial);
+    placed.map_err(End::Failed)?;
+    let program = ORCA_SLICER.program_path(config);
+    remember_check(config, host.os, engine.id, &program, health);
+    Ok(())
+}
+
+/// Move `new` to `live`, and put the old `live` back if that fails.
+fn replace(engine: &Engine, new: &Path, live: &Path) -> Result<(), String> {
+    let old = live.with_extension("old");
+    let _ = fs::remove_dir_all(&old);
+    let had = live.exists();
+    if had {
+        fs::rename(live, &old).map_err(|e| in_use(engine, "replace", &e))?;
+    } else if let Some(parent) = live.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = fs::rename(new, live) {
+        if had {
+            let _ = fs::rename(&old, live);
+        }
+        return Err(in_use(engine, "replace", &e));
+    }
+    let _ = fs::remove_dir_all(&old);
+    Ok(())
+}
+
+fn in_use(engine: &Engine, what: &str, e: &std::io::Error) -> String {
+    let name = engine.name;
+    format!("Couldn't {what} {name}. Close it, let any slice finish, and try again. ({e})")
 }
 
 fn install_flatpak(
@@ -297,6 +403,8 @@ fn install_flatpak(
             engine.name
         ))
     })?;
+    let launcher = flatpak_launcher(host, id).ok_or_else(|| failed("No home folder is set."))?;
+    let ours = read_current(config, engine.id).is_some() || !launcher.is_file();
     on(Step::Downloading {
         done: 0,
         total: None,
@@ -309,7 +417,15 @@ fn install_flatpak(
             "flathub",
             FLATHUB,
         ][..],
-        &["install", "--user", "--noninteractive", "-y", "flathub", id],
+        &[
+            "install",
+            "--user",
+            "--or-update",
+            "--noninteractive",
+            "-y",
+            "flathub",
+            id,
+        ],
     ] {
         let mut cmd = command(&flatpak);
         cmd.args(args);
@@ -321,19 +437,15 @@ fn install_flatpak(
             CaptureOutcome::SpawnFailed(why) => return Err(End::Failed(why)),
         }
     }
-    let home = dir(config, engine);
-    fs::create_dir_all(&home).map_err(failed)?;
-    let current = Current {
-        tag: None,
-        build: None,
-        program: id.into(),
-    };
-    write_current(&home, &current).map_err(End::Failed)?;
+    if !launcher.is_file() {
+        return Err(failed("Flatpak finished, but the program isn't there."));
+    }
+    if ours {
+        let place = Place::Flatpak { id: id.into() };
+        write_current(&dir(config, engine), &Current { tag: None, place }).map_err(End::Failed)?;
+    }
     on(Step::Checking);
-    let program = managed(config, host, engine.id)
-        .ok_or_else(|| failed("Flatpak finished, but the program isn't there."))?
-        .program;
-    check_in_place(config, host, engine, ports, &program)
+    check_in_place(config, host, engine, ports, &launcher)
 }
 
 fn flatpak_program(host: &Host) -> Option<PathBuf> {
@@ -369,7 +481,7 @@ fn unpack(
             let _ = fs::remove_file(&app);
         }
         "zip" => rd::extract_archive(file, ArchiveFormat::Zip, into)?,
-        "dmg" => copy_from_disk_image(engine, file, into)?,
+        "dmg" => copy_from_disk_image(engine, host, file, into)?,
         "msi" => {
             let file = with_extension(file, "msi")?;
             let args = format!(
@@ -377,14 +489,7 @@ fn unpack(
                 file.display(),
                 into.display()
             );
-            let ran = run_setup(Path::new("msiexec.exe"), &args, false);
-            let _ = fs::remove_file(file);
-            ran?;
-        }
-        "exe" => {
-            let file = with_extension(file, "exe")?;
-            // The folder comes last and unquoted, as NSIS setup programs expect.
-            let ran = run_setup(&file, &format!("/S /D={}", into.display()), true);
+            let ran = run_setup(host, Path::new("msiexec.exe"), &args, false);
             let _ = fs::remove_file(file);
             ran?;
         }
@@ -410,51 +515,64 @@ fn with_extension(file: &Path, ext: &str) -> Result<PathBuf, String> {
 
 /// Run a Windows setup program to its end. `admin` shows Windows' own
 /// permission prompt. Paths go through the environment, never the script.
-fn run_setup(program: &Path, args: &str, admin: bool) -> Result<(), String> {
+fn run_setup(host: &Host, program: &Path, args: &str, admin: bool) -> Result<(), String> {
     let verb = if admin { " -Verb RunAs" } else { "" };
     let script = format!(
         "$ErrorActionPreference='Stop'; $p = Start-Process -FilePath $env:NYX_SETUP \
          -ArgumentList $env:NYX_SETUP_ARGS -Wait -PassThru{verb}; exit $p.ExitCode"
     );
     finish(
-        command("powershell.exe")
+        command(host.tool("powershell.exe"))
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .env("NYX_SETUP", program)
             .env("NYX_SETUP_ARGS", args),
     )
 }
 
-fn copy_from_disk_image(engine: &Engine, image: &Path, into: &Path) -> Result<(), String> {
+fn copy_from_disk_image(
+    engine: &Engine,
+    host: &Host,
+    image: &Path,
+    into: &Path,
+) -> Result<(), String> {
     let mount = into.with_extension("mount");
     fs::create_dir_all(&mount).map_err(|e| e.to_string())?;
-    let copied = finish(
-        command("/usr/bin/hdiutil")
-            .args([
-                "attach",
-                "-nobrowse",
-                "-readonly",
-                "-noautoopen",
-                "-mountpoint",
-            ])
-            .arg(&mount)
-            .arg(image),
-    )
-    .and_then(|()| {
-        let program = find_program(&mount, engine.programs(Os::Macos), 8)
-            .ok_or_else(|| format!("{} isn't in the maker's download.", engine.name))?;
-        let app = program
-            .ancestors()
-            .filter(|p| p.extension().is_some_and(|e| e == "app"))
-            .last()
-            .ok_or("There is no app in the maker's download.")?;
-        let name = app.file_name().ok_or("That app has no name.")?;
-        finish(command("/usr/bin/ditto").arg(app).arg(into.join(name)))
-    });
-    let _ = finish(
-        command("/usr/bin/hdiutil")
-            .args(["detach", "-force"])
-            .arg(&mount),
-    );
+    let hdiutil = || command(host.tool("hdiutil"));
+    let attach = |image: &Path| {
+        finish(
+            hdiutil()
+                .args(["attach", "-nobrowse", "-readonly", "-noautoopen"])
+                .arg("-mountpoint")
+                .arg(&mount)
+                .arg(image),
+        )
+    };
+    // An image with a licence prompt waits for an answer; a plain copy of it
+    // has no prompt.
+    let plain = into.with_extension("cdr");
+    let copied = attach(image)
+        .or_else(|_| {
+            finish(
+                hdiutil()
+                    .args(["convert", "-format", "UDTO", "-o"])
+                    .arg(&plain)
+                    .arg(image),
+            )?;
+            attach(&plain)
+        })
+        .and_then(|()| {
+            let program = find_program(&mount, engine.programs(Os::Macos), 8)
+                .ok_or_else(|| format!("{} isn't in the maker's download.", engine.name))?;
+            let app = program
+                .ancestors()
+                .filter(|p| p.extension().is_some_and(|e| e == "app"))
+                .last()
+                .ok_or("There is no app in the maker's download.")?;
+            let name = app.file_name().ok_or("That app has no name.")?;
+            finish(command(host.tool("ditto")).arg(app).arg(into.join(name)))
+        });
+    let _ = finish(hdiutil().args(["detach", "-force"]).arg(&mount));
+    let _ = fs::remove_file(&plain);
     let _ = fs::remove_dir(&mount);
     copied
 }
@@ -469,29 +587,31 @@ pub fn remove(config: &Path, host: &Host, id: EngineId) -> Result<(), String> {
         return Ok(());
     };
     let home = dir(config, engine);
-    match &current.build {
-        None => {
+    match &current.place {
+        Place::Folder { .. } => {}
+        Place::Flatpak { id } if managed(config, host, engine.id).is_some() => {
             let flatpak =
                 flatpak_program(host).ok_or("Flatpak isn't on this computer any more.")?;
-            let id = engine.flatpak.ok_or("No Flatpak is known.")?;
-            if managed(config, host, engine.id).is_some() {
-                finish(command(flatpak).args([
-                    "uninstall",
-                    "--user",
-                    "--noninteractive",
-                    "-y",
-                    id,
-                ]))?;
-            }
+            finish(command(flatpak).args(["uninstall", "--user", "--noninteractive", "-y", id]))?;
         }
-        // A setup program also added shortcuts and an entry in Windows' app list.
-        Some(build) => {
-            let uninstaller = home.join(build).join("Uninstall.exe");
-            if host.os == Os::Windows && uninstaller.is_file() {
-                let args = format!("/S _?={}", home.join(build).display());
-                run_setup(&uninstaller, &args, true)?;
+        Place::Setup { program } if program.is_file() => {
+            let folder = program.parent().ok_or("That program has no folder.")?;
+            let uninstaller = folder.join("Uninstall.exe");
+            if !uninstaller.is_file() {
+                return Err(format!(
+                    "{} has no uninstaller. Remove it in Windows Settings, under Apps.",
+                    engine.name
+                ));
             }
+            // `_?=` keeps it in this process, so it is done when this returns.
+            run_setup(
+                host,
+                &uninstaller,
+                &format!("/S _?={}", folder.display()),
+                true,
+            )?;
         }
+        Place::Flatpak { .. } | Place::Setup { .. } => {}
     }
     discard(engine, &home)
 }
@@ -501,12 +621,7 @@ pub fn remove(config: &Path, host: &Host, id: EngineId) -> Result<(), String> {
 fn discard(engine: &Engine, dir: &Path) -> Result<(), String> {
     let gone = dir.with_extension("removed");
     let _ = fs::remove_dir_all(&gone);
-    fs::rename(dir, &gone).map_err(|e| {
-        format!(
-            "Couldn't remove {}. Close it and try again. ({e})",
-            engine.name
-        )
-    })?;
+    fs::rename(dir, &gone).map_err(|e| in_use(engine, "remove", &e))?;
     let _ = fs::remove_dir_all(&gone);
     Ok(())
 }

@@ -158,6 +158,7 @@ pub(crate) async fn slicer_engine_set_default(
 
 fn set_path(config: &Path, host: &Host, id: EngineId, path: &str) -> Result<(), String> {
     engines::set_custom_path(config, host, id, path)?;
+    JOBS.dismiss(id);
     engines::check_found(config, host, Some(id), false, &install::check)
 }
 
@@ -302,6 +303,7 @@ mod tests {
             path: vec![],
             roots: vec![],
             flatpak: vec![],
+            tools: None,
         };
         let json = serde_json::to_value(rows(&dir, &host)).unwrap();
         assert_eq!(json[0]["id"], "creality-print");
