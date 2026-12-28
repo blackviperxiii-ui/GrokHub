@@ -9,6 +9,7 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
+use super::super::engines::CREALITY_CLI;
 use super::super::profiles::ResolvedProfiles;
 use super::super::slicer::{build_cli_args, SliceRequest};
 use super::gcode::{render, Names, Part};
@@ -28,7 +29,7 @@ fn save(path: &Path, bytes: &[u8]) -> Result<(), SliceError> {
     fs::write(path, bytes).map_err(|e| invalid(e.to_string()))
 }
 
-/// The default. Its command line has no flags to arrange, orient, assign
+/// Its command line has no flags to arrange, orient, assign
 /// filaments or pack a 3MF, so the job file says all of it.
 pub(super) struct CrealityPrint;
 
@@ -49,7 +50,7 @@ impl SliceEngine for CrealityPrint {
         // `--cli` comes first: without it the window opens. Without
         // `--need-gcode-file` it slices and then deletes the G-code.
         let mut args = args(&[
-            "--cli",
+            CREALITY_CLI,
             "--slice",
             &job.plate.to_string(),
             "--need-gcode-file",

@@ -163,7 +163,7 @@ export function PrintHistory({ printer, printers, state, spools, onPrinter, onRe
     && view.jobs.some((j) => j.end === "finished") && !view.jobs.some((j) => j.fileKept);
 
   return (
-    <section aria-label="Print history">
+    <section className="ledger-section" aria-label="Print history">
       <div className="ledger-head">
         <h3>Print history</h3>
         {printers.length > 0 && (
@@ -179,8 +179,8 @@ export function PrintHistory({ printer, printers, state, spools, onPrinter, onRe
           </label>
         )}
       </div>
-      {printers.length === 0 && <p>Add a printer in Printers &amp; CFS to see its past prints.</p>}
-      {printer !== "" && state.kind === "loading" && <p role="status">Reading {printer}…</p>}
+      {printers.length === 0 && <p className="ledger-empty">Add a printer in Printers &amp; CFS to see its past prints.</p>}
+      {printer !== "" && state.kind === "loading" && <p className="ledger-loading" role="status">Reading {printer}…</p>}
       {state.kind === "failed" && (
         <ErrorCard message={`Couldn't load the print history: ${state.text}`} label="Error loading the print history" onRetry={onReload} />
       )}
@@ -209,7 +209,7 @@ export function PrintHistory({ printer, printers, state, spools, onPrinter, onRe
             </div>
           )}
           {view.totals && (
-            <p className="ledger-muted">
+            <p className="ledger-summary-bar">
               {view.totals.jobs} prints, {duration(view.totals.printSecs)} and {Math.round(view.totals.filamentMm / 1000)} m
               of filament in all.
             </p>
@@ -219,7 +219,7 @@ export function PrintHistory({ printer, printers, state, spools, onPrinter, onRe
               Clone Known-Good Slice needs a printer that shares its files, such as one with Moonraker, and the file still on it.
             </p>
           )}
-          {view.jobs.length === 0 && !view.error && <p>No prints yet.</p>}
+          {view.jobs.length === 0 && !view.error && <p className="ledger-empty">No prints yet.</p>}
           {view.jobs.length > 0 && (
             <ul className="ledger-jobs">
               {view.jobs.map((job) => (

@@ -1181,7 +1181,7 @@ export function Library({
             </div>
           )}
           {tile && (
-            <SplitPane className="library-body" ratio="minmax(0, 1fr) clamp(280px, 24cqi, 420px)">
+            <SplitPane className="library-body" ratio="minmax(0, 1fr) clamp(300px, 24cqi, 440px)">
               <FluidGrid
                 as="ul"
                 className="library-grid"
@@ -1210,52 +1210,63 @@ export function Library({
                 ))}
               </FluidGrid>
               <aside className="library-detail card" aria-label="Game details">
-                <Art
-                  name={tileName(tile)}
-                  seed={tileSeed(tile)}
-                  src={
-                    tile.kind === "steam"
-                      ? covers[coverKey(tile.game.appId, "wide")]
-                      : covers[bnetCoverKey(tile.game.product, "wide")]
-                  }
-                  shape="wide"
-                />
-                <h2>{tileName(tile)}</h2>
-                {tile.kind === "steam" && (
-                  <>
-                    <p className="card-status">{playtimeLabel(tile.game.playtimeMin)}</p>
-                    {tile.game.lastPlayed > 0 && (
-                      <p className="card-status">
-                        Last played {new Date(tile.game.lastPlayed * 1000).toLocaleDateString()}
-                      </p>
-                    )}
-                    {!tile.game.installed && (
-                      <p className="card-status">Steam is still downloading or updating it.</p>
-                    )}
-                    <button type="button" disabled={busy} onClick={() => void playSteam(tile.game)}>
-                      Play
-                    </button>
-                  </>
-                )}
-                {tile.kind === "battlenet" && (
-                  <>
-                    <p className="card-status">
-                      {tile.game.prefix ? "Battle.net in a Wine prefix" : "Battle.net"}
-                    </p>
-                    <div className="library-detail-actions">
-                      <button type="button" disabled={busy} onClick={() => void playBnet(tile.game)}>
-                        Play
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void openBnetFolder(tile.game)}
-                      >
-                        Open folder
-                      </button>
-                    </div>
-                  </>
-                )}
+                <div className="library-detail-hero">
+                  <Art
+                    name={tileName(tile)}
+                    seed={tileSeed(tile)}
+                    src={
+                      tile.kind === "steam"
+                        ? covers[coverKey(tile.game.appId, "wide")]
+                        : covers[bnetCoverKey(tile.game.product, "wide")]
+                    }
+                    shape="wide"
+                  />
+                </div>
+                <div className="library-detail-summary">
+                  <h2>{tileName(tile)}</h2>
+                  {tile.kind === "steam" && (
+                    <>
+                      <div className="library-detail-meta">
+                        <p className="card-status">{playtimeLabel(tile.game.playtimeMin)}</p>
+                        {tile.game.lastPlayed > 0 && (
+                          <p className="card-status">
+                            Last played {new Date(tile.game.lastPlayed * 1000).toLocaleDateString()}
+                          </p>
+                        )}
+                        {!tile.game.installed && (
+                          <p className="card-status">Steam is still downloading or updating it.</p>
+                        )}
+                      </div>
+                      <div className="library-detail-actions">
+                        <button type="button" disabled={busy} onClick={() => void playSteam(tile.game)}>
+                          Play
+                        </button>
+                      </div>
+                    </>
+                  )}
+                  {tile.kind === "battlenet" && (
+                    <>
+                      <div className="library-detail-meta">
+                        <p className="card-status">
+                          {tile.game.prefix ? "Battle.net in a Wine prefix" : "Battle.net"}
+                        </p>
+                      </div>
+                      <div className="library-detail-actions">
+                        <button type="button" disabled={busy} onClick={() => void playBnet(tile.game)}>
+                          Play
+                        </button>
+                        <button
+                          type="button"
+                          className="quiet"
+                          disabled={busy}
+                          onClick={() => void openBnetFolder(tile.game)}
+                        >
+                          Open folder
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
                 <GameCompanion
                   key={tileKey(tile)}
                   target={companionTarget(tile)}

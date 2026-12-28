@@ -53,7 +53,11 @@ const slicerEngine = (id, name, source, offeredVersion, over = {}) => ({
 });
 const healthy = (version) => ({ ok: true, version, detail: null });
 const SLICER_ENGINES = [
-  slicerEngine("creality-print", "Creality Print", "CrealityOfficial/CrealityPrint", "7.3.3", { default: true }),
+  slicerEngine("orca-slicer", "OrcaSlicer", "OrcaSlicer/OrcaSlicer", "2.5.4", {
+    default: true, origin: "managed", path: "/home/user/.config/nyx-agent/bin/orcaslicer/orca-slicer", version: "2.4.0",
+    size: 201_214_456, health: healthy("2.4.0"), update: true,
+  }),
+  slicerEngine("creality-print", "Creality Print", "CrealityOfficial/CrealityPrint", "7.3.3"),
   slicerEngine("prusa-slicer", "PrusaSlicer", "prusa3d/PrusaSlicer", null, {
     origin: "found", path: "/var/lib/flatpak/exports/bin/com.prusa3d.PrusaSlicer", version: "2.9.8", health: healthy("2.9.8"),
   }),
@@ -62,10 +66,6 @@ const SLICER_ENGINES = [
     size: 188_743_680, health: { ok: false, version: null, detail: "error while loading shared libraries: libwebkit2gtk-4.1.so.0" },
   }),
   slicerEngine("cura-engine", "CuraEngine", "Ultimaker/CuraEngine", "5.14.1"),
-  slicerEngine("orca-slicer", "OrcaSlicer", "OrcaSlicer/OrcaSlicer", "2.5.4", {
-    origin: "managed", path: "/home/user/.config/nyx-agent/bin/orcaslicer/orca-slicer", version: "2.4.0",
-    size: 201_214_456, health: healthy("2.4.0"), update: true,
-  }),
 ];
 
 const BEHAVIOR = {
@@ -337,7 +337,7 @@ const PRINT_LAB = {
   },
   catalog: {
     defaultMachine: "K2 Plus 0.4 nozzle",
-    slicer: "Creality Print",
+    slicer: "OrcaSlicer",
     slicerInstalled: true, slicerProblem: null,
     printers: [{ model: "K2 Plus", machines: ["K2 Plus 0.4 nozzle"] }],
   },

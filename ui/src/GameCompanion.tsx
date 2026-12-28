@@ -194,17 +194,20 @@ export function GameCompanion({
           placeholder="Leave a note for next time"
         />
       </label>
-      <button type="button" disabled={busy || (!noteLoaded && !dirty)} onClick={() => void persist(draft)}>
-        Save note
-      </button>
-      {onAsk && (
-        <button
-          type="button"
-          onClick={() => onAsk(askAboutGameDraft(gameName?.trim() || notedGame))}
-        >
-          Ask about this game
+      <div className="game-companion-actions">
+        <button type="button" disabled={busy || (!noteLoaded && !dirty)} onClick={() => void persist(draft)}>
+          Save note
         </button>
-      )}
+        {onAsk && (
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => onAsk(askAboutGameDraft(gameName?.trim() || notedGame))}
+          >
+            Ask about this game
+          </button>
+        )}
+      </div>
       <div className="game-companion-news" aria-label="News since last played">
         <h3>Since you last played</h3>
         {frame === null && !newsError && <p className="card-status">Loading…</p>}

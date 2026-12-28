@@ -68,11 +68,11 @@ fn all_five_engines_are_listed_with_their_licence_and_source() {
     let gh = "https://github.com/";
     let row = |name, repo: &str, v: &str| (name, "AGPL-3.0", format!("{gh}{repo}"), v.to_string());
     let want = [
+        row("OrcaSlicer", "OrcaSlicer/OrcaSlicer", "2.5.4"),
         row("Creality Print", "CrealityOfficial/CrealityPrint", "7.3.3"),
         row("PrusaSlicer", "prusa3d/PrusaSlicer", "2.9.8"),
         row("Bambu Studio", "bambulab/BambuStudio", "02.09.02.65"),
         row("CuraEngine", "Ultimaker/CuraEngine", "5.14.1"),
-        row("OrcaSlicer", "OrcaSlicer/OrcaSlicer", "2.5.4"),
     ];
     assert_eq!(rows.len(), 5);
     for (got, want) in rows.iter().zip(&want) {
@@ -81,7 +81,8 @@ fn all_five_engines_are_listed_with_their_licence_and_source() {
 }
 
 #[test]
-fn creality_print_is_the_default_until_another_engine_is_chosen() {
+fn orcaslicer_is_the_default_until_another_engine_is_chosen() {
+    assert_eq!(EngineId::default(), OrcaSlicer);
     let t = Tmp::new("default");
     let (config, host) = (t.config(), t.host(Os::Linux));
     let defaults = |config: &Path| -> Vec<EngineId> {
@@ -91,13 +92,37 @@ fn creality_print_is_the_default_until_another_engine_is_chosen() {
             .map(|v| v.id)
             .collect()
     };
-    assert_eq!(defaults(&config), [CrealityPrint]);
+    assert_eq!(defaults(&config), [OrcaSlicer]);
+    assert_eq!(ENGINES[0].id, OrcaSlicer);
 
     set_default(&config, PrusaSlicer).unwrap();
     assert_eq!(defaults(&config), [PrusaSlicer]);
     assert_eq!(default_engine(&config), PrusaSlicer);
 
     fs::write(config.join("slicer-engines.json"), "not json").unwrap();
+    assert_eq!(default_engine(&config), OrcaSlicer);
+}
+
+#[test]
+fn a_creality_print_default_saved_unasked_becomes_orcaslicer() {
+    let t = Tmp::new("legacy-default");
+    let (config, host) = (t.config(), t.host(Os::Linux));
+    fs::create_dir_all(&config).unwrap();
+    let file = config.join("slicer-engines.json");
+    fs::write(
+        &file,
+        r#"{"default":"creality-print","custom":{},"checked":{}}"#,
+    )
+    .unwrap();
+    assert_eq!(default_engine(&config), OrcaSlicer);
+
+    fs::write(&file, r#"{"default":"bambu-studio"}"#).unwrap();
+    assert_eq!(default_engine(&config), BambuStudio);
+    set_custom_path(&config, &host, OrcaSlicer, "").unwrap();
+    assert_eq!(default_engine(&config), BambuStudio);
+
+    set_default(&config, CrealityPrint).unwrap();
+    set_custom_path(&config, &host, OrcaSlicer, "").unwrap();
     assert_eq!(default_engine(&config), CrealityPrint);
 }
 

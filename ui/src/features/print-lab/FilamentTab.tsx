@@ -170,18 +170,18 @@ function LedgerView({ ledger, printers, reloadLedger, onOpenClone }: {
   return (
     <div className="ledger">
       {error && <p role="alert">{error}</p>}
-      <section aria-label="Filament">
+      <section className="ledger-section" aria-label="Filament">
         <div className="ledger-head">
           <h3>Filament</h3>
           <button type="button" onClick={() => setEditing({ kind: "spool", spool: {} })}>Add spool</button>
         </div>
         {editing.kind === "spool" && !editing.spool.id && spoolForm(editing.spool)}
-        {ledger.spools.length === 0 && <p>No filament recorded yet.</p>}
+        {ledger.spools.length === 0 && <p className="ledger-empty">No filament recorded yet.</p>}
         <ul className="ledger-cards">
           {ledger.spools.map((spool) => {
             const title = spoolName(spool);
             if (editing.kind === "spool" && editing.spool.id === spool.id) {
-              return <li key={spool.id} style={{ gridColumn: "1 / -1" }}>{spoolForm(editing.spool)}</li>;
+              return <li key={spool.id} className="ledger-edit-slot">{spoolForm(editing.spool)}</li>;
             }
             return (
               <Stock key={spool.id} title={title} color={spool.color} left={spool.grams} full={spool.capacity} unit="g">
@@ -223,18 +223,18 @@ function LedgerView({ ledger, printers, reloadLedger, onOpenClone }: {
           ))}
         </ul>
       </section>
-      <section aria-label="Resin">
+      <section className="ledger-section" aria-label="Resin">
         <div className="ledger-head">
           <h3>Resin</h3>
           <button type="button" onClick={() => setEditing({ kind: "resin", resin: {} })}>Add resin</button>
         </div>
         {editing.kind === "resin" && !editing.resin.id && resinForm(editing.resin)}
-        {ledger.resins.length === 0 && <p>No resin recorded yet.</p>}
+        {ledger.resins.length === 0 && <p className="ledger-empty">No resin recorded yet.</p>}
         <ul className="ledger-cards">
           {ledger.resins.map((resin) => {
             const title = [resin.vendor, resin.name || resin.kind].filter(Boolean).join(" ");
             if (editing.kind === "resin" && editing.resin.id === resin.id) {
-              return <li key={resin.id} style={{ gridColumn: "1 / -1" }}>{resinForm(editing.resin)}</li>;
+              return <li key={resin.id} className="ledger-edit-slot">{resinForm(editing.resin)}</li>;
             }
             return (
               <Stock key={resin.id} title={title} color={resin.color} left={resin.ml} full={resin.capacity} unit="ml">
@@ -309,7 +309,7 @@ export function FilamentTab({ onOpenClone }: { onOpenClone: (name: string) => vo
           Refresh
         </button>
       </div>
-      {state.kind === "loading" && <p role="status">Loading the filament ledger…</p>}
+      {state.kind === "loading" && <p className="ledger-loading" role="status">Loading the filament ledger…</p>}
       {state.kind === "failed" && (
         <ErrorCard message={`Couldn't load the filament ledger: ${state.text}`} label="Error loading the filament ledger" onRetry={refresh} />
       )}

@@ -8,18 +8,32 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::EngineId;
-use crate::proc_util::command;
+use super::{headless_switch, EngineId};
+use crate::proc_util::{command, no_window};
 use crate::runtime_download::system_lib_found;
 
-/// A command that runs `program`, ready for its arguments. `folder` is the one
-/// the engine reads its inputs from and writes to, and unpacks itself into. It
-/// runs there too, as some leave a log in the folder they start in.
-pub(in crate::print3d) fn command_for(
+/// A command that runs `program` with `args`, headless: no console window on
+/// Windows, and the engine's own switch for command-line mode comes first.
+/// `folder` is the one the engine reads its inputs from and writes to, and
+/// unpacks itself into. It runs there too, as some leave a log in the folder
+/// they start in.
+pub(in crate::print3d) fn command_for<A: AsRef<OsStr>>(
     id: EngineId,
     program: &Path,
     folder: Option<&Path>,
+    args: &[A],
 ) -> Command {
+    let mut cmd = launcher(id, program, folder);
+    no_window(&mut cmd);
+    let args = args.iter().map(AsRef::as_ref);
+    match headless_switch(id, program) {
+        Some(switch) => cmd.arg(switch).args(args.filter(|a| *a != switch)),
+        None => cmd.args(args),
+    };
+    cmd
+}
+
+fn launcher(id: EngineId, program: &Path, folder: Option<&Path>) -> Command {
     // Its exported launcher can't be told to share a folder.
     if let (Some(app), Some(folder)) = (flatpak_app(program), folder) {
         let mut cmd = command("flatpak");
@@ -102,6 +116,7 @@ impl Screen {
 /// stopping the slice stops the screen too.
 pub(in crate::print3d) fn on_hidden_screen(xvfb: &Path, cmd: &Command) -> Command {
     let mut wrapped = command(xvfb);
+    no_window(&mut wrapped);
     wrapped
         .arg("-a")
         .arg(cmd.get_program())
@@ -123,6 +138,8 @@ mod tests {
     use super::*;
     use std::fs;
 
+    const NONE: &[&str] = &[];
+
     fn parts(cmd: &Command) -> Vec<String> {
         std::iter::once(cmd.get_program())
             .chain(cmd.get_args())
@@ -138,6 +155,7 @@ mod tests {
             EngineId::PrusaSlicer,
             launcher,
             Some(Path::new("/tmp/job 1")),
+            &["--export-gcode"],
         );
         assert_eq!(
             parts(&cmd),
@@ -146,7 +164,8 @@ mod tests {
                 "run",
                 "--die-with-parent",
                 "--filesystem=/tmp/job 1",
-                "com.prusa3d.PrusaSlicer"
+                "com.prusa3d.PrusaSlicer",
+                "--export-gcode"
             ]
         );
     }
@@ -154,7 +173,7 @@ mod tests {
     #[test]
     fn curaengine_out_of_its_appimage_starts_from_the_root_with_its_libraries() {
         let program = Path::new("/opt/slicers/cura/squashfs-root/CuraEngine");
-        let cmd = command_for(EngineId::CuraEngine, program, None);
+        let cmd = command_for(EngineId::CuraEngine, program, None, NONE);
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
         let libraries = cmd
             .get_envs()
@@ -164,7 +183,12 @@ mod tests {
             libraries,
             Some(OsStr::new("/opt/slicers/cura/squashfs-root"))
         );
-        let installed = command_for(EngineId::CuraEngine, Path::new("/usr/bin/CuraEngine"), None);
+        let installed = command_for(
+            EngineId::CuraEngine,
+            Path::new("/usr/bin/CuraEngine"),
+            None,
+            NONE,
+        );
         assert_eq!(installed.get_current_dir(), None);
     }
 
@@ -176,8 +200,84 @@ mod tests {
         fs::create_dir(dir.0.join("squashfs-root")).unwrap();
         let run = dir.0.join("squashfs-root/AppRun");
         fs::write(&run, "").unwrap();
-        let cmd = command_for(EngineId::OrcaSlicer, &program, None);
+        let cmd = command_for(EngineId::OrcaSlicer, &program, None, NONE);
         assert_eq!(cmd.get_program(), run.as_os_str());
+    }
+
+    #[test]
+    fn creality_print_always_starts_with_cli_for_help_and_slicing() {
+        let program = Path::new("/opt/custom/slicer");
+        let help = command_for(EngineId::CrealityPrint, program, None, &["--help"]);
+        assert_eq!(parts(&help), ["/opt/custom/slicer", "--cli", "--help"]);
+        let job = Path::new("/job");
+        let slice = command_for(
+            EngineId::CrealityPrint,
+            program,
+            Some(job),
+            &["--slice", "0"],
+        );
+        assert_eq!(
+            parts(&slice),
+            ["/opt/custom/slicer", "--cli", "--slice", "0"]
+        );
+        let again = command_for(
+            EngineId::CrealityPrint,
+            program,
+            Some(job),
+            &["--slice", "0", "--cli"],
+        );
+        assert_eq!(
+            parts(&again),
+            ["/opt/custom/slicer", "--cli", "--slice", "0"]
+        );
+        let wrapped = on_hidden_screen(Path::new("xvfb-run"), &slice);
+        assert_eq!(
+            parts(&wrapped),
+            [
+                "xvfb-run",
+                "-a",
+                "/opt/custom/slicer",
+                "--cli",
+                "--slice",
+                "0"
+            ]
+        );
+    }
+
+    #[test]
+    fn creality_print_keeps_cli_out_of_an_unpacked_appimage_and_under_another_engine() {
+        let dir = crate::print3d::plate::Scratch::new().unwrap();
+        let program = dir.0.join("CrealityPrint.AppImage");
+        fs::write(&program, "").unwrap();
+        fs::create_dir(dir.0.join("squashfs-root")).unwrap();
+        fs::write(dir.0.join("squashfs-root/AppRun"), "").unwrap();
+        let cmd = command_for(EngineId::CrealityPrint, &program, None, &["--help"]);
+        assert_eq!(parts(&cmd)[1..], ["--cli", "--help"]);
+
+        let exe = Path::new(r"C:\Program Files\Creality\CrealityPrint.exe");
+        let cmd = command_for(EngineId::OrcaSlicer, exe, None, &["--slice=0"]);
+        assert_eq!(parts(&cmd)[1..], ["--cli", "--slice=0"]);
+
+        let orca = command_for(
+            EngineId::OrcaSlicer,
+            Path::new("orca-slicer.exe"),
+            None,
+            &["--slice=0"],
+        );
+        assert_eq!(parts(&orca), ["orca-slicer.exe", "--slice=0"]);
+    }
+
+    #[test]
+    fn slicer_starts_use_the_windows_no_window_flag() {
+        struct Recorder(Option<u32>);
+        impl crate::proc_util::CreationFlags for Recorder {
+            fn set_creation_flags(&mut self, flags: u32) {
+                self.0 = Some(flags);
+            }
+        }
+        let mut flags = Recorder(None);
+        no_window(&mut flags);
+        assert_eq!(flags.0, Some(0x0800_0000));
     }
 
     #[test]

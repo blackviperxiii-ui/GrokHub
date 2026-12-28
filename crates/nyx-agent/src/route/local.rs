@@ -44,6 +44,7 @@ use nyx_core::model_registry::{
 use super::ladder::PREPARE_HARD;
 use super::policy::class_row;
 use crate::client::{CancelToken, ClientError, StreamEvent, TurnOutput, Usage};
+use crate::local_harness::{disclosure, hashline, pool, prefix, window};
 
 pub const PROVIDER_LOCAL: &str = "local";
 pub const LOCAL_PREFIX: &str = "local:";
@@ -2019,12 +2020,6 @@ pub(super) fn serve_request_streaming(
     // Nyx stays the assistant persona; the loaded device model is identified
     // separately so it can be named truthfully when asked.
     let mut req = req.clone();
-    super::identity::stamp(
-        &mut req.input,
-        live_tier(),
-        super::local_sidecar::model_name(&crate::perm::app_config_dir()).as_deref(),
-        req.effort.as_deref(),
-    );
     // A server without its vision projector (`--mmproj`) refuses any
     // request with a picture in it, and the picture stays in the chat, so
     // each later turn would fail too: unless the launch reads pictures, the
@@ -2048,15 +2043,18 @@ pub(super) fn serve_request_streaming(
     // before the window fit (frontier / Hangout chat-only never reach here).
     // Project chats also keep MCP connectors (Notion Command Center).
     // Order 0.109: a Command Center ask puts Notion MCP tools first.
-    if crate::tools::coding::wants_on_device(&req.conversation_id) {
+    let harness_id = if helper {
+        String::new()
+    } else {
+        req.conversation_id.clone()
+    };
+    let machine = crate::local_harness::tier_for(n_ctx);
+    let coding = crate::tools::coding::wants_on_device(&req.conversation_id);
+    if coding {
         if crate::slim_profile::should_apply(live_tier()) {
             crate::slim_profile::filter_tools(&mut req.tools, &req.conversation_id, &text);
             super::hybrid::apply_session_step_scope(&req.conversation_id, &mut req.tools);
-            crate::slim_profile::apply_slim_local_profile_for_model(
-                &mut req.input,
-                &text,
-                live_tier(),
-            );
+            prefix::slim(&harness_id, &mut req.input, &text, live_tier());
         } else {
             let keep_mcp = crate::code_guard::is_set(&req.conversation_id);
             crate::tools::coding::filter_tools_keeping_mcp(&mut req.tools, keep_mcp);
@@ -2071,11 +2069,19 @@ pub(super) fn serve_request_streaming(
     let can_draw = super::local_image::can_draw_here();
     let ask = crate::brain::is_picture_ask(&text);
     let keep = super::local_image::ready_on_device(&mut req, can_draw, ask);
+    prefix::settle(&mut req.input);
+    prefix::stamp(
+        &mut req.input,
+        live_tier(),
+        super::local_sidecar::model_name(&crate::perm::app_config_dir()).as_deref(),
+        req.effort.as_deref(),
+    );
     // A picture ask this computer can draw: the step must call the picture
     // tool. An engine that refuses a required tool call answers as usual.
     let forced = super::local_image::picture_step(&req, can_draw, ask).then(|| {
         let narrow = super::local_image::only_picture_tool(&req);
-        let (fitted, _) = super::local_fit::fit_keeping(&narrow, n_ctx, keep);
+        let (mut fitted, _) = super::local_fit::fit_keeping(&narrow, n_ctx, keep);
+        prefix::settle_fit(&mut fitted.input);
         let _force = super::local_image::ForceGuard::set();
         // Not shown live: when this step fails, the usual one thinks again.
         rt.chat_tools(&fitted, cancel)
@@ -2084,7 +2090,23 @@ pub(super) fn serve_request_streaming(
         Some(Ok(out)) => Ok(super::local_image::with_picture_call(out, &text)),
         Some(Err(e)) if cancel.is_cancelled() => Err(e),
         _ => {
-            let (fitted, _) = super::local_fit::fit_keeping(&req, n_ctx, keep);
+            if !harness_id.is_empty() {
+                if coding {
+                    disclosure::steady(&harness_id, &mut req.tools);
+                } else if !disclosure::disclose(&mut req, &text, machine, keep, own == Own::NewTurn)
+                {
+                    disclosure::release(&harness_id);
+                }
+                if machine.hashline() {
+                    hashline::describe(&mut req.tools);
+                }
+            }
+            let (mut fitted, _) = super::local_fit::fit_keeping(&req, n_ctx, keep);
+            prefix::settle_fit(&mut fitted.input);
+            if !harness_id.is_empty() {
+                disclosure::hold_dropped(&harness_id, &req.tools, &fitted.tools);
+                window::note(&harness_id, machine, n_ctx, &fitted);
+            }
             rt.chat_tools_stream(&fitted, cancel, &mut |ev| on_event(Some(ev)))
         }
     };
@@ -2219,10 +2241,20 @@ fn serve_within_at(
         note_task_reply(kind, &out, cancel);
         return out.map_err(ClientError::Protocol);
     }
-    let answer = if class == "background:summarize" {
-        rt.summarize(text, 60)
-    } else {
-        rt.classify(text, CLASS_LABELS)
+    let ask = |rt: &dyn LocalRuntime| {
+        if class == "background:summarize" {
+            rt.summarize(text, 60)
+        } else {
+            rt.classify(text, CLASS_LABELS)
+        }
+    };
+    let side = (requested_model.is_none() && pool::fits(text))
+        .then(pool::side)
+        .flatten()
+        .and_then(|side| ask(side.as_ref()).ok());
+    let answer = match side {
+        Some(v) => Ok(v),
+        None => ask(rt.as_ref()),
     };
     let v = answer.map_err(ClientError::Protocol)?;
     Ok(TurnOutput {

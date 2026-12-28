@@ -243,6 +243,8 @@ pub struct Sidecar {
     embed: Option<EmbedSlot>,
     /// That room, held while this server runs.
     _embed_hold: Option<super::local_resident::Hold>,
+    /// The room of a small pooled model beside the chat model.
+    _pool: Option<super::local_resident::Hold>,
     /// True when launched in `--models-preset` router mode.
     pub routed: bool,
     // An independent handle to this launch's log, never a newer server's.
@@ -780,6 +782,12 @@ impl Sidecar {
 
     /// Stop the child (best effort). Called from [`Drop`].
     pub fn stop(&self) {
+        if self._pool.is_some() {
+            POOLED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|t| *t != self.token);
+        }
         let mut child = self.child.lock().expect("sidecar lock");
         if let Some(m) = &self.managed {
             m.stop(&mut child, true);
@@ -804,6 +812,47 @@ impl Sidecar {
             return None;
         }
         loaded_backend(&log, self.routed)
+    }
+
+    /// The chat model loads only on first use.
+    fn lazy(&self) -> bool {
+        self.routed && self._pool.is_none()
+    }
+
+    /// A pooled start loads its chat model at once, so placement and memory
+    /// are checked as for a one-model start.
+    fn preload_pooled_chat(&self) -> Result<(), String> {
+        if self._pool.is_none() {
+            return Ok(());
+        }
+        let within = HEALTH_TIMEOUT_FIRST_LOAD_MAX.max(self.health_timeout);
+        let agent = loopback_get_agent(within, Some(within));
+        let chat = super::local_preset::SLOT_CHAT;
+        agent
+            .get(&format!("{}/props?model={chat}", self.base_url()))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .call()
+            .map_err(|e| format!("pooled chat model did not load: {e}"))
+            .and_then(super::local_http::reject_redirect)?;
+        POOLED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(self.token.clone());
+        if !cfg!(test) {
+            let (base, token) = (self.base_url(), self.token.clone());
+            std::thread::spawn(move || {
+                let small = super::local_preset::SLOT_SMALL;
+                let loaded =
+                    loopback_get_agent(Duration::from_secs(120), Some(Duration::from_secs(120)))
+                        .get(&format!("{base}/props?model={small}"))
+                        .header("Authorization", &format!("Bearer {token}"))
+                        .call();
+                if let Err(e) = loaded {
+                    health::log("pool_small_failed", Some(&e.to_string()));
+                }
+            });
+        }
+        Ok(())
     }
 
     /// This server runs several models behind one address.
@@ -848,7 +897,7 @@ impl Sidecar {
             if let (Some(b), Some(l)) = (actual, self.launch.as_ref()) {
                 autoconfig::note_started_loaded(l, b);
                 if let (Some(tag), Some(dir)) = (
-                    autoconfig::observed_tune_tag(l, b, self.routed),
+                    autoconfig::observed_tune_tag(l, b, self.lazy()),
                     autoconfig::tune_dir(),
                 ) {
                     let headroom = (b != Backend::Cpu)
@@ -1122,6 +1171,33 @@ fn spawn_args(
     }
 }
 
+thread_local! {
+    /// The small model's room in the router preset this thread just built.
+    static POOL_PLAN: std::cell::Cell<Option<super::local_resident::Slice>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Tokens of the servers carrying a small pooled model.
+static POOLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub(super) fn pooled(token: &str) -> bool {
+    POOLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|t| t == token)
+}
+
+/// The pooled server's endpoint for its small model, held busy.
+pub(super) fn small_endpoint() -> Option<(String, String, Busy)> {
+    if STOP_PENDING.load(Ordering::SeqCst) || !super::local::toggle_on() {
+        return None;
+    }
+    let slot = global_slot().try_lock().ok()?;
+    let side = slot.as_ref().filter(|s| s._pool.is_some() && s.alive())?;
+    Some((side.base_url(), side.token.clone(), side.busy()))
+}
+
 /// Choose router-mode or single-model launch arguments and return `(args, routed, embed)`.
 #[allow(clippy::too_many_arguments)]
 fn select_launch_args(
@@ -1140,17 +1216,21 @@ fn select_launch_args(
     let models_dir = super::local_preset::models_dir_for(model);
     let mut preset =
         super::local_preset::RouterPreset::from_sidecar_plan(model, launch, models_dir);
-    let use_router = router_ok
+    POOL_PLAN.with(|p| p.set(None));
+    let can_route = router_ok
         && !bare_cpu
         && super::local_preset::supports_router_mode(help)
-        && launch.is_none_or(super::local_preset::can_preserve_placement)
-        && preset.models.len() > 1;
+        && launch.is_none_or(super::local_preset::can_preserve_placement);
+    let use_router = can_route && preset.models.len() > 1;
     if use_router {
         preset.configure_coload(launch, autoconfig::free_now(), help);
     }
-    if use_router {
+    let pooled =
+        can_route && launch.is_some_and(|l| super::local_pool::plan_here(&mut preset, l, help));
+    if use_router || pooled {
         let preset_path = binary.with_file_name("llama-models-preset.ini");
         if let Ok(written) = preset.write_to(&preset_path) {
+            POOL_PLAN.with(|p| p.set(preset.small_slot()));
             return (
                 super::local_preset::llama_router_args(&written, host, port, preset.models_max),
                 true,
@@ -1598,7 +1678,11 @@ pub(super) fn note_lazy_chat_allocation_failure(token: &str) {
     if !chat_allocation_failed(&side.log_text(), true) {
         return;
     }
-    let trial = launch.run.tune.as_deref().filter(|t| t.routed);
+    let trial = launch
+        .run
+        .tune
+        .as_deref()
+        .filter(|t| t.routed == side.lazy());
     if trial.is_some_and(|tag| super::local_tune::failed_allocation(&dir, tag)) {
         side.failed_chat_allocation.store(true, Ordering::SeqCst);
         super::local_tune::clear_for(token);
@@ -2132,6 +2216,10 @@ fn start_planned(
                 .and_then(|e| e.room.as_ref().ok())
                 .map(|slice| super::local_resident::hold_slice(*slice)),
             embed,
+            _pool: POOL_PLAN
+                .with(|p| p.take())
+                .filter(|_| routed)
+                .map(super::local_resident::hold_slice),
             routed,
             launch_log,
             loaded_backend: Mutex::new(None),
@@ -2153,7 +2241,10 @@ fn start_planned(
         if let Some(m) = &side.managed {
             m.set_in_flight(side.in_flight.clone());
         }
-        let err = match side.wait_healthy() {
+        let err = match side
+            .wait_healthy()
+            .and_then(|()| side.preload_pooled_chat())
+        {
             Ok(()) => {
                 let start_log = side.log_text();
                 // A healthy server can still have loaded the model on the
@@ -2290,10 +2381,10 @@ fn start_planned(
                 // A healthy router parent alone says nothing about
                 // whether its lazily loaded chat child fits, either as the
                 // original plan or as a safety fallback.
-                if !routed {
+                if !side.lazy() {
                     super::local_oom::ran(&paths.model);
                 }
-                if !routed
+                if !side.lazy()
                     && let (Some(l), Some((original, key, dir))) =
                         (launch.as_ref(), planned.as_ref())
                 {
@@ -2352,9 +2443,10 @@ fn start_planned(
                 conflicted_ports.len()
             ));
         }
+        let pool_failed = side._pool.is_some();
         if chat_allocation_failed(&log, routed)
             && let Some(tag) = launch.as_ref().and_then(|l| l.run.tune.as_deref())
-            && tag.routed == routed
+            && tag.routed == (routed && !pool_failed)
             && let Some(dir) = autoconfig::tune_dir()
         {
             super::local_tune::failed_allocation(&dir, tag);
@@ -2366,7 +2458,7 @@ fn start_planned(
         };
         // Router mode is newer than the one-model start: when it stops a
         // start, the model starts alone before anything else is changed.
-        if routed && !autoconfig::oom_in_log(&log) {
+        if routed && (pool_failed || !autoconfig::oom_in_log(&log)) {
             health::log("router_off", Some(&err));
             router_ok = false;
             continue;
@@ -2550,6 +2642,18 @@ fn shed(l: &mut LaunchArgs, oom: bool) -> Option<Shed> {
     None
 }
 
+/// A loopback-only client for this server's status reads.
+fn loopback_get_agent(timeout: Duration, overall: Option<Duration>) -> nyx_core::http::Agent {
+    nyx_core::http::agent(nyx_core::http::Opts {
+        connect: timeout,
+        read: Some(timeout),
+        overall,
+        redirects: 0,
+        resolve: Some(nyx_core::http::loopback_only_resolve),
+        ..Default::default()
+    })
+}
+
 /// Probe `GET /health` with `Authorization: Bearer <token>`, distinguishing
 /// ready from loading (503 or `status: "loading model"`) and extracting load %.
 pub fn probe_health(host: &str, port: u16, token: &str, timeout: Duration) -> HealthProbe {
@@ -2557,13 +2661,7 @@ pub fn probe_health(host: &str, port: u16, token: &str, timeout: Duration) -> He
         return HealthProbe::Unhealthy("non-loopback host".into());
     }
     let url = format!("http://{}:{port}/health", url_host(host));
-    let agent = nyx_core::http::agent(nyx_core::http::Opts {
-        connect: timeout,
-        read: Some(timeout),
-        redirects: 0,
-        resolve: Some(nyx_core::http::loopback_only_resolve),
-        ..Default::default()
-    });
+    let agent = loopback_get_agent(timeout, None);
     match agent
         .get(&url)
         .header("Authorization", &format!("Bearer {token}"))
@@ -5501,7 +5599,7 @@ pub(crate) fn try_hybrid_background(
     let side = slot.as_ref()?;
     // A live router parent does not prove its chat child is resident;
     // an optional summary must not cause a child load or eviction.
-    (ready() && !side.routed && side.alive() && !idle_would_unload(side) && admits(&side.in_flight))
+    (ready() && !side.lazy() && side.alive() && !idle_would_unload(side) && admits(&side.in_flight))
         .then(|| side.busy())
 }
 

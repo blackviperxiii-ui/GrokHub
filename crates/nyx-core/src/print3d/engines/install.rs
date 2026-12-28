@@ -657,13 +657,12 @@ fn discard(engine: &Engine, dir: &Path) -> Result<(), String> {
 /// Start the program with its help option and read the version it reports.
 pub fn check(id: EngineId, program: &Path) -> Health {
     let engine = engine(id);
-    let mut cmd = launch::command_for(id, program, None);
+    let mut cmd = launch::command_for(id, program, None, engine.help);
     // Some leave a log in the folder they start in.
     let folder = Scratch::new().ok();
     if let (None, Some(folder)) = (cmd.get_current_dir(), &folder) {
         cmd.current_dir(&folder.0);
     }
-    cmd.args(engine.help);
     match capture_within(&mut cmd, CHECK_TIMEOUT, OUTPUT_CAP) {
         Some(out) => read_check(engine, &out),
         None => Health {

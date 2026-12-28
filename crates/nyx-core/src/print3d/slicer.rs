@@ -326,8 +326,7 @@ pub fn export_stls(
     fs::create_dir_all(output_dir)
         .map_err(|e| SliceError::InvalidRequest(format!("create outputdir: {e}")))?;
     let args = export_stls_args(input, output_dir)?;
-    let mut cmd = launch::command_for(EngineId::OrcaSlicer, binary, None);
-    cmd.args(&args);
+    let mut cmd = launch::command_for(EngineId::OrcaSlicer, binary, None, &args);
     let captured = match capture_cancellable(&mut cmd, timeout, STDOUT_CAP, cancelled) {
         CaptureOutcome::Completed(c) => c,
         CaptureOutcome::Cancelled => return Err(SliceError::Cancelled),
@@ -489,8 +488,7 @@ fn run_cli(
         _ => req.output_3mf.clone(),
     };
 
-    let mut cmd = launch::command_for(EngineId::OrcaSlicer, binary, None);
-    cmd.args(&args);
+    let mut cmd = launch::command_for(EngineId::OrcaSlicer, binary, None, &args);
 
     let captured = match capture_cancellable(&mut cmd, req.timeout, STDOUT_CAP, cancelled) {
         CaptureOutcome::Completed(c) => c,

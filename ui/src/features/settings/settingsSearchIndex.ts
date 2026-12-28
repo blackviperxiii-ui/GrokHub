@@ -478,7 +478,7 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     label: "Slicer engines",
     help: "Install, update, remove or choose the slicers Print Lab can use, and pick the default.",
     keywords: ["slicer", "3d print", "creality print", "prusaslicer", "bambu studio", "cura", "orcaslicer", "gcode"],
-    targetText: "Creality Print",
+    targetText: "OrcaSlicer",
     requires: (c) => Boolean(c.printLab && !c.remote),
   },
 
