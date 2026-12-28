@@ -243,4 +243,21 @@ describe("Defaults", () => {
       "true",
     );
   });
+
+  it("shows a warning alert in Settings when prefix_cache every_turn is configured and hides it by default", () => {
+    const view = render(<Defaults settings={shape()} />);
+    expect(screen.queryByRole("alert")).toBeNull();
+    view.unmount();
+
+    const warning =
+      'Prompt prefix cache is set to every_turn in prefix_cache.toml. Rewriting earlier turns on every request reduces prompt-cache hits; remove old_notes = "every_turn" to keep the append-only at_compaction default.';
+    const editable = render(<Defaults settings={shape({ prefixCacheWarning: warning })} />);
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("every_turn");
+    expect(alert).toHaveClass("warn");
+    editable.unmount();
+
+    render(<Defaults settings={shape({ prefixCacheWarning: warning })} readOnly />);
+    expect(screen.getByRole("alert")).toHaveTextContent("every_turn");
+  });
 });

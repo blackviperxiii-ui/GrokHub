@@ -68,6 +68,11 @@ export function Defaults({
           {SHOW_THINKING}
         </Toggle>
         <p className="note">{THINKING_NOTE} This changes only this browser.</p>
+        {settings.prefixCacheWarning && (
+          <p className="note warn" role="alert">
+            {settings.prefixCacheWarning}
+          </p>
+        )}
       </>
     );
   }
@@ -218,6 +223,11 @@ export function Defaults({
         {SHOW_THINKING}
       </Toggle>
       <p className="note">{THINKING_NOTE}</p>
+      {settings.prefixCacheWarning && (
+        <p className="note warn" role="alert">
+          {settings.prefixCacheWarning}
+        </p>
+      )}
       {error && (
         <p className="note warn" role="alert">
           {error}

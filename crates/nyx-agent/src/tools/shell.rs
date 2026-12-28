@@ -2925,6 +2925,7 @@ mod tests {
             "a short output is not saved"
         );
 
+        let _budget = super::super::output_budget::bind(131_072);
         let out =
             crate::tools::dispatch(&ctx, "run_terminal_command", r#"{"command":"seq 1 6000"}"#);
         assert!(!out.failed, "{}", out.text);

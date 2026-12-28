@@ -504,3 +504,116 @@ fn http_thinking_overflow_retries_once_without_thinking() {
     assert_eq!(out[0].as_ref().unwrap_err(), THINKING_EXCEEDED);
     assert_eq!(seen.len(), 3);
 }
+
+#[test]
+fn prepare_uses_minimal_tool_call_gbnf_when_jinja_is_stripped_and_engine_accepts_gbnf() {
+    use crate::route::local_worker::{ToolGrammarCaps, ToolGrammarCapsGuard};
+
+    let _guard = ToolGrammarCapsGuard::set(ToolGrammarCaps {
+        jinja_stripped: true,
+        accepts_gbnf: true,
+        force_schema_check: true,
+    });
+    let caps = Caps {
+        llama: true,
+        native_tools: Some(true),
+        tool_calls: Some(true),
+        system_role: Some(true),
+        family: Some(Family::Qwen),
+        ..Default::default()
+    };
+    let mut body = json!({
+        "model": "qwen3",
+        "stream": true,
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Read main.rs"}
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"target_file": {"type": "string"}}}
+            }
+        }]
+    });
+    let prepared = prepare(
+        &mut body,
+        &caps,
+        RequestInfo {
+            server: "s1".into(),
+            conversation: "c1",
+            model: "qwen3",
+            effort: None,
+            format: None,
+        },
+    )
+    .expect("prepare");
+    assert_eq!(prepared.mode, Mode::FallbackTools);
+    assert!(body.get("tools").is_none());
+    assert!(body.get("response_format").is_none());
+    let grammar = body["grammar"].as_str().expect("gbnf grammar attached");
+    assert!(grammar.contains("root ::= tool-call | reply-obj"));
+    assert!(grammar.contains(r#"\"read_file\""#));
+}
+
+#[test]
+fn raw_completion_preserves_required_tool_choice_under_gbnf() {
+    use crate::route::local_worker::{ToolGrammarCaps, ToolGrammarCapsGuard};
+
+    let _guard = ToolGrammarCapsGuard::set(ToolGrammarCaps {
+        jinja_stripped: true,
+        accepts_gbnf: true,
+        force_schema_check: true,
+    });
+    let caps = Caps {
+        llama: true,
+        native_tools: Some(true),
+        tool_calls: Some(true),
+        system_role: Some(true),
+        family: Some(Family::Qwen),
+        template: Some(String::new()),
+        ..Default::default()
+    };
+    let mut body = json!({
+        "model": "qwen3",
+        "stream": true,
+        "tool_choice": "required",
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Read main.rs"}
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"target_file": {"type": "string"}}}
+            }
+        }]
+    });
+    let mut prepared = prepare(
+        &mut body,
+        &caps,
+        RequestInfo {
+            server: "s1".into(),
+            conversation: "c1",
+            model: "qwen3",
+            effort: None,
+            format: None,
+        },
+    )
+    .expect("prepare");
+    assert!(prepared.require_tool);
+    let chat_grammar = body["grammar"].as_str().expect("chat gbnf grammar");
+    assert!(chat_grammar.starts_with("root ::= tool-call\n"));
+    assert!(!chat_grammar.contains("root ::= tool-call | reply-obj"));
+
+    let raw = raw_completion(&body, &mut prepared).expect("raw_completion");
+    assert!(raw.get("json_schema").is_none());
+    let raw_grammar = raw["grammar"].as_str().expect("raw gbnf grammar");
+    assert!(raw_grammar.starts_with("root ::= tool-call\n"));
+    assert!(!raw_grammar.contains("root ::= tool-call | reply-obj"));
+    assert!(raw_grammar.contains(r#"\"read_file\""#));
+}

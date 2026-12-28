@@ -74,7 +74,10 @@ pub(super) fn execute_tool_batch(
         .map(|call| repair_shell_lookup(input, call))
         .collect();
     let mut call_i = 0usize;
-    let schema_forced = {
+    let on_device = crate::route::live::step_on_device()
+        || crate::route::local::is_local(input.model)
+        || crate::route::local_worker::on_worker();
+    let schema_forced = crate::route::local_worker::force_schema_check_for_turn(on_device) || {
         #[cfg(test)]
         {
             crate::route::live::schema_check_forced()
@@ -84,9 +87,7 @@ pub(super) fn execute_tool_batch(
             false
         }
     };
-    let local_turn = crate::route::live::step_on_device()
-        || crate::route::local::is_local(input.model)
-        || schema_forced;
+    let local_turn = on_device || schema_forced;
     let mut batch_schema_repair = false;
     let mut batch_schema_plain = false;
     let step_ran_start = kept.ran.len();

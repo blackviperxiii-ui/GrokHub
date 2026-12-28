@@ -408,6 +408,8 @@ pub fn dispatch_for_job(
     arguments: &str,
     set: Option<&ToolSet>,
 ) -> ToolOutput {
+    #[cfg(test)]
+    output_budget::note_dispatch();
     if let Some(session) = ctx.session {
         registry::bind_session(session);
     }
