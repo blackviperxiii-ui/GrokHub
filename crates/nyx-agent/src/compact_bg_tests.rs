@@ -277,3 +277,47 @@ fn the_run_starts_at_the_soft_line_and_swaps_at_the_hard_one() {
     assert!(!has(&key));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn stale_background_compact_is_rejected_on_model_switch_or_same_role_edit() {
+    let key = "bg-stale-model-edit";
+    forget(key);
+    let client = Arc::new(Router::new(Vec::new()));
+    let history = vec![text("user", "original question"), call("c1"), out("c1")];
+    start_for(key, &client, &history);
+    // Different active model rejects the cached background compaction.
+    assert!(take_for_model(key, Some("other/model"), &history).is_none());
+    assert!(!has(key));
+
+    // Same role sequence ("user", call, out), but user text changed (e.g. rewind + new prompt).
+    start_for(key, &client, &history);
+    let edited = vec![text("user", "rewound new question"), call("c1"), out("c1")];
+    assert!(take_for_model(key, Some("test/model"), &edited).is_none());
+    assert!(!has(key));
+}
+
+#[test]
+fn image_masking_preserves_background_compaction_freshness() {
+    let key = "bg-image-mask-fresh";
+    forget(key);
+    let client = Arc::new(Router::new(Vec::new()));
+    let mut history = vec![
+        InputItem::Message {
+            role: "user".into(),
+            content: vec![
+                ContentPart::InputText("inspect screenshot".into()),
+                ContentPart::InputImage("data:image/png;base64,AAA".into()),
+            ],
+        },
+        call("c1"),
+        out("c1"),
+    ];
+    start_for(key, &client, &history);
+    // Routine image masking replaces the old image with OLD_IMAGE_PLACEHOLDER in place.
+    let masked = crate::image_budget::mask_old_images(&mut history, 0, true);
+    assert_eq!(masked, 1);
+    let (rebuilt, _) =
+        take_for_model(key, Some("test/model"), &history).expect("masked image keeps job fresh");
+    assert!(body(&rebuilt[0]).contains("BG_SUMMARY"));
+    assert!(!has(key));
+}

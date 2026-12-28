@@ -37,6 +37,10 @@ exactly what you need and stopping.";
 /// takes the route the refusal named.
 pub const REDIRECT_REFUSALS: u32 = 48;
 
+/// Consecutive steps hitting the exact same redirect alternative before
+/// escalating immediately instead of waiting for [`REDIRECT_REFUSALS`].
+pub const SAME_REDIRECT_ESCALATE: u32 = 3;
+
 /// What the chat shows when the run stops at [`STOP_AFTER`].
 pub const STOP_NOTE: &str = "I stopped here: my last steps kept failing, repeating or finding \
 nothing new. Say continue with a hint (or what changed) and I'll try a different way.";
@@ -163,6 +167,12 @@ pub struct Stall {
     redirected_calls: usize,
     /// Steps in a row of nothing but such refusals.
     redirected_steps: u32,
+    /// Alternative keys seen on this step's redirected refusals.
+    step_redirect_keys: Vec<String>,
+    /// Last step's redirect alternative key and how many consecutive steps
+    /// repeated that exact same alternative.
+    last_redirect_key: Option<String>,
+    same_redirect_streak: u32,
 }
 
 impl Stall {
@@ -182,14 +192,35 @@ impl Stall {
     /// A call of the step was turned back and the refusal named another route
     /// (a code-only tool in Chat, a command outside the user's PC, a tool the
     /// job does not offer). The model is redirected, not stalled.
+    #[cfg(test)]
     pub fn note_redirected(&mut self) {
         self.redirected_calls += 1;
+    }
+
+    /// Tag a redirected refusal with its alternative key (e.g. tool name or
+    /// refusal class). Repeating the exact same alternative
+    /// [`SAME_REDIRECT_ESCALATE`] steps in a row stops resetting stall
+    /// progress and escalates immediately.
+    pub fn note_redirected_for(&mut self, alternative_key: &str) {
+        self.redirected_calls += 1;
+        let key = alternative_key.trim();
+        if !key.is_empty() {
+            self.step_redirect_keys.push(key.to_string());
+        }
+    }
+
+    /// True when the last step hit [`SAME_REDIRECT_ESCALATE`] consecutive
+    /// repeats of the same redirect alternative.
+    #[cfg(test)]
+    pub fn repeated_same_redirect(&self) -> bool {
+        self.same_redirect_streak >= SAME_REDIRECT_ESCALATE
     }
 
     /// The step's `calls` all ended, refused ones too.
     pub fn after_step(&mut self, calls: usize) -> Verdict {
         let worked = std::mem::take(&mut self.worked);
         let redirected = std::mem::take(&mut self.redirected_calls);
+        let step_keys = std::mem::take(&mut self.step_redirect_keys);
         let waits = std::mem::take(&mut self.waits);
         let news = std::mem::take(&mut self.news);
         if worked {
@@ -197,13 +228,44 @@ impl Stall {
             self.redirected = false;
             self.quiet = 0;
             self.redirected_steps = 0;
+            self.last_redirect_key = None;
+            self.same_redirect_streak = 0;
             return Verdict::Go;
         }
         if redirected > 0 && redirected >= calls {
             self.redirected_steps = self.redirected_steps.saturating_add(1);
+            let same_alt_escalate =
+                if !step_keys.is_empty() && step_keys.iter().all(|k| k == &step_keys[0]) {
+                    let key = &step_keys[0];
+                    if self.last_redirect_key.as_deref() == Some(key.as_str()) {
+                        self.same_redirect_streak = self.same_redirect_streak.saturating_add(1);
+                    } else {
+                        self.last_redirect_key = Some(key.clone());
+                        self.same_redirect_streak = 1;
+                    }
+                    self.same_redirect_streak >= SAME_REDIRECT_ESCALATE
+                } else {
+                    self.last_redirect_key = None;
+                    self.same_redirect_streak = 0;
+                    false
+                };
+            if same_alt_escalate {
+                self.idle = self.idle.saturating_add(1);
+                if self.idle >= STOP_AFTER {
+                    return Verdict::Stop;
+                }
+                if !self.redirected {
+                    self.redirected = true;
+                    return Verdict::Redirect(REDIRECT_NOTE);
+                }
+                return Verdict::Go;
+            }
             if self.redirected_steps <= REDIRECT_REFUSALS {
                 return Verdict::Go;
             }
+        } else {
+            self.last_redirect_key = None;
+            self.same_redirect_streak = 0;
         }
         // A step that only waited leaves the count as it was, until such
         // steps have brought nothing new for long.
@@ -404,7 +466,8 @@ impl StallTracker {
             // nothing about the route.
             if output
                 .error_kind
-                .is_some_and(crate::tools::ToolErrorKind::is_transient) {
+                .is_some_and(crate::tools::ToolErrorKind::is_transient)
+            {
                 return None;
             }
             // A kind's first line is the same generic hint for every target,
@@ -413,7 +476,13 @@ impl StallTracker {
             let (how, key_target) = match output.error_kind {
                 Some(kind) => (kind.as_str().to_string(), target.clone()),
                 None => (
-                    output.text.lines().next().unwrap_or("error").trim().to_string(),
+                    output
+                        .text
+                        .lines()
+                        .next()
+                        .unwrap_or("error")
+                        .trim()
+                        .to_string(),
                     String::new(),
                 ),
             };
@@ -443,7 +512,8 @@ impl StallTracker {
         }
 
         self.failures.remove(&(tool.trim().to_string(), target));
-        self.failures.remove(&(tool.trim().to_string(), String::new()));
+        self.failures
+            .remove(&(tool.trim().to_string(), String::new()));
         if matches!(did, Did::Changed | Did::Worked) {
             self.ladder_rung = 0;
             self.pending_hint = None;
@@ -609,6 +679,24 @@ mod tests {
         }
         assert_eq!(verdicts.first(), Some(&Verdict::Go));
         assert_eq!(verdicts.last(), Some(&Verdict::Stop));
+    }
+
+    #[test]
+    fn repeated_same_alternative_redirects_escalate_early() {
+        let mut stall = Stall::default();
+        for _ in 0..(SAME_REDIRECT_ESCALATE - 1) {
+            stall.note_redirected_for("scope:repo_map");
+            assert_eq!(stall.after_step(1), Verdict::Go);
+            assert!(!stall.repeated_same_redirect());
+        }
+        stall.note_redirected_for("scope:repo_map");
+        assert_eq!(stall.after_step(1), Verdict::Redirect(REDIRECT_NOTE));
+        assert!(stall.repeated_same_redirect());
+
+        // Switching to a different alternative resets the same-alternative streak.
+        stall.note_redirected_for("scope:lsp");
+        assert_eq!(stall.after_step(1), Verdict::Go);
+        assert!(!stall.repeated_same_redirect());
     }
 
     #[test]

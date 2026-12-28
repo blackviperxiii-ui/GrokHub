@@ -1593,7 +1593,30 @@ pub(super) fn note_lazy_chat_allocation_failure(token: &str) {
         // No trial to take back: the plan itself doesn't fit.
         let bytes = nyx_core::gguf::model_bytes(&side.model);
         let key = autoconfig::tune_key(&side.model, bytes, &p, launch.backend);
-        super::local_oom::failed(&side.model, launch, &key, &dir);
+        let host = super::local_oom::OomReport::parse(&side.log_text()).host;
+        super::local_oom::failed_after(&side.model, launch, &key, &dir, false, host);
+    }
+}
+
+/// A running server that died out of memory offers the same fixes as a
+/// start that did.
+fn note_dead_out_of_memory(side: &Sidecar) {
+    let log = side.log_text();
+    if !chat_allocation_failed(&log, side.routed) {
+        return;
+    }
+    let host = super::local_oom::OomReport::parse(&log).host;
+    match (
+        side.launch.as_ref(),
+        autoconfig::tune_dir(),
+        autoconfig::profile(),
+    ) {
+        (Some(launch), Some(dir), Some(p)) => {
+            let bytes = nyx_core::gguf::model_bytes(&side.model);
+            let key = autoconfig::tune_key(&side.model, bytes, &p, launch.backend);
+            super::local_oom::failed_after(&side.model, launch, &key, &dir, false, host);
+        }
+        _ => super::local_oom::too_big(&side.model),
     }
 }
 
@@ -1775,7 +1798,11 @@ pub fn retry_on_cpu(err: &str, log: &str, launch: Option<&LaunchArgs>, bare_cpu:
 /// Start llama-server on a fresh loopback port, on the engine this computer's
 /// comparison picked (see [`super::local_engine_ab`]).
 pub fn start(paths: &SidecarPaths) -> Result<Sidecar, String> {
-    super::local_engine_ab::start_on_pick(paths, start_engine)
+    super::local_engine_ab::start_on_pick(paths, start_engine).inspect_err(|e| {
+        if e.starts_with(autoconfig::NO_FIT) {
+            super::local_oom::too_big(&paths.model);
+        }
+    })
 }
 
 /// [`start`] on exactly the engine in `paths`.
@@ -2000,6 +2027,12 @@ fn start_planned(
             }
             super::local_resident::PreflightDecision::Refuse { reason, .. } => {
                 health::log("preflight_refused", Some(&reason));
+                match (launch.as_ref(), planned.as_ref()) {
+                    (Some(l), Some((_, key, dir))) => {
+                        super::local_oom::failed_after(&paths.model, l, key, dir, false, true);
+                    }
+                    _ => super::local_oom::too_big(&paths.model),
+                }
                 return Err(reason);
             }
         }
@@ -2404,9 +2437,15 @@ fn start_planned(
         // The CPU died too, so the GPU was not why: report the first start,
         // and that the CPU didn't help.
         if let Some(first) = gpu_err.take() {
+            if autoconfig::oom_in_log(&log) {
+                super::local_oom::too_big(&paths.model);
+            }
             return Err(format!("{first} (it didn't start on the CPU either)"));
         }
         let Some(prev) = launch.as_ref().filter(|_| autoconfig::oom_in_log(&log)) else {
+            if autoconfig::oom_in_log(&log) {
+                super::local_oom::too_big(&paths.model);
+            }
             return Err(err);
         };
         attempt += 1;
@@ -2425,7 +2464,14 @@ fn start_planned(
                     .map(|m| format!(" Try {} in Settings → Local model.", m.name))
                     .unwrap_or_default();
                 if let Some((_, key, dir)) = planned.as_ref() {
-                    super::local_oom::failed(&paths.model, prev, key, dir);
+                    super::local_oom::failed_after(
+                        &paths.model,
+                        prev,
+                        key,
+                        dir,
+                        shed_draft_oom,
+                        oom.host,
+                    );
                 }
                 return Err(oom_error(prev, &smaller));
             }
@@ -3502,6 +3548,7 @@ fn load_for(
         // A dead sidecar starts again as it was (the crash breaker counts it).
         let (swap, vision, resolved_home, deferred_busy) = match slot.as_ref() {
             Some(side) if !side.alive() => {
+                note_dead_out_of_memory(side);
                 if let Err(e) = local_gov::may_start(unix_ms()) {
                     if let Some(dead) = slot.take() {
                         retire(dead);
@@ -3798,6 +3845,15 @@ fn start_or_stand_in(
     vision: bool,
 ) -> Started {
     use super::local_swap::StandIn;
+    let chained = super::local_oom::walk_chain(&paths.model, |model| {
+        start(&SidecarPaths {
+            binary: paths.binary.clone(),
+            model: model.to_path_buf(),
+        })
+    });
+    if let Some((started, model)) = chained {
+        return (started, model, None);
+    }
     let mut holds = Vec::new();
     if vision {
         // Keep loaded and a forced file keep the pick: only it may load its

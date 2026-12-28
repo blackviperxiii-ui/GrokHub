@@ -674,7 +674,10 @@ pub(super) fn stream_and_decode_step(
         if !parsed_edits.is_empty() {
             match crate::text_edit::validate_exact_searches(input.workspace, &parsed_edits) {
                 Ok(()) => {
-                    turn.calls = crate::text_edit::to_function_calls(&parsed_edits);
+                    turn.calls = crate::text_edit::to_function_calls_in(
+                        Some(input.workspace),
+                        &parsed_edits,
+                    );
                     state.text_edit_retries = 0;
                 }
                 Err(why) => {

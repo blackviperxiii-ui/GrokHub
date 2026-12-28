@@ -436,6 +436,7 @@ pub fn parse_name_status(out: &str) -> Vec<Changed> {
             path: path.to_string(),
             status: status.into(),
             staged: false,
+            rewind_step: None,
         });
     }
     files
@@ -612,6 +613,7 @@ fn check_copy(dir: &Path, top: &Path, mark: &Mark, rel: &str, there: bool) -> Re
         path: rel.into(),
         status: if there { "modified" } else { "added" }.into(),
         staged: false,
+        rewind_step: None,
     };
     if only_copies(dir, top, mark, &[file])?.is_empty() {
         Ok(())

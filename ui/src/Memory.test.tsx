@@ -89,7 +89,7 @@ vi.mock("./MemoryMap", () => ({
 }));
 
 import { Memory, rowMeta } from "./Memory";
-import { CloseDirtyPrompt } from "./features/code/CloseDirtyPrompt";
+import { CloseDirtyPrompt } from "./features/unsaved/CloseDirtyPrompt";
 import {
   EDITOR_CLOSE_ASK,
   EDITOR_CLOSE_CANCEL,
@@ -98,7 +98,7 @@ import {
   editorDirtyPath,
   isEditorDirty,
   resetEditorDirtyForTests,
-} from "./features/code/editorDirty";
+} from "./features/unsaved/editorDirty";
 
 function memFiles(over: Partial<MemoryFiles> = {}): MemoryFiles {
   return {

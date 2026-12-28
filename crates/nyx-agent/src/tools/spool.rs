@@ -136,23 +136,111 @@ pub(crate) fn save(keep: &Keep<'_>, text: &str) -> Option<String> {
     Some(path.to_string_lossy().replace('\\', "/"))
 }
 
+use std::sync::Mutex;
+use std::time::Duration;
+
+const REMOVE_RETRIES: usize = 3;
+const PENDING_DELETE_CAP: usize = 128;
+
+static PENDING_DELETE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn is_retryable_remove_err(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
+    ) || matches!(err.raw_os_error(), Some(32 | 33))
+}
+
+fn remove_file_with_retry_using<F>(mut try_remove: F) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+{
+    for attempt in 0..=REMOVE_RETRIES {
+        match try_remove() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if attempt < REMOVE_RETRIES && is_retryable_remove_err(&err) => {
+                std::thread::sleep(Duration::from_millis(5 * (1u64 << attempt)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn remove_file_with_retry(path: &Path) -> io::Result<()> {
+    remove_file_with_retry_using(|| std::fs::remove_file(path))
+}
+
+fn enqueue_pending_delete(path: PathBuf) {
+    let mut queue = PENDING_DELETE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.iter().any(|existing| existing == &path) {
+        return;
+    }
+    if queue.len() >= PENDING_DELETE_CAP {
+        queue.remove(0);
+    }
+    queue.push(path);
+}
+
+/// Garbage-collect spool files whose earlier deletion failed (e.g. Windows
+/// sharing locks while a file was still open). Returns how many were removed.
+pub(crate) fn gc_pending() -> usize {
+    let queued = {
+        let mut queue = PENDING_DELETE.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *queue)
+    };
+    if queued.is_empty() {
+        return 0;
+    }
+    let mut still_locked = Vec::new();
+    let mut removed = 0;
+    for path in queued {
+        if remove_file_with_retry(&path).is_ok() {
+            removed += 1;
+            if let Some(folder) = path.parent() {
+                let _ = std::fs::remove_dir(folder);
+            }
+        } else {
+            still_locked.push(path);
+        }
+    }
+    if !still_locked.is_empty() {
+        let mut queue = PENDING_DELETE.lock().unwrap_or_else(|e| e.into_inner());
+        for path in still_locked {
+            if !queue.iter().any(|existing| existing == &path) && queue.len() < PENDING_DELETE_CAP {
+                queue.push(path);
+            }
+        }
+    }
+    removed
+}
+
 /// Keep the newest [`SPOOL_KEEP`] files across every workspace's folder; the
-/// zero-padded time in each name makes name order time order. Errors are
-/// ignored: Windows can't remove a file that is open.
+/// zero-padded time in each name makes name order time order. Transient lock
+/// errors (such as Windows sharing violations) retry briefly and fall back to
+/// a deferred GC queue retried on subsequent prunes.
 fn prune(root: &Path) {
+    gc_pending();
     let Ok(folders) = std::fs::read_dir(root) else {
         return;
     };
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for folder in folders.flatten() {
-        let Ok(entries) = std::fs::read_dir(folder.path()) else {
+        let folder_path = folder.path();
+        let Ok(entries) = std::fs::read_dir(&folder_path) else {
             continue;
         };
+        let mut folder_count = 0usize;
         for entry in entries.flatten() {
+            folder_count += 1;
             let name = entry.file_name().to_string_lossy().into_owned();
             if is_spool_name(&name) {
                 files.push((name, entry.path()));
             }
+        }
+        if folder_count == 0 {
+            let _ = std::fs::remove_dir(&folder_path);
         }
     }
     if files.len() <= SPOOL_KEEP {
@@ -161,7 +249,10 @@ fn prune(root: &Path) {
     files.sort();
     let old = files.len() - SPOOL_KEEP;
     for (_, path) in files.into_iter().take(old) {
-        let _ = std::fs::remove_file(&path);
+        if remove_file_with_retry(&path).is_err() {
+            enqueue_pending_delete(path);
+            continue;
+        }
         if let Some(folder) = path.parent() {
             // Only an empty folder goes.
             let _ = std::fs::remove_dir(folder);
@@ -320,6 +411,49 @@ mod tests {
         let link = Path::new(&saved).with_file_name("shell-1-1-0001.txt");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         assert_eq!(find(&ws, &link.display().to_string()), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_retries_and_gcs_deferred_paths_and_empty_folders() {
+        // 1. Retry helper succeeds after transient sharing/permission errors.
+        let mut attempts = 0usize;
+        let res = remove_file_with_retry_using(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(res.is_ok(), "expected retry to succeed: {res:?}");
+        assert_eq!(attempts, 3);
+
+        // 2. Deferred GC queue removes files and cleans up empty workspace folders on prune.
+        let root = crate::harness::test_dir("spool-gc");
+        let cfg = root.join("cfg");
+        let _cfg = crate::perm::ConfigGuard::set(&cfg);
+        let stale_dir = cfg.join(SPOOL_DIR).join("stale-ws");
+        let empty_dir = cfg.join(SPOOL_DIR).join("already-empty");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let locked_file = stale_dir.join("shell-0000000000001-1-0001.txt");
+        std::fs::write(&locked_file, "stale output").unwrap();
+
+        enqueue_pending_delete(locked_file.clone());
+        prune(&cfg.join(SPOOL_DIR));
+        assert!(
+            !locked_file.exists(),
+            "pending delete should be GC'd on prune"
+        );
+        assert!(
+            !stale_dir.exists(),
+            "now-empty workspace spool dir should be removed"
+        );
+        assert!(
+            !empty_dir.exists(),
+            "pre-existing empty spool dir should be swept"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
