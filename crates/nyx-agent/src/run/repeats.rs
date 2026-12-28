@@ -332,7 +332,7 @@ pub(super) fn after_tool_batch(
         // A status line from the app, not the model's words: it shows as a
         // thought, stays out of the saved reply and never goes back to the
         // model.
-        on_event(LoopEvent::Thought(note));
+        on_event(LoopEvent::Thought(note.into()));
     }
     for note in input.steer.drain() {
         note_steer(input, &note);

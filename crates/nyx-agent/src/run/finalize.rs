@@ -807,10 +807,13 @@ fn run_edit_verification(
             ) {
                 return VerifyStep::ContinueStep;
             }
-            on_event(LoopEvent::Thought(format!(
-                "Lint (`{}`) is still failing, so the tests run without it.",
-                lint.label
-            )));
+            on_event(LoopEvent::Thought(
+                format!(
+                    "Lint (`{}`) is still failing, so the tests run without it.",
+                    lint.label
+                )
+                .into(),
+            ));
         }
     } else {
         state.edit_verify.clear_lint();
@@ -819,7 +822,7 @@ fn run_edit_verification(
             .any(|p| crate::edit_verify::is_code_path(p))
         {
             on_event(LoopEvent::Thought(
-                crate::edit_verify::LINT_SKIP_NOTE.to_string(),
+                crate::edit_verify::LINT_SKIP_NOTE.into(),
             ));
         }
     }
@@ -837,10 +840,13 @@ fn run_edit_verification(
         if let Some(full) = check.full
             && crate::edit_verify::scope::chose_nothing(&cmd, &out.text)
         {
-            on_event(LoopEvent::Thought(format!(
-                "`{}` found no test for these edits, so the full suite runs.",
-                cmd.label
-            )));
+            on_event(LoopEvent::Thought(
+                format!(
+                    "`{}` found no test for these edits, so the full suite runs.",
+                    cmd.label
+                )
+                .into(),
+            ));
             cmd = full;
             out = match run_check(input, state, "edit_verify", &cmd, on_event) {
                 Ok(out) => out,
@@ -851,9 +857,9 @@ fn run_edit_verification(
             && cmd.kind == "e2e"
             && let Some(why) = crate::edit_verify::e2e::could_not_start(&out.text)
         {
-            on_event(LoopEvent::Thought(format!(
-                "The browser check could not run: {why}."
-            )));
+            on_event(LoopEvent::Thought(
+                format!("The browser check could not run: {why}.").into(),
+            ));
             continue;
         }
         note_check(ran, &cmd, &out);
@@ -881,10 +887,13 @@ fn run_edit_verification(
             attempts,
         } = outcome
         {
-            on_event(LoopEvent::Thought(format!(
-                "Verification (`{}`) still failing after {attempts} attempts.",
-                cmd.label
-            )));
+            on_event(LoopEvent::Thought(
+                format!(
+                    "Verification (`{}`) still failing after {attempts} attempts.",
+                    cmd.label
+                )
+                .into(),
+            ));
             if !state.verify_exhausted_noted {
                 state.verify_exhausted_noted = true;
                 drop_failed_draft(history, on_event, last_assistant);
@@ -1004,11 +1013,14 @@ fn send_back(
             );
             state.verify_escalated = true;
             state.edit_verify.reset_attempts_for_escalation();
-            on_event(LoopEvent::Thought(format!(
-                "Local verification (`{}`) failed after {attempts} \
-                 attempts — escalating to frontier model.",
-                cmd.label
-            )));
+            on_event(LoopEvent::Thought(
+                format!(
+                    "Local verification (`{}`) failed after {attempts} \
+                     attempts — escalating to frontier model.",
+                    cmd.label
+                )
+                .into(),
+            ));
             note
         }
     };
