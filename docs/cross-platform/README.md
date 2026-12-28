@@ -569,7 +569,8 @@ the browser holds no key.
   approvals and whether a key is saved, read-only. Settings and the key are
   changed on the desktop.
 - `ui/e2e/web.mjs` is the smoke test. A mocked desktop serves `ui/dist` and
-  the API on one origin. Chromium opens the pairing link, sends a chat,
+  the API on one origin. Chromium opens the pairing link, checks that Home
+  fills every tile with no error, opens Chat from the rail, sends a chat,
   allows the tool the mock asks for, and gets the reply. It then checks the
   browser stores are empty and that a reload asks to pair again. The shell
   CI job runs it on Linux.

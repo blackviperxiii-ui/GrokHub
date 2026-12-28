@@ -21,8 +21,8 @@ function safeStorage(): Storage | null {
   }
 }
 
-function pageScope(conversationId: string | undefined, remote: boolean): string {
-  return `${remote ? "remote" : "local"}:${conversationId ?? ""}`;
+function pageScope(conversationId: string | undefined): string {
+  return `local:${conversationId ?? ""}`;
 }
 
 export function readCachedHomeCenter(): HomeCenterSnapshot | null {
@@ -62,10 +62,13 @@ export function writeCachedHomeCenter(snapshot: HomeCenterSnapshot): void {
   }
 }
 
+/** Desktop only: a paired browser keeps none of the computer's data, so there
+ * it reads as empty and {@link writeCachedHomePage} saves nothing. */
 export function readCachedHomePage(
   conversationId: string | undefined,
   remote: boolean,
 ): { page: HomePage; slotTiles: Record<string, HomeTile>; updatedAtMs: number } | null {
+  if (remote) return null;
   const store = safeStorage();
   if (!store) return null;
   try {
@@ -75,7 +78,7 @@ export function readCachedHomePage(
     if (
       !parsed ||
       parsed.version !== HOME_CENTER_SNAPSHOT_VERSION ||
-      parsed.scope !== pageScope(conversationId, remote) ||
+      parsed.scope !== pageScope(conversationId) ||
       typeof parsed.updatedAtMs !== "number" ||
       !parsed.page ||
       !Array.isArray(parsed.page.slots)
@@ -100,12 +103,13 @@ export function writeCachedHomePage(
   conversationId: string | undefined,
   remote: boolean,
 ): void {
+  if (remote) return;
   const store = safeStorage();
   if (!store) return;
   try {
     const envelope: CachedHomePageEnvelope = {
       version: HOME_CENTER_SNAPSHOT_VERSION,
-      scope: pageScope(conversationId, remote),
+      scope: pageScope(conversationId),
       updatedAtMs: Date.now(),
       page,
       slotTiles,

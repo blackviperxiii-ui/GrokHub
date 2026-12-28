@@ -1242,6 +1242,19 @@ describe("Home", () => {
     expect(go.onSettings).toHaveBeenCalledWith("pcHelpers");
   });
 
+  it("keeps the desktop's Home out of a paired browser's storage", async () => {
+    localStorage.clear();
+    api.getHome.mockResolvedValue(PAGE);
+    const { unmount } = render(<Home {...routes()} conversationId="web-chat" remote />);
+    await waitFor(() => expect(tile("PC Rig")).toHaveTextContent("RTX 4070"));
+    expect(localStorage.length).toBe(0);
+    unmount();
+
+    render(<Home {...routes()} conversationId="web-chat" remote={false} />);
+    await waitFor(() => expect(tile("PC Rig")).toHaveTextContent("RTX 4070"));
+    expect(localStorage.length).toBe(1);
+  });
+
   it("paints the cached snapshot immediately on cold start without skeleton and updates in place", async () => {
     writeCachedHomePage(PAGE, { pc_loadout: { kind: "view", view: PC } }, "shell-snap", false);
     let resolveLayout: (page: HomePage) => void = () => {};

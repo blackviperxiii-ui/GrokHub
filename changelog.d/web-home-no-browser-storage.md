@@ -1,0 +1,1 @@
+- Web app: a paired browser no longer saves a copy of your computer's Home page in its storage, and the web smoke test now checks Home before opening Chat.

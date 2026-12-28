@@ -1,6 +1,7 @@
 // Web app smoke test (cross-platform Phase 5): a mocked desktop serves the
 // built UI (ui/dist) and the remote API on one origin, the way GrokHub on
-// your computer will. Chromium opens the pairing link, sends a chat, answers
+// your computer will. Chromium opens the pairing link, lands on Home with every
+// tile filled, opens Chat from the rail, sends a chat, answers
 // a tool that runs with no approval card, and gets the reply. Pulse shows a post
 // with its image and takes a Love; an idea's menu holds its three actions and
 // a click on its row puts the action in the chat box. Then it checks the pairing code is in no
@@ -84,6 +85,77 @@ function pulsePage() {
   };
 }
 
+const XP = {
+  level: 3,
+  title: "Rookie",
+  xp: 1240,
+  nextLevelXp: 1600,
+  frac: 0.4,
+  today: 20,
+  week: { days: [true, false, false, false, false, false, false], today: 0, active: 1, target: 3, inARow: 1, played: 2, freezes: 0 },
+};
+
+function view(state, big, caption, rest = {}) {
+  return {
+    kind: "view",
+    view: {
+      state,
+      tag: null,
+      text: { big, caption, detail: null, tone: state === "ready" ? "normal" : "quiet" },
+      rows: [],
+      progress: null,
+      buttons: [],
+      tap: null,
+      updatedMs: null,
+      ...rest,
+    },
+  };
+}
+
+const UP_NEXT = view("unsupported", "—", "Shows on the PC that runs Nyx Agent");
+
+// The default Command Center layout as `get_home_layout` sends it to a paired
+// browser (src-tauri/src/home.rs). PC Rig is still warming there; its reading
+// comes from `get_home_slot`, as on a cold start.
+const HOME_SLOTS = [
+  ["large", "large", "workboard", "Workboard", 60, view("ready", "2 open", "1 in progress · 3 done")],
+  ["medium-1", "medium", "decisions", "Decisions", 30, view("ready", "All clear", "Nothing waits on you")],
+  ["medium-2", "medium", "pc_loadout", "PC Rig", 5, view("warming", "…", "Reading this PC…")],
+  ["small-1", "small", "objectives", "Objectives", 30, { kind: "objectives", today: [], xp: XP }],
+  ["small-2", "small", "recent_chats", "Recent Chats", 30, { kind: "recentChats", chats: [] }],
+  ["small-3", "small", "automations", "Automations", 60, { kind: "automations", active: 0, next: [] }],
+  ["small-4", "small", "up_next", "Up Next", 300, UP_NEXT],
+].map(([slot, size, module, name, refreshSecs, tile]) => ({ slot, size, module, name, purpose: "", refreshSecs, tile }));
+
+// The slow tiles Home reads one at a time after the layout.
+const HOME_TILES = {
+  pc_loadout: view("ready", "Web smoke GPU", "All good"),
+  up_next: UP_NEXT,
+};
+
+// What each tile says once Home has settled.
+const HOME_TEXT = {
+  Workboard: "2 open",
+  Decisions: "All clear",
+  "PC Rig": "Web smoke GPU",
+  Objectives: "No objectives for today.",
+  "Recent Chats": "No chats yet.",
+  Automations: "Nothing scheduled.",
+  "Up Next": "Shows on the PC that runs Nyx Agent",
+};
+
+function homePage() {
+  return {
+    preset: "command_center",
+    xpBar: true,
+    slots: HOME_SLOTS,
+    xp: XP,
+    glance: { memories: 0, proposed: 0, connectors: 0, connected: 0, failing: 0 },
+    phone: null,
+    dynamicTiles: true,
+  };
+}
+
 function settings() {
   return {
     model: "grok-4.7",
@@ -131,6 +203,14 @@ async function sendChat({ conversationId, text }) {
 
 const COMMANDS = {
   get_settings: () => ({ ok: true, value: settings() }),
+  get_home_layout: () => ({ ok: true, value: homePage() }),
+  // Chat's side column reads the same page.
+  get_home: () => ({ ok: true, value: homePage() }),
+  get_home_slot: ({ module }) =>
+    HOME_TILES[module]
+      ? { ok: true, value: HOME_TILES[module] }
+      : { ok: false, error: `unexpected Home tile: ${module}` },
+  quick_chips: () => ({ ok: true, value: [] }),
   get_behavior: () => ({
     ok: true,
     value: {
@@ -255,12 +335,28 @@ async function main() {
     });
 
     await page.goto(`${ORIGIN}/#code=${CODE}`);
-    const box = page.getByRole("textbox", { name: "Message" });
-    await box.waitFor({ timeout: 30000 });
+    // The web app opens on Home. Every tile must fill, with no error anywhere.
+    const home = page.getByLabel("Home", { exact: true }).and(page.locator(".home"));
+    await home.getByRole("heading", { name: "Home", exact: true }).waitFor({ timeout: 30000 });
+    for (const [name, text] of Object.entries(HOME_TEXT)) {
+      const tile = home.getByRole("gridcell", { name, exact: true });
+      await tile.filter({ hasText: text }).waitFor({ timeout: 10000 });
+    }
+    const tiles = await home.getByRole("gridcell").count();
+    check(tiles === HOME_SLOTS.length, `Home shows ${tiles} tiles, not ${HOME_SLOTS.length}`);
+    const errors = await home.locator(".status--error, [data-tile-state='error'], [data-tile-state='degraded']").allTextContents();
+    check(errors.length === 0, `Home shows an error: ${errors.join(" | ")}`);
+    const homeText = await home.innerText();
+    check(!/not on the web|Can't connect/.test(homeText), `Home shows an error: ${homeText}`);
+    console.log(`home: ${tiles} tiles filled, no error`);
     check(!page.url().includes("code="), `the pairing code stayed in the address: ${page.url()}`);
     const tabs = await page.locator("nav.rail button").allTextContents();
     console.log(`paired; rail=${tabs.join(",")}`);
     check(tabs.includes("Pulse"), "the web app hid Pulse");
+
+    await page.locator("nav.rail button", { hasText: /^Chat$/ }).click();
+    const box = page.getByRole("textbox", { name: "Message" });
+    await box.waitFor({ timeout: 30000 });
 
     await box.fill(PROMPT);
     await page.locator("form.composer button[type='submit']").click();
@@ -368,7 +464,7 @@ async function main() {
     check((await context.cookies()).length === 0, "the web app set a cookie");
 
     const commands = STATE.calls.map((c) => c.command);
-    for (const want of ["get_settings", "send_chat", "get_pulse", "pulse_act", "pulse_image"]) {
+    for (const want of ["get_settings", "get_home_layout", "get_home_slot", "send_chat", "get_pulse", "pulse_act", "pulse_image"]) {
       check(commands.includes(want), `the desktop never got ${want} (${commands.join(", ")})`);
     }
     check(
