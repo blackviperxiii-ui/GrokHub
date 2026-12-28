@@ -8,6 +8,16 @@ import { SlicerTab } from "./SlicerTab";
 import { createAnalysisWorkerHandler } from "./gcodeWorker";
 import type { GcodeAnalysis } from "./gcodeAnalysis";
 
+// The slice form's backend: an empty library, so only the file preview is under test.
+vi.mock("./api", () => ({ printLabModels: vi.fn(async () => []), printLabPreview: vi.fn() }));
+vi.mock("./sliceApi", () => ({
+  slicerCatalog: vi.fn(async () => ({ defaultMachine: "", slicerInstalled: true, printers: [] })),
+  slicerOptions: vi.fn(),
+  sliceStart: vi.fn(),
+  sliceStatus: vi.fn(async () => null),
+  sliceCancel: vi.fn(),
+}));
+
 const observed = vi.hoisted(() => ({ handle: null as GcodePreviewHandle | null }));
 
 vi.mock("@chestnutlabs/gcode-preview-react", async (original) => {

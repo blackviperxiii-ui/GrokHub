@@ -28,6 +28,8 @@ mod mesh_jobs;
 pub(crate) mod plate;
 #[path = "print_lab/resin.rs"]
 pub(crate) mod resin;
+#[path = "print_lab/slice.rs"]
+pub(crate) mod slice;
 #[path = "print_lab/trash.rs"]
 pub(crate) mod trash;
 
@@ -729,7 +731,7 @@ pub(crate) fn register_agent_tools(app: &AppHandle) {
         if dir != config {
             return Err("OrcaSlicer can only be installed in this app's settings folder.".into());
         }
-        plate::install_slicer(dir, stop)
+        plate::install_slicer(dir, stop, &mut |_| {})
     }));
 }
 
