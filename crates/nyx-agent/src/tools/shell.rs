@@ -168,7 +168,7 @@ pub(crate) fn too_long(command: &str) -> Option<String> {
 
 /// Tools a model sometimes types into the shell as if they were programs
 /// (`bash: web_search: command not found`, then the same call twice more).
-const TOOLS_NOT_COMMANDS: [&str; 7] = [
+const TOOLS_NOT_COMMANDS: [&str; 11] = [
     "web_search",
     "web_fetch",
     "report_findings",
@@ -176,6 +176,10 @@ const TOOLS_NOT_COMMANDS: [&str; 7] = [
     "tool_search",
     "load_tool_schema",
     "search_replace",
+    "multi_edit",
+    "apply_patch",
+    "delete_file",
+    "rename_path",
 ];
 
 /// A plain answer for a command that runs one of the cabin's own tool names

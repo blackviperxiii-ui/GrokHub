@@ -1,5 +1,6 @@
 //! Workspace tools. `execute` stays read-only. `dispatch` runs the gated set.
 
+mod apply_patch;
 pub(crate) mod batch;
 pub(crate) mod blender;
 pub(crate) mod board_cards;
@@ -11,6 +12,7 @@ pub(crate) mod control;
 mod defs;
 mod desktop;
 pub(crate) mod fence;
+pub(crate) mod file_ops;
 mod glob;
 mod grep;
 pub(crate) mod hangout;
@@ -25,7 +27,9 @@ pub(crate) mod lsp;
 pub(crate) mod media;
 mod models_check;
 pub(crate) mod mods;
+mod multi_edit;
 pub(crate) mod output_budget;
+mod patch;
 mod pc_scope;
 pub(crate) mod ports;
 pub(crate) mod preference;
@@ -53,6 +57,9 @@ mod web_fetch;
 pub(crate) mod web_search;
 pub(crate) mod workspace_tools;
 mod write;
+
+#[cfg(test)]
+mod file_tools_tests;
 
 pub use registry::Settings as DeferredToolsSettings;
 pub(crate) use schema_check::{
@@ -453,6 +460,10 @@ pub fn dispatch_for_job(
         return output;
     }
     match name {
+        file_ops::APPLY_PATCH => apply_patch::run(ctx.workspace, ctx.session, &args),
+        file_ops::DELETE_FILE => file_ops::run_delete(ctx.workspace, ctx.session, &args),
+        file_ops::MULTI_EDIT => multi_edit::run(ctx.workspace, ctx.session, &args),
+        file_ops::RENAME_PATH => file_ops::run_rename(ctx.workspace, ctx.session, &args),
         "write" => write::run(ctx.workspace, ctx.session, &args),
         "search_replace" => search_replace::run(ctx.workspace, ctx.session, &args),
         "run_terminal_command" => run_shell_in(ctx, &args),
@@ -700,24 +711,23 @@ pub fn args_parse(arguments: &str) -> bool {
 
 /// File and shell tools. A chat with no folder cannot run them.
 pub fn needs_workspace(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file"
-            | "list_dir"
-            | "grep"
-            | "glob"
-            | "lsp"
-            | "repo_map"
-            | "code_explore"
-            | "write"
-            | "search_replace"
-            | "run_terminal_command"
-            | "run_tool_script"
-            | "blender_run_script"
-            | cad::COMPILE
-            | cad::GEN3D
-            | cad::REPAIR_EXPORT
-    )
+    file_ops::is_file_change(name)
+        || matches!(
+            name,
+            "read_file"
+                | "list_dir"
+                | "grep"
+                | "glob"
+                | "lsp"
+                | "repo_map"
+                | "code_explore"
+                | "run_terminal_command"
+                | "run_tool_script"
+                | "blender_run_script"
+                | cad::COMPILE
+                | cad::GEN3D
+                | cad::REPAIR_EXPORT
+        )
 }
 
 /// No folder was picked, or the path is not a directory on disk.
@@ -1051,10 +1061,17 @@ pub fn str_field(v: &Value, key: &str) -> String {
 
 /// Path-touching tools that may surface nested folder rules.
 pub(crate) fn is_path_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file" | "list_dir" | "grep" | "lsp" | "search_replace" | "write"
-    )
+    file_ops::is_file_change(name) || matches!(name, "read_file" | "list_dir" | "grep" | "lsp")
+}
+
+/// Every path a path tool's call names: one, or all that a file change
+/// touches.
+pub(crate) fn tool_paths(name: &str, args: &Value) -> Vec<String> {
+    if file_ops::is_file_change(name) {
+        file_ops::changed_paths(name, args)
+    } else {
+        tool_path_arg(name, args).into_iter().collect()
+    }
 }
 
 /// Raw path argument for a path tool, if any.
@@ -1064,8 +1081,7 @@ pub(crate) fn tool_path_arg(name: &str, args: &Value) -> Option<String> {
     let keys: &[&str] = match name {
         "read_file" => &["target_file", "path", "file_path"],
         "list_dir" | "grep" | "lsp" => &["path"],
-        "search_replace" => &["file_path", "path", "target_file"],
-        "write" => &["path", "file_path", "target_file"],
+        "write" | "search_replace" => file_ops::path_keys(name),
         _ => return None,
     };
     for key in keys {

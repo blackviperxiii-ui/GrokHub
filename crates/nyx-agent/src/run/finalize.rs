@@ -1123,8 +1123,10 @@ pub(super) fn attach_post_edit_lsp_diagnostics(
         if !ran.ok {
             continue;
         }
-        if let Some(path) = crate::compact::path_from_write_call(&ran.name, &ran.args) {
-            if !edited.iter().any(|p| p == &path) {
+        let args = serde_json::from_str(&ran.args).unwrap_or_default();
+        for (path, leaves) in crate::tools::file_ops::changes(&ran.name, &args) {
+            // A deleted or moved file has nothing left to check there.
+            if leaves == crate::tools::file_ops::Leaves::File && !edited.contains(&path) {
                 edited.push(path);
             }
         }

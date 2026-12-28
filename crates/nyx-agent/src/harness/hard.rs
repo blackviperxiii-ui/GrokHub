@@ -1371,13 +1371,8 @@ fn touches_mod_root(name: &str, arguments: &str) -> bool {
     let v: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
     let texts: Vec<String> = if SHELL_TOOLS.contains(&name) {
         shell_text_arg(name, arguments).into_iter().collect()
-    } else if matches!(name, "write" | "search_replace") {
-        ["path", "file_path", "target_file"]
-            .iter()
-            .filter_map(|k| v.get(*k).and_then(|p| p.as_str()).map(str::to_string))
-            .collect()
     } else {
-        return false;
+        crate::tools::file_ops::changed_paths(name, &v)
     };
     texts.iter().any(|t| {
         let t = norm_path(t);
@@ -1589,13 +1584,9 @@ fn touches_path(name: &str, arguments: &str, matches: fn(&str) -> bool) -> bool 
                 })
                 .any(matches);
     }
-    if matches!(name, "write" | "search_replace") {
-        return ["path", "file_path", "target_file"]
-            .iter()
-            .filter_map(|k| v.get(*k).and_then(|p| p.as_str()))
-            .any(matches);
-    }
-    false
+    crate::tools::file_ops::changed_paths(name, &v)
+        .iter()
+        .any(|path| matches(path))
 }
 
 /// A call that adds a new scheduled job: `automation_create` (native or
@@ -1686,6 +1677,9 @@ pub fn hard_class(name: &str, arguments: &str) -> Option<HardClass> {
     }
     if let Some(class) = home_exposure(name, arguments) {
         return Some(class);
+    }
+    if crate::tools::file_ops::deletes(name, arguments) {
+        return Some(HardClass::Delete);
     }
     name_class(name)
 }

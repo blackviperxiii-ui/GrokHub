@@ -364,7 +364,7 @@ pub(super) fn execute_tool_batch(
                 &call.name,
                 &serde_json::from_str(&call.arguments).unwrap_or_default(),
             );
-            if let Some(path) = crate::compact::path_from_write_call(&call.name, &call.arguments) {
+            for path in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
                 state.edit_verify.note_edit(&path);
                 if !kept.modified_paths.iter().any(|p| p == &path) {
                     kept.modified_paths.push(path);
@@ -1107,16 +1107,14 @@ fn prepare_code_panel_backup(
             )));
         }
     }
-    if matches!(call.name.as_str(), "write" | "search_replace") {
-        if let Some(raw) = crate::compact::path_from_write_call(&call.name, &call.arguments) {
-            let p = std::path::PathBuf::from(&raw);
-            let full = if p.is_absolute() {
-                p
-            } else {
-                effective_ws.join(p)
-            };
-            edited_files.insert(full.to_string_lossy().replace('\\', "/"));
-        }
+    for raw in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
+        let p = std::path::PathBuf::from(&raw);
+        let full = if p.is_absolute() {
+            p
+        } else {
+            effective_ws.join(p)
+        };
+        edited_files.insert(full.to_string_lossy().replace('\\', "/"));
     }
 }
 
@@ -1317,7 +1315,7 @@ fn finish_tool_output(
     if !output.failed && tools::is_path_tool(&call.name) {
         let args: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
-        if let Some(raw) = tools::tool_path_arg(&call.name, &args) {
+        for raw in tools::tool_paths(&call.name, &args) {
             if let Ok(path) = tools::reach(input.workspace, &raw) {
                 let note = nested.notes_for(input.workspace, &path);
                 if !note.is_empty() {
@@ -1608,7 +1606,7 @@ fn run_readonly_tool_batch(
                 &call.name,
                 &serde_json::from_str(&call.arguments).unwrap_or_default(),
             );
-            if let Some(path) = crate::compact::path_from_write_call(&call.name, &call.arguments) {
+            for path in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
                 if !modified_paths.iter().any(|p| p == &path) {
                     modified_paths.push(path);
                 }
@@ -1855,6 +1853,11 @@ pub(super) fn action_line(name: &str, arguments: &str) -> String {
         "message_agent" => field("agent")
             .zip(field("message"))
             .map(|(agent, message)| format!("{agent}: {message}")),
+        // Every file it touches, not the start of a long patch.
+        "apply_patch" | "rename_path" => {
+            let paths = tools::file_ops::changed_paths(tool, &value);
+            (!paths.is_empty()).then(|| paths.join(", "))
+        }
         _ if name.contains("__") && crate::self_manage::self_tool(name).is_none() => {
             lone_field(&value)
         }
@@ -1905,8 +1908,9 @@ fn card_fields(tool: &str) -> &'static [&'static str] {
         "read_file" => &["target_file"],
         "list_dir" | "grep" | "glob" | "repo_map" | "lsp" | "skill" => &["path"],
         "code_explore" => &["query", "path"],
-        "write" => &["path", "file_path", "target_file"],
-        "search_replace" => &["file_path", "path", "target_file"],
+        "write" | "search_replace" | "multi_edit" | "delete_file" => {
+            tools::file_ops::path_keys(tool)
+        }
         "run_terminal_command" | "monitor" => &["command"],
         "web_fetch" => &["url"],
         "type" | "send_subagent_message" => &["text"],

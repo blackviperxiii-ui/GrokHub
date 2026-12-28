@@ -70,6 +70,10 @@ const READONLY: &[&str] = &[
 const EDIT: &[&str] = &[
     "write",
     "search_replace",
+    "multi_edit",
+    "apply_patch",
+    "delete_file",
+    "rename_path",
     // Python the model wrote: every rule for a script holds it too
     // (`crate::tools::blender::is_script`).
     "blender_run_script",

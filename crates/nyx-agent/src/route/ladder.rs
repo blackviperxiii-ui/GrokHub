@@ -555,7 +555,7 @@ const CHECKS: &[&str] = &[
 impl ToolKind {
     pub fn of(name: &str, arguments: &str) -> Self {
         match name {
-            "write" | "search_replace" => Self::Edit,
+            n if crate::tools::file_ops::is_file_change(n) => Self::Edit,
             "web_search" | "web_fetch" => Self::Lookup,
             "run_terminal_command" => {
                 let cmd = serde_json::from_str::<serde_json::Value>(arguments)

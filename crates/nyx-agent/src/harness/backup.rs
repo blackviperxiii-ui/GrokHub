@@ -1465,6 +1465,9 @@ pub fn extract_action_targets(
             push_resolved_target(&mut targets, raw, workspace);
         }
     }
+    for raw in crate::tools::file_ops::changed_paths(tool, &parsed) {
+        push_resolved_target(&mut targets, &raw, workspace);
+    }
     if let Some(arr) = parsed.get("paths").and_then(|v| v.as_array()) {
         for raw in arr.iter().filter_map(|v| v.as_str()) {
             push_resolved_target(&mut targets, raw, workspace);
