@@ -16,7 +16,7 @@ const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// ([`super::output_budget::current_chars`]) may be lower on small windows.
 const READ_CHARS: usize = 50_000;
 /// A single line longer than this (minified code, a base64 blob) is cut.
-const LINE_CHARS: usize = 2_000;
+const LINE_CHARS: usize = crate::text_edit::READ_LINE_CHARS;
 
 pub fn schema() -> Value {
     json!({
@@ -150,7 +150,11 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     let limit = u32_field(args, "limit")
         .unwrap_or(DEFAULT_LIMIT)
         .clamp(1, MAX_LIMIT);
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&text)
+        .lines()
+        .collect();
     let start = (offset as usize).saturating_sub(1);
     if start >= lines.len() {
         return ToolOutput::ok(format!(
