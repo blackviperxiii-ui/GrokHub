@@ -24,6 +24,7 @@ pub mod autotune;
 pub mod backup_nudge;
 pub mod battlenet;
 pub mod battlenet_api;
+pub mod bg_runs;
 pub mod bg_task;
 pub mod blender;
 pub mod blueprint_catalog;
