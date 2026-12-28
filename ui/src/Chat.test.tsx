@@ -2557,6 +2557,16 @@ describe("Chat", () => {
     expect(openSettings).toHaveBeenCalledTimes(1);
   });
 
+  it("a send that throws says why in plain words, and the next message goes", async () => {
+    api.sendChat.mockRejectedValueOnce(new Error("invoke failed: disk full\n    at save (src/api.ts:42:9)")).mockResolvedValue("end_turn");
+    render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "hi{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^disk full$/);
+    await userEvent.type(screen.getByLabelText("Message"), "again{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("Start new chat closes the old conversation and starts a fresh one without a duplicate composer New chat button", async () => {
     api.sendChat.mockResolvedValue("end_turn");
     render(<Chat onOpenSettings={() => {}} />);

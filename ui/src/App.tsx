@@ -1069,6 +1069,9 @@ export function App() {
                 setNotices((now) => pushToastOnly(now, "info", message, Date.now(), undo, "Home", durationMs));
               }}
               onErrorToast={(message) => notify("error", message, undefined, "Home")}
+              onClickFailed={(message) =>
+                setNotices((now) => pushToastOnly(now, "error", message, Date.now(), undefined, "Home"))
+              }
             />
           </Page>
         ) : null;

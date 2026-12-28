@@ -135,9 +135,21 @@ describe("Claude (your plan)", () => {
   });
 
   it("shows a failed check instead of a blank", async () => {
-    api.claudePlanStatus.mockRejectedValue("AI models is only on the desktop app.");
+    api.claudePlanStatus.mockRejectedValue(new Error("AI models is only on the desktop app."));
     render(<ClaudePlanCard />);
-    expect(await screen.findByRole("alert")).toHaveTextContent("AI models is only on the desktop app.");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^AI models is only on the desktop app\.$/);
+    expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled();
     expect(screen.queryByText("Checking…")).not.toBeInTheDocument();
+  });
+
+  it("a refused change says why in plain words and the buttons work again", async () => {
+    api.claudePlanStatus.mockResolvedValue({ state: "plan", version: "2.1.300" });
+    api.setClaudePlanAllowed.mockRejectedValue(new Error("invoke failed: disk full\n    at save (src/api.ts:42:9)"));
+    render(<ClaudePlanCard />);
+    await userEvent.click(await screen.findByRole("button", ALLOW_FOR_CHATS));
+    await userEvent.click(screen.getByRole("button", { name: "Allow" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^disk full$/);
+    expect(screen.getByRole("button", ALLOW_FOR_CHATS)).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled();
   });
 });
