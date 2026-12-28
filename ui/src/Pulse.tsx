@@ -30,6 +30,7 @@ import { dialogOpen } from "./chatKeys";
 import { externalUrlOk, openExternal } from "./external";
 import { FeedCard, IdeaRow, SkeletonRows } from "./FeedCard";
 import { SavedPage } from "./SavedPage";
+import { PulsePrints } from "./features/pulse-prints/PulsePrints";
 import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
 import { startPoll } from "./features/poll/startPoll";
@@ -98,7 +99,7 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
   );
 }
 
-type Tab = "feed" | "ideas" | "saved";
+type Tab = "feed" | "ideas" | "saved" | "prints";
 
 /** The Feed instructions sheet: one free-text box, Cancel and Save. */
 function Instructions({
@@ -274,6 +275,7 @@ export function Pulse({
   onOpenInterests,
   onOpenPersonal,
   onOpenModel,
+  onOpenPrintLab,
   remote = false,
 }: {
   /** A card or idea another page asked to show. `n` repeats the same item. */
@@ -287,6 +289,8 @@ export function Pulse({
   /** Settings → Local AI's model library, on a catalog model. Left out
    * where local models don't run. */
   onOpenModel?: (id: string) => void;
+  /** Print Lab, showing a model already copied into its library. */
+  onOpenPrintLab?: (name: string) => void;
   /** A paired browser: Add skill stays on the computer. */
   remote?: boolean;
 }) {
@@ -717,6 +721,7 @@ export function Pulse({
     look(POLL_TRIES);
   }
 
+  const hasPrints = page?.feed.some((post) => Boolean(post.print3d)) ?? false;
   const ideaCount = page?.ideas.reduce((n, g) => n + g.ideas.length, 0) ?? 0;
 
   const onFeedKey = useEffectEvent((event: KeyboardEvent) => {
@@ -796,7 +801,7 @@ export function Pulse({
   }, [tab]);
 
   return (
-    <PageShell className="pulse" aria-label="Pulse">
+    <PageShell className={hasPrints || tab === "prints" ? "pulse pulse--prints" : "pulse"} aria-label="Pulse">
       <div className="pulse-head">
         <div className="switch" role="group" aria-label="Pulse view">
           <button type="button" aria-pressed={tab === "feed"} onClick={() => {
@@ -819,6 +824,18 @@ export function Pulse({
           >
             Saved
           </button>
+          {(hasPrints || tab === "prints") && (
+            <button
+              type="button"
+              aria-pressed={tab === "prints"}
+              onClick={() => {
+                setTab("prints");
+                clear();
+              }}
+            >
+              3D Prints
+            </button>
+          )}
         </div>
         {tab === "feed" && (
           <div className="pulse-head-actions">
@@ -892,6 +909,24 @@ export function Pulse({
             {retrying ? "Retrying…" : "Try again"}
           </button>
         </div>
+      )}
+      {page && tab === "prints" && (
+        <PulsePrints
+          posts={page.feed}
+          busy={busy}
+          onLike={(post) => void act(post.id, post.loved ? "unlove" : "love")}
+          onLess={(post) => {
+            void act(post.id, "less", LESS_NOTE).then((okAct) => {
+              if (okAct) setUndoPref({ id: post.id, act: "undoLess" });
+            });
+          }}
+          onMute={(post) => {
+            void act(post.id, "mute", MUTE_NOTE).then((okAct) => {
+              if (okAct) setUndoPref({ id: post.id, act: "undoMute" });
+            });
+          }}
+          onOpenPrintLab={remote ? undefined : onOpenPrintLab}
+        />
       )}
       {tab === "saved" && <SavedPage onError={fail} onClear={clear} onDiscuss={onRun} />}
       {page?.weatherNote && tab === "feed" && (

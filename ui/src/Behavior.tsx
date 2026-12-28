@@ -4,6 +4,7 @@ import { getBehavior, saveBehavior, type Behavior as Shape, type BehaviorPage, t
 import { PRODUCT_NAME } from "./brand";
 import { ChangeRows } from "./ChangeRows";
 import { ActivityDensityPicker } from "./features/activity-density/ActivityDensityPicker";
+import { ProactiveDialSetting } from "./features/proactive-conversations/ProactiveConversations";
 import {
   loadActivityDensity,
   saveActivityDensity,
@@ -273,6 +274,7 @@ export function Behavior({
           <button type="submit">Save quiet hours</button>
         </form>
         <p className="note">{SCHEDULE_NOTE}</p>
+        <ProactiveDialSetting />
         {error && errorScope === "notifications" && (
           <p className="note warn" role="alert">
             {error}

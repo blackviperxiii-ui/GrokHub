@@ -1,5 +1,6 @@
 // Typed wrappers over the Tauri commands in src-tauri/src/lib.rs. In the web
 // app the same commands run on the paired desktop (./transport).
+import type { PulsePrint } from "./features/pulse-prints/api";
 import {
   call as invoke,
   convertFileSrc,
@@ -2085,6 +2086,8 @@ export interface PulsePost {
   weatherSeverity?: string;
   /** Local expiry line on an alert. */
   weatherUntil?: string;
+  /** Details for a card in the 3D Prints section. */
+  print3d?: PulsePrint;
 }
 
 /** A card kept with Save, on the Saved page. Stored apart from the feed
