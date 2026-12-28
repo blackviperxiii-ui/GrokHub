@@ -224,6 +224,17 @@ pub fn schema_miss(tools: &[Value], name: &str, arguments: &str) -> Option<Strin
     check_value(&params, &params, &value, "", 0).err()
 }
 
+/// [`schema_miss`] against the grammar-safe schema the device was sent.
+pub fn local_schema_miss(tools: &[Value], name: &str, arguments: &str) -> Option<String> {
+    let params = tool_parameters(tools, name)?;
+    let clean = crate::local_harness::grammar::sanitize_arguments(&params);
+    schema_miss(
+        &[serde_json::json!({"name": name, "parameters": clean})],
+        name,
+        arguments,
+    )
+}
+
 fn tool_parameters(tools: &[Value], name: &str) -> Option<Value> {
     tools.iter().find_map(|tool| {
         let function = tool.get("function").unwrap_or(tool);

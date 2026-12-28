@@ -546,7 +546,12 @@ pub(super) fn build_step_request(
     if chat_only {
         crate::prompt::apply_no_tool_prompt(&mut wire);
     } else if lean_coding {
-        crate::slim_profile::apply_coding_prompt(
+        crate::slim_profile::apply_session_prompt(
+            if input.depth == 0 {
+                input.conversation_id
+            } else {
+                ""
+            },
             &mut wire,
             &mut state.nested_agents,
             input.workspace,

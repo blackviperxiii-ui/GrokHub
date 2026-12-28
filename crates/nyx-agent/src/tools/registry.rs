@@ -738,6 +738,11 @@ fn index_lines(
     lines.join("\n")
 }
 
+/// The bound chat, else empty.
+fn on_device_session() -> String {
+    current_session().unwrap_or_default()
+}
+
 /// Merge live connected MCP tools and any tools parked by the 40-tool ranker
 /// with the current chat's non-MCP index lines so `tool_search` can find them.
 fn live_merged_index(frozen: &str) -> String {
@@ -747,6 +752,9 @@ fn live_merged_index(frozen: &str) -> String {
         .map(str::to_string)
         .chain(crate::mcp::index_rows().iter().map(mcp_index_line))
         .chain(current_parked_index_lines())
+        .chain(crate::local_harness::disclosure::held_lines(
+            &on_device_session(),
+        ))
         .collect();
     lines.sort();
     lines.dedup();
@@ -939,6 +947,15 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
     // A read-only chat (plan mode, an ask) is never handed a write schema:
     // the gate would refuse the call, so offering it only wastes a step.
     let readonly = offered_gate().filter(|gate| gate.readonly_session);
+    if readonly.as_ref().is_none_or(|gate| {
+        crate::self_manage::is_read(name)
+            || offered_defs(gate, bound_chat_only())
+                .iter()
+                .any(|d| d.name == name)
+    }) && let Some(schema) = crate::local_harness::disclosure::reveal(&on_device_session(), name)
+    {
+        return finish_load(name, schema);
+    }
     // KB-02/KB-04: the `work_*` tools are in neither the stable list nor the
     // index; they load by name only.
     if let Some(schema) = crate::self_manage::work::schema(name) {
@@ -1019,6 +1036,7 @@ fn finish_load(name: &str, schema: Value) -> ToolOutput {
     let session = current_session().filter(|s| !s.is_empty());
     if let Some(session) = session {
         remember_loaded(&session, name);
+        crate::local_harness::disclosure::note_loaded(&session, name);
     }
     let text = serde_json::to_string_pretty(&schema).unwrap_or_else(|_| schema.to_string());
     ToolOutput::ok(text)

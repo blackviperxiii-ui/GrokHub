@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::local_harness::window;
 use crate::{InputItem, Usage};
 
 use super::events::emit_usage;
@@ -58,9 +59,13 @@ pub(super) fn maybe_compact_before_step(
     // xAI bills the whole request at about 2x from 200k prompt tokens, so a
     // Grok chat compacts before that, whatever the model's window.
     let projected = crate::compact::projected_prompt_tokens(history, state.prompt_mark);
-    let over = prompt_over_limit(input, trigger, projected);
+    let on_device = (input.depth == 0)
+        .then(|| window::due(input.conversation_id, input.context_length, history))
+        .flatten();
+    let over = on_device.is_some() || prompt_over_limit(input, trigger, projected);
     let rearmed = state.compacted_once.is_none() || state.turns_since_compact >= 1;
     let may_compact = over && rearmed;
+    let _local = on_device.filter(|_| may_compact).map(window::OnDevice::set);
     if may_compact {
         // A background result can be older than the run's last steps: if
         // the prompt is still over the line with it in, compact once more.
@@ -88,6 +93,9 @@ pub(super) fn maybe_compact_before_step(
                     state.stall.forget_seen();
                     state.turns_since_compact = 0;
                     state.prompt_mark = None;
+                    if on_device.is_some() {
+                        window::settled(input.conversation_id, history);
+                    }
                     let now = crate::compact::trigger_tokens(history, None);
                     let still = prompt_over_limit(
                         input,
@@ -101,13 +109,19 @@ pub(super) fn maybe_compact_before_step(
                 CompactPass::Cancelled => {
                     return Some(StopReason::Cancelled);
                 }
-                CompactPass::Failed => break,
+                CompactPass::Failed => {
+                    if on_device.is_some() {
+                        window::settled(input.conversation_id, history);
+                    }
+                    break;
+                }
             }
         }
     } else if rearmed
         && crate::compact::bg::soft_due(input.model, input.context_length, trigger, projected)
         && crate::compact::bg::enabled(config_dir)
         && !crate::route::local::is_local(input.model)
+        && window::current(input.conversation_id, input.context_length).is_none()
     {
         // Past the soft line: start the compaction now on a worker, so the
         // hard line swaps it in instead of making the person wait. A local
@@ -169,7 +183,7 @@ pub(super) fn run_compact_pass(
     // A compaction already made in the background is used first, waiting for
     // it if it is still running; it falls through when it failed or no
     // longer fits the history or active model.
-    let background = if crate::compact::bg::has(&key) {
+    let background = if window::compacting().is_none() && crate::compact::bg::has(&key) {
         if input.depth == 0 && !crate::scratch::is_scratch(input.conversation_id) {
             let _ = crate::memory::flush_pending(input.workspace, history);
         }

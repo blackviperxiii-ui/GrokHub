@@ -55,6 +55,7 @@ mod judge;
 pub mod keyring_blob;
 mod lead;
 mod ledger;
+mod local_harness;
 mod loopback;
 mod lru_map;
 pub mod matter;

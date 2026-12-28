@@ -74,6 +74,7 @@ pub mod local_pair;
 pub mod local_pair_fit;
 pub mod local_perf;
 pub mod local_pin;
+pub(crate) mod local_pool;
 pub mod local_preset;
 pub mod local_prewarm;
 pub mod local_repeat;
