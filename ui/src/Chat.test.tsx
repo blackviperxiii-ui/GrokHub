@@ -145,6 +145,7 @@ vi.mock("./api", () => ({
   tellMain: api.tellMain,
   closeChat: api.closeChat,
   clearChat: api.clearChat,
+  recordChatFeedback: vi.fn(() => Promise.resolve(true)),
   forgetMessage: api.forgetMessage,
   getStartChat: api.getStartChat,
   loadChat: api.loadChat,
