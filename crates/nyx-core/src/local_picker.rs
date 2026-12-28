@@ -20,6 +20,21 @@ pub const UNIFIED_PERCENT: u64 = 70;
 pub const MIN_GPU_MB: u64 = 3_072;
 /// Above this budget the 31B tier default counts as T5.
 pub const T5_BUDGET_MB: u64 = 24_576;
+/// Discrete 16 GB+ GPUs routinely report ~16_304 MiB instead of 16_384 MiB.
+/// Allow up to 256 MiB of reporting/headroom tolerance on 16 GB+ GPU budgets.
+pub const GPU_BUDGET_TOLERANCE_MB: u64 = 256;
+pub const GPU_TOLERANCE_FLOOR_MB: u64 = 16_384;
+
+/// Whether `budget` satisfies a model's `min_budget` on `mem`.
+/// Applies `±256 MiB` tolerance only on discrete GPUs with `min >= 16_384 MiB`
+/// so smaller tier boundaries (e.g. `6_143 < 6_144`) stay strict.
+pub fn meets_min_budget(mem: Memory, budget: u64, min: u64) -> bool {
+    if mem == Memory::Gpu && min >= GPU_TOLERANCE_FLOOR_MB {
+        budget.saturating_add(GPU_BUDGET_TOLERANCE_MB) >= min
+    } else {
+        budget >= min
+    }
+}
 
 /// What the CPU can run. llama.cpp's x86 builds need AVX at least; models
 /// marked `needs_avx2` need AVX2.
@@ -163,6 +178,8 @@ pub struct Pick {
     pub reason: String,
     /// The tier default. At most one per machine, never an optional model.
     pub preselected: bool,
+    /// True when a discrete GPU runs part of the model or routed experts from RAM.
+    pub partial_offload: bool,
 }
 
 /// Relative paths under the config directory for cached speed measurements.
@@ -455,6 +472,24 @@ impl<const N: usize> From<[(String, BenchEntry); N]> for BenchCache {
     }
 }
 
+/// Whether `m` spills weights or routed experts from a discrete GPU into RAM on `p`.
+pub fn is_partial_offload(p: &Profile, m: &LocalModel) -> bool {
+    let (mem, budget) = p.budget();
+    if mem != Memory::Gpu {
+        return false;
+    }
+    let mem_need = if !m.shards.is_empty() || m.kind == crate::local_setup::ModelKind::Big {
+        m.mem_mb.unwrap_or(m.run_mb)
+    } else {
+        m.run_mb
+    };
+    let min_misses = m
+        .min_budget
+        .gpu
+        .is_some_and(|min| !meets_min_budget(mem, budget, min));
+    min_misses || mem_need > budget.saturating_add(GPU_BUDGET_TOLERANCE_MB)
+}
+
 /// Every catalog model but the drafters, scored for `p`, biggest first.
 pub fn score(p: &Profile, catalog: &'static [LocalModel], bench: &BenchCache) -> Vec<Pick> {
     let mut picks: Vec<Pick> = catalog
@@ -462,11 +497,13 @@ pub fn score(p: &Profile, catalog: &'static [LocalModel], bench: &BenchCache) ->
         .filter(|m| m.is_chat())
         .map(|m| {
             let (bucket, reason) = rate(p, m, bench.entry(m.id));
+            let partial_offload = bucket != Bucket::WontFit && is_partial_offload(p, m);
             Pick {
                 model: m,
                 bucket,
                 reason,
                 preselected: false,
+                partial_offload,
             }
         })
         .collect();
@@ -681,7 +718,7 @@ fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, Str
                 Bucket::Slow,
                 format!("Measured {t:.1} tok/s on the CPU here, so it may be slow.{optional}"),
             ),
-            Some(min) if budget < min => (
+            Some(min) if !meets_min_budget(mem, budget, min) => (
                 Bucket::Slow,
                 format!(
                     "Measured {t:.1} tok/s (part runs on the CPU), so it may be slow.{optional}"
@@ -718,7 +755,7 @@ fn rate(p: &Profile, m: &LocalModel, bench: Option<&BenchEntry>) -> (Bucket, Str
                             "Runs on the CPU here at about {est} tok/s, so it may be slow.{optional}"
                         ),
                     ),
-                    Some(min) if budget < min => {
+                    Some(min) if !meets_min_budget(mem, budget, min) => {
                         let tail = if mem == Memory::Gpu {
                             "so part of it runs on the CPU and it may be slow"
                         } else {

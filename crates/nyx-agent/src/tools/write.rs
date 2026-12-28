@@ -59,6 +59,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         }
         crate::checkpoint::before_write(&path).map_err(WriteFail::Other)?;
         let bytes = write_at(&config_dir, &path, &stored).map_err(WriteFail::Other)?;
+        crate::code_graph::mark_dirty(workspace, std::slice::from_ref(&path));
         super::seen::note(session, &path, stored.as_bytes());
         Ok(bytes)
     });
