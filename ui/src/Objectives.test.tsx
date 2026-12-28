@@ -16,6 +16,7 @@ const api = vi.hoisted(() => ({
 vi.mock("./api", () => api);
 
 import { NO_STEPS } from "./xp";
+import stylesCss from "./styles.css?raw";
 import { dayCaption, Objectives } from "./Objectives";
 import { VIEW_LABELS, views } from "./Palette";
 
@@ -167,5 +168,44 @@ describe("Objectives", () => {
     });
     expect(tabs).toContain("workboard");
     expect(VIEW_LABELS.workboard).toBe("Workboard");
+  });
+
+  it("puts the checklist, Today and This season in one grid, with a card per goal below", async () => {
+    api.getMission.mockResolvedValue({ mission: mission({ canAccept: true }), xp: XP });
+    api.getGoals.mockResolvedValueOnce({
+      today: [],
+      mine: [
+        { id: "g1", title: "Finish Elden Ring", detail: "3 of 5", frac: 0.6, plusOne: false },
+        { id: "g2", title: "Read twelve books", detail: "7 / 12", frac: 0.58, plusOne: true },
+      ],
+      suggested: [],
+      season: { label: "Oct to Dec 2026", done: 0, trophies: [], badges: [] },
+    } as never);
+    render(
+      <>
+        <style>{stylesCss}</style>
+        <Objectives conversationId="shell-m" remote={false} onOpenChat={vi.fn()} onHome={vi.fn()} />
+      </>,
+    );
+    const goals = await screen.findByRole("list", { name: "Goals" });
+    await screen.findByText("Tag it");
+    const today = screen.getByRole("region", { name: "Today" });
+    const grid = today.parentElement!;
+    expect(getComputedStyle(grid).display).toBe("grid");
+    expect(grid.children).toHaveLength(3);
+    expect(grid.children[0]).toHaveTextContent("Today's objectives");
+    expect(grid.children[1]).toBe(today);
+    expect(grid.children[2]).toBe(screen.getByRole("region", { name: "This season" }));
+
+    expect(grid.contains(goals)).toBe(false);
+    expect(getComputedStyle(goals).display).toBe("grid");
+    const items = within(goals).getAllByRole("listitem");
+    expect(items).toHaveLength(2);
+    for (const item of items) expect(getComputedStyle(item.lastElementChild!).marginTop).toBe("auto");
+    expect(getComputedStyle(grid.children[0]!).maxWidth).toBe("100%");
+    // A goal's bar shows its progress: an inline fill would ignore its width.
+    const fill = within(items[0]!).getByRole("progressbar").firstElementChild!;
+    expect(getComputedStyle(fill).display).toBe("block");
+    expect(getComputedStyle(fill).width).toBe("60%");
   });
 });
