@@ -213,6 +213,10 @@ fn new_id(prefix: &str) -> Result<String> {
     Ok(format!("{prefix}-{}", hex::encode(bytes)))
 }
 
+pub fn wipe_message_digest(text: &str) -> String {
+    hash("wipe-message", text)
+}
+
 fn union(a: &[String], b: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for s in a.iter().chain(b) {
@@ -749,6 +753,43 @@ impl<'a> Store<'a> {
         })
     }
 
+    /// Resolve an active turn that was saved after a Personal wipe.
+    pub fn resolve_pending_wipe(&self, session: &str, exchanges: &[(u32, &str)]) -> Result<()> {
+        let key = format!("pending_wipe:{session}");
+        let pending: Option<String> = self.read(|conn| {
+            if wipe_generation_in(conn)?.is_empty() {
+                return Ok(None);
+            }
+            conn.query_row("SELECT value FROM metadata WHERE key = ?1", [&key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(err)
+        })?;
+        let Some(pending) = pending else {
+            return Ok(());
+        };
+        let (turn, digests): (u32, Vec<String>) = serde_json::from_str(&pending).map_err(err)?;
+        let Some((_, text)) = exchanges.iter().find(|(n, _)| *n == turn) else {
+            return Ok(());
+        };
+        self.write(|conn| {
+            if digests.contains(&hash("wipe-message", text)) {
+                mark(
+                    conn,
+                    "forgotten",
+                    &hash("source", &format!("chat:{session}#{turn}")),
+                )?;
+            }
+            conn.execute(
+                "DELETE FROM metadata WHERE key = ?1 AND value = ?2",
+                params![key, pending],
+            )
+            .map_err(err)?;
+            Ok(())
+        })
+    }
+
     pub fn is_processed(&self, source: &str) -> Result<bool> {
         self.read(|conn| marked(conn, "processed", &hash("source", source)))
     }
@@ -1211,6 +1252,16 @@ impl<'a> Store<'a> {
     /// Wipe memory and prevent background reflection from learning again from
     /// the chat turns that existed when the user wiped it.
     pub fn wipe_with_sources(&self, previous_sources: &[String]) -> Result<usize> {
+        self.wipe_with_pending(previous_sources, &[])
+    }
+
+    /// Wipe memory and retain hashed identifiers for active turns that have
+    /// not yet been saved. Each entry is `(session, turn, hashed messages)`.
+    pub fn wipe_with_pending(
+        &self,
+        previous_sources: &[String],
+        pending: &[(String, u32, Vec<String>)],
+    ) -> Result<usize> {
         // Create the database even when it is absent so a reflection already
         // in flight sees that a wipe happened.
         let removed = self.write(|conn| {
@@ -1321,6 +1372,16 @@ impl<'a> Store<'a> {
                 [new_id("wipe")?],
             )
             .map_err(err)?;
+            conn.execute("DELETE FROM metadata WHERE key LIKE 'pending_wipe:%'", [])
+                .map_err(err)?;
+            for (session, turn, digests) in pending {
+                let value = serde_json::to_string(&(turn, digests)).map_err(err)?;
+                conn.execute(
+                    "INSERT INTO metadata(key, value) VALUES (?1, ?2)",
+                    params![format!("pending_wipe:{session}"), value],
+                )
+                .map_err(err)?;
+            }
             Ok(ids.len())
         })?;
         if let Some(conn) = self.connect(false)? {

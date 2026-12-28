@@ -191,7 +191,7 @@ struct ActiveTurn {
     session: String,
     opted_out: bool,
     origin: crate::harness::Origin,
-    saved_turns: usize,
+    user_digest: String,
 }
 
 static ACTIVE_TURNS: std::sync::Mutex<Vec<ActiveTurn>> = std::sync::Mutex::new(Vec::new());
@@ -211,17 +211,6 @@ impl TurnScope {
             .split_once('/')
             .and_then(|(parent, _)| active_turn(parent))
             .is_some_and(|t| t.opted_out);
-        let saved_turns = match &parent {
-            Some(parent) => parent.saved_turns,
-            None => crate::session::load_session(session)
-                .map(|info| {
-                    crate::session::transcript_pairs(&info)
-                        .iter()
-                        .filter(|(role, _)| role == "user")
-                        .count()
-                })
-                .unwrap_or(0),
-        };
         let turn = ActiveTurn {
             token,
             session: session.to_string(),
@@ -229,7 +218,9 @@ impl TurnScope {
                 || parent_opt_out
                 || parent.is_some_and(|t| t.opted_out),
             origin: crate::harness::current_origin(),
-            saved_turns,
+            user_digest: nyx_core::temporal_memory::wipe_message_digest(
+                &crate::reflect_pass::sanitize_user_turn(user_text.trim()).1,
+            ),
         };
         ACTIVE_TURNS
             .lock()
@@ -838,6 +829,11 @@ pub(crate) fn reflect_since(
     let vault = LearnedVault::new(dir);
     let store = Store::at(dir).with_sealer(&vault);
     let now = now as i64;
+    let messages: Vec<(u32, &str)> = exchanges
+        .iter()
+        .map(|ex| (ex.turn, ex.user.as_str()))
+        .collect();
+    store.resolve_pending_wipe(session, &messages)?;
     let mut fresh = Vec::new();
     for ex in exchanges {
         if !ex.safe || ex.user.trim().is_empty() {
@@ -1025,8 +1021,11 @@ pub fn maintain(dir: &Path, now: u64) -> Result<(), String> {
 pub fn wipe(dir: &Path) -> Result<usize, String> {
     let vault = LearnedVault::new(dir);
     let mut previous = Vec::new();
+    let mut pending: std::collections::BTreeMap<String, (u32, Vec<String>)> =
+        std::collections::BTreeMap::new();
     if dir == crate::perm::config_dir() {
         let mut counts = std::collections::BTreeMap::new();
+        let mut open = BTreeSet::new();
         for info in crate::session::list_sessions() {
             let turns = crate::session::transcript_pairs(&info)
                 .iter()
@@ -1035,20 +1034,32 @@ pub fn wipe(dir: &Path) -> Result<usize, String> {
             for turn in 1..=turns {
                 previous.push(format!("chat:{}#{turn}", info.id));
             }
+            if crate::session::turn_is_open(&info) {
+                open.insert(info.id.clone());
+            }
             counts.insert(info.id, turns);
         }
         // An active turn may not have been saved yet.
         let active = ACTIVE_TURNS.lock().unwrap_or_else(|e| e.into_inner());
         for turn in active.iter() {
-            let saved = counts.get(&turn.session).copied().unwrap_or(0);
-            if saved == turn.saved_turns {
-                previous.push(format!("chat:{}#{}", turn.session, saved + 1));
+            if open.contains(&turn.session) {
+                continue;
             }
+            let saved = counts.get(&turn.session).copied().unwrap_or(0);
+            pending
+                .entry(turn.session.clone())
+                .or_insert_with(|| ((saved + 1) as u32, Vec::new()))
+                .1
+                .push(turn.user_digest.clone());
         }
     }
+    let pending: Vec<_> = pending
+        .into_iter()
+        .map(|(session, (turn, digests))| (session, turn, digests))
+        .collect();
     Store::at(dir)
         .with_sealer(&vault)
-        .wipe_with_sources(&previous)
+        .wipe_with_pending(&previous, &pending)
 }
 
 /// Remove forgotten content from a reflection before any legacy store sees it.
