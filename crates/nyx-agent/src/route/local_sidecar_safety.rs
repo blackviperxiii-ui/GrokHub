@@ -446,6 +446,17 @@ impl Managed {
         let _ = self.in_flight.set(count);
     }
 
+    /// Gone, and the exit can be collected. A killed server's main thread is
+    /// a zombie, so not [`alive`](Self::alive), a moment before its other
+    /// threads end; until they do, `try_wait` still calls it running.
+    fn exited(&self) -> bool {
+        #[cfg(unix)]
+        if peek_exited(self.pid()) == Some(false) {
+            return false;
+        }
+        !self.alive()
+    }
+
     /// The server process itself is still running.
     pub(crate) fn alive(&self) -> bool {
         match process(self.pid()) {
@@ -1273,7 +1284,7 @@ impl Managed {
     fn confirm_cancelled(&self) -> bool {
         let until = Instant::now() + CANCEL_GRACE;
         loop {
-            if !self.alive() {
+            if self.exited() {
                 return true;
             }
             let others = self.calls.load(Ordering::SeqCst).saturating_sub(1);
@@ -1309,10 +1320,10 @@ impl Managed {
                 );
                 self.terminate();
                 let gone = Instant::now() + Duration::from_secs(1);
-                while self.alive() && Instant::now() < gone {
+                while !self.exited() && Instant::now() < gone {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                return !self.alive();
+                return self.exited();
             }
             std::thread::sleep(Duration::from_millis(50));
         }

@@ -320,7 +320,7 @@ fn an_episode_runs_observe_act_verify_for_two_steps_and_closes_verified() {
 }
 
 #[test]
-fn a_send_step_runs_in_always_with_no_card() {
+fn an_asked_send_step_runs_in_always_with_no_card() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
     let cfg = config("send");
@@ -328,7 +328,7 @@ fn a_send_step_runs_in_always_with_no_card() {
     session.arm_episode(true);
     let model = Model::new(vec![Act::Click, Act::Send, Act::Done]);
     let first = session.prompt(
-        GOAL,
+        "Send the draft in Mail",
         Vec::new(),
         route(model, PermMode::Always),
         Box::new(|_| {}),
@@ -747,18 +747,20 @@ fn pause_then_continue_keeps_the_goal_after_a_refused_step() {
     assert!(checks[0].contains(GOAL), "{}", checks[0]);
 }
 
-#[test]
-fn a_hinted_delete_click_runs_with_no_card_and_no_waiting_line() {
+/// Runs one click that only the driver's hint names as Delete, for a person
+/// who typed `ask`. Returns the click's decision, class and result, and
+/// whether the desktop got it. No card may open and nothing may wait.
+fn hinted_delete(label: &str, ask: &str) -> (String, String, String, bool) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     reset();
-    let cfg = config("card-text");
+    let cfg = config(label);
     let session = Session::spawn_with(CHAT, cfg.clone(), fixture);
     session.arm_episode(true);
     let model = Model::new(vec![Act::BareDelete, Act::Done]);
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let said = Arc::clone(&seen);
     let stop = session.prompt(
-        GOAL,
+        ask,
         Vec::new(),
         route(model, PermMode::Always),
         Box::new(move |event| {
@@ -774,17 +776,32 @@ fn a_hinted_delete_click_runs_with_no_card_and_no_waiting_line() {
     assert!(!text.contains("Waiting on you"), "{text}");
     assert!(!text.contains("Approve its card"), "{text}");
     let id = episode_id(&cfg);
-    let clicks: Vec<String> = spans(&cfg, &id)
+    let mut clicks: Vec<_> = spans(&cfg, &id)
         .into_iter()
         .filter(|s| s.tool == "click")
-        .map(|s| s.decision)
         .collect();
-    assert_eq!(clicks, vec!["allow".to_string()]);
+    assert_eq!(clicks.len(), 1);
+    let click = clicks.remove(0);
+    let ran = desk_calls().iter().any(|c| c.starts_with("click"));
+    (click.decision, click.approval_class, click.result, ran)
+}
+
+#[test]
+fn an_asked_hinted_delete_click_runs_with_no_card_and_no_waiting_line() {
+    let (decision, _, _, ran) = hinted_delete("card-text", "Delete the old report in Files");
+    assert_eq!(decision, "allow");
+    assert!(ran, "the Delete click ran");
+}
+
+#[test]
+fn an_unasked_hinted_delete_click_is_refused_with_no_card_and_no_waiting_line() {
+    let (decision, class, result, ran) = hinted_delete("card-text-unasked", GOAL);
+    assert_eq!((decision.as_str(), class.as_str()), ("deny", "delete"));
     assert!(
-        desk_calls().iter().any(|c| c.starts_with("click")),
-        "{:?}",
-        desk_calls()
+        result.starts_with("hard-class delete: Delete cannot be backed up and the user has not asked for it in this turn. Nothing was run."),
+        "{result}"
     );
+    assert!(!ran, "the Delete click never reached the desktop");
 }
 
 #[test]

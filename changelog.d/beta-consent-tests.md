@@ -1,0 +1,1 @@
+- App tests now check that a hard desktop action with no backup runs only when the person asked for it.

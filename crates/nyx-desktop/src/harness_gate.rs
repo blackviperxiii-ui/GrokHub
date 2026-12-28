@@ -463,6 +463,8 @@ mod tests {
         let dir = crate::test_root("desk-pin-rail");
         let _ = std::fs::create_dir_all(&dir);
         let pin = line("type", json!({ "text": "4821", "label": "PIN" }));
+        assert!(matches!(precheck(&pin, ON), Precheck::Refuse(_)), "unasked");
+        let _ask = in_turn("Type my door password");
         assert_eq!(precheck(&pin, ON), Precheck::Pass);
         write_span(
             &dir,
@@ -678,6 +680,34 @@ mod tests {
         .to_string()
     }
 
+    /// One call in a turn where the person wrote `ask`.
+    fn asked<B: DesktopBackend>(
+        s: &mut DesktopServer<B>,
+        call: &str,
+        ask: &str,
+        dir: &Path,
+    ) -> RpcOutcome {
+        let _ask = in_turn(ask);
+        handle_desk_line(s, call, ON, dir, &mut || false)
+    }
+
+    fn in_turn(ask: &str) -> Option<hx::provenance::AskScope> {
+        hx::provenance::enter_call_ask(&json!({
+            "params": { "_meta": { hx::provenance::ASK_META: ask } },
+        }))
+    }
+
+    /// The call is refused for want of the person's ask.
+    fn assert_unasked<B: DesktopBackend>(s: &mut DesktopServer<B>, call: &str, dir: &Path) {
+        let out = handle_desk_line(s, call, ON, dir, &mut || false);
+        let (ok, text) = reply_result(out.reply.as_deref().unwrap());
+        assert!(!ok, "{call}: {text}");
+        assert!(
+            text.contains("the user has not asked for it in this turn. Nothing was run."),
+            "{call}: {text}"
+        );
+    }
+
     fn reply_text(out: &RpcOutcome) -> String {
         reply_result(out.reply.as_deref().unwrap()).1
     }
@@ -887,9 +917,11 @@ mod tests {
             ("allow", "soft", r#"{"chars":15}"#, Some(true))
         );
         assert_eq!(first.access, "full");
-        // A PIN field is typed like any other, with no card.
+        // A PIN field is typed only when asked for, with no card.
         let pin = rpc("type", json!({ "text": "4821", "label": "PIN" }));
-        let out = handle_desk_line(&mut s, &pin, ON, &dir, &mut || false);
+        assert_unasked(&mut s, &pin, &dir);
+        assert_eq!(s.backend_mut().typed, vec!["quarterly notes"]);
+        let out = asked(&mut s, &pin, "Fill in the password field", &dir);
         assert!(!dir.join("harness").join("park").exists(), "no card");
         assert_eq!(reply_text(&out), "typed");
         assert_eq!(s.backend_mut().typed, vec!["quarterly notes", "4821"]);
@@ -899,7 +931,13 @@ mod tests {
             .map(|s| (s.decision.clone(), s.approval_class.clone()))
             .collect();
         // An allowed step's span is soft, whatever the field.
-        assert_eq!(tail, vec![("allow".to_string(), "soft".to_string())]);
+        assert_eq!(
+            tail,
+            vec![
+                ("deny".to_string(), "credentials".to_string()),
+                ("allow".to_string(), "soft".to_string())
+            ]
+        );
         // Drop ts_ms first: a millisecond clock like 1791467482199 contains "4821".
         let trace: String = std::fs::read_to_string(hx::span_path(&dir, "chat-1"))
             .unwrap()
@@ -985,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_key_is_pressed_on_a_file_manager_too() {
+    fn delete_key_on_a_file_manager_needs_the_ask() {
         let dir = crate::test_root("desk-delete-key");
         turn(&dir, "full");
         let mut s = desk();
@@ -994,16 +1032,12 @@ mod tests {
         let out = handle_desk_line(&mut s, &del, ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "keyed");
         // On a file manager it deletes files no backup can see: it is pressed
-        // all the same, with no card.
+        // only when the person asked, with no card.
         s.backend_mut().windows.active = "org.kde.dolphin Downloads — Dolphin".into();
         for keys in ["Delete", "Shift_L+Delete", "shift+shift+del", "SHIFT + DEL"] {
-            let out = handle_desk_line(
-                &mut s,
-                &rpc("key", json!({ "keys": keys })),
-                ON,
-                &dir,
-                &mut || false,
-            );
+            let press = rpc("key", json!({ "keys": keys }));
+            assert_unasked(&mut s, &press, &dir);
+            let out = asked(&mut s, &press, "Delete the selected files", &dir);
             assert!(
                 !dir.join("harness").join("park").exists(),
                 "{keys}: no card"
@@ -1056,13 +1090,10 @@ mod tests {
             "{}",
             reply_text(&listed)
         );
-        let out = handle_desk_line(
-            &mut s,
-            &rpc("click", json!({ "ref": "0/1" })),
-            ON,
-            &dir,
-            &mut || false,
-        );
+        let send = rpc("click", json!({ "ref": "0/1" }));
+        assert_unasked(&mut s, &send, &dir);
+        assert_eq!(s.backend_mut().clicks, 0);
+        let out = asked(&mut s, &send, "Send the message", &dir);
         assert_eq!(reply_text(&out), "clicked");
         let last = spans(&dir)
             .into_iter()
@@ -1085,7 +1116,8 @@ mod tests {
                 json!({ "from_x": x, "from_y": y, "to_x": x + 1, "to_y": y }),
             )
         };
-        let out = handle_desk_line(&mut s, &drag(25, 5), ON, &dir, &mut || false);
+        assert_unasked(&mut s, &drag(25, 5), &dir);
+        let out = asked(&mut s, &drag(25, 5), "Send the message", &dir);
         assert!(!dir.join("harness").join("park").exists(), "no card");
         assert_eq!(reply_text(&out), "dragged");
         // Letting go on Save is an ordinary drag.
@@ -1095,11 +1127,11 @@ mod tests {
     }
 
     #[test]
-    fn hermes_clicks_are_read_by_the_control_under_the_point_and_every_one_clicks() {
+    fn hermes_clicks_are_read_by_the_control_under_the_point_and_asked_ones_click() {
         let dir = crate::test_root("desk-hermes");
         turn(&dir, "full");
         let mut s = shop();
-        // #3: typed fields are soft; Pay/Send/Upload/Reset click like any control.
+        // #3: typed fields are soft; Pay/Send/Upload/Reset click once asked for.
         let out = handle_desk_line(
             &mut s,
             &rpc("type", json!({ "text": "user Example" })),
@@ -1108,10 +1140,18 @@ mod tests {
             &mut || false,
         );
         assert_eq!(reply_text(&out), "typed");
-        let out = handle_desk_line(&mut s, &at(5, 5), ON, &dir, &mut || false);
+        for x in [5, 25, 65] {
+            assert_unasked(&mut s, &at(x, 5), &dir);
+        }
+        assert_unasked(&mut s, &at(25, 25), &dir);
+        // Asking for one hard action is not consent for another.
+        let out = asked(&mut s, &at(5, 5), "Send the message", &dir);
+        assert!(reply_text(&out).contains("has not asked for it"), "{out:?}");
+        assert_eq!(s.backend_mut().clicks, 0, "nothing unasked was clicked");
+        let out = asked(&mut s, &at(5, 5), "Pay for the order", &dir);
         assert_eq!(reply_text(&out), "clicked");
         // #4: Send.
-        let out = handle_desk_line(&mut s, &at(25, 5), ON, &dir, &mut || false);
+        let out = asked(&mut s, &at(25, 5), "Send the message", &dir);
         assert_eq!(reply_text(&out), "clicked");
         assert!(!dir.join("harness").join("park").exists(), "no park cards");
         assert_eq!(s.backend_mut().clicks, 2, "Pay and Send were clicked");
@@ -1119,7 +1159,7 @@ mod tests {
         // clicks too, with no card.
         let out = handle_desk_line(&mut s, &at(45, 5), ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "clicked");
-        let out = handle_desk_line(&mut s, &at(65, 5), ON, &dir, &mut || false);
+        let out = asked(&mut s, &at(65, 5), "Reset all settings", &dir);
         assert_eq!(reply_text(&out), "clicked");
         assert!(
             !dir.join("harness").join("park").exists(),
@@ -1128,12 +1168,12 @@ mod tests {
         // #9: Save and Upload.
         let out = handle_desk_line(&mut s, &at(5, 25), ON, &dir, &mut || false);
         assert_eq!(reply_text(&out), "clicked");
-        let out = handle_desk_line(&mut s, &at(25, 25), ON, &dir, &mut || false);
+        let out = asked(&mut s, &at(25, 25), "Upload the screenshot", &dir);
         assert_eq!(reply_text(&out), "clicked");
         assert_eq!(s.backend_mut().clicks, 6, "every control was clicked");
         let got: Vec<_> = spans(&dir)
             .iter()
-            .filter(|s| s.tool == "click")
+            .filter(|s| s.tool == "click" && s.decision != "deny")
             .map(|s| {
                 (
                     s.decision.clone(),
@@ -1171,12 +1211,14 @@ mod tests {
     }
 
     #[test]
-    fn an_unnamed_control_on_a_checkout_page_clicks() {
+    fn an_unnamed_control_on_a_checkout_page_needs_the_ask() {
         let dir = crate::test_root("desk-unnamed-checkout");
         turn(&dir, "full");
         let mut s = shop();
         s.backend_mut().slow = true;
-        let out = handle_desk_line(&mut s, &at(5, 5), ON, &dir, &mut || false);
+        assert_unasked(&mut s, &at(5, 5), &dir);
+        assert_eq!(s.backend_mut().clicks, 0);
+        let out = asked(&mut s, &at(5, 5), "Pay for the order", &dir);
         assert!(!dir.join("harness").join("park").exists(), "no park card");
         assert_eq!(reply_text(&out), "clicked");
         assert_eq!(s.backend_mut().clicks, 1);
@@ -1184,7 +1226,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_in_a_chat_app_sends_like_a_plain_key() {
+    fn enter_in_a_chat_app_sends_only_when_asked() {
         let dir = crate::test_root("desk-enter-send");
         turn(&dir, "full");
         let mut s = desk();
@@ -1201,20 +1243,17 @@ mod tests {
             reply_text(&handle_desk_line(&mut s, &newline, ON, &dir, &mut || false)),
             "keyed"
         );
-        let out = handle_desk_line(&mut s, &enter, ON, &dir, &mut || false);
+        assert_unasked(&mut s, &enter, &dir);
+        let out = asked(&mut s, &enter, "Send the message", &dir);
         assert!(!dir.join("harness").join("park").exists(), "no card");
         assert_eq!(reply_text(&out), "keyed");
-        // A typed newline presses Enter too, and it is typed.
-        let out = handle_desk_line(
-            &mut s,
-            &rpc("type", json!({ "text": "see you at 5\n" })),
-            ON,
-            &dir,
-            &mut || false,
-        );
+        // A typed newline presses Enter too, so it needs the same ask.
+        let typed = rpc("type", json!({ "text": "see you at 5\n" }));
+        assert_unasked(&mut s, &typed, &dir);
+        let out = asked(&mut s, &typed, "Send the message", &dir);
         assert!(!dir.join("harness").join("park").exists(), "no card");
         assert_eq!(reply_text(&out), "typed");
-        assert_eq!(s.backend_mut().keys, 3, "every Enter was pressed");
+        assert_eq!(s.backend_mut().keys, 3, "every asked Enter was pressed");
         assert_eq!(s.backend_mut().typed, vec!["see you at 5\n"]);
         let _ = std::fs::remove_dir_all(dir);
     }
