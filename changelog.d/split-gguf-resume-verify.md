@@ -1,2 +1,1 @@
 - Local models: split GGUF downloads resume each part, fetch every part of a series, show which part is running, and install only once all parts pass their SHA-256 check. A file that fails its checksum is quarantined.
-- Local models: Qwen4-35B-A3B Uncensored downloads from its two published shards, since the single file is no longer served.

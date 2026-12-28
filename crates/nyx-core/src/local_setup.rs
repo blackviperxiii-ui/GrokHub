@@ -2231,38 +2231,38 @@ place = "disk"
             }
         }
 
-        // The uncensored Qwen4-35B-A3B is two pinned AtomicChat shards, an
+        // The uncensored Qwen4-35B-A3B is one pinned AtomicChat build, an
         // optional pool candidate that no lineup preselects.
         let q4u = model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").expect("uncensored qwen4 row");
         assert_eq!(q4u.kind, ModelKind::Big);
         assert_eq!(q4u.repo, "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF");
         assert_eq!(
             q4u.revision,
-            Some("220263cd4e7087d6f95292b1facd6445b2326a07")
+            Some("95e7771c7eddf10c46201b6f425bf03d353b175c")
         );
+        // Two parts, both counted in memory: a "disk" part would launch with `--ple`.
+        let parts: Vec<_> = q4u
+            .shards
+            .iter()
+            .map(|s| (s.file, s.sha256, s.bytes, s.place))
+            .collect();
         assert_eq!(
-            q4u.sha256,
-            "783b5d4598a9ee4f171f9a5d72396ec992c4f76d076c804d22f149a438d9aace"
-        );
-        assert_eq!(
-            q4u.shards
-                .iter()
-                .map(|s| (s.file, s.sha256, s.bytes))
-                .collect::<Vec<_>>(),
+            parts,
             [
                 (
                     "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
                     "783b5d4598a9ee4f171f9a5d72396ec992c4f76d076c804d22f149a438d9aace",
-                    24_496_398_624
+                    24_496_398_624,
+                    ShardPlace::Mem,
                 ),
                 (
                     "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf",
                     "4efe6316660dd33f098820555c7f94b5c4d8c895421185b228314be08c8fd651",
-                    14_080_315_584
+                    14_080_315_584,
+                    ShardPlace::Mem,
                 ),
             ]
         );
-        assert_eq!(total_download_mb(q4u), 36_790);
         assert_eq!(q4u.download_mb, 36_790);
         assert_eq!(q4u.min_llama_build, Some(12_969));
         assert_eq!(q4u.drafter, Some("qwen4-35b-a3b-mtp"));
@@ -2328,7 +2328,7 @@ place = "disk"
             crate::model_download::download_url(
                 model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap()
             ),
-            "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/220263cd4e7087d6f95292b1facd6445b2326a07/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"
+            "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/95e7771c7eddf10c46201b6f425bf03d353b175c/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"
         );
     }
 

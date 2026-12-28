@@ -15,10 +15,20 @@ type ThoughtItem = Extract<Item, { kind: "thought" }>;
 export type ToolItem = Extract<Item, { kind: "tool" }>;
 
 export type TraceNode =
-  | { kind: "thought"; key: string; text: string; source?: ThoughtSource }
+  | { kind: "thought"; key: string; text: string; source?: ThoughtSource; draft?: true }
   | { kind: "tool"; key: string; tool: ToolItem };
 
 export type ToolState = "running" | "failed" | "done";
+
+/** What a step of the tree is: private reasoning, words the model said on the
+ * way to its answer, or a tool call. The answer itself is the reply below. */
+export type Channel = "thinking" | "commentary" | "tools";
+
+export const CHANNEL_LABEL: Record<Channel, string> = {
+  thinking: "Thinking",
+  commentary: "Commentary",
+  tools: "Tools",
+};
 
 export const LIVE_LABEL = "Thinking…";
 export const SUMMARY_LABEL = "Summary of thinking";
@@ -237,8 +247,23 @@ export function traceNodes(items: readonly TraceItem[]): TraceNode[] {
       return toolsFromNames(item.text).map((tool) => ({ kind: "tool", key: `${i}-${tool.id}`, tool }));
     }
     if (!item.text.trim() && item.source !== "redacted") return [];
-    return [{ kind: "thought", key: `${i}`, text: item.text, source: item.source }];
+    return [
+      { kind: "thought", key: `${i}`, text: item.text, source: item.source, ...(item.draft ? { draft: true } : {}) },
+    ];
   });
+}
+
+export function nodeChannel(node: TraceNode): Channel {
+  if (node.kind === "tool") return "tools";
+  return node.draft ? "commentary" : "thinking";
+}
+
+/** The channels worth a tab, in a fixed order so none moves while a turn
+ * streams. One channel alone is the whole tree and needs no tabs. */
+export function traceChannels(nodes: readonly TraceNode[]): Channel[] {
+  const seen = new Set(nodes.map(nodeChannel));
+  const channels = (["thinking", "commentary", "tools"] as const).filter((channel) => seen.has(channel));
+  return channels.length > 1 ? channels : [];
 }
 
 /** How long the tree ran; undefined for a saved one. */
