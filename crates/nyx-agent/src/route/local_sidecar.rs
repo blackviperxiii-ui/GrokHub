@@ -457,6 +457,10 @@ impl Busy {
     pub fn endpoint(&self) -> Option<&Endpoint> {
         self.end.as_ref()
     }
+
+    pub(super) fn is_background(&self) -> bool {
+        self.background
+    }
 }
 
 impl Drop for Busy {
@@ -1266,6 +1270,7 @@ fn spawn_llama(
             }
         }
     }
+    super::local_metrics::enable(&mut args, &options);
     // The load log names out-of-memory failures; without a file it is dropped.
     let (log, launch_log) = launch_log(binary, port);
     let mut cmd = llama_command(binary, &args, token);
@@ -1285,6 +1290,7 @@ fn spawn_llama(
     if run.low_priority {
         super::local_flags::below_normal(&mut cmd);
     }
+    super::local_diag::note_launch(&cmd);
     // Tied to the app, so a killed app doesn't leave it holding GPU memory.
     let (child, managed) = safety::launch(cmd, binary, host, port, token)?;
     managed.set_routed(use_router);
@@ -5484,6 +5490,20 @@ pub(super) fn idle_endpoint() -> Option<(String, String, PathBuf)> {
     let slot = global_slot().try_lock().ok()?;
     let side = slot.as_ref().filter(|s| s.alive())?;
     Some((side.base_url(), side.token.clone(), side.model.clone()))
+}
+
+/// The loaded server for the metrics reader. `Err` while the slot is held
+/// elsewhere: this never waits and never loads.
+pub(super) fn metrics_server() -> Result<Option<super::local_metrics::Server>, ()> {
+    let slot = global_slot().try_lock().map_err(|_| ())?;
+    Ok(slot
+        .as_ref()
+        .filter(|s| s.alive())
+        .map(|s| super::local_metrics::Server {
+            base_url: s.base_url(),
+            token: s.token.clone(),
+            routed: s.routed,
+        }))
 }
 
 /// When this model last served a request, finished a reply or covered for

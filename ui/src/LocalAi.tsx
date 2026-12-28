@@ -33,6 +33,8 @@ import {
   type LocalModelLoadEvent,
 } from "./api";
 import { GpuFallbackNotice } from "./features/gpu-fallback/GpuFallback";
+import { LocalHistoryPanel } from "./features/local-metrics/LocalHistory";
+import { LocalMetricsPanel } from "./features/local-metrics/LocalMetrics";
 import { ModelLibrary, type LibraryFocus } from "./ModelLibrary";
 import { DownloadProgress, GlowBar, pctOf } from "./Progress";
 import { Toggle } from "./Toggle";
@@ -903,6 +905,7 @@ export function LocalAi({
               ))}
               <p className="note">{view.running.dynamicHint}</p>
             </div>
+            {(view.localUse.on || view.running.loaded) && <LocalMetricsPanel />}
             <div className="local-running-actions">
               <button
                 type="button"
@@ -939,6 +942,7 @@ export function LocalAi({
                 {note.text}
               </p>
             )}
+            <LocalHistoryPanel />
           </div>
         </div>
         <div className="settings-group">

@@ -17,6 +17,7 @@
 
 mod live;
 mod look;
+pub mod usage;
 #[cfg(any(windows, test))]
 pub(crate) mod windows_vram;
 
