@@ -723,24 +723,31 @@ pub(crate) fn proactive_conversation(
 ) {
     let state = app.state::<ShellState>();
     let now = nyx_core::now_ms();
-    if !crate::proactive::conversations::toasts_allowed(&state.config_dir, now)
-        || quiet_now(&state.config_dir, now)
-    {
-        return;
+    let allowed = crate::proactive::conversations::toasts_allowed(&state.config_dir, now)
+        && !quiet_now(&state.config_dir, now);
+    let sent = allowed && {
+        let presence = nyx_desktop::signals::outreach_presence();
+        !presence.busy
+            && !presence.low_power
+            && deliver(
+                app,
+                NotificationKind::ProactiveReminder,
+                Some(&out.conversation_id),
+                || state.notified.fresh_id(),
+                &short(&out.title, DETAIL_CHARS),
+                &short(&out.text, DETAIL_CHARS),
+                false,
+            )
+    };
+    // Only an OS notification uses the daily toast allowance. The in-app
+    // banner remains available when the window is focused.
+    if !sent {
+        let day = crate::nudges::local_day(
+            out.created_ms,
+            crate::scheduler::utc_offset().unwrap_or(0),
+        );
+        refund_proactive_toast(&state.config_dir, &day);
     }
-    let presence = nyx_desktop::signals::outreach_presence();
-    if presence.busy || presence.low_power {
-        return;
-    }
-    deliver(
-        app,
-        NotificationKind::ProactiveReminder,
-        Some(&out.conversation_id),
-        || state.notified.fresh_id(),
-        &short(&out.title, DETAIL_CHARS),
-        &short(&out.text, DETAIL_CHARS),
-        false,
-    );
 }
 
 fn hotkey(app: &AppHandle, on: bool) -> Result<(), String> {

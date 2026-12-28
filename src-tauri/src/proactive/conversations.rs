@@ -629,7 +629,7 @@ mod tests {
         let second = run(d, NOW + 4 * HOUR, idle()).unwrap().unwrap();
         assert_eq!(second.title, "Repair bicycle");
         let before_delete = nyx_core::now_ms();
-        crate::history::delete(d, &second.conversation_id).unwrap();
+        crate::chat_tabs::soft_delete_tab(d, &second.conversation_id, before_delete).unwrap();
         let after_delete = nyx_core::now_ms();
         let state = load(d).unwrap();
         assert_eq!(state.dismissals, 2);
