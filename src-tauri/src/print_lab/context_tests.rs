@@ -337,7 +337,7 @@ fn context_follows_viewport_changes_and_drops_outdated_slices() {
 
 #[test]
 fn context_streams_large_gcode_and_allows_cancelling_a_faulted_print() {
-    let t = Temp::new();
+    let t = TestDir::new();
     t.file("cube.stl", cube_stl());
     let path = t.file("cube.gcode", GCODE);
     // A sparse file larger than the model preview limit.
