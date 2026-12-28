@@ -66,6 +66,8 @@ function measure() {
   if (document.documentElement.scrollWidth > window.innerWidth + 1) issues.push("the window scrolls sideways");
   if (body.scrollWidth > body.clientWidth + 1) issues.push("settings scroll sideways");
   if (cards.length !== 2) issues.push(`${cards.length} cards instead of 2`);
+  const portrait = box(group.querySelector(".persona-thumb"));
+  if (Math.abs(portrait.width - portrait.height) > 1) issues.push("the portrait isn't square");
   apart(cards);
 
   for (const card of cards) {
@@ -91,11 +93,14 @@ function measure() {
     }
   }
 
-  // The pair sits in the middle of the page, or fills it.
-  const page = box(group);
-  const left = Math.min(...cards.map((el) => box(el).left)) - page.left;
+  // The pair fills the page or sits in its middle, under the section's title.
+  const page = box(group.closest(".settings"));
+  const start = Math.min(...cards.map((el) => box(el).left));
+  const left = start - page.left;
   const right = page.right - Math.max(...cards.map((el) => box(el).right));
   if (Math.abs(left - right) > 2) issues.push(`${Math.round(left)}px free on the left and ${Math.round(right)}px on the right`);
+  const title = box(document.querySelector(".settings-head h1")).left;
+  if (Math.abs(title - start) > 2) issues.push(`the title is ${Math.round(title - start)}px off the cards`);
   if (window.innerWidth >= 1920 && box(cards[1]).top > box(cards[0]).top + 1) issues.push("the cards don't sit side by side");
 
   const size = (el) => `${Math.round(box(el).width)}x${Math.round(box(el).height)}`;
@@ -103,7 +108,8 @@ function measure() {
 }
 
 async function openPersonality(browser, origin) {
-  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 }, reducedMotion: "reduce" });
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+  await page.route(/nyx-anim/, () => undefined);
   await page.addInitScript(initScript("ops-dark"));
   await page.addInitScript((reply) => {
     let now = reply;

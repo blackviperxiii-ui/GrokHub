@@ -4302,22 +4302,6 @@ button.danger:not(:disabled)::before {
   margin-right: 4px;
 }
 
-.personality {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-/* Settings → Personality: Nyx's picture in the overview. */
-.persona-thumb {
-  flex-basis: 100%;
-  width: 100%;
-  height: 112px;
-  object-fit: cover;
-  object-position: center 20%;
-  border-radius: var(--radius-md);
-}
-
 .permissions {
   display: flex;
   flex-direction: column;
