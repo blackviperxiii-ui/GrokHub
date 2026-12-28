@@ -2597,10 +2597,14 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
 }
 
 /// How long a restart without the drafter waits for replies still running on
-/// the drafting server.
-const PLAIN_DRAIN: Duration = Duration::from_secs(120);
+/// the drafting server. It never cuts them: the request gives up instead, and
+/// the restart follows once the server is idle.
+#[cfg(not(test))]
+const PLAIN_DRAIN: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const PLAIN_DRAIN: Duration = Duration::from_millis(300);
 
-/// Why a background call got no server: the running one drafts, and it is
+/// Why a request got no server: the running one drafts and is busy, and it is
 /// restarting without its drafter (see [`super::local_spec::note_tools`]).
 pub(crate) const DROPPING_DRAFT: &str = "the on-device model is restarting without its draft model";
 
@@ -2608,6 +2612,16 @@ pub(crate) const DROPPING_DRAFT: &str = "the on-device model is restarting witho
 /// drafter before it answers.
 fn must_drop_draft(side: &Sidecar) -> bool {
     side.drafting() && super::local_spec::tools_in_use()
+}
+
+/// A reply is running on a server that drafts.
+pub(super) fn drafting_a_reply() -> bool {
+    in_flight() > 0
+        && global_slot()
+            .lock()
+            .expect("sidecar global")
+            .as_ref()
+            .is_some_and(Sidecar::drafting)
 }
 
 enum PromotedPlan {
@@ -2736,8 +2750,9 @@ fn load_for(
             }
             return Err(DROPPING_DRAFT.into());
         }
+        let again_plain = drop_draft && matches!(swap, Plan::Keep | Plan::Later { .. });
         let (swap, vision) = match (swap, slot.as_ref()) {
-            (Plan::Keep | Plan::Later { .. }, Some(side)) if drop_draft => {
+            (Plan::Keep | Plan::Later { .. }, Some(side)) if again_plain => {
                 health::log_to(
                     config_dir,
                     "draft_off",
@@ -2815,10 +2830,14 @@ fn load_for(
                 if slot.is_some() && in_flight() > 0 {
                     STARTING.store(true, Ordering::SeqCst);
                     drop(slot);
-                    let idle = wait_for_idle(if drop_draft { PLAIN_DRAIN } else { ASK_DRAIN });
+                    let idle = wait_for_idle(if again_plain { PLAIN_DRAIN } else { ASK_DRAIN });
                     slot = global_slot().lock().expect("sidecar global");
                     STARTING.store(false, Ordering::SeqCst);
                     LOAD_DONE.notify_all();
+                    if !idle && again_plain {
+                        local_gov::request_restart();
+                        return Err(DROPPING_DRAFT.into());
+                    }
                     if !idle {
                         health::log_to(
                             config_dir,
@@ -4411,7 +4430,7 @@ pub struct Endpoint {
 /// Two paths name one model file. Equal paths match even when the file is
 /// not on disk yet; otherwise the canonical path does, so a symlink is not
 /// a different model.
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }

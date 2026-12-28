@@ -421,7 +421,7 @@ pub fn set_gaming_test(on: bool) {
     GAMING_TEST.store(on, Ordering::SeqCst);
 }
 
-fn gaming_test() -> bool {
+pub(super) fn gaming_test() -> bool {
     GAMING_TEST.load(Ordering::SeqCst)
 }
 

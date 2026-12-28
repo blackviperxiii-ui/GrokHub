@@ -686,6 +686,11 @@ impl ComputeDoor for HostGate {
             .map(str::to_string);
         if local_http::structured(&body) {
             super::local_spec::note_tools();
+            // The restart without the drafter waits for the host's own reply.
+            if super::local_sidecar::drafting_a_reply() {
+                super::local_gov::request_restart();
+                return Err(ComputeRejection::busy(super::local_sidecar::DROPPING_DRAFT));
+            }
         }
         let upstream = self
             .provider

@@ -3008,7 +3008,16 @@ fn tool_use_restarts_a_drafting_server_without_its_drafter() {
     }
     assert_eq!(drafts(), Some(true));
     assert!(local_gov::restart_due());
+    // Nor does a chat's: it gives up, and the next one gets the restart.
+    local_gov::reset_for_test();
+    assert!(drafting_a_reply());
+    assert_eq!(acquire(&dir).err().as_deref(), Some(DROPPING_DRAFT));
+    assert_eq!(drafts(), Some(true));
+    assert!(local_gov::restart_due());
     drop(reply);
+    assert!(!drafting_a_reply());
+    assert!(!drafted(acquire(&dir).expect("a server")));
+    assert_eq!(drafts(), Some(false));
 
     stop_global();
     clear_paths_cache();

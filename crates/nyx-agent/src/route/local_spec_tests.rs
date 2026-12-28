@@ -1053,6 +1053,20 @@ fn tool_use_turns_a_kept_pair_off_for_a_week_and_outlives_the_app() {
     let timed = rig.plan(GovState::Normal);
     set_force(None);
     assert_eq!(timed.decision, Decision::On);
+    // The benchmark plans the model alone, with no room kept for a drafter,
+    // even while a speed test is on its drafted run.
+    set_force(Some(true));
+    let held = PlainRuns::hold();
+    let paired = || {
+        let device = "NVIDIA GeForce RTX";
+        pairing(&rig.flags, &rig.model, &rig.meta, &rig.dir, device)
+    };
+    let alone = paired();
+    assert!(alone.reserve().is_none());
+    assert!(matches!(alone, Pairing::Unpaired(_)));
+    drop(held);
+    assert!(paired().reserve().is_some());
+    set_force(None);
     // A new process reads the record back.
     tools_seen_cache().lock().unwrap().remove(&rig.dir);
     assert!(tools_seen_within(&rig.dir, now, TOOLS_SECS));

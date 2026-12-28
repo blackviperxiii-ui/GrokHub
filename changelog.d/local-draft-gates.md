@@ -1,3 +1,3 @@
-- On-device draft models (speculative decoding and MTP heads) now run only when they help: a model starts alone until the speed test measures a gain on this computer, a pair that measures 17% slower turns itself off, and at least 512 MB of GPU memory must stay free.
-- Chats that use tools or need JSON replies always run without a draft model.
+- On-device draft models (speculative decoding and MTP heads) now run only when they help: a model starts alone until the speed test measures a gain on this computer, a pair that measures 17% slower turns itself off for a week, and at least 512 MB of GPU memory must stay free.
+- Requests that use tools or need JSON replies always run without a draft model.
 - When an on-device model runs out of memory, Local AI settings offers one-click fixes: a shorter context, more of the model in RAM, no draft model, or a smaller model.

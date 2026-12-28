@@ -694,6 +694,12 @@ fn a_pair_17_percent_slower_is_a_regression_however_many_guesses_it_kept() {
     );
     assert!(!judge(&at(100.0), &at(84.0)).regressed(), "16% slower");
     assert!(judge(&at(100.0), &at(83.0)).regressed(), "17% slower");
+    // Off for a week, then tested again; other results stand.
+    assert_eq!(v.with_retest(1_000).retest_at, Some(605_800));
+    assert_eq!(
+        judge(&at(45.0), &at(45.0)).with_retest(1_000).retest_at,
+        None
+    );
     // A pair that never ran has no speed to judge.
     let unmeasured = Verdict { gain: 0.0, ..v };
     assert!(!unmeasured.regressed());

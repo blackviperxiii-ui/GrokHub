@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -483,6 +484,9 @@ pub fn pairing(
         .get(&key)
         .copied()
         .filter(|v| v.standing(now_secs()));
+    if PLAIN_RUNS.load(Ordering::SeqCst) > 0 {
+        return Pairing::Unpaired(Plan::off("the benchmark is running the model alone"));
+    }
     let testing = force().is_some();
     let verdict = if testing {
         Some(true)
@@ -716,7 +720,7 @@ pub const LIVE_OFF: &str = "too few of the draft model's guesses were kept in yo
 pub const REGRESSION_OFF: &str = "replies were slower with it than without it on this computer";
 
 /// Why a model whose chats use tools or JSON replies runs alone.
-pub const TOOLS_OFF: &str = "your chats use tools, and tool calls run without a draft model";
+pub const TOOLS_OFF: &str = "this model answers tool calls or JSON requests, which run without a draft model";
 
 /// Why drafting stopped after the drafter kept the model from starting.
 pub const START_OFF: &str = "the draft model kept this model from starting, so it runs alone";
@@ -961,7 +965,7 @@ fn bench(paths: &super::local_sidecar::SidecarPaths) -> Option<String> {
     set_force(None);
     let line = match (plain, with) {
         (Ok((plain, _)), Ok((with, true))) => {
-            let v = ld::judge(&plain, &with);
+            let v = ld::judge(&plain, &with).with_retest(now_secs());
             if let Err(e) = ld::save_verdict(&dir, &key, v) {
                 return Some(format!("Couldn't save the draft model test: {e}"));
             }
@@ -980,14 +984,17 @@ fn bench(paths: &super::local_sidecar::SidecarPaths) -> Option<String> {
     })
 }
 
-/// While held, launches run the model alone, so the benchmark's JSON
-/// questions can go to it.
+/// How many [`PlainRuns`] are held.
+static PLAIN_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// While held, launches run the model alone and are sized for it alone, so
+/// the benchmark's JSON questions can go to it.
 pub struct PlainRuns(());
 
 impl PlainRuns {
     /// Stops a loaded model that drafts; the next start loads it alone.
     pub fn hold() -> Self {
-        set_force(Some(false));
+        PLAIN_RUNS.fetch_add(1, Ordering::SeqCst);
         if super::local_sidecar::loaded()
             .and_then(|l| l.launch)
             .is_some_and(|a| a.draft.is_some())
@@ -1000,7 +1007,7 @@ impl PlainRuns {
 
 impl Drop for PlainRuns {
     fn drop(&mut self) {
-        set_force(None);
+        PLAIN_RUNS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

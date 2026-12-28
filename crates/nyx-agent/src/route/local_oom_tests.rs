@@ -129,6 +129,31 @@ fn a_fix_caps_the_next_launch_and_a_good_start_clears_the_offer() {
     ran(&f.model);
     assert_eq!(offer(&dir), None);
 
+    // Once another model is the pick, the old failure isn't offered.
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    let engine = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    std::fs::write(dir.join("bin").join(engine), b"stub").unwrap();
+    let pick = dir.join("models").join("other.gguf");
+    std::fs::write(&pick, b"GGUF").unwrap();
+    let paths = serde_json::json!({ "preferredModel": pick, "ownFiles": [pick] });
+    std::fs::write(dir.join("local_ai.json"), paths.to_string()).unwrap();
+    failed(&f.model, &f.launch, &f.key, &dir);
+    assert_eq!(offer(&dir), None);
+    failed(&pick, &f.launch, &f.key, &dir);
+    assert!(offer(&dir).is_some());
+    ran(&pick);
+
+    // A game's launch is on the processor: no fix is kept from it.
+    autoconfig::set_gaming_test(true);
+    failed(&pick, &autoconfig::gaming_launch(&moe()), &f.key, &dir);
+    autoconfig::set_gaming_test(false);
+    assert_eq!(offer(&dir), None);
+
     // Turning the draft model off keeps its pair off until the retest.
     *last() = Some(Failure {
         draft: Some(("pair".into(), dir.clone())),

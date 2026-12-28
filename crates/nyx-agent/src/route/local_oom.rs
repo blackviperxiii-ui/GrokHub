@@ -65,8 +65,13 @@ fn last() -> std::sync::MutexGuard<'static, Option<Failure>> {
     LAST.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `launch` of `model` ran out of memory and nothing automatic is left.
+/// `launch` of `model` ran out of memory and nothing automatic is left. Not
+/// kept during a game: its launch runs on the processor, and a fix would cap
+/// the normal one to match.
 pub(super) fn failed(model: &Path, launch: &LaunchArgs, key: &str, dir: &Path) {
+    if super::local_gov::gpu_contended() || autoconfig::gaming_test() {
+        return;
+    }
     let draft = launch
         .draft
         .is_some()
@@ -169,9 +174,15 @@ impl Failure {
     }
 }
 
-/// The fixes for the last model that ran out of memory, or `None`.
+/// The fixes for the last model that ran out of memory, or `None`. Once
+/// another model is the pick, the failure no longer matters.
 pub fn offer(config_dir: &Path) -> Option<Offer> {
     let failure = last().clone()?;
+    if super::local_sidecar::resolve_paths(config_dir)
+        .is_some_and(|p| !super::local_sidecar::same_file(&p.model, &failure.model))
+    {
+        return None;
+    }
     failure.offer(failure.smaller(&super::local_sidecar::on_disk(config_dir)))
 }
 

@@ -598,6 +598,15 @@ pub fn judge(plain: &Timing, drafted: &Timing) -> Verdict {
     }
 }
 
+impl Verdict {
+    /// A regression is tested again after a while; any other result stands
+    /// until the engine or the launch changes.
+    pub fn with_retest(mut self, now_secs: u64) -> Self {
+        self.retest_at = self.regressed().then_some(now_secs + RETEST_SECS);
+        self
+    }
+}
+
 /// The Settings line for a verdict.
 pub fn verdict_line(drafter: &str, v: &Verdict) -> String {
     let accepted = (v.acceptance * 100.0).round() as u32;
