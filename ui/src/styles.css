@@ -11751,6 +11751,7 @@ fieldset.channel label {
 /* Beside the covers the details scroll alone; stacked, they scroll with them. */
 @container page (min-width: 820.02px) {
   .library.page-shell .library-detail {
+    flex-wrap: nowrap;
     max-height: 100%;
     overflow-y: auto;
   }

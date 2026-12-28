@@ -3,7 +3,7 @@
 // the mouse wheel over the page, and fails unless the last card ends fully
 // inside the page with room below it and exactly one element scrolls. A second
 // pass opens every view in a short window and fails on content that is cut off
-// with nothing to scroll.
+// below with nothing to scroll, or cut off sideways.
 //
 //   npm run marketplace-scroll --prefix ui
 //
@@ -157,7 +157,17 @@ function trappedContent() {
       el.checkVisibility(),
   );
   const doubled = full.filter((el) => full.some((outer) => outer !== el && outer.contains(el)));
-  return { trapped, doubled: doubled.map((el) => el.className || el.tagName) };
+  // Setting only overflow-y also makes the box scroll sideways, which hides
+  // anything that wraps or runs out to its right.
+  const sideways = [...views.querySelectorAll("*")].filter(
+    (el) =>
+      /auto|scroll/.test(getComputedStyle(el).overflowY) &&
+      el.scrollWidth > el.clientWidth + 1 &&
+      !el.matches("pre, textarea") &&
+      el.checkVisibility(),
+  );
+  const names = (els) => els.map((el) => el.className || el.tagName);
+  return { trapped, doubled: names(doubled), sideways: names(sideways) };
 }
 
 async function openApp(browser, origin, viewport) {
@@ -225,10 +235,11 @@ async function checkSiblings(browser, origin, failures) {
     await (await navButton(page, view.label)).click();
     if (view.press) await page.getByRole("button", { name: view.press, exact: true }).click();
     await sleep(350);
-    const { trapped, doubled } = await page.evaluate(trappedContent);
-    console.log(view.id, JSON.stringify({ trapped: trapped.length, doubled }));
+    const { trapped, doubled, sideways } = await page.evaluate(trappedContent);
+    console.log(view.id, JSON.stringify({ trapped: trapped.length, doubled, sideways }));
     if (trapped.length) failures.push(`${view.id}: cut off with no scroll: ${trapped.slice(0, 3).join(" | ")}`);
     if (doubled.length) failures.push(`${view.id}: nested full-page scrollers ${JSON.stringify(doubled)}`);
+    if (sideways.length) failures.push(`${view.id}: cut off sideways ${JSON.stringify(sideways)}`);
   }
   failures.push(...errors.map((e) => `views: page error ${e}`));
   await page.close();
