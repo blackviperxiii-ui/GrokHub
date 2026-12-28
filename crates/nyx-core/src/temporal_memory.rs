@@ -88,6 +88,8 @@ pub struct Draft {
     pub explicit: bool,
     pub replaces: Option<String>,
     pub derived_from: Vec<String>,
+    /// Wipe generation observed before background reflection started.
+    pub wipe_generation: Option<String>,
 }
 
 impl Draft {
@@ -782,6 +784,11 @@ impl<'a> Store<'a> {
             parents.push(parent.clone());
             sources = union(&sources, &parent.sources());
         }
+        if let Some(expected) = &draft.wipe_generation {
+            if &wipe_generation_in(conn)? != expected {
+                return Ok(None);
+            }
+        }
         if Self::blocked(conn, &content, &sources)? {
             if !draft.explicit {
                 return Ok(None);
@@ -841,7 +848,7 @@ impl<'a> Store<'a> {
                 && m.topic == topic
                 && m.temporary == temporary
                 && m.superseded_by.is_none()
-                && (!derived || m.derived)
+                && derived == m.derived
                 && if temporary {
                     m.valid_from == valid_from && m.valid_to == valid_to
                         || (m.valid_at(now)
@@ -889,8 +896,9 @@ impl<'a> Store<'a> {
         }
 
         if !derived {
+            let mut conflicts = Vec::new();
             for old in &current {
-                if old.derived || old.superseded_by.is_some() {
+                if old.derived {
                     continue;
                 }
                 let explicit_replace = draft.replaces.as_deref() == Some(old.id.as_str());
@@ -903,6 +911,12 @@ impl<'a> Store<'a> {
                 if normalize(&old.content) == normalize(&new.content) {
                     continue;
                 }
+                // Superseded claims can still describe a historical interval.
+                // Only the current belief is considered; retired transaction
+                // versions remain unchanged.
+                if !overlaps(old, &new) {
+                    continue;
+                }
                 if !draft.explicit && old.explicit && !explicit_replace {
                     // A newer statement by the user may still change an explicit fact.
                     // Shared source messages mean this is a reinterpretation of the same turn.
@@ -910,15 +924,22 @@ impl<'a> Store<'a> {
                         return Ok(Some(old.clone()));
                     }
                 }
-                if !overlaps(old, &new) {
-                    continue;
-                }
+                conflicts.push(old);
+            }
+            // An incoming claim about an earlier period ends where the next
+            // recorded claim begins.
+            for old in &conflicts {
                 if old.valid_from > new.valid_from {
-                    // The incoming claim describes an earlier period.
-                    new.valid_to = Some(old.valid_from);
-                    continue;
+                    new.valid_to = Some(
+                        new.valid_to
+                            .map_or(old.valid_from, |end| end.min(old.valid_from)),
+                    );
                 }
-                self.supersede(conn, old, &new, now)?;
+            }
+            for old in conflicts {
+                if old.valid_from <= new.valid_from && overlaps(old, &new) {
+                    self.supersede(conn, old, &new, now)?;
+                }
             }
         }
         // A historical claim can end before a later claim; its bounds remain valid.
@@ -1174,6 +1195,139 @@ impl<'a> Store<'a> {
             }
         }
         Ok(result)
+    }
+
+    /// Identifier of the latest Personal wipe; empty before the first one.
+    pub fn wipe_generation(&self) -> Result<String> {
+        self.read(wipe_generation_in)
+    }
+
+    /// Delete all temporal memories, their history, derived claims, and local
+    /// drafts as part of the user's confirmed Personal wipe.
+    pub fn wipe(&self) -> Result<usize> {
+        self.wipe_with_sources(&[])
+    }
+
+    /// Wipe memory and prevent background reflection from learning again from
+    /// the chat turns that existed when the user wiped it.
+    pub fn wipe_with_sources(&self, previous_sources: &[String]) -> Result<usize> {
+        // Create the database even when it is absent so a reflection already
+        // in flight sees that a wipe happened.
+        let removed = self.write(|conn| {
+            for source in previous_sources {
+                mark(conn, "forgotten", &hash("source", source))?;
+            }
+            let rows = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, content, topic, sealed, source_message_ids_json FROM memories",
+                    )
+                    .map_err(err)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, bool>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    })
+                    .map_err(err)?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(err)?
+            };
+            let mut ids = BTreeSet::new();
+            let mut contents = BTreeSet::new();
+            let mut sources = BTreeSet::new();
+            for (id, content, topic, sealed, source_json) in rows {
+                ids.insert(id.clone());
+                if let Ok((plain, _)) = self.decode(&id, content, topic, sealed) {
+                    let plain = normalize(&plain);
+                    mark(conn, "forgotten", &hash("content", &plain))?;
+                    contents.insert(plain);
+                }
+                let list: Vec<String> = serde_json::from_str(&source_json).unwrap_or_default();
+                for source in list {
+                    if source.starts_with("chat:") {
+                        mark(conn, "forgotten", &hash("source", &source))?;
+                        sources.insert(source);
+                    }
+                }
+            }
+            let linked: BTreeSet<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT owner, dependency FROM links")
+                    .map_err(err)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(err)?;
+                let mut out = BTreeSet::new();
+                for row in rows {
+                    let (owner, dependency) = row.map_err(err)?;
+                    if ids.contains(&dependency) {
+                        out.insert(owner);
+                    }
+                }
+                out
+            };
+            let followups = {
+                let mut stmt = conn
+                    .prepare("SELECT id, text, source_message_ids_json, sealed FROM followups")
+                    .map_err(err)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, bool>(3)?,
+                        ))
+                    })
+                    .map_err(err)?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(err)?
+            };
+            for (id, text, source_json, sealed) in followups {
+                let list: Vec<String> = serde_json::from_str(&source_json).unwrap_or_default();
+                let contains = self
+                    .decode(&id, text, String::new(), sealed)
+                    .map(|(plain, _)| {
+                        let plain = normalize(&plain);
+                        contents.iter().any(|c| plain.contains(c))
+                    })
+                    .unwrap_or(true);
+                if linked.contains(&id)
+                    || contains
+                    || list.iter().any(|source| sources.contains(source))
+                {
+                    conn.execute("DELETE FROM followups WHERE id = ?1", [&id])
+                        .map_err(err)?;
+                }
+            }
+            conn.execute_batch(
+                "DELETE FROM memories;
+                 DELETE FROM lineage;
+                 DELETE FROM local_drafts;
+                 DELETE FROM links WHERE owner NOT IN (SELECT id FROM followups);
+                 CREATE TABLE IF NOT EXISTS metadata (
+                   key TEXT PRIMARY KEY,
+                   value TEXT NOT NULL
+                 ) STRICT;",
+            )
+            .map_err(err)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO metadata(key, value) VALUES ('wipe_generation', ?1)",
+                [new_id("wipe")?],
+            )
+            .map_err(err)?;
+            Ok(ids.len())
+        })?;
+        if let Some(conn) = self.connect(false)? {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(err)?;
+        }
+        Ok(removed)
     }
 
     /// Build local summaries from related claims with compatible time bounds.
@@ -1521,6 +1675,28 @@ impl<'a> Store<'a> {
             Ok(created)
         })
     }
+}
+
+fn wipe_generation_in(conn: &Connection) -> Result<String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metadata')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(err)?;
+    if !exists {
+        return Ok(String::new());
+    }
+    Ok(conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = 'wipe_generation'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(err)?
+        .unwrap_or_default())
 }
 
 const STOP: &[&str] = &[

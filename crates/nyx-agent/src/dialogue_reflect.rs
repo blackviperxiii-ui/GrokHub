@@ -708,6 +708,7 @@ pub fn reflect_session(
     if learn_store::paused(config_dir) || hub::paused() {
         return Ok(DialogueReflectOutcome::Skipped(ReflectSkip::Paused));
     }
+    let temporal_generation = crate::temporal_memory::wipe_generation(config_dir);
     let (exchanges, _unsafe_count) = extract_redacted_exchanges(info);
     if is_trivial_chat(&exchanges, trigger) {
         return Ok(DialogueReflectOutcome::Skipped(ReflectSkip::Trivial));
@@ -736,12 +737,29 @@ pub fn reflect_session(
     let routed = call_model(client, &call, cancel).map_err(|e| e.to_string())?;
     let raw_output = parse_output(&routed.out.text)?;
     let mut output = sanitize_output(raw_output);
-    crate::temporal_memory::filter_forgotten(config_dir, &mut output);
-    if !cancel.is_cancelled() {
-        if let Err(e) =
-            crate::temporal_memory::reflect(config_dir, &info.id, &exchanges, &output, now_ms)
-        {
-            eprintln!("temporal memory: {e}");
+    match temporal_generation.and_then(|before| {
+        crate::temporal_memory::wipe_generation(config_dir).map(|after| (before, after))
+    }) {
+        Ok((before, after)) if before == after => {
+            crate::temporal_memory::filter_forgotten(config_dir, &mut output);
+            if !cancel.is_cancelled() {
+                if let Err(e) = crate::temporal_memory::reflect_since(
+                    config_dir, &info.id, &exchanges, &output, now_ms, &before,
+                ) {
+                    eprintln!("temporal memory: {e}");
+                }
+            }
+        }
+        result => {
+            // The user wiped memory while the model was reading this chat.
+            // Do not restore any of that reflection through another store.
+            if let Err(e) = result {
+                eprintln!("temporal memory: {e}");
+            }
+            output.personal_updates.clear();
+            output.memory_cards.clear();
+            output.open_loops.clear();
+            output.temporal_memories.clear();
         }
     }
     let sync = apply_candidates(config_dir, &info.id, &output.playbook_candidates, now_ms)?;
@@ -1616,13 +1634,17 @@ impl DialogueReflectScheduler {
             }
             let Some((client, model)) = client_factory(cfg) else {
                 let (exchanges, _) = extract_redacted_exchanges(&info);
-                if let Err(e) = crate::temporal_memory::reflect(
-                    cfg,
-                    session_id,
-                    &exchanges,
-                    &DialogueReflectOutput::default(),
-                    now_ms,
-                ) {
+                let result = crate::temporal_memory::wipe_generation(cfg).and_then(|generation| {
+                    crate::temporal_memory::reflect_since(
+                        cfg,
+                        session_id,
+                        &exchanges,
+                        &DialogueReflectOutput::default(),
+                        now_ms,
+                        &generation,
+                    )
+                });
+                if let Err(e) = result {
                     eprintln!("temporal memory: {e}");
                 }
                 return;

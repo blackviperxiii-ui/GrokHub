@@ -285,3 +285,173 @@ fn parses_dates_and_timezone_offsets() {
     assert!(parse_time("2026-02-29").is_err());
     assert!(parse_time("2026-04-10T25:00:00Z").is_err());
 }
+
+#[test]
+fn correction_reconciles_an_earlier_superseded_interval() {
+    let tmp = Temp::new();
+    let s = tmp.store();
+    let jan = t("2026-01-01");
+    let feb = t("2026-02-01");
+    let mar = t("2026-03-01");
+    let apr = t("2026-04-01");
+    let save = |content: &str, from: i64, now: i64| {
+        let mut d = Draft::new(content, vec![format!("chat:{now}")]);
+        d.valid_from = Some(from);
+        d.explicit = true;
+        s.remember(d, now).unwrap().unwrap()
+    };
+    save("I work at Alpha", jan, jan);
+    save("I work at Beta", mar, mar);
+    let correction = save("I work at Gamma", feb, apr);
+    assert_eq!(
+        (correction.valid_from, correction.valid_to),
+        (feb, Some(mar))
+    );
+
+    assert_eq!(contents(&s, jan), vec!["I work at Alpha"]);
+    assert_eq!(contents(&s, feb), vec!["I work at Gamma"]);
+    assert_eq!(contents(&s, mar), vec!["I work at Beta"]);
+    let before = s
+        .query(
+            &Query {
+                valid_at: Some(feb),
+                known_at: Some(mar),
+                ..Query::default()
+            },
+            apr,
+        )
+        .unwrap();
+    assert_eq!(
+        before
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["I work at Alpha"]
+    );
+}
+
+#[test]
+fn direct_memory_remains_distinct_from_an_identical_summary() {
+    let tmp = Temp::new();
+    let s = tmp.store();
+    let now = t("2026-04-10");
+    let a = s
+        .remember(
+            Draft::new("The user grows orchids", vec!["chat:a#1".into()]),
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    s.remember(
+        Draft::new("The user plays chess", vec!["chat:a#2".into()]),
+        now,
+    )
+    .unwrap();
+    assert_eq!(s.consolidate(now + 1).unwrap(), 1);
+    let summary = s
+        .query(&Query::default(), now + 1)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.derived)
+        .unwrap();
+    let mut direct = Draft::new(summary.content.clone(), vec!["chat:b#1".into()]);
+    direct.explicit = true;
+    let direct = s.remember(direct, now + 2).unwrap().unwrap();
+    assert_ne!(direct.id, summary.id);
+    assert!(!direct.derived);
+    assert!(direct.explicit);
+
+    s.forget(&a.id).unwrap();
+    let remaining = s.query(&Query::default(), now + 3).unwrap();
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|m| (m.id.as_str(), m.derived))
+            .collect::<Vec<_>>(),
+        vec![(direct.id.as_str(), false)]
+    );
+}
+
+#[test]
+fn wipe_removes_temporal_history_and_rejects_stale_reflection() {
+    let tmp = Temp::new();
+    let s = tmp.store().with_sealer(&TestSealer);
+    let now = t("2026-04-10T09:00:00Z");
+    let generation = s.wipe_generation().unwrap();
+    let first = s
+        .remember(Draft::new("I work at Alpha", vec!["chat:a#1".into()]), now)
+        .unwrap()
+        .unwrap();
+    s.remember(
+        Draft::new("I work at Beta", vec!["chat:a#2".into()]),
+        now + 1,
+    )
+    .unwrap();
+    let mut child = Draft::new("The user has a workplace", vec![]);
+    child.derived_from = vec![first.id];
+    s.remember(child, now + 2).unwrap();
+    s.remember(
+        Draft::new("Contact user@example.com", vec!["chat:a#3".into()]),
+        now + 3,
+    )
+    .unwrap();
+    s.remember(
+        Draft::new("I am visiting the library today", vec!["chat:a#4".into()]),
+        now + 4,
+    )
+    .unwrap();
+    s.prepare_drafts(now + 4).unwrap();
+    assert_eq!(s.local_drafts().unwrap().len(), 1);
+    let independent = s
+        .add_followup("Check the release checklist", None, &[], None, now + 4)
+        .unwrap();
+
+    assert_eq!(
+        tmp.store()
+            .wipe_with_sources(&["chat:pending#1".into()])
+            .unwrap(),
+        5
+    );
+    let all = s
+        .query(
+            &Query {
+                include_history: true,
+                ..Query::default()
+            },
+            now + 5,
+        )
+        .unwrap();
+    assert!(all.is_empty(), "{all:?}");
+    assert!(s.local_drafts().unwrap().is_empty());
+    assert_eq!(s.followups(true).unwrap(), vec![independent]);
+    assert_ne!(s.wipe_generation().unwrap(), generation);
+
+    let mut stale = Draft::new("The user grows orchids", vec!["chat:new#1".into()]);
+    stale.wipe_generation = Some(generation);
+    assert!(s.remember(stale.clone(), now + 5).unwrap().is_none());
+    assert!(s
+        .remember(
+            Draft::new("I work at Beta", vec!["chat:new#2".into()]),
+            now + 5
+        )
+        .unwrap()
+        .is_none());
+    assert!(s
+        .remember(
+            Draft::new("The user plays chess", vec!["chat:pending#1".into()]),
+            now + 5
+        )
+        .unwrap()
+        .is_none());
+    stale.wipe_generation = Some(s.wipe_generation().unwrap());
+    assert_eq!(
+        s.remember(stale, now + 6).unwrap().unwrap().content,
+        "The user grows orchids"
+    );
+    for suffix in ["", "-wal"] {
+        let path = tmp.0.join(format!("memory/temporal.sqlite{suffix}"));
+        if let Ok(bytes) = std::fs::read(path) {
+            assert!(!bytes.windows(14).any(|w| w == b"I work at Beta"));
+        }
+    }
+}

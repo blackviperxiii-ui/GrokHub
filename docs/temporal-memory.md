@@ -22,6 +22,10 @@ A new value for the same single-valued topic ends the previous value and keeps i
 
 Forgetting deletes every version of the selected claim, all derived claims, and related follow-ups and local drafts. It also removes matching entries from the older memory stores. Hashed records prevent background reflection from saving the forgotten claim again. The user can explicitly ask to remember it again.
 
+Personal's **Wipe everything** also deletes all temporal memories, their versions, derived claims, and local drafts, along with follow-ups linked to those memories. Earlier chat turns are not learned again by background reflection.
+
+`remember` saves nothing when the current user message says "don't remember this". Older file-based memories use identifiers derived from their content, so deleting one entry does not change the identifiers of the others.
+
 ## Background preparation
 
 Due follow-ups appear in later chats. Background preparation stores private local drafts for upcoming follow-ups, events, and goals. These drafts are available through `follow_up` with the `list` action. Background preparation never sends messages or changes Pulse items, and proactive and automated runs cannot use these tools to change memory or follow-ups.

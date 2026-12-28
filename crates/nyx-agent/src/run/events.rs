@@ -192,6 +192,7 @@ pub(super) fn take_steers(
 
 /// A steer is the person's own words mid-run, so the Auto judge keeps it as an ask.
 pub(super) fn note_steer(input: &LoopIn<'_>, note: &str) {
+    crate::temporal_memory::note_steer(input.conversation_id, note);
     if input.depth == 0 {
         crate::auto_review::note_ask(input.conversation_id, note);
     }

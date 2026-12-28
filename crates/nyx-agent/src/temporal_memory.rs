@@ -9,6 +9,7 @@ use nyx_core::temporal_memory::{
 use nyx_core::update_feed::{UpdateCard, UpdateStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::Digest;
 
 use crate::harness::LearnedVault;
 use crate::reflect_pass::Exchange;
@@ -180,8 +181,108 @@ fn render(v: Value) -> Result<String, String> {
 struct Caller {
     session: Option<String>,
     sources: Vec<String>,
-    user_text: String,
+    opted_out: bool,
     proactive: bool,
+}
+
+#[derive(Clone)]
+struct ActiveTurn {
+    token: u64,
+    session: String,
+    opted_out: bool,
+    origin: crate::harness::Origin,
+    saved_turns: usize,
+}
+
+static ACTIVE_TURNS: std::sync::Mutex<Vec<ActiveTurn>> = std::sync::Mutex::new(Vec::new());
+static NEXT_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Keeps the active turn's privacy decision and origin available to tool
+/// workers, including before the chat itself has been saved.
+pub(crate) struct TurnScope {
+    token: u64,
+}
+
+impl TurnScope {
+    pub(crate) fn begin(session: &str, user_text: &str) -> Self {
+        let token = NEXT_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let parent = active_turn(session);
+        let parent_opt_out = session
+            .split_once('/')
+            .and_then(|(parent, _)| active_turn(parent))
+            .is_some_and(|t| t.opted_out);
+        let saved_turns = match &parent {
+            Some(parent) => parent.saved_turns,
+            None => crate::session::load_session(session)
+                .map(|info| {
+                    crate::session::transcript_pairs(&info)
+                        .iter()
+                        .filter(|(role, _)| role == "user")
+                        .count()
+                })
+                .unwrap_or(0),
+        };
+        let turn = ActiveTurn {
+            token,
+            session: session.to_string(),
+            opted_out: nyx_core::amr::skip_remember_line(user_text)
+                || parent_opt_out
+                || parent.is_some_and(|t| t.opted_out),
+            origin: crate::harness::current_origin(),
+            saved_turns,
+        };
+        ACTIVE_TURNS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(turn);
+        Self { token }
+    }
+}
+
+impl Drop for TurnScope {
+    fn drop(&mut self) {
+        ACTIVE_TURNS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|t| t.token != self.token);
+    }
+}
+
+/// Honor an opt-out in a message the user adds during an active turn.
+pub(crate) fn note_steer(session: &str, text: &str) {
+    if nyx_core::amr::skip_remember_line(text) {
+        for turn in ACTIVE_TURNS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+        {
+            if turn.session == session
+                || turn
+                    .session
+                    .strip_prefix(session)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                turn.opted_out = true;
+            }
+        }
+    }
+}
+
+fn active_turn(session: &str) -> Option<ActiveTurn> {
+    ACTIVE_TURNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|t| t.session == session)
+        .cloned()
+}
+
+fn background(origin: crate::harness::Origin) -> bool {
+    matches!(
+        origin,
+        crate::harness::Origin::Proactive | crate::harness::Origin::Automation
+    )
 }
 
 fn caller(ctx: &SelfCtx<'_>) -> Caller {
@@ -192,7 +293,8 @@ fn caller(ctx: &SelfCtx<'_>) -> Caller {
         .or_else(|| (!turn.chat_id.is_empty()).then(|| turn.chat_id.clone()));
     let same_turn = session.as_deref() == Some(turn.chat_id.as_str());
     let mut sources = Vec::new();
-    let mut user_text = String::new();
+    let mut opted_out = false;
+    let mut active_origin = None;
     if let Some(id) = session.as_deref() {
         let loaded = crate::session::load_session(id).ok();
         if let Some(last) = loaded.as_ref().and_then(|info| {
@@ -201,27 +303,42 @@ fn caller(ctx: &SelfCtx<'_>) -> Caller {
                 .pop()
         }) {
             sources.push(format!("chat:{id}#{}", last.turn));
-            user_text = last.user;
         } else if same_turn && turn.turn > 0 {
             sources.push(format!("chat:{id}#{}", turn.turn));
         } else {
             sources.push(format!("chat:{id}"));
         }
+        if let Some(active) = active_turn(id) {
+            opted_out = active.opted_out;
+            active_origin = Some(active.origin);
+        } else if let Some(info) = loaded.as_ref() {
+            // Sanitization clears the stored exchange, so inspect the original
+            // user message for its privacy instruction.
+            opted_out = crate::session::transcript_pairs(info)
+                .iter()
+                .rev()
+                .find(|(role, _)| role == "user")
+                .is_some_and(|(_, text)| nyx_core::amr::skip_remember_line(text));
+        }
+        if let Some((parent, _)) = id.split_once('/') {
+            if let Some(parent) = active_turn(parent) {
+                opted_out |= parent.opted_out;
+                if background(parent.origin) {
+                    active_origin = Some(parent.origin);
+                }
+            }
+        }
     } else {
         sources.push("user".into());
     }
-    let proactive = matches!(
-        ctx.origin,
-        crate::harness::Origin::Proactive | crate::harness::Origin::Automation
-    ) || (same_turn
-        && matches!(
-            turn.origin,
-            crate::harness::Origin::Proactive | crate::harness::Origin::Automation
-        ));
+    let proactive = background(ctx.origin)
+        || background(crate::harness::current_origin())
+        || active_origin.is_some_and(background)
+        || (same_turn && background(turn.origin));
     Caller {
         session,
         sources,
-        user_text,
+        opted_out,
         proactive,
     }
 }
@@ -253,7 +370,7 @@ pub(crate) fn run(ctx: &SelfCtx<'_>, name: &str, args: &Value) -> Result<String,
     }
     match name {
         "remember" => {
-            if nyx_core::amr::skip_remember_line(&caller.user_text) {
+            if caller.opted_out {
                 return Err("Nothing was saved: the user asked not to remember this.".into());
             }
             let content = required(args, "content")?;
@@ -453,13 +570,17 @@ fn legacy_entries(dir: &Path) -> Vec<Legacy> {
     for (i, path) in legacy_files(dir).iter().enumerate() {
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
             if let Ok(text) = std::fs::read_to_string(path) {
-                for (n, line) in text.lines().enumerate() {
+                for line in text.lines() {
                     let content = legacy_line(line);
                     if !content.is_empty() && !content.starts_with('#') {
-                        out.push(Legacy {
-                            id: format!("legacy:{i}:{n}"),
-                            text: content,
-                        });
+                        let digest: String = sha2::Sha256::digest(normalize(&content).as_bytes())
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect();
+                        let id = format!("legacy:{i}:{digest}");
+                        if !out.iter().any(|entry| entry.id == id) {
+                            out.push(Legacy { id, text: content });
+                        }
                     }
                 }
             }
@@ -471,6 +592,11 @@ fn legacy_entries(dir: &Path) -> Vec<Legacy> {
 fn forget(dir: &Path, store: &Store<'_>, selector: &str) -> Result<String, String> {
     let legacy = legacy_entries(dir);
     let selected_legacy = legacy.iter().find(|e| e.id == selector);
+    if selector.starts_with("legacy:") && selected_legacy.is_none() {
+        return Err(
+            "This memory id is no longer available. Read the memories again and choose one.".into(),
+        );
+    }
     let temporal_selector = selected_legacy.map_or(selector, |e| e.text.as_str());
     let removed = store.forget(temporal_selector)?;
     let mut targets: BTreeSet<String> = removed.contents.iter().map(|c| normalize(c)).collect();
@@ -679,6 +805,7 @@ fn has_time_bound(text: &str) -> bool {
 }
 
 /// Store new user statements and model reflections, then consolidate locally.
+#[cfg(test)]
 pub(crate) fn reflect(
     dir: &Path,
     session: &str,
@@ -686,7 +813,26 @@ pub(crate) fn reflect(
     output: &crate::dialogue_reflect::DialogueReflectOutput,
     now: u64,
 ) -> Result<(), String> {
+    let generation = Store::at(dir).wipe_generation()?;
+    reflect_since(dir, session, exchanges, output, now, &generation)
+}
+
+pub(crate) fn wipe_generation(dir: &Path) -> Result<String, String> {
+    Store::at(dir).wipe_generation()
+}
+
+pub(crate) fn reflect_since(
+    dir: &Path,
+    session: &str,
+    exchanges: &[Exchange],
+    output: &crate::dialogue_reflect::DialogueReflectOutput,
+    now: u64,
+    generation: &str,
+) -> Result<(), String> {
     if crate::scratch::is_scratch(session) || !background_enabled(dir) {
+        return Ok(());
+    }
+    if Store::at(dir).wipe_generation()? != generation {
         return Ok(());
     }
     let vault = LearnedVault::new(dir);
@@ -718,7 +864,8 @@ pub(crate) fn reflect(
         .collect();
     let fresh_ids: BTreeSet<String> = fresh.iter().map(|(s, _)| s.clone()).collect();
 
-    let save = |draft: Draft| -> Result<(), String> {
+    let save = |mut draft: Draft| -> Result<(), String> {
+        draft.wipe_generation = Some(generation.to_string());
         match store.remember(draft, now) {
             Ok(_) => Ok(()),
             // Invalid or unsafe model output is dropped; storage errors stop the pass.
@@ -872,6 +1019,36 @@ pub fn maintain(dir: &Path, now: u64) -> Result<(), String> {
     store.consolidate(now as i64)?;
     store.prepare_drafts(now as i64)?;
     Ok(())
+}
+
+/// Clear temporal memory when the user confirms a Personal wipe.
+pub fn wipe(dir: &Path) -> Result<usize, String> {
+    let vault = LearnedVault::new(dir);
+    let mut previous = Vec::new();
+    if dir == crate::perm::config_dir() {
+        let mut counts = std::collections::BTreeMap::new();
+        for info in crate::session::list_sessions() {
+            let turns = crate::session::transcript_pairs(&info)
+                .iter()
+                .filter(|(role, _)| role == "user")
+                .count();
+            for turn in 1..=turns {
+                previous.push(format!("chat:{}#{turn}", info.id));
+            }
+            counts.insert(info.id, turns);
+        }
+        // An active turn may not have been saved yet.
+        let active = ACTIVE_TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        for turn in active.iter() {
+            let saved = counts.get(&turn.session).copied().unwrap_or(0);
+            if saved == turn.saved_turns {
+                previous.push(format!("chat:{}#{}", turn.session, saved + 1));
+            }
+        }
+    }
+    Store::at(dir)
+        .with_sealer(&vault)
+        .wipe_with_sources(&previous)
 }
 
 /// Remove forgotten content from a reflection before any legacy store sees it.

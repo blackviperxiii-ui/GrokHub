@@ -225,3 +225,227 @@ fn scratch_and_background_calls_cannot_change_memory() {
     assert!(off.failed);
     assert!(!Store::at(dir).exists());
 }
+
+fn save_user_turn(session: &str, text: &str) {
+    crate::session::record_turn(
+        session,
+        "/work",
+        "test-model",
+        &[crate::client::InputItem::Message {
+            role: "user".into(),
+            content: vec![crate::client::ContentPart::InputText(text.into())],
+        }],
+        &Default::default(),
+        "",
+        text,
+    )
+    .unwrap();
+}
+
+#[test]
+fn saved_and_active_turns_preserve_the_users_memory_opt_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let _guard = crate::perm::ConfigGuard::set(dir);
+    let session = "opt-out-chat";
+    let private = "Don't remember this: I grow orchids";
+    save_user_turn(session, private);
+    let info = crate::session::load_session(session).unwrap();
+    assert!(!crate::reflect_pass::extract_redacted_exchanges(&info).0[0].safe);
+
+    let rejected = call(
+        dir,
+        session,
+        "remember",
+        json!({"content":"The user grows orchids"}),
+    );
+    assert!(rejected.failed);
+    assert!(rejected
+        .text
+        .contains("the user asked not to remember this"));
+
+    {
+        let _turn = TurnScope::begin("unsaved-opt-out-chat", private);
+        let rejected = call(
+            dir,
+            "unsaved-opt-out-chat",
+            "remember",
+            json!({"content":"The user grows orchids"}),
+        );
+        assert!(rejected.failed);
+        assert!(rejected
+            .text
+            .contains("the user asked not to remember this"));
+    }
+    {
+        let _turn = TurnScope::begin("steered-chat", "I play chess");
+        note_steer("steered-chat", "Don't remember this");
+        assert!(
+            call(
+                dir,
+                "steered-chat",
+                "remember",
+                json!({"content":"The user plays chess"})
+            )
+            .failed
+        );
+    }
+    assert!(Store::at(dir)
+        .query(&Query::default(), nyx_core::now_ms() as i64)
+        .unwrap()
+        .is_empty());
+
+    let _next = TurnScope::begin(session, "Remember that I play chess");
+    let saved = call(
+        dir,
+        session,
+        "remember",
+        json!({"content":"The user plays chess"}),
+    );
+    assert!(!saved.failed, "{}", saved.text);
+    assert_eq!(
+        Store::at(dir)
+            .query(&Query::default(), nyx_core::now_ms() as i64)
+            .unwrap()[0]
+            .content,
+        "The user plays chess"
+    );
+}
+
+#[test]
+fn native_background_origins_allow_reads_and_block_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let _guard = crate::perm::ConfigGuard::set(dir);
+    ok(dir, "remember", json!({"content":"The user grows orchids"}));
+    for origin in [
+        crate::harness::Origin::Proactive,
+        crate::harness::Origin::Automation,
+    ] {
+        let _origin = crate::harness::OriginScope::enter(origin);
+        let _turn = TurnScope::begin("background-origin-chat", "Prepare the next chat");
+        for (name, args) in [
+            ("remember", json!({"content":"The user plays chess"})),
+            ("forget", json!({"memory":"The user grows orchids"})),
+            (
+                "follow_up",
+                json!({"action":"create","text":"Water orchids"}),
+            ),
+        ] {
+            let out = call(dir, "background-origin-chat", name, args);
+            assert!(out.failed, "{name}: {}", out.text);
+        }
+        let read = call(dir, "background-origin-chat", "recall_memory", json!({}));
+        assert!(!read.failed, "{}", read.text);
+        assert!(read.text.contains("The user grows orchids"));
+
+        // A worker that did not inherit the thread-local origin still sees
+        // the active run's origin.
+        let ctx = SelfCtx {
+            session: Some("background-origin-chat"),
+            ..SelfCtx::new(dir)
+        };
+        let worker = {
+            let _other = crate::harness::OriginScope::enter(crate::harness::Origin::User);
+            run(&ctx, "remember", &json!({"content":"The user plays chess"}))
+        };
+        assert!(worker.unwrap_err().contains("Background preparation"));
+    }
+    let memories = Store::at(dir)
+        .query(&Query::default(), nyx_core::now_ms() as i64)
+        .unwrap();
+    assert_eq!(
+        memories
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["The user grows orchids"]
+    );
+    assert!(Store::at(dir).followups(true).unwrap().is_empty());
+    ok(dir, "remember", json!({"content":"The user plays chess"}));
+}
+
+#[test]
+fn legacy_memory_ids_survive_deletion_of_earlier_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let _guard = crate::perm::ConfigGuard::set(dir);
+    std::fs::create_dir_all(dir.join("memory")).unwrap();
+    let path = dir.join("memory/MEMORY.md");
+    std::fs::write(
+        &path,
+        "# Memory\n- The user grows orchids\n- The user plays chess\n- The user rides bicycles\n",
+    )
+    .unwrap();
+    let recalled = ok(dir, "recall_memory", json!({}));
+    let start = recalled.find('{').unwrap();
+    let end = recalled.rfind('}').unwrap();
+    let value: Value = serde_json::from_str(&recalled[start..=end]).unwrap();
+    let ids: Vec<String> = value["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids.len(), 3);
+
+    ok(dir, "forget", json!({"memory":ids[0]}));
+    ok(dir, "forget", json!({"memory":ids[1]}));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# Memory\n- The user rides bicycles\n"
+    );
+    let stale = call(
+        dir,
+        "temporal-test-chat",
+        "forget",
+        json!({"memory":ids[1]}),
+    );
+    assert!(stale.failed);
+    let positional = call(
+        dir,
+        "temporal-test-chat",
+        "forget",
+        json!({"memory":"legacy:0:1"}),
+    );
+    assert!(positional.failed);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# Memory\n- The user rides bicycles\n"
+    );
+}
+
+#[test]
+fn wipe_prevents_pending_chats_from_restoring_memory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let _guard = crate::perm::ConfigGuard::set(dir);
+    save_user_turn("pending-wipe-chat", "I prefer green tea");
+    let active = TurnScope::begin("active-wipe-chat", "I live in a quiet town");
+    assert_eq!(wipe(dir).unwrap(), 0);
+    drop(active);
+    save_user_turn("active-wipe-chat", "I live in a quiet town");
+    save_user_turn("pending-wipe-chat", "I prefer black coffee");
+
+    let now = parse_time("2026-04-10T09:00:00Z").unwrap() as u64;
+    for session in ["pending-wipe-chat", "active-wipe-chat"] {
+        let info = crate::session::load_session(session).unwrap();
+        let (exchanges, _) = crate::reflect_pass::extract_redacted_exchanges(&info);
+        reflect(
+            dir,
+            session,
+            &exchanges,
+            &crate::dialogue_reflect::DialogueReflectOutput::default(),
+            now,
+        )
+        .unwrap();
+    }
+    let memories = Store::at(dir).query(&Query::default(), now as i64).unwrap();
+    assert_eq!(
+        memories
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Prefers black coffee."]
+    );
+}
