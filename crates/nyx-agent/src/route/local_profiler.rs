@@ -518,7 +518,7 @@ pub(super) fn calibrated(
     if !dir.join(CALIBRATION_FILE).is_file() {
         return cache;
     }
-    let Some(p) = autoconfig::profile() else {
+    let Some(p) = autoconfig::launch_profile() else {
         return cache;
     };
     let all = calibrations(&dir);
@@ -1267,7 +1267,7 @@ pub fn run(config_dir: &Path, mode: Mode) -> Result<View, String> {
     if !autoconfig::has_profile() {
         device::read_now();
     }
-    let p = autoconfig::profile().ok_or("Couldn't read this computer's hardware yet.")?;
+    let p = autoconfig::launch_profile().ok_or("Couldn't read this computer's hardware yet.")?;
     let dir = autoconfig::tune_dir().unwrap_or_else(|| store_dir(config_dir));
     let paths = current_paths(config_dir).ok_or("Set up a local engine and model first.")?;
     *JOB_PATHS.lock().unwrap_or_else(|e| e.into_inner()) = Some(paths.clone());
@@ -1400,7 +1400,7 @@ fn comparison_of(all: &[Timing], model: &str) -> Vec<Timing> {
 pub fn view(config_dir: &Path) -> View {
     let progress = JOB.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let dir = autoconfig::tune_dir().unwrap_or_else(|| store_dir(config_dir));
-    let profile = autoconfig::profile();
+    let profile = autoconfig::launch_profile();
     let paths = match JOB_PATHS.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         Some(paths) => Some(paths),
         None if progress.is_some() => local_sidecar::resolve_paths(config_dir),

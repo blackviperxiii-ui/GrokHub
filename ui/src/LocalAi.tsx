@@ -1143,7 +1143,7 @@ export function LocalAi({
           </div>
           <LocalProfiler
             enabled={view.localUse.on}
-            revision={`${view.config.preferredModel ?? ""}:${engine.state}:${view.modelChoices.length}`}
+            revision={`${view.config.preferredModel ?? ""}:${engine.state}:${view.modelChoices.length}:${JSON.stringify(view.config.manual)}`}
             onChanged={() => void getLocalAi().then(keepForm).catch(() => undefined)}
           />
           <VoiceRouteSettings />

@@ -2251,11 +2251,24 @@ pub(super) fn profiler_candidates(
     (base, key, dir): &Planned,
     calibration: Option<&super::local_profiler::Calibration>,
 ) -> Option<Vec<super::local_profiler::Preset>> {
-    let (p, state, overrides) = {
+    let (p, state, overrides, card_probe) = {
         let l = live().lock().ok()?;
-        (l.profile.clone()?, l.state, l.overrides.clone())
+        (
+            l.profile.clone()?,
+            l.state,
+            l.overrides.clone(),
+            l.card_probe.clone(),
+        )
     };
-    let p = with_free_now(p, free_now());
+    let p = LocalProfile {
+        gpus: usable_gpus(p.gpus, Some(binary), overrides.one_gpu),
+        ..p
+    };
+    let plan = p.device_plan().gpus;
+    let cards = card_probe
+        .filter(|_| plan.len() > 1)
+        .and_then(|read| read(&plan));
+    let p = with_free_cards(p, free_now(), cards.as_deref());
     #[cfg(windows)]
     let p = crate::device::windows_vram::limit_profile(p);
     let meta = gguf::read_meta(model).ok()?;
