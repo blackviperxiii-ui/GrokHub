@@ -1545,7 +1545,7 @@ describe("Agents", () => {
     const tests = within(screen.getByRole("list", { name: "Checks" })).getByRole("listitem", { name: "Tests" });
     expect(await within(tests).findByText("Tests passed.")).toBeInTheDocument();
     expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(api.codeTestPlan.mock.calls).toEqual([[null, "shell-c1"]]);
+    expect(api.codeTestPlan.mock.calls).toEqual([[null, "shell-c1", true]]);
     expect(api.codeTestRun.mock.calls).toEqual([["cargo test", "shell-c1"]]);
     // The checks are read again after the run.
     expect(await within(tests).findByText("Passed: cargo test")).toBeInTheDocument();

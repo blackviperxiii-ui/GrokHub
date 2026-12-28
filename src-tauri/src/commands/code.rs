@@ -142,10 +142,23 @@ pub(crate) async fn code_test_plan(
     state: State<'_, ShellState>,
     command: Option<String>,
     conversation_id: Option<String>,
+    shared: Option<bool>,
 ) -> Result<code_runs::Plan, String> {
     let dir = crate::workspace_for_code_cmd(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
-    off_main(move || code_runs::plan(&config, &dir, command.as_deref())).await?
+    off_main(move || {
+        if shared.unwrap_or(false) {
+            code_runs::plan_chat(
+                &config,
+                &dir,
+                command.as_deref(),
+                conversation_id.as_deref(),
+            )
+        } else {
+            code_runs::plan(&config, &dir, command.as_deref())
+        }
+    })
+    .await?
 }
 
 /// Code tab: run the test command, with no confirm. With `conversation_id`,
@@ -161,6 +174,7 @@ pub(crate) async fn code_test_run(
     let dir = crate::workspace_for_code_cmd(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
     off_main(move || {
+        let ticket = nyx_agent::edit_verify::begin_chat_test(conversation_id.as_deref(), &dir);
         let result = code_runs::run(&config, &dir, &command, |chunk| {
             let _ = app.emit(
                 code_runs::RUN_EVENT,
@@ -173,6 +187,7 @@ pub(crate) async fn code_test_run(
             );
         });
         if let Ok(done) = &result {
+            ticket.finish(&done.command, done.exit == 0, done.changed_files);
             let _ = app.emit(
                 code_runs::RUN_EVENT,
                 code_runs::RunChunk {
