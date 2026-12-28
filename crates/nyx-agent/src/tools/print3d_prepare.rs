@@ -767,11 +767,11 @@ fn slicer_program(
 ) -> Result<(EngineId, PathBuf), String> {
     let id = engines::default_engine(config);
     let find = || engines::resolve(config, host, id).map(|found| (id, found.path));
-    if let Some(found) = find() {
-        return Ok(found);
-    }
     if let Some(why) = engines::unavailable(config, host, id) {
         return Err(why);
+    }
+    if let Some(found) = find() {
+        return Ok(found);
     }
     let name = engines::engine(id).name;
     let installer = INSTALLER

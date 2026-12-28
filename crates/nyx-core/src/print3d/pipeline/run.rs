@@ -53,7 +53,8 @@ impl Run<'_> {
             let pipe = pipe.borrow().path().into();
             args.splice(at..at, ["--pipe".into(), pipe]);
         }
-        let mut cmd = command_for(self.id, self.program, Some(self.dir), &args);
+        let mut cmd = command_for(self.id, self.program, Some(self.dir), &args)
+            .map_err(SliceError::Refused)?;
         let read_pipe = || {
             if let Some((_, pipe)) = &pipe {
                 pipe.borrow_mut().drain(&mut **on.borrow_mut());

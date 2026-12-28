@@ -677,6 +677,7 @@ fn creality_print_gets_the_filament_of_each_model() {
     let lab = Lab::new("default-slicer");
     let program = lab.dir.path().join("CrealityPrint");
     let script = r##"#!/usr/bin/env python3
+# Creality_Print V7.3.3.6465
 import os, sys, zipfile
 args = sys.argv[1:]
 assert args[0] == "--cli"

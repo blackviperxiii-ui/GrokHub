@@ -20,6 +20,7 @@ const engine = (over: Partial<SlicerEngine> = {}): SlicerEngine => ({
   version: null,
   size: null,
   health: null,
+  refusal: null,
   update: false,
   customPath: null,
   customMissing: false,
@@ -163,6 +164,32 @@ describe("SlicerEngines", () => {
       ["slicer_engine_set_default", { id: "prusa-slicer" }],
       ["slicer_engine_remove", { id: "creality-print" }],
     ]);
+  });
+
+  it("says why an older Creality Print can't be used and offers a newer one", async () => {
+    const refusal = "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 7.3.3 or choose OrcaSlicer under Slicer engines in Settings.";
+    // It may have been checked as working by an earlier version of the app.
+    const old = installed({
+      origin: "found",
+      path: "/opt/CrealityPrint",
+      version: "7.2.1.5476",
+      health: { ok: true, version: "7.2.1.5476", detail: null },
+      refusal,
+    });
+    answer({ slicer_engines_list: [[old]], slicer_engine_install: [[installed()]] });
+    render(<SlicerEngines />);
+    const c = await card("Creality Print");
+    expect(within(c).getByText("Can't use")).toBeInTheDocument();
+    expect(within(c).getByText(refusal)).toBeVisible();
+    expect(within(c).queryByText("Installed")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    const install = within(c).getByRole("button", { name: "Install Creality Print" });
+    expect(install).toHaveTextContent("Install 7.3.3");
+    await userEvent.click(install);
+    expect(await within(c).findByText("Installed")).toBeInTheDocument();
+    expect(within(c).queryByText(refusal)).toBeNull();
+    expect(calls().at(-1)).toEqual(["slicer_engine_install", { id: "creality-print" }]);
   });
 
   it("checks a found engine once and says why one didn't start", async () => {

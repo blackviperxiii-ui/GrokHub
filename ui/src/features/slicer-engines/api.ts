@@ -26,6 +26,8 @@ export interface SlicerEngine {
   size: number | null;
   /** Null until the program has been started once to check it. */
   health: { ok: boolean; version: string | null; detail: string | null } | null;
+  /** Why this copy is never started, as a sentence to show. */
+  refusal: string | null;
   update: boolean;
   customPath: string | null;
   customMissing: boolean;

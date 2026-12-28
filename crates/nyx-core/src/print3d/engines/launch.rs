@@ -8,6 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::build::refusal;
 use super::{headless_switch, EngineId};
 use crate::proc_util::{command, no_window};
 use crate::runtime_download::system_lib_found;
@@ -18,6 +19,18 @@ use crate::runtime_download::system_lib_found;
 /// unpacks itself into. It runs there too, as some leave a log in the folder
 /// they start in.
 pub(in crate::print3d) fn command_for<A: AsRef<OsStr>>(
+    id: EngineId,
+    program: &Path,
+    folder: Option<&Path>,
+    args: &[A],
+) -> Result<Command, String> {
+    if let Some(why) = refusal(id, program) {
+        return Err(why);
+    }
+    Ok(assemble(id, program, folder, args))
+}
+
+fn assemble<A: AsRef<OsStr>>(
     id: EngineId,
     program: &Path,
     folder: Option<&Path>,
@@ -79,7 +92,7 @@ fn flatpak_app(program: &Path) -> Option<&OsStr> {
 }
 
 /// AppImages carry `AI` at byte 8.
-fn is_appimage(path: &Path) -> bool {
+pub(super) fn is_appimage(path: &Path) -> bool {
     let mut head = [0u8; 10];
     File::open(path)
         .and_then(|mut f| f.read_exact(&mut head))
@@ -151,7 +164,7 @@ mod tests {
     fn a_flatpak_is_given_only_the_job_folder() {
         let launcher =
             Path::new("/home/user/.local/share/flatpak/exports/bin/com.prusa3d.PrusaSlicer");
-        let cmd = command_for(
+        let cmd = assemble(
             EngineId::PrusaSlicer,
             launcher,
             Some(Path::new("/tmp/job 1")),
@@ -173,7 +186,7 @@ mod tests {
     #[test]
     fn curaengine_out_of_its_appimage_starts_from_the_root_with_its_libraries() {
         let program = Path::new("/opt/slicers/cura/squashfs-root/CuraEngine");
-        let cmd = command_for(EngineId::CuraEngine, program, None, NONE);
+        let cmd = assemble(EngineId::CuraEngine, program, None, NONE);
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
         let libraries = cmd
             .get_envs()
@@ -183,7 +196,7 @@ mod tests {
             libraries,
             Some(OsStr::new("/opt/slicers/cura/squashfs-root"))
         );
-        let installed = command_for(
+        let installed = assemble(
             EngineId::CuraEngine,
             Path::new("/usr/bin/CuraEngine"),
             None,
@@ -200,17 +213,17 @@ mod tests {
         fs::create_dir(dir.0.join("squashfs-root")).unwrap();
         let run = dir.0.join("squashfs-root/AppRun");
         fs::write(&run, "").unwrap();
-        let cmd = command_for(EngineId::OrcaSlicer, &program, None, NONE);
+        let cmd = assemble(EngineId::OrcaSlicer, &program, None, NONE);
         assert_eq!(cmd.get_program(), run.as_os_str());
     }
 
     #[test]
     fn creality_print_always_starts_with_cli_for_help_and_slicing() {
         let program = Path::new("/opt/custom/slicer");
-        let help = command_for(EngineId::CrealityPrint, program, None, &["--help"]);
+        let help = assemble(EngineId::CrealityPrint, program, None, &["--help"]);
         assert_eq!(parts(&help), ["/opt/custom/slicer", "--cli", "--help"]);
         let job = Path::new("/job");
-        let slice = command_for(
+        let slice = assemble(
             EngineId::CrealityPrint,
             program,
             Some(job),
@@ -220,7 +233,7 @@ mod tests {
             parts(&slice),
             ["/opt/custom/slicer", "--cli", "--slice", "0"]
         );
-        let again = command_for(
+        let again = assemble(
             EngineId::CrealityPrint,
             program,
             Some(job),
@@ -251,20 +264,37 @@ mod tests {
         fs::write(&program, "").unwrap();
         fs::create_dir(dir.0.join("squashfs-root")).unwrap();
         fs::write(dir.0.join("squashfs-root/AppRun"), "").unwrap();
-        let cmd = command_for(EngineId::CrealityPrint, &program, None, &["--help"]);
+        let cmd = assemble(EngineId::CrealityPrint, &program, None, &["--help"]);
         assert_eq!(parts(&cmd)[1..], ["--cli", "--help"]);
 
         let exe = Path::new(r"C:\Program Files\Creality\CrealityPrint.exe");
-        let cmd = command_for(EngineId::OrcaSlicer, exe, None, &["--slice=0"]);
+        let cmd = assemble(EngineId::OrcaSlicer, exe, None, &["--slice=0"]);
         assert_eq!(parts(&cmd)[1..], ["--cli", "--slice=0"]);
 
-        let orca = command_for(
+        let orca = assemble(
             EngineId::OrcaSlicer,
             Path::new("orca-slicer.exe"),
             None,
             &["--slice=0"],
         );
         assert_eq!(parts(&orca), ["orca-slicer.exe", "--slice=0"]);
+    }
+
+    #[test]
+    fn an_older_creality_print_is_never_started() {
+        let dir = crate::print3d::plate::Scratch::new().unwrap();
+        let program = dir.0.join("CrealityPrint");
+        fs::write(&program, b"\0Creality_Print V7.2.1.5476\0").unwrap();
+        let why = "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 7.3.3 or choose OrcaSlicer under Slicer engines in Settings.";
+        for id in [EngineId::CrealityPrint, EngineId::OrcaSlicer] {
+            assert_eq!(
+                command_for(id, &program, None, &["--slice"]).unwrap_err(),
+                why
+            );
+        }
+        fs::write(&program, b"\0Creality_Print V7.3.0.6149\0\0").unwrap();
+        let cmd = command_for(EngineId::CrealityPrint, &program, None, &["--slice"]).unwrap();
+        assert_eq!(parts(&cmd)[1..], ["--cli", "--slice"]);
     }
 
     #[test]
