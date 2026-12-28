@@ -1505,6 +1505,45 @@ fn keep_thought_event(show_thinking: bool, code_session: bool) -> bool {
     show_thinking || code_session
 }
 
+/// Resolves `@symbol:Name` for a project chat: tries LSP `workspace/symbol`
+/// first, then ctags, then the local tree-sitter code graph so it works even
+/// without an LSP or ctags binary installed.
+fn resolve_chat_symbol(
+    config_dir: &std::path::Path,
+    conversation_id: &str,
+    workspace: &std::path::Path,
+    name: &str,
+) -> Option<String> {
+    let lsp_locs =
+        nyx_agent::lsp_workspace_symbol_locations(workspace, Some(conversation_id), name);
+    let mut snippets = Vec::new();
+    for (rel, line) in lsp_locs {
+        if let Some(snippet) = nyx_core::at_context::read_symbol_snippet(workspace, &rel, line) {
+            snippets.push(snippet);
+            if snippets.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if !snippets.is_empty() {
+        return Some(snippets.join("\n\n"));
+    }
+    if let Some(ctags) = nyx_core::at_context::resolve_symbol_ctags(workspace, name) {
+        return Some(ctags);
+    }
+    let req = nyx_agent::code_graph::ExploreRequest {
+        query: name.to_string(),
+        mode: nyx_agent::code_graph::ExploreMode::Symbol,
+        include_source: true,
+        ..Default::default()
+    };
+    let rendered = nyx_agent::code_graph::explore(workspace, config_dir, &req).ok()?;
+    if rendered.contains("No symbol matched") {
+        return None;
+    }
+    Some(rendered)
+}
+
 fn serve(worker: Worker, jobs: Receiver<Job>) {
     let Worker {
         id: conversation_id,
@@ -1552,14 +1591,19 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 continue;
             }
         };
-        // `@file:` / `@folder:` / `@diff` / `@staged` / `@git:N` / `@url:` that
-        // the person typed expand into the turn only in Code/Lead sessions; normal
-        // Chat sessions never expand workspace files or git state.
+        // `@file:` / `@folder:` / `@symbol:` / `@diff` / `@staged` / `@git:N` / `@url:`
+        // that the person typed expand into the turn only in Code/Lead sessions; normal
+        // Chat sessions never expand workspace files, symbols, or git state.
         let code_session = nyx_agent::code_guard::is_set(&conversation_id) || route.lead;
         nyx_agent::code_guard::set_chat_only(&conversation_id, !code_session);
         let message = crate::attach::Composed {
             text: if code_session {
-                nyx_core::at_context::attach_at_context(&message.text, &typed, &route.workspace)
+                nyx_core::at_context::attach_at_context_with(
+                    &message.text,
+                    &typed,
+                    &route.workspace,
+                    |name, cwd| resolve_chat_symbol(&config_dir, &conversation_id, cwd, name),
+                )
             } else {
                 message.text
             },

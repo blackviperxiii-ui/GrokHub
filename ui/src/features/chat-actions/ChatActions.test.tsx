@@ -121,11 +121,15 @@ function queue(extra: Partial<appApi.Queue> = {}): appApi.Queue {
 }
 
 describe("chatActionOf", () => {
-  it("takes only the four words typed alone", () => {
+  it("takes only the four words and /diff, /commit aliases typed alone", () => {
     expect(chatActionOf("/changes")).toBe("changes");
+    expect(chatActionOf("/diff")).toBe("changes");
     expect(chatActionOf("  /review ")).toBe("review");
     expect(chatActionOf("/test")).toBe("test");
     expect(chatActionOf("/ship")).toBe("ship");
+    expect(chatActionOf("/commit")).toBe("ship");
+    expect(chatActionOf("/diff src/app.rs")).toBeNull();
+    expect(chatActionOf("/commit -m hi")).toBeNull();
     expect(chatActionOf("/test src/app.rs")).toBeNull();
     expect(chatActionOf("/shipit")).toBeNull();
     expect(chatActionOf("ship")).toBeNull();

@@ -42,7 +42,7 @@ export const COMMANDS: readonly Command[] = [
   { id: "new-chat", label: "New chat", keys: "Ctrl+N", shows: always },
   // Coding happens in a chat with a project attached: this opens Chat's
   // Project menu.
-  { id: "code", label: "Code in a project", shows: (caps) => Boolean(caps.code && !caps.remote) },
+  { id: "code", label: "Attach project in Chat", shows: (caps) => Boolean(caps.code && !caps.remote) },
   {
     id: "halt",
     label: "Halt",

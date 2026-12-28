@@ -220,17 +220,17 @@ impl RepoStatus {
         }
     }
 
-    /// The offer: "my-app is on branch feat-x with 3 unpushed commits. Want to continue?"
+    /// Repo status summary: "my-app repo status: branch feat-x with 3 unpushed commits."
     pub fn offer_line(&self) -> String {
         format!(
-            "{} is on branch {} with {}. Want to continue?",
+            "{} repo status: branch {} with {}.",
             self.name,
             self.branch,
             self.work_line()
         )
     }
 
-    /// One-taps: continue as an agent task, show status, open in an editor.
+    /// One-taps: check repo status in chat, run git status, or open in an editor.
     pub fn chips(&self, editor: Option<&str>) -> Vec<QuickChip> {
         let path = self.path.to_string_lossy();
         let id = |what: &str| format!("resume:{what}:{}", self.name);
@@ -246,9 +246,9 @@ impl RepoStatus {
         let mut out = vec![
             chip(
                 id("continue"),
-                format!("Continue {}", self.branch),
+                format!("Repo status: {} ({})", self.name, self.branch),
                 format!(
-                    "Pick up my work in {path} on branch {}: {}. Look at git status and the recent commits there, then suggest the next step.",
+                    "Check repo status in {path} on branch {}: {}. Look at git status and the recent commits there, then suggest the next step.",
                     self.branch,
                     self.work_line()
                 ),
@@ -256,7 +256,7 @@ impl RepoStatus {
             ),
             chip(
                 id("status"),
-                format!("{} status", self.name),
+                format!("{} git status", self.name),
                 format!("git -C \"{path}\" status -sb"),
                 ChipKind::Shell,
             ),
@@ -364,13 +364,17 @@ mod tests {
         };
         assert_eq!(
             repo.offer_line(),
-            "my-app is on branch feat-x with 3 unpushed commits and 1 changed file. Want to continue?"
+            "my-app repo status: branch feat-x with 3 unpushed commits and 1 changed file."
         );
         let chips = repo.chips(Some("code"));
         let labels: Vec<&str> = chips.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(
             labels,
-            vec!["Continue feat-x", "my-app status", "Open my-app in editor"]
+            vec![
+                "Repo status: my-app (feat-x)",
+                "my-app git status",
+                "Open my-app in editor"
+            ]
         );
         assert_eq!(
             chips[1].value,
