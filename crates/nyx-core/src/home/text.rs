@@ -541,6 +541,8 @@ mod tests {
             integrated,
             unified,
             driver: driver.into(),
+            device_id: None,
+            gfx: None,
         }
     }
 

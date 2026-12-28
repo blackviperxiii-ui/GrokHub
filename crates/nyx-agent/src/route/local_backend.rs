@@ -78,6 +78,16 @@ pub fn mark_failed(dir: &Path, key: &str, why: &str, now_ms: u64) -> Result<(), 
     std::fs::write(dir.join(FILE), json).map_err(|e| e.to_string())
 }
 
+/// Give `key` another try before its failure expires.
+pub fn forget(dir: &Path, key: &str) {
+    let mut all = load(dir);
+    if all.remove(key).is_some()
+        && let Ok(json) = serde_json::to_string_pretty(&all)
+    {
+        let _ = std::fs::write(dir.join(FILE), json);
+    }
+}
+
 /// The reason a measured whole-GPU decode speed fails the speed test, or
 /// `None`: it is under [`SLOWER_THAN_CPU_PCT`] of what the CPU is estimated to
 /// do for the same model.

@@ -25,6 +25,8 @@ pub use look::read_device;
 
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+use nyx_core::gpu_arch::{kfd_node, pci_device_id};
 use nyx_core::local_picker::CpuSimd;
 use nyx_core::local_profile::{
     self as lp, CpuInfo, CpuProbe, Gpu, GpuProbe, MemoryProbe, PowerInfo, PowerProbe, Thermal,
@@ -352,6 +354,18 @@ fn pci_ids() -> Option<String> {
     .find_map(|p| std::fs::read_to_string(p).ok())
 }
 
+/// Every GPU the kernel's compute driver reports: PCI device id and
+/// `gfx_target_version`. Empty without that driver.
+#[cfg(target_os = "linux")]
+fn kfd_nodes() -> Vec<(u32, u32)> {
+    std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| kfd_node(&read(e.path().join("properties"))?))
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 fn read_u64(path: PathBuf) -> Option<u64> {
     read(path)?.trim().parse().ok()
@@ -389,6 +403,7 @@ impl GpuProbe for Platform {
                             .or_else(|| read_u64(dev.join("tile0/vram0/size"))),
                         device: read(dev.join("device")).unwrap_or_default().trim().into(),
                         pci_name: None,
+                        gfx_target_version: None,
                     },
                 ))
             })
@@ -396,6 +411,7 @@ impl GpuProbe for Platform {
         // card2 before card10.
         cards.sort_by_key(|(name, _)| card_number(name));
         let ids = pci_ids();
+        let kfd = kfd_nodes();
         let cards: Vec<lp::DrmCard> = cards
             .into_iter()
             .map(|(_, mut c)| {
@@ -403,6 +419,10 @@ impl GpuProbe for Platform {
                 c.pci_name = ids
                     .as_deref()
                     .and_then(|t| lp::pci_ids_name(t, &c.vendor, &c.device));
+                c.gfx_target_version = kfd
+                    .iter()
+                    .find(|(id, _)| Some(format!("0x{id:04x}")) == pci_device_id(&c.device))
+                    .map(|(_, version)| *version);
                 c
             })
             .collect();
@@ -412,7 +432,7 @@ impl GpuProbe for Platform {
     #[cfg(windows)]
     fn gpus(&self) -> Vec<Gpu> {
         // HardwareInformation.qwMemorySize is 64-bit; WMI's AdapterRAM stops at 4 GB.
-        const SCRIPT: &str = "Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue | Where-Object { $_.DriverDesc } | ForEach-Object { [pscustomobject]@{ Name = $_.DriverDesc; Bytes = [uint64]$_.'HardwareInformation.qwMemorySize' } } | ConvertTo-Csv -NoTypeInformation";
+        const SCRIPT: &str = "Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue | Where-Object { $_.DriverDesc } | ForEach-Object { [pscustomobject]@{ Name = $_.DriverDesc; Bytes = [uint64]$_.'HardwareInformation.qwMemorySize'; Device = $_.MatchingDeviceId } } | ConvertTo-Csv -NoTypeInformation";
         run("powershell", &["-NoProfile", "-Command", SCRIPT])
             .map(|s| lp::parse_windows_gpus(&s))
             .unwrap_or_default()
@@ -430,6 +450,8 @@ impl GpuProbe for Platform {
                 integrated: false,
                 unified: true,
                 driver: String::new(),
+                device_id: None,
+                gfx: None,
             }];
         }
         Vec::new()
