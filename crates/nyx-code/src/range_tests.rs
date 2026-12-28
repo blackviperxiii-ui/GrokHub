@@ -16,6 +16,7 @@ fn fixture(name: &str) -> Option<(PathBuf, PathBuf)> {
     }
     run(&["config", "user.email", "t@example.invalid"]);
     run(&["config", "user.name", "t"]);
+    run(&["config", "core.autocrlf", "false"]);
     for (f, body) in [("a.txt", "a1\n"), ("b.txt", "b1\n"), ("c.txt", "c1\n")] {
         std::fs::write(dir.join(f), body).unwrap();
     }
@@ -224,7 +225,15 @@ fn undo_and_keep_touch_one_file_never_a_folder_and_delete_nothing_on_a_bad_mark(
     assert!(dir.join("src/x.txt").exists());
     assert!(dir.join("d.txt").exists());
 
-    save_mark(&config, &dir, "0".repeat(40)).unwrap();
+    save_mark(
+        &config,
+        &dir,
+        Mark {
+            tree: "0".repeat(40),
+            ignored: Some(Vec::new()),
+        },
+    )
+    .unwrap();
     assert!(undo(&config, &dir, "d.txt").is_err());
     assert!(
         dir.join("d.txt").exists(),
@@ -264,7 +273,11 @@ fn corrupt_marks_json_is_preserved_and_refuses_overwrite() {
     std::fs::create_dir_all(&config).unwrap();
     let file = marks_path(&config);
     std::fs::write(&file, "{not json").unwrap();
-    assert!(save_mark(&config, &dir, "1".repeat(40)).is_err());
+    let mark = Mark {
+        tree: "1".repeat(40),
+        ignored: Some(Vec::new()),
+    };
+    assert!(save_mark(&config, &dir, mark).is_err());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
     let _ = std::fs::remove_dir_all(root);
 }
@@ -432,7 +445,7 @@ fn a_project_in_a_subfolder_shows_and_undoes_only_its_own_files() {
     assert_eq!(std::fs::read_to_string(app.join("x.txt")).unwrap(), "x1\n");
 
     std::fs::write(app.join("x.txt"), "x3\n").unwrap();
-    undo_all(&config, &app).unwrap();
+    assert_eq!(undo_all(&config, &app).unwrap(), [""; 0]);
     assert_eq!(std::fs::read_to_string(app.join("x.txt")).unwrap(), "x1\n");
     assert_eq!(
         std::fs::read_to_string(dir.join("a.txt")).unwrap(),
@@ -471,7 +484,7 @@ fn undo_all_puts_the_whole_turn_back_past_the_listing_cap() {
     std::fs::write(dir.join("plain/deep.txt"), "deep\n").unwrap();
     assert!(changes(&config, &dir, Range::Turn).unwrap().more);
 
-    undo_all(&config, &dir).unwrap();
+    assert_eq!(undo_all(&config, &dir).unwrap(), [""; 0]);
     assert_eq!(working_tree(&dir).unwrap(), marked);
     assert_eq!(
         std::fs::read_to_string(dir.join("b.txt")).unwrap(),
@@ -486,5 +499,154 @@ fn undo_all_puts_the_whole_turn_back_past_the_listing_cap() {
         undo_all(&root.join("other-cfg"), &dir).unwrap_err(),
         NO_TURN
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_file_ignored_when_the_turn_began_is_never_deleted() {
+    let Some((root, dir)) = fixture("was-ignored") else {
+        return;
+    };
+    let config = root.join("cfg");
+    std::fs::write(dir.join(".gitignore"), "skip.log\n.env\ncache/\n").unwrap();
+    std::fs::write(dir.join(".env"), "mine\n").unwrap();
+    std::fs::create_dir(dir.join("cache")).unwrap();
+    std::fs::write(dir.join("cache/kept.txt"), "mine\n").unwrap();
+    mark_turn(&config, &dir).unwrap();
+    // The turn drops the rules, so the old files look new.
+    std::fs::write(dir.join(".gitignore"), "skip.log\n").unwrap();
+    std::fs::write(dir.join("made.txt"), "by the turn\n").unwrap();
+
+    assert_eq!(undo(&config, &dir, ".env").unwrap_err(), WAS_IGNORED);
+    let shown = hunks(&config, &dir, ".env");
+    assert_eq!(
+        hunk(&config, &dir, ".env", &shown[0], HunkChoice::Reject).unwrap_err(),
+        WAS_IGNORED
+    );
+    // Keeping another file must not forget what was ignored.
+    keep(&config, &dir, ".gitignore").unwrap();
+    assert_eq!(undo_all(&config, &dir).unwrap(), [".env", "cache/kept.txt"]);
+    for file in [".env", "cache/kept.txt"] {
+        assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), "mine\n");
+    }
+    assert!(!dir.join("made.txt").exists());
+
+    // A mark saved before the ignored files were kept: nothing new is deleted.
+    let tree = working_tree(&dir).unwrap();
+    let old = BTreeMap::from([(key(&dir), tree)]);
+    std::fs::write(marks_path(&config), serde_json::to_string(&old).unwrap()).unwrap();
+    std::fs::write(dir.join("c.txt"), "c9\n").unwrap();
+    std::fs::write(dir.join("later.txt"), "later\n").unwrap();
+    assert_eq!(undo_all(&config, &dir).unwrap(), ["later.txt"]);
+    assert!(dir.join("later.txt").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn relative_diff_paths_in_the_git_config_never_reach_a_file_outside_the_project() {
+    let Some((root, dir)) = fixture("relative") else {
+        return;
+    };
+    let config = root.join("cfg");
+    git_env(&dir, &["config", "diff.relative", "true"], &[]).unwrap();
+    let app = dir.join("app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(app.join("x.txt"), "x1\n").unwrap();
+    mark_turn(&config, &app).unwrap();
+    // The same name as a file at the top level.
+    std::fs::write(app.join("a.txt"), "new\n").unwrap();
+    assert_eq!(
+        paths(&changes(&config, &app, Range::Turn).unwrap().files),
+        [("app/a.txt", "added")]
+    );
+    assert_eq!(undo_all(&config, &app).unwrap(), [""; 0]);
+    assert!(!app.join("a.txt").exists());
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a2\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn undo_all_names_a_repository_inside_this_one_and_still_puts_the_rest_back() {
+    let Some((root, dir)) = fixture("nested") else {
+        return;
+    };
+    let config = root.join("cfg");
+    let lib = dir.join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    std::fs::write(lib.join("in.txt"), "in\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "one",
+        ],
+    ] {
+        assert_eq!(git_env(&lib, args, &[]).unwrap().0, 0);
+    }
+    std::fs::write(dir.join("zz.txt"), "z\n").unwrap();
+    assert_eq!(undo_all(&config, &dir).unwrap(), ["lib"]);
+    assert_eq!(std::fs::read_to_string(dir.join("c.txt")).unwrap(), "c1\n");
+    assert!(!dir.join("d.txt").exists() && !dir.join("zz.txt").exists());
+    assert!(lib.join("in.txt").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn autocrlf_never_rewrites_the_line_endings_of_an_lf_file() {
+    let Some((root, dir)) = fixture("autocrlf") else {
+        return;
+    };
+    let config = root.join("cfg");
+    git_env(&dir, &["config", "core.autocrlf", "true"], &[]).unwrap();
+    let (lf, crlf) = (dir.join("c.txt"), dir.join("crlf.txt"));
+    let dos = |s: String| s.replace('\n', "\r\n");
+    std::fs::write(&lf, blocks(&[], "")).unwrap();
+    std::fs::write(&crlf, dos(blocks(&[], ""))).unwrap();
+    mark_turn(&config, &dir).unwrap();
+    std::fs::write(&lf, blocks(&[1, 6], "")).unwrap();
+    std::fs::write(&crlf, dos(blocks(&[1, 6], ""))).unwrap();
+    for rel in ["c.txt", "crlf.txt"] {
+        let shown = hunks(&config, &dir, rel);
+        assert_eq!(shown.len(), 2, "{shown:#?}");
+        hunk(&config, &dir, rel, &shown[0], HunkChoice::Reject).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&lf).unwrap(), blocks(&[6], ""));
+    assert_eq!(
+        std::fs::read_to_string(&crlf).unwrap(),
+        dos(blocks(&[6], ""))
+    );
+    assert_eq!(undo_all(&config, &dir).unwrap(), [""; 0]);
+    assert_eq!(std::fs::read_to_string(&lf).unwrap(), blocks(&[], ""));
+    assert_eq!(
+        std::fs::read_to_string(&crlf).unwrap(),
+        dos(blocks(&[], ""))
+    );
+    std::fs::write(&lf, blocks(&[3], "")).unwrap();
+    undo(&config, &dir, "c.txt").unwrap();
+    assert_eq!(std::fs::read_to_string(&lf).unwrap(), blocks(&[], ""));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn undo_all_names_a_file_it_cannot_name_to_git_and_still_puts_the_rest_back() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some((root, dir)) = fixture("odd-name") else {
+        return;
+    };
+    let config = root.join("cfg");
+    let odd = dir.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
+    std::fs::write(&odd, "1\n").unwrap();
+    mark_turn(&config, &dir).unwrap();
+    std::fs::write(&odd, "2\n").unwrap();
+    std::fs::write(dir.join("a.txt"), "a3\n").unwrap();
+    assert_eq!(undo_all(&config, &dir).unwrap(), ["caf\u{fffd}.txt"]);
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a2\n");
     let _ = std::fs::remove_dir_all(root);
 }

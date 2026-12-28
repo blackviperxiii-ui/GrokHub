@@ -40,7 +40,15 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
   const [layout, setLayout] = useState<DiffLayout>(readDiffLayout);
   const [said, setSaid] = useState("");
   const [showSteps, setShowSteps] = useState(false);
+  // A new reply or a restore makes the lists, diffs and open questions stale,
+  // so each one starts the parts that show them over.
   const [restores, setRestores] = useState(0);
+  const [turns, setTurns] = useState(0);
+  const [wasBusy, setWasBusy] = useState(busy);
+  if (busy !== wasBusy) {
+    setWasBusy(busy);
+    if (!busy) setTurns((n) => n + 1);
+  }
 
   return (
     <>
@@ -73,6 +81,7 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
       </p>
       {showSteps && (
         <RewindSteps
+          key={turns}
           conversationId={conversationId}
           busy={busy}
           onRestored={(message) => {
@@ -82,7 +91,7 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
         />
       )}
       <RangeFiles
-        key={`${range}-${restores}`}
+        key={`${range}-${turns}-${restores}`}
         conversationId={conversationId}
         range={range}
         layout={layout}
@@ -91,6 +100,17 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
       />
     </>
   );
+}
+
+const LEFT_NAMED = 3;
+
+/** What Undo all says, naming the files it left alone. */
+function undoneAll(left: string[]): string {
+  if (left.length === 0) return "Put every file back.";
+  const more = left.length - LEFT_NAMED;
+  return `Put the files back, but left these alone: ${left.slice(0, LEFT_NAMED).join(", ")}${
+    more > 0 ? ` and ${more} more` : ""
+  }.`;
 }
 
 function Choice<T extends string>({
@@ -158,13 +178,13 @@ function RangeFiles({
 
   /** Runs one step on the files, then drops the diffs it made stale: `path`'s,
    * or every one when it names none. */
-  async function act(step: () => Promise<void>, done: string, path?: string) {
+  async function act(step: () => Promise<string | void>, done?: string, path?: string) {
     setWorking(true);
     onSaid("");
     try {
-      await step();
+      const said = await step();
       setError(null);
-      onSaid(done);
+      onSaid(said || done || "");
     } catch (err) {
       setError(errorText(err));
     }
@@ -283,7 +303,7 @@ function RangeFiles({
             busy={wait}
             onConfirm={() => {
               setUndoingAll(false);
-              void act(() => chatTurnUndoAll(conversationId), "Put every file back.");
+              void act(async () => undoneAll(await chatTurnUndoAll(conversationId)));
             }}
             onCancel={() => setUndoingAll(false)}
           />

@@ -48,6 +48,7 @@ beforeEach(() => {
   });
   vi.mocked(api.chatTurnUndoAll).mockImplementation(async () => {
     files = {};
+    return [];
   });
 });
 
@@ -127,6 +128,33 @@ describe("Undo all", () => {
     await userEvent.click(within(ask).getByRole("button", { name: "Undo all" }));
     expect(await screen.findByText(NO_CHANGES)).toBeInTheDocument();
     expect(api.chatTurnUndoAll).toHaveBeenCalledExactlyOnceWith(CHAT);
+  });
+});
+
+describe("Undo all and new replies", () => {
+  it("names the files that were left alone", async () => {
+    vi.mocked(api.chatTurnUndoAll).mockResolvedValue([".env", "lib", "x", "y"]);
+    render(<ChangesCard conversationId={CHAT} busy={false} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Undo all" }));
+    const ask = screen.getByRole("group", { name: "Put every file back?" });
+    await userEvent.click(within(ask).getByRole("button", { name: "Undo all" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Put the files back, but left these alone: .env, lib, x and 1 more.",
+      ),
+    );
+  });
+
+  it("drops an open question and reads the files again once a new reply ends", async () => {
+    const { rerender } = render(<ChangesCard conversationId={CHAT} busy={false} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Undo all" }));
+    expect(screen.getByRole("group", { name: "Put every file back?" })).toBeInTheDocument();
+    rerender(<ChangesCard conversationId={CHAT} busy />);
+    files = { "later.txt": ["@@ -1 +1 @@\n-old\n+new"] };
+    rerender(<ChangesCard conversationId={CHAT} busy={false} />);
+    expect(await screen.findByText("later.txt")).toBeInTheDocument();
+    expect(screen.queryByText("a.txt")).toBeNull();
+    expect(screen.queryByRole("group", { name: "Put every file back?" })).toBeNull();
   });
 });
 

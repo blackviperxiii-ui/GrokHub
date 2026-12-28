@@ -20,8 +20,7 @@ pub const KEEP_FAILED: &str = "git couldn't keep this file.";
 pub const NOT_ONE_FILE: &str = "Undo and Keep work on one file at a time.";
 pub const HUNK_STALE: &str = "This change moved since it was shown. Look at the diff again.";
 pub const HUNK_FAILED: &str = "git couldn't apply this one change. Nothing was changed.";
-pub const UNDO_ALL_FAILED: &str =
-    "git couldn't put every file back. Some may be back already; the list shows what's left.";
+pub const WAS_IGNORED: &str = "Git ignored this file when the reply started, so it may be older than the reply and there's no copy to put back. It was left alone.";
 const MARKS: &str = "code-turn-marks.json";
 /// Workspaces whose turn mark is kept.
 const MARKS_KEEP: usize = 64;
@@ -51,6 +50,9 @@ pub struct Changes {
 
 const DIFF_ARGS: &[&str] = &[
     "--no-pager",
+    // Paths are read from the top level, whatever the person's config says.
+    "-c",
+    "diff.relative=false",
     "diff",
     "--no-color",
     "--no-ext-diff",
@@ -61,6 +63,9 @@ const DIFF_ARGS: &[&str] = &[
 /// What a patch needs on top of [`DIFF_ARGS`], whatever the person's git
 /// config says: three lines of context and the `a/` and `b/` prefixes.
 const PATCH_ARGS: &[&str] = &["-U3", "--src-prefix=a/", "--dst-prefix=b/"];
+
+/// Writes a file with the line endings it has in git.
+const KEEP_LF: &[&str] = &["-c", "core.autocrlf=input"];
 
 /// Most paths one git command is given.
 const PATHS_AT_ONCE: usize = 100;
@@ -139,7 +144,74 @@ fn marks_path(config_dir: &Path) -> PathBuf {
     config_dir.join(MARKS)
 }
 
-fn read_marks_checked(config_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+/// Where an agent turn started.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(from = "SavedMark")]
+struct Mark {
+    tree: String,
+    /// What git ignored then, by path from the top level; a folder ends in
+    /// `/`. The tree has none of it, so an ignore rule that goes away makes
+    /// such a file look new. `None` when it isn't known.
+    ignored: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedMark {
+    /// Before the ignored files were kept.
+    Tree(String),
+    Full {
+        tree: String,
+        ignored: Option<Vec<String>>,
+    },
+}
+
+impl From<SavedMark> for Mark {
+    fn from(saved: SavedMark) -> Self {
+        match saved {
+            SavedMark::Tree(tree) => Mark {
+                tree,
+                ignored: None,
+            },
+            SavedMark::Full { tree, ignored } => Mark { tree, ignored },
+        }
+    }
+}
+
+impl Mark {
+    /// `rel`, a file the tree doesn't have, may have been there all the same.
+    fn may_predate(&self, rel: &str) -> bool {
+        self.ignored.as_ref().is_none_or(|paths| {
+            paths
+                .iter()
+                .any(|p| p == rel || (p.ends_with('/') && rel.starts_with(p.as_str())))
+        })
+    }
+}
+
+/// What git ignores under `dir` now, whole folders as one entry.
+fn ignored_now(dir: &Path) -> Option<Vec<String>> {
+    let args = [
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+        "--full-name",
+        "-z",
+    ];
+    match git_env(dir, &args, &[]) {
+        Ok((0, out)) => Some(
+            out.split('\0')
+                .filter(|p| !p.is_empty())
+                .map(String::from)
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn read_marks_checked(config_dir: &Path) -> Result<BTreeMap<String, Mark>, String> {
     let path = marks_path(config_dir);
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
@@ -149,7 +221,7 @@ fn read_marks_checked(config_dir: &Path) -> Result<BTreeMap<String, String>, Str
     serde_json::from_str(&raw).map_err(|e| format!("corrupt {}: {e}", path.display()))
 }
 
-fn read_marks(config_dir: &Path) -> BTreeMap<String, String> {
+fn read_marks(config_dir: &Path) -> BTreeMap<String, Mark> {
     read_marks_checked(config_dir).unwrap_or_default()
 }
 
@@ -161,10 +233,11 @@ fn key(dir: &Path) -> String {
 /// compares with until the next turn starts.
 pub fn mark_turn(config_dir: &Path, dir: &Path) -> Result<(), String> {
     let tree = working_tree(dir)?;
-    save_mark(config_dir, dir, tree)
+    let ignored = ignored_now(dir);
+    save_mark(config_dir, dir, Mark { tree, ignored })
 }
 
-fn save_mark(config_dir: &Path, dir: &Path, tree: String) -> Result<(), String> {
+fn save_mark(config_dir: &Path, dir: &Path, mark: Mark) -> Result<(), String> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let mut marks = read_marks_checked(config_dir)?;
     marks.remove(&key(dir));
@@ -174,7 +247,7 @@ fn save_mark(config_dir: &Path, dir: &Path, tree: String) -> Result<(), String> 
         };
         marks.remove(&first);
     }
-    marks.insert(key(dir), tree);
+    marks.insert(key(dir), mark);
     std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
     let body = serde_json::to_string(&marks).map_err(|e| e.to_string())?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -223,7 +296,7 @@ fn start(config_dir: &Path, dir: &Path, range: Range) -> Result<(String, Option<
     match range {
         Range::Turn => read_marks(config_dir)
             .remove(&key(dir))
-            .map(|tree| (tree, None))
+            .map(|mark| (mark.tree, None))
             .ok_or_else(|| NO_TURN.to_string()),
         Range::Branch => {
             let base = base_branch(dir).ok_or_else(|| NO_BASE.to_string())?;
@@ -296,8 +369,10 @@ fn patch_since(dir: &Path, from: &str, rel: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-fn turn_mark(config_dir: &Path, dir: &Path) -> Result<String, String> {
-    start(config_dir, dir, Range::Turn).map(|(tree, _)| tree)
+fn turn_mark(config_dir: &Path, dir: &Path) -> Result<Mark, String> {
+    read_marks(config_dir)
+        .remove(&key(dir))
+        .ok_or_else(|| NO_TURN.to_string())
 }
 
 /// The repository's top level: the paths a range lists are relative to it.
@@ -354,6 +429,18 @@ fn file_on_disk(top: &Path, rel: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// Git options for writing `path` in the working files. `core.autocrlf` would
+/// turn a file that has only LF line endings into CRLF, every line of it.
+fn line_endings(path: &Path) -> &'static [&'static str] {
+    let lf_only = path.symlink_metadata().is_ok_and(|m| m.is_file())
+        && std::fs::read(path).is_ok_and(|bytes| !bytes.windows(2).any(|w| w == b"\r\n"));
+    if lf_only {
+        KEEP_LF
+    } else {
+        &[]
+    }
+}
+
 /// Undo one file of the last turn: it goes back to how the turn found it.
 /// A file the turn added is removed. Only that file is touched; the repo's
 /// index and other files stay as they are.
@@ -362,18 +449,18 @@ pub fn undo(config_dir: &Path, dir: &Path, rel: &str) -> Result<(), String> {
     let mark = turn_mark(config_dir, dir)?;
     let spec = top_spec(rel);
     let path = file_on_disk(&top(dir)?, rel)?;
-    if !file_at_mark(dir, &mark, rel)? {
+    if !file_at_mark(dir, &mark.tree, rel)? {
+        if mark.may_predate(rel) {
+            return Err(WAS_IGNORED.into());
+        }
         return match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(UNDO_FAILED.into()),
         };
     }
-    match git_env(
-        dir,
-        &["restore", "--source", &mark, "--worktree", "--", &spec],
-        &[],
-    )? {
+    let restore = ["restore", "--source", &mark.tree, "--worktree", "--", &spec];
+    match git_env(dir, &[line_endings(&path), &restore].concat(), &[])? {
         (0, _) => Ok(()),
         _ => Err(UNDO_FAILED.into()),
     }
@@ -386,7 +473,7 @@ pub fn keep(config_dir: &Path, dir: &Path, rel: &str) -> Result<(), String> {
     let mark = turn_mark(config_dir, dir)?;
     let top = top(dir)?;
     let path = file_on_disk(&top, rel)?;
-    file_at_mark(dir, &mark, rel)?;
+    file_at_mark(dir, &mark.tree, rel)?;
     let spec = top_spec(rel);
     // A file gone from disk leaves the mark too; `add` would refuse a path
     // that matches no file.
@@ -395,8 +482,9 @@ pub fn keep(config_dir: &Path, dir: &Path, rel: &str) -> Result<(), String> {
     } else {
         &["rm", "--cached", "-q", "--ignore-unmatch", "--"]
     };
-    let tree = edit_tree(dir, &mark, &[take, &[spec.as_str()]].concat(), KEEP_FAILED)?;
-    save_mark(config_dir, dir, tree)
+    let take = [take, &[spec.as_str()]].concat();
+    let tree = edit_tree(dir, &mark.tree, &take, KEEP_FAILED)?;
+    save_mark(config_dir, dir, Mark { tree, ..mark })
 }
 
 /// The tree `from` after one git command changed it in a scratch index.
@@ -440,9 +528,12 @@ pub fn hunk(
     let rel = one_file(rel)?;
     let mark = turn_mark(config_dir, dir)?;
     let top = top(dir)?;
-    file_on_disk(&top, rel)?;
-    file_at_mark(dir, &mark, rel)?;
-    let patch = one_hunk_patch(&patch_since(dir, &mark, rel)?, shown, choice)?;
+    let path = file_on_disk(&top, rel)?;
+    let there = file_at_mark(dir, &mark.tree, rel)?;
+    if choice == HunkChoice::Reject && !there && mark.may_predate(rel) {
+        return Err(WAS_IGNORED.into());
+    }
+    let patch = one_hunk_patch(&patch_since(dir, &mark.tree, rel)?, shown, choice)?;
     let file = private_temp_index("loadout-hunk")?;
     let done = std::fs::write(&file, patch)
         .map_err(|e| e.to_string())
@@ -461,13 +552,16 @@ pub fn hunk(
             };
             match choice {
                 HunkChoice::Accept => {
-                    let tree = edit_tree(&top, &mark, &apply("--cached"), HUNK_FAILED)?;
-                    save_mark(config_dir, dir, tree)
+                    let tree = edit_tree(&top, &mark.tree, &apply("--cached"), HUNK_FAILED)?;
+                    save_mark(config_dir, dir, Mark { tree, ..mark })
                 }
-                HunkChoice::Reject => match git_env(&top, &apply("--reverse"), &[])? {
-                    (0, _) => Ok(()),
-                    _ => Err(HUNK_FAILED.into()),
-                },
+                HunkChoice::Reject => {
+                    let args = [line_endings(&path), &apply("--reverse")].concat();
+                    match git_env(&top, &args, &[])? {
+                        (0, _) => Ok(()),
+                        _ => Err(HUNK_FAILED.into()),
+                    }
+                }
             }
         });
     let _ = std::fs::remove_file(&file);
@@ -527,33 +621,40 @@ fn alone(at: &str, choice: HunkChoice) -> Option<String> {
     Some(format!("@@ -{old_at},{old_n} +{new_at},{new_n} @@"))
 }
 
-/// Undo every file of the last turn: the project goes back to how the turn
-/// found it, past [`FILES_CAP`] too. The repo's index stays as it is.
-pub fn undo_all(config_dir: &Path, dir: &Path) -> Result<(), String> {
+/// Undo every file of the last turn, past [`FILES_CAP`] too, and return the
+/// paths that are still changed: a file that may be older than the turn, a
+/// repository inside this one, or one git or the disk refused. One such file
+/// never stops the others. The repo's index stays as it is.
+pub fn undo_all(config_dir: &Path, dir: &Path) -> Result<Vec<String>, String> {
     let mark = turn_mark(config_dir, dir)?;
-    let files = changed_since(dir, &mark)?;
+    let files = changed_since(dir, &mark.tree)?;
     let top = top(dir)?;
-    let (added, back): (Vec<_>, Vec<_>) = files.iter().partition(|f| f.status == "added");
+    let (added, back): (Vec<&Changed>, Vec<&Changed>) =
+        files.iter().partition(|f| f.status == "added");
     // New files go first: one may stand where a folder of the turn's start
     // was, or the other way round.
-    for f in &added {
-        let path = file_on_disk(&top, one_file(&f.path)?)?;
-        match std::fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(UNDO_ALL_FAILED.into())
-            }
-            _ => {}
+    for f in added.iter().filter(|f| !mark.may_predate(&f.path)) {
+        if let Ok(path) = one_file(&f.path).and_then(|rel| file_on_disk(&top, rel)) {
+            let _ = std::fs::remove_file(path);
         }
     }
-    for some in back.chunks(PATHS_AT_ONCE) {
-        let specs: Vec<String> = some.iter().map(|f| top_spec(&f.path)).collect();
-        let mut args = vec!["restore", "--source", &mark, "--worktree", "--"];
-        args.extend(specs.iter().map(String::as_str));
-        if git_env(dir, &args, &[])?.0 != 0 {
-            return Err(UNDO_ALL_FAILED.into());
+    let (lf, other): (Vec<&Changed>, Vec<&Changed>) = back
+        .into_iter()
+        // A name that isn't UTF-8 can't be handed back to git, which would
+        // then restore none of the files named with it.
+        .filter(|f| !f.path.contains(char::REPLACEMENT_CHARACTER))
+        .partition(|f| !line_endings(&top.join(&f.path)).is_empty());
+    for (options, group) in [(KEEP_LF, lf), (&[][..], other)] {
+        for some in group.chunks(PATHS_AT_ONCE) {
+            let specs: Vec<String> = some.iter().map(|f| top_spec(&f.path)).collect();
+            let restore = ["restore", "--source", &mark.tree, "--worktree", "--"];
+            let mut args = [options, &restore].concat();
+            args.extend(specs.iter().map(String::as_str));
+            git_env(dir, &args, &[])?;
         }
     }
-    Ok(())
+    let left = changed_since(dir, &mark.tree)?;
+    Ok(left.into_iter().map(|f| f.path).collect())
 }
 
 #[cfg(test)]

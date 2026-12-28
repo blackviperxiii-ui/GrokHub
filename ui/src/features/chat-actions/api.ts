@@ -28,9 +28,10 @@ export function chatTurnHunk(
   return call<void>("code_range_hunk", { path, hunk, choice, conversationId });
 }
 
-/** Puts every file back on disk as the turn found it. */
-export function chatTurnUndoAll(conversationId: string): Promise<void> {
-  return call<void>("code_range_undo_all", { conversationId });
+/** Puts every file back on disk as the turn found it, and names the ones left
+ * alone, such as a file git ignored when the turn started. */
+export function chatTurnUndoAll(conversationId: string): Promise<string[]> {
+  return call<string[]>("code_range_undo_all", { conversationId });
 }
 
 /** One saved step of the agent's file edits, as `/rewind step` lists it. */

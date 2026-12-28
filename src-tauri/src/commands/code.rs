@@ -138,12 +138,13 @@ pub(crate) async fn code_range_hunk(
     off_main(move || code_range::hunk(&config, &dir, &path, &hunk, choice)).await?
 }
 
-/// Chat's Changes sheet: put every file back as the last turn found it.
+/// Chat's Changes sheet: put every file back as the last turn found it, and
+/// name the ones that were left alone.
 #[tauri::command]
 pub(crate) async fn code_range_undo_all(
     state: State<'_, ShellState>,
     conversation_id: String,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let (config, dir) = chat_project(&state, &conversation_id)?;
     off_main(move || code_range::undo_all(&config, &dir)).await?
 }
