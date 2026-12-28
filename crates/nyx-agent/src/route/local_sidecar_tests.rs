@@ -3377,3 +3377,307 @@ fn only_the_current_chat_child_can_reject_a_tuning_arm() {
         true
     ));
 }
+
+#[test]
+fn health_timeout_scales_by_model_size_and_first_load_backend() {
+    let size_16g = 16u64 << 30;
+    let rocm_cold = health_timeout_for(size_16g, Some(Backend::Rocm), true);
+    let rocm_warm = health_timeout_for(size_16g, Some(Backend::Rocm), false);
+    let vulkan_cold = health_timeout_for(size_16g, Some(Backend::Vulkan), true);
+    let cuda_cold = health_timeout_for(size_16g, Some(Backend::Cuda), true);
+    let metal_cold = health_timeout_for(size_16g, Some(Backend::Metal), true);
+    let cpu_warm = health_timeout_for(size_16g, Some(Backend::Cpu), false);
+
+    assert!(
+        rocm_cold > rocm_warm,
+        "ROCm first load ({rocm_cold:?}) must exceed warm ROCm load ({rocm_warm:?})"
+    );
+    assert!(
+        rocm_cold > vulkan_cold && vulkan_cold > cuda_cold && cuda_cold > metal_cold,
+        "backend cold compile ordering: rocm={rocm_cold:?} vulkan={vulkan_cold:?} cuda={cuda_cold:?} metal={metal_cold:?}"
+    );
+    assert!(rocm_warm > cpu_warm);
+    assert_eq!(
+        health_timeout_for(200u64 << 30, Some(Backend::Rocm), true),
+        HEALTH_TIMEOUT_FIRST_LOAD_MAX
+    );
+    assert_eq!(
+        health_timeout_for(200u64 << 30, Some(Backend::Cpu), false),
+        HEALTH_TIMEOUT_MAX
+    );
+}
+
+#[test]
+fn parse_health_response_and_log_progress_distinguish_loading_from_ready() {
+    assert_eq!(parse_health_response(200, "ok"), HealthProbe::Ready);
+    assert_eq!(
+        parse_health_response(200, r#"{"status":"ok"}"#),
+        HealthProbe::Ready
+    );
+    assert_eq!(
+        parse_health_response(503, r#"{"status":"loading model","progress":0.42}"#),
+        HealthProbe::Loading {
+            progress_pct: Some(42)
+        }
+    );
+    assert_eq!(
+        parse_health_response(
+            503,
+            r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#
+        ),
+        HealthProbe::Loading { progress_pct: None }
+    );
+    assert_eq!(
+        parse_health_response(200, r#"{"status":"loading model","progress":0.73}"#),
+        HealthProbe::Loading {
+            progress_pct: Some(73)
+        }
+    );
+    assert_eq!(
+        parse_health_response(200, r#"{"status":"warming up"}"#),
+        HealthProbe::Loading { progress_pct: None }
+    );
+    assert!(matches!(
+        parse_health_response(200, r#"{"status":"error"}"#),
+        HealthProbe::Unhealthy(_)
+    ));
+    assert!(matches!(
+        parse_health_response(401, "unauthorized"),
+        HealthProbe::Unhealthy(_)
+    ));
+
+    let log = "llm_load_tensors: offloaded 20/40 layers to GPU\n....................";
+    assert_eq!(log_load_progress_pct(log), Some(45));
+    assert_eq!(
+        log_load_progress_pct("llama_model_load: progress = 0.81"),
+        Some(81)
+    );
+}
+
+#[test]
+fn wait_healthy_waits_for_not_ready_health_and_emits_load_percent() {
+    use std::io::Write;
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock health server");
+    let port = listener.local_addr().unwrap().port();
+    let token = random_token();
+    let token_srv = token.clone();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_srv = Arc::clone(&polls);
+
+    let srv = std::thread::spawn(move || {
+        listener.set_nonblocking(false).ok();
+        let responses = [
+            (
+                "503 Service Unavailable",
+                r#"{"status":"loading model","progress":0.25}"#,
+            ),
+            ("200 OK", r#"{"status":"loading model","progress":0.68}"#),
+            ("200 OK", r#"{"status":"warming up"}"#),
+            ("200 OK", r#"{"status":"ok"}"#),
+        ];
+        for (code, body) in responses {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let req = fake_server::read_http_request(&mut stream).expect("read req");
+            assert!(req.contains(&format!("Bearer {token_srv}")));
+            polls_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = format!(
+                "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let seen = Arc::new(Mutex::new(Vec::<(String, Option<u8>)>::new()));
+    let seen_cb = Arc::clone(&seen);
+    set_load_step_observer(Arc::new(move |step| {
+        seen_cb
+            .lock()
+            .unwrap()
+            .push((step.phase.clone(), step.progress_pct));
+    }));
+
+    let mut side = idle_child_sidecar(1_200, unix_secs());
+    side.port = port;
+    side.token = token;
+    side.health_timeout = Duration::from_secs(5);
+
+    side.wait_healthy()
+        .expect("becomes ready once /health reports status ok");
+    srv.join().unwrap();
+
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        4,
+        "must wait through 503, 200-loading, and warming-up before declaring ready"
+    );
+    let steps = seen.lock().unwrap().clone();
+    assert!(
+        steps.contains(&("loading".into(), Some(25))),
+        "expected 25% load step: {steps:?}"
+    );
+    assert!(
+        steps.contains(&("loading".into(), Some(68))),
+        "expected 68% load step: {steps:?}"
+    );
+    assert!(
+        steps.contains(&("warming_up".into(), Some(99))),
+        "expected warming_up step before ready: {steps:?}"
+    );
+    side.stop();
+}
+
+#[test]
+fn idle_unload_frees_model_and_next_request_reloads_cleanly() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("idle-unload-reload");
+    let bin_dir = dir.join("bin");
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    let bin = bin_dir.join(llama_server_name());
+    let model = models_dir.join("test-model.gguf");
+    std::fs::write(&bin, b"fake-bin").unwrap();
+    std::fs::write(&model, b"GGUF").unwrap();
+    clear_paths_cache();
+
+    let starts = Arc::new(AtomicUsize::new(0));
+    let starts_cb = Arc::clone(&starts);
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        starts_cb.fetch_add(1, Ordering::SeqCst);
+        let mut s = idle_child_sidecar(1_200, unix_secs());
+        s.binary = paths.binary.clone();
+        s.model = paths.model.clone();
+        Ok(s)
+    }));
+
+    // Initial request loads the model.
+    let first = acquire(&dir).expect("first load succeeds");
+    drop(first);
+    let first_pid = global_pid().expect("sidecar resident after first load");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+    // Age past the 20-minute default idle timeout and tick idle unload.
+    let stale = unix_secs().saturating_sub(super::super::local_perf::IDLE_UNLOAD_SECS + 5);
+    if let Some(side) = global_slot().lock().unwrap().as_ref() {
+        side.last_used_secs.store(stale, Ordering::SeqCst);
+    }
+    LAST_DONE_SECS.store(stale, Ordering::SeqCst);
+    LAST_NEEDED_SECS.store(0, Ordering::SeqCst);
+    tick_idle_unload();
+    assert_eq!(
+        global_pid(),
+        None,
+        "idle unload must stop the model and release memory"
+    );
+
+    // Next request reloads cleanly on demand.
+    let second = acquire(&dir).expect("clean reload after idle unload");
+    drop(second);
+    let second_pid = global_pid().expect("sidecar reloaded on next request");
+    assert_ne!(second_pid, first_pid);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+
+    stop_global();
+    clear_paths_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chat_acquire_waits_during_engine_install_and_proceeds_when_ready() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("engine-install-wait");
+    let bin_dir = dir.join("bin");
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    let bin = bin_dir.join(llama_server_name());
+    let model = models_dir.join("test-model.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+    clear_paths_cache();
+
+    let guard = begin_engine_install();
+    assert!(engine_installing());
+    assert_eq!(runtime(&dir), Runtime::Loading);
+    assert!(
+        assets_present(&dir),
+        "model on disk + installing engine counts as assets_present so chats queue"
+    );
+
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        let mut s = idle_child_sidecar(1_200, unix_secs());
+        s.binary = paths.binary.clone();
+        s.model = paths.model.clone();
+        Ok(s)
+    }));
+
+    let dir_t = dir.clone();
+    let waiter = std::thread::spawn(move || acquire(&dir_t).map(drop));
+
+    let spin_until = Instant::now() + Duration::from_secs(2);
+    while engine_waiters() < 1 && Instant::now() < spin_until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        engine_waiters(),
+        1,
+        "chat must wait behind engine install lock"
+    );
+    assert!(!waiter.is_finished());
+
+    // Finish installing the engine binary and release the lock.
+    std::fs::write(&bin, b"fake-bin").unwrap();
+    guard.finish_ready();
+
+    waiter
+        .join()
+        .unwrap()
+        .expect("chat proceeds cleanly once engine is Ready");
+    assert!(global_pid().is_some());
+
+    stop_global();
+    clear_paths_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preflight_vram_check_refuses_start_when_another_app_exhausts_vram_and_ram() {
+    struct ResetFreeProbe;
+    impl Drop for ResetFreeProbe {
+        fn drop(&mut self) {
+            autoconfig::reset_free_probe();
+        }
+    }
+
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("preflight-vram-refuse");
+    let bin = dir.join(llama_server_name());
+    let model = dir.join("big-model.gguf");
+    std::fs::write(&bin, b"fake-bin").unwrap();
+    // Valid minimal GGUF so safety validation passes and start_planned reaches
+    // the preflight free VRAM/RAM gate (estimate_launch_mem adds 512 MB runtime
+    // overhead + 256 MB host RAM, exceeding the 400 MB VRAM / 500 MB RAM free).
+    std::fs::write(&model, tiny_gguf_bytes()).unwrap();
+
+    let _reset = ResetFreeProbe;
+    autoconfig::set_free_probe(Arc::new(|| autoconfig::FreeNow {
+        vram_free_mb: Some(400),
+        ram_free_mb: Some(500),
+    }));
+
+    let err = start_planned(&SidecarPaths { binary: bin, model }, None)
+        .expect_err("must refuse before spawning when another app leaves too little VRAM and RAM");
+    assert!(
+        err.contains("Not enough free"),
+        "expected actionable preflight refusal message: {err}"
+    );
+
+    drop(_reset);
+    let _ = std::fs::remove_dir_all(&dir);
+}

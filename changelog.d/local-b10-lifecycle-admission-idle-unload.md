@@ -1,0 +1,1 @@
+- Local AI: add hardware-agnostic VRAM/RAM preflight and secondary-model admission checks, default idle unload to 20 minutes with clean reload, scale health timeouts by model size and first-load backend with live load progress percentages, and queue local chats cleanly during engine installs or upgrades.

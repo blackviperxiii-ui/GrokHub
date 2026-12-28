@@ -3595,9 +3595,16 @@ export type LocalDrafterEvent = {
 };
 
 export type LocalModelLoadEvent = {
-  phase: "unloading" | "loading" | "compiling_kernels" | "idle";
+  phase:
+    | "unloading"
+    | "loading"
+    | "compiling_kernels"
+    | "warming_up"
+    | "installing_engine"
+    | "idle";
   model: string;
   label: string;
+  progressPct?: number | null;
 };
 
 /** Reads the hardware profile (uses disk cache when fresh). */

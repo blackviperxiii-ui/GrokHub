@@ -79,7 +79,7 @@ impl Default for Manual {
             threads_batch: None,
             n_cpu_moe: None,
             kv: "auto".into(),
-            idle_minutes: 10,
+            idle_minutes: 20,
             never_unload: false,
             allow_apps: Vec::new(),
             deny_apps: Vec::new(),
