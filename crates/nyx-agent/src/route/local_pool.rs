@@ -173,6 +173,7 @@ pub(crate) fn plan_here(router: &mut RouterPreset, launch: &LaunchArgs, help: &s
     // The profiler times the chat model alone.
     if cfg!(test)
         || super::local_profiler::measuring()
+        || super::hardware_profiler::benching()
         || (super::gaming::is_active() || super::contention::holds_back())
     {
         return false;
@@ -181,7 +182,11 @@ pub(crate) fn plan_here(router: &mut RouterPreset, launch: &LaunchArgs, help: &s
         return false;
     };
     let memory = Memory::of_local(&profile);
-    if !memory.tier().pools() || !willing(launch, router, help) {
+    if !crate::local_harness::known_tier()
+        .unwrap_or_else(|| memory.tier())
+        .pools()
+        || !willing(launch, router, help)
+    {
         return false;
     }
     let strong = router

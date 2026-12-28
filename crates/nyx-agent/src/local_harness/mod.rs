@@ -12,6 +12,8 @@ pub(crate) mod window;
 
 use std::sync::Mutex;
 
+use nyx_core::hardware_tier::HardwareTier;
+
 use crate::client::{ContentPart, InputItem};
 use crate::lru_map::LruMap;
 
@@ -125,6 +127,14 @@ pub(crate) fn known_tier() -> Option<Tier> {
     #[cfg(test)]
     if let Some(t) = FORCED.with(std::cell::Cell::get) {
         return Some(t);
+    }
+    if let Some(t) = crate::route::hardware_profiler::tier() {
+        return Some(match t {
+            HardwareTier::Tier0 => Tier::T0,
+            HardwareTier::Tier1 => Tier::T1,
+            HardwareTier::Tier2 => Tier::T2,
+            HardwareTier::Tier3 => Tier::T3,
+        });
     }
     if let Some(p) = crate::route::local_autoconfig::launch_profile() {
         return Some(Memory::of_local(&p).tier());

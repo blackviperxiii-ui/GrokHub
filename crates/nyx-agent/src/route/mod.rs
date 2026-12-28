@@ -32,6 +32,7 @@ pub mod goal;
 pub mod grok_skip;
 pub mod guard;
 pub mod handoff;
+pub mod hardware_profiler;
 pub mod heal;
 pub mod host;
 pub mod hybrid;
@@ -798,6 +799,9 @@ pub struct RouteInput<'a> {
     /// Legacy Long reasoning preference. Saved values still deserialize, but
     /// [`Router::choose`] ignores this field so a hidden pref cannot steer.
     pub reasoning_where: Option<prefs::ReasoningWhere>,
+    /// The hardware tier's local-to-frontier bar (0–100): a user turn whose
+    /// difficulty reaches it skips the warm local default.
+    pub escalation_bar: Option<u8>,
 }
 
 /// The lowest rung an xAI reasoning model takes without a listing that says otherwise.
@@ -2362,6 +2366,20 @@ impl Router {
                 }
             }
         };
+        // A turn at the hardware tier's bar skips the device-first defaults,
+        // only while a signed-in cloud model can take it.
+        let over_tier = !is_background
+            && !local_only_mode
+            && !cloud_ids.is_empty()
+            && input
+                .escalation_bar
+                .is_some_and(|bar| nyx_core::hardware_tier::escalates(bar, input.d))
+            && (fit.grok_build
+                || reg.entitlement.credential != Credential::None
+                || cloud_ids.iter().any(|id| {
+                    policy::is_new_provider(reg, id) || crate::chatgpt_plan::is_model(id)
+                }))
+            && cloud_can_answer(reg, profiles, fit.grok_build, &input.spend, now_ms);
         // Failover PR 5, the warm-local rule (corrected 2026-11-07): a model
         // already loaded on the device takes a less challenging turn by
         // default — no cloud spend, no cold start — unless the turn is
@@ -2375,6 +2393,7 @@ impl Router {
         // fallback paths below own the pick (and its cabin note).
         let warm_local = if (!input.chat_online_first || input.light_chat)
             && !online_ask
+            && !over_tier
             && input.local_warm
             && input.episode_model.is_none()
             && calm
@@ -2403,6 +2422,7 @@ impl Router {
         };
         let coding_local = if !input.chat_online_first
             && coding_first
+            && !over_tier
             && ids.iter().any(|id| !local::is_local_model(reg, id))
         {
             if has_named_local_models {

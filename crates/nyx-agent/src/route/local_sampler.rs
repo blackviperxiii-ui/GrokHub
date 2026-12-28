@@ -197,6 +197,7 @@ impl Sampler {
         if slow {
             local_sidecar::tick_prewarm(config_dir);
             local_spec::tick_auto_test(config_dir, &quiet(s, want.is_none()));
+            super::hardware_profiler::tick(config_dir, &quiet(s, want.is_none()));
         }
     }
 }

@@ -480,6 +480,9 @@ pub struct Now<'a> {
     /// ([`super::switch_cost::local_load_rate`]). `None` before any load:
     /// a swap then only has to beat [`BEST_MARGIN`].
     pub load_ms_per_gb: Option<u64>,
+    /// The hardware tier's model ([`super::hardware_profiler`]): automatic
+    /// step-ups go no bigger than it.
+    pub tier_model: Option<&'static LocalModel>,
 }
 
 /// Why a refused model isn't tried again yet.
@@ -924,6 +927,7 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
                 .on_disk
                 .iter()
                 .filter(|(m, p)| m.run_mb > home.run_mb && coding_ok(m) && !n.refused.contains(p))
+                .filter(|(m, _)| within_tier(n, m))
                 .filter(|(m, _)| fits(m, &room, resident, local_scale::HEADROOM_MB))
                 .filter(|(m, _)| speed(m, &room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S)
                 .max_by_key(|(m, _)| m.run_mb);
@@ -1057,6 +1061,19 @@ fn chat_target(
     };
     let why = (m.id != home.id).then_some(StandIn::Asked(tier, source));
     Some((p.clone(), why))
+}
+
+/// Chat and reasoning models past the tier's model stay out of automatic
+/// step-ups; specialist models have their own sizes.
+fn within_tier(n: &Now<'_>, m: &LocalModel) -> bool {
+    let Some(tier) = n.tier_model else {
+        return true;
+    };
+    m.run_mb <= tier.run_mb
+        || !matches!(
+            local_setup::use_case(m.id),
+            local_setup::UseCase::GeneralChat | local_setup::UseCase::Reasoning
+        )
 }
 
 /// MB `m` needs with its vision projector beside it, from the catalog.
@@ -1226,6 +1243,7 @@ fn may_run(
     match room {
         Some(room) if m.run_mb > home.run_mb => {
             !n.scale.saving
+                && within_tier(n, m)
                 && local_scale::performance_ready(room)
                 && fits(m, room, resident, local_scale::HEADROOM_MB)
                 && speed(m, room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S
