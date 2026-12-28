@@ -48,7 +48,7 @@ export function capabilities() {
 
 const slicerEngine = (id, name, source, offeredVersion, over = {}) => ({
   id, name, licence: "AGPL-3.0", sourceUrl: `https://github.com/${source}`, default: false, offeredVersion,
-  canInstall: true, origin: null, path: null, version: null, size: null, health: null, update: false,
+  canInstall: true, origin: null, path: null, version: null, size: null, health: null, refusal: null, update: false,
   customPath: null, customMissing: false, job: null, ...over,
 });
 const healthy = (version) => ({ ok: true, version, detail: null });
@@ -1419,7 +1419,7 @@ export function initScript(theme = "ops-dark") {
         case "slicer_engine_browse": {
           const all = fix.slicerEngines;
           const one = all.find((e) => e.id === args?.id);
-          const gone = { origin: null, path: null, version: null, size: null, health: null, update: false };
+          const gone = { origin: null, path: null, version: null, size: null, health: null, refusal: null, update: false };
           if (cmd === "slicer_engine_set_default") for (const e of all) e.default = e === one;
           if (cmd === "slicer_engine_remove") Object.assign(one, gone);
           if (cmd === "slicer_engine_cancel") one.job = null;
@@ -1436,7 +1436,7 @@ export function initScript(theme = "ops-dark") {
               if (e.job.done > e.job.total) {
                 const version = e.offeredVersion ?? "2.9.8";
                 const path = ["/home/user/.config/nyx-agent/bin/slicers", e.id, version, e.name].join("/");
-                Object.assign(e, { job: null, origin: "managed", path, version, size: e.job.total, update: false });
+                Object.assign(e, { job: null, origin: "managed", path, version, size: e.job.total, refusal: null, update: false });
                 e.health = { ok: true, version, detail: null };
               }
             }

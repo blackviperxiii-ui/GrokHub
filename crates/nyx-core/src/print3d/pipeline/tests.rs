@@ -1023,7 +1023,11 @@ mod fakes {
 
     fn script(bench: &Bench, body: &str) -> PathBuf {
         let path = bench.scratch.0.join("engine");
-        fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        fs::write(
+            &path,
+            format!("#!/bin/sh\n# Creality_Print V7.3.3.6465\n{body}"),
+        )
+        .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
@@ -1064,6 +1068,38 @@ mod fakes {
             output,
             seen,
         }
+    }
+
+    #[test]
+    fn an_older_creality_print_is_refused_without_starting_it() {
+        let bench = Bench::new(&[HYPER], &[[20.0; 3]]);
+        let program = script(&bench, "");
+        let started = bench.scratch.0.join("started");
+        let body = format!(
+            "#!/bin/sh\n# Creality_Print V7.2.1.5476\ntouch '{}'\n",
+            started.display()
+        );
+        fs::write(&program, body).unwrap();
+        let id = EngineId::CrealityPrint;
+        let job = bench.scratch.0.join("job");
+        let output = bench.scratch.0.join("done.gcode.3mf");
+        let refused = slice_on(
+            &NO_SCREEN,
+            id,
+            &program,
+            &bench.job(),
+            &job,
+            &output,
+            &|| false,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.from_engine(engine(id).name),
+            "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 7.3.3 or choose OrcaSlicer under Slicer engines in Settings."
+        );
+        assert!(!started.exists());
+        assert!(!job.exists());
     }
 
     #[test]

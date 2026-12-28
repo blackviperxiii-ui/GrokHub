@@ -147,6 +147,8 @@ impl Default for SliceRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SliceError {
     InvalidRequest(String),
+    /// The program wasn't started, and why.
+    Refused(String),
     Cancelled,
     TimedOut,
     SpawnFailed(String),
@@ -160,6 +162,7 @@ impl SliceError {
     pub fn from_engine(&self, name: &str) -> String {
         match self {
             Self::InvalidRequest(msg) => format!("invalid slice request: {msg}"),
+            Self::Refused(why) => why.clone(),
             Self::Cancelled => "slicing cancelled".into(),
             Self::TimedOut => "slicing timed out".into(),
             Self::SpawnFailed(msg) => format!("failed to launch {name}: {msg}"),
@@ -326,7 +329,8 @@ pub fn export_stls(
     fs::create_dir_all(output_dir)
         .map_err(|e| SliceError::InvalidRequest(format!("create outputdir: {e}")))?;
     let args = export_stls_args(input, output_dir)?;
-    let mut cmd = launch::command_for(EngineId::OrcaSlicer, binary, None, &args);
+    let mut cmd = launch::command_for(EngineId::OrcaSlicer, binary, None, &args)
+        .map_err(SliceError::Refused)?;
     let captured = match capture_cancellable(&mut cmd, timeout, STDOUT_CAP, cancelled) {
         CaptureOutcome::Completed(c) => c,
         CaptureOutcome::Cancelled => return Err(SliceError::Cancelled),
@@ -488,7 +492,8 @@ fn run_cli(
         _ => req.output_3mf.clone(),
     };
 
-    let mut cmd = launch::command_for(EngineId::OrcaSlicer, binary, None, &args);
+    let mut cmd = launch::command_for(EngineId::OrcaSlicer, binary, None, &args)
+        .map_err(SliceError::Refused)?;
 
     let captured = match capture_cancellable(&mut cmd, req.timeout, STDOUT_CAP, cancelled) {
         CaptureOutcome::Completed(c) => c,

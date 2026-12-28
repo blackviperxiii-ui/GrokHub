@@ -160,10 +160,10 @@ function EngineCard({
   act: Act;
 }) {
   const heading = useId();
-  const { id, name, origin, health, job } = engine;
+  const { id, name, origin, health, refusal, job } = engine;
   const running = job?.state === "running" ? job : null;
   const failed = error ?? (job?.state === "failed" ? job.message : null);
-  const broken = origin !== null && health?.ok === false;
+  const broken = origin !== null && (refusal !== null || health?.ok === false);
   const version = engine.offeredVersion ? ` ${engine.offeredVersion}` : "";
   const canInstall = engine.canInstall && (!origin || (broken && origin !== "managed"));
 
@@ -173,7 +173,7 @@ function EngineCard({
         <h3 id={heading}>{name}</h3>
         {engine.default && <span className="badge slicer-engine-default">Default</span>}
         <span className={`badge${broken ? " warn" : ""}`}>
-          {!origin ? "Not installed" : broken ? "Didn't start" : "Installed"}
+          {!origin ? "Not installed" : refusal ? "Can't use" : broken ? "Didn't start" : "Installed"}
         </span>
       </div>
 
@@ -194,7 +194,8 @@ function EngineCard({
         )}
       </dl>
 
-      {broken && health.detail && <p className="note">It said: {health.detail}</p>}
+      {refusal && <p className="note">{refusal}</p>}
+      {!refusal && broken && health?.detail && <p className="note">It said: {health.detail}</p>}
       {!origin && !engine.canInstall && (
         <p className="note">Its makers have no download for this computer. You can still choose a copy you have.</p>
       )}

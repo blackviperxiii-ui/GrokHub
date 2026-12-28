@@ -7,6 +7,7 @@
 //! A Windows setup program and Flatpak choose their own folder. Those count as
 //! the app's own only when they weren't on the computer before.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,12 +20,14 @@ use crate::proc_util::{capture_cancellable, capture_within, command, CaptureOutc
 use crate::runtime_download::{self as rd, ArchiveFormat, Fetch, Outcome};
 
 use super::super::plate::Scratch;
+use super::build;
 use super::detect::{find_program, in_program_folders, Host, FLATPAK_USER_BIN};
 use super::jobs::{End, Step};
 use super::launch;
 use super::release::{self, Target};
 use super::{
-    change_files, engine, engines_dir, orca_mark, remember_check, Engine, EngineId, Os, ORCA_SLICER,
+    change_files, engine, engines_dir, headless_switch, orca_mark, remember_check, Engine,
+    EngineId, Os, ORCA_SLICER,
 };
 
 const CURRENT: &str = "current.json";
@@ -656,22 +659,75 @@ fn discard(engine: &Engine, dir: &Path) -> Result<(), String> {
 
 /// Start the program with its help option and read the version it reports.
 pub fn check(id: EngineId, program: &Path) -> Health {
+    check_on(Os::current().unwrap_or(Os::Linux), id, program)
+}
+
+pub(super) fn check_on(os: Os, id: EngineId, program: &Path) -> Health {
     let engine = engine(id);
-    let mut cmd = launch::command_for(id, program, None, engine.help);
+    let creality = headless_switch(id, program).is_some();
     // Some leave a log in the folder they start in.
     let folder = Scratch::new().ok();
+    let quiet = match (os, id) {
+        (Os::Windows, _) if creality => Quiet::Creality,
+        (Os::Windows, EngineId::OrcaSlicer) => Quiet::Orca,
+        _ => Quiet::No,
+    };
+    let mut args: Vec<OsString> = match quiet {
+        Quiet::No => engine.help.iter().map(OsString::from).collect(),
+        Quiet::Orca => vec!["--info".into()],
+        Quiet::Creality => vec![],
+    };
+    if let (true, Some(folder)) = (quiet != Quiet::No, &folder) {
+        args.extend(["--datadir".into(), folder.0.clone().into()]);
+    }
+    let failed = |why: String| Health {
+        ok: false,
+        version: None,
+        detail: Some(why),
+    };
+    let mut cmd = match launch::command_for(id, program, None, &args) {
+        Ok(cmd) => cmd,
+        Err(why) => return failed(why),
+    };
     if let (None, Some(folder)) = (cmd.get_current_dir(), &folder) {
         cmd.current_dir(&folder.0);
     }
-    match capture_within(&mut cmd, CHECK_TIMEOUT, OUTPUT_CAP) {
-        Some(out) => read_check(engine, &out),
-        None => Health {
-            ok: false,
-            version: None,
-            detail: Some("it couldn't be run, or didn't answer in time".into()),
+    let Some(out) = capture_within(&mut cmd, CHECK_TIMEOUT, OUTPUT_CAP) else {
+        return failed("it couldn't be run, or didn't answer in time".into());
+    };
+    let mut health = match quiet {
+        Quiet::No => read_check(engine, &out),
+        Quiet::Creality if out.stderr.contains(CREALITY_ANSWER) => Health {
+            ok: true,
+            version: build::creality_version(program),
+            detail: None,
         },
+        Quiet::Orca if out.success => Health {
+            ok: true,
+            version: build::orca_version(program),
+            detail: None,
+        },
+        Quiet::Orca | Quiet::Creality => failed(reason(&out)),
+    };
+    if creality && health.ok && health.version.is_none() {
+        health.version = build::creality_version(program);
     }
+    health
 }
+
+/// The start check that doesn't ask for help. On Windows OrcaSlicer and
+/// Creality Print open a console window of their own to print their help, and
+/// send it there instead of to the pipe.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quiet {
+    No,
+    /// `--info` is an action of every release, so no window opens.
+    Orca,
+    /// `--cli` alone is refused in words.
+    Creality,
+}
+
+const CREALITY_ANSWER: &str = "No CLI command was specified";
 
 pub(super) fn read_check(engine: &Engine, out: &Captured) -> Health {
     let text = format!("{}\n{}", out.stdout, out.stderr);

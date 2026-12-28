@@ -79,6 +79,25 @@ fn begin(lab: &Lab, request: Value) -> Result<SliceView, String> {
 }
 
 #[test]
+fn the_picker_says_why_an_older_creality_print_cant_slice() {
+    let lab = Lab::new("old-creality");
+    let program = lab.0.join("CrealityPrint");
+    fs::write(&program, b"\0Creality_Print V7.2.1.5476\0").unwrap();
+    let host = Host::current().unwrap();
+    let path = program.to_str().unwrap();
+    engines::set_custom_path(&lab.0, &host, EngineId::CrealityPrint, path).unwrap();
+    engines::set_default(&lab.0, EngineId::CrealityPrint).unwrap();
+    let found = catalog(&lab.0).unwrap();
+    assert!(found.slicer_installed);
+    assert_eq!(
+        found.slicer_problem.as_deref(),
+        Some("Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 7.3.3 or choose OrcaSlicer under Slicer engines in Settings.")
+    );
+    fs::write(&program, b"\0Creality_Print V7.3.0.6149\0\0").unwrap();
+    assert_eq!(catalog(&lab.0).unwrap().slicer_problem, None);
+}
+
+#[test]
 fn the_picker_lists_every_bundled_printer_and_starts_on_the_k2_plus() {
     let lab = Lab::new("catalog");
     let found = catalog(&lab.0).unwrap();
