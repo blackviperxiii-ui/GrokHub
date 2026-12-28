@@ -10526,6 +10526,11 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             ALL,
         ),
         ("know_me_tags", "{}", ALL),
+        ("remember", r#"{"content":"Prefers tea"}"#, ALL),
+        ("forget", r#"{"memory":"Prefers tea"}"#, ALL),
+        ("recall_memory", "{}", ALL),
+        ("pulse_read", "{}", ALL),
+        ("follow_up", r#"{"action":"list"}"#, ALL),
         ("work_get", r#"{"id":"w1"}"#, ALL),
         ("work_list", "{}", ALL),
         (
@@ -10628,7 +10633,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 125);
+    assert_eq!(native.len(), 130);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }

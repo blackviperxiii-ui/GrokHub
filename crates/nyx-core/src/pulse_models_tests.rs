@@ -693,3 +693,157 @@ fn threemf_resolves_unpainted_filaments_for_each_object() {
     assert_eq!(overridden.filaments, vec![2]);
     assert!(!overridden.multicolor);
 }
+
+#[test]
+fn visual_tags_persist_by_content_hash_for_stl_obj_and_glb() {
+    use crate::pulse_models::visual::*;
+    use std::collections::HashSet;
+
+    let t = Temp::new();
+    let db_path = t.0.join(DB_FILE);
+    let downloads = t.0.join("Downloads");
+    let glb = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        "Z2xURgIAAAC4AgAA9AEAAEpTT057ImFzc2V0Ijp7InZlcnNpb24iOiIyLjAifSwic2NlbmUiOjAsInNjZW5lcyI6W3sibm9kZXMiOlswXX1dLCJub2RlcyI6W3sibWVzaCI6MH1dLCJtZXNoZXMiOlt7InByaW1pdGl2ZXMiOlt7ImF0dHJpYnV0ZXMiOnsiUE9TSVRJT04iOjB9LCJpbmRpY2VzIjoxfV19XSwiYnVmZmVycyI6W3siYnl0ZUxlbmd0aCI6MTY4fV0sImJ1ZmZlclZpZXdzIjpbeyJidWZmZXIiOjAsImJ5dGVPZmZzZXQiOjAsImJ5dGVMZW5ndGgiOjk2LCJ0YXJnZXQiOjM0OTYyfSx7ImJ1ZmZlciI6MCwiYnl0ZU9mZnNldCI6OTYsImJ5dGVMZW5ndGgiOjcyLCJ0YXJnZXQiOjM0OTYzfV0sImFjY2Vzc29ycyI6W3siYnVmZmVyVmlldyI6MCwiY29tcG9uZW50VHlwZSI6NTEyNiwiY291bnQiOjgsInR5cGUiOiJWRUMzIiwibWluIjpbMCwwLDBdLCJtYXgiOlswLjAyLDAuMDMsMC4wMV19LHsiYnVmZmVyVmlldyI6MSwiY29tcG9uZW50VHlwZSI6NTEyMywiY291bnQiOjM2LCJ0eXBlIjoiU0NBTEFSIn1dfSAgIKgAAABCSU4AAAAAAAAAAAAAAAAAAAAAAAAAAAAK1yM8AAAAAI/C9TwAAAAAAAAAAI/C9TwK1yM8CtejPAAAAAAAAAAACtejPAAAAAAK1yM8CtejPI/C9TwAAAAACtejPI/C9TwK1yM8AAABAAMAAAADAAIABAAGAAcABAAHAAUAAAAEAAUAAAAFAAEAAgADAAcAAgAHAAYAAAACAAYAAAAGAAQAAQAFAAcAAQAHAAMA",
+    ).unwrap();
+    let a = t.write(&["Downloads", "part1.stl"], &cube(10.0));
+    t.write(
+        &["Downloads", "part2.obj"],
+        b"v 0 0 0\nv 20 0 0\nv 20 10 0\nv 0 10 5\nf 1 2 3\nf 1 3 4\n",
+    );
+    t.write(&["Downloads", "part3.glb"], &glb);
+    let sheet = decode_png("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGM4saABiBggFAA2jgehQDT1/wAAAABJRU5ErkJggg==").unwrap();
+    let mut index = ModelIndex::open(&db_path).unwrap();
+    index.scan(Some(&downloads), &[]).unwrap();
+    let models = index.models().unwrap();
+    assert_eq!(
+        models.iter().map(|m| m.format.as_str()).collect::<Vec<_>>(),
+        vec!["stl", "obj", "glb"]
+    );
+
+    let skip = HashSet::new();
+    for format in ["stl", "obj", "glb"] {
+        let job = index.next_visual(&skip, false).unwrap().unwrap();
+        assert_eq!(job.kind, PendingKind::Render);
+        assert_eq!(job.model.format, format);
+        let geometry = RenderGeometry {
+            size: [0.02, 0.01, 0.03],
+            triangles: 12,
+            meshes: 1,
+        };
+        index
+            .save_render(&job.model, &sheet, &sheet, Some(&geometry))
+            .unwrap();
+    }
+    assert!(index.next_visual(&skip, false).unwrap().is_none());
+
+    let first = &models[0];
+    assert_eq!(index.tag_visual(first, &mut |_, _| Ok(None)).unwrap(), None);
+    assert!(index
+        .tag_visual(first, &mut |_, _| VisualTags::parse("not json").map(Some))
+        .is_err());
+    assert_eq!(index.visual(&first.hash).unwrap().tags, None);
+    assert_eq!(
+        index.visual(&first.hash).unwrap().contact_sheet,
+        Some(sheet.clone())
+    );
+
+    let reply = r#"```json
+{"subject":"mounting bracket","style":"minimalist","purpose":"functional","print_technology":"fdm","tags":["bracket","Bracket","mount"]}
+```"#;
+    let mut calls = 0;
+    for _ in 0..3 {
+        let job = index.next_visual(&skip, true).unwrap().unwrap();
+        assert_eq!(job.kind, PendingKind::Tag);
+        let tags = index
+            .tag_visual(&job.model, &mut |image, prompt| {
+                calls += 1;
+                assert_eq!(image, sheet.as_slice());
+                assert!(prompt.contains("\"folder\":\"Downloads\""));
+                assert!(prompt.contains("\"triangles\""));
+                assert!(!prompt.contains(t.0.to_str().unwrap()));
+                VisualTags::parse(reply).map(Some)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(tags.subject, "mounting bracket");
+        assert_eq!(tags.purpose, Purpose::Functional);
+        assert_eq!(tags.print_technology, PrintTechnology::Fdm);
+        assert_eq!(tags.tags, vec!["bracket", "mount"]);
+    }
+    assert_eq!(calls, 3);
+    drop(index);
+
+    // Renaming and restoring identical content reuses the permanent cache.
+    fs::rename(&a, downloads.join("renamed.stl")).unwrap();
+    let mut index = ModelIndex::open(&db_path).unwrap();
+    index.scan(Some(&downloads), &[]).unwrap();
+    assert!(index.next_visual(&skip, true).unwrap().is_none());
+    fs::remove_file(downloads.join("renamed.stl")).unwrap();
+    index.scan(Some(&downloads), &[]).unwrap();
+    fs::write(&a, cube(10.0)).unwrap();
+    index.scan(Some(&downloads), &[]).unwrap();
+    let restored = index.indexed_path(&a).unwrap().unwrap();
+    let cached = index
+        .tag_visual(&restored, &mut |_, _| {
+            panic!("unchanged model was tagged again")
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.subject, "mounting bracket");
+
+    // Changed content gets a new hash and needs a new render and new tags.
+    fs::write(&a, cube(12.0)).unwrap();
+    assert!(index.model_bytes(&restored).is_err());
+    index.scan(Some(&downloads), &[]).unwrap();
+    let changed = index.next_visual(&skip, true).unwrap().unwrap();
+    assert_eq!(changed.kind, PendingKind::Render);
+    assert_ne!(changed.model.hash, restored.hash);
+    assert_eq!(index.visual(&changed.model.hash).unwrap().tags, None);
+    assert_eq!(index.visual_tags().unwrap().len(), 3);
+}
+
+#[test]
+fn rich_3mf_metadata_skips_visual_tagging_and_invalid_replies_are_rejected() {
+    use crate::pulse_models::visual::*;
+    let t = Temp::new();
+    let rich = model(
+        r#"<metadata name="Title">Desk organizer</metadata>"#,
+        ["", ""],
+    );
+    let plain = model("", ["", ""]);
+    t.write(
+        &["Downloads", "rich.3mf"],
+        &archive(&[("3D/3dmodel.model", rich.as_bytes())]),
+    );
+    t.write(
+        &["Downloads", "plain.3mf"],
+        &archive(&[("3D/3dmodel.model", plain.as_bytes())]),
+    );
+    let mut index = ModelIndex::open(&t.0.join(DB_FILE)).unwrap();
+    index.scan(Some(&t.0.join("Downloads")), &[]).unwrap();
+    for m in index.models().unwrap() {
+        let expected = m.path.file_name().unwrap() == "plain.3mf";
+        assert_eq!(needs_tags(&m), expected);
+        if !expected {
+            assert_eq!(
+                index
+                    .tag_visual(&m, &mut |_, _| panic!(
+                        "rich metadata needs no vision model"
+                    ))
+                    .unwrap(),
+                None
+            );
+        }
+    }
+    for bad in [
+        "",
+        "{}",
+        r#"{"subject":"","style":"modern","purpose":"functional","print_technology":"fdm","tags":[]}"#,
+        r#"{"subject":"cup","style":"modern","purpose":"unknown","print_technology":"fdm","tags":[]}"#,
+    ] {
+        assert!(VisualTags::parse(bad).is_err(), "{bad}");
+    }
+    assert!(decode_png("data:image/png;base64,AAAA").is_err());
+    assert!(decode_png("data:image/svg+xml;base64,AAAA").is_err());
+}

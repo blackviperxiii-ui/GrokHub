@@ -635,6 +635,7 @@ fn normalize_hit(text: &str) -> String {
 /// Sealed library lines, then AMR lines, then index chunks. `already` holds
 /// lines an earlier turn injected, so the index pack fills with new chunks.
 fn collect_snippets(workspace: &Path, user_text: &str, already: &[String]) -> Vec<String> {
+    let temporal = crate::temporal_memory::injection(user_text);
     let amr = if amr_enabled() {
         amr_injection_lines(user_text)
     } else {
@@ -644,20 +645,29 @@ fn collect_snippets(workspace: &Path, user_text: &str, already: &[String]) -> Ve
     let legacy = legacy_injection_bodies(workspace, user_text, already);
     let mut seen = std::collections::HashSet::new();
     let source: Vec<String> = if amr.is_empty() && scope.is_empty() {
-        match legacy {
-            Some(hits) => hits,
-            None => return Vec::new(),
-        }
-    } else {
-        scope
+        temporal
             .into_iter()
+            .chain(legacy.unwrap_or_default())
+            .collect()
+    } else {
+        temporal
+            .into_iter()
+            .chain(scope)
             .chain(amr)
             .chain(legacy.unwrap_or_default())
             .collect()
     };
+    let dir = crate::perm::config_dir();
+    let temporal_store = nyx_core::temporal_memory::Store::at(&dir);
     source
         .into_iter()
         .filter(|body| seen.insert(normalize_hit(body)))
+        .filter(|body| {
+            !temporal_store.exists()
+                || !temporal_store
+                    .is_forgotten(body.trim().trim_start_matches("- "), &[])
+                    .unwrap_or(false)
+        })
         .map(|body| nyx_core::redact_recall(&body).0)
         .collect()
 }

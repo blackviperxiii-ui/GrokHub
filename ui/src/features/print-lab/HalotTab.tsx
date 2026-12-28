@@ -1,15 +1,21 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { errorText } from "../../errorText";
+import { setPrintLabResin } from "./contextView";
 import {
   approveHalot,
+  convertResinFile,
   discardHalot,
+  extractResinLayers,
   HALOT_ACCEPT,
   halotPrinters,
   halotStatus,
+  inspectResinFile,
   nativeHalotPicker,
   onHalotProgress,
   pickHalotFile,
   prepareHalot,
+  RESIN_FORMATS,
+  resinLayerImage,
   selectHalotFile,
   setHalotCredential,
   type HalotAction,
@@ -19,6 +25,10 @@ import {
   type HalotPrinterList,
   type HalotProgress,
   type HalotStatus,
+  type ResinFormat,
+  type ResinInspectionView,
+  type ResinLayerImage,
+  type ResinLayersView,
 } from "./halotApi";
 import "./HalotTab.css";
 
@@ -81,6 +91,31 @@ function hidden(): boolean {
   return document.hidden || document.visibilityState === "hidden";
 }
 
+function fileExt(name: string): ResinFormat | null {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".cxdlpv4")) return "cxdlpv4";
+  if (lower.endsWith(".cxdlp")) return "cxdlp";
+  if (lower.endsWith(".ctb")) return "ctb";
+  return null;
+}
+
+function defaultConvertTarget(name: string): ResinFormat {
+  const current = fileExt(name);
+  if (current === "ctb") return "cxdlpv4";
+  if (current === "cxdlpv4") return "ctb";
+  return "cxdlpv4";
+}
+
+function formatDuration(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
 function HalotWorkspace({
   printer,
   onLocked,
@@ -98,11 +133,35 @@ function HalotWorkspace({
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState<HalotProgress | null>(null);
   const [secret, setSecret] = useState("");
+  const [inspection, setInspection] = useState<ResinInspectionView | null>(null);
+  const [layers, setLayers] = useState<ResinLayersView | null>(null);
+  const [layerIndex, setLayerIndex] = useState(0);
+  const [layerImage, setLayerImage] = useState<ResinLayerImage | null>(null);
+  const [layerLoading, setLayerLoading] = useState(false);
+  const [layerError, setLayerError] = useState<string | null>(null);
+  const [convertTarget, setConvertTarget] = useState<ResinFormat>("cxdlpv4");
+  const [convertNotice, setConvertNotice] = useState<string | null>(null);
   const busy = useRef(false);
   const mounted = useRef(true);
   const cardId = useRef<string | null>(null);
   const sequence = useRef(0);
+  const layerSeq = useRef(0);
   const input = useRef<HTMLInputElement>(null);
+
+  const resetResinState = useCallback(() => {
+    layerSeq.current += 1;
+    setInspection(null);
+    setLayers(null);
+    setLayerIndex(0);
+    setLayerImage(null);
+    setLayerLoading(false);
+    setLayerError(null);
+  }, []);
+
+  useEffect(() => {
+    setPrintLabResin(file?.id ?? null);
+    return () => setPrintLabResin(null);
+  }, [file]);
 
   const refresh = useCallback(async () => {
     const current = ++sequence.current;
@@ -190,11 +249,85 @@ function HalotWorkspace({
     }
   }
 
+  function applySelectedFile(picked: HalotFile, notice: string | null = null) {
+    setFile(picked);
+    resetResinState();
+    setConvertTarget(defaultConvertTarget(picked.name));
+    setConvertNotice(notice);
+  }
+
   function choose(selected?: File) {
     void run(async () => {
       const picked = selected ? await selectHalotFile(selected) : await pickHalotFile();
-      if (picked && mounted.current) setFile(picked);
+      if (picked && mounted.current) applySelectedFile(picked);
     });
+  }
+
+  const showLayer = useCallback(async (fileId: string, nextIndex: number) => {
+    const seq = ++layerSeq.current;
+    setLayerIndex(nextIndex);
+    setLayerLoading(true);
+    setLayerError(null);
+    try {
+      const img = await resinLayerImage(fileId, nextIndex);
+      if (!mounted.current || seq !== layerSeq.current) return;
+      setLayerImage(img);
+    } catch (err) {
+      if (!mounted.current || seq !== layerSeq.current) return;
+      setLayerError(errorText(err));
+    } finally {
+      if (mounted.current && seq === layerSeq.current) {
+        setLayerLoading(false);
+      }
+    }
+  }, []);
+
+  function inspectCurrent() {
+    if (!file) return;
+    const currentFile = file;
+    void run(async () => {
+      const report = await inspectResinFile(currentFile.id);
+      if (!mounted.current) return;
+      setInspection(report);
+      setLayers((prev) =>
+        prev && prev.fileId === currentFile.id
+          ? { ...prev, layersWithIssues: report.issues.layersWithIssues }
+          : prev,
+      );
+    });
+  }
+
+  function previewCurrentLayers() {
+    if (!file) return;
+    const currentFile = file;
+    void run(async () => {
+      const extracted = await extractResinLayers(currentFile.id);
+      if (!mounted.current) return;
+      setLayers(extracted);
+      if (extracted.totalLayers > 0) {
+        await showLayer(currentFile.id, 0);
+      }
+    });
+  }
+
+  function convertCurrent() {
+    if (!file) return;
+    const currentFile = file;
+    const target = convertTarget;
+    void run(async () => {
+      const converted = await convertResinFile(currentFile.id, target);
+      if (!mounted.current) return;
+      applySelectedFile(converted.file, `Converted to ${converted.file.name}.`);
+    });
+  }
+
+  function jumpToNextIssueLayer() {
+    if (!file || !layers || layers.layersWithIssues.length === 0) return;
+    const currentOneBased = layerIndex + 1;
+    const candidate =
+      layers.layersWithIssues.find((n) => n > currentOneBased) ?? layers.layersWithIssues[0];
+    const targetIndex = Math.max(0, Math.min(layers.totalLayers - 1, candidate - 1));
+    void showLayer(file.id, targetIndex);
   }
 
   function review(action: HalotAction) {
@@ -409,6 +542,229 @@ function HalotWorkspace({
             Upload and start
           </button>
         </div>
+        {file && (
+          <div className="halot-row halot-uvtools-bar">
+            <button type="button" className="quiet" disabled={working} onClick={inspectCurrent}>
+              Inspect file
+            </button>
+            <button
+              type="button"
+              className="quiet"
+              disabled={working}
+              onClick={previewCurrentLayers}
+            >
+              Preview layers
+            </button>
+            <label className="halot-inline-field">
+              <span>Convert to</span>
+              <select
+                aria-label="Convert format"
+                value={convertTarget}
+                disabled={working}
+                onChange={(e) => setConvertTarget(e.target.value as ResinFormat)}
+              >
+                {RESIN_FORMATS.filter((fmt) => fmt !== fileExt(file.name)).map((fmt) => (
+                  <option key={fmt} value={fmt}>
+                    .{fmt}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button type="button" className="quiet" disabled={working} onClick={convertCurrent}>
+              Convert
+            </button>
+          </div>
+        )}
+        {convertNotice && (
+          <p role="status" className="halot-muted">
+            {convertNotice}
+          </p>
+        )}
+        {inspection && (
+          <section className="halot-subpanel" aria-label="Resin inspection">
+            <div className="halot-row halot-between">
+              <h4>Resin inspection</h4>
+              <span className="halot-muted">UVtoolsCmd</span>
+            </div>
+            <div className="halot-pill-row">
+              <span className={`halot-pill ${inspection.issues.islands > 0 ? "is-warn" : "is-ok"}`}>
+                Islands: {inspection.issues.islands}
+              </span>
+              <span
+                className={`halot-pill ${inspection.issues.suctionCups > 0 ? "is-warn" : "is-ok"}`}
+              >
+                Suction cups: {inspection.issues.suctionCups}
+              </span>
+              <span
+                className={`halot-pill ${inspection.issues.resinTraps > 0 ? "is-warn" : "is-ok"}`}
+              >
+                Resin traps: {inspection.issues.resinTraps}
+              </span>
+              {inspection.issues.overhangs > 0 && (
+                <span className="halot-pill is-warn">
+                  Overhangs: {inspection.issues.overhangs}
+                </span>
+              )}
+            </div>
+            <dl className="halot-details halot-tabular">
+              {inspection.format && (
+                <div>
+                  <dt>Format</dt>
+                  <dd>{inspection.format}</dd>
+                </div>
+              )}
+              {inspection.properties.layerCount !== null && (
+                <div>
+                  <dt>Layers</dt>
+                  <dd>{inspection.properties.layerCount}</dd>
+                </div>
+              )}
+              {inspection.properties.layerHeightMm !== null && (
+                <div>
+                  <dt>Layer height</dt>
+                  <dd>{inspection.properties.layerHeightMm} mm</dd>
+                </div>
+              )}
+              {inspection.properties.exposureTimeS !== null && (
+                <div>
+                  <dt>Exposure</dt>
+                  <dd>{inspection.properties.exposureTimeS} s</dd>
+                </div>
+              )}
+              {inspection.properties.bottomExposureTimeS !== null && (
+                <div>
+                  <dt>Bottom exposure</dt>
+                  <dd>{inspection.properties.bottomExposureTimeS} s</dd>
+                </div>
+              )}
+              {inspection.properties.resolutionX !== null &&
+                inspection.properties.resolutionY !== null && (
+                  <div>
+                    <dt>Resolution</dt>
+                    <dd>
+                      {inspection.properties.resolutionX}×{inspection.properties.resolutionY}
+                    </dd>
+                  </div>
+                )}
+              {inspection.properties.printTimeS !== null && (
+                <div>
+                  <dt>Print time</dt>
+                  <dd>{formatDuration(inspection.properties.printTimeS)}</dd>
+                </div>
+              )}
+              {inspection.properties.resinVolumeMl !== null && (
+                <div>
+                  <dt>Resin volume</dt>
+                  <dd>{inspection.properties.resinVolumeMl} mL</dd>
+                </div>
+              )}
+              {inspection.properties.machineName && (
+                <div>
+                  <dt>Machine</dt>
+                  <dd>{inspection.properties.machineName}</dd>
+                </div>
+              )}
+            </dl>
+            {inspection.issues.items.length > 0 && (
+              <ul className="halot-issue-list">
+                {inspection.issues.items.slice(0, 20).map((item, idx) => (
+                  <li key={`${item.kind}-${item.layer ?? "none"}-${idx}`}>
+                    {item.layer !== null && layers && file && (
+                      <button
+                        type="button"
+                        className="quiet halot-layer-jump"
+                        onClick={() => {
+                          const target = Math.max(
+                            0,
+                            Math.min(layers.totalLayers - 1, (item.layer ?? 1) - 1),
+                          );
+                          void showLayer(file.id, target);
+                        }}
+                      >
+                        L{item.layer}
+                      </button>
+                    )}{" "}
+                    <span>{item.summary}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
+        {layers && file && (
+          <section className="halot-subpanel" aria-label="Layer preview">
+            <div className="halot-row halot-between">
+              <h4>Layer preview</h4>
+              <span className="halot-muted halot-tabular">
+                Layer {layerIndex + 1} / {layers.totalLayers}
+              </span>
+            </div>
+            <div className="halot-layer-frame">
+              {layerLoading && (
+                <p role="status" className="halot-muted">
+                  Loading layer {layerIndex + 1}…
+                </p>
+              )}
+              {layerError && (
+                <p role="alert" className="halot-warning">
+                  {layerError}
+                </p>
+              )}
+              {!layerLoading && !layerError && layerImage && (
+                <img
+                  className="halot-layer-img"
+                  src={`data:image/png;base64,${layerImage.pngBase64}`}
+                  alt={`Layer ${layerIndex + 1} of ${layers.totalLayers}`}
+                />
+              )}
+            </div>
+            <div className="halot-scrubber">
+              <button
+                type="button"
+                className="quiet"
+                disabled={layerIndex <= 0}
+                onClick={() => void showLayer(file.id, Math.max(0, layerIndex - 1))}
+              >
+                Previous layer
+              </button>
+              <input
+                type="range"
+                aria-label="Layer scrubber"
+                min={1}
+                max={Math.max(1, layers.totalLayers)}
+                value={layerIndex + 1}
+                onChange={(e) => {
+                  const next = Number(e.target.value) - 1;
+                  if (Number.isFinite(next)) {
+                    void showLayer(file.id, Math.max(0, Math.min(layers.totalLayers - 1, next)));
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="quiet"
+                disabled={layerIndex >= layers.totalLayers - 1}
+                onClick={() =>
+                  void showLayer(file.id, Math.min(layers.totalLayers - 1, layerIndex + 1))
+                }
+              >
+                Next layer
+              </button>
+              {layers.layersWithIssues.length > 0 && (
+                <button type="button" className="quiet" onClick={jumpToNextIssueLayer}>
+                  Next issue layer
+                </button>
+              )}
+            </div>
+            {layerImage && layerImage.issues.length > 0 && (
+              <ul className="halot-issue-list">
+                {layerImage.issues.map((issue, idx) => (
+                  <li key={`layer-issue-${idx}`}>{issue.summary}</li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
         {progress && (
           <div className="halot-progress">
             <progress

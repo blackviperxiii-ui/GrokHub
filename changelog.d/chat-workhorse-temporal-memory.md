@@ -1,0 +1,1 @@
+- Chat: always-available tools to remember and forget facts, read Pulse, and set local follow-ups, backed by time-aware SQLite memory and private background drafts.

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { sendChat, sideChat, steerChat } from "../../api";
 import { call } from "../../transport";
 import { printLabContext } from "./api";
-import { printLabViewFor, setPrintLabGeometry, setPrintLabModel } from "./contextView";
+import { printLabViewFor, setPrintLabGeometry, setPrintLabModel, setPrintLabResin } from "./contextView";
 
 vi.mock("../../transport", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../transport")>()),
@@ -14,6 +14,7 @@ describe("Print Lab context", () => {
     vi.mocked(call).mockReset();
     vi.mocked(call).mockResolvedValue(undefined);
     setPrintLabModel("");
+    setPrintLabResin(null);
   });
 
   it("reads the context for the requested model and printer", async () => {
@@ -69,5 +70,17 @@ describe("Print Lab context", () => {
 
     setPrintLabGeometry("cube.stl", null);
     expect(printLabViewFor("shell-printlab-test")).toEqual({ printLabView: { model: "cube.stl" } });
+  });
+
+  it("includes resinFile when set and clears it when removed", () => {
+    setPrintLabModel("figure.stl");
+    setPrintLabResin("resin-123");
+    expect(printLabViewFor("shell-printlab-test")).toEqual({
+      printLabView: { model: "figure.stl", resinFile: "resin-123" },
+    });
+    setPrintLabResin(null);
+    expect(printLabViewFor("shell-printlab-test")).toEqual({
+      printLabView: { model: "figure.stl" },
+    });
   });
 });
