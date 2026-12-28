@@ -183,7 +183,9 @@ impl Sampler {
         if let Some(room) = room {
             local_scale::set_room(room, now);
         }
-        self.tick_game_reload(config_dir, s, room, slow, now);
+        if !super::contention::holds_back() {
+            self.tick_game_reload(config_dir, s, room, slow, now);
+        }
         if slow {
             local_sidecar::set_quiet_hours(quiet_hours_now());
         }
@@ -289,7 +291,7 @@ impl Sampler {
 /// the governor wants nothing slowed.
 pub fn quiet(s: &Signals, calm: bool) -> nyx_core::local_draft::Quiet {
     nyx_core::local_draft::Quiet {
-        calm: calm && local_gov::level() == Level::Normal,
+        calm: calm && local_gov::level() == Level::Normal && !super::contention::holds_back(),
         on_battery: s.power.as_ref().is_some_and(|p| p.battery && !p.on_ac),
         game: s.game == Some(true) || s.fullscreen == Some(true),
         user_idle_secs: s.idle_secs,
@@ -354,6 +356,7 @@ pub fn start(config_dir: PathBuf, game: impl Fn() -> Option<bool> + Send + 'stat
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
+    super::contention::start(config_dir.clone());
     let spawned = std::thread::Builder::new()
         .name("local-governor".into())
         .spawn(move || {
@@ -424,6 +427,7 @@ fn run(config_dir: &Path, game: &dyn Fn() -> Option<bool>) {
     loop {
         if !(local::switched_on() && local_sidecar::assets_present(config_dir)) {
             sampler.idle();
+            super::contention::note_game(false);
             std::thread::sleep(Duration::from_secs(10));
             continue;
         }
@@ -447,7 +451,9 @@ fn run(config_dir: &Path, game: &dyn Fn() -> Option<bool>) {
                     .is_some_and(|p| p.gpus.iter().any(|g| g.unified)),
             })
         });
-        let s = signals(game(), &slow, total_mb, local::needed());
+        let game_on = game();
+        super::contention::note_game(game_on == Some(true));
+        let s = signals(game_on, &slow, total_mb, local::needed());
         sampler.step(config_dir, &s, room.flatten());
         std::thread::sleep(Duration::from_millis(g::interval_ms(s.power.as_ref())));
     }
