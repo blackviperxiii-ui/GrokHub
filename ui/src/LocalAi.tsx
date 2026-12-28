@@ -214,7 +214,7 @@ export function LocalAi({
   const [ctxText, setCtxText] = useState(() => numText(cachedLocalAiView?.config.manual.ctx));
   const [threadsText, setThreadsText] = useState(() => numText(cachedLocalAiView?.config.manual.threads));
   const [idleText, setIdleText] = useState(() =>
-    cachedLocalAiView ? String(cachedLocalAiView.config.manual.idleMinutes) : "10",
+    cachedLocalAiView ? String(cachedLocalAiView.config.manual.idleMinutes) : "20",
   );
   /** The Get or Resume label to show again once a download stops. */
   const idleButton = useRef("");
@@ -989,21 +989,36 @@ export function LocalAi({
                 switchingStep !== null ||
                 (liveLoadStep !== null && liveLoadStep.phase !== "idle");
               if (!isLoadingModel) return null;
-              const loadStatusText = activeLoadStep?.label
+              const pct =
+                typeof activeLoadStep?.progressPct === "number" &&
+                Number.isFinite(activeLoadStep.progressPct)
+                  ? Math.min(100, Math.max(0, Math.round(activeLoadStep.progressPct)))
+                  : null;
+              const baseStatusText = activeLoadStep?.label
                 ? activeLoadStep.label.endsWith("…")
                   ? activeLoadStep.label
                   : `${activeLoadStep.label}…`
                 : "Loading the selected local model…";
+              const loadStatusText =
+                pct !== null && !baseStatusText.includes("%")
+                  ? `${baseStatusText.replace(/…$/, "")} (${pct}%)…`
+                  : baseStatusText;
+              const loadFrac =
+                pct !== null
+                  ? pct / 100
+                  : activeLoadStep?.phase === "unloading"
+                    ? 0.25
+                    : activeLoadStep?.phase === "installing_engine"
+                      ? 0.35
+                      : activeLoadStep?.phase === "compiling_kernels"
+                        ? 0.8
+                        : activeLoadStep?.phase === "warming_up"
+                          ? 0.95
+                          : 0.65;
               return (
                 <div className="local-preferred-progress">
                   <GlowBar
-                    frac={
-                      activeLoadStep?.phase === "unloading"
-                        ? 0.25
-                        : activeLoadStep?.phase === "compiling_kernels"
-                          ? 0.8
-                          : 0.65
-                    }
+                    frac={loadFrac}
                     label={loadStatusText}
                     tone="progress"
                   />

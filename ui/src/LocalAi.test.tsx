@@ -1785,6 +1785,29 @@ describe("LocalAi", () => {
     expect(await screen.findByText("Compiling kernels…")).toBeInTheDocument();
   });
 
+  it("shows live model load percentage when progressPct is reported", async () => {
+    api.getLocalAi.mockResolvedValue(view([], {}));
+    api.onLocalModelLoad.mockImplementation(trackModelLoadListener);
+    render(<LocalAi />);
+    await waitFor(() => expect(modelLoadEvents.length).toBeGreaterThan(0));
+    modelLoadEvent({
+      phase: "loading",
+      model: "Gemma 4 E4B",
+      label: "Loading Gemma 4 E4B",
+      progressPct: 42,
+    });
+    expect(await screen.findByText("Loading Gemma 4 E4B (42%)…")).toBeInTheDocument();
+    const bar = screen.getByRole("progressbar");
+    expect(bar).toHaveAttribute("aria-valuenow", "42");
+
+    modelLoadEvent({
+      phase: "installing_engine",
+      model: "",
+      label: "Waiting for local engine install…",
+    });
+    expect(await screen.findByText("Waiting for local engine install…")).toBeInTheDocument();
+  });
+
   it("renders crash advice action buttons and invokes recovery actions", async () => {
     const user = userEvent.setup();
     const base = view([], {});
