@@ -231,6 +231,7 @@ fn undo_and_keep_touch_one_file_never_a_folder_and_delete_nothing_on_a_bad_mark(
         Mark {
             tree: "0".repeat(40),
             ignored: Some(Vec::new()),
+            at: None,
         },
     )
     .unwrap();
@@ -276,6 +277,7 @@ fn corrupt_marks_json_is_preserved_and_refuses_overwrite() {
     let mark = Mark {
         tree: "1".repeat(40),
         ignored: Some(Vec::new()),
+        at: None,
     };
     assert!(save_mark(&config, &dir, mark).is_err());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
@@ -517,11 +519,11 @@ fn a_file_ignored_when_the_turn_began_is_never_deleted() {
     std::fs::write(dir.join(".gitignore"), "skip.log\n").unwrap();
     std::fs::write(dir.join("made.txt"), "by the turn\n").unwrap();
 
-    assert_eq!(undo(&config, &dir, ".env").unwrap_err(), WAS_IGNORED);
+    assert_eq!(undo(&config, &dir, ".env").unwrap_err(), MAY_PREDATE);
     let shown = hunks(&config, &dir, ".env");
     assert_eq!(
         hunk(&config, &dir, ".env", &shown[0], HunkChoice::Reject).unwrap_err(),
-        WAS_IGNORED
+        MAY_PREDATE
     );
     // Keeping another file must not forget what was ignored.
     keep(&config, &dir, ".gitignore").unwrap();
@@ -648,5 +650,188 @@ fn undo_all_names_a_file_it_cannot_name_to_git_and_still_puts_the_rest_back() {
     std::fs::write(dir.join("a.txt"), "a3\n").unwrap();
     assert_eq!(undo_all(&config, &dir).unwrap(), ["caf\u{fffd}.txt"]);
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a2\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Write `path` as if long before the turn.
+fn write_old(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(long_ago).unwrap();
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| format!("{}: {e}", path.display()))
+}
+
+/// A repository at `dir` with `f` committed as "one".
+fn repo_inside(dir: &Path, f: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(f), "one\n").unwrap();
+    let commit = [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-qm",
+        "one",
+    ];
+    for args in [&["init", "-q"][..], &["add", "-A"], &commit] {
+        assert_eq!(git_env(dir, args, &[]).unwrap().0, 0);
+    }
+}
+
+#[test]
+fn files_of_a_repository_inside_this_one_outlive_its_git_folder() {
+    let Some((root, dir)) = fixture("vendored") else {
+        return;
+    };
+    let config = root.join("cfg");
+    let vendor = dir.join("vendor");
+    repo_inside(&vendor, "a.txt");
+    std::fs::write(vendor.join("wip.txt"), "wip\n").unwrap();
+    mark_turn(&config, &dir).unwrap();
+    std::fs::remove_dir_all(vendor.join(".git")).unwrap();
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+
+    assert_eq!(
+        undo(&config, &dir, "vendor/wip.txt"),
+        Err(MAY_PREDATE.into())
+    );
+    let left = undo_all(&config, &dir).unwrap();
+    assert!(left.contains(&"vendor/wip.txt".to_string()), "{left:?}");
+    assert_eq!(read(&vendor.join("a.txt")), "one\n");
+    assert_eq!(read(&vendor.join("wip.txt")), "wip\n");
+    assert!(!dir.join("new.txt").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_ignored_file_the_turn_moved_is_never_deleted_or_written_over() {
+    let Some((root, dir)) = fixture("moved") else {
+        return;
+    };
+    let config = root.join("cfg");
+    std::fs::write(dir.join(".gitignore"), "skip.log\ndata/\n").unwrap();
+    std::fs::create_dir(dir.join("data")).unwrap();
+    write_old(&dir.join("skip.log"), "only copy\n");
+    write_old(&dir.join("data/one"), "one of many\n");
+    write_old(&dir.join("data/two"), "stays\n");
+    mark_turn(&config, &dir).unwrap();
+    std::fs::rename(dir.join("skip.log"), dir.join("shown.txt")).unwrap();
+    std::fs::rename(dir.join("data/one"), dir.join("a.txt")).unwrap();
+    std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+
+    for rel in ["shown.txt", "a.txt"] {
+        assert_eq!(undo(&config, &dir, rel), Err(MAY_PREDATE.into()));
+        let shown = hunks(&config, &dir, rel).remove(0);
+        assert_eq!(
+            hunk(&config, &dir, rel, &shown, HunkChoice::Reject),
+            Err(MAY_PREDATE.into())
+        );
+    }
+    assert_eq!(undo_all(&config, &dir).unwrap(), ["a.txt", "shown.txt"]);
+    assert_eq!(read(&dir.join("shown.txt")), "only copy\n");
+    assert_eq!(read(&dir.join("a.txt")), "one of many\n");
+    assert!(!dir.join("new.txt").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_file_the_turn_renamed_goes_back_to_its_old_name() {
+    let Some((root, dir)) = fixture("renamed") else {
+        return;
+    };
+    let config = root.join("cfg");
+    write_old(&dir.join("b.txt"), "b3\n");
+    mark_turn(&config, &dir).unwrap();
+    std::fs::rename(dir.join("b.txt"), dir.join("e.txt")).unwrap();
+    assert_eq!(undo_all(&config, &dir), Ok(vec![]));
+    assert_eq!(read(&dir.join("b.txt")), "b3\n");
+    assert!(!dir.join("e.txt").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_folder_standing_where_a_file_was_goes_only_when_nothing_else_is_in_it() {
+    let Some((root, dir)) = fixture("folder") else {
+        return;
+    };
+    let config = root.join("cfg");
+    mark_turn(&config, &dir).unwrap();
+    for f in ["a.txt", "b.txt"] {
+        std::fs::remove_file(dir.join(f)).unwrap();
+        std::fs::create_dir_all(dir.join(f).join("deep")).unwrap();
+        std::fs::write(dir.join(f).join("deep/new"), "n\n").unwrap();
+    }
+    std::fs::write(dir.join("b.txt/skip.log"), "ignored\n").unwrap();
+    assert_eq!(undo_all(&config, &dir).unwrap(), ["b.txt"]);
+    assert_eq!(read(&dir.join("a.txt")), "a2\n");
+    assert_eq!(read(&dir.join("b.txt/skip.log")), "ignored\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn undo_all_keeps_uncommitted_edits_inside_a_submodule() {
+    let Some((root, dir)) = fixture("submodule") else {
+        return;
+    };
+    let config = root.join("cfg");
+    let origin = root.join("origin");
+    repo_inside(&origin, "f");
+    let from = origin.to_string_lossy().into_owned();
+    for args in [
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "add",
+            &from,
+            "sm",
+        ][..],
+        &["config", "submodule.recurse", "true"],
+    ] {
+        assert_eq!(git_env(&dir, args, &[]).unwrap().0, 0);
+    }
+    let sm = dir.join("sm");
+    std::fs::write(sm.join("f"), "edited before the turn\n").unwrap();
+    mark_turn(&config, &dir).unwrap();
+    let commit = [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "two",
+    ];
+    assert_eq!(git_env(&sm, &commit, &[]).unwrap().0, 0);
+    std::fs::write(dir.join("c.txt"), "c3\n").unwrap();
+    assert_eq!(undo_all(&config, &dir).unwrap(), ["sm"]);
+    assert_eq!(read(&sm.join("f")), "edited before the turn\n");
+    assert_eq!(read(&dir.join("c.txt")), "c2\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_turn_that_cannot_be_marked_leaves_no_older_mark_to_undo_to() {
+    let Some((root, dir)) = fixture("unmarked") else {
+        return;
+    };
+    let config = root.join("cfg");
+    // git can't add a repository that has no commit.
+    let bare = dir.join("bare");
+    std::fs::create_dir(&bare).unwrap();
+    assert_eq!(git_env(&bare, &["init", "-q"], &[]).unwrap().0, 0);
+    std::fs::write(bare.join("x"), "x\n").unwrap();
+    assert_eq!(mark_turn(&config, &dir), Err(NO_TREE.into()));
+    std::fs::remove_dir_all(&bare).unwrap();
+    assert_eq!(undo_all(&config, &dir), Err(NO_TURN.into()));
+    assert_eq!(read(&dir.join("d.txt")), "d1\n");
     let _ = std::fs::remove_dir_all(root);
 }
