@@ -204,14 +204,14 @@ export function ModelLibrary({
             <button type="button" aria-pressed={picked === ""} onClick={() => onPick("")}>
               Sample cube
             </button>
-            <button type="button" onClick={onRefresh} disabled={busy}>
+            <button type="button" className="quiet" onClick={onRefresh} disabled={busy}>
               Refresh models
             </button>
           </>
         )}
         <button
           type="button"
-          className="print-lab-library-toggle"
+          className="quiet print-lab-library-toggle"
           aria-label={collapsed ? "Expand model library" : "Collapse model library"}
           aria-expanded={!collapsed}
           aria-controls={contentId}
@@ -274,7 +274,11 @@ export function ModelLibrary({
         <p className="print-lab-library-hint">
           {dragging ? "Drop to import these models." : "Drop STL, 3MF, OBJ, or GLB files here to import them."}
         </p>
-        {models.length > 0 && count === 0 && <p role="status">No models match your search or filters.</p>}
+        {models.length > 0 && count === 0 && (
+          <p className="print-lab-library-empty" role="status">
+            No models match your search or filters.
+          </p>
+        )}
         <div className="print-lab-library-list">
           {groups.map((group) => (
             <div
@@ -346,7 +350,7 @@ export function ModelLibrary({
                             <button type="submit" disabled={busy || !edit.value.trim()}>
                               Save name
                             </button>
-                            <button type="button" disabled={busy} onClick={() => setEditing({ kind: "none" })}>
+                            <button type="button" className="quiet" disabled={busy} onClick={() => setEditing({ kind: "none" })}>
                               Cancel
                             </button>
                           </div>
@@ -355,6 +359,7 @@ export function ModelLibrary({
                         <div className="print-lab-library-actions">
                           <button
                             type="button"
+                            className="quiet"
                             disabled={busy}
                             aria-label={`Rename ${model.name}`}
                             onClick={() =>
@@ -365,6 +370,7 @@ export function ModelLibrary({
                           </button>
                           <button
                             type="button"
+                            className="quiet"
                             disabled={busy}
                             aria-label={`Delete ${model.name}`}
                             title="Moves to Recently deleted, where you can restore it"

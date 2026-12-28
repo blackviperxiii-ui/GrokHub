@@ -1,96 +1,166 @@
 .print-lab-library {
-  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
-  border-radius: 10px;
-  padding: 12px;
-  margin-bottom: 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--elev-1);
+  padding: var(--space-16);
+  margin-bottom: var(--space-12);
 }
 
 .print-lab-library[data-dragging="true"] {
-  border-color: currentColor;
-  outline: 2px dashed currentColor;
+  border-color: var(--red);
+  background: color-mix(in srgb, var(--red-wash) 45%, var(--panel));
+  outline: 2px dashed var(--red);
   outline-offset: -4px;
 }
 
 .print-lab-library-head,
-.print-lab-library-filters,
 .print-lab-library-actions,
 .print-lab-library-edit > div {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-8);
+}
+
+.print-lab-library:not([data-collapsed="true"]) .print-lab-library-head {
+  padding-bottom: var(--space-12);
+  border-bottom: 1px solid var(--border);
 }
 
 .print-lab-library-head h3 {
   margin: 0 auto 0 0;
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  font-weight: 600;
 }
 
 .print-lab-library-filters {
+  display: grid;
+  grid-template-columns: minmax(min(100%, 220px), 1.6fr) repeat(3, minmax(min(100%, 140px), 1fr));
+  gap: var(--space-12);
   align-items: end;
-  margin-top: 12px;
+  margin-top: var(--space-12);
+}
+
+@container print-panel (max-width: 680px) {
+  .print-lab-library-filters {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  }
 }
 
 .print-lab-library-filters label,
 .print-lab-library-edit label {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-}
-
-.print-lab-library-filters label:first-child {
-  flex: 1 1 200px;
+  gap: var(--space-4);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  font-weight: 500;
+  color: var(--muted);
+  min-width: 0;
 }
 
 .print-lab-library input,
 .print-lab-library select {
+  width: 100%;
   max-width: 100%;
   box-sizing: border-box;
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  font-weight: 400;
+  color: var(--text);
+  background: var(--bg);
 }
 
 .print-lab-library-hint {
-  margin: 8px 0;
-  font-size: 0.875rem;
+  margin: var(--space-12) 0 var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.print-lab-library-empty {
+  margin: var(--space-8) 0;
+  padding: var(--space-16);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
 }
 
 .print-lab-library-list {
-  max-height: 420px;
-  overflow-y: auto;
+  min-width: 0;
 }
 
 .print-lab-library-list h4 {
-  margin: 12px 0 8px;
+  margin: var(--space-12) 0 var(--space-8);
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
   overflow-wrap: anywhere;
 }
 
 .print-lab-library-list h4 span {
   font-weight: 400;
+  color: var(--muted);
 }
 
 .print-lab-library-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
-  gap: 8px;
-  margin: 0 0 8px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr));
+  gap: var(--space-12);
+  margin: 0 0 var(--space-8);
   padding: 0;
   list-style: none;
 }
 
 .print-lab-library-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--space-8);
   min-width: 0;
-  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
-  border-radius: 8px;
-  padding: 8px;
+  padding: var(--space-12);
+  background: var(--raised);
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-sm);
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .print-lab-library-card:hover {
+    border-color: color-mix(in srgb, var(--red) 55%, var(--border));
+  }
 }
 
 .print-lab-library-card[data-selected="true"] {
-  border-color: currentColor;
-  box-shadow: inset 0 0 0 1px currentColor;
+  border-color: var(--red);
+  background: color-mix(in srgb, var(--selected) 80%, var(--raised));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--red) 35%, transparent);
+}
+
+:root[data-theme="light"] .print-lab-library-card[data-selected="true"] {
+  background: var(--red-wash);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .print-lab-library-card[data-selected="true"] {
+    background: var(--red-wash);
+  }
 }
 
 .print-lab-library .print-lab-library-open {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--space-12);
   width: 100%;
   padding: 0;
   border: 0;
@@ -108,9 +178,12 @@
   width: 64px;
   height: 64px;
   overflow: hidden;
-  border-radius: 6px;
-  background: color-mix(in srgb, currentColor 8%, transparent);
-  font-size: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: var(--font-caption);
+  font-weight: 600;
 }
 
 .print-lab-library-thumb img {
@@ -124,35 +197,44 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
-  gap: 2px;
-  font-size: 0.8rem;
+  gap: var(--space-2);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
 
 .print-lab-library-info strong {
-  font-size: 0.9rem;
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  color: var(--text);
 }
 
 .print-lab-library-actions {
-  margin-top: 8px;
+  margin-top: auto;
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--border);
 }
 
 .print-lab-library-edit {
-  margin-top: 8px;
+  margin-top: var(--space-4);
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--border);
 }
 
 .print-lab-library-edit p {
-  margin: 0 0 8px;
+  margin: 0 0 var(--space-8);
   overflow-wrap: anywhere;
 }
 
 .print-lab-library-edit label {
-  margin-bottom: 8px;
+  margin-bottom: var(--space-8);
 }
 
 .print-lab-library[data-collapsed="true"] {
-  padding: 6px 10px;
-  margin-bottom: 8px;
+  padding: var(--space-8) var(--space-12);
+  margin-bottom: var(--space-8);
 }
 
 .print-lab-library[data-collapsed="true"] .print-lab-library-head {
@@ -171,8 +253,8 @@
 
 .print-lab-library-active {
   flex: 1 1 0;
-  padding-left: 10px;
-  border-left: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  padding-left: var(--space-12);
+  border-left: 1px solid var(--border);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -186,17 +268,18 @@
 }
 
 .print-lab-library-count {
-  font-size: 0.875rem;
+  font-size: var(--font-caption);
+  color: var(--muted);
 }
 
 .print-lab-library[data-collapsed="true"] .print-lab-library-toggle {
-  padding: 4px 10px;
-  font-size: 0.875rem;
+  padding: var(--space-4) var(--space-12);
+  font-size: var(--font-caption);
 }
 
 @media (max-width: 480px) {
   .print-lab-library[data-collapsed="true"] .print-lab-library-head {
-    gap: 6px;
+    gap: var(--space-8);
   }
 
   .print-lab-library-active {

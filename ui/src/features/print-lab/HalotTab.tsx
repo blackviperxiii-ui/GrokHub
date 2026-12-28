@@ -403,7 +403,7 @@ function HalotWorkspace({
   return (
     <div className="halot-workspace">
       <section className="halot-panel" aria-label={`${printer.name} status`}>
-        <div className="halot-row halot-between">
+        <div className="halot-row halot-between halot-panel-head">
           <h3>{printer.name}</h3>
           <button type="button" className="quiet" disabled={working} onClick={() => void refresh()}>
             Refresh status
@@ -423,7 +423,7 @@ function HalotWorkspace({
             {status.error}
           </p>
         )}
-        {!status && !statusError && <p role="status">Reading printer status…</p>}
+        {!status && !statusError && <p className="halot-loading" role="status">Reading printer status…</p>}
         {status && !status.error && (
           <>
             <dl className="halot-details">
@@ -497,7 +497,9 @@ function HalotWorkspace({
       </section>
 
       <section className="halot-panel" aria-label="Resin file">
-        <h3>Resin file</h3>
+        <div className="halot-row halot-between halot-panel-head">
+          <h3>Resin file</h3>
+        </div>
         <div className="halot-row">
           {native ? (
             <button type="button" disabled={locked} onClick={() => choose()}>
@@ -918,7 +920,7 @@ export function HalotTab() {
 
   return (
     <div className="halot-tab">
-      <div className="halot-row halot-between">
+      <div className="halot-row halot-between halot-toolbar">
         {list && list.printers.length > 0 ? (
           <label className="halot-field">
             Halot printer
@@ -951,14 +953,14 @@ export function HalotTab() {
           </button>
         </div>
       </div>
-      {loading && <p role="status">Looking for Halot printers…</p>}
+      {loading && <p className="halot-loading" role="status">Looking for Halot printers…</p>}
       {error && (
         <p className="halot-warning" role="alert">
           {error}
         </p>
       )}
       {!loading && list && list.printers.length === 0 && (
-        <p>
+        <p className="halot-empty">
           No Halot resin printer found. Find printers on this network, or add one by its IP address
           in Printers &amp; CFS.
         </p>

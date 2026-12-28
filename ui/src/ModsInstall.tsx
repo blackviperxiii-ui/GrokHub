@@ -560,7 +560,7 @@ export function ModDrawerPanel({
   }, [mod.id]);
   return (
     <aside className="card mods-drawer" aria-label={`${mod.name} details`}>
-      <div className="mods-head">
+      <div className="mods-head mods-drawer-head">
         <h3 ref={headingRef} tabIndex={-1}>
           {mod.name}
         </h3>
@@ -568,12 +568,14 @@ export function ModDrawerPanel({
           Close
         </button>
       </div>
-      <p className="card-status">{byline(author, sourceLabel)}</p>
-      {pageUrl && (
-        <OpenUrlButton url={pageUrl} className="quiet">
-          Open on {sourceLabel}
-        </OpenUrlButton>
-      )}
+      <div className="mods-drawer-meta">
+        <p className="card-status">{byline(author, sourceLabel)}</p>
+        {pageUrl && (
+          <OpenUrlButton url={pageUrl} className="quiet">
+            Open on {sourceLabel}
+          </OpenUrlButton>
+        )}
+      </div>
       {offline ? (
         <p className="card-status">Offline only is on.</p>
       ) : (
@@ -596,13 +598,13 @@ export function ModDrawerPanel({
             <p className="empty">{noFiles(sourceLabel)}</p>
           )}
           {drawer && drawer.files.length > 0 && (
-            <section aria-label="Files">
-              <p className="card-status">
+            <section className="mods-drawer-section" aria-label="Files">
+              <p className="mods-section-label">
                 <strong>FILES</strong>
               </p>
               <ul className="mods-list">
                 {drawer.files.map((f) => (
-                  <li key={f.id}>
+                  <li key={f.id} className="mods-file-item">
                     <strong>{f.name}</strong>
                     <p className="card-status">{f.line}</p>
                     <div className="mods-row-actions">
@@ -622,16 +624,16 @@ export function ModDrawerPanel({
             </section>
           )}
           {drawer && drawer.needs.length > 0 && (
-            <section aria-label="Needs">
-              <p className="card-status">
+            <section className="mods-drawer-section" aria-label="Needs">
+              <p className="mods-section-label">
                 <strong>NEEDS</strong>
               </p>
-              <p>{drawer.needs.join(", ")}</p>
+              <p className="mods-drawer-text">{drawer.needs.join(", ")}</p>
             </section>
           )}
           {drawer?.about && (
-            <section aria-label="About">
-              <p className="card-status">
+            <section className="mods-drawer-section" aria-label="About">
+              <p className="mods-section-label">
                 <strong>ABOUT</strong>
               </p>
               <p className="mods-summary">{drawer.about}</p>
@@ -745,7 +747,7 @@ export function InstalledTab({
               return (
                 <li
                   key={m.key}
-                  className="card mods-head"
+                  className="card mods-head mods-installed-row"
                   aria-current={isOpen || undefined}
                 >
                   <div className="mods-row-body">
@@ -786,7 +788,7 @@ export function InstalledTab({
             {view.others.map((r, i) => (
               <li
                 key={`${r.name}\0${r.detail}\0${r.link ?? ""}\0${i}`}
-                className="card mods-head"
+                className="card mods-head mods-installed-row"
               >
                 <div className="mods-row-body">
                   <h3>{r.name}</h3>
