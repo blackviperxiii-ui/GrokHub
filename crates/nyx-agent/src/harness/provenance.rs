@@ -184,7 +184,7 @@ thread_local! {
 }
 
 /// The person's words for one desktop episode or desktop decision.
-pub(crate) struct AskScope {
+pub struct AskScope {
     prev: Option<String>,
 }
 
@@ -218,6 +218,24 @@ pub(crate) fn current_ask() -> String {
     current()
         .map(|trace| trace.lock().ask.clone())
         .unwrap_or_default()
+}
+
+/// `_meta` field of a `tools/call` that carries the person's words to a
+/// desktop gate in another process. The model writes `arguments`, never `_meta`.
+pub const ASK_META: &str = "com.grokhub/ask";
+
+/// The person's words to send with a call; `None` when they did not start it.
+pub(crate) fn ask_to_send() -> Option<String> {
+    (crate::harness::egress::current_origin() == crate::harness::Origin::User)
+        .then(current_ask)
+        .filter(|ask| !ask.trim().is_empty())
+}
+
+/// Decide one received `tools/call` on the words it carries ([`ASK_META`]).
+/// A call without them has no consent, as in any process outside a run.
+pub fn enter_call_ask(call: &serde_json::Value) -> Option<AskScope> {
+    let ask = call.get("params")?.get("_meta")?.get(ASK_META)?.as_str()?;
+    Some(with_ask(ask))
 }
 
 /// This thread's trace, for a batch worker or a subagent to enter.

@@ -111,6 +111,18 @@ impl StdioConn {
         timeout: Duration,
         stop: &dyn Fn() -> bool,
     ) -> Result<(String, bool, Value), String> {
+        // The cabin's own Cua gate decides in another process, so it is told
+        // what the person asked for. No other server is.
+        let ask = (self.server == nyx_core::CUA_MCP_SERVER)
+            .then(crate::harness::provenance::ask_to_send)
+            .flatten();
+        let dress = |params: Value| {
+            rpc::with_meta_field(
+                rpc::with_key(params, key),
+                crate::harness::provenance::ASK_META,
+                ask.as_deref(),
+            )
+        };
         if self.stateless.is_some() {
             let server = self.server.clone();
             let session = super::elicit::hook_session().unwrap_or_default();
@@ -122,7 +134,7 @@ impl StdioConn {
                 stop,
                 &mut |method, params| {
                     let params = if method == "tools/call" {
-                        rpc::with_key(params, key)
+                        dress(params)
                     } else {
                         params
                     };
@@ -134,7 +146,7 @@ impl StdioConn {
         }
         let result = self.roundtrip_until(
             "tools/call",
-            rpc::with_key(serde_json::json!({"name": name, "arguments": args}), key),
+            dress(serde_json::json!({"name": name, "arguments": args})),
             timeout,
             stop,
         )?;
