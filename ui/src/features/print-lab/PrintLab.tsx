@@ -1,10 +1,11 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import { errorText } from "../../errorText";
 import { PageShell } from "../../LayoutPrimitives";
 import { PageHead } from "../../ui";
 import { ErrorCard } from "../page-boundary/ErrorCard";
 import { useRovingTabs } from "../../features/roving-tabs/useRovingTabs";
 import { onPrintLabOutput, printLabFilament, printLabImportArtifact, type PrintLabOutput } from "./api";
+import { setPrintLabModel } from "./contextView";
 import { HalotTab } from "./HalotTab";
 import { HeadlessPreviews } from "./HeadlessPreviews";
 import { PrintersTab } from "./PrintersTab";
@@ -112,6 +113,10 @@ export function PrintLab({
       stop?.();
     };
   }, []);
+
+  useLayoutEffect(() => {
+    setPrintLabModel(pickedModel);
+  }, [pickedModel]);
 
   useEffect(() => {
     if (!importPath) return;

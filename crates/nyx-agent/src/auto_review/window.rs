@@ -52,7 +52,8 @@ fn root(conversation_id: &str) -> &str {
 /// Keep one of the user's own asks (a turn or a steer) for the judge. Only
 /// the person's words come here, never a harness note or a helper's brief.
 pub fn note_ask(conversation_id: &str, text: &str) {
-    let text = crate::prefix_cache::visible_user_text(text).trim();
+    let own = nyx_core::at_context::without_print_lab(crate::prefix_cache::visible_user_text(text));
+    let text = own.trim();
     if text.is_empty() {
         return;
     }

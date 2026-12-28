@@ -13,6 +13,7 @@ pub const HOME_LAYOUT_VERSION: u32 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HomePreset {
+    CommandCenter,
     MissionControl,
     Streamer,
     Performance,
@@ -21,6 +22,7 @@ pub enum HomePreset {
 impl HomePreset {
     pub fn label(self) -> &'static str {
         match self {
+            HomePreset::CommandCenter => "Command Center",
             HomePreset::MissionControl => "Mission Control",
             HomePreset::Streamer => "Streamer/Social",
             HomePreset::Performance => "Performance/Tuning",
@@ -29,6 +31,7 @@ impl HomePreset {
 
     pub fn id(self) -> &'static str {
         match self {
+            HomePreset::CommandCenter => "command_center",
             HomePreset::MissionControl => "mission_control",
             HomePreset::Streamer => "streamer",
             HomePreset::Performance => "performance",
@@ -37,7 +40,8 @@ impl HomePreset {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim() {
-            "mission_control" | "default" => Some(HomePreset::MissionControl),
+            "command_center" | "default" => Some(HomePreset::CommandCenter),
+            "mission_control" => Some(HomePreset::MissionControl),
             "streamer" | "streamer_social" => Some(HomePreset::Streamer),
             "performance" | "performance_tuning" => Some(HomePreset::Performance),
             _ => None,
@@ -46,7 +50,8 @@ impl HomePreset {
 }
 
 /// Every preset, in the order Edit Home offers them.
-pub const HOME_PRESETS: [HomePreset; 3] = [
+pub const HOME_PRESETS: [HomePreset; 4] = [
+    HomePreset::CommandCenter,
     HomePreset::MissionControl,
     HomePreset::Streamer,
     HomePreset::Performance,
@@ -94,13 +99,27 @@ fn default_true() -> bool {
 
 impl Default for HomeLayout {
     fn default() -> Self {
-        Self::preset(HomePreset::MissionControl)
+        Self::preset(HomePreset::CommandCenter)
     }
 }
 
 impl HomeLayout {
     pub fn preset(kind: HomePreset) -> Self {
         match kind {
+            HomePreset::CommandCenter => Self {
+                version: HOME_LAYOUT_VERSION,
+                preset: kind.id().into(),
+                large: "workboard".into(),
+                medium: vec!["decisions".into(), "pc_loadout".into()],
+                small: [
+                    Some("objectives".into()),
+                    Some("recent_chats".into()),
+                    Some("automations".into()),
+                    Some("up_next".into()),
+                ],
+                xp_bar: true,
+                module_cfg: BTreeMap::new(),
+            },
             // Deck slide 09: Objectives (+ streak) | PC Rig | Up Next covers.
             HomePreset::MissionControl => Self {
                 version: HOME_LAYOUT_VERSION,
@@ -227,7 +246,8 @@ impl HomeLayout {
 
     /// Migrate a v1-shaped file: keep large/medium, first 4 smalls, pad with defaults.
     pub fn from_v1_value(v: serde_json::Value) -> Self {
-        let mut out = HomeLayout::default();
+        // v1 files were written when Mission Control was the default.
+        let mut out = HomeLayout::preset(HomePreset::MissionControl);
         if let Some(s) = v.get("large").and_then(|x| x.as_str()) {
             out.large = s.to_string();
         }
@@ -278,16 +298,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_matches_mission_control_spec() {
+    fn default_matches_command_center_spec() {
         let d = HomeLayout::default();
         assert_eq!(d.version, 2);
+        assert_eq!(d.large, "workboard");
+        assert_eq!(d.medium, vec!["decisions".to_string(), "pc_loadout".to_string()]);
+        assert_eq!(
+            d.small,
+            [
+                Some("objectives".into()),
+                Some("recent_chats".into()),
+                Some("automations".into()),
+                Some("up_next".into()),
+            ]
+        );
+        assert!(d.xp_bar);
+        assert_eq!(d.preset, "command_center");
+        assert_eq!(HomePreset::CommandCenter.label(), "Command Center");
+        assert_eq!(HomePreset::parse("default"), Some(HomePreset::CommandCenter));
+        assert_eq!(HomePreset::parse("streamer"), Some(HomePreset::Streamer));
+    }
+
+    #[test]
+    fn mission_control_keeps_its_original_slots() {
+        let d = HomeLayout::preset(HomePreset::MissionControl);
         assert_eq!(d.large, "objectives");
         assert_eq!(d.medium, vec!["pc_loadout".to_string()]);
-        assert_eq!(d.small, [Some("up_next".into()), None, None, None,]);
-        assert!(d.xp_bar);
-        assert_eq!(d.preset, "mission_control");
+        assert_eq!(d.small, [Some("up_next".into()), None, None, None]);
         assert_eq!(HomePreset::MissionControl.label(), "Mission Control");
-        assert_eq!(HomePreset::parse("streamer"), Some(HomePreset::Streamer));
     }
 
     #[test]
@@ -315,9 +353,9 @@ mod tests {
             ..HomeLayout::default()
         };
         let fixed = bad.sanitize();
-        assert_eq!(fixed.large, "objectives");
-        // Mission Control hides S3; unknown ids fall back to the preset slot (None).
-        assert_eq!(fixed.small[2], None);
+        assert_eq!(fixed.large, "workboard");
+        // Unknown ids fall back to the default preset's slot.
+        assert_eq!(fixed.small[2].as_deref(), Some("automations"));
     }
 
     #[test]
@@ -348,11 +386,7 @@ mod tests {
 
     #[test]
     fn every_preset_survives_sanitize_unchanged() {
-        for kind in [
-            HomePreset::MissionControl,
-            HomePreset::Streamer,
-            HomePreset::Performance,
-        ] {
+        for kind in HOME_PRESETS {
             let p = HomeLayout::preset(kind);
             let s = p.clone().sanitize();
             let filled = |m: &[String]| {

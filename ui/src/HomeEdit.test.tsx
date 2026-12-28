@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { Activity } from "react";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HomeCatalog, HomePick } from "./api";
@@ -11,7 +11,7 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("./api", () => api);
 
-import { HomeEdit, PICK_BIG, place } from "./HomeEdit";
+import { HomeEdit, PICK_BIG, place, swapSlots } from "./HomeEdit";
 
 const MISSION: HomePick = { preset: "mission_control", large: "objectives", medium: ["pc_loadout", ""], small: ["up_next", null, null, null] };
 const STREAMER: HomePick = {
@@ -52,6 +52,102 @@ function Shown({ shown }: { shown: boolean }) {
 
 /** Let every answer already on its way land before looking at the page. */
 const settle = () => act(() => new Promise<void>((done) => setTimeout(done, 0)));
+
+describe("Edit Home reset and drag reorder", () => {
+  const COMMAND: HomePick = {
+    preset: "command_center",
+    large: "objectives",
+    medium: ["pc_loadout", "pulse"],
+    small: ["up_next", "speeds", null, null],
+  };
+  const catalog: HomeCatalog = {
+    ...CATALOG,
+    current: STREAMER,
+    presets: [{ id: "command_center", label: "Command Center", pick: COMMAND }, ...CATALOG.presets],
+  };
+
+  beforeEach(() => {
+    api.homeCatalog.mockReset().mockResolvedValue(catalog);
+    api.setHomeLayout.mockReset().mockResolvedValue();
+  });
+
+  function transfer() {
+    return { setData: vi.fn(), getData: vi.fn(), effectAllowed: "", dropEffect: "" };
+  }
+
+  function drag(from: string, to: string) {
+    const dataTransfer = transfer();
+    const handle = screen.getByRole("button", { name: from });
+    const target = document.querySelector(`[data-slot="${to}"]`) as HTMLElement;
+    fireEvent.dragStart(handle, { dataTransfer });
+    const over = createEvent.dragOver(target, { dataTransfer });
+    fireEvent(target, over);
+    fireEvent.drop(target, { dataTransfer });
+    fireEvent.dragEnd(handle, { dataTransfer });
+  }
+
+  it("resets to Command Center and saves it in one click", async () => {
+    const onDone = vi.fn();
+    render(<HomeEdit onDone={onDone} />);
+    await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Small tile 1" }), "");
+    await userEvent.click(screen.getByRole("button", { name: "Reset to default" }));
+    expect(api.setHomeLayout).toHaveBeenCalledTimes(1);
+    expect(api.setHomeLayout).toHaveBeenCalledWith(COMMAND);
+    expect(onDone).toHaveBeenCalledWith(true);
+  });
+
+  it("keeps the editor open when resetting fails", async () => {
+    api.setHomeLayout.mockRejectedValue("Couldn't save Home. Try again.");
+    const onDone = vi.fn();
+    render(<HomeEdit onDone={onDone} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Reset to default" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Couldn't save Home");
+    expect(onDone).not.toHaveBeenCalled();
+    expect(screen.getByRole("combobox", { name: "Big tile" })).toHaveValue("clips");
+  });
+
+  it("drags a tile onto another slot and saves the swapped order", async () => {
+    render(<HomeEdit onDone={vi.fn()} />);
+    await screen.findByRole("combobox", { name: "Big tile" });
+    drag("Move Stream Check from Small tile 1", "small-2");
+    expect(screen.getByRole("combobox", { name: "Small tile 1" })).toHaveValue("connection");
+    expect(screen.getByRole("combobox", { name: "Small tile 3" })).toHaveValue("stream_check");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(api.setHomeLayout).toHaveBeenCalledWith({
+      ...STREAMER,
+      preset: "custom",
+      small: ["connection", "speeds", "stream_check", "daily_drop"],
+    });
+  });
+
+  it("moves a tile into an empty slot and refuses swaps that don't fit", async () => {
+    api.homeCatalog.mockResolvedValue({ ...catalog, current: COMMAND });
+    render(<HomeEdit onDone={vi.fn()} />);
+    await screen.findByRole("combobox", { name: "Big tile" });
+    drag("Move Up Next from Small tile 1", "small-2");
+    expect(screen.getByRole("combobox", { name: "Small tile 1" })).toHaveValue("");
+    expect(screen.getByRole("combobox", { name: "Small tile 3" })).toHaveValue("up_next");
+
+    drag("Move Pulse from Middle tile 2", "large");
+    expect(screen.getByText(/Those tiles can't swap places/)).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Big tile" })).toHaveValue("objectives");
+    expect(screen.getByRole("combobox", { name: "Middle tile 2" })).toHaveValue("pulse");
+    expect(swapSlots(COMMAND, "large", "small-3", catalog.modules)).toBeNull();
+  });
+
+  it("reorders with the keyboard and discards unsaved moves on Cancel", async () => {
+    const onDone = vi.fn();
+    render(<HomeEdit onDone={onDone} />);
+    const handle = await screen.findByRole("button", { name: "Move Squad from Middle tile 1" });
+    handle.focus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(screen.getByRole("combobox", { name: "Middle tile 1" })).toHaveValue("pulse");
+    expect(screen.getByRole("combobox", { name: "Middle tile 2" })).toHaveValue("squad");
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onDone).toHaveBeenCalledWith(false);
+    expect(api.setHomeLayout).not.toHaveBeenCalled();
+  });
+});
 
 describe("Edit Home", () => {
   beforeEach(() => {

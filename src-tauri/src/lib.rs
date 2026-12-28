@@ -1290,6 +1290,7 @@ async fn send_chat(
     clock: Option<automations::Clock>,
     untyped: Option<Vec<String>>,
     reply_to: Option<nyx_core::chat_meta::ReplyRef>,
+    print_lab_view: Option<print_lab::context::ContextRequest>,
 ) -> Result<String, String> {
     set_last_chat(&state, &conversation_id);
     // A message you send ends a Halt's hold on the background passes.
@@ -1353,6 +1354,7 @@ async fn send_chat(
         mode,
         attachments: attachments.unwrap_or_default(),
         clock,
+        print_lab_view,
     };
     chat_turn(app, &state, conversation_id, turn, current(&state)).await
 }
@@ -1387,6 +1389,8 @@ pub(crate) struct Turn {
     pub(crate) attachments: Vec<String>,
     /// The page's local clock, for the day a finished step's XP lands on.
     pub(crate) clock: Option<automations::Clock>,
+    /// The model and printer the Print Lab page showed when this was sent.
+    pub(crate) print_lab_view: Option<print_lab::context::ContextRequest>,
 }
 
 /// The chat the window has open, reopened at the next launch; empty for none.
@@ -1443,7 +1447,12 @@ pub(crate) async fn chat_turn(
         mode,
         attachments,
         clock,
+        print_lab_view,
     } = turn;
+    turns::remember_print_lab(&state.config_dir, &conversation_id, print_lab_view.clone());
+    let print_lab_view = print_lab_view
+        .filter(|_| turns::is_print_lab_chat(&conversation_id))
+        .or_else(|| turns::print_lab_view(&state.config_dir, &conversation_id));
     // Kept with the chat when some of the message isn't the person's, so it
     // reads no more than this when it is sent again.
     turns::note_sent(&state.config_dir, &conversation_id, &text, &typed)?;
@@ -1637,11 +1646,12 @@ pub(crate) async fn chat_turn(
             })
         });
         let board_dir = config_dir.clone();
-        let stop = session.prompt_typed(
+        let stop = session.prompt_with_print_lab(
             &text,
             typed,
             files,
             route,
+            print_lab_view,
             Box::new(move |event| {
                 inbox::note(&id, &event);
                 #[cfg(desktop)]
@@ -2017,10 +2027,35 @@ fn cancel_chat(state: State<'_, ShellState>, conversation_id: String) {
 /// Steer now from the Activity menu: the queued words join the running
 /// reply at its next step. False when that chat has no reply running.
 #[tauri::command]
-fn steer_chat(state: State<'_, ShellState>, conversation_id: String, text: String) -> bool {
+fn steer_chat(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    text: String,
+    print_lab_view: Option<print_lab::context::ContextRequest>,
+) -> bool {
     // A research line needs a turn of its own, so it stays in line.
     if nyx_agent::research::is_command(&text) {
         return false;
+    }
+    if turns::is_print_lab_chat(&conversation_id) {
+        let session = state
+            .chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&conversation_id)
+            .cloned();
+        let Some(session) = session.filter(|s| s.busy() && !text.trim().is_empty()) else {
+            return false;
+        };
+        turns::remember_print_lab(&state.config_dir, &conversation_id, print_lab_view.clone());
+        // Read the printer without holding the chats lock.
+        let text = turns::with_print_lab(
+            &state.config_dir,
+            &conversation_id,
+            print_lab_view.as_ref(),
+            text,
+        );
+        return session.steer(&text);
     }
     state
         .chats
@@ -3765,6 +3800,7 @@ fn web_send(
         mode: arg::<Option<agent::SessionMode>>(args, "mode")?,
         attachments: arg::<Option<Vec<String>>>(args, "attachments")?.unwrap_or_default(),
         clock: arg::<Option<automations::Clock>>(args, "clock")?,
+        print_lab_view: arg::<Option<print_lab::context::ContextRequest>>(args, "printLabView")?,
     };
     // The same refusal as `agent::Session::prompt`, before a worker starts.
     if turn.text.trim().is_empty() && turn.attachments.is_empty() {
@@ -3877,7 +3913,12 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             cancel_chat(state, own(args)?);
             Ok(Value::Null)
         }
-        "steer_chat" => out(steer_chat(state, drive(args)?, arg(args, "text")?)),
+        "steer_chat" => out(steer_chat(
+            state,
+            drive(args)?,
+            arg(args, "text")?,
+            arg(args, "printLabView")?,
+        )),
         "load_held_followups" => out(block_on(commands::held_followups::load_held_followups(
             state,
             drive(args)?,
@@ -6222,10 +6263,14 @@ pub fn run() {
             print_lab::fleet::print_lab_remove_printer,
             print_lab::fleet::print_lab_discover_printers,
             print_lab::print_lab_telemetry,
+            print_lab::print_lab_context,
             print_lab::print_lab_models,
             print_lab::print_lab_preview,
             print_lab::print_lab_filament,
             print_lab::print_lab_ensure_mesh_worker,
+            print_lab::print_lab_inspect_mesh,
+            print_lab::print_lab_cancel_mesh_inspection,
+            print_lab::print_lab_repair_mesh,
             print_lab::print_lab_split,
             print_lab::print_lab_import,
             print_lab::print_lab_import_artifact,
@@ -6389,7 +6434,9 @@ mod command_tests {
                 "turns::note_sent(&state.config_dir, &conversation_id, &text, &typed)?;",
             ))
             .expect("chat_turn notes the message");
-        let runs = turn.find("session.prompt_typed(").expect("the turn runs");
+        let runs = turn
+            .find("session.prompt_with_print_lab(")
+            .expect("the turn runs");
         assert!(noted < runs, "{turn}");
         let handoff = turn
             .find(&squeeze("crate::chat_handoff::with_context("))
@@ -6429,7 +6476,7 @@ mod command_tests {
         let last_ask = turn.rfind("\"needs_confirm\"").expect("an ask stops");
         let take = at("let files = state.trays.take(&conversation_id, &attachments)?;");
         let began = at("card_chat::turn_began(&conversation_id);");
-        let runs = at("session.prompt_typed(");
+        let runs = at("session.prompt_with_print_lab(");
         assert!(last_ask < take && take < began && began < runs, "{turn}");
         assert_eq!(turn.matches("state.trays.take(").count(), 1, "{turn}");
         let queued = item_after(&src, "fn start_card_queue(");
