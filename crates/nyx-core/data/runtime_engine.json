@@ -85,12 +85,49 @@
         "hipblas.dll",
         "rocblas.dll"
       ],
+      "gfx": [
+        "gfx1010", "gfx1011", "gfx1012", "gfx1030", "gfx1031",
+        "gfx1032", "gfx1033", "gfx1034", "gfx1035", "gfx1036",
+        "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150",
+        "gfx1151", "gfx1152", "gfx1153", "gfx1200", "gfx1201"
+      ],
       "assets": [
         {
           "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13695/llama-b13695-bin-win-rocm-10.0-x64.zip",
           "size": 432783529,
           "sha256": "a21bc4f753a9cccc65819ffcfcb15f20f4a80af8f2df854b874c25943045c961",
           "format": "zip"
+        }
+      ]
+    },
+    "linux-x86_64-rocm": {
+      "platform": "linux-x86_64",
+      "backend": "rocm",
+      "measure_first": true,
+      "needs": [
+        "libamdhip64.so.7",
+        "libhipblas.so.3",
+        "librocblas.so.5"
+      ],
+      "gfx": [
+        "gfx908", "gfx90a", "gfx942", "gfx950", "gfx1010",
+        "gfx1011", "gfx1012", "gfx1030", "gfx1031", "gfx1032", "gfx1034", "gfx1100",
+        "gfx1101", "gfx1102", "gfx1200", "gfx1201"
+      ],
+      "gfx_override": {
+        "gfx1031": "10.3.0",
+        "gfx1032": "10.3.0",
+        "gfx1034": "10.3.0",
+        "gfx1101": "11.0.0",
+        "gfx1102": "11.0.0"
+      },
+      "assets": [
+        {
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13468/llama-b13468-bin-ubuntu-rocm-10.0-x64.tar.gz",
+          "size": 135976676,
+          "sha256": "edc8af6129f54553980025ff7c65c05a00298c6328b9cc5c8d794b13c5f66dda",
+          "format": "tar.gz",
+          "version": "b13468"
         }
       ]
     }

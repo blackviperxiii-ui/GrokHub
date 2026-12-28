@@ -26,6 +26,8 @@ fn gpu(name: &str, vram_mb: u64, integrated: bool) -> Gpu {
         integrated,
         unified: false,
         driver: String::new(),
+        device_id: None,
+        gfx: None,
     }
 }
 
