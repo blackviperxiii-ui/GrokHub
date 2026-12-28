@@ -1,16 +1,29 @@
 .gcode-slicer,
+.gcode-setup,
+.gcode-output,
 .gcode-preview {
   display: grid;
   gap: 12px;
   min-width: 0;
 }
 
-.gcode-slicer > .gcode-drop,
+.gcode-drop,
 .gcode-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 12px;
+}
+
+@container print-panel (min-width: 1100px) {
+  .gcode-slicer {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: start;
+  }
+
+  .gcode-slicer:has(.gcode-preview) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  }
 }
 
 .gcode-drop {

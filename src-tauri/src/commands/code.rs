@@ -1,4 +1,4 @@
-//! Code tab, project and ship IPC commands.
+//! Project chat, project and ship IPC commands.
 
 #[cfg(test)]
 use std::path::Path;
@@ -13,7 +13,7 @@ use crate::{
 #[cfg(test)]
 use crate::{code_keep, turns};
 
-/// Code tab: the project list and which project is open.
+/// Project chat: the project list and which project is open.
 #[tauri::command]
 pub(crate) async fn code_projects(
     state: State<'_, ShellState>,
@@ -22,7 +22,7 @@ pub(crate) async fn code_projects(
     off_main(move || projects::listing(&dir, &bound)).await?
 }
 
-/// Code tab: the session's saved plan, as last shown or as the person
+/// Project chat: the session's saved plan, as last shown or as the person
 /// edited it. `None` for a session with no plan.
 #[tauri::command]
 pub(crate) fn code_session_plan(
@@ -32,7 +32,7 @@ pub(crate) fn code_session_plan(
     lead::read_plan(&state.config_dir, &conversation_id)
 }
 
-/// The Code tab's resume prompt for `conversation_id`, noted with the chat
+/// Project chat's resume prompt for `conversation_id`, noted with the chat
 /// as typed by no one: it is built from the session's plan and to-dos,
 /// which the model wrote.
 #[cfg(test)]
@@ -52,7 +52,7 @@ pub(crate) fn code_resume_noted(
     Ok(prompt)
 }
 
-/// Code tab: mark the start of an agent turn, for the "Last turn" diff range.
+/// Project chat: mark the start of an agent turn, for the "Last turn" diff range.
 /// With `conversation_id`, in the folder that chat works in.
 #[tauri::command]
 pub(crate) async fn code_turn_mark(
@@ -64,7 +64,7 @@ pub(crate) async fn code_turn_mark(
     off_main(move || code_range::mark_turn(&config, &dir)).await?
 }
 
-/// Code tab: the files a diff range changed, read only. With
+/// Project chat: the files a diff range changed, read only. With
 /// `conversation_id`, in the folder that chat works in.
 #[tauri::command]
 pub(crate) async fn code_range_changes(
@@ -77,7 +77,7 @@ pub(crate) async fn code_range_changes(
     off_main(move || code_range::changes(&config, &dir, range)).await?
 }
 
-/// Code tab: one file's diff in a diff range, read only. With
+/// Project chat: one file's diff in a diff range, read only. With
 /// `conversation_id`, in the folder that chat works in.
 #[tauri::command]
 pub(crate) async fn code_range_diff(
@@ -94,8 +94,8 @@ pub(crate) async fn code_range_diff(
 const TURN_RUNS: &str = "Wait for the reply to finish, then try again.";
 const NO_CHAT_PROJECT: &str = "Attach a project to this chat first.";
 
-/// The Code tab's folder, or the chat's own: a chat that lost its project
-/// never falls back to the Code tab's.
+/// The app's folder, or the chat's own: a chat that lost its project
+/// never falls back to the app's.
 fn range_dir(state: &ShellState, conversation_id: Option<&str>) -> Result<PathBuf, String> {
     match conversation_id {
         Some(id) => crate::own_folder(state, id).ok_or_else(|| NO_CHAT_PROJECT.to_string()),
@@ -135,7 +135,7 @@ fn chat_project(state: &ShellState, conversation_id: &str) -> Result<(PathBuf, P
     Ok((state.config_dir.clone(), dir))
 }
 
-/// Code tab: the test command to show. With `conversation_id`, for the
+/// Project chat: the test command to show. With `conversation_id`, for the
 /// folder that session works in.
 #[tauri::command]
 pub(crate) async fn code_test_plan(
@@ -161,7 +161,7 @@ pub(crate) async fn code_test_plan(
     .await?
 }
 
-/// Code tab: run the test command, with no confirm. With `conversation_id`,
+/// Project chat: run the test command, with no confirm. With `conversation_id`,
 /// in the folder that session works in. A run in a git repository that
 /// leaves the files as it found them is kept as the project's last test run.
 #[tauri::command]
@@ -203,7 +203,7 @@ pub(crate) async fn code_test_run(
     .await?
 }
 
-/// Code tab: what a push or "Open PR into" would run, or why it won't.
+/// Project chat: what a push or "Open PR into" would run, or why it won't.
 /// With `conversation_id`, the agent window's Tasks panel: the push of the
 /// commit made there, in the session's folder, after every check of the
 /// push.
@@ -223,7 +223,7 @@ pub(crate) async fn code_ship_plan(
     .await
 }
 
-/// Code tab: push the current branch or open its PR, through the push guard,
+/// Project chat: push the current branch or open its PR, through the push guard,
 /// with no confirm. `command`, when given, must be the command the page
 /// showed. With `conversation_id`, the Tasks panel's push of the commit made
 /// there, or its PR: every check runs again.
@@ -244,7 +244,7 @@ pub(crate) async fn code_ship_run(
     .await?
 }
 
-/// Code tab: make and check out a branch the guard counts as the app's own.
+/// Project chat: make and check out a branch the guard counts as the app's own.
 /// With `conversation_id`, in that session's folder.
 #[tauri::command]
 pub(crate) async fn code_new_branch(
@@ -258,7 +258,7 @@ pub(crate) async fn code_new_branch(
     off_main(move || code_ship::new_branch(&config, &dir, &cfg, &name)).await?
 }
 
-/// Code tab: this project's newest pushes, PRs, branches and blocked attempts.
+/// Project chat: this project's newest pushes, PRs, branches and blocked attempts.
 /// With `conversation_id`, of the project that session works in.
 #[tauri::command]
 pub(crate) async fn code_activity_list(

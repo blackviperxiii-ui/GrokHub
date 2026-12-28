@@ -60,7 +60,7 @@ describe("the chat that speaks for her desk", () => {
     const main = chat("main");
     const code = chat("code");
     main.update(true, true);
-    // The Code tab comes on screen while the main chat's voice talks on.
+    // Project chat comes on screen while the main chat's voice talks on.
     code.update(true);
     main.update(false, true);
     expect(deskSpeaker()).toBe(main.me);

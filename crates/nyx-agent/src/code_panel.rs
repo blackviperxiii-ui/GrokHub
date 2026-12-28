@@ -1,4 +1,4 @@
-//! Code tab Settings panel: per-project toggles for local-only nonstop coding
+//! Project chat Settings panel: per-project toggles for local-only nonstop coding
 //! and thresholds. Risky actions always take a backup first; there is no
 //! setting for it.
 //!
@@ -28,7 +28,7 @@ use crate::stall::Did;
 
 /// Per-project toggle store in `{config_dir}`.
 pub const SETTINGS_FILE: &str = "code-panel-settings.json";
-/// App-wide local-only, separate from the Code tab setting.
+/// App-wide local-only, separate from the project chat setting.
 pub const APP_LOCAL_ONLY_FILE: &str = "app-local-only.json";
 /// Per-project backup index in `{config_dir}`.
 pub const BACKUPS_FILE: &str = "code-panel-backups.json";
@@ -127,7 +127,7 @@ const PACKAGE_INSTALLERS: &[(&str, &[&str])] = &[
     ("winget", &["install", "uninstall", "upgrade"]),
 ];
 
-/// Per-project Code tab panel settings. The toggles default to `false`.
+/// Per-project coding panel settings. The toggles default to `false`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PanelSettings {
@@ -135,7 +135,7 @@ pub struct PanelSettings {
     /// without waiting, checkpoint before risky steps, and enforce loop/stall
     /// guards. Nonstop behavior only. Routing reads [`Self::code_local_only`].
     pub local_only_nonstop: bool,
-    /// Code tab only. When set, Code-tab conversations for this project route
+    /// Project chat only. When set, project chats for this project route
     /// to local models. App-wide local-only is a separate setting.
     pub code_local_only: bool,
     /// Warn (never auto-delete) when backup count exceeds this threshold.
@@ -226,7 +226,7 @@ pub struct BackupList {
     pub retention_warning: Option<String>,
 }
 
-/// Full panel state returned to the Code tab's Settings panel.
+/// Full panel state returned to project chat's Settings panel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelState {
@@ -296,7 +296,7 @@ thread_local! {
     static TEST_SESSIONS: RefCell<Option<HashMap<String, BoundSession>>> = const { RefCell::new(None) };
 }
 
-/// RAII test guard isolating bound Code tab sessions on the current thread.
+/// RAII test guard isolating bound project chats on the current thread.
 #[cfg(test)]
 pub struct TestSessionScope;
 
@@ -339,7 +339,7 @@ pub fn project_key(workspace: &Path) -> String {
     }
 }
 
-/// Bind a Code tab conversation to its project folder so routing, guards,
+/// Bind a project chat to its project folder so routing, guards,
 /// checkpoints, and pre-action backups read the project's live panel settings.
 /// Pass `workspace = None` to unbind.
 pub fn bind_session(conversation_id: &str, config_dir: &Path, workspace: Option<&Path>) {
@@ -418,7 +418,7 @@ fn find_session(conversation_id: &str) -> Option<BoundSession> {
     }
 }
 
-/// Live panel settings for a bound Code tab session (or its parent session).
+/// Live panel settings for a bound project chat (or its parent session).
 pub fn session_settings(conversation_id: &str) -> Option<(PathBuf, PathBuf, PanelSettings)> {
     let bound = find_session(conversation_id)?;
     let cfg = load_settings(&bound.config_dir, &bound.workspace);
@@ -474,15 +474,15 @@ pub fn take_heavy_override(conversation_id: &str) -> Option<HeavySkillOverride> 
         .remove(&key)
 }
 
-/// True when `conversation_id` is a Code tab chat (a bound project, or a
-/// `/` child such as a subagent) whose Code-tab local-only setting is on.
+/// True when `conversation_id` is a project chat (a bound project, or a
+/// `/` child such as a subagent) whose project-chat local-only setting is on.
 ///
 /// This does not read the app-wide local-only setting.
 pub fn session_local_only(conversation_id: &str) -> bool {
     session_settings(conversation_id).is_some_and(|(_, _, s)| s.code_local_only)
 }
 
-/// Whether this routed call is Code-tab local-only. A one-run `CloudOnce`
+/// Whether this routed call is project-chat local-only. A one-run `CloudOnce`
 /// heavy-skill override bypasses local-only for that run while keeping
 /// [`session_local_only`] true.
 ///
@@ -615,7 +615,7 @@ pub struct LocalOnlyMigration {
     pub log: String,
 }
 
-/// One-time split of Code-tab local-only from app-wide local-only.
+/// One-time split of project-chat local-only from app-wide local-only.
 ///
 /// A value whose `origin` is `code_toggle` moves onto each saved project's
 /// Code setting and the app-wide flag returns to `previous` (default off).
@@ -705,7 +705,7 @@ fn read_app_local_only(config_dir: &Path) -> AppLocalOnlyFile {
         .unwrap_or_default()
 }
 
-/// Build the full state snapshot for the Code tab's Settings panel.
+/// Build the full state snapshot for project chat's Settings panel.
 pub fn panel_state(config_dir: &Path, workspace: &Path) -> PanelState {
     let settings = load_settings(config_dir, workspace);
     let list = list_backups(config_dir, workspace);

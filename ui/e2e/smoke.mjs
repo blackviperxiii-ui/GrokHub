@@ -423,8 +423,7 @@ async function clickStill(s, el, what) {
  * the turn runs). */
 async function turnOver(s, text) {
   await waitFor(`the reply ${JSON.stringify(text)} and Send`, async () => {
-    // Only the Chat tab's own log and composer: the Code tab's agent window
-    // has a second pair once that tab has opened.
+    // Only the Chat page's own log and composer.
     const replies = await wd("POST", `${s}/elements`, {
       using: "css selector",
       value: "section[aria-label='Chat'] .bubble.assistant:not(.streaming)",

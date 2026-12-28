@@ -1,4 +1,4 @@
-//! Code-tab board watcher (Spec v1, slice S1).
+//! Project-chat board watcher (Spec v1, slice S1).
 //!
 //! Polls a configured board for cards assigned to `mine`, claims each one
 //! with a local lease plus a board-side claim, and hands the host a start
@@ -403,7 +403,7 @@ pub fn update_config(
     Ok(config)
 }
 
-/// A poll and a write-back from the Code tab load, change and save the same
+/// A poll and a write-back from project chat load, change and save the same
 /// state file. One runs at a time, so neither drops the other's change.
 static STATE_WRITER: Mutex<()> = Mutex::new(());
 
@@ -497,7 +497,7 @@ fn remembered_url(state: &WatchState, card_id: &str) -> String {
 }
 
 /// A successful status write. In Progress stays `write_back`. A PR, Done, or
-/// Blocked line uses its own kind so the Code tab can show it, with the
+/// Blocked line uses its own kind so project chat can show it, with the
 /// reason, or the card title when there is none.
 fn log_write(
     state: &mut WatchState,

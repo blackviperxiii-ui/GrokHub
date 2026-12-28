@@ -176,7 +176,6 @@ pub(crate) async fn get_start_chat(
     state: State<'_, ShellState>,
 ) -> Result<history::Transcript, String> {
     let dir = state.config_dir.clone();
-    // Main is never a Code tab session.
     let ticket = begin_chat_load(&state);
     let shown = off_main(move || {
         let id = chat_tabs::ensure_main(&dir, nyx_core::now_ms())?;

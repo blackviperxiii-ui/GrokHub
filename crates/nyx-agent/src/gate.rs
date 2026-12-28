@@ -746,7 +746,7 @@ mod tests {
 
     #[test]
     fn a_code_tab_first_turn_runs_cargo_test() {
-        // The Code tab's first message runs as Chat (not read-only), with an
+        // Project chat's first message runs as Chat (not read-only), with an
         // approvals setting that asks nobody about a soft step.
         let ws = std::path::Path::new("/home/user/my-app");
         let args = r#"{"command":"cargo test"}"#;

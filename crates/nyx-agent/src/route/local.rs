@@ -2049,7 +2049,7 @@ pub(super) fn serve_request_streaming(
     super::local_health::log("n_ctx", Some(&n_ctx.to_string()));
     // Order 27: a local coding turn keeps only code tools and a lean prompt
     // before the window fit (frontier / Hangout chat-only never reach here).
-    // Code tab sessions also keep MCP connectors (Notion Command Center).
+    // Project chats also keep MCP connectors (Notion Command Center).
     // Order 0.109: a Command Center ask puts Notion MCP tools first.
     if crate::tools::coding::wants_on_device(&req.conversation_id) {
         if crate::slim_profile::should_apply(live_tier()) {

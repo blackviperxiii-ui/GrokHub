@@ -1,7 +1,19 @@
+/* Filament, resin and history share a row when they fit, and always fill it. */
 .ledger {
-  display: grid;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
   gap: 20px;
   min-width: 0;
+}
+
+.ledger > * {
+  flex: 1 1 min(100%, 520px);
+  min-width: 0;
+}
+
+.ledger > [role="alert"] {
+  flex-basis: 100%;
 }
 
 .ledger-head {
@@ -32,7 +44,7 @@
 }
 
 .ledger-cards {
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
   align-items: start;
 }
 

@@ -5,6 +5,22 @@
   min-width: 0;
 }
 
+/* Panels share a row when they fit; messages keep a row of their own. */
+.halot-workspace {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.halot-workspace > * {
+  box-sizing: border-box;
+  flex: 1 1 100%;
+}
+
+.halot-workspace > .halot-panel {
+  flex-basis: min(100%, 480px);
+  align-content: start;
+}
+
 .halot-panel {
   display: grid;
   gap: 10px;

@@ -11,53 +11,68 @@ fn chat(text: &str) -> Inspiration {
 }
 
 #[test]
-fn off_by_default_and_snooze_and_mute_end_a_running_turn() {
+fn off_by_default_and_turning_it_off_ends_a_running_turn() {
     let mut s = State::default();
     assert_eq!(s.hold(10, "2026-12-28"), Some("Creative Moments is off"));
     assert!(!s.cloud);
-    s.apply(Action::Enable, 10);
+    s.apply(Action::Enable);
     let rev = s.revision;
     assert_eq!(s.hold(10, "2026-12-28"), None);
-    s.apply(Action::Snooze, 20);
-    assert!(!s.still_allowed(rev, 21));
-    assert_eq!(
-        s.hold(21, "2026-12-28"),
-        Some("Creative Moments is snoozed")
-    );
-    assert!(s.active(20 + SNOOZE_MS));
-    s.apply(Action::Resume, 30);
-    assert!(!s.still_allowed(rev, 30));
-    let rev = s.revision;
-    s.apply(Action::Mute, 40);
-    assert!(!s.still_allowed(rev, 40));
-    assert!(!s.active(40 + 10 * DAY_MS));
+    assert!(s.still_allowed(rev));
+    s.apply(Action::Mute);
+    assert!(!s.still_allowed(rev));
+    assert_eq!(s.hold(40, "2026-12-28"), Some("Creative Moments is off"));
+    s.apply(Action::Enable);
+    // Back on, but the run that started before the change stays ended.
+    assert!(!s.still_allowed(rev));
+}
+
+#[test]
+fn yes_and_no_both_count_as_an_answer() {
+    assert!(!State::default().answered());
+    for action in [Action::Enable, Action::Mute] {
+        let mut s = State::default();
+        s.apply(action);
+        assert!(s.answered());
+    }
+}
+
+#[test]
+fn a_file_saved_with_a_snooze_still_loads() {
+    let s: State = serde_json::from_str(
+        r#"{"enabled":true,"cloud":true,"snoozedUntil":99,"revision":3,"dailyCapCents":2,"monthlyCapCents":6}"#,
+    )
+    .unwrap();
+    assert!(s.enabled && s.cloud && s.answered());
+    assert_eq!((s.daily_cap_cents, s.monthly_cap_cents), (2, 6));
+    assert_eq!(s.hold(10, "2026-12-28"), None);
 }
 
 #[test]
 fn cloud_spending_needs_opt_in_and_stops_at_daily_and_monthly_caps() {
     let mut s = State::default();
-    s.apply(Action::Enable, 1);
-    assert!(s.reserve_cloud(s.revision, 2, "2026-12-01").is_err());
-    s.apply(Action::CloudOn, 2);
+    s.apply(Action::Enable);
+    assert!(s.reserve_cloud(s.revision, "2026-12-01").is_err());
+    s.apply(Action::CloudOn);
     s.monthly_cap_cents = 6;
     let rev = s.revision;
-    assert_eq!(s.reserve_cloud(rev, 3, "2026-12-01"), Ok(()));
-    assert_eq!(s.reserve_cloud(rev, 4, "2026-12-01"), Ok(()));
-    assert!(s.reserve_cloud(rev, 5, "2026-12-01").is_err());
+    assert_eq!(s.reserve_cloud(rev, "2026-12-01"), Ok(()));
+    assert_eq!(s.reserve_cloud(rev, "2026-12-01"), Ok(()));
+    assert!(s.reserve_cloud(rev, "2026-12-01").is_err());
     assert_eq!(s.spent_day("2026-12-01"), 4);
-    assert_eq!(s.reserve_cloud(rev, 6, "2026-12-02"), Ok(()));
-    assert!(s.reserve_cloud(rev, 7, "2026-12-03").is_err());
+    assert_eq!(s.reserve_cloud(rev, "2026-12-02"), Ok(()));
+    assert!(s.reserve_cloud(rev, "2026-12-03").is_err());
     assert_eq!(s.spent_month("2026-12-03"), 6);
     // Moving the clock back doesn't free spending.
-    assert!(s.reserve_cloud(rev, 7, "2026-11-30").is_err());
-    assert_eq!(s.reserve_cloud(rev, 8, "2027-01-01"), Ok(()));
+    assert!(s.reserve_cloud(rev, "2026-11-30").is_err());
+    assert_eq!(s.reserve_cloud(rev, "2027-01-01"), Ok(()));
     assert_eq!(s.spent_month("2027-01-01"), 2);
 }
 
 #[test]
 fn pictures_stay_occasional() {
     let mut s = State::default();
-    s.apply(Action::Enable, 1);
+    s.apply(Action::Enable);
     let start = 10 * DAY_MS;
     for i in 0..2 {
         let now = start + i * BETWEEN_MS;
@@ -92,7 +107,7 @@ fn pictures_stay_occasional() {
 #[test]
 fn a_picture_shared_after_midnight_counts_on_the_new_day() {
     let mut s = State::default();
-    s.apply(Action::Enable, 1);
+    s.apply(Action::Enable);
     let picture = |at_ms| Delivered {
         conversation_id: "shell-1".into(),
         picture: "/tmp/a.png".into(),

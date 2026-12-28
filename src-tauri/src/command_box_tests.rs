@@ -211,7 +211,7 @@ fn a_line_with_a_key_in_it_goes_with_no_card() {
     assert_eq!(judge(&line, ROOT, HOME, &repo()), queued(&line));
 }
 
-/// Lines with a secret the Code tab's word redactor does not know and the
+/// Lines with a secret project chat's word redactor does not know and the
 /// debug bundle hides. The key-shaped values are written in two parts.
 fn other_keyed_lines() -> Vec<String> {
     vec![

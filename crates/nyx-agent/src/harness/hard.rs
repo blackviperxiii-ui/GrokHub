@@ -4237,7 +4237,7 @@ mod tests {
 
     /// The commands an agent runs all day stay off the card, whatever
     /// their quoted words say, in any letter case. A push is a Ship card
-    /// every time; the Code tab's push guard is what lets one to an app
+    /// every time; the project chat push guard is what lets one to an app
     /// branch run.
     #[test]
     fn ordinary_commands_are_not_parked() {

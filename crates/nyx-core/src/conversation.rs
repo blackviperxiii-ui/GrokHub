@@ -464,7 +464,7 @@ pub struct Turn<'a> {
     pub care: &'a str,
     /// The Brief's mood (`calm`, `urgent`, `frustrated`, `low`).
     pub mood: &'a str,
-    /// A Code tab session: its agent keeps the work voice whatever the mood.
+    /// A project chat: its agent keeps the work voice whatever the mood.
     pub code: bool,
 }
 
@@ -494,7 +494,7 @@ impl Turn<'_> {
 
 /// The per-turn line for `turn`, plus a fix line when the last reply slipped.
 ///
-/// A Code tab turn ([`Turn::code`]) whose mood is `frustrated` or `urgent` gets
+/// A project chat turn ([`Turn::code`]) whose mood is `frustrated` or `urgent` gets
 /// no talk line: the person is pushing a stalled agent, not asking to be
 /// soothed, so the work voice holds. It returns `None` unless a fix line is due.
 pub fn cue(turn: &Turn, last: &[Tell]) -> Option<String> {

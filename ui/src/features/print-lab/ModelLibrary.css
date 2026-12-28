@@ -68,7 +68,7 @@
 
 .print-lab-library-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
   gap: 8px;
   margin: 0 0 8px;
   padding: 0;
@@ -213,6 +213,11 @@
   }
 }
 
+.print-lab-workbench,
+.print-lab-workbench-tools {
+  display: contents;
+}
+
 /* Show the 3D view directly below the collapsed library, keeping all controls below it. */
 .print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) {
   display: flex;
@@ -220,14 +225,28 @@
 }
 
 .print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) > .print-lab-library {
+  order: -3;
+}
+
+.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) > [role="alert"],
+.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) .print-lab-workbench-tools > [role="alert"] {
   order: -2;
 }
 
-.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) > [role="alert"] {
+.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) .print-lab-scene {
   order: -1;
 }
 
-.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) > div:has(canvas) {
-  order: -1;
-  margin-bottom: 12px;
+/* With room for both, a loaded 3D view stands beside the tools that change it. */
+@container print-panel (min-width: 1100px) {
+  .print-lab-viewport .print-lab-workbench:has(> .print-lab-scene) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(360px, 38cqi, 680px);
+    gap: 16px;
+    align-items: start;
+  }
+
+  .print-lab-viewport .print-lab-workbench-tools {
+    display: block;
+  }
 }

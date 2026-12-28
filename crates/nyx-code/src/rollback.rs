@@ -1,4 +1,4 @@
-//! Code tab slice 5c: roll a commit back as a new revert commit, then push
+//! Roll a commit back as a new revert commit, then push
 //! it through the same push guard as the Push button.
 //!
 //! Fixed rules: a revert always asks first; it never resets,
@@ -12,12 +12,12 @@ use serde::Serialize;
 use std::path::Path;
 use std::process::Stdio;
 
-/// The newest commits the Code tab offers to revert.
+/// The newest commits project chat offers to revert.
 pub const SHOW: usize = 10;
 
 pub const ALWAYS_ASKS: &str = "A revert always asks first.";
 pub const DIRTY: &str = "Commit or stash your changes first; a revert needs a clean working tree.";
-pub const MERGE: &str = "That's a merge commit. The Code tab reverts one commit at a time.";
+pub const MERGE: &str = "That's a merge commit. A project chat reverts one commit at a time.";
 pub const NOT_HERE: &str = "That commit isn't on this branch.";
 pub const STALE: &str =
     "The branch changed since you confirmed. Check the commands and confirm again.";
@@ -172,7 +172,7 @@ fn log(
     summary: &str,
 ) {
     let host = ship::push_host(dir).unwrap_or(ship::Host::Other);
-    // No kind of its own: the cabin's Code tab matches on every kind, so a
+    // No kind of its own: the activity log's readers match on every kind, so a
     // revert is logged as a push-side entry with its own command.
     let kind = if approved_by == "none" {
         Kind::Blocked

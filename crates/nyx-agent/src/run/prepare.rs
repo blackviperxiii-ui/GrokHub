@@ -152,7 +152,7 @@ pub(super) fn holds_outside_text(history: &[InputItem]) -> bool {
 /// Order 0.5: this Hangout turn is small talk, so its first step offers no
 /// tools. A tool call on such a turn re-runs the step with tools on.
 pub(super) fn turn_is_chat_only(conversation_id: &str, user_text: &str) -> bool {
-    // A Code tab turn is never small talk, and "How's the print?" in Print
+    // A project chat turn is never small talk, and "How's the print?" in Print
     // Lab's chat needs the printer tools.
     !crate::code_guard::is_set(conversation_id)
         && !crate::print_lab_chat::is_print_lab(conversation_id)

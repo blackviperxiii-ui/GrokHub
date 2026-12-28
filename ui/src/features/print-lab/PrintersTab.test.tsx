@@ -84,6 +84,18 @@ describe("PrintersTab", () => {
     vi.restoreAllMocks();
   });
 
+  it("groups a printer's status, controls and CFS into separate panels", async () => {
+    vi.mocked(api.printLabFleet).mockResolvedValue({ printers: [K2_CARD] });
+    vi.mocked(api.printLabTelemetry).mockResolvedValue(baseTelemetry());
+    render(<PrintersTab />);
+    const controls = await screen.findByRole("region", { name: "K2 Plus printer controls" });
+    const panels = Array.from(controls.parentElement!.children);
+    const panelOf = (el: HTMLElement) => panels.findIndex((panel) => panel.contains(el));
+    expect(panelOf(screen.getByText("Nozzle 210/220 °C"))).toBe(0);
+    expect(panelOf(controls)).toBe(1);
+    expect(panelOf(screen.getByRole("region", { name: "K2 Plus CFS tray" }))).toBe(3);
+  });
+
   it("polls live telemetry every 5s and grows the inline thermals chart", async () => {
     vi.useFakeTimers();
     vi.mocked(api.printLabTelemetry)
