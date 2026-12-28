@@ -43,6 +43,8 @@ export interface DoctorDetails {
   cpuOnGpuPlan: boolean;
   plannedBackend: string | null;
   loadedBackend: string | null;
+  /** Linux transparent huge pages, with advice when they can pause a load. */
+  hugePages?: string | null;
 }
 
 export interface DoctorSummary {

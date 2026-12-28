@@ -61,11 +61,13 @@ pub mod local_health;
 pub mod local_history;
 pub mod local_http;
 pub(crate) mod local_calls;
+mod local_scan;
 pub mod local_creative;
 pub mod local_image;
 pub mod local_kv;
 pub mod local_ladder;
 pub mod local_live;
+pub mod local_load;
 pub mod local_metrics;
 mod local_moe;
 pub mod local_oom;
@@ -636,6 +638,9 @@ pub fn call_model(
                 break;
             }
             Err(err) => {
+                if on_provider && live::no_endpoint(&err) {
+                    live::cool_down_for(&dir, &sent.model, &err, nyx_core::now_ms());
+                }
                 out = Err(err);
                 break;
             }

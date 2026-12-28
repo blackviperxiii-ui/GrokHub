@@ -832,7 +832,7 @@ pub(crate) fn spawn_first_load_bench(
     if super::local_autoconfig::tune_dir().is_none() {
         return;
     }
-    let Some(profile) = super::local_autoconfig::profile() else {
+    let Some(profile) = super::local_autoconfig::launch_profile() else {
         return;
     };
     let model_id = super::local_autoconfig::catalog_model_for(&model)

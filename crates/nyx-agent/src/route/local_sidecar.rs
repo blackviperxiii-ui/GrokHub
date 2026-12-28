@@ -819,7 +819,7 @@ impl Sidecar {
                     gpu::mismatch(Some(l), self.bare_cpu, &self.log_text(), true)
             {
                 health::log("gpu_backend_unloaded", Some(&why));
-                if let Some(p) = autoconfig::profile() {
+                if let Some(p) = autoconfig::launch_profile() {
                     autoconfig::note_backend_failed(&p, failed, &why);
                     if actual == Some(Backend::Cpu)
                         && let Some(dir) = autoconfig::tune_dir()
@@ -1228,16 +1228,14 @@ fn spawn_llama(
         let file_mb = nyx_core::gguf::model_bytes(model) / (1024 * 1024);
         let facts = super::local_warm::LoadFacts {
             whole_on_gpu: l.whole_on_gpu(),
-            mlock: l.mlock && l.ple.is_none(),
+            mlock: l.load_mode() == super::local_load::LoadMode::Locked,
             file_mb,
             free_ram_mb: autoconfig::free_now().ram_free_mb,
             cached_pct: super::local_warm::resident_pct(model),
-            engine_dio: help
-                .lines()
-                .any(|l| l.contains("--load-mode") && l.contains("dio")),
+            engine_dio: super::local_load::offers_mode(&help, "dio"),
         };
         if l.ple.is_none() && super::local_warm::direct_load(facts) {
-            args.extend(["--load-mode".to_string(), "dio".to_string()]);
+            super::local_load::set_mode(&mut args, "dio");
         }
         let options = super::local_flags::engine_options(binary);
         if let Some(dir) = super::local_kv::spawn_dir(&options) {
@@ -1247,6 +1245,7 @@ fn spawn_llama(
             ]);
         }
     }
+    super::local_load::fit_to_build(&mut args, &options);
     let device_pin = autoconfig::pin_launch(binary, &mut args, launch, bare_cpu, &options);
     let cpu = bare_cpu || launch.is_some_and(LaunchArgs::runs_on_cpu);
     if cpu {
@@ -1595,7 +1594,7 @@ pub(super) fn note_lazy_chat_allocation_failure(token: &str) {
         super::local_tune::clear_for(token);
         drop(slot);
         local_gov::request_restart();
-    } else if let Some(p) = autoconfig::profile() {
+    } else if let Some(p) = autoconfig::launch_profile() {
         // No trial to take back: the plan itself doesn't fit.
         let bytes = nyx_core::gguf::model_bytes(&side.model);
         let key = autoconfig::tune_key(&side.model, bytes, &p, launch.backend);
@@ -1615,7 +1614,7 @@ fn note_dead_out_of_memory(side: &Sidecar) {
     match (
         side.launch.as_ref(),
         autoconfig::tune_dir(),
-        autoconfig::profile(),
+        autoconfig::launch_profile(),
     ) {
         (Some(launch), Some(dir), Some(p)) => {
             let bytes = nyx_core::gguf::model_bytes(&side.model);
@@ -2201,12 +2200,12 @@ fn start_planned(
                 );
                 if let Some(why) = gpu_err.as_deref() {
                     health::log("gpu_fallback", Some(why));
-                    if let (Some(b), Some(p)) = (gpu_backend, autoconfig::profile()) {
+                    if let (Some(b), Some(p)) = (gpu_backend, autoconfig::launch_profile()) {
                         let why: String = why.chars().take(200).collect();
                         autoconfig::note_backend_failed(&p, b, &why);
                     }
                 }
-                if let Some(p) = autoconfig::profile() {
+                if let Some(p) = autoconfig::launch_profile() {
                     for (b, why) in &failed_backends {
                         let why: String = why.chars().take(200).collect();
                         autoconfig::note_backend_failed(&p, *b, &why);
@@ -2218,7 +2217,7 @@ fn start_planned(
                     let log = side.log_text();
                     for (b, why) in unloaded_backends(&log) {
                         health::log("gpu_backend_unloaded", Some(&why));
-                        if let Some(p) = autoconfig::profile() {
+                        if let Some(p) = autoconfig::launch_profile() {
                             autoconfig::note_backend_failed(&p, b, &why);
                         }
                     }
@@ -3075,7 +3074,7 @@ fn resolve_model_file(config_dir: &Path) -> Option<PathBuf> {
         let model = super::local_swap::catalog_for(&path).filter(|m| m.is_chat());
         push_auto_file(&mut files, &mut seen, path, model);
     }
-    let machine = super::local_autoconfig::profile().map(|lp| lp.picker_profile(None));
+    let machine = super::local_autoconfig::launch_profile().map(|lp| lp.picker_profile(None));
     if let Some(p) = nyx_core::local_picker::auto_home_for(machine.as_ref(), &files) {
         return Some(p);
     }

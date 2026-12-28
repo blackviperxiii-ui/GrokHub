@@ -3398,8 +3398,12 @@ export interface LocalManual {
   ctx: number | null;
   threads: number | null;
   nCpuMoe?: number | null;
+  /** Off keeps a model on the biggest graphics card. Missing means on. */
+  splitGpus?: boolean;
   /** "auto", "q8" or "q4". */
   kv: string;
+  /** "auto", "distribute" or "isolate". */
+  numa?: string;
   idleMinutes: number;
   neverUnload: boolean;
   allowApps: string[];
@@ -3524,7 +3528,11 @@ export interface LocalAiView {
   };
   /** What hardware detection couldn't see. */
   limits: string[];
+  /** Two or more graphics cards can share a model. */
+  canSplitGpus?: boolean;
   maxThreads: number;
+  /** NUMA nodes with CPUs; the NUMA setting shows above 1. */
+  numaNodes?: number;
   engine: LocalEngineInfo;
   draftOffer: LocalDraftOffer | null;
   /** Offers for every catalog model still missing its draft pair. */
@@ -3812,9 +3820,17 @@ export function listHfGgufFiles(repo: string): Promise<HfGgufFile[]> {
   return invoke<HfGgufFile[]>("list_hf_gguf_files", { repo });
 }
 
-/** Downloads into the models folder and registers the file in Auto only. */
+/**
+ * Downloads into the models folder and registers the file in Auto only.
+ * A split GGUF brings every one of its parts.
+ */
 export function downloadHfGguf(repo: string, path: string): Promise<string> {
   return invoke<string>("download_hf_gguf", { repo, path });
+}
+
+/** Progress lines of the running Hugging Face download. */
+export function onHfDownloadEvent(handler: (line: string) => void): Promise<UnlistenFn> {
+  return subscribe<string>("hf-download", handler);
 }
 
 export function runLocalSpeedTest(): Promise<string> {

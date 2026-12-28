@@ -13,7 +13,7 @@ use nyx_core::creality::ToolNeed;
 use nyx_core::print3d::engines::{self, detect::Host, EngineId};
 use nyx_core::print3d::estimates::PlateEstimate;
 use nyx_core::print3d::pipeline::{self, JobModel, SliceJob};
-use nyx_core::print3d::plate::Scratch;
+use nyx_core::print3d::plate::{PlateMatrix, Scratch};
 use nyx_core::print3d::profiles::DEFAULT_MACHINE;
 use nyx_core::print3d::{
     mesh_worker, CrealityProfiles, MeshWorkerClient, ResolvedProfiles, SliceProgress, SliceRequest,
@@ -794,6 +794,9 @@ pub struct LibrarySlice<'a> {
     /// Each model with the filament it prints with, from 1. `None` keeps what
     /// the file says, or the first filament.
     pub models: Vec<(&'a str, Option<usize>)>,
+    /// Where each model stands on the bed, in the same order. Empty leaves
+    /// placing to the slicer.
+    pub transforms: Vec<PlateMatrix>,
     pub profiles: &'a ResolvedProfiles,
     /// `0` slices all plates; `1..` slices a single plate.
     pub plate: u32,
@@ -885,6 +888,9 @@ pub fn slice_library_models(
     if !slice.program.is_file() {
         return Err(format!("{engine} just changed. Slice again."));
     }
+    if !slice.transforms.is_empty() && slice.transforms.len() != slice.models.len() {
+        return Err("Give each model on the plate its own place.".into());
+    }
     let sources = sources(config, slice.models.iter().map(|(name, _)| *name))?;
     let source = &sources.first().ok_or("Pick a model to slice.")?.0;
 
@@ -897,6 +903,7 @@ pub fn slice_library_models(
         models.push(JobModel {
             path: snapshot(path, &scratch.0, i)?,
             filament: *filament,
+            transform: slice.transforms.get(i).copied(),
         });
     }
     check_stop(stop)?;
@@ -980,6 +987,7 @@ fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String
         engine,
         program: &program,
         models: models.into_iter().zip(filaments).collect(),
+        transforms: Vec::new(),
         profiles: &selection.resolved,
         plate,
         arrange,

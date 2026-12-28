@@ -105,6 +105,7 @@ struct DrafterJob {
     done: u64,
     total: Option<u64>,
     verifying: bool,
+    part: Option<(usize, usize)>,
 }
 
 struct State {
@@ -470,11 +471,12 @@ pub fn draft_progress() -> Option<DraftProgress> {
         total: j.total,
         verifying: j.verifying,
         line: if j.verifying {
-            format!("Checking {}…", j.name)
+            format!("Checking {}{}…", j.name, md::part_label(j.part))
         } else {
             format!(
-                "Downloading {}: {}",
+                "Downloading {}{}: {}",
                 j.name,
+                md::part_label(j.part),
                 md::progress_line(j.done, j.total)
             )
         },
@@ -752,6 +754,7 @@ fn claim_drafter_job(
         done,
         total: Some(d.download_mb * MIB),
         verifying: false,
+        part: None,
     });
     Ok(())
 }
@@ -836,6 +839,7 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
                             j.verifying = false;
                         }
                         Progress::Verifying => j.verifying = true,
+                        Progress::Part { .. } => {}
                     }
                 }
             }
@@ -1005,6 +1009,7 @@ pub fn start_drafter(
                             j.verifying = false;
                         }
                         Progress::Verifying => j.verifying = true,
+                        Progress::Part { index, count } => j.part = Some((index, count)),
                     }
                 }
             }
@@ -1040,7 +1045,7 @@ pub fn start_drafter(
             }
             md::Outcome::BadChecksum => {
                 let msg = format!(
-                    "{} didn't match its published checksum, so it was deleted. Try the download again.",
+                    "{} didn't match its published checksum, so the file was moved to the quarantine folder and not installed. Try the download again.",
                     model.name
                 );
                 ("error", Some(msg.clone()), Some(msg))

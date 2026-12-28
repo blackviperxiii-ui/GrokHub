@@ -1292,6 +1292,19 @@ export function LocalAi({
                 <option value="q4">Q4</option>
               </select>
             </label>
+            {(view.numaNodes ?? 1) > 1 && (
+              <label>
+                {`NUMA (${view.numaNodes} memory nodes)`}
+                <select
+                  value={manual.numa ?? "auto"}
+                  onChange={(e) => setManual({ numa: e.target.value })}
+                >
+                  <option value="auto">Engine default</option>
+                  <option value="distribute">Spread over every node</option>
+                  <option value="isolate">Stay on one node</option>
+                </select>
+              </label>
+            )}
             <label>
               Unload after idle (minutes)
               <input
@@ -1302,6 +1315,14 @@ export function LocalAi({
               />
             </label>
           </div>
+          {view.canSplitGpus && (
+            <Toggle
+              checked={manual.splitGpus !== false}
+              onChange={(on) => setManual({ splitGpus: on })}
+            >
+              Split a model across graphics cards
+            </Toggle>
+          )}
           <h3>Apps</h3>
           <label>
             Never pause for these apps (one per line)

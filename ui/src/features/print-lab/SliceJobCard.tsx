@@ -53,7 +53,7 @@ export function SliceJobCard({ job, stopping, onStop }: {
               <tr key={f.number}>
                 <th scope="row">
                   {f.color && <span className="gcode-swatch" style={{ background: f.color }} />}
-                  {f.number}. {f.name ?? f.material ?? "Unknown"}
+                  {f.number}. {f.name ?? f.material ?? "Unknown"}{f.slot ? ` · ${f.slot}` : ""}
                 </th>
                 <td>{grams(f.grams)}</td>
                 <td>{metres(f.lengthM)}</td>
@@ -72,7 +72,7 @@ export function SliceJobCard({ job, stopping, onStop }: {
       <p>
         {job.calibration
           ? "Calibration: on. The printer levels and calibrates before this print."
-          : "Calibration: off, for TPU or a measured pressure advance."}
+          : "Calibration: off, for TPU, a measured pressure advance, or because you turned it off."}
       </p>
       <p className="slice-note slice-path">G-code file: {job.path}</p>
     </section>

@@ -2088,14 +2088,14 @@ fn gemini_thinks(model: &str) -> bool {
 }
 
 /// True when `dest` documents top-level `parallel_tool_calls: true` on
-/// tool-bearing requests (xAI, OpenAI, OpenRouter). Anthropic, Gemini,
-/// local engines, and unknown endpoints omit it so strict schemas never 400.
+/// tool-bearing requests (xAI, OpenAI). Anthropic, Gemini, local engines,
+/// and unknown endpoints omit it so strict schemas never 400. OpenRouter
+/// omits it too: most of its models don't list the field, and under
+/// `require_parameters` that leaves no endpoint. Its default is `true`.
 pub fn documents_parallel_tool_calls(dest: nyx_core::adult_guard::Dest) -> bool {
     matches!(
         dest,
-        nyx_core::adult_guard::Dest::Xai
-            | nyx_core::adult_guard::Dest::OpenAi
-            | nyx_core::adult_guard::Dest::OpenRouter
+        nyx_core::adult_guard::Dest::Xai | nyx_core::adult_guard::Dest::OpenAi
     )
 }
 
@@ -3427,6 +3427,41 @@ pub fn policy_refusal(status: u16, message: &str) -> bool {
             .any(|w| message.contains(w))
 }
 
+/// What the chat says when OpenRouter has no endpoint left that can take
+/// this request and no other model could answer it.
+pub const NO_ENDPOINT: &str = "OpenRouter has no available provider that can run this model for this request right now. Try again in a few minutes, or let the app choose another model.";
+
+/// OpenRouter found no endpoint for the model and the fields sent: "No
+/// endpoints found ..." or a pointer to its provider-routing guide.
+pub fn no_endpoint(status: u16, message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    matches!(status, 400 | 404 | 422 | 502)
+        && (lower.contains("no endpoints found")
+            || lower.contains("no allowed providers are available")
+            || lower.contains("/provider-selection")
+            || lower.contains("/provider-routing"))
+}
+
+/// Take out of an OpenRouter `body` the optional fields `meta`'s listing
+/// says the model doesn't take. Under `require_parameters`, any one of
+/// them leaves the call no endpoint.
+pub fn fit_openrouter_body(body: &mut Value, meta: &ModelMeta) {
+    let Some(fields) = body.as_object_mut() else {
+        return;
+    };
+    fields.remove("parallel_tool_calls");
+    if meta.reasoning == Some(false) {
+        for field in ["reasoning", "reasoning_effort", "include_reasoning"] {
+            fields.remove(field);
+        }
+    }
+    if meta.structured_output == Some(false) {
+        for field in ["response_format", "structured_outputs"] {
+            fields.remove(field);
+        }
+    }
+}
+
 /// OpenRouter's own free router, a model id like any other.
 pub const OPENROUTER_FREE_ROUTER: &str = nyx_core::model_registry::discover::OPENROUTER_FREE_ROUTER;
 
@@ -3581,6 +3616,9 @@ fn error_of(
         .unwrap_or("");
     if openrouter && policy_refusal(status, msg) {
         return ClientError::Protocol(POLICY_REFUSED.to_string());
+    }
+    if openrouter && no_endpoint(status, msg) {
+        return ClientError::Protocol(NO_ENDPOINT.to_string());
     }
     let redacted = nyx_core::redact_secrets(msg);
     if status == 400
@@ -3820,8 +3858,17 @@ fn prepare_call(
         max_output,
         to,
     );
+    // A model that reasons but lists no efforts: ask for the thinking the chat shows.
+    let meta = reg.get(model).map(|r| &r.meta);
+    let reasons = meta.and_then(|m| m.reasoning) == Some(true);
+    if openrouter && reasons && effort.is_none() && shown {
+        body["reasoning"] = json!({"enabled": true});
+    }
+    if let Some(meta) = meta.filter(|_| openrouter) {
+        fit_openrouter_body(&mut body, meta);
+    }
     let backup = openrouter
-        .then(|| call_backup(config_dir, &reg, &profiles, class, model, effort, &req))
+        .then(|| call_backup(config_dir, &reg, &profiles, class, model, &body, &req))
         .flatten();
     let backup_wire = backup
         .as_deref()
@@ -3830,11 +3877,6 @@ fn prepare_call(
     if openrouter {
         apply_openrouter_routing(&mut body, &routing());
         apply_openrouter_picks(&mut body, backup_wire, &req.conversation_id);
-    }
-    // A model that reasons but lists no efforts: ask for the thinking the chat shows.
-    let reasons = reg.get(model).and_then(|r| r.meta.reasoning) == Some(true);
-    if openrouter && reasons && effort.is_none() && shown {
-        body["reasoning"] = json!({"enabled": true});
     }
     // The same for a Claude model, which thinks only when asked to.
     let claude = p.kind == ProviderKind::Anthropic;
@@ -4511,20 +4553,18 @@ pub fn live_listing(config_dir: &Path, id: &str) -> Result<usize, ClientError> {
 }
 
 /// The backup for an OpenRouter call of `class` to `model`: it must take what
-/// this request sends (`require_parameters`): tools when it carries them, an
-/// effort when one goes or the lane reasons, images when it has them.
+/// this request sends (`require_parameters`): tools when it carries them,
+/// reasoning when `body` asks for it or the lane reasons, images when it has them.
 fn call_backup(
     config_dir: &Path,
     reg: &Registry,
     profiles: &BTreeMap<String, ModelProfile>,
     class: &str,
     model: &str,
-    effort: Option<&str>,
+    body: &Value,
     req: &ResponsesRequest,
 ) -> Option<String> {
-    let effort_sent = effort
-        .map(str::trim)
-        .is_some_and(|e| !e.is_empty() && e != "none");
+    let reasoning_sent = body.get("reasoning").is_some();
     let ctx_tokens = crate::compact::estimate_input_tokens(&req.input);
     let needs_image = req
         .input
@@ -4532,7 +4572,7 @@ fn call_backup(
         .any(|i| matches!(i, InputItem::Message { content, .. } if has_image(content)));
     let need = PickNeed {
         tools: !req.tools.is_empty(),
-        reasoning: effort_sent || super::lane_needs_reasoning(class),
+        reasoning: reasoning_sent || super::lane_needs_reasoning(class),
         ctx_tokens,
     };
     let fit = super::policy::Fit {
@@ -4869,7 +4909,8 @@ mod tests {
         );
         assert_eq!(openai_hosted_only.get("parallel_tool_calls"), None);
 
-        // OpenRouter documents parallel_tool_calls: true when function tools exist.
+        // OpenRouter models that don't list parallel_tool_calls have no
+        // endpoint for a request that sends it.
         let (or_body, _) = request_body_for(
             SearchRoute::OpenRouterNative,
             ProviderKind::OpenAiCompatible,
@@ -4879,7 +4920,8 @@ mod tests {
             None,
             Dest::OpenRouter,
         );
-        assert_eq!(or_body["parallel_tool_calls"], json!(true));
+        assert_eq!(or_body["tools"][0]["function"]["name"], "read_file");
+        assert_eq!(or_body.get("parallel_tool_calls"), None);
 
         // xAI via OpenAI-compatible route also documents parallel_tool_calls: true.
         let (xai_body, _) = request_body_for(
