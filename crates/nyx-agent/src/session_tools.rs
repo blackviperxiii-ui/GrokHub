@@ -299,9 +299,7 @@ fn todo_write(session: &str, arguments: &str, on_event: &mut dyn FnMut(LoopEvent
         }
         // Preserve the existing plan so a restart does not replay this ignored write.
         persist_todos(session, &current);
-        return ToolOutput::ok(
-            "Updating this app does not use a Plan. Continue the update and verify the new version without writing todos.",
-        );
+        return ToolOutput::ok(self_update::IGNORED_WRITE);
     }
     if let Err(err) = apply_todos(&mut current, &value) {
         return ToolOutput::err(err);
@@ -345,7 +343,7 @@ fn finding_line(name: &str, failed: bool, output: &str) -> String {
 /// Record one finished tool on the row that is `in_progress` right now, so a
 /// later `todo_write` merge can keep those lines as the step's review notes.
 pub(crate) fn note_tool_on_active_step(session: &str, name: &str, failed: bool, output: &str) {
-    if session.is_empty() || is_session_tool(name) {
+    if session.is_empty() || is_session_tool(name) || self_update::active(session) {
         return;
     }
     let mut rows = todos_for(session);
@@ -409,7 +407,7 @@ pub(crate) fn begin_step_work(session: &str) {
 /// step `in_progress`. Findings already on the row stay. Returns whether the
 /// list changed.
 pub(crate) fn check_off_finished_steps(session: &str, on_event: &mut dyn FnMut(LoopEvent)) -> bool {
-    if session.is_empty() {
+    if session.is_empty() || self_update::active(session) {
         return false;
     }
     let work = step_work()

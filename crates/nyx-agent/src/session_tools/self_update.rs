@@ -1,6 +1,6 @@
 //! Updating Nyx Agent itself runs without a Plan card.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use super::TodoItem;
@@ -80,6 +80,7 @@ pub(crate) fn is_self_update(text: &str) -> bool {
             continue;
         }
         let mut j = i + 1;
+        let mut own_app = false;
         while j < ws.len()
             && matches!(
                 ws[j],
@@ -98,18 +99,23 @@ pub(crate) fn is_self_update(text: &str) -> bool {
         {
             // "update your app" and "update your own app" refer to this app.
             if ws[j] == "your" && matches!(ws.get(j + 1), Some(&"app") | Some(&"application")) {
-                return true;
+                own_app = true;
+                j += 1;
+                break;
             }
             if ws[j] == "your"
                 && ws.get(j + 1) == Some(&"own")
                 && matches!(ws.get(j + 2), Some(&"app") | Some(&"application"))
             {
-                return true;
+                own_app = true;
+                j += 2;
+                break;
             }
             j += 1;
         }
         let rest = &ws[j..];
         let consumed = match rest {
+            ["app" | "application", ..] if own_app => 1,
             ["yourself", ..] => 1,
             ["nyx", "agent", ..] => 2,
             ["nyx", ..] => 1,
@@ -244,9 +250,21 @@ pub(crate) fn saved_self_update(session: &str, rows: &[TodoItem]) -> bool {
     history_is_self_update(&info.input())
 }
 
+pub(crate) const IGNORED_WRITE: &str =
+    "Updating this app does not use a Plan. Continue the update and verify the new version without writing todos.";
+
 fn history_is_self_update(history: &[InputItem]) -> bool {
     let mut latest: Option<bool> = None;
     let mut written: Option<bool> = None;
+    let ignored: HashSet<&str> = history
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::FunctionCallOutput { call_id, output } if output.contains(IGNORED_WRITE) => {
+                Some(call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
     for item in history {
         match item {
             InputItem::Message { role, .. } if role == "user" => {
@@ -262,8 +280,10 @@ fn history_is_self_update(history: &[InputItem]) -> bool {
                 }
             }
             InputItem::FunctionCall {
-                name, arguments, ..
-            } if name == "todo_write" => {
+                call_id,
+                name,
+                arguments,
+            } if name == "todo_write" && !ignored.contains(call_id.as_str()) => {
                 let mut rows = Vec::new();
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) {
                     if super::apply_todos(&mut rows, &value).is_ok()
@@ -277,14 +297,8 @@ fn history_is_self_update(history: &[InputItem]) -> bool {
             _ => {}
         }
     }
-    // A later update request replaces the earlier checklist when it seeds a workflow.
-    match (written, latest) {
-        (Some(true), Some(false)) => false,
-        (Some(false), Some(true)) => true,
-        (Some(value), _) => value,
-        (None, Some(value)) => value,
-        (None, None) => false,
-    }
+    // Classify the checklist by the request that wrote it.
+    written.or(latest).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -353,6 +367,8 @@ mod tests {
             "Nyx, update Discord",
             "update Nyx settings",
             "update Nyx Agent's memory",
+            "update your app settings",
+            "update your own app settings",
             "don't update Nyx Agent",
             "how do I update Nyx Agent?",
             "fix the parser",
@@ -456,6 +472,54 @@ mod tests {
                 super::super::invalidate_todos(s);
                 assert_eq!(super::super::todos_for(s).len(), expected);
             }
+        }
+    }
+
+    #[test]
+    fn self_update_keeps_another_apps_saved_plan_after_reload() {
+        for ignored in [false, true] {
+            let f = Fixture::new(&format!("preserve{ignored}"));
+            let _guard = crate::perm::ConfigGuard::set(&f.dir);
+            let s = f.session.as_str();
+            let mut items = vec![
+                user("update the Discord app"),
+                InputItem::FunctionCall {
+                    call_id: "c1".into(),
+                    name: "todo_write".into(),
+                    arguments: update_args("in_progress"),
+                },
+                user("update Nyx Agent"),
+            ];
+            if ignored {
+                items.push(InputItem::FunctionCall {
+                    call_id: "c2".into(),
+                    name: "todo_write".into(),
+                    arguments: update_args("pending"),
+                });
+                items.push(InputItem::FunctionCallOutput {
+                    call_id: "c2".into(),
+                    output: IGNORED_WRITE.into(),
+                });
+            }
+            crate::session::append_turn_progress(s, "/tmp", "grok-4.7", &items, &[], false)
+                .unwrap();
+            let mut rows = Vec::new();
+            super::super::apply_todos(
+                &mut rows,
+                &serde_json::from_str(&update_args("in_progress")).unwrap(),
+            )
+            .unwrap();
+            super::super::persist_todos(s, &rows);
+            super::super::invalidate_todos(s);
+            assert_eq!(super::super::todos_for(s), rows);
+
+            assert!(begin_turn(s, "update Nyx Agent", &[]));
+            super::super::note_tool_on_active_step(s, "run_terminal_command", false, "updated");
+            assert!(!super::super::check_off_finished_steps(s, &mut |_| {}));
+            assert_eq!(super::super::todos_for(s), rows);
+
+            super::super::invalidate_todos(s);
+            assert_eq!(super::super::todos_for(s), rows);
         }
     }
 }
