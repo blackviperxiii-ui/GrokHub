@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { call } from "../../transport";
-import { CameraFeed, captureCameraSnapshot } from "./CameraFeed";
+import { CameraFeed, captureCameraSnapshot, captureVisionSnapshot } from "./CameraFeed";
 import { printLabViewFor, setPrintLabModel } from "./contextView";
 
 vi.mock("../../transport", () => ({ call: vi.fn() }));
@@ -208,5 +208,35 @@ describe("CameraFeed", () => {
     await Promise.resolve();
     expect(peer(0).close).toHaveBeenCalledTimes(1);
     expect(peer(0).remoteDescription).toBeNull();
+  });
+});
+
+describe("vision camera capture", () => {
+  it("reads a live frame without opening another camera connection", async () => {
+    render(<CameraFeed printer="K2 Plus" thumbnail={null} />);
+    await waitFor(() => expect(peer(0).remoteDescription).not.toBeNull());
+    act(() => peer(0).frame());
+
+    const captured = await captureVisionSnapshot("K2 Plus", new AbortController().signal);
+    expect(captured).toEqual({ dataUrl: JPEG, width: 640, height: 480 });
+    expect(FakePeer.all).toHaveLength(1);
+    expect(peer(0).close).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalledWith("print_lab_camera_snapshot", expect.anything());
+  });
+
+  it("releases a connecting live view and restores it after capturing", async () => {
+    render(<CameraFeed printer="K2 Plus" thumbnail={null} />);
+    await waitFor(() => expect(peer(0).remoteDescription).not.toBeNull());
+
+    const captured = captureVisionSnapshot("K2 Plus", new AbortController().signal);
+    await waitFor(() => expect(peer(1).remoteDescription).not.toBeNull());
+    expect(peer(0).close).toHaveBeenCalledTimes(1);
+    act(() => peer(1).frame());
+    await expect(captured).resolves.toEqual({ dataUrl: JPEG, width: 640, height: 480 });
+    expect(peer(1).close).toHaveBeenCalledTimes(1);
+
+    await waitFor(() => expect(peer(2).remoteDescription).not.toBeNull());
+    act(() => peer(2).frame());
+    expect(screen.getByRole("status")).toHaveTextContent("Live");
   });
 });

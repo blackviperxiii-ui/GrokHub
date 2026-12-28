@@ -823,7 +823,7 @@ pub fn full_path(raw: &str) -> Option<PathBuf> {
 /// are applied as the walk goes, every folder or file that exists is
 /// canonicalized, and a dangling symlink is followed to its target. What
 /// does not exist yet is kept as written.
-fn canonical_prefix(path: &Path) -> PathBuf {
+pub(crate) fn canonical_prefix(path: &Path) -> PathBuf {
     /// Symlinks followed before the rest is kept as written, as the OS caps
     /// a chain of links.
     const MAX_HOPS: usize = 40;

@@ -7,8 +7,10 @@
 //! shared by the conversation's steps, so `/rewind step` can put back every
 //! file a shell command changed or deleted and move aside the ones it made.
 //! Unchanged files are found by size and mtime and cost no copy. Sensitive `$HOME` leaves (via [`nyx_core::rewind_sensitive`]) are never
-//! copied. Retention keeps the last [`MAX_RUNS`] conversation runs or
-//! [`MAX_BYTES`] of store, whichever bound hits first.
+//! copied. What a step could not keep (a file over the caps, a private one)
+//! makes it partial, and the listing and the restore say so. Retention keeps
+//! the last [`MAX_RUNS`] conversation runs or [`MAX_BYTES`] of store,
+//! whichever bound hits first.
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -40,6 +42,9 @@ const SNAPSHOT_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// the hash can't hide behind an unchanged size and mtime (git's "racy" rule).
 const RACY_NANOS: u128 = 2_000_000_000;
 
+/// Left-out files a partial step names before "and N more".
+const GAPS_NAMED: usize = 5;
+
 thread_local! {
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
 }
@@ -59,6 +64,90 @@ struct Manifest {
     /// The workspace as it stood before the step's first shell command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot: Option<Snapshot>,
+    /// Changes the step made that it holds nothing to undo with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unsaved: Vec<Unsaved>,
+}
+
+impl Manifest {
+    fn new(step: u64) -> Self {
+        Self {
+            step,
+            created_at: now_secs(),
+            files: Vec::new(),
+            snapshot: None,
+            unsaved: Vec::new(),
+        }
+    }
+
+    /// What this step's restore can't put back, for the person; `None` when
+    /// the step holds everything.
+    fn gaps(&self) -> Option<String> {
+        let mut gaps = Vec::new();
+        if let Some(snap) = &self.snapshot {
+            let missing: Vec<&str> = snap
+                .left_out
+                .iter()
+                .map(String::as_str)
+                .filter(|rel| {
+                    // An edit before the command kept its own copy. A copy made
+                    // after it may already hold what the command changed.
+                    let key = format!("{}/{rel}", snap.root);
+                    !self
+                        .files
+                        .iter()
+                        .take(snap.edits_before)
+                        .any(|f| f.path == key)
+                })
+                .collect();
+            if !missing.is_empty() {
+                let more = match missing.len().saturating_sub(GAPS_NAMED) {
+                    0 => String::new(),
+                    n => format!(" and {n} more"),
+                };
+                gaps.push(format!(
+                    "{} file(s) too big, private or unreadable to save: {}{more}",
+                    missing.len(),
+                    missing[..missing.len().min(GAPS_NAMED)].join(", ")
+                ));
+            }
+            if !snap.complete {
+                gaps.push(format!(
+                    "some of the workspace: it has more than {SNAPSHOT_MAX_FILES} files or a folder that can't be read"
+                ));
+            }
+        }
+        gaps.extend(self.unsaved.iter().map(|gap| {
+            match gap {
+                Unsaved::PrivateFile => "an edit to a private file, which is never copied",
+                Unsaved::Shell => {
+                    "a shell command's changes, in a folder that can't be saved whole"
+                }
+            }
+            .to_string()
+        }));
+        (!gaps.is_empty()).then(|| gaps.join("; "))
+    }
+
+    fn set_snapshot(&mut self, mut snap: Snapshot) {
+        snap.edits_before = self.files.len();
+        self.snapshot = Some(snap);
+    }
+
+    fn note_unsaved(&mut self, gap: Unsaved) {
+        if !self.unsaved.contains(&gap) {
+            self.unsaved.push(gap);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum Unsaved {
+    /// An edit to a sensitive file.
+    PrivateFile,
+    /// A shell command that ran with no workspace snapshot.
+    Shell,
 }
 
 /// The workspace before a shell command: every walked file, by path under
@@ -75,6 +164,9 @@ struct Snapshot {
     /// sensitive): a restore neither writes them nor moves them aside.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     left_out: Vec<String>,
+    /// How many of the step's `files` were copied before this snapshot.
+    #[serde(default)]
+    edits_before: usize,
     /// The walk saw the whole workspace; only then may a restore move aside
     /// files the snapshot doesn't hold.
     complete: bool,
@@ -125,6 +217,8 @@ pub struct StepInfo {
     pub step: u64,
     pub created_at: u64,
     pub files: Vec<String>,
+    /// What the step could not save, so its restore is not a whole undo.
+    pub partial: Option<String>,
 }
 
 /// Begin a new step for this conversation's next tool batch. Returns the step id.
@@ -135,26 +229,23 @@ pub fn begin_step(conversation_id: &str) -> Option<u64> {
     }
     let step = next_step_id(&conv_dir(&conv));
     let dir = step_dir(&conv, step);
-    if let Err(err) = fs::create_dir_all(dir.join("blobs")) {
-        eprintln!("file_checkpoint: could not create step dir: {err}");
-        return None;
-    }
-    let manifest = Manifest {
-        step,
-        created_at: now_secs(),
-        files: Vec::new(),
-        snapshot: None,
-    };
-    if let Err(err) = save_manifest(&dir, &manifest) {
-        eprintln!("file_checkpoint: could not write manifest: {err}");
-        return None;
-    }
+    // Even when the folder below can't be made: then `before_write` tries
+    // again and refuses the edit, instead of filing it under an older step or
+    // letting it go with no copy.
     ACTIVE.with(|slot| {
         *slot.borrow_mut() = Some(Active {
             conversation: conv,
             step,
         });
     });
+    if let Err(err) = fs::create_dir_all(dir.join("blobs")) {
+        eprintln!("file_checkpoint: could not create step dir: {err}");
+        return None;
+    }
+    if let Err(err) = save_manifest(&dir, &Manifest::new(step)) {
+        eprintln!("file_checkpoint: could not write manifest: {err}");
+        return None;
+    }
     Some(step)
 }
 
@@ -166,43 +257,47 @@ pub fn clear_active_for_tests() {
 
 /// Snapshot `path` before an agent write. No-op when there is no active step,
 /// the path is sensitive, or this path was already snapshotted in the step.
-pub fn before_write(path: &Path) {
+/// On an error the file has no undo copy, so the caller must not write it.
+/// Call it under the file's lock, once the write is sure to go ahead.
+pub fn before_write(path: &Path) -> Result<(), String> {
+    keep_before_write(path)
+        .map_err(|err| format!("could not save an undo copy, so nothing was changed: {err}"))
+}
+
+fn keep_before_write(path: &Path) -> Result<(), String> {
     let Some(active) = ACTIVE.with(|slot| slot.borrow().clone()) else {
-        return;
+        return Ok(());
     };
     let homes = home_keys();
     let key = path_key(path);
-    if key.is_empty() || sensitive(&key, &homes) || sensitive(&canonical_key(path), &homes) {
-        return;
+    if key.is_empty() {
+        return Ok(());
     }
     let step_dir = step_dir(&active.conversation, active.step);
-    if let Err(err) = fs::create_dir_all(step_dir.join("blobs")) {
-        eprintln!("file_checkpoint: could not create step dir: {err}");
-        return;
+    fs::create_dir_all(step_dir.join("blobs")).map_err(|e| e.to_string())?;
+    let mut manifest = open_manifest(&step_dir, active.step)?;
+    if sensitive(&key, &homes) || sensitive(&canonical_key(path), &homes) {
+        manifest.note_unsaved(Unsaved::PrivateFile);
+        return save_manifest(&step_dir, &manifest);
     }
-    let mut manifest = load_manifest(&step_dir).unwrap_or_else(|| Manifest {
-        step: active.step,
-        created_at: now_secs(),
-        files: Vec::new(),
-        snapshot: None,
-    });
     if manifest.files.iter().any(|f| f.path == key) || in_snapshot(&manifest, &canonical_key(path))
     {
-        return;
+        return Ok(());
     }
-    let entry = if path.is_file() {
+    // Only a file that is surely not there counts as made by the write: a
+    // restore moves those aside.
+    let exists = match fs::metadata(path) {
+        Ok(meta) => meta.is_file(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.to_string()),
+    };
+    let entry = if exists {
         let blob = blob_name(&key);
-        let dest = step_dir.join("blobs").join(&blob);
-        match copy_file_bytes(path, &dest) {
-            Ok(()) => FileEntry {
-                path: key,
-                kind: EntryKind::Content,
-                blob: Some(blob),
-            },
-            Err(err) => {
-                eprintln!("file_checkpoint: could not copy {}: {err}", path.display());
-                return;
-            }
+        copy_file_bytes(path, &step_dir.join("blobs").join(&blob))?;
+        FileEntry {
+            path: key,
+            kind: EntryKind::Content,
+            blob: Some(blob),
         }
     } else {
         FileEntry {
@@ -212,11 +307,9 @@ pub fn before_write(path: &Path) {
         }
     };
     manifest.files.push(entry);
-    if let Err(err) = save_manifest(&step_dir, &manifest) {
-        eprintln!("file_checkpoint: could not write manifest: {err}");
-        return;
-    }
+    save_manifest(&step_dir, &manifest)?;
     prune_keeping(Some(&active.conversation));
+    Ok(())
 }
 
 /// Commands that write files whatever their arguments, lowercased: the sh
@@ -528,24 +621,30 @@ pub fn before_shell(workspace: &Path, command: &str) -> usize {
     if reads_only(command) {
         return 0;
     }
-    let Ok(root) = workspace.canonicalize() else {
-        return 0;
-    };
     let dir = step_dir(&active.conversation, active.step);
-    let mut manifest = load_manifest(&dir).unwrap_or_else(|| Manifest {
-        step: active.step,
-        created_at: now_secs(),
-        files: Vec::new(),
-        snapshot: None,
-    });
+    let mut manifest = match open_manifest(&dir, active.step) {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            eprintln!("file_checkpoint: {err}");
+            return 0;
+        }
+    };
     if let Some(snap) = &manifest.snapshot {
         return snap.files.len();
     }
-    let Some(snap) = take_snapshot(&active.conversation, &root, command) else {
+    let snap = workspace
+        .canonicalize()
+        .ok()
+        .and_then(|root| take_snapshot(&active.conversation, &root, command));
+    let Some(snap) = snap else {
+        manifest.note_unsaved(Unsaved::Shell);
+        if let Err(err) = save_manifest(&dir, &manifest) {
+            eprintln!("file_checkpoint: could not write manifest: {err}");
+        }
         return 0;
     };
     let count = snap.files.len();
-    manifest.snapshot = Some(snap);
+    manifest.set_snapshot(snap);
     if let Err(err) = save_manifest(&dir, &manifest) {
         eprintln!("file_checkpoint: could not write manifest: {err}");
         return 0;
@@ -702,7 +801,7 @@ fn snapshot_root_ok(key: &str, home: &str) -> bool {
 
 /// The workspace's regular files, as the grep tool walks it: `.gitignore`d
 /// and `.git` left out, dotfiles in, links not followed. The flag is false
-/// when the walk stopped at `limit` files.
+/// when the walk stopped at `limit` files or could not read a folder.
 fn walk_files(root: &Path, limit: usize) -> (Vec<(PathBuf, String)>, bool) {
     let walker = ignore::WalkBuilder::new(root)
         .standard_filters(false)
@@ -715,7 +814,12 @@ fn walk_files(root: &Path, limit: usize) -> (Vec<(PathBuf, String)>, bool) {
         .filter_entry(|ent| ent.file_name() != ".git")
         .build();
     let mut out = Vec::new();
-    for ent in walker.flatten() {
+    let mut whole = true;
+    for ent in walker {
+        let Ok(ent) = ent else {
+            whole = false;
+            continue;
+        };
         if !ent.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
@@ -732,7 +836,7 @@ fn walk_files(root: &Path, limit: usize) -> (Vec<(PathBuf, String)>, bool) {
             .join("/");
         out.push((ent.path().to_path_buf(), rel));
     }
-    (out, true)
+    (out, whole)
 }
 
 fn take_snapshot(conv: &str, root: &Path, command: &str) -> Option<Snapshot> {
@@ -765,7 +869,7 @@ fn take_snapshot(conv: &str, root: &Path, command: &str) -> Option<Snapshot> {
             e.len == len
                 && e.mtime == mtime
                 && e.hashed_at >= mtime.saturating_add(RACY_NANOS)
-                && objects.join(&e.object).is_file()
+                && holds(&objects.join(&e.object), len)
         });
         if let Some(hit) = cached {
             files.push(SnapFile {
@@ -784,7 +888,7 @@ fn take_snapshot(conv: &str, root: &Path, command: &str) -> Option<Snapshot> {
         };
         let object = sha_hex(&bytes);
         let dest = objects.join(&object);
-        if !dest.is_file() {
+        if !holds(&dest, bytes.len() as u64) {
             if let Err(err) = write_object(&dest, &bytes) {
                 eprintln!("file_checkpoint: could not store {}: {err}", path.display());
                 left_out.push(rel);
@@ -814,6 +918,7 @@ fn take_snapshot(conv: &str, root: &Path, command: &str) -> Option<Snapshot> {
         command: shown,
         files,
         left_out,
+        edits_before: 0,
         complete,
     })
 }
@@ -1057,18 +1162,28 @@ fn move_symlink_aside(src: &Path, stash: &Path) -> Result<(), String> {
     res.map_err(|e| e.to_string())
 }
 
+/// What a snapshot restore did, in files.
+#[derive(Default)]
+struct PutBack {
+    written: usize,
+    /// Keys of the new files moved aside.
+    moved: std::collections::HashSet<String>,
+    /// New files too big for the undo step, so not moved aside.
+    left_big: usize,
+}
+
 /// Put the workspace back as `snap` holds it. Files it holds are rewritten
 /// when they differ; when the walk was complete, files it never saw are moved
-/// into `stash`. Returns (written, moved aside).
+/// into `stash`.
 fn restore_snapshot(
     conv: &str,
     snap: &Snapshot,
     stash: &Path,
     homes: &[String],
-) -> Result<(usize, usize), String> {
+) -> Result<PutBack, String> {
     let root = check_snapshot_root(&snap.root)?;
     let objects = conv_dir(conv).join("objects");
-    let mut written = 0usize;
+    let mut back = PutBack::default();
     for f in &snap.files {
         let rel = safe_rel_path(&f.path, "snapshot path")?;
         let obj_name = safe_bare_name(&f.object, "snapshot object")?;
@@ -1087,12 +1202,12 @@ fn restore_snapshot(
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create parent: {e}"))?;
         }
-        fs::write(&path, &bytes).map_err(|e| format!("restore {}: {e}", f.path))?;
-        written += 1;
+        crate::atomic_write::atomic_write(&path, &bytes)
+            .map_err(|e| format!("restore {}: {e}", f.path))?;
+        back.written += 1;
     }
-    let mut moved = 0usize;
     if !snap.complete {
-        return Ok((written, moved));
+        return Ok(back);
     }
     let known: std::collections::HashSet<&str> = snap
         .files
@@ -1111,8 +1226,10 @@ fn restore_snapshot(
         }
         // A big new file stays where it is: the undo snapshot can't hold it.
         if fs::metadata(&path).is_ok_and(|m| m.len() > SNAPSHOT_MAX_FILE_BYTES) {
+            back.left_big += 1;
             continue;
         }
+        let real = canonical_key(&path);
         let dest = stash.join(blob_name(&key));
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1121,9 +1238,9 @@ fn restore_snapshot(
             copy_file_bytes(&path, &dest)?;
             fs::remove_file(&path).map_err(|e| e.to_string())?;
         }
-        moved += 1;
+        back.moved.insert(real);
     }
-    Ok((written, moved))
+    Ok(back)
 }
 
 fn index_path(conv: &str) -> PathBuf {
@@ -1144,6 +1261,12 @@ fn save_index(conv: &str, index: &std::collections::HashMap<String, IndexEntry>)
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The store holds `len` bytes at `object`. A power cut can leave a short one,
+/// since objects are not synced one by one.
+fn holds(object: &Path, len: u64) -> bool {
+    fs::metadata(object).is_ok_and(|m| m.is_file() && m.len() == len)
+}
 
 /// Write an object whole or not at all, so a crash can't leave a torn one
 /// under its hash.
@@ -1200,7 +1323,7 @@ pub fn list_steps(conversation_id: &str) -> Vec<StepInfo> {
         .filter_map(|step| {
             let dir = step_dir(&conv, step);
             let m = load_manifest(&dir)?;
-            if m.files.is_empty() && m.snapshot.is_none() {
+            if m.files.is_empty() && m.snapshot.is_none() && m.unsaved.is_empty() {
                 return None;
             }
             let mut files: Vec<String> = m.files.iter().map(|f| display_path(&f.path)).collect();
@@ -1218,6 +1341,7 @@ pub fn list_steps(conversation_id: &str) -> Vec<StepInfo> {
                 step: m.step,
                 created_at: m.created_at,
                 files,
+                partial: m.gaps(),
             })
         })
         .collect()
@@ -1240,9 +1364,149 @@ pub fn format_steps(conversation_id: &str) -> String {
         } else {
             s.files.join(", ")
         };
-        lines.push(format!("  step {}: {files}", s.step));
+        let partial = s
+            .partial
+            .as_ref()
+            .map(|gaps| format!(" (partial, not saved: {gaps})"))
+            .unwrap_or_default();
+        lines.push(format!("  step {}: {files}{partial}", s.step));
     }
     lines.join("\n")
+}
+
+/// Save what a restore of `manifest` is about to change into step `undo`.
+fn save_undo(
+    conv: &str,
+    undo: u64,
+    manifest: &Manifest,
+    snap_root: Option<&Path>,
+) -> Result<(), String> {
+    for entry in &manifest.files {
+        let path = PathBuf::from(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if fs::symlink_metadata(&path).is_ok_and(|m| is_link(&path, &m)) {
+            continue;
+        }
+        before_write(&path)?;
+    }
+    if let (Some(root), Some(target)) = (snap_root, &manifest.snapshot) {
+        let now = take_snapshot(conv, root, "/rewind step")
+            .ok_or("Could not save the workspace as it is now, so nothing was restored")?;
+        // A file the restore overwrites but this snapshot left out (grown past
+        // the caps, say) gets its own copy, or the restore would lose it.
+        let held: std::collections::HashSet<&str> =
+            now.files.iter().map(|f| f.path.as_str()).collect();
+        let homes = home_keys();
+        for f in target
+            .files
+            .iter()
+            .filter(|f| !held.contains(f.path.as_str()))
+        {
+            let path = root.join(safe_rel_path(&f.path, "snapshot path")?);
+            let private =
+                sensitive(&path_key(&path), &homes) || sensitive(&canonical_key(&path), &homes);
+            if !private && (path.exists() || !now.complete) {
+                before_write(&path)?;
+            }
+        }
+        let undo_dir = step_dir(conv, undo);
+        let mut undo_manifest = open_manifest(&undo_dir, undo)?;
+        undo_manifest.set_snapshot(now);
+        save_manifest(&undo_dir, &undo_manifest)?;
+    }
+    Ok(())
+}
+
+/// What a restore did, in files.
+struct Done {
+    restored: usize,
+    removed: usize,
+    left_big: usize,
+}
+
+/// Put back everything step `step` holds.
+fn put_back(
+    conv: &str,
+    step: u64,
+    manifest: &Manifest,
+    snap_root: Option<&Path>,
+    homes: &[String],
+) -> Result<Done, String> {
+    let src_dir = step_dir(conv, step);
+    let mut restored = 0usize;
+    let mut removed = 0usize;
+    let mut left_big = 0usize;
+    let mut moved = std::collections::HashSet::new();
+    let mut edits_before = 0usize;
+    // The snapshot is the state before the step's first shell command. A
+    // file's own copy is older, or is of a file the snapshot doesn't hold, so
+    // it goes last.
+    if let Some(snap) = &manifest.snapshot {
+        let back = restore_snapshot(conv, snap, &src_dir.join("removed"), homes)?;
+        restored += back.written;
+        removed += back.moved.len();
+        moved = back.moved;
+        edits_before = snap.edits_before;
+        left_big = back.left_big;
+    }
+    for (at, entry) in manifest.files.iter().enumerate() {
+        let path = PathBuf::from(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if sensitive(&entry.path, homes) || sensitive(&canonical_key(&path), homes) {
+            continue;
+        }
+        // The command made this file and an edit then copied it: moving it
+        // aside was the whole undo.
+        if at >= edits_before && moved.contains(&canonical_key(&path)) {
+            continue;
+        }
+        match entry.kind {
+            EntryKind::Content => {
+                check_no_symlinks_abs(&path, snap_root, true)?;
+                let blob = entry
+                    .blob
+                    .as_deref()
+                    .ok_or_else(|| format!("missing blob for {}", entry.path))?;
+                let blob_name = safe_bare_name(blob, "checkpoint blob")?;
+                let src = src_dir.join("blobs").join(&blob_name);
+                check_regular_store_file(&src, "checkpoint blob")?;
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| format!("create parent: {e}"))?;
+                    }
+                }
+                copy_file_bytes(&src, &path).map_err(|e| format!("restore {}: {e}", entry.path))?;
+                restored += 1;
+            }
+            EntryKind::Created => {
+                check_no_symlinks_abs(&path, snap_root, false)?;
+                let stash = src_dir.join("removed").join(blob_name(&entry.path));
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if is_link(&path, &meta) => {
+                        move_symlink_aside(&path, &stash)?;
+                        removed += 1;
+                    }
+                    Ok(meta) if meta.is_file() => {
+                        // Bytes already sit in the undo step; move the live file into the store.
+                        if let Some(parent) = stash.parent() {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        if fs::rename(&path, &stash).is_err() {
+                            copy_file_bytes(&path, &stash)?;
+                            fs::remove_file(&path).map_err(|e| e.to_string())?;
+                        }
+                        removed += 1;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        }
+    }
+    Ok(Done {
+        restored,
+        removed,
+        left_big,
+    })
 }
 
 /// Restore files from `step`. Checkpoints the current state first so restore is undoable.
@@ -1255,7 +1519,10 @@ pub fn restore_step(conversation_id: &str, step: u64) -> Result<String, String> 
     let manifest =
         load_manifest(&src_dir).ok_or_else(|| format!("No checkpoint for step {step}"))?;
     if manifest.files.is_empty() && manifest.snapshot.is_none() {
-        return Err(format!("Step {step} has no files"));
+        return Err(match manifest.gaps() {
+            Some(gaps) => format!("Step {step} can't be undone. Not saved: {gaps}"),
+            None => format!("Step {step} has no files"),
+        });
     }
     let homes = home_keys();
     let snap_root = match &manifest.snapshot {
@@ -1267,7 +1534,16 @@ pub fn restore_step(conversation_id: &str, step: u64) -> Result<String, String> 
         for f in &snap.files {
             let rel = safe_rel_path(&f.path, "snapshot path")?;
             let obj_name = safe_bare_name(&f.object, "snapshot object")?;
-            check_regular_store_file(&objects.join(&obj_name), "snapshot object")?;
+            let object = objects.join(&obj_name);
+            check_regular_store_file(&object, "snapshot object")?;
+            let bytes = fs::read(&object)
+                .map_err(|e| format!("missing snapshot bytes for {}: {e}", f.path))?;
+            if sha_hex(&bytes) != f.object {
+                return Err(format!(
+                    "The saved copy of {} is damaged, so nothing was restored",
+                    f.path
+                ));
+            }
             check_no_symlinks_under(root, &rel, true)?;
         }
     }
@@ -1293,87 +1569,46 @@ pub fn restore_step(conversation_id: &str, step: u64) -> Result<String, String> 
 
     // Undo step: snapshot current bytes for every path we are about to change,
     // and the whole workspace when the step holds a workspace snapshot.
-    let undo = begin_step(&conv).ok_or_else(|| "Could not open undo step".to_string())?;
-    for entry in &manifest.files {
-        let path = PathBuf::from(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if fs::symlink_metadata(&path).is_ok_and(|m| is_link(&path, &m)) {
-            continue;
-        }
-        before_write(&path);
-    }
-    if let Some(root) = snap_root.as_deref() {
-        let undo_dir = step_dir(&conv, undo);
-        if let Some(mut undo_manifest) = load_manifest(&undo_dir)
-            && let Some(now) = take_snapshot(&conv, root, "/rewind step")
-        {
-            undo_manifest.snapshot = Some(now);
-            save_manifest(&undo_dir, &undo_manifest)?;
-        }
-    }
+    let saved = begin_step(&conv)
+        .ok_or_else(|| "Could not open undo step".to_string())
+        .and_then(|undo| {
+            save_undo(&conv, undo, &manifest, snap_root.as_deref())?;
+            Ok(undo)
+        });
     ACTIVE.with(|slot| *slot.borrow_mut() = None);
+    let undo = saved?;
 
-    let mut restored = 0usize;
-    let mut removed = 0usize;
-    // The snapshot is the state before the step's first shell command; a
-    // file's own copy, taken before any edit, is older still, so it goes last.
-    if let Some(snap) = &manifest.snapshot {
-        let (written, moved) = restore_snapshot(&conv, snap, &src_dir.join("removed"), &homes)?;
-        restored += written;
-        removed += moved;
-    }
-    for entry in &manifest.files {
-        let path = PathBuf::from(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if sensitive(&entry.path, &homes) || sensitive(&canonical_key(&path), &homes) {
-            continue;
-        }
-        match entry.kind {
-            EntryKind::Content => {
-                check_no_symlinks_abs(&path, snap_root.as_deref(), true)?;
-                let blob = entry
-                    .blob
-                    .as_deref()
-                    .ok_or_else(|| format!("missing blob for {}", entry.path))?;
-                let blob_name = safe_bare_name(blob, "checkpoint blob")?;
-                let src = src_dir.join("blobs").join(&blob_name);
-                check_regular_store_file(&src, "checkpoint blob")?;
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent).map_err(|e| format!("create parent: {e}"))?;
-                    }
-                }
-                copy_file_bytes(&src, &path).map_err(|e| format!("restore {}: {e}", entry.path))?;
-                restored += 1;
-            }
-            EntryKind::Created => {
-                check_no_symlinks_abs(&path, snap_root.as_deref(), false)?;
-                let stash = src_dir.join("removed").join(blob_name(&entry.path));
-                match fs::symlink_metadata(&path) {
-                    Ok(meta) if is_link(&path, &meta) => {
-                        move_symlink_aside(&path, &stash)?;
-                        removed += 1;
-                    }
-                    Ok(meta) if meta.is_file() => {
-                        // Bytes already sit in the undo step; move the live file into the store.
-                        if let Some(parent) = stash.parent() {
-                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                        }
-                        if fs::rename(&path, &stash).is_err() {
-                            copy_file_bytes(&path, &stash)?;
-                            fs::remove_file(&path).map_err(|e| e.to_string())?;
-                        }
-                        removed += 1;
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.to_string()),
-                }
-            }
-        }
-    }
+    let done = put_back(&conv, step, &manifest, snap_root.as_deref(), &homes).map_err(|err| {
+        format!("{err}. Some files may already be put back; /rewind step {undo} undoes that")
+    })?;
     prune_keeping(Some(&conv));
-    Ok(format!(
-        "Restored step {step} ({restored} file(s), {removed} new file(s) moved aside). Undo with /rewind step {undo}."
-    ))
+    let Done {
+        restored,
+        removed,
+        left_big,
+    } = done;
+    let done = format!("{restored} file(s), {removed} new file(s) moved aside");
+    let undo_gaps = load_manifest(&step_dir(&conv, undo)).and_then(|m| m.gaps());
+    let mut msg = match manifest.gaps() {
+        None => format!("Restored step {step} ({done})."),
+        Some(gaps) => format!(
+            "Partly restored step {step} ({done}). It is partial, so changes to these stay: {gaps}."
+        ),
+    };
+    if manifest.snapshot.is_some() {
+        msg.push_str(" Git-ignored files and links a command changed are not covered.");
+    }
+    if left_big > 0 {
+        msg.push_str(&format!(
+            " {left_big} new file(s) too big to save were left in place."
+        ));
+    }
+    msg.push_str(&format!(" Undo with /rewind step {undo}"));
+    msg.push_str(match undo_gaps {
+        Some(_) => " (that step is partial too).",
+        None => ".",
+    });
+    Ok(msg)
 }
 
 /// Drop oldest conversation runs past [`MAX_RUNS`] or over [`MAX_BYTES`], but
@@ -1527,9 +1762,20 @@ fn load_manifest(step_dir: &Path) -> Option<Manifest> {
     serde_json::from_slice(&raw).ok()
 }
 
+/// The step's manifest, or a new one when there is none yet. One that is
+/// there but can't be read is an error: a new one over it would drop every
+/// copy it lists.
+fn open_manifest(step_dir: &Path, step: u64) -> Result<Manifest, String> {
+    match fs::read(manifest_path(step_dir)) {
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|e| format!("unreadable manifest: {e}")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Manifest::new(step)),
+        Err(err) => Err(format!("unreadable manifest: {err}")),
+    }
+}
+
 fn save_manifest(step_dir: &Path, manifest: &Manifest) -> Result<(), String> {
     let raw = serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?;
-    write_object(&manifest_path(step_dir), &raw)
+    crate::atomic_write::atomic_write(&manifest_path(step_dir), &raw).map_err(|e| e.to_string())
 }
 
 fn copy_file_bytes(src: &Path, dest: &Path) -> Result<(), String> {
@@ -1539,7 +1785,7 @@ fn copy_file_bytes(src: &Path, dest: &Path) -> Result<(), String> {
         }
     }
     let bytes = fs::read(src).map_err(|e| e.to_string())?;
-    fs::write(dest, &bytes).map_err(|e| e.to_string())
+    crate::atomic_write::atomic_write(dest, &bytes).map_err(|e| e.to_string())
 }
 
 fn now_secs() -> u64 {
@@ -1605,11 +1851,11 @@ mod tests {
         fs::write(&path, b"original").unwrap();
 
         assert_eq!(begin_step("conv-a"), Some(1));
-        before_write(&path);
+        before_write(&path).unwrap();
         fs::write(&path, b"first-edit").unwrap();
 
         assert_eq!(begin_step("conv-a"), Some(2));
-        before_write(&path);
+        before_write(&path).unwrap();
         fs::write(&path, b"second-edit").unwrap();
 
         assert_eq!(fs::read(&path).unwrap(), b"second-edit");
@@ -1632,7 +1878,7 @@ mod tests {
         let path = ws.join("fresh.txt");
 
         assert_eq!(begin_step("conv-b"), Some(1));
-        before_write(&path);
+        before_write(&path).unwrap();
         assert!(!path.exists());
         fs::write(&path, b"brand-new").unwrap();
         assert!(path.is_file());
@@ -1669,7 +1915,7 @@ mod tests {
         let prev_home = std::env::var_os("HOME");
         unsafe { std::env::set_var("HOME", &link) };
         assert_eq!(begin_step("conv-l"), Some(1));
-        before_write(&ssh);
+        before_write(&ssh).unwrap();
         let m = load_manifest(&step_dir("conv-l", 1));
         match prev_home {
             Some(v) => unsafe { std::env::set_var("HOME", v) },
@@ -1697,7 +1943,7 @@ mod tests {
         unsafe { std::env::set_var("USERPROFILE", &fake_home) };
 
         assert_eq!(begin_step("conv-c"), Some(1));
-        before_write(&ssh);
+        before_write(&ssh).unwrap();
         let dir = step_dir("conv-c", 1);
         let m = load_manifest(&dir);
         assert!(
@@ -1722,7 +1968,7 @@ mod tests {
         for i in 0..(MAX_RUNS + 3) {
             let id = format!("run-{i:02}");
             assert!(begin_step(&id).is_some());
-            before_write(&path);
+            before_write(&path).unwrap();
             let marker = conv_dir(&sanitize_id(&id)).join("touched");
             fs::write(&marker, [i as u8]).unwrap();
             // Ensure distinct mtimes across platforms.
@@ -1766,7 +2012,7 @@ mod tests {
         let path = ws.join("a.txt");
         fs::write(&path, b"hi").unwrap();
         begin_step("conv-fmt").unwrap();
-        before_write(&path);
+        before_write(&path).unwrap();
         let text = format_steps("conv-fmt");
         assert!(text.contains("step 1"), "{text}");
         assert!(text.contains("a.txt"), "{text}");
@@ -1979,7 +2225,7 @@ mod tests {
         let step = begin_step("conv-link").unwrap();
         assert_eq!(before_shell(&link, "rm -f b.txt"), 1);
         fs::write(&path, b"v2").unwrap();
-        before_write(&path);
+        before_write(&path).unwrap();
         let m = load_manifest(&step_dir("conv-link", step)).unwrap();
         assert!(m.files.is_empty(), "{:?}", m.files);
         restore_step("conv-link", step).unwrap();
@@ -1998,7 +2244,7 @@ mod tests {
         fs::write(ws.join("b.txt"), b"later").unwrap();
         // A second shell command and an edit in the same step keep v1.
         assert_eq!(before_shell(&ws, "rm -f a.txt"), 1);
-        before_write(&path);
+        before_write(&path).unwrap();
         fs::write(&path, b"v3").unwrap();
         let m = load_manifest(&step_dir("conv-first", step)).unwrap();
         assert!(m.files.is_empty(), "{:?}", m.files);
@@ -2043,7 +2289,20 @@ mod tests {
         let step = begin_step("conv-big").unwrap();
         assert_eq!(before_shell(&ws, "make"), 1);
         fs::write(ws.join("big.bin"), b"shrunk").unwrap();
-        restore_step("conv-big", step).unwrap();
+        fs::write(ws.join("small.txt"), b"changed").unwrap();
+        fs::write(ws.join("new-big.bin"), &big).unwrap();
+        let listed = format_steps("conv-big");
+        assert!(
+            listed.contains(
+                "(partial, not saved: 1 file(s) too big, private or unreadable to save: big.bin)"
+            ),
+            "{listed}"
+        );
+        assert_eq!(
+            restore_step("conv-big", step).unwrap(),
+            "Partly restored step 1 (1 file(s), 0 new file(s) moved aside). It is partial, so changes to these stay: 1 file(s) too big, private or unreadable to save: big.bin. Git-ignored files and links a command changed are not covered. 1 new file(s) too big to save were left in place. Undo with /rewind step 2 (that step is partial too)."
+        );
+        assert_eq!(fs::read(ws.join("small.txt")).unwrap(), b"s");
         // Not in the snapshot, so not moved aside as new either.
         assert_eq!(fs::read(ws.join("big.bin")).unwrap(), b"shrunk");
         let _ = fs::remove_dir_all(&base);
@@ -2107,6 +2366,7 @@ mod tests {
             created_at: 0,
             files: Vec::new(),
             snapshot: None,
+            unsaved: Vec::new(),
         };
         save_manifest(&step_dir, &m).unwrap();
         assert!(manifest_path(&step_dir).is_file());
@@ -2162,7 +2422,7 @@ mod tests {
         let file = ws.join("note.txt");
         fs::write(&file, b"orig").unwrap();
         let s1 = begin_step("conv-step-leaf").unwrap();
-        before_write(&file);
+        before_write(&file).unwrap();
         fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink(&victim, &file).unwrap();
         assert!(restore_step("conv-step-leaf", s1).is_err());
@@ -2175,7 +2435,7 @@ mod tests {
         let sub_file = sub.join("x.txt");
         fs::write(&sub_file, b"orig-sub").unwrap();
         let s2 = begin_step("conv-step-parent").unwrap();
-        before_write(&sub_file);
+        before_write(&sub_file).unwrap();
         fs::remove_dir_all(&sub).unwrap();
         std::os::unix::fs::symlink(&outside, &sub).unwrap();
         assert!(restore_step("conv-step-parent", s2).is_err());
@@ -2185,7 +2445,7 @@ mod tests {
         // 3. EntryKind::Created under symlinked parent is refused and leaves outside file intact
         let created_sub = sub.join("created.txt");
         let s3 = begin_step("conv-step-created-parent").unwrap();
-        before_write(&created_sub);
+        before_write(&created_sub).unwrap();
         let outside_created = outside.join("created.txt");
         fs::write(&outside_created, b"keep-outside").unwrap();
         std::os::unix::fs::symlink(&outside, &sub).unwrap();
@@ -2196,7 +2456,7 @@ mod tests {
         // 4. EntryKind::Created leaf symlink is moved aside without touching its target
         let created_link = ws.join("new-link");
         let s4 = begin_step("conv-step-created-link").unwrap();
-        before_write(&created_link);
+        before_write(&created_link).unwrap();
         std::os::unix::fs::symlink(&victim, &created_link).unwrap();
         let msg = restore_step("conv-step-created-link", s4).unwrap();
         assert!(msg.contains("1 new file(s) moved aside"), "{msg}");
@@ -2255,8 +2515,10 @@ mod tests {
                             object: good_obj.into(),
                         }],
                         left_out: Vec::new(),
+                        edits_before: 0,
                         complete: false,
                     }),
+                    unsaved: Vec::new(),
                 },
             );
             assert!(
@@ -2280,8 +2542,10 @@ mod tests {
                         object: "../secret".into(),
                     }],
                     left_out: Vec::new(),
+                    edits_before: 0,
                     complete: false,
                 }),
+                unsaved: Vec::new(),
             },
         );
         assert!(
@@ -2301,6 +2565,7 @@ mod tests {
                     blob: Some("../secret".into()),
                 }],
                 snapshot: None,
+                unsaved: Vec::new(),
             },
         );
         assert!(
@@ -2320,10 +2585,196 @@ mod tests {
                     blob: None,
                 }],
                 snapshot: None,
+                unsaved: Vec::new(),
             },
         );
         assert!(restore_step(conv, 5).is_err(), "entry.path .. must fail");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Only a copy from before the command holds the file as the step found it.
+    #[test]
+    fn an_edit_covers_a_left_out_file_only_when_it_came_before_the_command() {
+        let (base, ws, _guard) = scratch("big-edit");
+        let ws = ws.canonicalize().unwrap();
+        let file = ws.join("big.bin");
+        let big = vec![b'x'; (SNAPSHOT_MAX_FILE_BYTES + 1) as usize];
+        fs::write(&file, &big).unwrap();
+
+        begin_step("conv-after").unwrap();
+        before_shell(&ws, "make");
+        before_write(&file).unwrap();
+        let partial = list_steps("conv-after")[0].partial.clone();
+        assert!(partial.is_some_and(|gaps| gaps.contains("big.bin")));
+
+        let step = begin_step("conv-before").unwrap();
+        before_write(&file).unwrap();
+        before_shell(&ws, "make");
+        assert_eq!(list_steps("conv-before")[0].partial, None);
+        fs::write(&file, b"cut").unwrap();
+        let msg = restore_step("conv-before", step).unwrap();
+        assert!(msg.starts_with("Restored step 1 (1 file(s)"), "{msg}");
+        assert_eq!(fs::read(&file).unwrap(), big);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_shell_command_with_no_snapshot_makes_the_step_partial() {
+        let (base, ws, _guard) = scratch("no-snap");
+        let file = ws.join("a.txt");
+        fs::write(&file, b"one").unwrap();
+        let step = begin_step("conv-ns").unwrap();
+        before_write(&file).unwrap();
+        fs::write(&file, b"two").unwrap();
+        // A filesystem root is never walked.
+        let root = ws.ancestors().last().unwrap();
+        assert_eq!(before_shell(root, "make"), 0);
+        let msg = restore_step("conv-ns", step).unwrap();
+        assert!(
+            msg.starts_with("Partly restored step 1 (1 file(s), 0 new file(s) moved aside). It is partial, so changes to these stay: a shell command's changes"),
+            "{msg}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"one");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_unreadable_manifest_is_an_error_and_keeps_its_copies() {
+        let (base, ws, _guard) = scratch("bad-manifest");
+        let file = ws.join("a.txt");
+        fs::write(&file, b"one").unwrap();
+        let step = begin_step("conv-bm").unwrap();
+        let manifest = manifest_path(&step_dir("conv-bm", step));
+        fs::write(&manifest, b"{cut").unwrap();
+        let err = before_write(&file).unwrap_err();
+        assert!(
+            err.starts_with(
+                "could not save an undo copy, so nothing was changed: unreadable manifest"
+            ),
+            "{err}"
+        );
+        assert_eq!(fs::read(&manifest).unwrap(), b"{cut");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The file outgrew the snapshot cap, so only a copy of its own can bring
+    /// the current bytes back.
+    #[test]
+    fn a_file_that_outgrew_the_cap_survives_a_restore_and_its_undo() {
+        let (base, ws, _guard) = scratch("grown");
+        let file = ws.join("data.log");
+        fs::write(&file, b"short").unwrap();
+        let step = begin_step("conv-gr").unwrap();
+        before_shell(&ws, "make");
+        let grown = vec![b'y'; (SNAPSHOT_MAX_FILE_BYTES + 1) as usize];
+        fs::write(&file, &grown).unwrap();
+        let msg = restore_step("conv-gr", step).unwrap();
+        assert!(msg.ends_with("Undo with /rewind step 2."), "{msg}");
+        assert_eq!(fs::read(&file).unwrap(), b"short");
+        restore_step("conv-gr", 2).unwrap();
+        assert!(fs::read(&file).unwrap() == grown, "the grown file is lost");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_file_the_command_made_stays_gone_even_when_an_edit_copied_it() {
+        let (base, ws, _guard) = scratch("made");
+        fs::write(ws.join("a.txt"), b"a").unwrap();
+        let step = begin_step("conv-mk").unwrap();
+        before_shell(&ws, "make");
+        let made = ws.join("gen.txt");
+        fs::write(&made, b"made").unwrap();
+        before_write(&made).unwrap();
+        fs::write(&made, b"edited").unwrap();
+        let msg = restore_step("conv-mk", step).unwrap();
+        assert!(
+            msg.contains("(0 file(s), 1 new file(s) moved aside)"),
+            "{msg}"
+        );
+        assert!(!made.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_damaged_object_stops_the_restore_before_any_change() {
+        let (base, ws, _guard) = scratch("damaged");
+        for name in ["a.txt", "b.txt"] {
+            fs::write(ws.join(name), name).unwrap();
+        }
+        let step = begin_step("conv-dm").unwrap();
+        before_shell(&ws, "make");
+        let object = conv_dir("conv-dm").join("objects").join(sha_hex(b"b.txt"));
+        fs::write(&object, b"").unwrap();
+        for name in ["a.txt", "b.txt"] {
+            fs::write(ws.join(name), b"now").unwrap();
+        }
+        assert_eq!(
+            restore_step("conv-dm", step).unwrap_err(),
+            "The saved copy of b.txt is damaged, so nothing was restored"
+        );
+        for name in ["a.txt", "b.txt"] {
+            assert_eq!(fs::read(ws.join(name)).unwrap(), b"now", "{name}");
+        }
+        // The next snapshot of the same bytes stores them again.
+        fs::write(ws.join("b.txt"), "b.txt").unwrap();
+        begin_step("conv-dm").unwrap();
+        before_shell(&ws, "make");
+        assert_eq!(fs::read(&object).unwrap(), b"b.txt");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_step_that_saved_nothing_is_listed_and_says_why() {
+        let (base, ws, _guard) = scratch("nothing");
+        begin_step("conv-no").unwrap();
+        before_shell(ws.ancestors().last().unwrap(), "make");
+        let gap = "a shell command's changes, in a folder that can't be saved whole";
+        let listed = format_steps("conv-no");
+        assert!(
+            listed.ends_with(&format!("step 1: (no files) (partial, not saved: {gap})")),
+            "{listed}"
+        );
+        assert_eq!(
+            restore_step("conv-no", 1).unwrap_err(),
+            format!("Step 1 can't be undone. Not saved: {gap}")
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A manifest from before `unsaved` and `edits_before` still restores.
+    #[test]
+    fn an_older_manifest_still_loads() {
+        let old = r#"{"step":3,"createdAt":1,"files":[],"snapshot":{"root":"/w","command":"make","files":[],"leftOut":["big.bin"],"complete":true}}"#;
+        let m: Manifest = serde_json::from_str(old).unwrap();
+        assert_eq!(m.unsaved, []);
+        assert_eq!(
+            m.gaps().unwrap(),
+            "1 file(s) too big, private or unreadable to save: big.bin"
+        );
+    }
+
+    /// A rename gives the path a new inode, an in-place write keeps it.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_replaces_files_by_rename() {
+        use std::os::unix::fs::MetadataExt;
+        let (base, ws, _guard) = scratch("rename");
+        let (edited, shelled) = (ws.join("e.txt"), ws.join("s.txt"));
+        fs::write(&edited, b"one").unwrap();
+        fs::write(&shelled, b"one").unwrap();
+        let step = begin_step("conv-rn").unwrap();
+        before_write(&edited).unwrap();
+        fs::write(&edited, b"two").unwrap();
+        before_shell(&ws, "make");
+        fs::write(&shelled, b"two").unwrap();
+        let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+        let before = (ino(&edited), ino(&shelled));
+        restore_step("conv-rn", step).unwrap();
+        assert_eq!(fs::read(&edited).unwrap(), b"one");
+        assert_eq!(fs::read(&shelled).unwrap(), b"one");
+        assert_ne!(ino(&edited), before.0);
+        assert_ne!(ino(&shelled), before.1);
         let _ = fs::remove_dir_all(&base);
     }
 }
