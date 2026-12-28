@@ -191,7 +191,7 @@ describe("chats with and without a project", () => {
     await userEvent.keyboard("{Control>}k{/Control}");
     const palette = await screen.findByRole("dialog", { name: "Command palette" });
     expect(within(palette).queryByRole("option", { name: "Code" })).toBeNull();
-    await userEvent.click(within(palette).getByRole("option", { name: "Code in a project" }));
+    await userEvent.click(within(palette).getByRole("option", { name: "Attach project in Chat" }));
     expect(screen.getByTestId("chat-open")).toBeVisible();
     expect(picker).toHaveBeenCalledTimes(1);
   });

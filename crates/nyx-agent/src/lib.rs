@@ -301,7 +301,10 @@ pub use tools::home_matter::{
     set_kind as set_matter_device_kind, MatterCommissionError, MatterOps,
     OFF_MSG as HOME_MATTER_OFF,
 };
-pub use tools::lsp::{shutdown_all as lsp_shutdown_all, shutdown_session as lsp_shutdown_session};
+pub use tools::lsp::{
+    shutdown_all as lsp_shutdown_all, shutdown_session as lsp_shutdown_session,
+    workspace_symbol_locations as lsp_workspace_symbol_locations,
+};
 pub use tools::mods::{set_host as set_mods_host, ModsOps};
 pub use tools::print3d::prepare::{
     inspect_library_model as inspect_print_lab_model, repair_library_model as repair_print_lab_model,

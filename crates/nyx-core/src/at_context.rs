@@ -57,6 +57,9 @@ pub enum AtKind {
     Url {
         url: String,
     },
+    Symbol {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +149,18 @@ fn parse_one(rest: &str) -> Option<(AtKind, usize)> {
                 url: raw.to_string(),
             },
             "url:".len() + taken,
+        ));
+    }
+    if let Some(tail) = rest.strip_prefix("symbol:") {
+        let (raw, taken) = take_value(tail);
+        if raw.is_empty() {
+            return None;
+        }
+        return Some((
+            AtKind::Symbol {
+                name: raw.to_string(),
+            },
+            "symbol:".len() + taken,
         ));
     }
     None
@@ -329,6 +344,20 @@ pub fn without_print_lab(message: &str) -> String {
 /// nothing it names is read. Leaves `text` unchanged when `typed` has no `@`
 /// tokens.
 pub fn attach_at_context(text: &str, typed: &Typed, cwd: &Path) -> String {
+    attach_at_context_with(text, typed, cwd, |_, _| None)
+}
+
+/// Like [`attach_at_context`], letting callers supply a primary `@symbol:Name`
+/// resolver (such as LSP `workspace/symbol`) before falling back to ctags.
+pub fn attach_at_context_with<F>(
+    text: &str,
+    typed: &Typed,
+    cwd: &Path,
+    mut resolve_symbol: F,
+) -> String
+where
+    F: FnMut(&str, &Path) -> Option<String>,
+{
     let refs = find_at_refs(typed.as_str());
     if refs.is_empty() {
         return text.to_string();
@@ -343,7 +372,7 @@ pub fn attach_at_context(text: &str, typed: &Typed, cwd: &Path) -> String {
             ));
             break;
         }
-        let body = resolve_one(&r.kind, cwd);
+        let body = resolve_one(&r.kind, cwd, &mut resolve_symbol);
         let capped = cap_body(&body);
         total = total.saturating_add(capped.len());
         bodies.push(format!("### {}\n{capped}", label_of(&r.kind)));
@@ -371,6 +400,7 @@ fn label_of(kind: &AtKind) -> String {
         AtKind::Staged => "staged".into(),
         AtKind::Git { count } => format!("git:{count}"),
         AtKind::Url { url } => format!("url:{url}"),
+        AtKind::Symbol { name } => format!("symbol:{name}"),
     }
 }
 
@@ -378,7 +408,10 @@ fn cap_body(s: &str) -> String {
     bound_scan(s).into_owned()
 }
 
-fn resolve_one(kind: &AtKind, cwd: &Path) -> String {
+fn resolve_one<F>(kind: &AtKind, cwd: &Path, resolve_symbol: &mut F) -> String
+where
+    F: FnMut(&str, &Path) -> Option<String>,
+{
     match kind {
         AtKind::File { path, lines } => read_file(cwd, path, *lines),
         AtKind::Folder { path } => list_folder(cwd, path),
@@ -397,7 +430,222 @@ fn resolve_one(kind: &AtKind, cwd: &Path) -> String {
             ],
         ),
         AtKind::Url { url } => fetch_url(url),
+        AtKind::Symbol { name } => resolve_symbol(name, cwd)
+            .or_else(|| resolve_symbol_ctags(cwd, name))
+            .unwrap_or_else(|| format!("(symbol '{name}' not found)")),
     }
+}
+
+const SYMBOL_TAGS_CAP: u64 = 8 * 1024 * 1024;
+const SYMBOL_SNIPPET_LINES: usize = 40;
+const SYMBOL_MAX_HITS: usize = 3;
+const CTAGS_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Resolves `@symbol:Name` from a workspace `tags` file or by invoking `ctags`
+/// when installed, returning formatted definition snippets.
+pub fn resolve_symbol_ctags(cwd: &Path, name: &str) -> Option<String> {
+    let query = name.trim();
+    if query.is_empty() {
+        return None;
+    }
+    let mut locations = Vec::new();
+    let tags_path = cwd.join("tags");
+    if let Ok(file) = open_regular(&tags_path) {
+        let mut raw = Vec::new();
+        if file.take(SYMBOL_TAGS_CAP).read_to_end(&mut raw).is_ok() {
+            let text = String::from_utf8_lossy(&raw);
+            locations.extend(parse_ctags_matches(&text, cwd, query));
+        }
+    }
+    if locations.is_empty() {
+        if let Some(stdout) = run_ctags(cwd) {
+            locations.extend(parse_ctags_matches(&stdout, cwd, query));
+        }
+    }
+    let mut snippets = Vec::new();
+    let mut seen = Vec::new();
+    for (rel, line) in locations {
+        if seen.iter().any(|(p, l)| p == &rel && *l == line) {
+            continue;
+        }
+        seen.push((rel.clone(), line));
+        if let Some(snippet) = read_symbol_snippet(cwd, &rel, line) {
+            snippets.push(snippet);
+            if snippets.len() >= SYMBOL_MAX_HITS {
+                break;
+            }
+        }
+    }
+    (!snippets.is_empty()).then(|| snippets.join("\n\n"))
+}
+
+fn run_ctags(cwd: &Path) -> Option<String> {
+    let mut cmd = Command::new("ctags");
+    cmd.current_dir(cwd).args([
+        "-R",
+        "--excmd=number",
+        "--exclude=.git",
+        "--exclude=node_modules",
+        "--exclude=target",
+        "--exclude=.venv",
+        "--exclude=dist",
+        "--exclude=build",
+        "-f",
+        "-",
+        ".",
+    ]);
+    crate::proc_util::hide_windows_console(&mut cmd);
+    crate::proc_util::output_within(&mut cmd, CTAGS_TIMEOUT, SYMBOL_TAGS_CAP)
+}
+
+fn tag_matches(tag: &str, query: &str) -> bool {
+    if tag == query {
+        return true;
+    }
+    if let Some(short) = query.rsplit("::").next().filter(|s| *s != query) {
+        if tag == short {
+            return true;
+        }
+    }
+    if let Some(short) = query.rsplit('.').next().filter(|s| *s != query) {
+        if tag == short {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_ctags_matches(text: &str, cwd: &Path, query: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('!') {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let (Some(tag), Some(file_raw), Some(rest)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !tag_matches(tag, query) {
+            continue;
+        }
+        let rel = file_raw
+            .trim_start_matches("./")
+            .trim_start_matches(".\\")
+            .replace('\\', "/");
+        if rel.is_empty() {
+            continue;
+        }
+        let excmd = rest.split(";\"").next().unwrap_or(rest).trim();
+        let line_no = if let Ok(n) = excmd.parse::<usize>() {
+            (n >= 1).then_some(n)
+        } else {
+            find_pattern_line(cwd, &rel, excmd)
+        };
+        if let Some(n) = line_no {
+            out.push((rel, n));
+            if out.len() >= SYMBOL_MAX_HITS * 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn find_pattern_line(cwd: &Path, rel_path: &str, excmd: &str) -> Option<usize> {
+    let inner = excmd.strip_prefix('/')?.strip_suffix('/')?;
+    let anchored_start = inner.starts_with('^');
+    let anchored_end = inner.ends_with('$');
+    let mut needle = inner;
+    if anchored_start {
+        needle = &needle[1..];
+    }
+    if anchored_end {
+        needle = &needle[..needle.len().saturating_sub(1)];
+    }
+    let unescaped = needle.replace("\\/", "/").replace("\\\\", "\\");
+    let target = safe_workspace_file(cwd, rel_path)?;
+    let file = open_regular(&target).ok()?;
+    let reader = io::BufReader::new(file.take(LINE_SCAN_CAP));
+    for (idx, line) in reader.lines().enumerate() {
+        let Ok(text) = line else {
+            break;
+        };
+        let matched = match (anchored_start, anchored_end) {
+            (true, true) => text == unescaped,
+            (true, false) => text.starts_with(&unescaped),
+            (false, true) => text.ends_with(&unescaped),
+            (false, false) => text.contains(&unescaped),
+        };
+        if matched {
+            return Some(idx + 1);
+        }
+    }
+    None
+}
+
+fn safe_workspace_file(cwd: &Path, rel_path: &str) -> Option<PathBuf> {
+    let root = cwd.canonicalize().ok()?;
+    let target = cwd.join(rel_path).canonicalize().ok()?;
+    target.starts_with(&root).then_some(target)
+}
+
+/// Reads a bounded definition snippet starting at 1-based `start_line` of `rel_path`
+/// inside `cwd`, formatted as `<rel_path>:<start>-<end>\n<source>`.
+pub fn read_symbol_snippet(cwd: &Path, rel_path: &str, start_line: usize) -> Option<String> {
+    if start_line == 0 {
+        return None;
+    }
+    let target = safe_workspace_file(cwd, rel_path)?;
+    let file = open_regular(&target).ok()?;
+    let reader = io::BufReader::new(file.take(LINE_SCAN_CAP));
+    let mut picked: Vec<String> = Vec::new();
+    let mut brace_depth: i32 = 0;
+    let mut saw_open_brace = false;
+    for (idx, line) in reader.lines().enumerate() {
+        let line_no = idx + 1;
+        if line_no < start_line {
+            continue;
+        }
+        let Ok(text) = line else {
+            break;
+        };
+        for ch in text.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+                saw_open_brace = true;
+            } else if ch == '}' {
+                brace_depth -= 1;
+            }
+        }
+        let trimmed = text.trim();
+        let blank_after_indent = picked.len() > 1 && trimmed.is_empty() && !saw_open_brace;
+        if blank_after_indent {
+            break;
+        }
+        let ends_semi = trimmed.ends_with(';');
+        picked.push(text);
+        if picked.len() >= SYMBOL_SNIPPET_LINES {
+            break;
+        }
+        if saw_open_brace && brace_depth <= 0 {
+            break;
+        }
+        if picked.len() == 1 && !saw_open_brace && ends_semi {
+            break;
+        }
+    }
+    if picked.is_empty() {
+        return None;
+    }
+    let end_line = start_line + picked.len() - 1;
+    let loc = if end_line == start_line {
+        format!("{rel_path}:{start_line}")
+    } else {
+        format!("{rel_path}:{start_line}-{end_line}")
+    };
+    let body = cap_body(&picked.join("\n"));
+    Some(format!("{loc}\n{body}"))
 }
 
 /// [`git_cmd::git`] in `cwd`.
@@ -2255,6 +2503,118 @@ mod tests {
         assert_eq!(
             body_of(&out, "file:pipe"),
             format!("can't read {}: not a regular file", shown.display())
+        );
+    }
+
+    #[test]
+    fn symbol_refs_parse_and_strip_trailing_punctuation() {
+        let refs = find_at_refs(
+            "Check @symbol:compute_magic, @symbol:Mod::run! Skip @symbol: and a@symbol:Nope.",
+        );
+        assert_eq!(refs.len(), 2);
+        assert_eq!(
+            refs[0].kind,
+            AtKind::Symbol {
+                name: "compute_magic".into(),
+            }
+        );
+        assert_eq!(
+            refs[1].kind,
+            AtKind::Symbol {
+                name: "Mod::run".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn symbol_ref_from_untyped_text_is_not_expanded() {
+        let dir = temp_dir("symbol-untyped");
+        fs::write(
+            dir.join("lib.rs"),
+            "pub fn secret_fn() -> i32 {\n    42\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("tags"), "secret_fn\tlib.rs\t1;\"\tf\n").unwrap();
+        let out = attach_at_context("Check @symbol:secret_fn", &Typed::nothing(), &dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(out, "Check @symbol:secret_fn");
+    }
+
+    #[test]
+    fn symbol_ref_resolves_via_tags_file_and_inserts_definition_snippet() {
+        let dir = temp_dir("symbol-tags");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/math.rs"),
+            "// header\npub fn compute_magic(x: i32) -> i32 {\n    let y = x + 1;\n    y * 2\n}\n\npub fn other() {}\n",
+        )
+        .unwrap();
+        // Standard ctags line-number entry and pattern entry.
+        fs::write(
+            dir.join("tags"),
+            "!_TAG_FILE_FORMAT\t2\ncompute_magic\tsrc/math.rs\t2;\"\tf\nother\tsrc/math.rs\t/^pub fn other() {}$/;\"\tf\n",
+        )
+        .unwrap();
+
+        let out = expand("Inspect @symbol:compute_magic and @symbol:other", &dir);
+        let _ = fs::remove_dir_all(&dir);
+
+        let section = |label: &str| -> String {
+            let body = body_of(&out, label);
+            body.split("\n\n### ").next().unwrap_or(&body).to_string()
+        };
+
+        let body_magic = section("symbol:compute_magic");
+        assert!(body_magic.contains("src/math.rs:2-5"), "{body_magic}");
+        assert!(
+            body_magic.contains("pub fn compute_magic(x: i32) -> i32"),
+            "{body_magic}"
+        );
+        assert!(body_magic.contains("y * 2"), "{body_magic}");
+        assert!(!body_magic.contains("pub fn other()"), "{body_magic}");
+
+        let body_other = section("symbol:other");
+        assert!(body_other.contains("src/math.rs:7"), "{body_other}");
+        assert!(body_other.contains("pub fn other() {}"), "{body_other}");
+    }
+
+    #[test]
+    fn symbol_ref_prefers_custom_resolver_and_falls_back_to_ctags_or_not_found() {
+        let dir = temp_dir("symbol-custom");
+        fs::write(
+            dir.join("a.rs"),
+            "pub fn fallback_fn() {\n    println!(\"hi\");\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("tags"), "fallback_fn\ta.rs\t1;\"\tf\n").unwrap();
+
+        let out = attach_at_context_with(
+            "See @symbol:lsp_fn, @symbol:fallback_fn, @symbol:missing_fn",
+            &Typed("See @symbol:lsp_fn, @symbol:fallback_fn, @symbol:missing_fn".into()),
+            &dir,
+            |name, _cwd| {
+                if name == "lsp_fn" {
+                    Some("src/lsp.rs:10-12\npub fn lsp_fn() -> bool { true }".into())
+                } else {
+                    None
+                }
+            },
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let section = |label: &str| -> String {
+            let body = body_of(&out, label);
+            body.split("\n\n### ").next().unwrap_or(&body).to_string()
+        };
+
+        assert_eq!(
+            section("symbol:lsp_fn"),
+            "src/lsp.rs:10-12\npub fn lsp_fn() -> bool { true }"
+        );
+        assert!(section("symbol:fallback_fn").contains("pub fn fallback_fn()"));
+        assert_eq!(
+            section("symbol:missing_fn"),
+            "(symbol 'missing_fn' not found)"
         );
     }
 }

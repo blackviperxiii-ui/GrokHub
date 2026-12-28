@@ -1561,6 +1561,138 @@ fn wait_for_post_edit_push(
     }
 }
 
+const SYMBOL_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+const SYMBOL_MAX_LOCATIONS: usize = 5;
+
+fn workspace_server_kinds(workspace: &Path) -> Vec<ServerKind> {
+    let mut kinds = Vec::new();
+    if workspace.join("Cargo.toml").is_file() {
+        kinds.push(ServerKind::Rust);
+    }
+    if workspace.join("tsconfig.json").is_file() || workspace.join("package.json").is_file() {
+        kinds.push(ServerKind::TypeScript);
+    }
+    if workspace.join("pyproject.toml").is_file()
+        || workspace.join("setup.py").is_file()
+        || workspace.join("requirements.txt").is_file()
+    {
+        kinds.push(ServerKind::Python);
+    }
+    if workspace.join("go.mod").is_file() {
+        kinds.push(ServerKind::Go);
+    }
+    kinds
+}
+
+fn symbol_name_matches(sym_name: &str, query: &str) -> bool {
+    if sym_name == query {
+        return true;
+    }
+    if let Some(short) = query.rsplit("::").next().filter(|s| *s != query) {
+        if sym_name == short {
+            return true;
+        }
+    }
+    if let Some(short) = query.rsplit('.').next().filter(|s| *s != query) {
+        if sym_name == short {
+            return true;
+        }
+    }
+    sym_name.ends_with(&format!("::{query}")) || sym_name.ends_with(&format!(".{query}"))
+}
+
+/// Queries active or configured LSP servers in `workspace` via `workspace/symbol`
+/// and returns deduplicated `(rel_path, 1_based_line)` definition locations.
+pub fn workspace_symbol_locations(
+    workspace: &Path,
+    session: Option<&str>,
+    query: &str,
+) -> Vec<(String, usize)> {
+    workspace_symbol_locations_with_resolver(workspace, session, query, &resolve_default)
+}
+
+fn workspace_symbol_locations_with_resolver(
+    workspace: &Path,
+    session: Option<&str>,
+    query: &str,
+    resolve: &dyn Fn(ServerKind) -> Option<(PathBuf, Vec<String>)>,
+) -> Vec<(String, usize)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let short_query = trimmed
+        .rsplit("::")
+        .next()
+        .unwrap_or(trimmed)
+        .rsplit('.')
+        .next()
+        .unwrap_or(trimmed);
+    let mut kinds = workspace_server_kinds(workspace);
+    let session_name = session.unwrap_or("default");
+    let clean_ws = strip_verbatim(workspace);
+    if let Ok(map) = pool().lock() {
+        for key in map.keys() {
+            if key.session == session_name
+                && key.workspace == clean_ws
+                && !kinds.contains(&key.kind)
+            {
+                kinds.insert(0, key.kind);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for kind in kinds {
+        let Some((bin, args)) = resolve(kind) else {
+            continue;
+        };
+        let Ok(client) =
+            get_or_spawn_with_timeout(session, workspace, kind, &bin, &args, SYMBOL_QUERY_TIMEOUT)
+        else {
+            continue;
+        };
+        let Ok(val) = client.request(
+            "workspace/symbol",
+            json!({ "query": short_query }),
+            SYMBOL_QUERY_TIMEOUT,
+        ) else {
+            continue;
+        };
+        let Some(items) = val.as_array() else {
+            continue;
+        };
+        for item in items {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if !symbol_name_matches(name, trimmed) {
+                continue;
+            }
+            let Some(loc) = item.get("location") else {
+                continue;
+            };
+            let Some(uri) = loc.get("uri").and_then(Value::as_str) else {
+                continue;
+            };
+            let line = loc
+                .get("range")
+                .and_then(|r| r.get("start"))
+                .and_then(|s| s.get("line"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize + 1)
+                .unwrap_or(1);
+            let rel = uri_to_display(workspace, uri);
+            if !rel.is_empty() && !out.iter().any(|(p, l)| p == &rel && *l == line) {
+                out.push((rel, line));
+                if out.len() >= SYMBOL_MAX_LOCATIONS {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2716,5 +2848,72 @@ while True:
             elapsed < Duration::from_secs(2),
             "post-edit check exceeded budget: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn workspace_symbol_locations_reads_workspace_symbol_results() {
+        let Some(py) = find_binary("python3").or_else(|| find_binary("python")) else {
+            return;
+        };
+        let ws = scratch_crate("workspace-symbol");
+        let lib_uri = path_to_uri(&ws.join("src/lib.rs"));
+        let script = ws.join("fake_sym_lsp.py");
+        fs::write(
+            &script,
+            format!(
+                r#"import json, sys
+
+def read_msg():
+    headers = {{}}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode("utf-8").split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(data)}}\r\n\r\n".encode("ascii") + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"capabilities": {{"workspaceSymbolProvider": True}}}}}})
+    elif m == "workspace/symbol":
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": [
+            {{"name": "compute_magic", "kind": 12, "location": {{"uri": "{lib_uri}", "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 2, "character": 1}}}}}}}},
+            {{"name": "other_name", "kind": 12, "location": {{"uri": "{lib_uri}", "range": {{"start": {{"line": 4, "character": 0}}, "end": {{"line": 5, "character": 1}}}}}}}}
+        ]}})
+    elif m == "shutdown":
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": None}})
+    elif m == "exit":
+        break
+"#
+            ),
+        )
+        .unwrap();
+        let session = format!("lsp-ws-sym-{}", std::process::id());
+        let py_bin = py.clone();
+        let script_str = script.to_string_lossy().to_string();
+        let locs = workspace_symbol_locations_with_resolver(
+            &ws,
+            Some(&session),
+            "compute_magic",
+            &move |kind| {
+                (kind == ServerKind::Rust).then(|| (py_bin.clone(), vec![script_str.clone()]))
+            },
+        );
+        shutdown_session(&session);
+        let _ = fs::remove_dir_all(&ws);
+        assert_eq!(locs, vec![("src/lib.rs".to_string(), 1)]);
     }
 }
