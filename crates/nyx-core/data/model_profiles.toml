@@ -5,7 +5,8 @@
 # exact form, so keep notes in `note`, not in comments.
 
 schema = 1
-updated = "2026-12-24"
+updated = "2026-12-28"
+retired = ["deepseek/deepseek-v4.1-flash-1017", "recursive/flint-v1.0:free"]
 
 [[model]]
 key = "grok-4.7"
@@ -538,36 +539,6 @@ source = "openrouter.ai/api/v1/models"
 verified = "2026-11-26"
 estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 note = "A stand-in at direct prices when xAI direct is down."
-
-[[model]]
-key = "deepseek/deepseek-v4.1-flash-1017"
-name = "DeepSeek V4.1 Flash"
-provider = "openrouter"
-tier = "paid"
-intelligence = 32
-roles = ["bulk", "cheap", "long_context"]
-caps = { chat = 75, code = 80, tools = 80, reasoning = 75, long_context = 100, vision = 75 }
-best_for = ["chat", "code", "bulk"]
-avoid_for = ["hardest"]
-speed_tier = "fast"
-cost_efficiency = 90
-tool_reliability = 80
-why = "Cost-efficient paid stand-in when plan models are busy or unfit."
-prompt = 980
-cached = 29
-completion = 2_940
-context = 1_048_576
-max_output = 393_216
-input = ["text", "image"]
-output = ["text"]
-tools = true
-structured = true
-reasoning = true
-moderated = false
-hosts = 40
-source = "openrouter.ai/api/v1/models + Artificial Analysis Intelligence Index v5.0.1"
-verified = "2026-12-24"
-estimate = ["caps", "hosts", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
 
 [[model]]
 key = "z-ai/glm-5.3-flash"
@@ -1462,38 +1433,6 @@ estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost
 gone_since = "2026-11-26"
 
 [[model]]
-key = "recursive/flint-v1.0:free"
-name = "Recursive: Flint 1.0 (free)"
-provider = "openrouter"
-tier = "free"
-intelligence = 12
-roles = ["free_code", "unstable"]
-caps = { chat = 60, code = 65, tools = 60, reasoning = 55, long_context = 65, vision = 60 }
-best_for = ["chat_quick", "bulk", "code"]
-avoid_for = ["hardest", "sensitive", "long_reasoning"]
-speed_tier = "fast"
-cost_efficiency = 95
-tool_reliability = 72
-why = "Free allowance first for tiny work; never for long or sensitive turns."
-prompt = 0
-cached = 0
-completion = 0
-context = 262_144
-max_output = 235_929
-input = ["text"]
-output = ["text"]
-tools = true
-structured = true
-reasoning = true
-moderated = false
-hosts = 1
-probation = true
-source = "openrouter.ai/api/v1/models"
-verified = "2026-11-26"
-estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
-gone_since = "2026-12-08"
-
-[[model]]
 key = "stealth/crouton-alpha:free"
 name = "Stealth: Crouton Alpha (free)"
 provider = "openrouter"
@@ -1789,37 +1728,6 @@ estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost
 note = "Added by the weekly updater; on a tryout until the router has measured it."
 
 [[model]]
-key = "~recursive/flint-latest:free"
-name = "Recursive: Flint Latest (free)"
-provider = "openrouter"
-tier = "free"
-intelligence = 12
-roles = ["probation"]
-caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 60 }
-best_for = ["chat_quick", "bulk"]
-avoid_for = ["hardest", "sensitive", "long_reasoning"]
-speed_tier = "fast"
-cost_efficiency = 95
-tool_reliability = 65
-why = "Free allowance first for tiny work; never for long or sensitive turns."
-prompt = 0
-completion = 0
-context = 262_144
-max_output = 235_929
-input = ["text"]
-output = ["text"]
-tools = true
-structured = true
-reasoning = true
-moderated = false
-hosts = 1
-probation = true
-source = "openrouter.ai/api/v1/models"
-verified = "2026-12-08"
-estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
-note = "Added by the weekly updater; on a tryout until the router has measured it."
-
-[[model]]
 key = "prime-intellect/intellect-4:free"
 name = "Prime Intellect: INTELLECT-4 (free)"
 provider = "openrouter"
@@ -1882,43 +1790,12 @@ estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost
 note = "Added by the weekly updater; on a tryout until the router has measured it."
 
 [[model]]
-key = "~z-ai/glm-latest:free"
-name = "Z.ai: GLM Latest (free)"
-provider = "openrouter"
-tier = "free"
-intelligence = 12
-roles = ["probation"]
-caps = { chat = 70, code = 68, tools = 72, reasoning = 65, long_context = 65, vision = 0 }
-best_for = ["chat_quick", "bulk"]
-avoid_for = ["hardest", "sensitive", "long_reasoning"]
-speed_tier = "fast"
-cost_efficiency = 95
-tool_reliability = 65
-why = "Free allowance first for tiny work; never for long or sensitive turns."
-prompt = 0
-completion = 0
-context = 1_048_576
-max_output = 943_718
-input = ["text"]
-output = ["text"]
-tools = true
-structured = true
-reasoning = true
-moderated = false
-hosts = 1
-probation = true
-source = "openrouter.ai/api/v1/models"
-verified = "2026-12-24"
-estimate = ["caps", "intelligence", "best_for", "avoid_for", "speed_tier", "cost_efficiency", "tool_reliability", "why"]
-note = "Added by the weekly updater; on a tryout until the router has measured it."
-
-[[model]]
 key = "deepseek/deepseek-v4.1-flash-1214"
 name = "DeepSeek: DeepSeek V4.1 Flash 1214"
 provider = "openrouter"
 tier = "paid"
 intelligence = 40
-roles = ["bulk", "cheap_code", "long_context"]
+roles = ["bulk", "cheap", "cheap_code", "long_context"]
 caps = { chat = 77, code = 85, tools = 82, reasoning = 78, long_context = 100, vision = 75 }
 best_for = ["code", "agentic", "tools", "chat", "bulk"]
 avoid_for = ["hardest"]

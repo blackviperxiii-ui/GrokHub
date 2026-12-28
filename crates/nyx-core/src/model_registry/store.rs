@@ -117,7 +117,9 @@ pub fn load_registry(config_dir: &Path) -> Registry {
     // The user's profile overrides ride with the registry: every refresh
     // that follows a load fills from them.
     super::builtin::install_overrides(config_dir);
-    read_json(&registry_path(config_dir)).unwrap_or_default()
+    let mut reg: Registry = read_json(&registry_path(config_dir)).unwrap_or_default();
+    reg.retire_catalog_rows(crate::now_ms(), &mut Vec::new());
+    reg
 }
 
 /// The saved quota ledger, or an empty one (a bad file is never fatal).
@@ -181,6 +183,29 @@ mod tests {
             base.join("models").join("probe_log.jsonl")
         );
         assert_eq!(quota_path(base), base.join("models").join("quota.json"));
+    }
+
+    #[test]
+    fn a_saved_superseded_model_is_retired_before_the_first_refresh() {
+        use super::super::{ModelMeta, ModelRecord, ModelState};
+        let dir = crate::paths::default_config_dir().join("catalog-retire-store");
+        let _ = fs::remove_dir_all(&dir);
+        let id = "openrouter/deepseek/deepseek-v4.1-flash-1017";
+        let mut reg = Registry::default();
+        reg.models.insert(
+            id.into(),
+            ModelRecord {
+                meta: ModelMeta::bare(id),
+                state: ModelState::Live,
+                ..Default::default()
+            },
+        );
+        save_registry(&dir, &reg).unwrap();
+        let loaded = load_registry(&dir);
+        assert_eq!(loaded.get(id).unwrap().state, ModelState::Retired);
+        assert_eq!(loaded.get(id).unwrap().meta.deprecated, Some(true));
+        assert!(!loaded.get(id).unwrap().state.routable());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

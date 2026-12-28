@@ -264,8 +264,34 @@ impl Registry {
         rec.reason = reason;
     }
 
+    /// Retire previously cached rows even before the next provider refresh.
+    /// The catalog list is authoritative; do not learn priors for floating ids.
+    fn retire_catalog_rows(&mut self, now_ms: u64, events: &mut Vec<RegistryEvent>) {
+        let mut changed = false;
+        for (id, rec) in &mut self.models {
+            if builtin::catalog_excluded(id) {
+                changed = true;
+                rec.meta.deprecated = Some(true);
+                rec.meta.card.probation = false;
+                rec.probation = None;
+                rec.content_hash = rec.meta.content_hash();
+                Self::set_state(
+                    rec,
+                    ModelState::Retired,
+                    "Superseded or floating model excluded by the built-in catalog.".into(),
+                    now_ms,
+                    events,
+                );
+            }
+        }
+        if changed {
+            self.hash = self.compute_hash();
+        }
+    }
+
     /// Fold fresh listings in. `named` is every id a pin, default, skill or
-    /// automation names. No listing (every source failed) changes nothing.
+    /// automation names. No listing (every source failed) changes nothing
+    /// except the bundled catalog retirements.
     /// A source that doesn't answer keeps the models it listed before: a
     /// record only goes stale once every source that ever listed it has
     /// checked in without it.
@@ -276,6 +302,7 @@ impl Registry {
         now_ms: u64,
     ) -> Vec<RegistryEvent> {
         let mut events = Vec::new();
+        self.retire_catalog_rows(now_ms, &mut events);
         if listings.is_empty() {
             return events;
         }
@@ -306,6 +333,9 @@ impl Registry {
                 }
             }
             for meta in &listing.models {
+                if builtin::catalog_excluded(&meta.id) {
+                    continue;
+                }
                 let entry = merged
                     .entry(meta.id.clone())
                     .or_insert_with(|| (meta.clone(), Vec::new()));
@@ -435,7 +465,7 @@ impl Registry {
             events.push(RegistryEvent::Deleted { id });
         }
         for (id, rec) in self.models.iter_mut() {
-            if merged.contains_key(id) {
+            if merged.contains_key(id) || builtin::catalog_excluded(id) {
                 continue;
             }
             if !source_answered(id, rec) {
@@ -511,6 +541,7 @@ impl Registry {
         for name in named {
             let id = name.trim();
             if id.is_empty()
+                || builtin::catalog_excluded(id)
                 || self.models.contains_key(id)
                 || merged.contains_key(id)
                 || aliased.contains(&id)
@@ -545,6 +576,9 @@ impl Registry {
         let mut events = Vec::new();
         let mut signal = false;
         for obs in observations {
+            if builtin::catalog_excluded(obs.model.trim()) {
+                continue;
+            }
             let id = self.canonical(obs.model.trim()).to_string();
             let id = id.as_str();
             if id.is_empty() {
@@ -813,6 +847,54 @@ mod tests {
         );
         assert_eq!(reg.refreshes, 1);
         assert_eq!(reg.hash.len(), 64);
+    }
+
+    #[test]
+    fn catalog_retirements_stay_out_of_discovery_and_cached_rows() {
+        let excluded = [
+            "openrouter/deepseek/deepseek-v4.1-flash-1017",
+            "openrouter/recursive/flint-v1.0:free",
+            "openrouter/~recursive/flint-latest:free",
+            "openrouter/~z-ai/glm-latest:free",
+            "openrouter/~vendor/new-latest",
+        ];
+        let kept = [
+            "openrouter/deepseek/deepseek-v4.1-flash-1214",
+            "openrouter/recursive/flint-v1.1:free",
+            "openrouter/z-ai/glm-5.3:free",
+            "openrouter/minimax/minimax-m4",
+            "openrouter/x-ai/grok-4.7",
+            "other/~vendor/new-latest",
+        ];
+        let listing = Listing::new(
+            SourceKind::OpenAiCompatible,
+            excluded.iter().chain(&kept).map(|id| meta(id)).collect(),
+        );
+        let names: Vec<String> = excluded.iter().map(|id| id.to_string()).collect();
+        let mut reg = Registry::default();
+        reg.apply_refresh(std::slice::from_ref(&listing), &names, 1);
+        assert!(excluded.iter().all(|id| reg.get(id).is_none()));
+        assert!(kept.iter().all(|id| reg.get(id).unwrap().state.routable()));
+
+        // A registry saved by an older build may already have measured one.
+        let old = excluded[0];
+        reg.models.insert(
+            old.into(),
+            ModelRecord {
+                meta: meta(old),
+                state: ModelState::Live,
+                sources: vec![SourceKind::OpenAiCompatible],
+                ..ModelRecord::default()
+            },
+        );
+        reg.apply_refresh(&[], &names, 2);
+        let rec = reg.get(old).unwrap();
+        assert_eq!(rec.state, ModelState::Retired);
+        assert_eq!(rec.meta.deprecated, Some(true));
+        assert_eq!(rec.tombstone_ms, 2);
+        reg.apply_refresh(&[listing], &names, 3);
+        assert_eq!(reg.get(old).unwrap().state, ModelState::Retired);
+        assert!(excluded[1..].iter().all(|id| reg.get(id).is_none()));
     }
 
     #[test]
