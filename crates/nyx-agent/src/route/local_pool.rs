@@ -173,6 +173,7 @@ pub(crate) fn plan_here(router: &mut RouterPreset, launch: &LaunchArgs, help: &s
     // The profiler times the chat model alone.
     if cfg!(test)
         || super::local_profiler::measuring()
+        || super::hardware_profiler::benching()
         || (super::gaming::is_active() || super::contention::holds_back())
     {
         return false;

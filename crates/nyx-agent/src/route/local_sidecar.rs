@@ -5832,7 +5832,8 @@ pub(crate) fn contention_view() -> (Option<u32>, bool) {
     // The profiler's trial launches run outside the slot but are ours.
     let starting = STARTING.load(Ordering::SeqCst)
         || RELAUNCHING.load(Ordering::SeqCst)
-        || super::local_profiler::running();
+        || super::local_profiler::running()
+        || super::hardware_profiler::benching();
     match global_slot().try_lock() {
         Ok(slot) => (
             slot.as_ref().filter(|s| s.alive()).map(Sidecar::pid),

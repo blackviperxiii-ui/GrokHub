@@ -3,6 +3,7 @@
 //! prompt-processing and generation micro-benchmark once per hardware setup.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,35 @@ struct Live {
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+/// The micro-benchmark is running.
+static BENCHING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the micro-benchmark is running. The caller holds the speed test
+/// gate while this is set.
+pub(super) fn benching() -> bool {
+    BENCHING.load(Ordering::SeqCst)
+}
+
+struct Benching {
+    /// This run started an engine of its own.
+    private: bool,
+}
+
+impl Benching {
+    fn start() -> Self {
+        BENCHING.store(true, Ordering::SeqCst);
+        Benching { private: false }
+    }
+}
+
+impl Drop for Benching {
+    fn drop(&mut self) {
+        if self.private {
+            super::local_spec::forget_running();
+        }
+        BENCHING.store(false, Ordering::SeqCst);
+    }
+}
 
 fn live() -> MutexGuard<'static, Option<Live>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
@@ -290,6 +320,7 @@ fn run_bench(config_dir: &Path) -> Result<MicroBench, String> {
         return Err(YIELDED.into());
     }
     let _quiet = super::local_history::Quiet::hold();
+    let mut benching = Benching::start();
     if let (Some(end), Some(loaded)) = (local_sidecar::global_endpoint(), local_sidecar::loaded()) {
         let id = autoconfig::catalog_model_for(&loaded.model)
             .ok_or("the loaded model isn't in the catalog")?
@@ -318,6 +349,7 @@ fn run_bench(config_dir: &Path) -> Result<MicroBench, String> {
         .min_by_key(|(m, _)| m.run_mb)
         .ok_or("no catalog model is on disk")?;
     paths.model = file;
+    benching.private = true;
     let _plain = super::local_spec::PlainRuns::hold();
     let support = support_from_help(&local_flags::help_text(&paths.binary));
     let side = local_sidecar::start_with(&paths, |a| fitted(a, support.fit))?;
