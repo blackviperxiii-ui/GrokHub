@@ -88,7 +88,10 @@ pub fn render(
         ));
     }
     if stats.capped {
-        out.push_str("Sync: indexed the first 50000 files by path (safety cap).\n");
+        out.push_str(&format!(
+            "Sync: truncated to {} of {} files, ranked by focus, modification time, and Git history.\n",
+            stats.files, stats.total_files
+        ));
     }
 
     if req.mode == ExploreMode::Outline {

@@ -83,7 +83,13 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         replacement: &redacted,
         replace_all,
     };
-    let replaced = with_file_lock(&path, || apply(&edit));
+    let replaced = with_file_lock(&path, || {
+        let edited = apply(&edit);
+        if edited.is_ok() {
+            crate::code_graph::mark_dirty(workspace, std::slice::from_ref(&path));
+        }
+        edited
+    });
     match replaced {
         Ok(Edited { count, shown }) => {
             crate::memory::after_model_write(workspace, &path);
