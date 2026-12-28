@@ -38,7 +38,8 @@ describe("AddDevice", () => {
     expect(await screen.findByText(MATTER_NOTE)).toBeInTheDocument();
     expect(screen.getByText("Found another smart-home hub on your network.")).toBeVisible();
     expect(screen.getByText("1 device on your network is ready to add.")).toBeVisible();
-    expect(screen.getByText(/Fabrics on the LAN: AABB/)).not.toBeVisible();
+    expect(screen.getByText(/Smart home networks found: AABB/)).not.toBeVisible();
+    expect(screen.queryByText(/Fabrics on the LAN/i)).toBeNull();
     expect(screen.getByText(JOIN_HINT)).toBeInTheDocument();
   });
 

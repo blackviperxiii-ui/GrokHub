@@ -84,12 +84,38 @@ describe("HubMode", () => {
     await waitFor(() => expect(api.setHubMode).toHaveBeenCalledWith(true));
     expect(await screen.findByText(SHARE_PLAN)).toBeVisible();
     expect(screen.queryByRole("button", { name: /multi-admin|primary controller/i })).toBeNull();
-    expect(screen.getByText(/Matter fabrics on the LAN: AABB/)).not.toBeVisible();
+    expect(screen.getByText(/Smart home networks found: AABB/)).not.toBeVisible();
     expect(screen.getByRole("switch", { name: SERVICE_LABEL })).toBeVisible();
     const visible = container.cloneNode(true) as HTMLElement;
     visible.querySelectorAll("details").forEach((d) => d.remove());
     const shown = visible.textContent ?? "";
     expect(shown).not.toMatch(/fabric|commissionable|multi-admin|RCP|--automations/i);
+    expect(container.textContent ?? "").not.toMatch(
+      /fabric|commissionable|multi-admin|RCP|--automations/i,
+    );
+  });
+
+  it("shows plain Network details for empty, singular, and populated scans", async () => {
+    vi.mocked(api.getHubMode).mockResolvedValueOnce({ ...OFF, enabled: true });
+    const { unmount } = render(<HubMode onNote={vi.fn()} />);
+    expect(await screen.findByText("No smart home networks found yet.")).toBeInTheDocument();
+    expect(screen.getByText("No Thread USB adapter plugged in.")).toBeInTheDocument();
+    unmount();
+
+    vi.mocked(api.getHubMode).mockResolvedValueOnce({ ...ON_JOIN, commissionable: 1 });
+    const single = render(<HubMode onNote={vi.fn()} />);
+    expect(await screen.findByText("1 device nearby is ready to add.")).toBeInTheDocument();
+    single.unmount();
+
+    vi.mocked(api.getHubMode).mockResolvedValueOnce({
+      ...ON_JOIN,
+      commissionable: 2,
+      rcpDongles: ["ZBT-2 (/dev/ttyACM0)"],
+    });
+    render(<HubMode onNote={vi.fn()} />);
+    expect(await screen.findByText("Smart home networks found: AABB")).toBeInTheDocument();
+    expect(screen.getByText("2 devices nearby are ready to add.")).toBeInTheDocument();
+    expect(screen.getByText("Thread USB adapter: ZBT-2 (/dev/ttyACM0)")).toBeInTheDocument();
   });
 
   it("with no hub found it says Nyx Agent will run the devices", async () => {

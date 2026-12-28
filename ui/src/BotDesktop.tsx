@@ -70,7 +70,11 @@ export function BotDesktop() {
         Let {PRODUCT_NAME} work on its own screen
       </Toggle>
       <p className="note">{BOT_DESKTOP_NOTE}</p>
-      {running && <p className="note">Running on display {shown.display}.</p>}
+      {running && (
+        <p className="note" title={shown.display ? `Display ${shown.display}` : undefined}>
+          {PRODUCT_NAME}'s desktop is running.
+        </p>
+      )}
       {running && frame && (
         <img className="bot-desktop-preview" src={frame} alt="What the Bot Desktop shows now" />
       )}

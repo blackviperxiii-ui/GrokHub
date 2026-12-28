@@ -77,7 +77,7 @@ export function AddDevice({ onNote }: { onNote: (text: string) => void }) {
     <div className="home-matter" role="group" aria-label="Matter devices">
       <p className="note">{MATTER_NOTE}</p>
       {view && (
-        <div className="note" aria-label="LAN scan">
+        <div className="note" aria-label="Network scan">
           <p>
             {view.fabrics.length > 0
               ? "Found another smart-home hub on your network."
@@ -93,7 +93,9 @@ export function AddDevice({ onNote }: { onNote: (text: string) => void }) {
           {(view.fabrics.length > 0 || view.borderRouters.length > 0) && (
             <details>
               <summary>Network details</summary>
-              {view.fabrics.length > 0 && <p>Fabrics on the LAN: {view.fabrics.join(", ")}</p>}
+              {view.fabrics.length > 0 && (
+                <p>Smart home networks found: {view.fabrics.join(", ")}</p>
+              )}
               {view.borderRouters.length > 0 && (
                 <p>Thread: {view.borderRouters.join("; ")}</p>
               )}

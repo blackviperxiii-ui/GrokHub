@@ -123,14 +123,15 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
           <details className="note">
             <summary>Network details</summary>
             {view.fabrics.length > 0 ? (
-              <p>Matter fabrics on the LAN: {view.fabrics.join(", ")}</p>
+              <p>Smart home networks found: {view.fabrics.join(", ")}</p>
             ) : (
-              <p>No Matter fabric seen on the LAN yet.</p>
+              <p>No smart home networks found yet.</p>
             )}
             {view.commissionable > 0 && (
               <p>
-                {view.commissionable} commissionable device
-                {view.commissionable === 1 ? "" : "s"} advertising.
+                {view.commissionable === 1
+                  ? "1 device nearby is ready to add."
+                  : `${view.commissionable} devices nearby are ready to add.`}
               </p>
             )}
             {view.borderRouters.length > 0 && (
@@ -138,9 +139,9 @@ export function HubMode({ onNote }: { onNote: (text: string) => void }) {
             )}
             {view.homeAssistant && <p>A Home Assistant host is saved.</p>}
             {view.rcpDongles.length > 0 ? (
-              <p>Thread RCP: {view.rcpDongles.join("; ")}</p>
+              <p>Thread USB adapter: {view.rcpDongles.join("; ")}</p>
             ) : (
-              <p>No Thread RCP dongle detected.</p>
+              <p>No Thread USB adapter plugged in.</p>
             )}
           </details>
           <Toggle
