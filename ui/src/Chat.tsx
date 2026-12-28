@@ -15,7 +15,6 @@ import {
 } from "react";
 import { MoreHorizontal, X } from "lucide-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { errorText } from "./errorText";
 import {
   addAutomation,
   answerElicit,
