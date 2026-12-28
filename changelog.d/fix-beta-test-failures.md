@@ -1,1 +1,2 @@
 - Tests: shorten the Print Lab chat skill and tool discovery text, record the guarded mesh-worker download, and refresh evaluation measurements.
+- Routing: share built-in model profiles across lookups to reduce routing latency.
