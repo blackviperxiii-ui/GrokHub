@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { useGcodePreview } from "@chestnutlabs/gcode-preview-react";
 import type { PlateSummary, ToolpathIR } from "@chestnutlabs/toolpath-core";
-import { FILAMENT_COLORS, type GcodeAnalysis, type PreviewLayer, type ScalarMode } from "./gcodeAnalysis";
+import { FILAMENT_COLORS, type GcodeAnalysis, type ScalarMode } from "./gcodeAnalysis";
+import { allLayers, moveCount, progressAt, scrub, type ScrubAction, type Selection } from "./layerScrubber";
 import "./GcodePreview.css";
 
 type ColorBy = "feature" | "filament" | "speed" | ScalarMode;
@@ -11,11 +12,6 @@ interface Loaded {
   ir: ToolpathIR;
 }
 type LoadState = { kind: "loading" } | { kind: "error"; message: string } | ({ kind: "ready" } & Loaded);
-interface Selection {
-  lower: number;
-  upper: number;
-  move: number;
-}
 
 const COLOR_OPTIONS: { value: ColorBy; label: string }[] = [
   { value: "feature", label: "Feature" },
@@ -62,10 +58,6 @@ function rgb(hex: string): RGB {
   ];
 }
 
-function moveCount(layer: PreviewLayer | undefined): number {
-  return layer && layer.start >= 0 ? layer.end - layer.start + 1 : 0;
-}
-
 export function formatPrintTime(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
   const h = Math.floor(total / 3600);
@@ -94,8 +86,12 @@ function available(mode: ColorBy, loaded: Loaded): boolean {
   return loaded.analysis.ranges[mode] !== null;
 }
 
-function filamentName(tool: number, material: string): string {
-  return material ? `T${tool} · ${material}` : `T${tool}`;
+/** The printer slot of each tool, by tool number. */
+export type ToolSlots = Readonly<Record<number, string>>;
+
+function filamentName(tool: number, material: string, slots?: ToolSlots): string {
+  const name = slots?.[tool] ?? `T${tool}`;
+  return material ? `${name} · ${material}` : name;
 }
 
 function Swatch({ color }: { color: string }) {
@@ -152,9 +148,10 @@ interface ViewerProps {
   onColorBy: (mode: ColorBy) => void;
   onRenderer: (mode: "3d" | "2d") => void;
   onPlates: (plates: PlateSummary[]) => void;
+  slots?: ToolSlots;
 }
 
-function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlates }: ViewerProps) {
+function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlates, slots }: ViewerProps) {
   const [load, setLoad] = useState<LoadState>({ kind: "loading" });
   const [selection, setSelection] = useState<Selection>({ lower: 0, upper: 0, move: 0 });
   const [travel, setTravel] = useState(false);
@@ -187,9 +184,7 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
         setLoad({ kind: "error", message: "The preview could not read this file." });
         return;
       }
-      const layers = loaded.analysis.layers;
-      const upper = layers.length - 1;
-      setSelection({ lower: 0, upper, move: moveCount(layers[upper]) });
+      setSelection(allLayers(loaded.analysis.layers));
       const mode = available(initialColor, loaded) ? initialColor : "filament";
       applyColor(preview, loaded, mode);
       if (mode !== initialColor) onColorBy(mode);
@@ -216,8 +211,9 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
   const layer = analysis?.layers[selection.upper];
   const moves = moveCount(layer);
 
-  function update(next: Selection) {
+  function update(action: ScrubAction) {
     if (!analysis) return;
+    const next = scrub(analysis.layers, selection, action);
     setSelection(next);
     preview.controls.setLayerRange(next.lower, next.upper);
     const current = analysis.layers[next.upper];
@@ -228,14 +224,7 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
     }
   }
 
-  function setUpper(upper: number) {
-    if (!analysis) return;
-    update({
-      lower: Math.min(selection.lower, upper),
-      upper,
-      move: moveCount(analysis.layers[upper]),
-    });
-  }
+  const live = analysis && layer ? progressAt(analysis, selection) : null;
 
   const percent =
     progress && progress.totalBytes > 0
@@ -324,14 +313,7 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
                 value={selection.lower + 1}
                 disabled={analysis.layers.length === 1}
                 aria-valuetext={`Layer ${selection.lower + 1}`}
-                onChange={(event) => {
-                  const lower = Number(event.target.value) - 1;
-                  if (lower > selection.upper) {
-                    update({ lower, upper: lower, move: moveCount(analysis.layers[lower]) });
-                  } else {
-                    update({ ...selection, lower });
-                  }
-                }}
+                onChange={(event) => update({ type: "lower", layer: Number(event.target.value) - 1 })}
               />
               <output>{selection.lower + 1}</output>
             </label>
@@ -346,7 +328,7 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
                 value={selection.upper + 1}
                 disabled={analysis.layers.length === 1}
                 aria-valuetext={`Layer ${selection.upper + 1}`}
-                onChange={(event) => setUpper(Number(event.target.value) - 1)}
+                onChange={(event) => update({ type: "upper", layer: Number(event.target.value) - 1 })}
               />
               <output>{selection.upper + 1}</output>
             </label>
@@ -361,18 +343,17 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
               Layers {selection.lower + 1}–{selection.upper + 1} of {analysis.layers.length} · Z {layer.z.toFixed(2)} mm ·{" "}
               {formatPrintTime(layer.seconds)}
             </span>
+            <button type="button" aria-label="Previous layer" disabled={selection.upper === 0} onClick={() => update({ type: "step", by: -1 })}>−</button>
+            <button type="button" aria-label="Next layer" disabled={selection.upper >= analysis.layers.length - 1} onClick={() => update({ type: "step", by: 1 })}>+</button>
             <button
               type="button"
-              onClick={() => update({ lower: selection.upper, upper: selection.upper, move: moves })}
+              onClick={() => update({ type: "single" })}
             >
               Single layer
             </button>
             <button
               type="button"
-              onClick={() => {
-                const upper = analysis.layers.length - 1;
-                update({ lower: 0, upper, move: moveCount(analysis.layers[upper]) });
-              }}
+              onClick={() => update({ type: "all" })}
             >
               All layers
             </button>
@@ -388,12 +369,25 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
               value={selection.move}
               disabled={moves === 0}
               aria-valuetext={`${selection.move} of ${moves} moves`}
-              onChange={(event) => update({ ...selection, move: Number(event.target.value) })}
+              onChange={(event) => update({ type: "move", move: Number(event.target.value) })}
             />
             <output>
               {selection.move} / {moves}
             </output>
           </label>
+
+          {live && (
+            <dl className="gcode-live" aria-label="Progress at this layer">
+              <div><dt>Layer</dt><dd>{live.layer} / {live.layers}</dd></div>
+              <div><dt>Time so far</dt><dd>{formatPrintTime(live.seconds)} of {formatPrintTime(live.totalSeconds)}</dd></div>
+              {live.filaments.map((f) => (
+                <div key={f.tool}>
+                  <dt><Swatch color={f.color} />{filamentName(f.tool, f.material, slots)}</dt>
+                  <dd>{f.grams.toFixed(2)} of {f.total.toFixed(2)} g</dd>
+                </div>
+              ))}
+            </dl>
+          )}
 
           <div className="gcode-legend" aria-label="Color legend">
             {colorBy === "feature" &&
@@ -410,7 +404,7 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
               analysis.filaments.map((f) => (
                 <span key={f.tool}>
                   <Swatch color={f.color} />
-                  {filamentName(f.tool, f.material)}
+                  {filamentName(f.tool, f.material, slots)}
                 </span>
               ))}
             {scalar &&
@@ -451,7 +445,7 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
                   <tr key={f.tool}>
                     <th scope="row">
                       <Swatch color={f.color} />
-                      {filamentName(f.tool, f.material)}
+                      {filamentName(f.tool, f.material, slots)}
                     </th>
                     <td>{f.model.toFixed(2)}</td>
                     <td>{f.support.toFixed(2)}</td>
@@ -541,7 +535,7 @@ function applyColor(preview: ReturnType<typeof useGcodePreview>, loaded: Loaded,
   }
 }
 
-export function GcodePreview({ file }: { file: File }) {
+export function GcodePreview({ file, slots }: { file: File; slots?: ToolSlots }) {
   const [plate, setPlate] = useState(0);
   const [plates, setPlates] = useState<PlateSummary[]>([]);
   const [renderer, setRenderer] = useState<"3d" | "2d">("3d");
@@ -570,6 +564,7 @@ export function GcodePreview({ file }: { file: File }) {
         onColorBy={setColorBy}
         onRenderer={setRenderer}
         onPlates={setPlates}
+        slots={slots}
       />
     </>
   );

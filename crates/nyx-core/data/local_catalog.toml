@@ -83,18 +83,16 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 26
+version = 27
 
 [[model]]
 id = "qwen4-35b-a3b-uncensored-q4_k_m"
 name = "Qwen4-35B-A3B Uncensored"
 vocab = "qwen3.5"
 repo = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"
-revision = "cad1f6be6a0dfaf5fa1fbdd47b2f7a18dd547681"
+revision = "95e7771c7eddf10c46201b6f425bf03d353b175c"
 uploader = "AtomicChat"
 evidence = "published" # Card reports 1/20 EN and 0/20 XSTest refusals, 0.105 KLD, 88.8% top-1 vs BF16
-file = "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf"
-sha256 = "3081f7e216cc65e1d07073a7df90917a175cc1d36a00b6f2aac5676d2d3ec683"
 download_mb = 36_790
 quant = "Q4_K_M"
 license = "Apache-2.0"
@@ -124,6 +122,20 @@ min_llama_build = 12_969
 min_budget = { gpu = 8_192, unified = 38_912, cpu = 38_912 }
 tok_s = { gpu = 45, unified = 30, cpu = 15 }
 drafter = "qwen4-35b-a3b-mtp"
+
+[[model.shards]]
+file = "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"
+sha256 = "783b5d4598a9ee4f171f9a5d72396ec992c4f76d076c804d22f149a438d9aace"
+bytes = 24_496_398_624
+place = "mem"
+
+# Only the n-gram table (`per_layer_token_embd.weight`). llama.cpp opens it
+# with part 1, so it stays "mem": "disk" is for a table passed with `--ple`.
+[[model.shards]]
+file = "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf"
+sha256 = "4efe6316660dd33f098820555c7f94b5c4d8c895421185b228314be08c8fd651"
+bytes = 14_080_315_584
+place = "mem"
 
 [[model]]
 # Bartowski imatrix quant of NVIDIA's clean, non-abliterated publisher weights.

@@ -784,6 +784,25 @@ describe("LocalAi", () => {
     );
   });
 
+  it("offers NUMA only on a computer with several memory nodes, and saves the choice", async () => {
+    const one = PROFILES["16 GB GPU"];
+    api.getLocalAi.mockResolvedValue({ ...one, numaNodes: 1 });
+    const { unmount } = render(<LocalAi />);
+    await openAdvanced();
+    expect(screen.queryByLabelText(/NUMA/)).toBeNull();
+    unmount();
+
+    api.getLocalAi.mockResolvedValue({ ...one, numaNodes: 2 });
+    api.saveLocalAi.mockResolvedValue({ ...one, numaNodes: 2 });
+    render(<LocalAi />);
+    await openAdvanced();
+    await userEvent.selectOptions(await screen.findByLabelText("NUMA (2 memory nodes)"), "distribute");
+    await userEvent.click(screen.getByRole("button", { name: "Save local AI" }));
+    expect(api.saveLocalAi).toHaveBeenCalledWith(
+      config({ manual: { ...config().manual, numa: "distribute" } }),
+    );
+  });
+
   it("preserves a legacy saved neverUnload value and disables idle unload input", async () => {
     const legacy = {
       ...PROFILES["16 GB GPU"],

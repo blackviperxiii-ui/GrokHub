@@ -2166,6 +2166,7 @@ mod tests {
         ] {
             assert!(is_verify_command(command), "should recognize {command}");
         }
+        let echo = nyx_core::test_support::shell::echo_line("gradle test");
         for command in [
             "cargo nextest list",
             "cargo nextest archive",
@@ -2176,7 +2177,7 @@ mod tests {
             "gradle test --dry-run",
             "make clean",
             "make -n test",
-            "echo gradle test",
+            echo.as_str(),
         ] {
             assert!(
                 !is_verify_command(command),

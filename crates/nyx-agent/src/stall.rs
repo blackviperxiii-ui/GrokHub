@@ -37,8 +37,9 @@ exactly what you need and stopping.";
 /// takes the route the refusal named.
 pub const REDIRECT_REFUSALS: u32 = 48;
 
-/// Consecutive steps hitting the exact same redirect alternative before
-/// escalating immediately instead of waiting for [`REDIRECT_REFUSALS`].
+/// Consecutive steps hitting the exact same redirect alternative before the
+/// model gets [`REDIRECT_NOTE`] early. The run still goes on: only
+/// [`REDIRECT_REFUSALS`] makes such steps count toward the stop.
 pub const SAME_REDIRECT_ESCALATE: u32 = 3;
 
 /// What the chat shows when the run stops at [`STOP_AFTER`].
@@ -199,8 +200,8 @@ impl Stall {
 
     /// Tag a redirected refusal with its alternative key (e.g. tool name or
     /// refusal class). Repeating the exact same alternative
-    /// [`SAME_REDIRECT_ESCALATE`] steps in a row stops resetting stall
-    /// progress and escalates immediately.
+    /// [`SAME_REDIRECT_ESCALATE`] steps in a row brings the redirect note
+    /// early, without counting toward the stop.
     pub fn note_redirected_for(&mut self, alternative_key: &str) {
         self.redirected_calls += 1;
         let key = alternative_key.trim();
@@ -249,16 +250,9 @@ impl Stall {
                     self.same_redirect_streak = 0;
                     false
                 };
-            if same_alt_escalate {
-                self.idle = self.idle.saturating_add(1);
-                if self.idle >= STOP_AFTER {
-                    return Verdict::Stop;
-                }
-                if !self.redirected {
-                    self.redirected = true;
-                    return Verdict::Redirect(REDIRECT_NOTE);
-                }
-                return Verdict::Go;
+            if same_alt_escalate && !self.redirected {
+                self.redirected = true;
+                return Verdict::Redirect(REDIRECT_NOTE);
             }
             if self.redirected_steps <= REDIRECT_REFUSALS {
                 return Verdict::Go;
@@ -697,6 +691,22 @@ mod tests {
         stall.note_redirected_for("scope:lsp");
         assert_eq!(stall.after_step(1), Verdict::Go);
         assert!(!stall.repeated_same_redirect());
+    }
+
+    #[test]
+    fn the_same_redirect_over_and_over_gets_one_early_note_and_the_usual_bound() {
+        let mut stall = Stall::default();
+        let verdicts: Vec<Verdict> = (0..60)
+            .map(|_| {
+                stall.note_redirected_for("repeat:read_file");
+                stall.after_step(1)
+            })
+            .collect();
+        let at = |want: Verdict| -> Vec<usize> {
+            (1..=60).filter(|n| verdicts[n - 1] == want).collect()
+        };
+        assert_eq!(at(Verdict::Redirect(REDIRECT_NOTE)), [3]);
+        assert_eq!(at(Verdict::Stop), [60]);
     }
 
     #[test]

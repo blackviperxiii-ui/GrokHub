@@ -63,6 +63,9 @@ pub struct Manual {
     pub split_gpus: bool,
     /// `auto`, `q8` or `q4`.
     pub kv: String,
+    /// `auto` (the engine's default), `distribute` or `isolate`. Shown and
+    /// used only on machines with several NUMA nodes.
+    pub numa: String,
     /// Minutes without a request before the model unloads.
     pub idle_minutes: u32,
     /// Idle unload never fires (`local_perf` gets `u64::MAX`).
@@ -83,6 +86,7 @@ impl Default for Manual {
             n_cpu_moe: None,
             split_gpus: true,
             kv: "auto".into(),
+            numa: "auto".into(),
             idle_minutes: 20,
             never_unload: false,
             allow_apps: Vec::new(),
@@ -163,6 +167,7 @@ impl LocalAiConfig {
     pub fn clamped(mut self, max_threads: u32) -> Self {
         let m = &mut self.manual;
         m.kv = one_of(&m.kv, &["auto", "q8", "q4"]);
+        m.numa = one_of(&m.numa, &["auto", "distribute", "isolate"]);
         m.ngl = m.ngl.map(|n| n.min(NGL_MAX));
         m.ctx = m.ctx.map(|c| c.clamp(CTX_MIN, CTX_MAX));
         m.threads = m.threads.map(|t| t.clamp(1, max_threads.max(1)));
@@ -212,6 +217,7 @@ impl LocalAiConfig {
                 "q4" => Some(local_autoconfig::KvType::Q4),
                 _ => None,
             },
+            numa: nyx_agent::route::local_load::Numa::parse(&m.numa),
         }
     }
 }
@@ -961,6 +967,8 @@ pub struct LocalAiView {
     /// Two or more graphics cards can share a model, so Advanced offers it.
     pub can_split_gpus: bool,
     pub max_threads: u32,
+    /// NUMA nodes with CPUs; the NUMA setting shows above 1.
+    pub numa_nodes: u32,
     /// Pinned llama.cpp install: Get engine when missing.
     pub engine: EngineInfo,
     /// Catalog draft pair for the selected model, when not on disk yet.
@@ -1512,6 +1520,7 @@ fn view_with(
         status,
         picker,
         max_threads: max_threads(),
+        numa_nodes: nyx_core::local_sysmem::numa_nodes(),
         model_choices,
         forced_label,
         load_error,

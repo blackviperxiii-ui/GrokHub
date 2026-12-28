@@ -14,12 +14,17 @@ const api = vi.hoisted(() => ({
   searchHfGguf: vi.fn(),
   listHfGgufFiles: vi.fn(),
   downloadHfGguf: vi.fn(),
+  onHfDownloadEvent: vi.fn(async (cb: (line: string) => void) => {
+    hfEvents.push(cb);
+    return () => undefined;
+  }),
   onModelLibraryEvent: vi.fn(async (cb: (s: LibraryStatus) => void) => {
     events.push(cb);
     return () => undefined;
   }),
 }));
 const events = vi.hoisted(() => [] as ((s: LibraryStatus) => void)[]);
+const hfEvents = vi.hoisted(() => [] as ((line: string) => void)[]);
 vi.mock("./api", () => api);
 
 const idle: LibraryStatus = { job: null, queued: 0, message: null, errors: {}, running: false };
@@ -748,7 +753,7 @@ describe("ModelLibrary", () => {
     expect(screen.queryByRole("combobox", { name: /model/i })).toBeNull();
   });
 
-  it("downloads every part of a split quant, the first part last", async () => {
+  it("downloads a split quant in one call and shows which part is running", async () => {
     api.getModelLibrary.mockResolvedValue(library());
     api.searchHfGguf.mockResolvedValue([
       { repo: "unsloth/Big-GGUF", downloads: 3, likes: 0, updated: "2026-01-01", gated: false },
@@ -762,19 +767,30 @@ describe("ModelLibrary", () => {
         fitKind: "yes",
       },
     ]);
-    api.downloadHfGguf.mockImplementation(async (_repo: string, path: string) => `Downloaded ${path.split("/").pop()} into Auto.`);
+    hfEvents.length = 0;
+    let finish: (said: string) => void = () => undefined;
+    api.downloadHfGguf.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          finish = resolve;
+        }),
+    );
     render(<ModelLibrary />);
     await userEvent.click(await screen.findByText("Advanced: more models from Hugging Face"));
     await userEvent.type(screen.getByLabelText("Search Hugging Face for models"), "big");
     await userEvent.click(screen.getByRole("button", { name: "Search" }));
     await userEvent.click(await screen.findByRole("button", { name: "Show files" }));
     await userEvent.click(await screen.findByRole("button", { name: "Download Q4_K_M" }));
+    expect(await screen.findByText("Starting download…")).toBeInTheDocument();
+    const progress = "Downloading Big-Q4_K_M-00001-of-00003.gguf (part 2/3): 1 GB of 40 GB";
+    act(() => hfEvents[0](progress));
+    expect(screen.getByText(progress)).toBeInTheDocument();
+    await act(async () => finish("Downloaded Big-Q4_K_M-00001-of-00003.gguf into Auto."));
     expect(await screen.findByText("Downloaded Big-Q4_K_M-00001-of-00003.gguf into Auto.")).toBeInTheDocument();
-    expect(api.downloadHfGguf.mock.calls).toEqual([
-      ["unsloth/Big-GGUF", "Q4_K_M/Big-Q4_K_M-00002-of-00003.gguf"],
-      ["unsloth/Big-GGUF", "Q4_K_M/Big-Q4_K_M-00003-of-00003.gguf"],
-      ["unsloth/Big-GGUF", "Q4_K_M/Big-Q4_K_M-00001-of-00003.gguf"],
-    ]);
+    // A late progress line never replaces the result.
+    act(() => hfEvents[0](progress));
+    expect(screen.queryByText(progress)).toBeNull();
+    expect(api.downloadHfGguf.mock.calls).toEqual([["unsloth/Big-GGUF", "Q4_K_M/Big-Q4_K_M-00001-of-00003.gguf"]]);
   });
 
   it("recovers from an initial load failure with Try again", async () => {

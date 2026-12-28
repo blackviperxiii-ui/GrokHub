@@ -256,17 +256,47 @@ fn take_quant(s: &str) -> Option<String> {
 }
 
 /// `-00001-of-00002.gguf` → (stem, part, of).
-fn split_of(path: &str) -> Option<(&str, u32, u32)> {
+pub fn split_of(path: &str) -> Option<(&str, u32, u32)> {
     let lower = path.to_ascii_lowercase();
     let end = lower.strip_suffix(".gguf")?;
     let (left, of_s) = end.rsplit_once("-of-")?;
     let (_stem, part_s) = left.rsplit_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(part_s) || !digits(of_s) {
+        return None;
+    }
     let part: u32 = part_s.parse().ok()?;
     let of: u32 = of_s.parse().ok()?;
+    if part == 0 || part > of {
+        return None;
+    }
     // Keep the original casing stem up to the `-NNNNN-of-…` marker.
     let marker_len = part_s.len() + "-of-".len() + of_s.len() + 1 + ".gguf".len();
     let cut = path.len().checked_sub(marker_len)?;
     Some((&path[..cut], part, of))
+}
+
+/// The most parts one split series may have. A name claiming more is refused
+/// before anything is fetched.
+pub const MAX_SPLIT_PARTS: u32 = 256;
+
+/// Every file of the split series `path` belongs to, part 1 first, named the
+/// way `path` is. A file that isn't split is a series of one.
+pub fn split_series(path: &str) -> Result<Vec<String>, String> {
+    let Some((stem, _, of)) = split_of(path) else {
+        return Ok(vec![path.to_string()]);
+    };
+    if of > MAX_SPLIT_PARTS {
+        return Err(format!(
+            "{path} names {of} parts; at most {MAX_SPLIT_PARTS} can be downloaded."
+        ));
+    }
+    let rest = &path[stem.len() + 1..];
+    let width = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let tail = &rest[width..];
+    Ok((1..=of)
+        .map(|n| format!("{stem}-{n:0width$}{tail}"))
+        .collect())
 }
 
 /// Encode a query the Hub accepts: alphanumeric and a few marks stay.

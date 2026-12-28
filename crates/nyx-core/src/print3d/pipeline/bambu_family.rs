@@ -94,7 +94,7 @@ impl SliceEngine for OrcaSlicer {
             ..SliceRequest::default()
         };
         make(&dir.join("out"))?;
-        if job.models.iter().any(|m| m.filament.is_some()) {
+        if job.placed() || job.models.iter().any(|m| m.filament.is_some()) {
             // It takes a filament per STL only, so any mix goes into a project.
             let project = project(job, "OrcaSlicer-2.5.4")?;
             let input = dir.join("job.3mf");

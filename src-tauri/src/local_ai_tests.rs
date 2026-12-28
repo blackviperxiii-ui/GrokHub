@@ -264,6 +264,7 @@ fn values_are_clamped_and_idle_unload_follows_never_unload() {
             threads_batch: None,
             n_cpu_moe: None,
             split_gpus: false,
+            numa: "Distribute".into(),
         },
         ..LocalAiConfig::default()
     }
@@ -287,6 +288,7 @@ fn values_are_clamped_and_idle_unload_follows_never_unload() {
             threads_batch: None,
             n_cpu_moe: None,
             one_gpu: true,
+            numa: Some(nyx_agent::route::local_load::Numa::Distribute),
         }
     );
     assert_eq!(wild.own_files, ["/m/a.gguf"]);
