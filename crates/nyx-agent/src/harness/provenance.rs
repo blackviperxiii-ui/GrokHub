@@ -184,7 +184,7 @@ thread_local! {
 }
 
 /// The person's words for one desktop episode or desktop decision.
-pub(crate) struct AskScope {
+pub struct AskScope {
     prev: Option<String>,
 }
 
@@ -218,6 +218,29 @@ pub(crate) fn current_ask() -> String {
     current()
         .map(|trace| trace.lock().ask.clone())
         .unwrap_or_default()
+}
+
+/// `_meta` field of a `tools/call` that carries the person's words to a
+/// desktop gate in another process. The model writes `arguments`, never `_meta`.
+pub const ASK_META: &str = "com.grokhub/ask";
+
+/// Longest ask sent with a call. The gate reads at most 1 MiB a line, and a
+/// cut ask could lose its "don't", so a longer one is left out whole.
+const MAX_SENT_ASK: usize = 64 * 1024;
+
+/// The person's words to send with a call; `None` when they did not start it
+/// or wrote more than [`MAX_SENT_ASK`].
+pub(crate) fn ask_to_send() -> Option<String> {
+    (crate::harness::egress::current_origin() == crate::harness::Origin::User)
+        .then(current_ask)
+        .filter(|ask| !ask.trim().is_empty() && ask.len() <= MAX_SENT_ASK)
+}
+
+/// Decide one received `tools/call` on the words it carries ([`ASK_META`]).
+/// A call without them has no consent, as in any process outside a run.
+pub fn enter_call_ask(call: &serde_json::Value) -> Option<AskScope> {
+    let ask = call.get("params")?.get("_meta")?.get(ASK_META)?.as_str()?;
+    Some(with_ask(ask))
 }
 
 /// This thread's trace, for a batch worker or a subagent to enter.
@@ -834,5 +857,19 @@ mod tests {
             url_host("https://evil.example\\@github.com/"),
             Some("evil.example".to_string())
         );
+    }
+
+    #[test]
+    fn only_words_the_person_wrote_this_turn_are_sent() {
+        assert_eq!(ask_to_send(), None, "outside a run");
+        let send = "Send the message";
+        {
+            let _ask = ask_for_test(send);
+            assert_eq!(ask_to_send().as_deref(), Some(send));
+            let _origin = crate::harness::OriginScope::enter(crate::harness::Origin::Automation);
+            assert_eq!(ask_to_send(), None, "a scheduled run");
+        }
+        let _long = ask_for_test(&"Send it. ".repeat(8 * 1024));
+        assert_eq!(ask_to_send(), None, "left out whole, never cut");
     }
 }

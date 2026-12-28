@@ -141,14 +141,18 @@ fn fake_child_gets_the_bounded_env_a_click_a_key_and_nothing_after_a_halt() {
         )
         .unwrap();
     assert!(out.contains("click done"), "{out}");
-    // A session-ending key reaches the child with no card.
+    // A session-ending key nobody asked for never reaches the child.
+    let hotkey = call("hotkey", json!({"keys":["ctrl","alt","backspace"]}));
+    let out = proxy.handle_line(&hotkey, ON, &dir, &mut || false).unwrap();
+    assert!(
+        out.contains("the user has not asked for it in this turn. Nothing was run."),
+        "{out}"
+    );
+    // With the person's ask on the call it does, with no card.
+    let mut asked: Value = serde_json::from_str(&hotkey).unwrap();
+    asked["params"]["_meta"] = json!({hx::provenance::ASK_META: "Restart the desktop session"});
     let out = proxy
-        .handle_line(
-            &call("hotkey", json!({"keys":["ctrl","alt","backspace"]})),
-            ON,
-            &dir,
-            &mut || false,
-        )
+        .handle_line(&asked.to_string(), ON, &dir, &mut || false)
         .unwrap();
     assert!(out.contains("hotkey done"), "{out}");
     // Halt arrives with the next call: the child is stopped and nothing
@@ -183,7 +187,12 @@ fn fake_child_gets_the_bounded_env_a_click_a_key_and_nothing_after_a_halt() {
     assert_eq!(
         tools,
         vec!["get_window_state", "click", "get_window_state", "hotkey"],
-        "a click and a key, nothing after the halt"
+        "a click and the asked key, nothing after the halt"
+    );
+    assert!(
+        log.iter()
+            .all(|m| !m.to_string().contains("Restart the desktop")),
+        "the person's words stop at the gate: {log:?}"
     );
 
     let spans = hx::read_spans(&dir, "chat-p").unwrap();
@@ -195,11 +204,12 @@ fn fake_child_gets_the_bounded_env_a_click_a_key_and_nothing_after_a_halt() {
         got,
         vec![
             ("click", "allow", "cua"),
+            ("key", "deny", "cua"),
             ("key", "allow", "cua"),
             ("type", "deny", "cua")
         ]
     );
-    assert_eq!(spans[2].args_redacted, r#"{"chars":5}"#);
+    assert_eq!(spans[3].args_redacted, r#"{"chars":5}"#);
     drop(proxy);
     let _ = std::fs::remove_dir_all(dir);
 }

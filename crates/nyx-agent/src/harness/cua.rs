@@ -778,6 +778,7 @@ impl<C: CuaChild> CuaProxy<C> {
     }
 
     fn call(&mut self, msg: &Value, id: Value, gate: CuaGate, dir: &Path) -> String {
+        let _ask = crate::harness::provenance::enter_call_ask(msg);
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         let tool = params
             .get("name")
