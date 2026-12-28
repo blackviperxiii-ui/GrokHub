@@ -232,6 +232,8 @@ pub struct LocalModel {
     /// The file's pinned SHA-256 (its LFS oid).
     pub sha256: &'static str,
     pub download_mb: u64,
+    /// The file's exact size, when the row pins it (every vision projector).
+    pub bytes: Option<u64>,
     pub quant: &'static str,
     pub license: &'static str,
     pub badges: &'static [&'static str],
@@ -378,6 +380,8 @@ struct CatalogRow {
     sha256: Option<String>,
     #[serde(default)]
     download_mb: Option<u64>,
+    #[serde(default)]
+    bytes: Option<u64>,
     quant: String,
     license: String,
     #[serde(default)]
@@ -655,6 +659,7 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
             remote_file: r.remote_file.map(leak),
             sha256,
             download_mb,
+            bytes: r.bytes,
             quant: leak(r.quant),
             license: leak(r.license),
             license_url: r.license_url.filter(|s| !s.trim().is_empty()).map(leak),
@@ -1533,6 +1538,10 @@ mod tests {
         for v in &projectors {
             let t = model_by_id(v.pairs_with.unwrap()).unwrap();
             assert_eq!(t.projector, Some(v.id), "{}", v.id);
+            // Pinned by hash and exact size, which the launcher checks.
+            assert_eq!(v.sha256.len(), 64, "{}", v.id);
+            let mb = v.bytes.unwrap().div_ceil(1 << 20);
+            assert!(mb.abs_diff(v.download_mb) <= 1, "{}: {mb} MB", v.id);
             // Gemma repos share `mmproj-model-bf16.gguf`; Unsloth ships
             // `mmproj-BF16.gguf`. Muse and Ministral ship their own names.
             if v.id.starts_with("gemma-") {
@@ -2038,7 +2047,7 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_12_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 25);
+        assert_eq!(v_base, 26);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"

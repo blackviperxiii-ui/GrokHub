@@ -32,6 +32,7 @@ pub use pin::{pin_state, restore_quarantined, FileTrouble, PinState, Restored};
 use super::local_autoconfig::{self as autoconfig, LaunchArgs, Retry};
 use super::local_gov;
 use super::local_health as health;
+use super::local_preset::EmbedSlot;
 use super::local_swap::Plan;
 use nyx_core::local_draft as ld;
 use nyx_core::local_profile::Backend;
@@ -237,8 +238,11 @@ pub struct Sidecar {
     pub token: String,
     pub binary: PathBuf,
     pub model: PathBuf,
-    /// Managed local embeddings slot model ID (router mode), when resident.
-    pub embedding_model: Option<String>,
+    /// The preset's embeddings model (router mode) and its room beside the
+    /// chat model.
+    embed: Option<EmbedSlot>,
+    /// That room, held while this server runs.
+    _embed_hold: Option<super::local_resident::Hold>,
     /// True when launched in `--models-preset` router mode.
     pub routed: bool,
     // An independent handle to this launch's log, never a newer server's.
@@ -280,7 +284,7 @@ impl std::fmt::Debug for Sidecar {
             .field("binary", &self.binary)
             .field("model", &self.model)
             .field("sees_pictures", &self.sees_pictures())
-            .field("embedding_model", &self.embedding_model)
+            .field("embed", &self.embed)
             .field("restarts", &self.restart_count())
             .field("idle_unload_secs", &self.idle_unload_secs)
             .field("thinking", &self.thinking)
@@ -497,12 +501,17 @@ pub fn busy() -> Busy {
 }
 
 /// Loopback `(base_url, token, model_id)` for the running sidecar's managed
-/// local embeddings slot (router mode), if an embedding GGUF is resident.
-pub fn sidecar_embedding_endpoint() -> Option<(String, String, String)> {
+/// local embeddings slot (router mode). `Err` says why there is none: no
+/// embedding GGUF, or no room for it beside the chat model, which a request
+/// would then push out of memory.
+pub fn sidecar_embedding_endpoint() -> Result<(String, String, String), String> {
     let slot = global_slot().lock().unwrap_or_else(|e| e.into_inner());
-    let side = slot.as_ref()?;
-    let model = side.embedding_model.clone()?;
-    Some((side.base_url(), side.token.clone(), model))
+    let (side, embed) = slot
+        .as_ref()
+        .and_then(|side| Some((side, side.embed.as_ref()?)))
+        .ok_or("no resident local embedding model")?;
+    embed.room.clone()?;
+    Ok((side.base_url(), side.token.clone(), embed.id.clone()))
 }
 
 pub fn in_flight() -> usize {
@@ -1094,7 +1103,7 @@ fn spawn_args(
     }
 }
 
-/// Choose router-mode or single-model launch arguments and return `(args, routed, embedding_model)`.
+/// Choose router-mode or single-model launch arguments and return `(args, routed, embed)`.
 #[allow(clippy::too_many_arguments)]
 fn select_launch_args(
     binary: &Path,
@@ -1105,7 +1114,7 @@ fn select_launch_args(
     bare_cpu: bool,
     router_ok: bool,
     help: &str,
-) -> (Vec<String>, bool, Option<String>) {
+) -> (Vec<String>, bool, Option<EmbedSlot>) {
     // A vision projector rides in the launch (`launch.projector`), planned
     // and counted for a picture turn: it is never picked up from the folder,
     // where another model's projector may sit.
@@ -1126,7 +1135,7 @@ fn select_launch_args(
             return (
                 super::local_preset::llama_router_args(&written, host, port, preset.models_max),
                 true,
-                preset.embedding_model_id().map(str::to_string),
+                preset.embed_slot(),
             );
         }
     }
@@ -1158,8 +1167,8 @@ pub fn apply_launch_env(cmd: &mut Command, launch: Option<&LaunchArgs>, windows:
 
 /// Spawns llama-server. Router mode (one server for the chat and embedding
 /// models) is used when `router_ok`, the engine has it and there is more than
-/// one model; the `bool` says whether it was, and the `Option<String>` is the
-/// active embedding preset slot id when router mode succeeded.
+/// one model; the `bool` says whether it was, and the [`EmbedSlot`] is the
+/// preset's embeddings model when router mode succeeded.
 #[allow(clippy::too_many_arguments)]
 fn spawn_llama(
     binary: &Path,
@@ -1170,7 +1179,7 @@ fn spawn_llama(
     launch: Option<&LaunchArgs>,
     bare_cpu: bool,
     router_ok: bool,
-) -> Result<(Child, bool, Option<String>, Option<LaunchLog>), String> {
+) -> Result<(Child, bool, Option<EmbedSlot>, Option<LaunchLog>), String> {
     if !is_loopback_host(host) {
         return Err(format!("local model server must bind loopback, not {host}"));
     }
@@ -1198,7 +1207,7 @@ fn spawn_llama(
     }
     verify_model_before_launch(model)?;
     let help = super::local_flags::help_text(binary);
-    let (mut args, use_router, embedding_model) = select_launch_args(
+    let (mut args, use_router, embed) = select_launch_args(
         binary, model, host, port, launch, bare_cpu, router_ok, &help,
     );
     // Tool-call grammar needs --jinja; keep it only when this build lists it.
@@ -1282,7 +1291,7 @@ fn spawn_llama(
     if run.low_priority {
         super::local_flags::lower_priority(child.id());
     }
-    Ok((child, use_router, embedding_model, launch_log))
+    Ok((child, use_router, embed, launch_log))
 }
 
 #[cfg(all(test, unix))]
@@ -1789,7 +1798,7 @@ fn start_vision_engine(paths: &SidecarPaths) -> Result<Sidecar, String> {
     }
     match autoconfig::vision_launch_with(&paths.binary, &paths.model, None)? {
         Some(planned) => start_planned(paths, Some(planned)),
-        None => Err(autoconfig::NO_PROJECTOR.into()),
+        None => Err(autoconfig::VISION_UNPLANNED.into()),
     }
 }
 
@@ -1959,9 +1968,27 @@ fn start_planned(
                         vram_free_mb: Some(target_vram_mb),
                         ram_free_mb: preflight_free.ram_free_mb,
                     };
-                    if let Ok(Some((adjusted, _, _))) =
-                        autoconfig::launch_with(&paths.binary, &paths.model, Some(tightened))
-                    {
+                    // A picture launch keeps its projector when the smaller
+                    // plan still has room for it, and reads no pictures else.
+                    let seeing = launch
+                        .as_ref()
+                        .filter(|l| l.projector.is_some())
+                        .and_then(|_| {
+                            autoconfig::vision_launch_with(
+                                &paths.binary,
+                                &paths.model,
+                                Some(tightened),
+                            )
+                            .ok()
+                            .flatten()
+                        });
+                    let adjusted = match seeing {
+                        Some(p) => Ok(Some(p)),
+                        None => {
+                            autoconfig::launch_with(&paths.binary, &paths.model, Some(tightened))
+                        }
+                    };
+                    if let Ok(Some((adjusted, _, _))) = adjusted {
                         launch = Some(adjusted);
                     }
                 }
@@ -2020,7 +2047,7 @@ fn start_planned(
         let port = safety::choose_port(&host, &conflicted_ports)?;
         let token = random_token();
         let bench_engine = super::local_bench::ManagedBenchEngine::capture(&paths.binary);
-        let (child, routed, embedding_model, launch_log) = spawn_llama(
+        let (child, routed, embed, launch_log) = spawn_llama(
             &paths.binary,
             &paths.model,
             &host,
@@ -2037,7 +2064,11 @@ fn start_planned(
             token,
             binary: paths.binary.clone(),
             model: paths.model.clone(),
-            embedding_model,
+            _embed_hold: embed
+                .as_ref()
+                .and_then(|e| e.room.as_ref().ok())
+                .map(|slice| super::local_resident::hold_slice(*slice)),
+            embed,
             routed,
             launch_log,
             loaded_backend: Mutex::new(None),
@@ -2101,6 +2132,9 @@ fn start_planned(
                         }
                     }
                     continue;
+                }
+                if let Some(Err(why)) = side.embed.as_ref().map(|e| e.room.as_ref()) {
+                    health::log("embed_off", Some(why));
                 }
                 // Free VRAM with the model loaded: the governor's drop baseline.
                 autoconfig::mark_resident();
@@ -3871,7 +3905,7 @@ fn start_seeing(
             Err(e) => {
                 health::log_to(config_dir, "vision_off", Some(&e), None);
                 let hold = match autoconfig::vision_fit(&paths.binary, &model, None) {
-                    Err(Some(r)) => Hold::Pair(r),
+                    Err(autoconfig::VisionRefusal::Room(r)) => Hold::Pair(r),
                     _ => Hold::UntilUnload,
                 };
                 holds.push((model.clone(), hold));
@@ -4602,16 +4636,17 @@ fn swap_plan_for(
             match autoconfig::vision_fit(b, model, Some(autoconfig::replan_free())) {
                 Ok(()) => return (p, true, home, false),
                 Err(r) => {
-                    let hold = r.map_or(
-                        super::local_swap::Hold::UntilUnload,
-                        super::local_swap::Hold::Pair,
-                    );
-                    health::log_to(
-                        config_dir,
-                        "vision_off",
-                        Some(&swap_note(model, None)),
-                        None,
-                    );
+                    let (hold, why) = match r {
+                        autoconfig::VisionRefusal::Room(r) => (
+                            super::local_swap::Hold::Pair(r),
+                            autoconfig::PROJECTOR_NO_ROOM.to_string(),
+                        ),
+                        autoconfig::VisionRefusal::Projector(r) => {
+                            (super::local_swap::Hold::UntilUnload, r.to_string())
+                        }
+                    };
+                    let note = format!("{}: {why}", swap_note(model, None));
+                    health::log_to(config_dir, "vision_off", Some(&note), None);
                     hold_vision(&s.token, model.clone(), hold);
                     held.push(model.clone());
                 }

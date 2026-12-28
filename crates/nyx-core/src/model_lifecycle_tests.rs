@@ -30,6 +30,7 @@ fn row(id: &str, name: &str, file: &str, quant: &str, body: &[u8]) -> LocalModel
         remote_file: None,
         sha256: leak(sha256_hex(body)),
         download_mb: 1,
+        bytes: None,
         quant: leak(quant),
         license: "Apache-2.0",
         license_url: None,
