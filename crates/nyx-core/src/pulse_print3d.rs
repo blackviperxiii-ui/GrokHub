@@ -570,7 +570,7 @@ fn number(v: &Value) -> Option<f64> {
 
 fn numeric_price(v: &Value) -> Price {
     match number(v) {
-        Some(n) if n == 0.0 => Price::Free,
+        Some(0.0) => Price::Free,
         Some(n) if n > 0.0 => Price::Paid,
         _ => Price::Unknown,
     }
@@ -891,7 +891,7 @@ pub fn allowed(d: &Discovery, settings: &Settings, signals: &PulseSignals) -> bo
     card_taste::Taste::score(&signals.taste_weights, &d.traits) > card_taste::HIDE_AT
 }
 
-pub fn card(d: &Discovery, now_ms: u64) -> UpdateCard {
+pub fn discovery_card(d: &Discovery, now_ms: u64) -> UpdateCard {
     let source_id = format!("source:print3d:{}", canonical_url(&d.url));
     let price = match d.price {
         Price::Free => "Free",

@@ -263,9 +263,9 @@ pub(super) fn run(
                 if present.iter().any(|p| p.matches(&fp)) {
                     continue;
                 }
-                let card = p3::card(&item, now_ms);
+                let card = p3::discovery_card(&item, now_ms);
                 if signals.allows_card(&card)
-                    && nyx_core::update_feed::post_user_worded(cards, card)
+                    && nyx_core::update_feed::post_update(cards, card)
                 {
                     present.push(fp.clone());
                     added.push(fp);

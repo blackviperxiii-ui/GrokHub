@@ -144,7 +144,7 @@ fn indexed_models_generate_traits_and_queries_that_follow_feedback() {
         assert!(!headers.iter().any(|(k, _)| k == "authorization"));
     }
     assert_eq!(found.len(), 1);
-    let discovered = card(&found[0], 1000);
+    let discovered = discovery_card(&found[0], 1000);
     assert_eq!(
         discovered.pulse.traits,
         strings(&[
@@ -447,7 +447,7 @@ fn cross_posts_are_deduplicated_by_title_creator_and_thumbnail() {
         dedupe(vec![same_image.clone(), different.clone()], &loaded.seen),
         vec![different.clone()]
     );
-    let saved = card(&first, 1000);
+    let saved = discovery_card(&first, 1000);
     let json = serde_json::to_string(&saved).unwrap();
     let restored: UpdateCard = serde_json::from_str(&json).unwrap();
     assert_eq!(
