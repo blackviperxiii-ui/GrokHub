@@ -14,8 +14,8 @@ use crate::activity::{self as code_activity, Entry, Kind};
 use crate::commit::{unread, SIGNED};
 use crate::conflict;
 use crate::ship::{self, Action, CodeShip};
-use nyx_core::proc_util::hide_windows_console;
 use nyx_agent::ship_tree;
+use nyx_core::proc_util::hide_windows_console;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Stdio;
@@ -30,7 +30,8 @@ pub const NOT_HERE: &str = "That commit isn't on this branch.";
 pub const STALE: &str =
     "The branch changed since you confirmed. Check the commands and confirm again.";
 pub const CONFLICT: &str = "The revert hit a conflict, so it was stopped and nothing changed. Fix it by hand, or revert a newer commit first.";
-pub const NOT_PUSHED: &str = "This branch has commits that aren't on origin, so the revert stays on this computer.";
+pub const NOT_PUSHED: &str =
+    "This branch has commits that aren't on origin, so the revert stays on this computer.";
 pub const NO_BACKUP: &str = "The backup branch couldn't be made, so nothing was reverted.";
 
 /// One commit on the current branch.
@@ -82,9 +83,14 @@ pub struct Reverted {
     pub output: String,
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
+/// git's exit code, stdout and stderr. A signed commit is never checked: that
+/// runs the program `gpg.program` names. Folder renames are not guessed, so a
+/// revert writes only to the paths its commit names.
+fn run(dir: &Path, args: &[&str]) -> Result<(i32, String, String), String> {
     let mut c = nyx_core::git_cmd::git();
-    c.args(["-c", "core.quotepath=false"])
+    c.args(["--literal-pathspecs", "-c", "core.quotepath=false"])
+        .args(["-c", "log.showSignature=false"])
+        .args(["-c", "merge.directoryRenames=false"])
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -93,14 +99,21 @@ fn git(dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
     let out = c
         .output()
         .map_err(|_| "git isn't installed or couldn't start".to_string())?;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    Ok((out.status.code().unwrap_or(-1), text))
+    Ok((
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+/// The exit code, and everything git said.
+fn git(dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
+    run(dir, args).map(|(code, out, err)| (code, out + &err))
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> Option<String> {
-    match git(dir, args) {
-        Ok((0, text)) => Some(text.trim().to_string()),
+    match run(dir, args) {
+        Ok((0, out, _)) => Some(out.trim().to_string()),
         _ => None,
     }
 }
@@ -158,8 +171,52 @@ fn backup_name(branch: &str, head: &str) -> String {
     format!("nyx-backup/{branch}-{short}")
 }
 
-/// What the repository itself has against a revert.
-fn repo_block(dir: &Path) -> Result<Option<String>, String> {
+/// A file on disk that git doesn't hold, where reverting `sha` could write.
+/// git writes over an ignored file without a word, and no backup branch has it.
+fn in_the_way(top: &Path, sha: &str) -> Result<Option<String>, String> {
+    let read = |args: &[&str]| match run(top, args)? {
+        (0, out, _) => Ok(out),
+        _ => Err("git couldn't read that commit's files.".to_string()),
+    };
+    // A file the commit added is only removed, and only when git holds it.
+    let touched = read(&[
+        "diff-tree",
+        "-r",
+        "-z",
+        "--root",
+        "--no-commit-id",
+        "--no-renames",
+        "--no-relative",
+        "--name-only",
+        "--diff-filter=a",
+        sha,
+    ])?;
+    for rel in touched.split('\0').filter(|rel| !rel.is_empty()) {
+        // The file itself, or a file or link where one of its folders goes.
+        let ends = rel.match_indices('/').map(|(at, _)| at).chain([rel.len()]);
+        for part in ends.map(|end| &rel[..end]) {
+            let Ok(meta) = top.join(part).symlink_metadata() else {
+                break;
+            };
+            if meta.is_dir() && part != rel {
+                continue;
+            }
+            let local = if meta.is_dir() {
+                !read(&["ls-files", "-z", "--others", "--", part])?.is_empty()
+            } else {
+                read(&["ls-files", "-z", "--", part])?.is_empty()
+            };
+            if local {
+                return Ok(Some(part.to_string()));
+            }
+            break;
+        }
+    }
+    Ok(None)
+}
+
+/// What the repository itself has against reverting `sha`.
+fn repo_block(dir: &Path, sha: &str) -> Result<Option<String>, String> {
     ship::refuse_untrusted(dir)?;
     let (top, _) = ship_tree::head(dir).map_err(|err| unread(&err))?;
     if let Some(key) = conflict::own_merge_driver(&top)? {
@@ -171,12 +228,16 @@ fn repo_block(dir: &Path) -> Result<Option<String>, String> {
             op.name()
         )));
     }
-    if ship_tree::author(&top)
-        .map_err(|err| unread(&err))?
-        .signs {
+    if ship_tree::author(&top).map_err(|err| unread(&err))?.signs {
         return Ok(Some(SIGNED.into()));
     }
-    Ok((!clean(dir)).then(|| DIRTY.to_string()))
+    if !clean(dir) {
+        return Ok(Some(DIRTY.into()));
+    }
+    Ok(in_the_way(&top, sha)?.map(|rel| {
+        let rel: String = rel.chars().filter(|c| !c.is_control()).collect();
+        format!("{rel} is on this computer but not in git, and the revert could write over it. Move it first.")
+    }))
 }
 
 /// What reverting `sha` would run, and why it won't when it won't.
@@ -211,7 +272,7 @@ pub fn plan(config_dir: &Path, dir: &Path, cfg: &CodeShip, sha: &str) -> RevertP
         _ if push.blocked.is_some() => push.blocked.clone(),
         None => Some(NOT_HERE.to_string()),
         Some(c) if c.merge => Some(MERGE.to_string()),
-        Some(_) => repo_block(dir).unwrap_or_else(Some),
+        Some(_) => repo_block(dir, sha).unwrap_or_else(Some),
     };
     if let Some(c) = found {
         out.short = c.short;
@@ -237,6 +298,22 @@ fn back_up(dir: &Path, name: &str, head: &str) -> Result<bool, String> {
 
 fn clean(dir: &Path) -> bool {
     matches!(git_ok(dir, &["status", "--porcelain", "--untracked-files=no"]), Some(s) if s.is_empty())
+}
+
+/// What git says stopped it: its errors with the files they name, else its
+/// last line.
+fn reason(raw: &str) -> String {
+    let lines = || raw.lines().map(str::trim).filter(|line| !line.is_empty());
+    let errors: Vec<&str> = lines()
+        .skip_while(|line| !line.starts_with("error:"))
+        .filter(|line| {
+            *line != "Aborting" && !line.starts_with("fatal:") && !line.starts_with("hint:")
+        })
+        .collect();
+    if errors.is_empty() {
+        return lines().last().unwrap_or("no reason given").to_string();
+    }
+    errors.join(" ").chars().take(400).collect()
 }
 
 fn log(
@@ -313,6 +390,14 @@ pub fn revert(
     if exit != 0 {
         let conflicted = conflict::list(dir).is_ok_and(|found| !found.files.is_empty());
         let _ = git(dir, &["revert", "--abort"]);
+        if git_ok(dir, &["rev-parse", "HEAD"]).as_deref() != Some(head.as_str()) || !clean(dir) {
+            let why = format!(
+                "The revert stopped and couldn't be undone. The branch from before is kept as {}.",
+                p.backup
+            );
+            log(config_dir, cfg, dir, &p, "user", Some(exit), &why);
+            return Err(why);
+        }
         if made_backup {
             let full = format!("refs/heads/{}", p.backup);
             let _ = git(dir, &["update-ref", "-d", &full, &head]);
@@ -320,11 +405,9 @@ pub fn revert(
         let why = if conflicted {
             CONFLICT.to_string()
         } else {
-            let raw = ship::clean_output(&raw);
-            let last = raw.lines().rfind(|line| !line.trim().is_empty());
             format!(
                 "git couldn't make the revert, so nothing changed: {}",
-                last.unwrap_or("no reason given").trim()
+                reason(&ship::clean_output(&raw))
             )
         };
         log(config_dir, cfg, dir, &p, "user", Some(exit), &why);

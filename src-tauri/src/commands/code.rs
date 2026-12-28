@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::{
-    code, code_activity, code_conflict, code_range, code_rollback, code_runs, code_ship, current, lead, off_main, projects,
-    settings, ship_gate, vstack_sync, workspace, workspace_of, ShellState,
+    code, code_activity, code_conflict, code_range, code_rollback, code_runs, code_ship, current,
+    lead, off_main, projects, settings, ship_gate, vstack_sync, workspace, workspace_of,
+    ShellState,
 };
 #[cfg(test)]
 use crate::{code_keep, turns};

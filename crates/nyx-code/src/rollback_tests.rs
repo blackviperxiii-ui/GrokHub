@@ -130,14 +130,7 @@ fn branches(f: &Fixture) -> String {
 
 fn go(f: &Fixture, cfg: &CodeShip, sha: &str) -> Result<Reverted, String> {
     let p = plan(&f.config, &f.work, cfg, sha);
-    revert(
-        &f.config,
-        &f.work,
-        cfg,
-        sha,
-        true,
-        &seen(&p),
-    )
+    revert(&f.config, &f.work, cfg, sha, true, &seen(&p))
 }
 
 #[test]
@@ -219,14 +212,7 @@ fn it_always_asks() {
     let three = head(&f);
     let cfg = both_hosts();
     let p = plan(&f.config, &f.work, &cfg, &three);
-    let out = revert(
-        &f.config,
-        &f.work,
-        &cfg,
-        &three,
-        false,
-        &seen(&p),
-    );
+    let out = revert(&f.config, &f.work, &cfg, &three, false, &seen(&p));
     assert_eq!(out, Err("A revert always asks first.".to_string()));
     assert_eq!(head(&f), three);
 }
@@ -237,14 +223,7 @@ fn a_confirm_for_another_commit_or_branch_is_refused() {
     let three = head(&f);
     let two = sh_git(&f.work, &["rev-parse", "HEAD~1"]);
     let p = plan(&f.config, &f.work, &both_hosts(), &two);
-    let wrong = revert(
-        &f.config,
-        &f.work,
-        &both_hosts(),
-        &three,
-        true,
-        &seen(&p),
-    );
+    let wrong = revert(&f.config, &f.work, &both_hosts(), &three, true, &seen(&p));
     assert_eq!(
         wrong,
         Err("The branch changed since you confirmed. Check the commands and confirm again.".into())
@@ -349,14 +328,7 @@ fn a_yes_from_before_a_new_commit_is_refused() {
     let p = plan(&f.config, &f.work, &both_hosts(), &three);
     let four = commit(&f, "four\n", "four");
     sh_git(&f.work, &["push", "-q", "origin", "fix"]);
-    let out = revert(
-        &f.config,
-        &f.work,
-        &both_hosts(),
-        &three,
-        true,
-        &seen(&p),
-    );
+    let out = revert(&f.config, &f.work, &both_hosts(), &three, true, &seen(&p));
     assert_eq!(
         out,
         Err("The branch changed since you confirmed. Check the commands and confirm again.".into())
@@ -438,4 +410,143 @@ fn a_failure_that_is_no_conflict_is_not_called_one() {
     assert_eq!(head(&f), before);
     assert!(!f.work.join(".git/REVERT_HEAD").exists());
     assert_eq!(branches(&f), "fix\nmain");
+}
+
+/// `git reset --hard` in the middle of a cherry-pick of several commits
+/// leaves the list of what is left. `git revert --abort` would unwind it.
+#[test]
+fn a_cherry_pick_left_half_done_blocks_the_revert() {
+    let f = fixture("sequencer");
+    let two = sh_git(&f.work, &["rev-parse", "HEAD~1"]);
+    sh_git(&f.work, &["switch", "-q", "-c", "side", "main"]);
+    std::fs::write(f.work.join("n.txt"), "new\n").unwrap();
+    sh_git(&f.work, &["add", "n.txt"]);
+    sh_git(&f.work, &["commit", "-q", "-m", "adds n"]);
+    commit(&f, "side\n", "conflicts");
+    commit(&f, "last\n", "still to do");
+    sh_git(&f.work, &["switch", "-q", "fix"]);
+    let picked = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["cherry-pick", "side~2", "side~1", "side"])
+        .current_dir(&f.work)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(!picked.status.success());
+    sh_git(&f.work, &["reset", "-q", "--hard"]);
+    let before = head(&f);
+    assert_eq!(
+        go(&f, &both_hosts(), &two),
+        Err("A cherry-pick is in progress. Finish it before you revert a commit.".into())
+    );
+    assert_eq!(head(&f), before);
+    assert!(f.work.join("n.txt").exists());
+}
+
+/// The file is ignored now, so git would write the old one over it.
+#[test]
+fn a_local_file_git_does_not_hold_is_never_written_over() {
+    let f = fixture("ignored");
+    let put = |rel: &str, text: &str| std::fs::write(f.work.join(rel), text).unwrap();
+    std::fs::create_dir(f.work.join("conf")).unwrap();
+    put("conf/local.ini", "old\n");
+    put("notes.txt", "old\n");
+    sh_git(&f.work, &["add", "-A"]);
+    sh_git(&f.work, &["commit", "-q", "-m", "tracks both"]);
+    put("notes.txt", "changed\n");
+    sh_git(&f.work, &["commit", "-q", "-am", "changes notes"]);
+    let changes = head(&f);
+    sh_git(
+        &f.work,
+        &["rm", "-q", "--cached", "conf/local.ini", "notes.txt"],
+    );
+    put(".gitignore", "conf\nnotes.txt\n");
+    sh_git(&f.work, &["add", ".gitignore"]);
+    sh_git(&f.work, &["commit", "-q", "-m", "untracks both"]);
+    let untracks = head(&f);
+    put("conf/local.ini", "mine\n");
+    put("notes.txt", "mine\n");
+
+    for (sha, rel) in [(&untracks, "conf/local.ini"), (&changes, "notes.txt")] {
+        let why = format!(
+            "{rel} is on this computer but not in git, and the revert could write over it. Move it first."
+        );
+        assert_eq!(
+            plan(&f.config, &f.work, &both_hosts(), sha)
+                .blocked
+                .as_ref(),
+            Some(&why)
+        );
+        assert_eq!(go(&f, &both_hosts(), sha), Err(why));
+        assert_eq!(std::fs::read_to_string(f.work.join(rel)).unwrap(), "mine\n");
+    }
+    assert_eq!(head(&f), untracks);
+
+    // A file where the revert needs a folder is in the way too.
+    std::fs::remove_file(f.work.join("notes.txt")).unwrap();
+    std::fs::remove_dir_all(f.work.join("conf")).unwrap();
+    put("conf", "mine\n");
+    assert_eq!(
+        go(&f, &both_hosts(), &untracks),
+        Err("conf is on this computer but not in git, and the revert could write over it. Move it first.".into())
+    );
+    std::fs::remove_file(f.work.join("conf")).unwrap();
+    go(&f, &both_hosts(), &untracks).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.work.join("conf/local.ini")).unwrap(),
+        "old\n"
+    );
+}
+
+#[test]
+fn reading_the_commits_never_runs_the_signature_program() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture("signed");
+    let program = f.root.join("gpg");
+    let ran = f.root.join("ran");
+    std::fs::write(&program, format!("#!/bin/sh\n: > '{}'\n", ran.display())).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A commit object that carries a signature.
+    let raw = sh_git(&f.work, &["cat-file", "commit", "HEAD"]);
+    let (about, message) = raw.split_once("\n\n").unwrap();
+    let object = f.root.join("object");
+    std::fs::write(
+        &object,
+        format!("{about}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----\n\n{message}\n"),
+    )
+    .unwrap();
+    let signed = sh_git(
+        &f.work,
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            object.to_str().unwrap(),
+        ],
+    );
+    sh_git(&f.work, &["update-ref", "HEAD", &signed]);
+    sh_git(&f.work, &["config", "log.showSignature", "true"]);
+    sh_git(
+        &f.work,
+        &["config", "gpg.program", program.to_str().unwrap()],
+    );
+
+    assert_eq!(commits(&f.work, SHOW)[0].subject, "three");
+    let p = plan(&f.config, &f.work, &both_hosts(), &signed);
+    assert_eq!(p.subject, "three");
+    assert!(!ran.exists());
+}
+
+#[test]
+fn a_refused_revert_names_what_was_in_the_way() {
+    assert_eq!(
+        reason("error: The following untracked working tree files would be overwritten by merge:\n\tb.txt\nPlease move or remove them before you merge.\nAborting\nfatal: revert failed\n"),
+        "error: The following untracked working tree files would be overwritten by merge: b.txt Please move or remove them before you merge."
+    );
+    assert_eq!(
+        reason("On branch fix\nnothing to commit, working tree clean\n"),
+        "nothing to commit, working tree clean"
+    );
+    assert_eq!(reason("\n"), "no reason given");
 }

@@ -22,7 +22,8 @@ pub const NOT_PLAIN: &str =
 const NOT_WRITTEN: &str = "git couldn't write that version of the file.";
 const NOT_MARKED: &str = "git couldn't mark this file resolved.";
 const UNREAD: &str = "git couldn't list the files in conflict.";
-const NOT_COPIED: &str = "Your edits couldn't be copied somewhere safe, so the file was left alone.";
+const NOT_COPIED: &str =
+    "Your edits couldn't be copied somewhere safe, so the file was left alone.";
 
 /// What git is in the middle of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -183,6 +184,18 @@ pub fn operation(top: &Path) -> Result<Option<Operation>, String> {
             return Ok(Some(found));
         }
     }
+    // Several commits picked or reverted at once: the ones still to do are
+    // listed here, also after a `git reset --hard` in the middle.
+    if there("sequencer")? {
+        let (_, out) = git(top, &["rev-parse", "--git-path", "sequencer/todo"])?;
+        let todo = top.join(String::from_utf8_lossy(&out).trim_end_matches(['\n', '\r']));
+        let reverts = std::fs::read_to_string(todo).is_ok_and(|text| text.starts_with("revert"));
+        return Ok(Some(if reverts {
+            Operation::Revert
+        } else {
+            Operation::CherryPick
+        }));
+    }
     Ok(None)
 }
 
@@ -216,33 +229,63 @@ fn unmerged(top: &Path) -> Result<BTreeMap<String, Sides>, String> {
     Ok(files)
 }
 
-fn has_markers(bytes: &[u8]) -> bool {
-    bytes
-        .split(|b| *b == b'\n')
-        .any(|line| line.starts_with(b"<<<<<<< ") || line.starts_with(b">>>>>>> "))
+/// The shortest conflict marker the file can have: git's own 7, or less when
+/// `.gitattributes` asks for less.
+fn marker_size(top: &Path, rel: &str) -> Result<usize, String> {
+    let (0, out) = git(
+        top,
+        &["check-attr", "-z", "conflict-marker-size", "--", rel],
+    )?
+    else {
+        return Err(UNREAD.into());
+    };
+    let out = String::from_utf8_lossy(&out);
+    let size = out.split('\0').nth(2).and_then(|size| size.parse().ok());
+    Ok(size.filter(|n| *n > 0).unwrap_or(7).min(7))
 }
 
-/// What the file at `path` holds, told by the id git would store it under.
+fn has_markers(bytes: &[u8], size: usize) -> bool {
+    bytes.split(|b| *b == b'\n').any(|line| {
+        let run = |mark: u8| line.iter().take_while(|b| **b == mark).count();
+        let n = run(b'<').max(run(b'>'));
+        n >= size && line.get(n) == Some(&b' ')
+    })
+}
+
+/// What the file at `path` holds, told by the id git would store it under, or
+/// the id of its bytes as they are: a side stored with CRLF keeps them on disk.
 fn holds(top: &Path, rel: &str, path: &Path, sides: &Sides) -> Result<Holds, String> {
+    let id = |args: &[&str]| match git(top, args)? {
+        (0, out) => Ok(String::from_utf8_lossy(&out).trim().to_string()),
+        _ => Err(UNREAD.to_string()),
+    };
     let now = if path.symlink_metadata().is_ok() {
-        let (0, out) = git(top, &["hash-object", "--", rel])? else {
-            return Err(UNREAD.into());
-        };
-        Some(String::from_utf8_lossy(&out).trim().to_string())
+        Some([
+            id(&["hash-object", "--", rel])?,
+            id(&["hash-object", "--no-filters", "--", rel])?,
+        ])
     } else {
         None
     };
-    let is = |side: &Option<Side>| side.as_ref().map(|s| &s.blob) == now.as_ref();
+    let is = |side: &Option<Side>| match (side, &now) {
+        (Some(side), Some(ids)) => ids.contains(&side.blob),
+        (side, now) => side.is_none() && now.is_none(),
+    };
     if is(&sides.ours) {
         return Ok(Holds::Ours);
     }
     if is(&sides.theirs) {
         return Ok(Holds::Theirs);
     }
-    if now.is_some() && has_markers(&std::fs::read(path).map_err(|e| e.to_string())?) {
-        return Ok(Holds::Markers);
+    if now.is_none() {
+        return Ok(Holds::Edited);
     }
-    Ok(Holds::Edited)
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    Ok(if has_markers(&bytes, marker_size(top, rel)?) {
+        Holds::Markers
+    } else {
+        Holds::Edited
+    })
 }
 
 fn file(top: &Path, rel: &str, sides: &Sides) -> File {

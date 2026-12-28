@@ -283,3 +283,54 @@ fn rebase_cherry_pick_and_revert_are_named() {
     assert!(!try_git(&f.work, &["revert", "--no-edit", "HEAD~1"]).0);
     assert_eq!(f.list().operation, Some(Operation::Revert));
 }
+
+#[test]
+fn what_a_stopped_sequence_left_is_named() {
+    let f = repo("sequence");
+    assert!(!try_git(&f.work, &["cherry-pick", "side", "side~1"]).0);
+    sh_git(&f.work, &["reset", "-q", "--hard"]);
+    assert_eq!(f.list().operation, Some(Operation::CherryPick));
+    sh_git(&f.work, &["cherry-pick", "--quit"]);
+    assert_eq!(f.list().operation, None);
+
+    f.write("a[1].txt", "later\n");
+    f.save("later");
+    assert!(!try_git(&f.work, &["revert", "--no-edit", "HEAD~1", "HEAD"]).0);
+    sh_git(&f.work, &["reset", "-q", "--hard"]);
+    assert_eq!(f.list().operation, Some(Operation::Revert));
+}
+
+#[test]
+fn markers_of_another_length_are_still_markers() {
+    for size in ["12", "4"] {
+        let f = repo(&format!("size{size}"));
+        f.write(
+            ".gitattributes",
+            &format!("*.txt conflict-marker-size={size}\n"),
+        );
+        f.save("attributes");
+        assert!(!try_git(&f.work, &["merge", "side"]).0);
+        assert_eq!(f.holds("a[1].txt"), Holds::Markers, "{size}");
+        assert_eq!(
+            mark_resolved(&f.work, "a[1].txt"),
+            Err(STILL_MARKED.into()),
+            "{size}"
+        );
+    }
+}
+
+/// `core.autocrlf` with CRLF already in the commits, common on Windows.
+#[test]
+fn a_side_stored_with_crlf_is_still_that_side() {
+    let f = repo("crlf");
+    f.write("a[1].txt", "ours\r\n");
+    f.save("crlf");
+    assert!(!try_git(&f.work, &["merge", "side"]).0);
+    sh_git(&f.work, &["config", "core.autocrlf", "true"]);
+    f.pick("a[1].txt", Pick::Ours).unwrap();
+    assert_eq!(f.read("a[1].txt"), "ours\r\n");
+    assert_eq!(f.holds("a[1].txt"), Holds::Ours);
+    // Not hand edits, so there is nothing to keep, and Manual works.
+    assert_eq!(f.pick("a[1].txt", Pick::Manual).unwrap().kept, None);
+    assert_eq!(f.holds("a[1].txt"), Holds::Markers);
+}
