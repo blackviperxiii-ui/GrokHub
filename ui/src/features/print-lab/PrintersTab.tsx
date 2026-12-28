@@ -13,6 +13,7 @@ import {
   type FleetView,
   type TelemetryView,
 } from "./api";
+import { CfsTray } from "./CfsTray";
 import { safePrintThumbnail } from "./thumbnail";
 import "./PrintersTab.css";
 
@@ -461,16 +462,34 @@ function PrinterCard({
           </div>
         );
       })}
-      <ul className="print-lab-slots">
-        {(telemetry?.slots ?? []).map((slot) => (
-          <li key={`${slot.boxId}-${slot.slotId}`}>
-            Box {slot.boxId} slot {slot.slotId + 1}: {slot.material || slot.state}
-            {slot.color ? ` ${slot.color}` : ""}
-            {slot.percent !== null ? ` · ${Math.round(slot.percent)}%` : ""}
-            {slot.selected ? " (active)" : ""}
-          </li>
-        ))}
-      </ul>
+      {telemetry && (
+        <CfsTray
+          key={`${card.name}-${card.link}`}
+          printer={card.name}
+          slots={telemetry.slots}
+          boxes={boxes}
+          printerState={telemetry.state}
+          errors={[telemetry.message, boxStatus?.error, ...boxes.map((box) => box.error)].filter(
+            (text): text is string => Boolean(text),
+          )}
+          disabled={!telemetry.reachable || Boolean(pollError)}
+          onChanged={() => pollNowRef.current?.()}
+        />
+      )}
+      {boxes.some((box) => box.kind === "unknown") && (
+        <ul className="print-lab-slots">
+          {(telemetry?.slots ?? [])
+            .filter((slot) => boxes.some((box) => box.id === slot.boxId && box.kind === "unknown"))
+            .map((slot) => (
+              <li key={`${slot.boxId}-${slot.slotId}`}>
+                Box {slot.boxId} slot {slot.slotId + 1}: {slot.material || slot.state}
+                {slot.color ? ` ${slot.color}` : ""}
+                {slot.percent !== null ? ` · ${Math.round(slot.percent)}%` : ""}
+                {slot.selected ? " (active)" : ""}
+              </li>
+            ))}
+        </ul>
+      )}
       {/* The rule each print follows (nyx-core SelfTest). Nothing saves a choice per printer. */}
       {(telemetry?.calibrationDefault ?? card.k2Plus) && (
         <p>
