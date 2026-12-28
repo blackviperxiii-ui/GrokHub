@@ -13,8 +13,47 @@ use std::path::{Path, PathBuf};
 
 use nyx_core::local_draft as ld;
 use nyx_core::local_governor::Level;
+use nyx_core::local_profile::{Backend, Gpu, GpuVendor};
+use nyx_core::runtime_download::{self as rd, RocmProbe, VulkanProbe};
+use serde::Serialize;
 
-use super::{local, local_gov, local_sidecar, local_spec};
+use super::{local, local_autoconfig, local_gov, local_sidecar, local_spec};
+
+/// Structured diagnostics reported by Local Doctor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorDetails {
+    pub installed_variant: Option<String>,
+    pub selected_variant: Option<String>,
+    pub installed_pin: Option<String>,
+    pub pinned_version: Option<String>,
+    pub gpu_name: Option<String>,
+    pub driver: Option<String>,
+    pub vulkan_loader: bool,
+    pub vulkan_icds: Vec<String>,
+    pub vulkan_missing_hint: Option<String>,
+    pub hip_path: Option<String>,
+    pub gfx_arch: Option<String>,
+    pub rocm_ready: Option<bool>,
+    pub cpu_on_gpu_plan: bool,
+    pub planned_backend: Option<String>,
+    pub loaded_backend: Option<String>,
+}
+
+/// Pure input snapshot for [`diagnose_environment`].
+#[derive(Debug, Clone)]
+pub struct EnvironmentInput {
+    pub installed_variant: Option<String>,
+    pub selected_variant: Option<String>,
+    pub installed_build: Option<u32>,
+    pub pinned_version: Option<String>,
+    pub gpus: Vec<Gpu>,
+    pub vulkan: VulkanProbe,
+    pub rocm: RocmProbe,
+    pub planned_backend: Option<Backend>,
+    pub loaded_backend: Option<Backend>,
+    pub gpu_notice_cpu_fallback: bool,
+}
 
 /// What stands between the chat and this computer's model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,16 +72,19 @@ pub enum Verdict {
     Paused(String),
     /// It kept crashing, so the crash breaker holds it.
     Breaker(String),
+    /// Running degraded (for example CPU-loaded on a GPU plan).
+    Degraded(String),
     /// The files are there, but the last start failed.
     StartFailed(String),
 }
 
-/// The self-check's findings: the verdict and every fact it read.
+/// The self-check's findings: the verdict, structured details, and every fact it read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub verdict: Verdict,
     /// One fact a line: folders, files, the pick, the drafter, the engine.
     pub facts: Vec<String>,
+    pub details: DoctorDetails,
 }
 
 impl Report {
@@ -60,6 +102,7 @@ impl Report {
             }
             Verdict::Paused(why) => format!("The model is paused because {why}. It comes back by itself."),
             Verdict::Breaker(why) => format!("{}.", capital(why)),
+            Verdict::Degraded(why) => format!("The model is running in a degraded mode: {why}."),
             Verdict::StartFailed(why) => format!(
                 "The model is on disk, but it didn't start: {why}. It tries again on your next message."
             ),
@@ -219,6 +262,120 @@ fn folder_facts(config_dir: &Path, facts: &mut Vec<String>) {
     }
 }
 
+/// Pure evaluation of engine variant/pin, GPU/driver, Vulkan loader/ICD,
+/// HIP/ROCm Tensile readiness, and CPU-loaded-on-a-GPU-plan degradation.
+/// Returns `(details, facts, degraded_reason)`.
+pub fn diagnose_environment(input: &EnvironmentInput) -> (DoctorDetails, Vec<String>, Option<String>) {
+    let mut facts = Vec::new();
+    let primary_gpu = input
+        .gpus
+        .iter()
+        .find(|g| g.discrete())
+        .or_else(|| input.gpus.first());
+    let gpu_name = primary_gpu.map(|g| g.name.clone()).filter(|s| !s.is_empty());
+    let driver = primary_gpu
+        .map(|g| g.driver.clone())
+        .filter(|s| !s.is_empty());
+    let installed_pin = input.installed_build.map(|b| format!("b{b}"));
+
+    if input.installed_variant.is_some() || input.selected_variant.is_some() {
+        let inst = input.installed_variant.as_deref().unwrap_or("none");
+        let sel = input.selected_variant.as_deref().unwrap_or("unknown");
+        if input.installed_variant.is_some()
+            && input.selected_variant.is_some()
+            && inst != sel
+        {
+            facts.push(format!(
+                "Engine variant: installed {inst}, selected {sel} (mismatch)."
+            ));
+        } else {
+            facts.push(format!("Engine variant: installed {inst}, selected {sel}."));
+        }
+    }
+    if installed_pin.is_some() || input.pinned_version.is_some() {
+        let have = installed_pin.as_deref().unwrap_or("unknown");
+        let want = input.pinned_version.as_deref().unwrap_or("unknown");
+        facts.push(format!("Engine pin: {have} (pinned {want})."));
+    }
+    if let Some(name) = gpu_name.as_deref() {
+        match driver.as_deref() {
+            Some(drv) => facts.push(format!("GPU: {name} (driver {drv}).")),
+            None => facts.push(format!("GPU: {name}.")),
+        }
+    }
+    if input.vulkan.ready {
+        if !input.vulkan.icd_files.is_empty() {
+            facts.push(format!(
+                "Vulkan: loader found, ICDs: {}.",
+                input.vulkan.icd_files.join(", ")
+            ));
+        } else {
+            facts.push("Vulkan: loader found.".into());
+        }
+    } else if let Some(msg) = rd::vulkan_missing_message(&input.vulkan) {
+        facts.push(format!("Vulkan: {msg}"));
+    }
+
+    let has_amd = input.gpus.iter().any(|g| g.vendor == GpuVendor::Amd);
+    let rocm_relevant = has_amd
+        || input.rocm.hip_path.is_some()
+        || input.selected_variant.as_deref() == Some("rocm")
+        || input.installed_variant.as_deref() == Some("rocm");
+    let rocm_ready = rocm_relevant.then_some(input.rocm.ready);
+    if rocm_relevant {
+        let hip = input.rocm.hip_path.as_deref().unwrap_or("not found");
+        let arch = input.rocm.gfx_arch.as_deref().unwrap_or("unknown");
+        if input.rocm.ready {
+            facts.push(format!(
+                "ROCm/HIP: path {hip}, arch {arch}, Tensile kernels ready."
+            ));
+        } else {
+            let reason = input
+                .rocm
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("using Vulkan instead.");
+            facts.push(format!("ROCm/HIP: path {hip}, arch {arch} — {reason}"));
+        }
+    }
+
+    let gpu_planned = input.planned_backend.is_some_and(|b| b != Backend::Cpu);
+    let cpu_loaded = input.loaded_backend == Some(Backend::Cpu) || input.gpu_notice_cpu_fallback;
+    let cpu_on_gpu_plan =
+        (gpu_planned && cpu_loaded) || (input.gpu_notice_cpu_fallback && primary_gpu.is_some());
+    let degraded_reason = if cpu_on_gpu_plan {
+        let planned = input
+            .planned_backend
+            .filter(|b| *b != Backend::Cpu)
+            .map(Backend::label)
+            .unwrap_or("GPU");
+        let why = format!("loaded on CPU instead of planned {planned} GPU backend");
+        facts.push(format!("GPU plan degraded: {why}."));
+        Some(why)
+    } else {
+        None
+    };
+
+    let details = DoctorDetails {
+        installed_variant: input.installed_variant.clone(),
+        selected_variant: input.selected_variant.clone(),
+        installed_pin,
+        pinned_version: input.pinned_version.clone(),
+        gpu_name,
+        driver,
+        vulkan_loader: input.vulkan.loader_found,
+        vulkan_icds: input.vulkan.icd_files.clone(),
+        vulkan_missing_hint: input.vulkan.missing_package_hint.clone(),
+        hip_path: input.rocm.hip_path.clone(),
+        gfx_arch: input.rocm.gfx_arch.clone(),
+        rocm_ready,
+        cpu_on_gpu_plan,
+        planned_backend: input.planned_backend.map(|b| b.label().to_string()),
+        loaded_backend: input.loaded_backend.map(|b| b.label().to_string()),
+    };
+    (details, facts, degraded_reason)
+}
+
 /// Read everything and decide. Reads files and in-memory state only: it never
 /// starts the model or touches the network.
 pub fn diagnose(config_dir: &Path) -> Report {
@@ -233,12 +390,46 @@ pub fn diagnose(config_dir: &Path) -> Report {
         Some(b) => format!("Engine: {}.", b.display()),
         None => "Engine: llama-server not found in the app's bin folder or on PATH.".into(),
     });
-    if let Some((skipped, why)) = nyx_core::runtime_download::refused_engine() {
+    if let Some((skipped, why)) = rd::refused_engine() {
         facts.push(format!("Skipped engine {}: {why}", skipped.display()));
     }
+    let gpus = local_autoconfig::profile()
+        .map(|p| p.gpus)
+        .unwrap_or_default();
+    let selected = rd::selected_manifest_for_host(&gpus);
+    let selected_variant = selected.as_ref().map(|(m, _)| {
+        m.variant
+            .clone()
+            .unwrap_or_else(|| match rd::platform_key() {
+                Some("macos-aarch64") => "metal".into(),
+                Some("macos-x86_64") => "cpu".into(),
+                Some(_) => "vulkan".into(),
+                None => "cpu".into(),
+            })
+    });
+    let (planned_backend, loaded_backend) = local_sidecar::backend_status(config_dir);
+    let gpu_notice_cpu_fallback =
+        local_sidecar::gpu_notice().is_some_and(|n| n.title.to_ascii_lowercase().contains("cpu"));
+    let env_input = EnvironmentInput {
+        installed_variant: rd::installed_variant_display(config_dir),
+        selected_variant,
+        installed_build: rd::own_engine_build(config_dir),
+        pinned_version: selected
+            .as_ref()
+            .map(|(m, _)| m.version.clone())
+            .or_else(rd::pinned_version_for_host),
+        vulkan: rd::probe_vulkan(&gpus),
+        rocm: rd::probe_rocm(&gpus),
+        gpus,
+        planned_backend,
+        loaded_backend,
+        gpu_notice_cpu_fallback,
+    };
+    let (details, env_facts, degraded_reason) = diagnose_environment(&env_input);
+    facts.extend(env_facts);
     facts.extend(gpu_backend_facts(
         binary.as_deref(),
-        &nyx_core::runtime_download::missing_engine_libs(config_dir),
+        &rd::missing_engine_libs(config_dir),
     ));
     folder_facts(config_dir, &mut facts);
     let added = added_files(config_dir);
@@ -275,6 +466,8 @@ pub fn diagnose(config_dir: &Path) -> Report {
         Verdict::Breaker(why)
     } else if let Some(e) = start_error {
         Verdict::StartFailed(e)
+    } else if let Some(why) = degraded_reason {
+        Verdict::Degraded(why)
     } else {
         match local_sidecar::runtime(config_dir) {
             local_sidecar::Runtime::Loading => Verdict::Loading,
@@ -282,7 +475,11 @@ pub fn diagnose(config_dir: &Path) -> Report {
             _ => Verdict::Ready,
         }
     };
-    Report { verdict, facts }
+    Report {
+        verdict,
+        facts,
+        details,
+    }
 }
 
 /// Why the engine's GPU backend can't run: libraries the installed build
@@ -440,6 +637,7 @@ mod tests {
         let r = Report {
             verdict: Verdict::StartFailed("the draft model's tokenizer doesn't match".into()),
             facts: vec!["Engine: /bin/llama-server.".into()],
+            details: DoctorDetails::default(),
         };
         assert_eq!(
             r.summary(),
@@ -452,6 +650,104 @@ mod tests {
         let n = note(&r);
         assert!(n.starts_with(NOTE_OPENS), "{n}");
         assert!(n.contains("never ask them to check folders"), "{n}");
+    }
+
+    #[test]
+    fn doctor_reports_variant_pin_driver_vulkan_hip_arch_and_degraded_cpu_on_gpu_plan() {
+        let gpu = Gpu {
+            vendor: GpuVendor::Amd,
+            name: "AMD Radeon RX 9070 XT".into(),
+            vram_mb: 16_304,
+            free_vram_mb: None,
+            integrated: false,
+            unified: false,
+            driver: "25.2.0".into(),
+        };
+        let input = EnvironmentInput {
+            installed_variant: Some("rocm".into()),
+            selected_variant: Some("vulkan".into()),
+            installed_build: Some(13_600),
+            pinned_version: Some("b13695".into()),
+            gpus: vec![gpu.clone()],
+            vulkan: rd::probe_vulkan_with(
+                "linux",
+                "cachyos",
+                "arch",
+                std::slice::from_ref(&gpu),
+                true,
+                vec!["radeon_icd.x86_64.json".into()],
+            ),
+            rocm: rd::probe_rocm_with(
+                Some("/opt/rocm"),
+                Some("gfx1201"),
+                true,
+                &["TensileLibrary_lazy_gfx1201.dat".into()],
+            ),
+            planned_backend: Some(Backend::Vulkan),
+            loaded_backend: Some(Backend::Cpu),
+            gpu_notice_cpu_fallback: false,
+        };
+        let (details, facts, degraded) = diagnose_environment(&input);
+        assert_eq!(details.installed_variant.as_deref(), Some("rocm"));
+        assert_eq!(details.selected_variant.as_deref(), Some("vulkan"));
+        assert_eq!(details.installed_pin.as_deref(), Some("b13600"));
+        assert_eq!(details.pinned_version.as_deref(), Some("b13695"));
+        assert_eq!(details.driver.as_deref(), Some("25.2.0"));
+        assert!(details.vulkan_loader);
+        assert_eq!(details.vulkan_icds, vec!["radeon_icd.x86_64.json"]);
+        assert_eq!(details.hip_path.as_deref(), Some("/opt/rocm"));
+        assert_eq!(details.gfx_arch.as_deref(), Some("gfx1201"));
+        assert_eq!(details.rocm_ready, Some(true));
+        assert!(details.cpu_on_gpu_plan);
+        assert!(degraded.is_some());
+        let report = Report {
+            verdict: Verdict::Degraded(degraded.unwrap()),
+            facts: facts.clone(),
+            details,
+        };
+        assert_ne!(report.verdict, Verdict::Ready);
+        assert!(report.summary().contains("degraded mode"));
+        let joined = facts.join("\n");
+        assert!(joined.contains("mismatch"), "{joined}");
+        assert!(joined.contains("b13600"), "{joined}");
+        assert!(joined.contains("gfx1201"), "{joined}");
+        assert!(joined.contains("GPU plan degraded"), "{joined}");
+    }
+
+    #[test]
+    fn doctor_reports_missing_vulkan_icd_package_name() {
+        let gpu = Gpu {
+            vendor: GpuVendor::Amd,
+            name: "AMD Radeon RX 9070 XT".into(),
+            vram_mb: 16_304,
+            free_vram_mb: None,
+            integrated: false,
+            unified: false,
+            driver: "25.2.0".into(),
+        };
+        let input = EnvironmentInput {
+            installed_variant: Some("vulkan".into()),
+            selected_variant: Some("vulkan".into()),
+            installed_build: Some(13_695),
+            pinned_version: Some("b13695".into()),
+            gpus: vec![gpu.clone()],
+            vulkan: rd::probe_vulkan_with("linux", "cachyos", "arch", &[gpu], true, vec![]),
+            rocm: rd::probe_rocm_with(None, None, false, &[]),
+            planned_backend: Some(Backend::Vulkan),
+            loaded_backend: Some(Backend::Vulkan),
+            gpu_notice_cpu_fallback: false,
+        };
+        let (details, facts, degraded) = diagnose_environment(&input);
+        assert!(!details.cpu_on_gpu_plan);
+        assert_eq!(degraded, None);
+        assert_eq!(
+            details.vulkan_missing_hint.as_deref(),
+            Some("vulkan-radeon")
+        );
+        assert!(
+            facts.iter().any(|f| f.contains("vulkan-radeon")),
+            "{facts:?}"
+        );
     }
 
     #[test]
