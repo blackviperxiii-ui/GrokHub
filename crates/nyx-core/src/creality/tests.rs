@@ -1699,3 +1699,210 @@ fn a_halot_start_sends_start_print_once_and_does_not_replay() {
     ));
     assert_eq!(fake.count("START_PRINT"), 1);
 }
+
+// --- Live K2 Plus monitor, Moonraker objects, CFS errors & discovery ---
+
+#[test]
+fn format_error_describes_known_cfs_codes_and_falls_back_to_raw_errcode_and_key() {
+    assert_eq!(format_error(&json!({"errcode": 0, "key": 0})), None);
+    assert_eq!(format_error(&json!({"errcode": 0, "key": ""})), None);
+    assert_eq!(format_error(&json!({"id": 1, "type": 0})), None);
+
+    let known = format_error(&json!({"errcode": 2849, "key": "FR2849"})).unwrap();
+    assert!(known.contains("tangle"), "{known}");
+    assert!(known.contains("errcode 2849"), "{known}");
+    assert!(known.contains("key FR2849"), "{known}");
+
+    let unknown_both = format_error(&json!({"errcode": 9412, "key": "CF9412"})).unwrap();
+    assert_eq!(unknown_both, "printer fault: errcode 9412, key CF9412");
+
+    let unknown_code = format_error(&json!({"errcode": 9412})).unwrap();
+    assert_eq!(unknown_code, "printer fault: errcode 9412");
+
+    let unknown_key = format_error(&json!({"key": "CF9999"})).unwrap();
+    assert_eq!(unknown_key, "printer fault: key CF9999");
+
+    let scalar = format_error(&json!(777)).unwrap();
+    assert_eq!(scalar, "printer fault: errcode 777");
+}
+
+#[test]
+fn moonraker_status_parses_chamber_exclude_object_and_box() {
+    let mut fake = Fake::new();
+    fake.ports.moonraker = fake.http(|line, _| match line {
+        "GET /server/info" => Some((200, json!({"result": {"klippy_state": "ready"}}))),
+        l if l.starts_with("GET /printer/objects/query")
+            && l.contains("heater_generic%20chamber_heater")
+            && l.contains("exclude_object")
+            && l.contains("box") =>
+        {
+            Some((
+                200,
+                json!({"result": {"status": {
+                    "webhooks": {"state": "ready"},
+                    "print_stats": {"state": "printing", "filename": "/gcodes/plate.gcode", "info": {"current_layer": 5, "total_layer": 20}},
+                    "display_status": {"progress": 0.25},
+                    "virtual_sdcard": {"progress": 0.24},
+                    "extruder": {"temperature": 215.5, "target": 220.0},
+                    "heater_bed": {"temperature": 59.0, "target": 60.0},
+                    "heater_generic chamber_heater": {"temperature": 41.2, "target": 45.0},
+                    "exclude_object": {
+                        "objects": [{"name": "part_a"}, {"name": "part_b"}],
+                        "excluded_objects": ["part_b"],
+                        "current_object": "part_a"
+                    },
+                    "box": {
+                        "state": "loaded",
+                        "active_slot": "T1A",
+                        "temp": 29.5,
+                        "humidity": 22.0,
+                        "err": {"errcode": 9042, "key": "BX9042"}
+                    }
+                }}}),
+            ))
+        }
+        _ => None,
+    });
+    let snap = snapshot(&fake.target()).unwrap();
+    assert_eq!(snap.fingerprint.bucket, Bucket::Moonraker);
+    assert!(!snap.fingerprint.creality_ws);
+    assert_eq!(
+        snap.telemetry.chamber,
+        Some(Temp {
+            now: 41.2,
+            target: 45.0
+        })
+    );
+    assert_eq!(
+        snap.telemetry.exclude_object,
+        Some(ExcludeObject {
+            objects: vec!["part_a".into(), "part_b".into()],
+            excluded: vec!["part_b".into()],
+            current: Some("part_a".into()),
+        })
+    );
+    assert_eq!(
+        snap.telemetry.box_status,
+        Some(BoxStatus {
+            state: Some("loaded".into()),
+            active_slot: Some("T1A".into()),
+            temp: Some(29.5),
+            humidity: Some(22.0),
+            error: Some("printer fault: errcode 9042, key BX9042".into()),
+        })
+    );
+}
+
+#[test]
+fn k2_plus_snapshot_merges_ws_9999_and_moonraker_7125_objects() {
+    let mut fake = Fake::new();
+    let mut state = idle();
+    state.insert("printLeftTime".into(), json!(360));
+    state.insert("err".into(), json!({"errcode": 9501, "key": "KX9501"}));
+    state.insert(
+        "boxsInfo".into(),
+        json!({"materialBoxs": [{
+            "id": 1, "type": 0, "state": 1,
+            "temp": 31.0, "humidity": 18.0,
+            "err": {"errcode": 9502, "key": "CX9502"},
+            "materials": [slot(0, "PLA", "#0ff0000", 85, 1)]
+        }]}),
+    );
+    *fake.state.lock().unwrap() = state;
+    fake.ports.web = web(&fake, "K2 Plus", "AA:BB:CC:00:11:33");
+    fake.ports.stock = fake.stock(|_, _| true);
+    fake.ports.moonraker = fake.http(|line, _| match line {
+        "GET /server/info" => Some((200, json!({"result": {"klippy_state": "ready"}}))),
+        l if l.starts_with("GET /printer/objects/query") => Some((
+            200,
+            json!({"result": {"status": {
+                "webhooks": {"state": "ready"},
+                "print_stats": {"state": "printing", "filename": "benchy.gcode"},
+                "display_status": {"progress": 0.5},
+                "extruder": {"temperature": 200.0, "target": 210.0},
+                "heater_bed": {"temperature": 60.0, "target": 60.0},
+                "heater_generic chamber_heater": {"temperature": 38.0, "target": 40.0},
+                "exclude_object": {
+                    "objects": [{"name": "obj1"}],
+                    "excluded_objects": [],
+                    "current_object": "obj1"
+                },
+                "box": {"state": "feeding", "active_slot": "1:0"}
+            }}}),
+        )),
+        _ => None,
+    });
+
+    let snap = snapshot(&fake.target()).unwrap();
+    assert_eq!(snap.fingerprint.bucket, Bucket::Moonraker);
+    assert!(snap.fingerprint.creality_ws);
+    assert_eq!(snap.telemetry.eta_secs, Some(360));
+    assert_eq!(snap.telemetry.nozzle.unwrap().now, 27.51);
+    assert_eq!(
+        snap.telemetry.chamber,
+        Some(Temp {
+            now: 38.0,
+            target: 40.0
+        })
+    );
+    assert_eq!(
+        snap.telemetry.message.as_deref(),
+        Some("printer fault: errcode 9501, key KX9501")
+    );
+    assert_eq!(
+        snap.telemetry.exclude_object,
+        Some(ExcludeObject {
+            objects: vec!["obj1".into()],
+            excluded: vec![],
+            current: Some("obj1".into()),
+        })
+    );
+    assert_eq!(
+        snap.telemetry.box_status,
+        Some(BoxStatus {
+            state: Some("feeding".into()),
+            active_slot: Some("1:0".into()),
+            temp: None,
+            humidity: None,
+            error: None,
+        })
+    );
+    let cfs_box = &snap.cfs.unwrap().boxes[0];
+    assert_eq!(cfs_box.temp, Some(31.0));
+    assert_eq!(cfs_box.humidity, Some(18.0));
+    assert_eq!(
+        cfs_box.error.as_deref(),
+        Some("printer fault: errcode 9502, key CX9502")
+    );
+}
+
+#[test]
+fn probe_leads_reports_model_and_bucket_for_reachable_printer() {
+    let fake = k2("PLA", |_, _| true);
+    let found = vec![Found {
+        name: "Creality-K2".into(),
+        ip: std::net::Ipv4Addr::LOCALHOST.into(),
+    }];
+    let probed = probe_leads(found, fake.ports, MAX_DISCOVERED);
+    assert_eq!(probed.len(), 1);
+    assert_eq!(probed[0].name, "Creality-K2");
+    assert_eq!(probed[0].model.as_deref(), Some("F008"));
+    assert_eq!(probed[0].bucket.as_deref(), Some("Moonraker"));
+
+    let closed = probe_leads(
+        vec![Found {
+            name: "Silent".into(),
+            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+        }],
+        Ports {
+            web: 1,
+            moonraker: 1,
+            stock: 1,
+            halot: 1,
+            octoprint: 1,
+        },
+        MAX_DISCOVERED,
+    );
+    assert_eq!(closed[0].model, None);
+    assert_eq!(closed[0].bucket, None);
+}

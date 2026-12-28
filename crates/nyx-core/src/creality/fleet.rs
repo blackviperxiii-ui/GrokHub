@@ -53,6 +53,40 @@ impl Fleet {
         self.printers.push(printer);
     }
 
+    /// Remove a saved printer by name, ignoring case.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.printers.len();
+        self.printers.retain(|p| !p.name.eq_ignore_ascii_case(name));
+        self.printers.len() != before
+    }
+
+    /// Remove a printer from `creality-fleet.json` and, when present, the
+    /// print-alerts ledger so it disappears from [`Self::known`].
+    pub fn remove_known(config_dir: &Path, name: &str) -> Result<bool, String> {
+        let target = name.trim();
+        let mut fleet = Self::load(config_dir)?;
+        let mut removed = fleet.remove(target);
+        if removed {
+            fleet.save(config_dir)?;
+        }
+        let ledger_path = config_dir.join(print_alerts::LEDGER_FILE);
+        if let Ok(text) = std::fs::read_to_string(&ledger_path) {
+            if let Ok(mut ledger) = serde_json::from_str::<PrintAlertsLedger>(&text) {
+                let before = ledger.printers.len();
+                ledger.printers.retain(|id, saved| {
+                    !id.eq_ignore_ascii_case(target)
+                        && !saved.name.trim().eq_ignore_ascii_case(target)
+                });
+                if ledger.printers.len() != before {
+                    let bytes = serde_json::to_vec_pretty(&ledger).map_err(|e| e.to_string())?;
+                    crate::work_file::write_private_atomic(&ledger_path, &bytes)?;
+                    removed = true;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     /// Every printer Nyx knows by name, with what it needs to reach it.
     pub fn known(&self, config_dir: &Path) -> Vec<(String, Target)> {
         let ledger = std::fs::read_to_string(config_dir.join(print_alerts::LEDGER_FILE))
@@ -162,6 +196,42 @@ mod tests {
         assert_eq!(ports.octoprint, 8080);
         assert_eq!(ports.stock, 9999);
         assert!(!format!("{target:?}").contains("fake-key"));
+    }
+
+    #[test]
+    fn remove_known_clears_fleet_and_print_alert_entries() {
+        let dir = tempfile_dir("fleet-remove");
+        let mut fleet = Fleet::default();
+        fleet.put(FleetPrinter {
+            name: "K2 Plus".into(),
+            link: lan("192.168.1.40"),
+            key: None,
+        });
+        fleet.save(&dir).unwrap();
+
+        let mut ledger = PrintAlertsLedger::default();
+        ledger.printers.insert(
+            "shop".into(),
+            SavedPrinter {
+                endpoint: "192.168.1.50:7125".into(),
+                kind: PrinterKind::Moonraker,
+                name: "Corner K1".into(),
+                enabled: true,
+                api_key: None,
+            },
+        );
+        std::fs::write(
+            dir.join(print_alerts::LEDGER_FILE),
+            serde_json::to_vec_pretty(&ledger).unwrap(),
+        )
+        .unwrap();
+
+        assert!(Fleet::remove_known(&dir, "k2 plus").unwrap());
+        assert!(Fleet::load(&dir).unwrap().printers.is_empty());
+        assert!(Fleet::remove_known(&dir, "corner k1").unwrap());
+        assert!(Fleet::load(&dir).unwrap().known(&dir).is_empty());
+        assert!(!Fleet::remove_known(&dir, "missing").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn tempfile_dir(tag: &str) -> std::path::PathBuf {

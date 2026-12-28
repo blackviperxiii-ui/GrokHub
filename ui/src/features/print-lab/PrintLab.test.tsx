@@ -8,6 +8,9 @@ import { loadMesh } from "./loadMesh";
 
 vi.mock("./api", () => ({
   printLabFleet: vi.fn(),
+  printLabAddPrinter: vi.fn(),
+  printLabRemovePrinter: vi.fn(),
+  printLabDiscoverPrinters: vi.fn(),
   printLabTelemetry: vi.fn(),
   printLabModels: vi.fn(),
   printLabPreview: vi.fn(),

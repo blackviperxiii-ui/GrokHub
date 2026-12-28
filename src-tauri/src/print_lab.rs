@@ -7,13 +7,17 @@ use std::path::{Component, Path, PathBuf};
 
 use base64::Engine;
 use nyx_core::blender::view::{shots, status, Shots, Status};
-use nyx_core::creality::{Cfs, Fleet, Link, Snapshot, Telemetry};
+use nyx_core::creality::{
+    BoxKind, BoxStatus, Cfs, ExcludeObject, Fleet, Link, Snapshot, Telemetry,
+};
 use nyx_core::print3d::{split_on_host, SplitJob, SplitOutcome, K2_PLUS_BUILD_MM};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{capabilities, ShellState};
 
+#[path = "print_lab/fleet.rs"]
+pub(crate) mod fleet;
 #[path = "print_lab/library.rs"]
 pub(crate) mod library;
 
@@ -57,6 +61,34 @@ pub struct SlotView {
     pub selected: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExcludeObjectView {
+    pub objects: Vec<String>,
+    pub excluded: Vec<String>,
+    pub current: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoxStatusView {
+    pub state: Option<String>,
+    pub active_slot: Option<String>,
+    pub temp: Option<f32>,
+    pub humidity: Option<f32>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CfsBoxView {
+    pub id: i64,
+    pub kind: String,
+    pub temp: Option<f32>,
+    pub humidity: Option<f32>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetryView {
@@ -78,6 +110,11 @@ pub struct TelemetryView {
     pub slots: Vec<SlotView>,
     pub k2_plus: bool,
     pub calibration_default: bool,
+    pub message: Option<String>,
+    pub exclude_object: Option<ExcludeObjectView>,
+    pub box_status: Option<BoxStatusView>,
+    pub boxes: Vec<CfsBoxView>,
+    pub sampled_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -172,6 +209,52 @@ fn slots_of(cfs: Option<&Cfs>) -> Vec<SlotView> {
         .collect()
 }
 
+fn boxes_of(cfs: Option<&Cfs>) -> Vec<CfsBoxView> {
+    let Some(cfs) = cfs else {
+        return Vec::new();
+    };
+    cfs.boxes
+        .iter()
+        .map(|unit| CfsBoxView {
+            id: unit.id,
+            kind: match unit.kind {
+                BoxKind::Cfs => "cfs",
+                BoxKind::SpoolHolder => "spool_holder",
+                BoxKind::Unknown => "unknown",
+            }
+            .to_string(),
+            temp: unit.temp,
+            humidity: unit.humidity,
+            error: unit.error.clone(),
+        })
+        .collect()
+}
+
+fn exclude_object_view(value: Option<ExcludeObject>) -> Option<ExcludeObjectView> {
+    value.map(|eo| ExcludeObjectView {
+        objects: eo.objects,
+        excluded: eo.excluded,
+        current: eo.current,
+    })
+}
+
+fn box_status_view(value: Option<BoxStatus>) -> Option<BoxStatusView> {
+    value.map(|b| BoxStatusView {
+        state: b.state,
+        active_slot: b.active_slot,
+        temp: b.temp,
+        humidity: b.humidity,
+        error: b.error,
+    })
+}
+
+fn now_ms() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
+}
+
 fn temp_view(temp: Option<nyx_core::creality::Temp>) -> Option<TempView> {
     temp.map(|t| TempView {
         now: t.now,
@@ -192,7 +275,10 @@ fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
         nozzle,
         bed,
         chamber,
+        message,
         thumbnail,
+        exclude_object,
+        box_status,
         ..
     } = snap.telemetry;
     TelemetryView {
@@ -214,6 +300,11 @@ fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
         slots: slots_of(snap.cfs.as_ref()),
         k2_plus,
         calibration_default: k2_plus,
+        message,
+        exclude_object: exclude_object_view(exclude_object),
+        box_status: box_status_view(box_status),
+        boxes: boxes_of(snap.cfs.as_ref()),
+        sampled_at_ms: now_ms(),
     }
 }
 
@@ -237,6 +328,11 @@ fn unreachable(name: &str, k2_plus: bool, error: String) -> TelemetryView {
         slots: Vec::new(),
         k2_plus,
         calibration_default: k2_plus,
+        message: None,
+        exclude_object: None,
+        box_status: None,
+        boxes: Vec::new(),
+        sampled_at_ms: None,
     }
 }
 
@@ -732,7 +828,7 @@ mod tests {
 
     #[test]
     fn snapshot_supplies_active_print_layer_eta_and_temperatures() {
-        use nyx_core::creality::{Bucket, Fingerprint, JobState, Limits, Temp};
+        use nyx_core::creality::{Bucket, Fingerprint, JobState, Limits, MaterialBox, Temp};
         let snapshot = Snapshot {
             fingerprint: Fingerprint {
                 bucket: Bucket::CrealityOs,
@@ -758,11 +854,32 @@ mod tests {
                 chamber: None,
                 limits: Limits::default(),
                 light: None,
-                message: None,
+                message: Some("printer fault: errcode 9042, key BX9042".into()),
                 thumbnail: None,
                 nozzle_material_status: None,
+                exclude_object: Some(ExcludeObject {
+                    objects: vec!["a".into(), "b".into()],
+                    excluded: vec!["b".into()],
+                    current: Some("a".into()),
+                }),
+                box_status: Some(BoxStatus {
+                    state: Some("feeding".into()),
+                    active_slot: Some("1:0".into()),
+                    temp: Some(29.0),
+                    humidity: Some(20.0),
+                    error: None,
+                }),
             },
-            cfs: None,
+            cfs: Some(Cfs {
+                boxes: vec![MaterialBox {
+                    id: 1,
+                    kind: BoxKind::Cfs,
+                    slots: Vec::new(),
+                    temp: Some(30.0),
+                    humidity: Some(19.0),
+                    error: Some("printer fault: key CF99".into()),
+                }],
+            }),
         };
         let view = telemetry_from_snapshot("K2", snapshot);
         assert_eq!(view.state.as_deref(), Some("printing"));
@@ -770,6 +887,19 @@ mod tests {
         assert_eq!(view.eta_secs, Some(123));
         assert_eq!(view.nozzle.unwrap().target, 215.0);
         assert!(view.reachable);
+        assert_eq!(
+            view.message.as_deref(),
+            Some("printer fault: errcode 9042, key BX9042")
+        );
+        assert_eq!(view.exclude_object.unwrap().excluded, vec!["b".to_string()]);
+        assert_eq!(view.box_status.unwrap().active_slot.as_deref(), Some("1:0"));
+        assert_eq!(view.boxes.len(), 1);
+        assert_eq!(view.boxes[0].kind, "cfs");
+        assert_eq!(
+            view.boxes[0].error.as_deref(),
+            Some("printer fault: key CF99")
+        );
+        assert!(view.sampled_at_ms.is_some());
     }
 
     #[test]

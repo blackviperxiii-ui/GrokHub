@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { call } from "../../transport";
-import { printLabDelete, printLabImportDropped } from "./api";
+import {
+  printLabAddPrinter,
+  printLabDelete,
+  printLabDiscoverPrinters,
+  printLabImportDropped,
+  printLabRemovePrinter,
+} from "./api";
 
 vi.mock("../../transport", () => ({ call: vi.fn(), subscribe: vi.fn() }));
 
@@ -32,5 +38,19 @@ describe("Print Lab library API", () => {
       name: "splits/bar/part.stl",
       confirmed: true,
     });
+  });
+
+  it("routes fleet add, remove, and discover commands", async () => {
+    await printLabAddPrinter("K2 Plus", "192.168.1.40");
+    expect(call).toHaveBeenCalledWith("print_lab_add_printer", {
+      name: "K2 Plus",
+      address: "192.168.1.40",
+    });
+
+    await printLabRemovePrinter("K2 Plus");
+    expect(call).toHaveBeenCalledWith("print_lab_remove_printer", { name: "K2 Plus" });
+
+    await printLabDiscoverPrinters();
+    expect(call).toHaveBeenCalledWith("print_lab_discover_printers");
   });
 });
