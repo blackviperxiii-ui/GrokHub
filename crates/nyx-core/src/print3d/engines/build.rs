@@ -264,7 +264,7 @@ fn named_version(path: &Path) -> Option<String> {
 /// with a V.
 fn version_in(name: &str) -> Option<String> {
     let name = name.to_ascii_lowercase();
-    let rest = name[name.find("creality")? + "creality".len()..].as_bytes();
+    let rest = &name.as_bytes()[name.find("creality")? + "creality".len()..];
     let gap = |b: &u8| matches!(b, b' ' | b'-' | b'_');
     for at in 0..rest.len() {
         if rest[at] == b'v' && (at == 0 || gap(&rest[at - 1])) {
@@ -294,7 +294,7 @@ fn after<'a>(
     std::iter::from_fn(move || {
         while at < limit && at + needle.len() <= bytes.len() {
             let tail = bytes[at + last];
-            if tail == needle[last] && &bytes[at..at + last] == &needle[..last] {
+            if tail == needle[last] && bytes[at..at + last] == needle[..last] {
                 let rest = at + needle.len();
                 at += 1;
                 return Some(&bytes[rest..bytes.len().min(rest + OVERLAP)]);
