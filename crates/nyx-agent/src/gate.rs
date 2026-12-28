@@ -51,6 +51,10 @@ const READONLY: &[&str] = &[
     "print3d_printers",
     "print3d_status",
     "print3d_preflight",
+    // Read Print Lab models, mesh checks and slicing presets.
+    "print_lab_models",
+    "print3d_inspect",
+    "print3d_profiles",
     // Reads a model or the open scene; runs nothing the file holds.
     "blender_inspect_scene",
     // Read-only CAD / Gen3D readiness probe.
@@ -69,6 +73,9 @@ const EDIT: &[&str] = &[
     "cad_compile",
     "cad_gen3d",
     "cad_repair_export",
+    // Repair and slice Print Lab models; both save new copies.
+    "print3d_repair",
+    "print3d_slice",
 ];
 const SHELL: &[&str] = &["run_terminal_command"];
 const CONTROL: &[&str] = &[

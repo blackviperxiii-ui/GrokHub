@@ -472,6 +472,9 @@ pub fn dispatch_for_job(
         | home_assistant::ARM
         | home_assistant::DISARM
         | home_assistant::RUN_SCENE => home_assistant::run(name, &args),
+        print3d::prepare::REPAIR | print3d::prepare::SLICE => {
+            print3d::prepare::run(ctx, name, &args)
+        }
         print3d::ADD | print3d::UPLOAD | print3d::START | print3d::CONTROL => {
             print3d::run(ctx, set, name, &args)
         }
@@ -620,6 +623,9 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         | home_assistant::LIST_DEVICES
         | home_assistant::GET_STATE
         | home_assistant::LIST_SERVICES => home_assistant::run(name, args),
+        print3d::prepare::MODELS | print3d::prepare::INSPECT | print3d::prepare::PROFILES => {
+            print3d::prepare::run(ctx, name, args)
+        }
         print3d::PRINTERS | print3d::STATUS | print3d::PREFLIGHT => {
             print3d::run(ctx, None, name, args)
         }

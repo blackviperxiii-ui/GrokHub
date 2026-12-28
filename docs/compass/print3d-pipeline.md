@@ -15,6 +15,8 @@
 - `crates/nyx-core/src/print3d/threemf.rs`: `read_3mf`, `write_3mf`, `read_stl`, `stl_to_3mf`. `read_3mf` sizes files with `Layout` in `crates/nyx-core/src/print3d/layout.rs`, the parts of a 3MF and where each sits.
 - `crates/nyx-core/src/print3d/mesh_worker.rs`, `crates/nyx-core/data/mesh_worker_sidecar.json`, `scripts/build-mesh-worker.py`, `.github/workflows/mesh-worker.yml`. Print Lab and CAD call `ensure_installed` to fetch the pinned archive, check SHA-256, then seal. Only a sealed install counts as ready. Print Lab Split tries the routes that do not need the worker first, then downloads. Python (`dev_python`) still runs the worker from a source checkout. Tests use `crates/nyx-core/src/test_support/mesh_worker.rs`.
 
+- `crates/nyx-agent/src/tools/print3d_prepare.rs`: agent tools for listing, inspecting and repairing models, choosing profiles and slicing. Repair and slice publish new copies; `src-tauri/src/print_lab.rs` forwards each save to the UI as `print-lab://output-written`.
+
 ## Change recipe
 - Profile refresh: match `ORCA_VERSION`, regenerate with `scripts/bundle-creality-profiles.py`, and run the bundled K2 Plus live slice test.
 - New slicer option: add to `SliceRequest` and `build_cli_args` using `--flag=0/1` form before `--`.

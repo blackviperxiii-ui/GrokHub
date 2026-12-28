@@ -1,0 +1,666 @@
+use std::cell::RefCell;
+use std::io::{BufRead, Write};
+
+use super::*;
+use crate::gate::{self, Decision, Gate, PermMode};
+use crate::perm::ConfigGuard;
+
+const WORKER_ENV: &str = "NYX_PREPARE_TEST_WORKER";
+const ORIGINAL: &str = "solid original\nendsolid original\n";
+
+thread_local! {
+    static EVENTS: RefCell<Vec<OutputWritten>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn record(event: &OutputWritten) {
+    EVENTS.with(|events| events.borrow_mut().push(event.clone()));
+}
+
+fn events() -> Vec<OutputWritten> {
+    EVENTS.with(|events| events.borrow().clone())
+}
+
+/// A mesh worker in a child copy of this test binary, on every platform.
+#[test]
+fn prepare_worker_child() {
+    let Ok(dir) = std::env::var(WORKER_ENV) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let mut out = std::io::stdout();
+    let mut send = |msg: Value| {
+        writeln!(out, "{msg}").unwrap();
+        out.flush().unwrap();
+    };
+    // The test harness left its own line open.
+    send(json!("a fake mesh worker"));
+    send(json!({"jsonrpc": "2.0", "method": "ready", "params": {"version": "test"}}));
+    for line in std::io::stdin().lock().lines() {
+        let ask: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let params = &ask["params"];
+        let method = ask["method"].as_str().unwrap();
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("worker-log.jsonl"))
+            .unwrap();
+        writeln!(log, "{ask}").unwrap();
+        let extents = [300.0, 20.0, 10.0];
+        let fits = (0..3).all(|i| {
+            params["build_volume_mm"][i]
+                .as_f64()
+                .is_some_and(|limit| extents[i] <= limit)
+        });
+        let mut metrics = json!({
+            "vertex_count": 8,
+            "face_count": 12,
+            "is_watertight": false,
+            "is_winding_consistent": true,
+            "euler_number": 2,
+            "volume_mm3": 60000.0,
+            "surface_area_mm2": 18400.0,
+            "bounds_mm": {"min": [0.0, 0.0, 0.0], "max": extents, "extents": extents},
+            "fits_build_volume": fits,
+            "overhang_face_count": 0,
+            "overhang_area_ratio": 0.0,
+            "needs_supports": false,
+        });
+        let result = match method {
+            "inspect" => metrics,
+            "check" => json!({
+                "ok": fits,
+                "checks": [{
+                    "name": "build_volume",
+                    "verdict": if fits { "pass" } else { "fail" },
+                    "detail": params["build_volume_mm"].to_string(),
+                }],
+                "metrics": metrics,
+            }),
+            "repair" => {
+                let input = PathBuf::from(params["input_path"].as_str().unwrap());
+                let output = PathBuf::from(params["output_path"].as_str().unwrap());
+                let content = fs::read_to_string(&input).unwrap();
+                // Change the working copy to prove the original is separate.
+                fs::write(&input, "changed working copy").unwrap();
+                fs::write(&output, format!("repaired: {content}")).unwrap();
+                metrics["output_path"] = params["output_path"].clone();
+                metrics["repaired"] = json!(true);
+                metrics["is_watertight"] = json!(!content.contains("unrepairable"));
+                metrics
+            }
+            "shutdown" => json!({"ok": true}),
+            other => panic!("unexpected worker method {other}"),
+        };
+        send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": result}));
+        if method == "shutdown" {
+            break;
+        }
+    }
+    std::process::exit(0);
+}
+
+struct Lab {
+    dir: tempfile::TempDir,
+    session: String,
+    _config: ConfigGuard,
+}
+
+impl Lab {
+    fn new(tag: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ConfigGuard::set(dir.path());
+        fs::create_dir_all(dir.path().join("print-lab/splits/bar/nested")).unwrap();
+        fs::write(dir.path().join("print-lab/part.stl"), ORIGINAL).unwrap();
+        TEST_WORKER.with(|slot| {
+            *slot.borrow_mut() = Some(WorkerLaunch {
+                program: std::env::current_exe().unwrap(),
+                args: vec![
+                    "tools::print3d::prepare::tests::prepare_worker_child".into(),
+                    "--exact".into(),
+                    "--nocapture".into(),
+                ],
+                env: vec![(WORKER_ENV.into(), dir.path().to_string_lossy().into_owned())],
+                dir: None,
+            });
+        });
+        EVENTS.with(|events| events.borrow_mut().clear());
+        Self {
+            dir,
+            session: format!("prepare-{tag}"),
+            _config: config,
+        }
+    }
+
+    fn lib(&self, name: &str) -> PathBuf {
+        self.dir.path().join("print-lab").join(name)
+    }
+
+    fn call(&self, name: &str, args: Value) -> ToolOutput {
+        let ctx = ToolCtx {
+            workspace: self.dir.path(),
+            desktop: None,
+            stop: &|| false,
+            tasks: None,
+            owner: None,
+            session: Some(&self.session),
+        };
+        crate::tools::dispatch(&ctx, name, &args.to_string())
+    }
+
+    fn ok(&self, name: &str, args: Value) -> Value {
+        let out = self.call(name, args);
+        assert!(!out.failed, "{name}: {}", out.text);
+        let start = out.text.find("Tier ").expect("tier prefix");
+        let body = &out.text[start + "Tier 0: ".len()..];
+        serde_json::Deserializer::from_str(body)
+            .into_iter::<Value>()
+            .next()
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{e}: {}", out.text))
+    }
+
+    fn fails(&self, name: &str, args: Value) -> String {
+        let out = self.call(name, args);
+        assert!(out.failed, "{name} should fail: {}", out.text);
+        out.text
+    }
+
+    fn files(&self) -> Vec<String> {
+        let mut files: Vec<String> = fs::read_dir(self.lib(""))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn log(&self) -> Vec<Value> {
+        fs::read_to_string(self.dir.path().join("worker-log.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn original_unchanged(&self) {
+        assert_eq!(fs::read_to_string(self.lib("part.stl")).unwrap(), ORIGINAL);
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        TEST_WORKER.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[test]
+fn lists_library_models_and_split_parts() {
+    let lab = Lab::new("list");
+    fs::write(lab.lib("splits/bar/bar_1.stl"), "a").unwrap();
+    fs::write(lab.lib("splits/bar/nested/bar_2.3mf"), "bb").unwrap();
+    fs::write(lab.lib("notes.txt"), "notes").unwrap();
+    fs::create_dir_all(lab.lib("other")).unwrap();
+    fs::write(lab.lib("other/hidden.stl"), "x").unwrap();
+    fs::create_dir_all(lab.lib(".prepare-test")).unwrap();
+    fs::write(lab.lib(".prepare-test/staged.stl"), "x").unwrap();
+
+    let out = crate::tools::execute(lab.dir.path(), &lab.session, MODELS, "{}");
+    assert!(!out.failed, "{}", out.text);
+    assert!(out.text.contains("splits/bar/bar_1.stl"), "{}", out.text);
+
+    let all = lab.ok(MODELS, json!({}));
+    let names: Vec<&str> = all["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "part.stl",
+            "splits/bar/bar_1.stl",
+            "splits/bar/nested/bar_2.3mf"
+        ]
+    );
+    assert_eq!(all["models"][1]["split_of"], "bar");
+    assert_eq!(all["models"][2]["size"], 2);
+
+    let filtered = lab.ok(MODELS, json!({"filter": "BAR_2"}));
+    assert_eq!(filtered["total"], 1);
+    let page = lab.ok(MODELS, json!({"offset": 2}));
+    assert_eq!(page["models"].as_array().unwrap().len(), 1);
+    assert_eq!(page["models"][0]["name"], "splits/bar/nested/bar_2.3mf");
+    assert!(events().is_empty());
+}
+
+#[test]
+fn inspection_uses_the_k2_plus_build_volume_and_writes_nothing() {
+    let lab = Lab::new("inspect");
+    fs::write(lab.lib("splits/bar/bar_1.stl"), ORIGINAL).unwrap();
+    let out = lab.ok(INSPECT, json!({"model": "splits/bar/bar_1.stl"}));
+    assert_eq!(out["build_volume_mm"], json!([350.0, 350.0, 350.0]));
+    assert_eq!(out["inspection"]["fits_build_volume"], true);
+    assert_eq!(out["inspection"]["bounds_mm"]["extents"][0], 300.0);
+    assert_eq!(out["ok"], true);
+    let log = lab.log();
+    let checks: Vec<&Value> = log
+        .iter()
+        .filter(|l| l["method"] == "inspect" || l["method"] == "check")
+        .collect();
+    assert_eq!(checks.len(), 2);
+    for call in checks {
+        assert_eq!(
+            call["params"]["build_volume_mm"],
+            json!([350.0, 350.0, 350.0])
+        );
+        assert_eq!(call["params"]["overhang_deg"], 45.0);
+    }
+
+    let catalog = CrealityProfiles::bundled().unwrap();
+    let small = catalog
+        .machines()
+        .find(|m| catalog.build_volume(m).is_some_and(|v| v.size[0] < 300.0))
+        .expect("a smaller Creality printer")
+        .to_string();
+    let out = lab.ok(INSPECT, json!({"model": "part.stl", "machine": small}));
+    assert_eq!(out["inspection"]["fits_build_volume"], false);
+    assert_eq!(out["ok"], false);
+    assert_eq!(lab.files(), ["part.stl", "splits"]);
+    lab.original_unchanged();
+    assert!(events().is_empty());
+}
+
+#[test]
+fn repair_saves_new_copies_and_announces_each_one() {
+    let lab = Lab::new("repair");
+    fs::write(lab.lib("part-repaired.stl"), "existing copy").unwrap();
+    let first = lab.ok(REPAIR, json!({"model": "part.stl"}));
+    assert_eq!(first["saved"], "part-repaired-2.stl");
+    assert_eq!(first["before"]["is_watertight"], false);
+    assert_eq!(first["after"]["is_watertight"], true);
+    assert_eq!(
+        fs::read_to_string(lab.lib("part-repaired-2.stl")).unwrap(),
+        format!("repaired: {ORIGINAL}")
+    );
+    assert_eq!(
+        fs::read_to_string(lab.lib("part-repaired.stl")).unwrap(),
+        "existing copy"
+    );
+
+    fs::write(lab.lib("splits/bar/bar_1.stl"), ORIGINAL).unwrap();
+    let second = lab.ok(
+        REPAIR,
+        json!({"model": "splits/bar/bar_1.stl", "format": "obj"}),
+    );
+    assert_eq!(second["saved"], "bar_1-repaired.obj");
+    assert_eq!(
+        fs::read_to_string(lab.lib("splits/bar/bar_1.stl")).unwrap(),
+        ORIGINAL
+    );
+    lab.original_unchanged();
+    assert_eq!(
+        events(),
+        [
+            OutputWritten {
+                tool: "print3d_repair".into(),
+                source: "part.stl".into(),
+                name: "part-repaired-2.stl".into(),
+                prediction_s: None,
+            },
+            OutputWritten {
+                tool: "print3d_repair".into(),
+                source: "splits/bar/bar_1.stl".into(),
+                name: "bar_1-repaired.obj".into(),
+                prediction_s: None,
+            },
+        ]
+    );
+    assert_eq!(
+        json!(events()[0]),
+        json!({
+            "tool": "print3d_repair",
+            "source": "part.stl",
+            "name": "part-repaired-2.stl",
+            "predictionS": null,
+        })
+    );
+    assert_eq!(
+        lab.files(),
+        [
+            "bar_1-repaired.obj",
+            "part-repaired-2.stl",
+            "part-repaired.stl",
+            "part.stl",
+            "splits"
+        ]
+    );
+}
+
+#[test]
+fn failed_or_stopped_repairs_save_nothing() {
+    let lab = Lab::new("repair-fail");
+    fs::write(lab.lib("bad.stl"), "unrepairable").unwrap();
+    let why = lab.fails(REPAIR, json!({"model": "bad.stl"}));
+    assert!(why.contains("isn't watertight"), "{why}");
+
+    let ctx = ToolCtx {
+        workspace: lab.dir.path(),
+        desktop: None,
+        stop: &|| true,
+        tasks: None,
+        owner: None,
+        session: Some(&lab.session),
+    };
+    let out = crate::tools::dispatch(&ctx, REPAIR, r#"{"model":"part.stl"}"#);
+    assert!(out.failed);
+    assert!(out.text.contains("Stopped"), "{}", out.text);
+    assert_eq!(lab.files(), ["bad.stl", "part.stl", "splits"]);
+    lab.original_unchanged();
+    assert!(events().is_empty());
+}
+
+#[test]
+fn models_outside_the_library_are_refused() {
+    let lab = Lab::new("paths");
+    let outside = lab.dir.path().join("outside.stl");
+    fs::write(&outside, ORIGINAL).unwrap();
+    let absolute = outside.to_string_lossy().into_owned();
+    for model in [
+        "../outside.stl",
+        absolute.as_str(),
+        "splits/../part.stl",
+        "..\\outside.stl",
+        "splits/bar/../../../outside.stl",
+    ] {
+        for tool in [INSPECT, REPAIR, SLICE] {
+            let why = lab.fails(tool, json!({"model": model}));
+            assert!(
+                why.contains("isn't a Print Lab model name"),
+                "{tool} {model}: {why}"
+            );
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, lab.lib("link.stl")).unwrap();
+        std::os::unix::fs::symlink(lab.dir.path(), lab.lib("splits/linked")).unwrap();
+        lab.fails(REPAIR, json!({"model": "link.stl"}));
+        lab.fails(INSPECT, json!({"model": "splits/linked/outside.stl"}));
+        let listed = lab.ok(MODELS, json!({}));
+        assert_eq!(listed["total"], 1);
+    }
+    let inside = lab.lib("part.stl").to_string_lossy().into_owned();
+    assert_eq!(
+        lab.ok(INSPECT, json!({"model": inside}))["model"],
+        "part.stl"
+    );
+    assert_eq!(fs::read_to_string(outside).unwrap(), ORIGINAL);
+    assert!(events().is_empty());
+}
+
+#[test]
+fn profiles_default_to_k2_plus_and_reject_incompatible_presets() {
+    let lab = Lab::new("profiles");
+    let out = lab.ok(PROFILES, json!({}));
+    assert_eq!(out["machine"], "Creality K2 Plus 0.4 nozzle");
+    assert_eq!(
+        out["selected"]["process"],
+        "0.20mm Standard @Creality K2 Plus 0.4 nozzle"
+    );
+    assert_eq!(
+        out["selected"]["filaments"][0]["name"],
+        "Hyper PLA @K2 Plus-all"
+    );
+    assert_eq!(
+        out["selected"]["build_volume_mm"],
+        json!([350.0, 350.0, 350.0])
+    );
+    assert_eq!(out["slicer_installed"], false);
+    assert!(!out.to_string().contains("machine_start_gcode"));
+
+    let filtered = lab.ok(PROFILES, json!({"filter": "PETG"}));
+    let filaments = filtered["filaments"].as_array().unwrap();
+    assert!(!filaments.is_empty());
+    assert!(filaments
+        .iter()
+        .all(|f| f.as_str().unwrap().to_lowercase().contains("petg")));
+
+    let machines = lab.ok(
+        PROFILES,
+        json!({"list_machines": true, "filter": "K2 Plus"}),
+    );
+    assert!(machines["machines"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("Creality K2 Plus 0.4 nozzle")));
+    lab.fails(PROFILES, json!({"process": "no such process"}));
+    lab.fails(PROFILES, json!({"machine": "no such printer"}));
+    assert!(events().is_empty());
+}
+
+#[cfg(unix)]
+fn install_fake_slicer(lab: &Lab) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = r##"#!/usr/bin/env python3
+import json, os, sys, zipfile
+
+here = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+split = args.index("--")
+opts = args[:split]
+inputs = args[split + 1:]
+
+def value(flag):
+    return opts[opts.index(flag) + 1]
+
+def load(paths):
+    result = []
+    for p in paths.split(";"):
+        with open(p) as f:
+            result.append(json.load(f))
+    return result
+
+record = {
+    "options": opts,
+    "inputs": inputs,
+    "settings": [p.get("name") for p in load(value("--load-settings"))],
+    "filaments": [p.get("name") for p in load(value("--load-filaments"))],
+}
+with open(os.path.join(here, "calls.json"), "w") as f:
+    json.dump(record, f)
+
+mode_file = os.path.join(here, "mode")
+mode = open(mode_file).read().strip() if os.path.exists(mode_file) else "ok"
+for p in inputs:
+    with open(p, "w") as f:
+        f.write("changed by slicer")
+if mode == "fail":
+    sys.stderr.write("fake slicing failure")
+    sys.exit(1)
+
+out = os.path.join(value("--outputdir"), value("--export-3mf"))
+with zipfile.ZipFile(out, "w") as z:
+    z.writestr("3D/3dmodel.model", '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build><item objectid="1"/></build></model>')
+    if mode != "no-gcode":
+        z.writestr("Metadata/plate_1.gcode", "; estimated printing time (normal mode) = 1h 2m 3s\nT0\nT1\n; filament_type = PLA;PETG\n; filament used [g] = 12.5,7.5\n")
+    if mode == "metadata":
+        z.writestr("Metadata/slice_info.config", '<config><plate><metadata key="index" value="1"/><metadata key="prediction" value="4000"/><filament id="1" type="PLA" color="#FFFFFF" used_g="13.5"/><filament id="2" type="PETG" color="#000000" used_g="8"/></plate></config>')
+with open(os.path.join(value("--outputdir"), "result.json"), "w") as f:
+    json.dump({"return_code": 0}, f)
+"##;
+    let binary = slicer::cli_path(lab.dir.path());
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::write(&binary, script).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        slicer::ORCA_SLICER.dir(lab.dir.path()).join("version.txt"),
+        slicer::ORCA_VERSION,
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn slicing_saves_new_copies_with_time_and_filament_estimates() {
+    let lab = Lab::new("slice");
+    install_fake_slicer(&lab);
+    let slicer_dir = slicer::ORCA_SLICER.dir(lab.dir.path());
+    let first = lab.ok(SLICE, json!({"model": "part.stl"}));
+    assert_eq!(first["saved"], "part-sliced.gcode.3mf");
+    assert_eq!(first["prediction_s"], 3723.0);
+    assert_eq!(first["total_grams"], 20.0);
+    assert_eq!(first["filaments"][0]["tool"], 0);
+    assert_eq!(first["filaments"][0]["grams"], 12.5);
+    assert_eq!(first["filaments"][1]["tool"], 1);
+    assert_eq!(first["filaments"][1]["material"], "PETG");
+    assert_eq!(first["printing_started"], false);
+    let calls: Value =
+        serde_json::from_str(&fs::read_to_string(slicer_dir.join("calls.json")).unwrap()).unwrap();
+    assert_eq!(
+        calls["settings"],
+        json!([
+            "Creality K2 Plus 0.4 nozzle",
+            "0.20mm Standard @Creality K2 Plus 0.4 nozzle"
+        ])
+    );
+    assert_eq!(calls["filaments"], json!(["Hyper PLA @K2 Plus-all"]));
+    assert!(calls["options"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("--arrange=1")));
+    lab.original_unchanged();
+    let saved = fs::read(lab.lib("part-sliced.gcode.3mf")).unwrap();
+
+    fs::write(slicer_dir.join("mode"), "metadata").unwrap();
+    let second = lab.ok(SLICE, json!({"model": "part-sliced.gcode.3mf"}));
+    assert_eq!(second["saved"], "part-sliced-sliced.gcode.3mf");
+    assert_eq!(second["prediction_s"], 4000.0);
+    assert_eq!(second["total_grams"], 21.5);
+    let calls: Value =
+        serde_json::from_str(&fs::read_to_string(slicer_dir.join("calls.json")).unwrap()).unwrap();
+    assert!(calls["options"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("--arrange=0")));
+
+    let third = lab.ok(
+        SLICE,
+        json!({"model": "part.stl", "additional_models": ["part-sliced.gcode.3mf"]}),
+    );
+    assert_eq!(third["saved"], "part-sliced-2.gcode.3mf");
+    assert_eq!(fs::read(lab.lib("part-sliced.gcode.3mf")).unwrap(), saved);
+    assert_eq!(events().len(), 3);
+    assert_eq!(
+        events()[0],
+        OutputWritten {
+            tool: "print3d_slice".into(),
+            source: "part.stl".into(),
+            name: "part-sliced.gcode.3mf".into(),
+            prediction_s: Some(3723),
+        }
+    );
+
+    let before = lab.files();
+    fs::write(slicer_dir.join("mode"), "fail").unwrap();
+    let why = lab.fails(SLICE, json!({"model": "part.stl"}));
+    assert!(why.contains("fake slicing failure"), "{why}");
+    fs::write(slicer_dir.join("mode"), "no-gcode").unwrap();
+    let why = lab.fails(SLICE, json!({"model": "part.stl"}));
+    assert!(why.contains("without G-code"), "{why}");
+    assert_eq!(lab.files(), before);
+    assert_eq!(events().len(), 3);
+    lab.original_unchanged();
+}
+
+#[test]
+fn slicing_without_a_slicer_saves_nothing() {
+    let lab = Lab::new("no-slicer");
+    let why = lab.fails(SLICE, json!({"model": "part.stl"}));
+    assert!(why.contains("OrcaSlicer isn't installed"), "{why}");
+    fs::write(lab.lib("view.glb"), "glb").unwrap();
+    let why = lab.fails(SLICE, json!({"model": "view.glb"}));
+    assert!(why.contains("GLB"), "{why}");
+    assert_eq!(lab.files(), ["part.stl", "splits", "view.glb"]);
+    assert!(events().is_empty());
+}
+
+#[test]
+fn tiers_allow_preparation_and_keep_printer_actions_behind_a_tap() {
+    let lab = Lab::new("tiers");
+    let mut gate = Gate {
+        mode: PermMode::Auto,
+        readonly_session: false,
+        attended: true,
+        desktop: true,
+    };
+    let reads = ["print_lab_models", "print3d_inspect", "print3d_profiles"];
+    let writes = ["print3d_repair", "print3d_slice"];
+    for name in reads {
+        assert_eq!(tier(name), Some(0));
+        assert!(gate::is_readonly(name));
+        assert_eq!(gate::decide(&gate, name, false, None), Decision::Run);
+    }
+    for name in writes {
+        assert_eq!(tier(name), Some(1));
+        assert!(!gate::is_readonly(name));
+        assert_eq!(gate::decide(&gate, name, false, None), Decision::Run);
+        let out = crate::tools::execute(
+            lab.dir.path(),
+            &lab.session,
+            name,
+            r#"{"model":"part.stl"}"#,
+        );
+        assert!(out.failed, "{name}: {}", out.text);
+    }
+    for name in [
+        "print3d_add",
+        "print3d_upload",
+        "print3d_start",
+        "print3d_control",
+    ] {
+        assert_eq!(tier(name), Some(2));
+        let unattended = Gate {
+            attended: false,
+            mode: PermMode::Always,
+            ..gate
+        };
+        assert_eq!(
+            gate::decide(&unattended, name, true, None),
+            Decision::Refuse(gate::physical_refusal(name))
+        );
+    }
+
+    // Extra arguments can't turn a preparation tool into a printer command.
+    for name in reads.into_iter().chain(writes) {
+        for key in ["start", "heat", "move", "cancel", "gcode", "output_path"] {
+            let mut args = json!({});
+            if name != MODELS && name != PROFILES {
+                args["model"] = json!("part.stl");
+            }
+            args[key] = json!(true);
+            let why = lab.fails(name, args);
+            assert!(why.contains("can't heat, move, start or cancel"), "{why}");
+        }
+    }
+
+    gate.readonly_session = true;
+    crate::tools::registry::bind_session(&lab.session);
+    let _ = crate::tools::registry::schemas_for(&gate);
+    for name in reads {
+        assert_eq!(gate::decide(&gate, name, false, None), Decision::Run);
+    }
+    for name in writes {
+        assert!(matches!(
+            gate::decide(&gate, name, true, None),
+            Decision::Refuse(_)
+        ));
+        let why = lab.fails(name, json!({"model": "part.stl"}));
+        assert_eq!(why, gate::readonly_refusal(name));
+    }
+    assert_eq!(lab.ok(MODELS, json!({}))["total"], 1);
+    assert_eq!(lab.files(), ["part.stl", "splits"]);
+    lab.original_unchanged();
+    assert!(lab.log().is_empty());
+    assert!(events().is_empty());
+}

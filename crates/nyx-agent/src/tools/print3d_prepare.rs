@@ -1,0 +1,960 @@
+//! Print Lab preparation tools. Tier 0 reads; tier 1 writes new copies.
+//! Nothing here talks to a printer. Physical actions are tier 2 and stay in
+//! the parent module behind the person's tap.
+
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nyx_core::print3d::plate::Scratch;
+use nyx_core::print3d::{
+    mesh_worker, slicer, CrealityProfiles, MeshWorkerClient, ResolvedProfiles, SliceRequest,
+    WorkerLaunch, K2_PLUS_BUILD_MM,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use super::schema;
+use crate::tools::{ToolCtx, ToolOutput};
+
+pub const MODELS: &str = "print_lab_models";
+pub const INSPECT: &str = "print3d_inspect";
+pub const REPAIR: &str = "print3d_repair";
+pub const PROFILES: &str = "print3d_profiles";
+pub const SLICE: &str = "print3d_slice";
+
+const DEFAULT_MACHINE: &str = "Creality K2 Plus 0.4 nozzle";
+const TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_FILE: u64 = 1024 * 1024 * 1024;
+
+/// A new file a preparation tool saved in the Print Lab library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputWritten {
+    pub tool: String,
+    pub source: String,
+    pub name: String,
+    pub prediction_s: Option<u64>,
+}
+
+type Observer = Arc<dyn Fn(&OutputWritten) + Send + Sync>;
+type SlicerInstaller = Arc<dyn Fn(&Path, &dyn Fn() -> bool) -> Result<(), String> + Send + Sync>;
+
+static OBSERVER: Mutex<Option<Observer>> = Mutex::new(None);
+static INSTALLER: Mutex<Option<SlicerInstaller>> = Mutex::new(None);
+
+/// Registers the desktop's listener for files these tools save.
+pub fn set_output_observer(observer: Observer) {
+    *OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(observer);
+}
+
+/// Registers the desktop's installer for the pinned OrcaSlicer.
+pub fn set_slicer_installer(installer: SlicerInstaller) {
+    *INSTALLER.lock().unwrap_or_else(|e| e.into_inner()) = Some(installer);
+}
+
+fn notify(event: &OutputWritten) {
+    #[cfg(test)]
+    tests::record(event);
+    let observer = OBSERVER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(observer) = observer {
+        observer(event);
+    }
+}
+
+/// 0 reads, 1 writes copies, 2 acts on a printer and needs the person's tap.
+pub fn tier(name: &str) -> Option<u8> {
+    match name {
+        MODELS | INSPECT | PROFILES | super::PRINTERS | super::STATUS | super::PREFLIGHT => Some(0),
+        REPAIR | SLICE => Some(1),
+        other if super::PHYSICAL.contains(&other) => Some(2),
+        _ => None,
+    }
+}
+
+fn format_of(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    ["stl", "3mf", "obj", "glb"]
+        .into_iter()
+        .find(|allowed| *allowed == ext)
+}
+
+fn library(config: &Path) -> PathBuf {
+    config.join("print-lab")
+}
+
+fn check_root(root: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(true),
+        Ok(_) => Err("The Print Lab models folder isn't allowed.".into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("The Print Lab models folder can't be read: {e}")),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct Model {
+    name: String,
+    format: &'static str,
+    size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    split_of: Option<String>,
+}
+
+fn list(config: &Path) -> Result<Vec<Model>, String> {
+    let root = library(config);
+    if !check_root(&root)? {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    let mut pending = vec![(root.clone(), String::new())];
+    let splits = root.join("splits");
+    match fs::symlink_metadata(&splits) {
+        Ok(meta) if meta.is_dir() => pending.push((splits, "splits".into())),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("The Print Lab splits folder can't be read: {e}")),
+    }
+    while let Some((dir, relative)) = pending.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("The Print Lab models folder can't be read: {e}")),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            let name = if relative.is_empty() {
+                file_name.to_string()
+            } else {
+                format!("{relative}/{file_name}")
+            };
+            if kind.is_dir() && !relative.is_empty() {
+                pending.push((entry.path(), name));
+            } else if kind.is_file() && relative != "splits" {
+                if let Some(format) = format_of(&entry.path()) {
+                    let size = entry.metadata().map_err(|e| e.to_string())?.len();
+                    let split_of = (!relative.is_empty())
+                        .then(|| name.split('/').nth(1).unwrap_or_default().to_string());
+                    files.push(Model {
+                        name,
+                        format,
+                        size,
+                        split_of,
+                    });
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
+}
+
+/// A library identifier, never a path outside Print Lab and never a link.
+fn resolve_model(config: &Path, raw: &str) -> Result<(String, PathBuf), String> {
+    let root = library(config);
+    let bad = || {
+        format!(
+            "{raw:?} isn't a Print Lab model name. Use a name from {MODELS}, such as part.stl or splits/part/part_1.stl."
+        )
+    };
+    let mut name = raw.to_string();
+    if Path::new(raw).is_absolute() {
+        let relative = Path::new(raw).strip_prefix(&root).map_err(|_| bad())?;
+        let parts: Option<Vec<&str>> = relative
+            .components()
+            .map(|c| match c {
+                Component::Normal(p) => p.to_str(),
+                _ => None,
+            })
+            .collect();
+        name = parts.ok_or_else(bad)?.join("/");
+    } else if let Some(rest) = raw.strip_prefix("print-lab/") {
+        name = rest.to_string();
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    if name.trim() != name
+        || name.contains(['\\', '\0', ':'])
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == "..")
+        || Path::new(&name)
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        || (parts.len() > 1 && (parts[0] != "splits" || parts.len() < 3))
+    {
+        return Err(bad());
+    }
+    if format_of(Path::new(&name)).is_none() {
+        return Err("Print Lab opens STL, 3MF, OBJ and GLB files.".into());
+    }
+    if !check_root(&root)? {
+        return Err(format!(
+            "{name} isn't in Print Lab. List models with {MODELS}."
+        ));
+    }
+    let mut path = root;
+    for (i, part) in parts.iter().enumerate() {
+        path.push(part);
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                format!("{name} isn't in Print Lab. List models with {MODELS}.")
+            } else {
+                format!("Couldn't read {name}: {e}")
+            }
+        })?;
+        let last = i + 1 == parts.len();
+        if meta.file_type().is_symlink() || (last && !meta.is_file()) || (!last && !meta.is_dir()) {
+            return Err(bad());
+        }
+        if last && meta.len() > MAX_FILE {
+            return Err(format!("{name} is larger than 1 GiB."));
+        }
+    }
+    Ok((name, path))
+}
+
+fn allowed_args(name: &str) -> &'static [&'static str] {
+    match name {
+        MODELS => &["filter", "offset"],
+        INSPECT => &["model", "machine", "overhang_deg"],
+        REPAIR => &["model", "machine", "format"],
+        PROFILES => &["machine", "process", "filaments", "filter", "list_machines"],
+        SLICE => &[
+            "model",
+            "additional_models",
+            "machine",
+            "process",
+            "filaments",
+            "plate",
+            "arrange",
+            "orient",
+        ],
+        _ => &[],
+    }
+}
+
+fn validate(name: &str, args: &Value) -> Result<(), String> {
+    let object = args
+        .as_object()
+        .ok_or_else(|| "arguments must be a JSON object".to_string())?;
+    let allowed = allowed_args(name);
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!(
+                "{name} doesn't take `{key}`. It only prepares files and can't heat, move, start or cancel a print."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn text<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s)),
+        Some(_) => Err(format!("{key} must be a non-empty string.")),
+    }
+}
+
+fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    text(args, key)?.ok_or_else(|| format!("{key} is required."))
+}
+
+fn flag(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("{key} must be true or false.")),
+    }
+}
+
+fn string_list<'a>(args: &'a Value, key: &str) -> Result<Vec<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) if items.len() <= 16 => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("{key} must be a list of names."))
+            })
+            .collect(),
+        Some(_) => Err(format!("{key} must be a list of at most 16 names.")),
+    }
+}
+
+fn whole(args: &Value, key: &str) -> Result<u64, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("{key} must be a whole number, 0 or more.")),
+    }
+}
+
+/// Exact machine name, or a printer model whose 0.4 mm nozzle is preferred.
+fn machine_name(profiles: &CrealityProfiles, args: &Value) -> Result<String, String> {
+    let Some(wanted) = text(args, "machine")? else {
+        return Ok(DEFAULT_MACHINE.into());
+    };
+    if let Some(found) = profiles.machines().find(|m| *m == wanted) {
+        return Ok(found.into());
+    }
+    if let Some(found) = profiles.machines().find(|m| m.eq_ignore_ascii_case(wanted)) {
+        return Ok(found.into());
+    }
+    let model = profiles.models().find(|m| {
+        m.eq_ignore_ascii_case(wanted) || m.eq_ignore_ascii_case(&format!("Creality {wanted}"))
+    });
+    if let Some(model) = model {
+        let variants: Vec<&str> = profiles.machine_variants(model).collect();
+        if let Some(found) = variants
+            .iter()
+            .find(|v| v.ends_with(" 0.4 nozzle"))
+            .or_else(|| variants.first())
+        {
+            return Ok((*found).into());
+        }
+    }
+    Err(format!(
+        "Unknown Creality printer or nozzle: {wanted}. Call {PROFILES} with list_machines."
+    ))
+}
+
+fn volume(profiles: &CrealityProfiles, args: &Value) -> Result<[f64; 3], String> {
+    if text(args, "machine")?.is_none() {
+        return Ok(K2_PLUS_BUILD_MM);
+    }
+    let machine = machine_name(profiles, args)?;
+    if machine.starts_with("Creality K2 Plus ") {
+        return Ok(K2_PLUS_BUILD_MM);
+    }
+    profiles
+        .build_volume(&machine)
+        .map(|v| v.size)
+        .ok_or_else(|| format!("No build volume is known for {machine}."))
+}
+
+struct Selection {
+    machine: String,
+    resolved: ResolvedProfiles,
+}
+
+fn select(profiles: &CrealityProfiles, args: &Value) -> Result<Selection, String> {
+    let machine = machine_name(profiles, args)?;
+    let mut process = text(args, "process")?;
+    let mut filaments = string_list(args, "filaments")?;
+    if machine == DEFAULT_MACHINE {
+        if process.is_none() {
+            process = profiles
+                .compatible_processes(&machine)
+                .find(|p| *p == "0.20mm Standard @Creality K2 Plus 0.4 nozzle");
+        }
+        if filaments.is_empty() {
+            if let Some(f) = profiles
+                .compatible_filaments(&machine)
+                .find(|f| *f == "Hyper PLA @K2 Plus-all")
+            {
+                filaments.push(f);
+            }
+        }
+    }
+    let resolved = profiles.resolve(&machine, process, &filaments)?;
+    Ok(Selection { machine, resolved })
+}
+
+fn stopped(ctx: &ToolCtx<'_>) -> Result<(), String> {
+    if (ctx.stop)() {
+        Err("Stopped. Nothing was saved.".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WORKER: std::cell::RefCell<Option<WorkerLaunch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn worker(ctx: &ToolCtx<'_>, config: &Path, install: bool) -> Result<MeshWorkerClient, String> {
+    #[cfg(test)]
+    let forced = TEST_WORKER.with(|slot| slot.borrow().clone());
+    #[cfg(not(test))]
+    let forced: Option<WorkerLaunch> = None;
+    let launch = match forced.or_else(|| mesh_worker::launch_without_download(config)) {
+        Some(launch) => launch,
+        None if install => {
+            static INSTALL: Mutex<()> = Mutex::new(());
+            let _guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+            mesh_worker::ensure_installed(config, &mesh_worker::HttpFetch, &mut |_| {})?;
+            stopped(ctx)?;
+            mesh_worker::launch_without_download(config)
+                .ok_or_else(|| mesh_worker::MISSING.to_string())?
+        }
+        None => {
+            return Err(format!(
+                "{}. Inspection only reads, so it doesn't install anything. Install the mesh repair tool in Print Lab, or use {REPAIR} to install it and repair a copy.",
+                mesh_worker::MISSING
+            ))
+        }
+    };
+    MeshWorkerClient::spawn(&launch, Duration::from_secs(30)).map_err(|e| e.to_string())
+}
+
+/// A private folder inside the library, so publishing a finished file is a
+/// same-filesystem operation. Hidden folders are not listed as models.
+struct Staging(PathBuf);
+
+impl Staging {
+    fn new(config: &Path) -> Result<Self, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = library(config);
+        if !check_root(&root)? {
+            return Err("The Print Lab models folder doesn't exist.".into());
+        }
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!(
+                ".prepare-{}-{}-{n}",
+                std::process::id(),
+                nyx_core::now_ms()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Couldn't create a working folder: {e}")),
+            }
+        }
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn snapshot(source: &Path, dir: &Path, index: usize) -> Result<PathBuf, String> {
+    let dir = dir.join(format!("input-{index}"));
+    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let ext = format_of(source).ok_or("Unsupported model format.")?;
+    let copy = dir.join(format!("model.{ext}"));
+    fs::copy(source, &copy).map_err(|e| format!("Couldn't copy the model: {e}"))?;
+    Ok(copy)
+}
+
+fn stem(name: &str) -> String {
+    let path = Path::new(name);
+    let mut stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model")
+        .to_string();
+    if stem.to_ascii_lowercase().ends_with(".gcode") {
+        stem.truncate(stem.len() - ".gcode".len());
+    }
+    let mut out = String::new();
+    for c in stem.chars() {
+        let c = if c.is_control()
+            || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        {
+            '_'
+        } else {
+            c
+        };
+        if out.len() + c.len_utf8() > 100 {
+            break;
+        }
+        out.push(c);
+    }
+    let out = out.trim().trim_start_matches('.').to_string();
+    if out.is_empty() {
+        "model".into()
+    } else {
+        out
+    }
+}
+
+/// Publish a finished file under a new top-level name. Never replaces a file.
+fn publish(
+    ctx: &ToolCtx<'_>,
+    config: &Path,
+    staged: &Path,
+    source: &str,
+    suffix: &str,
+    extension: &str,
+) -> Result<String, String> {
+    stopped(ctx)?;
+    let meta = fs::symlink_metadata(staged)
+        .map_err(|_| "The tool didn't write an output file. Nothing was saved.".to_string())?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("The tool wrote an invalid output file. Nothing was saved.".into());
+    }
+    let root = library(config);
+    if !check_root(&root)? {
+        return Err("The Print Lab models folder doesn't exist.".into());
+    }
+    let base = format!("{}-{suffix}", stem(source));
+    for n in 1..=10_000 {
+        let name = if n == 1 {
+            format!("{base}.{extension}")
+        } else {
+            format!("{base}-{n}.{extension}")
+        };
+        let dest = root.join(&name);
+        match fs::hard_link(staged, &dest) {
+            Ok(()) => return Ok(name),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // Filesystems without hard links, such as FAT.
+                let mut input = fs::File::open(staged).map_err(|e| e.to_string())?;
+                match OpenOptions::new().write(true).create_new(true).open(&dest) {
+                    Ok(mut output) => {
+                        if let Err(e) =
+                            std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all())
+                        {
+                            drop(output);
+                            let _ = fs::remove_file(&dest);
+                            return Err(format!("Couldn't save {name}: {e}"));
+                        }
+                        return Ok(name);
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("Couldn't save {name}: {e}")),
+                }
+            }
+        }
+    }
+    Err("Too many copies have that name. Rename some of them in Print Lab.".into())
+}
+
+fn models(config: &Path, args: &Value) -> Result<Value, String> {
+    let filter = text(args, "filter")?.unwrap_or("").to_lowercase();
+    let offset = usize::try_from(whole(args, "offset")?).unwrap_or(usize::MAX);
+    let all: Vec<Model> = list(config)?
+        .into_iter()
+        .filter(|m| filter.is_empty() || m.name.to_lowercase().contains(&filter))
+        .collect();
+    let mut page = Vec::new();
+    let mut chars = 0;
+    for model in all.iter().skip(offset).take(100) {
+        chars += model.name.len() + 100;
+        if chars > 14_000 && !page.is_empty() {
+            break;
+        }
+        page.push(model.clone());
+    }
+    let next = offset.saturating_add(page.len());
+    Ok(json!({
+        "total": all.len(),
+        "models": page,
+        "next_offset": (next < all.len()).then_some(next),
+    }))
+}
+
+fn inspect(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String> {
+    let (name, path) = resolve_model(config, required(args, "model")?)?;
+    let overhang = match args.get("overhang_deg") {
+        None | Some(Value::Null) => 45.0,
+        Some(v) => v
+            .as_f64()
+            .filter(|d| d.is_finite() && (0.0..=90.0).contains(d))
+            .ok_or("overhang_deg must be between 0 and 90.")?,
+    };
+    let build = if text(args, "machine")?.is_none() {
+        K2_PLUS_BUILD_MM
+    } else {
+        volume(&CrealityProfiles::bundled()?, args)?
+    };
+    let scratch = Scratch::new()?;
+    let input = snapshot(&path, &scratch.0, 0)?;
+    stopped(ctx)?;
+    let mut client = worker(ctx, config, false)?;
+    let result = (|| {
+        let metrics = client
+            .inspect(&input, build, overhang, TIMEOUT, ctx.stop)
+            .map_err(|e| e.to_string())?;
+        let check = client
+            .check(&input, build, overhang, TIMEOUT, ctx.stop)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "model": name,
+            "build_volume_mm": build,
+            "inspection": metrics,
+            "ok": check.ok,
+            "checks": check.checks,
+        }))
+    })();
+    client.shutdown();
+    result
+}
+
+fn repair(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String> {
+    let (name, path) = resolve_model(config, required(args, "model")?)?;
+    let format = text(args, "format")?.unwrap_or("stl");
+    if !matches!(format, "stl" | "3mf" | "obj") {
+        return Err("format must be stl, 3mf or obj.".into());
+    }
+    let build = if text(args, "machine")?.is_none() {
+        K2_PLUS_BUILD_MM
+    } else {
+        volume(&CrealityProfiles::bundled()?, args)?
+    };
+    let staging = Staging::new(config)?;
+    let input = snapshot(&path, &staging.0, 0)?;
+    let output = staging.0.join(format!("repaired.{format}"));
+    stopped(ctx)?;
+    let mut client = worker(ctx, config, true)?;
+    let result = (|| {
+        let before = client
+            .inspect(&input, build, 45.0, TIMEOUT, ctx.stop)
+            .map_err(|e| e.to_string())?;
+        let after = client
+            .repair_for_volume(&input, &output, build, TIMEOUT, ctx.stop)
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>((before, after))
+    })();
+    client.shutdown();
+    let (before, after) = result?;
+    if !after.repaired || !after.is_watertight {
+        return Err("The repaired mesh isn't watertight. Nothing was saved.".into());
+    }
+    let saved = publish(ctx, config, &output, &name, "repaired", format)?;
+    notify(&OutputWritten {
+        tool: REPAIR.into(),
+        source: name.clone(),
+        name: saved.clone(),
+        prediction_s: None,
+    });
+    let mut after = json!(after);
+    after["output_path"] = json!(library(config).join(&saved));
+    let mut out = json!({
+        "source": name,
+        "saved": saved,
+        "output_path": library(config).join(&saved),
+        "original_unchanged": true,
+        "build_volume_mm": build,
+        "before": before,
+        "after": after,
+    });
+    if format_of(&path) == Some("3mf") {
+        out["note"] = json!("Repair merges the mesh into one object and doesn't keep paint or separate parts. The original 3MF still has them.");
+    }
+    Ok(out)
+}
+
+fn profiles(config: &Path, args: &Value) -> Result<Value, String> {
+    let catalog = CrealityProfiles::bundled()?;
+    let filter = text(args, "filter")?.unwrap_or("").to_lowercase();
+    let matches = |s: &&str| filter.is_empty() || s.to_lowercase().contains(&filter);
+    if flag(args, "list_machines")?.unwrap_or(false) {
+        let machines: Vec<&str> = catalog.machines().filter(matches).collect();
+        return Ok(json!({ "machines": machines, "default_machine": DEFAULT_MACHINE }));
+    }
+    let machine = machine_name(&catalog, args)?;
+    let processes: Vec<&str> = catalog
+        .compatible_processes(&machine)
+        .filter(matches)
+        .collect();
+    let filaments: Vec<&str> = catalog
+        .compatible_filaments(&machine)
+        .filter(matches)
+        .collect();
+    let explicit = args.get("process").is_some_and(|v| !v.is_null())
+        || args.get("filaments").is_some_and(|v| !v.is_null());
+    let selected = match select(&catalog, args) {
+        Ok(s) => s.resolved.summary(),
+        Err(e) if explicit => return Err(e),
+        Err(e) => json!({ "unavailable": e }),
+    };
+    let model = catalog
+        .models()
+        .find(|m| catalog.machine_variants(m).any(|v| v == machine))
+        .unwrap_or_default();
+    let variants: Vec<&str> = catalog.machine_variants(model).collect();
+    Ok(json!({
+        "machine": machine,
+        "printer_model": model,
+        "nozzle_variants": variants,
+        "selected": selected,
+        "processes": processes,
+        "filaments": filaments,
+        "slicer": format!("OrcaSlicer {}", slicer::ORCA_VERSION),
+        "slicer_installed": slicer::installed(config),
+    }))
+}
+
+fn slicer_binary(ctx: &ToolCtx<'_>, config: &Path) -> Result<PathBuf, String> {
+    if slicer::installed(config) {
+        return Ok(slicer::cli_path(config));
+    }
+    let installer = INSTALLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or_else(|| {
+            "OrcaSlicer isn't installed. Install it from the plate tools in Print Lab, then slice again.".to_string()
+        })?;
+    installer(config, ctx.stop)?;
+    stopped(ctx)?;
+    if slicer::installed(config) {
+        Ok(slicer::cli_path(config))
+    } else {
+        Err("OrcaSlicer still isn't installed. Nothing was sliced.".into())
+    }
+}
+
+fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String> {
+    let mut sources = vec![resolve_model(config, required(args, "model")?)?];
+    for extra in string_list(args, "additional_models")? {
+        sources.push(resolve_model(config, extra)?);
+    }
+    for (name, path) in &sources {
+        if format_of(path) == Some("glb") {
+            return Err(format!(
+                "{name} is a GLB file, which OrcaSlicer doesn't slice here. Use {REPAIR} to save a copy as STL or 3MF first."
+            ));
+        }
+    }
+    let plate = u32::try_from(whole(args, "plate")?).map_err(|_| "plate is too large.")?;
+    let arrange = flag(args, "arrange")?;
+    let orient = flag(args, "orient")?;
+    let catalog = CrealityProfiles::bundled()?;
+    let selection = select(&catalog, args)?;
+    stopped(ctx)?;
+    let binary = slicer_binary(ctx, config)?;
+
+    // Profiles go to the temporary folder: OrcaSlicer separates profile paths
+    // with semicolons, which a library folder name could contain.
+    let scratch = Scratch::new()?;
+    let staging = Staging::new(config)?;
+    let mut inputs = Vec::new();
+    for (i, (_, path)) in sources.iter().enumerate() {
+        inputs.push(snapshot(path, &scratch.0, i)?);
+    }
+    // A single 3MF may already be arranged on the plate; keep that placement.
+    let default_arrange = !(sources.len() == 1 && format_of(&sources[0].1) == Some("3mf"));
+    // A bare file name is written inside output_dir.
+    let mut req = SliceRequest {
+        inputs,
+        output_3mf: PathBuf::from("sliced.gcode.3mf"),
+        output_dir: Some(staging.0.join("out")),
+        plate,
+        arrange: Some(arrange.unwrap_or(default_arrange)),
+        orient,
+        ..SliceRequest::default()
+    };
+    selection
+        .resolved
+        .prepare_slice(&mut req, &scratch.0.join("profiles"))?;
+    stopped(ctx)?;
+    let result = slicer::slice_headless(&binary, &req, ctx.stop).map_err(|e| e.to_string())?;
+    if let Some(code) = result
+        .result_json
+        .as_ref()
+        .and_then(|j| j.get("return_code"))
+        .and_then(Value::as_i64)
+    {
+        if code != 0 {
+            let detail = result
+                .result_json
+                .as_ref()
+                .and_then(|j| j.get("error_string"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(format!("OrcaSlicer failed: {detail}. Nothing was saved."));
+        }
+    }
+    if result.info.gcode_entries.is_empty() {
+        return Err("OrcaSlicer wrote a file without G-code. Nothing was saved.".into());
+    }
+    let estimates = slicer::read_estimates(&result.output_3mf)?;
+    let prediction: Option<f64> = if estimates.is_empty() {
+        None
+    } else {
+        estimates.iter().map(|p| p.prediction_s).sum()
+    };
+    let mut filaments: std::collections::BTreeMap<u8, nyx_core::creality::ToolNeed> =
+        std::collections::BTreeMap::new();
+    for filament in estimates.iter().flat_map(|p| p.filaments.iter()) {
+        filaments
+            .entry(filament.tool)
+            .and_modify(|sum| {
+                sum.grams = match (sum.grams, filament.grams) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    _ => None,
+                };
+            })
+            .or_insert_with(|| filament.clone());
+    }
+    let filaments: Vec<_> = filaments.into_values().collect();
+    let total_grams: Option<f32> = if filaments.is_empty() {
+        None
+    } else {
+        filaments.iter().map(|f| f.grams).sum()
+    };
+    let source = &sources[0].0;
+    let saved = publish(
+        ctx,
+        config,
+        &result.output_3mf,
+        source,
+        "sliced",
+        "gcode.3mf",
+    )?;
+    notify(&OutputWritten {
+        tool: SLICE.into(),
+        source: source.clone(),
+        name: saved.clone(),
+        prediction_s: prediction.map(|s| s.round() as u64),
+    });
+    Ok(json!({
+        "sources": sources.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+        "saved": saved,
+        "output_path": library(config).join(&saved),
+        "original_unchanged": true,
+        "machine": selection.machine,
+        "profiles": selection.resolved.summary(),
+        "prediction_s": prediction,
+        "total_grams": total_grams,
+        "filaments": filaments,
+        "plates": estimates,
+        "printing_started": false,
+    }))
+}
+
+pub fn run(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput {
+    let done = (|| {
+        validate(name, args)?;
+        stopped(ctx)?;
+        match tier(name) {
+            Some(0) => {}
+            Some(1) => {
+                if ctx
+                    .session
+                    .is_some_and(crate::tools::registry::session_is_readonly)
+                {
+                    return Err(crate::gate::readonly_refusal(name));
+                }
+            }
+            _ => return Err(format!("unknown preparation tool `{name}`")),
+        }
+        let config = crate::perm::app_config_dir();
+        let value = match name {
+            MODELS => models(&config, args),
+            INSPECT => inspect(ctx, &config, args),
+            REPAIR => repair(ctx, &config, args),
+            PROFILES => profiles(&config, args),
+            SLICE => slice(ctx, &config, args),
+            other => Err(format!("unknown preparation tool `{other}`")),
+        }?;
+        let body = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+        let body = format!("Tier {}: {body}", tier(name).unwrap_or(0));
+        // File names and slicer messages come from files the person imported.
+        Ok(if name == PROFILES {
+            body
+        } else {
+            crate::tools::fence::fence_workspace(&body)
+        })
+    })();
+    match done {
+        Ok(text) => ToolOutput::ok(text),
+        Err(why) => ToolOutput::err(why),
+    }
+}
+
+fn model_arg() -> Value {
+    json!({"type": "string", "description": "A model name from print_lab_models, such as part.stl or splits/part/part_1.stl."})
+}
+
+fn machine_arg() -> Value {
+    json!({"type": "string", "description": "Creality printer and nozzle preset from print3d_profiles. Default: Creality K2 Plus 0.4 nozzle."})
+}
+
+fn filaments_arg() -> Value {
+    json!({"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "Compatible filament preset names, in filament order."})
+}
+
+pub fn models_schema() -> Value {
+    schema(
+        MODELS,
+        "Tier 0, read-only. List the models in Print Lab, including split parts under splits/.",
+        json!({
+            "filter": {"type": "string", "description": "Only names containing this text."},
+            "offset": {"type": "integer", "minimum": 0, "description": "Skip this many models; use next_offset from the previous page."}
+        }),
+        &[],
+    )
+}
+
+pub fn inspect_schema() -> Value {
+    schema(
+        INSPECT,
+        "Tier 0, read-only. Inspect a Print Lab model and check that it is watertight, fits the build volume (350 x 350 x 350 mm for K2 Plus) and whether it needs supports.",
+        json!({
+            "model": model_arg(),
+            "machine": machine_arg(),
+            "overhang_deg": {"type": "number", "minimum": 0, "maximum": 90, "description": "Overhang threshold in degrees. Default 45."}
+        }),
+        &["model"],
+    )
+}
+
+pub fn repair_schema() -> Value {
+    schema(
+        REPAIR,
+        "Tier 1. Repair a Print Lab model and save the result as a new copy in Print Lab. The original stays unchanged. Print Lab shows the new copy.",
+        json!({
+            "model": model_arg(),
+            "machine": machine_arg(),
+            "format": {"type": "string", "enum": ["stl", "3mf", "obj"], "description": "Format of the repaired copy. Default stl."}
+        }),
+        &["model"],
+    )
+}
+
+pub fn profiles_schema() -> Value {
+    schema(
+        PROFILES,
+        "Tier 0, read-only. List compatible bundled Creality printer, nozzle, process and filament presets, and check a selection.",
+        json!({
+            "machine": machine_arg(),
+            "process": {"type": "string", "description": "A process preset to check."},
+            "filaments": filaments_arg(),
+            "filter": {"type": "string", "description": "Only presets containing this text, such as PLA or PETG."},
+            "list_machines": {"type": "boolean", "description": "List all available printer and nozzle presets."}
+        }),
+        &[],
+    )
+}
+
+pub fn slice_schema() -> Value {
+    schema(
+        SLICE,
+        "Tier 1. Slice Print Lab models with OrcaSlicer into a new .gcode.3mf copy. Returns estimated time, filament grams per tool and the saved path. The original stays unchanged. This never uploads, starts or changes a print.",
+        json!({
+            "model": model_arg(),
+            "additional_models": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "More Print Lab models to slice on the same plate."},
+            "machine": machine_arg(),
+            "process": {"type": "string", "description": "Compatible process preset. K2 Plus 0.4 mm default: 0.20mm Standard."},
+            "filaments": filaments_arg(),
+            "plate": {"type": "integer", "minimum": 0, "description": "0 slices all plates (default); 1 or more slices one plate."},
+            "arrange": {"type": "boolean", "description": "Arrange models on the bed. Default: keep the placement of a single 3MF, arrange other files."},
+            "orient": {"type": "boolean", "description": "Automatically orient the models before slicing."}
+        }),
+        &["model"],
+    )
+}
+
+#[cfg(test)]
+#[path = "print3d_prepare_tests.rs"]
+mod tests;
