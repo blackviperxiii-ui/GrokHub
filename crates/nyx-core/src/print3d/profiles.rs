@@ -14,7 +14,7 @@ use super::slicer::{SliceRequest, ORCA_VERSION};
 use crate::creality::SelfTest;
 
 mod tuning;
-pub use tuning::{brim_by_default, FilamentChoice, Purpose, Tuning};
+pub use tuning::{brim_by_default, FilamentChoice, Purpose, Tuning, WasteReduction};
 
 /// The printer Print Lab starts with.
 pub const DEFAULT_MACHINE: &str = "Creality K2 Plus 0.4 nozzle";

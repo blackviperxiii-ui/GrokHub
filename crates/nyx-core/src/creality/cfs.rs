@@ -48,6 +48,29 @@ impl fmt::Display for SlotRef {
     }
 }
 
+impl SlotRef {
+    /// Human-readable CFS slot label, e.g. `box 1 slot 0` -> `"A1"`, `slot 3` -> `"A4"`.
+    pub fn label(self) -> String {
+        let slot_num = self.slot_id.saturating_add(1);
+        if (1..=26).contains(&self.box_id) && self.slot_id >= 0 {
+            let letter = char::from(b'A' + (self.box_id - 1) as u8);
+            format!("{letter}{slot_num}")
+        } else {
+            format!("B{}S{slot_num}", self.box_id)
+        }
+    }
+
+    /// Creality wire slot code, e.g. `box 1 slot 0` -> `"T1A"`, `slot 3` -> `"T1D"`.
+    pub fn t_code(self) -> String {
+        if self.box_id >= 0 && (0..=25).contains(&self.slot_id) {
+            let letter = char::from(b'A' + self.slot_id as u8);
+            format!("T{}{letter}", self.box_id)
+        } else {
+            format!("T{}S{}", self.box_id, self.slot_id.saturating_add(1))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Slot {
     pub at: SlotRef,
