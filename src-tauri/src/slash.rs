@@ -33,7 +33,7 @@ pub struct ShellCmd {
     pub run_on_pick: bool,
     /// Only the window on this computer can run it.
     pub desktop_only: bool,
-    /// Only Code tab sessions can see and run this command.
+    /// Only project chats can see and run this command.
     pub code_only: bool,
 }
 
@@ -1208,10 +1208,10 @@ mod tests {
             }))
         );
         assert_eq!(
-            parse("/qa-walkthrough check the Code tab", false),
+            parse("/qa-walkthrough check project chat", false),
             Ok(Action::Op(Op::SkillBundle {
                 slug: "qa-walkthrough".into(),
-                args: "check the Code tab".into(),
+                args: "check project chat".into(),
             }))
         );
         assert_eq!(

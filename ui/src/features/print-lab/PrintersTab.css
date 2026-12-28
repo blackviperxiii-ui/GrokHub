@@ -53,6 +53,39 @@
   gap: 8px;
 }
 
+/* Status, controls, camera and CFS sit side by side and wrap as the card
+ * narrows. Each row stretches to fill, so no row ends in a gap. */
+.print-lab-printer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.print-lab-printer > * {
+  box-sizing: border-box;
+  flex: 1 1 min(100%, 320px);
+  min-width: 0;
+}
+
+.print-lab-printer > .print-lab-printer-cfs {
+  flex: 2 1 min(100%, 600px);
+}
+
+/* The row's gap spaces the panels, so their tops line up. */
+.print-lab-printer > :not(:empty),
+.print-lab-printer > * > :first-child {
+  margin-block-start: 0;
+}
+
+.print-lab-printer > :not(:empty) {
+  margin-block-end: 0;
+}
+
+.print-lab-printer > :empty {
+  display: none;
+}
+
 .print-lab-card-head {
   display: flex;
   align-items: center;

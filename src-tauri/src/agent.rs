@@ -73,7 +73,7 @@ pub fn system_prompt_for(
     chips: bool,
 ) -> String {
     let volatile = volatile_tail(&nyx_agent::perm::config_dir(), conversation_id);
-    // A Code tab session (its push guard is on) codes with dedicated engineering rules
+    // A project chat (its push guard is on) codes with dedicated engineering rules
     // and bundled skills always loaded, without chat personality or no-code/diff bans.
     // Normal Chat sessions are isolated from repo/coding rules, workspace paths,
     // `AGENTS.md`/`CLAUDE.md`, and repo facts.
@@ -330,7 +330,7 @@ pub enum UiEvent {
     /// A background helper finished and this idle chat is starting a turn
     /// to read the notice. The page marks the chat running before the reply.
     Awake,
-    /// Code tab local-only preflight confirm when a heavy skill would run on a weak local model.
+    /// Project chat local-only preflight confirm when a heavy skill would run on a weak local model.
     HeavySkillConfirm {
         id: String,
         skill: String,
@@ -692,7 +692,7 @@ pub struct Route {
     pub voice_session: Option<nyx_agent::voice_session::VoiceConfig>,
     /// Settings → Behavior → Suggestions: follow-ups after each reply.
     pub suggestions: bool,
-    /// A session the Code tab's agent window started: it plans first and
+    /// A session a project chat started: it plans first and
     /// hands its tasks to helpers.
     pub lead: bool,
 }
@@ -1595,11 +1595,11 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             };
         // The chips block stays in the rules on btw turns too, so the cached
         // prompt doesn't change with the mode; a btw reply's chips are dropped.
-        // Code tab sessions never ask for reply chips (and strip any that leak).
+        // Project chats never ask for reply chips (and strip any that leak).
         let chips_on = !code_session
             && crate::chips::trailer_on(&config_dir, route.suggestions, nyx_core::now_ms());
         // The agent steps the voice per turn by this chat's id once it is registered.
-        // Code tab sessions stay personality-free.
+        // Project chats stay personality-free.
         if !code_session {
             if let Some(voice) = route.voice_session {
                 nyx_agent::voice_session::register(&conversation_id, voice);
@@ -4764,7 +4764,7 @@ mod tests {
         assert!(user.contains(&resumed.prompt), "{user}");
     }
 
-    /// Code tab Resume: the prompt comes from the session's plan, which the
+    /// Project chat Resume: the prompt comes from the session's plan, which the
     /// model wrote, so its `@` references stay text too.
     #[test]
     fn a_code_tab_resume_prompt_reads_no_reference() {
@@ -4798,7 +4798,7 @@ mod tests {
         assert_eq!(
             prompt,
             format!(
-                "Continue this Code tab session where it left off.\nGoal: Tidy the repo\n\
+                "Continue this project chat where it left off.\nGoal: Tidy the repo\n\
                  Next: Read @file:{} and @file:mine.txt first",
                 outside.display()
             )
@@ -4959,7 +4959,7 @@ mod tests {
         );
     }
 
-    /// The same for the Code tab's Resume, whose prompt the session's plan
+    /// The same for project chat's Resume, whose prompt the session's plan
     /// gives.
     #[test]
     fn a_code_tab_resume_prompt_sent_again_reads_no_reference() {
@@ -4992,7 +4992,7 @@ mod tests {
         assert_eq!(
             prompt,
             format!(
-                "Continue this Code tab session where it left off.\nGoal: Tidy the repo\n\
+                "Continue this project chat where it left off.\nGoal: Tidy the repo\n\
                  Next: Read @file:{} and @file:mine.txt first",
                 outside.display()
             )

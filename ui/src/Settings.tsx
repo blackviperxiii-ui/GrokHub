@@ -574,8 +574,8 @@ export function Settings({
           </button>
         ))}
       </nav>
-      <div className="settings-body" data-single={singleSection ? "true" : undefined}>
-        <div className="settings-pane" ref={pane}>
+      <div className="settings-body" data-single={singleSection ? "true" : undefined} ref={pane}>
+        <div className="settings-pane">
           <header className="settings-head">
             <h1>{SECTION_LABELS[section]}</h1>
           </header>
@@ -906,25 +906,35 @@ function RemoteSettings({
           <span className="settings-title">Settings</span>
         </header>
       )}
-      <div className="settings-pane">
-        <div className="settings">
-          <p className="note">{REMOTE_NOTE}</p>
-          <dl>
-            <dt>xAI API key</dt>
-            <dd>{settings.hasApiKey ? "Saved on your computer." : "Not set yet."}</dd>
-            <dt>Grok sign-in</dt>
-            <dd>{settings.signedIn ? "Signed in on your computer." : "Not signed in."}</dd>
-            <dt>Version</dt>
-            <dd>{settings.version}</dd>
-          </dl>
-          <h2>{SECTION_LABELS.defaults}</h2>
-          <Defaults settings={settings} readOnly />
-          <h2>{SECTION_LABELS.behavior}</h2>
-          <Behavior tray readOnly />
-          <h2>{SECTION_LABELS.privacy}</h2>
-          <Privacy readOnly />
-          <h2>{SECTION_LABELS.background}</h2>
-          <Background />
+      <div className="settings-body" data-single="true">
+        <div className="settings-pane">
+          <div className="settings">
+            <p className="note">{REMOTE_NOTE}</p>
+            <dl>
+              <dt>xAI API key</dt>
+              <dd>{settings.hasApiKey ? "Saved on your computer." : "Not set yet."}</dd>
+              <dt>Grok sign-in</dt>
+              <dd>{settings.signedIn ? "Signed in on your computer." : "Not signed in."}</dd>
+              <dt>Version</dt>
+              <dd>{settings.version}</dd>
+            </dl>
+            <section className="settings-group" aria-label={SECTION_LABELS.defaults}>
+              <h2>{SECTION_LABELS.defaults}</h2>
+              <Defaults settings={settings} readOnly />
+            </section>
+            <section className="settings-group" aria-label={SECTION_LABELS.behavior}>
+              <h2>{SECTION_LABELS.behavior}</h2>
+              <Behavior tray readOnly />
+            </section>
+            <section className="settings-group" aria-label={SECTION_LABELS.privacy}>
+              <h2>{SECTION_LABELS.privacy}</h2>
+              <Privacy readOnly />
+            </section>
+            <section className="settings-group" aria-label={SECTION_LABELS.background}>
+              <h2>{SECTION_LABELS.background}</h2>
+              <Background />
+            </section>
+          </div>
         </div>
       </div>
     </PageShell>

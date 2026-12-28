@@ -29,7 +29,6 @@
 - Two budgets, one beside the other: the throttle budgets act starts (heartbeat_may), the card budget budgets what those acts may put up. tick_proactive calls `heartbeat_may(Anticipate)` only when a card may go up (candidates or a quiet-hours queue, and room left), so idle ticks spend nothing; it looks at most every PROACTIVE_EVERY_MS (15 min). In quiet hours it only queues; while busy it does nothing. `HeartbeatPace` defaults are unchanged.
 - "Unsure" is MindCheck history (an ask-first window or `p_mind` at or over 0.2) on `proactive:<topic>`; no history is an "I can …" card, never an action. Not this writes a deny span to `spans/proactive.jsonl`, so the topic asks first once its 7-day mute ends.
 - Pace spans go to `{config_dir}/spans/heartbeat.jsonl` (session HEARTBEAT_TRACE, origin proactive, path `heartbeat`): decision `allow` or `hold` and a reason tag, never content. A repeated hold is traced once.
-- Throttle state is in memory: a relaunch starts a fresh budget. An act with no outcome after `ENGAGE_WINDOW_MS` counts as empty.
-- Halt drops an ideas or review reply still in flight; the HTTP call itself finishes in its thread.
+- Throttle state is in memory: a relaunch starts a fresh budget. An act with no outcome after `ENGAGE_WINDOW_MS` counts as empty. Halt drops an ideas or review reply still in flight; the HTTP call itself finishes in its thread.
 ## See also
 - app-module, app-config, [harness](harness.md), [nyx-core](nyx-core.md), [self-improve](self-improve.md) (systems briefing / Start my day Digest)

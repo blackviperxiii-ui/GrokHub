@@ -527,7 +527,7 @@ fn regression_code_tab_with_warm_runtime_keeps_warm_local_coding_first() {
     let d = live::decide(&dir, &call, NOW);
     assert!(
         local::is_local(&d.route.model),
-        "Code tab should still take warm local, got {} rules={:?}",
+        "project chat should still take warm local, got {} rules={:?}",
         d.route.model,
         d.route.rule_ids
     );

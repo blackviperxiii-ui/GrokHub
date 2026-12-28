@@ -44,7 +44,7 @@ const MARKS_KEPT: usize = 256;
 static MARKS_LOCK: Mutex<()> = Mutex::new(());
 
 /// Which words of one message of a chat the person typed, for a message
-/// some of which they didn't type (a Workboard card's message, a Code tab
+/// some of which they didn't type (a Workboard card's message, a project chat
 /// Resume, a message after a Focus help line or a Pulse card's report, a
 /// fix button's prompt sent from the box). It holds no words: the
 /// message's hash and size ([`as_sent`]) and where the typed words sit in

@@ -58,7 +58,7 @@ impl RefLatch {
     }
 }
 
-// When set (Code tab local-only), only `use_case = coding` models may run
+// When set (project chat local-only), only `use_case = coding` models may run
 // or stand in — never Hermes / general chat. Thread-local so concurrent
 // requests and governor background ticks never cross-contaminate.
 thread_local! {
@@ -125,7 +125,7 @@ impl Drop for HeavyNoDowngradeGuard {
     }
 }
 
-/// Pin or clear the Code-tab coding-only latch for this thread.
+/// Pin or clear the project-chat coding-only latch for this thread.
 pub fn set_coding_only(on: bool) {
     latch_set(&CODING_ONLY, on);
 }

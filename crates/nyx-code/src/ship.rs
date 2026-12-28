@@ -1,4 +1,4 @@
-//! Code tab slice 5a: push the current branch and open a PR into the auto
+//! Push the current branch and open a PR into the auto
 //! base, behind a guard. Nothing asks: the rails decide, and a push or PR
 //! they let through runs on the click.
 //!
@@ -446,7 +446,7 @@ pub fn pr_view_args(branch: &str) -> Vec<String> {
     .collect()
 }
 
-/// The command as the Code tab shows it and the activity log keeps it.
+/// The command as project chat shows it and the activity log keeps it.
 pub fn shown(program: &str, args: &[String]) -> String {
     std::iter::once(program.to_string())
         .chain(args.iter().cloned())
@@ -557,7 +557,7 @@ pub fn default_branch(dir: &Path) -> Option<String> {
 }
 
 /// True when the repo has a pre-push hook that git would run. The app's own
-/// push runs no hooks, so the Code tab can say this one is passed over.
+/// push runs no hooks, so project chat can say this one is passed over.
 fn has_pre_push_hook(dir: &Path) -> bool {
     // Not `git_cmd::git()`: that points the hooks folder at the null device,
     // and this asks where the repo's own hooks folder is. Nothing is run.
@@ -722,7 +722,7 @@ fn save_made(config_dir: &Path, store: &MadeStore) -> Result<(), String> {
     Ok(())
 }
 
-/// This branch was made by the Code tab in this repo. A branch made by hand never counts.
+/// This branch was made by project chat in this repo. A branch made by hand never counts.
 pub fn app_made(config_dir: &Path, key: &str, branch: &str) -> bool {
     load_made(config_dir)
         .entries
@@ -734,7 +734,7 @@ fn key_of(dir: &Path) -> String {
     repo_key(dir, crate::repo::origin_url(dir).as_deref())
 }
 
-// ---- what the Code tab calls ----
+// ---- what a project chat calls ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -743,7 +743,7 @@ pub enum Action {
     Pr,
 }
 
-/// What the Code tab shows before a push or PR.
+/// What project chat shows before a push or PR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {

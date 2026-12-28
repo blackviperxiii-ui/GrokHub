@@ -100,7 +100,7 @@ pub struct RouteCall<'a> {
     pub providers: bool,
     /// The episode just re-planned: one model and one rung up for this call only.
     pub step_up: bool,
-    /// Code tab "Local models only and nonstop coding" is enabled for this project.
+    /// Project chat "Local models only and nonstop coding" is enabled for this project.
     pub code_local_only: bool,
 }
 
@@ -1088,7 +1088,7 @@ fn decide_inspect_inner(
         base_row.map(|r| r.class).unwrap_or(call.class)
     );
     let voice_reply = super::voice_route::active_reply_pref(config_dir);
-    // Code-tab local-only follows the conversation being answered. A Code
+    // Project-chat local-only follows the conversation being answered. A Code
     // chat in `session` does not force a different episode (Chat, Pulse).
     let code_local_only = crate::code_panel::call_code_local_only(call.session, call.episode);
     let override_key = if call.episode.is_empty() {
