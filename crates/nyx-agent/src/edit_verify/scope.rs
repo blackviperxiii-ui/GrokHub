@@ -165,10 +165,31 @@ pub(crate) fn chose_nothing(cmd: &VerifyCommand, output: &str) -> bool {
                     .any(|l| l.starts_with("ok") || l.contains("FAIL"))
         }
         "cargo" | "cargo-crate" => {
-            output.contains("unexpected argument '--no-tests") || output.contains("no such command")
+            output.contains("unexpected argument '--no-tests")
+                || output.contains("no such command")
+                || ran_no_rust_test(output)
         }
         _ => false,
     }
+}
+
+/// True when every test count in the output is zero, from the test harness
+/// (`running 0 tests`) or nextest (`0 tests run`).
+fn ran_no_rust_test(output: &str) -> bool {
+    let counts: Vec<&str> = output
+        .lines()
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words[..] {
+                ["running", n, "test" | "tests"] => Some(n),
+                _ => words
+                    .windows(3)
+                    .find(|w| matches!(w[1], "test" | "tests") && w[2].starts_with("run:"))
+                    .map(|w| w[0]),
+            }
+        })
+        .collect();
+    !counts.is_empty() && counts.iter().all(|n| *n == "0")
 }
 
 // ── Rust ────────────────────────────────────────────────────────────────
@@ -420,7 +441,12 @@ fn runner_options(words: &[&str], drop: &[&str], takes_value: &[&str]) -> Option
 
 fn node(workspace: &Path, changed: &[String]) -> Option<String> {
     let pkg = package_json(workspace)?;
-    let script = pkg.get("scripts")?.get("test")?.as_str()?;
+    let scripts = pkg.get("scripts")?;
+    // Only the package manager runs what comes before and after the tests.
+    if scripts.get("pretest").is_some() || scripts.get("posttest").is_some() {
+        return None;
+    }
+    let script = scripts.get("test")?.as_str()?;
     if script.contains(['&', '|', ';', '$', '<', '>', '(', '"', '\'', '`', '%']) {
         return None;
     }
@@ -541,14 +567,13 @@ fn is_py_test(path: &str) -> bool {
 
 fn python(workspace: &Path, changed: &[String]) -> Option<String> {
     let mut picked: BTreeSet<String> = BTreeSet::new();
-    let mut tests: Option<Vec<(String, String)>> = None;
+    let mut modules: Vec<&String> = Vec::new();
     for path in changed {
         let kind = ext(path);
         if DOCS.contains(&kind.as_str()) || (kind != "py" && OTHER_CODE.contains(&kind.as_str())) {
             continue;
         }
-        let name = file_name(path);
-        if kind != "py" || matches!(name, "conftest.py" | "__init__.py" | "setup.py") {
+        if kind != "py" || matches!(file_name(path), "conftest.py" | "__init__.py" | "setup.py") {
             return None;
         }
         if !workspace.join(path).is_file() {
@@ -556,53 +581,88 @@ fn python(workspace: &Path, changed: &[String]) -> Option<String> {
         }
         if is_py_test(path) {
             picked.insert(path.clone());
-            continue;
+        } else {
+            modules.push(path);
         }
-        if tests.is_none() {
-            let read = |p: String| {
-                let text = std::fs::read_to_string(workspace.join(&p)).ok()?;
-                Some((p, text))
-            };
-            tests = Some(
-                files(workspace)?
-                    .into_iter()
-                    .filter(|p| is_py_test(p))
-                    .filter_map(read)
-                    .collect(),
-            );
+    }
+    if !modules.is_empty() {
+        let mut sources: Vec<String> = files(workspace)?;
+        sources.retain(|p| ext(p) == "py");
+        let mut users: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        for file in &sources {
+            let text = std::fs::read_to_string(workspace.join(file)).ok()?;
+            for word in imported_words(&text) {
+                users.entry(word).or_default().insert(file);
+            }
+            if is_py_test(file) {
+                let name = file_name(file).trim_end_matches(".py");
+                let subject = name
+                    .strip_prefix("test_")
+                    .or(name.strip_suffix("_test"))
+                    .unwrap_or(name);
+                users.entry(subject.to_string()).or_default().insert(file);
+            }
         }
-        let module = name.strip_suffix(".py")?;
-        let covers = |(test, text): &&(String, String)| {
-            let test = file_name(test);
-            test == format!("test_{module}.py")
-                || test == format!("{module}_test.py")
-                || imports(text, module)
-        };
-        let before = picked.len();
-        let found: Vec<String> = tests
-            .iter()
-            .flatten()
-            .filter(covers)
-            .map(|(p, _)| p.clone())
-            .collect();
-        picked.extend(found.iter().cloned());
-        if found.is_empty() && picked.len() == before {
+        for path in modules {
+            let found = tests_reaching(path, &users)?;
+            if found.is_empty() {
+                return None;
+            }
+            picked.extend(found);
+        }
+        if sources.iter().filter(|p| is_py_test(p)).count() == picked.len() {
             return None;
         }
     }
-    let all = tests.is_some_and(|t| t.len() == picked.len());
-    (!picked.is_empty() && picked.len() <= NAMED_MAX && !all)
-        .then(|| format!("pytest -q{}", args(&picked)))
+    (!picked.is_empty() && picked.len() <= NAMED_MAX).then(|| format!("pytest -q{}", args(&picked)))
 }
 
-fn imports(text: &str, module: &str) -> bool {
-    text.lines()
-        .map(str::trim_start)
-        .filter(|l| l.starts_with("import ") || l.starts_with("from "))
-        .any(|l| {
-            l.split(|c: char| !c.is_alphanumeric() && c != '_')
-                .any(|word| word == module)
-        })
+/// The tests that import `path`, directly or through other modules, or `None`
+/// when it reaches a `conftest.py`, which every test loads.
+fn tests_reaching(path: &str, users: &BTreeMap<String, BTreeSet<&str>>) -> Option<Vec<String>> {
+    let mut seen: BTreeSet<&str> = BTreeSet::from([path]);
+    let mut next = vec![path];
+    let mut tests = Vec::new();
+    while let Some(file) = next.pop() {
+        if file_name(file) == "conftest.py" {
+            return None;
+        }
+        if is_py_test(file) {
+            tests.push(file.to_string());
+        }
+        // A package is imported by its folder's name.
+        let module = match file_name(file) {
+            "__init__.py" => file_name(dir_of(file)),
+            name => name.trim_end_matches(".py"),
+        };
+        for user in users.get(module).into_iter().flatten() {
+            if seen.insert(user) {
+                next.push(user);
+            }
+        }
+    }
+    Some(tests)
+}
+
+/// Every name in a file's import statements, including those that go on over
+/// several lines in brackets.
+fn imported_words(text: &str) -> BTreeSet<String> {
+    let mut words = BTreeSet::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let starts = line.starts_with("import ") || line.starts_with("from ");
+        if !starts && !inside {
+            continue;
+        }
+        words.extend(
+            line.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|w| !w.is_empty())
+                .map(str::to_string),
+        );
+        inside = !line.contains(')') && (inside || line.contains('(')) || line.ends_with('\\');
+    }
+    words
 }
 
 // ── Go ──────────────────────────────────────────────────────────────────
@@ -826,6 +886,12 @@ mod tests {
             script(test);
             assert_eq!(plan(dir, &["src/app.ts"]), ["npm test"], "{test}");
         }
+        // npm runs these around the tests, a runner started alone doesn't.
+        for hook in ["pretest", "posttest"] {
+            let pkg = serde_json::json!({"scripts": {"test": "vitest run", hook: "node gen.js"}});
+            std::fs::write(dir.join("package.json"), pkg.to_string()).unwrap();
+            assert_eq!(plan(dir, &["src/app.ts"]), ["npm test"], "{hook}");
+        }
     }
 
     #[test]
@@ -852,6 +918,38 @@ mod tests {
         for path in ["app/lonely.py", "tests/conftest.py", "app/gone.py"] {
             assert_eq!(plan(dir, &["app/cart.py", path]), ["pytest -q"], "{path}");
         }
+    }
+
+    #[test]
+    fn pytest_follows_imports_through_other_modules() {
+        let dir = project(&[
+            ("pyproject.toml", ""),
+            ("app/__init__.py", ""),
+            ("app/tax.py", ""),
+            ("app/cart.py", "from .tax import (\n    rate,\n)\n"),
+            (
+                "app/shop.py",
+                "from . import (\n    cart,  # the basket\n)\n",
+            ),
+            ("app/log.py", ""),
+            ("app/env.py", ""),
+            ("tests/test_tax.py", "from app.tax import rate\n"),
+            ("tests/test_checkout.py", "from app.shop import pay\n"),
+            ("tests/test_log.py", ""),
+            ("tests/test_env.py", ""),
+            ("tests/conftest.py", "from app import env\n"),
+        ]);
+        let dir = dir.path();
+        assert_eq!(
+            plan(dir, &["app/tax.py"]),
+            ["pytest -q tests/test_checkout.py tests/test_tax.py"]
+        );
+        assert_eq!(plan(dir, &["app/log.py"]), ["pytest -q tests/test_log.py"]);
+        // Every test loads conftest.py, and so what it imports.
+        assert_eq!(plan(dir, &["app/env.py"]), ["pytest -q"]);
+        // A package that passes the module on is imported by its own name.
+        std::fs::write(dir.join("app/__init__.py"), "from .log import say\n").unwrap();
+        assert_eq!(plan(dir, &["app/log.py"]), ["pytest -q"]);
     }
 
     #[test]
@@ -899,6 +997,24 @@ mod tests {
         assert!(!chose_nothing(
             &of("go-test"),
             "ok  \texample.com/m\t0.1s\n?   \texample.com/m/api\t[no test files]"
+        ));
+        let empty = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed";
+        assert!(chose_nothing(&of("cargo-crate"), empty));
+        assert!(!chose_nothing(
+            &of("cargo-crate"),
+            &format!("{empty}\n\nrunning 1 test\ntest works ... ok\n\n{empty}")
+        ));
+        assert!(chose_nothing(
+            &of("cargo-crate"),
+            "     Summary [   0.000s] 0 tests run: 0 passed, 0 skipped"
+        ));
+        assert!(!chose_nothing(
+            &of("cargo-crate"),
+            "     Summary [   0.010s] 10 tests run: 10 passed, 0 skipped"
+        ));
+        assert!(!chose_nothing(
+            &of("cargo-crate"),
+            "error[E0308]: mismatched"
         ));
         assert!(!chose_nothing(
             &of("npm-test"),

@@ -18,6 +18,13 @@ describe("outputSegments", () => {
     ["    store_test.go:19: got 1", ["store_test.go:19", "store_test.go", 19]],
     ["error in C:\\my-app\\src\\main.rs:2:1", ["C:\\my-app\\src\\main.rs:2:1", "C:\\my-app\\src\\main.rs", 2, 1]],
     ["app/(shop)/[id]/page.tsx:6", ["app/(shop)/[id]/page.tsx:6", "app/(shop)/[id]/page.tsx", 6]],
+    [" --> src/my app.rs:12:5", ["src/my app.rs:12:5", "src/my app.rs", 12, 5]],
+    ["src/my app.ts(3,14): error TS2322: no", ["src/my app.ts(3,14)", "src/my app.ts", 3, 14]],
+    ["C:\\my project\\src\\app.ts:12:5", ["C:\\my project\\src\\app.ts:12:5", "C:\\my project\\src\\app.ts", 12, 5]],
+    ["    at load (/home/user/my app/a.js:4:9)", ["/home/user/my app/a.js:4:9", "/home/user/my app/a.js", 4, 9]],
+    [" ❯ Module.total src/cart.ts:5:9", ["src/cart.ts:5:9", "src/cart.ts", 5, 9]],
+    ["thread 'main' panicked at src/main.rs:2:5:", ["src/main.rs:2:5", "src/main.rs", 2, 5]],
+    ["src/café.ts:3", ["src/café.ts:3", "src/café.ts", 3]],
   ])("finds the place in %s", (line, expected) => {
     expect(places(line)).toEqual([expected]);
   });
@@ -32,6 +39,9 @@ describe("outputSegments", () => {
     "src/app.ts",
     "src/app.ts:0",
     "src/app.ts:12…",
+    "src/my app.ts:12:5",
+    "src/my great app.ts:12:5",
+    "error in C:\\my project\\src\\app.ts:12:5",
     `${"x".repeat(1000)} src/app.ts:12`,
   ])("leaves %s as text", (line) => {
     expect(outputSegments(line)).toEqual([{ text: line }]);
@@ -43,7 +53,7 @@ describe("outputSegments", () => {
   });
 
   it("keeps every character of the output, and links at most 200 places", () => {
-    const output = Array.from({ length: 300 }, (_, n) => `x src/a.ts:${n + 1}:2 y`).join("\r\n");
+    const output = Array.from({ length: 300 }, (_, n) => `at src/a.ts:${n + 1}:2 y`).join("\r\n");
     const segments = outputSegments(output);
     expect(segments.map((s) => s.text).join("")).toBe(output);
     expect(segments.filter((s) => s.place)).toHaveLength(200);
