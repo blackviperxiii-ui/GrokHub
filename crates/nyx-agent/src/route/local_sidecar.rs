@@ -14,10 +14,16 @@ use std::time::{Duration, Instant};
 
 pub(crate) use rand_token::random_token;
 
-#[path = "local_sidecar_pin.rs"]
-mod pin;
+#[path = "local_engine_lock.rs"]
+mod engine_lock;
+pub use engine_lock::{
+    begin_engine_install, engine_installing, engine_waiters, wait_for_engine_ready,
+    EngineInstallGuard, ENGINE_INSTALL_WAIT,
+};
 #[path = "local_sidecar_gpu.rs"]
 mod gpu;
+#[path = "local_sidecar_pin.rs"]
+mod pin;
 pub use gpu::{clear as clear_gpu_notice, notice as gpu_notice, GpuNotice};
 #[path = "local_sidecar_safety.rs"]
 pub(crate) mod safety;
@@ -26,6 +32,7 @@ pub use pin::{pin_state, restore_quarantined, FileTrouble, PinState, Restored};
 use super::local_autoconfig::{self as autoconfig, LaunchArgs, Retry};
 use super::local_gov;
 use super::local_health as health;
+use super::local_preset::EmbedSlot;
 use super::local_swap::Plan;
 use nyx_core::local_draft as ld;
 use nyx_core::local_profile::Backend;
@@ -34,16 +41,178 @@ use nyx_core::local_skills::TaskKind;
 
 /// The shortest wait for `/health` (a small model on a fast disk).
 pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
-/// The longest wait for `/health`, whatever the file size.
+/// The longest wait for `/health` on warm loads, whatever the file size.
 pub const HEALTH_TIMEOUT_MAX: Duration = Duration::from_secs(300);
+/// Hard ceiling for cold first-load starts (e.g. ROCm Tensile / HIPRTC or
+/// Vulkan / SYCL first-time kernel compilation on large models).
+pub const HEALTH_TIMEOUT_FIRST_LOAD_MAX: Duration = Duration::from_secs(600);
+/// Extra grace added to the health deadline once active kernel compilation is
+/// observed in `llama-server.log` (still bounded by [`HEALTH_TIMEOUT_FIRST_LOAD_MAX`]).
+const KERNEL_COMPILE_GRACE: Duration = Duration::from_secs(180);
 /// Disk speed a slow drive still reads a model at, in MB per second.
 const SLOW_DISK_MB_S: u64 = 200;
 
 /// How long a start waits for `/health`: [`HEALTH_TIMEOUT`] plus the time a
 /// slow disk takes to read `model_bytes`, at most [`HEALTH_TIMEOUT_MAX`].
 pub fn health_timeout(model_bytes: u64) -> Duration {
-    let read = model_bytes / (SLOW_DISK_MB_S * 1_024 * 1_024);
-    (HEALTH_TIMEOUT + Duration::from_secs(read)).min(HEALTH_TIMEOUT_MAX)
+    health_timeout_for(model_bytes, None, false)
+}
+
+/// Hardware-agnostic `/health` timeout scaled by model size, active backend,
+/// and whether this is a first cold load for that backend/engine build (F19).
+///
+/// Cold ROCm/HIP, SYCL, Vulkan, CUDA, and Metal starts often compile GPU
+/// kernels or shader pipelines on the first load; giving them a realistic
+/// budget prevents healthy loads from being killed mid-compile.
+pub fn health_timeout_for(
+    model_bytes: u64,
+    backend: Option<Backend>,
+    first_load: bool,
+) -> Duration {
+    let read_secs = model_bytes / (SLOW_DISK_MB_S * 1_024 * 1_024);
+    let backend_extra_secs = match (backend, first_load) {
+        (Some(Backend::Rocm), true) => 240,
+        (Some(Backend::Rocm), false) => 45,
+        (Some(Backend::Sycl), true) => 180,
+        (Some(Backend::Sycl), false) => 30,
+        (Some(Backend::Vulkan), true) => 120,
+        (Some(Backend::Vulkan), false) => 15,
+        (Some(Backend::Cuda), true) => 90,
+        (Some(Backend::Cuda), false) => 15,
+        (Some(Backend::Metal), true) => 60,
+        (Some(Backend::Metal), false) => 10,
+        (Some(Backend::Cpu), true) => 30,
+        (Some(Backend::Cpu), false) => 0,
+        (None, true) => 60,
+        (None, false) => 0,
+    };
+    let cap = if first_load {
+        HEALTH_TIMEOUT_FIRST_LOAD_MAX
+    } else {
+        HEALTH_TIMEOUT_MAX
+    };
+    (HEALTH_TIMEOUT + Duration::from_secs(read_secs.saturating_add(backend_extra_secs))).min(cap)
+}
+
+/// Structured result of probing `GET /health` on `llama-server` (L05).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HealthProbe {
+    /// Model is loaded, warmed up, and ready to serve completions.
+    Ready,
+    /// Server is still loading weights, compiling kernels, or warming up.
+    Loading { progress_pct: Option<u8> },
+    /// Fatal health error (auth failure, server error, or error status).
+    Unhealthy(String),
+}
+
+fn parse_progress_value(v: &serde_json::Value) -> Option<u8> {
+    if let Some(f) = v.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
+        let pct = if f <= 1.0 { f * 100.0 } else { f };
+        return Some((pct.round() as u64).min(99) as u8);
+    }
+    None
+}
+
+/// Interpret an HTTP status and response body from `llama-server`'s `/health`
+/// endpoint. Ready is returned only when HTTP 200 confirms the server is no
+/// longer loading or warming up.
+pub fn parse_health_response(status: u16, body: &str) -> HealthProbe {
+    if status == 503 {
+        let progress_pct = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.get("progress")
+                    .and_then(parse_progress_value)
+                    .or_else(|| v.pointer("/error/progress").and_then(parse_progress_value))
+            });
+        return HealthProbe::Loading { progress_pct };
+    }
+    if status == 401 || status == 403 {
+        return HealthProbe::Unhealthy(format!("unauthorized ({status})"));
+    }
+    if status >= 500 {
+        return HealthProbe::Unhealthy(format!("server error ({status})"));
+    }
+    if status != 200 {
+        return HealthProbe::Loading { progress_pct: None };
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ok") {
+        return HealthProbe::Ready;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return HealthProbe::Loading { progress_pct: None };
+    };
+    let progress_pct = v.get("progress").and_then(parse_progress_value);
+    if let Some(st) = v.get("status").and_then(serde_json::Value::as_str) {
+        let lower = st.trim().to_ascii_lowercase();
+        if lower == "ok" || lower == "ready" {
+            return HealthProbe::Ready;
+        }
+        if lower == "error" || lower.contains("failed") {
+            return HealthProbe::Unhealthy(st.to_string());
+        }
+        return HealthProbe::Loading { progress_pct };
+    }
+    if let Some(err) = v.get("error") {
+        let code = err.get("code").and_then(serde_json::Value::as_u64);
+        let msg = err
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let lower = msg.to_ascii_lowercase();
+        if code == Some(503) || lower.contains("loading") || lower.contains("warm") {
+            return HealthProbe::Loading { progress_pct };
+        }
+        return HealthProbe::Unhealthy(if msg.is_empty() {
+            "health error".into()
+        } else {
+            msg.to_string()
+        });
+    }
+    HealthProbe::Ready
+}
+
+/// Estimate model loading percentage (0..=99) from `llama-server.log` when
+/// `/health` has not yet reported a numeric progress field.
+pub fn log_load_progress_pct(log: &str) -> Option<u8> {
+    let mut best: Option<u8> = None;
+    let mut note = |p: u8| {
+        let clamped = p.min(99);
+        best = Some(best.map_or(clamped, |cur| cur.max(clamped)));
+    };
+    for line in log.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // `llm_load_tensors: offloaded 24/41 layers to GPU`
+        if let Some((_, rest)) = trimmed.split_once("offloaded ")
+            && let Some(frac) = rest.split_whitespace().next()
+            && let Some((done, total)) = frac.split_once('/')
+            && let (Ok(d), Ok(t)) = (done.parse::<u64>(), total.parse::<u64>())
+            && t > 0
+        {
+            let pct = ((d.min(t) * 90) / t).min(95) as u8;
+            note(pct);
+        }
+        // `llama_model_load: ... progress = 0.62`
+        if let Some((_, rest)) = trimmed.split_once("progress = ")
+            && let Some(num) = rest.split_whitespace().next()
+            && let Ok(f) = num.trim_end_matches([',', ';']).parse::<f64>()
+            && f.is_finite()
+            && f >= 0.0
+        {
+            let pct = if f <= 1.0 { f * 100.0 } else { f };
+            note((pct.round() as u64).min(99) as u8);
+        }
+        // llama.cpp progress dot line: `..........` (~100 dots total).
+        let dots = trimmed.bytes().take_while(|b| *b == b'.').count();
+        if dots >= 5 && dots == trimmed.len() {
+            note((dots.min(95)) as u8);
+        }
+    }
+    best
 }
 
 /// How long a retired server may finish the requests it still runs after a
@@ -69,8 +238,11 @@ pub struct Sidecar {
     pub token: String,
     pub binary: PathBuf,
     pub model: PathBuf,
-    /// Managed local embeddings slot model ID (router mode), when resident.
-    pub embedding_model: Option<String>,
+    /// The preset's embeddings model (router mode) and its room beside the
+    /// chat model.
+    embed: Option<EmbedSlot>,
+    /// That room, held while this server runs.
+    _embed_hold: Option<super::local_resident::Hold>,
     /// True when launched in `--models-preset` router mode.
     pub routed: bool,
     // An independent handle to this launch's log, never a newer server's.
@@ -112,7 +284,7 @@ impl std::fmt::Debug for Sidecar {
             .field("binary", &self.binary)
             .field("model", &self.model)
             .field("sees_pictures", &self.sees_pictures())
-            .field("embedding_model", &self.embedding_model)
+            .field("embed", &self.embed)
             .field("restarts", &self.restart_count())
             .field("idle_unload_secs", &self.idle_unload_secs)
             .field("thinking", &self.thinking)
@@ -329,12 +501,17 @@ pub fn busy() -> Busy {
 }
 
 /// Loopback `(base_url, token, model_id)` for the running sidecar's managed
-/// local embeddings slot (router mode), if an embedding GGUF is resident.
-pub fn sidecar_embedding_endpoint() -> Option<(String, String, String)> {
+/// local embeddings slot (router mode). `Err` says why there is none: no
+/// embedding GGUF, or no room for it beside the chat model, which a request
+/// would then push out of memory.
+pub fn sidecar_embedding_endpoint() -> Result<(String, String, String), String> {
     let slot = global_slot().lock().unwrap_or_else(|e| e.into_inner());
-    let side = slot.as_ref()?;
-    let model = side.embedding_model.clone()?;
-    Some((side.base_url(), side.token.clone(), model))
+    let (side, embed) = slot
+        .as_ref()
+        .and_then(|side| Some((side, side.embed.as_ref()?)))
+        .ok_or("no resident local embedding model")?;
+    embed.room.clone()?;
+    Ok((side.base_url(), side.token.clone(), embed.id.clone()))
 }
 
 pub fn in_flight() -> usize {
@@ -443,41 +620,93 @@ impl Sidecar {
         )
     }
 
-    /// Block until healthy or its [`health_timeout`].
+    /// Block until `/health` confirms ready (not loading/warming) or its
+    /// [`health_timeout_for`] deadline expires, reporting live load % steps.
     pub fn wait_healthy(&self) -> Result<(), String> {
-        let deadline = Instant::now() + self.health_timeout;
+        let started_at = Instant::now();
+        let mut deadline = started_at + self.health_timeout;
+        let max_deadline = started_at + HEALTH_TIMEOUT_FIRST_LOAD_MAX.max(self.health_timeout);
+        let model_name = display_model_name(&self.model);
         let mut compiling_emitted = false;
+        let mut last_pct: Option<u8> = None;
         while Instant::now() < deadline {
-            if !compiling_emitted && log_says_compiling_kernels(&self.log_text()) {
+            let log = self.log_text();
+            if !compiling_emitted && log_says_compiling_kernels(&log) {
                 compiling_emitted = true;
-                emit_load_step(
+                deadline = (deadline + KERNEL_COMPILE_GRACE).min(max_deadline);
+                emit_load_step_progress(
                     "compiling_kernels",
-                    &display_model_name(&self.model),
+                    &model_name,
                     "Compiling kernels…".into(),
+                    last_pct,
                 );
             }
-            if let Some(m) = &self.managed {
-                match m.check_start() {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {
-                        std::thread::sleep(HEALTH_POLL);
-                        continue;
-                    }
+            let probe = if let Some(m) = &self.managed {
+                match m.check_start_probe() {
+                    Ok(p) => p,
                     Err(e) if e == DIED => {
                         // The child may have exited because it lost the port.
-                        if safety::log_says_port_taken(&self.log_text()) {
+                        if safety::log_says_port_taken(&log) {
                             return Err(safety::PORT_CONFLICT.into());
                         }
                         return Err(e);
                     }
                     Err(e) => return Err(e),
                 }
-            }
-            if self.healthy() {
-                return Ok(());
-            }
-            if !self.alive() {
-                return Err(DIED.into());
+            } else {
+                let p = probe_health(
+                    &self.host,
+                    self.port,
+                    &self.token,
+                    Duration::from_millis(400),
+                );
+                if !matches!(p, HealthProbe::Ready) && !self.alive() {
+                    return Err(DIED.into());
+                }
+                p
+            };
+            match probe {
+                HealthProbe::Ready => {
+                    if last_pct.is_some() || compiling_emitted {
+                        emit_load_step_progress(
+                            "warming_up",
+                            &model_name,
+                            format!("Warming up {model_name}…"),
+                            Some(99),
+                        );
+                    }
+                    if !self.alive() {
+                        return Err(DIED.into());
+                    }
+                    return Ok(());
+                }
+                HealthProbe::Loading { progress_pct } => {
+                    let log_pct = log_load_progress_pct(&log);
+                    let next_pct = match (progress_pct, log_pct) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    }
+                    .map(|p| p.min(99));
+                    if let Some(pct) = next_pct
+                        && last_pct.is_none_or(|prev| pct > prev)
+                    {
+                        last_pct = Some(pct);
+                        if !compiling_emitted {
+                            emit_load_step_progress(
+                                "loading",
+                                &model_name,
+                                format!("Loading {model_name} ({pct}%)"),
+                                Some(pct),
+                            );
+                        }
+                    }
+                }
+                HealthProbe::Unhealthy(why) => {
+                    if !self.alive() {
+                        return Err(DIED.into());
+                    }
+                    return Err(format!("local model server health check failed: {why}"));
+                }
             }
             std::thread::sleep(HEALTH_POLL);
         }
@@ -874,7 +1103,7 @@ fn spawn_args(
     }
 }
 
-/// Choose router-mode or single-model launch arguments and return `(args, routed, embedding_model)`.
+/// Choose router-mode or single-model launch arguments and return `(args, routed, embed)`.
 #[allow(clippy::too_many_arguments)]
 fn select_launch_args(
     binary: &Path,
@@ -885,7 +1114,7 @@ fn select_launch_args(
     bare_cpu: bool,
     router_ok: bool,
     help: &str,
-) -> (Vec<String>, bool, Option<String>) {
+) -> (Vec<String>, bool, Option<EmbedSlot>) {
     // A vision projector rides in the launch (`launch.projector`), planned
     // and counted for a picture turn: it is never picked up from the folder,
     // where another model's projector may sit.
@@ -906,7 +1135,7 @@ fn select_launch_args(
             return (
                 super::local_preset::llama_router_args(&written, host, port, preset.models_max),
                 true,
-                preset.embedding_model_id().map(str::to_string),
+                preset.embed_slot(),
             );
         }
     }
@@ -938,8 +1167,8 @@ pub fn apply_launch_env(cmd: &mut Command, launch: Option<&LaunchArgs>, windows:
 
 /// Spawns llama-server. Router mode (one server for the chat and embedding
 /// models) is used when `router_ok`, the engine has it and there is more than
-/// one model; the `bool` says whether it was, and the `Option<String>` is the
-/// active embedding preset slot id when router mode succeeded.
+/// one model; the `bool` says whether it was, and the [`EmbedSlot`] is the
+/// preset's embeddings model when router mode succeeded.
 #[allow(clippy::too_many_arguments)]
 fn spawn_llama(
     binary: &Path,
@@ -950,7 +1179,7 @@ fn spawn_llama(
     launch: Option<&LaunchArgs>,
     bare_cpu: bool,
     router_ok: bool,
-) -> Result<(Child, bool, Option<String>, Option<LaunchLog>), String> {
+) -> Result<(Child, bool, Option<EmbedSlot>, Option<LaunchLog>), String> {
     if !is_loopback_host(host) {
         return Err(format!("local model server must bind loopback, not {host}"));
     }
@@ -978,7 +1207,7 @@ fn spawn_llama(
     }
     verify_model_before_launch(model)?;
     let help = super::local_flags::help_text(binary);
-    let (mut args, use_router, embedding_model) = select_launch_args(
+    let (mut args, use_router, embed) = select_launch_args(
         binary, model, host, port, launch, bare_cpu, router_ok, &help,
     );
     // Tool-call grammar needs --jinja; keep it only when this build lists it.
@@ -1062,7 +1291,7 @@ fn spawn_llama(
     if run.low_priority {
         super::local_flags::lower_priority(child.id());
     }
-    Ok((child, use_router, embedding_model, launch_log))
+    Ok((child, use_router, embed, launch_log))
 }
 
 #[cfg(all(test, unix))]
@@ -1359,7 +1588,30 @@ pub(super) fn note_lazy_chat_allocation_failure(token: &str) {
         // No trial to take back: the plan itself doesn't fit.
         let bytes = nyx_core::gguf::model_bytes(&side.model);
         let key = autoconfig::tune_key(&side.model, bytes, &p, launch.backend);
-        super::local_oom::failed(&side.model, launch, &key, &dir);
+        let host = super::local_oom::OomReport::parse(&side.log_text()).host;
+        super::local_oom::failed_after(&side.model, launch, &key, &dir, false, host);
+    }
+}
+
+/// A running server that died out of memory offers the same fixes as a
+/// start that did.
+fn note_dead_out_of_memory(side: &Sidecar) {
+    let log = side.log_text();
+    if !chat_allocation_failed(&log, side.routed) {
+        return;
+    }
+    let host = super::local_oom::OomReport::parse(&log).host;
+    match (
+        side.launch.as_ref(),
+        autoconfig::tune_dir(),
+        autoconfig::profile(),
+    ) {
+        (Some(launch), Some(dir), Some(p)) => {
+            let bytes = nyx_core::gguf::model_bytes(&side.model);
+            let key = autoconfig::tune_key(&side.model, bytes, &p, launch.backend);
+            super::local_oom::failed_after(&side.model, launch, &key, &dir, false, host);
+        }
+        _ => super::local_oom::too_big(&side.model),
     }
 }
 
@@ -1541,7 +1793,11 @@ pub fn retry_on_cpu(err: &str, log: &str, launch: Option<&LaunchArgs>, bare_cpu:
 /// Start llama-server on a fresh loopback port, on the engine this computer's
 /// comparison picked (see [`super::local_engine_ab`]).
 pub fn start(paths: &SidecarPaths) -> Result<Sidecar, String> {
-    super::local_engine_ab::start_on_pick(paths, start_engine)
+    super::local_engine_ab::start_on_pick(paths, start_engine).inspect_err(|e| {
+        if e.starts_with(autoconfig::NO_FIT) {
+            super::local_oom::too_big(&paths.model);
+        }
+    })
 }
 
 /// [`start`] on exactly the engine in `paths`.
@@ -1569,7 +1825,7 @@ fn start_vision_engine(paths: &SidecarPaths) -> Result<Sidecar, String> {
     }
     match autoconfig::vision_launch_with(&paths.binary, &paths.model, None)? {
         Some(planned) => start_planned(paths, Some(planned)),
-        None => Err(autoconfig::NO_PROJECTOR.into()),
+        None => Err(autoconfig::VISION_UNPLANNED.into()),
     }
 }
 
@@ -1584,6 +1840,22 @@ fn load_bytes(model: &Path, launch: Option<&LaunchArgs>) -> u64 {
         .and_then(|l| l.projector.as_ref())
         .map_or(0, |v| len(&v.file));
     nyx_core::gguf::model_bytes(model) + drafter + projector
+}
+
+/// What a retry after running out of memory changed, for the health log.
+fn oom_step(prev: &LaunchArgs, next: &LaunchArgs, attempt: u8) -> String {
+    let place = |l: &LaunchArgs| {
+        if l.fit {
+            return format!("engine-fitted layers, context {}", l.ctx);
+        }
+        let experts = l
+            .n_cpu_moe
+            .map(|n| format!(", {n} layers' experts in RAM"))
+            .unwrap_or_default();
+        let (ngl, all) = (l.ngl, l.all_layers);
+        format!("{ngl}/{all} layers on the GPU{experts}, context {}", l.ctx)
+    };
+    format!("retry {attempt}: {} -> {}", place(prev), place(next))
 }
 
 /// The error for a start planned as `prev` that ran out of memory;
@@ -1681,10 +1953,6 @@ fn start_planned(
     safety::cleanup_orphans();
     let host = "127.0.0.1".to_string();
     autoconfig::clear_resident();
-    let wait = health_timeout(load_bytes(
-        &paths.model,
-        planned.as_ref().map(|(l, _, _)| l),
-    ));
     let mut launch = planned.as_ref().map(|(l, _, _)| l.clone());
     let idle = super::local_perf::current_defaults().idle_unload_secs;
     let mut attempt: u8 = 0;
@@ -1692,6 +1960,82 @@ fn start_planned(
     // so they start on the CPU (a planned launch already did, see
     // `autoconfig::gaming_launch`).
     let mut bare_cpu = launch.is_none() && local_gov::gpu_contended();
+    // L30: preflight free VRAM/RAM check before spawning llama-server so we
+    // adjust offload or refuse cleanly when another app holds GPU/system memory.
+    let preflight_free = autoconfig::free_now();
+    if preflight_free.vram_free_mb.is_some() || preflight_free.ram_free_mb.is_some() {
+        let unified = autoconfig::profile().is_some_and(|p| p.device_plan().unified());
+        let need = super::local_resident::estimate_launch_mem(
+            &paths.model,
+            launch.as_ref(),
+            bare_cpu,
+            unified,
+        );
+        match super::local_resident::preflight_launch(
+            need,
+            preflight_free.vram_free_mb,
+            preflight_free.ram_free_mb,
+            unified,
+            true,
+        ) {
+            super::local_resident::PreflightDecision::Admit => {}
+            super::local_resident::PreflightDecision::Adjust {
+                target_vram_mb,
+                fallback_cpu,
+                reason,
+            } => {
+                health::log("preflight_adjust", Some(&reason));
+                if fallback_cpu {
+                    match launch.as_ref() {
+                        Some(l) => launch = Some(autoconfig::on_cpu(l)),
+                        None => bare_cpu = true,
+                    }
+                } else if target_vram_mb > 0 {
+                    let tightened = autoconfig::FreeNow {
+                        vram_free_mb: Some(target_vram_mb),
+                        ram_free_mb: preflight_free.ram_free_mb,
+                    };
+                    // A picture launch keeps its projector when the smaller
+                    // plan still has room for it, and reads no pictures else.
+                    let seeing = launch
+                        .as_ref()
+                        .filter(|l| l.projector.is_some())
+                        .and_then(|_| {
+                            autoconfig::vision_launch_with(
+                                &paths.binary,
+                                &paths.model,
+                                Some(tightened),
+                            )
+                            .ok()
+                            .flatten()
+                        });
+                    let adjusted = match seeing {
+                        Some(p) => Ok(Some(p)),
+                        None => {
+                            autoconfig::launch_with(&paths.binary, &paths.model, Some(tightened))
+                        }
+                    };
+                    if let Ok(Some((adjusted, _, _))) = adjusted {
+                        launch = Some(adjusted);
+                    }
+                }
+            }
+            super::local_resident::PreflightDecision::Refuse { reason, .. } => {
+                health::log("preflight_refused", Some(&reason));
+                match (launch.as_ref(), planned.as_ref()) {
+                    (Some(l), Some((_, key, dir))) => {
+                        super::local_oom::failed_after(&paths.model, l, key, dir, false, true);
+                    }
+                    _ => super::local_oom::too_big(&paths.model),
+                }
+                return Err(reason);
+            }
+        }
+    }
+    let warm_cfg_dir = autoconfig::tune_dir()
+        .and_then(|d| d.parent().map(Path::to_path_buf))
+        .unwrap_or_else(crate::perm::app_config_dir);
+    let engine_build = nyx_core::runtime_download::installed_build(&warm_cfg_dir);
     // The first start's error, kept when the CPU retry fails too.
     let mut gpu_err: Option<String> = None;
     // The backend that start used, for the record kept when the CPU ran.
@@ -1719,10 +2063,24 @@ fn start_planned(
             l.run.tune = None;
         }
         retry = true;
+        let active_backend = match launch.as_ref() {
+            Some(l) if l.cpu_only || (!l.fit && l.ngl == 0) => Some(Backend::Cpu),
+            Some(l) => Some(l.backend),
+            None if bare_cpu => Some(Backend::Cpu),
+            None => None,
+        };
+        let first_load = active_backend.is_some_and(|b| {
+            super::local_warm::is_first_load_backend(&warm_cfg_dir, b, engine_build)
+        });
+        let wait = health_timeout_for(
+            load_bytes(&paths.model, launch.as_ref()),
+            active_backend,
+            first_load,
+        );
         let port = safety::choose_port(&host, &conflicted_ports)?;
         let token = random_token();
         let bench_engine = super::local_bench::ManagedBenchEngine::capture(&paths.binary);
-        let (child, routed, embedding_model, launch_log) = spawn_llama(
+        let (child, routed, embed, launch_log) = spawn_llama(
             &paths.binary,
             &paths.model,
             &host,
@@ -1739,7 +2097,11 @@ fn start_planned(
             token,
             binary: paths.binary.clone(),
             model: paths.model.clone(),
-            embedding_model,
+            _embed_hold: embed
+                .as_ref()
+                .and_then(|e| e.room.as_ref().ok())
+                .map(|slice| super::local_resident::hold_slice(*slice)),
+            embed,
             routed,
             launch_log,
             loaded_backend: Mutex::new(None),
@@ -1804,6 +2166,9 @@ fn start_planned(
                     }
                     continue;
                 }
+                if let Some(Err(why)) = side.embed.as_ref().map(|e| e.room.as_ref()) {
+                    health::log("embed_off", Some(why));
+                }
                 // Free VRAM with the model loaded: the governor's drop baseline.
                 autoconfig::mark_resident();
                 // The router sizes local turns by the context this server
@@ -1848,9 +2213,7 @@ fn start_planned(
                     }
                 }
                 let on_cpu = match launch.as_ref() {
-                    Some(l) => {
-                        l.cpu_only || l.backend == Backend::Cpu || (!l.fit && l.ngl == 0)
-                    }
+                    Some(l) => l.cpu_only || l.backend == Backend::Cpu || (!l.fit && l.ngl == 0),
                     None => bare_cpu,
                 };
                 if let Some(why) = first_gpu_failure.as_deref().or(gpu_err.as_deref()) {
@@ -1868,6 +2231,17 @@ fn start_planned(
                     // A later start planned on Vulkan because the preferred
                     // backend failed earlier.
                     gpu::publish(true, &why);
+                } else if let Some(l) = launch.as_ref()
+                    && autoconfig::is_partial_cpu(l)
+                    // Now, or on the earlier start this one is capped to.
+                    && (attempt > 0
+                        || planned.as_ref().is_some_and(|(_, key, dir)| {
+                            autoconfig::load_tuned(dir)
+                                .get(key)
+                                .is_some_and(|t| t.ngl == l.ngl)
+                        }))
+                {
+                    gpu::publish_partial_cpu(l);
                 } else {
                     gpu::clear();
                 }
@@ -1922,6 +2296,9 @@ fn start_planned(
                         let _ = autoconfig::clean_start(dir, &loaded_key, l.all_layers);
                     }
                 }
+                if let Some(loaded_b) = side.backend_from_log().or(active_backend) {
+                    super::local_warm::mark_backend_warm(&warm_cfg_dir, loaded_b, engine_build);
+                }
                 return Ok(side);
             }
             Err(e) => e,
@@ -1931,9 +2308,7 @@ fn start_planned(
         let log = side.log_text();
         // A taken port says nothing about the engine or the model: keep the
         // same launch and try another port, leaving a foreign server alone.
-        if err == safety::PORT_CONFLICT
-            || (err == DIED && safety::log_says_port_taken(&log))
-        {
+        if err == safety::PORT_CONFLICT || (err == DIED && safety::log_says_port_taken(&log)) {
             safety::cleanup_orphans();
             conflicted_ports.push(port);
             health::log("port_conflict", Some(&format!("port {port}")));
@@ -2057,14 +2432,22 @@ fn start_planned(
         // The CPU died too, so the GPU was not why: report the first start,
         // and that the CPU didn't help.
         if let Some(first) = gpu_err.take() {
+            if autoconfig::oom_in_log(&log) {
+                super::local_oom::too_big(&paths.model);
+            }
             return Err(format!("{first} (it didn't start on the CPU either)"));
         }
         let Some(prev) = launch.as_ref().filter(|_| autoconfig::oom_in_log(&log)) else {
+            if autoconfig::oom_in_log(&log) {
+                super::local_oom::too_big(&paths.model);
+            }
             return Err(err);
         };
         attempt += 1;
-        match autoconfig::after_oom(prev, attempt) {
+        let oom = super::local_oom::OomReport::parse(&log);
+        match autoconfig::after_oom(prev, attempt, &oom) {
             Retry::Again(next) => {
+                health::log("oom_retry", Some(&oom_step(prev, &next, attempt)));
                 if prev.draft.is_some() && next.draft.is_none() {
                     shed_draft_oom = true;
                 }
@@ -2076,7 +2459,14 @@ fn start_planned(
                     .map(|m| format!(" Try {} in Settings → Local model.", m.name))
                     .unwrap_or_default();
                 if let Some((_, key, dir)) = planned.as_ref() {
-                    super::local_oom::failed(&paths.model, prev, key, dir);
+                    super::local_oom::failed_after(
+                        &paths.model,
+                        prev,
+                        key,
+                        dir,
+                        shed_draft_oom,
+                        oom.host,
+                    );
                 }
                 return Err(oom_error(prev, &smaller));
             }
@@ -2130,10 +2520,11 @@ fn shed(l: &mut LaunchArgs, oom: bool) -> Option<Shed> {
     None
 }
 
-/// GET `/health` with `Authorization: Bearer <token>`.
-pub fn health_ok(host: &str, port: u16, token: &str, timeout: Duration) -> bool {
+/// Probe `GET /health` with `Authorization: Bearer <token>`, distinguishing
+/// ready from loading (503 or `status: "loading model"`) and extracting load %.
+pub fn probe_health(host: &str, port: u16, token: &str, timeout: Duration) -> HealthProbe {
     if !is_loopback_host(host) {
-        return false;
+        return HealthProbe::Unhealthy("non-loopback host".into());
     }
     let url = format!("http://{}:{port}/health", url_host(host));
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
@@ -2146,11 +2537,21 @@ pub fn health_ok(host: &str, port: u16, token: &str, timeout: Duration) -> bool 
     match agent
         .get(&url)
         .header("Authorization", &format!("Bearer {token}"))
+        .any_status()
         .call()
     {
-        Ok(resp) => resp.status() == 200,
-        Err(_) => false,
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.into_string().unwrap_or_default();
+            parse_health_response(status, &body)
+        }
+        Err(_) => HealthProbe::Loading { progress_pct: None },
     }
+}
+
+/// GET `/health` with `Authorization: Bearer <token>`; true only when ready.
+pub fn health_ok(host: &str, port: u16, token: &str, timeout: Duration) -> bool {
+    matches!(probe_health(host, port, token, timeout), HealthProbe::Ready)
 }
 
 /// Resolve binary + GGUF from the environment or the usual install layout.
@@ -2298,6 +2699,8 @@ pub struct LoadStep {
     pub phase: String,
     pub model: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_pct: Option<u8>,
 }
 
 static LOAD_STEP: Mutex<Option<LoadStep>> = Mutex::new(None);
@@ -2326,10 +2729,15 @@ fn display_model_name(path: &Path) -> String {
 }
 
 fn emit_load_step(phase: &str, model: &str, label: String) {
+    emit_load_step_progress(phase, model, label, None);
+}
+
+fn emit_load_step_progress(phase: &str, model: &str, label: String, progress_pct: Option<u8>) {
     let step = LoadStep {
         phase: phase.to_string(),
         model: model.to_string(),
         label,
+        progress_pct,
     };
     *LOAD_STEP.lock().unwrap_or_else(|e| e.into_inner()) = if phase == "idle" {
         None
@@ -2357,6 +2765,7 @@ fn notify_gpu_notice() {
             phase: "gpu_fallback".into(),
             model: String::new(),
             label: serde_json::to_string(&n).unwrap_or_default(),
+            progress_pct: None,
         });
     }
 }
@@ -2395,7 +2804,7 @@ fn set_last_error(e: Option<String>) {
 
 /// Where the local engine stands now. Never waits on a starting sidecar.
 pub fn runtime(config_dir: &Path) -> Runtime {
-    if STARTING.load(Ordering::SeqCst) {
+    if STARTING.load(Ordering::SeqCst) || engine_installing() {
         return Runtime::Loading;
     }
     if find_binary(config_dir).is_none() {
@@ -3073,6 +3482,21 @@ fn load_for(
                 local_gov::reason()
             ));
         }
+        // L20: global engine lock — queue foreground chats until the engine
+        // install or binary swap finishes and the engine is Ready.
+        if engine_installing() {
+            if unprompted(want) {
+                return Err("the local engine is currently installing".into());
+            }
+            let _wait_step = LoadStepGuard;
+            emit_load_step(
+                "installing_engine",
+                "",
+                "Waiting for local engine install…".into(),
+            );
+            wait_for_engine_ready(ENGINE_INSTALL_WAIT, &|| false)?;
+            clear_paths_cache();
+        }
         let paths = match runtime_paths(config_dir) {
             Ok(p) => p,
             Err(why) => {
@@ -3108,12 +3532,18 @@ fn load_for(
         if local_gov::restart_due() && in_flight() == 0 {
             restart_locked(&mut slot, false);
         }
-        if slot.as_ref().is_some_and(|s| s.failed_chat_allocation.load(Ordering::SeqCst)) {
-            return Err("The on-device model ran out of memory and is waiting for a safe restart.".into());
+        if slot
+            .as_ref()
+            .is_some_and(|s| s.failed_chat_allocation.load(Ordering::SeqCst))
+        {
+            return Err(
+                "The on-device model ran out of memory and is waiting for a safe restart.".into(),
+            );
         }
         // A dead sidecar starts again as it was (the crash breaker counts it).
         let (swap, vision, resolved_home, deferred_busy) = match slot.as_ref() {
             Some(side) if !side.alive() => {
+                note_dead_out_of_memory(side);
                 if let Err(e) = local_gov::may_start(unix_ms()) {
                     if let Some(dead) = slot.take() {
                         retire(dead);
@@ -3160,8 +3590,8 @@ fn load_for(
         };
         // Tool calls never run on a server that drafts: the same model starts
         // again without its drafter. Background work doesn't wait for that.
-        let drop_draft = matches!(want, Want::Any | Want::Request)
-            && slot.as_ref().is_some_and(must_drop_draft);
+        let drop_draft =
+            matches!(want, Want::Any | Want::Request) && slot.as_ref().is_some_and(must_drop_draft);
         if drop_draft && want_need(want) == super::local_scale::Need::Background {
             local_gov::request_restart();
             if in_flight() == 0 {
@@ -3354,15 +3784,7 @@ fn load_for(
                     super::switch_cost::note_local_load(meta.len() / (1024 * 1024), ms);
                 }
                 super::local_warm::note_loaded();
-                if let Some(a) = side.launch.clone() {
-                    super::local_kv::after_load(
-                        side.base_url(),
-                        side.token.clone(),
-                        side.binary.clone(),
-                        side.model.clone(),
-                        a,
-                    );
-                }
+                after_kv_load(&side);
                 super::local_bench::spawn_first_load_bench(
                     config_dir.to_path_buf(),
                     side.base_url(),
@@ -3418,6 +3840,15 @@ fn start_or_stand_in(
     vision: bool,
 ) -> Started {
     use super::local_swap::StandIn;
+    let chained = super::local_oom::walk_chain(&paths.model, |model| {
+        start(&SidecarPaths {
+            binary: paths.binary.clone(),
+            model: model.to_path_buf(),
+        })
+    });
+    if let Some((started, model)) = chained {
+        return (started, model, None);
+    }
     let mut holds = Vec::new();
     if vision {
         // Keep loaded and a forced file keep the pick: only it may load its
@@ -3530,7 +3961,7 @@ fn start_seeing(
             Err(e) => {
                 health::log_to(config_dir, "vision_off", Some(&e), None);
                 let hold = match autoconfig::vision_fit(&paths.binary, &model, None) {
-                    Err(Some(r)) => Hold::Pair(r),
+                    Err(autoconfig::VisionRefusal::Room(r)) => Hold::Pair(r),
                     _ => Hold::UntilUnload,
                 };
                 holds.push((model.clone(), hold));
@@ -3779,6 +4210,7 @@ fn relaunch_warm(
                     new.stand_in = stand_in;
                     new.refused = refused;
                     new.idle_unload_secs = idle;
+                    after_kv_load(&new);
                     let old = slot.replace(new);
                     if let (Some(o), Some(n)) = (
                         old.as_ref().and_then(|o| o.managed.as_ref()),
@@ -4260,16 +4692,17 @@ fn swap_plan_for(
             match autoconfig::vision_fit(b, model, Some(autoconfig::replan_free())) {
                 Ok(()) => return (p, true, home, false),
                 Err(r) => {
-                    let hold = r.map_or(
-                        super::local_swap::Hold::UntilUnload,
-                        super::local_swap::Hold::Pair,
-                    );
-                    health::log_to(
-                        config_dir,
-                        "vision_off",
-                        Some(&swap_note(model, None)),
-                        None,
-                    );
+                    let (hold, why) = match r {
+                        autoconfig::VisionRefusal::Room(r) => (
+                            super::local_swap::Hold::Pair(r),
+                            autoconfig::PROJECTOR_NO_ROOM.to_string(),
+                        ),
+                        autoconfig::VisionRefusal::Projector(r) => {
+                            (super::local_swap::Hold::UntilUnload, r.to_string())
+                        }
+                    };
+                    let note = format!("{}: {why}", swap_note(model, None));
+                    health::log_to(config_dir, "vision_off", Some(&note), None);
                     hold_vision(&s.token, model.clone(), hold);
                     held.push(model.clone());
                 }
@@ -4494,7 +4927,9 @@ pub fn tick_prewarm(config_dir: &Path) {
         in_flight() > 0 || super::local_resident::held() || STARTING.load(Ordering::SeqCst),
         super::gaming::is_active(),
         local_gov::level(),
-    ) && super::local_prewarm::start(files, gaming, habit, admission) && habit {
+    ) && super::local_prewarm::start(files, gaming, habit, admission)
+        && habit
+    {
         let why = Some("a usual chat time is near");
         health::log_to(config_dir, "habit_warm", why, None);
     }
@@ -5034,12 +5469,8 @@ pub(crate) fn try_hybrid_background(
     let side = slot.as_ref()?;
     // A live router parent does not prove its chat child is resident;
     // an optional summary must not cause a child load or eviction.
-    (ready()
-        && !side.routed
-        && side.alive()
-        && !idle_would_unload(side)
-        && admits(&side.in_flight))
-    .then(|| side.busy())
+    (ready() && !side.routed && side.alive() && !idle_would_unload(side) && admits(&side.in_flight))
+        .then(|| side.busy())
 }
 
 /// A warm server nothing is using, for a one-word side question: its URL,
@@ -5227,16 +5658,39 @@ fn refused(want: Want) -> Option<&'static str> {
     }
 }
 
-/// Stops a sidecar taken from the slot. Every stop goes through here so it
-/// bumps [`WARM_GEN`] and cancels a keep-warm load started before it.
-/// Before a quiet unload: keep the chat slot's cache for the next load of
-/// this model (see `local_kv`). Never on a cut for a game.
-fn save_kv(side: &Sidecar) {
-    if let Some(a) = side.launch.as_ref().filter(|_| side.alive()) {
-        super::local_kv::save(&side.base_url(), &side.token, &side.binary, &side.model, a);
+/// A planned server is up: bring back its chat cache (see `local_kv`).
+fn after_kv_load(side: &Sidecar) {
+    if let Some(launch) = side.launch.clone() {
+        super::local_kv::after_load(super::local_kv::Server {
+            base_url: side.base_url(),
+            token: side.token.clone(),
+            binary: side.binary.clone(),
+            model: side.model.clone(),
+            launch,
+            routed: side.routed,
+        });
     }
 }
 
+/// Before a quiet unload: keep the chat slot's cache for the next load of
+/// this model (see `local_kv`). Never on a cut for a game.
+fn save_kv(side: &Sidecar) {
+    if side.alive() {
+        super::local_kv::save(&side.token);
+    }
+}
+
+/// The app is closing: keep the chat slot's cache for the next run. Skipped
+/// while a request runs, which would hold up the exit.
+pub fn save_kv_at_exit() {
+    let slot = global_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(side) = slot.as_ref().filter(|s| s.alive() && in_flight() == 0) {
+        super::local_kv::save_at_exit(&side.token);
+    }
+}
+
+/// Stops a sidecar taken from the slot. Every stop goes through here so it
+/// bumps [`WARM_GEN`] and cancels a keep-warm load started before it.
 fn retire(side: Sidecar) {
     super::local_pair::drop_worker();
     clear_holder();
@@ -5353,14 +5807,12 @@ pub fn unload_for_opts(reason: &str, model: &Path, even_if_kept: bool) -> bool {
 /// Take the graphics memory for a background picture. An idle chat model is
 /// unloaded; a busy one, a model the user keeps loaded, or any other running
 /// local model declines the picture.
-pub(crate) fn background_image_lock() -> Result<nyx_core::local_governor::VramImage<'static>, String> {
+pub(crate) fn background_image_lock() -> Result<nyx_core::local_governor::VramImage<'static>, String>
+{
     let mut slot = global_slot()
         .try_lock()
         .map_err(|_| "the local model is busy".to_string())?;
-    if STARTING.load(Ordering::SeqCst)
-        || RELAUNCHING.load(Ordering::SeqCst)
-        || in_flight() > 0
-    {
+    if STARTING.load(Ordering::SeqCst) || RELAUNCHING.load(Ordering::SeqCst) || in_flight() > 0 {
         return Err("the local model is busy".into());
     }
     if slot.is_some() && keep_loaded() {
@@ -5391,9 +5843,11 @@ pub fn stop_global() {
     }
 }
 
-/// Whether production assets for a sidecar are present (binary + GGUF).
+/// Whether production assets for a sidecar are present (binary + GGUF), or
+/// an engine install is currently in progress beside a downloaded GGUF so
+/// incoming chats queue on the global engine lock until Ready.
 pub fn assets_present(config_dir: &Path) -> bool {
-    resolve_paths(config_dir).is_some()
+    resolve_paths(config_dir).is_some() || (engine_installing() && find_model(config_dir).is_some())
 }
 
 /// 128-bit bearer token from the process CSPRNG (`ring`), hex-encoded.

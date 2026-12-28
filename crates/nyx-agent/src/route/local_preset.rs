@@ -11,6 +11,8 @@
 use std::path::{Path, PathBuf};
 
 use super::local_autoconfig::{self as autoconfig, FreeNow, LaunchArgs};
+use super::local_flags::CACHE_RAM_MIN_MB;
+use super::local_resident::{fit_slices, Kind, Mem, Slice};
 use nyx_core::gguf::{self, GgufMeta};
 
 /// Refuse simultaneous residency until the combined budget is proven.
@@ -43,7 +45,31 @@ pub struct PresetModel {
 pub struct RouterPreset {
     pub models_max: u32,
     pub models: Vec<PresetModel>,
+    /// The embeddings model's room beside the chat model, or why it has
+    /// none ([`RouterPreset::configure_coload`]).
+    embed_room: Result<Slice, String>,
 }
+
+/// The preset's embeddings model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedSlot {
+    /// Its section in the preset, which a request names.
+    pub id: String,
+    /// The memory to hold for it while the server runs, or why it may not
+    /// load beside the chat model.
+    pub room: Result<Slice, String>,
+}
+
+/// The embeddings model has no slice until the preset is sized.
+const EMBED_UNSIZED: &str = "the embeddings model hasn't been sized beside the chat model";
+/// The engine can't pin the embeddings model to RAM, or bound the chat model.
+const EMBED_ENGINE: &str =
+    "this local engine can't keep an embeddings model in its own memory beside the chat model";
+/// The chat launch loads parts with no fixed size to budget around.
+const EMBED_CHAT_OPEN: &str =
+    "the chat model's launch has no fixed memory size, so nothing can load beside it";
+/// A header the size is read from is missing or damaged.
+const EMBED_HEADER: &str = "the size of the chat or embeddings model couldn't be read";
 
 /// These constrained plans require arguments not represented in the router
 /// INI contract. Keep the full single-model launch instead of dropping them.
@@ -145,23 +171,38 @@ impl RouterPreset {
         Self {
             models_max: DEFAULT_MODELS_MAX,
             models,
+            embed_room: Err(EMBED_UNSIZED.into()),
         }
     }
 
     /// Pin the secondary model to CPU memory and admit simultaneous
     /// residency only if both complete memory plans fit at this moment.
-    /// Without that proof, --models-max 1 lets either model run, never both.
+    /// Without that proof, --models-max 1 lets either model run, never both,
+    /// and [`Self::embed_slot`] says why.
     pub fn configure_coload(&mut self, launch: Option<&LaunchArgs>, now: FreeNow, help: &str) {
-        self.models_max = DEFAULT_MODELS_MAX;
+        self.embed_room = self.plan_coload(launch, now, help);
+        self.models_max = if self.embed_room.is_ok() {
+            COLOAD_MODELS_MAX
+        } else {
+            DEFAULT_MODELS_MAX
+        };
+    }
+
+    fn plan_coload(
+        &mut self,
+        launch: Option<&LaunchArgs>,
+        now: FreeNow,
+        help: &str,
+    ) -> Result<Slice, String> {
         // The only proven co-load shape is one chat and one CPU embed.
         // A future preset containing other chat slots remains serial.
         if self.models.len() != 2 {
-            return;
+            return Err(EMBED_UNSIZED.into());
         }
         let options = super::local_flags::parse_options(help);
         let has = |flag: &str| options.contains(flag);
         let Some(chat) = self.models.iter_mut().find(|m| m.id == SLOT_CHAT) else {
-            return;
+            return Err(EMBED_UNSIZED.into());
         };
         if let Some(l) = launch {
             // Do not undo explicit placement (including dedicated Windows
@@ -169,10 +210,18 @@ impl RouterPreset {
             if !l.fit && has("--fit") {
                 put_extra(chat, "fit", "off");
             }
-            if let Some(n) = l.n_cpu_moe
+            let (whole, split) = if has("--override-tensor") {
+                super::local_moe::expert_flags(l)
+            } else {
+                (l.n_cpu_moe, None)
+            };
+            if let Some(n) = whole
                 && has("--n-cpu-moe")
             {
                 put_extra(chat, "n-cpu-moe", &n.to_string());
+            }
+            if let Some(pattern) = split {
+                put_extra(chat, "override-tensor", &pattern);
             }
             if l.cpu_only && has("--device") {
                 put_extra(chat, "device", "none");
@@ -256,6 +305,17 @@ impl RouterPreset {
                 ),
                 ("cache-ram", l.run.slots.cache_ram_mb.map(|v| v.to_string())),
                 (
+                    "no-cache-idle-slots",
+                    l.run.slots.keep_idle.then(|| "true".into()),
+                ),
+                (
+                    "slot-prompt-similarity",
+                    l.run
+                        .slots
+                        .match_chat
+                        .then(|| super::local_flags::SAME_CHAT.into()),
+                ),
+                (
                     "flash-attn",
                     Some(if l.flash_attn { "on" } else { "off" }.into()),
                 ),
@@ -271,9 +331,10 @@ impl RouterPreset {
                 put_extra(chat, "device", device);
             }
         }
-        let chat_ram = model_ram_mb(&chat.model, chat.ctx_size);
+        let chat_ctx = chat.ctx_size;
+        let chat_ram = model_ram_mb(&chat.model, chat_ctx);
         let Some(embed) = self.models.iter_mut().find(|m| m.embeddings) else {
-            return;
+            return Err(EMBED_UNSIZED.into());
         };
         embed.n_gpu_layers = Some(0);
         // All three are necessary for a proof: explicitly exclude the GPU,
@@ -282,38 +343,59 @@ impl RouterPreset {
             .into_iter()
             .all(has)
         {
-            return;
+            return Err(EMBED_ENGINE.into());
         }
         put_extra(embed, "device", "none");
         put_extra(embed, "fit", "off");
         put_extra(embed, "parallel", "1");
         let Some(l) = launch else {
-            return;
+            return Err(EMBED_CHAT_OPEN.into());
         };
-        // Drafts, projectors, disk shards and dynamic fit have additional
-        // residency not captured by a plain-model bound. Refuse co-load
-        // rather than guess at their combined memory.
-        if l.fit
-            || l.draft.is_some()
-            || l.projector.is_some()
-            || l.ple.is_some()
-            || (l.n_cpu_moe.is_some() && !has("--n-cpu-moe"))
+        // Disk shards, dynamic fit and draft heads inside the model's own
+        // file have residency no header bounds. Refuse co-load rather than
+        // guess at their combined memory.
+        let own_heads = l.draft.as_ref().is_some_and(|d| d.model.is_none());
+        if l.fit || own_heads || l.ple.is_some() {
+            return Err(EMBED_CHAT_OPEN.into());
+        }
+        if (l.n_cpu_moe.is_some() && !has("--n-cpu-moe"))
             || !["--cache-type-k", "--cache-type-v"].into_iter().all(has)
         {
-            return;
+            return Err(EMBED_ENGINE.into());
         }
-        let Some(total) = chat_ram
+        let (chat_mb, embed_mb) = chat_ram
             .zip(model_ram_mb(&embed.model, embed.ctx_size))
-            .map(|(chat, embed)| chat.saturating_add(embed))
-        else {
-            return;
+            .ok_or(EMBED_HEADER)?;
+        // A drafter runs at the chat model's context.
+        let draft_mb = match l.draft.as_ref().and_then(|d| d.model.as_deref()) {
+            Some(file) => model_ram_mb(file, chat_ctx).ok_or(EMBED_HEADER)?,
+            None => 0,
         };
-        // Count *all* of the first model's weights and full-precision cache
-        // in RAM even if it was placed on the GPU. This also covers mmap
-        // and OS paging. The second can never allocate dedicated VRAM.
-        if autoconfig::fits_beside(now, (0, total)) {
-            self.models_max = COLOAD_MODELS_MAX;
+        let projector_mb = l.projector.as_ref().map_or(0, |v| v.mb);
+        // Count *all* of the chat model's weights, full-precision cache,
+        // drafter and projector in RAM even if they were placed on the GPU.
+        // This also covers mmap and OS paging. The embeddings model can
+        // never allocate dedicated VRAM.
+        let chat_mb = chat_mb + draft_mb + projector_mb;
+        let slice = Slice {
+            kind: Kind::Embeddings,
+            mem: Mem::ram(embed_mb),
+        };
+        let spare = fit_slices(Mem::ram(chat_mb), &[slice], now, false)?;
+        // The chat model's prompt cache grows into free RAM as chats need
+        // it: it stops short of the slice.
+        if let Some(cache_mb) = l.run.slots.cache_ram_mb
+            && cache_mb > spare.ram_mb
+            && let Some(chat) = self.models.iter_mut().find(|m| m.id == SLOT_CHAT)
+        {
+            let left = if spare.ram_mb < CACHE_RAM_MIN_MB {
+                0
+            } else {
+                spare.ram_mb
+            };
+            put_extra(chat, "cache-ram", &left.to_string());
         }
+        Ok(slice)
     }
 
     /// True if any model in this preset carries an `--mmproj` projector.
@@ -321,12 +403,15 @@ impl RouterPreset {
         self.models.iter().any(|m| m.mmproj.is_some())
     }
 
-    /// The preset section ID of the dedicated local embeddings slot, if any.
-    pub fn embedding_model_id(&self) -> Option<&str> {
+    /// The preset's embeddings model and its room, if it has one.
+    pub fn embed_slot(&self) -> Option<EmbedSlot> {
         self.models
             .iter()
             .find(|m| m.embeddings)
-            .map(|m| m.id.as_str())
+            .map(|m| EmbedSlot {
+                id: m.id.clone(),
+                room: self.embed_room.clone(),
+            })
     }
 
     /// Render a deterministic `llama-server --models-preset` INI document.
@@ -555,6 +640,7 @@ mod tests {
             ngl: 32,
             all_layers: 32,
             n_cpu_moe: None,
+            expert_part: None,
             experts_mb: None,
             fallback_offload: None,
             ctx: 16_384,
@@ -594,7 +680,10 @@ mod tests {
         }));
         let preset = RouterPreset::from_sidecar_plan(&chat, Some(&launch), Some(&dir));
         assert!(preset.has_vision());
-        assert_eq!(preset.embedding_model_id(), Some(SLOT_EMBED));
+        assert_eq!(
+            preset.embed_slot().map(|e| e.id).as_deref(),
+            Some(SLOT_EMBED)
+        );
         assert_eq!(preset.models_max, DEFAULT_MODELS_MAX);
 
         let ini = preset.render_ini();
@@ -614,6 +703,23 @@ mod tests {
 
         let written = preset.write_to(&dir.join("preset.ini")).unwrap();
         assert_eq!(std::fs::read_to_string(written).unwrap(), ini);
+        // A mixture of experts keeps its split layer in router mode too.
+        let split = LaunchArgs {
+            n_cpu_moe: Some(12),
+            expert_part: Some(crate::route::local_moe::ExpertPart::TwoThirds),
+            ..launch.clone()
+        };
+        let mut moe = RouterPreset::from_sidecar_plan(&chat, Some(&split), Some(&dir));
+        let help = include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b13695.txt");
+        moe.configure_coload(Some(&split), FreeNow::default(), help);
+        let ini = moe.render_ini();
+        assert!(ini.contains("n-cpu-moe = 11\n"));
+        assert!(ini.contains("override-tensor = blk[.]11[.]ffn_down_exps[.]weight=CPU\n"));
+        // An engine without `-ot` keeps the split layer wholly in RAM.
+        let mut old = RouterPreset::from_sidecar_plan(&chat, Some(&split), Some(&dir));
+        old.configure_coload(Some(&split), FreeNow::default(), "--n-cpu-moe N\n");
+        let ini = old.render_ini();
+        assert!(ini.contains("n-cpu-moe = 12\n") && !ini.contains("override-tensor"));
         // The actual current engine recognizes the preset's old aliases
         // but rejects them while starting a draft-enabled child.
         let help = include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b13695.txt");
@@ -837,6 +943,40 @@ mod tests {
             preset.models_max,
         );
         assert!(argv.windows(2).any(|w| w == ["--models-max", "2"]));
+        // The slice it got is what the server holds, and too little room
+        // says so instead of loading both.
+        let embed_mb = model_ram_mb(&embed, Some(2_048)).unwrap();
+        assert_eq!(
+            preset.embed_slot(),
+            Some(EmbedSlot {
+                id: "embed".into(),
+                room: Ok(Slice {
+                    kind: Kind::Embeddings,
+                    mem: Mem::ram(embed_mb),
+                }),
+            })
+        );
+        // The prompt cache gives way to the slice: 200 MB to spare is less
+        // than a cache worth keeping, 1,000 MB is a smaller one.
+        l.run.slots.cache_ram_mb = Some(9_000);
+        for (spare, cache) in [(200, "cache-ram = 0"), (1_000, "cache-ram = 1000")] {
+            let ram = 2_048 + ((combined + spare) * 11).div_ceil(10);
+            preset.configure_coload(Some(&l), free(Some(ram)), help);
+            assert_eq!(preset.models_max, 2);
+            let ini = preset.render_ini();
+            assert!(ini.lines().any(|line| line == cache), "{ini}");
+        }
+        l.run.slots.cache_ram_mb = None;
+        let chat_only = model_ram_mb(&chat, preset.models[0].ctx_size).unwrap();
+        let ram = 2_048 + (chat_only * 11).div_ceil(10);
+        preset.configure_coload(Some(&l), free(Some(ram)), help);
+        assert_eq!(preset.models_max, 1);
+        assert_eq!(
+            preset.embed_slot().unwrap().room,
+            Err(format!(
+                "the embeddings model can't load beside the chat model: it needs {embed_mb} MB of memory and the chat model leaves 0 MB"
+            ))
+        );
         l.fit = true;
         preset.configure_coload(Some(&l), free(Some(48_000)), help);
         assert_eq!(preset.models_max, 1, "dynamic first plan is not proven");
@@ -859,6 +999,7 @@ mod tests {
         vision.configure_coload(Some(&l), free(Some(48_000)), help);
         let vision_ini = vision.render_ini();
         let (chat_ini, embed_ini) = vision_ini.split_once("[embed]\n").unwrap();
+        assert_eq!(vision.models_max, 2, "its projector has a known size");
         assert!(chat_ini.contains("no-mmproj-offload = true"));
         assert!(!embed_ini.contains("no-mmproj-offload"));
         assert!(chat_ini.contains("no-kv-unified = true"));
@@ -871,6 +1012,28 @@ mod tests {
             .lines()
             .any(|line| line == "kv-unified = true"));
         assert!(l.to_args().iter().any(|flag| flag == "--no-mmproj-offload"));
+
+        // The projector's 128 MB and a drafter's whole need come out of the
+        // same room: without them the embeddings model still fits.
+        let ram = 2_048 + ((combined + 100) * 11).div_ceil(10);
+        vision.configure_coload(Some(&l), free(Some(ram)), help);
+        assert_eq!(vision.models_max, 1, "the projector takes the room");
+        l.projector = None;
+        vision.configure_coload(Some(&l), free(Some(ram)), help);
+        assert_eq!(vision.models_max, 2);
+        let drafter = dir.join("drafter.gguf");
+        model_fixture(&drafter, 4);
+        l.draft = Some(Box::new(DraftArgs {
+            kind: DraftKind::Simple,
+            model: Some(drafter),
+            on_gpu: false,
+            flags: DraftFlags::default(),
+        }));
+        vision.configure_coload(Some(&l), free(Some(ram)), help);
+        assert_eq!(vision.models_max, 1, "the drafter takes the room");
+        vision.configure_coload(Some(&l), free(Some(48_000)), help);
+        assert_eq!(vision.models_max, 2);
+        l.draft = None;
 
         l.tensor_split = Some(vec![4, 6]);
         assert!(!can_preserve_placement(&l));

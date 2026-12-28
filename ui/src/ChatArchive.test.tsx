@@ -41,4 +41,22 @@ describe("ChatArchive", () => {
     expect(api.setChatArchive).toHaveBeenCalledWith(0);
     expect(await screen.findByText("Auto-archive off")).toBeVisible();
   });
+
+  it("says why it couldn't load, and Try again loads it", async () => {
+    api.getChatArchive.mockReset().mockRejectedValueOnce(new Error("invoke failed: disk full\n    at save (src/api.ts:42:9)")).mockResolvedValueOnce(row());
+    render(<ChatArchive />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^disk full$/);
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByLabelText("Auto-archive idle chats days")).toHaveValue("14");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("a refused change says why and keeps the saved days", async () => {
+    api.setChatArchive.mockRejectedValue(new Error("invoke failed: disk full\n    at save (src/api.ts:42:9)"));
+    render(<ChatArchive />);
+    await userEvent.selectOptions(await screen.findByLabelText("Auto-archive idle chats days"), "7");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^disk full$/);
+    expect(screen.getByLabelText("Auto-archive idle chats days")).toHaveValue("14");
+  });
 });

@@ -49,7 +49,7 @@ describe("Playbooks", () => {
   it("offers Try again when the playbooks fail to load, and lists them once it works", async () => {
     api.getPlaybooks.mockRejectedValueOnce("playbooks folder unreadable").mockResolvedValue(page([FILES]));
     render(<Playbooks />);
-    expect(await screen.findByRole("status")).toHaveTextContent("playbooks folder unreadable");
+    expect(await screen.findByRole("alert")).toHaveTextContent("playbooks folder unreadable");
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(api.getPlaybooks).toHaveBeenCalledTimes(2);
     await screen.findByRole("list", { name: "All playbooks" });
@@ -80,7 +80,7 @@ describe("Playbooks", () => {
     api.duplicatePlaybook.mockResolvedValue(["files-copy", page([FILES, COPY])]);
     const tidy = { ...COPY, name: "Tidy files" };
     api.savePlaybook
-      .mockRejectedValueOnce("Not saved: a step that deletes must be risky")
+      .mockRejectedValueOnce(new Error("Not saved: a step that deletes must be risky"))
       .mockResolvedValueOnce(["Tidy files", page([FILES, tidy])]);
     api.resetPlaybook.mockResolvedValue(page([FILES]));
     render(<Playbooks />);
@@ -95,7 +95,8 @@ describe("Playbooks", () => {
 
     await userEvent.click(editor.getByRole("button", { name: "Save" }));
     expect(api.savePlaybook).toHaveBeenLastCalledWith(COPY.text);
-    expect(editor.getByText("Not saved: a step that deletes must be risky")).toBeVisible();
+    expect(editor.getByRole("alert")).toHaveTextContent(/^Not saved: a step that deletes must be risky$/);
+    expect(editor.getByRole("button", { name: "Save" })).toBeEnabled();
     expect(screen.getByRole("form", { name: "Edit Files (copy)" })).toBeVisible();
 
     await userEvent.type(box, "# tidy");

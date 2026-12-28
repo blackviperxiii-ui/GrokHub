@@ -41,12 +41,17 @@ pub(crate) fn refuse_tool(session: &str, name: &str, args: &Value) -> Option<&'s
             .filter_map(|key| args.get(key).and_then(Value::as_str))
             .any(|raw| crate::memory::is_memory_file(std::path::Path::new(raw.trim())))
     };
+    let writes_memory = |name: &str| {
+        crate::tools::file_ops::changed_paths(name, args)
+            .iter()
+            .any(|raw| crate::memory::is_memory_file(std::path::Path::new(raw)))
+    };
     // A self tool also answers to its server-prefixed name.
     match crate::self_manage::self_tool(name).unwrap_or(name) {
         "know_me_tags" | "session_search" | "recall_memory" | "pulse_read" => Some(NO_READS),
         "remember" | "forget" | "follow_up" => Some(NO_WRITES),
         "read_file" if on_memory() => Some(NO_READS),
-        "write" | "search_replace" if on_memory() => Some(NO_WRITES),
+        name if writes_memory(name) => Some(NO_WRITES),
         _ => None,
     }
 }
@@ -147,6 +152,7 @@ mod tests {
                 tasks: None,
                 owner: None,
                 session: Some(session),
+                live: None,
             };
             crate::tools::dispatch(&ctx, "grep", &args.to_string()).text
         };

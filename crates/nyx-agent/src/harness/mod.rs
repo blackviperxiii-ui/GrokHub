@@ -55,7 +55,7 @@ mod approval;
 mod at_rest;
 mod audit;
 mod backend;
-mod backup;
+pub(crate) mod backup;
 mod brain_tune;
 mod canary;
 mod changes;

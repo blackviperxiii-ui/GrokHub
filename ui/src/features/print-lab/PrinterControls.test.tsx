@@ -1,4 +1,5 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { Activity } from "react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { call } from "../../transport";
@@ -58,12 +59,13 @@ describe("PrinterControls", () => {
   beforeEach(() => {
     cards = 0;
     mocked.mockReset();
-    mocked.mockImplementation(async (command: string) => {
+    mocked.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
       if (command === "printer_control_prepare") {
         cards += 1;
+        const { control } = args?.request as { control: { kind: string } };
         return {
           id: `card-${cards}`,
-          tier: 2,
+          tier: control.kind === "cancel" || control.kind === "exclude_object" ? 2 : 1,
           printer: "K2 Plus",
           address: "192.168.1.40",
           title: "Confirm this printer control?",
@@ -79,68 +81,186 @@ describe("PrinterControls", () => {
   it.each([
     ["printing", "Pause", { kind: "pause" }],
     ["paused", "Resume", { kind: "resume" }],
-    ["printing", "Cancel print", { kind: "cancel" }],
     ["printing", "Turn light on", { kind: "light", on: true }],
     ["idle", "Home", { kind: "home", axes: "all" }],
-    ["printing", "Exclude RIGHT_CUBE", { kind: "exclude_object", name: "RIGHT_CUBE" }],
-  ])("while %s, %s sends only after approval", async (state, button, control) => {
-    const user = userEvent.setup();
+  ])("while %s, %s runs on the click with no approval card", async (state, button, control) => {
     const { onChanged } = show({ state });
-    expect(mocked).not.toHaveBeenCalled();
-
-    await user.click(screen.getByRole("button", { name: button }));
-    const card = await approval();
-    expect(mocked).toHaveBeenCalledWith("printer_control_prepare", {
-      request: { printer: "K2 Plus", control, state, file: "two-parts.gcode" },
+    const headings = screen.getAllByRole("heading").length;
+    // Two clicks in one frame, before the button can be disabled.
+    act(() => {
+      screen.getByRole("button", { name: button }).click();
+      screen.getByRole("button", { name: button }).click();
     });
-    expect(calls("printer_control_approve")).toHaveLength(0);
-    expect(card).toHaveTextContent("K2 Plus (192.168.1.40)");
-
-    await user.click(within(card).getByRole("button", { name: "Approve: Send control" }));
     expect(await screen.findByText("K2 Plus confirmed: Send control.")).toBeVisible();
-    expect(calls("printer_control_approve")).toEqual([["printer_control_approve", { id: "card-1" }]]);
+    expect(mocked.mock.calls).toEqual([
+      ["printer_control_prepare", { request: { printer: "K2 Plus", control, state, file: "two-parts.gcode" } }],
+      ["printer_control_approve", { id: "card-1" }],
+    ]);
+    expect(screen.queryByRole("group")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("heading")).toHaveLength(headings);
+    expect(screen.getByRole("button", { name: button })).toBeEnabled();
     expect(onChanged).toHaveBeenCalledTimes(1);
   });
 
-  it("sets only the entered temperatures and discards a declined card", async () => {
+  it.each([
+    ["Cancel print", { kind: "cancel" }],
+    ["Exclude RIGHT_CUBE", { kind: "exclude_object", name: "RIGHT_CUBE" }],
+  ])("%s sends only after approval", async (button, control) => {
+    const user = userEvent.setup();
+    const { onChanged } = show();
+    await user.click(screen.getByRole("button", { name: button }));
+    const card = await approval();
+    expect(mocked.mock.calls).toEqual([
+      [
+        "printer_control_prepare",
+        { request: { printer: "K2 Plus", control, state: "printing", file: "two-parts.gcode" } },
+      ],
+    ]);
+    expect(card).toHaveTextContent("K2 Plus (192.168.1.40)");
+
+    await user.dblClick(within(card).getByRole("button", { name: "Approve: Send control" }));
+    expect(await screen.findByText("K2 Plus confirmed: Send control.")).toBeVisible();
+    expect(calls("printer_control_approve")).toEqual([["printer_control_approve", { id: "card-1" }]]);
+    expect(screen.queryByRole("group")).not.toBeInTheDocument();
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("sets only the entered temperatures", async () => {
     const user = userEvent.setup();
     show();
-    await user.type(screen.getByLabelText("Nozzle target (°C)"), "225");
-    await user.type(screen.getByLabelText("Chamber target (°C)"), "0");
-    await user.click(screen.getByRole("button", { name: "Set temperatures" }));
-    let card = await approval();
-    expect(calls("printer_control_prepare")[0]).toEqual([
-      "printer_control_prepare",
-      {
-        request: {
-          printer: "K2 Plus",
-          control: { kind: "temps", nozzle: 225, bed: null, chamber: 0 },
-          state: "printing",
-          file: "two-parts.gcode",
-        },
-      },
-    ]);
-    await user.click(within(card).getByRole("button", { name: "Not now" }));
-    expect(mocked).toHaveBeenCalledWith("printer_control_discard", { id: "card-1" });
-    expect(calls("printer_control_approve")).toHaveLength(0);
-
-    await user.clear(screen.getByLabelText("Nozzle target (°C)"));
     await user.type(screen.getByLabelText("Nozzle target (°C)"), "400");
     await user.click(screen.getByRole("button", { name: "Set temperatures" }));
     expect(screen.getByRole("alert")).toHaveTextContent("Nozzle takes a whole number from 0 to 350 °C.");
-    expect(calls("printer_control_prepare")).toHaveLength(1);
+    expect(mocked).not.toHaveBeenCalled();
 
     await user.clear(screen.getByLabelText("Nozzle target (°C)"));
+    await user.type(screen.getByLabelText("Nozzle target (°C)"), "225");
+    await user.type(screen.getByLabelText("Chamber target (°C)"), "0");
     await user.click(screen.getByRole("button", { name: "Set temperatures" }));
-    card = await approval();
-    await user.click(within(card).getByRole("button", { name: "Approve: Send control" }));
     await waitFor(() => expect(screen.getByLabelText("Chamber target (°C)")).toHaveValue(null));
+    expect(mocked.mock.calls).toEqual([
+      [
+        "printer_control_prepare",
+        {
+          request: {
+            printer: "K2 Plus",
+            control: { kind: "temps", nozzle: 225, bed: null, chamber: 0 },
+            state: "printing",
+            file: "two-parts.gcode",
+          },
+        },
+      ],
+      ["printer_control_approve", { id: "card-1" }],
+    ]);
+  });
+
+  it("closes the cancel card on Not now and leaves every control usable", async () => {
+    const user = userEvent.setup();
+    show();
+    await user.click(screen.getByRole("button", { name: "Cancel print" }));
+    await user.click(within(await approval()).getByRole("button", { name: "Not now" }));
+    expect(mocked).toHaveBeenLastCalledWith("printer_control_discard", { id: "card-1" });
+    expect(screen.queryByRole("group")).not.toBeInTheDocument();
+    for (const name of ["Pause", "Cancel print", "Turn light on", "Set temperatures"]) {
+      expect(screen.getByRole("button", { name })).toBeEnabled();
+    }
+    expect(calls("printer_control_approve")).toHaveLength(0);
+  });
+
+  it("an open cancel card doesn't lock the other controls", async () => {
+    const user = userEvent.setup();
+    show();
+    await user.click(screen.getByRole("button", { name: "Cancel print" }));
+    await approval();
+    await user.click(screen.getByRole("button", { name: "Turn light on" }));
+    expect(await screen.findByText("K2 Plus confirmed: Send control.")).toBeVisible();
+    expect(screen.queryByRole("group")).not.toBeInTheDocument();
+    expect(calls("printer_control_discard")).toEqual([["printer_control_discard", { id: "card-1" }]]);
+    expect(calls("printer_control_approve")).toEqual([["printer_control_approve", { id: "card-2" }]]);
+  });
+
+  it.each([
+    ["Turn light on", "succeeds"],
+    ["Turn light on", "fails"],
+    ["Cancel print", "succeeds"],
+    ["Cancel print", "fails"],
+  ])("%s that %s while the page is hidden doesn't stay stuck", async (button, outcome) => {
+    const user = userEvent.setup();
+    const base = mocked.getMockImplementation()!;
+    let settle = () => {};
+    mocked.mockImplementation((command, args) =>
+      command === "printer_control_approve"
+        ? new Promise((resolve, reject) => {
+            settle = () => (outcome === "fails" ? reject("The printer closed the connection.") : resolve({ confirmed: true }));
+          })
+        : base(command, args),
+    );
+    // App.tsx keeps Print Lab in an <Activity>: hidden runs cleanups and keeps state.
+    const page = (mode: "visible" | "hidden") => (
+      <Activity mode={mode}>
+        <PrinterControls printer="K2 Plus" telemetry={telemetry()} disabled={false} onChanged={() => {}} />
+      </Activity>
+    );
+    const { rerender } = render(page("visible"));
+    await user.click(screen.getByRole("button", { name: button }));
+    if (button === "Cancel print") {
+      await user.click(within(await approval()).getByRole("button", { name: "Approve: Send control" }));
+    }
+    await waitFor(() => expect(calls("printer_control_approve")).toHaveLength(1));
+    expect(screen.getByRole("button", { name: "Pause" })).toBeDisabled();
+
+    rerender(page("hidden"));
+    await act(async () => settle());
+    rerender(page("visible"));
+    expect(screen.queryByRole("group")).not.toBeInTheDocument();
+    for (const name of ["Pause", "Cancel print", "Turn light on", "Set temperatures"]) {
+      expect(screen.getByRole("button", { name })).toBeEnabled();
+    }
+  });
+
+  it("drops an open card when the page is hidden", async () => {
+    const user = userEvent.setup();
+    const page = (mode: "visible" | "hidden") => (
+      <Activity mode={mode}>
+        <PrinterControls printer="K2 Plus" telemetry={telemetry()} disabled={false} onChanged={() => {}} />
+      </Activity>
+    );
+    const { rerender } = render(page("visible"));
+    await user.click(screen.getByRole("button", { name: "Cancel print" }));
+    await approval();
+    rerender(page("hidden"));
+    expect(mocked).toHaveBeenLastCalledWith("printer_control_discard", { id: "card-1" });
+    rerender(page("visible"));
+    expect(screen.queryByRole("group")).not.toBeInTheDocument();
+    expect(calls("printer_control_approve")).toHaveLength(0);
+  });
+
+  it("discards a cancel card that arrives while the page is hidden", async () => {
+    const user = userEvent.setup();
+    const base = mocked.getMockImplementation()!;
+    let arrive = () => {};
+    mocked.mockImplementation(async (command, args) => {
+      if (command === "printer_control_prepare") await new Promise<void>((resolve) => (arrive = resolve));
+      return base(command, args);
+    });
+    const page = (mode: "visible" | "hidden") => (
+      <Activity mode={mode}>
+        <PrinterControls printer="K2 Plus" telemetry={telemetry()} disabled={false} onChanged={() => {}} />
+      </Activity>
+    );
+    const { rerender } = render(page("visible"));
+    await user.click(screen.getByRole("button", { name: "Cancel print" }));
+    rerender(page("hidden"));
+    await act(async () => arrive());
+    expect(mocked).toHaveBeenLastCalledWith("printer_control_discard", { id: "card-1" });
+    rerender(page("visible"));
+    expect(screen.queryByRole("group")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel print" })).toBeEnabled();
   });
 
   it("reports failed and unconfirmed controls without sending them again", async () => {
     const user = userEvent.setup();
-    const base = mocked.getMockImplementation();
-    if (!base) throw new Error("missing transport mock");
+    const base = mocked.getMockImplementation()!;
     let attempts = 0;
     mocked.mockImplementation(async (command, args) => {
       if (command === "printer_control_approve") {
@@ -152,14 +272,15 @@ describe("PrinterControls", () => {
     });
     const { rerender, onChanged } = show();
 
-    await user.click(screen.getByRole("button", { name: "Pause" }));
-    await user.dblClick(within(await approval()).getByRole("button", { name: "Approve: Send control" }));
+    await user.click(screen.getByRole("button", { name: "Cancel print" }));
+    await user.click(within(await approval()).getByRole("button", { name: "Approve: Send control" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("It may have run");
+    expect(screen.queryByRole("group")).not.toBeInTheDocument();
     expect(calls("printer_control_approve")).toHaveLength(1);
 
     await user.click(screen.getByRole("button", { name: "Pause" }));
-    await user.click(within(await approval()).getByRole("button", { name: "Approve: Send control" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("K2 Plus hasn't confirmed it");
+    expect(await screen.findByText(/K2 Plus hasn't confirmed it/)).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(calls("printer_control_approve")).toHaveLength(2);
 
     rerender(
@@ -176,7 +297,7 @@ describe("PrinterControls", () => {
 
   it("limits controls by printer state and excludes objects only while printing", async () => {
     const user = userEvent.setup();
-    const { rerender, onChanged, unmount } = show({
+    const { rerender, onChanged } = show({
       light: true,
       excludeObject: {
         objects: ["LEFT_CUBE", "RIGHT_CUBE"],
@@ -197,7 +318,7 @@ describe("PrinterControls", () => {
     expect(screen.getByRole("button", { name: "Exclude LEFT_CUBE" })).toBeDisabled();
     await user.selectOptions(screen.getByLabelText("Home axes"), "z");
     await user.click(screen.getByRole("button", { name: "Home" }));
-    await approval();
+    await screen.findByText("K2 Plus confirmed: Send control.");
     expect(calls("printer_control_prepare")[0]?.[1]).toEqual({
       request: {
         printer: "K2 Plus",
@@ -206,9 +327,6 @@ describe("PrinterControls", () => {
         file: "two-parts.gcode",
       },
     });
-    unmount();
-    expect(mocked).toHaveBeenCalledWith("printer_control_discard", { id: "card-1" });
-    expect(calls("printer_control_approve")).toHaveLength(0);
   });
 
   it("offers only pause and cancel for a resin printer", () => {

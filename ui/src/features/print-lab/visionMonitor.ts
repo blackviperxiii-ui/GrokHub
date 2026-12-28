@@ -233,7 +233,7 @@ function notify(printer: string, session: string, alert: VisionAlert) {
   try {
     if (typeof Notification !== "undefined" && Notification.permission === "granted") {
       new Notification(`Possible print failure on ${printer}`, {
-        body: "Open Print Lab to check the printer. The print continues until you approve a pause.",
+        body: "Open Print Lab to check the printer. The print continues until you pause it.",
         tag: `print-vision-${session}-${alert.id}`,
       });
     }

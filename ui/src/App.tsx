@@ -18,6 +18,8 @@ import { keyLabel } from "./features/rail/keyLabel";
 import { markCodeTabOpened } from "./features/fleet/detectedTools";
 import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { startPoll } from "./features/poll/startPoll";
+import { answerPlanNudge, type PlanNudge } from "./features/plan-notice/api";
+import { usePlanNotice } from "./features/plan-notice/usePlanNotice";
 import {
   CORE_ONLY,
   getCapabilities,
@@ -75,6 +77,7 @@ import {
   markRead,
   NO_NOTICES,
   pushNotice,
+  removeNotice,
   pushToastOnly,
   spendAction,
   type Notice,
@@ -361,6 +364,14 @@ export function App() {
       setNotices((now) => pushNotice(now, kind, text, Date.now(), action, from, durationMs));
     },
     [],
+  );
+  usePlanNotice(
+    inShell() && !caps.remote,
+    useCallback((nudge: PlanNudge) => {
+      const details: NoticeAction = { kind: "planDetails", label: nudge.primary };
+      const mute: NoticeAction = { kind: "planMute", label: nudge.secondary };
+      setNotices((now) => pushNotice(now, "info", nudge.title, Date.now(), details, "Your plan", undefined, mute));
+    }, []),
   );
   /** Something happened in a chat: the entry names the chat and opens it. */
   const notifyChat = useCallback(
@@ -901,9 +912,17 @@ export function App() {
     setGoTo((now) => ({ section: "localAi", n: (now?.n ?? 0) + 1, model: id }));
     setView("settings");
   }
-  function noticeAction(picked: Notice) {
-    const action = picked.action;
-    if (!action) return;
+  function answerPlan(picked: Notice, primary: boolean) {
+    setNotices((now) => removeNotice(now, picked.id));
+    // A lost answer is harmless: the shell already waits 30 days to ask again.
+    answerPlanNudge(primary).catch(() => {});
+  }
+  function clearBell() {
+    const asked = notices.items.find((n) => n.decline?.kind === "planMute");
+    if (asked) answerPlan(asked, false);
+    setNotices(clearNotices);
+  }
+  function noticeAction(picked: Notice, action: NoticeAction) {
     setNotices((now) => spendAction(now, picked.id));
     if (action.kind === "draft") ask(action.text);
     else if (action.kind === "chat") {
@@ -912,6 +931,11 @@ export function App() {
     }
     else if (action.kind === "automations") setView("automations");
     else if (action.kind === "settings") run({ kind: "settings", section: action.section });
+    else if (action.kind === "planDetails") {
+      answerPlan(picked, true);
+      run({ kind: "settings", section: "account", targetText: "Your plan" });
+    }
+    else if (action.kind === "planMute") answerPlan(picked, false);
     else if (action.kind === "undoHomeTriage") {
       const undo = homeUndoRef.current.get(action.id);
       if (undo) {
@@ -1045,6 +1069,9 @@ export function App() {
                 setNotices((now) => pushToastOnly(now, "info", message, Date.now(), undo, "Home", durationMs));
               }}
               onErrorToast={(message) => notify("error", message, undefined, "Home")}
+              onClickFailed={(message) =>
+                setNotices((now) => pushToastOnly(now, "error", message, Date.now(), undefined, "Home"))
+              }
             />
           </Page>
         ) : null;
@@ -1325,7 +1352,7 @@ export function App() {
           <NoticeBell
             notices={notices}
             onOpen={() => setNotices(markRead)}
-            onClear={() => setNotices(clearNotices)}
+            onClear={clearBell}
             onAction={noticeAction}
           />
           <button
@@ -1469,7 +1496,7 @@ export function App() {
           <CreativeMomentsPrompt suppressed={modalOpen} />
         </>
       )}
-      <ToastStack notices={notices} onAction={noticeAction} suppressed={modalOpen} />
+      <ToastStack notices={notices} onAction={(n) => n.action && noticeAction(n, n.action)} suppressed={modalOpen} />
     </div>
   );
 }

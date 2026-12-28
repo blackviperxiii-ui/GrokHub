@@ -92,6 +92,33 @@ class Drift(unittest.TestCase):
         self.assertEqual(r["gone"], ["v/old:free"])
         self.assertEqual(r["mirror_drift"], [("claude-x-1.0", "prompt", 20_000, 30_000)])
 
+    def test_retired_and_floating_keys_never_reenter_through_drift(self):
+        doc = copy.deepcopy(self.doc)
+        doc["retired"] = ["v/retired:free", "v/superseded"]
+        for key in ["~v/model-latest:free", "~v/model-latest",
+                    "v/retired:free", "v/superseded"]:
+            self.listing[key] = listing_row(key)
+        report = mp.drift(doc, self.listing, TODAY)
+        self.assertEqual(report["new_free"], ["v/new:free"])
+        self.assertEqual(report["new_paid"], ["v/brand-new"])
+        mp.apply(doc, self.listing, report)
+        self.assertEqual(doc["retired"], ["v/retired:free", "v/superseded"])
+        self.assertFalse(set(doc["retired"]) & {r["key"] for r in doc["model"]})
+        self.assertFalse(any(r["key"].startswith("~") for r in doc["model"]))
+        self.assertEqual(mp.drift(doc, self.listing, TODAY)["new_free"], [])
+        # The canonical writer must persist the skip list over weekly runs.
+        self.assertIn('retired = ["v/retired:free", "v/superseded"]', mp.emit(doc))
+
+    def test_shipped_catalog_has_no_retired_or_floating_profile(self):
+        doc = mp.load()
+        rows = {row["key"]: row for row in doc["model"]}
+        self.assertFalse(set(doc["retired"]) & rows.keys())
+        self.assertFalse(any(key.startswith("~") for key in rows))
+        self.assertTrue({"bulk", "cheap", "cheap_code", "long_context"} <=
+                        set(rows["deepseek/deepseek-v4.1-flash-1214"]["roles"]))
+        self.assertIn("recursive/flint-v1.1:free", rows)
+        self.assertIn("z-ai/glm-5.3:free", rows)
+
     def test_write_applies_it_and_is_idempotent(self):
         doc = copy.deepcopy(self.doc)
         mp.apply(doc, self.listing, mp.drift(doc, self.listing, TODAY))

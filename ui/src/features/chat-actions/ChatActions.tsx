@@ -5,8 +5,6 @@ import {
   codeShipRun,
   shipCommit,
   shipStatus,
-  type CodeDiff,
-  type CodeRangeChanges,
   type CodeShipAction,
   type CodeShipPlan,
   type CodeShipped,
@@ -15,8 +13,10 @@ import {
 } from "../../api";
 import { errorText } from "../../errorText";
 import { ConfirmRow } from "../../ui";
-import { DiffView, readDiffLayout } from "../diff/DiffView";
-import { chatTurnChanges, chatTurnDiff, chatTurnKeep, chatTurnMark, chatTurnUndo } from "./api";
+import { ChangesCard } from "./ChangesCard";
+import { ConflictFiles, conflictCount } from "./ConflictFiles";
+import { RevertCommits } from "./RevertCommits";
+import { chatConflicts, type Conflicts } from "./api";
 import {
   CHAT_ACTIONS,
   awaitReview,
@@ -28,14 +28,62 @@ import {
   useRunOnce,
   type ChatAction,
 } from "./actions";
+import { OutputText } from "../code/OutputText";
 import "./ChatActions.css";
 
-export function ChatActionBar({ busy, onRun }: { busy: boolean; onRun: (action: ChatAction) => void }) {
+const CONFLICTS_EVENT = "nyx-chat-conflicts";
+interface ConflictsRead {
+  conversationId: string;
+  count: number;
+}
+
+export function ChatActionBar({
+  conversationId,
+  busy,
+  onRun,
+}: {
+  conversationId: string;
+  busy: boolean;
+  onRun: (action: ChatAction) => void;
+}) {
+  const [conflicts, setConflicts] = useState(0);
+  // The Ship card tells the badge what it read, so settling a file there counts down here.
+  useEffect(() => {
+    const onConflicts = (event: Event) => {
+      const found = (event as CustomEvent<ConflictsRead>).detail;
+      if (found.conversationId === conversationId) setConflicts(found.count);
+    };
+    window.addEventListener(CONFLICTS_EVENT, onConflicts);
+    return () => window.removeEventListener(CONFLICTS_EVENT, onConflicts);
+  }, [conversationId]);
+  // Read when the chat opens and after each reply, which may have merged.
+  useEffect(() => {
+    if (busy) return;
+    let cancelled = false;
+    chatConflicts(conversationId).then(
+      (found) => {
+        if (!cancelled) setConflicts(found.files.length);
+      },
+      () => {
+        // The Ship card says why; the bar only leaves the badge off.
+        if (!cancelled) setConflicts(0);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [conversationId, busy]);
   return (
     <div className="chat-actions" role="toolbar" aria-label="Project actions">
       {CHAT_ACTIONS.map(({ action, label, hint }) => (
         <button key={action} type="button" title={hint} disabled={busy} onClick={() => onRun(action)}>
           {label}
+          {action === "ship" && conflicts > 0 && (
+            <>
+              {" "}
+              <span className="chat-action-badge">{conflictCount(conflicts)}</span>
+            </>
+          )}
         </button>
       ))}
     </div>
@@ -57,7 +105,7 @@ export function ChatActionCard({
   onSend,
 }: {
   item: ChatActionItem;
-  /** A turn is running in this chat, so Fix waits. */
+  /** A turn is running in this chat, so Fix and the Changes buttons wait. */
   busy?: boolean;
   /** Sends a fix prompt as the next turn in this chat. */
   onSend?: (text: string) => void;
@@ -66,137 +114,11 @@ export function ChatActionCard({
   return (
     <div className="card chat-action-card" role="group" aria-label={label}>
       <span className="card-title">{label}</span>
-      {item.action === "changes" && <ChangesCard conversationId={item.conversationId} />}
+      {item.action === "changes" && <ChangesCard conversationId={item.conversationId} busy={busy} />}
       {item.action === "test" && <TestCard item={item} busy={busy} onSend={onSend} />}
       {item.action === "review" && <ReviewCard item={item} busy={busy} onSend={onSend} />}
-      {item.action === "ship" && <ShipCard conversationId={item.conversationId} />}
+      {item.action === "ship" && <ShipCard conversationId={item.conversationId} busy={busy} />}
     </div>
-  );
-}
-
-export const NO_CHANGES = "Nothing changed since the last reply started.";
-
-const STATUS_WORDS: Record<string, string> = {
-  added: "new",
-  untracked: "new",
-  deleted: "deleted",
-  renamed: "renamed",
-};
-
-function ChangesCard({ conversationId }: { conversationId: string }) {
-  const [list, setList] = useState<CodeRangeChanges | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [diffs, setDiffs] = useState<Record<string, CodeDiff>>({});
-  const [undoing, setUndoing] = useState<string | null>(null);
-  const [working, setWorking] = useState(false);
-  const [reads, setReads] = useState(0);
-
-  useEffect(() => {
-    let cancelled = false;
-    chatTurnChanges(conversationId).then(
-      (next) => {
-        if (cancelled) return;
-        setList(next);
-        setError(null);
-      },
-      (err) => {
-        if (!cancelled) setError(errorText(err));
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [conversationId, reads]);
-
-  /** Runs a Keep or Undo, then drops the diffs it made stale: `path`'s,
-   * or every one when it names none. */
-  async function act(step: () => Promise<void>, path?: string) {
-    setWorking(true);
-    try {
-      await step();
-      setError(null);
-    } catch (err) {
-      setError(errorText(err));
-    }
-    setDiffs((now) => {
-      if (path === undefined) return {};
-      const { [path]: _, ...rest } = now;
-      return rest;
-    });
-    setReads((n) => n + 1);
-    setWorking(false);
-  }
-
-  async function toggle(path: string) {
-    if (diffs[path]) {
-      setDiffs(({ [path]: _, ...rest }) => rest);
-      return;
-    }
-    try {
-      const diff = await chatTurnDiff(conversationId, path);
-      setDiffs((now) => ({ ...now, [path]: diff }));
-    } catch (err) {
-      setError(errorText(err));
-    }
-  }
-
-  if (error && !list) return <p className="card-detail-line plain">{error}</p>;
-  if (!list) return <p className="card-detail-line plain">Reading the changes…</p>;
-  return (
-    <>
-      {error && <p className="card-detail-line plain">{error}</p>}
-      {list.files.length === 0 ? (
-        <p className="card-detail-line plain">{NO_CHANGES}</p>
-      ) : (
-        <ul className="chat-action-files">
-          {list.files.map((f) => (
-            <li key={f.path}>
-              <div className="chat-action-file">
-                <code>{f.path}</code>
-                {STATUS_WORDS[f.status] && <span className="chat-action-tag">{STATUS_WORDS[f.status]}</span>}
-                <button type="button" className="link" onClick={() => void toggle(f.path)}>
-                  {diffs[f.path] ? "Hide" : "Show"}
-                </button>
-                <button
-                  type="button"
-                  className="link"
-                  disabled={working}
-                  onClick={() => void act(() => chatTurnKeep(conversationId, f.path), f.path)}
-                >
-                  Keep
-                </button>
-                <button type="button" className="link" disabled={working} onClick={() => setUndoing(f.path)}>
-                  Undo
-                </button>
-              </div>
-              {undoing === f.path && (
-                <ConfirmRow
-                  question={`Put ${f.path} back?`}
-                  detail="The last reply's change to this file is thrown away."
-                  action="Undo"
-                  cancelLabel="Keep it"
-                  busy={working}
-                  onConfirm={() => {
-                    setUndoing(null);
-                    void act(() => chatTurnUndo(conversationId, f.path), f.path);
-                  }}
-                  onCancel={() => setUndoing(null)}
-                />
-              )}
-              {diffs[f.path] && <DiffView diff={diffs[f.path]} layout={readDiffLayout()} />}
-            </li>
-          ))}
-        </ul>
-      )}
-      {list.more && <p className="card-detail-line plain">More files changed than fit here.</p>}
-      {list.files.length > 0 && (
-        <div className="card-buttons">
-          <button type="button" disabled={working} onClick={() => void act(() => chatTurnMark(conversationId))}>
-            Keep all
-          </button>
-        </div>
-      )}
-    </>
   );
 }
 
@@ -248,7 +170,7 @@ function TestCard({
       )}
       <details className="chat-action-output">
         <summary>Output of {result.command}</summary>
-        <pre>{result.output}</pre>
+        <OutputText text={result.output} conversationId={conversationId} />
       </details>
       <div className="card-buttons">
         {result.exit !== 0 && onSend && (
@@ -326,7 +248,25 @@ const SHIP_WORDS: Record<CodeShipAction, { button: string; verb: string }> = {
   pr: { button: "Open PR", verb: "Open a pull request for" },
 };
 
-function ShipCard({ conversationId }: { conversationId: string }) {
+function CommitBlocks({ why }: { why: string[] }) {
+  return (
+    <ul className="chat-action-blocked" aria-label="Before you can commit">
+      {why.map((line) => (
+        <li key={line}>{line}</li>
+      ))}
+    </ul>
+  );
+}
+
+/** Why Push and Open PR won't run, read before either is clicked. */
+function shipBlocks(plans: Partial<Record<CodeShipAction, CodeShipPlan>>): string[] {
+  const push = plans.push?.blocked;
+  const pr = plans.pr?.blocked;
+  if (push && push === pr) return [push];
+  return [...(push ? [`Push: ${push}`] : []), ...(pr ? [`Open PR: ${pr}`] : [])];
+}
+
+function ShipCard({ conversationId, busy }: { conversationId: string; busy: boolean }) {
   const [status, setStatus] = useState<ShipStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
@@ -334,6 +274,54 @@ function ShipCard({ conversationId }: { conversationId: string }) {
   const [branch, setBranch] = useState("");
   const [shipped, setShipped] = useState<CodeShipped | null>(null);
   const [reads, setReads] = useState(0);
+  const [plans, setPlans] = useState<Partial<Record<CodeShipAction, CodeShipPlan>>>({});
+  const [conflicts, setConflicts] = useState<Conflicts | null>(null);
+  const [conflictError, setConflictError] = useState<string | null>(null);
+  const [reverting, setReverting] = useState(false);
+  const [reverted, setReverted] = useState<string | null>(null);
+  const committed = status?.shipped ?? null;
+
+  useEffect(() => {
+    let cancelled = false;
+    chatConflicts(conversationId).then(
+      (found) => {
+        if (cancelled) return;
+        setConflicts(found);
+        setConflictError(null);
+      },
+      (err) => {
+        if (!cancelled) setConflictError(errorText(err));
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [conversationId, reads]);
+
+  useEffect(() => {
+    if (!conflicts) return;
+    const detail: ConflictsRead = { conversationId, count: conflicts.files.length };
+    window.dispatchEvent(new CustomEvent(CONFLICTS_EVENT, { detail }));
+  }, [conversationId, conflicts]);
+
+  // `busy` too: a reply that starts or ends changes what is in the way.
+  useEffect(() => {
+    if (!committed) return;
+    let cancelled = false;
+    for (const action of ["push", "pr"] as const) {
+      codeShipPlan(action, conversationId).then(
+        (next) => {
+          if (!cancelled) setPlans((now) => ({ ...now, [action]: next }));
+        },
+        (err) => {
+          if (!cancelled) setError(errorText(err));
+        },
+      );
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [conversationId, committed, reads, busy]);
 
   useEffect(() => {
     let cancelled = false;
@@ -366,24 +354,37 @@ function ShipCard({ conversationId }: { conversationId: string }) {
   const plan = (action: CodeShipAction) =>
     step(async () => {
       const next = await codeShipPlan(action, conversationId);
-      if (next.blocked) throw new Error(next.blocked);
-      setAsking(next);
+      setPlans((now) => ({ ...now, [action]: next }));
+      if (!next.blocked) setAsking(next);
     });
 
   if (!status) return <p className="card-detail-line plain">{error ?? "Checking the change…"}</p>;
   const commit = status.commit;
   const checks = status.checks;
+  const inConflict = conflicts?.files.length ?? 0;
+  const blocks = shipBlocks(plans);
   return (
     <>
       {error && <p className="card-detail-line plain">{error}</p>}
+      {conflictError && <p className="card-detail-line plain">{conflictError}</p>}
+      {inConflict > 0 && <span className="chat-action-badge">{conflictCount(inConflict)}</span>}
+      {conflicts && (
+        <ConflictFiles
+          conversationId={conversationId}
+          conflicts={conflicts}
+          busy={busy || working}
+          onChange={(next) => {
+            setConflicts(next);
+            if (next.files.length < inConflict) setReads((n) => n + 1);
+          }}
+        />
+      )}
       {status.shipped ? (
         <p className="card-detail-line plain">Committed {status.shipped.slice(0, 8)}. Nothing else to commit.</p>
       ) : checks?.newBranch ? (
         <>
-          <p className="card-detail-line plain">
-            {checks.branch ? `${checks.branch} takes no commits from here.` : "This folder isn't on a branch."} Put
-            the change on a new branch first.
-          </p>
+          <CommitBlocks why={status.blocked} />
+          <p className="card-detail-line plain">Put the change on a new branch first.</p>
           <div className="card-buttons">
             <input
               aria-label="New branch name"
@@ -406,11 +407,7 @@ function ShipCard({ conversationId }: { conversationId: string }) {
           </div>
         </>
       ) : status.blocked.length > 0 ? (
-        <ul className="chat-action-blocked" aria-label="Before you can commit">
-          {status.blocked.map((why) => (
-            <li key={why}>{why}</li>
-          ))}
-        </ul>
+        <CommitBlocks why={status.blocked} />
       ) : commit?.confirm ? (
         <>
           <p className="card-detail-line plain">
@@ -457,32 +454,65 @@ function ShipCard({ conversationId }: { conversationId: string }) {
                 const done = await codeShipRun(asking.action, asking.command, conversationId);
                 setAsking(null);
                 setShipped(done);
+                setReads((n) => n + 1);
               })
             }
             onCancel={() => setAsking(null)}
           />
         ) : (
-          <div className="card-buttons">
-            <button type="button" disabled={working} onClick={() => void plan("push")}>
-              Push
-            </button>
-            <button type="button" disabled={working} onClick={() => void plan("pr")}>
-              Open PR
-            </button>
-          </div>
+          <>
+            {blocks.length > 0 && (
+              <ul className="chat-action-blocked" aria-label="Before you can ship">
+                {blocks.map((why) => (
+                  <li key={why}>{why}</li>
+                ))}
+              </ul>
+            )}
+            <div className="card-buttons">
+              <button type="button" disabled={working || !!plans.push?.blocked} onClick={() => void plan("push")}>
+                Push
+              </button>
+              <button type="button" disabled={working || !!plans.pr?.blocked} onClick={() => void plan("pr")}>
+                Open PR
+              </button>
+            </div>
+          </>
         ))}
       {shipped && (
         <p className="card-detail-line plain">
           {shipped.exit === 0 ? shipped.summary : `It didn't go through (exit code ${shipped.exit}). ${shipped.summary}`}
         </p>
       )}
+      {reverted && (
+        <p className="card-detail-line plain" role="status">
+          {reverted}
+        </p>
+      )}
+      {reverting && (
+        <RevertCommits
+          key={reads}
+          conversationId={conversationId}
+          busy={busy || working}
+          onReverted={(summary) => {
+            setReverted(summary);
+            setReverting(false);
+            setAsking(null);
+            setShipped(null);
+            setReads((n) => n + 1);
+          }}
+        />
+      )}
       <div className="card-buttons">
+        <button type="button" aria-expanded={reverting} onClick={() => setReverting((on) => !on)}>
+          Revert a commit
+        </button>
         <button
           type="button"
           disabled={working}
           onClick={() => {
             setAsking(null);
             setShipped(null);
+            setReverted(null);
             setReads((n) => n + 1);
           }}
         >

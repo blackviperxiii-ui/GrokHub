@@ -619,6 +619,7 @@ impl Runner<'_> {
     /// code. A non-zero exit fails the step unless `exit_ok` (the next step
     /// checks this step's exit code itself).
     fn dispatch(&self, tool: &str, arguments: &str, exit_ok: bool) -> Result<StepOut, String> {
+        let _budget = tools::output_budget::bind(tools::output_budget::MIN_CONTEXT_TOKENS);
         let ctx = ToolCtx {
             workspace: self.spec.workspace,
             desktop: None,
@@ -626,6 +627,7 @@ impl Runner<'_> {
             tasks: None,
             owner: None,
             session: self.session,
+            live: None,
         };
         let out = tools::dispatch(&ctx, tool, arguments);
         let text = nyx_core::redact_secrets(&out.text);

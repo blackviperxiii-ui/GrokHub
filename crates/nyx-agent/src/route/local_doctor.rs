@@ -17,6 +17,7 @@ use nyx_core::local_profile::{Backend, Gpu, GpuVendor};
 use nyx_core::runtime_download::{self as rd, RocmProbe, VulkanProbe};
 use serde::Serialize;
 
+use super::local_vision::ProjectorRefusal;
 use super::{local, local_autoconfig, local_gov, local_sidecar, local_spec};
 
 /// Structured diagnostics reported by Local Doctor.
@@ -229,6 +230,13 @@ fn folder_facts(config_dir: &Path, facts: &mut Vec<String>) {
                 "Helper files there, never loaded as the chat model: {}.",
                 list(&helpers)
             ));
+        }
+        for (model, _) in &chat {
+            if let Err(why @ ProjectorRefusal::Mismatch(_)) =
+                super::local_vision::projector_for(model)
+            {
+                facts.push(format!("{} can't read pictures: {why}.", name(model)));
+            }
         }
         let parts = files_with(&dir, ".part");
         if !parts.is_empty() {

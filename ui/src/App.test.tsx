@@ -1321,6 +1321,61 @@ describe("App", () => {
     });
   });
 
+  describe("the plan nudge", () => {
+    const desktop = window as unknown as Record<string, unknown>;
+    const TITLE = "A bigger Grok plan includes more capacity for this kind of work. Want details?";
+    const invoke = vi.fn(async (command: string): Promise<unknown> => {
+      // Unanswered as far as the shell knows, so any second look would show it again.
+      if (command === "budget_card") return { title: TITLE, primary: "Details", secondary: "Not now" };
+      if (command === "answer_budget_card") return null;
+      if (command === "plugin:event|listen") return 1;
+      if (command === "plugin:event|unlisten") return null;
+      throw new Error(`not mocked: ${command}`);
+    });
+    const calls = (command: string) => invoke.mock.calls.filter(([c]) => c === command);
+
+    beforeEach(() => {
+      invoke.mockClear();
+      desktop.__TAURI_INTERNALS__ = { invoke, transformCallback: (fn: unknown) => fn };
+      desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+      api.getCapabilities.mockResolvedValue(DESKTOP);
+      return () => {
+        delete desktop.__TAURI_INTERNALS__;
+        delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+      };
+    });
+
+    async function openBell() {
+      await userEvent.click(await screen.findByRole("button", { name: "Notifications, 1 new" }));
+      return screen.getByRole("region", { name: "Notifications" });
+    }
+
+    it.each([
+      ["Not now", false],
+      ["Details", true],
+    ])("lands in the bell once, and %s clears it", async (name, primary) => {
+      render(<App />);
+      await screen.findByRole("button", { name: "Notifications, 1 new" });
+      expect(screen.queryByText(TITLE)).toBeNull(); // No toast: only the bell's number.
+      const menu = await openBell();
+      expect(within(menu).getAllByRole("listitem")).toHaveLength(1);
+      expect(menu).toHaveTextContent(TITLE);
+      await userEvent.click(within(menu).getByRole("button", { name }));
+      expect(invoke).toHaveBeenCalledWith("answer_budget_card", { key: "nudge", primary }, undefined);
+      expect(screen.queryByText(TITLE)).toBeNull();
+      expect(screen.getByRole("button", { name: "Notifications" })).toBeVisible();
+      expect(calls("answer_budget_card")).toHaveLength(1);
+    });
+
+    it("Clear all counts as Not now", async () => {
+      render(<App />);
+      const menu = await openBell();
+      await userEvent.click(within(menu).getByRole("button", { name: "Clear all" }));
+      expect(invoke).toHaveBeenCalledWith("answer_budget_card", { key: "nudge", primary: false }, undefined);
+      expect(screen.queryByText(TITLE)).toBeNull();
+    });
+  });
+
   it("puts a scheduled run's result in the bell, not the chat, with a follow-up", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     ranHandlers.length = 0;
@@ -1569,7 +1624,7 @@ describe("App", () => {
     }
   });
 
-  it("hides Settings: Code in the command palette until Code in a project has been used", async () => {
+  it("hides Settings: Code in the command palette until Attach project in Chat has been used", async () => {
     api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
     render(<App />);
     await screen.findByRole("navigation", { name: "Views" });
@@ -1577,11 +1632,12 @@ describe("App", () => {
     await userEvent.keyboard("{Control>}k{/Control}");
     let paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });
     expect(within(paletteDialog).queryByRole("option", { name: "Settings: Code" })).toBeNull();
+    expect(within(paletteDialog).queryByRole("option", { name: "Code in a project" })).toBeNull();
     await userEvent.keyboard("{Escape}");
 
     await userEvent.keyboard("{Control>}k{/Control}");
     paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });
-    await userEvent.click(within(paletteDialog).getByRole("option", { name: "Code in a project" }));
+    await userEvent.click(within(paletteDialog).getByRole("option", { name: "Attach project in Chat" }));
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
 
     await userEvent.keyboard("{Control>}k{/Control}");

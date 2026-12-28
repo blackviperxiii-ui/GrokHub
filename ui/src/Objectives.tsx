@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getMission, setMissionDone, type MissionPage, type StepStatus } from "./api";
-import { Goals, TRY_AGAIN } from "./Goals";
+import { CardSkeleton, Goals, TRY_AGAIN } from "./Goals";
 import { NO_STEPS, Weeks, XpBar } from "./xp";
 import { PageShell } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
@@ -121,78 +121,6 @@ export function Objectives({
         {page && <XpBar xp={page.xp} full />}
       </div>
       <StatusLine note={note} />
-      {page === null && !note && (
-        <div className="wb-skel-card" aria-busy="true">
-          <span className="sr-only">Loading objectives…</span>
-          <div className="wb-skel wb-skel--title" />
-          <div className="wb-skel" />
-          <div className="wb-skel wb-skel--short" />
-        </div>
-      )}
-      {page && (
-        <div className="card objectives-card">
-          <div className="xp-line">
-            <span className="xp-level">Today's objectives</span>
-            {mission && mission.total > 0 && (
-              <span className="xp-amount">
-                {mission.done} / {mission.total}
-              </span>
-            )}
-          </div>
-          {mission && steps.length > 0 ? (
-            <>
-              <p className="home-muted">
-                {mission.title && (
-                  <>
-                    <strong>{mission.title}</strong>
-                    {" · "}
-                  </>
-                )}
-                {STATUS[mission.status] ?? mission.status}
-              </p>
-              <ol className="objectives-steps" aria-label="Steps">
-                {steps.map((s, i) => (
-                  <li key={s.id} className={`${s.status}${i === current ? " current" : ""}`}>
-                    <span className="objectives-text">{s.text}</span>
-                    {STEP_TAGS[s.status] && <span className="objectives-tag">{STEP_TAGS[s.status]}</span>}
-                  </li>
-                ))}
-              </ol>
-              <div className="card-buttons">
-                <button
-                  type="button"
-                  className={canAccept ? "quiet" : "wb-card-primary"}
-                  onClick={() => onOpenChat(mission.conversationId)}
-                >
-                  Open the chat
-                </button>
-                {canAccept && (
-                  <button
-                    type="button"
-                    className="wb-primary-btn"
-                    disabled={busy}
-                    title={ACCEPT_HELP}
-                    onClick={() => void toggle(true)}
-                  >
-                    Accept as done
-                  </button>
-                )}
-                {!remote && mission.accepted && (
-                  <button type="button" className="quiet" disabled={busy} onClick={() => void toggle(false)}>
-                    Undo
-                  </button>
-                )}
-              </div>
-            </>
-          ) : (
-            <p className="home-muted">{NO_STEPS}</p>
-          )}
-          <div className="objectives-streak-foot">
-            <Weeks week={page.xp.week} />
-            {page.xp.today > 0 && <p className="home-muted">+{page.xp.today.toLocaleString("en-US")} XP today</p>}
-          </div>
-        </div>
-      )}
       {page === null && note?.error && (
         <div className="card-buttons">
           <button type="button" className="quiet" onClick={retry}>
@@ -213,7 +141,73 @@ export function Objectives({
             },
           );
         }}
-      />
+      >
+        {page === null && !note && <CardSkeleton label="Loading objectives…" />}
+        {page && (
+          <div className="card objectives-card">
+            <div className="xp-line">
+              <span className="xp-level">Today's objectives</span>
+              {mission && mission.total > 0 && (
+                <span className="xp-amount">
+                  {mission.done} / {mission.total}
+                </span>
+              )}
+            </div>
+            {mission && steps.length > 0 ? (
+              <>
+                <p className="home-muted">
+                  {mission.title && (
+                    <>
+                      <strong>{mission.title}</strong>
+                      {" · "}
+                    </>
+                  )}
+                  {STATUS[mission.status] ?? mission.status}
+                </p>
+                <ol className="objectives-steps" aria-label="Steps">
+                  {steps.map((s, i) => (
+                    <li key={s.id} className={`${s.status}${i === current ? " current" : ""}`}>
+                      <span className="objectives-text">{s.text}</span>
+                      {STEP_TAGS[s.status] && <span className="objectives-tag">{STEP_TAGS[s.status]}</span>}
+                    </li>
+                  ))}
+                </ol>
+                <div className="card-buttons">
+                  <button
+                    type="button"
+                    className={canAccept ? "quiet" : "wb-card-primary"}
+                    onClick={() => onOpenChat(mission.conversationId)}
+                  >
+                    Open the chat
+                  </button>
+                  {canAccept && (
+                    <button
+                      type="button"
+                      className="wb-primary-btn"
+                      disabled={busy}
+                      title={ACCEPT_HELP}
+                      onClick={() => void toggle(true)}
+                    >
+                      Accept as done
+                    </button>
+                  )}
+                  {!remote && mission.accepted && (
+                    <button type="button" className="quiet" disabled={busy} onClick={() => void toggle(false)}>
+                      Undo
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : (
+              <p className="home-muted">{NO_STEPS}</p>
+            )}
+            <div className="objectives-streak-foot">
+              <Weeks week={page.xp.week} />
+              {page.xp.today > 0 && <p className="home-muted">+{page.xp.today.toLocaleString("en-US")} XP today</p>}
+            </div>
+          </div>
+        )}
+      </Goals>
       <button type="button" className="quiet objectives-back" onClick={onHome}>
         Back to Home
       </button>

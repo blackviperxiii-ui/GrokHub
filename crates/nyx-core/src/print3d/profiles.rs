@@ -422,15 +422,25 @@ fn build_volume(name: &str, machine: &Profile) -> Option<BuildVolume> {
 /// Calibration is informational here: only the existing preflight receipt can
 /// authorize any printer operation, and the actual job materials determine it.
 pub struct ResolvedProfiles {
-    machine: Profile,
-    process: Profile,
-    filaments: Vec<Profile>,
-    self_test: SelfTest,
+    pub(super) machine: Profile,
+    pub(super) process: Profile,
+    pub(super) filaments: Vec<Profile>,
+    pub(super) self_test: SelfTest,
 }
 
 impl ResolvedProfiles {
     pub fn self_test(&self) -> SelfTest {
         self.self_test
+    }
+
+    /// How many filaments the job has.
+    pub fn filament_count(&self) -> usize {
+        self.filaments.len()
+    }
+
+    pub(super) fn build_volume(&self) -> Option<BuildVolume> {
+        let machine = string(&self.machine, "name").unwrap_or_default();
+        build_volume(machine, &self.machine)
     }
 
     /// The selected preset names and the main settings, without printer G-code.

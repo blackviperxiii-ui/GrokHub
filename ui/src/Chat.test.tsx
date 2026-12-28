@@ -90,8 +90,6 @@ const api = vi.hoisted(() => ({
   chatTabUnarchive: vi.fn(),
   chatTabSoftDelete: vi.fn(),
   chatTabRestoreDeleted: vi.fn(),
-  voicePieces: vi.fn<(text: string) => Promise<string[]>>(),
-  voiceSpeak: vi.fn<(text: string, id?: string | null) => Promise<{ mime: string; audio: string; line: string | null }>>(),
 }));
 
 // The router's no-route wait: the test says when a model is back.
@@ -181,9 +179,6 @@ vi.mock("./api", () => ({
     api.gap = handler;
     return Promise.resolve(() => {});
   },
-  // Reading aloud has its own tests (features/voice/useReadAloud.test.tsx).
-  voicePieces: api.voicePieces,
-  voiceSpeak: api.voiceSpeak,
   // Push to talk has its own tests (Mic.test.tsx).
   transcribe: vi.fn(async () => ({ words: "", line: null })),
   // Attachments have their own tests (AttachChips.test.tsx).
@@ -374,6 +369,33 @@ describe("Chat", () => {
     api.composerGhostSuggest.mockReset().mockResolvedValue("");
     api.handler = null;
     api.gap = null;
+  });
+
+  it("never asks for or shows a plan nudge, even when one is waiting", async () => {
+    const desktop = window as unknown as Record<string, unknown>;
+    const invoke = vi.fn(async (command: string): Promise<unknown> => {
+      if (command === "budget_card") {
+        return { key: "nudge", eyebrow: "Your plan", title: "Want details?", note: "", primary: "Details", secondary: "Not now" };
+      }
+      if (command === "plugin:event|listen") return 1;
+      if (command === "plugin:event|unlisten") return null;
+      throw new Error(`not mocked: ${command}`);
+    });
+    desktop.__TAURI_INTERNALS__ = { invoke, transformCallback: (fn: unknown) => fn };
+    desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+    try {
+      const view = render(<Chat onOpenSettings={() => {}} />);
+      await screen.findByLabelText("Message");
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(screen.queryByText("Want details?")).toBeNull();
+      expect(invoke.mock.calls.map(([command]) => command)).not.toContain("budget_card");
+      view.unmount();
+    } finally {
+      delete desktop.__TAURI_INTERNALS__;
+      delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+    }
   });
 
   it("Tab accepts a ghost suggestion when slash is closed; typing clears it", async () => {
@@ -2535,6 +2557,16 @@ describe("Chat", () => {
     expect(openSettings).toHaveBeenCalledTimes(1);
   });
 
+  it("a send that throws says why in plain words, and the next message goes", async () => {
+    api.sendChat.mockRejectedValueOnce(new Error("invoke failed: disk full\n    at save (src/api.ts:42:9)")).mockResolvedValue("end_turn");
+    render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "hi{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^disk full$/);
+    await userEvent.type(screen.getByLabelText("Message"), "again{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("Start new chat closes the old conversation and starts a fresh one without a duplicate composer New chat button", async () => {
     api.sendChat.mockResolvedValue("end_turn");
     render(<Chat onOpenSettings={() => {}} />);
@@ -3552,30 +3584,17 @@ describe("Chat history", () => {
     expect(id).toBeTruthy();
   });
 
-  it("a saved reply in the desktop app has a Listen button that reads it aloud", async () => {
-    const played: string[] = [];
-    vi.stubGlobal(
-      "Audio",
-      class {
-        constructor(src: string) {
-          played.push(src);
-        }
-        play = () => Promise.resolve();
-        pause = () => {};
-      },
-    );
-    api.voicePieces.mockResolvedValue(["Try blue."]);
-    api.voiceSpeak.mockResolvedValue({ mime: "audio/wav", audio: "UklG", line: null });
+  it.each([
+    ["desktop app", false],
+    ["paired remote", true],
+  ])("a saved reply in the %s has no Listen button", async (_where, remote) => {
     api.loadChat.mockResolvedValue(SAVED);
-    render(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
-    await userEvent.click(await screen.findByRole("button", { name: "Listen to reply" }));
-    const stop = await screen.findByRole("button", { name: "Stop reading reply aloud" });
-    await waitFor(() => expect(played).toEqual(["data:audio/wav;base64,UklG"]));
-    expect(api.voicePieces).toHaveBeenCalledWith("Try **blue**.");
-    expect(api.voiceSpeak).toHaveBeenCalledWith("Try blue.", "shell-saved");
-    await userEvent.click(stop);
-    expect(screen.getByRole("button", { name: "Listen to reply" })).toBeVisible();
-    vi.unstubAllGlobals();
+    const { container } = render(
+      <Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} remote={remote} />,
+    );
+    expect(await screen.findByText("blue")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /listen|reading reply aloud/i })).toBeNull();
+    expect(container.querySelector(".msg-speak-btn")).toBeNull();
   });
 
   it("opening another chat while a reply runs leaves that reply going", async () => {

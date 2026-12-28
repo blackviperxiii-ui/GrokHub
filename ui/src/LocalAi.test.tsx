@@ -1785,6 +1785,29 @@ describe("LocalAi", () => {
     expect(await screen.findByText("Compiling kernels…")).toBeInTheDocument();
   });
 
+  it("shows live model load percentage when progressPct is reported", async () => {
+    api.getLocalAi.mockResolvedValue(view([], {}));
+    api.onLocalModelLoad.mockImplementation(trackModelLoadListener);
+    render(<LocalAi />);
+    await waitFor(() => expect(modelLoadEvents.length).toBeGreaterThan(0));
+    modelLoadEvent({
+      phase: "loading",
+      model: "Gemma 4 E4B",
+      label: "Loading Gemma 4 E4B",
+      progressPct: 42,
+    });
+    expect(await screen.findByText("Loading Gemma 4 E4B (42%)…")).toBeInTheDocument();
+    const bar = screen.getByRole("progressbar");
+    expect(bar).toHaveAttribute("aria-valuenow", "42");
+
+    modelLoadEvent({
+      phase: "installing_engine",
+      model: "",
+      label: "Waiting for local engine install…",
+    });
+    expect(await screen.findByText("Waiting for local engine install…")).toBeInTheDocument();
+  });
+
   it("renders crash advice action buttons and invokes recovery actions", async () => {
     const user = userEvent.setup();
     const base = view([], {});
@@ -1814,5 +1837,26 @@ describe("LocalAi", () => {
         }),
       ),
     );
+  });
+
+  it("shows the refused-task switch among its cards, once the PC has been read", async () => {
+    const base = PROFILES["8 GB GPU"];
+    let answer!: (view: typeof base) => void;
+    api.getLocalAi.mockReturnValue(new Promise((done) => (answer = done)));
+    render(<LocalAi refusedTasks={<p>Refused tasks card</p>} />);
+    expect(screen.getByText("Reading this PC's hardware…")).toBeInTheDocument();
+    expect(screen.queryByText("Refused tasks card")).toBeNull();
+
+    act(() => answer(base));
+    await waitFor(() => expect(screen.queryByText("Reading this PC's hardware…")).toBeNull());
+    expect(screen.getAllByText("Refused tasks card")).toHaveLength(1);
+    expect(screen.getByText("Refused tasks card").closest(".settings-cards")).not.toBeNull();
+  });
+
+  it("still offers the refused-task switch when the PC can't be read", async () => {
+    api.getLocalAi.mockRejectedValue("No hardware report");
+    render(<LocalAi refusedTasks={<p>Refused tasks card</p>} />);
+    expect(await screen.findByText("No hardware report")).toBeInTheDocument();
+    expect(screen.getByText("Refused tasks card")).toBeInTheDocument();
   });
 });

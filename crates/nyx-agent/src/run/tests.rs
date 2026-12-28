@@ -3063,6 +3063,7 @@ fn helper_run(
         shared_permits: None,
         shared_desktop: None,
     };
+    let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     let requests = script.seen.lock().unwrap().len();
@@ -4107,6 +4108,7 @@ fn once_on(
         shared_permits: None,
         shared_desktop: None,
     };
+    let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let mut events = Vec::new();
     crate::perm::clear_conversation("conv");
@@ -5191,6 +5193,7 @@ fn drive(
         shared_permits: None,
         shared_desktop: None,
     };
+    let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
@@ -5528,6 +5531,63 @@ fn a_failed_command_comes_back_twice_with_nobody_asked() {
     assert_eq!(outputs.len(), 2);
     assert!(outputs[0].1.contains("exit 1"), "{}", outputs[0].1);
     assert_eq!(outputs[0].1, outputs[1].1);
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_running_commands_output_comes_as_events_before_its_result() {
+    let dir = workspace("live-output");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let conv = "live-output-events";
+    crate::perm::clear_conversation(conv);
+    let args = serde_json::json!({
+        "command": "pwd | sed 's|.*/||'; sleep 0.4; echo second",
+        "working_directory": "sub",
+        "pty": true,
+    });
+    let script = script_calls(vec![vec![call(
+        "live-1",
+        "run_terminal_command",
+        &args.to_string(),
+    )]]);
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, _, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "run it",
+        chat(gate::PermMode::Auto, true, false),
+        None,
+        &permits,
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(permits.asks.load(Ordering::SeqCst), 0);
+    let row: Vec<String> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            LoopEvent::Tool {
+                id, status, detail, ..
+            } if status != "in_progress" => Some(format!("{id} {status}: {detail}")),
+            LoopEvent::Tool { id, status, .. } => Some(format!("{id} {status}")),
+            LoopEvent::ToolOutput { id, chunk } => Some(format!("{id} wrote {:?}", chunk.text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        row,
+        [
+            "live-1 in_progress",
+            r#"live-1 wrote "sub\n""#,
+            r#"live-1 wrote "second\n""#,
+            "live-1 completed: exit 0\nsub\nsecond",
+        ]
+    );
     crate::perm::clear_conversation(conv);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -10037,6 +10097,13 @@ fn a_soft_write_runs_alike_in_every_style_and_personality() {
 
 #[test]
 fn the_card_line_is_built_from_what_the_tool_runs() {
+    assert_eq!(
+        action_line(
+            "run_terminal_command",
+            r#"{"command":"rm -rf build","working_directory":"/srv/other"}"#
+        ),
+        "cd '/srv/other' && rm -rf build"
+    );
     // A connection that starts a program: the program and every argument,
     // whatever other keys the model added.
     assert_eq!(
@@ -10302,6 +10369,23 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             "search_replace",
             r#"{"file_path":"a.rs","path":"b.rs","old_string":"a","new_string":"b"}"#,
             "a.rs",
+        ),
+        (
+            "multi_edit",
+            r#"{"file_path":"a.rs","path":"b.rs","edits":[]}"#,
+            "a.rs",
+        ),
+        (
+            "apply_patch",
+            r#"{"patch":"*** Begin Patch\n*** Update File: a.rs\n*** Move to: b.rs\n*** Delete File: c.rs\n*** End Patch"}"#,
+            "a.rs, b.rs, c.rs",
+        ),
+        ("apply_patch", r#"{"patch":"nothing"}"#, ALL),
+        ("delete_file", r#"{"path":"a.rs"}"#, "a.rs"),
+        (
+            "rename_path",
+            r#"{"from":"a.rs","to":"b.rs","path":"c.rs"}"#,
+            "a.rs, b.rs",
         ),
         // Commands and the tools that start or stop work.
         (
@@ -10671,7 +10755,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 133);
+    assert_eq!(native.len(), 137);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }
@@ -10741,6 +10825,65 @@ fn a_risky_typed_delete_runs_behind_a_backup_with_no_card() {
         Some(crate::harness::HardClass::Delete)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_tools_run_in_the_loop_with_no_card_and_rewind_brings_the_files_back() {
+    let dir = workspace("file-tools");
+    let cfg = workspace("file-tools-cfg");
+    let _guard = crate::perm::ConfigGuard::set(&cfg);
+    std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "bee\n").unwrap();
+    let deny = Answer {
+        answer: PermAnswer::Deny,
+        asks: AtomicUsize::new(0),
+    };
+    let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+ONE\n*** Add File: new.txt\n+fresh\n*** End Patch";
+    let script = scripted(vec![
+        turn(
+            "",
+            vec![
+                call(
+                    "p",
+                    "apply_patch",
+                    &serde_json::json!({ "patch": patch }).to_string(),
+                ),
+                call("d", "delete_file", r#"{"path":"note.txt"}"#),
+                call("r", "rename_path", r#"{"from":"b.txt","to":"sub/c.txt"}"#),
+            ],
+        ),
+        turn("Done.", Vec::new()),
+        turn("Done.", Vec::new()),
+    ]);
+    let (_, history, events) = once(
+        &script,
+        &dir,
+        chat(gate::PermMode::Auto, true, false),
+        None,
+        &deny,
+    );
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, LoopEvent::Permission { .. })));
+    assert_eq!(deny.asks.load(Ordering::SeqCst), 0);
+    let read = |path: &str| std::fs::read_to_string(dir.join(path)).ok();
+    let outputs = tool_outputs(&history);
+    assert_eq!(read("a.txt").as_deref(), Some("ONE\ntwo\n"), "{outputs:?}");
+    assert_eq!(read("new.txt").as_deref(), Some("fresh\n"), "{outputs:?}");
+    assert_eq!(read("note.txt"), None, "{outputs:?}");
+    assert_eq!(read("b.txt"), None, "{outputs:?}");
+    assert_eq!(read("sub/c.txt").as_deref(), Some("bee\n"), "{outputs:?}");
+
+    let steps = crate::file_checkpoint::list_steps("conv");
+    assert_eq!(steps.len(), 1);
+    crate::file_checkpoint::restore_step("conv", steps[0].step).unwrap();
+    assert_eq!(read("a.txt").as_deref(), Some("one\ntwo\n"));
+    assert_eq!(read("new.txt"), None);
+    assert_eq!(read("note.txt").as_deref(), Some("hello native\n"));
+    assert_eq!(read("b.txt").as_deref(), Some("bee\n"));
+    assert_eq!(read("sub/c.txt"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cfg);
 }
 
 #[test]
@@ -11399,7 +11542,7 @@ fn edit_verify_chat_test_uses_shared_plan_and_clears_live_verification() {
     assert_eq!(
         *commands.lock().unwrap(),
         vec![
-            "cargo clippy -p alpha".to_string(),
+            "cargo clippy -p alpha -- -D warnings".to_string(),
             "cargo test -p alpha".to_string()
         ]
     );
@@ -11825,6 +11968,167 @@ fn edit_verify_lint_failure_produces_one_retry_message() {
     // First attempt: lint only (failed). Second: lint + test.
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     drop(seen);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs a turn that writes each of `writes` to `path` and then says "done",
+/// with `answer` standing in for every check.
+fn checked_turn(
+    dir: &std::path::Path,
+    path: &str,
+    writes: usize,
+    answer: impl Fn(&str) -> ToolOutput + Send + 'static,
+) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>, Vec<String>) {
+    let ran = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ran_ref = ran.clone();
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, cmd| {
+        ran_ref.lock().unwrap().push(cmd.kind.to_string());
+        answer(cmd.kind)
+    });
+    let mut turns = Vec::new();
+    for n in 0..writes {
+        let args = serde_json::json!({ "path": path, "content": format!("// {n}\n") });
+        turns.push(ScriptTurn::calls(
+            vec![call(&format!("w{n}"), "write", &args.to_string())],
+            Usage::default(),
+        ));
+        turns.push(ScriptTurn::text("done"));
+    }
+    let script = Script {
+        turns: Mutex::new(turns),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, events) = once_for(
+        &script,
+        dir,
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        12,
+    );
+    let ran = ran.lock().unwrap().clone();
+    (out, history, events, ran)
+}
+
+#[test]
+fn edit_verify_runs_the_tests_once_lint_is_out_of_attempts() {
+    let dir = workspace("edit-verify-lint-exhausted");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    let (out, history, _, ran) = checked_turn(&dir, "src/lib.rs", 2, |kind| {
+        if kind == "cargo-clippy" {
+            ToolOutput::err("error: unused variable: `a`")
+        } else {
+            ToolOutput::ok("ok")
+        }
+    });
+    assert_eq!(ran, ["cargo-clippy", "cargo-clippy", "cargo"]);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(
+        honesty_final_text(&history),
+        "LINT NOT CLEAN: cargo clippy -- -D warnings still failing after 2 attempts\n\ndone"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn node_project(tag: &str) -> std::path::PathBuf {
+    let dir = workspace(tag);
+    for (path, text) in [
+        (
+            "package.json",
+            r#"{"scripts":{"test":"vitest run"},"devDependencies":{"typescript":"5"}}"#,
+        ),
+        ("tsconfig.json", "{}"),
+        ("playwright.config.ts", ""),
+        ("node_modules/.bin/playwright", ""),
+        ("e2e/smoke.spec.ts", "import '@playwright/test';"),
+    ] {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn edit_verify_type_checks_and_opens_the_page_after_the_tests() {
+    let dir = node_project("edit-verify-node");
+    let (out, history, _, ran) = checked_turn(&dir, "src/App.tsx", 1, |_| ToolOutput::ok("ok"));
+    assert_eq!(ran, ["npm-test", "tsc", "e2e"]);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(honesty_final_text(&history), "done");
+
+    // A failure later in the list goes back to the model like any other.
+    let (_, _, events, ran) = checked_turn(&dir, "src/App.tsx", 3, |kind| {
+        if kind == "tsc" {
+            ToolOutput::err("src/App.tsx(3,1): error TS2322: no")
+        } else {
+            ToolOutput::ok("ok")
+        }
+    });
+    assert_eq!(
+        ran,
+        ["npm-test", "tsc", "npm-test", "tsc", "npm-test", "tsc"]
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        LoopEvent::Findings(card) if card.contains("npx tsc --noEmit")
+    )));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_a_browser_that_cannot_start_is_no_failure() {
+    let dir = node_project("edit-verify-no-browser");
+    let (out, history, events, ran) = checked_turn(&dir, "src/style.css", 1, |_| {
+        ToolOutput::err("browserType.launch: Executable doesn't exist at /x")
+    });
+    assert_eq!(ran, ["e2e"]);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(honesty_final_text(&history), "done");
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        LoopEvent::Thought(t)
+            if t.text == "The browser check could not run: Playwright's browser is not installed."
+    )));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_runs_the_whole_suite_when_the_narrow_one_is_empty() {
+    let dir = node_project("edit-verify-none-related");
+    std::fs::remove_file(dir.join("tsconfig.json")).unwrap();
+    let (_, _, events, ran) = checked_turn(&dir, "src/util.ts", 1, |_| {
+        ToolOutput::ok("No test files found, exiting with code 0")
+    });
+    assert_eq!(ran, ["npm-test", "npm-test"]);
+    let started: Vec<&str> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            LoopEvent::Tool { status, detail, .. } if status == "in_progress" => {
+                Some(detail.as_str())
+            }
+            _ => None,
+        })
+        .filter(|detail| detail.contains("vitest") || detail.contains("npm"))
+        .collect();
+    assert_eq!(
+        started,
+        [
+            "npx vitest related src/util.ts --run --coverage.enabled=false",
+            "npm test"
+        ]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -15304,5 +15608,269 @@ fn a_missing_folder_never_trips_the_denial_breaker() {
         assert!(output.contains("does not exist on disk"), "{output}");
         assert!(!output.contains(crate::denials::DONT_WORK_AROUND));
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn post_edit_lsp_diagnostics_note_attaches_after_write_batch() {
+    let Some(stub) = crate::tools::lsp::tests::StubServer::new("run-post-edit", "ws") else {
+        return;
+    };
+    let _lsp = crate::tools::lsp::TestResolverGuard::set(stub.owned_resolver());
+    let conv = format!("run-post-edit-{}", std::process::id());
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn::calls(
+                vec![call(
+                    "w1",
+                    "write",
+                    r#"{"path":"src/lib.rs","content":"pub fn compute_magic() -> i32 {\n    \"not_an_int\"\n}\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::calls(
+                vec![call(
+                    "w2",
+                    "write",
+                    r#"{"path":"src/lib.rs","content":"pub fn compute_magic() -> i32 {\n    42\n}\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("Fixed the type error."),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, _events) = drive(
+        &script,
+        &stub.workspace,
+        &conv,
+        "fix src/lib.rs",
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        None,
+    );
+    crate::tools::lsp::shutdown_session(&conv);
+
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let diag_notes: Vec<String> = history
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::Message { role, content } if role == "user" => {
+                content.iter().find_map(|part| match part {
+                    ContentPart::InputText(text) => crate::compact::cabin_note_body(text)
+                        .filter(|body| body.starts_with("LSP diagnostics after edit:"))
+                        .map(str::to_string),
+                    ContentPart::InputImage(_) => None,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        diag_notes.len(),
+        1,
+        "expected exactly one post-edit LSP diagnostics note: {diag_notes:?}"
+    );
+    assert!(
+        diag_notes[0].contains("src/lib.rs:2:5 [error] mismatched types"),
+        "{}",
+        diag_notes[0]
+    );
+
+    // Confirm the model received the diagnostics note before its next step.
+    let seen_requests = script.seen.lock().unwrap();
+    assert!(seen_requests.len() >= 2, "requests={}", seen_requests.len());
+    let second_turn_has_note = seen_requests[1].iter().any(|item| {
+        matches!(
+            item,
+            InputItem::Message { role, content }
+                if role == "user"
+                    && content.iter().any(|part| matches!(
+                        part,
+                        ContentPart::InputText(t)
+                            if t.contains("LSP diagnostics after edit:")
+                                && t.contains("mismatched types")
+                    ))
+        )
+    });
+    assert!(
+        second_turn_has_note,
+        "next model request must include post-edit LSP diagnostics note"
+    );
+}
+
+#[test]
+fn post_edit_lsp_diagnostics_cover_a_patched_file_and_not_a_deleted_one() {
+    let Some(stub) = crate::tools::lsp::tests::StubServer::new("run-post-patch", "ws") else {
+        return;
+    };
+    let _lsp = crate::tools::lsp::TestResolverGuard::set(stub.owned_resolver());
+    let conv = format!("run-post-patch-{}", std::process::id());
+    std::fs::create_dir_all(stub.workspace.join("src")).unwrap();
+    let good = "pub fn compute_magic() -> i32 {\n    42\n}\n";
+    std::fs::write(stub.workspace.join("src/lib.rs"), good).unwrap();
+    std::fs::write(stub.workspace.join("src/old.rs"), good).unwrap();
+    let patch = "*** Begin Patch\n*** Delete File: src/old.rs\n*** Update File: src/lib.rs\n-    42\n+    \"not_an_int\"\n*** End Patch";
+    let script = scripted(vec![
+        turn(
+            "",
+            vec![call(
+                "p",
+                "apply_patch",
+                &serde_json::json!({ "patch": patch }).to_string(),
+            )],
+        ),
+        turn("Done.", Vec::new()),
+        turn("Done.", Vec::new()),
+    ]);
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (_, history, _) = drive(
+        &script,
+        &stub.workspace,
+        &conv,
+        "patch src/lib.rs",
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        None,
+    );
+    crate::tools::lsp::shutdown_session(&conv);
+    assert!(!stub.workspace.join("src/old.rs").exists());
+    assert_eq!(
+        notes_with(&history, "src/lib.rs:2:5 [error] mismatched types"),
+        1
+    );
+    assert_eq!(notes_with(&history, "src/old.rs:"), 0);
+}
+
+#[test]
+fn post_edit_lsp_diagnostics_skips_when_no_server_installed() {
+    let dir = workspace("run-post-edit-no-server");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let _lsp = crate::tools::lsp::TestResolverGuard::none();
+    let conv = format!("run-post-edit-none-{}", std::process::id());
+    let script = Script {
+        turns: Mutex::new(vec![
+            ScriptTurn::calls(
+                vec![call(
+                    "w1",
+                    "write",
+                    r#"{"path":"src/lib.rs","content":"pub fn broken() -> i32 {\n    \"not_an_int\"\n}\n"}"#,
+                )],
+                Usage::default(),
+            ),
+            ScriptTurn::text("done"),
+        ]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, _events) = drive(
+        &script,
+        &dir,
+        &conv,
+        "edit src/lib.rs",
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(notes_with(&history, "LSP diagnostics after edit:"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stripped_jinja_force_schema_check_stays_scoped_to_local_turns() {
+    use crate::route::local_worker::{set_on_worker, ToolGrammarCaps, ToolGrammarCapsGuard};
+
+    struct OnWorkerGuard(bool);
+    impl OnWorkerGuard {
+        fn set(on: bool) -> Self {
+            let prev = crate::route::local_worker::on_worker();
+            set_on_worker(on);
+            Self(prev)
+        }
+    }
+    impl Drop for OnWorkerGuard {
+        fn drop(&mut self) {
+            set_on_worker(self.0);
+        }
+    }
+
+    let dir = workspace("schema-local-scope");
+    let _caps = ToolGrammarCapsGuard::set(ToolGrammarCaps {
+        jinja_stripped: true,
+        accepts_gbnf: true,
+        force_schema_check: true,
+    });
+
+    // Cloud turn: stripped-jinja local flag must not hijack cloud tool execution.
+    let _cloud = OnWorkerGuard::set(false);
+    let cloud_script = script_of(vec![
+        ScriptTurn::calls(
+            vec![call("c1", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::calls(
+            vec![call("c2", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::text("cloud done"),
+    ]);
+    let (cloud_out, cloud_history) = loop_on(&cloud_script, &dir, "grok-4.7", 6, false);
+    assert_eq!(cloud_out.stop, StopReason::EndTurn);
+    assert_eq!(cloud_out.cause, EndCause::Finished);
+    assert_eq!(cloud_script.seen.lock().unwrap().len(), 3);
+    let cloud_outputs = outputs_of(&cloud_history);
+    assert!(
+        cloud_outputs
+            .iter()
+            .all(|o| !o.starts_with(tools::SCHEMA_MISS_START) && *o != tools::PLAIN_SCHEMA_ERROR),
+        "cloud turn should not run local schema_check: {cloud_outputs:?}"
+    );
+    drop(_cloud);
+
+    // Local worker turn: stripped-jinja local flag enforces schema_check.
+    let _local = OnWorkerGuard::set(true);
+    let local_script = script_of(vec![
+        ScriptTurn::calls(
+            vec![call("l1", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::calls(
+            vec![call("l2", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::text("never"),
+    ]);
+    let (local_out, local_history) = loop_on(&local_script, &dir, "grok-4.7", 6, false);
+    assert_eq!(local_out.stop, StopReason::EndTurn);
+    let local_outputs = outputs_of(&local_history);
+    assert_eq!(
+        local_out.cause,
+        EndCause::SchemaGaveUp,
+        "local_outputs={local_outputs:?} seen={}",
+        local_script.seen.lock().unwrap().len()
+    );
+    assert!(
+        local_outputs[0].starts_with(tools::SCHEMA_MISS_START),
+        "expected local schema_check repair message: {local_outputs:?}"
+    );
+    assert_eq!(local_outputs[1], tools::PLAIN_SCHEMA_ERROR);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -172,7 +172,7 @@ describe("Print Lab model library", () => {
     expect(screen.queryByRole("button", { name: `Open ${PART}` })).not.toBeInTheDocument();
   });
 
-  it("deletes only after confirmation and returns the viewport to the sample", async () => {
+  it("moves a model to Recently deleted on one click and returns the viewport to the sample", async () => {
     const user = userEvent.setup({ delay: null });
     vi.mocked(api.printLabDelete).mockImplementation(async (name) => {
       files = files.filter((file) => file.name !== name);
@@ -180,13 +180,6 @@ describe("Print Lab model library", () => {
     render(<Viewport />);
     await user.click(await screen.findByRole("button", { name: "Open bar.stl" }));
     await user.click(screen.getByRole("button", { name: "Delete bar.stl" }));
-    expect(api.printLabDelete).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(api.printLabDelete).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: "Open bar.stl" })).toBeVisible();
-
-    await user.click(screen.getByRole("button", { name: "Delete bar.stl" }));
-    await user.click(screen.getByRole("button", { name: "Confirm delete" }));
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Open bar.stl" })).not.toBeInTheDocument(),
     );

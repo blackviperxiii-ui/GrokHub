@@ -134,8 +134,7 @@
 
 .cfs-rescan,
 .cfs-actions,
-.cfs-color-input,
-.cfs-tray .cfs-new {
+.cfs-color-input {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -148,10 +147,6 @@
   padding: 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
-}
-
-.cfs-approval {
-  border-color: var(--amber);
 }
 
 .cfs-panel fieldset {
@@ -191,12 +186,4 @@
 .cfs-fields .cfs-color-input input:not([type="color"]) {
   flex: 1;
   width: auto;
-}
-
-.cfs-mini-swatch {
-  display: inline-block;
-  width: 14px;
-  height: 14px;
-  border: 1px solid var(--border);
-  border-radius: 3px;
 }

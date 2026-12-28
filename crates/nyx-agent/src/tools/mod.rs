@@ -1,5 +1,6 @@
 //! Workspace tools. `execute` stays read-only. `dispatch` runs the gated set.
 
+mod apply_patch;
 pub(crate) mod batch;
 pub(crate) mod blender;
 pub(crate) mod board_cards;
@@ -11,6 +12,7 @@ pub(crate) mod control;
 mod defs;
 mod desktop;
 pub(crate) mod fence;
+pub(crate) mod file_ops;
 mod glob;
 mod grep;
 pub(crate) mod hangout;
@@ -25,7 +27,9 @@ pub(crate) mod lsp;
 pub(crate) mod media;
 mod models_check;
 pub(crate) mod mods;
+mod multi_edit;
 pub(crate) mod output_budget;
+mod patch;
 mod pc_scope;
 pub(crate) mod ports;
 pub(crate) mod preference;
@@ -48,10 +52,14 @@ mod show_panel;
 pub(crate) mod spool;
 pub(crate) mod taint;
 pub(crate) mod talk;
+pub(crate) mod term_text;
 mod web_fetch;
 pub(crate) mod web_search;
 pub(crate) mod workspace_tools;
 mod write;
+
+#[cfg(test)]
+mod file_tools_tests;
 
 pub use registry::Settings as DeferredToolsSettings;
 pub(crate) use schema_check::{
@@ -317,6 +325,8 @@ pub struct ToolCtx<'a> {
     pub owner: Option<&'a str>,
     /// Chat session id for deferred tool schema state (R4).
     pub session: Option<&'a str>,
+    /// Shows a shell command's output while it runs, on the calling thread.
+    pub live: Option<&'a dyn Fn(term_text::LiveChunk)>,
 }
 
 pub fn tool_schemas() -> Vec<Value> {
@@ -382,6 +392,7 @@ pub fn execute(workspace: &Path, session: &str, name: &str, arguments: &str) -> 
         tasks: None,
         owner: None,
         session: Some(session),
+        live: None,
     };
     dispatch_readonly(&ctx, name, &args)
 }
@@ -397,6 +408,8 @@ pub fn dispatch_for_job(
     arguments: &str,
     set: Option<&ToolSet>,
 ) -> ToolOutput {
+    #[cfg(test)]
+    output_budget::note_dispatch();
     if let Some(session) = ctx.session {
         registry::bind_session(session);
     }
@@ -449,6 +462,10 @@ pub fn dispatch_for_job(
         return output;
     }
     match name {
+        file_ops::APPLY_PATCH => apply_patch::run(ctx.workspace, ctx.session, &args),
+        file_ops::DELETE_FILE => file_ops::run_delete(ctx.workspace, ctx.session, &args),
+        file_ops::MULTI_EDIT => multi_edit::run(ctx.workspace, ctx.session, &args),
+        file_ops::RENAME_PATH => file_ops::run_rename(ctx.workspace, ctx.session, &args),
         "write" => write::run(ctx.workspace, ctx.session, &args),
         "search_replace" => search_replace::run(ctx.workspace, ctx.session, &args),
         "run_terminal_command" => run_shell_in(ctx, &args),
@@ -529,10 +546,24 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if !background {
+        // Asking `stop` first lets a halt seen there reach the tasks.
+        let halted = || {
+            (ctx.stop)();
+            ctx.tasks
+                .as_ref()
+                .is_some_and(|hub| hub.is_halted_everywhere())
+        };
         // Where background tasks are on, a command that outlives its timeout
         // keeps running as one instead of being killed.
         let Some(tasks) = ctx.tasks.as_ref() else {
-            return shell::run_adoptable(ctx.workspace, ctx.session, args, ctx.stop, None);
+            return shell::run_adoptable(
+                ctx.workspace,
+                ctx.session,
+                args,
+                (ctx.stop, &halted),
+                None,
+                ctx.live,
+            );
         };
         let command = args
             .get("command")
@@ -540,7 +571,14 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
             .unwrap_or("")
             .to_string();
         let mut adopt = |proc| tasks.adopt(proc, ctx.workspace, &command, ctx.owner);
-        return shell::run_adoptable(ctx.workspace, ctx.session, args, ctx.stop, Some(&mut adopt));
+        return shell::run_adoptable(
+            ctx.workspace,
+            ctx.session,
+            args,
+            (ctx.stop, &halted),
+            Some(&mut adopt),
+            ctx.live,
+        );
     }
     let Some(tasks) = ctx.tasks.as_ref() else {
         return ToolOutput::err("background tasks are not available on this run");
@@ -553,10 +591,15 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     if command.is_empty() {
         return ToolOutput::err("command is required");
     }
+    let run_in = match shell::working_dir(ctx.workspace, args) {
+        Ok(dir) => dir,
+        Err(why) => return ToolOutput::err(why),
+    };
     // Snapshot first, as a foreground command does, so `/rewind step` can
     // undo what it does to the tree.
     crate::file_checkpoint::before_shell(ctx.workspace, command);
-    match tasks.spawn_for(ctx.workspace, command, ctx.owner) {
+    let launch = shell::Launch::new(run_in.as_deref().unwrap_or(ctx.workspace), command, args);
+    match tasks.spawn_for(ctx.workspace, &launch, ctx.owner) {
         Ok(id) => ToolOutput::ok(format!("task id: {id}\nstatus: running")),
         Err(err) => ToolOutput::err(err),
     }
@@ -677,24 +720,23 @@ pub fn args_parse(arguments: &str) -> bool {
 
 /// File and shell tools. A chat with no folder cannot run them.
 pub fn needs_workspace(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file"
-            | "list_dir"
-            | "grep"
-            | "glob"
-            | "lsp"
-            | "repo_map"
-            | "code_explore"
-            | "write"
-            | "search_replace"
-            | "run_terminal_command"
-            | "run_tool_script"
-            | "blender_run_script"
-            | cad::COMPILE
-            | cad::GEN3D
-            | cad::REPAIR_EXPORT
-    )
+    file_ops::is_file_change(name)
+        || matches!(
+            name,
+            "read_file"
+                | "list_dir"
+                | "grep"
+                | "glob"
+                | "lsp"
+                | "repo_map"
+                | "code_explore"
+                | "run_terminal_command"
+                | "run_tool_script"
+                | "blender_run_script"
+                | cad::COMPILE
+                | cad::GEN3D
+                | cad::REPAIR_EXPORT
+        )
 }
 
 /// No folder was picked, or the path is not a directory on disk.
@@ -1028,10 +1070,17 @@ pub fn str_field(v: &Value, key: &str) -> String {
 
 /// Path-touching tools that may surface nested folder rules.
 pub(crate) fn is_path_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file" | "list_dir" | "grep" | "lsp" | "search_replace" | "write"
-    )
+    file_ops::is_file_change(name) || matches!(name, "read_file" | "list_dir" | "grep" | "lsp")
+}
+
+/// Every path a path tool's call names: one, or all that a file change
+/// touches.
+pub(crate) fn tool_paths(name: &str, args: &Value) -> Vec<String> {
+    if file_ops::is_file_change(name) {
+        file_ops::changed_paths(name, args)
+    } else {
+        tool_path_arg(name, args).into_iter().collect()
+    }
 }
 
 /// Raw path argument for a path tool, if any.
@@ -1041,8 +1090,7 @@ pub(crate) fn tool_path_arg(name: &str, args: &Value) -> Option<String> {
     let keys: &[&str] = match name {
         "read_file" => &["target_file", "path", "file_path"],
         "list_dir" | "grep" | "lsp" => &["path"],
-        "search_replace" => &["file_path", "path", "target_file"],
-        "write" => &["path", "file_path", "target_file"],
+        "write" | "search_replace" => file_ops::path_keys(name),
         _ => return None,
     };
     for key in keys {
@@ -1243,6 +1291,7 @@ mod tests {
             tasks: Some(crate::tasks::TaskHub::new("tools-bg")),
             owner: None,
             session: None,
+            live: None,
         };
         let out = dispatch(
             &ctx,
@@ -1540,6 +1589,7 @@ mod tests {
                 tasks: None,
                 owner: None,
                 session,
+                live: None,
             };
             ["click", "look_at_screen"]
                 .iter()
@@ -1617,6 +1667,7 @@ mod tests {
                 tasks: None,
                 owner: None,
                 session,
+                live: None,
             };
             let out = dispatch(&ctx, run_routine::NAME, r#"{"name":"open-notes"}"#);
             let said: Vec<&str> = out.text.lines().collect();
@@ -1670,6 +1721,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some("chat-ws-test"),
+            live: None,
         };
         let wrote = dispatch(
             &ctx,
@@ -1694,6 +1746,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         };
         dispatch(&ctx, tool, &args.to_string())
     }
@@ -1721,7 +1774,10 @@ mod tests {
             let name = store.file_name().unwrap();
             let sneaky = store.parent().unwrap().join("nope").join("..").join(name);
             let out = write_to(&cfg, &ws, &sneaky);
-            assert!(out.failed, "write tool should refuse to change consent files");
+            assert!(
+                out.failed,
+                "write tool should refuse to change consent files"
+            );
             assert_eq!(out.text, "only your click changes the consent files");
             assert_eq!(std::fs::read_to_string(&store).unwrap(), "{}");
             assert!(!store.parent().unwrap().join("nope").exists());
@@ -1862,9 +1918,15 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&marks).unwrap(), "notes.md\n");
         // A project's own files of these names are fine.
         let out = write_to(&cfg, &ws, &ws.join("trusted_folders.json"));
-        assert!(!out.failed, "write tool should write the project trusted_folders.json");
+        assert!(
+            !out.failed,
+            "write tool should write the project trusted_folders.json"
+        );
         let out = write_to(&cfg, &ws, &ws.join("grokhub/tainted-files"));
-        assert!(!out.failed, "write tool should write the project grokhub/tainted-files");
+        assert!(
+            !out.failed,
+            "write tool should write the project grokhub/tainted-files"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1905,6 +1967,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some(&scratch_id),
+            live: None,
         };
         let out = dispatch_readonly(
             &ctx,

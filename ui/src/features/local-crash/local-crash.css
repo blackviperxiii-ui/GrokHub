@@ -1,9 +1,9 @@
 .local-crash-card {
   margin-top: 8px;
   padding: 10px 12px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
+  border: 1px solid var(--border);
   border-radius: 8px;
-  background: var(--surface-elevated, rgba(255, 255, 255, 0.04));
+  background: var(--panel);
 }
 
 .local-crash-card strong {
@@ -24,7 +24,7 @@
 .local-doctor-panel {
   margin-top: 8px;
   padding: 8px 10px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  border: 1px solid var(--border);
   border-radius: 8px;
 }
 

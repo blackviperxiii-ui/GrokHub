@@ -63,6 +63,7 @@ fn launch(backend: Backend, draft: bool) -> LaunchArgs {
         ngl: 32,
         all_layers: 32,
         n_cpu_moe: None,
+        expert_part: None,
         experts_mb: None,
         fallback_offload: None,
         ctx: 8192,

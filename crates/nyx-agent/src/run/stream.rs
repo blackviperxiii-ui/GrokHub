@@ -52,13 +52,34 @@ fn resume_thought(attempt: u32) -> String {
     }
 }
 
-/// A short, cancellable pause before the step goes again: 2 s, then 5 s.
-fn resume_wait(attempt: u32, cancel: &CancelToken) -> bool {
+/// Upper bound on a resumable step's pause, matching [`crate::retry::MAX_RETRY_BACKOFF`].
+pub(super) const MAX_RESUME_WAIT: std::time::Duration = crate::retry::MAX_RETRY_BACKOFF;
+
+/// How long a resumable step pauses before retrying.
+///
+/// For [`ClientError::RateLimited`] with a positive `retry_after_secs`, honors
+/// the server's hint up to [`MAX_RESUME_WAIT`]. Otherwise pauses 2 s on attempt
+/// 1, then 5 s.
+pub(super) fn resume_wait_duration(attempt: u32, err: &ClientError) -> std::time::Duration {
+    if let ClientError::RateLimited {
+        retry_after_secs: Some(secs),
+        ..
+    } = err
+        && *secs > 0
+    {
+        return std::time::Duration::from_secs(*secs).min(MAX_RESUME_WAIT);
+    }
     let secs = if attempt <= 1 { 2 } else { 5 };
+    std::time::Duration::from_secs(secs)
+}
+
+/// A short, cancellable pause before the step goes again.
+fn resume_wait(attempt: u32, err: &ClientError, cancel: &CancelToken) -> bool {
+    let real_wait = resume_wait_duration(attempt, err);
     let wait = if cfg!(test) {
-        std::time::Duration::from_millis(5)
+        std::time::Duration::from_millis(5).min(real_wait)
     } else {
-        std::time::Duration::from_secs(secs)
+        real_wait
     };
     let slice = std::time::Duration::from_millis(50);
     let start = std::time::Instant::now();
@@ -491,7 +512,7 @@ pub(super) fn stream_and_decode_step(
                     note_rate_retry(input, state, &mut *on_event);
                 }
                 on_event(LoopEvent::Thought(resume_thought(state.resumes).into()));
-                if !resume_wait(state.resumes, input.cancel) {
+                if !resume_wait(state.resumes, &err, input.cancel) {
                     clear_rate_retry(input, state, &mut *on_event);
                     return StepOutcome::Stop(StopReason::Cancelled);
                 }
@@ -690,4 +711,52 @@ fn current_nonstop_where(conversation_id: &str) -> String {
         return format!("task `{}` ({})", active.id, active.content);
     }
     "active coding step".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn rate_limited_resume_wait_honors_retry_after_secs_capped() {
+        let short = ClientError::RateLimited {
+            retry_after_secs: Some(9),
+            message: "slow down".into(),
+        };
+        assert_eq!(resume_wait_duration(1, &short), Duration::from_secs(9));
+        assert_eq!(resume_wait_duration(2, &short), Duration::from_secs(9));
+
+        let huge = ClientError::RateLimited {
+            retry_after_secs: Some(600),
+            message: "slow down".into(),
+        };
+        assert_eq!(resume_wait_duration(1, &huge), MAX_RESUME_WAIT);
+
+        let zero = ClientError::RateLimited {
+            retry_after_secs: Some(0),
+            message: "slow down".into(),
+        };
+        assert_eq!(resume_wait_duration(1, &zero), Duration::from_secs(2));
+        assert_eq!(resume_wait_duration(2, &zero), Duration::from_secs(5));
+
+        let none = ClientError::RateLimited {
+            retry_after_secs: None,
+            message: "slow down".into(),
+        };
+        assert_eq!(resume_wait_duration(1, &none), Duration::from_secs(2));
+        assert_eq!(resume_wait_duration(2, &none), Duration::from_secs(5));
+
+        let server = ClientError::Server {
+            status: 503,
+            message: "busy".into(),
+            retry_after_secs: Some(12),
+        };
+        assert_eq!(resume_wait_duration(1, &server), Duration::from_secs(2));
+        assert_eq!(resume_wait_duration(2, &server), Duration::from_secs(5));
+
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert!(!resume_wait(1, &short, &cancel));
+    }
 }

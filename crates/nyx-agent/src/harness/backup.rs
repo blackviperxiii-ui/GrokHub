@@ -1451,11 +1451,22 @@ pub fn extract_action_targets(
 ) -> Vec<PathBuf> {
     let mut targets = Vec::new();
     let parsed: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
+    // A command's own paths start at the folder it runs in.
+    let run_in = parsed
+        .get("working_directory")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| resolve_path(dir, workspace));
+    let run_in = run_in.as_deref().or(workspace);
 
     for key in ["path", "file_path", "target_path", "target"] {
         if let Some(raw) = parsed.get(key).and_then(|v| v.as_str()) {
             push_resolved_target(&mut targets, raw, workspace);
         }
+    }
+    for raw in crate::tools::file_ops::changed_paths(tool, &parsed) {
+        push_resolved_target(&mut targets, &raw, workspace);
     }
     if let Some(arr) = parsed.get("paths").and_then(|v| v.as_array()) {
         for raw in arr.iter().filter_map(|v| v.as_str()) {
@@ -1469,7 +1480,7 @@ pub fn extract_action_targets(
         .and_then(|v| v.as_str())
     {
         for raw in super::hard::delete_targets(cmd) {
-            push_resolved_target(&mut targets, &raw, workspace);
+            push_resolved_target(&mut targets, &raw, run_in);
         }
         // Fallback token scan for `Remove-Item`, `del`, `rmdir`, `unlink`, config file edits.
         for tok in split_shell_words(cmd) {
@@ -1484,7 +1495,7 @@ pub fn extract_action_targets(
             ) {
                 continue;
             }
-            if let Some(ws) = workspace {
+            if let Some(ws) = run_in {
                 let candidate = resolve_path(clean, Some(ws));
                 if candidate.exists() && !targets.contains(&candidate) {
                     targets.push(candidate);
@@ -1556,7 +1567,9 @@ fn push_resolved_target(out: &mut Vec<PathBuf>, raw: &str, workspace: Option<&Pa
     }
 }
 
-fn resolve_path(raw: &str, workspace: Option<&Path>) -> PathBuf {
+/// `raw` as a path: `~` is the home folder, and a relative path is inside
+/// `workspace`.
+pub(crate) fn resolve_path(raw: &str, workspace: Option<&Path>) -> PathBuf {
     let expanded = if raw == "~" {
         home_dir().unwrap_or_else(|| PathBuf::from(raw))
     } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
@@ -2794,6 +2807,15 @@ SERVICE_NAME: Spooler
             HardClass::Delete,
             "run_terminal_command",
             del_args,
+            Some(&ws),
+            &cfg,
+        );
+        assert_eq!(targets, vec![file.clone()]);
+        // A relative target starts at the folder the command runs in.
+        let targets = extract_action_targets(
+            HardClass::Delete,
+            "run_terminal_command",
+            r#"{"command":"rm -rf \"a file.txt\"","working_directory":"dir with spaces"}"#,
             Some(&ws),
             &cfg,
         );

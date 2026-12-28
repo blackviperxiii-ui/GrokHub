@@ -55,7 +55,7 @@ pub struct Lane {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
-    /// The wire id: `grok-4.7`, `claude-sonnet-5.5`, `deepseek/deepseek-v4.1-flash-1017`.
+    /// The wire id: `grok-4.7`, `claude-sonnet-5.5`, `deepseek/deepseek-v4.1-flash-1214`.
     pub key: String,
     pub name: Option<String>,
     /// `xai`, `anthropic` or `openrouter`.
@@ -136,6 +136,8 @@ struct Doc {
     #[serde(default, rename = "updated")]
     _updated: Option<String>,
     #[serde(default)]
+    retired: Vec<String>,
+    #[serde(default)]
     model: Vec<Profile>,
 }
 
@@ -148,11 +150,25 @@ pub fn parse(text: &str) -> Result<Vec<Profile>, String> {
     Ok(doc.model)
 }
 
+fn bundled_doc() -> &'static Doc {
+    static DOC: OnceLock<Doc> = OnceLock::new();
+    DOC.get_or_init(|| {
+        toml::from_str::<Doc>(BUNDLED)
+            .ok()
+            .filter(|doc| doc.schema == SCHEMA)
+            .unwrap_or_default()
+    })
+}
+
 fn bundled_rows() -> &'static [Profile] {
-    static ROWS: OnceLock<Vec<Profile>> = OnceLock::new();
-    // The file is compiled in and its parse is tested: an empty table here
-    // would only mean every model starts from live learning.
-    ROWS.get_or_init(|| parse(BUNDLED).unwrap_or_default())
+    &bundled_doc().model
+}
+
+/// Explicit catalog retirements and floating aliases cannot become Auto
+/// candidates again via provider discovery. Other providers are unaffected.
+pub(super) fn catalog_excluded(id: &str) -> bool {
+    id.strip_prefix("openrouter/")
+        .is_some_and(|key| key.starts_with('~') || bundled_doc().retired.iter().any(|k| k == key))
 }
 
 /// Merge override rows onto base rows: an override's set fields replace
@@ -403,6 +419,9 @@ fn find_in<'a>(rows: &'a [Profile], id: &str) -> Option<&'a Profile> {
 /// The profile for a registry id (`grok-4.7-0414`, `anthropic/claude-sonnet-5-5`,
 /// `openrouter/anthropic/claude-sonnet-5.5`, `openrouter/x-ai/grok-4.7`, …).
 pub fn get(id: &str) -> Option<Profile> {
+    if catalog_excluded(id) {
+        return None;
+    }
     find_in(&current(), id).cloned()
 }
 
@@ -739,6 +758,29 @@ mod tests {
     }
 
     #[test]
+    fn retired_keys_and_moving_aliases_have_no_bundled_profile() {
+        for key in &bundled_doc().retired {
+            assert!(catalog_excluded(&format!("openrouter/{key}")));
+            assert!(bundled().iter().all(|row| row.key != *key));
+        }
+        for id in [
+            "openrouter/~recursive/flint-latest:free",
+            "openrouter/~z-ai/glm-latest:free",
+        ] {
+            assert!(catalog_excluded(id));
+            assert!(get(id).is_none());
+        }
+        for id in [
+            "openrouter/recursive/flint-v1.1:free",
+            "openrouter/z-ai/glm-5.3:free",
+            "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        ] {
+            assert!(!catalog_excluded(id));
+            assert!(get(id).is_some());
+        }
+    }
+
+    #[test]
     fn the_bundled_file_parses_and_every_row_is_sound() {
         let rows = bundled();
         assert!(rows.len() >= 40, "{} rows", rows.len());
@@ -842,12 +884,28 @@ mod tests {
     fn claude_5_6_rows_carry_the_card_figures_and_the_api_guards() {
         // (key, $/1M in, $/1M out, tier) from the Command Center card.
         for (id, key, prompt, completion, tier) in [
-            ("anthropic/claude-opus-5-6", "claude-opus-5.6", 40_000, 200_000, "frontier"),
-            ("claude-sonnet-5-6", "claude-sonnet-5.6", 20_000, 100_000, "flagship"),
+            (
+                "anthropic/claude-opus-5-6",
+                "claude-opus-5.6",
+                40_000,
+                200_000,
+                "frontier",
+            ),
+            (
+                "claude-sonnet-5-6",
+                "claude-sonnet-5.6",
+                20_000,
+                100_000,
+                "flagship",
+            ),
         ] {
             let p = get(id).unwrap_or_else(|| panic!("{id}"));
             assert_eq!(p.key, key);
-            assert_eq!((p.prompt, p.completion), (Some(prompt), Some(completion)), "{id}");
+            assert_eq!(
+                (p.prompt, p.completion),
+                (Some(prompt), Some(completion)),
+                "{id}"
+            );
             assert_eq!(
                 (p.context, p.max_output, p.cutoff.as_deref()),
                 (Some(1_000_000), Some(128_000), Some("2026-10")),
@@ -856,7 +914,11 @@ mod tests {
             assert_eq!(p.tier.as_deref(), Some(tier), "{id}");
             // (a) thinking can't be turned off; (c) no strict schema
             // match, pinned over a listing that claims one.
-            assert_eq!((p.thinking_off, p.structured), (Some(false), Some(false)), "{id}");
+            assert_eq!(
+                (p.thinking_off, p.structured),
+                (Some(false), Some(false)),
+                "{id}"
+            );
             assert!(p.pins("structured"), "{id}");
         }
         assert_eq!(get("claude-opus-5-5").unwrap().thinking_off, None);

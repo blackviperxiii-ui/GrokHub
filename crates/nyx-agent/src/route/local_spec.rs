@@ -303,6 +303,11 @@ fn force() -> Option<bool> {
     cache().lock().ok().and_then(|c| c.force)
 }
 
+/// The speed test decides whether the drafter runs.
+pub(super) fn forced() -> bool {
+    force().is_some()
+}
+
 fn set_force(f: Option<bool>) {
     if let Ok(mut c) = cache().lock() {
         c.force = f;
@@ -537,6 +542,17 @@ pub const DRAFT_NO_ROOM: &str = "the draft model doesn't fit beside the model on
 /// [`DRAFT_NO_ROOM`] when the Settings GPU layers override is what keeps part
 /// of the model off the GPU, where a pair only runs whole.
 pub const DRAFT_OVERRIDE: &str = "the GPU layers override keeps part of the model off the GPU";
+
+/// Why a kept pair starts without its drafter: a mixture of experts runs
+/// faster with that memory holding its experts.
+pub const DRAFT_COSTS_EXPERTS: &str =
+    "the model runs faster with the draft model's memory for itself";
+
+/// The gain the speed test measured for the pair `key`, when it has one.
+pub(super) fn measured_gain(tune_dir: &Path, key: &str) -> Option<f64> {
+    let gain = ld::load_verdicts(tune_dir).get(key)?.gain;
+    (gain.is_finite() && gain > 0.0).then_some(gain)
+}
 
 /// The draft for one launch.
 pub fn plan(l: &Launch) -> Plan {

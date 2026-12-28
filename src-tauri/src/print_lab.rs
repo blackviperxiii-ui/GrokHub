@@ -163,7 +163,7 @@ pub struct PreviewAsset {
     pub bytes_base64: String,
 }
 
-fn require_print_lab() -> Result<(), String> {
+pub(crate) fn require_print_lab() -> Result<(), String> {
     capabilities::needs(capabilities::current().print_lab, "Print Lab")
 }
 
@@ -697,6 +697,9 @@ pub const MESH_WORKER_EVENT: &str = "print-lab://mesh-worker";
 /// Sent after an agent tool saves a repaired or sliced copy in Print Lab.
 pub const OUTPUT_EVENT: &str = "print-lab://output-written";
 
+/// Sent with the newest slice each time its progress or state changes.
+pub const SLICE_EVENT: &str = "print-lab://slice-progress";
+
 /// Connect the agent's Print Lab tools to this window and to the slicer installer.
 pub(crate) fn register_agent_tools(app: &AppHandle) {
     let handle = app.clone();
@@ -704,11 +707,11 @@ pub(crate) fn register_agent_tools(app: &AppHandle) {
         let _ = handle.emit(OUTPUT_EVENT, output);
     }));
     let config = app.state::<ShellState>().config_dir.clone();
-    nyx_agent::set_print_lab_slicer_installer(std::sync::Arc::new(move |dir, stop| {
+    nyx_agent::set_print_lab_slicer_installer(std::sync::Arc::new(move |dir, id, stop| {
         if dir != config {
-            return Err("OrcaSlicer can only be installed in this app's settings folder.".into());
+            return Err("Slicers can only be installed in this app's settings folder.".into());
         }
-        plate::install_slicer(dir, stop, &mut |_| {})
+        crate::slicer_engines::ensure_installed(dir, id, stop, &mut |_| {}).map(|_| ())
     }));
 }
 

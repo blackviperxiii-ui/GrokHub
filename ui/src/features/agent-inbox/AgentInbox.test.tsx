@@ -111,7 +111,8 @@ describe("AgentInbox", () => {
       return data;
     });
     await userEvent.click(screen.getByRole("button", { name: "Remove" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("This result has not reached its chat yet.");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^This result has not reached its chat yet\.$/);
+    expect(screen.getByRole("button", { name: "Remove" })).toBeEnabled();
     expect(screen.getByText("Read the schedule")).toBeVisible();
   });
 });

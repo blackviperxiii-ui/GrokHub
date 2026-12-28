@@ -5,10 +5,12 @@ import {
   argPreview,
   foldAt,
   groupTraceRows,
+  LIVE_MAX,
   onlyFoldsChanged,
   savedTraceItems,
   seconds,
   setFold,
+  shownLive,
   stampTrace,
   thoughtsBefore,
   thoughtsShown,
@@ -290,5 +292,52 @@ describe("copy with thoughts", () => {
     expect(thoughtsBefore(two, 3)).toBe("hmm");
     expect(thoughtsBefore(two, 6)).toBe("more");
     expect(withThoughts("more", "so")).toBe("Thinking:\n\nmore\n\nAnswer:\n\nso");
+  });
+});
+
+describe("live output", () => {
+  const start: ChatEvent = { kind: "tool", id: "c1", title: "run_terminal_command", status: "in_progress", detail: '{"command":"make"}' };
+  const wrote = (chunk: string, id = "c1"): ChatEvent => ({ kind: "toolOutput", id, chunk });
+  const step = (items: Item[]) => items.filter((item) => item.kind === "tool").pop();
+
+  it("grows the running step, and the result takes its place", () => {
+    let items = play([{ kind: "user", text: "build" }], [[1, start], [2, wrote("one\n")], [3, wrote("two\n")]]);
+    expect(step(items)).toMatchObject({ status: "in_progress", live: "one\ntwo\n" });
+    items = play(items, [[4, { ...start, status: "completed", detail: "exit 0" }]]);
+    expect(step(items)).toMatchObject({ status: "completed", detail: "exit 0", args: '{"command":"make"}' });
+    expect(step(items)).not.toHaveProperty("live");
+    // A late chunk changes nothing once the step ended.
+    expect(applyEvent(items, wrote("late"))).toBe(items);
+  });
+
+  it("goes on after a message steers the running turn, and the result still ends the same step", () => {
+    const steered: Item = { kind: "user", text: "also lint", steered: true };
+    let items: Item[] = [...play([{ kind: "user", text: "build" }], [[1, start], [2, wrote("one\n")]]), steered];
+    items = play(items, [[3, wrote("two\n")]]);
+    expect(step(items)).toMatchObject({ live: "one\ntwo\n" });
+    items = play(items, [[4, { ...start, status: "completed", detail: "exit 0" }]]);
+    expect(items.filter((item) => item.kind === "tool")).toHaveLength(1);
+    expect(step(items)).toMatchObject({ status: "completed", detail: "exit 0", endedAt: 4 });
+  });
+
+  it("leaves other calls and earlier turns alone", () => {
+    const items: Item[] = [...play([{ kind: "user", text: "build" }], [[1, start]]), { kind: "user", text: "again" }];
+    expect(applyEvent(items, wrote("x"))).toBe(items);
+    const now = play(items, [[2, { ...start, id: "c2" }]]);
+    expect(applyEvent(now, wrote("x", "c3"))).toBe(now);
+  });
+
+  it("keeps only the newest part of a long stream", () => {
+    const items = play([{ kind: "user", text: "build" }], [[1, start], [2, wrote("a".repeat(LIVE_MAX))], [3, wrote("end")]]);
+    const live = (step(items) as { live: string }).live;
+    expect(live).toHaveLength(LIVE_MAX);
+    expect(live.endsWith("aend")).toBe(true);
+  });
+
+  it("shows a progress line as it last was, and the newest line under a folded tree", () => {
+    expect(shownLive("get\n10%\r50%\r")).toBe("get\n50%");
+    const running = tool("run_terminal_command", "in_progress", { live: "get\n10%\r50%" });
+    expect(tracePreview([running])).toBe("50%");
+    expect(tracePreview([tool("run_terminal_command", "in_progress")])).toBe("Running run_terminal_command…");
   });
 });

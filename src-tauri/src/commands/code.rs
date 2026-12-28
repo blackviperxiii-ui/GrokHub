@@ -1,17 +1,14 @@
 //! Project chat, project and ship IPC commands.
 
-#[cfg(test)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, Emitter, State};
 
 use crate::{
-    code, code_activity, code_range, code_runs, code_ship, current, lead, off_main, projects,
-    settings, ship_gate, vstack_sync, workspace, workspace_of, ShellState,
+    code, code_activity, code_conflict, code_keep, code_locate, code_range, code_rollback,
+    code_runs, code_ship, current, lead, off_main, projects, settings, ship_gate, turns,
+    vstack_sync, workspace, workspace_of, ShellState,
 };
-#[cfg(test)]
-use crate::{code_keep, turns};
 
 /// Project chat: the project list and which project is open.
 #[tauri::command]
@@ -32,10 +29,31 @@ pub(crate) fn code_session_plan(
     lead::read_plan(&state.config_dir, &conversation_id)
 }
 
+/// Project chat: where this session left off (`checkpoint.json`), or `None`
+/// when no checkpoint exists or the chat has no project attached.
+#[tauri::command]
+pub(crate) fn code_session_left(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Option<code_keep::LeftOff> {
+    projects::chat::folder(&state.config_dir, &conversation_id)?;
+    code_keep::read(&state.config_dir, &conversation_id)
+}
+
+/// Project chat: builds and notes the resume prompt for `conversation_id` as
+/// untyped text so saved plan/todo references never expand `@` mentions.
+#[tauri::command]
+pub(crate) fn code_session_resume(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<String, String> {
+    let (config, _) = chat_project(&state, &conversation_id)?;
+    code_resume_noted(&config, &conversation_id)
+}
+
 /// Project chat's resume prompt for `conversation_id`, noted with the chat
 /// as typed by no one: it is built from the session's plan and to-dos,
 /// which the model wrote.
-#[cfg(test)]
 pub(crate) fn code_resume_noted(
     config_dir: &Path,
     conversation_id: &str,
@@ -126,6 +144,62 @@ pub(crate) async fn code_range_keep(
     off_main(move || code_range::keep(&config, &dir, &path)).await?
 }
 
+/// Chat's Changes sheet: accept or reject one hunk of a file's last-turn
+/// diff. `hunk` is its text as `code_range_diff` gave it.
+#[tauri::command]
+pub(crate) async fn code_range_hunk(
+    state: State<'_, ShellState>,
+    path: String,
+    hunk: String,
+    choice: code_range::HunkChoice,
+    conversation_id: String,
+) -> Result<(), String> {
+    let (config, dir) = chat_project(&state, &conversation_id)?;
+    off_main(move || code_range::hunk(&config, &dir, &path, &hunk, choice)).await?
+}
+
+/// Chat's Changes sheet: put every file back as the last turn found it, and
+/// say which were left alone and where the undone files are kept.
+#[tauri::command]
+pub(crate) async fn code_range_undo_all(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<code_range::Undone, String> {
+    let (config, dir) = chat_project(&state, &conversation_id)?;
+    off_main(move || code_range::undo_all(&config, &dir)).await?
+}
+
+/// Chat's Changes sheet: the steps `/rewind step` lists, oldest first.
+#[tauri::command]
+pub(crate) async fn code_rewind_steps(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<Vec<nyx_agent::StepInfo>, String> {
+    let config = state.config_dir.clone();
+    off_main(move || rewind_steps(&config, &conversation_id)).await
+}
+
+/// Chat's Changes sheet: `/rewind step <n>`, once the person said yes.
+#[tauri::command]
+pub(crate) async fn code_rewind_restore(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    step: u64,
+) -> Result<String, String> {
+    let (config, _) = chat_project(&state, &conversation_id)?;
+    off_main(move || rewind_restore(&config, &conversation_id, step)).await?
+}
+
+fn rewind_steps(config_dir: &Path, conversation_id: &str) -> Vec<nyx_agent::StepInfo> {
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
+    nyx_agent::list_steps(conversation_id)
+}
+
+fn rewind_restore(config_dir: &Path, conversation_id: &str, step: u64) -> Result<String, String> {
+    let _config = nyx_agent::perm::ConfigGuard::set(config_dir);
+    nyx_agent::restore_step(conversation_id, step)
+}
+
 /// The config folder and the folder of the project attached to the chat.
 fn chat_project(state: &ShellState, conversation_id: &str) -> Result<(PathBuf, PathBuf), String> {
     if crate::helper_asks::in_turn(conversation_id) {
@@ -133,6 +207,32 @@ fn chat_project(state: &ShellState, conversation_id: &str) -> Result<(PathBuf, P
     }
     let dir = projects::chat::folder(&state.config_dir, conversation_id).ok_or(NO_CHAT_PROJECT)?;
     Ok((state.config_dir.clone(), dir))
+}
+
+/// The lines around a `path:line` that command output named, read only. With
+/// `conversation_id`, for the folder that chat works in.
+#[tauri::command]
+pub(crate) async fn code_file_range(
+    state: State<'_, ShellState>,
+    path: String,
+    line: usize,
+    conversation_id: Option<String>,
+) -> Result<code_locate::Excerpt, String> {
+    let dir = crate::workspace_for_code_cmd(&state, conversation_id.as_deref())?;
+    off_main(move || code_locate::excerpt(&dir, &path, line)).await?
+}
+
+/// Opens a `path:line` that command output named in the person's own editor.
+#[tauri::command]
+pub(crate) async fn code_open_editor(
+    state: State<'_, ShellState>,
+    path: String,
+    line: usize,
+    column: Option<usize>,
+    conversation_id: Option<String>,
+) -> Result<(), String> {
+    let dir = crate::workspace_for_code_cmd(&state, conversation_id.as_deref())?;
+    off_main(move || code_locate::open_in_editor(&dir, &path, line, column)).await?
 }
 
 /// Project chat: the test command to show. With `conversation_id`, for the
@@ -258,6 +358,92 @@ pub(crate) async fn code_new_branch(
     off_main(move || code_ship::new_branch(&config, &dir, &cfg, &name)).await?
 }
 
+/// Chat's Ship card: the branch's newest commits, for Revert. Read only.
+#[tauri::command]
+pub(crate) async fn code_revert_list(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<Vec<code_rollback::Commit>, String> {
+    let dir = crate::workspace_for_code_cmd(&state, Some(&conversation_id))?;
+    off_main(move || code_rollback::commits(&dir, code_rollback::SHOW)).await
+}
+
+/// Chat's Ship card: what reverting `sha` would run, and why it won't when it
+/// won't. Read only.
+#[tauri::command]
+pub(crate) async fn code_revert_plan(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    sha: String,
+) -> Result<code_rollback::RevertPlan, String> {
+    let dir = crate::workspace_for_code_cmd(&state, Some(&conversation_id))?;
+    let config = state.config_dir.clone();
+    let cfg = current(&state).code_ship;
+    off_main(move || ship_gate::revert_plan(&config, &dir, &conversation_id, &cfg, &sha)).await
+}
+
+/// Chat's Ship card: back up the branch, revert `sha` as a new commit and
+/// push it. `confirmed` must be true and `seen` what the confirm showed.
+#[tauri::command]
+pub(crate) async fn code_revert_run(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    sha: String,
+    confirmed: bool,
+    seen: code_rollback::Seen,
+) -> Result<code_rollback::Reverted, String> {
+    let dir = crate::workspace_for_code_cmd(&state, Some(&conversation_id))?;
+    let config = state.config_dir.clone();
+    let cfg = current(&state).code_ship;
+    off_main(move || {
+        ship_gate::revert(
+            &config,
+            &dir,
+            &conversation_id,
+            &cfg,
+            &sha,
+            confirmed,
+            &seen,
+        )
+    })
+    .await?
+}
+
+/// Chat's Ship card and its badge: the files in conflict. Read only.
+#[tauri::command]
+pub(crate) async fn code_conflicts(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<code_conflict::Conflicts, String> {
+    let dir = crate::workspace_for_code_cmd(&state, Some(&conversation_id))?;
+    off_main(move || code_conflict::list(&dir)).await?
+}
+
+/// Chat's Ship card: write our version of a file in conflict, theirs, or the
+/// one with both and the markers.
+#[tauri::command]
+pub(crate) async fn code_conflict_pick(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    path: String,
+    pick: code_conflict::Pick,
+) -> Result<code_conflict::Picked, String> {
+    let dir = crate::workspace_for_code_cmd(&state, Some(&conversation_id))?;
+    let config = state.config_dir.clone();
+    off_main(move || ship_gate::conflict_pick(&config, &dir, &conversation_id, &path, pick)).await?
+}
+
+/// Chat's Ship card: stage a file in conflict as it is now.
+#[tauri::command]
+pub(crate) async fn code_conflict_resolved(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    path: String,
+) -> Result<code_conflict::Conflicts, String> {
+    let dir = crate::workspace_for_code_cmd(&state, Some(&conversation_id))?;
+    off_main(move || ship_gate::conflict_resolved(&dir, &conversation_id, &path)).await?
+}
+
 /// Project chat: this project's newest pushes, PRs, branches and blocked attempts.
 /// With `conversation_id`, of the project that session works in.
 #[tauri::command]
@@ -305,4 +491,47 @@ pub(crate) async fn vstack_sync_now(
 ) -> Result<nyx_core::vstack_sync::VstackStatus, String> {
     let dir = state.config_dir.clone();
     off_main(move || vstack_sync::sync_now(&dir)).await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rewind_step_is_listed_and_its_restore_can_be_undone() {
+        let root =
+            std::env::temp_dir().join(format!("nyx-code-rewind-steps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (config, work) = (root.join("cfg"), root.join("ws"));
+        std::fs::create_dir_all(&work).expect("folder");
+        let id = "shell-rewind-steps";
+        let file = work.join("notes.txt");
+        std::fs::write(&file, "before").expect("seed");
+        assert_eq!(rewind_steps(&config, id), []);
+        {
+            let _config = nyx_agent::perm::ConfigGuard::set(&config);
+            nyx_agent::begin_step(id).expect("step");
+            nyx_agent::before_write(&file).expect("copy");
+        }
+        std::fs::write(&file, "after").expect("edit");
+
+        let steps = rewind_steps(&config, id);
+        assert_eq!(steps.iter().map(|s| s.step).collect::<Vec<_>>(), [1]);
+        assert!(steps[0].files[0].ends_with("notes.txt"), "{steps:?}");
+        // The names the window reads.
+        let sent = serde_json::to_value(&steps[0]).expect("json");
+        assert!(
+            sent["createdAt"].as_u64().is_some_and(|at| at > 0),
+            "{sent}"
+        );
+        assert!(sent["partial"].is_null(), "{sent}");
+
+        let said = rewind_restore(&config, id, 1).expect("restore");
+        assert!(said.contains("Undo with /rewind step 2"), "{said}");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "before");
+        rewind_restore(&config, id, 2).expect("undo the restore");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "after");
+        assert!(rewind_restore(&config, id, 99).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

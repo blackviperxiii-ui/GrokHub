@@ -12,7 +12,7 @@
 //!   earlier line the new summary dropped; the sections about the current state
 //!   take the new text.
 
-use super::{message_text, open_todos, path_from_write_call, OpenTodo};
+use super::{message_text, open_todos, OpenTodo};
 use crate::client::{ContentPart, InputItem};
 
 pub(super) const LEDGER_OPEN: &str = "<harness_ledger>";
@@ -270,13 +270,12 @@ fn build(conversation_id: &str, folded: &[InputItem], modified_paths: &[String])
         else {
             continue;
         };
-        if let Some(path) = path_from_write_call(name, arguments) {
+        for path in crate::tools::file_ops::changed_paths_in(name, arguments) {
             push_newest(
                 &mut ledger.files,
                 one_line(&path, COMMAND_CHARS),
                 LEDGER_FILES,
             );
-            continue;
         }
         if name != "run_terminal_command" {
             continue;

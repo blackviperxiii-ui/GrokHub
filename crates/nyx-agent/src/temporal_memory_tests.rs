@@ -11,6 +11,7 @@ fn call(dir: &Path, session: &str, name: &str, args: Value) -> ToolOutput {
         tasks: None,
         owner: None,
         session: Some(session),
+        live: None,
     };
     dispatch(&ctx, name, &args.to_string())
 }

@@ -1904,7 +1904,11 @@ pub fn openai_responses_body(
         "input": input,
     });
     if !tools.is_empty() {
+        let has_function = tools.iter().any(|t| t["type"] == "function");
         body["tools"] = Value::Array(tools);
+        if has_function {
+            body["parallel_tool_calls"] = json!(true);
+        }
     }
     if let Some(e) = effort
         .map(str::trim)
@@ -2094,6 +2098,18 @@ fn gemini_thinks(model: &str) -> bool {
             .any(|kind| id.contains(kind))
 }
 
+/// True when `dest` documents top-level `parallel_tool_calls: true` on
+/// tool-bearing requests (xAI, OpenAI, OpenRouter). Anthropic, Gemini,
+/// local engines, and unknown endpoints omit it so strict schemas never 400.
+pub fn documents_parallel_tool_calls(dest: nyx_core::adult_guard::Dest) -> bool {
+    matches!(
+        dest,
+        nyx_core::adult_guard::Dest::Xai
+            | nyx_core::adult_guard::Dest::OpenAi
+            | nyx_core::adult_guard::Dest::OpenRouter
+    )
+}
+
 /// Build the provider body for a resolved [`crate::tools::search_route::SearchRoute`].
 /// Returns `(body, anthropic_web_fetch_enabled)`.
 pub fn request_body_for(
@@ -2108,7 +2124,7 @@ pub fn request_body_for(
     use crate::tools::search_route::{
         is_function_web_fetch, strip_function_web_fetch, strip_function_web_search, SearchRoute,
     };
-    match route {
+    let (mut body, has_fetch) = match route {
         SearchRoute::OpenAiNative | SearchRoute::OpenAiLocal => {
             let hosted = route.is_native();
             (
@@ -2159,7 +2175,15 @@ pub fn request_body_for(
         SearchRoute::LocalChain | SearchRoute::XaiNative { .. } => {
             (request_body(kind, model, effort, req, max_output), false)
         }
+    };
+    if documents_parallel_tool_calls(dest)
+        && body["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|t| t["type"] == "function"))
+    {
+        body["parallel_tool_calls"] = json!(true);
     }
+    (body, has_fetch)
 }
 
 // ---- Replies -----------------------------------------------------------------
@@ -4830,5 +4854,116 @@ mod tests {
         assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
         assert!(!dir.join("harness").join("park").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parallel_tool_calls_set_only_for_providers_that_document_it() {
+        use crate::tools::search_route::SearchRoute;
+        use nyx_core::adult_guard::Dest;
+
+        let req_with_tool = ResponsesRequest {
+            model: "m".into(),
+            effort: None,
+            input: vec![InputItem::Message {
+                role: "user".into(),
+                content: vec![ContentPart::InputText("hi".into())],
+            }],
+            conversation_id: "c1".into(),
+            tools: vec![json!({
+                "type": "function",
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {}}
+            })],
+            hosted_search: false,
+            call_timeout: None,
+            text_format: None,
+        };
+        let req_no_tools = ResponsesRequest {
+            tools: Vec::new(),
+            ..req_with_tool.clone()
+        };
+
+        // OpenAI Responses API documents parallel_tool_calls: true when function tools exist.
+        let (openai_body, _) = request_body_for(
+            SearchRoute::OpenAiNative,
+            ProviderKind::OpenAiCompatible,
+            "gpt-5.4",
+            None,
+            &req_with_tool,
+            None,
+            Dest::OpenAi,
+        );
+        assert_eq!(openai_body["parallel_tool_calls"], json!(true));
+        let (openai_hosted_only, _) = request_body_for(
+            SearchRoute::OpenAiNative,
+            ProviderKind::OpenAiCompatible,
+            "gpt-5.4",
+            None,
+            &req_no_tools,
+            None,
+            Dest::OpenAi,
+        );
+        assert_eq!(openai_hosted_only.get("parallel_tool_calls"), None);
+
+        // OpenRouter documents parallel_tool_calls: true when function tools exist.
+        let (or_body, _) = request_body_for(
+            SearchRoute::OpenRouterNative,
+            ProviderKind::OpenAiCompatible,
+            "openai/gpt-5.4",
+            None,
+            &req_with_tool,
+            None,
+            Dest::OpenRouter,
+        );
+        assert_eq!(or_body["parallel_tool_calls"], json!(true));
+
+        // xAI via OpenAI-compatible route also documents parallel_tool_calls: true.
+        let (xai_body, _) = request_body_for(
+            SearchRoute::LocalChain,
+            ProviderKind::OpenAiCompatible,
+            "grok-4.7",
+            None,
+            &req_with_tool,
+            None,
+            Dest::Xai,
+        );
+        assert_eq!(xai_body["parallel_tool_calls"], json!(true));
+
+        // Anthropic, Gemini, Local, and unknown endpoints must not send top-level parallel_tool_calls.
+        for (route, kind, model, dest) in [
+            (
+                SearchRoute::AnthropicNative,
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-6",
+                Dest::Anthropic,
+            ),
+            (
+                SearchRoute::GeminiNative,
+                ProviderKind::OpenAiCompatible,
+                "gemini-2.5-pro",
+                Dest::Gemini,
+            ),
+            (
+                SearchRoute::LocalChain,
+                ProviderKind::OpenAiCompatible,
+                "local",
+                Dest::Local,
+            ),
+            (
+                SearchRoute::LocalChain,
+                ProviderKind::OpenAiCompatible,
+                "custom/model",
+                Dest::Other,
+            ),
+        ] {
+            let (body, _) =
+                request_body_for(route, kind, model, None, &req_with_tool, None, dest);
+            assert_eq!(
+                body.get("parallel_tool_calls"),
+                None,
+                "unexpected parallel_tool_calls for {dest:?}"
+            );
+        }
     }
 }

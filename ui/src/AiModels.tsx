@@ -379,109 +379,112 @@ export function AiModels() {
         <p className="note warn">{SEARXNG_HIDDEN}</p>
       )}
 
-      <ClaudePlanCard />
-      <ChatGptPlanCard />
-
-      <h3>Other AI providers</h3>
-      <p className="note">
-        Bring your own key for OpenRouter, Anthropic or another provider. A provider stays off until you add its key and allow where chats go.
-      </p>
-      <p className="note">
-        {KEY_NOTE} {ALLOW_NOTE}
-      </p>
-      <ul className="rows" aria-label="Providers">
-        {view.providers.length === 0 && <li className="empty">No other providers yet.</li>}
-        {view.providers.map((p) => (
-          <li key={p.id} className="card" aria-label={p.id}>
-            <div className="card-head">
-              <div className="card-title">{p.dest}</div>
-              <span className="badge">{p.ready ? "On" : "Off"}</span>
-            </div>
-            <div className="card-status">{providerLine(p)}</div>
+      <div className="settings-cards">
+        <ClaudePlanCard />
+        <ChatGptPlanCard />
+        <div className="settings-group">
+          <h3>Other AI providers</h3>
+          <p className="note">
+            Bring your own key for OpenRouter, Anthropic or another provider. A provider stays off until you add its key and allow where chats go.
+          </p>
+          <p className="note">
+            {KEY_NOTE} {ALLOW_NOTE}
+          </p>
+          <ul className="rows" aria-label="Providers">
+            {view.providers.length === 0 && <li className="empty">No other providers yet.</li>}
+            {view.providers.map((p) => (
+              <li key={p.id} className="card" aria-label={p.id}>
+                <div className="card-head">
+                  <div className="card-title">{p.dest}</div>
+                  <span className="badge">{p.ready ? "On" : "Off"}</span>
+                </div>
+                <div className="card-status">{providerLine(p)}</div>
+                <div className="card-buttons">
+                  {p.hasKey && !p.ready && (
+                    <button type="button" disabled={busy || signIn !== null} onClick={() => void run(() => allowAiProvider(p.id))}>
+                      Allow {p.dest}
+                    </button>
+                  )}
+                  <button type="button" className="quiet" disabled={busy} onClick={() => setRemoving(p.id)}>
+                    Remove
+                  </button>
+                </div>
+                {removing === p.id && (
+                  <ConfirmRow
+                    question={`Remove ${p.id}?`}
+                    detail="Its key leaves the keyring. Its permission stays until you revoke it in Settings → Permissions."
+                    action="Remove"
+                    busy={busy}
+                    onConfirm={() => {
+                      setRemoving(null);
+                      void run(() => removeAiProvider(p.id));
+                    }}
+                    onCancel={() => setRemoving(null)}
+                  />
+                )}
+              </li>
+            ))}
+          </ul>
+          <div className="card-buttons">
+            <button
+              type="button"
+              className={view.providers.some((p) => p.id === "openrouter") ? "quiet" : undefined}
+              disabled={busy || signIn !== null}
+              onClick={() => void startSignIn()}
+            >
+              {view.providers.some((p) => p.id === "openrouter") ? "Sign in to OpenRouter again" : "Sign in with OpenRouter"}
+            </button>
+            <span className="note">{OPENROUTER_NOTE}</span>
+          </div>
+          {signIn && (
             <div className="card-buttons">
-              {p.hasKey && !p.ready && (
-                <button type="button" disabled={busy || signIn !== null} onClick={() => void run(() => allowAiProvider(p.id))}>
-                  Allow {p.dest}
-                </button>
-              )}
-              <button type="button" className="quiet" disabled={busy} onClick={() => setRemoving(p.id)}>
-                Remove
+              <span>{OPENROUTER_WAIT}</span>
+              <button type="button" className="quiet" onClick={stopSignIn}>
+                Stop signing in
               </button>
             </div>
-            {removing === p.id && (
-              <ConfirmRow
-                question={`Remove ${p.id}?`}
-                detail="Its key leaves the keyring. Its permission stays until you revoke it in Settings → Permissions."
-                action="Remove"
-                busy={busy}
-                onConfirm={() => {
-                  setRemoving(null);
-                  void run(() => removeAiProvider(p.id));
-                }}
-                onCancel={() => setRemoving(null)}
-              />
-            )}
-          </li>
-        ))}
-      </ul>
-      <div className="card-buttons">
-        <button
-          type="button"
-          className={view.providers.some((p) => p.id === "openrouter") ? "quiet" : undefined}
-          disabled={busy || signIn !== null}
-          onClick={() => void startSignIn()}
-        >
-          {view.providers.some((p) => p.id === "openrouter") ? "Sign in to OpenRouter again" : "Sign in with OpenRouter"}
-        </button>
-        <span className="note">{OPENROUTER_NOTE}</span>
+          )}
+          {signIn && signIn.url && (
+            <div className="card-buttons" role="group" aria-label="Open OpenRouter by hand">
+              <span>
+                {signIn.opened ? OPENROUTER_REOPEN : OPENROUTER_BY_HAND}
+                {!signIn.opened && signIn.why ? ` (${signIn.why})` : ""}
+              </span>
+              <input readOnly aria-label="OpenRouter sign-in link" value={signIn.url} onFocus={(e) => e.target.select()} />
+              <button type="button" className="quiet" onClick={() => void copyLink(signIn.url)}>
+                Copy link
+              </button>
+            </div>
+          )}
+          <p className="note">{ADD_NOTE}</p>
+          <form
+            className="card-buttons"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (busy || signIn !== null || !baseUrl.trim() || !key.trim()) return;
+              void startAdd();
+            }}
+          >
+            <input
+              aria-label="Provider address"
+              placeholder="https://openrouter.ai/api/v1"
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+            />
+            <input
+              type="password"
+              autoComplete="off"
+              aria-label="Provider API key"
+              placeholder="API key"
+              value={key}
+              onChange={(e) => setKey(e.target.value)}
+            />
+            <button type="submit" disabled={busy || signIn !== null || !baseUrl.trim() || !key.trim()}>
+              Add provider
+            </button>
+          </form>
+        </div>
       </div>
-      {signIn && (
-        <div className="card-buttons">
-          <span>{OPENROUTER_WAIT}</span>
-          <button type="button" className="quiet" onClick={stopSignIn}>
-            Stop signing in
-          </button>
-        </div>
-      )}
-      {signIn && signIn.url && (
-        <div className="card-buttons" role="group" aria-label="Open OpenRouter by hand">
-          <span>
-            {signIn.opened ? OPENROUTER_REOPEN : OPENROUTER_BY_HAND}
-            {!signIn.opened && signIn.why ? ` (${signIn.why})` : ""}
-          </span>
-          <input readOnly aria-label="OpenRouter sign-in link" value={signIn.url} onFocus={(e) => e.target.select()} />
-          <button type="button" className="quiet" onClick={() => void copyLink(signIn.url)}>
-            Copy link
-          </button>
-        </div>
-      )}
-      <p className="note">{ADD_NOTE}</p>
-      <form
-        className="card-buttons"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (busy || signIn !== null || !baseUrl.trim() || !key.trim()) return;
-          void startAdd();
-        }}
-      >
-        <input
-          aria-label="Provider address"
-          placeholder="https://openrouter.ai/api/v1"
-          value={baseUrl}
-          onChange={(e) => setBaseUrl(e.target.value)}
-        />
-        <input
-          type="password"
-          autoComplete="off"
-          aria-label="Provider API key"
-          placeholder="API key"
-          value={key}
-          onChange={(e) => setKey(e.target.value)}
-        />
-        <button type="submit" disabled={busy || signIn !== null || !baseUrl.trim() || !key.trim()}>
-          Add provider
-        </button>
-      </form>
 
       <details className="settings-advanced">
         <summary>Advanced</summary>

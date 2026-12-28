@@ -8,15 +8,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nyx_core::creality::SelfTest;
+use nyx_core::print3d::engines::{self, detect::Host, jobs::Step, EngineId};
 use nyx_core::print3d::profiles::{
     brim_by_default, CrealityProfiles, FilamentChoice, Purpose, Tuning, DEFAULT_MACHINE,
 };
-use nyx_core::print3d::slicer;
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
-use super::{library, plate, require_print_lab};
-use crate::{bg_runs, off_main, ShellState};
+use super::{library, require_print_lab, SLICE_EVENT};
+use crate::{bg_runs, off_main, slicer_engines, ShellState};
 
 /// Stop is always there, so this only ends a slicer that hangs.
 const TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -26,7 +26,11 @@ const MAX_FILAMENTS: usize = 16;
 #[serde(rename_all = "camelCase")]
 pub struct SlicerCatalog {
     default_machine: &'static str,
+    /// The slicer chosen in Settings.
+    slicer: &'static str,
     slicer_installed: bool,
+    /// Why this computer can't get that slicer, and which one to pick.
+    slicer_problem: Option<String>,
     printers: Vec<PrinterModel>,
 }
 
@@ -37,11 +41,22 @@ pub struct PrinterModel {
     machines: Vec<String>,
 }
 
+fn installed(config: &Path, id: EngineId) -> bool {
+    Host::current().is_some_and(|host| engines::resolve(config, &host, id).is_some())
+}
+
+fn unavailable(config: &Path, id: EngineId) -> Option<String> {
+    engines::unavailable(config, &Host::current()?, id)
+}
+
 fn catalog(config: &Path) -> Result<SlicerCatalog, String> {
     let profiles = CrealityProfiles::bundled()?;
+    let engine = engines::default_engine(config);
     Ok(SlicerCatalog {
         default_machine: DEFAULT_MACHINE,
-        slicer_installed: slicer::installed(config),
+        slicer: engines::engine(engine).name,
+        slicer_installed: installed(config, engine),
+        slicer_problem: unavailable(config, engine),
         printers: profiles
             .models()
             .map(|model| PrinterModel {
@@ -110,7 +125,7 @@ pub struct SliceStart {
     brim: bool,
     #[serde(default)]
     waste: nyx_core::print3d::WasteReduction,
-    /// Download the pinned OrcaSlicer first when it is missing.
+    /// Download the slicer first when it is missing.
     install: bool,
 }
 
@@ -122,6 +137,8 @@ pub struct FilamentUse {
     material: Option<String>,
     color: Option<String>,
     grams: Option<f32>,
+    #[serde(rename = "lengthM")]
+    length_m: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -131,15 +148,23 @@ pub struct FilamentUse {
     rename_all_fields = "camelCase"
 )]
 pub enum SliceState {
-    /// `percent` is `None` while the slicer gives no number, such as on Windows.
+    /// `percent` is `None` while the slicer gives no number.
     Running {
         percent: Option<u8>,
         message: String,
     },
     Done {
+        /// The slicer's name.
+        slicer: &'static str,
+        /// The new file's name in the library, and where that is.
         saved: String,
+        path: PathBuf,
         prediction_s: Option<f64>,
+        /// One count per plate, where the slicer gives it.
+        layers: Vec<u32>,
         total_grams: Option<f32>,
+        /// In the currency of the filament presets' prices.
+        cost: Option<f64>,
         filaments: Vec<FilamentUse>,
         /// Whether a K2 Plus levels and calibrates before this print.
         calibration: bool,
@@ -183,13 +208,21 @@ fn status() -> Option<SliceView> {
     lock(&JOB).as_ref().map(view)
 }
 
-fn start(config: PathBuf, request: SliceStart) -> Result<SliceView, String> {
+/// Tells the window how the newest slice is doing.
+type Observer = Box<dyn Fn(&SliceView) + Send>;
+
+fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<SliceView, String> {
     library::library_path(&config, &request.model)?;
     if request.filaments.is_empty() || request.filaments.len() > MAX_FILAMENTS {
         return Err(format!("Pick 1 to {MAX_FILAMENTS} filaments."));
     }
-    if !request.install && !slicer::installed(&config) {
-        return Err("Download OrcaSlicer to slice this model.".into());
+    let engine = engines::default_engine(&config);
+    if let Some(why) = unavailable(&config, engine) {
+        return Err(why);
+    }
+    if !request.install && !installed(&config, engine) {
+        let name = engines::engine(engine).name;
+        return Err(format!("Download {name} to slice this model."));
     }
     let names: Vec<&str> = request.filaments.iter().map(|f| f.name.as_str()).collect();
     let advance: Vec<Option<f64>> = request
@@ -223,9 +256,17 @@ fn start(config: PathBuf, request: SliceStart) -> Result<SliceView, String> {
     let model = request.model.clone();
     let shared = state.clone();
     let handle = bg_runs::start_job(&format!("Slice {model}"), move |cancel| {
+        // `start` keeps `JOB` locked until this job is in it, so `status` is
+        // never about the slice before.
+        let set = |state: SliceState| {
+            *lock(&shared) = state;
+            if let Some(job) = status() {
+                observer(&job);
+            }
+        };
         // A panic must end the job too, or no other model could ever slice.
         let work = AssertUnwindSafe(|| {
-            slice(&config, &request, &profiles, &shared, &|| {
+            slice(&config, engine, &request, &profiles, &set, &|| {
                 cancel.is_cancelled()
             })
         });
@@ -241,7 +282,7 @@ fn start(config: PathBuf, request: SliceStart) -> Result<SliceView, String> {
                 Err(error),
             ),
         };
-        *lock(&shared) = ended;
+        set(ended);
         summary
     })?;
     let job = Job {
@@ -256,44 +297,43 @@ fn start(config: PathBuf, request: SliceStart) -> Result<SliceView, String> {
 
 fn slice(
     config: &Path,
+    engine: EngineId,
     request: &SliceStart,
     profiles: &nyx_core::print3d::ResolvedProfiles,
-    state: &Mutex<SliceState>,
+    set: &dyn Fn(SliceState),
     stop: &dyn Fn() -> bool,
 ) -> Result<(SliceState, String), String> {
     let report = |percent: Option<u8>, message: String| {
-        *lock(state) = SliceState::Running { percent, message };
+        set(SliceState::Running { percent, message });
     };
-    if !slicer::installed(config) {
-        plate::install_slicer(config, stop, &mut |percent| {
-            report(percent, "Downloading OrcaSlicer".into());
-        })?;
-    }
-    report(None, "Starting OrcaSlicer".into());
+    let name = engines::engine(engine).name;
+    let program = slicer_engines::ensure_installed(config, engine, stop, &mut |step| {
+        let (percent, message) = install_step(step, name);
+        report(percent, message);
+    })?;
+    report(None, format!("Starting {name}"));
     let job = nyx_agent::PrintLabSlice {
-        models: vec![&request.model],
+        engine,
+        program: &program,
+        models: vec![(&request.model, None)],
         profiles,
         plate: 0,
         arrange: None,
-        orient: None,
+        orient: false,
         timeout: TIMEOUT,
     };
-    let done = nyx_agent::slice_print_lab_models(
-        config,
-        &slicer::cli_path(config),
-        &job,
-        stop,
-        &mut |p| report(Some(p.percent), p.message),
-    )?;
+    let done = nyx_agent::slice_print_lab_models(config, &job, stop, &mut |p| {
+        report(Some(p.percent), p.message)
+    })?;
     // The print start decides from the filaments the file uses, not from every
     // one that was picked.
     let materials: Vec<&str> = done
         .filaments
         .iter()
-        .filter_map(|f| f.material.as_deref())
+        .filter_map(|f| f.need.material.as_deref())
         .collect();
     let measured = done.filaments.iter().any(|f| {
-        let picked = request.filaments.get(usize::from(f.tool));
+        let picked = request.filaments.get(usize::from(f.need.tool));
         picked.is_some_and(|c| c.pressure_advance.is_some())
     });
     let calibration = SelfTest::for_job(&materials, measured) == SelfTest::On;
@@ -301,26 +341,46 @@ fn slice(
         .filaments
         .into_iter()
         .map(|f| FilamentUse {
-            number: u16::from(f.tool) + 1,
+            number: u16::from(f.need.tool) + 1,
             name: request
                 .filaments
-                .get(usize::from(f.tool))
+                .get(usize::from(f.need.tool))
                 .map(|c| c.name.clone()),
-            material: f.material,
-            color: f.color,
-            grams: f.grams,
+            material: f.need.material,
+            color: f.need.color,
+            grams: f.need.grams,
+            length_m: f.length_mm.map(|mm| mm / 1000.0),
         })
         .collect();
     Ok((
         SliceState::Done {
+            slicer: done.engine,
+            path: done.path,
             saved: done.saved.clone(),
             prediction_s: done.prediction_s,
+            layers: done.plates.iter().filter_map(|p| p.layers).collect(),
             total_grams: done.total_grams,
+            cost: done.cost,
             filaments,
             calibration,
         },
         done.saved,
     ))
+}
+
+fn install_step(step: &Step, name: &str) -> (Option<u8>, String) {
+    match step {
+        Step::Resolving => (None, format!("Looking up {name}")),
+        Step::Downloading { done, total } => {
+            let percent = total
+                .filter(|total| *total > 0)
+                .map(|total| (done.min(&total) * 100 / total) as u8);
+            (percent, format!("Downloading {name}"))
+        }
+        Step::Verifying | Step::Unpacking | Step::Checking | Step::Removing => {
+            (None, format!("Installing {name}"))
+        }
+    }
 }
 
 #[tauri::command]
@@ -340,12 +400,16 @@ pub(crate) async fn print_lab_slicer_options(machine: String) -> Result<SlicerOp
 
 #[tauri::command]
 pub(crate) async fn print_lab_slice_start(
+    app: AppHandle,
     state: State<'_, ShellState>,
     request: SliceStart,
 ) -> Result<SliceView, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    off_main(move || start(dir, request)).await?
+    let observer = Box::new(move |job: &SliceView| {
+        let _ = app.emit(SLICE_EVENT, job);
+    });
+    off_main(move || start(dir, request, observer)).await?
 }
 
 /// The newest slice of this run of the app, or `None` before the first one.

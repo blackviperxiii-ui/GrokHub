@@ -299,6 +299,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         };
         for call in to_function_calls(&edits) {
             let out = dispatch(&ctx, &call.name, &call.arguments);

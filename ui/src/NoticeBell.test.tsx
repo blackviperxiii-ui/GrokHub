@@ -37,11 +37,28 @@ describe("NoticeBell", () => {
     render(<NoticeBell notices={notices} onOpen={() => {}} onClear={onClear} onAction={onAction} now={120_000} />);
     await userEvent.click(screen.getByRole("button", { name: /Notifications/ }));
     await userEvent.click(screen.getByRole("button", { name: "Ask about it" }));
-    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ text: "Digest finished: 3 new posts" }));
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ text: "Digest finished: 3 new posts" }), {
+      kind: "draft",
+      label: "Ask about it",
+      text: "About the Digest run: ",
+    });
     expect(screen.queryByRole("region", { name: "Notifications" })).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: /Notifications/ }));
     await userEvent.click(screen.getByRole("button", { name: "Clear all" }));
     expect(onClear).toHaveBeenCalledTimes(1);
+  });
+
+  it("a Yes / No notice hands over the button you pressed", async () => {
+    const onAction = vi.fn();
+    const yes = { kind: "planDetails", label: "Details" } as const;
+    const no = { kind: "planMute", label: "Not now" } as const;
+    const asked = pushNotice(NO_NOTICES, "info", "Want details?", 0, yes, "Your plan", undefined, no);
+    render(<NoticeBell notices={asked} onOpen={() => {}} onClear={() => {}} onAction={onAction} now={0} />);
+    await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+    await userEvent.click(screen.getByRole("button", { name: "Not now" }));
+    await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+    await userEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(onAction.mock.calls.map(([, action]) => action)).toEqual([no, yes]);
   });
 
   it("an empty bell has no number and says what lands there", async () => {

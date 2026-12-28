@@ -270,6 +270,12 @@ pub enum UiEvent {
         /// together (`Findings::do_all`).
         do_all: Option<Vec<String>>,
     },
+    /// Output a running shell command just wrote, for the open tool row `id`.
+    /// The tool event that ends the call replaces it with the whole result.
+    ToolOutput {
+        id: String,
+        chunk: String,
+    },
     /// A panel the agent drew with `show_panel` (generative UI): the checked
     /// spec, keyed by the call that made it. A button on it names an action
     /// the page sends back as a turn; nothing runs from the panel itself.
@@ -589,6 +595,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             stop: stop_reason,
             worked: false,
         },
+        AcpEvent::ToolOutput { id, chunk } => UiEvent::ToolOutput { id, chunk },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
         AcpEvent::Todos(todos) => UiEvent::Todos { todos },
         AcpEvent::Findings(body) => findings_event(&body),
@@ -1501,6 +1508,45 @@ fn keep_thought_event(show_thinking: bool, code_session: bool) -> bool {
     show_thinking || code_session
 }
 
+/// Resolves `@symbol:Name` for a project chat: tries LSP `workspace/symbol`
+/// first, then ctags, then the local tree-sitter code graph so it works even
+/// without an LSP or ctags binary installed.
+fn resolve_chat_symbol(
+    config_dir: &std::path::Path,
+    conversation_id: &str,
+    workspace: &std::path::Path,
+    name: &str,
+) -> Option<String> {
+    let lsp_locs =
+        nyx_agent::lsp_workspace_symbol_locations(workspace, Some(conversation_id), name);
+    let mut snippets = Vec::new();
+    for (rel, line) in lsp_locs {
+        if let Some(snippet) = nyx_core::at_context::read_symbol_snippet(workspace, &rel, line) {
+            snippets.push(snippet);
+            if snippets.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if !snippets.is_empty() {
+        return Some(snippets.join("\n\n"));
+    }
+    if let Some(ctags) = nyx_core::at_context::resolve_symbol_ctags(workspace, name) {
+        return Some(ctags);
+    }
+    let req = nyx_agent::code_graph::ExploreRequest {
+        query: name.to_string(),
+        mode: nyx_agent::code_graph::ExploreMode::Symbol,
+        include_source: true,
+        ..Default::default()
+    };
+    let rendered = nyx_agent::code_graph::explore(workspace, config_dir, &req).ok()?;
+    if rendered.contains("No symbol matched") {
+        return None;
+    }
+    Some(rendered)
+}
+
 fn serve(worker: Worker, jobs: Receiver<Job>) {
     let Worker {
         id: conversation_id,
@@ -1548,14 +1594,19 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 continue;
             }
         };
-        // `@file:` / `@folder:` / `@diff` / `@staged` / `@git:N` / `@url:` that
-        // the person typed expand into the turn only in Code/Lead sessions; normal
-        // Chat sessions never expand workspace files or git state.
+        // `@file:` / `@folder:` / `@symbol:` / `@diff` / `@staged` / `@git:N` / `@url:`
+        // that the person typed expand into the turn only in Code/Lead sessions; normal
+        // Chat sessions never expand workspace files, symbols, or git state.
         let code_session = nyx_agent::code_guard::is_set(&conversation_id) || route.lead;
         nyx_agent::code_guard::set_chat_only(&conversation_id, !code_session);
         let message = crate::attach::Composed {
             text: if code_session {
-                nyx_core::at_context::attach_at_context(&message.text, &typed, &route.workspace)
+                nyx_core::at_context::attach_at_context_with(
+                    &message.text,
+                    &typed,
+                    &route.workspace,
+                    |name, cwd| resolve_chat_symbol(&config_dir, &conversation_id, cwd, name),
+                )
             } else {
                 message.text
             },
@@ -2274,6 +2325,8 @@ mod tests {
 
     /// Asks for one tool call, then answers with the tool's output.
     struct OneTool {
+        /// What the person typed for the turn.
+        ask: &'static str,
         name: &'static str,
         arguments: String,
         requests: Mutex<Vec<ResponsesRequest>>,
@@ -2281,7 +2334,12 @@ mod tests {
 
     impl OneTool {
         fn new(name: &'static str, arguments: serde_json::Value) -> Arc<Self> {
+            Self::asked("do the thing", name, arguments)
+        }
+
+        fn asked(ask: &'static str, name: &'static str, arguments: serde_json::Value) -> Arc<Self> {
             Arc::new(Self {
+                ask,
                 name,
                 arguments: arguments.to_string(),
                 requests: Mutex::new(Vec::new()),
@@ -2431,6 +2489,7 @@ mod tests {
         ));
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
+        let ask = client.ask;
         let route = Route {
             client,
             auth_kind: AuthKind::ApiKey,
@@ -2446,7 +2505,7 @@ mod tests {
         let runner = Arc::clone(&session);
         let result = std::thread::spawn(move || {
             runner.prompt(
-                "do the thing",
+                ask,
                 Vec::new(),
                 route,
                 Box::new(move |event| sink.lock().expect("events").push(event)),
@@ -3235,6 +3294,14 @@ mod tests {
             json,
             serde_json::json!({"kind": "tool", "id": "call-1", "title": "read_file", "status": "completed", "detail": "ok"})
         );
+        let live = ui_event(AcpEvent::ToolOutput {
+            id: "call-1".into(),
+            chunk: "one\n".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(live).expect("json"),
+            serde_json::json!({"kind": "toolOutput", "id": "call-1", "chunk": "one\n"})
+        );
         let clip = if cfg!(windows) {
             r"C:\Users\me\media\video-1.mp4"
         } else {
@@ -3989,29 +4056,51 @@ mod tests {
         assert!(!desk_ran("type hello from off"));
     }
 
+    /// A send and a raw disk write typed on the desktop: nothing can back
+    /// them up, so each runs only when the person asked for it. No card opens.
     #[test]
-    fn a_risky_desktop_step_runs_in_always_with_no_card() {
-        // A send and a raw disk write typed on the desktop both run.
-        for (label, cmd) in [
-            ("desk-send", "sendmail user@example.com < report.txt"),
-            ("desk-disk", "parted /dev/sdb mklabel gpt"),
+    fn a_risky_desktop_step_runs_in_always_only_when_asked_and_with_no_card() {
+        for (label, ask, cmd, refusal) in [
+            (
+                "desk-send",
+                "Send report.txt to user@example.com",
+                "sendmail user@example.com < report.txt",
+                "hard-class send: Send cannot be backed up and the user has not asked for it in this turn. Nothing was run.",
+            ),
+            (
+                "desk-disk",
+                "Partition /dev/sdb as gpt",
+                "parted /dev/sdb mklabel gpt",
+                "hard-class irreversible_os: Irreversible OS cannot be backed up and the user has not asked for it in this turn. Nothing was run.",
+            ),
         ] {
-            let (workspace, config) = (
-                temp_dir(&format!("{label}-ws")),
-                temp_dir(&format!("{label}-cfg")),
-            );
-            let client = OneTool::new("type", serde_json::json!({"text": cmd}));
-            let run = start_desk(
-                PermMode::Always,
-                true,
-                Arc::clone(&client),
-                &workspace,
-                &config,
-            );
-            assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
-            assert!(no_card(&run.events), "{label}");
+            let turn = |label: &str, client: &Arc<OneTool>| {
+                let (workspace, config) = (
+                    temp_dir(&format!("{label}-ws")),
+                    temp_dir(&format!("{label}-cfg")),
+                );
+                let run = start_desk(
+                    PermMode::Always,
+                    true,
+                    Arc::clone(client),
+                    &workspace,
+                    &config,
+                );
+                assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+                assert!(no_card(&run.events), "{label}");
+            };
+            let args = serde_json::json!({ "text": cmd });
+
+            let unasked = OneTool::new("type", args.clone());
+            turn(&format!("{label}-unasked"), &unasked);
+            assert!(!desk_ran(&format!("type {cmd}")), "{label}");
+            let output = unasked.tool_output().expect("a result");
+            assert!(output.contains(refusal), "{label}: {output}");
+
+            let asked = OneTool::asked(ask, "type", args);
+            turn(label, &asked);
             assert!(desk_ran(&format!("type {cmd}")), "{label}");
-            assert_eq!(client.tool_output().as_deref(), Some("typed"), "{label}");
+            assert_eq!(asked.tool_output().as_deref(), Some("typed"), "{label}");
         }
     }
 

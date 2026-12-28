@@ -912,6 +912,10 @@ impl NativeEngine {
             return false;
         }
         let output = {
+            let _budget = crate::tools::output_budget::bind(
+                self.context_length
+                    .max(crate::tools::output_budget::MIN_CONTEXT_TOKENS),
+            );
             let _origin = crate::harness::OriginScope::enter(self.origin);
             let cancel = self.cancel.clone();
             let stop = move || cancel.is_cancelled();
@@ -922,6 +926,7 @@ impl NativeEngine {
                 tasks: None,
                 owner: None,
                 session: Some(&session),
+                live: None,
             };
             crate::tools::dispatch(&ctx, &call.name, &call.arguments)
         };
@@ -1217,6 +1222,10 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
                 .collect(),
         ),
         LoopEvent::Findings(body) => AcpEvent::Findings(body),
+        LoopEvent::ToolOutput { id, chunk } => AcpEvent::ToolOutput {
+            id,
+            chunk: chunk.text,
+        },
         LoopEvent::Panel { id, spec } => AcpEvent::Panel { id, spec },
         LoopEvent::Unverified {
             paths,

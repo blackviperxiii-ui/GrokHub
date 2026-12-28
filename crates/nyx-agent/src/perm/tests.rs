@@ -478,6 +478,66 @@ fn path_globs_collapse_dotdot_and_stay_inside() {
 }
 
 #[test]
+fn an_edit_rule_covers_every_path_of_a_file_change() {
+    let deny = policy_of(
+        &[("Edit(private/**)", Action::Deny), ("Edit", Action::Allow)],
+        &[],
+    );
+    let patch = |file: &str| {
+        serde_json::json!({
+            "patch": format!("*** Begin Patch\n*** Add File: open.txt\n+x\n*** Add File: {file}\n+x\n*** End Patch")
+        })
+        .to_string()
+    };
+    for (name, args) in [
+        ("apply_patch", patch("private/a.txt")),
+        ("delete_file", r#"{"path":"private/a.txt"}"#.to_string()),
+        (
+            "multi_edit",
+            r#"{"file_path":"private/a.txt","edits":[]}"#.to_string(),
+        ),
+        (
+            "rename_path",
+            r#"{"from":"a.txt","to":"private/a.txt"}"#.to_string(),
+        ),
+        (
+            "rename_path",
+            r#"{"from":"private/a.txt","to":"a.txt"}"#.to_string(),
+        ),
+    ] {
+        assert!(
+            matches!(probe(&deny, true, false, name, &args), Decision::Refuse(_)),
+            "{name} {args}"
+        );
+    }
+    for (name, args) in [
+        ("apply_patch", patch("a.txt")),
+        (
+            "rename_path",
+            r#"{"from":"a.txt","to":"b.txt"}"#.to_string(),
+        ),
+    ] {
+        assert_eq!(
+            probe(&deny, true, false, name, &args),
+            Decision::Run,
+            "{name} {args}"
+        );
+    }
+    // An allow for one folder does not carry a file out of it.
+    let allow = policy_of(&[("Edit(src/**)", Action::Allow)], &[]);
+    let inside = r#"{"from":"src/a.rs","to":"src/b.rs"}"#;
+    assert_eq!(
+        probe(&allow, false, false, "rename_path", inside),
+        Decision::Run
+    );
+    let out = r#"{"from":"src/a.rs","to":"b.rs"}"#;
+    assert!(matches!(
+        probe(&allow, false, false, "rename_path", out),
+        Decision::Refuse(_)
+    ));
+}
+
+#[test]
 fn mcp_and_webfetch_rules_match() {
     let mcp = parse_rule("MCPTool(server__*)", Action::Allow).unwrap();
     assert!(mcp_matches(&mcp, "server__list"));
@@ -623,6 +683,28 @@ fn claude_symlink_settings_are_ignored() {
     symlink(&link_dir, via.join(".claude")).unwrap();
     assert!(load_claude_project(&via).is_none());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_rule_for_the_workspace_does_not_cover_a_working_directory() {
+    let run =
+        |policy: &Policy, args: &str| probe(policy, true, false, "run_terminal_command", args);
+    let refused = Decision::Refuse(gate::unattended_deny("run_terminal_command"));
+    let elsewhere = r#"{"command":"make install","working_directory":"/srv/other"}"#;
+    for policy in [
+        policy_of(&[], &["make install"]),
+        policy_of(&[("Bash(make install)", Action::Allow)], &[]),
+    ] {
+        assert_eq!(run(&policy, &shell("make install")), Decision::Run);
+        let typed = run(&policy, &shell("cd '/srv/other' && make install"));
+        assert_eq!(typed, refused);
+        assert_eq!(run(&policy, elsewhere), typed);
+    }
+    // A deny still reads the command behind the folder.
+    let deny = policy_of(&[("Bash(make *)", Action::Deny)], &[]);
+    let typed = run(&deny, &shell("cd '/srv/other' && make install"));
+    assert!(matches!(typed, Decision::Refuse(_)));
+    assert_eq!(run(&deny, elsewhere), typed);
 }
 
 #[test]

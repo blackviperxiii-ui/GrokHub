@@ -147,6 +147,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some("show-panel-test"),
+            live: None,
         }
     }
 

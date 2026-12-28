@@ -19,22 +19,13 @@ export interface MaterialEdit {
   maxTemp: number;
 }
 
-export interface CfsApprovalCard {
-  id: string;
-  tier: number;
-  printer: string;
-  address: string;
-  boxId: number;
-  slotId: number;
-  previousMaterial: string;
-  previousName: string;
-  previousColor: string | null;
-  edit: MaterialEdit;
-  wireColor: string;
-}
-
-export function prepareCfsEdit(printer: string, slot: CfsSlot, edit: MaterialEdit): Promise<CfsApprovalCard> {
-  return call<CfsApprovalCard>("cfs_tray_prepare", {
+/** Writes the edit once. Refused when the slot no longer matches `slot`. */
+export function editCfsSlot(
+  printer: string,
+  slot: CfsSlot,
+  edit: MaterialEdit,
+): Promise<{ confirmed: boolean }> {
+  return call<{ confirmed: boolean }>("cfs_tray_edit", {
     request: {
       printer,
       boxId: slot.boxId,
@@ -48,12 +39,4 @@ export function prepareCfsEdit(printer: string, slot: CfsSlot, edit: MaterialEdi
       },
     },
   });
-}
-
-export function approveCfsEdit(id: string): Promise<{ confirmed: boolean }> {
-  return call<{ confirmed: boolean }>("cfs_tray_approve", { id });
-}
-
-export function discardCfsEdit(id: string): Promise<void> {
-  return call<void>("cfs_tray_discard", { id });
 }

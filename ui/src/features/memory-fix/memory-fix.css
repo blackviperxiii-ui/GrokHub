@@ -1,0 +1,27 @@
+.local-preferred-error.memory-fix {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-8);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.memory-fix-line {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.memory-fix-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.memory-fix-actions button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}

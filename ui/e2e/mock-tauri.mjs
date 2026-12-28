@@ -46,6 +46,28 @@ export function capabilities() {
   };
 }
 
+const slicerEngine = (id, name, source, offeredVersion, over = {}) => ({
+  id, name, licence: "AGPL-3.0", sourceUrl: `https://github.com/${source}`, default: false, offeredVersion,
+  canInstall: true, origin: null, path: null, version: null, size: null, health: null, update: false,
+  customPath: null, customMissing: false, job: null, ...over,
+});
+const healthy = (version) => ({ ok: true, version, detail: null });
+const SLICER_ENGINES = [
+  slicerEngine("creality-print", "Creality Print", "CrealityOfficial/CrealityPrint", "7.3.3", { default: true }),
+  slicerEngine("prusa-slicer", "PrusaSlicer", "prusa3d/PrusaSlicer", null, {
+    origin: "found", path: "/var/lib/flatpak/exports/bin/com.prusa3d.PrusaSlicer", version: "2.9.8", health: healthy("2.9.8"),
+  }),
+  slicerEngine("bambu-studio", "Bambu Studio", "bambulab/BambuStudio", "02.09.02.65", {
+    origin: "found", path: "/home/user/Applications/Bambu_Studio_ubuntu-24.04.AppImage", version: "02.08.00.50",
+    size: 188_743_680, health: { ok: false, version: null, detail: "error while loading shared libraries: libwebkit2gtk-4.1.so.0" },
+  }),
+  slicerEngine("cura-engine", "CuraEngine", "Ultimaker/CuraEngine", "5.14.1"),
+  slicerEngine("orca-slicer", "OrcaSlicer", "OrcaSlicer/OrcaSlicer", "2.5.4", {
+    origin: "managed", path: "/home/user/.config/nyx-agent/bin/orcaslicer/orca-slicer", version: "2.4.0",
+    size: 201_214_456, health: healthy("2.4.0"), update: true,
+  }),
+];
+
 const BEHAVIOR = {
   closeToTray: true,
   behavior: {
@@ -315,7 +337,8 @@ const PRINT_LAB = {
   },
   catalog: {
     defaultMachine: "K2 Plus 0.4 nozzle",
-    slicerInstalled: true,
+    slicer: "Creality Print",
+    slicerInstalled: true, slicerProblem: null,
     printers: [{ model: "K2 Plus", machines: ["K2 Plus 0.4 nozzle"] }],
   },
   options: {
@@ -793,6 +816,7 @@ export function initScript(theme = "ops-dark") {
     home: HOME,
     homeCenter: HOME_CENTER,
     printLab: PRINT_LAB,
+    slicerEngines: SLICER_ENGINES,
     behavior: BEHAVIOR,
     memory: EMPTY_MEMORY,
     privacy: EMPTY_PRIVACY,
@@ -1384,6 +1408,40 @@ export function initScript(theme = "ops-dark") {
           return fix.printLab.history;
         case "print_lab_uvtools_status":
           return fix.printLab.uvtools;
+        case "slicer_engines_list":
+        case "slicer_engines_redetect":
+        case "slicer_engine_install":
+        case "slicer_engine_cancel":
+        case "slicer_engine_remove":
+        case "slicer_engine_set_default":
+        case "slicer_engine_set_path":
+        case "slicer_engine_browse": {
+          const all = fix.slicerEngines;
+          const one = all.find((e) => e.id === args?.id);
+          const gone = { origin: null, path: null, version: null, size: null, health: null, update: false };
+          if (cmd === "slicer_engine_set_default") for (const e of all) e.default = e === one;
+          if (cmd === "slicer_engine_remove") Object.assign(one, gone);
+          if (cmd === "slicer_engine_cancel") one.job = null;
+          if (cmd === "slicer_engine_install") {
+            one.job = { state: "running", canCancel: true, step: "downloading", done: 0, total: 209_715_200 };
+          }
+          if (cmd === "slicer_engine_set_path") {
+            const custom = args.path ? { origin: "custom", path: args.path, health: { ok: true, version: null, detail: null } } : gone;
+            Object.assign(one, custom, { customPath: args.path || null });
+          }
+          if (cmd === "slicer_engines_list") {
+            for (const e of all.filter((x) => x.job)) {
+              e.job.done += 41_943_040;
+              if (e.job.done > e.job.total) {
+                const version = e.offeredVersion ?? "2.9.8";
+                const path = ["/home/user/.config/nyx-agent/bin/slicers", e.id, version, e.name].join("/");
+                Object.assign(e, { job: null, origin: "managed", path, version, size: e.job.total, update: false });
+                e.health = { ok: true, version, detail: null };
+              }
+            }
+          }
+          return structuredClone(all);
+        }
         case "halot_printers":
           return fix.printLab.halotPrinters;
         case "halot_status":

@@ -1215,6 +1215,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         };
         dispatch(&ctx, name, args)
     }

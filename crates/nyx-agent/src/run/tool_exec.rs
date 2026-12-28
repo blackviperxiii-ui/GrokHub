@@ -74,7 +74,10 @@ pub(super) fn execute_tool_batch(
         .map(|call| repair_shell_lookup(input, call))
         .collect();
     let mut call_i = 0usize;
-    let schema_forced = {
+    let on_device = crate::route::live::step_on_device()
+        || crate::route::local::is_local(input.model)
+        || crate::route::local_worker::on_worker();
+    let schema_forced = crate::route::local_worker::force_schema_check_for_turn(on_device) || {
         #[cfg(test)]
         {
             crate::route::live::schema_check_forced()
@@ -84,9 +87,7 @@ pub(super) fn execute_tool_batch(
             false
         }
     };
-    let local_turn = crate::route::live::step_on_device()
-        || crate::route::local::is_local(input.model)
-        || schema_forced;
+    let local_turn = on_device || schema_forced;
     let mut batch_schema_repair = false;
     let mut batch_schema_plain = false;
     let step_ran_start = kept.ran.len();
@@ -344,11 +345,7 @@ pub(super) fn execute_tool_batch(
         if !refused && call.name == "run_terminal_command" {
             if let Some(cmd) = serde_json::from_str::<serde_json::Value>(&call.arguments)
                 .ok()
-                .and_then(|v| {
-                    v.get("command")
-                        .and_then(|c| c.as_str())
-                        .map(str::to_string)
-                })
+                .and_then(|v| tools::shell::command_with_dir(&v))
             {
                 state.edit_verify.note_manual_command(&cmd, !output.failed);
             }
@@ -368,8 +365,8 @@ pub(super) fn execute_tool_batch(
                 &call.name,
                 &serde_json::from_str(&call.arguments).unwrap_or_default(),
             );
-            if let Some(path) = crate::compact::path_from_write_call(&call.name, &call.arguments) {
-                state.edit_verify.note_edit(&path);
+            for path in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
+                state.edit_verify.note_edit_in(input.workspace, &path);
                 if !kept.modified_paths.iter().any(|p| p == &path) {
                     kept.modified_paths.push(path);
                 }
@@ -726,7 +723,8 @@ fn gate_tool_call(
 /// the tool call it stands for, with the same call id. The gate, the hooks
 /// and the tool's own checks then see the real call, and nothing runs in a
 /// shell. Each repair is counted for the model that wrote the call. Any
-/// other call comes back as it was.
+/// other call comes back as it was, less a `working_directory` that only
+/// names the workspace.
 fn repair_shell_lookup(input: &LoopIn<'_>, call: &FunctionCall) -> FunctionCall {
     let repaired = (call.name == "run_terminal_command")
         .then(|| serde_json::from_str::<serde_json::Value>(&call.arguments).ok())
@@ -737,7 +735,7 @@ fn repair_shell_lookup(input: &LoopIn<'_>, call: &FunctionCall) -> FunctionCall 
                 .and_then(tools::shell::lookup_in_shell)
         });
     let Some((tool, args)) = repaired else {
-        return call.clone();
+        return tools::shell::drop_workspace_dir(input.workspace, call);
     };
     let model = crate::route::handoff::last_served(input.conversation_id)
         .unwrap_or_else(|| input.model.to_string());
@@ -1116,16 +1114,14 @@ fn prepare_code_panel_backup(
             ));
         }
     }
-    if matches!(call.name.as_str(), "write" | "search_replace") {
-        if let Some(raw) = crate::compact::path_from_write_call(&call.name, &call.arguments) {
-            let p = std::path::PathBuf::from(&raw);
-            let full = if p.is_absolute() {
-                p
-            } else {
-                effective_ws.join(p)
-            };
-            edited_files.insert(full.to_string_lossy().replace('\\', "/"));
-        }
+    for raw in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
+        let p = std::path::PathBuf::from(&raw);
+        let full = if p.is_absolute() {
+            p
+        } else {
+            effective_ws.join(p)
+        };
+        edited_files.insert(full.to_string_lossy().replace('\\', "/"));
     }
 }
 
@@ -1227,9 +1223,9 @@ fn note_tool(
         &call.arguments,
     );
     let dispatched = if holds {
-        send_once(input, gate, call, on_event)
+        send_once(input, gate, call, id, on_event)
     } else {
-        Ok(dispatch_tool_call(input, gate, call, on_event))
+        Ok(dispatch_tool_call(input, gate, call, id, on_event))
     };
     let (mut output, mut usage) = match dispatched {
         Ok(done) => done,
@@ -1248,7 +1244,7 @@ fn note_tool(
         if !holds {
             let first_kind = kind;
             let (retried_out, did_retry) = tools::retry_transient_once(output, || {
-                let (retried, extra) = dispatch_tool_call(input, gate, call, on_event);
+                let (retried, extra) = dispatch_tool_call(input, gate, call, id, on_event);
                 usage.add(&extra);
                 note_tool_error_span(
                     input.conversation_id,
@@ -1332,7 +1328,7 @@ fn finish_tool_output(
     if !output.failed && tools::is_path_tool(&call.name) {
         let args: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
-        if let Some(raw) = tools::tool_path_arg(&call.name, &args) {
+        for raw in tools::tool_paths(&call.name, &args) {
             if let Ok(path) = tools::reach(input.workspace, &raw) {
                 let note = nested.notes_for(input.workspace, &path);
                 if !note.is_empty() {
@@ -1574,6 +1570,7 @@ fn run_readonly_tool_batch(
             tasks: tasks.clone(),
             owner,
             session: Some(session),
+            live: None,
         };
         let set = turn_tool_set(session, input.model);
         tools::registry::note_tool_used(session, &call.name);
@@ -1622,7 +1619,7 @@ fn run_readonly_tool_batch(
                 &call.name,
                 &serde_json::from_str(&call.arguments).unwrap_or_default(),
             );
-            if let Some(path) = crate::compact::path_from_write_call(&call.name, &call.arguments) {
+            for path in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
                 if !modified_paths.iter().any(|p| p == &path) {
                     modified_paths.push(path);
                 }
@@ -1671,6 +1668,7 @@ fn dispatch_tool_call(
     input: &LoopIn<'_>,
     gate: &mut Gate,
     call: &FunctionCall,
+    id: &str,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> (ToolOutput, Usage) {
     let attended = gate.attended;
@@ -1680,14 +1678,6 @@ fn dispatch_tool_call(
     let tasks = input.tasks.clone();
     let halt = input.halt;
     let _budget = tools::output_budget::bind(input.context_length);
-    let ctx = ToolCtx {
-        workspace: input.workspace,
-        desktop: input.desktop,
-        stop: &|| input.cancel.is_cancelled() || stop_for_halt(input),
-        tasks: input.tasks.clone(),
-        owner: input.agent_id,
-        session: Some(input.conversation_id),
-    };
     let halted = || halt.halted() || tasks.as_ref().is_some_and(|hub| hub.is_halted());
     // A job's tool set (or the lean coding set on a local coding turn) holds
     // for the tools the loop runs itself too: a helper, a message to an
@@ -1746,8 +1736,26 @@ fn dispatch_tool_call(
     }) {
         return done;
     }
+    // A question card and a command's live output both go out while the tool
+    // runs, from this thread.
+    let on_event = std::cell::RefCell::new(on_event);
+    let live = |chunk: tools::term_text::LiveChunk| {
+        (*on_event.borrow_mut())(LoopEvent::ToolOutput {
+            id: id.to_string(),
+            chunk,
+        });
+    };
+    let ctx = ToolCtx {
+        workspace: input.workspace,
+        desktop: input.desktop,
+        stop: &|| stop_for_halt(input) || input.cancel.is_cancelled(),
+        tasks: input.tasks.clone(),
+        owner: input.agent_id,
+        session: Some(input.conversation_id),
+        live: Some(&live),
+    };
     let mut emit_card = |view: crate::mcp::ElicitView| {
-        on_event(LoopEvent::Elicit(view));
+        (*on_event.borrow_mut())(LoopEvent::Elicit(view));
     };
     let mut wait_card = |eid: &str| crate::mcp::wait_elicit(&session, eid, &cancel, &halted);
     let output =
@@ -1764,6 +1772,7 @@ fn send_once(
     input: &LoopIn<'_>,
     gate: &mut Gate,
     call: &FunctionCall,
+    id: &str,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Result<(ToolOutput, Usage), ToolOutput> {
     use crate::harness::side_effects::{self, Start};
@@ -1777,8 +1786,9 @@ fn send_once(
     };
     claim.dispatched();
     let wire = side_effects::wire_key(claim.key());
-    let (out, usage) =
-        crate::mcp::idem::pinned(&wire, || dispatch_tool_call(input, gate, call, on_event));
+    let (out, usage) = crate::mcp::idem::pinned(&wire, || {
+        dispatch_tool_call(input, gate, call, id, on_event)
+    });
     claim.ended(side_effects::ended_from(
         out.failed,
         out.error_kind == Some(ToolErrorKind::Timeout),
@@ -1846,12 +1856,20 @@ pub(super) fn action_line(name: &str, arguments: &str) -> String {
                 })
             })
             .or_else(|| field("url")),
+        "run_terminal_command" => tools::shell::command_with_dir(&value)
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty()),
         // `message` is what gets sent when both are set.
         "send_subagent_message" if field("message").is_some() => None,
         // Who gets the work, then the work.
         "message_agent" => field("agent")
             .zip(field("message"))
             .map(|(agent, message)| format!("{agent}: {message}")),
+        // Every file it touches, not the start of a long patch.
+        "apply_patch" | "rename_path" => {
+            let paths = tools::file_ops::changed_paths(tool, &value);
+            (!paths.is_empty()).then(|| paths.join(", "))
+        }
         _ if name.contains("__") && crate::self_manage::self_tool(name).is_none() => {
             lone_field(&value)
         }
@@ -1902,8 +1920,9 @@ fn card_fields(tool: &str) -> &'static [&'static str] {
         "read_file" => &["target_file"],
         "list_dir" | "grep" | "glob" | "repo_map" | "lsp" | "skill" => &["path"],
         "code_explore" => &["query", "path"],
-        "write" => &["path", "file_path", "target_file"],
-        "search_replace" => &["file_path", "path", "target_file"],
+        "write" | "search_replace" | "multi_edit" | "delete_file" => {
+            tools::file_ops::path_keys(tool)
+        }
         "run_terminal_command" | "monitor" => &["command"],
         "web_fetch" => &["url"],
         "type" | "send_subagent_message" => &["text"],

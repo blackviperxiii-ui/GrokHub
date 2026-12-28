@@ -158,14 +158,28 @@ Work can run beside the chat while you keep talking. `/bg <task>` (or `/send <ta
 
 Coding happens in **Chat with a project attached**. There is no separate Code page: it was removed in December 2026 ([what it was](archive/code-tab.md)). The desktop shell (`src-tauri/`) uses `crates/nyx-code` for the logic below. Phones and the web app can't attach a project.
 
-**Attach a project.** The composer's **Project** chip lists recent projects and **Open folder…**. The palette's **Code in a project** opens the same menu. The chat then works in that folder with the coding rules and skills, the repo tools, and helpers. The line over the chat shows the project's name, its branch and how many files changed. **Detach project** on the chip takes it off. The choice stays with the chat after a restart. When the folder is gone, the line says **Project folder not found** and offers **Pick another** and **Detach**. Side answers, `/bg` and `/send` typed in the chat use its folder. A session saved by the old Code page opens from History as a chat with its folder attached.
+**Attach a project.** The composer's **Project** chip lists recent projects and **Open folder…**. The palette's **Attach project in Chat** opens the same menu. The chat then works in that folder with the coding rules and skills, the repo tools, and helpers. The line over the chat shows the project's name, its branch and how many files changed. **Detach project** on the chip takes it off. The choice stays with the chat after a restart. When the folder is gone, the line says **Project folder not found** and offers **Pick another** and **Detach**. Side answers, `/bg` and `/send` typed in the chat use its folder. A session saved by the old Code page opens from History as a chat with its folder attached.
 
-**Project actions.** A chat whose project is a git repository has four buttons over the messages: **Changes**, **Review**, **Test** and **Ship**. `/changes`, `/review`, `/test` and `/ship` typed alone do the same. Each adds a card to the chat. The buttons wait while a reply runs.
+**Session resume vs. repo status.** When a project chat has a saved checkpoint (`checkpoint.json`), a **Resume session** chip shows where the session left off and resumes it on one click without expanding untrusted `@` tokens. When no session checkpoint exists, the header and Settings → Your PC's code-folder helper report git **repo status** (branch, unpushed commits, and changed files) rather than session resume.
+
+**Mentions and project file picker.** In a chat with a project attached, typed `@file:path`, `@file:path:N-M`, `@folder:path`, `@symbol:Name`, `@diff`, `@staged`, `@git:N` and `@url:` tokens expand into the turn under `--- Attached context ---`. `@symbol:Name` resolves the definition snippet via LSP (`workspace/symbol`), `ctags` / workspace `tags`, or the local code graph fallback. The composer's **Pick a project file** button (and typing `@file:` in a project chat) opens a searchable project file picker that inserts `@file:rel/path`. Typing `@file` in a chat with no project attached shows an inline composer hint with a one-click **Attach project** action.
+
+**External editor + Changes review surface.** Nyx Agent intentionally does not include a built-in code file editor. Edit code in your external editor and use the **Changes** card (`/changes` or `/diff`) as the in-chat review surface (per-file diff, hunk accept/reject, Keep, Undo, and `/rewind step`).
+
+**Project actions.** A chat whose project is a git repository has four buttons over the messages: **Changes**, **Review**, **Test** and **Ship**. `/changes` (or `/diff`), `/review`, `/test` and `/ship` (or `/commit`) typed alone do the same. Without an attached git project, those slash commands appear disabled in the `/` menu with a tooltip explaining why. Each adds a card to the chat. The buttons wait while a reply runs.
 
 - **Changes** lists the files changed since the last reply started. **Show** opens a file's diff, **Keep** accepts that file, **Undo** puts it back after a confirm, and **Keep all** accepts every file.
 - **Review** asks the chat to start one read-only helper that reads the change. The card lists its findings, and a high finding is a **Blocker**. **Fix blockers** sends them to the chat as the next message.
-- **Test** runs the project's test command on the click, with no confirm, and shows the result, the failed tests and the output. **Fix failing tests** sends them to the chat. **Run again** repeats the run.
-- **Ship** checks the change, then offers **Commit**, **Push** and **Open PR**. Each asks first and shows the exact text or command it will run.
+- **Test** runs the project's test command on the click, with no confirm, and shows the result, the failed tests and the output. **Fix failing tests** sends them to the chat. **Run again** repeats the run. In the desktop app, a place such as `src/app.ts:12` in the output, or in a tool step's output, is a link: a click shows the lines around it, and **Open in editor** opens the file there.
+- **Ship** checks the change, then offers **Commit**, **Push** and **Open PR**. Each asks first and shows the exact text or command it will run. A button that can't run yet is off, and the card lists why before you click. The Ship card also settles merge conflicts and reverts a commit.
+
+**Checks after an edit.** Before a reply that changed code goes out, the app lints it and runs the tests that cover the changed files. It runs the whole suite when it can't tell which tests those are. A TypeScript project is also type-checked, and a change to a UI file runs a short Playwright or Cypress check when the project has one installed. What fails goes back to the model: twice for lint and three times for the tests. A reply that still has a problem says so in its first line. Each kind of check has a time limit. To change one, add `.nyxagent/verify.json` to the project, with the limits in seconds:
+
+```json
+{ "timeouts": { "cargo": 1200, "npm": 600, "e2e": 600, "default": 300 } }
+```
+
+The names are `cargo`, `clippy`, `npm`, `tsc`, `eslint`, `pytest`, `ruff`, `go`, `e2e` and `rustc`. `default` covers each one not listed.
 
 **What Ship checks.** The card lists what is in the way of a commit. The main ones:
 
@@ -177,6 +191,10 @@ Coding happens in **Chat with a project attached**. There is no separate Code pa
 - Git has no `user.name` or `user.email`, the repository signs its commits, or its own git config names a program to run.
 
 The commit holds exactly the reviewed files. No hook, signing program or editor runs. A push sends that commit by its id, and only while HEAD is still that commit and no file changed since. A pull request waits for the push.
+
+**Conflicts.** While a merge, rebase, cherry-pick or revert has files in conflict, the **Ship** button shows how many, and the card lists each file. **Ours** and **Theirs** put that side's version on disk, **Manual** leaves the markers for you to edit, and **Mark resolved** stages the file. A file that still has conflict markers can't be marked. A file you edited by hand is copied into the app's folder before a side replaces it. Links and submodules are left to git. The app never finishes or aborts the merge; the card shows the command that does.
+
+**Revert a commit.** The list shows the branch's last commits. **Revert** asks first, with the commands and the name of the backup. A yes keeps the branch as it was under `nyx-backup/<branch>-<commit>`, then adds a commit that undoes the one you picked. It is pushed only when the branch had nothing unpushed. A revert that hits a conflict is undone. It is refused with uncommitted files, when it could write over a file git doesn't hold (such as an ignored one), on a protected branch, while a reply runs or a merge is open, and in a repository that signs its commits.
 
 **Helpers.** Helpers a chat started show in the strip in Chat, each with its model, last step and time. A running helper has **Steer** and **Stop**, and the arrow opens its steps and result. The **Running now** page lists the open chat's helpers and background tasks, with **Details**, and the helper work that waits to be merged.
 

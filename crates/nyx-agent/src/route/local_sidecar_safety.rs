@@ -446,6 +446,17 @@ impl Managed {
         let _ = self.in_flight.set(count);
     }
 
+    /// Gone, and the exit can be collected. A killed server's main thread is
+    /// a zombie, so not [`alive`](Self::alive), a moment before its other
+    /// threads end; until they do, `try_wait` still calls it running.
+    fn exited(&self) -> bool {
+        #[cfg(unix)]
+        if peek_exited(self.pid()) == Some(false) {
+            return false;
+        }
+        !self.alive()
+    }
+
     /// The server process itself is still running.
     pub(crate) fn alive(&self) -> bool {
         match process(self.pid()) {
@@ -597,15 +608,15 @@ impl Managed {
             && self.alive()
     }
 
-    /// Check while starting. `Ok(true)` when this server is healthy.
-    pub(crate) fn check_start(&self) -> Result<bool, String> {
+    /// Check while starting, preserving structured `/health` loading progress.
+    pub(crate) fn check_start_probe(&self) -> Result<super::HealthProbe, String> {
         match self.port_state() {
             PortState::Foreign => Err(PORT_CONFLICT.into()),
             PortState::Own => {
                 if !self.alive() {
                     return Err(super::DIED.into());
                 }
-                let ok = super::health_ok(
+                let probe = super::probe_health(
                     &self.host,
                     self.record.port,
                     &self.token,
@@ -613,8 +624,15 @@ impl Managed {
                 );
                 match self.port_state() {
                     PortState::Foreign => Err(PORT_CONFLICT.into()),
-                    PortState::Own => Ok(ok && self.alive()),
-                    PortState::Free | PortState::Unknown => Ok(false),
+                    PortState::Own => {
+                        if !self.alive() {
+                            return Err(super::DIED.into());
+                        }
+                        Ok(probe)
+                    }
+                    PortState::Free | PortState::Unknown => {
+                        Ok(super::HealthProbe::Loading { progress_pct: None })
+                    }
                 }
             }
             PortState::Free | PortState::Unknown => {
@@ -624,9 +642,17 @@ impl Managed {
                     }
                     return Err(super::DIED.into());
                 }
-                Ok(false)
+                Ok(super::HealthProbe::Loading { progress_pct: None })
             }
         }
+    }
+
+    /// Check while starting. `Ok(true)` when this server is healthy and ready.
+    pub(crate) fn check_start(&self) -> Result<bool, String> {
+        Ok(matches!(
+            self.check_start_probe()?,
+            super::HealthProbe::Ready
+        ))
     }
 }
 
@@ -1273,7 +1299,7 @@ impl Managed {
     fn confirm_cancelled(&self) -> bool {
         let until = Instant::now() + CANCEL_GRACE;
         loop {
-            if !self.alive() {
+            if self.exited() {
                 return true;
             }
             let others = self.calls.load(Ordering::SeqCst).saturating_sub(1);
@@ -1309,10 +1335,10 @@ impl Managed {
                 );
                 self.terminate();
                 let gone = Instant::now() + Duration::from_secs(1);
-                while self.alive() && Instant::now() < gone {
+                while !self.exited() && Instant::now() < gone {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                return !self.alive();
+                return self.exited();
             }
             std::thread::sleep(Duration::from_millis(50));
         }

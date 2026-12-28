@@ -349,6 +349,30 @@ describe("Home deep links", () => {
     expect(await screen.findByText("Print Lab page viewport")).toBeVisible();
   });
 
+  it.each<[string, HomeSlot]>([
+    [
+      "the Pulse tile's idea",
+      {
+        ...navTile("pulse", "Pulse", "", "pulse"),
+        tile: { kind: "pulse", post: null, idea: { id: "i1", title: "Take it", action: "tidy my downloads" } } as unknown as HomeTile,
+      },
+    ],
+    ["a tile's idea button", actionTile("daily_drop", "Daily Drop", "Take it", { kind: "draftIdea", id: "i1", text: "tidy my downloads" })],
+  ])("%s that can't be marked taken still opens in Chat, where a toast says why", async (_name, slot) => {
+    clearHomeSnapshotCache();
+    window.localStorage.clear();
+    api.pulseAct.mockClear().mockRejectedValueOnce(new Error("invoke failed: disk full\n    at act (src/api.ts:42:9)"));
+    show([slot]);
+    await userEvent.click(await screen.findByRole("button", { name: "Take it" }));
+    expect(api.pulseAct.mock.calls).toEqual([["i1", "accept"]]);
+    expect(await screen.findByText("Drafts tidy my downloads")).toBeVisible();
+    const toasts = screen.getByRole("list", { name: "Recent notifications" });
+    expect(within(toasts).getByRole("alert")).toHaveTextContent("Pulse couldn't mark that idea as taken: disk full");
+    // The person's own click, so the bell keeps nothing.
+    await userEvent.click(screen.getByRole("button", { name: "Notifications" }));
+    expect(screen.getByRole("region", { name: "Notifications" })).toHaveTextContent("Nothing new.");
+  });
+
   it("keeps a paired browser on Home when a tile targets Print Lab", async () => {
     show(
       [actionTile("printers", "Printers", "Open printers", { kind: "nav", page: "print-lab", anchorId: "printers" })],

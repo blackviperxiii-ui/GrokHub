@@ -69,13 +69,16 @@ where
 }
 
 fn ask_server(base_url: &str, token: &str, prompt: &str, cap: Duration) -> Result<String, String> {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": 4,
         "temperature": 0,
         "stream": false,
         "chat_template_kwargs": {"enable_thinking": false},
     });
+    if let Some(id) = super::local_kv::side_slot(token, true) {
+        body["id_slot"] = serde_json::json!(id);
+    }
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_millis(300),
         read: Some(cap),

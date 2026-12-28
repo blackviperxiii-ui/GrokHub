@@ -89,10 +89,10 @@ pub fn skills_block() -> String {
     out
 }
 
-/// The shell command in a tool call's arguments.
+/// The shell command in a tool call's arguments, with the folder it runs in.
 fn command_of(arguments: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    v.get("command")?.as_str().map(str::to_string)
+    nyx_agent::command_with_dir(&v)
 }
 
 /// What the push guard says about one tool call, `None` when it isn't a push.

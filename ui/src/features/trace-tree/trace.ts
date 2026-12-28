@@ -63,6 +63,43 @@ export function updatedTool(was: ToolItem, event: Extract<ChatEvent, { kind: "to
   };
 }
 
+/** Characters of live output a running step keeps. */
+export const LIVE_MAX = 16_000;
+
+/** Where the newest step `id` of this turn is, or -1. A message sent into the
+ * running turn doesn't start another one. */
+export function turnTool(items: readonly Item[], id: string): number {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "user" && !item.steered) return -1;
+    if (item.kind === "tool" && item.id === id) return i;
+  }
+  return -1;
+}
+
+/** Where the step `id` of this turn still runs, or -1. */
+export function liveTool(items: readonly Item[], id: string): number {
+  const at = turnTool(items, id);
+  const item = items[at];
+  return item?.kind === "tool" && toolState(item.status) === "running" ? at : -1;
+}
+
+/** A running step after more output, keeping only the newest part. */
+export function withLive(tool: ToolItem, chunk: string): ToolItem {
+  const text = (tool.live ?? "") + chunk;
+  return { ...tool, live: text.length > LIVE_MAX ? text.slice(-LIVE_MAX) : text };
+}
+
+/** Live output as a terminal shows it: a line that was written over, such as
+ * a progress bar, reads as it last was. */
+export function shownLive(live: string): string {
+  return live
+    .split("\n")
+    .map((line) => (line.includes("\r") ? (line.split("\r").filter(Boolean).pop() ?? "") : line))
+    .join("\n")
+    .trimEnd();
+}
+
 /** Times the steps one event touched in the live turn. A tree starts when its
  * message was sent, so a silent pause before the first thought counts, and
  * ends when the answer begins. A late note above a streaming answer adds no
@@ -74,8 +111,12 @@ export function stampTrace(before: Item[], after: Item[], now: number): Item[] {
     if (out === after) out = [...after];
     out[i] = item;
   };
-  for (let i = after.length - 1; i >= 0 && after[i].kind !== "user"; i--) {
+  for (let i = after.length - 1; i >= 0; i--) {
     const item = after[i];
+    if (item.kind === "user") {
+      if (item.steered) continue;
+      break;
+    }
     if (before[i] === item || before[i - 1] === item || before[i + 1] === item) continue;
     const prev = after[i - 1];
     if (isTraceItem(item)) {
@@ -149,7 +190,7 @@ export function sameContent(a: Item, b: Item): boolean {
   if (a.kind === "thought" && b.kind === "thought") return a.text === b.text;
   if (a.kind === "tools" && b.kind === "tools") return a.text === b.text;
   if (a.kind === "tool" && b.kind === "tool") {
-    return a.id === b.id && a.title === b.title && a.status === b.status && a.detail === b.detail;
+    return a.id === b.id && a.title === b.title && a.status === b.status && a.detail === b.detail && a.live === b.live;
   }
   // Dismiss hides a panel in place: no new content to follow.
   return a.kind === "panel" && b.kind === "panel" && a.id === b.id && a.spec === b.spec;
@@ -226,12 +267,16 @@ export function traceLabel(items: readonly TraceItem[]): string | null {
   return `${took ? `Thought for ${took}` : "Thought"}${tools > 0 ? ` · ${count}` : ""}`;
 }
 
-/** The line under a live tree: the step that runs now, else the newest words
+/** The line under a live tree: the newest output line of the step that runs
+ * now, or its name while it wrote nothing, else the newest words
  * of the latest thought. */
 export function tracePreview(items: readonly TraceItem[]): string {
   const nodes = traceNodes(items);
   const last = nodes[nodes.length - 1];
-  if (last?.kind === "tool" && toolState(last.tool.status) === "running") return `Running ${last.tool.title}…`;
+  if (last?.kind === "tool" && toolState(last.tool.status) === "running") {
+    const line = shownLive(last.tool.live ?? "").split("\n").pop()?.trim();
+    return line || `Running ${last.tool.title}…`;
+  }
   for (let i = nodes.length - 1; i >= 0; i--) {
     const node = nodes[i];
     if (node.kind !== "thought") continue;

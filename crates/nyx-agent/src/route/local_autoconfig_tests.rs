@@ -192,6 +192,7 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q8k_q4v() {
             ngl: 49,
             all_layers: 49,
             n_cpu_moe: None,
+            expert_part: None,
             experts_mb: None,
             fallback_offload: None,
             ctx: 8_192,
@@ -507,7 +508,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
     let mut ngls = Vec::new();
     let mut cur = a.clone();
     for attempt in 1..=3 {
-        match after_oom(&cur, attempt) {
+        match after_oom(&cur, attempt, &OomReport::default()) {
             Retry::Again(next) => {
                 ngls.push(next.ngl);
                 cur = *next;
@@ -516,14 +517,20 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         }
     }
     assert_eq!(ngls, [44, 39, 35]);
-    assert_eq!(after_oom(&cur, 4), Retry::SmallerModel);
+    assert_eq!(
+        after_oom(&cur, 4, &OomReport::default()),
+        Retry::SmallerModel
+    );
     let cpu = LaunchArgs {
         ngl: 0,
         ctx: 4_096,
         kv: KvType::Q4,
         ..cur.clone()
     };
-    assert_eq!(after_oom(&cpu, 1), Retry::SmallerModel);
+    assert_eq!(
+        after_oom(&cpu, 1, &OomReport::default()),
+        Retry::SmallerModel
+    );
     // A CPU launch with a larger context shrinks context and KV first before giving up.
     let cpu_big_ctx = LaunchArgs {
         ngl: 0,
@@ -531,7 +538,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         kv: KvType::Q8,
         ..cur
     };
-    let Retry::Again(shrunk_cpu) = after_oom(&cpu_big_ctx, 1) else {
+    let Retry::Again(shrunk_cpu) = after_oom(&cpu_big_ctx, 1, &OomReport::default()) else {
         panic!("expected context shrink before SmallerModel");
     };
     // OOM ladder steps Q8 → q8K+q4V before full q4/q4.
@@ -548,7 +555,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         })),
         ..a.clone()
     };
-    let Retry::Again(shed) = after_oom(&drafted, 1) else {
+    let Retry::Again(shed) = after_oom(&drafted, 1, &OomReport::default()) else {
         panic!("expected drafter shed on first OOM");
     };
     assert!(shed.draft.is_none());
@@ -571,7 +578,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
     );
     // First OOM drops `--fit on` to the computed fallback (31, Some(14)),
     // second OOM steps MoE offload to (31, Some(17)).
-    let step1 = match after_oom(&moe, 1) {
+    let step1 = match after_oom(&moe, 1, &OomReport::default()) {
         Retry::Again(next) => {
             assert!(!next.fit);
             assert_eq!((next.ngl, next.n_cpu_moe), (31, Some(14)));
@@ -579,7 +586,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         }
         Retry::SmallerModel => panic!("MoE gave up on fit fallback"),
     };
-    match after_oom(&step1, 2) {
+    match after_oom(&step1, 2, &OomReport::default()) {
         Retry::Again(next) => assert_eq!((next.ngl, next.n_cpu_moe), (31, Some(17))),
         Retry::SmallerModel => panic!("MoE gave up"),
     }
@@ -897,6 +904,7 @@ fn whole_gpu_12b() -> LaunchArgs {
         ngl: 49,
         all_layers: 49,
         n_cpu_moe: None,
+        expert_part: None,
         experts_mb: None,
         fallback_offload: None,
         ctx: 16_384,
@@ -1637,6 +1645,7 @@ fn vision_rig(label: &str, mb: u64) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
         .unwrap()
         .set_len(mb * 1024 * 1024)
         .unwrap();
+    super::super::local_vision::trust_projector(&file);
     (root, binary, model, file)
 }
 
@@ -1680,7 +1689,7 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
     );
     assert_eq!(
         vision_fit(&binary, &model, None),
-        Err(Some(PairRefusal {
+        Err(VisionRefusal::Room(PairRefusal {
             pool: Pool::Vram,
             free_mb: Some(400),
             state: GovState::Normal,
@@ -1705,10 +1714,13 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
     super::super::local_vision::note_refused(&binary, &model);
     assert_eq!(
         vision_launch_with(&binary, &model, None),
-        Err(NO_PROJECTOR.to_string())
+        Err("this local engine couldn't load this model's vision projector".to_string())
     );
     assert_eq!(vision_view(&binary, &[]), Vec::<&str>::new());
-    assert_eq!(vision_fit(&binary, &model, None), Err(None));
+    assert_eq!(
+        vision_fit(&binary, &model, None),
+        Err(VisionRefusal::Projector(ProjectorRefusal::EngineRefused))
+    );
     std::fs::remove_file(
         root.join("local")
             .join(super::super::local_vision::REFUSED_FILE),
@@ -1717,7 +1729,7 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
     std::fs::remove_file(&file).unwrap();
     assert_eq!(
         vision_launch_with(&binary, &model, None),
-        Err(NO_PROJECTOR.to_string())
+        Err("this model's vision projector (mmproj-Huihui-gemma-4-E4B-it-abliterated-BF16.gguf) isn't on disk; download it to read pictures".to_string())
     );
     reset_free_probe();
     forget_profile();
@@ -2632,12 +2644,12 @@ fn oom_ladder_steps_through_q8k_q4v_before_full_q4() {
             None,
         )
     };
-    let Retry::Again(step1) = after_oom(&base, 1) else {
+    let Retry::Again(step1) = after_oom(&base, 1, &OomReport::default()) else {
         panic!("expected rung step from q8");
     };
     assert_eq!((step1.ctx, step1.kv), (16_384, KvType::Q8kQ4v));
 
-    let Retry::Again(step2) = after_oom(&step1, 2) else {
+    let Retry::Again(step2) = after_oom(&step1, 2, &OomReport::default()) else {
         panic!("expected rung step from q8k_q4v");
     };
     assert_eq!((step2.ctx, step2.kv), (8_192, KvType::Q4));
@@ -2648,7 +2660,7 @@ fn oom_ladder_steps_through_q8k_q4v_before_full_q4() {
         ngl: 49,
         ..base.clone()
     };
-    let Retry::Again(cut) = after_oom(&big, 1) else {
+    let Retry::Again(cut) = after_oom(&big, 1, &OomReport::default()) else {
         panic!("expected large-ctx OOM shrink");
     };
     assert_eq!((cut.ctx, cut.kv), (32_768, KvType::Q8kQ4v));
@@ -2883,4 +2895,169 @@ pub(crate) fn rx_9070_xt_for_sidecar() -> LocalProfile {
         Some(24_000),
         CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
     )
+}
+
+/// The prompt cache's cap for the launch this machine would get, as planned
+/// for `state`.
+fn cache_mb(p: &LocalProfile, meta: &GgufMeta, backend: Backend, state: GovState) -> u64 {
+    let l = autoconfig(p, meta, backend, state, &Overrides::default(), None);
+    prompt_cache_mb(p, meta, &l, state, 0)
+}
+
+#[test]
+fn the_prompt_cache_takes_half_the_ram_the_launch_leaves_on_any_machine() {
+    let cpu = |ram, free| machine(vec![], ram, free, CpuInfo::new(8, 4, 0, CpuSimd::Avx2));
+    let on = |p: &LocalProfile, state| cache_mb(p, &dense_4b(), Backend::Cpu, state);
+
+    // A laptop with nothing left over turns the cache off.
+    assert_eq!(on(&cpu(8_192, Some(3_000)), GovState::Normal), 0);
+    // More free RAM, more cache, with no ceiling.
+    let small = on(&cpu(16_384, Some(12_000)), GovState::Normal);
+    let mid = on(&cpu(65_536, Some(48_000)), GovState::Normal);
+    let big = on(&cpu(262_144, Some(240_000)), GovState::Normal);
+    assert!((256..5_000).contains(&small), "{small}");
+    assert!(mid > small && big > 80_000, "{small} {mid} {big}");
+    // The cache and the launch together stay inside what the state allows.
+    for (free, state, pct) in [
+        (12_000, GovState::Normal, 80),
+        (48_000, GovState::Throttle, 50),
+        (240_000, GovState::RampUp, 90),
+    ] {
+        let p = cpu(262_144, Some(free));
+        let l = autoconfig(&p, &dense_4b(), Backend::Cpu, state, &Overrides::default(), None);
+        let need = launch_need_mb(&dense_4b(), &l).1;
+        let cache = prompt_cache_mb(&p, &dense_4b(), &l, state, 0);
+        assert_eq!(cache, (free * pct / 100 - need) / 2, "{free}");
+    }
+    // Free RAM unknown: installed RAM minus the OS reserve stands in.
+    assert_eq!(
+        on(&cpu(32_768, None), GovState::Normal),
+        on(&cpu(32_768, Some(32_768 - RAM_RESERVE_MB)), GovState::Normal)
+    );
+}
+
+#[test]
+fn weights_in_a_cards_own_memory_leave_ram_to_the_prompt_cache_and_shared_memory_does_not() {
+    let card = rtx_4070_laptop();
+    let whole = whole_gpu_12b();
+    // 24,000 free * 80%, minus the 512 MB a whole-GPU launch keeps in RAM.
+    assert_eq!(
+        prompt_cache_mb(&card, &dense_12b(), &whole, GovState::Normal, 0),
+        (19_200 - 512) / 2
+    );
+    // The same launch on unified memory pays for its weights and KV there.
+    let mac = LocalProfile {
+        gpus: vec![Gpu {
+            unified: true,
+            ..gpu(GpuVendor::Apple, "Apple M3 Pro", 22_937, None)
+        }],
+        ..card.clone()
+    };
+    let (gpu_mb, ram_mb) = launch_need_mb(&dense_12b(), &whole);
+    assert_eq!(
+        prompt_cache_mb(&mac, &dense_12b(), &whole, GovState::Normal, 1_000),
+        (19_200 - gpu_mb - ram_mb - 1_000) / 2
+    );
+    // So does an integrated GPU.
+    let igpu = LocalProfile {
+        gpus: vec![Gpu {
+            integrated: true,
+            ..gpu(GpuVendor::Intel, "Intel Iris Xe", 0, None)
+        }],
+        ..card
+    };
+    assert_eq!(
+        prompt_cache_mb(&igpu, &dense_12b(), &whole, GovState::Normal, 0),
+        (19_200 - gpu_mb - ram_mb) / 2
+    );
+}
+
+#[test]
+fn free_ram_moving_the_prompt_cache_cap_does_not_relaunch_the_model() {
+    let mut running = whole_gpu_12b();
+    running.run.slots.cache_ram_mb = Some(9_000);
+    let mut next = running.clone();
+    next.run.slots.cache_ram_mb = Some(4_000);
+    assert!(same_launch(&running, &next));
+    next.ctx /= 2;
+    assert!(!same_launch(&running, &next));
+    // The CPU fallback after a GPU crash gives the cache's RAM to the weights.
+    assert_eq!(on_cpu(&running).run.slots.cache_ram_mb, Some(0));
+}
+
+#[path = "local_moe_launch_tests.rs"]
+mod moe_launch_tests;
+
+#[cfg(unix)]
+#[test]
+fn a_vision_launch_refuses_another_models_projector() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, binary, model, file) = vision_rig("vision-mismatch", 200);
+    set_profile(card(8_000, 24_000), root.join("local"));
+    set_free_probe(Arc::new(|| FreeNow {
+        vram_free_mb: Some(8_000),
+        ram_free_mb: Some(24_000),
+    }));
+    assert!(vision_launch_with(&binary, &model, None).is_ok());
+    // The file is swapped for one of another size.
+    std::fs::write(&file, b"another model's projector").unwrap();
+    let mismatch = ProjectorRefusal::Mismatch("mmproj-Huihui-gemma-4-E4B-it-abliterated-BF16.gguf");
+    assert_eq!(
+        vision_launch_with(&binary, &model, None),
+        Err(mismatch.to_string())
+    );
+    assert_eq!(
+        vision_fit(&binary, &model, None),
+        Err(VisionRefusal::Projector(mismatch)),
+        "the running model isn't stopped for it"
+    );
+    // The model itself still starts, without a projector.
+    let (alone, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert_eq!(alone.projector, None);
+    reset_free_probe();
+    forget_profile();
+    forget_draft_status();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_projector_goes_on_the_gpu_only_where_gpu_memory_holds_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    // A 1,000 MB file takes 1,150 MB loaded.
+    let (root, binary, model, _) = vision_rig("vision-tiers", 1_000);
+    let older = root.join("bin").join("older").join("llama-server");
+    std::fs::create_dir_all(older.parent().unwrap()).unwrap();
+    std::fs::write(
+        &older,
+        "#!/bin/sh\ncat <<'EOF'\n--mmproj FILE   path to a multimodal projector file\nEOF\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&older, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(older.with_file_name("libggml-cuda.so"), b"").unwrap();
+    let plan = |engine: &Path, vram: u64| {
+        set_profile(card(vram, 24_000), root.join("local"));
+        set_free_probe(Arc::new(move || FreeNow {
+            vram_free_mb: Some(vram),
+            ram_free_mb: Some(24_000),
+        }));
+        vision_launch_with(engine, &model, None).map(|p| {
+            let args = p.expect("planned").0.to_args();
+            let has = |f: &str| args.iter().any(|a| a == f);
+            (has("--mmproj"), has("--no-mmproj-offload"))
+        })
+    };
+    // 1,000 MB of VRAM free plans for 800: the projector stays in RAM with
+    // the model, and an engine that can't keep it there refuses.
+    assert_eq!(plan(&binary, 1_000), Ok((true, true)));
+    assert_eq!(plan(&older, 1_000), Err(PROJECTOR_NO_ROOM.to_string()));
+    for vram in [4_000, 6_000, 8_000, 12_000, 16_000, 24_000] {
+        assert_eq!(plan(&binary, vram), Ok((true, false)), "{vram} MB free");
+        assert_eq!(plan(&older, vram), Ok((true, false)), "{vram} MB free");
+    }
+    reset_free_probe();
+    forget_profile();
+    forget_draft_status();
+    let _ = std::fs::remove_dir_all(root);
 }

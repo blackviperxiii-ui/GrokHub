@@ -356,3 +356,101 @@ fn vulkan_memory_recovery_to_zero_layers_reports_cpu() {
     assert_eq!(notice.title, "Running on CPU — GPU backend failed to load");
     assert!(notice.get_engine);
 }
+
+/// Starts a mixture of experts on an engine that runs out of memory until
+/// `fits` (a Python test over `ngl` and `moe`) holds, and gives the
+/// `(ngl, n_cpu_moe)` of each start.
+fn start_moe(f: &Fixture, fits: &str) -> (Result<Sidecar, String>, Vec<String>) {
+    let script = SERVER.replace(
+        "elif mode == \"rocm\":",
+        &format!(
+            r#"elif mode == "rocm":
+    def after(flag):
+        return int(args[args.index(flag) + 1]) if flag in args else 0
+    ngl, moe = after("-ngl"), after("--n-cpu-moe")
+    with open(os.path.join(here, "tries"), "a") as f:
+        f.write("%d/%d\n" % (ngl, moe))
+    if not ({fits}):
+        log("alloc_tensor_range: failed to allocate ROCm0 buffer of size 2097152000")
+        sys.exit(1)"#
+        ),
+    );
+    std::fs::write(&f.paths.binary, script).unwrap();
+    let mut planned = autoconfig::launch_for(&f.paths.binary, &f.paths.model)
+        .unwrap()
+        .expect("planned launch");
+    let l = &mut planned.0;
+    l.placement = autoconfig::Placement::Split;
+    (l.fit, l.ngl, l.all_layers) = (false, 41, 41);
+    // 16,000 MB of experts: 400 a layer.
+    (l.n_cpu_moe, l.experts_mb) = (Some(20), Some(16_000));
+    (l.ctx, l.draft, l.projector) = (8_192, None, None);
+    let side = start_planned(&f.paths, Some(planned));
+    let tries = std::fs::read_to_string(f.dir.join("bin/tries")).unwrap();
+    (side, tries.lines().map(str::to_string).collect())
+}
+
+#[test]
+fn a_mixture_that_runs_out_of_memory_restarts_with_more_experts_in_ram() {
+    let f = Fixture::new("moe-oom-retry", "rocm", false);
+    let (side, tries) = start_moe(&f, "moe >= 30");
+    let side = side.expect("model starts");
+    // The log asked for 2,000 MB: five more layers each time.
+    assert_eq!(tries, ["41/20", "41/25", "41/30"]);
+    assert_eq!(side.launch.as_ref().unwrap().n_cpu_moe, Some(30));
+    let tuned = &f.tuned()[&f.key(Backend::Rocm)];
+    assert_eq!((tuned.ngl, tuned.n_cpu_moe), (41, Some(30)));
+    // It still runs on the GPU: nothing to tell the user.
+    assert_eq!(gpu_notice(), None);
+}
+
+#[test]
+fn a_mixture_still_out_of_memory_runs_partly_on_the_cpu_and_says_so() {
+    let f = Fixture::new("moe-oom-partial", "rocm", false);
+    let (side, tries) = start_moe(&f, "ngl <= 20 and moe >= 40");
+    let side = side.expect("model starts");
+    assert_eq!(tries, ["41/20", "41/25", "41/30", "41/35", "20/40"]);
+    let l = side.launch.as_ref().unwrap();
+    assert_eq!((l.ngl, l.n_cpu_moe, l.cpu_only), (20, Some(40), false));
+    let notice = gpu_notice().expect("visible fallback");
+    assert_eq!(
+        notice.title,
+        "Running partly on the CPU — not enough free GPU memory"
+    );
+    assert_eq!(
+        notice.reason,
+        "The model ran out of GPU memory, so 20 of its 41 layers are on the GPU and the rest run on the CPU. Replies will be slower."
+    );
+    assert!(!notice.get_engine);
+    drop(side);
+
+    // The next start uses what was saved: it fits at once, and is as slow.
+    gpu::clear();
+    let mut planned = autoconfig::launch_for(&f.paths.binary, &f.paths.model)
+        .unwrap()
+        .expect("planned launch");
+    let saved = &f.tuned()[&f.key(Backend::Rocm)];
+    let l = &mut planned.0;
+    (l.fit, l.placement) = (false, autoconfig::Placement::Split);
+    (l.ngl, l.all_layers) = (saved.ngl, 41);
+    (l.n_cpu_moe, l.experts_mb) = (saved.n_cpu_moe, Some(16_000));
+    start_planned(&f.paths, Some(planned)).expect("model starts again");
+    let tries = std::fs::read_to_string(f.dir.join("bin/tries")).unwrap();
+    assert_eq!(tries.lines().count(), 6);
+    assert_eq!(gpu_notice().expect("still visible").reason, notice.reason);
+}
+
+#[test]
+fn a_mixture_that_fits_nowhere_stops_after_the_last_try() {
+    let f = Fixture::new("moe-oom-gives-up", "rocm", false);
+    let (side, tries) = start_moe(&f, "False");
+    let Err(err) = side else {
+        panic!("no start fits");
+    };
+    assert!(
+        err.starts_with("the local model ran out of memory"),
+        "{err}"
+    );
+    assert_eq!(tries.len(), 5);
+    assert_eq!(gpu_notice(), None);
+}

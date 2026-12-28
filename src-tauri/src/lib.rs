@@ -58,9 +58,12 @@ pub mod dialogue_reflect;
 // old module names stay so the commands below and settings read the same.
 pub use nyx_code::activity as code_activity;
 pub use nyx_code::commit as code_commit;
+pub use nyx_code::conflict as code_conflict;
+pub use nyx_code::locate as code_locate;
 pub use nyx_code::push as code_push;
 pub use nyx_code::range as code_range;
 pub use nyx_code::repo as code;
+pub use nyx_code::rollback as code_rollback;
 pub use nyx_code::runs as code_runs;
 pub use nyx_code::secrets as code_secrets;
 pub use nyx_code::ship as code_ship;
@@ -219,6 +222,7 @@ pub mod skill_install;
 pub mod skills;
 pub mod slash;
 pub mod slash_ops;
+pub mod slicer_engines;
 pub mod spend_cards;
 pub mod startup_timing;
 mod steam_checks;
@@ -340,6 +344,10 @@ pub struct SettingsView {
     pub retry_refused_locally: bool,
     /// Billing team / blocked status line from returned xAI metadata only.
     pub billing_note: Option<String>,
+    /// Settings → Account → Your plan: work your plan's models couldn't cover.
+    pub plan_usage: Option<String>,
+    /// Settings → Defaults warning when `prefix_cache.toml` sets `old_notes = "every_turn"`.
+    pub prefix_cache_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -352,11 +360,10 @@ struct ChatEvent<'a> {
 fn view(settings: &ShellSettings) -> SettingsView {
     let signed_in = oauth::signed_in(&oauth::Keychain);
     let has_api_key = credential::has_key();
-    let billing_note = spend_cards::billing_note(
-        &nyx_agent::perm::app_config_dir(),
-        signed_in.is_some(),
-        has_api_key,
-    );
+    let app_dir = nyx_agent::perm::app_config_dir();
+    let billing_note = spend_cards::billing_note(&app_dir, signed_in.is_some(), has_api_key);
+    let prefix_cache_warning =
+        nyx_agent::prefix_cache::config_warning(&app_dir).map(str::to_string);
     SettingsView {
         close_to_tray: settings.close_to_tray,
         has_api_key,
@@ -383,6 +390,8 @@ fn view(settings: &ShellSettings) -> SettingsView {
         grok_cli_proxy_paused: nyx_agent::providers::grok_cli_proxy::is_paused(nyx_core::now_ms()),
         retry_refused_locally: settings.retry_refused_locally,
         billing_note,
+        plan_usage: spend_cards::plan_usage(),
+        prefix_cache_warning,
     }
 }
 
@@ -1803,24 +1812,24 @@ fn model_resume(conversation_id: String) -> Option<model_wait::Resume> {
     model_wait::take_resume(&conversation_id)
 }
 
-/// The upgrade nudge card over the chat box, if one is due.
+/// The upgrade nudge for the Notifications menu, if one is due.
 #[tauri::command]
 fn budget_card() -> Option<spend_cards::CardView> {
     spend_cards::current()
 }
 
-/// A click on the upgrade nudge card.
+/// A click on the upgrade nudge.
 #[tauri::command]
 async fn answer_budget_card(
     state: State<'_, ShellState>,
     key: String,
     primary: bool,
-) -> Result<spend_cards::Answered, String> {
+) -> Result<(), String> {
     let dir = state.config_dir.clone();
     off_main(move || spend_cards::answer(&dir, &key, primary, nyx_core::now_ms())).await?
 }
 
-/// Every minute: checks the upgrade nudge's facts for the budget card.
+/// Every minute: checks the upgrade nudge's facts.
 fn start_budget_tally(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(
@@ -5727,11 +5736,23 @@ pub fn run() {
             commands::code::code_range_diff,
             commands::code::code_range_undo,
             commands::code::code_range_keep,
+            commands::code::code_range_hunk,
+            commands::code::code_range_undo_all,
+            commands::code::code_rewind_steps,
+            commands::code::code_rewind_restore,
             commands::code::code_test_plan,
+            commands::code::code_file_range,
+            commands::code::code_open_editor,
             commands::code::code_test_run,
             commands::code::code_ship_plan,
             commands::code::code_ship_run,
             commands::code::code_new_branch,
+            commands::code::code_revert_list,
+            commands::code::code_revert_plan,
+            commands::code::code_revert_run,
+            commands::code::code_conflicts,
+            commands::code::code_conflict_pick,
+            commands::code::code_conflict_resolved,
             commands::code::code_activity_list,
             answer_heavy_skill_confirm,
             answer_reasoning_where_confirm,
@@ -5744,7 +5765,10 @@ pub fn run() {
             commands::chat_project::chat_project_attach,
             commands::chat_project::chat_project_pick,
             commands::chat_project::chat_project_detach,
+            commands::chat_project::chat_project_files,
             commands::code::code_session_plan,
+            commands::code::code_session_left,
+            commands::code::code_session_resume,
             commands::code::get_code_ship,
             commands::code::save_code_ship,
             commands::code::vstack_sync_status,
@@ -6335,6 +6359,14 @@ pub fn run() {
             print_lab::plate::print_lab_plate_setup,
             print_lab::plate::print_lab_plate_save,
             print_lab::plate::print_lab_plate_install_slicer,
+            slicer_engines::slicer_engines_list,
+            slicer_engines::slicer_engines_redetect,
+            slicer_engines::slicer_engine_install,
+            slicer_engines::slicer_engine_cancel,
+            slicer_engines::slicer_engine_remove,
+            slicer_engines::slicer_engine_set_default,
+            slicer_engines::slicer_engine_set_path,
+            slicer_engines::slicer_engine_browse,
             print_lab::slice::print_lab_slicer_catalog,
             print_lab::slice::print_lab_slicer_options,
             print_lab::slice::print_lab_slice_start,
@@ -6345,9 +6377,7 @@ pub fn run() {
             print_lab::send::print_lab_send_prepare_print,
             print_lab::send::print_lab_send_approve_print,
             print_lab::send::print_lab_send_discard_card,
-            cfs_tray::cfs_tray_prepare,
-            cfs_tray::cfs_tray_approve,
-            cfs_tray::cfs_tray_discard,
+            cfs_tray::cfs_tray_edit,
             printer_controls::printer_control_prepare,
             printer_controls::printer_control_approve,
             printer_controls::printer_control_discard,
@@ -6417,6 +6447,7 @@ fn quit_steps() {
     bg_runs::durable::exiting();
     nyx_core::learn::hub::flush();
     code_runs::stop();
+    nyx_agent::route::local_sidecar::save_kv_at_exit();
     nyx_agent::route::local_sidecar::stop_global();
     // Its X server would outlive the app otherwise.
     bot_screen::stop();

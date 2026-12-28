@@ -45,6 +45,7 @@ fn release_checks_model_drafter_mmproj_and_starting() {
         ngl: 0,
         all_layers: 32,
         n_cpu_moe: None,
+        expert_part: None,
         experts_mb: None,
         fallback_offload: None,
         ctx: 4096,

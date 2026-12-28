@@ -291,6 +291,10 @@ const BACKGROUND_TOOLS: &[&str] = &[
     "spawn_subagent",
     "write",
     "search_replace",
+    "multi_edit",
+    "apply_patch",
+    "delete_file",
+    "rename_path",
     "run_terminal_command",
     "web_fetch",
     "web_search",
@@ -480,6 +484,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         };
         let out = dispatch_for_job(
             &ctx,

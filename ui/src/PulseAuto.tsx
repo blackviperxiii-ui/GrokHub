@@ -70,57 +70,59 @@ export function PulseAuto() {
 
   return (
     <div className="pulse-auto" role="group" aria-label="Fixes and reminders">
-      <div className="pulse-auto-group">
-        <div className="wb-section-head">
-          <h2>Fixes that run on their own</h2>
-        </div>
-        <p className="note">{AUTO_FIXES_HELP}</p>
-        {view.fixes.map((fix) => (
-          <div key={fix.id} className="pulse-auto-item">
-            <Toggle
-              checked={fix.on}
-              disabled={busy}
-              onChange={(next) => void save(() => setPulseAutoFix(fix.id, next))}
-            >
-              {fix.label}
-            </Toggle>
-            <p className="note">{fix.note}</p>
+      <div className="settings-cards">
+        <div className="pulse-auto-group">
+          <div className="wb-section-head">
+            <h2>Fixes that run on their own</h2>
           </div>
-        ))}
-      </div>
-      <div className="pulse-auto-group">
-        <div className="wb-section-head">
-          <h2>{REMINDERS_TITLE}</h2>
+          <p className="note">{AUTO_FIXES_HELP}</p>
+          {view.fixes.map((fix) => (
+            <div key={fix.id} className="pulse-auto-item">
+              <Toggle
+                checked={fix.on}
+                disabled={busy}
+                onChange={(next) => void save(() => setPulseAutoFix(fix.id, next))}
+              >
+                {fix.label}
+              </Toggle>
+              <p className="note">{fix.note}</p>
+            </div>
+          ))}
         </div>
-        <div className="pulse-auto-item">
-          <Toggle
-            checked={view.reminders}
-            disabled={busy}
-            onChange={(next) => void save(() => setProactiveReminders(next))}
-          >
-            {REMINDERS_TITLE}
-          </Toggle>
-          <p className="note">{REMINDERS_HELP}</p>
+        <div className="pulse-auto-group">
+          <div className="wb-section-head">
+            <h2>{REMINDERS_TITLE}</h2>
+          </div>
+          <div className="pulse-auto-item">
+            <Toggle
+              checked={view.reminders}
+              disabled={busy}
+              onChange={(next) => void save(() => setProactiveReminders(next))}
+            >
+              {REMINDERS_TITLE}
+            </Toggle>
+            <p className="note">{REMINDERS_HELP}</p>
+          </div>
         </div>
-      </div>
-      <div className="pulse-auto-group">
-        <div className="wb-section-head">
-          <h2>{DONE_FOR_YOU_TITLE}</h2>
-        </div>
-        <div className="pulse-auto-item">
-          <Toggle
-            checked={view.pause.on}
-            disabled={busy}
-            onChange={(next) => void save(() => setPulseAutoPause(next))}
-          >
-            {view.pause.label}
-          </Toggle>
-          <p className="note">{view.pause.note}</p>
-          {view.pause.on && view.pause.held && (
-            <p className="note" role="status">
-              {view.pause.held}
-            </p>
-          )}
+        <div className="pulse-auto-group">
+          <div className="wb-section-head">
+            <h2>{DONE_FOR_YOU_TITLE}</h2>
+          </div>
+          <div className="pulse-auto-item">
+            <Toggle
+              checked={view.pause.on}
+              disabled={busy}
+              onChange={(next) => void save(() => setPulseAutoPause(next))}
+            >
+              {view.pause.label}
+            </Toggle>
+            <p className="note">{view.pause.note}</p>
+            {view.pause.on && view.pause.held && (
+              <p className="note" role="status">
+                {view.pause.held}
+              </p>
+            )}
+          </div>
         </div>
       </div>
       <StatusLine note={note} />

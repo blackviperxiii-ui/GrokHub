@@ -46,6 +46,9 @@ pub struct GgufMeta {
     /// Total bytes of MoE routed-expert tensors (`ffn_*_exps`) in the tensor table;
     /// 0 when absent.
     pub expert_bytes: u64,
+    /// First layer with routed experts: some mixtures of experts start with a
+    /// few dense layers. 0 for a dense model.
+    pub first_expert_block: u32,
     /// Interval between full-attention layers in hybrid linear/full architectures
     /// (e.g. `4` for Qwen3.5/Qwen3.6 where every 4th layer keeps full KV cache);
     /// `0` when all layers use standard attention or `swa_pattern`.
@@ -457,6 +460,11 @@ fn value(
     }
 }
 
+/// The layer of a `blk.<n>.` tensor.
+fn tensor_block(name: &str) -> Option<u32> {
+    name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
+}
+
 /// True for MoE routed-expert tensors (`ffn_*_exps`), excluding shared experts
 /// (`ffn_*_shexp`).
 fn is_expert_tensor(name: &str) -> bool {
@@ -634,6 +642,7 @@ fn parse_inner(
 
     let mut data_end = r.read;
     let mut expert_bytes: u64 = 0;
+    let mut first_expert_block: Option<u32> = None;
     if tensors > 0 {
         let mut max_tensor_end: u64 = 0;
         for _ in 0..tensors {
@@ -663,6 +672,10 @@ fn parse_inner(
                 .ok_or_else(|| "GGUF tensor byte size overflows".to_string())?;
             if is_expert_tensor(&name) {
                 expert_bytes = expert_bytes.saturating_add(tensor_bytes);
+                first_expert_block = match (first_expert_block, tensor_block(&name)) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
             }
             let end = offset
                 .checked_add(tensor_bytes)
@@ -694,6 +707,9 @@ fn parse_inner(
         n => n,
     };
     let expert_used_count = get("expert_used_count");
+    // Seen in the tensor table, else what the header says: the first file of
+    // a split model may hold no experts at all.
+    let first_expert_block = first_expert_block.unwrap_or_else(|| get("leading_dense_block_count"));
     let rope_dimension_count = get("rope.dimension_count");
     let meta = GgufMeta {
         block_count,
@@ -717,6 +733,7 @@ fn parse_inner(
         value_length_swa: get("attention.value_length_swa"),
         arch,
         expert_bytes,
+        first_expert_block,
         full_attention_interval,
         expert_used_count,
         rope_dimension_count,
@@ -846,6 +863,7 @@ pub fn read_meta(path: &Path) -> Result<GgufMeta, String> {
     let mut meta = parse_meta(&mut BufReader::new(f), shard1_bytes)?;
     if let Some(shards) = split_shard_paths(path) {
         let mut total_bytes = 0u64;
+        let mut first_expert = (meta.expert_bytes > 0).then_some(meta.first_expert_block);
         for shard in &shards {
             if shard == path {
                 total_bytes = total_bytes.saturating_add(shard1_bytes);
@@ -859,9 +877,14 @@ pub fn read_meta(path: &Path) -> Result<GgufMeta, String> {
             if meta.is_moe()
                 && let Ok(info) = parse_scan_info(&mut BufReader::new(sf), s_bytes)
             {
+                if info.meta.expert_bytes > 0 {
+                    let block = info.meta.first_expert_block;
+                    first_expert = Some(first_expert.map_or(block, |b| b.min(block)));
+                }
                 meta.expert_bytes = meta.expert_bytes.saturating_add(info.meta.expert_bytes);
             }
         }
+        meta.first_expert_block = first_expert.unwrap_or(meta.first_expert_block);
         meta.file_mb = total_bytes / (1_024 * 1_024);
     }
     Ok(meta)
@@ -987,6 +1010,7 @@ mod tests {
                 key_length_swa: 0,
                 value_length_swa: 0,
                 expert_bytes: 0,
+                first_expert_block: 0,
                 full_attention_interval: 0,
                 expert_used_count: 0,
                 rope_dimension_count: 0,
@@ -1371,6 +1395,39 @@ mod tests {
     }
 
     #[test]
+    fn the_first_layer_with_experts_comes_from_the_tensors_then_the_header() {
+        let meta = |tensors: &[&str], header: u32| {
+            let h = Header::new()
+                .text("general.architecture", "glm4moe")
+                .u32("glm4moe.block_count", 6)
+                .u32("glm4moe.leading_dense_block_count", header)
+                .u32("glm4moe.expert_count", 8);
+            let mut raw = b"GGUF".to_vec();
+            raw.extend(3u32.to_le_bytes());
+            raw.extend((tensors.len() as u64).to_le_bytes());
+            raw.extend(h.1.to_le_bytes());
+            raw.extend(&h.0);
+            for name in tensors {
+                raw.extend((name.len() as u64).to_le_bytes());
+                raw.extend(name.as_bytes());
+                raw.extend(1u32.to_le_bytes());
+                raw.extend(256u64.to_le_bytes());
+                raw.extend(12u32.to_le_bytes());
+                raw.extend(0u64.to_le_bytes());
+            }
+            parse_meta(&mut raw.as_slice(), 1_024).unwrap()
+        };
+        let table = [
+            "blk.0.ffn_down.weight",
+            "blk.10.ffn_up_exps.weight",
+            "blk.3.ffn_up_exps.weight",
+        ];
+        assert_eq!(meta(&table, 1).first_expert_block, 3);
+        assert_eq!(meta(&[], 2).first_expert_block, 2);
+        assert_eq!(meta(&["blk.0.ffn_up_exps.weight"], 0).first_expert_block, 0);
+    }
+
+    #[test]
     fn split_gguf_sums_all_shards_and_scans_continuation_experts() {
         let dir = std::env::temp_dir().join(format!("gh-gguf-split-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1413,6 +1470,39 @@ mod tests {
         let meta = read_meta(&s1).unwrap();
         assert_eq!(meta.file_mb, expected_bytes / (1_024 * 1_024));
         assert_eq!(meta.expert_bytes, 1_024 * 144);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_expert_layer_is_the_lowest_of_all_shards() {
+        let dir = std::env::temp_dir().join(format!("gh-gguf-moe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |shard: u32, header: Header, block: u32| {
+            let mut raw = b"GGUF".to_vec();
+            raw.extend(3u32.to_le_bytes());
+            raw.extend(1u64.to_le_bytes());
+            raw.extend(header.1.to_le_bytes());
+            raw.extend(&header.0);
+            let name = format!("blk.{block}.ffn_up_exps.weight");
+            raw.extend((name.len() as u64).to_le_bytes());
+            raw.extend(name.as_bytes());
+            raw.extend(1u32.to_le_bytes());
+            raw.extend(256u64.to_le_bytes());
+            raw.extend(12u32.to_le_bytes());
+            raw.extend(0u64.to_le_bytes());
+            let path = dir.join(format!("model-0000{shard}-of-00003.gguf"));
+            std::fs::write(&path, raw).unwrap();
+            path
+        };
+        let main = Header::new()
+            .text("general.architecture", "qwen3moe")
+            .u32("qwen3moe.block_count", 12)
+            .u32("qwen3moe.expert_count", 64);
+        let first = write(1, main, 10);
+        write(2, Header::new().u32("split.no", 1), 2);
+        write(3, Header::new().u32("split.no", 2), 5);
+        assert_eq!(read_meta(&first).unwrap().first_expert_block, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -12,7 +12,7 @@ pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": NAME,
-        "description": "Return a ranked tree-sitter map of symbols in the workspace within a token budget.",
+        "description": "Return a ranked tree-sitter map of symbols in the workspace within a token budget. Supports Rust, TS/TSX, JS/JSX, Python, Go, Java, C, C++, C#, Ruby, PHP, and Bash. Unsupported languages (use grep/read_file): Kotlin, Swift, Dart, Scala, Elixir, Haskell, Lua, Zig, SQL, HTML/CSS.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -118,5 +118,22 @@ mod tests {
         assert!(src.text.contains("alpha_entry"), "{}", src.text);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_map_blurb_and_schema_list_unsupported_languages() {
+        let def = super::super::defs::find_def(NAME).expect("repo_map def");
+        assert!(
+            def.blurb.to_ascii_lowercase().contains("not ")
+                || def.blurb.to_ascii_lowercase().contains("unsupported"),
+            "repo_map blurb must list unsupported languages: {}",
+            def.blurb
+        );
+        let s = schema();
+        let desc = s["description"].as_str().unwrap_or("");
+        assert!(
+            desc.to_ascii_lowercase().contains("unsupported"),
+            "repo_map schema description must list unsupported languages: {desc}"
+        );
     }
 }

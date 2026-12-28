@@ -9,6 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use nyx_core::wire::{Thought, ThoughtSource};
 
 use crate::run::LoopEvent;
+use crate::tools::term_text::LiveChunk;
 
 /// Values shorter than this aren't held: replacing them would mangle words.
 const MIN_CHARS: usize = 4;
@@ -132,6 +133,8 @@ pub(crate) struct Shown {
     thought: Stream,
     /// The source of the thinking in `thought`.
     thought_source: Option<ThoughtSource>,
+    /// The running command's output, one text for each of its pipes.
+    output: [Stream; 2],
     /// Where the thoughts go among the turn's calls and runs of reply text.
     pub(crate) marks: crate::session::ThoughtMarks,
 }
@@ -143,6 +146,7 @@ impl Shown {
             text: Stream::default(),
             thought: Stream::default(),
             thought_source: None,
+            output: Default::default(),
             marks: crate::session::ThoughtMarks::default(),
         }
     }
@@ -181,6 +185,19 @@ impl Shown {
                     out.push(LoopEvent::Thought(shown));
                 }
             }
+            LoopEvent::ToolOutput { id, chunk } => {
+                self.flush_all(&held, &mut out);
+                let stream = &mut self.output[chunk.pipe.min(1)];
+                if chunk.cut {
+                    // What waits may be the start of a value whose end is gone.
+                    *stream = Stream::default();
+                }
+                let text = stream.push(&held, &chunk.text);
+                if !text.is_empty() {
+                    let chunk = LiveChunk { text, ..chunk };
+                    out.push(LoopEvent::ToolOutput { id, chunk });
+                }
+            }
             LoopEvent::Tool {
                 id,
                 name,
@@ -189,6 +206,8 @@ impl Shown {
                 image,
             } => {
                 self.flush_all(&held, &mut out);
+                // The row's own result replaces what still waits.
+                self.output = Default::default();
                 self.marks.tool(&id, &status);
                 out.push(LoopEvent::Tool {
                     id,
@@ -371,6 +390,78 @@ mod tests {
                 Thought::redacted(),
                 Thought::summary(TOKEN),
             ]
+        );
+    }
+
+    #[test]
+    fn a_running_commands_output_loses_held_values_split_across_chunks() {
+        let chat = "held-live-output";
+        hold_secret(chat, TOKEN);
+        let mut shown = Shown::new(chat);
+        let chunk = |text: &str| LoopEvent::ToolOutput {
+            id: "call-1".into(),
+            chunk: LiveChunk {
+                text: text.into(),
+                pipe: 0,
+                cut: false,
+            },
+        };
+        let mut page = shown.pass(chunk("key sk-abcdefghij"));
+        page.extend(shown.pass(chunk("klmnopqrstuv\nsk-abc")));
+        page.extend(shown.pass(tool("call-1", "done")));
+        // What waited belongs to the ended row, never to the next one.
+        page.extend(shown.pass(chunk("next")));
+        assert_eq!(
+            page,
+            vec![
+                chunk("key "),
+                chunk("[redacted]\n"),
+                tool("call-1", "done"),
+                chunk("next"),
+            ]
+        );
+    }
+
+    #[test]
+    fn live_output_never_shows_a_held_value_in_pieces() {
+        let chat = "held-live-pieces";
+        hold_secret(chat, TOKEN);
+        let seen = |chunks: &[(usize, bool, &str)]| {
+            let mut shown = Shown::new(chat);
+            let mut page = String::new();
+            for (pipe, cut, text) in chunks {
+                let event = LoopEvent::ToolOutput {
+                    id: "call-1".into(),
+                    chunk: LiveChunk {
+                        text: (*text).into(),
+                        pipe: *pipe,
+                        cut: *cut,
+                    },
+                };
+                for event in shown.pass(event) {
+                    if let LoopEvent::ToolOutput { chunk, .. } = event {
+                        page.push_str(&chunk.text);
+                    }
+                }
+            }
+            page
+        };
+        // stderr writes while stdout is half way through the value.
+        assert_eq!(
+            seen(&[
+                (0, false, "key sk-abcdefghijkl"),
+                (1, false, "warn\n"),
+                (0, false, "mnopqrstuv\n"),
+            ]),
+            "key warn\n[redacted]\n"
+        );
+        // The second half was dropped with a flood of output.
+        assert_eq!(
+            seen(&[
+                (0, false, "key sk-abcdefghijkl"),
+                (0, true, "\nlast line\n")
+            ]),
+            "key \nlast line\n"
         );
     }
 

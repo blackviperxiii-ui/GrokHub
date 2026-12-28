@@ -58,6 +58,9 @@ export interface Settings {
   /** Settings → Account under a live Grok sign-in: the SuperGrok pool's room,
    * or that xAI's plan gate refused the sign-in. */
   planNote?: string | null;
+  /** Settings → Account → Your plan: this week's work your plan's models
+   * couldn't cover. Null when there is none. */
+  planUsage?: string | null;
   /** Settings → Behavior → Dockable panels: the main pages as tabs in panes. */
   dockPanels: boolean;
   /** The dock's pane layout, kept in shell.json. */
@@ -71,6 +74,8 @@ export interface Settings {
   retryRefusedLocally?: boolean;
   /** Billing team / blocked status line from returned xAI metadata only. */
   billingNote?: string | null;
+  /** Settings → Defaults warning when prefix_cache.toml sets old_notes = "every_turn". */
+  prefixCacheWarning?: string | null;
 }
 
 /** One pane of the dock (src-tauri/src/settings.rs `DockPane`). */
@@ -213,6 +218,9 @@ export type ChatEvent =
       /** The video file a finished video_generate/edit/extend made; read it with `chatMedia`. */
       video?: string;
     }
+  /** Output a running shell command just wrote, for the open tool row `id`.
+   * The tool event that ends the call brings the whole result. */
+  | { kind: "toolOutput"; id: string; chunk: string }
   | {
       kind: "permission";
       id: string;
@@ -3595,9 +3603,16 @@ export type LocalDrafterEvent = {
 };
 
 export type LocalModelLoadEvent = {
-  phase: "unloading" | "loading" | "compiling_kernels" | "idle";
+  phase:
+    | "unloading"
+    | "loading"
+    | "compiling_kernels"
+    | "warming_up"
+    | "installing_engine"
+    | "idle";
   model: string;
   label: string;
+  progressPct?: number | null;
 };
 
 /** Reads the hardware profile (uses disk cache when fresh). */

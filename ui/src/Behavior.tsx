@@ -188,7 +188,7 @@ export function Behavior({
   }
 
   return (
-    <div className="behavior" role="group" aria-label="Behavior">
+    <div className="behavior settings-cards" role="group" aria-label="Behavior">
       <section className="settings-group" aria-label="Chat & writing">
         <h2>Chat &amp; writing</h2>
         <Toggle checked={b.suggestions} onChange={(on) => change({ suggestions: on }, "Suggestions saved")}>

@@ -1,4 +1,5 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
+import type { ReactNode } from "react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Capabilities, CodeProjects, Settings as Shape } from "./api";
@@ -52,8 +53,11 @@ vi.mock("./Profile", () => ({
 }));
 // Local AI has its own tests (LocalAi.test.tsx).
 vi.mock("./LocalAi", () => ({
-  LocalAi: ({ focus }: { focus?: { id: string; n: number } }) => (
-    <p>Local AI panel{focus && ` on ${focus.id} (${focus.n})`}</p>
+  LocalAi: ({ focus, refusedTasks }: { focus?: { id: string; n: number }; refusedTasks?: ReactNode }) => (
+    <>
+      <p>Local AI panel{focus && ` on ${focus.id} (${focus.n})`}</p>
+      {refusedTasks}
+    </>
   ),
 }));
 // AI models has its own tests (AiModels.test.tsx).
@@ -75,6 +79,7 @@ vi.mock("./features/pulse-weather/PulseWeather", () => ({
   PulseWeather: () => <p>Pulse weather panel</p>,
 }));
 vi.mock("./PcHealth", () => ({ PcHealth: () => <p>PC health panel</p> }));
+vi.mock("./features/slicer-engines/SlicerEngines", () => ({ SlicerEngines: () => <p>Slicer engines panel</p> }));
 vi.mock("./PcHelpers", () => ({ PcHelpers: () => <p>PC helpers panel</p> }));
 vi.mock("./CodeSettings", () => ({ CodeSettings: () => <p>Code panel</p> }));
 vi.mock("./Learned", () => ({ Learned: () => <p>Learned panel</p> }));
@@ -123,7 +128,11 @@ vi.mock("./Behavior", () => ({
         </button>
         {chatExtras}
         {notificationExtras}
-        {housekeepingExtras}
+        <section className="settings-group" aria-label="Housekeeping">
+          <button type="button">Tidy switch</button>
+          {housekeepingExtras}
+          <p className="note settings-loading">Loading self-improvement…</p>
+        </section>
       </>
     ),
 }));
@@ -134,7 +143,16 @@ vi.mock("./features/settings/KeepThingsTidy", () => ({
   KeepThingsTidy: () => <p>Keep things tidy: Automatic</p>,
 }));
 vi.mock("./Privacy", () => ({
-  Privacy: ({ readOnly }: { readOnly?: boolean }) => <p>{readOnly ? "Privacy read-only" : "Privacy panel"}</p>,
+  Privacy: ({ readOnly }: { readOnly?: boolean }) =>
+    readOnly ? (
+      <p>Privacy read-only</p>
+    ) : (
+      <section className="settings-group">
+        <button type="button">Offline switch</button>
+        <p>Privacy panel</p>
+        <p>Encrypted memory: on</p>
+      </section>
+    ),
 }));
 vi.mock("./features/error-reports/ErrorReports", () => ({
   ErrorReports: ({ onOpenDiagnostics }: { onOpenDiagnostics?: () => void }) => (
@@ -235,6 +253,27 @@ describe("Settings", () => {
     });
     api.getBattlenet.mockResolvedValue({ found: false, games: [] });
     personality.throws = false;
+  });
+
+  it("Account shows this week's plan status, and no plan section when there is none", async () => {
+    const planUsage = "In the last 7 days, 6 tasks would have used a model outside your plan.";
+    api.getSettings.mockResolvedValue(shape({ planUsage }));
+    const { unmount } = render(<Settings caps={DESKTOP} goTo={{ section: "account", n: 1 }} />);
+    expect(await screen.findByRole("group", { name: "Your plan" })).toHaveTextContent(planUsage);
+    unmount();
+    api.getSettings.mockResolvedValue(shape({ planUsage: null }));
+    render(<Settings caps={DESKTOP} goTo={{ section: "account", n: 1 }} />);
+    await screen.findByLabelText("API key");
+    expect(screen.queryByRole("group", { name: "Your plan" })).toBeNull();
+  });
+
+  it("a link into Settings while it is already open loads the plan status again", async () => {
+    api.getSettings.mockResolvedValue(shape({ planUsage: null }));
+    const { rerender } = render(<Settings caps={DESKTOP} goTo={{ section: "account", n: 1 }} />);
+    await screen.findByLabelText("API key");
+    api.getSettings.mockResolvedValue(shape({ planUsage: "6 tasks would have used a model outside your plan." }));
+    rerender(<Settings caps={DESKTOP} goTo={{ section: "account", n: 2, targetText: "Your plan" }} />);
+    expect(await screen.findByRole("group", { name: "Your plan" })).toHaveTextContent("6 tasks");
   });
 
   it("forwards the SOUL and Growth navigation callbacks and indexes only current Personality controls", async () => {
@@ -657,7 +696,15 @@ describe("Settings", () => {
     render(<Settings caps={{ ...BASICS, remote: true }} />);
     expect(await screen.findByText(REMOTE_NOTE)).toBeInTheDocument();
     expect(screen.queryByText(/^Game companion row/)).toBeNull();
-    // Wide pages lay these out in columns, so each heading travels with its own values.
+    // Each heading travels with its own values, as a card in the shared grid.
+    const cards = screen.getAllByRole("region").filter((el) => el.parentElement?.matches(".settings-cards"));
+    expect(cards.map((el) => el.getAttribute("aria-label"))).toEqual([
+      "Account",
+      "Defaults",
+      "Behavior",
+      "Privacy & data",
+      "Background",
+    ]);
     const defaults = screen.getByRole("region", { name: "Defaults" });
     expect(within(defaults).getByRole("heading", { name: "Defaults" })).toBeInTheDocument();
     expect(within(defaults).getByText("Work folder")).toBeInTheDocument();
@@ -980,6 +1027,36 @@ describe("Settings", () => {
     expect(sideMenu()).toBeInTheDocument();
   });
 
+  it("puts the section list before the page, in reading and Tab order", async () => {
+    const { container } = render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    const body = container.querySelector(".settings-body")!;
+    expect(Array.from(body.children, (el) => el.classList[0])).toEqual(["settings-side", "settings-pane"]);
+  });
+
+  it.each(["General", "Defaults", "Account", "Appearance", "About", "Error reports"])(
+    "lays %s out as cards in the shared grid, with no page-width cap",
+    async (label) => {
+      const { container } = render(<Settings caps={DESKTOP} />);
+      await screen.findByLabelText("Let Nyx Agent control the desktop");
+      await openSection(label);
+      const settings = container.querySelector<HTMLElement>(".settings")!;
+      const grid = await waitFor(() => {
+        const found = settings.querySelector<HTMLElement>(".settings-cards");
+        expect(found?.childElementCount).toBeGreaterThan(0);
+        return found!;
+      });
+      expect(getComputedStyle(grid).display).toBe("grid");
+      expect(getComputedStyle(settings).maxWidth).not.toMatch(/px$/);
+      expect(getComputedStyle(container.querySelector(".settings-head")!).maxWidth).not.toMatch(/px$/);
+      // No option is left loose beside the cards.
+      const loose = Array.from(settings.querySelectorAll('[role="switch"], select')).filter(
+        (el) => !el.closest(".settings-cards, details"),
+      );
+      expect(loose).toEqual([]);
+    },
+  );
+
   it("sets title tooltips on side-nav buttons and keeps nav within its container without horizontal overflow", async () => {
     const { container } = render(<Settings caps={DESKTOP} />);
     await screen.findByLabelText("Let Nyx Agent control the desktop");
@@ -1009,6 +1086,24 @@ describe("Settings", () => {
     expect(stylesCss).toMatch(
       /\.settings-nav button\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
     );
+  });
+
+  it("lands a search on the note it names, not on the first control of that note's card", async () => {
+    render(<Settings caps={DESKTOP} />);
+    const search = await screen.findByRole("combobox", { name: "Search settings" });
+    await userEvent.type(search, "Encrypted memory{Enter}");
+    await waitFor(() => expect(screen.getByText("Encrypted memory: on")).toHaveFocus());
+    expect(screen.getByText("Encrypted memory: on")).toHaveClass("setting-search-hit");
+    expect(screen.getByRole("button", { name: "Offline switch" })).not.toHaveFocus();
+  });
+
+  it("lands a search on the card, not on a loading note that will go away", async () => {
+    render(<Settings caps={DESKTOP} />);
+    const search = await screen.findByRole("combobox", { name: "Search settings" });
+    await userEvent.type(search, "Self-improvement{Enter}");
+    await waitFor(() => expect(screen.getByRole("region", { name: "Housekeeping" })).toHaveFocus());
+    expect(screen.getByRole("region", { name: "Housekeeping" })).toHaveClass("setting-search-hit");
+    expect(screen.getByText("Loading self-improvement…")).not.toHaveClass("setting-search-hit");
   });
 
   it("clears settings search on Escape without closing Settings and shows empty state when unmatched", async () => {
@@ -1059,7 +1154,7 @@ describe("Settings", () => {
     expect(screen.queryByText("Version 3.1.0")).toBeNull();
   });
 
-  it("places Action backups visibly under Help & updates (About) and preserves the 20 settings section keys", async () => {
+  it("places Action backups visibly under Help & updates (About) and preserves the 21 settings section keys", async () => {
     const { SECTION_LABELS } = await import("./sections");
     expect(Object.keys(SECTION_LABELS)).toEqual([
       "general",
@@ -1074,6 +1169,7 @@ describe("Settings", () => {
       "background",
       "autoSetup",
       "pcHelpers",
+      "slicerEngines",
       "code",
       "pulse",
       "localAi",
@@ -1088,6 +1184,16 @@ describe("Settings", () => {
     await screen.findByLabelText("Let Nyx Agent control the desktop");
     await openSection("About");
     expect(screen.getByText("Action backups panel")).toBeInTheDocument();
+  });
+
+  it("shows Slicer engines only where Print Lab runs on this computer", async () => {
+    const { sections } = await import("./sections");
+    expect(sections(DESKTOP)).not.toContain("slicerEngines");
+    expect(sections({ ...DESKTOP, printLab: true, remote: true })).not.toContain("slicerEngines");
+
+    render(<Settings caps={{ ...DESKTOP, printLab: true }} />);
+    await openSection("Slicer engines");
+    expect(screen.getByText("Slicer engines panel")).toBeInTheDocument();
   });
 
   it("shows a named toast via the existing toast stack when saving Settings switches", async () => {

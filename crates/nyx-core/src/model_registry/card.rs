@@ -316,10 +316,10 @@ mod tests {
 
     #[test]
     fn a_pinned_field_beats_the_listing() {
-        let mut p = builtin::get("openrouter/deepseek/deepseek-v4.1-flash-1017").unwrap();
+        let mut p = builtin::get("openrouter/deepseek/deepseek-v4.1-flash-1214").unwrap();
         p.pin = vec!["prompt".into(), "roles".into()];
         let mut meta = ModelMeta {
-            id: "openrouter/deepseek/deepseek-v4.1-flash-1017".into(),
+            id: "openrouter/deepseek/deepseek-v4.1-flash-1214".into(),
             prices: Prices {
                 prompt: Some(9_999),
                 completion: Some(7_777),
@@ -337,7 +337,10 @@ mod tests {
             Some(7_777),
             "not pinned: the listing stays"
         );
-        assert_eq!(meta.card.roles, vec!["bulk", "cheap", "long_context"]);
+        assert_eq!(
+            meta.card.roles,
+            vec!["bulk", "cheap", "cheap_code", "long_context"]
+        );
     }
 
     #[test]
@@ -347,10 +350,11 @@ mod tests {
         assert_eq!(free.card.route, Some(Route::OpenRouterFree));
         assert_eq!(free.card.speed_tps, Some(96));
         assert_eq!(free.card.data_policy.trains, Some(true));
-        let mut paid = ModelMeta::bare("openrouter/deepseek/deepseek-v4.1-flash-1017");
+        let mut paid = ModelMeta::bare("openrouter/deepseek/deepseek-v4.1-flash-1214");
         fill(&mut paid, &[SourceKind::OpenAiCompatible]);
         assert_eq!(paid.card.route, Some(Route::OpenRouterPaid));
-        assert_eq!(paid.card.hosts, Some(40));
+        assert_eq!(paid.card.hosts, None);
+        assert_eq!(paid.prices.prompt, Some(200));
         let mut local = ModelMeta::bare("local:gemma-4-31b");
         fill(&mut local, &[SourceKind::Local]);
         assert_eq!(local.card.route, Some(Route::Local));

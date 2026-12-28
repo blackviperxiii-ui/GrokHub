@@ -1,0 +1,2 @@
+- Print Lab: the Slicer tab and the agent now slice with the engine you choose in Settings (Creality Print by default, or PrusaSlicer, Bambu Studio, CuraEngine or OrcaSlicer), with live progress, a Stop that ends every process the slicer started, and layers, filament length and cost in the result.
+- Print Lab: the agent can print each model on a plate with its own filament.

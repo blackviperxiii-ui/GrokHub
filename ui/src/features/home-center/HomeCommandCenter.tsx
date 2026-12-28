@@ -11,6 +11,7 @@ import { dockItems, stepsLine, type ActivityItem } from "../../activity";
 import { errorText } from "../../errorText";
 import { NO_NOTICES, pushNotice, spendAction, type Notice, type Notices } from "../../notices";
 import type { HomeDeepLink } from "../home-links/homeDeepLink";
+import { usePoll } from "../poll/usePoll";
 import { ToastStack } from "../toasts/ToastStack";
 import type {
   AttentionItem,
@@ -168,10 +169,7 @@ export function HomeCommandCenter({
   const seqRef = useRef(0);
   const mountedRef = useRef(true);
 
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
-    return () => window.clearInterval(timer);
-  }, []);
+  usePoll(() => setNow(Date.now()), { intervalMs: 30_000 });
 
   useEffect(() => {
     const onSync = () => setFrecencyStore(loadFrecencyStore());

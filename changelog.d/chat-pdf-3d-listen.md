@@ -1,3 +1,2 @@
 - Chat reads attached PDFs, page by page. A scanned or locked PDF says so instead of failing as a binary file.
 - Chat takes STL, 3MF, OBJ and GLB files up to 32 MiB, and Print Lab can open them from the Library.
-- Each reply in the desktop app has a Listen button that reads it aloud.

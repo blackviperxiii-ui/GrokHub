@@ -274,6 +274,12 @@ pub enum AcpEvent {
     /// reply back to its length before that attempt.
     DraftDropped,
     Tool(ToolCard),
+    /// Output a running shell command just wrote, for the open tool row
+    /// `id`. The [`AcpEvent::Tool`] that ends the call replaces it.
+    ToolOutput {
+        id: String,
+        chunk: String,
+    },
     Plan(String),
     /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
     Todos(Vec<TodoWire>),

@@ -13,8 +13,9 @@ import {
   type UpdatesPage,
 } from "./api";
 import { RESTART } from "./features/shell-update/phase";
-import { PageShell } from "./LayoutPrimitives";
+import { FluidGrid, PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
+import "./features/workboard/Workboard.css";
 
 /** Offers that change what's installed: the page reads again after them. */
 const RE_READ = new Set<UpdateOffer>(["updateSystem", "updateApps", "updateDrivers", "rollBackDrivers"]);
@@ -137,68 +138,85 @@ export function UpdatesDrivers() {
   return (
     <PageShell className="updates-page" aria-label="Updates & Drivers">
       <PageHead title="Updates & Drivers" />
-      <div className="card">
-        <div className="card-title">
-          {page?.headline ?? (loading ? "Checking what's waiting…" : "Couldn't check for updates.")}
+      <div className="card updates-summary">
+        <div>
+          <div className="card-title">
+            {page?.headline ?? (loading ? "Checking what's waiting…" : "Couldn't check for updates.")}
+          </div>
+          {page?.driver && <div className="card-status">{page.driver}</div>}
         </div>
-        {page?.driver && <div className="card-detail-line">{page.driver}</div>}
         <div className="card-buttons">
           <button type="button" className="quiet" onClick={() => read(true)} disabled={loading || busy !== null}>
             Check again
           </button>
         </div>
       </div>
-      {page?.groups.map((g) => {
-        const own = g.offer?.offer === "updateThisApp";
-        const open = expanded[g.kind] === true;
-        const shown = open ? g.items : g.items.slice(0, SHOWN);
-        const downloading = own && (phase.kind === "downloading" || (busy === g.kind && phase.kind !== "ready"));
-        return (
-          <div className="card" key={g.kind} aria-label={g.title}>
-            <div className="card-title">{g.title}</div>
-            <div className="card-status">{g.line}</div>
-            {g.items.length > 0 && (
-              <ul className="card-list">
-                {shown.map((item) => (
-                  <li key={item.name}>{itemLine(item)}</li>
-                ))}
-              </ul>
-            )}
-            {g.items.length > SHOWN && (
-              <div className="card-buttons">
-                <button
-                  type="button"
-                  className="quiet"
-                  onClick={() => setExpanded((prev) => ({ ...prev, [g.kind]: !open }))}
-                >
-                  {open ? "Show fewer" : `Show all ${g.items.length}`}
-                </button>
-              </div>
-            )}
-            {g.offer && (
-              <div className="card-buttons">
-                <button
-                  type="button"
-                  className="cta"
-                  disabled={busy !== null || g.offer.held !== null || downloading}
-                  onClick={() => void take(g)}
-                >
-                  {own
-                    ? ownAppLabel(phase, g.offer.label, busy === g.kind)
-                    : busy === g.kind
-                      ? "Working…"
-                      : g.offer.label}
-                </button>
-                {g.offer.held && <span className="card-detail-line">{g.offer.held}</span>}
-                {own && phase.kind === "failed" && (
-                  <span className="card-detail-line">{phase.note}</span>
+      <StatusLine note={note} />
+      {loading && (
+        <FluidGrid className="rows" aria-hidden="true">
+          {[0, 1, 2, 3].map((n) => (
+            <div key={n} className="wb-skel-card">
+              <div className="wb-skel wb-skel--title" />
+              <div className="wb-skel" />
+              <div className="wb-skel wb-skel--short" />
+            </div>
+          ))}
+        </FluidGrid>
+      )}
+      {page && page.groups.length > 0 && (
+        <FluidGrid className="rows">
+          {page.groups.map((g) => {
+            const own = g.offer?.offer === "updateThisApp";
+            const open = expanded[g.kind] === true;
+            const shown = open ? g.items : g.items.slice(0, SHOWN);
+            const downloading = own && (phase.kind === "downloading" || (busy === g.kind && phase.kind !== "ready"));
+            return (
+              <div className="card" key={g.kind} aria-label={g.title}>
+                <div className="card-title">{g.title}</div>
+                <div className="card-status">{g.line}</div>
+                {g.items.length > 0 && (
+                  <ul className="card-list">
+                    {shown.map((item) => (
+                      <li key={item.name}>{itemLine(item)}</li>
+                    ))}
+                  </ul>
+                )}
+                {g.items.length > SHOWN && (
+                  <div className="card-buttons">
+                    <button
+                      type="button"
+                      className="quiet"
+                      onClick={() => setExpanded((prev) => ({ ...prev, [g.kind]: !open }))}
+                    >
+                      {open ? "Show fewer" : `Show all ${g.items.length}`}
+                    </button>
+                  </div>
+                )}
+                {g.offer && (
+                  <div className="updates-foot">
+                    {g.offer.held && <span className="card-status">{g.offer.held}</span>}
+                    {own && phase.kind === "failed" && <span className="card-status">{phase.note}</span>}
+                    <div className="card-buttons">
+                      <button
+                        type="button"
+                        className="cta"
+                        disabled={busy !== null || g.offer.held !== null || downloading}
+                        onClick={() => void take(g)}
+                      >
+                        {own
+                          ? ownAppLabel(phase, g.offer.label, busy === g.kind)
+                          : busy === g.kind
+                            ? "Working…"
+                            : g.offer.label}
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
-            )}
-          </div>
-        );
-      })}
-      <StatusLine note={note} />
+            );
+          })}
+        </FluidGrid>
+      )}
     </PageShell>
   );
 }

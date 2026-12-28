@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useDismiss } from "./ui";
 import { DOCK_MAX, dockItems, dockSummary, stepsLine, type ActivityItem } from "./activity";
+import { usePoll } from "./features/poll/usePoll";
 
 const STATUS_WORD: Record<ActivityItem["status"], string> = {
   running: "Running",
@@ -32,11 +33,7 @@ export function ActivityDock({
 }) {
   const [open, setOpen] = useState(false);
   const [tick, setTick] = useState(() => Date.now());
-  useEffect(() => {
-    if (fixedNow !== undefined) return;
-    const timer = setInterval(() => setTick(Date.now()), 30_000);
-    return () => clearInterval(timer);
-  }, [fixedNow]);
+  usePoll(() => setTick(Date.now()), { intervalMs: 30_000, enabled: fixedNow === undefined });
   const now = fixedNow ?? Math.max(tick, ...items.map((i) => i.at));
   const shown = dockItems(items, now);
   if (open && shown.length === 0) setOpen(false);

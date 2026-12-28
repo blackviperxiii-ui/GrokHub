@@ -210,7 +210,8 @@ describe("CloseDirtyPrompt", () => {
       await closeHandler?.({ preventDefault: vi.fn() });
     });
     await userEvent.click(screen.getByRole("button", { name: EDITOR_CLOSE_SAVE }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("disk full");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^disk full$/);
+    expect(screen.getByRole("button", { name: EDITOR_CLOSE_SAVE })).toBeEnabled();
     expect(win.close).not.toHaveBeenCalled();
   });
 

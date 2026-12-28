@@ -86,9 +86,14 @@ import { ChatTabs } from "./ChatTabs";
 import { emptyParked, parkItems, type ParkedRun } from "./features/chat-runs/sessionRuns";
 import { asBusyMode, BusyModeToggle, QueuedTasks, type BusyMode } from "./features/chat-handoff/BusyMode";
 import "./features/chat-handoff/busy-mode.css";
+import { OutputChat } from "./features/code/locateApi";
 import { GoalAsk } from "./features/chat/GoalAsk";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
-import { ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
+import { ProjectFilePicker } from "./features/composer-attach/ProjectFilePicker";
+import { activeFileMention, hasUnattachedMention, insertFileMention } from "./features/composer-attach/mentions";
+import { chatProjectFiles } from "./features/projects/api";
+import { openProjectPicker, ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
+import { ProjectResumeChip } from "./features/projects/ProjectResumeChip";
 import { ChatActionBar, ChatActionCard, type ChatActionItem } from "./features/chat-actions/ChatActions";
 import { chatTurnMark } from "./features/chat-actions/api";
 import { REVIEW_ASK, chatActionOf, type ChatAction } from "./features/chat-actions/actions";
@@ -109,7 +114,6 @@ import { appendDraft, MAX_MS, Mic, REMOTE_MAX_MS } from "./Mic";
 import { Loading } from "./features/loading/Loading";
 import VoiceProvider from "./features/voice/VoiceProvider";
 import { useChatVoice } from "./features/voice/voiceContext";
-import { useReadAloud } from "./features/voice/useReadAloud";
 
 import { ElicitCard, type ElicitItem } from "./Modes";
 import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
@@ -142,6 +146,7 @@ import {
   shouldRequest,
 } from "./composerGhost";
 import { needsSettings } from "./ui";
+import { errorText } from "./errorText";
 import { SavedCard } from "./SavedCard";
 import { settingAsk } from "./autoSetupApi";
 import { Episode } from "./Episode";
@@ -163,7 +168,6 @@ import { onCreativePicture } from "./features/creative-moments/api";
 import "./features/creative-moments/creative-moments.css";
 import { deskLook, deskSpeaker, leaveDesk, updateDesk } from "./nyxLife";
 import { modelResume, onModelBack, type ModelResume } from "./modelWait";
-import { BudgetCard } from "./BudgetCard";
 import { DeviceGlanceRow } from "./DeviceGlance";
 import { useSignedOutCard } from "./features/signed-out/SignedOutCard";
 import { PanelCard, panelActionText } from "./PanelCard";
@@ -186,6 +190,7 @@ import {
   isTraceItem,
   isNewCall,
   joinsThought,
+  liveTool,
   onlyFoldsChanged,
   sameContent,
   savedTraceItems,
@@ -195,8 +200,10 @@ import {
   thoughtsShown,
   toolState,
   traceLabel,
+  turnTool,
   restartClock,
   updatedTool,
+  withLive,
   withThoughts,
   type Fold,
   type TraceClock,
@@ -270,6 +277,8 @@ export type Item =
       detail: string;
       /** What the call was given, once `detail` holds its output. */
       args?: string;
+      /** The newest output of a shell command that still runs. */
+      live?: string;
       picture?: string;
       video?: string;
       fold?: Fold;
@@ -603,17 +612,14 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       return [...items.slice(0, at), { ...event }, ...items.slice(at)];
     }
     case "tool": {
-      let at = -1;
-      for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
-        const item = items[i];
-        if (item.kind === "tool" && item.id === event.id) {
-          at = i;
-          break;
-        }
-      }
+      const at = turnTool(items, event.id);
       const was = items[at];
       if (was?.kind !== "tool" || isNewCall(was, event)) return [...items, { ...event }];
       return items.map((item, i) => (i === at ? updatedTool(was, event) : item));
+    }
+    case "toolOutput": {
+      const at = liveTool(items, event.id);
+      return at < 0 ? items : items.map((item, i) => (i === at && item.kind === "tool" ? withLive(item, event.chunk) : item));
     }
     // Nothing asks for a person's yes: no permission card is drawn.
     case "permission":
@@ -950,14 +956,12 @@ const AssistantBubble = memo(function AssistantBubble({
   msgId,
   reactions,
   highlighted,
-  speaking,
   onMenu,
   onReply,
   onToggleReaction,
   onCopy,
   onCopyThoughts,
   onRegenerate,
-  onSpeak,
 }: {
   text: string;
   streaming: boolean;
@@ -965,14 +969,12 @@ const AssistantBubble = memo(function AssistantBubble({
   msgId?: string;
   reactions?: ReactionEntry[];
   highlighted?: boolean;
-  speaking?: boolean;
   onMenu?: MenuAt;
   onReply?: (ref: ReplyRef) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
   onCopy?: (msgId: string, text: string) => void;
   onCopyThoughts?: (msgId: string, text: string) => void;
   onRegenerate?: (msgId: string, text: string, direction?: RegenDirection) => void;
-  onSpeak?: (id: string, text: string) => void;
 }) {
   "use memo";
   const longPress = useLongPressReveal();
@@ -1035,17 +1037,6 @@ const AssistantBubble = memo(function AssistantBubble({
               }
             />
           </Suspense>
-        )}
-        {!streaming && onSpeak && shown.trim() && (
-          <button
-            type="button"
-            className="quiet msg-speak-btn"
-            aria-label={speaking ? "Stop reading reply aloud" : "Listen to reply"}
-            aria-pressed={Boolean(speaking)}
-            onClick={() => onSpeak(msgId ?? text, split?.answer || shown)}
-          >
-            {speaking ? "Stop" : "Listen"}
-          </button>
         )}
       </div>
       {msgId && onToggleReaction && (
@@ -1113,7 +1104,7 @@ const ChatToolMedia = memo(function ChatToolMedia({
       await saveChatMediaToLibrary(mediaPath, title);
       setSaved(true);
     } catch (err) {
-      setSaveErr(String(err));
+      setSaveErr(errorText(err));
     } finally {
       setSaving(false);
     }
@@ -1253,7 +1244,6 @@ function LogItem({
   item,
   msgId,
   highlighted,
-  speaking,
   busy,
   onMenu,
   onReply,
@@ -1262,7 +1252,6 @@ function LogItem({
   onCopy,
   onCopyThoughts,
   onRegenerate,
-  onSpeak,
   onAnswerCard,
   onConfirm,
   onPanelAction,
@@ -1275,7 +1264,6 @@ function LogItem({
   item: Item;
   msgId?: string;
   highlighted?: boolean;
-  speaking?: boolean;
   busy: boolean;
   /** The bubble's Delete message… menu; absent where it can't be offered. */
   onMenu?: MenuAt;
@@ -1285,7 +1273,6 @@ function LogItem({
   onCopy?: (msgId: string, text: string) => void;
   onCopyThoughts?: (msgId: string, text: string) => void;
   onRegenerate?: (msgId: string, text: string, direction?: RegenDirection) => void;
-  onSpeak?: (id: string, text: string) => void;
   /** Nyx's face beside each reply, when Nyx is on. */
   nyxUrl?: string;
   onAnswerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
@@ -1333,14 +1320,12 @@ function LogItem({
           msgId={msgId}
           reactions={item.reactions}
           highlighted={highlighted}
-          speaking={speaking}
           onMenu={menu}
           onReply={busy || item.streaming ? undefined : onReply}
           onToggleReaction={item.streaming ? undefined : onToggleReaction}
           onCopy={busy || item.streaming ? undefined : onCopy}
           onCopyThoughts={busy || item.streaming ? undefined : onCopyThoughts}
           onRegenerate={busy || item.streaming ? undefined : onRegenerate}
-          onSpeak={item.streaming ? undefined : onSpeak}
         />
       );
       const shown = nyxUrl ? (
@@ -1353,14 +1338,12 @@ function LogItem({
             msgId={msgId}
             reactions={item.reactions}
             highlighted={highlighted}
-            speaking={speaking}
             onMenu={menu}
             onReply={busy || item.streaming ? undefined : onReply}
             onToggleReaction={item.streaming ? undefined : onToggleReaction}
             onCopy={busy || item.streaming ? undefined : onCopy}
             onCopyThoughts={busy || item.streaming ? undefined : onCopyThoughts}
             onRegenerate={busy || item.streaming ? undefined : onRegenerate}
-            onSpeak={item.streaming ? undefined : onSpeak}
           />
         </div>
       ) : bubble;
@@ -1641,7 +1624,6 @@ type VirtualRowHandlers = {
   copyReply: (msgId: string, text: string) => void;
   copyWithThoughts: (msgId: string, text: string) => void;
   regenerateReply: (msgId: string, text: string, direction?: RegenDirection) => void;
-  speak: (id: string, text: string) => void;
   answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   settleConfirm: (item: Item, yes: boolean) => void;
   applyFix: (text: string) => void;
@@ -1719,8 +1701,6 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   item,
   msgId,
   highlighted,
-  speaking,
-  canSpeak,
   busy,
   hasThoughts,
   canAct,
@@ -1731,8 +1711,6 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   item: Item;
   msgId?: string;
   highlighted: boolean;
-  speaking: boolean;
-  canSpeak: boolean;
   busy: boolean;
   /** Thoughts show above this reply, so they can be copied with it. */
   hasThoughts: boolean;
@@ -1748,7 +1726,6 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         item={item}
         msgId={msgId}
         highlighted={highlighted}
-        speaking={speaking}
         busy={busy}
         onMenu={canAct ? (x, y) => handlers.openMenu(index, x, y) : undefined}
         onReply={canAct ? handlers.startReply : undefined}
@@ -1757,7 +1734,6 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         onCopy={canAct ? handlers.copyReply : undefined}
         onCopyThoughts={canAct && hasThoughts ? handlers.copyWithThoughts : undefined}
         onRegenerate={canAct ? handlers.regenerateReply : undefined}
-        onSpeak={canSpeak ? handlers.speak : undefined}
         nyxUrl={nyxUrl}
         onAnswerCard={handlers.answerCard}
         onConfirm={handlers.settleConfirm}
@@ -1957,7 +1933,6 @@ function ChatInner({
   /** Which engine push to talk heard the last words with, and why. */
   const [micLine, setMicLine] = useState("");
   const voiced = voice.state !== "off";
-  const readAloud = useReadAloud({ conversationId, remote, hushed: voiced || !active, onError: setError });
   /** The next message: it sends after this render. */
   const [nextUp, setNextUp] = useState<{
     text: string;
@@ -1996,12 +1971,62 @@ function ChatInner({
   const ghostTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const attach = useAttachments(conversationId, { remote });
-  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, embedded);
+  const hasProject = !remote && !embedded && Boolean(bound && !bound.missing);
+  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, Boolean(embedded || actionsIn));
   const [slashAt, setSlashAt] = useState(0);
   // Escape hides the list until the draft changes.
   const [slashShut, setSlashShut] = useState<string | null>(null);
   const slashOpen = slashRows.length > 0 && slashShut !== draft;
   const slashPick = Math.min(slashAt, slashRows.length - 1);
+  const showMentionHint = !remote && !embedded && !hasProject && hasUnattachedMention(draft);
+  const [draftCaret, setDraftCaret] = useState(0);
+  const [mentionShut, setMentionShut] = useState<string | null>(null);
+  const [mentionAt, setMentionAt] = useState(0);
+  const [mentionHits, setMentionHits] = useState<{ chat: string; query: string; files: string[] }>({
+    chat: "",
+    query: "",
+    files: [],
+  });
+  const mentionSeq = useRef(0);
+  const fileMention =
+    hasProject && !slashOpen && mentionShut !== draft ? activeFileMention(draft, draftCaret) : null;
+  const fileMentionQuery = fileMention?.query ?? null;
+  useEffect(() => {
+    if (!hasProject || fileMentionQuery === null) return;
+    const seq = ++mentionSeq.current;
+    const chat = conversationId;
+    const query = fileMentionQuery;
+    chatProjectFiles(chat, query).then(
+      (files) => {
+        if (mentionSeq.current === seq) {
+          setMentionHits({ chat, query, files: Array.isArray(files) ? files : [] });
+        }
+      },
+      () => {
+        if (mentionSeq.current === seq) setMentionHits({ chat, query, files: [] });
+      },
+    );
+  }, [hasProject, conversationId, fileMentionQuery]);
+  const mentionFiles =
+    fileMention && mentionHits.chat === conversationId && mentionHits.query === fileMention.query
+      ? mentionHits.files
+      : [];
+  const mentionOpen = Boolean(fileMention && mentionFiles.length > 0);
+  const mentionPick = mentionOpen ? Math.min(mentionAt, mentionFiles.length - 1) : 0;
+  function insertPickedFile(relPath: string, replaceRange?: { start: number; end: number }) {
+    const caret = composerRef.current?.selectionStart ?? draft.length;
+    const next = insertFileMention(draft, caret, relPath, replaceRange);
+    setDraft(next.text);
+    setDraftCaret(next.caret);
+    setMentionShut(null);
+    setMentionAt(0);
+    window.requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(next.caret, next.caret);
+    });
+  }
   // The game a "Leave a note" chip opened the note dialog for.
   const [noteFor, setNoteFor] = useState<number | null>(null);
   const [noteSaved, setNoteSaved] = useNoteStatus();
@@ -2215,7 +2240,7 @@ function ChatInner({
     } catch (err) {
       if (openNow.current !== targetConv || reactionSeqRef.current.get(key) !== seq) return;
       setItems(toggleItems);
-      setError(String(err));
+      setError(errorText(err));
     }
   }
 
@@ -2235,7 +2260,7 @@ function ChatInner({
       if (removed) setItems((now) => withoutCut(now, cut));
       else setError("That message wasn't saved yet, so it couldn't be deleted.");
     } catch (err) {
-      if (openNow.current === targetConv) setError(String(err));
+      if (openNow.current === targetConv) setError(errorText(err));
     }
   }
 
@@ -2610,7 +2635,7 @@ function ChatInner({
         if (opening.current === pick) show(transcript);
       },
       (err) => {
-        if (opening.current === pick) setError(String(err));
+        if (opening.current === pick) setError(errorText(err));
       },
     );
   }
@@ -2684,7 +2709,7 @@ function ChatInner({
         }
       },
       (err) => {
-        if (openNow.current === id) setError(String(err));
+        if (openNow.current === id) setError(errorText(err));
       },
     );
   });
@@ -2705,7 +2730,7 @@ function ChatInner({
         return;
       show(loaded);
     } catch (err) {
-      if (openNow.current === target) setError(String(err));
+      if (openNow.current === target) setError(errorText(err));
     }
   }
 
@@ -3516,10 +3541,10 @@ function ChatInner({
             ? sendChat(from, text, runs, paths)
             : sendChat(from, text, runs));
     } catch (err) {
-      if (openNow.current === from) setError(String(err));
+      if (openNow.current === from) setError(errorText(err));
       else {
         const run = parkedRuns.current.get(from) ?? emptyParked<Item>();
-        run.error = String(err);
+        run.error = errorText(err);
         parkedRuns.current.set(from, run);
       }
     }
@@ -3812,7 +3837,7 @@ function ChatInner({
     } catch (err) {
       // It never reached the agent, which is still asking: give the card back.
       mark(action, null);
-      setError(String(err));
+      setError(errorText(err));
     }
   }
 
@@ -3854,14 +3879,14 @@ function ChatInner({
       const told = await tellMain(conversationId, side.question, side.answer);
       // The answer is a model's: back in the box, it stays untyped.
       const untyped = [...(untypedOf.current.get(side.question) ?? []), side.answer];
-      if (told.steered) setItems((now) => [...now, { kind: "user", text: told.text }]);
+      if (told.steered) setItems((now) => [...now, { kind: "user", text: told.text, steered: true }]);
       else if (busyRef.current) {
         backUntyped.current.set(told.text, untyped);
         void steerIn(told.text);
       }
       else void deliver(told.text, [], false, "chat");
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     }
   }
 
@@ -3928,7 +3953,7 @@ function ChatInner({
       slashing.current.delete(line);
       if (openNow.current === targetConv) {
         setAck((now) => (now === SLASH_RUNNING ? null : now));
-        setError(String(err));
+        setError(errorText(err));
       }
       return;
     }
@@ -4006,7 +4031,7 @@ function ChatInner({
             setItems((now) =>
               now.map((it) =>
                 it.kind === "media" && it.id === mediaId
-                  ? { ...it, status: "error", error: String(err) }
+                  ? { ...it, status: "error", error: errorText(err) }
                   : it,
               ),
             );
@@ -4023,7 +4048,7 @@ function ChatInner({
           await downloadModels([effect.id]);
           setItems((now) => [...now, { kind: "slash", command, text: downloadingLine(effect.name) }]);
         } catch (err) {
-          setItems((now) => [...now, { kind: "slash", command, text: String(err) }]);
+          setItems((now) => [...now, { kind: "slash", command, text: errorText(err) }]);
         }
         break;
       case "import": {
@@ -4044,7 +4069,7 @@ function ChatInner({
               : await exportChat(conversationId, effect.format);
           setItems((now) => [...now, { kind: "saved", saved }]);
         } catch (err) {
-          setError(String(err));
+          setError(errorText(err));
         }
         break;
       case "retry": {
@@ -4105,7 +4130,7 @@ function ChatInner({
           setItems((now) => [...now, { kind: "slash", command, text: `Scheduled: ${effect.seed}` }]);
           onOpenView?.("automations");
         } catch (err) {
-          setItems((now) => [...now, { kind: "slash", command, text: String(err) }]);
+          setItems((now) => [...now, { kind: "slash", command, text: errorText(err) }]);
         }
         break;
       case "openNote":
@@ -4282,6 +4307,26 @@ function ChatInner({
           return;
         }
       }
+    } else if (mentionOpen && fileMention) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        setMentionAt((mentionPick + step + mentionFiles.length) % mentionFiles.length);
+        return;
+      }
+      if ((event.key === "Tab" || event.key === "Enter") && !event.shiftKey) {
+        const picked = mentionFiles[mentionPick];
+        if (picked) {
+          event.preventDefault();
+          insertPickedFile(picked, { start: fileMention.start, end: fileMention.end });
+          return;
+        }
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMentionShut(draft);
+        return;
+      }
     } else if (event.key === "Tab" && !event.shiftKey && ghost) {
       event.preventDefault();
       // A model wrote the suggestion: taken with Tab, it isn't typed.
@@ -4362,7 +4407,6 @@ function ChatInner({
     regenerateReply: (msgId, text, direction) => {
       void regenerateReply(msgId, text, direction);
     },
-    speak: readAloud.toggle,
     answerCard,
     settleConfirm,
     applyFix,
@@ -4399,7 +4443,6 @@ function ChatInner({
       regenerateReply: (msgId, text, direction) => {
         void regenerateReply(msgId, text, direction);
       },
-      speak: readAloud.toggle,
       answerCard,
       settleConfirm,
       applyFix,
@@ -4446,9 +4489,6 @@ function ChatInner({
     },
     [],
   );
-  const stableSpeak = useCallback((id: string, text: string) => {
-    rawRowHandlersRef.current.speak(id, text);
-  }, []);
   const stableAnswerCard = useCallback(
     (item: ElicitItem, action: ElicitAction, value: string, field?: string) => {
       rawRowHandlersRef.current.answerCard(item, action, value, field);
@@ -4498,7 +4538,6 @@ function ChatInner({
       copyReply: stableCopyReply,
       copyWithThoughts: stableCopyWithThoughts,
       regenerateReply: stableRegenerateReply,
-      speak: stableSpeak,
       answerCard: stableAnswerCard,
       settleConfirm: stableSettleConfirm,
       applyFix: stableApplyFix,
@@ -4518,7 +4557,6 @@ function ChatInner({
       stableCopyReply,
       stableCopyWithThoughts,
       stableRegenerateReply,
-      stableSpeak,
       stableAnswerCard,
       stableSettleConfirm,
       stableApplyFix,
@@ -4533,9 +4571,8 @@ function ChatInner({
 
   // Keyed so turning Objectives beside chat on or off moves the lane instead
   // of mounting a new one: the draft, focus and scroll stay.
-  const lane = (
+  const page = (
     <section
-      key="lane"
       className={`${embedded ? "chat embedded" : "chat"}${attach.dragging ? " dropping" : ""}`}
       aria-label={embedded ? "Agent" : "Chat"}
       onDragOver={attach.onDragOver}
@@ -4567,7 +4604,17 @@ function ChatInner({
         />
       )}
       {!remote && !embedded && <ProjectHeader state={project} />}
-      {actionsIn && <ChatActionBar busy={busy} onRun={(action) => runChatAction(action, actionsIn)} />}
+      {hasProject && (
+        <ProjectResumeChip
+          conversationId={conversationId}
+          enabled={hasProject}
+          busy={busy}
+          onResume={(prompt) => {
+            void deliver(prompt, [], false);
+          }}
+        />
+      )}
+      {actionsIn && <ChatActionBar conversationId={actionsIn} busy={busy} onRun={(action) => runChatAction(action, actionsIn)} />}
       <QuickChips
         chips={stripChips}
         busy={busy || shot.busy}
@@ -4727,12 +4774,6 @@ function ChatInner({
                       highlighted={Boolean(
                         rowMsgIds[row.index] && rowMsgIds[row.index] === highlightedMsgId,
                       )}
-                      speaking={Boolean(
-                        readAloud.speakingId &&
-                          row.item.kind === "assistant" &&
-                          readAloud.speakingId === (rowMsgIds[row.index] ?? row.item.text),
-                      )}
-                      canSpeak={remote || !voiced}
                       busy={busy}
                       hasThoughts={
                         row.item.kind === "assistant" &&
@@ -4839,7 +4880,7 @@ function ChatInner({
                 onAddToBoard={() => {
                   void workboardAddFromSession(conversationId).then(
                     () => setBoardSent(conversationId),
-                    (err) => setError(String(err)),
+                    (err) => setError(errorText(err)),
                   );
                 }}
                 onError={setError}
@@ -4879,6 +4920,14 @@ function ChatInner({
         </div>
       )}
       <QueuedTasks lines={queued} />
+      {showMentionHint && (
+        <div id="composer-mention-hint" className="composer-mention-hint" role="status">
+          <span>Attach a project to use @file mentions.</span>
+          <button type="button" className="link" onClick={openProjectPicker}>
+            Attach project
+          </button>
+        </div>
+      )}
       <form className={glow && busyHere ? "composer slash-wrap glowing" : "composer slash-wrap"} onSubmit={send}>
         {slashOpen && (
           <SlashMenu
@@ -4888,10 +4937,37 @@ function ChatInner({
             onPick={(hit) => pickSlash(hit, true)}
           />
         )}
+        {mentionOpen && fileMention && (
+          <ul className="file-mention-menu" id="file-mention-menu" role="listbox" aria-label="Project files">
+            {mentionFiles.map((relPath, i) => (
+              <li
+                key={relPath}
+                id={`file-mention-row-${i}`}
+                role="option"
+                aria-selected={i === mentionPick}
+                className={i === mentionPick ? "project-file-row on" : "project-file-row"}
+                onMouseEnter={() => setMentionAt(i)}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  insertPickedFile(relPath, { start: fileMention.start, end: fileMention.end });
+                }}
+              >
+                <code>{relPath}</code>
+              </li>
+            ))}
+          </ul>
+        )}
         {!remote && (
           <AttachButton onPick={() => void attach.pick()} busy={busy} full={attach.files.length >= ATTACH_MAX} />
         )}
         {!remote && !embedded && <ProjectChip state={project} busy={busy} />}
+        {hasProject && (
+          <ProjectFilePicker
+            conversationId={conversationId}
+            busy={busy}
+            onPick={(relPath) => insertPickedFile(relPath)}
+          />
+        )}
         <div className="composer-ghost-wrap">
           {ghost ? (
             <div className="composer-ghost" aria-hidden="true">
@@ -4902,18 +4978,30 @@ function ChatInner({
           <textarea
             ref={composerRef}
             aria-label={embedded ? AGENT_PLACEHOLDER : "Message"}
+            aria-describedby={showMentionHint ? "composer-mention-hint" : undefined}
             placeholder={embedded ? AGENT_PLACEHOLDER : PLACEHOLDER}
             value={draft}
             rows={2}
-            role={slashOpen ? "combobox" : undefined}
-            aria-expanded={slashOpen ? true : undefined}
-            aria-controls={slashOpen ? "slash-menu" : undefined}
-            aria-activedescendant={slashOpen ? `slash-row-${slashPick}` : undefined}
+            role={slashOpen || mentionOpen ? "combobox" : undefined}
+            aria-expanded={slashOpen || mentionOpen ? true : undefined}
+            aria-controls={slashOpen ? "slash-menu" : mentionOpen ? "file-mention-menu" : undefined}
+            aria-activedescendant={
+              slashOpen
+                ? `slash-row-${slashPick}`
+                : mentionOpen
+                  ? `file-mention-row-${mentionPick}`
+                  : undefined
+            }
             onChange={(e) => {
               if (!e.target.value.trim()) boxUntyped.current = [];
               setDraft(e.target.value);
+              setDraftCaret(e.target.selectionStart ?? e.target.value.length);
               setSlashAt(0);
+              setMentionAt(0);
               ghostGen.current += 1;
+            }}
+            onSelect={(e) => {
+              setDraftCaret(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
             }}
             onKeyDown={onKeyDown}
             onPaste={attach.onPaste}
@@ -4962,7 +5050,6 @@ function ChatInner({
       {goalAsk && !busy ? (
         <GoalAsk key={goalAsk.id} id={goalAsk.id} title={goalAsk.title} onDone={() => setGoalAsk(null)} onOpenObjectives={onOpenView ? () => onOpenView("objectives") : undefined} />
       ) : null}
-      {!remote && <BudgetCard busy={busy} />}
       {noteSaved && (
         <p className="note" role="status">
           {noteSaved}
@@ -4978,6 +5065,11 @@ function ChatInner({
         />
       )}
     </section>
+  );
+  const lane = (
+    <OutputChat key="lane" value={conversationId}>
+      {page}
+    </OutputChat>
   );
   if (embedded) return lane;
   // Objectives beside chat (deck slide 10): the objective and recent chats on
@@ -5018,7 +5110,7 @@ function ChatInner({
               onAddToBoard={() => {
                 void workboardAddFromSession(conversationId).then(
                   () => setBoardSent(conversationId),
-                  (err) => setError(String(err)),
+                  (err) => setError(errorText(err)),
                 );
               }}
               onError={setError}

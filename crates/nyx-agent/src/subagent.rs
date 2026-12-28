@@ -1337,6 +1337,10 @@ impl HaltCheck for HubHalt {
     fn halted(&self) -> bool {
         self.hub.is_halted()
     }
+
+    fn everywhere(&self) -> bool {
+        self.hub.is_halted_everywhere()
+    }
 }
 
 fn run_job(mut job: ChildJob, tx: Option<Sender<ChildNote>>) {

@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import { errorText } from "../../errorText";
-import { sliceCancel, sliceStart, sliceStatus, type SliceJob, type SliceRequest } from "./sliceApi";
+import { onSliceProgress, sliceCancel, sliceStart, sliceStatus, type SliceJob, type SliceRequest } from "./sliceApi";
 
-const POLL_MS = 500;
+/** Events carry the progress; reading it too covers one that got lost. */
+const POLL_MS = 2000;
 
-/** A late answer about an older slice never replaces a newer one. */
+/** A late answer never replaces a newer slice, or brings back one that ended. */
 function newer(current: SliceJob | null, next: SliceJob | null): SliceJob | null {
   if (!next || (current && next.id < current.id)) return current;
+  if (current?.id === next.id && current.state !== "running" && next.state === "running") return current;
   return next;
 }
 
@@ -18,6 +20,26 @@ export function useSliceJob() {
   const [starting, setStarting] = useState(false);
   const [stopping, setStopping] = useState<number | null>(null);
   const running = job?.state === "running" ? job.id : null;
+
+  useEffect(() => {
+    let live = true;
+    let stop: (() => void) | undefined;
+    onSliceProgress((next) => {
+      if (live) setJob((current) => newer(current, next));
+    }).then(
+      (unlisten) => {
+        if (live) stop = unlisten;
+        else unlisten();
+      },
+      () => {
+        // Reading the state below still follows the slice.
+      },
+    );
+    return () => {
+      live = false;
+      stop?.();
+    };
+  }, []);
 
   useEffect(() => {
     let live = true;

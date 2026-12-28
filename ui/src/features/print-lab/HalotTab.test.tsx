@@ -1,3 +1,4 @@
+import { Activity } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -236,7 +237,7 @@ describe("HalotTab", () => {
   });
 
   it.each([
-    ["Pause", "Confirm pause"],
+    ["Pause", null],
     ["Stop", "Confirm stop"],
   ])("sends %s once and does not retry a failure", async (button, confirmation) => {
     status = {
@@ -263,12 +264,58 @@ describe("HalotTab", () => {
       return status.result;
     };
     await user.click(screen.getByRole("button", { name: button }));
-    const card = await screen.findByRole("region", { name: "Confirm Halot action" });
-    expect(calls("halot_approve")).toHaveLength(0);
-    await user.click(within(card).getByRole("button", { name: confirmation }));
+    if (confirmation) {
+      const card = await screen.findByRole("region", { name: "Confirm Halot action" });
+      expect(calls("halot_approve")).toHaveLength(0);
+      await user.click(within(card).getByRole("button", { name: confirmation }));
+    }
     expect(await screen.findByRole("alert")).toHaveTextContent("The printer did not confirm it.");
+    expect(screen.queryByRole("region", { name: "Confirm Halot action" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: button })).toBeDisabled();
     expect(calls("halot_approve")).toHaveLength(1);
+  });
+
+  it("isn't stuck when a stop finishes or a card is open while the page is hidden", async () => {
+    status = {
+      ...idle(),
+      state: "printing",
+      stateLabel: "printing",
+      file: "cube.ctb",
+      canUpload: false,
+      canPause: true,
+      canStop: true,
+    };
+    const user = userEvent.setup();
+    // App.tsx keeps Print Lab in an <Activity>: hidden runs cleanups and keeps state.
+    const page = (mode: "visible" | "hidden") => (
+      <Activity mode={mode}>
+        <HalotTab />
+      </Activity>
+    );
+    const { rerender } = render(page("visible"));
+    await screen.findByText("printing");
+    let finish = () => {};
+    approval = () =>
+      new Promise((resolve) => {
+        finish = () => resolve({ ok: true, message: "Stopped." });
+      });
+
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    await screen.findByRole("region", { name: "Confirm Halot action" });
+    rerender(page("hidden"));
+    expect(call).toHaveBeenCalledWith("halot_discard", { id: "card-1" });
+    rerender(page("visible"));
+    expect(screen.queryByRole("region", { name: "Confirm Halot action" })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled());
+
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    await user.click(await screen.findByRole("button", { name: "Confirm stop" }));
+    await waitFor(() => expect(calls("halot_approve")).toHaveLength(1));
+    rerender(page("hidden"));
+    await act(async () => finish());
+    rerender(page("visible"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled());
+    expect(screen.queryByText("Working…")).not.toBeInTheDocument();
   });
 
   it("explains how to add a printer when none is found", async () => {

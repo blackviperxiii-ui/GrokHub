@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
 use ignore::WalkBuilder;
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Node, Parser};
 
 /// Switch file in the config directory (`enabled = false` turns auto-injection off).
 pub const CONFIG_NAME: &str = "repo_map.toml";
@@ -23,7 +23,6 @@ pub const MIN_TOKEN_BUDGET: usize = 64;
 pub const MAX_TOKEN_BUDGET: usize = 8_192;
 const DEFAULT_MAX_FILES: usize = 400;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
-const MAX_SIG_CHARS: usize = 120;
 
 /// Whether automatic repo-map injection is enabled in `config_dir`.
 /// Defaults to `true` when `repo_map.toml` is absent.
@@ -103,41 +102,7 @@ pub struct RepoMap {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lang {
-    Rust,
-    TypeScript,
-    Tsx,
-    JavaScript,
-    Python,
-    Go,
-}
-
-impl Lang {
-    fn from_path(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "rs" => Some(Self::Rust),
-            "ts" => Some(Self::TypeScript),
-            "tsx" => Some(Self::Tsx),
-            "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
-            "py" => Some(Self::Python),
-            "go" => Some(Self::Go),
-            _ => None,
-        }
-    }
-
-    fn ts_language(self) -> Language {
-        match self {
-            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
-            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-            Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-            Self::Python => tree_sitter_python::LANGUAGE.into(),
-            Self::Go => tree_sitter_go::LANGUAGE.into(),
-        }
-    }
-}
+use crate::code_graph::extract::{definition_at, Lang};
 
 #[derive(Debug, Clone)]
 struct RawSymbol {
@@ -179,14 +144,7 @@ pub fn extract_prompt_hints(text: &str) -> (Vec<String>, Vec<String>) {
             continue;
         }
         let normalized = tok.replace('\\', "/");
-        if (normalized.contains('/')
-            || normalized.ends_with(".rs")
-            || normalized.ends_with(".ts")
-            || normalized.ends_with(".tsx")
-            || normalized.ends_with(".js")
-            || normalized.ends_with(".jsx")
-            || normalized.ends_with(".py")
-            || normalized.ends_with(".go"))
+        if (normalized.contains('/') || Lang::from_path(Path::new(&normalized)).is_some())
             && seen_files.insert(normalized.clone())
         {
             focus_files.push(normalized);
@@ -269,6 +227,9 @@ pub fn build(root: &Path, config: &RepoMapConfig) -> RepoMap {
         let Ok(src) = std::fs::read_to_string(&abs_path) else {
             continue;
         };
+        if src.as_bytes().contains(&0) {
+            continue;
+        }
         let parser = parsers.entry(lang as u8).or_insert_with(|| {
             let mut p = Parser::new();
             match p.set_language(&lang.ts_language()) {
@@ -442,6 +403,10 @@ fn parse_source(parser: &mut Parser, rel_path: &str, src: &str, lang: Lang) -> O
         }
     }
 
+    if root.has_error() && defs.is_empty() {
+        return None;
+    }
+
     for (start, end, ident) in ident_nodes {
         if !def_name_ranges.contains(&(start, end)) {
             refs.insert(ident);
@@ -465,6 +430,8 @@ fn is_ref_identifier_kind(kind: &str) -> bool {
             | "field_identifier"
             | "property_identifier"
             | "shorthand_field_identifier"
+            | "constant"
+            | "name"
     )
 }
 
@@ -525,250 +492,32 @@ fn extract_definition(
     bytes: &[u8],
     lang: Lang,
 ) -> Option<(RawSymbol, Option<(usize, usize)>)> {
-    match lang {
-        Lang::Rust => extract_rust_def(node, bytes),
-        Lang::TypeScript | Lang::Tsx | Lang::JavaScript => extract_js_ts_def(node, bytes),
-        Lang::Python => extract_python_def(node, bytes),
-        Lang::Go => extract_go_def(node, bytes),
-    }
-}
-
-fn extract_rust_def(node: Node<'_>, bytes: &[u8]) -> Option<(RawSymbol, Option<(usize, usize)>)> {
-    let kind = match node.kind() {
-        "function_item" => {
-            if has_ancestor_kind(node, "impl_item") || has_ancestor_kind(node, "trait_item") {
-                SymbolKind::Method
-            } else {
-                SymbolKind::Function
-            }
-        }
-        "function_signature_item" => SymbolKind::Method,
-        "struct_item" => SymbolKind::Struct,
-        "enum_item" => SymbolKind::Enum,
-        "trait_item" => SymbolKind::Trait,
-        "impl_item" => SymbolKind::Impl,
-        "type_item" => SymbolKind::Type,
-        "const_item" | "static_item" => SymbolKind::Const,
-        "mod_item" => SymbolKind::Module,
+    let sym = definition_at(node, bytes, lang, None)?;
+    let kind = match sym.kind.as_str() {
+        "function" => SymbolKind::Function,
+        "method" => SymbolKind::Method,
+        "struct" => SymbolKind::Struct,
+        "enum" => SymbolKind::Enum,
+        "trait" => SymbolKind::Trait,
+        "impl" => SymbolKind::Impl,
+        "class" => SymbolKind::Class,
+        "interface" => SymbolKind::Interface,
+        "type" => SymbolKind::Type,
+        "const" => SymbolKind::Const,
+        "module" => SymbolKind::Module,
         _ => return None,
     };
-
-    let (name, range) = if kind == SymbolKind::Impl {
-        let ty = node
-            .child_by_field_name("type")
-            .and_then(|n| n.utf8_text(bytes).ok())
-            .map(str::trim)
-            .unwrap_or("impl");
-        let name = if let Some(tr) = node
-            .child_by_field_name("trait")
-            .and_then(|n| n.utf8_text(bytes).ok())
-            .map(str::trim)
-        {
-            format!("{tr} for {ty}")
-        } else {
-            ty.to_string()
-        };
-        (name, None)
-    } else {
-        let name_node = node.child_by_field_name("name")?;
-        let name = name_node.utf8_text(bytes).ok()?.trim().to_string();
-        (name, Some((name_node.start_byte(), name_node.end_byte())))
-    };
-
-    if name.is_empty() {
-        return None;
-    }
-
-    let sig = signature_before_body(node, bytes, &["{", ";"]);
-    let exported = has_child_kind(node, "visibility_modifier");
-    let line = node.start_position().row + 1;
-
+    let range = (sym.name_start < sym.name_end).then_some((sym.name_start, sym.name_end));
     Some((
         RawSymbol {
-            name,
+            name: sym.name,
             kind,
-            signature: sig,
-            line,
-            exported,
+            signature: sym.signature,
+            line: sym.start_line,
+            exported: sym.exported,
         },
         range,
     ))
-}
-
-fn extract_js_ts_def(node: Node<'_>, bytes: &[u8]) -> Option<(RawSymbol, Option<(usize, usize)>)> {
-    let kind = match node.kind() {
-        "function_declaration" | "generator_function_declaration" => SymbolKind::Function,
-        "method_definition" | "method_signature" => SymbolKind::Method,
-        "class_declaration" => SymbolKind::Class,
-        "interface_declaration" => SymbolKind::Interface,
-        "type_alias_declaration" => SymbolKind::Type,
-        "enum_declaration" => SymbolKind::Enum,
-        _ => return None,
-    };
-
-    let name_node = node.child_by_field_name("name")?;
-    let name = name_node.utf8_text(bytes).ok()?.trim().to_string();
-    if name.is_empty() {
-        return None;
-    }
-    let exported = node
-        .parent()
-        .is_some_and(|p| p.kind() == "export_statement");
-    let sig = signature_before_body(node, bytes, &["{", ";"]);
-    let line = node.start_position().row + 1;
-
-    Some((
-        RawSymbol {
-            name,
-            kind,
-            signature: sig,
-            line,
-            exported,
-        },
-        Some((name_node.start_byte(), name_node.end_byte())),
-    ))
-}
-
-fn extract_python_def(node: Node<'_>, bytes: &[u8]) -> Option<(RawSymbol, Option<(usize, usize)>)> {
-    let kind = match node.kind() {
-        "function_definition" => {
-            if has_ancestor_kind(node, "class_definition") {
-                SymbolKind::Method
-            } else {
-                SymbolKind::Function
-            }
-        }
-        "class_definition" => SymbolKind::Class,
-        _ => return None,
-    };
-
-    let name_node = node.child_by_field_name("name")?;
-    let name = name_node.utf8_text(bytes).ok()?.trim().to_string();
-    if name.is_empty() {
-        return None;
-    }
-    let exported = !name.starts_with('_');
-    let sig = signature_before_body(node, bytes, &[":\n", ":\r\n"]);
-    let sig = sig.trim_end_matches(':').trim().to_string();
-    let line = node.start_position().row + 1;
-
-    Some((
-        RawSymbol {
-            name,
-            kind,
-            signature: sig,
-            line,
-            exported,
-        },
-        Some((name_node.start_byte(), name_node.end_byte())),
-    ))
-}
-
-fn extract_go_def(node: Node<'_>, bytes: &[u8]) -> Option<(RawSymbol, Option<(usize, usize)>)> {
-    match node.kind() {
-        "function_declaration" => {
-            let name_node = node.child_by_field_name("name")?;
-            let name = name_node.utf8_text(bytes).ok()?.trim().to_string();
-            if name.is_empty() {
-                return None;
-            }
-            let exported = name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-            Some((
-                RawSymbol {
-                    name,
-                    kind: SymbolKind::Function,
-                    signature: signature_before_body(node, bytes, &["{"]),
-                    line: node.start_position().row + 1,
-                    exported,
-                },
-                Some((name_node.start_byte(), name_node.end_byte())),
-            ))
-        }
-        "method_declaration" => {
-            let name_node = node.child_by_field_name("name")?;
-            let name = name_node.utf8_text(bytes).ok()?.trim().to_string();
-            if name.is_empty() {
-                return None;
-            }
-            let exported = name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-            Some((
-                RawSymbol {
-                    name,
-                    kind: SymbolKind::Method,
-                    signature: signature_before_body(node, bytes, &["{"]),
-                    line: node.start_position().row + 1,
-                    exported,
-                },
-                Some((name_node.start_byte(), name_node.end_byte())),
-            ))
-        }
-        "type_spec" => {
-            let name_node = node.child_by_field_name("name")?;
-            let name = name_node.utf8_text(bytes).ok()?.trim().to_string();
-            if name.is_empty() {
-                return None;
-            }
-            let kind = match node.child_by_field_name("type").map(|n| n.kind()) {
-                Some("struct_type") => SymbolKind::Struct,
-                Some("interface_type") => SymbolKind::Interface,
-                _ => SymbolKind::Type,
-            };
-            let exported = name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-            Some((
-                RawSymbol {
-                    name,
-                    kind,
-                    signature: format!("type {}", signature_before_body(node, bytes, &["{"])),
-                    line: node.start_position().row + 1,
-                    exported,
-                },
-                Some((name_node.start_byte(), name_node.end_byte())),
-            ))
-        }
-        _ => None,
-    }
-}
-
-fn has_ancestor_kind(node: Node<'_>, target: &str) -> bool {
-    let mut cur = node.parent();
-    while let Some(p) = cur {
-        if p.kind() == target {
-            return true;
-        }
-        cur = p.parent();
-    }
-    false
-}
-
-fn has_child_kind(node: Node<'_>, target: &str) -> bool {
-    for i in 0..node.child_count() {
-        if node.child(i).is_some_and(|c| c.kind() == target) {
-            return true;
-        }
-    }
-    false
-}
-
-fn signature_before_body(node: Node<'_>, bytes: &[u8], stops: &[&str]) -> String {
-    let Ok(raw) = node.utf8_text(bytes) else {
-        return String::new();
-    };
-    let mut cut = raw.len();
-    for stop in stops {
-        if let Some(pos) = raw.find(stop) {
-            cut = cut.min(pos);
-        }
-    }
-    let slice = raw[..cut].trim();
-    let collapsed: String = slice.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_chars(&collapsed, MAX_SIG_CHARS)
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => format!("{}...", s[..idx].trim_end()),
-        None => s.to_string(),
-    }
 }
 
 fn rank_symbols(
@@ -1201,6 +950,38 @@ mod tests {
                 "function_declaration",
                 "Epsilon",
             ),
+            (
+                Lang::Java,
+                "public class Zeta {}\n",
+                "class_declaration",
+                "Zeta",
+            ),
+            (
+                Lang::C,
+                "struct Eta { int x; };\n",
+                "struct_specifier",
+                "Eta",
+            ),
+            (Lang::Cpp, "class Theta {};\n", "class_specifier", "Theta"),
+            (
+                Lang::CSharp,
+                "public class Iota {}\n",
+                "class_declaration",
+                "Iota",
+            ),
+            (Lang::Ruby, "def kappa\n  1\nend\n", "method", "kappa"),
+            (
+                Lang::Php,
+                "<?php\nfunction lambda_fn() { return 1; }\n",
+                "function_definition",
+                "lambda_fn",
+            ),
+            (
+                Lang::Bash,
+                "mu_fn() {\n  echo hi\n}\n",
+                "function_definition",
+                "mu_fn",
+            ),
         ];
 
         for &(lang, src, want_kind, want_name) in cases {
@@ -1213,10 +994,17 @@ mod tests {
             assert_eq!(
                 root.kind(),
                 match lang {
-                    Lang::Rust => "source_file",
-                    Lang::TypeScript | Lang::Tsx | Lang::JavaScript => "program",
+                    Lang::Rust | Lang::Go => "source_file",
+                    Lang::TypeScript
+                    | Lang::Tsx
+                    | Lang::JavaScript
+                    | Lang::Ruby
+                    | Lang::Php
+                    | Lang::Bash => "program",
                     Lang::Python => "module",
-                    Lang::Go => "source_file",
+                    Lang::Java => "program",
+                    Lang::C | Lang::Cpp => "translation_unit",
+                    Lang::CSharp => "compilation_unit",
                 },
                 "lang={lang:?}"
             );
@@ -1511,6 +1299,84 @@ mod tests {
             small.rendered
         );
         assert!(estimate_tokens(&small.rendered) <= MIN_TOKEN_BUDGET);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn extracts_js_ts_arrow_export_const_default_and_extra_languages() {
+        let ws = temp_ws("arrow-and-extra");
+        write_file(
+            &ws,
+            "web/api.ts",
+            "const hiddenVal = 1;\nconst localFn = (x: number) => x + 1;\nexport const API_BASE = 'https://example.invalid';\nexport const fetchItem = async (id: string) => localFn(id.length);\nexport default function() { return fetchItem('a'); }\n",
+        );
+        write_file(
+            &ws,
+            "jvm/App.java",
+            "public class AppJava {\n  public void runJava() {}\n}\n",
+        );
+        write_file(
+            &ws,
+            "native/core.c",
+            "struct HeaderC { int id; };\nint init_c(void) { return 0; }\n",
+        );
+        write_file(
+            &ws,
+            "native/engine.cpp",
+            "class EngineCpp {\npublic:\n  void tickCpp() {}\n};\n",
+        );
+        write_file(
+            &ws,
+            "dotnet/Service.cs",
+            "public class ServiceCs {\n  public void RunCs() {}\n}\n",
+        );
+        write_file(
+            &ws,
+            "scripts/worker.rb",
+            "class WorkerRb\n  def run_rb\n  end\nend\n",
+        );
+        write_file(
+            &ws,
+            "php/index.php",
+            "<?php\nclass ControllerPhp {\n  public function handlePhp() {}\n}\n",
+        );
+        write_file(
+            &ws,
+            "scripts/deploy.sh",
+            "#!/usr/bin/env bash\nrun_deploy() {\n  echo ok\n}\n",
+        );
+
+        let map = build(
+            &ws,
+            &RepoMapConfig {
+                token_budget: 4_096,
+                ..Default::default()
+            },
+        );
+        assert_eq!(map.files_scanned, 8, "all 8 language files must be scanned");
+        let names: Vec<&str> = map.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(!names.contains(&"hiddenVal"), "{names:?}");
+        for expected in [
+            "localFn",
+            "API_BASE",
+            "fetchItem",
+            "default",
+            "AppJava",
+            "runJava",
+            "HeaderC",
+            "init_c",
+            "EngineCpp",
+            "tickCpp",
+            "ServiceCs",
+            "RunCs",
+            "WorkerRb",
+            "run_rb",
+            "ControllerPhp",
+            "handlePhp",
+            "run_deploy",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

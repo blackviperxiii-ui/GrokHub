@@ -6,8 +6,9 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::lock::with_file_lock;
+use super::patch::Site;
 use super::read_file::{check_edit_size, check_edit_target, read_regular_file};
-use super::{reach, str_field, ToolOutput};
+use super::{reach, str_field, ToolErrorKind, ToolOutput};
 
 pub fn schema() -> Value {
     json!({
@@ -50,25 +51,14 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     let Some(new) = args.get("new_string").and_then(|v| v.as_str()) else {
         return ToolOutput::err("new_string is required");
     };
-    if old.is_empty() {
-        return ToolOutput::err("old_string must not be empty");
-    }
-    if crate::text_edit::contains_cut_marker(old) {
-        return ToolOutput::err_kind(
-            crate::text_edit::CUT_MARKER_ERROR,
-            super::ToolErrorKind::BadArguments,
-            crate::text_edit::CUT_MARKER_HINT,
-        );
-    }
-    let needle = old.replace("\r\n", "\n");
-    let replacement = new.replace("\r\n", "\n");
-    if needle == replacement {
-        return ToolOutput::err("Old string and new string are the same");
-    }
     let replace_all = args
         .get("replace_all")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let mut swap = match Swap::new(old, new, replace_all) {
+        Ok(swap) => swap,
+        Err(missed) => return missed.into_output(),
+    };
     let path = match reach(workspace, &raw) {
         Ok(path) => path,
         Err(err) => return ToolOutput::err(err),
@@ -76,45 +66,37 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     if let Some(why) = super::person_only_file(&crate::perm::config_dir(), &path) {
         return ToolOutput::err(why);
     }
-    let redacted = crate::memory::redact_model_text(&path, &replacement);
-    let note = if redacted != replacement {
+    let note = if swap.redact(&path) {
         " (secrets redacted)"
     } else {
         ""
     };
-    let edit = Edit {
-        path: &path,
-        raw: &raw,
-        session,
-        needle: &needle,
-        replacement: &redacted,
-        replace_all,
-    };
     let replaced = with_file_lock(&path, || {
-        let edited = apply(&edit);
+        let edited = apply(session, &path, &raw, &swap);
         if edited.is_ok() {
             crate::code_graph::mark_dirty(workspace, std::slice::from_ref(&path));
         }
         edited
     });
     match replaced {
-        Ok(Edited { count, shown }) => {
+        Ok(Replaced { text, count, sites }) => {
             crate::memory::after_model_write(workspace, &path);
             super::taint::after_write(workspace, &path, false);
-            let head = format!("replaced {count} in {raw}{note}");
-            if shown.is_empty() {
-                ToolOutput::ok(head)
-            } else {
-                ToolOutput::ok(format!("{head}\n{}", file_lines(workspace, &path, &shown)))
+            let mut out = format!("replaced {count} in {raw}{note}");
+            let shown = changed_lines(&text, &sites);
+            if !shown.is_empty() {
+                out.push('\n');
+                out.push_str(&file_lines(workspace, &path, &shown));
             }
+            ToolOutput::ok(out)
         }
-        Err(missed) => missed.into_output(workspace, &path),
+        Err(missed) => missed.fenced(workspace, &path).into_output(),
     }
 }
 
 /// Numbered lines of the file, fenced like `read_file` fences them when the
 /// file holds stored outside text, so an edit's answer is no way around it.
-fn file_lines(workspace: &Path, path: &Path, lines: &str) -> String {
+pub(super) fn file_lines(workspace: &Path, path: &Path, lines: &str) -> String {
     if super::taint::is_tainted(workspace, path) {
         format!(
             "{}\n",
@@ -135,30 +117,59 @@ fn path_arg(args: &Value) -> String {
     String::new()
 }
 
-struct Edit<'a> {
-    path: &'a Path,
-    /// The path as the model wrote it, for the answer.
-    raw: &'a str,
-    session: Option<&'a str>,
-    needle: &'a str,
-    replacement: &'a str,
-    replace_all: bool,
+/// One exact replacement, with `\n` line endings.
+pub(super) struct Swap {
+    old: String,
+    new: String,
+    all: bool,
 }
 
-/// An edit that applied: how many replacements, and the changed lines
-/// numbered with a little context.
-struct Edited {
-    count: usize,
-    shown: String,
+impl Swap {
+    pub(super) fn new(old: &str, new: &str, all: bool) -> Result<Self, Missed> {
+        if old.is_empty() {
+            return Err(Missed::from("old_string must not be empty".to_string()));
+        }
+        if crate::text_edit::contains_cut_marker(old) {
+            return Err(Missed::kind(
+                crate::text_edit::CUT_MARKER_ERROR,
+                ToolErrorKind::BadArguments,
+                crate::text_edit::CUT_MARKER_HINT,
+            ));
+        }
+        let old = old.replace("\r\n", "\n");
+        let new = new.replace("\r\n", "\n");
+        if old == new {
+            return Err(Missed::from(
+                "Old string and new string are the same".to_string(),
+            ));
+        }
+        Ok(Self { old, new, all })
+    }
+
+    /// Take secrets out of new text bound for a `MEMORY.md`. True when it
+    /// held some.
+    pub(super) fn redact(&mut self, path: &Path) -> bool {
+        let redacted = crate::memory::redact_model_text(path, &self.new);
+        let held = redacted != self.new;
+        self.new = redacted;
+        held
+    }
 }
 
-/// Why an edit did not apply, and numbered lines of the file that help
+/// A file's text with a [`Swap`] made.
+pub(super) struct Replaced {
+    pub(super) text: String,
+    pub(super) count: usize,
+    /// Where each replacement sits, in order.
+    pub(super) sites: Vec<Site>,
+}
+
+/// Why a file tool changed nothing, and numbered lines of the file that help
 /// (empty when there are none).
-struct Missed {
-    why: String,
-    near: String,
-    kind: Option<super::ToolErrorKind>,
-    hint: Option<String>,
+pub(super) struct Missed {
+    pub(super) why: String,
+    pub(super) near: String,
+    kind: Option<(ToolErrorKind, String)>,
 }
 
 impl From<String> for Missed {
@@ -167,27 +178,50 @@ impl From<String> for Missed {
             why,
             near: String::new(),
             kind: None,
-            hint: None,
         }
     }
 }
 
 impl Missed {
-    fn into_output(self, workspace: &Path, path: &Path) -> ToolOutput {
-        let text = if self.near.is_empty() {
-            self.why
-        } else {
-            format!("{}{}", self.why, file_lines(workspace, path, &self.near))
-        };
-        match (self.kind, self.hint) {
-            (Some(kind), Some(hint)) => ToolOutput::err_kind(text, kind, hint),
-            _ => ToolOutput::err(text),
+    pub(super) fn kind(
+        why: impl Into<String>,
+        kind: ToolErrorKind,
+        hint: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: Some((kind, hint.into())),
+            ..Self::from(why.into())
+        }
+    }
+
+    /// The file's own lines joined to the reason, fenced when `path` holds
+    /// stored outside text.
+    pub(super) fn fenced(mut self, workspace: &Path, path: &Path) -> Self {
+        if !self.near.is_empty() {
+            let near = std::mem::take(&mut self.near);
+            self.why.push_str(&file_lines(workspace, path, &near));
+        }
+        self
+    }
+
+    /// The same refusal with `start` in front of its reason.
+    pub(super) fn because(mut self, start: &str) -> Self {
+        self.why.insert_str(0, start);
+        self
+    }
+
+    pub(super) fn into_output(self) -> ToolOutput {
+        match self.kind {
+            Some((kind, hint)) => ToolOutput::err_kind(self.why, kind, hint),
+            None => ToolOutput::err(self.why),
         }
     }
 }
 
-fn apply(edit: &Edit<'_>) -> Result<Edited, Missed> {
-    let path = edit.path;
+/// The bytes of a file about to change. Refuses a folder, a file over the
+/// cap, one that is gone and one that changed since the chat saw it. Call it
+/// under the file's lock.
+pub(super) fn load(session: Option<&str>, path: &Path, raw: &str) -> Result<Vec<u8>, Missed> {
     if path.is_dir() {
         return Err(Missed::from("path is a directory".to_string()));
     }
@@ -195,41 +229,55 @@ fn apply(edit: &Edit<'_>) -> Result<Edited, Missed> {
     let bytes = match read_regular_file(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Missed {
-                why: "file not found".to_string(),
-                near: String::new(),
-                kind: Some(super::ToolErrorKind::NotFound),
-                hint: Some("Check the path or create the file, then edit.".into()),
-            });
+            return Err(Missed::kind(
+                "file not found",
+                ToolErrorKind::NotFound,
+                "Check the path or create the file, then edit.",
+            ));
         }
         Err(err) => return Err(Missed::from(format!("could not read file: {err}"))),
     };
-    if super::seen::changed(edit.session, path, &bytes) {
-        return Err(Missed {
-            why: super::seen::refusal(edit.raw),
-            near: String::new(),
-            kind: Some(super::ToolErrorKind::StaleOrConflict),
-            hint: Some("Read the file again with read_file, then edit what is there now.".into()),
-        });
+    if super::seen::changed(session, path, &bytes) {
+        return Err(Missed::kind(
+            super::seen::refusal(raw),
+            ToolErrorKind::StaleOrConflict,
+            "Read the file again with read_file, then edit what is there now.",
+        ));
     }
-    let text = String::from_utf8(bytes).map_err(|_| "file is not utf-8".to_string())?;
+    Ok(bytes)
+}
+
+pub(super) fn utf8(bytes: Vec<u8>) -> Result<String, Missed> {
+    String::from_utf8(bytes).map_err(|_| Missed::from("file is not utf-8".to_string()))
+}
+
+fn apply(session: Option<&str>, path: &Path, raw: &str, swap: &Swap) -> Result<Replaced, Missed> {
+    let text = utf8(load(session, path, raw)?)?;
+    let replaced = replace(&text, swap)?;
+    crate::checkpoint::before_write(path)?;
+    crate::atomic_write::atomic_write(path, replaced.text.as_bytes())
+        .map_err(|err| format!("could not write file: {err}"))?;
+    // The chat's own edit is what it knows of the file now: its next edit
+    // needs no read first.
+    super::seen::note(session, path, replaced.text.as_bytes());
+    Ok(replaced)
+}
+
+/// `text` with `swap` made. Its BOM and line endings stay.
+pub(super) fn replace(text: &str, swap: &Swap) -> Result<Replaced, Missed> {
     // An explicit search for the BOM alone still addresses the BOM itself.
     let (bom, original) = match text.strip_prefix('\u{feff}') {
-        Some(body) if edit.needle != "\u{feff}" => ("\u{feff}", body),
-        _ => ("", text.as_str()),
+        Some(body) if swap.old != "\u{feff}" => ("\u{feff}", body),
+        _ => ("", text),
     };
-    let explicit_bom = !bom.is_empty() && edit.needle.starts_with('\u{feff}');
-    let needle = if explicit_bom {
-        &edit.needle['\u{feff}'.len_utf8()..]
+    let explicit_bom = !bom.is_empty() && swap.old.starts_with('\u{feff}');
+    let (needle, replacement) = if explicit_bom {
+        (
+            &swap.old['\u{feff}'.len_utf8()..],
+            swap.new.strip_prefix('\u{feff}').unwrap_or(&swap.new),
+        )
     } else {
-        edit.needle
-    };
-    let replacement = if explicit_bom {
-        edit.replacement
-            .strip_prefix('\u{feff}')
-            .unwrap_or(edit.replacement)
-    } else {
-        edit.replacement
+        (swap.old.as_str(), swap.new.as_str())
     };
     let has_crlf = original.contains("\r\n");
     let match_text = if has_crlf {
@@ -237,7 +285,6 @@ fn apply(edit: &Edit<'_>) -> Result<Edited, Missed> {
     } else {
         Cow::Borrowed(original)
     };
-    let sparse = crate::diet::current().sparse_line_numbers;
     let positions: Vec<usize> = if explicit_bom {
         if match_text.starts_with(needle) {
             vec![0]
@@ -252,23 +299,22 @@ fn apply(edit: &Edit<'_>) -> Result<Edited, Missed> {
     };
     if positions.is_empty() {
         let lines: Vec<&str> = match_text.lines().collect();
-        let (head, near) = closest(&lines, needle, sparse).unwrap_or_default();
+        let (head, near) = closest(&lines, needle).unwrap_or_default();
         return Err(Missed {
             why: format!(
                 "The string to replace was not found in the file, use the read_file tool to see the correct string.{head}"
             ),
             near,
             kind: None,
-            hint: None,
         });
     }
-    if positions.len() > 1 && !edit.replace_all {
+    if positions.len() > 1 && !swap.all {
         return Err(Missed::from(format!(
             "The string to replace was found multiple times in the file ({}). Use replace_all to replace all occurrences, or include more context to only edit one occurrence.",
             line_list(&match_text, &positions)
         )));
     }
-    let used = if edit.replace_all {
+    let used = if swap.all {
         positions.as_slice()
     } else {
         &positions[..1]
@@ -298,29 +344,31 @@ fn apply(edit: &Edit<'_>) -> Result<Edited, Missed> {
         write_text.to_mut().insert_str(0, bom);
     }
     check_edit_size(write_text.len() as u64)?;
-    crate::checkpoint::before_write(path)?;
-    crate::atomic_write::atomic_write(path, write_text.as_bytes())
-        .map_err(|err| format!("could not write file: {err}"))?;
-    // The chat's own edit is what it knows of the file now: its next edit
-    // needs no read first.
-    super::seen::note(edit.session, path, write_text.as_bytes());
-    let span = replacement
-        .strip_suffix('\n')
-        .unwrap_or(replacement)
-        .matches('\n')
-        .count();
+    let (cut, put) = (newlines(needle), newlines(replacement));
+    // Unless both end their last line, the line after it changes too.
+    let whole = needle.ends_with('\n') && replacement.ends_with('\n');
+    let open = usize::from(!whole);
     let mut sites = Vec::with_capacity(starts.len());
     let mut line = 0usize;
     let mut from = 0usize;
-    for start in starts {
-        line += new_text[from..start].matches('\n').count();
+    for (i, start) in starts.into_iter().enumerate() {
+        line += newlines(&new_text[from..start]);
         from = start;
-        sites.push((line, line + span));
+        let old = line + i * cut - i * put;
+        sites.push(Site {
+            old: old..old + cut + open,
+            new: line..line + put + open,
+        });
     }
-    Ok(Edited {
+    Ok(Replaced {
         count: used.len(),
-        shown: changed_lines(&new_text, &sites, sparse),
+        text: write_text.into_owned(),
+        sites,
     })
+}
+
+fn newlines(text: &str) -> usize {
+    text.matches('\n').count()
 }
 
 /// "lines 1, 3": the 1-based lines that `positions` start on, at most
@@ -343,18 +391,20 @@ fn line_list(text: &str, positions: &[usize]) -> String {
 }
 
 /// `new_text`'s lines around each replacement, numbered like `read_file`.
-/// `sites` are the 0-based first and last line of each replacement, in
-/// order. Windows that touch merge; past [`MAX_WINDOWS`] the rest are
+/// `sites` are the replacements, in order. Windows that touch merge; past [`MAX_WINDOWS`] the rest are
 /// counted, and a window past [`WINDOW_LINES`] shows its start.
-fn changed_lines(new_text: &str, sites: &[(usize, usize)], sparse: bool) -> String {
+pub(super) fn changed_lines(new_text: &str, sites: &[Site]) -> String {
+    let sparse = crate::diet::current().sparse_line_numbers;
+    let new_text = new_text.strip_prefix('\u{feff}').unwrap_or(new_text);
     let lines: Vec<&str> = new_text.lines().collect();
     let Some(last_line) = lines.len().checked_sub(1) else {
         return String::new();
     };
     // (first line, last line, replacements inside) of each window.
     let mut windows: Vec<(usize, usize, usize)> = Vec::new();
-    for &(first, last) in sites {
-        let first = first.min(last_line);
+    for Site { new, .. } in sites {
+        let last = new.end.saturating_sub(1);
+        let first = new.start.min(last_line);
         let from = first.saturating_sub(CONTEXT_LINES);
         let to = last.saturating_add(CONTEXT_LINES).min(last_line).max(first);
         match windows.last_mut() {
@@ -392,7 +442,8 @@ fn changed_lines(new_text: &str, sites: &[(usize, usize)], sparse: bool) -> Stri
 /// spacing at either end. The heading says whether every line, blank ones
 /// too, matched; the rows are numbered. `None` when no start matches at least
 /// half the needle's non-blank lines, so nothing is guessed.
-fn closest(lines: &[&str], needle: &str, sparse: bool) -> Option<(String, String)> {
+pub(super) fn closest(lines: &[&str], needle: &str) -> Option<(String, String)> {
+    let sparse = crate::diet::current().sparse_line_numbers;
     let wanted: Vec<&str> = needle.lines().map(str::trim).collect();
     let k = wanted.len();
     let nonblank = wanted.iter().filter(|line| !line.is_empty()).count();
@@ -637,6 +688,7 @@ mod tests {
             tasks: None,
             owner: None,
             session,
+            live: None,
         };
         crate::tools::dispatch(&ctx, name, &args.to_string())
     }

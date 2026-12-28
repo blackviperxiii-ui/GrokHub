@@ -127,7 +127,7 @@ describe("Settings → Code", () => {
     expect(screen.queryByRole("button", { name: "Sync now" })).toBeNull();
   });
 
-  it("hides Pushes and PRs and the board watcher in fresh state, and shows them after a project is added, Code in a project is used, or the toggle is saved", async () => {
+  it("hides Pushes and PRs and the board watcher in fresh state, and shows them after a project is added, Attach project in Chat is used, or the toggle is saved", async () => {
     const fresh = render(<CodeSettings />);
     await screen.findByRole("group", { name: "Code settings" });
     await waitFor(() => expect(api.codeProjects).toHaveBeenCalled());

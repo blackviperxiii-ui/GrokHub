@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { getGoals, goalAct, type FollowUp, type GoalAct, type GoalBoard, type GoalCard, type YourWeek } from "./api";
+import { FluidGrid } from "./LayoutPrimitives";
 import { StatusLine, useNote } from "./ui";
 
 export const ADD_HINT = "What do you want to do?";
@@ -93,7 +94,28 @@ export function YourWeekRow({ week, busy, onTrack }: { week: YourWeek; busy: boo
   );
 }
 
-export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (text: string) => void }) {
+/** A card that holds a goal card's place while it loads. */
+export function CardSkeleton({ label }: { label: string }) {
+  return (
+    <div className="wb-skel-card" aria-busy="true">
+      <span className="sr-only">{label}</span>
+      <div className="wb-skel wb-skel--title" />
+      <div className="wb-skel" />
+      <div className="wb-skel wb-skel--short" />
+    </div>
+  );
+}
+
+export function Goals({
+  onChange,
+  onAsk,
+  children,
+}: {
+  onChange?: () => void;
+  onAsk?: (text: string) => void;
+  /** The card that leads the grid, before Today and This season. */
+  children?: ReactNode;
+}) {
   const [board, setBoard] = useState<GoalBoard | null>(null);
   const [draft, setDraft] = useState("");
   const { note, ok, fail, clear } = useNote();
@@ -185,35 +207,75 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
   }
 
   if (board === null) {
-    return note ? (
-      <section className="card objectives-card" aria-label="Goals">
-        <StatusLine note={note} className="note" />
-        <div className="card-buttons">
-          <button type="button" className="quiet" onClick={load}>
-            {TRY_AGAIN}
-          </button>
-        </div>
-      </section>
-    ) : null;
+    return (
+      <FluidGrid className="objectives-grid" minItemWidth="360px">
+        {children}
+        {note ? (
+          <section className="card objectives-card" aria-label="Goals">
+            <StatusLine note={note} className="note" />
+            <div className="card-buttons">
+              <button type="button" className="quiet" onClick={load}>
+                {TRY_AGAIN}
+              </button>
+            </div>
+          </section>
+        ) : (
+          <CardSkeleton label="Loading goals…" />
+        )}
+      </FluidGrid>
+    );
   }
 
   return (
     <>
-      <section className="card objectives-card" aria-label="Today">
-        <span className="xp-level">Today</span>
-        {board.week && <YourWeekRow week={board.week} busy={busy} onTrack={(id) => void press([{ act: "track", id }])} />}
-        {board.followUp && <FollowUpRow followUp={board.followUp} onAsk={onAsk} />}
-        {board.today.length === 0 ? (
-          !board.followUp && !board.week && <p className="home-muted">{TODAY_EMPTY}</p>
-        ) : (
-          board.today.map((g) => (
-            <div key={g.id} className="goal-row">
-              {g.prompt && <p>{g.prompt}</p>}
-              <Summary goal={g} />
-            </div>
-          ))
-        )}
-      </section>
+      <FluidGrid className="objectives-grid" minItemWidth="360px">
+        {children}
+        <section className="card objectives-card" aria-label="Today">
+          <span className="xp-level">Today</span>
+          {board.week && <YourWeekRow week={board.week} busy={busy} onTrack={(id) => void press([{ act: "track", id }])} />}
+          {board.followUp && <FollowUpRow followUp={board.followUp} onAsk={onAsk} />}
+          {board.today.length === 0 ? (
+            !board.followUp && !board.week && <p className="home-muted">{TODAY_EMPTY}</p>
+          ) : (
+            board.today.map((g) => (
+              <div key={g.id} className="goal-row">
+                {g.prompt && <p>{g.prompt}</p>}
+                <Summary goal={g} />
+              </div>
+            ))
+          )}
+        </section>
+        <section className="card objectives-card" aria-label="This season">
+          <div className="xp-line">
+            <span className="xp-level">This season</span>
+            <span className="xp-amount">{board.season.label}</span>
+          </div>
+          <p className="home-muted">{doneLine(board.season.done)}</p>
+          {board.season.badgeLine && <p className="home-muted">{board.season.badgeLine}</p>}
+          {board.season.bonus && <p className="goal-bonus">{board.season.bonus}</p>}
+          {board.season.badges.length > 0 && (
+            <ul className="goal-list" aria-label="Badges">
+              {board.season.badges.map((b) => (
+                <li key={b} className="goal-row">
+                  <strong>{b} badge</strong>
+                </li>
+              ))}
+            </ul>
+          )}
+          {board.season.trophies.length === 0 ? (
+            <p className="home-muted">{SHELF_EMPTY}</p>
+          ) : (
+            <ul className="goal-list" aria-label="Trophies">
+              {board.season.trophies.map((g) => (
+                <li key={g.id} className="goal-row">
+                  <strong>{g.title}</strong>
+                  {g.doneOn && <span className="home-muted"> · {g.doneOn}</span>}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </FluidGrid>
 
       <section className="card objectives-card" aria-label="My goals">
         <span className="xp-level">My goals</span>
@@ -245,7 +307,7 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
         {board.mine.length === 0 ? (
           <p className="home-muted">{MINE_EMPTY}</p>
         ) : (
-          <ul className="goal-list" aria-label="Goals">
+          <FluidGrid as="ul" className="goal-cards" minItemWidth="360px" aria-label="Goals">
             {board.mine.map((g) => (
               <li key={g.id} className="goal-row">
                 <Summary goal={g} />
@@ -320,7 +382,7 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
                 )}
               </li>
             ))}
-          </ul>
+          </FluidGrid>
         )}
         {board.suggested.length > 0 && (
           <ul className="goal-list" aria-label="Suggested">
@@ -346,37 +408,6 @@ export function Goals({ onChange, onAsk }: { onChange?: () => void; onAsk?: (tex
                     Not now
                   </button>
                 </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      <section className="card objectives-card" aria-label="This season">
-        <div className="xp-line">
-          <span className="xp-level">This season</span>
-          <span className="xp-amount">{board.season.label}</span>
-        </div>
-        <p className="home-muted">{doneLine(board.season.done)}</p>
-        {board.season.badgeLine && <p className="home-muted">{board.season.badgeLine}</p>}
-        {board.season.bonus && <p className="goal-bonus">{board.season.bonus}</p>}
-        {board.season.badges.length > 0 && (
-          <ul className="goal-list" aria-label="Badges">
-            {board.season.badges.map((b) => (
-              <li key={b} className="goal-row">
-                <strong>{b} badge</strong>
-              </li>
-            ))}
-          </ul>
-        )}
-        {board.season.trophies.length === 0 ? (
-          <p className="home-muted">{SHELF_EMPTY}</p>
-        ) : (
-          <ul className="goal-list" aria-label="Trophies">
-            {board.season.trophies.map((g) => (
-              <li key={g.id} className="goal-row">
-                <strong>{g.title}</strong>
-                {g.doneOn && <span className="home-muted"> · {g.doneOn}</span>}
               </li>
             ))}
           </ul>

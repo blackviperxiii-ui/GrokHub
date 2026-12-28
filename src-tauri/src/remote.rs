@@ -2214,9 +2214,21 @@ mod tests {
             "code_range_diff",
             "code_range_undo",
             "code_range_keep",
+            "code_range_hunk",
+            "code_range_undo_all",
+            "code_rewind_steps",
+            "code_rewind_restore",
             "code_projects",
             "code_ship_run",
             "code_new_branch",
+            "code_revert_list",
+            "code_revert_plan",
+            "code_revert_run",
+            "code_conflicts",
+            "code_conflict_pick",
+            "code_conflict_resolved",
+            "code_session_left",
+            "code_session_resume",
             "save_code_ship",
         ] {
             assert!(code.contains(&name), "{name} is missing from {code:?}");
@@ -2229,8 +2241,6 @@ mod tests {
             "code_project_link_remote",
             "code_project_set_branch",
             "code_project_rules",
-            "code_session_left",
-            "code_session_resume",
             "code_repo",
             "code_diff",
             "code_builtins",
@@ -2238,9 +2248,6 @@ mod tests {
             "claude_sessions_list",
             "claude_session_import",
             "claude_session_pick",
-            "code_revert_list",
-            "code_revert_plan",
-            "code_revert_run",
         ] {
             assert!(
                 !handlers

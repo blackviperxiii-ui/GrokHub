@@ -1,0 +1,1 @@
+- Settings fills the window: the section list sits on the left beside the page, and every section's options sit in matching cards that form two or three columns on wide screens and one on narrow ones.
