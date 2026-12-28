@@ -3674,15 +3674,7 @@ fn load_for(
                     super::switch_cost::note_local_load(meta.len() / (1024 * 1024), ms);
                 }
                 super::local_warm::note_loaded();
-                if let Some(a) = side.launch.clone() {
-                    super::local_kv::after_load(
-                        side.base_url(),
-                        side.token.clone(),
-                        side.binary.clone(),
-                        side.model.clone(),
-                        a,
-                    );
-                }
+                after_kv_load(&side);
                 super::local_bench::spawn_first_load_bench(
                     config_dir.to_path_buf(),
                     side.base_url(),
@@ -4099,6 +4091,7 @@ fn relaunch_warm(
                     new.stand_in = stand_in;
                     new.refused = refused;
                     new.idle_unload_secs = idle;
+                    after_kv_load(&new);
                     let old = slot.replace(new);
                     if let (Some(o), Some(n)) = (
                         old.as_ref().and_then(|o| o.managed.as_ref()),
@@ -5545,16 +5538,39 @@ fn refused(want: Want) -> Option<&'static str> {
     }
 }
 
-/// Stops a sidecar taken from the slot. Every stop goes through here so it
-/// bumps [`WARM_GEN`] and cancels a keep-warm load started before it.
-/// Before a quiet unload: keep the chat slot's cache for the next load of
-/// this model (see `local_kv`). Never on a cut for a game.
-fn save_kv(side: &Sidecar) {
-    if let Some(a) = side.launch.as_ref().filter(|_| side.alive()) {
-        super::local_kv::save(&side.base_url(), &side.token, &side.binary, &side.model, a);
+/// A planned server is up: bring back its chat cache (see `local_kv`).
+fn after_kv_load(side: &Sidecar) {
+    if let Some(launch) = side.launch.clone() {
+        super::local_kv::after_load(super::local_kv::Server {
+            base_url: side.base_url(),
+            token: side.token.clone(),
+            binary: side.binary.clone(),
+            model: side.model.clone(),
+            launch,
+            routed: side.routed,
+        });
     }
 }
 
+/// Before a quiet unload: keep the chat slot's cache for the next load of
+/// this model (see `local_kv`). Never on a cut for a game.
+fn save_kv(side: &Sidecar) {
+    if side.alive() {
+        super::local_kv::save(&side.token);
+    }
+}
+
+/// The app is closing: keep the chat slot's cache for the next run. Skipped
+/// while a request runs, which would hold up the exit.
+pub fn save_kv_at_exit() {
+    let slot = global_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(side) = slot.as_ref().filter(|s| s.alive() && in_flight() == 0) {
+        super::local_kv::save_at_exit(&side.token);
+    }
+}
+
+/// Stops a sidecar taken from the slot. Every stop goes through here so it
+/// bumps [`WARM_GEN`] and cancels a keep-warm load started before it.
 fn retire(side: Sidecar) {
     super::local_pair::drop_worker();
     clear_holder();

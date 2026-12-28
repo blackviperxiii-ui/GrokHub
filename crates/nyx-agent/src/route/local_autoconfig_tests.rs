@@ -2884,3 +2884,91 @@ pub(crate) fn rx_9070_xt_for_sidecar() -> LocalProfile {
         CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
     )
 }
+
+/// The prompt cache's cap for the launch this machine would get, as planned
+/// for `state`.
+fn cache_mb(p: &LocalProfile, meta: &GgufMeta, backend: Backend, state: GovState) -> u64 {
+    let l = autoconfig(p, meta, backend, state, &Overrides::default(), None);
+    prompt_cache_mb(p, meta, &l, state, 0)
+}
+
+#[test]
+fn the_prompt_cache_takes_half_the_ram_the_launch_leaves_on_any_machine() {
+    let cpu = |ram, free| machine(vec![], ram, free, CpuInfo::new(8, 4, 0, CpuSimd::Avx2));
+    let on = |p: &LocalProfile, state| cache_mb(p, &dense_4b(), Backend::Cpu, state);
+
+    // A laptop with nothing left over turns the cache off.
+    assert_eq!(on(&cpu(8_192, Some(3_000)), GovState::Normal), 0);
+    // More free RAM, more cache, with no ceiling.
+    let small = on(&cpu(16_384, Some(12_000)), GovState::Normal);
+    let mid = on(&cpu(65_536, Some(48_000)), GovState::Normal);
+    let big = on(&cpu(262_144, Some(240_000)), GovState::Normal);
+    assert!((256..5_000).contains(&small), "{small}");
+    assert!(mid > small && big > 80_000, "{small} {mid} {big}");
+    // The cache and the launch together stay inside what the state allows.
+    for (free, state, pct) in [
+        (12_000, GovState::Normal, 80),
+        (48_000, GovState::Throttle, 50),
+        (240_000, GovState::RampUp, 90),
+    ] {
+        let p = cpu(262_144, Some(free));
+        let l = autoconfig(&p, &dense_4b(), Backend::Cpu, state, &Overrides::default(), None);
+        let need = launch_need_mb(&dense_4b(), &l).1;
+        let cache = prompt_cache_mb(&p, &dense_4b(), &l, state, 0);
+        assert_eq!(cache, (free * pct / 100 - need) / 2, "{free}");
+    }
+    // Free RAM unknown: installed RAM minus the OS reserve stands in.
+    assert_eq!(
+        on(&cpu(32_768, None), GovState::Normal),
+        on(&cpu(32_768, Some(32_768 - RAM_RESERVE_MB)), GovState::Normal)
+    );
+}
+
+#[test]
+fn weights_in_a_cards_own_memory_leave_ram_to_the_prompt_cache_and_shared_memory_does_not() {
+    let card = rtx_4070_laptop();
+    let whole = whole_gpu_12b();
+    // 24,000 free * 80%, minus the 512 MB a whole-GPU launch keeps in RAM.
+    assert_eq!(
+        prompt_cache_mb(&card, &dense_12b(), &whole, GovState::Normal, 0),
+        (19_200 - 512) / 2
+    );
+    // The same launch on unified memory pays for its weights and KV there.
+    let mac = LocalProfile {
+        gpus: vec![Gpu {
+            unified: true,
+            ..gpu(GpuVendor::Apple, "Apple M3 Pro", 22_937, None)
+        }],
+        ..card.clone()
+    };
+    let (gpu_mb, ram_mb) = launch_need_mb(&dense_12b(), &whole);
+    assert_eq!(
+        prompt_cache_mb(&mac, &dense_12b(), &whole, GovState::Normal, 1_000),
+        (19_200 - gpu_mb - ram_mb - 1_000) / 2
+    );
+    // So does an integrated GPU.
+    let igpu = LocalProfile {
+        gpus: vec![Gpu {
+            integrated: true,
+            ..gpu(GpuVendor::Intel, "Intel Iris Xe", 0, None)
+        }],
+        ..card
+    };
+    assert_eq!(
+        prompt_cache_mb(&igpu, &dense_12b(), &whole, GovState::Normal, 0),
+        (19_200 - gpu_mb - ram_mb) / 2
+    );
+}
+
+#[test]
+fn free_ram_moving_the_prompt_cache_cap_does_not_relaunch_the_model() {
+    let mut running = whole_gpu_12b();
+    running.run.slots.cache_ram_mb = Some(9_000);
+    let mut next = running.clone();
+    next.run.slots.cache_ram_mb = Some(4_000);
+    assert!(same_launch(&running, &next));
+    next.ctx /= 2;
+    assert!(!same_launch(&running, &next));
+    // The CPU fallback after a GPU crash gives the cache's RAM to the weights.
+    assert_eq!(on_cpu(&running).run.slots.cache_ram_mb, Some(0));
+}

@@ -6445,6 +6445,7 @@ fn quit_steps() {
     bg_runs::durable::exiting();
     nyx_core::learn::hub::flush();
     code_runs::stop();
+    nyx_agent::route::local_sidecar::save_kv_at_exit();
     nyx_agent::route::local_sidecar::stop_global();
     // Its X server would outlive the app otherwise.
     bot_screen::stop();
