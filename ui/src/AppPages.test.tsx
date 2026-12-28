@@ -177,6 +177,7 @@ describe("App pages with dockable panels", () => {
     );
     const { container } = render(<App />);
     await waitFor(() => expect(container.querySelectorAll(".dock-pane")).toHaveLength(2));
+    await userEvent.click(await within(screen.getByRole("navigation", { name: "Views" })).findByRole("button", { name: "Chat" }));
     // Chat's tab in one pane, Automations' in the other; the pages this
     // window has but the layout had not placed fold into the focused pane.
     expect(screen.getByRole("tab", { name: "Chat" })).toBeInTheDocument();
@@ -330,6 +331,7 @@ describe("App pages", () => {
   it("a reply that streams in while Settings shows is in the chat log", async () => {
     render(<App />);
     await desktopCapsReady();
+    await userEvent.click(tab("Chat"));
     await userEvent.type(screen.getByLabelText("Message"), "hello{Enter}");
     await waitFor(() => expect(api.sentTo).toHaveLength(1));
     await userEvent.click(tab("Settings"));

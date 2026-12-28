@@ -185,6 +185,19 @@ export function onMeshWorkerProgress(
   return subscribe<MeshWorkerProgress>(MESH_WORKER_EVENT, handler);
 }
 
+export const OUTPUT_WRITTEN_EVENT = "print-lab://output-written";
+
+export interface PrintLabOutput {
+  tool: string;
+  source: string;
+  name: string;
+  predictionS: number | null;
+}
+
+export function onPrintLabOutput(handler: (output: PrintLabOutput) => void): Promise<() => void> {
+  return subscribe<PrintLabOutput>(OUTPUT_WRITTEN_EVENT, handler);
+}
+
 export function printLabImport(): Promise<ModelFile | null> {
   return call<ModelFile | null>("print_lab_import");
 }

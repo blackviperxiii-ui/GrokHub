@@ -638,6 +638,24 @@ pub(crate) async fn print_lab_filament(
 
 pub const MESH_WORKER_EVENT: &str = "print-lab://mesh-worker";
 
+/// Sent after an agent tool saves a repaired or sliced copy in Print Lab.
+pub const OUTPUT_EVENT: &str = "print-lab://output-written";
+
+/// Connect the agent's Print Lab tools to this window and to the slicer installer.
+pub(crate) fn register_agent_tools(app: &AppHandle) {
+    let handle = app.clone();
+    nyx_agent::set_print_lab_output_observer(std::sync::Arc::new(move |output| {
+        let _ = handle.emit(OUTPUT_EVENT, output);
+    }));
+    let config = app.state::<ShellState>().config_dir.clone();
+    nyx_agent::set_print_lab_slicer_installer(std::sync::Arc::new(move |dir, stop| {
+        if dir != config {
+            return Err("OrcaSlicer can only be installed in this app's settings folder.".into());
+        }
+        plate::install_slicer(dir, stop)
+    }));
+}
+
 /// Fetch the mesh repair tool when this install does not already have it.
 #[tauri::command]
 pub(crate) async fn print_lab_ensure_mesh_worker(

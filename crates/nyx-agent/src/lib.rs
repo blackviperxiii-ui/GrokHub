@@ -296,6 +296,10 @@ pub use tools::home_matter::{
 };
 pub use tools::lsp::{shutdown_all as lsp_shutdown_all, shutdown_session as lsp_shutdown_session};
 pub use tools::mods::{set_host as set_mods_host, ModsOps};
+pub use tools::print3d::prepare::{
+    set_output_observer as set_print_lab_output_observer,
+    set_slicer_installer as set_print_lab_slicer_installer,
+};
 pub use tools::{
     brave_key_present, confine as confine_workspace, deferred_tools_enabled,
     deferred_tools_settings, dispatch_for_job, execute, fetch_public_markdown,
