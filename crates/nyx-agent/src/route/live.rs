@@ -1158,6 +1158,14 @@ fn decide_inspect_inner(
     let chat_local_fits_beside_code = false;
     let auto_on = super::auto_route::is_active(code_local_only);
     let gaming_guard = auto_on && super::gaming::is_active();
+    // A busy machine sends online turns to the cloud; routes that only the
+    // device can serve stay.
+    let contended = auto_on
+        && super::contention::is_contended()
+        && !local_gate.offline_switch
+        && !local_gate.offline
+        && !super::connectivity::state().prefer_local();
+    let off_device = gaming_guard || contended;
     if gaming_guard {
         super::local_prewarm::cancel();
     }
@@ -1201,7 +1209,7 @@ fn decide_inspect_inner(
             code_holds_local,
             super::local_sidecar::loaded().map(|l| l.stand_in),
         ))
-        && !gaming_guard
+        && !off_device
         && super::local::warm_runtime().is_some();
     let base_table = table_snapshot(config_dir);
     let table: Arc<RoutingTable> = match (&st.canary_order, tuned.tuning.orders.is_empty()) {
@@ -1286,6 +1294,7 @@ fn decide_inspect_inner(
         .filter(|m| !user_bench.matches_model(m))
         .filter(|m| !cooling(config_dir, m, now_ms))
         .filter(|m| !code_local_only || super::local::is_local(m))
+        .filter(|m| !contended || !super::local::is_local_model(&reg, m))
         .filter(|m| match &voice_reply {
             None => true,
             Some(super::voice_route::ReplyPref::LocalOnly) => super::local::is_local(m),
@@ -1423,7 +1432,7 @@ fn decide_inspect_inner(
         ask_kind: ask.as_ref().map(|a| a.kind),
         local_coding_first: !chat_online_first
             && !code_local_only
-            && !gaming_guard
+            && !off_device
             && super::local::warm_runtime().is_some()
             && crate::code_guard::is_set(call.session),
         // Failover PR 6: the scorer's hard filters read the quota ledger
@@ -1507,6 +1516,13 @@ fn decide_inspect_inner(
         let auto_tag = super::auto_route::live_rule_tag(&input, &route, size_est.size, steps);
         if !route.rule_ids.iter().any(|r| r == auto_tag) {
             route.rule_ids.push(auto_tag.into());
+        }
+        if contended
+            && !route.no_route
+            && !super::local::is_local_model(&reg, &route.model)
+            && route.provider != super::local::PROVIDER_LOCAL
+        {
+            route.rule_ids.push(super::contention::RULE.into());
         }
     }
     if let (Some(a), Some(p), Some((band, own))) = (&ask, &input.pick, chat_band)
