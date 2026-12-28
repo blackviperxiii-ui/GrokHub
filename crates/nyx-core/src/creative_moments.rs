@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "creative-moments.json";
 pub const CLOUD_MODEL: &str = crate::imagine::FALLBACK_IMAGINE_MODEL;
-/// Price reserved for one `grok-imagine-image` picture.
+/// Price shown for one `grok-imagine-image` picture.
 pub const CLOUD_CENTS: u32 = 2;
 pub const HOUR_MS: u64 = 60 * 60 * 1000;
 pub const DAY_MS: u64 = 24 * HOUR_MS;
@@ -15,18 +15,12 @@ pub const BETWEEN_MS: u64 = 6 * HOUR_MS;
 /// Wait after an attempt that delivered nothing.
 pub const RETRY_MS: u64 = HOUR_MS;
 pub const DAILY_PICTURES: u32 = 2;
+/// Also bounds cloud use: each attempt asks for at most one cloud picture.
 pub const DAILY_ATTEMPTS: u32 = 4;
 /// Marks a saved Creative Moments message; the next line is the picture path.
 pub const MARKER: &str = "CREATIVE_MOMENT: ";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Charge {
-    pub day: String,
-    pub cents: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct State {
     pub enabled: bool,
@@ -34,9 +28,6 @@ pub struct State {
     /// Changes whenever the user changes a control, ending any run in flight.
     /// Zero means they have never touched one.
     pub revision: u64,
-    pub daily_cap_cents: u32,
-    pub monthly_cap_cents: u32,
-    pub charges: Vec<Charge>,
     pub day: String,
     pub delivered_today: u32,
     pub attempts_today: u32,
@@ -55,26 +46,6 @@ pub struct Delivered {
     pub at_ms: u64,
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            cloud: false,
-            revision: 0,
-            daily_cap_cents: 4,
-            monthly_cap_cents: 40,
-            charges: Vec::new(),
-            day: String::new(),
-            delivered_today: 0,
-            attempts_today: 0,
-            last_delivered_ms: 0,
-            last_attempt_ms: 0,
-            recent_topics: Vec::new(),
-            latest: None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -82,10 +53,6 @@ pub enum Action {
     Mute,
     CloudOn,
     CloudOff,
-}
-
-fn month(day: &str) -> &str {
-    day.get(..7).unwrap_or(day)
 }
 
 impl State {
@@ -161,45 +128,6 @@ impl State {
         self.recent_topics.insert(0, topic.to_string());
         self.recent_topics.truncate(4);
         self.latest = Some(delivered);
-    }
-
-    /// Spending on `day`. Charges dated later (the clock moved back) still count.
-    pub fn spent_day(&self, day: &str) -> u32 {
-        self.charges
-            .iter()
-            .filter(|c| c.day.as_str() >= day)
-            .fold(0u32, |sum, c| sum.saturating_add(c.cents))
-    }
-
-    pub fn spent_month(&self, day: &str) -> u32 {
-        self.charges
-            .iter()
-            .filter(|c| month(&c.day) >= month(day))
-            .fold(0u32, |sum, c| sum.saturating_add(c.cents))
-    }
-
-    pub fn cloud_allowed(&self, day: &str) -> bool {
-        self.enabled
-            && self.cloud
-            && self.spent_day(day).saturating_add(CLOUD_CENTS) <= self.daily_cap_cents
-            && self.spent_month(day).saturating_add(CLOUD_CENTS) <= self.monthly_cap_cents
-    }
-
-    /// Reserve the price before the request. It stays counted if the request
-    /// fails, because the provider may still have charged for it.
-    pub fn reserve_cloud(&mut self, revision: u64, day: &str) -> Result<(), String> {
-        if !self.still_allowed(revision) {
-            return Err("Creative Moments stopped".into());
-        }
-        if !self.cloud_allowed(day) {
-            return Err("cloud pictures are off or at their spending limit".into());
-        }
-        self.charges.retain(|c| month(&c.day) >= month(day));
-        self.charges.push(Charge {
-            day: day.to_string(),
-            cents: CLOUD_CENTS,
-        });
-        Ok(())
     }
 }
 

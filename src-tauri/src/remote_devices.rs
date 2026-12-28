@@ -1,7 +1,8 @@
 //! The Devices page: the browsers paired with Settings → Web access right
 //! now. `remote.rs` keeps them with the live pairing code, in memory only,
 //! so they go when the code changes, web access turns off or the app quits.
-//! Nothing here is written to disk.
+//! Remembered phones are the exception: they stay until forgotten, saved in
+//! [`REMEMBERED_FILE`] with a hash of each token, never the token itself.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

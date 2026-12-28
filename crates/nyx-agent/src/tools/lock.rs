@@ -13,10 +13,17 @@ fn locks() -> &'static Mutex<Locks> {
     LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Shrink the lock map once capacity exceeds this threshold and at least 3/4 of
+/// slots are idle after pruning.
+const SHRINK_CAPACITY_THRESHOLD: usize = 64;
+
 /// The lock for `path`. Locks nobody holds or waits for are dropped first:
 /// clones are only made under the map lock, so a count of 1 is the map's own.
 fn lock_for(map: &mut Locks, key: PathBuf) -> Arc<Mutex<()>> {
     map.retain(|_, lock| Arc::strong_count(lock) > 1);
+    if map.capacity() > SHRINK_CAPACITY_THRESHOLD && map.len().saturating_mul(4) < map.capacity() {
+        map.shrink_to(map.len().saturating_add(16).max(32));
+    }
     map.entry(key).or_default().clone()
 }
 
@@ -130,5 +137,25 @@ mod tests {
             &keyed(&mut map, &dir.path().join("held"))
         ));
         assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn lock_map_shrinks_capacity_after_burst_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = Locks::new();
+        let burst: Vec<_> = (0..512)
+            .map(|i| keyed(&mut map, &dir.path().join(format!("f{i}.txt"))))
+            .collect();
+        let peak_capacity = map.capacity();
+        assert!(peak_capacity >= 512, "peak_capacity={peak_capacity}");
+        drop(burst);
+
+        let _one = keyed(&mut map, &dir.path().join("single.txt"));
+        assert_eq!(map.len(), 1);
+        assert!(
+            map.capacity() < peak_capacity,
+            "expected map capacity to shrink from {peak_capacity}, got {}",
+            map.capacity()
+        );
     }
 }

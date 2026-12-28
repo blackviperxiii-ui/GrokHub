@@ -1,4 +1,4 @@
-// App-level Save / Discard / Cancel when the Code editor is dirty and the
+// App-level Save / Discard / Cancel when any page has unsaved edits and the
 // window is asked to close. Clean closes drop this listener and re-issue
 // close so the Rust tray / quit path runs; the listener attaches again when
 // the window is still alive. A beforeunload warn covers a browser refresh.
