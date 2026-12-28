@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { PRODUCT_NAME } from "../../brand";
 import { ElicitCard } from "../../Modes";
 import { ChatTail } from "../chat/ChatTail";
@@ -68,6 +68,34 @@ export function PrintLabChatToggle({ store = printLabChat }: { store?: PrintLabC
   );
 }
 
+/** The shortest the panel gets beside the tabs; under that the page scrolls to it. */
+const PANEL_MIN = 480;
+
+/** Beside the tabs, the panel takes the page's height from its top down, so
+ * its composer is in view and only its conversation scrolls. */
+function usePanelHeight(open: boolean) {
+  const panel = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const el = panel.current;
+    const page = el?.closest<HTMLElement>(".page-shell");
+    const body = el?.parentElement;
+    if (!el || !page || !body) return;
+    const fit = () => {
+      const top = body.getBoundingClientRect().top - page.getBoundingClientRect().top + page.scrollTop;
+      const gutter = Number.parseFloat(getComputedStyle(page).paddingBottom) || 0;
+      const room = Math.max(Math.min(PANEL_MIN, page.clientHeight - gutter), page.clientHeight - top - gutter);
+      el.style.height = `${Math.floor(room)}px`;
+    };
+    fit();
+    if (typeof ResizeObserver === "undefined") return;
+    const watch = new ResizeObserver(fit);
+    watch.observe(page);
+    for (const above of page.children) if (above !== body) watch.observe(above);
+    return () => watch.disconnect();
+  }, [open]);
+  return panel;
+}
+
 /** Print Lab's chat beside its tabs. A question the chat asks, a print's
  * approval card too, shows here as it does in Chat. */
 export function PrintLabChat({
@@ -86,9 +114,10 @@ export function PrintLabChat({
   );
   const running = turn !== "none";
   const waiting = waitingAsks(asks) > 0;
+  const panel = usePanelHeight(open);
   if (!open) return null;
   return (
-    <aside id={PRINT_LAB_CHAT_ID} className="print-lab-chat" aria-label="Print Lab chat">
+    <aside ref={panel} id={PRINT_LAB_CHAT_ID} className="print-lab-chat" aria-label="Print Lab chat">
       <div className="print-lab-chat-head">
         <h2>{PRODUCT_NAME}</h2>
         {onOpenChat && chat && (
@@ -111,7 +140,7 @@ export function PrintLabChat({
           </button>
         ))}
       </div>
-      {!model && <p className="note">Pick a model on Viewport to use every quick ask.</p>}
+      {!model && <p className="note print-lab-chat-note">Pick a model on Viewport to use every quick ask.</p>}
       <ChatTail
         label="Conversation"
         inputLabel={`Message ${PRODUCT_NAME} about this print`}
@@ -129,8 +158,8 @@ export function PrintLabChat({
         onStop={() => void store.stop()}
         follow
       >
-        {turn === "chat" && <p className="note">This reply was started in Chat. If it asks something, answer there.</p>}
-        {waiting && <p role="status">{PRODUCT_NAME} waits for your answer.</p>}
+        {turn === "chat" && <p className="note card-status">This reply was started in Chat. If it asks something, answer there.</p>}
+        {waiting && <p className="card-status" role="status">{PRODUCT_NAME} waits for your answer.</p>}
         {asks.map(({ item, tries }) => (
           <ElicitCard
             key={`${item.id}:${tries}`}
@@ -138,7 +167,7 @@ export function PrintLabChat({
             onAnswer={(action, value, field) => void store.answer(item, action, value, field)}
           />
         ))}
-        {error && <p role="alert">{error}</p>}
+        {error && <p className="error" role="alert">{error}</p>}
       </ChatTail>
     </aside>
   );
