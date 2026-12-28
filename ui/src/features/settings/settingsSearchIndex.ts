@@ -221,6 +221,14 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     targetText: "Quiet hours start",
   },
   {
+    id: "behavior-creative-moments",
+    section: "behavior",
+    label: "Creative Moments",
+    help: "Surprise pictures in Chat, inspired by your chats, games and interests.",
+    keywords: ["creative moments", "surprise pictures", "pictures", "images", "cloud pictures"],
+    targetText: "Creative Moments",
+  },
+  {
     id: "behavior-self-improve",
     section: "behavior",
     label: "Self-improvement",
