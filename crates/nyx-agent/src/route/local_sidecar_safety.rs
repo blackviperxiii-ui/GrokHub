@@ -608,15 +608,15 @@ impl Managed {
             && self.alive()
     }
 
-    /// Check while starting. `Ok(true)` when this server is healthy.
-    pub(crate) fn check_start(&self) -> Result<bool, String> {
+    /// Check while starting, preserving structured `/health` loading progress.
+    pub(crate) fn check_start_probe(&self) -> Result<super::HealthProbe, String> {
         match self.port_state() {
             PortState::Foreign => Err(PORT_CONFLICT.into()),
             PortState::Own => {
                 if !self.alive() {
                     return Err(super::DIED.into());
                 }
-                let ok = super::health_ok(
+                let probe = super::probe_health(
                     &self.host,
                     self.record.port,
                     &self.token,
@@ -624,8 +624,15 @@ impl Managed {
                 );
                 match self.port_state() {
                     PortState::Foreign => Err(PORT_CONFLICT.into()),
-                    PortState::Own => Ok(ok && self.alive()),
-                    PortState::Free | PortState::Unknown => Ok(false),
+                    PortState::Own => {
+                        if !self.alive() {
+                            return Err(super::DIED.into());
+                        }
+                        Ok(probe)
+                    }
+                    PortState::Free | PortState::Unknown => {
+                        Ok(super::HealthProbe::Loading { progress_pct: None })
+                    }
                 }
             }
             PortState::Free | PortState::Unknown => {
@@ -635,9 +642,17 @@ impl Managed {
                     }
                     return Err(super::DIED.into());
                 }
-                Ok(false)
+                Ok(super::HealthProbe::Loading { progress_pct: None })
             }
         }
+    }
+
+    /// Check while starting. `Ok(true)` when this server is healthy and ready.
+    pub(crate) fn check_start(&self) -> Result<bool, String> {
+        Ok(matches!(
+            self.check_start_probe()?,
+            super::HealthProbe::Ready
+        ))
     }
 }
 
