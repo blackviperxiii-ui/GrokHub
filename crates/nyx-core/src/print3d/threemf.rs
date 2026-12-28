@@ -423,6 +423,8 @@ pub(crate) fn profile_3mf_with_mesh(
     let mut metadata = BTreeMap::new();
     let mut thumbnail_refs = Vec::new();
     let mut triangle_paints: BTreeMap<Option<String>, usize> = BTreeMap::new();
+    let mut color_objects: BTreeMap<ColorObjectId, ColorObject> = BTreeMap::new();
+    let mut color_roots: Vec<ColorObjectId> = Vec::new();
     let mut extruders: BTreeMap<(String, Option<String>), u16> = BTreeMap::new();
     let mut slicer_metadata = BTreeMap::new();
 
@@ -455,6 +457,7 @@ pub(crate) fn profile_3mf_with_mesh(
             let is_main = *name == main;
             let mut found: Vec<(String, String)> = Vec::new();
             let mut current: Option<(String, String)> = None;
+            let mut color_object: ColorObjectId = (name.clone(), String::new());
             let result = walk_xml(&xml, |event| {
                 let (tag, local, depth, empty) = match event {
                     XmlEvent::Start {
@@ -473,22 +476,53 @@ pub(crate) fn profile_3mf_with_mesh(
                         if local == "metadata" && depth == 2 {
                             found.extend(current.take());
                         }
+                        if local == "object" {
+                            color_object = (name.clone(), String::new());
+                        }
                         return Ok(());
                     }
                 };
+                let mut reference_path = None;
                 for attribute in tag.attributes() {
                     let attribute = attribute.map_err(broken)?;
                     let key = attribute.key.local_name();
-                    if (matches!(local, "component" | "item") && key.as_ref() == "path")
-                        || (local == "texture2d" && key.as_ref() == "path")
-                    {
+                    if matches!(local, "component" | "item") && key.as_ref() == "path" {
+                        reference_path = Some(check_reference(
+                            &unescape(&attribute.value).map_err(broken)?,
+                        )?);
+                    } else if local == "texture2d" && key.as_ref() == "path" {
                         check_reference(&unescape(&attribute.value).map_err(broken)?)?;
                     }
                 }
                 match local {
+                    "object" => {
+                        color_object = (name.clone(), decoded_attr(tag, "id")?.unwrap_or_default());
+                        color_objects.entry(color_object.clone()).or_default();
+                    }
+                    "component" => {
+                        if let Some(id) = decoded_attr(tag, "objectid")? {
+                            let target = (reference_path.unwrap_or_else(|| name.clone()), id);
+                            color_objects
+                                .entry(color_object.clone())
+                                .or_default()
+                                .components
+                                .push(target);
+                        }
+                    }
+                    "item" if is_main => {
+                        if let Some(id) = decoded_attr(tag, "objectid")? {
+                            color_roots.push((reference_path.unwrap_or_else(|| name.clone()), id));
+                        }
+                    }
                     "triangle" => {
                         let paint =
                             decoded_attr(tag, "paint_color")?.filter(|code| !code.is_empty());
+                        *color_objects
+                            .entry(color_object.clone())
+                            .or_default()
+                            .paints
+                            .entry(paint.clone())
+                            .or_default() += 1;
                         *triangle_paints.entry(paint).or_default() += 1;
                     }
                     "metadata" if is_main && depth == 2 => {
@@ -675,7 +709,13 @@ pub(crate) fn profile_3mf_with_mesh(
         }
     }
 
-    let colors = color_flags(&triangle_paints, &extruders)?;
+    let colors = color_flags(
+        &triangle_paints,
+        &extruders,
+        &color_objects,
+        &color_roots,
+        &main,
+    )?;
     let profile = ThreeMfProfile {
         title: get("Title"),
         designer: get("Designer"),
@@ -858,9 +898,20 @@ fn plate_number(name: &str) -> Option<u32> {
     number.parse().ok()
 }
 
+type ColorObjectId = (String, String);
+
+#[derive(Default)]
+struct ColorObject {
+    paints: BTreeMap<Option<String>, usize>,
+    components: Vec<ColorObjectId>,
+}
+
 fn color_flags(
     triangles: &BTreeMap<Option<String>, usize>,
     extruders: &BTreeMap<(String, Option<String>), u16>,
+    objects: &BTreeMap<ColorObjectId, ColorObject>,
+    roots: &[ColorObjectId],
+    main: &str,
 ) -> Result<ThreeMfColors, String> {
     let decode = |form| -> Result<BTreeMap<&str, BTreeSet<u16>>, String> {
         triangles
@@ -900,7 +951,83 @@ fn color_flags(
             None => unpainted = true,
         }
     }
-    if painted_triangles == 0 || unpainted {
+
+    let needs_default = |code: &Option<String>| match code.as_deref().and_then(|c| decoded.get(c)) {
+        Some(states) => states.contains(&0),
+        None => true,
+    };
+
+    // Each mesh inherits the filament of the part or build object that uses it.
+    let fallback_roots: Vec<ColorObjectId>;
+    let roots = if roots.is_empty() {
+        let children: BTreeSet<&ColorObjectId> =
+            objects.values().flat_map(|o| o.components.iter()).collect();
+        fallback_roots = objects
+            .keys()
+            .filter(|k| k.0 == main && !children.contains(k))
+            .cloned()
+            .collect();
+        &fallback_roots
+    } else {
+        roots
+    };
+    let mut visited = BTreeSet::new();
+    let mut pending: Vec<(ColorObjectId, String, Option<String>)> = roots
+        .iter()
+        .map(|r| (r.clone(), r.1.clone(), None))
+        .collect();
+    let mut resolved = false;
+    let mut defaults = BTreeSet::new();
+    let mut missing_default = false;
+    while let Some((id, owner, part)) = pending.pop() {
+        if !visited.insert((id.clone(), owner.clone(), part.clone())) {
+            continue;
+        }
+        if visited.len() > 100_000 || pending.len() > 100_000 {
+            return Err(broken("it has too many components to profile"));
+        }
+        let Some(object) = objects.get(&id) else {
+            continue;
+        };
+        if !object.paints.is_empty() {
+            resolved = true;
+        }
+        if object.paints.keys().any(&needs_default) {
+            let own = part
+                .as_ref()
+                .and_then(|p| extruders.get(&(owner.clone(), Some(p.clone()))));
+            let direct = extruders.get(&(owner.clone(), Some(id.1.clone())));
+            let whole = extruders.get(&(owner.clone(), None));
+            match own.or(direct).or(whole) {
+                Some(&slot) => {
+                    defaults.insert(slot);
+                }
+                None => missing_default = true,
+            }
+        }
+        for child in &object.components {
+            let child_part = match &part {
+                Some(p)
+                    if extruders.contains_key(&(owner.clone(), Some(p.clone())))
+                        || !extruders.contains_key(&(owner.clone(), Some(child.1.clone()))) =>
+                {
+                    p.clone()
+                }
+                _ => child.1.clone(),
+            };
+            if pending.len() >= 100_000 {
+                return Err(broken("it has too many components to profile"));
+            }
+            pending.push((child.clone(), owner.clone(), Some(child_part)));
+        }
+    }
+
+    if resolved {
+        used.extend(defaults);
+        if missing_default && painted_triangles > 0 {
+            used.insert(1);
+        }
+    } else if painted_triangles == 0 || unpainted {
         if painted_triangles > 0 && extruders.is_empty() {
             used.insert(1);
         } else {
