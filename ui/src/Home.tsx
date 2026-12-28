@@ -35,6 +35,7 @@ import { NyxCard } from "./NyxCard";
 import { COMPANION_NAME } from "./brand";
 import { useArtUrl } from "./nyx";
 import type { View } from "./Palette";
+import { isHomeView, type HomeDeepLink } from "./features/home-links/homeDeepLink";
 import type { Section } from "./sections";
 import { NO_STEPS, Weeks, XpBar } from "./xp";
 
@@ -50,6 +51,7 @@ const PRESETS: Record<string, string> = {
 export interface HomeRoutes {
   onOpen: (view: View) => void;
   onOpenChat: (id: string) => void;
+  onDeepLink?: (link: HomeDeepLink) => void;
   /** Opens an editable idea draft; nothing is sent until Send. */
   onAsk: (text: string) => void;
   /** Runs a complete action prompt through Chat immediately. */
@@ -61,20 +63,14 @@ export interface HomeRoutes {
   onDetails?: (module: string) => void;
 }
 
-/** The pages a tile may open; anything else stays put. */
-const VIEWS: readonly string[] = [
-  "objectives",
-  "chat",
-  "history",
-  "pulse",
-  "journal",
-  "automations",
-  "memory",
-  "connectors",
-  "library",
-  "workboard",
-  "updates",
-];
+function openLink(go: HomeRoutes, link: HomeDeepLink) {
+  if (go.onDeepLink) {
+    go.onDeepLink(link);
+    return;
+  }
+  if (link.tab === "chat" && link.entityId) go.onOpenChat(link.entityId);
+  else go.onOpen(link.tab);
+}
 
 /** Where a feature's switch lives when the tile can't turn it on itself. */
 const FEATURE_SECTION: Record<string, Section> = { net_log: "privacy", local_ai: "localAi" };
@@ -103,10 +99,20 @@ export function runAction(
     case "ask":
       return go.onAskNow(a.ask);
     case "openChat":
-      return go.onOpenChat(a.id);
+      return openLink(go, { tab: "chat", entityId: a.id, action: "open" });
     case "nav":
       // Updates & Drivers reads this computer, so a paired browser stays put.
-      if (VIEWS.includes(a.page) && !(remote && a.page === "updates")) go.onOpen(a.page as View);
+      if (isHomeView(a.page) && !(remote && a.page === "updates")) {
+        if (a.entityId || a.anchorId) {
+          return openLink(go, {
+            tab: a.page,
+            ...(a.entityId ? { entityId: a.entityId } : {}),
+            ...(a.anchorId ? { anchorId: a.anchorId } : {}),
+            action: "focus",
+          });
+        }
+        go.onOpen(a.page);
+      }
       return;
     case "settings":
       return go.onSettings(a.section as Section);
@@ -123,7 +129,7 @@ export function runAction(
       );
       return;
     case "review":
-      return go.onOpen("workboard");
+      return openLink(go, { tab: "workboard", ...(a.id ? { entityId: a.id } : {}), action: "focus" });
     case "turnOn":
       if (!remote && TURN_ON_HERE.has(a.feature)) {
         void homeTurnOn(a.feature).then(reload, (err) => {
@@ -400,7 +406,7 @@ function body(
         <ul className="home-rows">
           {tile.chats.map((c) => (
             <li key={c.id}>
-              <button type="button" className="home-row" onClick={() => go.onOpenChat(c.id)}>
+              <button type="button" className="home-row" onClick={() => openLink(go, { tab: "chat", entityId: c.id, action: "open" })}>
                 {c.title || "Untitled chat"}
               </button>
             </li>
@@ -408,6 +414,29 @@ function body(
         </ul>
       );
     case "automations":
+      if (tile.next.length > 0) {
+        return (
+          <div className="home-stack">
+            <Go label="Open Automations" onClick={() => go.onOpen("automations")}>
+              <span className="home-count">{tile.active} on</span>
+            </Go>
+            <ul className="home-rows">
+              {tile.next.map((a) => (
+                <li key={a.id}>
+                  <button
+                    type="button"
+                    className="home-row"
+                    onClick={() => openLink(go, { tab: "automations", entityId: a.id, action: "focus" })}
+                  >
+                    <span className="home-strong">{a.name}</span>{" "}
+                    <span className="home-muted">{a.summary}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        );
+      }
       return (
         <Go label="Open Automations" onClick={() => go.onOpen("automations")}>
           <span className="home-count">{tile.active} on</span>
@@ -427,12 +456,13 @@ function body(
       );
     case "pulse": {
       const idea = tile.idea;
+      const post = tile.post;
       return (
         <div className="home-stack">
-          {tile.post ? (
-            <Go label="Open Pulse" onClick={() => go.onOpen("pulse")}>
-              <span className="home-strong">{tile.post.title}</span>
-              <span className="home-muted">{tile.post.ago}</span>
+          {post ? (
+            <Go label="Open Pulse" onClick={() => openLink(go, { tab: "pulse", entityId: post.id, action: "focus" })}>
+              <span className="home-strong">{post.title}</span>
+              <span className="home-muted">{post.ago}</span>
             </Go>
           ) : (
             <span className="home-muted">All quiet. New finds land here.</span>
@@ -445,7 +475,7 @@ function body(
               onClick={() => {
                 // A skill idea is added from Pulse, where Add skill says what it saved.
                 if (idea.skill) {
-                  go.onOpen("pulse");
+                  openLink(go, { tab: "pulse", entityId: idea.id, action: "focus" });
                   return;
                 }
                 // Taking the idea is its accept, as in Pulse; the box still waits on Send.
@@ -539,8 +569,9 @@ function HomeSkeleton() {
 export function Home({
   conversationId,
   remote,
+  printLab = false,
   ...go
-}: HomeRoutes & { conversationId?: string; remote: boolean }) {
+}: HomeRoutes & { conversationId?: string; remote: boolean; printLab?: boolean }) {
   const [page, setPage] = useState<HomePage | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [slotTiles, setSlotTiles] = useState<Record<string, HomeTile>>({});
@@ -838,6 +869,16 @@ export function Home({
               Connectors · {page.glance.connected} / {page.glance.connectors} connected
               {page.glance.failing > 0 && ` · ${page.glance.failing} failing`}
             </button>
+            {printLab && !remote && (
+              <>
+                <button type="button" onClick={() => openLink(go, { tab: "print-lab", anchorId: "viewport", action: "open" })}>
+                  Print Lab · Viewport
+                </button>
+                <button type="button" onClick={() => openLink(go, { tab: "print-lab", anchorId: "printers", action: "open" })}>
+                  Print Lab · Printers
+                </button>
+              </>
+            )}
           </div>
           <p className="home-muted home-foot">
             {PRESETS[page.preset] ?? "Your own"} layout.{" "}

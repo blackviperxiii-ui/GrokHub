@@ -343,3 +343,53 @@ fn download_pct_is_none_until_the_size_is_known() {
     assert_eq!(download_pct(200, Some(200)), Some(100));
     assert_eq!(download_pct(250, Some(200)), Some(100));
 }
+
+#[cfg(desktop)]
+#[test]
+fn an_update_restart_shows_the_window_once_and_login_still_starts_in_the_tray() {
+    let dir = std::env::temp_dir().join(format!("shell-update-visible-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manual = ["/usr/bin/nyx-agent"];
+    assert!(!window_starts_hidden(&dir, manual, true));
+
+    for flag in ["--autostart", "--agent", "--tray"] {
+        let login = ["/usr/bin/nyx-agent", flag];
+        assert!(window_starts_hidden(&dir, login, true));
+        assert!(!window_starts_hidden(&dir, login, false));
+
+        mark_update_restart(&dir).unwrap();
+        assert!(!window_starts_hidden(&dir, login, true));
+        assert!(!dir.join(UPDATE_RESTART_FILE).exists());
+
+        // The next OS-login start has no update marker.
+        assert!(window_starts_hidden(&dir, login, true));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(desktop)]
+#[test]
+fn a_failed_or_expired_update_restart_keeps_the_next_login_start_in_the_tray() {
+    let dir = std::env::temp_dir().join(format!("shell-update-expired-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let login = ["/usr/bin/nyx-agent", "--autostart"];
+
+    mark_update_restart(&dir).unwrap();
+    clear_update_restart(&dir);
+    assert!(window_starts_hidden(&dir, login, true));
+
+    mark_update_restart(&dir).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(UPDATE_RESTART_FILE))
+        .unwrap();
+    file.set_modified(
+        std::time::SystemTime::now() - UPDATE_RESTART_MAX_AGE - Duration::from_secs(60),
+    )
+    .unwrap();
+    drop(file);
+    assert!(window_starts_hidden(&dir, login, true));
+    assert!(!dir.join(UPDATE_RESTART_FILE).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,1 @@
+- The app opens on Home in a visible window, including after an update restart, and Home tiles open more pages and the specific item they show.
