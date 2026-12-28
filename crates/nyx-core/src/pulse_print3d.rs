@@ -484,6 +484,9 @@ pub struct CardInfo {
     pub thumbnail_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub search_chips: Vec<SearchChip>,
+    /// Printing features named by the listing, such as multicolor or pre-supported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -499,6 +502,7 @@ pub struct Discovery {
     pub dhash: Option<u64>,
     pub subject: String,
     pub score: f64,
+    pub features: Vec<String>,
 }
 
 fn text(v: &Value) -> &str {
@@ -757,6 +761,12 @@ pub fn parse(
             dhash: None,
             subject: query.subject.clone(),
             score: query.score,
+            features: view::features(&format!(
+                "{} {} {}",
+                raw.title,
+                raw.description,
+                raw.tags.join(" ")
+            )),
         });
     }
     Ok(out)
@@ -923,6 +933,7 @@ pub fn discovery_card(d: &Discovery, now_ms: u64) -> UpdateCard {
         price: d.price,
         thumbnail_hash: d.dhash.map(|h| format!("{h:016x}")),
         search_chips: search_chips(&d.traits),
+        features: d.features.clone(),
     });
     card
 }
@@ -1082,6 +1093,9 @@ pub fn discover(
     out.retain(|d| urls.insert(canonical_url(&d.url)));
     (out, errors)
 }
+
+#[path = "pulse_print3d_view.rs"]
+pub mod view;
 
 #[cfg(test)]
 #[path = "pulse_print3d_tests.rs"]

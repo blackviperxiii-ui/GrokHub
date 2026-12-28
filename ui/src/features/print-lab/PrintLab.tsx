@@ -13,6 +13,7 @@ import { PrintLabChat, PrintLabChatToggle } from "./PrintLabChat";
 import { SlicerTab } from "./SlicerTab";
 import { useLoad } from "./useLoad";
 import { Viewport } from "./Viewport";
+import { VisionAlertsBanner } from "./VisionGuard";
 import "./PrintLab.css";
 
 export const PRINT_LAB_TABS = ["viewport", "slicer", "printers", "filament", "halot"] as const;
@@ -76,15 +77,18 @@ function FilamentTab() {
 export function PrintLab({
   startTab,
   importPath,
+  initialModel,
   onOpenChat,
 }: {
   startTab?: PrintLabTab;
   importPath?: string;
+  /** A model already saved in the Print Lab library. */
+  initialModel?: string;
   /** Opens a saved chat in Chat. */
   onOpenChat?: (chat: string) => void;
 } = {}) {
   const [tab, setTab] = useState<PrintLabTab>(startTab ?? "viewport");
-  const [pickedModel, setPickedModel] = useState<string>("");
+  const [pickedModel, setPickedModel] = useState<string>(initialModel ?? "");
   const [previewReload, setPreviewReload] = useState(0);
   const [modelsKey, setModelsKey] = useState(0);
   const [importError, setImportError] = useState<string | null>(null);
@@ -168,6 +172,7 @@ export function PrintLab({
         </div>
         <PrintLabChatToggle />
       </div>
+      {tab !== "printers" && <VisionAlertsBanner onOpen={() => setTab("printers")} />}
       <div className="print-lab-body">
         <div role="tabpanel" id={`print-lab-panel-${tab}`} aria-labelledby={`print-lab-tab-${tab}`}>
           {tab === "viewport" && (

@@ -1,0 +1,106 @@
+.print-lab-vision,
+.print-lab-vision fieldset,
+.print-lab-vision details,
+.print-lab-vision-alert {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+.print-lab-vision {
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.print-lab-vision h4,
+.print-lab-vision p,
+.print-lab-vision-banner p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.print-lab-vision h4 {
+  font-size: var(--font-body);
+}
+
+.print-lab-vision-head,
+.print-lab-vision-actions,
+.print-lab-vision-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.print-lab-vision-head {
+  justify-content: space-between;
+}
+
+.print-lab-vision-muted {
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.print-lab-vision fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.print-lab-vision summary {
+  cursor: pointer;
+}
+
+.print-lab-vision fieldset > label:not(.print-lab-vision-check) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.print-lab-vision input[type="number"] {
+  width: 7em;
+  max-width: 100%;
+}
+
+.print-lab-vision select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.print-lab-vision fieldset {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.print-lab-vision .print-lab-vision-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.print-lab-vision code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: var(--font-caption);
+}
+
+.print-lab-vision-alert,
+.print-lab-vision-banner {
+  padding: 10px;
+  border: 1px solid var(--amber);
+  border-radius: 6px;
+}
+
+.print-lab-vision-banner {
+  margin: 8px 0;
+}
+
+.print-lab-vision-banner p {
+  min-width: 0;
+  max-width: 100%;
+}

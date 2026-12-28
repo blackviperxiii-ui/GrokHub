@@ -1,6 +1,7 @@
 //! Native engine. Sync HTTP, no CLI, no credential files.
 
 mod agent_message;
+mod atomic_write;
 mod auto_review;
 pub mod batch;
 pub mod behavior_prompt;
@@ -181,7 +182,8 @@ pub use eval::{
 };
 pub use events::{Engine, EngineParts, EpisodeSeed, NativeEngine, StampHalt};
 pub use file_checkpoint::{
-    before_write, begin_step, format_steps, list_steps, restore_step, StepInfo, MAX_BYTES, MAX_RUNS,
+    before_shell, before_write, begin_step, format_steps, list_steps, restore_step, StepInfo,
+    MAX_BYTES, MAX_RUNS,
 };
 pub use gate::{
     background_step_is_readonly, ClosedPermits, Gate, NoCards, PermAnswer, PermMode, PermitInbox,
