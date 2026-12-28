@@ -38,6 +38,8 @@ pub(crate) mod send;
 pub(crate) mod slice;
 #[path = "print_lab/trash.rs"]
 pub(crate) mod trash;
+#[path = "print_lab/vision.rs"]
+pub(crate) mod vision;
 
 pub const MODELS_DIR: &str = "print-lab";
 const PREVIEW_MAX_BYTES: u64 = nyx_core::attach::MODEL_FILE_CAP;

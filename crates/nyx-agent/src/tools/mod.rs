@@ -54,9 +54,9 @@ pub(crate) mod workspace_tools;
 mod write;
 
 pub use registry::Settings as DeferredToolsSettings;
-#[cfg(test)]
-pub(crate) use schema_check::PLAIN_SCHEMA_ERROR;
-pub(crate) use schema_check::{schema_message, schema_miss};
+pub(crate) use schema_check::{
+    schema_message, schema_miss, PLAIN_SCHEMA_ERROR, SCHEMA_GAVE_UP, SCHEMA_MISS_START,
+};
 pub use set::{chat_code_tool_refusal, is_code_only_tool};
 pub use set::{
     schemas_for_job, tool_set_for_kind, tool_set_refusal, ToolSet, CHAT_CODE_TOOL_REFUSED,
@@ -825,7 +825,7 @@ pub fn full_path(raw: &str) -> Option<PathBuf> {
 /// are applied as the walk goes, every folder or file that exists is
 /// canonicalized, and a dangling symlink is followed to its target. What
 /// does not exist yet is kept as written.
-fn canonical_prefix(path: &Path) -> PathBuf {
+pub(crate) fn canonical_prefix(path: &Path) -> PathBuf {
     /// Symlinks followed before the rest is kept as written, as the OS caps
     /// a chain of links.
     const MAX_HOPS: usize = 40;

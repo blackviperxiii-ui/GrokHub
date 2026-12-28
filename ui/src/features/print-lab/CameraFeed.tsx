@@ -164,6 +164,67 @@ function preferH264(transceiver: RTCRtpTransceiver) {
   }
 }
 
+function encodeFrame(video: HTMLVideoElement): CameraSnapshot {
+  const width = video.videoWidth;
+  const height = video.videoHeight;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Couldn't capture the camera snapshot.");
+  context.drawImage(video, 0, 0, width, height);
+  const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+  if (!dataUrl.startsWith("data:image/jpeg;base64,")) {
+    throw new Error("Couldn't encode the camera snapshot as JPEG.");
+  }
+  return { dataUrl, width, height };
+}
+
+interface SharedCamera {
+  live: () => HTMLVideoElement | null;
+  manualBusy: () => boolean;
+  suspend: () => void;
+  resume: () => void;
+}
+
+const sharedCameras = new Map<string, SharedCamera>();
+const sharedCaptures = new Map<string, Promise<CameraSnapshot>>();
+const suspendedCameras = new Set<string>();
+
+/** Reuse the live WebRTC view, or briefly release it to capture a separate frame. */
+export async function captureVisionSnapshot(printer: string, signal: AbortSignal): Promise<CameraSnapshot> {
+  const previous = sharedCaptures.get(printer);
+  if (previous) await previous.catch(() => undefined);
+  if (signal.aborted) throw new Error("The camera snapshot was cancelled.");
+  const capture = (async () => {
+    const shared = sharedCameras.get(printer);
+    if (shared?.manualBusy()) {
+      throw new Error("The camera is taking another snapshot.");
+    }
+    const live = shared?.live();
+    if (live && live.readyState >= 2 && live.videoWidth > 0 && live.videoHeight > 0) {
+      return encodeFrame(live);
+    }
+    suspendedCameras.add(printer);
+    shared?.suspend();
+    try {
+      return await captureCameraSnapshot(printer, signal);
+    } finally {
+      suspendedCameras.delete(printer);
+      // The live view may have remounted while this snapshot was captured.
+      const current = sharedCameras.get(printer);
+      current?.resume();
+      if (shared && shared !== current) shared.resume();
+    }
+  })();
+  sharedCaptures.set(printer, capture);
+  try {
+    return await capture;
+  } finally {
+    if (sharedCaptures.get(printer) === capture) sharedCaptures.delete(printer);
+  }
+}
+
 /** Capture the first decoded frame as a JPEG and close the camera connection. */
 export function captureCameraSnapshot(printer: string, signal?: AbortSignal): Promise<CameraSnapshot> {
   return new Promise((resolve, reject) => {
@@ -198,20 +259,9 @@ export function captureCameraSnapshot(printer: string, signal?: AbortSignal): Pr
       onFrame: () => {
         if (finished) return;
         try {
-          const width = video.videoWidth;
-          const height = video.videoHeight;
-          const canvas = document.createElement("canvas");
-          canvas.width = width;
-          canvas.height = height;
-          const context = canvas.getContext("2d");
-          if (!context) throw new Error("Couldn't capture the camera snapshot.");
-          context.drawImage(video, 0, 0, width, height);
-          const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
-          if (!dataUrl.startsWith("data:image/jpeg;base64,")) {
-            throw new Error("Couldn't encode the camera snapshot as JPEG.");
-          }
+          const captured = encodeFrame(video);
           cleanup();
-          resolve({ dataUrl, width, height });
+          resolve(captured);
         } catch (error) {
           cleanup();
           reject(asError(error));
@@ -249,6 +299,8 @@ export function CameraFeed({
   const videoRef = useRef<HTMLVideoElement>(null);
   const liveCloseRef = useRef<(() => void) | null>(null);
   const snapshotRef = useRef<AbortController | null>(null);
+  const sharedCaptureRef = useRef(false);
+  const liveReadyRef = useRef(false);
   const [feed, setFeed] = useState<FeedState>(() =>
     documentHidden() ? { kind: "paused" } : { kind: "connecting" },
   );
@@ -269,13 +321,23 @@ export function CameraFeed({
     let active = true;
 
     function start() {
-      if (!active || !video || liveCloseRef.current || snapshotRef.current || documentHidden()) return;
+      if (
+        !active ||
+        !video ||
+        liveCloseRef.current ||
+        snapshotRef.current ||
+        sharedCaptureRef.current ||
+        documentHidden()
+      )
+        return;
       liveCloseRef.current = openCamera(printer, video, {
         onFrame: () => {
+          liveReadyRef.current = true;
           if (active) setFeed({ kind: "live" });
         },
         onError: (error) => {
           liveCloseRef.current = null;
+          liveReadyRef.current = false;
           if (active) setFeed({ kind: "unavailable", reason: errorText(error) });
         },
       });
@@ -284,6 +346,7 @@ export function CameraFeed({
     function stop() {
       liveCloseRef.current?.();
       liveCloseRef.current = null;
+      liveReadyRef.current = false;
     }
 
     function visibility() {
@@ -297,11 +360,32 @@ export function CameraFeed({
       }
     }
 
+    const shared: SharedCamera = {
+      live: () => (liveCloseRef.current && liveReadyRef.current ? video : null),
+      manualBusy: () => snapshotRef.current !== null,
+      suspend: () => {
+        sharedCaptureRef.current = true;
+        liveReadyRef.current = false;
+        stop();
+        if (active) setFeed(documentHidden() ? { kind: "paused" } : { kind: "connecting" });
+      },
+      resume: () => {
+        sharedCaptureRef.current = false;
+        if (active) {
+          setFeed(documentHidden() ? { kind: "paused" } : { kind: "connecting" });
+          start();
+        }
+      },
+    };
+    sharedCaptureRef.current = suspendedCameras.has(printer);
+    sharedCameras.set(printer, shared);
+
     start();
     document.addEventListener("visibilitychange", visibility);
     return () => {
       active = false;
       document.removeEventListener("visibilitychange", visibility);
+      if (sharedCameras.get(printer) === shared) sharedCameras.delete(printer);
       stop();
     };
   }, [printer, enabled, attempt]);
@@ -329,10 +413,14 @@ export function CameraFeed({
     // while the snapshot connection captures its frame.
     liveCloseRef.current?.();
     liveCloseRef.current = null;
+    liveReadyRef.current = false;
     setCapturing(true);
     setSnapshotError(null);
     setFeed({ kind: "connecting" });
     try {
+      const pending = suspendedCameras.has(printer) ? sharedCaptures.get(printer) : undefined;
+      if (pending) await pending.catch(() => undefined);
+      if (controller.signal.aborted) return;
       const captured = await captureCameraSnapshot(printer, controller.signal);
       if (controller.signal.aborted) return;
       const jpeg = captured.dataUrl.slice("data:image/jpeg;base64,".length);

@@ -6275,6 +6275,10 @@ pub fn run() {
             print_lab::print_lab_context,
             print_lab::camera::print_lab_camera_offer,
             print_lab::camera::print_lab_camera_snapshot,
+            print_lab::vision::print_lab_vision_start,
+            print_lab::vision::print_lab_vision_frame,
+            print_lab::vision::print_lab_vision_dismiss,
+            print_lab::vision::print_lab_vision_stop,
             print_lab::print_lab_models,
             print_lab::print_lab_preview,
             #[cfg(desktop)]

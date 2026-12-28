@@ -12,6 +12,7 @@ import { PrintersTab } from "./PrintersTab";
 import { PrintLabChat, PrintLabChatToggle } from "./PrintLabChat";
 import { SlicerTab } from "./SlicerTab";
 import { Viewport } from "./Viewport";
+import { VisionAlertsBanner } from "./VisionGuard";
 import "./PrintLab.css";
 
 export const PRINT_LAB_TABS = ["viewport", "slicer", "printers", "filament", "halot"] as const;
@@ -124,6 +125,7 @@ export function PrintLab({
         </div>
         <PrintLabChatToggle />
       </div>
+      {tab !== "printers" && <VisionAlertsBanner onOpen={() => setTab("printers")} />}
       <div className="print-lab-body">
         <div role="tabpanel" id={`print-lab-panel-${tab}`} aria-labelledby={`print-lab-tab-${tab}`}>
           {tab === "viewport" && (

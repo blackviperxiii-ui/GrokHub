@@ -472,6 +472,8 @@ pub fn user_cancelled(name: &str) -> String {
 /// Spike-2b: what the steps after a denied hard step in the same batch return.
 pub const NOT_EXECUTED: &str = "Not executed: earlier action failed";
 
+/// How every refusal for a missing folder begins.
+pub(crate) const NO_WORKSPACE_START: &str = "No workspace in this chat";
 /// A tool that needs a folder, and this chat has none.
 pub const NO_WORKSPACE: &str = "No workspace in this chat. Pick a folder, then try this again.";
 
