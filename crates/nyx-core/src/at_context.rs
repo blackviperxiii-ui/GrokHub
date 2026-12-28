@@ -480,7 +480,7 @@ pub fn resolve_symbol_ctags(cwd: &Path, name: &str) -> Option<String> {
 }
 
 fn run_ctags(cwd: &Path) -> Option<String> {
-    let mut cmd = Command::new("ctags");
+    let mut cmd = crate::proc_util::command("ctags");
     cmd.current_dir(cwd).args([
         "-R",
         "--excmd=number",
@@ -494,7 +494,6 @@ fn run_ctags(cwd: &Path) -> Option<String> {
         "-",
         ".",
     ]);
-    crate::proc_util::hide_windows_console(&mut cmd);
     crate::proc_util::output_within(&mut cmd, CTAGS_TIMEOUT, SYMBOL_TAGS_CAP)
 }
 
