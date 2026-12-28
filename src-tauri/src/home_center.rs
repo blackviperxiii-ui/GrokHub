@@ -1369,6 +1369,7 @@ mod tests {
                 calibration_default: true,
                 message: None,
                 exclude_object: None,
+                light: None,
                 box_status: None,
                 boxes: Vec::new(),
                 sampled_at_ms: Some(now),
