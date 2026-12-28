@@ -69,3 +69,15 @@ describe("Print Lab library API", () => {
     expect(call).toHaveBeenCalledWith("print_lab_discover_printers");
   });
 });
+
+describe("Print Lab output events", () => {
+  it("subscribes to files saved by agent tools", async () => {
+    const { subscribe } = await import("../../transport");
+    const { onPrintLabOutput } = await import("./api");
+    const stop = vi.fn();
+    vi.mocked(subscribe).mockResolvedValue(stop);
+    const handler = vi.fn();
+    await expect(onPrintLabOutput(handler)).resolves.toBe(stop);
+    expect(subscribe).toHaveBeenCalledWith("print-lab://output-written", handler);
+  });
+});

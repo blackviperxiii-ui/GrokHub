@@ -65,6 +65,15 @@ pub fn live_count() -> usize {
         .count()
 }
 
+/// Running background jobs right now as `(id, title)` pairs.
+pub fn active_runs() -> Vec<(u64, String)> {
+    runs()
+        .iter()
+        .filter(|r| matches!(r.phase, Phase::Running))
+        .map(|r| (r.id, r.title.clone()))
+        .collect()
+}
+
 /// Starts `task` on its own thread, as `origin`'s run, and returns its
 /// title at once.
 pub fn start(

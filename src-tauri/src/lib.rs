@@ -94,6 +94,7 @@ pub(crate) mod helper_asks;
 mod helper_loop;
 pub mod history;
 pub mod home;
+pub mod home_center;
 #[cfg(desktop)]
 mod home_fps;
 pub mod home_tiles;
@@ -166,6 +167,7 @@ pub mod permissions;
 pub mod personality;
 pub mod playbooks;
 pub mod plugins;
+pub mod cfs_tray;
 pub mod print_lab;
 pub mod privacy;
 pub mod proactive;
@@ -4784,9 +4786,13 @@ fn build_main_window(app: &tauri::App) -> tauri::Result<()> {
     let builder = builder.decorations(!capabilities::current().window_controls);
     // A start at login stays in the tray when closing keeps it there.
     #[cfg(desktop)]
-    let builder = builder.visible(!os_extras::starts_hidden(
+    #[cfg(desktop)]
+    let state = app.state::<ShellState>();
+    #[cfg(desktop)]
+    let builder = builder.visible(!shell_update::window_starts_hidden(
+        &state.config_dir,
         std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()),
-        current(&app.state::<ShellState>()).close_to_tray && capabilities::current().tray,
+        current(&state).close_to_tray && capabilities::current().tray,
     ));
     #[cfg(windows)]
     let builder = webview2_driver_overrides(builder);
@@ -5026,7 +5032,11 @@ pub fn run() {
                 let running = shell_update::version();
                 if let Some(old) = update_rollback::on_launch(&config_dir, &running) {
                     let mut cmd = nyx_core::proc_util::command(&old);
-                    cmd.args(std::env::args_os().skip(1));
+                    let visible_update = shell_update::take_update_restart(&config_dir);
+                    cmd.args(std::env::args_os().skip(1).filter(|arg| {
+                        !(visible_update
+                            && os_extras::at_login([arg.to_string_lossy().into_owned()]))
+                    }));
                     let _ = cmd.spawn();
                     std::process::exit(0);
                 }
@@ -5168,6 +5178,7 @@ pub fn run() {
                     },
                 ));
             }
+            print_lab::register_agent_tools(app.handle());
             #[cfg(desktop)]
             home_tiles::start_warmer(app.state::<ShellState>().config_dir.clone());
             #[cfg(desktop)]
@@ -6092,6 +6103,8 @@ pub fn run() {
             get_home,
             home::get_home_layout,
             home::get_home_slot,
+            home_center::get_home_center,
+            home_center::get_home_center_snapshot,
             get_pc_snapshot,
             startup_timing::ui_ready,
             get_mission,
@@ -6203,6 +6216,9 @@ pub fn run() {
             print_lab::plate::print_lab_plate_setup,
             print_lab::plate::print_lab_plate_save,
             print_lab::plate::print_lab_plate_install_slicer,
+            cfs_tray::cfs_tray_prepare,
+            cfs_tray::cfs_tray_approve,
+            cfs_tray::cfs_tray_discard,
             print_lab::print_lab_open_folder,
             print_lab::print_lab_blender_previews,
             print_lab::blender_status,

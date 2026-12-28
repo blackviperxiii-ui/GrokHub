@@ -202,7 +202,12 @@ describe("PrintersTab", () => {
     expect(screen.getByText("Objects: 2 · current part_a · excluded 1")).toBeVisible();
     expect(screen.getByText("CFS · fault · slot 1:0 · 30 °C · 21% RH")).toBeVisible();
     expect(screen.getByText("Box 1 · 31 °C · 19% RH")).toBeVisible();
-    expect(screen.getByText(/Box 1 slot 1: PLA #112233 · 80% \(active\)/)).toBeVisible();
+    const traySlot = screen.getByRole("listitem", { name: "A1 slot" });
+    expect(traySlot).toHaveTextContent("RFID");
+    expect(traySlot).toHaveTextContent("PLA");
+    expect(traySlot).toHaveTextContent("#112233");
+    expect(traySlot).toHaveTextContent("80% remaining");
+    expect(traySlot).toHaveTextContent("Feeding");
 
     expect(screen.queryByRole("button", { name: /\b(heat|move|pause|cancel|start|exclude)\b/i })).not.toBeInTheDocument();
   });

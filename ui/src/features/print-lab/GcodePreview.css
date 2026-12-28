@@ -1,0 +1,172 @@
+.gcode-slicer,
+.gcode-preview {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.gcode-slicer > .gcode-drop,
+.gcode-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.gcode-drop {
+  padding: 12px;
+  border: 1px dashed color-mix(in srgb, currentColor 30%, transparent);
+  border-radius: 10px;
+}
+
+.gcode-drop[data-dragging="true"] {
+  border-color: #4c8dff;
+  background: color-mix(in srgb, #4c8dff 12%, transparent);
+}
+
+.gcode-drop input {
+  max-width: 100%;
+}
+
+.gcode-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr);
+  gap: 10px;
+  height: clamp(320px, 55vh, 600px);
+}
+
+.gcode-stage[hidden] {
+  display: none;
+}
+
+.gcode-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  border-radius: 10px;
+  background: #17191c;
+}
+
+.gcode-layers {
+  display: flex;
+  gap: 8px;
+  padding: 4px;
+}
+
+.gcode-layers label {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 44px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.gcode-layers input[type="range"] {
+  writing-mode: vertical-lr;
+  direction: rtl;
+  flex: 1;
+  min-height: 100px;
+  width: 24px;
+  margin: 0;
+}
+
+.gcode-moves {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+
+.gcode-moves input {
+  width: 100%;
+  min-width: 0;
+}
+
+.gcode-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gcode-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 13px;
+}
+
+.gcode-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  border: 1px solid color-mix(in srgb, currentColor 35%, transparent);
+  border-radius: 2px;
+}
+
+.gcode-ramp {
+  display: inline-block;
+  width: min(240px, 40vw);
+  height: 10px;
+  border-radius: 5px;
+}
+
+.gcode-table-wrap {
+  overflow-x: auto;
+}
+
+.gcode-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.gcode-table caption {
+  text-align: left;
+  font-weight: 600;
+  padding-bottom: 6px;
+}
+
+.gcode-table th,
+.gcode-table td {
+  padding: 6px 10px;
+  text-align: right;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+}
+
+.gcode-table th:first-child {
+  text-align: left;
+}
+
+.gcode-note {
+  margin: 0;
+  font-size: 13px;
+  opacity: 0.8;
+}
+
+.gcode-plate {
+  display: block;
+  margin-bottom: 10px;
+}
+
+@media (max-width: 600px) {
+  .gcode-stage {
+    height: 340px;
+    gap: 4px;
+  }
+  .gcode-layers {
+    gap: 2px;
+    padding: 0;
+  }
+  .gcode-layers label {
+    width: 36px;
+    font-size: 11px;
+  }
+}

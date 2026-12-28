@@ -12,6 +12,7 @@
 - `crates/nyx-core/src/creality/router.rs`: the ports asked, in order, and `Fingerprint`.
 - `crates/nyx-core/src/creality/control.rs`: `UserTap`, `ActionPermit`, `StartPermit`, `watch_slots`.
 - `crates/nyx-core/src/creality/preflight.rs`: `Check`, `Receipt`, `SelfTest`.
+- `crates/nyx-core/src/creality/cfs.rs`: CFS slots. `MaterialDraft` and `modify_material` in `crates/nyx-core/src/creality/control.rs` edit non-RFID spools after one approval; `src-tauri/src/cfs_tray/mod.rs` holds the approval cards for `ui/src/features/print-lab/CfsTray.tsx`. Rescanning from the app (`refreshBox`) remains experimental and disabled.
 - `crates/nyx-agent/src/gate.rs`: `is_physical` refuses these tools with nobody here.
 
 ## Change recipe
@@ -30,6 +31,5 @@
 - A permit is spent by value and a `Receipt` starts one print. The printer is probed and read again right before each command.
 - `watch_slots` is the one command with no tap of its own: it can only pause, and only a print the person started.
 - Opening a USB port can restart an older board, so nothing opens one before a person presses Connect.
-
 ## See also
 - [print-alerts](print-alerts.md), [harness](harness.md), [nyx-agent](nyx-agent.md)

@@ -228,6 +228,16 @@ impl Session {
         Cfs::parse(self.state.get("boxsInfo")?)
     }
 
+    /// A field from the frames read so far.
+    pub(super) fn field(&self, key: &str) -> Option<&Value> {
+        self.state.get(key)
+    }
+
+    /// Forget a field, so the next wait answers only for new frames.
+    pub(super) fn forget(&mut self, key: &str) {
+        self.state.remove(key);
+    }
+
     /// The printer's entry for the sliced file `name`: its full path and what
     /// it knows about the job.
     pub(super) fn file(&mut self, name: &str) -> Option<Value> {

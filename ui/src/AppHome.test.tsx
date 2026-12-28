@@ -1,8 +1,8 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Capabilities, HomePage, HomeSlot, QuickChip, TileAction, TileView } from "./api";
+import type { Capabilities, HomePage, HomeSlot, HomeTile, QuickChip, TileAction, TileView } from "./api";
 
 // The real Home in the real App: where a tile, a chip or the chat may take you.
 const api = vi.hoisted(() => {
@@ -66,9 +66,10 @@ vi.mock("./api", async () => {
 });
 vi.mock("./Chat", () => ({
   newConversationId: () => "shell-new",
-  Chat: ({ onOpenView, prefill }: { onOpenView?: (view: string) => void; prefill?: { text: string; send?: boolean } }) => (
+  Chat: ({ onOpenView, prefill, open }: { onOpenView?: (view: string) => void; prefill?: { text: string; send?: boolean }; open?: { id: string } }) => (
     <div>
       <p>Chat page</p>
+      {open && <p>Saved chat {open.id}</p>}
       {prefill && <p>{prefill.send ? "Sends" : "Drafts"} {prefill.text}</p>}
       <button type="button" onClick={() => onOpenView?.("history")}>
         Recent chats from chat
@@ -76,22 +77,34 @@ vi.mock("./Chat", () => ({
     </div>
   ),
 }));
-vi.mock("./Automations", () => ({ Automations: () => null, resultLine: () => "" }));
+vi.mock("./Automations", () => ({
+  Automations: () => <ul><li data-home-tab="automations" data-home-anchor="auto-2" tabIndex={-1}>Second automation</li></ul>,
+  resultLine: () => "",
+}));
 vi.mock("./Journal", () => ({ Journal: () => <p>Journal page</p> }));
 vi.mock("./History", () => ({ History: () => <p>History page</p> }));
 vi.mock("./Library", () => ({ Library: () => <p>Library page</p> }));
 vi.mock("./UpdatesDrivers", () => ({ UpdatesDrivers: () => <p>Updates page</p> }));
-vi.mock("./Workboard", () => ({ Workboard: () => null }));
+vi.mock("./Workboard", () => ({ Workboard: ({ openCard }: { openCard?: { id: string } }) => <p>Workboard page {openCard?.id}</p> }));
 vi.mock("./Memory", () => ({ Memory: () => null }));
-vi.mock("./Agents", () => ({ Agents: () => null }));
+vi.mock("./Agents", () => ({ Agents: () => <p>Agents page</p> }));
 vi.mock("./Connectors", () => ({ Connectors: () => null }));
-vi.mock("./Skills", () => ({ Skills: () => null }));
+vi.mock("./Skills", () => ({ Skills: () => <p>Skills page</p> }));
 vi.mock("./Objectives", () => ({ Objectives: () => null }));
-vi.mock("./Pulse", () => ({ Pulse: () => null }));
+vi.mock("./Pulse", () => ({ Pulse: ({ focus }: { focus?: { id: string } }) => <p>Pulse page {focus?.id}</p> }));
+vi.mock("./features/print-lab/PrintLab", () => ({
+  PrintLab: ({ startTab, importPath }: { startTab?: string; importPath?: string }) => <p>Print Lab page {startTab} {importPath}</p>,
+}));
+vi.mock("./Team", () => ({ Team: () => <p>Team page</p> }));
+vi.mock("./Mods", () => ({ Mods: () => <p>Mods page</p> }));
+vi.mock("./Devices", () => ({ Devices: () => <p>Devices page</p> }));
+vi.mock("./Fleet", () => ({ Fleet: () => <p>Fleet page</p> }));
+vi.mock("./Marketplace", () => ({ Marketplace: () => <p>Marketplace page</p> }));
 vi.mock("./Imagine", () => ({ Imagine: () => null }));
-vi.mock("./Settings", () => ({ Settings: () => null }));
+vi.mock("./Settings", () => ({ Settings: ({ goTo }: { goTo?: { section: string } }) => <p>Settings page {goTo?.section}</p> }));
 
 import { App } from "./App";
+import { clearHomeSnapshotCache } from "./features/home-center/snapshot";
 
 const WEB: Capabilities = { ...api.CORE_ONLY, remote: true };
 const DESKTOP: Capabilities = { ...api.CORE_ONLY, desktopControl: true };
@@ -136,6 +149,7 @@ const tab = (name: string) => within(screen.getByRole("navigation", { name: "Vie
 
 describe("where Home and the chat can take you", () => {
   beforeEach(() => {
+    clearHomeSnapshotCache();
     api.getCapabilities.mockReset();
     api.getHome.mockReset().mockResolvedValue(PAGE);
     api.getHomeLayout.mockReset().mockResolvedValue(PAGE);
@@ -192,6 +206,7 @@ describe("where Home and the chat can take you", () => {
     api.getCapabilities.mockResolvedValue(WEB);
     render(<App />);
     await screen.findByRole("button", { name: "Home" });
+    await userEvent.click(tab("Chat"));
     await userEvent.click(screen.getByRole("button", { name: "Recent chats from chat" }));
     expect(tab("Chat")).toHaveAttribute("aria-current", "page");
     expect(screen.getByText("Chat page")).toBeVisible();
@@ -201,6 +216,8 @@ describe("where Home and the chat can take you", () => {
   it("on the desktop the same taps open their pages, Updates & Drivers included", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
+    await screen.findByRole("button", { name: "Home" });
+    await userEvent.click(tab("Chat"));
     await userEvent.click(await screen.findByRole("button", { name: "Recent chats from chat" }));
     expect(await screen.findByText("History page")).toBeVisible();
     expect(tab("History")).toHaveAttribute("aria-current", "page");
@@ -220,5 +237,117 @@ describe("where Home and the chat can take you", () => {
     expect(tab("Home")).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("listitem", { name: "Game Mode" })).toBeVisible();
     expect(screen.queryByText("Library page")).toBeNull();
+  });
+});
+
+function customTile(module: string, name: string, tile: HomeTile): HomeSlot {
+  return { slot: module, size: "large", module, name, purpose: "", refreshSecs: null, tile };
+}
+
+function actionTile(module: string, name: string, label: string, action: TileAction): HomeSlot {
+  const slot = navTile(module, name, label, "home");
+  if (slot.tile.kind === "view") slot.tile.view.buttons[0].action = action;
+  return slot;
+}
+
+describe("Home deep links", () => {
+  const ALL: Capabilities = {
+    ...DESKTOP,
+    pulse: true,
+    webAccess: true,
+    plugins: true,
+    library: true,
+    mods: true,
+    printLab: true,
+  };
+
+  function show(slots: HomeSlot[], caps: Capabilities = ALL) {
+    const page = { ...PAGE, slots };
+    api.getCapabilities.mockReset().mockResolvedValue(caps);
+    api.getHomeLayout.mockReset().mockResolvedValue(page);
+    api.quickChips.mockReset().mockResolvedValue([]);
+    render(<App />);
+  }
+
+  it("starts on Home and opens every page a tile names", async () => {
+    const pages: [string, string][] = [
+      ["print-lab", "Print Lab page viewport"],
+      ["agents", "Agents page"],
+      ["team", "Team page"],
+      ["skills", "Skills page"],
+      ["mods", "Mods page"],
+      ["devices", "Devices page"],
+      ["fleet", "Fleet page"],
+      ["marketplace", "Marketplace page"],
+      ["settings", "Settings page"],
+    ];
+    show([
+      ...pages.map(([page]) => navTile(page, page, `Go ${page}`, page)),
+      navTile("unknown", "Unknown", "Go unknown", "not-a-page"),
+    ]);
+    await screen.findByRole("listitem", { name: "print-lab" });
+    expect(tab("Home")).toHaveAttribute("aria-current", "page");
+    await screen.findByRole("button", { name: "Print Lab · Printers" });
+    for (const [page, text] of pages) {
+      await userEvent.click(within(screen.getByRole("listitem", { name: page })).getByRole("button", { name: `Go ${page}` }));
+      expect(await screen.findByText(text)).toBeVisible();
+      await userEvent.click(tab("Home"));
+    }
+    await userEvent.click(screen.getByRole("button", { name: "Go unknown" }));
+    expect(tab("Home")).toHaveAttribute("aria-current", "page");
+  });
+
+  it("opens the exact Pulse card, saved chat, Workboard card, automation and Print Lab target", async () => {
+    show([
+      customTile("pulse", "Pulse tile", {
+        kind: "pulse",
+        post: { id: "post-7", title: "Seventh post", summary: "", ago: "1h ago" },
+        idea: { id: "idea-3", title: "Third idea", action: "", skill: true },
+      }),
+      customTile("recent", "Recent", { kind: "recentChats", chats: [{ id: "chat-4", title: "Fourth chat", updated: 1 }] }),
+      customTile("autos", "Autos", { kind: "automations", active: 1, next: [{ id: "auto-2", name: "Morning", summary: "Daily" }] }),
+      actionTile("board", "Board", "Open board card", { kind: "nav", page: "workboard", entityId: "card-9" }),
+      actionTile("model", "Model", "Open model", { kind: "nav", page: "print-lab", entityId: "/home/user/model.stl" }),
+      actionTile("settings", "Settings tile", "Open privacy", { kind: "nav", page: "settings", entityId: "privacy" }),
+    ]);
+    const back = async () => userEvent.click(tab("Home"));
+
+    await userEvent.click(await screen.findByRole("button", { name: "Open Pulse" }));
+    expect(await screen.findByText("Pulse page post-7")).toBeVisible();
+    await back();
+    await userEvent.click(screen.getByRole("button", { name: "Third idea" }));
+    expect(await screen.findByText("Pulse page idea-3")).toBeVisible();
+    await back();
+    await userEvent.click(screen.getByRole("button", { name: "Fourth chat" }));
+    expect(await screen.findByText("Saved chat chat-4")).toBeVisible();
+    await back();
+    await userEvent.click(screen.getByRole("button", { name: "Open board card" }));
+    expect(await screen.findByText("Workboard page card-9")).toBeVisible();
+    await back();
+    await userEvent.click(screen.getByRole("button", { name: "Morning Daily" }));
+    await waitFor(() => expect(screen.getByText("Second automation")).toHaveFocus());
+    await back();
+    await userEvent.click(screen.getByRole("button", { name: "Open model" }));
+    expect(await screen.findByText("Print Lab page viewport /home/user/model.stl")).toBeVisible();
+    await back();
+    await userEvent.click(screen.getByRole("button", { name: "Open privacy" }));
+    expect(await screen.findByText("Settings page privacy")).toBeVisible();
+    await back();
+    await userEvent.click(screen.getByRole("button", { name: "Print Lab · Printers" }));
+    expect(await screen.findByText("Print Lab page printers")).toBeVisible();
+    await back();
+    await userEvent.click(screen.getByRole("button", { name: "Print Lab · Viewport" }));
+    expect(await screen.findByText("Print Lab page viewport")).toBeVisible();
+  });
+
+  it("keeps a paired browser on Home when a tile targets Print Lab", async () => {
+    show(
+      [actionTile("printers", "Printers", "Open printers", { kind: "nav", page: "print-lab", anchorId: "printers" })],
+      { ...ALL, remote: true },
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Open printers" }));
+    expect(tab("Home")).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByText(/Print Lab page/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Print Lab · Printers" })).toBeNull();
   });
 });

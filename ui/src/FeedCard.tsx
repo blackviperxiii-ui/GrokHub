@@ -851,7 +851,7 @@ export function IdeaRow({
   const addSkill = idea.skill && onAddSkill ? onAddSkill : null;
   const main = fix ?? addSkill ?? onDo;
   return (
-    <li className="idea-row" aria-label={idea.title}>
+    <li className="idea-row" aria-label={idea.title} data-idea-id={idea.id} tabIndex={-1}>
       <div className="idea-head">
         <button type="button" className="idea-main" disabled={busy} onClick={main}>
           <TopicIcon icon={idea.icon} fallback={IDEA_ICON} className="idea-icon" />

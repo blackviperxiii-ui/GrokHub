@@ -154,6 +154,16 @@ fn model_drop_offers_a_new_model_once_and_ignores_what_was_already_there() {
     let cards = crate::pulse::cards(&c).unwrap();
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].title, "New model: benchy.stl");
+    let index =
+        nyx_core::pulse_models::ModelIndex::open(&c.join(nyx_core::pulse_models::DB_FILE)).unwrap();
+    let mut names: Vec<_> = index
+        .models()
+        .unwrap()
+        .into_iter()
+        .map(|m| m.path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["benchy.stl", "old.stl"]);
 }
 
 fn run_git_in(dir: &Path, args: &[&str]) {

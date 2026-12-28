@@ -1,0 +1,1 @@
+- Home: add read-only Command Center backend aggregator and instant snapshot persistence for cold-start first paint.

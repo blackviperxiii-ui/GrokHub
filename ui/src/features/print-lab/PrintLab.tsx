@@ -4,10 +4,11 @@ import { PageShell } from "../../LayoutPrimitives";
 import { PageHead } from "../../ui";
 import { ErrorCard } from "../page-boundary/ErrorCard";
 import { useRovingTabs } from "../../features/roving-tabs/useRovingTabs";
-import { printLabFilament, printLabImportArtifact } from "./api";
+import { onPrintLabOutput, printLabFilament, printLabImportArtifact, type PrintLabOutput } from "./api";
 import { HeadlessPreviews } from "./HeadlessPreviews";
 import { PrintersTab } from "./PrintersTab";
 import { PrintLabChat, PrintLabChatToggle } from "./PrintLabChat";
+import { SlicerTab } from "./SlicerTab";
 import { useLoad } from "./useLoad";
 import { Viewport } from "./Viewport";
 import "./PrintLab.css";
@@ -21,14 +22,6 @@ export const TAB_LABELS: Record<PrintLabTab, string> = {
   printers: "Printers & CFS",
   filament: "Filament Ledger",
 };
-
-function SlicerTab() {
-  return (
-    <div>
-      <p>Slicing stays in a later phase. Pick a model on Viewport and check that it fits the build volume first.</p>
-    </div>
-  );
-}
 
 /** One tab's data: a Refresh button over a loading line, an error with Retry, or the content. */
 function LoadedTab<T>({
@@ -92,6 +85,31 @@ export function PrintLab({
   const [previewReload, setPreviewReload] = useState(0);
   const [modelsKey, setModelsKey] = useState(0);
   const [importError, setImportError] = useState<string | null>(null);
+  const [sliced, setSliced] = useState<PrintLabOutput | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    let stop: (() => void) | undefined;
+    onPrintLabOutput((output) => {
+      if (!live || !output || typeof output.name !== "string" || !output.name) return;
+      setPickedModel(output.name);
+      setModelsKey((n) => n + 1);
+      setPreviewReload((n) => n + 1);
+      if (output.tool === "print3d_slice") setSliced(output);
+    }).then(
+      (unlisten) => {
+        if (live) stop = unlisten;
+        else unlisten();
+      },
+      () => {
+        // Without the desktop event bridge, reopening Print Lab still loads the saved models.
+      },
+    );
+    return () => {
+      live = false;
+      stop?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!importPath) return;
@@ -156,7 +174,7 @@ export function PrintLab({
               <HeadlessPreviews model={pickedModel || undefined} reloadKey={previewReload} />
             </>
           )}
-          {tab === "slicer" && <SlicerTab />}
+          {tab === "slicer" && <SlicerTab sliced={sliced} />}
           {tab === "printers" && <PrintersTab />}
           {tab === "filament" && <FilamentTab />}
         </div>
