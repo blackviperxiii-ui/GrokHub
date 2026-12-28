@@ -131,3 +131,10 @@
   height: auto;
   background: color-mix(in srgb, currentColor 8%, transparent);
 }
+
+.print-lab-mesh-health {
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 10px;
+  padding: var(--space-3);
+  margin-bottom: var(--space-3);
+}
