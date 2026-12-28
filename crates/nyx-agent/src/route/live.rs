@@ -432,6 +432,7 @@ pub(crate) fn cool_down_for(config_dir: &Path, model: &str, err: &ClientError, n
             .retry_after_secs()
             .map_or(0, |s| s.saturating_mul(1000))
             .max(LIMIT_COOL_MS),
+        _ if no_endpoint(err) => LIMIT_COOL_MS,
         _ => OUTAGE_COOL_MS,
     };
     let until = now_ms.saturating_add(ms);
@@ -2107,11 +2108,17 @@ pub(crate) fn provider_fallible(err: &ClientError) -> bool {
         // OpenRouter's own account settings left this model no endpoint: the
         // next route can take the turn, so the raw notice never ends a chat.
         || policy_refused(err)
+        || no_endpoint(err)
 }
 
 /// OpenRouter refused this model under the account's privacy settings.
 pub(crate) fn policy_refused(err: &ClientError) -> bool {
     matches!(err, ClientError::Protocol(m) if m == super::providers::POLICY_REFUSED)
+}
+
+/// OpenRouter has no endpoint that can take this model's request.
+pub(crate) fn no_endpoint(err: &ClientError) -> bool {
+    matches!(err, ClientError::Protocol(m) if m == super::providers::NO_ENDPOINT)
 }
 
 /// Cooling key for every OpenRouter `:free` model. A privacy refusal is the
@@ -3448,7 +3455,7 @@ pub(crate) fn stream_routed_for_turn(
                     active_on_provider || crate::chatgpt_plan::is_model(&active_model);
                 let retryable = attempt < 4
                     && allow_cross_provider_failover
-                    && (!streamed || (policy_refused(&err) && shown_empty))
+                    && (!streamed || ((policy_refused(&err) || no_endpoint(&err)) && shown_empty))
                     && !matches!(err, ClientError::Cancelled)
                     && if active_alt {
                         provider_fallible(&err)
