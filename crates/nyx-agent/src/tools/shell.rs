@@ -39,7 +39,7 @@ pub fn schema() -> Value {
                 "command": {"type": "string"},
                 "timeout": {"type": "integer", "description": "Milliseconds. Default 120000. Maximum 300000. Ignored when is_background is true."},
                 "is_background": {"type": "boolean", "description": "Return a task id immediately. Read it with get_command_or_subagent_output."},
-                "working_directory": {"type": "string", "description": "Folder to run in, instead of cd. Default is the workspace."},
+                "working_directory": {"type": "string", "description": "Folder to run in, instead of cd. Default: workspace."},
                 "pty": {"type": "boolean", "description": "Run in a terminal, for programs that need one. No input."}
             },
             "required": ["command"],

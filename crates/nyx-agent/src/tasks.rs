@@ -2061,7 +2061,8 @@ mod tests {
     #[test]
     fn a_stopped_command_may_clean_up_and_a_halted_one_may_not() {
         let dir = scratch("stop-or-halt");
-        let ends: [(&str, fn(&str), &str); 2] = [
+        type End = fn(&str);
+        let ends: [(&str, End, &str); 2] = [
             (
                 "stop",
                 halt_session,
