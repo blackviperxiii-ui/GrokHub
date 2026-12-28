@@ -38,35 +38,37 @@ fn yes_and_no_both_count_as_an_answer() {
 }
 
 #[test]
-fn a_file_saved_with_a_snooze_still_loads() {
+fn a_file_saved_with_a_snooze_and_limits_still_loads() {
     let s: State = serde_json::from_str(
-        r#"{"enabled":true,"cloud":true,"snoozedUntil":99,"revision":3,"dailyCapCents":2,"monthlyCapCents":6}"#,
+        r#"{"enabled":true,"cloud":true,"snoozedUntil":99,"revision":3,"dailyCapCents":0,"monthlyCapCents":0,"charges":[{"day":"2026-12-28","cents":40}]}"#,
     )
     .unwrap();
     assert!(s.enabled && s.cloud && s.answered());
-    assert_eq!((s.daily_cap_cents, s.monthly_cap_cents), (2, 6));
     assert_eq!(s.hold(10, "2026-12-28"), None);
 }
 
 #[test]
-fn cloud_spending_needs_opt_in_and_stops_at_daily_and_monthly_caps() {
+fn attempts_stop_after_four_in_a_day() {
     let mut s = State::default();
     s.apply(Action::Enable);
-    assert!(s.reserve_cloud(s.revision, "2026-12-01").is_err());
-    s.apply(Action::CloudOn);
-    s.monthly_cap_cents = 6;
-    let rev = s.revision;
-    assert_eq!(s.reserve_cloud(rev, "2026-12-01"), Ok(()));
-    assert_eq!(s.reserve_cloud(rev, "2026-12-01"), Ok(()));
-    assert!(s.reserve_cloud(rev, "2026-12-01").is_err());
-    assert_eq!(s.spent_day("2026-12-01"), 4);
-    assert_eq!(s.reserve_cloud(rev, "2026-12-02"), Ok(()));
-    assert!(s.reserve_cloud(rev, "2026-12-03").is_err());
-    assert_eq!(s.spent_month("2026-12-03"), 6);
-    // Moving the clock back doesn't free spending.
-    assert!(s.reserve_cloud(rev, "2026-11-30").is_err());
-    assert_eq!(s.reserve_cloud(rev, "2027-01-01"), Ok(()));
-    assert_eq!(s.spent_month("2027-01-01"), 2);
+    let start = 10 * DAY_MS;
+    for i in 0..4 {
+        let now = start + i * RETRY_MS;
+        assert_eq!(s.hold(now, "2026-12-28"), None);
+        s.start_attempt(now, "2026-12-28");
+        assert!(s.hold(now + 1, "2026-12-28").is_some());
+    }
+    let later = start + 4 * RETRY_MS;
+    assert_eq!(
+        s.hold(later, "2026-12-28"),
+        Some("today's attempts are used")
+    );
+    // Moving the clock back a day doesn't earn more.
+    assert_eq!(
+        s.hold(later, "2026-12-27"),
+        Some("today's attempts are used")
+    );
+    assert_eq!(s.hold(later, "2026-12-29"), None);
 }
 
 #[test]
