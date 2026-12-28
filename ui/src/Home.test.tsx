@@ -32,7 +32,11 @@ const api = vi.hoisted(() => ({
 vi.mock("./api", () => api);
 
 import { Home, SETUP_COPIED, pollSecs, runAction, staleLabel } from "./Home";
-import { clearHomeSnapshotCache, writeCachedHomePage } from "./features/home-center/snapshot";
+import {
+  clearHomeSnapshotCache,
+  writeCachedHomeCenter,
+  writeCachedHomePage,
+} from "./features/home-center/snapshot";
 import { grouped } from "./xp";
 
 const XP: Xp = {
@@ -1272,5 +1276,93 @@ describe("Home", () => {
 
     await waitFor(() => expect(tile("PC Rig")).toHaveTextContent("RTX 5080"));
     expect(screen.queryByRole("list", { name: "Loading tiles" })).toBeNull();
+  });
+
+  it("renders cached Home Command Center snapshot immediately without skeleton while layout loads", () => {
+    writeCachedHomeCenter({
+      version: 1,
+      updatedAtMs: 1_750_000_000_000,
+      stale: true,
+      payload: {
+        needsAttention: {
+          total: 1,
+          counts: {
+            decisions: 1,
+            workboard: 0,
+            openLoops: 0,
+            helperQuestions: 0,
+            printerAlerts: 0,
+          },
+          items: [
+            {
+              id: "decision_inbox:cold-1",
+              source: "decision_inbox",
+              title: "Review cold-start approval",
+              detail: "Approval waiting",
+              severity: "normal",
+              targetView: "chat",
+              targetId: "chat-cold",
+              createdAtMs: null,
+              actions: [{ id: "allow", label: "Allow", kind: "approve", risk: "confirm" }],
+            },
+          ],
+        },
+        live: {
+          activeCount: 0,
+          printers: [],
+          bgRuns: { liveCount: 0, jobs: [] },
+          routines: [],
+        },
+        whatsNew: {
+          items: [
+            {
+              id: "pulse:cold-p1",
+              badge: "new",
+              source: "pulse",
+              title: "Cold-start digest item",
+              summary: "Rendered before layout finishes.",
+              ago: "1m ago",
+              targetView: "pulse",
+              targetId: "cold-p1",
+              risk: "low",
+            },
+          ],
+          pulsePosts: [],
+          ideas: [],
+          appUpdate: {
+            version: "3.16.0",
+            channel: "beta",
+            updatable: true,
+            phase: "idle",
+            targetVersion: null,
+            downloadPct: null,
+            note: null,
+            checkFailed: null,
+          },
+          updatesTile: {
+            headline: "Up to date",
+            caption: "",
+            detail: null,
+            tone: "normal",
+            checked: true,
+            waitingCount: 0,
+          },
+          modelDrops: [],
+        },
+        quickActions: [],
+      },
+    });
+    api.getHomeLayout.mockReturnValueOnce(new Promise<HomePage>(() => {}));
+
+    render(<Home {...routes()} conversationId="cold-cc" remote={false} />);
+
+    expect(screen.queryByRole("list", { name: "Loading tiles" })).toBeNull();
+    expect(screen.getByRole("region", { name: "Needs attention" })).toHaveTextContent(
+      "Review cold-start approval",
+    );
+    expect(screen.getByRole("region", { name: "What's new" })).toHaveTextContent(
+      "Cold-start digest item",
+    );
+    expect(screen.queryByRole("region", { name: "Live and in motion" })).toBeNull();
   });
 });

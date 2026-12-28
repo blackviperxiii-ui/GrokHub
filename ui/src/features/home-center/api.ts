@@ -193,3 +193,7 @@ export function getHomeCenter(conversationId?: string): Promise<HomeCenterSnapsh
 export function getHomeCenterSnapshot(): Promise<HomeCenterSnapshot | null> {
   return call<HomeCenterSnapshot | null>("get_home_center_snapshot");
 }
+
+export function dismissHomeOpenLoop(key: string): Promise<void> {
+  return call<void>("dismiss_home_open_loop", { key });
+}
