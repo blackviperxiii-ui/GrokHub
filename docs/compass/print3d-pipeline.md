@@ -28,8 +28,7 @@
 
 ## Non-obvious
 - `lib3mf` only writes 3MF here. It refuses files with a slicer's own attributes, such as `paint_color`, so `layout.rs` reads them.
-- Only the Linux CLI writes `--pipe` progress; elsewhere the Slicer tab shows a bar without a percent.
-- A filament sliced with a measured pressure advance carries the note `manual pressure advance`. `JobFacts` reads it and preflight then sends `enableSelfTest: 0`, because calibration would replace the number.
+- Only the Linux CLI writes `--pipe` progress; elsewhere the Slicer tab shows a bar without a percent. A filament sliced with a measured pressure advance carries the note `manual pressure advance`. `JobFacts` reads it and preflight then sends `enableSelfTest: 0`, because calibration would replace the number.
 - Linux AppImages install as `{config}/bin/orcaslicer/orca-slicer` and set `APPIMAGE_EXTRACT_AND_RUN=1` without `/dev/fuse`.
 - Fallback after a too-large model: designer pre-split, Orca export, manifold plane split, EasySlice, then Cleave GUI co-pilot.
 ## See also

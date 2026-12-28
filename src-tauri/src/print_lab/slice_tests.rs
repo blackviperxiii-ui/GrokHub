@@ -39,7 +39,19 @@ impl Lab {
 }
 
 impl Drop for Lab {
+    /// Leaves no run behind: other tests read the whole background list.
     fn drop(&mut self) {
+        let job = lock(&JOB).take();
+        if let Some(job) = job {
+            bg_runs::cancel_run(job.id);
+            while matches!(
+                bg_runs::job_phase(job.id),
+                Some(bg_runs::BgJobPhase::Running)
+            ) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            bg_runs::clear_for_test();
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -87,7 +99,6 @@ fn the_picker_lists_every_bundled_printer_and_starts_on_the_k2_plus() {
 #[test]
 fn a_slice_that_cannot_run_is_refused_before_it_starts() {
     let lab = Lab::new("refused");
-    let before = status();
     let refuse = |change: &dyn Fn(&mut Value), why: &str| {
         let mut asked = request();
         change(&mut asked);
@@ -115,7 +126,7 @@ fn a_slice_that_cannot_run_is_refused_before_it_starts() {
         },
         "Pressure advance",
     );
-    assert_eq!(status(), before);
+    assert!(status().is_none());
     assert_eq!(lab.files(), ["part.stl"]);
 }
 
