@@ -4,7 +4,6 @@
 - `crates/nyx-core/src/print3d/`: OrcaSlicer CLI, native 3MF/STL I/O (`lib3mf`), mesh-worker client, oversized-model split.
 - `sidecars/mesh-worker/`: out-of-process Python geometry worker (`manifold3d` + `trimesh`) over stdio JSON-RPC.
 - `src-tauri/src/bg_runs.rs`: cancellable background job handle (`start_job`, `cancel_run`, `job_phase`).
-
 ## Quick commands
 - `cargo test -p nyx-core --lib print3d --locked` and `tool_engine --locked`; `cargo test --manifest-path src-tauri/Cargo.toml --lib bg_runs --locked`
 
@@ -24,11 +23,12 @@
 - Linking AGPL-3.0 OrcaSlicer, GPL-3.0 EasySlice Print, or GPL-3.0 PyMeshLab into Rust or `src-tauri/tauri.conf.json`.
 - Omitting `--` before input file paths, allowing `;` in profile paths, spawning without `capture_cancellable`, or purchasing Cleave.
 
+## What depends on it
+- [creality](creality.md) consumes `JobFacts` from sliced `.3mf` plate gcode entries.
+
 ## Non-obvious
 - `lib3mf` only writes 3MF here. It refuses files with a slicer's own attributes, such as `paint_color`, so `layout.rs` reads them.
 - Linux AppImages install as `{config}/bin/orcaslicer/orca-slicer` and set `APPIMAGE_EXTRACT_AND_RUN=1` without `/dev/fuse`.
 - Fallback after a too-large model: designer pre-split, Orca export, manifold plane split, EasySlice, then Cleave GUI co-pilot.
-
 ## See also
-- [creality](creality.md) consumes `JobFacts` from sliced `.3mf` plate gcode entries.
 - [print3d](print3d.md), [creality](creality.md), [matter-sidecar](matter-sidecar.md), [nyx-core](nyx-core.md)
