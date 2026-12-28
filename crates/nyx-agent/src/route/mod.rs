@@ -60,6 +60,7 @@ pub mod local_image;
 pub mod local_kv;
 pub mod local_ladder;
 pub mod local_live;
+pub mod local_oom;
 pub mod local_pair;
 pub mod local_pair_fit;
 pub mod local_worker;

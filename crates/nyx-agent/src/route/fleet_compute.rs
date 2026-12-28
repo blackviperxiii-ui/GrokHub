@@ -684,6 +684,9 @@ impl ComputeDoor for HostGate {
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(str::to_string);
+        if local_http::structured(&body) {
+            super::local_spec::note_tools();
+        }
         let upstream = self
             .provider
             .acquire_upstream(requested.as_deref())

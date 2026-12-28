@@ -422,13 +422,13 @@ fn overrides_are_clamped_to_the_model_and_the_cpu() {
 
 #[test]
 fn a_drafter_is_reserved_before_the_context_is_sized() {
-    // A 12 GB card with 12,000 MB free: 9,600 MB to plan for.
+    // 12,640 MB free: 10,112 MB to plan for, 9,600 of it for a pair.
     let p = machine(
         vec![gpu(
             GpuVendor::Nvidia,
-            "NVIDIA GeForce RTX 3060",
-            12_288,
-            Some(12_000),
+            "NVIDIA GeForce RTX 4080",
+            16_384,
+            Some(12_640),
         )],
         32_768,
         Some(24_000),
@@ -1216,7 +1216,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
         .unwrap()
         .expect("the model plans alone");
     assert_eq!(blind.draft, None);
-    // A resident pair whose own 1,000 MB of VRAM leaves 1,000 free reads
+    // A resident pair whose own 1,400 MB of VRAM leaves 1,000 free reads
     // as no room against the probe alone, and fits once its own memory is
     // added back, as a fresh start of it (or a speed test) would see.
     let probe = |vram: u64| {
@@ -1225,7 +1225,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
             ram_free_mb: Some(24_000),
         }));
     };
-    probe(2_000);
+    probe(2_400);
     clear_resident();
     probe(1_000);
     mark_resident();
@@ -1246,10 +1246,43 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     set_profile(card(1_563, 24_000), root.join("local"));
     let (short, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
     assert!(short.draft.is_none());
-    // 1,700 MiB free gives 1,360: the genuine F16-reserved pair fits at
-    // 4,096 tokens but not 8,192, so the target shrinks before drafting.
+    // 1,700 MiB free gives 1,360: the pair fits at 4,096 tokens, but not with
+    // 512 MB left over, so the drafter stays off.
     set_profile(card(1_700, 24_000), root.join("local"));
-    let (args, key, dir) = launch_for(&binary, &model).unwrap().expect("planned");
+    let (tight, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert_eq!((tight.ctx, tight.draft), (8_192, None));
+    assert_eq!(local_spec::draft_status(), Some(no_room.clone()));
+    // 2,340 MiB free gives 1,872: room for the pair and the 512 MB. Untested,
+    // the model has it to itself.
+    set_profile(card(2_340, 24_000), root.join("local"));
+    let (untested, key, dir) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert_eq!((untested.ctx, untested.draft), (8_192, None));
+    assert_eq!(
+        local_spec::draft_status(),
+        Some(("Gemma 4 E4B draft model".to_string(), Decision::NeedsTest))
+    );
+    // Its speed test kept it: the genuine F16-reserved pair fits at 4,096
+    // tokens but not 8,192, so the target shrinks before drafting.
+    let verdict = |keep| {
+        nyx_core::local_draft::save_verdict(
+            &dir,
+            &nyx_core::local_draft::verdict_key(
+                &local_spec::verdict_device(&key, &dir),
+                G12B_FILE,
+                G12B_MTP,
+            ),
+            nyx_core::local_draft::Verdict {
+                keep,
+                acceptance: 0.6,
+                gain: if keep { 1.3 } else { 0.9 },
+                retest_at: None,
+                plain_tok_s: None,
+            },
+        )
+        .unwrap();
+    };
+    verdict(true);
+    let (args, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
     assert_eq!(
         (args.ngl, args.all_layers, args.ctx, args.kv),
         (17, 17, 4_096, KvType::Q8)
@@ -1265,7 +1298,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     );
     assert_eq!(
         local_spec::draft_status(),
-        Some(("Gemma 4 E4B draft model".to_string(), Decision::NeedsTest))
+        Some(("Gemma 4 E4B draft model".to_string(), Decision::On))
     );
     // An older out-of-memory record capped the layers: a pair ignores the
     // cap (it would refuse it on every launch) but keeps the context cap.
@@ -1296,8 +1329,9 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
         ))
     );
     set_overrides(Overrides::default());
-    // In the gaming setup the pair moves to RAM: a 1,360 MiB budget
-    // leaves room at 4,096 tokens after reserving the F16 draft KV.
+    // In the gaming setup the pair moves to RAM. Untested there, the model
+    // keeps the whole 1,360 MiB budget; once kept, the budget leaves room at
+    // 4,096 tokens after reserving the F16 draft KV.
     std::fs::remove_file(dir.join(AUTOTUNE_FILE)).unwrap();
     set_profile(card(6_000, 1_700), root.join("local"));
     let (gpu, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
@@ -1308,7 +1342,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     let (gaming, _, _) = gaming.unwrap().expect("planned");
     assert_eq!(
         (gaming.ngl, gaming.cpu_only, gaming.ctx, gaming.kv),
-        (0, true, 4_096, KvType::Q8)
+        (0, true, 8_192, KvType::Q8)
     );
     assert_eq!(gaming.draft, None, "untested heads wait during a game");
     nyx_core::local_draft::save_verdict(
@@ -1323,6 +1357,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
             acceptance: 0.6,
             gain: 1.3,
             retest_at: None,
+            plain_tok_s: None,
         },
     )
     .unwrap();
@@ -1330,24 +1365,10 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     let gaming = launch_for(&binary, &model);
     set_gaming_test(false);
     let (gaming, _, _) = gaming.unwrap().expect("planned");
+    assert_eq!(gaming.ctx, 4_096, "the context makes room for the heads");
     assert_eq!(gaming.draft.map(|d| d.on_gpu), Some(false));
     // A standing verdict against the heads: the model loads alone.
-    let device = "NVIDIA GeForce RTX";
-    nyx_core::local_draft::save_verdict(
-        &dir,
-        &nyx_core::local_draft::verdict_key(
-            &local_spec::verdict_device(device, &dir),
-            G12B_FILE,
-            G12B_MTP,
-        ),
-        nyx_core::local_draft::Verdict {
-            keep: false,
-            acceptance: 0.2,
-            gain: 0.9,
-            retest_at: None,
-        },
-    )
-    .unwrap();
+    verdict(false);
     let (alone, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
     assert_eq!((alone.ctx, alone.draft), (8_192, None));
     forget_draft_status();
@@ -1356,6 +1377,22 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
         l.tune_dir = None;
     }
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// The speed test kept the pair of `model` in this launch's profile.
+#[cfg(unix)]
+fn keep_pair(binary: &Path, model: &Path) {
+    let key = draft_plan(binary, model)
+        .and_then(|p| p.key)
+        .expect("a pair");
+    let keep = nyx_core::local_draft::Verdict {
+        keep: true,
+        acceptance: 0.6,
+        gain: 1.3,
+        retest_at: None,
+        plain_tok_s: None,
+    };
+    nyx_core::local_draft::save_verdict(&tune_dir().unwrap(), &key, keep).unwrap();
 }
 
 #[cfg(unix)]
@@ -1381,8 +1418,12 @@ fn a_vram_short_pair_sends_no_draft_flags_to_the_engine() {
     };
     let heads = root.join("drafters").join(G12B_MTP);
     let heads = heads.to_string_lossy();
-    // Room for both: the heads go out with their draft flags.
-    let paired = argv(1_700);
+    // Untested, the pair has room but the model starts alone.
+    let untested = argv(2_340);
+    assert!(!untested.iter().any(|a| *a == heads), "{untested:?}");
+    keep_pair(&binary, &model);
+    // Kept by its speed test: the heads go out with their draft flags.
+    let paired = argv(2_340);
     assert!(paired.windows(2).any(|w| w == ["--fit", "off"]));
     assert!(
         paired
@@ -1598,11 +1639,12 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
         }));
     };
     let probe = |vram: u64| free(vram, 24_000);
-    // 1,700 MB free plans for 1,360: the F16-reserved pair fits at the
-    // shortest context, and the pair with a 230 MB projector doesn't, so the
+    // 2,340 MB free plans for 1,872: the F16-reserved pair fits at the
+    // shortest context with 512 MB to spare, and the pair with a 230 MB projector doesn't, so the
     // vision launch keeps its projector and starts without the drafter.
-    set_profile(card(1_700, 24_000), root.join("local"));
-    probe(1_700);
+    set_profile(card(2_340, 24_000), root.join("local"));
+    probe(2_340);
+    keep_pair(&binary, &model);
     let (alone, _, _) = launch_for(&binary, &model)
         .unwrap()
         .expect("the pair plans");

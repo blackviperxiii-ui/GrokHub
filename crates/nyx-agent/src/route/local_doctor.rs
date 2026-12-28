@@ -347,7 +347,9 @@ fn draft_fact(drafter: &str, decision: ld::Decision) -> String {
     match decision {
         ld::Decision::On => format!("Draft model {drafter}: on."),
         ld::Decision::Off(why) => format!("Draft model {drafter}: off, because {why}."),
-        ld::Decision::NeedsTest => format!("Draft model {drafter}: on; speed test pending."),
+        ld::Decision::NeedsTest => {
+            format!("Draft model {drafter}: off until its speed test shows it helps.")
+        }
         ld::Decision::Held(why) => {
             format!("Draft model {drafter}: held back until its speed test passes, because {why}.")
         }
@@ -405,7 +407,7 @@ mod tests {
         );
         assert_eq!(
             draft_fact(d, ld::Decision::NeedsTest),
-            "Draft model Gemma 4 12B draft model: on; speed test pending."
+            "Draft model Gemma 4 12B draft model: off until its speed test shows it helps."
         );
         assert_eq!(
             draft_fact(d, ld::Decision::NoRoom),

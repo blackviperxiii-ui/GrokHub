@@ -189,7 +189,7 @@ pub fn lines(l: &LocalLive) -> Vec<String> {
                 None => format!("Draft model: {drafter} is on."),
             },
             Decision::NeedsTest => format!(
-                "Draft model: {drafter} is on; its speed test is pending and runs on its own when the computer is idle."
+                "Draft model: {drafter} is off until a speed test shows it helps here; the test runs on its own when the computer is idle."
             ),
             Decision::Held(why) => format!(
                 "Draft model: {drafter} is held back until its speed test passes, because {why}; the test runs on its own when the computer is idle."
@@ -420,6 +420,28 @@ fn slow_hint(
     Some(slow_line(t, split))
 }
 
+/// The model the no-room line was last said for, like [`SLOW_SAID`].
+static NO_ROOM_SAID: Mutex<Option<String>> = Mutex::new(None);
+
+/// The line for a drafter left off `model`'s launch for want of memory, once
+/// per loaded model (`said` holds the last one).
+fn no_room_hint(
+    said: &mut Option<String>,
+    model: &str,
+    status: Option<&(String, Decision)>,
+) -> Option<String> {
+    let (drafter, Decision::Off(local_spec::DRAFT_NO_ROOM)) = status? else {
+        return None;
+    };
+    if said.as_deref() == Some(model) {
+        return None;
+    }
+    *said = Some(model.to_string());
+    Some(format!(
+        "{drafter} was left off: there isn't enough free memory for it beside {model}, so replies run at the model's own speed."
+    ))
+}
+
 /// What to try instead of a dense model split with the CPU: the next smaller
 /// catalog model, else a smaller quant of the added file.
 fn smaller_than(model: Option<&local_setup::LocalModel>) -> String {
@@ -444,6 +466,7 @@ pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
         forget_line(conversation_id);
         return;
     };
+    super::local_oom::ran(&l.model);
     let catalog = super::local_swap::catalog_for(&l.model);
     let name = catalog.map_or_else(
         || {
@@ -458,8 +481,8 @@ pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
         conversation_id,
         catalog.map_or_else(|| name.clone(), |m| m.id.to_string()),
     );
-    let draft = local_spec::draft_status()
-        .is_some_and(|(_, d)| matches!(d, Decision::On | Decision::NeedsTest));
+    let status = local_spec::draft_status();
+    let draft = status.as_ref().is_some_and(|(_, d)| *d == Decision::On);
     // What runs decides whether the ask got its tier, not the running
     // model's label: a plan that keeps the model the ask wanted leaves the
     // label of whatever loaded it.
@@ -482,7 +505,11 @@ pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
             split.as_deref(),
         )
     });
-    if let (Some(line), Ok(mut warns)) = (slow, WARN_LINE.lock()) {
+    let no_room = NO_ROOM_SAID
+        .lock()
+        .ok()
+        .and_then(|mut said| no_room_hint(&mut said, &name, status.as_ref()));
+    if let (Some(line), Ok(mut warns)) = (slow.or(no_room), WARN_LINE.lock()) {
         warns.entry(conversation_id.to_string()).or_insert(line);
     }
     if let Ok(mut kinds) = LAST_KIND.lock() {
@@ -622,6 +649,21 @@ pub fn must_stay_here(conversation_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_draft_model_without_room_is_said_once_per_model() {
+        let status = |why| ("X draft model".to_string(), Decision::Off(why));
+        let no_room = status(local_spec::DRAFT_NO_ROOM);
+        let mut said = None;
+        assert_eq!(
+            no_room_hint(&mut said, "Gemma 4 E4B", Some(&no_room)).as_deref(),
+            Some("X draft model was left off: there isn't enough free memory for it beside Gemma 4 E4B, so replies run at the model's own speed.")
+        );
+        assert_eq!(no_room_hint(&mut said, "Gemma 4 E4B", Some(&no_room)), None);
+        assert!(no_room_hint(&mut said, "Gemma 4 E2B", Some(&no_room)).is_some());
+        let tools = status(local_spec::TOOLS_OFF);
+        assert_eq!(no_room_hint(&mut None, "Gemma 4 E4B", Some(&tools)), None);
+    }
+
     #[test]
     fn routing_reason_and_chat_line_explain_why_local_was_used() {
         assert_eq!(
@@ -777,7 +819,7 @@ mod tests {
         };
         assert_eq!(
             lines(&needs)[4],
-            "Draft model: X is on; its speed test is pending and runs on its own when the computer is idle."
+            "Draft model: X is off until a speed test shows it helps here; the test runs on its own when the computer is idle."
         );
         let no_room = LocalLive {
             draft: Some(("X".into(), Decision::NoRoom, None)),

@@ -1598,6 +1598,8 @@ fn ensure_production_runtime_for(
         {
             None
         }
+        // Nor is a background call that met a restart.
+        Err(e) if e == super::local_sidecar::DROPPING_DRAFT => None,
         Err(e) => {
             set_bootstrap_error(Some(e));
             None
@@ -1994,6 +1996,9 @@ pub(super) fn serve_request_streaming(
         }
         return out;
     }
+    if !req.tools.is_empty() {
+        super::local_spec::note_tools();
+    }
     // After the turn's model choice and surface guards are set, so a switch is
     // the same one the load is about to make. The note is sent before that
     // load waits.
@@ -2180,11 +2185,16 @@ fn serve_within_at(
     if requested_model.is_some_and(|m| m.trim() == FLEET_GPU_ROUTE_ID) {
         return try_fleet_gpu_within(class, text, effort, cancel);
     }
+    let class = class_row(class).map(|r| r.class).unwrap_or(class);
+    let chat = matches!(class, "chat:quick" | "chat:default" | "desktop:soft");
+    // Every other class answers in JSON.
+    if !chat {
+        super::local_spec::note_tools();
+    }
     let Some(rt) = runtime_for(requested_model, false) else {
         return Err(ClientError::Protocol(no_runtime_msg()));
     };
-    let class = class_row(class).map(|r| r.class).unwrap_or(class);
-    if matches!(class, "chat:quick" | "chat:default" | "desktop:soft") {
+    if chat {
         let mut deltas = String::new();
         let out = rt
             .chat_stream_at(

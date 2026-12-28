@@ -31,6 +31,8 @@ pub struct HttpLocalRuntime {
     in_flight: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// The server loaded its vision projector, so it reads pictures.
     sees_pictures: bool,
+    /// The server drafts, so it takes no [`structured`] request.
+    drafting: bool,
     /// True when talking to a router-mode server (`--models-preset`).
     routed: bool,
     /// Friendly model name used in plain-English overflow messages.
@@ -61,6 +63,7 @@ impl HttpLocalRuntime {
             unified: false,
             in_flight: None,
             sees_pictures: false,
+            drafting: false,
             routed: false,
             display_name: None,
         }
@@ -71,6 +74,24 @@ impl HttpLocalRuntime {
     pub fn with_sight(mut self, sees_pictures: bool) -> Self {
         self.sees_pictures = sees_pictures;
         self
+    }
+
+    /// The server loaded a draft model.
+    pub fn with_draft(mut self, drafting: bool) -> Self {
+        self.drafting = drafting;
+        self
+    }
+
+    /// Refuse a [`structured`] body on a server that drafts. Callers note
+    /// tool use before they ask for a server, which restarts it without its
+    /// drafter; this catches one that didn't, and starts that restart.
+    fn refuse_drafted(&self, body: &Value) -> Result<(), String> {
+        if !self.drafting || !structured(body) {
+            return Ok(());
+        }
+        super::local_spec::note_tools();
+        super::local_gov::request_restart();
+        Err(super::local_sidecar::DROPPING_DRAFT.into())
     }
 
     /// Mark whether the server runs in `--models-preset` router mode.
@@ -209,6 +230,7 @@ impl HttpLocalRuntime {
         if let Some(lean) = lean {
             lean.apply(&mut body);
         }
+        self.refuse_drafted(&body)?;
         // Ollama only: size options.num_ctx so the server does not keep a 4k
         // default and drop the prompt. Llama-server bases are unchanged.
         let prompt_tokens = messages
@@ -544,6 +566,7 @@ impl HttpLocalRuntime {
         stop: &nyx_core::http::StopSwitch,
         cancel: &CancelToken,
     ) -> Result<Result<nyx_core::http::Response, StatusBody>, String> {
+        self.refuse_drafted(body)?;
         let sent = nyx_core::http::with_stop(stop, || {
             Self::agent()
                 .post(&format!("{}/v1/chat/completions", self.base_url))
@@ -569,6 +592,21 @@ impl HttpLocalRuntime {
         }
         Ok(result)
     }
+}
+
+/// `body` offers tools or asks for JSON in one shape: the engine answers it
+/// under a grammar, which must never meet a draft model.
+pub(super) fn structured(body: &Value) -> bool {
+    let set = |key: &str| body.get(key).is_some_and(|v| !v.is_null());
+    let json = body
+        .pointer("/response_format/type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t != "text");
+    let tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|t| !t.is_empty());
+    tools || json || set("json_schema") || set("grammar")
 }
 
 fn is_lazy_chat_load_error(code: u16, body: &str) -> bool {
@@ -1443,6 +1481,7 @@ pub fn from_global_sidecar(busy: super::local_sidecar::Busy) -> Option<Arc<dyn L
         .with_thinking(end.thinking)
         .with_slots(end.slots, end.unified, end.in_flight)
         .with_sight(end.sees_pictures)
+        .with_draft(end.drafting)
         .with_routed(end.routed)
         .with_display_name(end.model_name);
     if end.routed {
@@ -2139,6 +2178,48 @@ mod tests {
         );
         assert_eq!(bodies[0].get("response_format"), None);
         assert_eq!(bodies[0].get("tool_choice"), None);
+    }
+
+    #[test]
+    fn a_drafting_server_is_never_sent_tools_or_a_json_reply() {
+        use super::super::local_sidecar::DROPPING_DRAFT;
+        let (base, server) = capture_server(1);
+        let rt = HttpLocalRuntime::new(&base, "t").with_draft(true);
+        assert_eq!(
+            rt.ask_json("s", "u", &Lean::difficulty()),
+            Err(DROPPING_DRAFT.into())
+        );
+        let tools = json!({"messages": [], "tools": [{"type": "function"}]});
+        assert_eq!(rt.refuse_drafted(&tools), Err(DROPPING_DRAFT.to_string()));
+        // Plain chat goes through, and is the only request the server saw.
+        let hello = ChatMessage {
+            role: "user".into(),
+            content: "hello".into(),
+        };
+        let _ = rt.chat_once(&[hello], None, None);
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies[0]["messages"][0]["content"], "hello");
+        super::super::local_gov::reset_for_test();
+    }
+
+    #[test]
+    fn a_body_under_a_grammar_is_structured_and_plain_chat_is_not() {
+        for body in [
+            json!({"tools": [{"type": "function"}]}),
+            json!({"response_format": {"type": "json_schema"}}),
+            json!({"response_format": {"type": "json_object"}}),
+            json!({"json_schema": {"type": "object"}}),
+            json!({"grammar": "root ::= \"a\""}),
+        ] {
+            assert!(structured(&body), "{body}");
+        }
+        for body in [
+            json!({"messages": []}),
+            json!({"tools": [], "grammar": null}),
+            json!({"response_format": {"type": "text"}}),
+        ] {
+            assert!(!structured(&body), "{body}");
+        }
     }
 
     #[test]
