@@ -22,14 +22,76 @@ use nyx_core::home::updates::{
 /// Update entries waiting.
 static LAST: Mutex<Option<Sources>> = Mutex::new(None);
 
-/// What the last page read found, if the page was opened this run.
+/// The app's own newer version, as the latest successful updater check found it,
+/// with a count of checks. Lock this before `LAST` when holding both.
+static APP_NEWER: Mutex<(u64, Option<String>)> = Mutex::new((0, None));
+static LAST_READ: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the last read found, if the page or the background warmer read it.
 pub fn last() -> Option<Sources> {
     LAST.lock().ok().and_then(|s| s.clone())
+}
+
+/// Keeps the tile in step with every successful check of the app's updater.
+pub fn note_app_update(newer: Option<String>) {
+    let mut app = APP_NEWER.lock().unwrap_or_else(|e| e.into_inner());
+    app.0 += 1;
+    app.1 = newer.clone();
+    if let Ok(mut slot) = LAST.lock() {
+        if let Some(s) = slot.as_mut() {
+            s.loadout_newer = newer;
+        }
+    }
+}
+
+/// Reads the update lists in the background at startup and every ten
+/// minutes, so the tile has counts before the page is opened. Waits while a
+/// game runs.
+pub fn warm(config_dir: &Path) {
+    use std::sync::atomic::Ordering;
+    if cfg!(mobile) || gaming() {
+        return;
+    }
+    let due = LAST_READ
+        .lock()
+        .map(|t| t.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(600)))
+        .unwrap_or(false);
+    if !due || WARMING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let dir = config_dir.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("warm-updates".into())
+        .spawn(move || {
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    WARMING.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _done = Done;
+            let updatable = crate::shell_update::UpdateView::now(&dir).updatable;
+            read_with(&dir, None, updatable, true);
+        });
+    if spawned.is_err() {
+        WARMING.store(false, Ordering::Release);
+    }
 }
 
 /// Reads every source this PC has. `loadout_newer` comes from the app's own
 /// updater check, which the caller runs first (it is async).
 pub fn read(config_dir: &Path, loadout_newer: Option<String>, updatable: bool) -> Sources {
+    read_with(config_dir, loadout_newer, updatable, false)
+}
+
+fn read_with(
+    config_dir: &Path,
+    loadout_newer: Option<String>,
+    updatable: bool,
+    background: bool,
+) -> Sources {
+    let revision = APP_NEWER.lock().unwrap_or_else(|e| e.into_inner()).0;
     let os = if cfg!(windows) {
         Os::Windows
     } else {
@@ -65,6 +127,19 @@ pub fn read(config_dir: &Path, loadout_newer: Option<String>, updatable: bool) -
         gaming,
         drivers,
     };
+    let sources = store(sources, revision, background);
+    *LAST_READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    sources
+}
+
+/// Stores a finished read with the latest app update. The background read
+/// always uses the latest check; a page read uses it when a check finished
+/// while the page was reading.
+fn store(mut sources: Sources, revision: u64, background: bool) -> Sources {
+    let app = APP_NEWER.lock().unwrap_or_else(|e| e.into_inner());
+    if background || app.0 != revision {
+        sources.loadout_newer = app.1.clone();
+    }
     if let Ok(mut slot) = LAST.lock() {
         *slot = Some(sources.clone());
     }
@@ -594,5 +669,43 @@ mod tests {
         assert!(system_sentence(Elevated::Done)
             .unwrap()
             .starts_with("System updated."));
+    }
+
+    #[test]
+    fn a_read_keeps_the_app_update_found_while_it_ran() {
+        note_app_update(None);
+        let revision = APP_NEWER.lock().unwrap().0;
+        let stale = Sources {
+            version: "1.0.0".into(),
+            loadout_newer: None,
+            ..Sources::default()
+        };
+        note_app_update(Some("2.0.0".into()));
+
+        let stored = store(stale.clone(), revision, true);
+        assert_eq!(stored.loadout_newer.as_deref(), Some("2.0.0"));
+        assert_eq!(last().unwrap().loadout_newer.as_deref(), Some("2.0.0"));
+
+        let page = store(stale.clone(), revision, false);
+        assert_eq!(page.loadout_newer.as_deref(), Some("2.0.0"));
+
+        let revision = APP_NEWER.lock().unwrap().0;
+        note_app_update(None);
+        let installed = Sources {
+            loadout_newer: Some("2.0.0".into()),
+            ..stale.clone()
+        };
+        assert_eq!(store(installed, revision, true).loadout_newer, None);
+        assert_eq!(last().unwrap().loadout_newer, None);
+
+        let revision = APP_NEWER.lock().unwrap().0;
+        let own = Sources {
+            loadout_newer: Some("3.0.0".into()),
+            ..stale
+        };
+        assert_eq!(
+            store(own, revision, false).loadout_newer.as_deref(),
+            Some("3.0.0")
+        );
     }
 }
