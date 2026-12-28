@@ -555,7 +555,14 @@ impl ManagedBenchEngine {
     }
 
     pub(crate) fn current(&self, config_dir: &Path) -> bool {
-        Self::capture(&nyx_core::runtime_download::server_path(config_dir)).as_ref() == Some(self)
+        [
+            config_dir.to_path_buf(),
+            nyx_core::rocm_engine::rocm_dir(config_dir),
+        ]
+        .iter()
+        .any(|dir| {
+            Self::capture(&nyx_core::runtime_download::server_path(dir)).as_ref() == Some(self)
+        })
     }
 
     fn scope(&self, machine: &str) -> String {
@@ -630,13 +637,24 @@ fn loopback_base(base: &str) -> bool {
 /// warm-up turn followed by a ~1k-token prompt. Uses server `timings` when
 /// available and falls back to wall-clock timing otherwise.
 pub fn measure_first_load_http(base_url: &str, token: &str) -> Result<FirstLoadSpeed, String> {
-    measure_first_load_http_checked(base_url, token, false, || Ok(()))
+    measure_first_load_http_checked(base_url, token, false, true, || Ok(()))
+}
+
+/// [`measure_first_load_http`] that reads the whole prompt every time, so
+/// repeated runs measure the same work.
+pub(super) fn measure_uncached(
+    base_url: &str,
+    token: &str,
+    routed: bool,
+) -> Result<FirstLoadSpeed, String> {
+    measure_first_load_http_checked(base_url, token, routed, false, || Ok(()))
 }
 
 fn measure_first_load_http_checked(
     base_url: &str,
     token: &str,
     routed: bool,
+    prompt_cache: bool,
     after_warmup: impl FnOnce() -> Result<(), String>,
 ) -> Result<FirstLoadSpeed, String> {
     let base = base_url.trim().trim_end_matches('/');
@@ -661,6 +679,9 @@ fn measure_first_load_http_checked(
         });
         if routed {
             body["model"] = json!(super::local_preset::SLOT_CHAT);
+        }
+        if !prompt_cache {
+            body["cache_prompt"] = json!(false);
         }
         body
     };
@@ -807,7 +828,7 @@ pub(crate) fn spawn_first_load_bench(
         .name("model-first-bench".into())
         .spawn(move || {
             let mut observed = None;
-            let measured = measure_first_load_http_checked(&base_url, &token, routed, || {
+            let measured = measure_first_load_http_checked(&base_url, &token, routed, true, || {
                 let backend = super::local_sidecar::confirm_loaded_backend(&token)
                     .ok_or("the loaded backend is not verified")?;
                 let machine = engine.scope(&measured_machine_key(&profile, backend));

@@ -657,6 +657,10 @@ describe("Settings", () => {
     render(<Settings caps={{ ...BASICS, remote: true }} />);
     expect(await screen.findByText(REMOTE_NOTE)).toBeInTheDocument();
     expect(screen.queryByText(/^Game companion row/)).toBeNull();
+    // Wide pages lay these out in columns, so each heading travels with its own values.
+    const defaults = screen.getByRole("region", { name: "Defaults" });
+    expect(within(defaults).getByRole("heading", { name: "Defaults" })).toBeInTheDocument();
+    expect(within(defaults).getByText("Work folder")).toBeInTheDocument();
   });
 
   // Walks ~15 sections. On Windows CI this runs beside a release-profile

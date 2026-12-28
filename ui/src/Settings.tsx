@@ -918,14 +918,22 @@ function RemoteSettings({
               <dt>Version</dt>
               <dd>{settings.version}</dd>
             </dl>
-            <h2>{SECTION_LABELS.defaults}</h2>
-            <Defaults settings={settings} readOnly />
-            <h2>{SECTION_LABELS.behavior}</h2>
-            <Behavior tray readOnly />
-            <h2>{SECTION_LABELS.privacy}</h2>
-            <Privacy readOnly />
-            <h2>{SECTION_LABELS.background}</h2>
-            <Background />
+            <section className="settings-group" aria-label={SECTION_LABELS.defaults}>
+              <h2>{SECTION_LABELS.defaults}</h2>
+              <Defaults settings={settings} readOnly />
+            </section>
+            <section className="settings-group" aria-label={SECTION_LABELS.behavior}>
+              <h2>{SECTION_LABELS.behavior}</h2>
+              <Behavior tray readOnly />
+            </section>
+            <section className="settings-group" aria-label={SECTION_LABELS.privacy}>
+              <h2>{SECTION_LABELS.privacy}</h2>
+              <Privacy readOnly />
+            </section>
+            <section className="settings-group" aria-label={SECTION_LABELS.background}>
+              <h2>{SECTION_LABELS.background}</h2>
+              <Background />
+            </section>
           </div>
         </div>
       </div>

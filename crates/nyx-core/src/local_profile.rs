@@ -4,6 +4,7 @@
 //! and tests plug in mocked machines; every field has a conservative default
 //! when a reader finds nothing. The parsers here are pure.
 
+use crate::gpu_arch;
 use crate::local_picker::{self, CpuSimd};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -55,6 +56,12 @@ pub struct Gpu {
     /// Apple Silicon: one pool of unified memory.
     pub unified: bool,
     pub driver: String,
+    /// PCI device id (`0x7550`), when the reader knows it.
+    #[serde(default)]
+    pub device_id: Option<String>,
+    /// AMD architecture (`gfx1100`) of a discrete card, when known.
+    #[serde(default)]
+    pub gfx: Option<String>,
 }
 
 impl Gpu {
@@ -538,6 +545,8 @@ pub fn parse_nvidia_smi_all(text: &str) -> Vec<Gpu> {
                 integrated: false,
                 unified: false,
                 driver: driver.into(),
+                device_id: None,
+                gfx: None,
             })
         })
         .collect()
@@ -560,6 +569,8 @@ pub struct DrmCard {
     pub device: String,
     /// The model as `pci.ids` names it (`Navi 48 [Radeon RX 9070/9070 XT/9070 GRE]`).
     pub pci_name: Option<String>,
+    /// The kernel's `gfx_target_version` for this device (`110001`).
+    pub gfx_target_version: Option<u32>,
 }
 
 /// AMD below this much VRAM is an APU's carve-out, not a card, when the
@@ -647,6 +658,22 @@ fn drm_driver_label(driver: &str) -> String {
     }
 }
 
+/// The architecture of a discrete AMD card: what the kernel reports, else by
+/// PCI id. An iGPU gets none, so nothing picks an engine for it.
+fn discrete_gfx(
+    vendor: GpuVendor,
+    integrated: bool,
+    device: &str,
+    target_version: Option<u32>,
+) -> Option<String> {
+    if vendor != GpuVendor::Amd || integrated {
+        return None;
+    }
+    target_version
+        .and_then(gpu_arch::gfx_from_target_version)
+        .or_else(|| gpu_arch::gfx_from_pci_id(device).map(String::from))
+}
+
 /// GPUs from DRM sysfs. NVIDIA cards are skipped: `nvidia-smi` reads them.
 pub fn gpus_from_drm(cards: &[DrmCard]) -> Vec<Gpu> {
     const MIB: u64 = 1_024 * 1_024;
@@ -658,7 +685,11 @@ pub fn gpus_from_drm(cards: &[DrmCard]) -> Vec<Gpu> {
                 GpuVendor::Amd => {
                     let mb = c.vram_total? / MIB;
                     let codename = amd_apu_codename(&c.device);
-                    let apu = codename.is_some() || mb < APU_CARVEOUT_MAX_MB;
+                    let apu = codename.is_some()
+                        || mb < APU_CARVEOUT_MAX_MB
+                        || c.gfx_target_version
+                            .and_then(gpu_arch::gfx_from_target_version)
+                            .is_some_and(|gfx| gpu_arch::apu_only(&gfx));
                     let fallback = match (codename, apu) {
                         (Some(code), _) => format!("AMD Radeon Graphics ({code})"),
                         (None, true) => "AMD Radeon iGPU".into(),
@@ -689,6 +720,8 @@ pub fn gpus_from_drm(cards: &[DrmCard]) -> Vec<Gpu> {
                 integrated,
                 unified: false,
                 driver: drm_driver_label(&c.driver),
+                device_id: gpu_arch::pci_device_id(&c.device),
+                gfx: discrete_gfx(vendor, integrated, &c.device, c.gfx_target_version),
             })
         })
         .collect()
@@ -702,9 +735,10 @@ fn looks_integrated(name: &str) -> bool {
         || n.contains("microsoft basic")
 }
 
-/// Windows: `Name,Bytes` CSV of each display adapter's 64-bit
+/// Windows: `Name,Bytes,Device` CSV of each display adapter's 64-bit
 /// `HardwareInformation.qwMemorySize` (the registry value DXGI reports as
-/// dedicated memory; WMI's `AdapterRAM` stops at 4 GB).
+/// dedicated memory; WMI's `AdapterRAM` stops at 4 GB) and its hardware id
+/// (`PCI\VEN_1002&DEV_7550`), which may be missing.
 pub fn parse_windows_gpus(csv: &str) -> Vec<Gpu> {
     const MIB: u64 = 1_024 * 1_024;
     csv.lines()
@@ -713,7 +747,15 @@ pub fn parse_windows_gpus(csv: &str) -> Vec<Gpu> {
             if l.is_empty() || l.to_ascii_lowercase().starts_with("\"name\"") {
                 return None;
             }
-            let (name, bytes) = l.rsplit_once(',')?;
+            let (rest, last) = l.rsplit_once(',')?;
+            let unquoted = |s: &str| s.trim().trim_matches('"').trim().to_string();
+            let (name, bytes, device) = match unquoted(last).parse::<u64>() {
+                Ok(_) => (rest, last, None),
+                Err(_) => {
+                    let (name, bytes) = rest.rsplit_once(',')?;
+                    (name, bytes, gpu_arch::pci_device_id(&unquoted(last)))
+                }
+            };
             let name = name.trim().trim_matches('"').trim();
             let bytes: u64 = bytes.trim().trim_matches('"').parse().ok()?;
             if name.is_empty() || name.to_ascii_lowercase().contains("microsoft basic") {
@@ -721,14 +763,20 @@ pub fn parse_windows_gpus(csv: &str) -> Vec<Gpu> {
             }
             let vram_mb = bytes / MIB;
             let integrated = looks_integrated(name) || vram_mb < 1_024;
+            let vendor = GpuVendor::from_name(name);
+            let gfx = device
+                .as_deref()
+                .and_then(|d| discrete_gfx(vendor, integrated, d, None));
             Some(Gpu {
-                vendor: GpuVendor::from_name(name),
+                vendor,
                 name: name.into(),
                 vram_mb: if integrated { 0 } else { vram_mb },
                 free_vram_mb: None,
                 integrated,
                 unified: false,
                 driver: String::new(),
+                device_id: device,
+                gfx,
             })
         })
         .collect()
@@ -756,7 +804,14 @@ pub fn parse_vulkan_summary(text: &str) -> Vec<Gpu> {
                     integrated: false,
                     unified: false,
                     driver: String::new(),
+                    device_id: None,
+                    gfx: None,
                 });
+            }
+            "deviceID" => {
+                if let Some(g) = cur.as_mut() {
+                    g.device_id = gpu_arch::pci_device_id(v);
+                }
             }
             "deviceName" => {
                 if let Some(g) = cur.as_mut() {

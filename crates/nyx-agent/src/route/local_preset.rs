@@ -758,6 +758,8 @@ mod tests {
                 integrated: false,
                 unified: false,
                 driver: String::new(),
+                device_id: None,
+                gfx: None,
             }],
             cpu: CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
             ram_mb: 65_536,

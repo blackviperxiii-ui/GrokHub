@@ -521,6 +521,24 @@
   .settings-pane .settings > :is(p, label) {
     max-width: 640px;
   }
+
+  /* The two long model sections flow down one column and on into the next, so
+     they read in order without a long scroll beside an empty page. */
+  .settings-pane .settings > :is(.local-ai, .ai-models) {
+    display: block;
+    grid-column: 1 / -1;
+    columns: 520px;
+    column-gap: var(--space-40);
+  }
+
+  .settings-pane .settings > :is(.local-ai, .ai-models) > * {
+    break-inside: avoid;
+    margin-block: 0 var(--space-16);
+  }
+
+  .settings-pane .settings > :is(.local-ai, .ai-models) > :is(h2, h3) {
+    break-after: avoid;
+  }
 }
 
 .settings .settings-group,
