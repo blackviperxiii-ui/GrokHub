@@ -1,0 +1,1 @@
+- Local models: detect native tool support, reuse cached tool schemas, fall back to model-family templates, stop excessive thinking, and preserve cached prompt prefixes across tool turns.

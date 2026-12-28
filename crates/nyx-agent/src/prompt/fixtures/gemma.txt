@@ -1,0 +1,14 @@
+<start_of_turn>user
+Be brief.
+
+Read main.rs<end_of_turn>
+<start_of_turn>model
+
+<tool_call>
+{"name": "read_file", "arguments": {"path":"main.rs"}}
+</tool_call><end_of_turn>
+<start_of_turn>user
+<tool_response>
+fn main() {}
+</tool_response><end_of_turn>
+<start_of_turn>model

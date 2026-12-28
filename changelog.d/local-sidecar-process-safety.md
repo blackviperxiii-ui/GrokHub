@@ -1,0 +1,1 @@
+- Local models: remove orphaned llama-server processes, refuse foreign servers on a conflicting port, verify that cancelled generation stops, and stop both paired servers when either one dies.
