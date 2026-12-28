@@ -1043,8 +1043,8 @@ impl Session {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err("Type a message first.".into());
         }
-        let print_lab_view = print_lab_view
-            .or_else(|| crate::turns::print_lab_view(&self.config_dir, &self.id));
+        let print_lab_view =
+            print_lab_view.or_else(|| crate::turns::print_lab_view(&self.config_dir, &self.id));
         // The resume is the window's own text; anything else the person
         // typed is a new goal step, and either way the resume is spent.
         let resume = self.resume_due.swap(false, Ordering::SeqCst) && text.trim() == RESUME_TEXT;
@@ -1739,9 +1739,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         );
         let ran = engine.prompt_pictures(&sent, &pictures, &mut |event| {
             let event = match event {
-                AcpEvent::Unsteered(texts)
-                    if crate::turns::is_print_lab_chat(&conversation_id) =>
-                {
+                AcpEvent::Unsteered(texts) if crate::turns::is_print_lab_chat(&conversation_id) => {
                     AcpEvent::Unsteered(
                         texts
                             .iter()

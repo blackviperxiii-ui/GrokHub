@@ -6378,7 +6378,9 @@ mod command_tests {
                 "turns::note_sent(&state.config_dir, &conversation_id, &text, &typed)?;",
             ))
             .expect("chat_turn notes the message");
-        let runs = turn.find("session.prompt_with_print_lab(").expect("the turn runs");
+        let runs = turn
+            .find("session.prompt_with_print_lab(")
+            .expect("the turn runs");
         assert!(noted < runs, "{turn}");
         let handoff = turn
             .find(&squeeze("crate::chat_handoff::with_context("))

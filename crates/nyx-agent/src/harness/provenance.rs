@@ -82,7 +82,8 @@ pub fn begin(history: &[InputItem], recall: &[String], workspace: &Path, depth: 
                                     let lead = own.trim_start();
                                     if crate::tools::fence::looks_fenced(&own)
                                         || lead.starts_with(BACKGROUND_NOTICE)
-                                        || lead.starts_with(nyx_core::panel_spec::PANEL_ACTION_PREFIX)
+                                        || lead
+                                            .starts_with(nyx_core::panel_spec::PANEL_ACTION_PREFIX)
                                     {
                                         continue;
                                     }

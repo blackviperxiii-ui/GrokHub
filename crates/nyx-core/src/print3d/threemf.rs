@@ -315,9 +315,7 @@ pub fn read_3mf_slice_with<T>(
         return Ok(None);
     };
     let result = {
-        let file = archive
-            .by_index(*index)
-            .map_err(super::painted::broken)?;
+        let file = archive.by_index(*index).map_err(super::painted::broken)?;
         if file.size() > LIMIT {
             return Err("The sliced G-code is too large to read safely.".into());
         }

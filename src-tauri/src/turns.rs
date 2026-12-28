@@ -502,9 +502,8 @@ pub(crate) fn without_print_lab(message: &str) -> String {
 
 pub(crate) fn attach_print_lab(message: &str, context: &ContextReply) -> String {
     let original = without_print_lab(message);
-    let json = serde_json::to_string(context).unwrap_or_else(|_| {
-        "{\"print_lab_context\":{\"schema_version\":1}}".to_string()
-    });
+    let json = serde_json::to_string(context)
+        .unwrap_or_else(|_| "{\"print_lab_context\":{\"schema_version\":1}}".to_string());
     // JSON escapes keep the data intact while nothing in it can close the
     // fence, start a line or name a file reference.
     let mut safe = String::with_capacity(json.len());
