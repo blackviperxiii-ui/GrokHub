@@ -49,7 +49,7 @@ export function PrintApprovalPanel({ item, onAnswer }: {
   const spec = printPreflightSpec(item.message, pending);
   if (!pending) return <section className="card elicit" aria-label="Print pre-flight approval">
     <div className="card-title">Print pre-flight approval</div>
-    <pre className="card-detail plain">{item.message}</pre>
+    <p className="card-detail-line plain elicit-message">{item.message}</p>
     <p role="status">{picked ? `You chose: ${picked}` : item.answer === "accept" ? "Approval sent." : "Not approved."}</p>
   </section>;
   return <PanelCard id={item.id} spec={spec} onAction={answer} onDismiss={() => answer("not_now")} />;
