@@ -1473,9 +1473,9 @@ fn assemble_sse_deltas(
         }
         // llama-server says `reasoning_content`; Ollama says `reasoning`.
         let thought = super::providers::openai_reasoning(delta);
-        let kept = super::local_repeat::keep_prefix(&mut reason_guard, &thought);
+        let kept = super::local_repeat::keep_prefix(&mut reason_guard, &thought.text);
         if !kept.is_empty() {
-            on_event(StreamEvent::ReasoningDelta(kept.to_string()));
+            on_event(StreamEvent::ReasoningDelta(kept.into()));
             reasoning.push_str(kept);
         }
         for c in delta["tool_calls"].as_array().into_iter().flatten() {
@@ -2142,6 +2142,7 @@ mod tests {
 
     use super::*;
     use crate::route::local_sidecar::fake_server::FakeServer;
+    use nyx_core::wire::Thought;
 
     fn assemble_sse(reader: impl BufRead, cancelled: &dyn Fn() -> bool) -> Result<Value, String> {
         assemble_sse_deltas(reader, cancelled, &mut |_| {}).map(|(reply, _)| reply)
@@ -2225,7 +2226,7 @@ mod tests {
                     &tool_followup(vec![("c1", "4C".into())]),
                     &CancelToken::new(),
                     &mut |ev| {
-                        if let StreamEvent::ReasoningDelta(t) = ev {
+                        if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                             seen.push(t);
                             let _ = shown_tx.send(());
                         }

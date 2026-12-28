@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use nyx_core::wire::Thought;
 use serde_json::{json, Value};
 
 use super::*;
@@ -520,7 +521,9 @@ impl Rig {
             crate::run::LoopEvent::Panel { id, spec } => {
                 self.panels.lock().unwrap().push((id, spec));
             }
-            crate::run::LoopEvent::Thought(t) => self.thoughts.lock().unwrap().push(t),
+            crate::run::LoopEvent::Thought(Thought { text: t, .. }) => {
+                self.thoughts.lock().unwrap().push(t)
+            }
             _ => {}
         })
     }

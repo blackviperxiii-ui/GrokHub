@@ -392,6 +392,7 @@ impl ModelClient for GrokCliProxyClient {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use nyx_core::wire::Thought;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
@@ -558,7 +559,7 @@ pub(crate) mod tests {
             let mut seen = Vec::new();
             let turn = client
                 .try_stream(&sample_req(), &CancelToken::new(), &mut |ev| {
-                    if let StreamEvent::ReasoningDelta(t) = ev {
+                    if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                         seen.push(t);
                     }
                 })

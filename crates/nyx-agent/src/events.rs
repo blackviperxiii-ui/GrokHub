@@ -1571,7 +1571,7 @@ mod tests {
         let events = events.into_inner().unwrap();
         assert!(events
             .iter()
-            .any(|ev| matches!(ev, AcpEvent::Thought(t) if t == "think")));
+            .any(|ev| matches!(ev, AcpEvent::Thought(t) if t.text == "think")));
         assert!(events
             .iter()
             .any(|ev| matches!(ev, AcpEvent::Text(t) if t == "hello")));

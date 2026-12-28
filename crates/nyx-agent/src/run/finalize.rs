@@ -834,20 +834,26 @@ fn run_edit_verification(
                         );
                         state.verify_escalated = true;
                         state.edit_verify.reset_attempts_for_escalation();
-                        on_event(LoopEvent::Thought(format!(
-                            "Local verification (`{}`) failed after {attempts} \
-                             attempts — escalating to frontier model.",
-                            lint.label
-                        )));
+                        on_event(LoopEvent::Thought(
+                            format!(
+                                "Local verification (`{}`) failed after {attempts} \
+                                 attempts — escalating to frontier model.",
+                                lint.label
+                            )
+                            .into(),
+                        ));
                         drop_failed_draft(history, on_event, last_assistant);
                         history.push(cabin_note(&note));
                         return VerifyStep::ContinueStep;
                     }
-                    on_event(LoopEvent::Thought(format!(
-                        "Verification (`{}`) still failing after {attempts} \
-                         attempts.",
-                        lint.label
-                    )));
+                    on_event(LoopEvent::Thought(
+                        format!(
+                            "Verification (`{}`) still failing after {attempts} \
+                             attempts.",
+                            lint.label
+                        )
+                        .into(),
+                    ));
                     if !state.verify_exhausted_noted {
                         state.verify_exhausted_noted = true;
                         drop_failed_draft(history, on_event, last_assistant);
@@ -864,7 +870,7 @@ fn run_edit_verification(
         // Lint passed: do not mark verified yet — run the test step next.
     } else {
         on_event(LoopEvent::Thought(
-            crate::edit_verify::LINT_SKIP_NOTE.to_string(),
+            crate::edit_verify::LINT_SKIP_NOTE.into(),
         ));
     }
 
@@ -949,19 +955,25 @@ fn run_edit_verification(
                     );
                     state.verify_escalated = true;
                     state.edit_verify.reset_attempts_for_escalation();
-                    on_event(LoopEvent::Thought(format!(
-                        "Local verification (`{}`) failed after {attempts} \
-                         attempts — escalating to frontier model.",
-                        cmd.label
-                    )));
+                    on_event(LoopEvent::Thought(
+                        format!(
+                            "Local verification (`{}`) failed after {attempts} \
+                             attempts — escalating to frontier model.",
+                            cmd.label
+                        )
+                        .into(),
+                    ));
                     drop_failed_draft(history, on_event, last_assistant);
                     history.push(cabin_note(&note));
                     return VerifyStep::ContinueStep;
                 }
-                on_event(LoopEvent::Thought(format!(
-                    "Verification (`{}`) still failing after {attempts} attempts.",
-                    cmd.label
-                )));
+                on_event(LoopEvent::Thought(
+                    format!(
+                        "Verification (`{}`) still failing after {attempts} attempts.",
+                        cmd.label
+                    )
+                    .into(),
+                ));
                 if !state.verify_exhausted_noted {
                     state.verify_exhausted_noted = true;
                     drop_failed_draft(history, on_event, last_assistant);

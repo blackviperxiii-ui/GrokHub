@@ -544,7 +544,7 @@ fn small_talk_and_work_both_stream_every_thought_as_it_comes() {
         let thoughts: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                LoopEvent::Thought(t) => Some(t.as_str()),
+                LoopEvent::Thought(Thought { text: t, .. }) => Some(t.as_str()),
                 _ => None,
             })
             .collect();
@@ -720,7 +720,7 @@ fn thoughts(events: &[LoopEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|e| match e {
-            LoopEvent::Thought(t) => Some(t.clone()),
+            LoopEvent::Thought(Thought { text: t, .. }) => Some(t.clone()),
             _ => None,
         })
         .collect()
@@ -5315,7 +5315,7 @@ fn code_panel_backup_run(
     let thoughts = events
         .into_iter()
         .filter_map(|ev| match ev {
-            LoopEvent::Thought(t) => Some(t),
+            LoopEvent::Thought(Thought { text: t, .. }) => Some(t),
             _ => None,
         })
         .collect();
@@ -9470,7 +9470,7 @@ fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_say
     assert_eq!(
         events
             .iter()
-            .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t == line))
+            .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == line))
             .count(),
         1
     );
@@ -9501,7 +9501,7 @@ fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_say
     assert_eq!(
         events
             .iter()
-            .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t == line))
+            .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == line))
             .count(),
         0
     );
@@ -9551,7 +9551,7 @@ fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_say
         assert!(
             !events
                 .iter()
-                .any(|ev| matches!(ev, LoopEvent::Thought(t) if t == line)),
+                .any(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == line)),
             "{reply}"
         );
         crate::session_tools::invalidate_todos(&conv);
@@ -9583,7 +9583,7 @@ fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_say
     assert_eq!(
         events
             .iter()
-            .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t == line))
+            .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == line))
             .count(),
         1
     );
@@ -9893,7 +9893,9 @@ fn a_long_task_gets_progress_notes_only_at_phase_boundaries() {
     let notes: Vec<&str> = events
         .iter()
         .filter_map(|e| match e {
-            LoopEvent::Thought(t) if t.starts_with("Finished ") => Some(t.as_str()),
+            LoopEvent::Thought(Thought { text: t, .. }) if t.starts_with("Finished ") => {
+                Some(t.as_str())
+            }
             _ => None,
         })
         .collect();
@@ -11724,7 +11726,7 @@ fn a_ruff_config_without_ruff_installed_skips_lint_and_still_runs_the_tests() {
     assert_eq!(*kinds.lock().unwrap(), vec!["pytest".to_string()]);
     let skip_notes = events
         .iter()
-        .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t == crate::edit_verify::LINT_SKIP_NOTE))
+        .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == crate::edit_verify::LINT_SKIP_NOTE))
         .count();
     assert_eq!(skip_notes, 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -11873,7 +11875,7 @@ fn edit_verify_skips_lint_cleanly_when_none_detected() {
     assert_eq!(out.stop, StopReason::EndTurn);
     assert!(events.iter().any(|ev| matches!(
         ev,
-        LoopEvent::Thought(t) if t == crate::edit_verify::LINT_SKIP_NOTE
+        LoopEvent::Thought(Thought { text: t, .. }) if t == crate::edit_verify::LINT_SKIP_NOTE
     )));
     assert!(!events.iter().any(|ev| matches!(
         ev,
@@ -12080,7 +12082,7 @@ fn edit_verify_bounds_retries_and_flags_local_verify_failure() {
     assert_eq!(failed_runs, usize::from(crate::edit_verify::MAX_ATTEMPTS));
     assert!(events.iter().any(|ev| matches!(
         ev,
-        LoopEvent::Thought(t) if t.contains("still failing after 3 attempts")
+        LoopEvent::Thought(Thought { text: t, .. }) if t.contains("still failing after 3 attempts")
     )));
     let final_reply = history
         .iter()
@@ -12287,7 +12289,7 @@ fn edit_verify_local_escalation_runs_once_before_exhausted_terminal_state() {
     assert_eq!(
         events
             .iter()
-            .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t.contains("escalating to frontier model")))
+            .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t.contains("escalating to frontier model")))
             .count(),
         1
     );
@@ -13431,7 +13433,7 @@ fn an_announced_stall_repairs_once_then_ends_with_the_status_line() {
     assert_eq!(script.seen.lock().unwrap().len(), 3);
     assert!(events.iter().any(|event| matches!(
         event,
-        LoopEvent::Thought(text) if text == crate::drive::UNBACKED_ANNOUNCED_LINE
+        LoopEvent::Thought(Thought { text, .. }) if text == crate::drive::UNBACKED_ANNOUNCED_LINE
     )));
     assert_eq!(
         crate::drive::UNBACKED_ANNOUNCED_LINE,
@@ -13462,7 +13464,7 @@ fn a_plain_reply_is_one_call_with_no_repair() {
         .any(|event| matches!(event, LoopEvent::DraftDropped)));
     assert_eq!(visible_reply(&events), "Hello.");
     let stored = events.iter().any(|event| {
-        matches!(event, LoopEvent::Thought(text) if text.contains("Make the tool call now"))
+        matches!(event, LoopEvent::Thought(Thought { text, .. }) if text.contains("Make the tool call now"))
     });
     assert!(!stored);
     let _ = std::fs::remove_dir_all(&dir);
@@ -13678,7 +13680,9 @@ fn a_soft_refusal_online_reruns_on_the_local_model_and_leaves_no_trace() {
     let notes: Vec<&String> = events
         .iter()
         .filter_map(|e| match e {
-            LoopEvent::Thought(t) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD) => {
+            LoopEvent::Thought(Thought { text: t, .. })
+                if t.starts_with(crate::route::refusal_retry::NOTE_LEAD) =>
+            {
                 Some(t)
             }
             _ => None,
@@ -13737,7 +13741,7 @@ fn a_factual_cant_online_stays_on_the_online_reply() {
     assert_eq!(visible_reply(&events), checked);
     assert!(!events.iter().any(|e| matches!(
         e,
-        LoopEvent::Thought(t) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD)
+        LoopEvent::Thought(Thought { text: t, .. }) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD)
     )));
     assert!(!crate::route::refusal_retry::take_refused_without_local(
         conv
@@ -13974,9 +13978,9 @@ fn typed_delete_auto_backup_creates_backup_and_runs_without_prompt() {
     assert_eq!(desk.calls.load(Ordering::SeqCst), 0);
     let backups = crate::harness::list_backups(&cfg);
     assert!(!backups.is_empty(), "auto-backup manifest missing");
-    assert!(events
-        .iter()
-        .any(|ev| { matches!(ev, LoopEvent::Thought(msg) if msg.contains("Auto-backup")) }));
+    assert!(events.iter().any(|ev| {
+        matches!(ev, LoopEvent::Thought(Thought { text: msg, .. }) if msg.contains("Auto-backup"))
+    }));
     assert!(!events
         .iter()
         .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
@@ -14459,7 +14463,7 @@ fn a_judge_that_errors_or_answers_garbage_lets_the_turn_end_and_says_so() {
         assert_eq!(last_reply(&history), "It ships on March 3.", "{tag}");
         assert!(
             events.iter().any(
-                |ev| matches!(ev, LoopEvent::Thought(t) if t == super::finalize::JUDGE_SKIPPED_LINE)
+                |ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == super::finalize::JUDGE_SKIPPED_LINE)
             ),
             "{tag}"
         );

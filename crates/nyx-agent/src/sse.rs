@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use nyx_core::wire::Thought;
 use serde_json::Value;
 
 use crate::client::HostedUsage;
@@ -10,7 +11,7 @@ use crate::{ClientError, FunctionCall, Usage};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseEvent {
     TextDelta(String),
-    ReasoningDelta(String),
+    ReasoningDelta(Thought),
     FunctionCall(FunctionCall),
     /// An xAI `reasoning` output item with `encrypted_content`, or a hosted
     /// search call ([`crate::client::is_hosted_call`]), as JSON text.
@@ -141,7 +142,7 @@ impl SseParser {
             return text_delta(v)
                 .into_iter()
                 .filter(|delta| self.new_reasoning(kind, delta))
-                .map(SseEvent::ReasoningDelta)
+                .map(|text| SseEvent::ReasoningDelta(reasoning_delta(kind, text)))
                 .collect();
         }
         // The next part of a summary: its words must not run into the last part's.
@@ -153,7 +154,7 @@ impl SseParser {
             }
             let fresh = self.new_reasoning(kind, "\n\n");
             return fresh
-                .then(|| SseEvent::ReasoningDelta("\n\n".into()))
+                .then(|| SseEvent::ReasoningDelta(Thought::summary("\n\n")))
                 .into_iter()
                 .collect();
         }
@@ -203,11 +204,14 @@ impl SseParser {
     fn take_item(&mut self, item: &Value) -> Vec<SseEvent> {
         let mut out = Vec::new();
         if item.get("type").and_then(Value::as_str) == Some("reasoning") {
-            let text = reasoning_item_text(item);
-            let id = item.get("id").and_then(Value::as_str).unwrap_or(&text);
+            let thought = reasoning_item_text(item);
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or(&thought.text);
             let first = self.seen.insert(format!("reasoning_text:{id}"));
-            if first && !text.is_empty() && self.reasoning.is_empty() {
-                out.push(SseEvent::ReasoningDelta(text));
+            if first && !thought.text.is_empty() && self.reasoning.is_empty() {
+                out.push(SseEvent::ReasoningDelta(thought));
             }
         }
         out.extend(self.sealed_item(item));
@@ -333,19 +337,30 @@ fn text_delta(v: &Value) -> Option<String> {
 
 /// The readable words of a Responses `reasoning` item: its summary parts, or
 /// the reasoning itself when there is no summary.
-pub(crate) fn reasoning_item_text(item: &Value) -> String {
-    ["summary", "content"]
-        .iter()
-        .map(|key| {
-            let parts = item.get(*key).and_then(Value::as_array);
-            let texts = parts
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p["text"].as_str());
-            texts.collect::<Vec<_>>().join("\n\n")
-        })
-        .find(|text| !text.is_empty())
-        .unwrap_or_default()
+pub(crate) fn reasoning_item_text(item: &Value) -> Thought {
+    let words = |key: &str| {
+        let parts = item.get(key).and_then(Value::as_array);
+        let texts = parts
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["text"].as_str());
+        texts.collect::<Vec<_>>().join("\n\n")
+    };
+    let summary = words("summary");
+    if summary.is_empty() {
+        words("content").into()
+    } else {
+        Thought::summary(summary)
+    }
+}
+
+/// A delta's words, marked when its event says they are a summary.
+fn reasoning_delta(kind: &str, text: String) -> Thought {
+    if kind.starts_with("response.reasoning_summary") {
+        Thought::summary(text)
+    } else {
+        text.into()
+    }
 }
 
 fn is_reasoning_delta(kind: &str) -> bool {
@@ -547,6 +562,7 @@ fn incomplete_of(kind: &str, v: &Value) -> (bool, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nyx_core::wire::ThoughtSource;
 
     fn frame(json: &str) -> String {
         format!("data: {json}\n\n")
@@ -562,11 +578,12 @@ mod tests {
             let evs = p.push(sse);
             evs.into_iter()
                 .filter_map(|e| match e {
-                    SseEvent::ReasoningDelta(t) => Some(t),
+                    SseEvent::ReasoningDelta(t) => Some((t.text, t.source)),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         };
+        let summary = |text: &str| (text.to_string(), Some(ThoughtSource::Summary));
         assert_eq!(
             deltas(concat!(
                 "data: {\"type\":\"response.reasoning_summary_part.added\",\"summary_index\":0}\n\n",
@@ -575,7 +592,7 @@ mod tests {
                 "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Act\"}\n\n",
                 "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Plan\"},{\"type\":\"summary_text\",\"text\":\"Act\"}]}}\n\n",
             )),
-            ["Plan", "\n\n", "Act"]
+            [summary("Plan"), summary("\n\n"), summary("Act")]
         );
         // llama.cpp's Responses endpoint sends the raw reasoning and no summary.
         assert_eq!(
@@ -583,13 +600,13 @@ mod tests {
                 "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"Look \"}\n\n",
                 "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"first\"}\n\n",
             )),
-            ["Look ", "first"]
+            [("Look ".to_string(), None), ("first".to_string(), None)]
         );
         let item = r#"{"type":"reasoning","id":"rs_1","encrypted_content":"abc","summary":[{"type":"summary_text","text":"Plan"},{"type":"summary_text","text":"Act"}]}"#;
         let whole = format!(
             "data: {{\"type\":\"response.output_item.done\",\"item\":{item}}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{{\"output\":[{item}]}}}}\n\n"
         );
-        assert_eq!(deltas(&whole), ["Plan\n\nAct"]);
+        assert_eq!(deltas(&whole), [summary("Plan\n\nAct")]);
     }
 
     #[test]
@@ -623,7 +640,7 @@ mod tests {
             r#"{"type":"response.reasoning_summary_text.delta","delta":"Act."}"#,
         ] {
             for ev in p.push(&frame(event)) {
-                if let SseEvent::ReasoningDelta(t) = ev {
+                if let SseEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                     shown.push_str(&t);
                 }
             }
@@ -642,7 +659,10 @@ mod tests {
         let thought = p.push(&frame(
             r#"{"type":"response.reasoning_summary_text.delta","delta":"hmm"}"#,
         ));
-        assert_eq!(thought, vec![SseEvent::ReasoningDelta("hmm".into())]);
+        assert_eq!(
+            thought,
+            vec![SseEvent::ReasoningDelta(Thought::summary("hmm"))]
+        );
         let thought2 = p.push(&frame(
             r#"{"type":"response.reasoning.delta","delta":" more"}"#,
         ));

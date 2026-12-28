@@ -41,6 +41,7 @@ use nyx_core::model_registry::probe::DAY_MS;
 use nyx_core::model_registry::profile::ModelProfile;
 use nyx_core::model_registry::store::{models_dir, read_json, write_json};
 use nyx_core::model_registry::{CatalogSource, Listing, ModelMeta, Registry, SourceKind};
+use nyx_core::wire::Thought;
 
 use crate::client::{
     map_http_status, AuthKind, ClientError, ContentPart, FunctionCall, InputItem, ResponsesRequest,
@@ -88,6 +89,16 @@ fn claude_version(model: &str) -> Option<(u64, u64)> {
         .filter(|p| p.len() <= 2)
         .filter_map(|p| p.parse::<u64>().ok());
     Some((parts.next()?, parts.next().unwrap_or(0)))
+}
+
+/// Words of a Claude model's thinking. Claude 4 and later only ever give a
+/// summary; Claude 3.7, and a model whose id says no version, their own words.
+pub(crate) fn claude_thought(model: Option<&str>, text: &str) -> Thought {
+    if model.and_then(claude_version) >= Some((4, 0)) {
+        Thought::summary(text)
+    } else {
+        text.into()
+    }
 }
 
 /// The beta that lets a request say what to do with a thinking block whose
@@ -2195,7 +2206,7 @@ pub fn parse_openai_reply(body: &str) -> Result<TurnOutput, ClientError> {
         })
         .collect();
     let u = &v["usage"];
-    let reasoning = openai_reasoning(msg);
+    let thought = openai_reasoning(msg);
     // Tagged with the model that wrote them once the caller knows it ([`call_model`]).
     let reasoning_items = msg["reasoning_details"]
         .as_array()
@@ -2218,7 +2229,8 @@ pub fn parse_openai_reply(body: &str) -> Result<TurnOutput, ClientError> {
         truncated,
         truncate_reason: truncated.then(|| "max_output_tokens".to_string()),
         text: msg["content"].as_str().unwrap_or("").to_string(),
-        reasoning,
+        reasoning: thought.text,
+        reasoning_source: thought.source,
         reasoning_items,
         calls,
         sources,
@@ -2239,17 +2251,24 @@ pub fn parse_openai_reply(body: &str) -> Result<TurnOutput, ClientError> {
 /// The thinking on an OpenAI-shaped message or delta. OpenRouter says
 /// `reasoning`; llama.cpp (`--reasoning-format deepseek`) and most other hosts
 /// say `reasoning_content`; some send only the `reasoning_details` parts.
-pub(super) fn openai_reasoning(msg: &Value) -> String {
-    ["reasoning", "reasoning_content"]
+/// The parts also say whether the words are a summary.
+pub(super) fn openai_reasoning(msg: &Value) -> Thought {
+    let details = || msg["reasoning_details"].as_array().into_iter().flatten();
+    let has = |key: &str| details().any(|d| d[key].as_str().is_some_and(|t| !t.is_empty()));
+    let text = ["reasoning", "reasoning_content"]
         .iter()
         .find_map(|k| msg[*k].as_str().filter(|r| !r.is_empty()))
         .map(str::to_string)
         .unwrap_or_else(|| {
-            let details = msg["reasoning_details"].as_array().into_iter().flatten();
-            details
+            details()
                 .filter_map(|d| d["text"].as_str().or_else(|| d["summary"].as_str()))
                 .collect()
-        })
+        });
+    if has("summary") && !has("text") {
+        Thought::summary(text)
+    } else {
+        text.into()
+    }
 }
 
 fn push_unique(list: &mut Vec<String>, item: String) {
@@ -2296,11 +2315,13 @@ pub fn parse_openai_responses_reply(body: &str) -> Result<TurnOutput, ClientErro
     for item in output {
         match item["type"].as_str() {
             Some("reasoning") => {
-                let text = crate::sse::reasoning_item_text(item);
-                if !text.is_empty() && !out.reasoning.is_empty() {
-                    out.reasoning.push_str("\n\n");
+                let thought = crate::sse::reasoning_item_text(item);
+                if !thought.text.is_empty() {
+                    if !out.reasoning.is_empty() {
+                        out.reasoning.push_str("\n\n");
+                    }
+                    out.think(&thought);
                 }
-                out.reasoning.push_str(&text);
                 // Tagged with its model by the caller ([`tag_reasoning`]).
                 out.reasoning_items
                     .extend(InputItem::reasoning(&item.to_string(), ""));
@@ -2424,8 +2445,10 @@ impl StreamFold for GeminiStream {
             let text = part["text"].as_str().filter(|t| !t.is_empty());
             if part["thought"].as_bool() == Some(true) {
                 if let Some(t) = text {
-                    out.reasoning.push_str(t);
-                    sink(StreamEvent::ReasoningDelta(t.to_string()));
+                    // Gemini only ever gives summaries of its thoughts.
+                    let thought = Thought::summary(t);
+                    out.think(&thought);
+                    sink(StreamEvent::ReasoningDelta(thought));
                 }
             } else if let Some(t) = text {
                 self.shown = true;
@@ -2563,7 +2586,9 @@ pub fn parse_anthropic_reply(body: &str) -> Result<TurnOutput, ClientError> {
                 collect_citation_urls(&b["citations"], &mut out.sources);
             }
             Some("thinking" | "redacted_thinking") => {
-                out.reasoning.push_str(b["thinking"].as_str().unwrap_or(""));
+                if let Some(t) = b["thinking"].as_str().filter(|t| !t.is_empty()) {
+                    out.think(&claude_thought(v["model"].as_str(), t));
+                }
                 // Tagged with its model by the caller ([`tag_reasoning`]).
                 let item = sealed_item(ANTHROPIC_THINKING, "block", b.clone(), &out);
                 out.reasoning_items.extend(item);
@@ -2647,6 +2672,8 @@ struct StreamTool {
 #[derive(Default)]
 struct AnthropicStream {
     out: TurnOutput,
+    /// The model that answers, as the stream names it.
+    model: Option<String>,
     /// The cache write, which [`Usage`] has no field for.
     cache_write: CacheWrite,
     tools: BTreeMap<usize, StreamTool>,
@@ -2674,6 +2701,15 @@ impl AnthropicStream {
         self.cache_write.read(u);
     }
 
+    /// Words of thinking for the turn and the chat.
+    fn think(&mut self, text: &str, sink: &mut dyn FnMut(StreamEvent)) {
+        if !text.is_empty() {
+            let thought = claude_thought(self.model.as_deref(), text);
+            self.out.think(&thought);
+            sink(StreamEvent::ReasoningDelta(thought));
+        }
+    }
+
     /// Add a delta to the `key` text of the thinking block it belongs to.
     fn grow_thinking(&mut self, v: &Value, key: &str, more: &str) {
         let at = v["index"].as_u64().unwrap_or(0) as usize;
@@ -2685,7 +2721,10 @@ impl AnthropicStream {
 
     fn event(&mut self, v: &Value, sink: &mut dyn FnMut(StreamEvent)) -> Result<(), ClientError> {
         match v["type"].as_str().unwrap_or("") {
-            "message_start" => self.usage(&v["message"]["usage"]),
+            "message_start" => {
+                self.model = v["message"]["model"].as_str().map(str::to_string);
+                self.usage(&v["message"]["usage"]);
+            }
             "content_block_start" => {
                 let b = &v["content_block"];
                 if is_thinking_block(b) {
@@ -2698,10 +2737,10 @@ impl AnthropicStream {
                     // streams them).
                     Some("thinking") => {
                         let t = b["thinking"].as_str().unwrap_or("");
-                        if !t.is_empty() {
-                            self.out.reasoning.push_str(t);
-                            sink(StreamEvent::ReasoningDelta(t.to_string()));
-                        }
+                        self.think(t, sink);
+                    }
+                    Some("redacted_thinking") => {
+                        sink(StreamEvent::ReasoningDelta(Thought::redacted()))
                     }
                     Some("tool_use") => {
                         let at = v["index"].as_u64().unwrap_or(0) as usize;
@@ -2769,10 +2808,7 @@ impl AnthropicStream {
                     "thinking_delta" => {
                         let t = d["thinking"].as_str().unwrap_or("");
                         self.grow_thinking(v, "thinking", t);
-                        if !t.is_empty() {
-                            self.out.reasoning.push_str(t);
-                            sink(StreamEvent::ReasoningDelta(t.to_string()));
-                        }
+                        self.think(t, sink);
                     }
                     "signature_delta" => {
                         self.grow_thinking(v, "signature", d["signature"].as_str().unwrap_or(""))
@@ -2998,8 +3034,8 @@ impl OpenAiStream {
             sink(StreamEvent::TextDelta(t.to_string()));
         }
         let thought = openai_reasoning(d);
-        if !thought.is_empty() {
-            self.out.reasoning.push_str(&thought);
+        if !thought.text.is_empty() {
+            self.out.think(&thought);
             sink(StreamEvent::ReasoningDelta(thought));
         }
         for (n, piece) in d["reasoning_details"]
@@ -3107,7 +3143,7 @@ struct ResponsesStream {
     items: Vec<Value>,
     response: Option<Value>,
     text: String,
-    reasoning: String,
+    reasoning: Thought,
 }
 
 impl StreamFold for ResponsesStream {
@@ -3127,7 +3163,8 @@ impl StreamFold for ResponsesStream {
                     sink(StreamEvent::TextDelta(t));
                 }
                 SseEvent::ReasoningDelta(t) => {
-                    self.reasoning.push_str(&t);
+                    self.reasoning.text.push_str(&t.text);
+                    self.reasoning.source = t.source;
                     sink(StreamEvent::ReasoningDelta(t));
                 }
                 SseEvent::Error(message) => return Err(crate::client::stream_error(message)),
@@ -3151,7 +3188,7 @@ impl StreamFold for ResponsesStream {
             turn.text = self.text;
         }
         if turn.reasoning.is_empty() {
-            turn.reasoning = self.reasoning;
+            turn.think(&self.reasoning);
         }
         Ok(Folded {
             turn,
@@ -4057,8 +4094,8 @@ pub fn call_model(
 /// Hand `turn` to the chat in one piece, its thinking first: a reply that
 /// came whole.
 fn show_whole(turn: &TurnOutput, sink: &mut dyn FnMut(StreamEvent)) {
-    if !turn.reasoning.is_empty() {
-        sink(StreamEvent::ReasoningDelta(turn.reasoning.clone()));
+    for thought in turn.thoughts() {
+        sink(StreamEvent::ReasoningDelta(thought));
     }
     if !turn.text.is_empty() {
         sink(StreamEvent::TextDelta(turn.text.clone()));

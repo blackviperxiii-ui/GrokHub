@@ -6,6 +6,8 @@
 
 use std::sync::{Mutex, OnceLock};
 
+use nyx_core::wire::{Thought, ThoughtSource};
+
 use crate::run::LoopEvent;
 
 /// Values shorter than this aren't held: replacing them would mangle words.
@@ -128,6 +130,8 @@ pub(crate) struct Shown {
     session: String,
     text: Stream,
     thought: Stream,
+    /// The source of the thinking in `thought`.
+    thought_source: Option<ThoughtSource>,
     /// Where the thoughts go among the turn's calls and runs of reply text.
     pub(crate) marks: crate::session::ThoughtMarks,
 }
@@ -138,6 +142,7 @@ impl Shown {
             session: session.to_string(),
             text: Stream::default(),
             thought: Stream::default(),
+            thought_source: None,
             marks: crate::session::ThoughtMarks::default(),
         }
     }
@@ -164,9 +169,16 @@ impl Shown {
             LoopEvent::Thought(delta) => {
                 self.flush_text(&held, &mut out);
                 self.marks.thought(&delta);
-                let text = self.thought.push(&held, &delta);
-                if !text.is_empty() {
-                    out.push(LoopEvent::Thought(text));
+                if delta.source != self.thought_source {
+                    self.flush_thought(&held, &mut out);
+                    self.thought_source = delta.source;
+                }
+                let shown = Thought {
+                    text: self.thought.push(&held, &delta.text),
+                    source: delta.source,
+                };
+                if !shown.text.is_empty() || shown.is_redacted() {
+                    out.push(LoopEvent::Thought(shown));
                 }
             }
             LoopEvent::Tool {
@@ -218,7 +230,10 @@ impl Shown {
     fn flush_thought(&mut self, held: &[String], out: &mut Vec<LoopEvent>) {
         let rest = self.thought.flush(held);
         if !rest.is_empty() {
-            out.push(LoopEvent::Thought(rest));
+            out.push(LoopEvent::Thought(Thought {
+                text: rest,
+                source: self.thought_source,
+            }));
         }
     }
 }
@@ -311,6 +326,54 @@ mod tests {
         }
     }
 
+    /// What waits on a held value belongs to the thinking it came with, and a
+    /// mark with no words still gets through.
+    #[test]
+    fn thinking_from_another_source_starts_its_own_thought() {
+        let chat = "held-thought-source";
+        hold_secret(chat, TOKEN);
+        let mut shown = Shown::new(chat);
+        let mut page = Vec::new();
+        for thought in [
+            Thought::summary("Use "),
+            Thought::summary("sk-abc"),
+            "Loading the model.".into(),
+            Thought::redacted(),
+            Thought::redacted(),
+            Thought::summary(TOKEN),
+        ] {
+            page.extend(shown.pass(LoopEvent::Thought(thought)));
+        }
+        page.extend(shown.finish());
+        assert_eq!(
+            page,
+            [
+                Thought::summary("Use "),
+                Thought::summary("sk-abc"),
+                "Loading the model.".into(),
+                Thought::redacted(),
+                Thought::redacted(),
+                Thought::summary("[redacted]"),
+            ]
+            .map(LoopEvent::Thought)
+        );
+        let kept: Vec<Thought> = shown
+            .marks
+            .thoughts
+            .into_iter()
+            .map(|t| t.thought)
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                Thought::summary("Use sk-abc"),
+                "Loading the model.".into(),
+                Thought::redacted(),
+                Thought::summary(TOKEN),
+            ]
+        );
+    }
+
     #[test]
     fn a_prompts_events_lose_held_values_and_keep_its_thoughts_by_tool_call() {
         let chat = "held-shown-prompt";
@@ -332,7 +395,7 @@ mod tests {
             .iter()
             .map(|event| match event {
                 LoopEvent::Text(t) => format!("text:{t}"),
-                LoopEvent::Thought(t) => format!("thought:{t}"),
+                LoopEvent::Thought(t) => format!("thought:{}", t.text),
                 LoopEvent::Tool { detail, .. } => format!("tool:{detail}"),
                 other => format!("{other:?}"),
             })
@@ -353,7 +416,7 @@ mod tests {
             .marks
             .thoughts
             .iter()
-            .map(|t| (t.calls, t.texts, t.text.as_str()))
+            .map(|t| (t.calls, t.texts, t.thought.text.as_str()))
             .collect();
         assert_eq!(
             kept,
@@ -387,7 +450,7 @@ mod tests {
             .marks
             .thoughts
             .iter()
-            .map(|t| (t.calls, t.texts, t.text.as_str()))
+            .map(|t| (t.calls, t.texts, t.thought.text.as_str()))
             .collect();
         assert_eq!(kept, vec![(0, 0, "Plan."), (0, 2, "Again.")]);
     }

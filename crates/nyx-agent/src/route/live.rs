@@ -3066,7 +3066,7 @@ pub(crate) fn stream_routed_for_turn(
     let switch_line = |sink: &mut dyn FnMut(StreamEvent), err: &ClientError| {
         if !class.trim().starts_with("background:") && !super::intent::casual_turn(&text) {
             sink(StreamEvent::ReasoningDelta(
-                super::handoff::chat_line(super::handoff::stop_rule(err)).to_string(),
+                super::handoff::chat_line(super::handoff::stop_rule(err)).into(),
             ));
         }
     };
@@ -3114,9 +3114,12 @@ pub(crate) fn stream_routed_for_turn(
             // The one quiet line a refused task shows: which local model
             // answers it. It stands in for the loading note.
             if refusal_note_due {
-                sink(StreamEvent::ReasoningDelta(super::refusal_retry::note(
-                    super::refusal_retry::local_model_name(&dir).as_deref(),
-                )));
+                sink(StreamEvent::ReasoningDelta(
+                    super::refusal_retry::note(
+                        super::refusal_retry::local_model_name(&dir).as_deref(),
+                    )
+                    .into(),
+                ));
             }
             let mut fleet_streamed = false;
             let mut thought_streamed = false;
@@ -3127,7 +3130,7 @@ pub(crate) fn stream_routed_for_turn(
                     None => {
                         if !class.trim().starts_with("background:") && !refusal_note_due {
                             sink(StreamEvent::ReasoningDelta(
-                                super::local_live::loading_note(Some(reason)),
+                                super::local_live::loading_note(Some(reason)).into(),
                             ));
                         }
                     }
@@ -3262,7 +3265,7 @@ pub(crate) fn stream_routed_for_turn(
             }
             if let Ok(turn) = &step_out {
                 if !thought_streamed && !turn.reasoning.is_empty() {
-                    sink(StreamEvent::ReasoningDelta(turn.reasoning.clone()));
+                    sink(StreamEvent::ReasoningDelta(turn.reasoning.clone().into()));
                 }
                 if !fleet_streamed && !turn.text.is_empty() {
                     super::adult::guard(

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use nyx_agent::perm::ConfigGuard;
 use nyx_agent::{SessionInfo, ShownRow};
+use nyx_core::wire::ThoughtSource;
 use nyx_core::ProjectNode;
 use serde::Serialize;
 
@@ -64,6 +65,9 @@ pub enum Role {
 pub struct Line {
     pub role: Role,
     pub text: String,
+    /// On a `Thought` line, how the provider gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ThoughtSource>,
     /// A `Tools` line's steps, in the order they ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<ToolStep>,
@@ -295,9 +299,10 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
     };
     for row in nyx_agent::shown_rows(info) {
         match row {
-            ShownRow::Thought(text) => out.push(Line {
+            ShownRow::Thought(thought) => out.push(Line {
                 role: Role::Thought,
-                text,
+                text: thought.text,
+                source: thought.source,
                 ..Line::default()
             }),
             ShownRow::Call {
@@ -1166,6 +1171,7 @@ mod tests {
         AuthKind, CancelToken, ClientError, ContentPart, DesktopOps, FunctionCall, InputItem,
         ModelClient, PermMode, ResponsesRequest, StreamEvent, ToolOutput, TurnOutput,
     };
+    use nyx_core::wire::Thought;
     use nyx_core::ProjectKind;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -1383,6 +1389,76 @@ mod tests {
         assert!(
             sent.iter().all(|t| !t.contains("line 1")),
             "the thought never goes back to the model: {sent:?}"
+        );
+    }
+
+    /// Thinks in a summary, says that more was hidden, then answers.
+    struct Summarizes;
+
+    impl ModelClient for Summarizes {
+        fn stream(
+            &self,
+            _: &ResponsesRequest,
+            _: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            sink(StreamEvent::ReasoningDelta(Thought::summary("Rain is ")));
+            sink(StreamEvent::ReasoningDelta(Thought::summary("likely.")));
+            sink(StreamEvent::ReasoningDelta(Thought::redacted()));
+            sink(StreamEvent::TextDelta("Take a coat.".into()));
+            Ok(TurnOutput {
+                text: "Take a coat.".into(),
+                ..TurnOutput::default()
+            })
+        }
+    }
+
+    #[test]
+    fn a_summary_and_hidden_thinking_are_marked_live_and_when_the_chat_reopens() {
+        let (config, workspace) = (temp_dir("source-cfg"), temp_dir("source-ws"));
+        let id = "shell-history-thought-source";
+        let session = Session::spawn_with(id, config.clone(), no_desktop);
+        let route = Route {
+            client: Arc::new(Summarizes),
+            auth_kind: AuthKind::ApiKey,
+            workspace,
+            mode: PermMode::Auto,
+            desktop: false,
+            session: SessionMode::Chat,
+            voice: String::new(),
+            voice_session: None,
+            suggestions: true,
+            lead: false,
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let page = Arc::clone(&seen);
+        let ran = session.prompt(
+            "do I need a coat?",
+            Vec::new(),
+            route,
+            Box::new(move |event| {
+                let event = serde_json::to_value(event).expect("json");
+                if event["kind"] == "thought" {
+                    page.lock().expect("page").push(event);
+                }
+            }),
+        );
+        assert_eq!(ran, Ok("end_turn".to_string()));
+        assert_eq!(
+            *seen.lock().expect("page"),
+            [
+                serde_json::json!({"kind": "thought", "text": "Rain is ", "source": "summary"}),
+                serde_json::json!({"kind": "thought", "text": "likely.", "source": "summary"}),
+                serde_json::json!({"kind": "thought", "text": "", "source": "redacted"}),
+            ]
+        );
+        let shown = load(&config, id, LOAD_CAP).expect("load");
+        assert_eq!(
+            serde_json::to_value(&shown.lines[1..3]).expect("json"),
+            serde_json::json!([
+                {"role": "thought", "text": "Rain is likely.", "source": "summary"},
+                {"role": "thought", "text": "", "source": "redacted"},
+            ])
         );
     }
 
