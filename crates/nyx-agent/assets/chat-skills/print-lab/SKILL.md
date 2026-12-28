@@ -1,11 +1,15 @@
 ---
 name: print-lab
-description: "Print Lab: safely prepare and run 3D prints."
+description: "Print Lab: prepare, inspect, stage, and supervise a 3D print safely."
 ---
-1. print3d_printers/print3d_status: identify by live port fingerprint. Never open USB before explicit Connect.
-2. Decorative=detail, functional=strength, articulated=both. Preserve originals. Check units/bounds/orientation, nozzle, supports, exact presets, preview. Support/brim: load blender-splitting. Reuse known-good slices; never guess settings. print_lab_models: find models/split parts; print3d_inspect: mesh vs build volume; print3d_profiles: compatible presets. print3d_repair/print3d_slice save new Print Lab copies; report name, slice time/filament grams.
-3. Confirm material/color/slot, enough grams incl. purge; reconciled ledger overrides RFID %. Non-RFID: explicit OK + manual type/color. Loaded but unread: rescan, re-read; don't assume empty. Verify actual CFS mapping (not just T0).
-4. print3d_upload reviewed G-code only on request. print3d_preflight: exact printer/file, idle, clear plate, verified mapping. print3d_start: native one-tap approval per print; changed checks: new preflight. Never simulate a tap or bypass via shell/G-code.
-5. Read status. Never auto-retry failed/uncertain commands. Wrong slot: receipt-bound watcher pauses; report, wait; no auto-cancel/resume.
 
-Rails: no physical actions/uploads unless the user clearly asks; each physical command needs its own approval card.
+# Print Lab
+
+1. print3d_printers, print3d_status; identify by live port fingerprint. Never open USB before explicit Connect.
+2. print_lab_models, print3d_inspect, print3d_profiles: check units, bounds, orientation, nozzle, supports, exact presets, preview. Classify: decorative=detail, functional=strength, articulated=both. Supports/brim: load blender-splitting. Repeats: clone known-good slices. Don't guess settings.
+   print3d_repair and print3d_slice save copies; keep originals. Report name, time, filament grams.
+3. Confirm material/color/slot and grams with purge; reconciled ledger beats RFID estimates. Non-RFID needs explicit OK and manual type/color. Loaded but unread: ask for rescan, re-read, not empty. Check actual CFS mapping, not just T0.
+4. print3d_upload reviewed G-code only on request. print3d_preflight that printer/file: idle, clear plate, verified mapping. print3d_start needs native one-tap approval for that print; changes need fresh preflight. Never simulate a tap or bypass via shell/G-code.
+5. Read status. Never auto-retry uncertain or failed commands. Wrong slot: receipt-bound watcher pauses; report, wait, no auto-cancel/resume.
+
+Rails: no physical actions or uploads unless the user clearly asks; every physical command needs its own approval card.

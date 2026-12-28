@@ -728,16 +728,16 @@ fn tool_search_schema(index: &str) -> Value {
         "type": "function",
         "name": TOOL_SEARCH,
         "description": format!(
-            "Search deferred native tools by name, blurb, or toolset; then call \
-             {LOAD_TOOL_SCHEMA} with a name. Empty query lists rare toolsets ({sets}). \
-             Full deferred index:\n{index}"
+            "Search deferred native tools by name, blurb or toolset. Returns matching \
+             index lines; then call {LOAD_TOOL_SCHEMA} with a name to load its full \
+             schema. Empty query lists toolsets ({sets}). Full deferred index:\n{index}"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Substring of name, blurb, or toolset."
+                    "description": "Substring of a name, blurb or toolset, e.g. cron."
                 },
                 "limit": {
                     "type": "integer",
@@ -755,15 +755,14 @@ fn load_tool_schema_schema() -> Value {
         "type": "function",
         "name": LOAD_TOOL_SCHEMA,
         "description": format!(
-            "Load a deferred native tool's full JSON schema by name from \
-             {TOOL_SEARCH} into this chat's tools tail."
+            "Load the full JSON schema for a deferred native tool by name from {TOOL_SEARCH}."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "Tool name."
+                    "description": "Native tool name from tool_search."
                 }
             },
             "required": ["name"],
@@ -1191,6 +1190,10 @@ mod tests {
     /// (+93 bytes -> chat/agent 16_686, plan/ask 11_930; background stays under).
     /// `cad` adds its tag and four deferred index lines (+295 bytes -> chat/agent 16_981,
     /// +73 bytes -> plan/ask 12_003; background stays under).
+    /// Print Lab's five preparation tools add their index lines (+341 bytes ->
+    /// chat/agent, +207 plan/ask). `tool_search` and `load_tool_schema` listed
+    /// the toolsets three times; once, plus shorter blurbs, pays for them, so no
+    /// budget moved.
     /// Five eager memory, Pulse, and follow-up tools add +3_190 bytes
     /// (-> chat/agent 20_171, plan/ask +1_164 -> 13_167; background stays under).
     /// To raise a budget, rerun this test and name the delta in the PR.
