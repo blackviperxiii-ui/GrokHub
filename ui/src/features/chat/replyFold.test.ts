@@ -32,6 +32,26 @@ describe("foldReply", () => {
     ]);
   });
 
+  it("leaves the time spent on the answer out when thinking picks up again", () => {
+    const { trace } = fold([
+      [6_000, { kind: "thought", text: "One." }],
+      [6_000, { kind: "text", text: "Words" }],
+      [60_000, { kind: "tool", id: "t1", title: "bash", status: "in_progress", detail: "" }],
+      [62_000, { kind: "tool", id: "t1", title: "bash", status: "completed", detail: "" }],
+    ]);
+    expect(trace[trace.length - 1].endedAt! - trace[0].startedAt!).toBe(7_000);
+  });
+
+  it("a second call under a used id is a step of its own", () => {
+    const { trace } = fold([
+      [2_000, { kind: "tool", id: "x", title: "bash", status: "in_progress", detail: "ls" }],
+      [3_000, { kind: "tool", id: "x", title: "bash", status: "completed", detail: "A" }],
+      [4_000, { kind: "tool", id: "x", title: "bash", status: "in_progress", detail: "pwd" }],
+      [5_000, { kind: "tool", id: "x", title: "bash", status: "completed", detail: "B" }],
+    ]);
+    expect(trace).toMatchObject([{ args: "ls", detail: "A" }, { args: "pwd", detail: "B" }]);
+  });
+
   it("a dropped draft takes back only the words after the last step", () => {
     const reply = fold([
       [2_000, { kind: "text", text: "Kept. " }],

@@ -1,5 +1,5 @@
 import type { ChatEvent } from "../../api";
-import { joinsThought, updatedTool, type TraceItem } from "../trace-tree/trace";
+import { isNewCall, joinsThought, updatedTool, type TraceItem } from "../trace-tree/trace";
 
 /** A reply as it streams. `mark` is where the text after the last tool starts:
  * a dropped draft takes back only what came after it. */
@@ -17,12 +17,24 @@ export type ReplyFold = {
 
 export const EMPTY_REPLY: ReplyFold = { text: "", mark: 0, afterTool: false, trace: [], thinking: false };
 
+/** The steps so far, moved past the words written since: the tree's time
+ * leaves out the time spent on the answer. */
+function resumed(fold: ReplyFold, now: number): readonly TraceItem[] {
+  const ended = fold.trace[fold.trace.length - 1]?.endedAt;
+  if (fold.thinking || ended === undefined) return fold.trace;
+  const gap = now - ended;
+  return fold.trace.map((item) => ({
+    ...item,
+    startedAt: (item.startedAt ?? ended) + gap,
+    endedAt: (item.endedAt ?? ended) + gap,
+  }));
+}
+
 /** The reply after `event`; the same object when the event doesn't touch it. */
 export function foldReply(fold: ReplyFold, event: ChatEvent, now = Date.now()): ReplyFold {
-  const last = fold.trace[fold.trace.length - 1];
-  const startedAt = last?.endedAt ?? fold.startedAt ?? now;
   switch (event.kind) {
-    case "text":
+    case "text": {
+      const last = fold.trace[fold.trace.length - 1];
       return {
         ...fold,
         text: fold.text + event.text,
@@ -31,26 +43,22 @@ export function foldReply(fold: ReplyFold, event: ChatEvent, now = Date.now()): 
         thinking: false,
         trace: fold.thinking ? [...fold.trace.slice(0, -1), { ...last, endedAt: now }] : fold.trace,
       };
+    }
     case "thought":
-      return {
-        ...fold,
-        thinking: true,
-        trace: joinsThought(last, event)
-          ? [...fold.trace.slice(0, -1), { ...last, text: last.text + event.text, endedAt: now }]
-          : [...fold.trace, { ...event, startedAt, endedAt: now }],
-      };
     case "tool": {
-      const known = fold.trace.some((item) => item.kind === "tool" && item.id === event.id);
-      return {
-        ...fold,
-        afterTool: true,
-        thinking: true,
-        trace: known
-          ? fold.trace.map((item) =>
-              item.kind === "tool" && item.id === event.id ? { ...updatedTool(item, event), endedAt: now } : item,
-            )
-          : [...fold.trace, { ...event, startedAt, endedAt: now }],
-      };
+      const trace = resumed(fold, now);
+      const last = trace[trace.length - 1];
+      const startedAt = last?.endedAt ?? (fold.text ? now : (fold.startedAt ?? now));
+      const added = { ...fold, thinking: true, trace: [...trace, { ...event, startedAt, endedAt: now }] };
+      if (event.kind === "thought") {
+        if (!joinsThought(last, event)) return added;
+        return { ...added, trace: [...trace.slice(0, -1), { ...last, text: last.text + event.text, endedAt: now }] };
+      }
+      const at = trace.reduce((found, item, i) => (item.kind === "tool" && item.id === event.id ? i : found), -1);
+      const was = trace[at];
+      if (was?.kind !== "tool" || isNewCall(was, event)) return { ...added, afterTool: true };
+      const next = { ...updatedTool(was, event), endedAt: now };
+      return { ...added, afterTool: true, trace: trace.map((item, i) => (i === at ? next : item)) };
     }
     case "draftDropped":
       return { ...fold, text: fold.text.slice(0, fold.mark), afterTool: false };

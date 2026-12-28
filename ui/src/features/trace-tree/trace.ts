@@ -45,6 +45,12 @@ export function joinsThought(
   return above?.kind === "thought" && !above.draft && above.source === event.source;
 }
 
+/** Whether `event` is a new call under the id of one that ended: some models
+ * send no ids, or number their calls from one again each step. */
+export function isNewCall(was: ToolItem, event: Extract<ChatEvent, { kind: "tool" }>): boolean {
+  return toolState(was.status) !== "running" && toolState(event.status) === "running";
+}
+
 /** A tool step after a new event for it. A call reports its arguments while it
  * runs and its output when it ends, so the arguments are kept aside. */
 export function updatedTool(was: ToolItem, event: Extract<ChatEvent, { kind: "tool" }>): ToolItem {
@@ -59,7 +65,8 @@ export function updatedTool(was: ToolItem, event: Extract<ChatEvent, { kind: "to
 
 /** Times the steps one event touched in the live turn. A tree starts when its
  * message was sent, so a silent pause before the first thought counts, and
- * ends when the answer begins. */
+ * ends when the answer begins. A late note above a streaming answer adds no
+ * time. */
 export function stampTrace(before: Item[], after: Item[], now: number): Item[] {
   if (after === before) return after;
   let out = after;
@@ -73,12 +80,28 @@ export function stampTrace(before: Item[], after: Item[], now: number): Item[] {
     const prev = after[i - 1];
     if (isTraceItem(item)) {
       const from = prev?.kind === "user" ? prev.at : prev && isTraceItem(prev) ? prev.endedAt : undefined;
-      put(i, { ...item, startedAt: item.startedAt ?? from ?? now, endedAt: now });
+      const startedAt = item.startedAt ?? from ?? now;
+      const next = after[i + 1];
+      const answering = next?.kind === "assistant" && next.streaming;
+      put(i, { ...item, startedAt, endedAt: answering ? (item.endedAt ?? startedAt) : now });
     } else if (after.length > before.length && prev && isTraceItem(prev) && prev.startedAt !== undefined) {
       put(i - 1, { ...prev, endedAt: now });
     }
   }
   return out;
+}
+
+/** The last message goes again by itself: the time since its first try, and
+ * any steps that try left, don't count. */
+export function restartClock(items: Item[], now: number): Item[] {
+  let from = items.length - 1;
+  while (from >= 0 && items[from].kind !== "user") from -= 1;
+  if (from < 0) return items;
+  return items.map((item, i): Item => {
+    if (i < from) return item;
+    if (item.kind === "user") return { ...item, at: now };
+    return isTraceItem(item) ? { ...item, startedAt: now, endedAt: now } : item;
+  });
 }
 
 export type LogViewRow =

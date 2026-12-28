@@ -12,6 +12,7 @@ import {
   stampTrace,
   thoughtsBefore,
   thoughtsShown,
+  restartClock,
   toolsFromNames,
   toolState,
   traceLabel,
@@ -85,7 +86,40 @@ describe("the clock", () => {
       [5_000, { kind: "thought", text: " still" }],
     ]);
     expect(items.map((item) => item.kind)).toEqual(["user", "thought", "assistant"]);
-    expect(items[1]).toMatchObject({ text: "Waiting still", startedAt: 0, endedAt: 5_000 });
+    expect(items[1]).toMatchObject({ text: "Waiting still", startedAt: 0, endedAt: 0 });
+  });
+
+  it("a late note joins the thought above a streaming answer without adding its time", () => {
+    const items = play([{ kind: "user", text: "why?", at: 0 }], [
+      [5_000, { kind: "thought", text: "Hmm." }],
+      [5_000, { kind: "text", text: "Because" }],
+      [65_000, { kind: "thought", text: " Checked." }],
+    ]);
+    expect(items[1]).toMatchObject({ text: "Hmm. Checked." });
+    expect(traceLabel(items.slice(1, 2) as TraceItem[])).toBe("Thought for 5s");
+  });
+
+  it("a second call under a used id is a step of its own, with its own argument", () => {
+    const items = play([{ kind: "user", text: "read both", at: 0 }], [
+      [1_000, { kind: "tool", id: "x", title: "read_file", status: "in_progress", detail: '{"path":"a.rs"}' }],
+      [2_000, { kind: "tool", id: "x", title: "read_file", status: "completed", detail: "A" }],
+      [3_000, { kind: "tool", id: "x", title: "read_file", status: "in_progress", detail: '{"path":"b.rs"}' }],
+      [4_000, { kind: "tool", id: "x", title: "read_file", status: "completed", detail: "B" }],
+    ]);
+    expect(items.slice(1)).toMatchObject([
+      { args: '{"path":"a.rs"}', detail: "A" },
+      { args: '{"path":"b.rs"}', detail: "B" },
+    ]);
+  });
+
+  it("a message that goes again counts from its new try, not from its first", () => {
+    const tried = play([{ kind: "user", text: "why?", at: 0 }], [[2_000, { kind: "thought", text: "Hmm." }]]);
+    const items = play(restartClock(tried, 7_200_000), [
+      [7_203_000, { kind: "thought", text: " Now." }],
+      [7_204_000, { kind: "text", text: "Because" }],
+    ]);
+    expect(traceLabel(items.slice(1, 2) as TraceItem[])).toBe("Thought for 4s");
+    expect(restartClock([{ kind: "thought", text: "x" }], 1)).toEqual([{ kind: "thought", text: "x" }]);
   });
 
   it("writes seconds and minutes, and nothing under a second", () => {

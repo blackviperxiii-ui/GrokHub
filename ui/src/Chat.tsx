@@ -184,6 +184,7 @@ import {
   foldAt,
   groupTraceRows,
   isTraceItem,
+  isNewCall,
   joinsThought,
   onlyFoldsChanged,
   sameContent,
@@ -194,6 +195,7 @@ import {
   thoughtsShown,
   toolState,
   traceLabel,
+  restartClock,
   updatedTool,
   withThoughts,
   type Fold,
@@ -609,8 +611,9 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
           break;
         }
       }
-      if (at < 0) return [...items, { ...event }];
-      return items.map((item, i) => (i === at && item.kind === "tool" ? updatedTool(item, event) : item));
+      const was = items[at];
+      if (was?.kind !== "tool" || isNewCall(was, event)) return [...items, { ...event }];
+      return items.map((item, i) => (i === at ? updatedTool(was, event) : item));
     }
     // Nothing asks for a person's yes: no permission card is drawn.
     case "permission":
@@ -2390,12 +2393,12 @@ function ChatInner({
       if (openNow.current === here) {
         setItems((now) => [
           ...now,
-          { kind: "user", text: label ?? text, ...(label ? { sent: text } : {}), steered: true },
+          { kind: "user", text: label ?? text, ...(label ? { sent: text } : {}), steered: true, at: Date.now() },
         ]);
       } else {
         parkItems(parkedRuns.current, here, (now): Item[] => [
           ...now,
-          { kind: "user", text: label ?? text, ...(label ? { sent: text } : {}), steered: true },
+          { kind: "user", text: label ?? text, ...(label ? { sent: text } : {}), steered: true, at: Date.now() },
         ]);
       }
       return;
@@ -3101,7 +3104,8 @@ function ChatInner({
   const hits = find ? findRows(visibleText(items), find.query) : [];
   // Folding a tree makes a new object with the same words.
   const isAt = (item: Item) => Boolean(find?.at && sameContent(item, find.at));
-  const atHit = find?.at ? hits.findIndex((row) => isAt(items[row])) : -1;
+  const sameHit = find?.at ? hits.findIndex((row) => items[row] === find.at) : -1;
+  const atHit = sameHit >= 0 ? sameHit : hits.findIndex((row) => isAt(items[row]));
   const pick = atHit >= 0 ? atHit : Math.max(hits.length - 1, 0);
   const findOpen = find !== null;
   const seek = find?.seek ?? 0;
@@ -3474,7 +3478,8 @@ function ChatInner({
     const pictures: SentPicture[] = files.flatMap((f) =>
       f.thumb ? [{ src: f.thumb, label: f.label.trim() || undefined }] : [],
     );
-    if (!again) {
+    if (again) applyToChat(from, (now) => restartClock(now, Date.now()));
+    else {
       const extra = { at: Date.now(), ...(activeReply ? { replyTo: activeReply } : {}), ...(pictures.length ? { pictures } : {}) };
       applyToChat(from, (now) => [
         ...now,
@@ -4319,9 +4324,11 @@ function ChatInner({
   const waiting =
     !(last?.kind === "assistant" && last.streaming) &&
     !(last?.kind === "elicit" && last.answer === null);
-  // A live tree has its own timer. Before one starts, the wait shows it, so a
-  // silent pause still counts up.
-  const sentAt = last?.kind === "user" ? last.at : undefined;
+  // A live tree has its own timer. With none on screen, the wait shows it, so
+  // a silent pause still counts up.
+  const lastRow = virtualRows[virtualRows.length - 1];
+  const asked = [...items].reverse().find((item) => item.kind === "user");
+  const sentAt = lastRow?.type === "trace" && lastRow.live ? undefined : asked?.kind === "user" ? asked.at : undefined;
 
   const sendNext = useEffectEvent(
     (text: string, as?: SessionMode, files: typeof attach.files = [], shown?: string) =>

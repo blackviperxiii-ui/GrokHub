@@ -472,6 +472,49 @@ describe("Chat", () => {
     wait.modelResume.mockReset().mockResolvedValue(null);
   });
 
+  it("an ask that goes again by itself counts from then, not from the first try", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100_000);
+    try {
+      api.sendChat.mockRejectedValueOnce("protocol error: No model in your plan is answering right now.");
+      render(<Chat onOpenSettings={() => {}} />);
+      const id = await startTurn("Summarize inbox");
+      wait.modelResume.mockResolvedValue({ conversationId: id, ask: "Summarize inbox", note: "Back." });
+      const finish = holdTurn();
+      clock.mockReturnValue(7_300_000);
+      act(() => wait.back?.());
+      await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+      clock.mockReturnValue(7_305_000);
+      emit(id, { kind: "thought", text: "Look." });
+      emit(id, { kind: "text", text: "Done." });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      expect(await screen.findByRole("button", { name: "Thought for 5s" })).toBeVisible();
+    } finally {
+      clock.mockRestore();
+      wait.modelResume.mockReset().mockResolvedValue(null);
+    }
+  });
+
+  it("with activity hidden, the wait keeps its timer after a hidden thought", async () => {
+    localStorage.setItem("shell.showThinking", "false");
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: false });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100_000);
+    try {
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      const id = await startTurn("think hard");
+      emit(id, { kind: "thought", text: "Hidden." });
+      clock.mockReturnValue(112_000);
+      expect(await screen.findByText("12s", {}, { timeout: 2_500 })).toHaveClass("trace-timer");
+      expect(document.querySelector('[data-role="trace"]')).toBeNull();
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+    } finally {
+      clock.mockRestore();
+      localStorage.removeItem("shell.showThinking");
+    }
+  });
+
   it("puts a prefill in the box without sending it, and a new one replaces it", async () => {
     const { rerender } = render(
       <Chat onOpenSettings={() => {}} prefill={{ text: "close the done cards", n: 1 }} />,
