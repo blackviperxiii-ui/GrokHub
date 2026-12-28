@@ -15,6 +15,7 @@
 //! FAKE_MCP_TASK is `complete`, `input`, `fail`, `cancel`, or `ttl` and
 //! requires FAKE_MCP_STATELESS=1. FAKE_MCP_TASK_ID sets the task id.
 //! FAKE_MCP_RPC_LOG=<path> appends one line per `tools/call` and `tasks/*`.
+//! FAKE_MCP_META_LOG=<path> appends the `_meta` of each session-era call.
 //! `--http` listens on 127.0.0.1:0 and writes the port to FAKE_MCP_HTTP_PORT_FILE.
 
 use serde_json::{json, Value};
@@ -68,7 +69,10 @@ fn main() {
             }
             "tools/list" => respond(&id, tools_page(msg.get("params"))),
             "tools/call" if flag("FAKE_MCP_RPC_ERROR") => fail(&id, -32602, "bad args"),
-            "tools/call" => respond(&id, call_tool(&mut reader, msg.get("params"))),
+            "tools/call" => {
+                log_meta(msg.pointer("/params/_meta"));
+                respond(&id, call_tool(&mut reader, msg.get("params")));
+            }
             "resources/read" => respond(&id, read_resource(msg.get("params"))),
             "ping" => respond(&id, json!({})),
             _ => send(&json!({
@@ -567,6 +571,19 @@ fn declared_tasks(meta: &Value) -> bool {
         .and_then(|caps| caps.get("extensions"))
         .and_then(|ext| ext.get("io.modelcontextprotocol/tasks"))
         .is_some()
+}
+
+/// Append the `_meta` of a session-era call to `FAKE_MCP_META_LOG`.
+fn log_meta(meta: Option<&Value>) {
+    let Ok(path) = std::env::var("FAKE_MCP_META_LOG") else {
+        return;
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("meta log");
+    writeln!(file, "{}", meta.unwrap_or(&Value::Null)).expect("meta log");
 }
 
 fn log_rpc(method: &str, task: &str) {

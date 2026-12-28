@@ -1,0 +1,1 @@
+- Desktop control through Cua Driver again runs a step you asked for that can't be backed up, such as restarting the desktop session, instead of saying you hadn't asked for it.

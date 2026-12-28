@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use nyx_agent::mcp::{self, ElicitNote};
 use nyx_agent::perm::ConfigGuard;
 use nyx_agent::{
-    run_loop, CancelToken, ClientError, ClosedPermits, FunctionCall, Gate, HaltCheck, InputItem,
+    run_loop, CancelToken, ClientError, ClosedPermits, ContentPart, FunctionCall, Gate, HaltCheck, InputItem,
     LoopEvent, LoopIn, ModelClient, PermMode, SteerQueue, StreamEvent, TurnOutput, Usage,
 };
 use serde_json::{json, Value};
@@ -1010,6 +1010,54 @@ fn the_cabin_cua_gate_is_a_native_server_only_while_the_cabin_sets_it() {
 
     mcp::set_cabin_cua(None);
     assert!(mcp::doctor().iter().all(|row| row.name != "grokhub-cua"));
+}
+
+/// The gate checks each step in its own process, so it needs the person's
+/// words for the turn. Every other server must not get them.
+#[test]
+fn only_the_cabin_cua_gate_is_told_what_the_person_asked() {
+    let bin = env!("CARGO_BIN_EXE_fake_mcp");
+    let (dir, _clean, _guard) = scratch("cua-ask");
+    let _reset = NoCabinCua;
+    let log = dir.join("meta.log");
+    // nextest gives this test its own process.
+    std::env::set_var("FAKE_MCP_META_LOG", &log);
+    import_bin(bin, &[]);
+    mcp::set_cabin_cua(Some(PathBuf::from(bin)));
+    mcp::doctor();
+    let tools: Vec<_> = mcp::tool_list().into_iter().map(|t| t.name).collect();
+    let history = [InputItem::Message {
+        role: "user".into(),
+        content: vec![ContentPart::InputText("Restart the desktop session".into())],
+    }];
+    let calls = || {
+        for tool in ["grokhub-cua__echo", "box__echo"] {
+            let out = mcp::call_lent(tool, &json!({"text": "hi"}))
+                .unwrap_or_else(|| panic!("no {tool} in {tools:?}"));
+            assert!(!out.failed, "{tool}: {}", out.text);
+        }
+    };
+    {
+        let _turn = nyx_agent::harness::provenance::begin(&history, &[], &dir, 0);
+        calls();
+    }
+    // Outside a turn nobody asked for anything.
+    calls();
+    std::env::remove_var("FAKE_MCP_META_LOG");
+    let asks: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["grokhub/ask"].clone())
+        .collect();
+    assert_eq!(
+        asks,
+        vec![
+            json!("Restart the desktop session"),
+            Value::Null,
+            Value::Null,
+            Value::Null
+        ]
+    );
 }
 
 #[test]

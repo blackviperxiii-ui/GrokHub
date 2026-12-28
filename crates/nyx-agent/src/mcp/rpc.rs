@@ -522,7 +522,13 @@ pub(crate) const IDEMPOTENCY_META: &str = "idempotency-key";
 /// it) that honors idempotency keys runs a resent call once. `None` leaves
 /// `params` as it is.
 pub(crate) fn with_key(params: Value, key: Option<&str>) -> Value {
-    let Some(key) = key else {
+    with_field(params, IDEMPOTENCY_META, key)
+}
+
+/// `params` with `value` as the `name` field of its `_meta`. `None` leaves
+/// `params` as it is.
+pub(crate) fn with_field(params: Value, name: &str, value: Option<&str>) -> Value {
+    let Some(value) = value else {
         return params;
     };
     let mut params = match params {
@@ -534,7 +540,7 @@ pub(crate) fn with_key(params: Value, key: Option<&str>) -> Value {
         *meta = json!({});
     }
     if let Some(meta) = meta.as_object_mut() {
-        meta.insert(IDEMPOTENCY_META.into(), json!(key));
+        meta.insert(name.into(), json!(value));
     }
     Value::Object(params)
 }

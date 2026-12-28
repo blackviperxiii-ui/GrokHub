@@ -117,6 +117,21 @@ fn cabin_cua_def() -> Option<ServerDef> {
     })
 }
 
+/// The person's words for this turn, for the app's own Cua gate only. That
+/// gate runs in another process, and a step no backup covers needs the
+/// person's request there too. No other server is told what they wrote.
+fn ask_for(server: &str) -> Option<String> {
+    if server != nyx_core::CUA_MCP_SERVER || cabin_cua_def().is_none() {
+        return None;
+    }
+    let ask = crate::harness::provenance::current_ask();
+    // Too long to fit the gate's line: left out, so the gate refuses.
+    (!ask.is_empty() && ask.len() <= CUA_ASK_MAX).then_some(ask)
+}
+
+/// Longest ask sent to the Cua gate, which reads lines of at most 1 MiB.
+const CUA_ASK_MAX: usize = 64 * 1024;
+
 /// One tool on a connector row, with its Connectors-page on/off switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorTool {

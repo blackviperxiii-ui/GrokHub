@@ -111,6 +111,11 @@ impl StdioConn {
         timeout: Duration,
         stop: &dyn Fn() -> bool,
     ) -> Result<(String, bool, Value), String> {
+        let ask = super::ask_for(&self.server);
+        let with_extras = |params: Value| {
+            let params = rpc::with_key(params, key);
+            rpc::with_field(params, crate::harness::CUA_ASK_META, ask.as_deref())
+        };
         if self.stateless.is_some() {
             let server = self.server.clone();
             let session = super::elicit::hook_session().unwrap_or_default();
@@ -122,7 +127,7 @@ impl StdioConn {
                 stop,
                 &mut |method, params| {
                     let params = if method == "tools/call" {
-                        rpc::with_key(params, key)
+                        with_extras(params)
                     } else {
                         params
                     };
@@ -134,7 +139,7 @@ impl StdioConn {
         }
         let result = self.roundtrip_until(
             "tools/call",
-            rpc::with_key(serde_json::json!({"name": name, "arguments": args}), key),
+            with_extras(serde_json::json!({"name": name, "arguments": args})),
             timeout,
             stop,
         )?;

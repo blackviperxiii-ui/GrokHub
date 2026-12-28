@@ -40,6 +40,13 @@ fn call(tool: &str, args: Value) -> String {
         .to_string()
 }
 
+/// A call as the app sends it in a turn where the person wrote `ask`.
+fn asked(ask: &str, tool: &str, args: Value) -> String {
+    let mut msg: Value = serde_json::from_str(&call(tool, args)).unwrap();
+    msg["params"]["_meta"] = json!({"grokhub/ask": ask});
+    msg.to_string()
+}
+
 /// Lines a log file held: wait until it has content.
 fn read_jsonl(path: &str) -> Vec<Value> {
     for _ in 0..200 {
@@ -141,16 +148,30 @@ fn fake_child_gets_the_bounded_env_a_click_a_key_and_nothing_after_a_halt() {
         )
         .unwrap();
     assert!(out.contains("click done"), "{out}");
-    // A session-ending key reaches the child with no card.
+    // A session-ending key nobody asked for is refused and never sent.
+    let keys = json!({"keys":["ctrl","alt","backspace"]});
+    for line in [
+        call("hotkey", keys.clone()),
+        asked("What is on my screen?", "hotkey", keys.clone()),
+    ] {
+        let out = proxy.handle_line(&line, ON, &dir, &mut || false).unwrap();
+        assert!(out.contains("the user has not asked for it"), "{out}");
+    }
+    // One the person asked for reaches the child with no card.
     let out = proxy
         .handle_line(
-            &call("hotkey", json!({"keys":["ctrl","alt","backspace"]})),
+            &asked("Restart the desktop session", "hotkey", keys.clone()),
             ON,
             &dir,
             &mut || false,
         )
         .unwrap();
     assert!(out.contains("hotkey done"), "{out}");
+    // That request does not carry over to the next call.
+    let out = proxy
+        .handle_line(&call("hotkey", keys), ON, &dir, &mut || false)
+        .unwrap();
+    assert!(out.contains("the user has not asked for it"), "{out}");
     // Halt arrives with the next call: the child is stopped and nothing
     // after it is sent.
     let out = proxy
@@ -186,6 +207,11 @@ fn fake_child_gets_the_bounded_env_a_click_a_key_and_nothing_after_a_halt() {
         "a click and a key, nothing after the halt"
     );
 
+    assert!(
+        log[1..].iter().all(|m| m["params"].get("_meta").is_none()),
+        "the driver never sees the person's words: {log:?}"
+    );
+
     let spans = hx::read_spans(&dir, "chat-p").unwrap();
     let got: Vec<_> = spans
         .iter()
@@ -195,11 +221,14 @@ fn fake_child_gets_the_bounded_env_a_click_a_key_and_nothing_after_a_halt() {
         got,
         vec![
             ("click", "allow", "cua"),
+            ("key", "deny", "cua"),
+            ("key", "deny", "cua"),
             ("key", "allow", "cua"),
+            ("key", "deny", "cua"),
             ("type", "deny", "cua")
         ]
     );
-    assert_eq!(spans[2].args_redacted, r#"{"chars":5}"#);
+    assert_eq!(spans[5].args_redacted, r#"{"chars":5}"#);
     drop(proxy);
     let _ = std::fs::remove_dir_all(dir);
 }

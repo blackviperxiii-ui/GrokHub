@@ -26,6 +26,10 @@ use crate::harness::backend::{desk_access, desk_span, ComputerUseBackend, DeskCa
 use crate::harness::hard::{HardClass, TARGET_HINT};
 use crate::harness::span::{append_span, read_turn_context};
 
+/// The `_meta` field of a `tools/call` that carries the person's words for
+/// the turn. The app sets it, never the model, and Cua never sees it.
+pub const CUA_ASK_META: &str = "grokhub/ask";
+
 /// Pinned `cua-driver-rs` release (github.com/trycua/cua). Every
 /// `cua-driver-rs-v*` release is marked pre-release on GitHub; this is the
 /// newest one at build time and the first with the six cursor motions.
@@ -779,6 +783,9 @@ impl<C: CuaChild> CuaProxy<C> {
 
     fn call(&mut self, msg: &Value, id: Value, gate: CuaGate, dir: &Path) -> String {
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let _ask = params["_meta"][CUA_ASK_META]
+            .as_str()
+            .map(crate::harness::provenance::with_ask);
         let tool = params
             .get("name")
             .and_then(Value::as_str)
