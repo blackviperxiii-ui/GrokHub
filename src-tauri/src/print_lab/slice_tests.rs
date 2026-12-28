@@ -245,6 +245,27 @@ fn a_slice_shows_progress_then_time_and_grams_per_filament() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn orcaslicer_cannot_be_removed_while_it_slices() {
+    use nyx_core::print3d::engines::{detect::Host, install, EngineId};
+    let lab = Lab::new("in-use");
+    let slicer_dir = install_fake_slicer(&lab);
+    let host = Host::current().unwrap();
+    let remove = || install::remove(&lab.0, &host, EngineId::OrcaSlicer);
+    begin(&lab, request()).unwrap();
+    wait_for(|s| *s == walls());
+    assert_eq!(
+        remove().unwrap_err(),
+        "OrcaSlicer is slicing a model. Let it finish, then try again."
+    );
+    fs::write(slicer_dir.join("go"), "").unwrap();
+    let done = wait_for(|s| !matches!(s, SliceState::Running { .. }));
+    assert!(matches!(done.state, SliceState::Done { .. }), "{done:?}");
+    remove().unwrap();
+    assert!(!slicer::installed(&lab.0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn stop_ends_the_slicer_and_saves_nothing_and_a_failure_says_why() {
     let lab = Lab::new("stop");
     let slicer_dir = install_fake_slicer(&lab);

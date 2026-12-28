@@ -1,0 +1,76 @@
+.slicer-engines {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+  min-width: 0;
+}
+
+.slicer-engines-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-12);
+}
+
+.slicer-engines-head > .note {
+  flex: 1 1 340px;
+}
+
+.slicer-engine-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.slicer-engine-title h3 {
+  margin-right: auto;
+}
+
+.slicer-engine-default {
+  border-color: color-mix(in srgb, var(--amber) 65%, transparent);
+  background: color-mix(in srgb, var(--amber) 24%, transparent);
+}
+
+.slicer-engine-facts {
+  margin: 0;
+}
+
+.slicer-engine-facts dd {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.slicer-engine-path {
+  overflow-wrap: anywhere;
+}
+
+.slicer-engine :is(.download-progress, .download-progress-bar) {
+  max-width: none;
+}
+
+.slicer-engine-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+/* Cards in a row share a height, so their last line shares a bottom edge. */
+.slicer-engine-custom {
+  margin-top: auto;
+}
+
+.slicer-engine-custom > summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.slicer-engine-custom form {
+  padding-top: var(--space-8);
+}
+
+.slicer-engine-custom input {
+  width: 100%;
+  min-width: 0;
+}
