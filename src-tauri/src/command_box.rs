@@ -3,7 +3,7 @@
 //! message, so it runs on the agent's own rails like any step it takes.
 //!
 //! Before it goes, the line passes the cabin's host checks: the
-//! bound-project fence and, for a typed `git push`, the Code tab's push
+//! bound-project fence and, for a typed `git push`, the project chat push
 //! guard.
 
 use std::path::Path;
@@ -199,7 +199,7 @@ fn targets(words: &[String], current: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// The Code tab's push guard for a typed `git push`.
+/// Project chat's push guard for a typed `git push`.
 fn push_refusal(command: &str, repo: &Repo) -> Option<String> {
     for push in pushes(command) {
         if push.force {

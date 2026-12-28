@@ -41,6 +41,7 @@ export function capabilities() {
     autoSetup: false,
     code: true,
     mods: true,
+    printLab: true,
     windowControls: true,
   };
 }
@@ -156,6 +157,239 @@ function homeView(over) {
     ...over,
   };
 }
+
+/** What Home's Command Center reads: a full set of zones, so layout checks
+ * measure the real page and not its error card. */
+const HOME_CENTER = {
+  version: 1,
+  updatedAtMs: 1_750_000_000_000,
+  stale: false,
+  payload: {
+    needsAttention: {
+      total: 3,
+      counts: { decisions: 1, workboard: 1, openLoops: 0, helperQuestions: 0, printerAlerts: 1 },
+      items: [
+        {
+          id: "decision_inbox:1",
+          source: "decision_inbox",
+          title: "Allow file write",
+          detail: "Approval waiting",
+          severity: "normal",
+          targetView: "chat",
+          targetId: "shot-chat",
+          createdAtMs: null,
+          actions: [
+            { id: "allow", label: "Allow", kind: "approve", risk: "confirm" },
+            { id: "deny", label: "Deny", kind: "deny", risk: "low" },
+          ],
+        },
+        {
+          id: "printer_alert:1",
+          source: "printer_alert",
+          title: "Printer filament runout",
+          detail: "42% done",
+          severity: "high",
+          targetView: "print-lab",
+          targetId: "printer-1",
+          createdAtMs: 1_750_000_000_000,
+          actions: [{ id: "dismiss", label: "Dismiss", kind: "dismiss", risk: "low" }],
+        },
+        {
+          id: "workboard:1",
+          source: "workboard",
+          title: "Deploy check paused",
+          detail: "Paused",
+          severity: "normal",
+          targetView: "chat",
+          targetId: "shot-chat",
+          createdAtMs: 1_750_000_000_000,
+          actions: [{ id: "resume", label: "Resume run", kind: "resume", risk: "confirm" }],
+        },
+      ],
+    },
+    live: { activeCount: 0, printers: [], bgRuns: { liveCount: 0, jobs: [] }, routines: [] },
+    whatsNew: {
+      items: ["new", "updated", "idea", "new"].map((badge, i) => ({
+        id: `news-${i}`,
+        badge,
+        source: badge === "idea" ? "idea" : "pulse",
+        title: `Example update ${i + 1}`,
+        summary: "A short summary that takes up to two lines in its card before it is cut off.",
+        ago: `${i + 1}h ago`,
+        targetView: "pulse",
+        targetId: null,
+        risk: "low",
+      })),
+      pulsePosts: [],
+      ideas: [],
+      appUpdate: {
+        version: "1.0.0",
+        channel: "beta",
+        updatable: true,
+        phase: "idle",
+        targetVersion: null,
+        downloadPct: null,
+        note: null,
+        checkFailed: null,
+      },
+      updatesTile: { headline: "Up to date", caption: "", detail: null, tone: "normal", checked: true, waitingCount: 0 },
+      modelDrops: [],
+    },
+    quickActions: ["New chat", "Run tune-up", "Open Workboard", "Check updates"].map((label, i) => ({
+      id: `quick-${i}`,
+      label,
+      description: "",
+      targetView: "chat",
+      targetId: null,
+      actionKind: "nav",
+      risk: "low",
+      badgeCount: null,
+      enabled: true,
+    })),
+  },
+};
+
+/** One busy K2 Plus with four CFS slots, a Halot, a small ledger and a few
+ * models, so layout checks measure Print Lab with its panels filled. */
+const PRINT_LAB = {
+  fleet: { printers: [{ name: "K2 Plus", link: "192.168.1.40", lan: true, k2Plus: true }] },
+  telemetry: {
+    name: "K2 Plus",
+    reachable: true,
+    error: null,
+    model: "K2 Plus",
+    bucket: "Moonraker",
+    state: "printing",
+    file: "plate.gcode",
+    progressPct: 35,
+    etaSecs: 4200,
+    layer: 12,
+    layers: 40,
+    nozzle: { now: 210, target: 220 },
+    bed: { now: 59, target: 60 },
+    chamber: { now: 38, target: 40 },
+    thumbnail: null,
+    slots: ["#d23b3b", "#2f7de1", "#e8e8e8", "#1f1f1f"].map((color, slotId) => ({
+      boxId: 1,
+      slotId,
+      state: "rfid",
+      material: "PLA",
+      name: "Hyper PLA",
+      color,
+      percent: 80 - slotId * 15,
+      selected: slotId === 0,
+    })),
+    k2Plus: true,
+    calibrationDefault: true,
+    message: null,
+    excludeObject: { objects: ["cube_1", "cube_2"], excluded: [], current: "cube_1" },
+    boxStatus: { state: "ready", activeSlot: "T1A", temp: 27, humidity: 32, error: null },
+    boxes: [{ id: 1, kind: "cfs", temp: 27, humidity: 32, error: null }],
+    sampledAtMs: 1_750_000_000_000,
+  },
+  models: ["cube.stl", "bracket.3mf", "vase.stl"].map((name) => ({
+    name,
+    format: name.split(".")[1],
+    size: 120_000,
+    modified: 1_750_000_000_000,
+  })),
+  // A 40 mm tetrahedron.
+  preview: {
+    name: "sample.stl",
+    format: "stl",
+    bytesBase64: Buffer.from(
+      [
+        "solid s",
+        ...[
+          [[0, 0, 0], [0, 40, 0], [40, 0, 0]],
+          [[0, 0, 0], [40, 0, 0], [0, 0, 40]],
+          [[0, 0, 0], [0, 0, 40], [0, 40, 0]],
+          [[40, 0, 0], [0, 40, 0], [0, 0, 40]],
+        ].map(
+          (points) =>
+            `facet normal 0 0 0\nouter loop\n${points.map((v) => `vertex ${v.join(" ")}`).join("\n")}\nendloop\nendfacet`,
+        ),
+        "endsolid s",
+      ].join("\n"),
+    ).toString("base64"),
+  },
+  catalog: {
+    defaultMachine: "K2 Plus 0.4 nozzle",
+    slicerInstalled: true,
+    printers: [{ model: "K2 Plus", machines: ["K2 Plus 0.4 nozzle"] }],
+  },
+  options: {
+    processes: ["0.20mm Standard"],
+    filaments: [{ name: "Hyper PLA", material: "PLA", brim: false }],
+    process: "0.20mm Standard",
+    filament: "Hyper PLA",
+  },
+  halotPrinters: {
+    printers: [{ id: "saved:Resin", name: "Resin", address: "192.168.1.60", model: null, saved: true }],
+    unreachable: 0,
+  },
+  halotStatus: {
+    state: "idle",
+    stateLabel: "idle",
+    file: null,
+    progressPct: null,
+    layer: null,
+    layers: null,
+    etaSecs: null,
+    error: null,
+    busy: false,
+    uploaded: null,
+    upload: null,
+    result: null,
+    canUpload: true,
+    canPause: false,
+    canStop: false,
+  },
+  uvtools: { available: true, version: "5.0.0", managed: true, path: null },
+  filament: {
+    spools: ["#d23b3b", "#2f7de1"].map((color, slotId) => ({
+      id: `spool-${slotId}`,
+      name: "Hyper PLA",
+      vendor: "Example",
+      material: "PLA",
+      color,
+      grams: 640 - slotId * 200,
+      capacity: 1000,
+      printer: "K2 Plus",
+      slot: { boxId: 1, slotId },
+      tag: { kind: "byHand" },
+    })),
+    resins: [
+      { id: "grey", name: "", vendor: "", kind: "Standard", color: "#808080", ml: 700, capacity: 1000, printer: "" },
+    ],
+  },
+  history: {
+    jobs: ["cube", "bracket", "vase"].map((name, i) => ({
+      key: `job-${i}`,
+      name,
+      end: "finished",
+      cause: null,
+      started: 1_750_000_000 - i * 90_000,
+      ended: 1_750_003_600 - i * 90_000,
+      printSecs: 3600,
+      fileKept: true,
+      spent: [
+        {
+          tool: 0,
+          material: "PLA",
+          color: "#d23b3b",
+          grams: 12.5,
+          from: "slicer",
+          taken: { spool: "spool-0", grams: 12.5, atMs: 1 },
+          byHand: false,
+        },
+      ],
+    })),
+    totals: { jobs: 3, printSecs: 10_800, filamentMm: 5000 },
+    untracked: [],
+    error: null,
+  },
+};
 
 /** Mission Control with the tiles the shell fills (same shape as Home.test.tsx). */
 const HOME = {
@@ -557,6 +791,8 @@ export function initScript(theme = "ops-dark") {
     chips: QUICK_CHIPS,
     codeChips: CODE_CHIPS,
     home: HOME,
+    homeCenter: HOME_CENTER,
+    printLab: PRINT_LAB,
     behavior: BEHAVIOR,
     memory: EMPTY_MEMORY,
     privacy: EMPTY_PRIVACY,
@@ -1125,6 +1361,35 @@ export function initScript(theme = "ops-dark") {
         case "get_home_layout":
         case "home_view":
           return fix.home;
+        case "get_home_center":
+        case "get_home_center_snapshot":
+          return fix.homeCenter;
+        case "print_lab_fleet":
+          return fix.printLab.fleet;
+        case "print_lab_telemetry":
+          return fix.printLab.telemetry;
+        case "print_lab_models":
+          return fix.printLab.models;
+        case "print_lab_preview":
+          return fix.printLab.preview;
+        case "print_lab_slicer_catalog":
+          return fix.printLab.catalog;
+        case "print_lab_slicer_options":
+          return fix.printLab.options;
+        case "print_lab_slice_status":
+          return null;
+        case "print_lab_filament":
+          return fix.printLab.filament;
+        case "print_lab_print_history":
+          return fix.printLab.history;
+        case "print_lab_uvtools_status":
+          return fix.printLab.uvtools;
+        case "halot_printers":
+          return fix.printLab.halotPrinters;
+        case "halot_status":
+          return fix.printLab.halotStatus;
+        case "print_lab_trash":
+          return emptyList;
         case "get_home_slot": {
           const found = fix.home.slots.find((s) => s.module === args.module);
           return found ? found.tile : null;

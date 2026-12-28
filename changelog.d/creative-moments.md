@@ -1,1 +1,1 @@
-- Chat: optional Creative Moments shares a safety-checked picture inspired by recent chats, games and interests while the computer is idle, with snooze, mute and limited cloud fallback.
+- Chat: optional Creative Moments shares a safety-checked picture inspired by recent chats, games and interests while the computer is idle. A one-time Yes/No notification asks first, and Settings → Behavior turns it and its cloud fallback on or off.

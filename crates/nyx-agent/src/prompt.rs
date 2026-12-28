@@ -887,7 +887,7 @@ fn facts_block(workspace: &Path) -> String {
     nyx_core::env_facts::prompt_block(&facts)
 }
 
-/// The system section a Code tab session's always-on skills ride in. It is
+/// The system section a project chat's always-on skills ride in. It is
 /// guidance, so an on-device window too small to hold it drops it like the
 /// other guidance sections (`route::local_fit`); bigger windows keep it.
 pub const CODE_SKILLS_SECTION: &str = "code_skills";

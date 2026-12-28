@@ -36,7 +36,7 @@ pub struct Capabilities {
     /// Auto setup: the first-run window, Settings → Auto setup and the
     /// window's text size (a phone's webview can't zoom).
     pub auto_setup: bool,
-    /// The Code tab: this computer's repos, read through git. Desktops only.
+    /// Project chat: this computer's repos, read through git. Desktops only.
     pub code: bool,
     /// The Mods page: this computer's moddable games, browse, search and
     /// For you. Desktops only.

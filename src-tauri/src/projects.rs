@@ -74,7 +74,7 @@ pub fn save(config_dir: &Path, nodes: &[ProjectNode]) -> Result<(), String> {
 }
 
 /// Held for each load, change and save of the list, so two of them at once
-/// (two windows, a chat's `/project` and the Code tab) never drop each
+/// (two windows, a chat's `/project` and its Project chip) never drop each
 /// other's row.
 fn edit_lock() -> std::sync::MutexGuard<'static, ()> {
     static EDIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -259,7 +259,7 @@ pub struct CodeProjectRule {
     pub kind: String,
 }
 
-/// One project on the Code tab's project bar.
+/// One project in the project list.
 #[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodeProject {
@@ -286,7 +286,7 @@ pub struct CodeProject {
     pub rules: Vec<CodeProjectRule>,
 }
 
-/// The Code tab's project bar: every project in the list, and which one is
+/// The project list: every project in the list, and which one is
 /// open. `bound` is the open folder, `""` when none is.
 #[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -295,7 +295,7 @@ pub struct CodeProjects {
     pub projects: Vec<CodeProject>,
 }
 
-/// The saved projects in the file's order, for the Code tab.
+/// The saved projects in the file's order, for project chat.
 pub fn listing(config_dir: &Path, bound: &str) -> Result<CodeProjects, String> {
     listing_in(config_dir, bound, home().as_deref())
 }
@@ -475,7 +475,7 @@ pub fn apply_link(
     save(config_dir, &nodes)
 }
 
-/// Makes a project under the work root and names its folder, so the Code tab
+/// Makes a project under the work root and names its folder, so project chat
 /// can open it at once.
 pub fn create(config_dir: &Path, name: &str) -> Result<String, String> {
     create_in(config_dir, name, &work_root())

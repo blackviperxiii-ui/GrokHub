@@ -20,7 +20,7 @@ fn pushes() -> Guard {
     })
 }
 
-const OTHER_PUSH: &str = "a push to another branch needs someone at the Code tab.";
+const OTHER_PUSH: &str = "a push to another branch needs the person in the project chat.";
 
 fn shell(command: &str) -> String {
     serde_json::json!({ "command": command }).to_string()

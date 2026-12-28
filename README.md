@@ -27,7 +27,7 @@ Nyx Agent (formerly Loadout and GrokHub) is built with Tauri. It runs on your co
 
 ## Features
 
-- **Native agent loop and Code tab** — Multi-step coding, file editing, integrated PTY terminal, and research powered by Nyx Agent's Rust engine ([`crates/nyx-agent`](crates/nyx-agent) and [`crates/nyx-code`](crates/nyx-code)).
+- **Native agent loop and project chat** — Attach a project to a chat for multi-step coding, file editing, helpers, and Changes, Review, Test and Ship actions, plus research, powered by Nyx Agent's Rust engine ([`crates/nyx-agent`](crates/nyx-agent) and [`crates/nyx-code`](crates/nyx-code)).
 - **Permission-gated desktop and shell tools** — Configurable approval modes (`Ask`, `Auto`, `Always`) and mandatory confirmation cards before spending money, sending messages, deleting files, or touching credentials.
 - **Pulse** — Personal feed and proactive cards surfacing local watch alerts, PC health checks, Steam game news, daily briefs, and one-tap suggestions.
 - **Automations and loops** — Natural-language scheduled jobs (such as `"every weekday at 9am ..."`) and recurring interval checks driven by a background heartbeat.
@@ -150,7 +150,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 | [`ui/`](ui) | React 19, TypeScript, and Vite frontend (`grokhub-shell-ui`) |
 | [`crates/nyx-core/`](crates/nyx-core) | Shared config, `amr` memory store, model router, HTTP facade, and slash parser |
 | [`crates/nyx-agent/`](crates/nyx-agent) | Native agent loop, tool execution, approval gate, and model clients |
-| [`crates/nyx-code/`](crates/nyx-code) | Code tab backend (repository view, file operations, PTY terminal, and push guard) |
+| [`crates/nyx-code/`](crates/nyx-code) | Project chat backend (repository view, turn changes, test runs, commit checks, and push guard) |
 | [`crates/nyx-desktop/`](crates/nyx-desktop) | Desktop computer-use and MCP server tools |
 | [`crates/nyx-hub/`](crates/nyx-hub) | Standalone LAN `/v1` sync and pairing hub (`nyx-hub`) |
 | [`crates/nyx-proto/`](crates/nyx-proto) | Portable wire types (`wasm32`-compatible, no I/O) |

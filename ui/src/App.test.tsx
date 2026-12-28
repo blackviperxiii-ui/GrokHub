@@ -1254,6 +1254,73 @@ describe("App", () => {
     expect(menu).toHaveTextContent("Back to Hades · What changed since you last played: Patch 1.1.");
   });
 
+  describe("Creative Moments", () => {
+    const desktop = window as unknown as Record<string, unknown>;
+    let answered: boolean;
+    let listeners: Map<string, (event: unknown) => void>;
+    const invoke = vi.fn(async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
+      if (command === "plugin:event|listen") {
+        listeners.set(String(args?.event), args?.handler as (event: unknown) => void);
+        return 1;
+      }
+      if (command === "plugin:event|unlisten") return null;
+      if (command === "creative_moments_action") answered = true;
+      if (command.startsWith("creative_moments")) {
+        return { enabled: args?.action === "enable", cloud: false, answered, cloudImageCents: 2 };
+      }
+      throw new Error(`not mocked: ${command}`);
+    });
+
+    beforeEach(() => {
+      answered = false;
+      listeners = new Map();
+      invoke.mockClear();
+      desktop.__TAURI_INTERNALS__ = { invoke, transformCallback: (fn: unknown) => fn };
+      desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+      api.getCapabilities.mockResolvedValue(DESKTOP);
+      return () => {
+        delete desktop.__TAURI_INTERNALS__;
+        delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+      };
+    });
+
+    it.each([
+      ["Yes", "enable"],
+      ["No", "mute"],
+    ])("asks once in a notification, and %s clears it", async (name, action) => {
+      render(<App />);
+      const ask = await screen.findByRole("complementary", { name: "Creative Moments" });
+      expect(ask.closest("main")).toBeNull();
+      await userEvent.click(within(ask).getByRole("button", { name }));
+      await waitFor(() => expect(screen.queryByRole("complementary", { name: "Creative Moments" })).toBeNull());
+      expect(invoke).toHaveBeenCalledWith("creative_moments_action", { action }, undefined);
+    });
+
+    it("puts a picture shared in another chat in the bell, which opens that chat", async () => {
+      answered = true;
+      render(<App />);
+      await waitFor(() => expect(listeners.has("creative-moments")).toBe(true));
+      await screen.findByRole("navigation", { name: "Views" });
+      const share = (conversationId: string) =>
+        act(() =>
+          listeners.get("creative-moments")?.({
+            payload: { conversationId, picture: "/home/user/media/creative-1.png", caption: "For you.", atMs: 1 },
+          }),
+        );
+      await userEvent.click(within(screen.getByRole("navigation", { name: "Views" })).getByRole("button", { name: "Chat" }));
+      act(() => viewedChatHandler.current?.("shell-here"));
+      share("shell-here");
+      expect(screen.queryByRole("button", { name: "Notifications, 1 new" })).toBeNull();
+
+      share("shell-other");
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+      const menu = screen.getByRole("region", { name: "Notifications" });
+      expect(menu).toHaveTextContent("shared a new picture with you.");
+      await userEvent.click(within(menu).getByRole("button", { name: "Open picture" }));
+      expect(await screen.findByText("Opened shell-other")).toBeInTheDocument();
+    });
+  });
+
   it("puts a scheduled run's result in the bell, not the chat, with a follow-up", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     ranHandlers.length = 0;

@@ -38,7 +38,7 @@ tauri-build = { version = "2", features = [] }
 nyx-core = { path = "../crates/nyx-core" }
 nyx-agent = { path = "../crates/nyx-agent" }
 nyx-fps-probe = { path = "../crates/nyx-fps-probe" }
-# The Code tab's logic (repo view, runs, push guard, secrets, deploys, files,
+# Project chat's logic (repo view, runs, push guard, secrets, deploys, files,
 # terminal), shared with the cabin.
 nyx-code = { path = "../crates/nyx-code" }
 tauri = { version = "2.13", features = ["tray-icon"] }

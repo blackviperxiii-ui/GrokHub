@@ -88,76 +88,80 @@ export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = 
 
   return (
     <section className="gcode-slicer" aria-label="Slicer">
-      <SliceForm
-        candidates={[picked, sliced?.source ?? "", job?.model ?? ""]}
-        modelsKey={modelsKey}
-        busy={slicing.starting || job?.state === "running"}
-        waste={waste}
-        onSlice={(request) => void slicing.start(request)}
-      />
-      {slicing.error && <p role="alert">{slicing.error}</p>}
-      {job && <SliceJobCard job={job} stopping={slicing.stopping} onStop={(id) => void slicing.stop(id)} />}
-      {sliced && !(job?.state === "done" && job.saved === sliced.name) && (
-        <p>
-          Saved sliced file {sliced.name}.
-          {sliced.predictionS !== null && ` Estimated print time: ${duration(sliced.predictionS)}.`}
-        </p>
-      )}
-      <SendPanel
-        key={sendFile}
-        file={sendFile}
-        modelsKey={modelsKey}
-        waste={waste}
-        onWasteChange={setWaste}
-      />
-      <div
-        className="gcode-drop"
-        data-dragging={dragging}
-        onDragOver={(event) => {
-          event.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={() => setDragging(false)}
-        onDrop={(event) => {
-          event.preventDefault();
-          setDragging(false);
-          open(event.dataTransfer.files[0]);
-        }}
-      >
-        <label>
-          Open sliced file{" "}
-          <input
-            type="file"
-            accept=".gcode,.gcode.3mf"
-            onChange={(event) => {
-              open(event.target.files?.[0]);
-              event.target.value = "";
-            }}
-          />
-        </label>
-        <span>{selected ? selected.file.name : "Or drop a .gcode or .gcode.3mf file here."}</span>
-        {selected && (
-          <button
-            type="button"
-            onClick={() => {
-              request.current += 1;
-              setSelected(null);
-              setError(null);
-              onCloseClone?.();
-            }}
-          >
-            Close preview
-          </button>
+      <div className="gcode-setup">
+        <SliceForm
+          candidates={[picked, sliced?.source ?? "", job?.model ?? ""]}
+          modelsKey={modelsKey}
+          busy={slicing.starting || job?.state === "running"}
+          waste={waste}
+          onSlice={(request) => void slicing.start(request)}
+        />
+        {slicing.error && <p role="alert">{slicing.error}</p>}
+        {job && <SliceJobCard job={job} stopping={slicing.stopping} onStop={(id) => void slicing.stop(id)} />}
+        {sliced && !(job?.state === "done" && job.saved === sliced.name) && (
+          <p>
+            Saved sliced file {sliced.name}.
+            {sliced.predictionS !== null && ` Estimated print time: ${duration(sliced.predictionS)}.`}
+          </p>
         )}
       </div>
-      {error && <p role="alert">{error}</p>}
-      {selected && (
-        <PreviewBoundary key={selected.id} hint="Close the preview and open the file again.">
-          <Suspense fallback={<p role="status">Loading preview…</p>}>
-            <GcodePreview file={selected.file} />
-          </Suspense>
-        </PreviewBoundary>
-      )}
+      <div className="gcode-output">
+        <SendPanel
+          key={sendFile}
+          file={sendFile}
+          modelsKey={modelsKey}
+          waste={waste}
+          onWasteChange={setWaste}
+        />
+        <div
+          className="gcode-drop"
+          data-dragging={dragging}
+          onDragOver={(event) => {
+            event.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(event) => {
+            event.preventDefault();
+            setDragging(false);
+            open(event.dataTransfer.files[0]);
+          }}
+        >
+          <label>
+            Open sliced file{" "}
+            <input
+              type="file"
+              accept=".gcode,.gcode.3mf"
+              onChange={(event) => {
+                open(event.target.files?.[0]);
+                event.target.value = "";
+              }}
+            />
+          </label>
+          <span>{selected ? selected.file.name : "Or drop a .gcode or .gcode.3mf file here."}</span>
+          {selected && (
+            <button
+              type="button"
+              onClick={() => {
+                request.current += 1;
+                setSelected(null);
+                setError(null);
+                onCloseClone?.();
+              }}
+            >
+              Close preview
+            </button>
+          )}
+        </div>
+        {error && <p role="alert">{error}</p>}
+        {selected && (
+          <PreviewBoundary key={selected.id} hint="Close the preview and open the file again.">
+            <Suspense fallback={<p role="status">Loading preview…</p>}>
+              <GcodePreview file={selected.file} />
+            </Suspense>
+          </PreviewBoundary>
+        )}
+      </div>
     </section>
   );
 }

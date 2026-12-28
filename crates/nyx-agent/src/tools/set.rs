@@ -212,7 +212,7 @@ pub fn schemas_for_job(gate: &Gate, set: &ToolSet) -> Vec<Value> {
             }
         }
         // Strict coding sets omit MCP from `all_defs`; when `with_mcp` is on
-        // (Code tab), append connector tools from the full schema list.
+        // (project chat), append connector tools from the full schema list.
         if set.mcp {
             for tool in schemas_for(gate) {
                 let name = tool["name"].as_str().unwrap_or("");
