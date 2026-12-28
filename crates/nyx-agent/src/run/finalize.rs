@@ -183,8 +183,19 @@ pub(super) fn handle_empty_reply(
     // An online model refused the task in words: the same request runs
     // again on this computer's model, once, and the task stays there. A
     // capability refusal while a tool existed gets its own send-back to the
-    // same model below instead.
+    // same model below instead. Cancelling the Brief's done items as a poor
+    // fit for the ask is no refusal, nor is saying so once the run was sent
+    // back over them.
+    let rubric_doubt = match state.drive.as_mut() {
+        Some(drive) => {
+            let todos = crate::session_tools::todos_for(input.conversation_id);
+            drive.note_cancelled(state.brief.as_ref(), &todos, last_assistant);
+            drive.dropped().any() || drive.rubric_pressed()
+        }
+        None => false,
+    };
     if input.depth == 0
+        && !rubric_doubt
         && !state.refusal_retried
         && !(!state.capability_refus_noted
             && crate::post_check::capability_refusal_finding(
@@ -253,7 +264,7 @@ pub(super) fn handle_empty_reply(
     // existed is dropped and sent back once with the tool index. Hard-limit
     // refusals (money, send, credentials, hard floor, attended-only repair)
     // are left alone.
-    if input.depth == 0 && !state.capability_refus_noted {
+    if input.depth == 0 && !state.capability_refus_noted && !rubric_doubt {
         let offered = offered_tool_names(&state.last_tools);
         let index = crate::tools::registry::deferred_index();
         if let Some(finding) =
@@ -338,6 +349,8 @@ pub(super) fn handle_empty_reply(
         if self_update {
             gaps.uncovered.clear();
         }
+        drive.settle(&mut gaps);
+        let dropped = drive.dropped().all;
         match drive.check_with(&todos, state.evidence, &gaps) {
             crate::drive::Verdict::Push(note) => {
                 // A push that only lists open todos is the checklist, not a
@@ -382,7 +395,7 @@ pub(super) fn handle_empty_reply(
                         crate::brain::Intent::Task | crate::brain::Intent::Repair
                     )
                 });
-                if let Some(text) = change
+                if let Some(text) = (change && !dropped)
                     .then(|| crate::drive::unbacked_done(last_assistant, state.evidence))
                     .flatten()
                 {
@@ -642,7 +655,10 @@ fn run_judge(
     blocked: bool,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Option<EmptyReplyOutcome> {
-    let criteria = crate::judge::criteria(state.brief.as_ref());
+    let mut criteria = crate::judge::criteria(state.brief.as_ref());
+    if let Some(drive) = state.drive.as_ref() {
+        criteria.retain(|item| !drive.dropped().covers(item));
+    }
     if blocked
         || criteria.is_empty()
         || crate::code_guard::is_chat_only(input.conversation_id)
@@ -689,6 +705,9 @@ fn run_judge(
             None
         }
         crate::judge::Verdict::Unmet(unmet) => {
+            if let Some(drive) = state.drive.as_mut() {
+                drive.remind(&crate::session_tools::todos_for(input.conversation_id));
+            }
             crate::route::ladder::note_low_check();
             drop_failed_draft(history, on_event, last_assistant);
             history.push(cabin_note(&crate::judge::send_back_note(&unmet)));
