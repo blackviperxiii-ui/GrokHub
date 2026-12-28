@@ -331,7 +331,7 @@ fn runs_view(src: &Sources<'_>) -> Option<TileView> {
         }
     }
     if desktop {
-        for title in crate::bg_runs::failed_runs() {
+        for title in crate::bg_runs::failed_runs(src.config_dir) {
             rows.push(
                 TileRow::new(title, "Failed", Tone::Alert).on_tap(TileAction::nav("workboard")),
             );
@@ -751,6 +751,45 @@ mod tests {
         assert_eq!(view_of(&page, "dynamic-runs").rows[0].label, "Slice model");
         let second = crate::bg_runs::start_job("Slice model", |_| Ok("done".into())).unwrap();
         wait(second.id());
+        assert!(dynamic_ids(&src).is_empty());
+    }
+
+    #[test]
+    fn saved_failed_background_runs_show_until_reviewed() {
+        let d = Dir::new();
+        let settings = crate::settings::ShellSettings::default();
+        let src = sources(&d.0, &settings);
+        let store = nyx_core::bg_runs::Store::open(&d.0).unwrap();
+        let (run, _) = store
+            .create(
+                nyx_core::bg_runs::NewRun {
+                    idempotency_key: None,
+                    conversation_id: None,
+                    task: "Export the report".into(),
+                    model: "test-model".into(),
+                    workspace: d.0.clone(),
+                    scratch: false,
+                    browser: false,
+                },
+                |_, id, _| format!("saved-session-{id}"),
+            )
+            .unwrap();
+        store
+            .finish(run.id, &nyx_core::BgEnd::Failed("disk full".into()), "")
+            .unwrap();
+        let page = layout_page(&src);
+        assert_eq!(dynamic_ids(&src), vec!["dynamic-runs"]);
+        assert_eq!(
+            view_of(&page, "dynamic-runs").rows[0].label,
+            "Export the report"
+        );
+
+        store
+            .update(run.id, |r| {
+                r.reviewed = true;
+                Ok(())
+            })
+            .unwrap();
         assert!(dynamic_ids(&src).is_empty());
     }
 

@@ -79,16 +79,32 @@ pub fn active_runs() -> Vec<(u64, String)> {
 }
 
 /// Failed background runs that no later run with the same title replaced.
-pub fn failed_runs() -> Vec<String> {
-    let all = runs();
-    all.iter()
+/// Saved runs leave this list once the user reviews them in the Agent Inbox.
+pub fn failed_runs(config: &std::path::Path) -> Vec<String> {
+    let mut saved = durable::saved_runs(config);
+    saved.sort_by_key(|r| r.id);
+    let mut failed: Vec<String> = saved
+        .iter()
         .enumerate()
         .filter(|(i, r)| {
-            matches!(r.phase, Phase::Ended(BgEnd::Failed(_), _))
-                && !all[i + 1..].iter().any(|later| later.title == r.title)
+            r.status == Status::Failed
+                && !r.reviewed
+                && !saved[i + 1..].iter().any(|later| later.title == r.title)
         })
         .map(|(_, r)| r.title.clone())
-        .collect()
+        .collect();
+    let all = runs();
+    failed.extend(
+        all.iter()
+            .enumerate()
+            .filter(|(i, r)| {
+                r.saved.is_none()
+                    && matches!(r.phase, Phase::Ended(BgEnd::Failed(_), _))
+                    && !all[i + 1..].iter().any(|later| later.title == r.title)
+            })
+            .map(|(_, r)| r.title.clone()),
+    );
+    failed
 }
 
 /// Starts `task` on its own thread, as `origin`'s run, and returns its
