@@ -1,4 +1,5 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { Activity } from "react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as sendApi from "./sendApi";
@@ -233,6 +234,39 @@ describe("SendPanel", () => {
     rerender(<SendPanel key="b" file="b.gcode" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
     expect(sendApi.sendDiscardCard).toHaveBeenCalledWith(CARD.cardId);
     expect(screen.queryByText(/Confirm print start/)).not.toBeInTheDocument();
+  });
+
+  it("doesn't leave a dead or stuck card behind when the page is hidden", async () => {
+    const user = userEvent.setup();
+    // App.tsx keeps Print Lab in an <Activity>: hidden runs cleanups and keeps state.
+    const page = (mode: "visible" | "hidden") => (
+      <Activity mode={mode}>
+        <SendPanel file="a.gcode" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />
+      </Activity>
+    );
+    const { rerender } = render(page("visible"));
+    await user.click(await screen.findByRole("button", { name: "Upload & print" }));
+    await screen.findByText(/Confirm print start/);
+    rerender(page("hidden"));
+    expect(sendApi.sendDiscardCard).toHaveBeenCalledWith(7);
+    rerender(page("visible"));
+    expect(screen.queryByText(/Confirm print start/)).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Upload & print" })).toBeEnabled());
+
+    let started = () => {};
+    vi.mocked(sendApi.sendApprovePrint).mockReturnValueOnce(
+      new Promise((resolve) => {
+        started = () => resolve({ printer: "K2 Plus", file: "a.gcode", confirmed: true });
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Upload & print" }));
+    await user.click(await screen.findByRole("button", { name: "Approve & start print" }));
+    rerender(page("hidden"));
+    await act(async () => started());
+    rerender(page("visible"));
+    expect(screen.queryByText(/Confirm print start/)).not.toBeInTheDocument();
+    expect(screen.getByText("Started a.gcode on K2 Plus.")).toBeVisible();
+    expect(sendApi.sendDiscardCard).toHaveBeenCalledTimes(1);
   });
 
   it("disables approve when preflight fails and discards on Not now", async () => {

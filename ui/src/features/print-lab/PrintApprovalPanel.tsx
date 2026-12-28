@@ -55,8 +55,8 @@ export function PrintApprovalPanel({ item, onAnswer }: {
   return <PanelCard id={item.id} spec={spec} onAction={answer} onDismiss={() => answer("not_now")} />;
 }
 
-/** A control picked on the Printers tab. Only the backend's stored card can
- * send it, and this card answers once. */
+/** Asks before a control that can't be undone, such as canceling a print. The
+ * backend spends the stored card on the first approval. */
 export function PrinterControlApproval({ card, sending, disabled, onApprove, onDecline }: {
   card: PrinterControlCard;
   sending: boolean;
@@ -64,19 +64,10 @@ export function PrinterControlApproval({ card, sending, disabled, onApprove, onD
   onApprove: () => void;
   onDecline: () => void;
 }) {
-  const sent = useRef(false);
   const heading = useRef<HTMLDivElement>(null);
   useEffect(() => {
     heading.current?.focus();
   }, [card.id]);
-
-  function answer(approve: boolean) {
-    if (sent.current || sending) return;
-    if (approve && disabled) return;
-    sent.current = true;
-    if (approve) onApprove();
-    else onDecline();
-  }
 
   return (
     <div
@@ -92,10 +83,10 @@ export function PrinterControlApproval({ card, sending, disabled, onApprove, onD
         {card.details.map((detail, index) => <li key={index}>{detail}</li>)}
       </ul>
       <div className="printer-controls-row">
-        <button type="button" disabled={sending || disabled} onClick={() => answer(true)}>
+        <button type="button" disabled={sending || disabled} onClick={onApprove}>
           {sending ? "Sending…" : `Approve: ${card.confirm}`}
         </button>
-        <button type="button" className="quiet" disabled={sending} onClick={() => answer(false)}>
+        <button type="button" className="quiet" disabled={sending} onClick={onDecline}>
           Not now
         </button>
       </div>

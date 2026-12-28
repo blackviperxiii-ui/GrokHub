@@ -79,7 +79,6 @@ describe("Print Lab recently deleted", () => {
     render(<Viewport />);
     await user.click(await screen.findByRole("button", { name: "Delete gear.stl" }));
     expect(screen.queryByRole("region", { name: "Recently deleted" })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Confirm delete" }));
 
     const deleted = await section();
     expect(within(deleted).getByText("gear.stl")).toBeVisible();

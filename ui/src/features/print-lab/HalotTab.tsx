@@ -20,6 +20,7 @@ import {
   setHalotCredential,
   type HalotAction,
   type HalotCard,
+  type HalotConfirmation,
   type HalotFile,
   type HalotPrinter,
   type HalotPrinterList,
@@ -194,9 +195,11 @@ function HalotWorkspace({
     return () => {
       mounted.current = false;
       stop?.();
+      // Hiding the page runs this too, and its state stays: take the card down with it.
       if (cardId.current) {
         void discardHalot(cardId.current).catch(() => undefined);
         cardId.current = null;
+        setCard(null);
       }
     };
   }, [printer.address]);
@@ -242,10 +245,10 @@ function HalotWorkspace({
     try {
       await work();
     } catch (err) {
-      if (mounted.current) setError(errorText(err));
+      setError(errorText(err));
     } finally {
       busy.current = false;
-      if (mounted.current) setWorking(false);
+      setWorking(false);
     }
   }
 
@@ -334,6 +337,10 @@ function HalotWorkspace({
     void run(async () => {
       const uploads = action === "upload" || action === "upload_and_start";
       const next = await prepareHalot(printer.id, action, uploads ? file?.id : undefined);
+      if (next.action === "pause") {
+        await submit(next, { vatFilmPlate: false, overwrite: false });
+        return;
+      }
       if (!mounted.current) {
         void discardHalot(next.id).catch(() => undefined);
         return;
@@ -343,6 +350,16 @@ function HalotWorkspace({
       setOverwrite(false);
       setCard(next);
     });
+  }
+
+  async function submit(sent: HalotCard, confirmation: HalotConfirmation) {
+    sequence.current += 1;
+    try {
+      const result = await approveHalot(sent.id, confirmation);
+      setStatus((prev) => (prev ? { ...prev, result } : prev));
+    } finally {
+      await refresh();
+    }
   }
 
   function closeCard() {
@@ -359,23 +376,8 @@ function HalotWorkspace({
     if (approved.warning && !overwrite) return;
     cardId.current = null;
     setCard(null);
-    void run(async () => {
-      sequence.current += 1;
-      if (approved.action === "upload" || approved.action === "upload_and_start") {
-        setProgress(null);
-      }
-      try {
-        const result = await approveHalot(approved.id, {
-          vatFilmPlate: vat,
-          overwrite,
-        });
-        if (mounted.current) {
-          setStatus((prev) => (prev ? { ...prev, result } : prev));
-        }
-      } finally {
-        if (mounted.current) await refresh();
-      }
-    });
+    if (approved.action === "upload" || approved.action === "upload_and_start") setProgress(null);
+    void run(() => submit(approved, { vatFilmPlate: vat, overwrite }));
   }
 
   function unlock(event: FormEvent) {
