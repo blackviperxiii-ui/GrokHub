@@ -5575,7 +5575,7 @@ fn a_running_commands_output_comes_as_events_before_its_result() {
                 id, status, detail, ..
             } if status != "in_progress" => Some(format!("{id} {status}: {detail}")),
             LoopEvent::Tool { id, status, .. } => Some(format!("{id} {status}")),
-            LoopEvent::ToolOutput { id, chunk } => Some(format!("{id} wrote {chunk:?}")),
+            LoopEvent::ToolOutput { id, chunk } => Some(format!("{id} wrote {:?}", chunk.text)),
             _ => None,
         })
         .collect();

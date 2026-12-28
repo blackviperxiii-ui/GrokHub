@@ -3824,7 +3824,7 @@ function ChatInner({
       const told = await tellMain(conversationId, side.question, side.answer);
       // The answer is a model's: back in the box, it stays untyped.
       const untyped = [...(untypedOf.current.get(side.question) ?? []), side.answer];
-      if (told.steered) setItems((now) => [...now, { kind: "user", text: told.text }]);
+      if (told.steered) setItems((now) => [...now, { kind: "user", text: told.text, steered: true }]);
       else if (busyRef.current) {
         backUntyped.current.set(told.text, untyped);
         void steerIn(told.text);

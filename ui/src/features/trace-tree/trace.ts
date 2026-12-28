@@ -111,8 +111,12 @@ export function stampTrace(before: Item[], after: Item[], now: number): Item[] {
     if (out === after) out = [...after];
     out[i] = item;
   };
-  for (let i = after.length - 1; i >= 0 && after[i].kind !== "user"; i--) {
+  for (let i = after.length - 1; i >= 0; i--) {
     const item = after[i];
+    if (item.kind === "user") {
+      if (item.steered) continue;
+      break;
+    }
     if (before[i] === item || before[i - 1] === item || before[i + 1] === item) continue;
     const prev = after[i - 1];
     if (isTraceItem(item)) {

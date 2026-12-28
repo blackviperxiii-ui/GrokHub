@@ -317,7 +317,7 @@ describe("live output", () => {
     expect(step(items)).toMatchObject({ live: "one\ntwo\n" });
     items = play(items, [[4, { ...start, status: "completed", detail: "exit 0" }]]);
     expect(items.filter((item) => item.kind === "tool")).toHaveLength(1);
-    expect(step(items)).toMatchObject({ status: "completed", detail: "exit 0" });
+    expect(step(items)).toMatchObject({ status: "completed", detail: "exit 0", endedAt: 4 });
   });
 
   it("leaves other calls and earlier turns alone", () => {

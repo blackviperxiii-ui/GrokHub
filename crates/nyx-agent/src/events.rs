@@ -1218,7 +1218,10 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
                 .collect(),
         ),
         LoopEvent::Findings(body) => AcpEvent::Findings(body),
-        LoopEvent::ToolOutput { id, chunk } => AcpEvent::ToolOutput { id, chunk },
+        LoopEvent::ToolOutput { id, chunk } => AcpEvent::ToolOutput {
+            id,
+            chunk: chunk.text,
+        },
         LoopEvent::Panel { id, spec } => AcpEvent::Panel { id, spec },
         LoopEvent::Unverified {
             paths,

@@ -1726,10 +1726,10 @@ fn dispatch_tool_call(
     // A question card and a command's live output both go out while the tool
     // runs, from this thread.
     let on_event = std::cell::RefCell::new(on_event);
-    let live = |chunk: &str| {
+    let live = |chunk: tools::term_text::LiveChunk| {
         (*on_event.borrow_mut())(LoopEvent::ToolOutput {
             id: id.to_string(),
-            chunk: chunk.to_string(),
+            chunk,
         });
     };
     let ctx = ToolCtx {

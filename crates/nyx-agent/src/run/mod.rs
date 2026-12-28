@@ -262,7 +262,7 @@ pub enum LoopEvent {
     /// The [`LoopEvent::Tool`] that ends the call carries the whole result.
     ToolOutput {
         id: String,
-        chunk: String,
+        chunk: crate::tools::term_text::LiveChunk,
     },
     Usage(Usage),
     /// Context meter for the usage event that follows.

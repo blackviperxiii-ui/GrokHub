@@ -326,7 +326,7 @@ pub struct ToolCtx<'a> {
     /// Chat session id for deferred tool schema state (R4).
     pub session: Option<&'a str>,
     /// Shows a shell command's output while it runs, on the calling thread.
-    pub live: Option<&'a dyn Fn(&str)>,
+    pub live: Option<&'a dyn Fn(term_text::LiveChunk)>,
 }
 
 pub fn tool_schemas() -> Vec<Value> {

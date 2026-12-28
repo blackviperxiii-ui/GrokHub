@@ -182,27 +182,55 @@ const EVERY: Duration = Duration::from_millis(100);
 /// tool's result still has the rest.
 const CHUNK_MAX: usize = 16 * 1024;
 
+/// New output of a running command for the chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveChunk {
+    pub text: String,
+    /// 0 for stdout or a terminal, 1 for stderr. Each is a text of its own.
+    pub pipe: usize,
+    /// Output before this text was left out, because it came too fast.
+    pub cut: bool,
+}
+
 /// One stream's output waiting to be shown, filled by its reader thread.
 #[derive(Default)]
-pub(crate) struct Waiting(Mutex<VecDeque<u8>>);
+pub(crate) struct Waiting(Mutex<Queue>);
+
+#[derive(Default)]
+struct Queue {
+    bytes: VecDeque<u8>,
+    /// Older bytes were dropped since the last [`Waiting::take`].
+    cut: bool,
+    /// The cut fell inside a word whose end has not come yet.
+    mid_word: bool,
+}
 
 impl Waiting {
     pub(crate) fn push(&self, data: &[u8]) {
-        let mut held = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        held.extend(data);
-        let over = held.len().saturating_sub(CHUNK_MAX);
-        if over == 0 {
-            return;
+        let mut queue = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        queue.bytes.extend(data);
+        let over = queue.bytes.len().saturating_sub(CHUNK_MAX);
+        if over > 0 {
+            queue.bytes.drain(..over);
+            queue.cut = true;
+            queue.mid_word = true;
         }
-        // Cut between words, so no piece of a held secret is left that the
-        // redaction would not know.
-        let rest = held.iter().skip(over);
-        let word = rest.take_while(|b| !b.is_ascii_whitespace()).count();
-        held.drain(..over + word);
+        // Text starts again at a whole word: the end of a held secret alone
+        // is nothing the redaction knows.
+        if queue.mid_word {
+            let mut bytes = queue.bytes.iter();
+            let end = bytes.position(u8::is_ascii_whitespace);
+            let rest = end.unwrap_or(queue.bytes.len());
+            queue.bytes.drain(..rest);
+            queue.mid_word = end.is_none();
+        }
     }
 
-    fn take(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(|err| err.into_inner())).into()
+    /// The waiting bytes, and whether some before them were dropped.
+    fn take(&self) -> (Vec<u8>, bool) {
+        let mut queue = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let bytes = std::mem::take(&mut queue.bytes);
+        (bytes.into(), std::mem::take(&mut queue.cut))
     }
 }
 
@@ -212,40 +240,23 @@ struct Shown {
     clean: TermClean,
     /// Bytes not shown yet: half a character, or an open CLIXML block.
     held: Vec<u8>,
-    /// The end of `held` already waited once for the rest of its word.
-    waited: bool,
 }
 
 impl Shown {
-    fn next(&mut self, last: bool) -> String {
-        self.held.extend(self.waiting.take());
-        if self.held.is_empty() {
-            return String::new();
+    fn next(&mut self, last: bool) -> (String, bool) {
+        let (bytes, cut) = self.waiting.take();
+        if cut {
+            self.held.clear();
         }
+        self.held.extend(bytes);
         let ready = if last {
             self.held.len()
         } else {
-            let ready = open_clixml(&self.held).unwrap_or_else(|| whole_chars(&self.held));
-            self.whole_words(ready)
+            open_clixml(&self.held).unwrap_or_else(|| whole_chars(&self.held))
         };
         let raw = super::shell::plain_stderr(self.held.drain(..ready).collect());
-        String::from_utf8_lossy(&self.clean.push(&raw)).into_owned()
-    }
-}
-
-impl Shown {
-    /// Lets a cut word wait one round for its rest, so a line of the other
-    /// stream doesn't split a held secret in two and get past the redaction.
-    fn whole_words(&mut self, ready: usize) -> usize {
-        let text = &self.held[..ready];
-        let words = text.iter().rposition(u8::is_ascii_whitespace);
-        let words = words.map_or(0, |at| at + 1);
-        self.waited = words < ready && !self.waited;
-        if self.waited {
-            words
-        } else {
-            ready
-        }
+        let text = String::from_utf8_lossy(&self.clean.push(&raw)).into_owned();
+        (text, cut)
     }
 }
 
@@ -285,13 +296,13 @@ fn whole_chars(bytes: &[u8]) -> usize {
 /// fill [`Live::stream`]s from their own threads; the thread that waits on
 /// the command calls [`Live::tick`], so the chat's callback never leaves it.
 pub(crate) struct Live<'a> {
-    sink: Option<&'a dyn Fn(&str)>,
+    sink: Option<&'a dyn Fn(LiveChunk)>,
     streams: Vec<Shown>,
     next: Instant,
 }
 
 impl<'a> Live<'a> {
-    pub(crate) fn new(sink: Option<&'a dyn Fn(&str)>) -> Self {
+    pub(crate) fn new(sink: Option<&'a dyn Fn(LiveChunk)>) -> Self {
         Self {
             sink,
             streams: Vec::new(),
@@ -324,10 +335,10 @@ impl<'a> Live<'a> {
             return false;
         };
         let mut sent = false;
-        for stream in &mut self.streams {
-            let text = stream.next(last);
-            if !text.is_empty() {
-                sink(&text);
+        for (pipe, stream) in self.streams.iter_mut().enumerate() {
+            let (text, cut) = stream.next(last);
+            if cut || !text.is_empty() {
+                sink(LiveChunk { text, pipe, cut });
                 sent = true;
             }
         }
@@ -349,25 +360,20 @@ mod tests {
     }
 
     #[test]
-    fn a_flooded_stream_is_cut_between_words() {
+    fn a_flooded_stream_starts_again_at_a_whole_word() {
         let waiting = Waiting::default();
         waiting.push(b"key-abcdefgh next ");
         waiting.push(&vec![b'x'; CHUNK_MAX - 10]);
-        let kept = waiting.take();
+        let (kept, cut) = waiting.take();
         assert_eq!(kept.len(), CHUNK_MAX - 10 + " next ".len());
         assert!(kept.starts_with(b" next x"));
-    }
+        assert!(cut);
 
-    #[test]
-    fn a_cut_word_waits_once_for_its_rest() {
-        let mut shown = Shown::default();
-        shown.waiting.push(b"key sk-abc");
-        assert_eq!(shown.next(false), "key ");
-        shown.waiting.push(b"def\n");
-        assert_eq!(shown.next(false), "sk-abcdef\n");
-        shown.waiting.push(b"name? ok");
-        assert_eq!(shown.next(false), "name? ");
-        assert_eq!(shown.next(false), "ok");
+        // A cut inside a word drops the rest of it, however late that comes.
+        waiting.push(&vec![b'x'; CHUNK_MAX + 1]);
+        assert_eq!(waiting.take(), (Vec::new(), true));
+        waiting.push(b"still the word");
+        assert_eq!(waiting.take(), (b" the word".to_vec(), false));
     }
 
     #[test]
@@ -427,16 +433,15 @@ mod tests {
         let mut shown = Shown::default();
         let word = "né".as_bytes();
         shown.waiting.push(&word[..2]);
-        assert_eq!(shown.next(false), "");
-        assert_eq!(shown.next(false), "n");
+        assert_eq!(shown.next(false), ("n".to_string(), false));
         shown.waiting.push(&word[2..]);
-        assert_eq!(shown.next(true), "é");
+        assert_eq!(shown.next(false), ("é".to_string(), false));
     }
 
     #[test]
     fn a_powershell_error_shows_once_it_is_whole() {
         let seen = std::cell::RefCell::new(String::new());
-        let sink = |text: &str| seen.borrow_mut().push_str(text);
+        let sink = |chunk: LiveChunk| seen.borrow_mut().push_str(&chunk.text);
         let mut live = Live::new(Some(&sink));
         let waiting = live.stream().unwrap();
         waiting.push(b"before\n#< CLIXML\r\n<Objs><S S=\"Error\">bad");

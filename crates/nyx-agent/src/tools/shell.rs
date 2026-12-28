@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use super::term_text::{settle_overwrites, Live, Waiting};
+use super::term_text::{settle_overwrites, Live, LiveChunk, Waiting};
 use super::ToolOutput;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -517,7 +517,7 @@ pub(crate) fn run_adoptable(
     args: &Value,
     stop: &dyn Fn() -> bool,
     adopt: Option<Adopt<'_>>,
-    live: Option<&dyn Fn(&str)>,
+    live: Option<&dyn Fn(LiveChunk)>,
 ) -> ToolOutput {
     let command = args
         .get("command")
@@ -1223,7 +1223,10 @@ fn spawn_and_wait(
         let how = stop_group(pgid, &mut || {
             let _ = child.try_wait();
         });
-        let _ = child.wait();
+        // One that can't be ended, such as a root process, is not waited for.
+        if how != NOT_ENDED {
+            let _ = child.wait();
+        }
         how
     };
     let ended = loop {
@@ -2253,7 +2256,7 @@ mod tests {
     fn windows_a_pty_command_sees_a_console_streams_and_ends_on_stop() {
         let dir = scratch("win-pty");
         let seen = std::cell::RefCell::new(String::new());
-        let live = |chunk: &str| seen.borrow_mut().push_str(chunk);
+        let live = |chunk: super::LiveChunk| seen.borrow_mut().push_str(&chunk.text);
         let tty = "Write-Output \"redirected=$([Console]::IsOutputRedirected)\"";
         let args = json!({"command": tty, "pty": true, "timeout": 60000});
         let out = super::run_adoptable(&dir, None, &args, &|| false, None, Some(&live));
@@ -2308,8 +2311,8 @@ mod tests {
         let dir = scratch("live");
         // The command only ends once the test saw its first line.
         let chunks = std::cell::RefCell::new(Vec::new());
-        let live = |chunk: &str| {
-            chunks.borrow_mut().push(chunk.to_string());
+        let live = |chunk: super::LiveChunk| {
+            chunks.borrow_mut().push(chunk.text);
             std::fs::write(dir.join("seen"), "").unwrap();
         };
         let out = super::run_adoptable(
@@ -2348,12 +2351,12 @@ mod tests {
     fn a_pty_command_streams_and_its_whole_tree_ends_on_stop() {
         let dir = scratch("pty-stop");
         let seen = std::cell::RefCell::new(String::new());
-        let live = |chunk: &str| seen.borrow_mut().push_str(chunk);
+        let live = |chunk: super::LiveChunk| seen.borrow_mut().push_str(&chunk.text);
         // `bash -i` gives its job a process group of its own.
         let out = super::run_adoptable(
             &dir,
             None,
-            &json!({"command": "bash --norc -ic 'sleep 60 & echo pid $! $$; wait'", "pty": true, "timeout": 20000}),
+            &json!({"command": "bash --norc -ic 'sleep 60 & echo \"pid $! $$\"; wait'", "pty": true, "timeout": 20000}),
             &|| seen.borrow().contains('\n') && seen.borrow().contains("pid "),
             None,
             Some(&live),
