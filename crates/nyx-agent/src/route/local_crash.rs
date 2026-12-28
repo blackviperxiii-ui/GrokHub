@@ -58,6 +58,19 @@ pub struct CrashAdvice {
     pub actions: Vec<CrashAction>,
 }
 
+impl CrashAdvice {
+    /// Leave the recovery buttons to the out-of-memory fixes shown below,
+    /// which know what this launch can still give up.
+    pub fn beside_memory_fixes(mut self) -> Self {
+        if self.kind == CrashKind::OutOfMemory {
+            self.actions.clear();
+            self.detail =
+                "The model or its context window needed more memory than was free. The fixes below load it again with less.".into();
+        }
+        self
+    }
+}
+
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
@@ -103,7 +116,8 @@ pub fn classify(err: &str, log: &str, vulkan_hint: Option<&str>, is_moe: bool) -
             "(oom",
             "oom:",
         ],
-    ) {
+    ) || super::local_oom::out_of_memory(&combined)
+    {
         let mut actions = vec![CrashAction::new(
             CrashActionKind::LowerContext,
             "Lower context",
@@ -242,6 +256,21 @@ mod tests {
                 CrashActionKind::SwitchSmallerModel,
             ]
         );
+    }
+
+    #[test]
+    fn memory_refusals_count_as_out_of_memory_and_defer_to_its_fixes() {
+        for err in [
+            "Not enough free RAM to load this model (needs 9000 MB, 4000 MB usable free).",
+            "this model is too big for this computer: it needs about 40 GB",
+            "hipErrorOutOfMemory",
+        ] {
+            let advice = classify(err, "", None, false);
+            assert_eq!(advice.kind, CrashKind::OutOfMemory, "{err}");
+            assert_eq!(advice.beside_memory_fixes().actions, vec![]);
+        }
+        let port = classify("address already in use", "", None, false);
+        assert_eq!(port.clone().beside_memory_fixes(), port);
     }
 
     #[test]

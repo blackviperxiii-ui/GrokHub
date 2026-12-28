@@ -1101,12 +1101,12 @@ pub fn set_preferred(config_dir: &Path, preferred: &str) -> Result<LocalAiView, 
     )
 }
 
-fn set_preferred_with(
+fn set_preferred_with<T>(
     config_dir: &Path,
     preferred: &str,
     ensure: impl FnOnce(&Path) -> Result<local_sidecar::PreferredEnsure, String>,
-    refresh: impl FnOnce(&Path) -> LocalAiView,
-) -> Result<LocalAiView, String> {
+    refresh: impl FnOnce(&Path) -> T,
+) -> Result<T, String> {
     let preferred = preferred.trim().to_string();
     let mut config = load(config_dir).clamped(max_threads());
     config.preferred_model = preferred.clone();
@@ -1144,28 +1144,9 @@ fn set_preferred_with(
     Ok(refresh(config_dir))
 }
 
-/// Save one of [`LocalAiView::memory_fix`]'s fixes and load the model again.
-pub fn apply_memory_fix(
-    config_dir: &Path,
-    fix: nyx_agent::route::local_oom::MemoryFix,
-) -> Result<LocalAiView, String> {
-    use nyx_agent::route::local_oom::{self, Next};
-    let pick = match local_oom::apply(config_dir, fix)? {
-        Next::Pick(id) => id.to_string(),
-        Next::Reload => load(config_dir).preferred_model.trim().to_string(),
-    };
-    local_sidecar::stop_global();
-    nyx_agent::route::local::clear_start_error();
-    if !pick.is_empty() {
-        return set_preferred(config_dir, &pick);
-    }
-    local_sidecar::clear_refusals();
-    match local_sidecar::ensure_global(config_dir) {
-        // Still too big: the page offers what is left.
-        Err(err) if local_oom::offer(config_dir).is_none() => Err(err),
-        _ => Ok(refreshed(config_dir)),
-    }
-}
+#[path = "local_ai_memory_fix.rs"]
+mod memory_fix;
+pub use memory_fix::apply_memory_fix;
 
 #[cfg(unix)]
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
@@ -1496,7 +1477,8 @@ fn view_with(
         .is_some_and(|m| m.badges.contains(&"moe"));
     let crash_advice = load_error.as_deref().map(|err| {
         let log = local_sidecar::latest_server_log(config_dir);
-        nyx_agent::route::local_crash::classify(err, &log, vk_hint.as_deref(), is_moe)
+        let advice = nyx_agent::route::local_crash::classify(err, &log, vk_hint.as_deref(), is_moe);
+        memory_fix::crash_advice(advice, memory_fix.as_ref())
     });
     let doctor_verdict = match &doc_report.verdict {
         nyx_agent::route::local_doctor::Verdict::Ready => "ready",

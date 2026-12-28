@@ -40,25 +40,28 @@ interface ConflictsRead {
 export function ChatActionBar({
   conversationId,
   busy,
+  isRepo = true,
   onRun,
 }: {
   conversationId: string;
   busy: boolean;
+  isRepo?: boolean;
   onRun: (action: ChatAction) => void;
 }) {
   const [conflicts, setConflicts] = useState(0);
   // The Ship card tells the badge what it read, so settling a file there counts down here.
   useEffect(() => {
+    if (!isRepo) return;
     const onConflicts = (event: Event) => {
       const found = (event as CustomEvent<ConflictsRead>).detail;
       if (found.conversationId === conversationId) setConflicts(found.count);
     };
     window.addEventListener(CONFLICTS_EVENT, onConflicts);
     return () => window.removeEventListener(CONFLICTS_EVENT, onConflicts);
-  }, [conversationId]);
+  }, [conversationId, isRepo]);
   // Read when the chat opens and after each reply, which may have merged.
   useEffect(() => {
-    if (busy) return;
+    if (busy || !isRepo) return;
     let cancelled = false;
     chatConflicts(conversationId).then(
       (found) => {
@@ -72,10 +75,11 @@ export function ChatActionBar({
     return () => {
       cancelled = true;
     };
-  }, [conversationId, busy]);
+  }, [conversationId, busy, isRepo]);
+  const actions = isRepo ? CHAT_ACTIONS : CHAT_ACTIONS.filter((a) => a.action !== "ship");
   return (
     <div className="chat-actions" role="toolbar" aria-label="Project actions">
-      {CHAT_ACTIONS.map(({ action, label, hint }) => (
+      {actions.map(({ action, label, hint }) => (
         <button key={action} type="button" title={hint} disabled={busy} onClick={() => onRun(action)}>
           {label}
           {action === "ship" && conflicts > 0 && (

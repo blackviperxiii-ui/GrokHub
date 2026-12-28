@@ -200,6 +200,13 @@ describe("ChatActionBar", () => {
     render(<ChatActionBar conversationId={CHAT} busy onRun={vi.fn()} />);
     expect(screen.getByRole("button", { name: "Ship" })).toBeDisabled();
   });
+
+  it("offers Changes without git-only Ship when the project is not a git repo", () => {
+    render(<ChatActionBar conversationId={CHAT} busy={false} isRepo={false} onRun={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Changes" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Ship" })).toBeNull();
+    expect(api.chatConflicts).not.toHaveBeenCalled();
+  });
 });
 
 describe("Changes", () => {

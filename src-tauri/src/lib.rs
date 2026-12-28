@@ -2616,7 +2616,7 @@ fn chip_row(
     let surface = match surface {
         chips::HOME => chips::HOME,
         chips::PALETTE => chips::PALETTE,
-        chips::CODE => chips::CODE,
+        chips::CODE | "project" => chips::CODE,
         _ => chips::COMPOSER,
     };
     let dir = &state.config_dir;

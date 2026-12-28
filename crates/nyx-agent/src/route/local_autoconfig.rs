@@ -1120,6 +1120,15 @@ pub fn oom_in_log(log: &str) -> bool {
         "bad_alloc",
         "bad allocation",
         "insufficient memory",
+        "outofmemory",
+        "out_of_memory",
+        "out_of_device_memory",
+        "out_of_host_memory",
+        "cudaerrormemoryallocation",
+        "hiperrormemoryallocation",
+        "cannot allocate memory",
+        "not enough memory",
+        "insufficientmemory",
     ]
     .iter()
     .any(|k| l.contains(k))
