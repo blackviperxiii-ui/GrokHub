@@ -516,7 +516,7 @@ mod tests {
 
     #[test]
     fn active_input_battery_and_away_hours_raise_the_threshold() {
-        let topic = || vec![cand("domain renewal", 0.5)];
+        let topic = || vec![cand("domain renewal", 0.45)];
         let mut active = cx(NOW);
         active.presence.idle_secs = Some(5);
         let mut battery = cx(NOW);
