@@ -1187,7 +1187,7 @@ fn open_cards(
 fn card_tap(card: &workboard::Card) -> TileAction {
     match &card.chat {
         Some(id) => TileAction::OpenChat { id: id.clone() },
-        None => TileAction::nav("workboard"),
+        None => TileAction::nav_to("workboard", &card.id),
     }
 }
 
@@ -1436,11 +1436,10 @@ pub fn daily_drop_view(page: &pulse::Page) -> TileView {
         "Today's pick",
         Tone::Normal,
     ));
+    let open = TileAction::nav_to("pulse", &idea.id);
     // A skill idea is added from Pulse, not asked about in a chat.
     if idea.skill {
-        return view
-            .primary("Open Pulse", TileAction::nav("pulse"))
-            .on_tap(TileAction::nav("pulse"));
+        return view.primary("Open Pulse", open.clone()).on_tap(open);
     }
     view.primary(
         "Let's do it",
@@ -1449,8 +1448,8 @@ pub fn daily_drop_view(page: &pulse::Page) -> TileView {
             text: idea.action.clone(),
         },
     )
-        .button("Open Pulse", TileAction::nav("pulse"))
-        .on_tap(TileAction::nav("pulse"))
+        .button("Open Pulse", open.clone())
+        .on_tap(open)
 }
 
 #[cfg(test)]

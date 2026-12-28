@@ -31,6 +31,5 @@
 - A permit is spent by value and a `Receipt` starts one print. The printer is probed and read again right before each command.
 - `watch_slots` is the one command with no tap of its own: it can only pause, and only a print the person started.
 - Opening a USB port can restart an older board, so nothing opens one before a person presses Connect.
-
 ## See also
 - [print-alerts](print-alerts.md), [harness](harness.md), [nyx-agent](nyx-agent.md)

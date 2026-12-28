@@ -359,6 +359,63 @@ impl UpdateView {
     }
 }
 
+/// Left by an update the user chose to install. Both Tauri's restart and the
+/// Windows installer relaunch with the original arguments, which may include
+/// `--autostart` from the login that started the session.
+#[cfg(any(desktop, test))]
+const UPDATE_RESTART_FILE: &str = "update-restart-visible";
+
+/// A cancelled installer must not change a much later login start.
+#[cfg(any(desktop, test))]
+const UPDATE_RESTART_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+
+#[cfg(any(desktop, test))]
+fn mark_update_restart(config_dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(config_dir)?;
+    std::fs::write(config_dir.join(UPDATE_RESTART_FILE), b"visible")
+}
+
+#[cfg(any(desktop, test))]
+fn clear_update_restart(config_dir: &Path) {
+    let _ = std::fs::remove_file(config_dir.join(UPDATE_RESTART_FILE));
+}
+
+/// Consume the update marker once. Only a fresh update restart overrides the
+/// normal login behavior; later OS-login starts stay in the tray.
+#[cfg(any(desktop, test))]
+pub(crate) fn window_starts_hidden<S: AsRef<str>>(
+    config_dir: &Path,
+    args: impl IntoIterator<Item = S>,
+    close_to_tray: bool,
+) -> bool {
+    if take_update_restart(config_dir) {
+        return false;
+    }
+    #[cfg(desktop)]
+    {
+        crate::os_extras::starts_hidden(args, close_to_tray)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (args, close_to_tray);
+        false
+    }
+}
+
+#[cfg(any(desktop, test))]
+pub(crate) fn take_update_restart(config_dir: &Path) -> bool {
+    let path = config_dir.join(UPDATE_RESTART_FILE);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    let fresh = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_none_or(|age| age <= UPDATE_RESTART_MAX_AGE);
+    std::fs::remove_file(&path).is_ok() && fresh
+}
+
 /// The updater plugin's side: check the channel's `latest.json` and install
 /// what it offers. Desktop only; phones never build the plugin.
 #[cfg(desktop)]
@@ -572,7 +629,12 @@ pub mod plugin {
                 crate::update_rollback::abandon(config_dir);
             }
         }
+        // Windows exits inside install, so record the visible restart first.
+        if let Err(e) = mark_update_restart(config_dir) {
+            eprintln!("update restart marker failed: {e}");
+        }
         if let Err(e) = staged.update.install(staged.bytes) {
+            clear_update_restart(config_dir);
             crate::update_rollback::abandon(config_dir);
             let note = format!("Couldn't install the update: {e}");
             set_phase(

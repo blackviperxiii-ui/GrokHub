@@ -538,6 +538,8 @@ pub fn hype_line_view(personality: Option<&str>, now: u64) -> TileView {
 /// One Pulse card a feed tile lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedItem {
+    /// The Pulse card's id.
+    pub id: String,
     pub title: String,
     pub at_ms: u64,
     /// The card's first source link, when it has one.
@@ -558,6 +560,7 @@ pub fn feed_items(cards: &[crate::UpdateCard], module: &str) -> Vec<FeedItem> {
         .iter()
         .filter(|c| ours(c) && c.status != crate::UpdateStatus::Dismissed)
         .map(|c| FeedItem {
+            id: c.id.clone(),
             title: c.title.clone(),
             at_ms: c.created_at,
             link: c.citations.first().cloned(),
@@ -600,6 +603,7 @@ pub fn feed_view(module: &str, on: bool, items: &[FeedItem], now: u64) -> TileVi
     };
     let open = |i: &FeedItem| match &i.link {
         Some(url) if url.starts_with("https://") => TileAction::OpenUrl { url: url.clone() },
+        _ if !i.id.is_empty() => TileAction::nav_to("pulse", &i.id),
         _ => TileAction::nav("pulse"),
     };
     let rows = items
@@ -928,11 +932,13 @@ mod tests {
         assert_eq!(quiet.text.big, "All caught up");
         let items = [
             FeedItem {
+                id: "card-hades".into(),
                 title: "Hades: 2 to 100%".into(),
                 at_ms: NOW - 3_600_000,
                 link: Some("https://steamcommunity.com/app/1145360/guides/".into()),
             },
             FeedItem {
+                id: "card-older".into(),
                 title: "Older".into(),
                 at_ms: NOW - 86_400_000 * 2,
                 link: Some("javascript:alert(1)".into()),
@@ -944,7 +950,7 @@ mod tests {
         assert!(matches!(v.buttons[0].action, TileAction::OpenUrl { .. }));
         assert_eq!(
             v.rows[1].tap,
-            Some(TileAction::nav("pulse")),
+            Some(TileAction::nav_to("pulse", "card-older")),
             "only https links open"
         );
     }

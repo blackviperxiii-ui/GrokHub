@@ -51,7 +51,6 @@ vi.mock("./external", async (importOriginal) => ({
 }));
 
 import { emojiImage, Snippet } from "./FeedCard";
-import { pendingPulsePost, requestPulsePost } from "./features/home-tiles/pulseLink";
 import { ASK_HELP } from "./PulseLive";
 import {
   ADD_INTERESTS,
@@ -212,24 +211,41 @@ describe("Pulse", () => {
     expect(screen.queryByRole("button", { name: "Edit feed instructions" })).not.toBeInTheDocument();
   });
 
-  it("opens and focuses the post Home links to, including one past the first page", async () => {
+  it("focuses the requested card beyond the first page and switches to a requested idea", async () => {
     installMockIO();
-    const feed = Array.from({ length: 12 }, (_, i) =>
-      post({ id: `post-${i + 1}`, title: `Post number ${i + 1}`, more: `Full report ${i + 1}` }),
+    const feed = Array.from({ length: PAGE_SIZE + 3 }, (_, i) =>
+      post({ id: `post-${i}`, title: `Post number ${i}` }),
     );
     api.getPulse.mockResolvedValue({ ...PAGE, feed });
-    requestPulsePost("post-12");
-    const { container } = render(<Pulse onRun={() => {}} />);
-    const card = await screen.findByRole("listitem", { name: "Post number 12" });
-    await vi.waitFor(() => expect(document.activeElement).toBe(card));
-    expect(card).toHaveTextContent("Full report 12");
-    expect(pendingPulsePost()).toBeNull();
+    const first = { id: `post-${PAGE_SIZE + 2}`, n: 1 };
+    const { rerender } = render(<Pulse onRun={() => {}} focus={first} />);
 
-    await userEvent.click(screen.getByRole("button", { name: "For You" }));
-    expect(container.querySelector('[data-card-id="post-2"]')).toBeNull();
-    act(() => requestPulsePost("post-2"));
-    const second = await screen.findByRole("listitem", { name: "Post number 2" });
-    await vi.waitFor(() => expect(document.activeElement).toBe(second));
+    const card = await screen.findByRole("listitem", { name: `Post number ${PAGE_SIZE + 2}` });
+    await vi.waitFor(() => expect(card).toHaveFocus());
+    expect(screen.getByRole("listitem", { name: "Post number 0" })).not.toHaveFocus();
+
+    rerender(<Pulse onRun={() => {}} focus={{ id: "idea-1", n: 2 }} />);
+    const idea = await screen.findByRole("listitem", { name: "I can tidy the workboard" });
+    await vi.waitFor(() => expect(idea).toHaveFocus());
+    expect(screen.getByRole("button", { name: "For You" })).toHaveAttribute("aria-pressed", "true");
+
+    rerender(<Pulse onRun={() => {}} focus={{ id: "post-1", n: 3 }} />);
+    const again = await screen.findByRole("listitem", { name: "Post number 1" });
+    await vi.waitFor(() => expect(again).toHaveFocus());
+  });
+
+  it("reloads Pulse to focus a card that arrived after the page loaded", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    const { rerender } = render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: TITLE });
+
+    api.getPulse.mockResolvedValue({
+      ...PAGE,
+      feed: [post({ id: "new-post", title: "Just arrived" }), post()],
+    });
+    rerender(<Pulse onRun={() => {}} focus={{ id: "new-post", n: 1 }} />);
+    const card = await screen.findByRole("listitem", { name: "Just arrived" });
+    await vi.waitFor(() => expect(card).toHaveFocus());
   });
 
   it("keeps the user's focus when more feed posts load after opening a linked post", async () => {
@@ -238,8 +254,7 @@ describe("Pulse", () => {
       post({ id: `post-${i + 1}`, title: `Post number ${i + 1}` }),
     );
     api.getPulse.mockResolvedValue({ ...PAGE, feed });
-    requestPulsePost("post-2");
-    const { container } = render(<Pulse onRun={() => {}} />);
+    const { container, rerender } = render(<Pulse onRun={() => {}} focus={{ id: "post-2", n: 1 }} />);
     const linked = await screen.findByRole("listitem", { name: "Post number 2" });
     await vi.waitFor(() => expect(document.activeElement).toBe(linked));
 
@@ -252,7 +267,7 @@ describe("Pulse", () => {
     await screen.findByRole("listitem", { name: "Post number 11" });
     expect(document.activeElement).toBe(other);
 
-    act(() => requestPulsePost("post-2"));
+    rerender(<Pulse onRun={() => {}} focus={{ id: "post-2", n: 2 }} />);
     await vi.waitFor(() => expect(document.activeElement).toBe(linked));
   });
 

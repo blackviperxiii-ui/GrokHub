@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { Fragment, useCallback, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   getFeedPrompt,
   getPulse,
@@ -33,7 +33,6 @@ import { SavedPage } from "./SavedPage";
 import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
 import { startPoll } from "./features/poll/startPoll";
-import { clearPulsePost, pendingPulsePost, subscribePulsePost } from "./features/home-tiles/pulseLink";
 import { PageShell } from "./LayoutPrimitives";
 import { reducedMotion } from "./rubberBand";
 import { Shortcuts } from "./Shortcuts";
@@ -270,12 +269,15 @@ function useFeedDwell(listRef: { current: HTMLUListElement | null }, idsKey: str
  * chat box (an idea's action, or a post to discuss); nothing runs until it
  * is sent there. */
 export function Pulse({
+  focus,
   onRun,
   onOpenInterests,
   onOpenPersonal,
   onOpenModel,
   remote = false,
 }: {
+  /** A card or idea another page asked to show. `n` repeats the same item. */
+  focus?: { id: string; n: number };
   /** `conversationId`: the card's own chat, opened (or reopened) first. */
   onRun: (text: string, conversationId?: string) => void;
   /** Settings → Pulse, where interests are added. */
@@ -457,68 +459,57 @@ export function Pulse({
     }
   }
 
-  // Home's Pulse tile opens one post: show the feed, open that post and focus it.
-  const requestedPost = useSyncExternalStore(subscribePulsePost, pendingPulsePost, pendingPulsePost);
-  const [focusPost, setFocusPost] = useState<{ id: string } | null>(null);
-  const showLinkedPost = useEffectEvent((id: string, current: PulsePage): boolean => {
-    const index = current.feed.findIndex((p) => p.id === id);
-    if (index < 0) return false;
-    setTab("feed");
-    setPaged((n) => Math.max(n, index + 1));
-    setSelected({ id, index });
-    setOpenById((prev) => ({ ...prev, [id]: true }));
-    setFocusPost({ id });
-    clearPulsePost(id);
-    return true;
-  });
-  const showCurrentLinkedPost = useEffectEvent((id: string): boolean | null =>
-    page ? showLinkedPost(id, page) : null,
-  );
-  const pulseLoaded = page !== null;
-  useEffect(() => {
-    if (!requestedPost || !pulseLoaded) return;
-    let live = true;
-    const id = requestedPost;
-    void Promise.resolve().then(async () => {
-      if (!live) return;
-      if (showCurrentLinkedPost(id) !== false) return;
-      // The post may be newer than the page Pulse last read.
-      try {
-        const next = await getPulse();
-        if (!live) return;
-        landed(next);
-        if (!showLinkedPost(id, next)) {
-          clearPulsePost(id);
-          fail(new Error("That post is no longer in Pulse."));
-        }
-      } catch (err) {
-        if (!live) return;
-        clearPulsePost(id);
-        fail(err);
-      }
-    });
-    return () => {
-      live = false;
-    };
-  }, [requestedPost, pulseLoaded, landed, fail]);
+  const handledFocus = useRef<{ id: string; n: number } | null>(null);
+  const refreshedFocus = useRef<{ id: string; n: number } | null>(null);
 
-  const focusedPost = useRef<{ id: string } | null>(null);
   useEffect(() => {
-    if (!focusPost || tab !== "feed" || focusedPost.current === focusPost) return;
-    const list = feedList.current;
-    const el = list
-      ? Array.from(list.children).find(
-          (child): child is HTMLElement =>
-            child instanceof HTMLElement && child.dataset.cardId === focusPost.id,
-        )
-      : undefined;
-    if (!el) return;
-    focusedPost.current = focusPost;
-    el.focus({ preventScroll: true });
-    if (typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
-    }
-  }, [focusPost, tab, shown]);
+    if (!focus || !page || handledFocus.current === focus) return;
+    const index = page.feed.findIndex((post) => post.id === focus.id);
+    const idea = page.ideas.some((group) => group.ideas.some((item) => item.id === focus.id));
+    const wanted: Tab | null = index >= 0 ? "feed" : idea ? "ideas" : null;
+    const timer = window.setTimeout(() => {
+      if (!wanted) {
+        // Home may show a card newer than the Pulse page kept in memory.
+        if (refreshedFocus.current !== focus) {
+          refreshedFocus.current = focus;
+          const seq = ++loadSeq.current;
+          void getPulse().then(
+            (next) => {
+              if (!closed.current && seq === loadSeq.current) landed(next);
+            },
+            () => {},
+          );
+        }
+        return;
+      }
+      if (tab !== wanted) {
+        setTab(wanted);
+        return;
+      }
+      if (index >= 0 && index >= shown) {
+        setPaged(index + 1);
+        return;
+      }
+      const root = document.querySelector<HTMLElement>(".page-shell.pulse");
+      if (!root) return;
+      const el = Array.from(root.querySelectorAll<HTMLElement>("[data-card-id], [data-idea-id]")).find(
+        (item) => (wanted === "feed" ? item.dataset.cardId : item.dataset.ideaId) === focus.id,
+      );
+      if (!el) return;
+      handledFocus.current = focus;
+      if (wanted === "feed") {
+        setSelected({ id: focus.id, index });
+        focusCard(focus.id);
+      } else {
+        el.focus({ preventScroll: true });
+        if (typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
+        }
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+    // focusCard reads the current DOM; the listed values determine when the target renders.
+  }, [focus, page, tab, shown, landed]);
 
   function togglePostOpen(post: { id: string; review?: string }) {
     setOpenById((prev) => ({

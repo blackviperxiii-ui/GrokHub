@@ -129,6 +129,7 @@ import { CloseDirtyPrompt } from "./features/code/CloseDirtyPrompt";
 import { WindowControls } from "./WindowControls";
 import { Loading } from "./features/loading/Loading";
 import { retryableLazy } from "./features/page-boundary/retryableLazy";
+import { focusHomeAnchor, routeHomeDeepLink, type HomeDeepLink } from "./features/home-links/homeDeepLink";
 
 const FirstRun = lazy(() => import("./features/first-run/FirstRun").then((m) => ({ default: m.FirstRun })));
 const FirstRunV2 = lazy(() => import("./FirstRunV2").then((m) => ({ default: m.FirstRunV2 })));
@@ -197,10 +198,10 @@ export function App() {
     dockView: View;
     opened: ReadonlySet<View>;
   }>(() => ({
-    view: "chat",
-    before: "chat",
+    view: "home",
+    before: "home",
     dockView: "chat",
-    opened: new Set(["chat"]),
+    opened: new Set(["home"]),
   }));
   const view = nav.view;
   const before = nav.before;
@@ -292,6 +293,9 @@ export function App() {
   // Which work card each chat works, from the Workboard's last load.
   const [cardChats, setCardChats] = useState<Record<string, string>>({});
   const [openCard, setOpenCard] = useState<{ id: string; n: number }>();
+  const [pulseFocus, setPulseFocus] = useState<{ id: string; n: number }>();
+  const stopAnchor = useRef<(() => void) | null>(null);
+  useEffect(() => () => stopAnchor.current?.(), []);
   const [desktopOn, setDesktopOn] = useState(false);
   /** The rail's avatar; null until read, or when it can't be. */
   const [profile, setProfile] = useState<Profile | null>(null);
@@ -850,6 +854,28 @@ export function App() {
       setView("settings");
     }
   }
+  function openHomeLink(link: HomeDeepLink) {
+    stopAnchor.current?.();
+    stopAnchor.current = null;
+    setPulseFocus(undefined);
+    routeHomeDeepLink(link, {
+      openView,
+      openSaved,
+      newChat,
+      focusPulse: (id) => setPulseFocus((now) => ({ id, n: (now?.n ?? 0) + 1 })),
+      openPrintLab,
+      openWorkboard: (id) => setOpenCard((now) => ({ id, n: (now?.n ?? 0) + 1 })),
+      openSettings: (section, targetText) => run({ kind: "settings", section, targetText }),
+      focusAnchor: (tab, id) => {
+        // Wait for the destination to render before looking for its item.
+        const timer = window.setTimeout(() => {
+          stopAnchor.current = focusHomeAnchor(tab, id);
+        }, 0);
+        stopAnchor.current = () => window.clearTimeout(timer);
+      },
+    });
+  }
+
   /** A Pulse model card's Open in Settings: Local AI, on that model. */
   function openModel(id: string) {
     setGoTo((now) => ({ section: "localAi", n: (now?.n ?? 0) + 1, model: id }));
@@ -972,6 +998,8 @@ export function App() {
               remote={Boolean(caps.remote)}
               onOpen={openView}
               onOpenChat={openSaved}
+              onDeepLink={openHomeLink}
+              printLab={Boolean(caps.printLab && !caps.remote)}
               onAsk={ask}
               onAskNow={askNow}
               onSettings={(section, failure) => {
@@ -1001,6 +1029,7 @@ export function App() {
         return opened.has("pulse") && caps.pulse ? (
           <Page key="pulse" shown={shown}>
             <Pulse
+              focus={pulseFocus}
               onRun={ask}
               onOpenInterests={() => run({ kind: "settings", section: "pulse" })}
               onOpenPersonal={() => setView("memory")}

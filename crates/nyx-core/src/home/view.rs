@@ -112,7 +112,15 @@ pub enum TileAction {
     /// Open an existing chat.
     OpenChat { id: String },
     /// Go to a page: `pulse`, `library`, `board`, `playbooks`...
-    Nav { page: String },
+    Nav {
+        page: String,
+        /// The item on that page to open.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        entity_id: Option<String>,
+        /// A subpage or anchor within the page.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        anchor_id: Option<String>,
+    },
     /// Open a Settings section by its id.
     Settings { section: String },
     /// Run a playbook by id, through the same gates as anywhere else.
@@ -153,7 +161,19 @@ impl TileAction {
     }
 
     pub fn nav(page: &str) -> Self {
-        Self::Nav { page: page.into() }
+        Self::Nav {
+            page: page.into(),
+            entity_id: None,
+            anchor_id: None,
+        }
+    }
+
+    pub fn nav_to(page: &str, entity_id: &str) -> Self {
+        Self::Nav {
+            page: page.into(),
+            entity_id: Some(entity_id.into()),
+            anchor_id: None,
+        }
     }
 
     pub fn settings(section: &str) -> Self {
@@ -455,6 +475,23 @@ mod tests {
         assert_eq!(j["progress"], 100);
         assert_eq!(j["buttons"][0]["action"]["kind"], "retry");
         assert_eq!(j["updatedMs"], 5);
+        assert_eq!(
+            serde_json::to_value(TileAction::nav("pulse")).unwrap(),
+            serde_json::json!({"kind": "nav", "page": "pulse"})
+        );
+        assert_eq!(
+            serde_json::to_value(TileAction::nav_to("pulse", "card-7")).unwrap(),
+            serde_json::json!({"kind": "nav", "page": "pulse", "entityId": "card-7"})
+        );
+        assert_eq!(
+            serde_json::to_value(TileAction::Nav {
+                page: "print-lab".into(),
+                entity_id: None,
+                anchor_id: Some("printers".into()),
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "nav", "page": "print-lab", "anchorId": "printers"})
+        );
         let play = serde_json::to_value(TileAction::Play { app_id: 570 }).unwrap();
         assert_eq!(play["kind"], "play");
         assert_eq!(play["appId"], 570);
