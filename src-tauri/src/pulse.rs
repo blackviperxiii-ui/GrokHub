@@ -171,6 +171,9 @@ pub struct Post {
     pub area: String,
     /// Human label for `area`.
     pub area_label: String,
+    /// Details for a card in the 3D Prints section.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub print3d: Option<nyx_core::pulse_print3d::view::View>,
 }
 
 /// A Done for you card's state, as the page needs it.
@@ -706,6 +709,7 @@ fn post(
             .unwrap_or_default(),
         area: pc::pulse_area(card),
         area_label: pc::preference_label(card),
+        print3d: None,
     }
 }
 
@@ -855,10 +859,14 @@ fn build(
     let saved_list = ps::load_saved(&saved_path(config_dir)).unwrap_or_default();
     Page {
         today: today.len(),
-        feed: shown
-            .iter()
-            .map(|c| post(config_dir, c, &shown, &saved_list, now_ms))
-            .collect(),
+        feed: {
+            let mut feed: Vec<Post> = shown
+                .iter()
+                .map(|c| post(config_dir, c, &shown, &saved_list, now_ms))
+                .collect();
+            crate::pulse_prints::attach(config_dir, &shown, &mut feed);
+            feed
+        },
         note: pulse_feed::state(config_dir).note,
         weather_note: crate::pulse_weather::page_note(config_dir),
         areas: {
