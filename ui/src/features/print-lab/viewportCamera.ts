@@ -144,11 +144,13 @@ export class CameraRig {
   /** Move one frame. */
   update(): void {
     this.controls.update();
+    if (!this.scene?.plate) return;
+    // Panning can't sink the view under the bed, or under a model that is below it.
     const { target } = this.controls;
-    // Panning can't sink the view under the bed either.
-    if (this.scene?.plate && target.z < 0) {
-      this.camera.position.z -= target.z;
-      target.z = 0;
+    const sunk = Math.min(0, (this.scene.model.min.z + this.scene.model.max.z) / 2) - target.z;
+    if (sunk > 0) {
+      this.camera.position.z += sunk;
+      target.z += sunk;
     }
   }
 

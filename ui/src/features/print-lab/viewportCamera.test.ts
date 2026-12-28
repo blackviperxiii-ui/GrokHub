@@ -193,6 +193,13 @@ describe("CameraRig", () => {
     expect(at.camera.position.z).toBeGreaterThanOrEqual(-1e-6);
   });
 
+  it("stays centered on a model that is below the bed", () => {
+    const model = modelOf(50, 50, 50).translate(new THREE.Vector3(0, 0, -100));
+    const at = rigAt(1600, 670, { model, plate: PLATE });
+    settle(at);
+    expect(at.rig.controls.target.z).toBeCloseTo(-75, 6);
+  });
+
   it("follows a big change of scale and comes back when it is undone", () => {
     const at = rigAt();
     const opened = at.camera.position.clone();
