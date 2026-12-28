@@ -73,65 +73,74 @@ export function PcHelpers() {
   const flip = (key: PcHelperKey, on: boolean) => void save(() => setPcHelper(key, on));
 
   return (
-    <div className="behavior" role="group" aria-label="PC helpers">
-      <Toggle checked={page.focusHelp} disabled={busy} onChange={(on) => flip("focusHelp", on)}>
-        Help with the app I was just in
-      </Toggle>
-      <p className="note">{FOCUS_NOTE}</p>
-
-      <Toggle checked={page.windDown} disabled={busy} onChange={(on) => flip("windDown", on)}>
-        Sleep when idle
-      </Toggle>
-      <p className="note">{WIND_NOTE}</p>
-      {page.windDown && (
-        <>
-          <div className="chip-group" role="group" aria-label="Sleep after">
-            {page.sleepChoices.map((c) => (
-              <button
-                key={c.minutes}
-                type="button"
-                className="chip"
-                aria-pressed={page.autoSleepMin === c.minutes}
-                disabled={busy}
-                onClick={() => void save(() => setPcAutoSleep(c.minutes))}
-              >
-                {c.label}
-              </button>
-            ))}
-          </div>
-          {page.sleepBlind && <p className="note">{WIND_BLIND_NOTE}</p>}
-        </>
-      )}
-
-      <Toggle checked={page.rhythm} disabled={busy} onChange={(on) => flip("rhythm", on)}>
-        Learn my daily rhythm
-      </Toggle>
-      <p className="note">{RHYTHM_NOTE}</p>
-      {page.rhythm && (
-        <>
-          <Toggle checked={page.rhythmGames} disabled={busy} onChange={(on) => flip("rhythmGames", on)}>
-            Count when I last played
+    <div className="pc-helpers" role="group" aria-label="PC helpers">
+      <div className="settings-cards">
+        <div className="settings-group">
+          <h2>Focus</h2>
+          <Toggle checked={page.focusHelp} disabled={busy} onChange={(on) => flip("focusHelp", on)}>
+            Help with the app I was just in
           </Toggle>
-          <p className="note">{GAMES_NOTE}</p>
-          <p className="note">{page.rhythmSummary}</p>
-          {page.rhythmMinutes > 0 && (
+          <p className="note">{FOCUS_NOTE}</p>
+        </div>
+        <div className="settings-group">
+          <h2>Idle sleep</h2>
+          <Toggle checked={page.windDown} disabled={busy} onChange={(on) => flip("windDown", on)}>
+            Sleep when idle
+          </Toggle>
+          <p className="note">{WIND_NOTE}</p>
+          {page.windDown && (
             <>
-              <button type="button" disabled={busy} onClick={() => setConfirmForget(true)}>
-                Forget my rhythm
-              </button>
-              {confirmForget && (
-                <ConfirmRow
-                  question="Forget your learned rhythm?"
-                  action="Forget"
-                  busy={busy}
-                  onConfirm={() => void save(() => forgetPcRhythm())}
-                  onCancel={() => setConfirmForget(false)}
-                />
+              <div className="chip-group" role="group" aria-label="Sleep after">
+                {page.sleepChoices.map((c) => (
+                  <button
+                    key={c.minutes}
+                    type="button"
+                    className="chip"
+                    aria-pressed={page.autoSleepMin === c.minutes}
+                    disabled={busy}
+                    onClick={() => void save(() => setPcAutoSleep(c.minutes))}
+                  >
+                    {c.label}
+                  </button>
+                ))}
+              </div>
+              {page.sleepBlind && <p className="note">{WIND_BLIND_NOTE}</p>}
+            </>
+          )}
+        </div>
+        <div className="settings-group">
+          <h2>Daily rhythm</h2>
+          <Toggle checked={page.rhythm} disabled={busy} onChange={(on) => flip("rhythm", on)}>
+            Learn my daily rhythm
+          </Toggle>
+          <p className="note">{RHYTHM_NOTE}</p>
+          {page.rhythm && (
+            <>
+              <Toggle checked={page.rhythmGames} disabled={busy} onChange={(on) => flip("rhythmGames", on)}>
+                Count when I last played
+              </Toggle>
+              <p className="note">{GAMES_NOTE}</p>
+              <p className="note">{page.rhythmSummary}</p>
+              {page.rhythmMinutes > 0 && (
+                <>
+                  <button type="button" disabled={busy} onClick={() => setConfirmForget(true)}>
+                    Forget my rhythm
+                  </button>
+                  {confirmForget && (
+                    <ConfirmRow
+                      question="Forget your learned rhythm?"
+                      action="Forget"
+                      busy={busy}
+                      onConfirm={() => void save(() => forgetPcRhythm())}
+                      onCancel={() => setConfirmForget(false)}
+                    />
+                  )}
+                </>
               )}
             </>
           )}
-        </>
-      )}
+        </div>
+      </div>
       {note && (
         <p className="note" role="status">
           {note}

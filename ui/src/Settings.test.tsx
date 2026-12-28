@@ -1,4 +1,5 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
+import type { ReactNode } from "react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Capabilities, CodeProjects, Settings as Shape } from "./api";
@@ -52,8 +53,11 @@ vi.mock("./Profile", () => ({
 }));
 // Local AI has its own tests (LocalAi.test.tsx).
 vi.mock("./LocalAi", () => ({
-  LocalAi: ({ focus }: { focus?: { id: string; n: number } }) => (
-    <p>Local AI panel{focus && ` on ${focus.id} (${focus.n})`}</p>
+  LocalAi: ({ focus, refusedTasks }: { focus?: { id: string; n: number }; refusedTasks?: ReactNode }) => (
+    <>
+      <p>Local AI panel{focus && ` on ${focus.id} (${focus.n})`}</p>
+      {refusedTasks}
+    </>
   ),
 }));
 // AI models has its own tests (AiModels.test.tsx).
@@ -979,6 +983,36 @@ describe("Settings", () => {
     expect(container.querySelector(".settings-body")).toHaveAttribute("data-single", "true");
     expect(sideMenu()).toBeInTheDocument();
   });
+
+  it("puts the section list before the page, in reading and Tab order", async () => {
+    const { container } = render(<Settings caps={DESKTOP} />);
+    await screen.findByLabelText("Let Nyx Agent control the desktop");
+    const body = container.querySelector(".settings-body")!;
+    expect(Array.from(body.children, (el) => el.classList[0])).toEqual(["settings-side", "settings-pane"]);
+  });
+
+  it.each(["General", "Defaults", "Account", "Appearance", "About", "Error reports"])(
+    "lays %s out as cards in the shared grid, with no page-width cap",
+    async (label) => {
+      const { container } = render(<Settings caps={DESKTOP} />);
+      await screen.findByLabelText("Let Nyx Agent control the desktop");
+      await openSection(label);
+      const settings = container.querySelector<HTMLElement>(".settings")!;
+      const grid = await waitFor(() => {
+        const found = settings.querySelector<HTMLElement>(".settings-cards");
+        expect(found?.childElementCount).toBeGreaterThan(0);
+        return found!;
+      });
+      expect(getComputedStyle(grid).display).toBe("grid");
+      expect(getComputedStyle(settings).maxWidth).not.toMatch(/px$/);
+      expect(getComputedStyle(container.querySelector(".settings-head")!).maxWidth).not.toMatch(/px$/);
+      // No option is left loose beside the cards.
+      const loose = Array.from(settings.querySelectorAll('[role="switch"], select')).filter(
+        (el) => !el.closest(".settings-cards, details"),
+      );
+      expect(loose).toEqual([]);
+    },
+  );
 
   it("sets title tooltips on side-nav buttons and keeps nav within its container without horizontal overflow", async () => {
     const { container } = render(<Settings caps={DESKTOP} />);

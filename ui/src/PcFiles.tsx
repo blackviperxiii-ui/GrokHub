@@ -230,7 +230,7 @@ export function PcFiles() {
     void save(section, () => setPcFilesSwitch(key, on));
 
   return (
-    <div className="behavior pc-files" role="group" aria-label="Files, system and printers">
+    <div className="pc-files settings-cards" role="group" aria-label="Files, system and printers">
       <section className="pc-files-section" aria-label="Downloads cleanup">
         <Toggle checked={page.downloadsTidy} disabled={busy} onChange={flip("tidy", "downloadsTidy")}>
           Suggest a Downloads cleanup

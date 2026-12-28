@@ -124,8 +124,14 @@ export function CodeSettings({ showDeveloper }: { showDeveloper?: boolean }) {
   return (
     <div className="code-settings" role="group" aria-label="Code settings">
       <p className="note">{CODE_SETTINGS_NOTE}</p>
-      {visible && <ShipSettings />}
-      {visible && <BoardWatchPanel />}
+      {visible && (
+        <div className="settings-cards">
+          <div className="settings-stack">
+            <ShipSettings />
+          </div>
+          <BoardWatchPanel />
+        </div>
+      )}
     </div>
   );
 }

@@ -1815,4 +1815,18 @@ describe("LocalAi", () => {
       ),
     );
   });
+
+  it("shows the refused-task switch among its cards, and while the PC is still being read", async () => {
+    const base = PROFILES["8 GB GPU"];
+    let answer!: (view: typeof base) => void;
+    api.getLocalAi.mockReturnValue(new Promise((done) => (answer = done)));
+    render(<LocalAi refusedTasks={<p>Refused tasks card</p>} />);
+    expect(screen.getByText("Reading this PC's hardware…")).toBeInTheDocument();
+    expect(screen.getByText("Refused tasks card")).toBeInTheDocument();
+
+    act(() => answer(base));
+    await waitFor(() => expect(screen.queryByText("Reading this PC's hardware…")).toBeNull());
+    expect(screen.getAllByText("Refused tasks card")).toHaveLength(1);
+    expect(screen.getByText("Refused tasks card").closest(".settings-cards")).not.toBeNull();
+  });
 });

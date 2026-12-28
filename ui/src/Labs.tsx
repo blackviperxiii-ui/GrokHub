@@ -17,8 +17,10 @@ export function Labs() {
   return (
     <div className="labs" role="group" aria-label="Labs">
       <p className="note">{LABS_NOTE}</p>
-      {inShell() && <DesktopCompanion />}
-      <Diagnostics />
+      <div className="settings-cards">
+        {inShell() && <DesktopCompanion />}
+        <Diagnostics />
+      </div>
     </div>
   );
 }
