@@ -79,6 +79,7 @@ vi.mock("./features/pulse-weather/PulseWeather", () => ({
   PulseWeather: () => <p>Pulse weather panel</p>,
 }));
 vi.mock("./PcHealth", () => ({ PcHealth: () => <p>PC health panel</p> }));
+vi.mock("./features/slicer-engines/SlicerEngines", () => ({ SlicerEngines: () => <p>Slicer engines panel</p> }));
 vi.mock("./PcHelpers", () => ({ PcHelpers: () => <p>PC helpers panel</p> }));
 vi.mock("./CodeSettings", () => ({ CodeSettings: () => <p>Code panel</p> }));
 vi.mock("./Learned", () => ({ Learned: () => <p>Learned panel</p> }));
@@ -1153,7 +1154,7 @@ describe("Settings", () => {
     expect(screen.queryByText("Version 3.1.0")).toBeNull();
   });
 
-  it("places Action backups visibly under Help & updates (About) and preserves the 20 settings section keys", async () => {
+  it("places Action backups visibly under Help & updates (About) and preserves the 21 settings section keys", async () => {
     const { SECTION_LABELS } = await import("./sections");
     expect(Object.keys(SECTION_LABELS)).toEqual([
       "general",
@@ -1168,6 +1169,7 @@ describe("Settings", () => {
       "background",
       "autoSetup",
       "pcHelpers",
+      "slicerEngines",
       "code",
       "pulse",
       "localAi",
@@ -1182,6 +1184,16 @@ describe("Settings", () => {
     await screen.findByLabelText("Let Nyx Agent control the desktop");
     await openSection("About");
     expect(screen.getByText("Action backups panel")).toBeInTheDocument();
+  });
+
+  it("shows Slicer engines only where Print Lab runs on this computer", async () => {
+    const { sections } = await import("./sections");
+    expect(sections(DESKTOP)).not.toContain("slicerEngines");
+    expect(sections({ ...DESKTOP, printLab: true, remote: true })).not.toContain("slicerEngines");
+
+    render(<Settings caps={{ ...DESKTOP, printLab: true }} />);
+    await openSection("Slicer engines");
+    expect(screen.getByText("Slicer engines panel")).toBeInTheDocument();
   });
 
   it("shows a named toast via the existing toast stack when saving Settings switches", async () => {

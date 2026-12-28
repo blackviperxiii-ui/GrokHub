@@ -1,0 +1,141 @@
+/* Composer project file picker popover — fluid width and single scrollable list. */
+.project-file-picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.project-file-picker-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 28px;
+  min-block-size: 28px;
+}
+
+.project-file-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(560px, 85vw);
+  min-height: 0;
+  padding: 8px;
+  background: var(--panel);
+  border: 1px solid color-mix(in srgb, var(--red-dim) 45%, var(--border));
+  border-radius: var(--radius-md);
+  box-shadow: var(--elev-2);
+}
+
+:root[data-theme="light"] .project-file-popover {
+  border-color: var(--border);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .project-file-popover {
+    border-color: var(--border);
+  }
+}
+
+.project-file-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.project-file-search-icon {
+  flex-shrink: 0;
+  color: var(--muted, inherit);
+}
+
+.project-file-search {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 4px 2px;
+}
+
+.project-file-search:focus-visible {
+  outline: 2px solid var(--accent, currentColor);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm, 4px);
+}
+
+.project-file-close {
+  flex-shrink: 0;
+}
+
+.project-file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: min(300px, 40vh);
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.project-file-row {
+  display: flex;
+  align-items: center;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 6px);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.project-file-row code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.85rem;
+}
+
+.project-file-row.on,
+.project-file-row:hover {
+  background: var(--hover, color-mix(in srgb, var(--text) 10%, transparent));
+}
+
+.project-file-status {
+  margin: 4px 6px;
+}
+
+/* Inline composer hint when @file is typed without an attached project. */
+.composer-mention-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 0.85rem;
+  color: var(--muted, inherit);
+}
+
+/* Inline @file: autocomplete popup above the composer on project chats. */
+.file-mention-menu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 24;
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  max-height: min(260px, 36vh);
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--elev-2);
+}

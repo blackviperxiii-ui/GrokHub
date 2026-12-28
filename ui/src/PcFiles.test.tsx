@@ -83,7 +83,7 @@ const SWITCHES = [
   "Suggest a Downloads cleanup",
   "Offer next steps for new 3D models",
   "Remind me to back up and push",
-  "Pick up where I left off in code",
+  "Show repo status for my code folders",
   "Log internet drops",
   "Watch 3D printers on my network",
   "Let chat control Home Assistant devices",
@@ -131,9 +131,9 @@ describe("PcFiles", () => {
   it("shows the shell's refusal and leaves the switch where it was", async () => {
     api.setPcFilesSwitch.mockRejectedValue("Couldn't write app.json");
     render(<PcFiles />);
-    await userEvent.click(await screen.findByRole("switch", { name: "Pick up where I left off in code" }));
+    await userEvent.click(await screen.findByRole("switch", { name: "Show repo status for my code folders" }));
     expect(await screen.findByText("Couldn't write app.json")).toBeVisible();
-    expect(screen.getByRole("switch", { name: "Pick up where I left off in code" })).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("switch", { name: "Show repo status for my code folders" })).toHaveAttribute("aria-checked", "false");
   });
 
   it("moves nothing until files are picked and the exact list is approved", async () => {

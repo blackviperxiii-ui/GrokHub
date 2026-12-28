@@ -22,6 +22,8 @@ pub struct HitsCtx<'a> {
 pub const NOT_IN_APP: &str = "Not in this app";
 /// A row the paired browser can't run.
 pub const ON_YOUR_COMPUTER: &str = "On your computer";
+/// A project-action slash command when no git project is attached.
+pub const ATTACH_PROJECT_FIRST: &str = "Attach a git project to this chat first.";
 
 /// One command the shell runs.
 pub struct ShellCmd {
@@ -35,6 +37,9 @@ pub struct ShellCmd {
     pub desktop_only: bool,
     /// Only project chats can see and run this command.
     pub code_only: bool,
+    /// Project chat action card command (`/changes`, `/diff`, `/review`, `/test`, `/ship`, `/commit`):
+    /// visible everywhere, disabled with [`ATTACH_PROJECT_FIRST`] when no project is attached.
+    pub project_action: bool,
 }
 
 const fn row(cmd: &'static str, hint: &'static str, insert: &'static str) -> ShellCmd {
@@ -45,6 +50,7 @@ const fn row(cmd: &'static str, hint: &'static str, insert: &'static str) -> She
         run_on_pick: insert.len() == cmd.len(),
         desktop_only: false,
         code_only: false,
+        project_action: false,
     }
 }
 
@@ -414,6 +420,48 @@ pub const SHELL_SLASH: &[ShellCmd] = &[
         "Research a question with cited sources…",
         "/deep-research ",
     ),
+    ShellCmd {
+        desktop_only: true,
+        project_action: true,
+        ..row(
+            "/changes",
+            "Open Changes card to review and undo edits",
+            "/changes",
+        )
+    },
+    ShellCmd {
+        desktop_only: true,
+        project_action: true,
+        ..row("/diff", "Open Changes card (alias for /changes)", "/diff")
+    },
+    ShellCmd {
+        desktop_only: true,
+        project_action: true,
+        ..row(
+            "/review",
+            "Have a helper read the change, without editing",
+            "/review",
+        )
+    },
+    ShellCmd {
+        desktop_only: true,
+        project_action: true,
+        ..row("/test", "Run this project's tests", "/test")
+    },
+    ShellCmd {
+        desktop_only: true,
+        project_action: true,
+        ..row(
+            "/ship",
+            "Open Ship card to commit, push, or open a PR",
+            "/ship",
+        )
+    },
+    ShellCmd {
+        desktop_only: true,
+        project_action: true,
+        ..row("/commit", "Open Ship card (alias for /ship)", "/commit")
+    },
 ];
 
 /// One row of the composer's command list.
@@ -609,8 +657,14 @@ fn find(cmd: &str) -> Option<&'static ShellCmd> {
     SHELL_SLASH.iter().find(|c| c.cmd == cmd)
 }
 
-fn shell_hit(c: &ShellCmd, remote: bool) -> Hit {
-    let disabled = (remote && c.desktop_only).then(|| ON_YOUR_COMPUTER.to_string());
+fn shell_hit(c: &ShellCmd, remote: bool, code_session: bool) -> Hit {
+    let disabled = if remote && c.desktop_only {
+        Some(ON_YOUR_COMPUTER.to_string())
+    } else if c.project_action && !code_session {
+        Some(ATTACH_PROJECT_FIRST.to_string())
+    } else {
+        None
+    };
     Hit {
         cmd: c.cmd.into(),
         hint: c.hint.into(),
@@ -666,7 +720,7 @@ pub fn hits_with(draft: &str, remote: bool, skills: Option<HitsCtx<'_>>) -> Vec<
     let mut out: Vec<Hit> = SHELL_SLASH
         .iter()
         .filter(|c| (!c.code_only || code_session) && c.cmd.starts_with(&needle))
-        .map(|c| shell_hit(c, remote))
+        .map(|c| shell_hit(c, remote, code_session))
         .collect();
     let with_skills = skills.is_some();
     if let Some(cx) = skills {
@@ -764,7 +818,7 @@ pub fn help() -> String {
 pub fn help_for(code_session: bool) -> String {
     let mut lines: Vec<String> = SHELL_SLASH
         .iter()
-        .filter(|c| !c.cmd.contains(' ') && (!c.code_only || code_session))
+        .filter(|c| !c.cmd.contains(' ') && ((!c.code_only && !c.project_action) || code_session))
         .map(|c| format!("{} — {}", c.insert.trim_end(), c.hint.trim_end_matches('…')))
         .collect();
     lines.push("Greyed commands in the / menu say why they don't run here.".into());
@@ -831,6 +885,15 @@ pub fn parse(line: &str, remote: bool) -> Result<Action, String> {
     };
     if remote && cmd.desktop_only {
         return Err(format!("{word} works on your computer."));
+    }
+    if cmd.project_action {
+        if rest.is_empty() {
+            return Err(ATTACH_PROJECT_FIRST.into());
+        }
+        return Ok(Action::Op(Op::SkillBundle {
+            slug: word.trim_start_matches('/').to_string(),
+            args: rest.to_string(),
+        }));
     }
     let text = (!rest.is_empty()).then(|| rest.to_string());
     if let Some(done) = more(line, &word, rest, remote) {
@@ -2405,5 +2468,36 @@ mod tests {
             "disabled skill must not appear: {off:?}"
         );
         let _ = std::fs::remove_dir_all(config.parent().expect("root"));
+    }
+
+    #[test]
+    fn diff_and_commit_aliases_are_disabled_without_project_and_enabled_in_project_chat() {
+        let dir = std::env::temp_dir().join(format!("slash-proj-act-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = HitsCtx {
+            config_dir: &dir,
+            workspace: &dir,
+            home: None,
+            code_session: false,
+        };
+        let code = HitsCtx {
+            code_session: true,
+            ..plain
+        };
+
+        for cmd in ["/diff", "/commit", "/changes", "/ship"] {
+            let no_proj = hits_with(cmd, false, Some(plain));
+            let hit = no_proj.iter().find(|h| h.cmd == cmd).expect("row");
+            assert_eq!(hit.disabled.as_deref(), Some(ATTACH_PROJECT_FIRST));
+
+            let with_proj = hits_with(cmd, false, Some(code));
+            let hit_on = with_proj.iter().find(|h| h.cmd == cmd).expect("row");
+            assert_eq!(hit_on.disabled, None);
+            assert!(hit_on.run_on_pick);
+
+            assert_eq!(parse(cmd, false), Err(ATTACH_PROJECT_FIRST.into()));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

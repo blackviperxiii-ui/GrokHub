@@ -5,6 +5,7 @@
 //! - [`painted`] finds those codes in a 3MF, names the filament behind each
 //!   one, and puts them back after an edit.
 //! - [`slicer`] runs the managed, pinned OrcaSlicer CLI out-of-process.
+//! - [`engines`] lists the slicers to choose from and installs them on request.
 //! - [`threemf`] provides native 3MF/STL I/O backed by `lib3mf` (MIT).
 //! - [`mesh_worker`] drives the sealed Python geometry sidecar (`manifold3d` + `trimesh`).
 //!
@@ -13,6 +14,7 @@
 //! slicers that share this code are AGPL.
 
 pub mod cad;
+pub mod engines;
 pub mod gen3d;
 mod layout;
 pub mod mesh_worker;

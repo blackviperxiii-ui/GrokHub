@@ -7,6 +7,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,26 @@ pub const ORCA_SLICER: Tool = Tool {
         },
     ],
 };
+
+/// Held by every slice, so the files it runs aren't replaced or removed.
+static IN_USE: RwLock<()> = RwLock::new(());
+
+/// Keep the managed OrcaSlicer files in place until the guard is dropped.
+pub fn keep_in_place() -> RwLockReadGuard<'static, ()> {
+    IN_USE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Permission to replace or remove the managed files; an error while a slice
+/// needs them.
+pub(super) fn change_files() -> Result<RwLockWriteGuard<'static, ()>, String> {
+    match IN_USE.try_write() {
+        Ok(guard) => Ok(guard),
+        Err(TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+        Err(TryLockError::WouldBlock) => {
+            Err("OrcaSlicer is slicing a model. Let it finish, then try again.".into())
+        }
+    }
+}
 
 pub fn asset_for(key: &str) -> Option<PlatformAsset> {
     ORCA_SLICER.asset_for(key)

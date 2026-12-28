@@ -2227,6 +2227,8 @@ mod tests {
             "code_conflicts",
             "code_conflict_pick",
             "code_conflict_resolved",
+            "code_session_left",
+            "code_session_resume",
             "save_code_ship",
         ] {
             assert!(code.contains(&name), "{name} is missing from {code:?}");
@@ -2239,8 +2241,6 @@ mod tests {
             "code_project_link_remote",
             "code_project_set_branch",
             "code_project_rules",
-            "code_session_left",
-            "code_session_resume",
             "code_repo",
             "code_diff",
             "code_builtins",

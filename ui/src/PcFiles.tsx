@@ -62,7 +62,7 @@ export const MODEL_NOTE =
 export const BACKUP_NOTE =
   "A gentle reminder, at most once a day, when commits aren't pushed, an important folder hasn't been backed up, or a backup tool hasn't run lately. Reads git metadata and file times only. Off by default.";
 export const RESUME_NOTE =
-  "Pick up where you left off: reads git metadata (branch, changed files, ahead and behind) for the repos in the code folders you pick. Never diffs or file contents. Off by default.";
+  "Repo status for your code folders: reads git metadata (branch, changed files, ahead and behind) when no project-chat session resume is available. Never diffs or file contents. Off by default.";
 export const NET_NOTE =
   "About once a minute, checks that the internet answers (a quick connection to two public DNS servers) and logs drops and slow minutes on this computer. Export the log for your internet provider any time. Off by default.";
 export const PRINT_NOTE =
@@ -297,7 +297,7 @@ export function PcFiles() {
 
       <section className="pc-files-section" aria-label="Code reminders">
         <Toggle checked={page.resumeCode} disabled={busy} onChange={flip("resume", "resumeCode")}>
-          Pick up where I left off in code
+          Show repo status for my code folders
         </Toggle>
         <p className="note">{RESUME_NOTE}</p>
         {page.resumeCode && (
@@ -846,7 +846,7 @@ function ResumeList({ folders, onNote }: { folders: string[]; onNote: (note: str
         Look at my repos now
       </button>
       {rows && rows.length > 0 && (
-        <ul className="list" aria-label="Where you left off">
+        <ul className="list" aria-label="Repo status">
           {rows.map((r) => (
             <li key={r.name}>
               <strong>{r.name}</strong> <span className="note">{r.line}</span>

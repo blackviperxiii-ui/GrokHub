@@ -112,6 +112,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     // Sign-in, updates, downloads.
     ("src-tauri/src/catalog_refresh.rs", 1, "daily signed model catalog: runtime_download_url_ok + guard_quiet on every hop, public_only"),
     ("src-tauri/src/shell_update.rs", 1, "shell self-update release list: guard_quiet + public_only; the plugin's check and download refuse first (offline::refuse)"),
+    ("src-tauri/src/slicer_engines/mod.rs", 1, "slicer engine release list: offline::refuse + api.github.com only + guard_quiet on every hop, public_only; the installs refuse first, Flathub's included"),
     ("src-tauri/src/local_engine.rs", 2, "engine and HF downloads: runtime_download_url_ok, download_engine and model_download::download refuse while on"),
     ("src-tauri/src/model_library.rs", 1, "Local AI Hugging Face GGUF search and file list: offline::refuse first, then public_only, no redirects"),
     ("src-tauri/src/skills.rs", 1, "Store catalog item download: github_download_url_ok + guard_quiet on every hop, public_only, no redirects"),

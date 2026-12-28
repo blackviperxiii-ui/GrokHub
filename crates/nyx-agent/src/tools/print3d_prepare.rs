@@ -819,6 +819,7 @@ pub fn slice_library_models(
     stop: &dyn Fn() -> bool,
     on: &mut dyn FnMut(SliceProgress),
 ) -> Result<SliceReport, String> {
+    let _in_use = slicer::keep_in_place();
     let sources = sources(config, &job.models)?;
     let source = &sources.first().ok_or("Pick a model to slice.")?.0;
 

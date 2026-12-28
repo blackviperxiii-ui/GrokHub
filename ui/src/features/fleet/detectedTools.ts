@@ -182,12 +182,12 @@ export function saveShowDeveloperSettings(on: boolean): boolean {
   return writeDeveloperFlag(SHOW_DEVELOPER_SETTINGS_KEY, on);
 }
 
-/** Whether the palette's Code in a project (or the old Code tab) was used in this install. */
+/** Whether the palette's Attach project in Chat (or the old Code tab) was used in this install. */
 export function loadCodeTabOpened(): boolean {
   return readDeveloperFlag(CODE_TAB_OPENED_KEY);
 }
 
-/** Record that Code in a project was used so developer settings stay discoverable. */
+/** Record that Attach project in Chat was used so developer settings stay discoverable. */
 export function markCodeTabOpened(): boolean {
   if (readDeveloperFlag(CODE_TAB_OPENED_KEY)) return true;
   return writeDeveloperFlag(CODE_TAB_OPENED_KEY, true);
