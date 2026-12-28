@@ -142,6 +142,7 @@ pub(super) fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> 
         refused: Default::default(),
         in_flight: Arc::new(AtomicUsize::new(0)),
         health_timeout: HEALTH_TIMEOUT,
+        managed: None,
     }
 }
 

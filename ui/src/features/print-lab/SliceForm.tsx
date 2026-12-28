@@ -2,6 +2,7 @@ import { useCallback, useId, useState } from "react";
 import { ErrorCard } from "../page-boundary/ErrorCard";
 import { printLabModels, type ModelFile } from "./api";
 import { slicerCatalog, slicerOptions, type Purpose, type SliceRequest, type SlicerOptions } from "./sliceApi";
+import type { WasteReduction } from "./sendApi";
 import { useLoad } from "./useLoad";
 import "./SliceForm.css";
 
@@ -157,12 +158,13 @@ function MachinePresets({ machine, ...rest }: {
 }
 
 /** Pick a saved model, a printer and presets, then slice. */
-export function SliceForm({ candidates, modelsKey, busy, onSlice }: {
+export function SliceForm({ candidates, modelsKey, busy, waste, onSlice }: {
   /** Models to start on, best first. Names that can't be sliced are passed over. */
   candidates: string[];
   /** Changes when the library gets a new file. */
   modelsKey: number;
   busy: boolean;
+  waste?: WasteReduction;
   onSlice: (request: SliceRequest) => void;
 }) {
   const { state, reload } = useLoad(
@@ -219,7 +221,16 @@ export function SliceForm({ candidates, modelsKey, busy, onSlice }: {
         onSlice={(job) => {
           // The viewport moves on to the sliced copy; this form stays on its source.
           setModel(source);
-          onSlice({ ...job, model: source, machine: current, install: !catalog.slicerInstalled });
+          const hasWaste = Boolean(
+            waste && (waste.flushIntoInfill || waste.flushIntoSupport || waste.reducePurgeVolume),
+          );
+          onSlice({
+            ...job,
+            ...(hasWaste ? { waste } : {}),
+            model: source,
+            machine: current,
+            install: !catalog.slicerInstalled,
+          });
         }}
       />
     </section>
