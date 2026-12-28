@@ -2481,7 +2481,7 @@ fn an_edit_and_its_undo_that_alternate_are_refused_like_any_repeat() {
 fn two_screen_actions_that_alternate_are_refused_and_then_stop_the_run() {
     let dir = workspace("repeat-desk-flip");
     let mut calls = Vec::new();
-    for n in 0..20 {
+    for n in 0..40 {
         calls.push(call(&format!("c{n}"), "click", r#"{"x":40,"y":12}"#));
         calls.push(call(&format!("k{n}"), "key", r#"{"key":"Escape"}"#));
     }
@@ -2505,14 +2505,14 @@ fn two_screen_actions_that_alternate_are_refused_and_then_stop_the_run() {
     );
     assert_eq!(out.stop, StopReason::MaxTurns);
     assert_eq!(out.cause, EndCause::Stalled);
-    // c0, k0, c1, k1 and c2 ran. From k2 on each is refused, the sixth
-    // refusal in a row gets the redirect and the twelfth stops the run.
+    // c0, k0, c1, k1 and c2 ran. From k2 on each is refused and sent another
+    // way. After REDIRECT_REFUSALS (48) of those they count as idle: the sixth
+    // idle one (refusal 54) gets the redirect and the twelfth (60) stops the run.
     assert_eq!(spy.calls.load(Ordering::SeqCst), 5);
-    assert_eq!(
-        repeat_refused(&history),
-        ["k2", "c3", "k3", "c4", "k4", "c5", "k5", "c6", "k6", "c7", "k7", "c8"]
-    );
-    assert_eq!(redirects_after(&history), ["c5"]);
+    let refused = repeat_refused(&history);
+    assert_eq!(refused.len(), 60);
+    assert_eq!((refused[0].as_str(), refused[59].as_str()), ("k2", "c32"));
+    assert_eq!(redirects_after(&history), ["c29"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
