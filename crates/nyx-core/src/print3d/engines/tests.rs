@@ -260,6 +260,36 @@ fn a_custom_path_wins_and_a_missing_one_falls_back() {
 }
 
 #[test]
+fn an_engine_without_a_build_here_points_to_one_that_works() {
+    let t = Tmp::new("arm");
+    let mut host = t.host(Os::Linux);
+    let why = |host: &Host| unavailable(&t.config(), host, EngineId::CrealityPrint);
+    assert_eq!(why(&host), None);
+    host.arm = true;
+    let program = t.file("apps/OrcaSlicer/orca-slicer");
+    set_custom_path(
+        &t.config(),
+        &host,
+        EngineId::OrcaSlicer,
+        program.to_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        why(&host).as_deref(),
+        Some("Creality Print has no download for this computer. Choose OrcaSlicer under Slicer engines in Settings.")
+    );
+    let own = t.file("built/CrealityPrint");
+    set_custom_path(
+        &t.config(),
+        &host,
+        EngineId::CrealityPrint,
+        own.to_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(why(&host), None);
+}
+
+#[test]
 fn a_custom_folder_is_searched_and_bad_paths_are_refused() {
     let t = Tmp::new("custom-dir");
     let (config, host) = (t.config(), t.host(Os::Macos));

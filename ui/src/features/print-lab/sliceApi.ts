@@ -6,6 +6,8 @@ export interface SlicerCatalog {
   /** The slicer chosen in Settings. */
   slicer: string;
   slicerInstalled: boolean;
+  /** Why this computer can't get that slicer, and which one to pick. */
+  slicerProblem: string | null;
   /** `machines` holds one exact preset name per nozzle. */
   printers: { model: string; machines: string[] }[];
 }

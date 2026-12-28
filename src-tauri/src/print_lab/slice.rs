@@ -29,6 +29,8 @@ pub struct SlicerCatalog {
     /// The slicer chosen in Settings.
     slicer: &'static str,
     slicer_installed: bool,
+    /// Why this computer can't get that slicer, and which one to pick.
+    slicer_problem: Option<String>,
     printers: Vec<PrinterModel>,
 }
 
@@ -43,6 +45,10 @@ fn installed(config: &Path, id: EngineId) -> bool {
     Host::current().is_some_and(|host| engines::resolve(config, &host, id).is_some())
 }
 
+fn unavailable(config: &Path, id: EngineId) -> Option<String> {
+    engines::unavailable(config, &Host::current()?, id)
+}
+
 fn catalog(config: &Path) -> Result<SlicerCatalog, String> {
     let profiles = CrealityProfiles::bundled()?;
     let engine = engines::default_engine(config);
@@ -50,6 +56,7 @@ fn catalog(config: &Path) -> Result<SlicerCatalog, String> {
         default_machine: DEFAULT_MACHINE,
         slicer: engines::engine(engine).name,
         slicer_installed: installed(config, engine),
+        slicer_problem: unavailable(config, engine),
         printers: profiles
             .models()
             .map(|model| PrinterModel {
@@ -210,6 +217,9 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         return Err(format!("Pick 1 to {MAX_FILAMENTS} filaments."));
     }
     let engine = engines::default_engine(&config);
+    if let Some(why) = unavailable(&config, engine) {
+        return Err(why);
+    }
     if !request.install && !installed(&config, engine) {
         let name = engines::engine(engine).name;
         return Err(format!("Download {name} to slice this model."));

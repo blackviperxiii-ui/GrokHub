@@ -1,6 +1,6 @@
-//! OrcaSlicer's `--pipe` progress: one JSON object per line on a named pipe,
+//! The `--pipe` progress of Creality Print, OrcaSlicer and Bambu Studio: one JSON object per line on a named pipe,
 //! such as `{"message":"Generating walls","plate_percent":15,"total_percent":16}`.
-//! Only the Linux CLI writes it.
+//! Only their Linux builds write it.
 
 use std::path::Path;
 

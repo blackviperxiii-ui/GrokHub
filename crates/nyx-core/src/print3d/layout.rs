@@ -47,6 +47,8 @@ struct Placed {
     file: Option<String>,
     object: String,
     at: Transform,
+    /// Off for a build item the file keeps but doesn't print.
+    printable: bool,
 }
 
 #[derive(Default)]
@@ -160,6 +162,11 @@ impl Layout {
         items
             .map(|item| self.bounds_of(std::slice::from_ref(item)))
             .collect()
+    }
+
+    /// Whether the file prints each build item, in file order.
+    pub(super) fn item_printable(&self) -> impl Iterator<Item = bool> {
+        self.main.items.iter().map(|item| item.printable)
     }
 
     /// The object each build item places, in file order.
@@ -418,5 +425,6 @@ fn placed(tag: &BytesStart<'_>) -> Result<Placed, String> {
         file,
         object: object.into_owned(),
         at,
+        printable: attr(tag, "printable")?.as_deref() != Some("0"),
     })
 }

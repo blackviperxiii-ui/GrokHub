@@ -50,7 +50,7 @@ vi.mock("./ledgerApi", async (original) => ({
 
 vi.mock("./sliceApi", () => ({
   slicerCatalog: vi.fn(() => Promise.resolve({
-    defaultMachine: "Creality K2 Plus 0.4 nozzle", slicer: "Creality Print", slicerInstalled: true,
+    defaultMachine: "Creality K2 Plus 0.4 nozzle", slicer: "Creality Print", slicerInstalled: true, slicerProblem: null,
     printers: [{ model: "Creality K2 Plus", machines: ["Creality K2 Plus 0.4 nozzle"] }],
   })),
   slicerOptions: vi.fn(() => Promise.resolve({ processes: [], filaments: [], process: null, filament: null })),

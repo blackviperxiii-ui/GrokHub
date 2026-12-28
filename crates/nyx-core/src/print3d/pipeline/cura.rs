@@ -10,6 +10,7 @@ use super::gcode::{render, Names, Part};
 use super::job::{bounds, plain_3mf, shapes};
 use super::settings::{plain, Settings};
 use super::{invalid, simple_job, Output, Plan, SliceEngine, SliceError, SliceJob, SliceProgress};
+use crate::paths::plain_path;
 use crate::print3d::threemf::MeshData;
 
 pub(super) struct CuraEngine;
@@ -75,6 +76,7 @@ impl SliceEngine for CuraEngine {
 /// keep it: beside the engine, in `share`, or in a Mac app's resources.
 fn definitions(program: &Path) -> Option<PathBuf> {
     let program = fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+    let program = plain_path(&program);
     let file = Path::new("resources/definitions/fdmprinter.def.json");
     program.ancestors().skip(1).take(4).find_map(|dir| {
         ["share/cura", "Resources/share/cura", "cura", ""]
@@ -125,7 +127,7 @@ fn values(s: &Settings<'_>, part: &Part) -> Result<Vec<(String, String)>, SliceE
     set(&["machine_nozzle_size"], plain(s.nozzle));
     set(&["machine_gcode_flavor"], "RepRap (Marlin/Sprinter)".into());
     set(&["relative_extrusion"], s.relative_extrusion().to_string());
-    let mut start = gcode("machine_start_gcode")?;
+    let mut start = s.heated(&gcode("machine_start_gcode")?);
     let filament = gcode("filament_start_gcode")?;
     let advance = s.pressure_advance().unwrap_or_default();
     for more in [filament.trim(), &advance] {
@@ -140,7 +142,7 @@ fn values(s: &Settings<'_>, part: &Part) -> Result<Vec<(String, String)>, SliceE
         gcode("machine_end_gcode")?
     );
     set(&["machine_end_gcode"], end.trim_start().into());
-    // The presets heat up themselves.
+    // The start G-code already heats up.
     set(
         &["material_print_temp_prepend", "material_bed_temp_prepend"],
         "false".into(),
@@ -228,6 +230,17 @@ fn values(s: &Settings<'_>, part: &Part) -> Result<Vec<(String, String)>, SliceE
         plain(support_width),
     );
     set(&["initial_layer_line_width_factor"], "100".into());
+    // How thin a wall may get, by the formulas in the engine's definitions.
+    set(
+        &[
+            "min_wall_line_width",
+            "min_even_wall_line_width",
+            "min_odd_wall_line_width",
+            "min_bead_width",
+        ],
+        plain(s.nozzle * 0.85),
+    );
+    set(&["min_feature_size"], plain(outer_width / 4.0));
 
     // Infill. Its distance is what makes the density, more for patterns that
     // cross their own lines.
@@ -282,7 +295,7 @@ fn values(s: &Settings<'_>, part: &Part) -> Result<Vec<(String, String)>, SliceE
     let solid = s.speed("internal_solid_infill_speed", sparse);
     let support = s.speed("support_speed", sparse);
     let travel = s.speed("travel_speed", 150.0);
-    let first = s.speed("initial_layer_speed", 30.0);
+    let first = s.first_layer_speed();
     set(
         &["speed_print", "speed_infill"],
         plain(within(sparse, sparse_width)),
@@ -493,10 +506,8 @@ fn values(s: &Settings<'_>, part: &Part) -> Result<Vec<(String, String)>, SliceE
         );
         let angle = number("support_threshold_angle", 30.0);
         // 0 leaves the angle to the slicer; 45 is its own usual one.
-        set(
-            &["support_angle"],
-            plain(if angle > 0.0 { 90.0 - angle } else { 45.0 }),
-        );
+        let angle = if angle > 0.0 { 90.0 - angle } else { 45.0 };
+        set(&["support_angle"], plain(angle));
         let gap = number("support_top_z_distance", s.layer);
         set(&["support_z_distance", "support_top_distance"], plain(gap));
         set(
@@ -538,6 +549,22 @@ fn values(s: &Settings<'_>, part: &Part) -> Result<Vec<(String, String)>, SliceE
             plain(support_width * 100.0 / between),
         );
         set(&["support_roof_line_distance"], plain(between));
+        // A tree stops the slice when either of the first two is missing. The
+        // rest is by the formulas in the engine's definitions.
+        set(&["support_extruder_nr"], "0".into());
+        set(&["support_z_seam_away_from_model"], "true".into());
+        let lean = angle.clamp(20.0, 85.0);
+        set(&["support_tree_angle"], plain(lean));
+        set(&["support_tree_angle_slow"], plain(lean * 2.0 / 3.0));
+        set(&["support_tree_tip_diameter"], plain(support_width * 2.0));
+        set(
+            &["support_tree_top_rate"],
+            if layers > 0.0 { "30" } else { "10" }.into(),
+        );
+        set(
+            &["support_tree_rest_preference"],
+            if everywhere { "graceful" } else { "buildplate" }.into(),
+        );
     }
     let brim = s.brim();
     if number("raft_layers", 0.0) > 0.0 {
@@ -577,7 +604,7 @@ mod tests {
     #[test]
     fn definitions_are_found_where_cura_keeps_them() {
         let scratch = crate::print3d::plate::Scratch::new().unwrap();
-        let root = fs::canonicalize(&scratch.0).unwrap();
+        let root = plain_path(&fs::canonicalize(&scratch.0).unwrap());
         for (program, shared) in [
             ("a/CuraEngine", "a/share/cura"),
             ("b/bin/CuraEngine", "b/share/cura"),

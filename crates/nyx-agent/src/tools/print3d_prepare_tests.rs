@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
 
+#[cfg(unix)]
 use nyx_core::print3d::slicer;
 
 use super::*;

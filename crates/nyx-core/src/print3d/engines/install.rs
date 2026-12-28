@@ -18,6 +18,7 @@ use crate::model_download::{Control, Progress};
 use crate::proc_util::{capture_cancellable, capture_within, command, CaptureOutcome, Captured};
 use crate::runtime_download::{self as rd, ArchiveFormat, Fetch, Outcome};
 
+use super::super::plate::Scratch;
 use super::detect::{find_program, in_program_folders, Host, FLATPAK_USER_BIN};
 use super::jobs::{End, Step};
 use super::launch;
@@ -653,6 +654,11 @@ fn discard(engine: &Engine, dir: &Path) -> Result<(), String> {
 pub fn check(id: EngineId, program: &Path) -> Health {
     let engine = engine(id);
     let mut cmd = launch::command_for(id, program, None);
+    // Some leave a log in the folder they start in.
+    let folder = Scratch::new().ok();
+    if let (None, Some(folder)) = (cmd.get_current_dir(), &folder) {
+        cmd.current_dir(&folder.0);
+    }
     cmd.args(engine.help);
     match capture_within(&mut cmd, CHECK_TIMEOUT, OUTPUT_CAP) {
         Some(out) => read_check(engine, &out),

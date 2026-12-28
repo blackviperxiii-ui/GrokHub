@@ -130,15 +130,21 @@ pub(crate) fn ensure_installed(
         return Ok(program);
     }
     let name = engines::engine(id).name;
-    if !matches!(JOBS.view(id), Some(JobView::Running { .. })) {
-        start_install(config, &host, id)?;
+    let running = || matches!(JOBS.view(id), Some(JobView::Running { .. }));
+    let started = start_install(config, &host, id);
+    // Settings may be installing it already.
+    let joined = started.is_err() && running();
+    if !joined {
+        started?;
     }
     let mut shown = None;
     loop {
         match JOBS.view(id) {
             Some(JobView::Running { step, .. }) => {
                 if stop() {
-                    JOBS.cancel(id);
+                    if !joined {
+                        JOBS.cancel(id);
+                    }
                     return Err(format!("The {name} download stopped."));
                 }
                 if shown.as_ref() != Some(&step) {

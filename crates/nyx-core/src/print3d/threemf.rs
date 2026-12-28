@@ -212,6 +212,8 @@ pub fn read_stl(path: &Path) -> Result<MeshData, String> {
 pub fn read_obj(path: &Path) -> Result<MeshData, String> {
     let text = fs::read(path).map_err(|e| format!("read obj {}: {e}", path.display()))?;
     let text = String::from_utf8_lossy(&text);
+    // A long line can go on after a backslash.
+    let text = text.replace("\\\r\n", " ").replace("\\\n", " ");
     let mut mesh = MeshData {
         name: path.file_stem().map(|s| s.to_string_lossy().into_owned()),
         vertices: Vec::new(),

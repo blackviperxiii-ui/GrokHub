@@ -95,14 +95,18 @@ impl Run<'_> {
         let Err(failure) = once(&mut cmd)? else {
             return Ok(());
         };
-        if self.screen.present || !failure.wants_screen {
+        if self.screen.present {
             return Err(failure.into());
         }
+        let Some(asked) = &failure.wants_screen else {
+            return Err(failure.into());
+        };
         let Some(xvfb) = &self.screen.xvfb else {
             return Err(SliceError::Failed {
                 detail: format!(
-                    "{} needs a screen to start, and this computer has none. Install Xvfb (the `xvfb` package, or `xorg-server-xvfb` on Arch), or choose another slicer in Settings",
-                    engine(self.id).name
+                    "{} seems to need a screen, and this computer has none. Install Xvfb (the `xvfb` package, or `xorg-server-xvfb` on Arch), or choose another slicer in Settings. It said: {asked} ({})",
+                    engine(self.id).name,
+                    failure.detail
                 ),
             });
         };
@@ -128,7 +132,7 @@ impl Run<'_> {
             }
             return Err(Failure {
                 detail,
-                wants_screen: false,
+                wants_screen: None,
             });
         }
         let output = format!("{}\n{}", captured.stdout, captured.stderr);
@@ -137,7 +141,11 @@ impl Run<'_> {
                 Some(code) => format!("it ended with code {code}"),
                 None => "it crashed".into(),
             }),
-            wants_screen: mentions_screen(&output),
+            wants_screen: output
+                .lines()
+                .map(str::trim)
+                .find(|line| mentions_screen(line))
+                .map(|line| line.chars().take(300).collect()),
         })
     }
 
@@ -153,7 +161,8 @@ impl Run<'_> {
 
 struct Failure {
     detail: String,
-    wants_screen: bool,
+    /// The line that mentions one.
+    wants_screen: Option<String>,
 }
 
 impl From<Failure> for SliceError {

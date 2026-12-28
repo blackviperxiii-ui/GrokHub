@@ -117,6 +117,37 @@ impl<'a> Settings<'a> {
         self.of(key, other).unwrap_or(other)
     }
 
+    /// The first layer's speed. The Bambu family takes no percentage here and
+    /// goes by its default instead, so the same presets do that everywhere.
+    pub fn first_layer_speed(&self) -> f64 {
+        self.number("initial_layer_speed")
+            .filter(|speed| *speed > 0.0)
+            .unwrap_or(30.0)
+    }
+
+    /// `start` with the heating a printer's own start G-code leaves to the
+    /// slicer. Most presets heat up themselves.
+    pub fn heated(&self, start: &str) -> String {
+        let code: String = start
+            .lines()
+            .filter_map(|line| line.split(';').next())
+            .flat_map(|line| [line, "\n"])
+            .collect::<String>()
+            .to_ascii_uppercase();
+        let says = |words: &[&str]| words.iter().any(|word| code.contains(word));
+        let bed = (!says(&["M140", "M190", "BED_TEMP"]))
+            .then(|| self.bed_temperature(true))
+            .flatten();
+        let nozzle = (!says(&["M104", "M109", "EXTRUDER_TEMP"]))
+            .then(|| self.nozzle_temperature(true))
+            .flatten();
+        let heat = [("M190", bed), ("M109", nozzle)];
+        let heat = heat.into_iter().filter_map(|(code, degrees)| {
+            degrees.map(|degrees| format!("{code} S{}\n", plain(degrees)))
+        });
+        heat.chain([start.to_string()]).collect()
+    }
+
     /// The filament's own retraction setting, or else the printer's.
     pub fn retraction(&self, key: &str) -> Option<f64> {
         self.number(&format!("filament_{key}"))

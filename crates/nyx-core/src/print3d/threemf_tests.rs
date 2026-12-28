@@ -208,6 +208,8 @@ fn an_obj_file_is_read_with_its_faces_split_into_triangles() {
     assert_eq!(mesh.name.as_deref(), Some("part"));
     assert_eq!(mesh.vertices[3], [0.0, 1.0, 0.5]);
     assert_eq!(mesh.triangles, [[0, 1, 2], [0, 2, 3], [0, 1, 3]]);
+    let long = read("v 0 0 0\nv 1 0 0\nv 1 1 0\nf 1 2 \\\n3\n").unwrap();
+    assert_eq!(long.triangles, [[0, 1, 2]]);
     assert_eq!(
         read("v 0 0 0\nv 1 0 0\nf 1 2 3\n").unwrap_err(),
         "invalid obj, line 3: a face names a missing point"

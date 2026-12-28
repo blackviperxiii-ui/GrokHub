@@ -288,7 +288,7 @@ fn ini(s: &Settings<'_>, part: &Part) -> Result<String, SliceError> {
             s.speed("support_interface_speed", outer),
         ),
         ("travel_speed", s.speed("travel_speed", 150.0)),
-        ("first_layer_speed", s.speed("initial_layer_speed", 30.0)),
+        ("first_layer_speed", s.first_layer_speed()),
     ] {
         set(key, plain(value));
     }
@@ -398,7 +398,10 @@ fn ini(s: &Settings<'_>, part: &Part) -> Result<String, SliceError> {
 
     // G-code. The presets heat up themselves.
     set("autoemit_temperature_commands", "0".into());
-    set("start_gcode", escaped(&gcode("machine_start_gcode")?));
+    set(
+        "start_gcode",
+        escaped(&s.heated(&gcode("machine_start_gcode")?)),
+    );
     set("end_gcode", escaped(&gcode("machine_end_gcode")?));
     let mut start = gcode("filament_start_gcode")?;
     if let Some(advance) = s.pressure_advance() {

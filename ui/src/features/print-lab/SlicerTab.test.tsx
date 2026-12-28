@@ -50,7 +50,7 @@ beforeEach(() => {
   vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({
     defaultMachine: K2,
     slicer: "Creality Print",
-    slicerInstalled: true,
+    slicerInstalled: true, slicerProblem: null,
     printers: [
       { model: "Creality Ender-5 Max", machines: ["Creality Ender-5 Max 0.4 nozzle", "Creality Ender-5 Max 0.8 nozzle"] },
       { model: "Creality K2 Plus", machines: ["Creality K2 Plus 0.2 nozzle", K2] },
@@ -129,6 +129,15 @@ describe("SlicerTab", () => {
     await user.selectOptions(screen.getByLabelText("Printer"), "Creality Ender-5 Max");
     expect(await screen.findByText(/No bundled filament fits this printer and nozzle/)).toBeVisible();
     expect(screen.queryByRole("button", { name: /slice/i })).not.toBeInTheDocument();
+  });
+
+  it("offers no download this computer can't use", async () => {
+    const catalog = await sliceApi.slicerCatalog();
+    const slicerProblem = "Creality Print has no download for this computer. Choose OrcaSlicer under Slicer engines in Settings.";
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...catalog, slicerInstalled: false, slicerProblem });
+    render(<SlicerTab />);
+    expect(await screen.findByText(slicerProblem)).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Slice" })).toBeDisabled();
   });
 
   it("picks up a running slice, stops it, and shows a refused start", async () => {

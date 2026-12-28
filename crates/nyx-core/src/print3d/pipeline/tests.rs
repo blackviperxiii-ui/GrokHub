@@ -121,6 +121,8 @@ impl Bench {
                     .unwrap()
                     .replace(dir, "DIR")
                     .replace(models, "MODELS")
+                    // The same on Windows.
+                    .replace('\\', "/")
             })
             .collect()
     }
@@ -205,6 +207,23 @@ fn saved_project(places: &[[f64; 2]], paint: &str, parts: Option<&str>) -> Vec<u
         zip.write_all(text.as_bytes()).unwrap();
     }
     zip.finish().unwrap().into_inner()
+}
+
+/// `package` with `name` holding `text`.
+fn repack(package: &[u8], name: &str, text: &str) -> Vec<u8> {
+    use std::io::Write;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(package)).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let file = archive.by_index_raw(index).unwrap();
+        if file.name().unwrap() != name {
+            out.raw_copy_file(file).unwrap();
+        }
+    }
+    out.start_file(name, zip::write::SimpleFileOptions::default())
+        .unwrap();
+    out.write_all(text.as_bytes()).unwrap();
+    out.finish().unwrap().into_inner()
 }
 
 /// `model_settings.config` with one object on each plate, printed with
@@ -309,6 +328,131 @@ fn models_that_stand_off_the_bed_move_onto_it_together() {
     assert!(model.contains(r#"transform="1 0 0 0 1 0 0 0 1 185 170 0""#));
     let parts = entry(&project.package, "Metadata/model_settings.config").unwrap();
     assert_eq!(parts.matches("<object id=").count(), 2);
+}
+
+#[test]
+fn only_what_a_project_prints_counts() {
+    // Three boxes: one on the plate, one switched off, one parked beside it.
+    let places = [[40.0, 50.0], [80.0, 50.0], [500.0, 50.0]];
+    let with = |bytes: &[u8], from: &str, to: &str| {
+        let model = entry(bytes, "3D/3dmodel.model").unwrap();
+        assert_eq!(model.matches(from).count(), 1);
+        repack(bytes, "3D/3dmodel.model", &model.replace(from, to))
+    };
+    let one_plate = plates_of_one(1);
+    let project = with(
+        &saved_project(&places, "", Some(&one_plate)),
+        r#"80 50 0" printable="1""#,
+        r#"80 50 0" printable="0""#,
+    );
+    let mut bench = Bench::new(&[HYPER], &[]);
+    bench.add("spares.3mf", &project);
+    let made = job::project(&bench.job(), "OrcaSlicer-2.5.4").unwrap();
+    let model = entry(&made.package, "3D/3dmodel.model").unwrap();
+    // The part keeps the place it was saved in.
+    for place in ["40 50 0\"", "80 50 0\"", "500 50 0\""] {
+        assert!(model.contains(place), "{place} is not in {model}");
+    }
+    let shapes = job::shapes(&bench.job()).unwrap();
+    assert_eq!(shapes.len(), 1);
+    assert_eq!(
+        job::bounds(&shapes),
+        Some(([40.0, 50.0, 0.0], [50.0, 60.0, 10.0]))
+    );
+    // With nothing listed, only the switch counts.
+    let mut bench = Bench::new(&[HYPER], &[]);
+    let project = with(
+        &saved_project(&places[..2], "", None),
+        r#"40 50 0" printable="1""#,
+        r#"40 50 0" printable="0""#,
+    );
+    bench.add("off.3mf", &project);
+    assert_eq!(
+        job::bounds(&job::shapes(&bench.job()).unwrap()),
+        Some(([80.0, 50.0, 0.0], [90.0, 60.0, 10.0]))
+    );
+}
+
+#[test]
+fn a_prusaslicer_project_with_more_than_shapes_is_refused() {
+    let refused = "invalid slice request: this PrusaSlicer project has painted colors, modifiers or a second filament, which only PrusaSlicer reads. Export its parts as STL files and pick a filament for each";
+    let parts = |extruder: u8, kind: &str| {
+        format!(
+            r#"<config><object id="1"><metadata type="object" key="extruder" value="{extruder}"/><volume firstid="0" lastid="11"><metadata type="volume" key="volume_type" value="{kind}"/></volume></object></config>"#
+        )
+    };
+    let project = |paint: &str, parts: &str| {
+        let bytes = saved_project(&[[40.0, 50.0]], paint, None);
+        repack(&bytes, "Metadata/Slic3r_PE_model.config", parts)
+    };
+    let slicable = |bytes: &[u8]| {
+        let mut bench = Bench::new(&[HYPER], &[]);
+        bench.add("prusa.3mf", bytes);
+        [EngineId::CrealityPrint, EngineId::PrusaSlicer].map(|id| {
+            let dir = bench.scratch.0.join("prusa");
+            fs::create_dir_all(&dir).unwrap();
+            adapter(id)
+                .plan(&bench.job(), Path::new("engine"), &dir)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    };
+    let plain = parts(1, "ModelPart");
+    assert_eq!(slicable(&project("", &plain)), [Ok(()), Ok(())]);
+    let paint = r#" slic3rpe:mmu_segmentation="8""#;
+    for (paint, parts) in [
+        ("", parts(2, "ModelPart")),
+        ("", parts(1, "SupportBlocker")),
+        (paint, plain),
+    ] {
+        let no = Err(refused.to_string());
+        assert_eq!(slicable(&project(paint, &parts)), [no.clone(), no]);
+    }
+}
+
+/// Every printer heats its bed and nozzle before it prints, also the one whose
+/// own G-code leaves the bed to the slicer.
+#[test]
+fn every_printer_heats_up_before_it_prints() {
+    let catalog = CrealityProfiles::bundled().unwrap();
+    let part = gcode::Part {
+        min: [0.0; 3],
+        max: [20.0; 3],
+        now_ms: 0,
+    };
+    let mut added = Vec::new();
+    for machine in catalog.machines() {
+        let (Some(process), Some(filament)) = (
+            catalog.compatible_processes(machine).next(),
+            catalog.compatible_filaments(machine).next(),
+        ) else {
+            continue;
+        };
+        let profiles = catalog
+            .resolve(machine, Some(process), &[filament])
+            .unwrap();
+        let settings = settings::Settings::new(&profiles).unwrap();
+        let own = settings.text("machine_start_gcode").unwrap();
+        let own = gcode::render(&own, &gcode::Names::new(&settings, &part)).unwrap();
+        let start = settings.heated(&own);
+        for ways in [["M190 S", "BED_TEMP="], ["M109 S", "EXTRUDER_TEMP="]] {
+            let hot = start.lines().any(|line| {
+                let mut after = ways.iter().filter_map(|way| line.split_once(way));
+                after.any(|(_, n)| n.starts_with(|c: char| ('1'..='9').contains(&c)))
+            });
+            assert!(hot, "{machine} has no {ways:?} in\n{start}");
+        }
+        if start != own {
+            added.push((machine.to_string(), start.lines().next().map(String::from)));
+        }
+    }
+    assert_eq!(
+        added,
+        [(
+            "Creality Sermoon D3 Pro 0.4 nozzle".to_string(),
+            Some("M190 S100".to_string())
+        )]
+    );
 }
 
 #[test]
@@ -613,6 +757,7 @@ fn curaengine_gets_every_value_twice() {
         "mesh_position_x=-175",
         "layer_height=0.2",
         "wall_line_count=2",
+        "min_wall_line_width=0.34",
         "infill_line_distance=6",
         "speed_wall_0=200",
         // 23 mm³/s through a 0.45 x 0.2 mm line, not the preset's 270 mm/s.
@@ -629,12 +774,36 @@ fn curaengine_gets_every_value_twice() {
         .find(|a| a.starts_with("machine_end_gcode="))
         .unwrap();
     assert!(end.ends_with("END_PRINT"), "{end}");
-    let output = dir.join("out/plate_1.gcode").to_str().unwrap().to_string();
+    let output = dir
+        .join("out")
+        .join("plate_1.gcode")
+        .to_str()
+        .unwrap()
+        .to_string();
     let input = dir.join("job.stl").to_str().unwrap().to_string();
     assert_eq!(
         args[args.len() - 4..],
         ["-o".into(), output, "-l".into(), input]
     );
+    // Tree supports read settings nothing else does, and stop without them.
+    let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
+    for (key, value) in [("enable_support", "1"), ("support_type", "tree(auto)")] {
+        bench.profiles.process.insert(key.into(), value.into());
+    }
+    let made = adapter(EngineId::CuraEngine).plan(&bench.job(), &program, &dir);
+    let args = made.unwrap().args;
+    for value in [
+        "support_structure=tree",
+        "support_extruder_nr=0",
+        "support_z_seam_away_from_model=true",
+        "support_tree_angle=60",
+        "support_tree_angle_slow=40",
+        "support_tree_tip_diameter=0.84",
+        "support_tree_rest_preference=graceful",
+    ] {
+        let given = args.iter().filter(|a| *a == value).count();
+        assert_eq!(given, 2, "{value}");
+    }
     // A binary STL: a header, a count, and 50 bytes for each of 12 triangles.
     assert_eq!(fs::read(dir.join("job.stl")).unwrap().len(), 84 + 12 * 50);
 }
@@ -746,6 +915,14 @@ fn presets_past_an_engines_limits_are_put_in_its_terms() {
 
 #[test]
 fn presets_that_write_numbers_their_own_way_are_read() {
+    let mut percent = profiles(DEFAULT_MACHINE, 1);
+    for (written, speed) in [("35", 35.0), ("35%", 30.0)] {
+        percent
+            .process
+            .insert("initial_layer_speed".into(), written.into());
+        let settings = settings::Settings::new(&percent).unwrap();
+        assert_eq!(settings.first_layer_speed(), speed);
+    }
     let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
     let process = &mut bench.profiles.process;
     process.insert("sparse_infill_density".into(), serde_json::json!("40"));
@@ -908,7 +1085,7 @@ mod fakes {
         let bench = Bench::new(&[HYPER], &[[20.0; 3]]);
         let pids = bench.scratch.0.join("pids");
         let body = format!(
-            "sleep 60 &\necho $$ $! > '{0}.new'\nmv '{0}.new' '{0}'\nwait\n",
+            "sleep 60 &\necho \"$$ $!\" > '{0}.new'\nmv '{0}.new' '{0}'\nwait\n",
             pids.display()
         );
         let asked = Cell::new(false);
@@ -1007,7 +1184,7 @@ mod fakes {
         let ran = run(&bench, EngineId::PrusaSlicer, &NO_SCREEN, &body, &|| false);
         assert_eq!(
             ran.result.unwrap_err().from_engine("PrusaSlicer"),
-            "PrusaSlicer failed: PrusaSlicer needs a screen to start, and this computer has none. Install Xvfb (the `xvfb` package, or `xorg-server-xvfb` on Arch), or choose another slicer in Settings"
+            "PrusaSlicer failed: PrusaSlicer seems to need a screen, and this computer has none. Install Xvfb (the `xvfb` package, or `xorg-server-xvfb` on Arch), or choose another slicer in Settings. It said: Error: cannot open display (it ended with code 1)"
         );
         let xvfb = bench.scratch.0.join("xvfb-run");
         fs::write(&xvfb, "#!/bin/sh\nshift\nDISPLAY=:hidden exec \"$@\"\n").unwrap();

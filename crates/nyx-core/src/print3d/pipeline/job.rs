@@ -6,7 +6,7 @@
 //! say everything. The layout was worked out from files the slicers saved and
 //! from what their command lines accept.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Write};
 
@@ -93,6 +93,7 @@ pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, 
             let parts = read(PARTS)?;
             let saved = read(SETTINGS)?.and_then(|s| serde_json::from_str(&s).ok());
             check_filaments(&package, parts.as_deref(), only.filament, filaments)?;
+            check_prusa_project(&package)?;
             (package, parts, saved, None)
         }
         _ => {
@@ -126,7 +127,9 @@ pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, 
         package
     } else {
         let layout = Layout::read(&package, MAX_INFLATED).map_err(invalid)?;
-        let bounds = item_bounds(&layout)?;
+        let printed = printed_items(&layout, parts.as_deref())?;
+        let all = item_bounds(&layout)?;
+        let bounds: Vec<Bounds> = printed.iter().map(|n| all[*n]).collect();
         let gap = gap(job.profiles);
         let mut moves = place(&bounds, &bed, job.arranges(), gap).map_err(invalid)?;
         if filaments > 1 {
@@ -164,7 +167,12 @@ pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, 
         if moves.iter().all(|m| *m == [0.0; 3]) {
             package
         } else {
-            transform_items(&package, |n| shift(moves[n])).map_err(invalid)?
+            // What doesn't print stays where the person parked it.
+            let mut by = vec![[0.0; 3]; all.len()];
+            for (n, by_n) in printed.iter().zip(moves) {
+                by[*n] = by_n;
+            }
+            transform_items(&package, |n| shift(by[n])).map_err(invalid)?
         }
     };
     let parts = match parts {
@@ -260,15 +268,17 @@ fn meshes(job: &SliceJob<'_>) -> Result<Vec<(MeshData, usize)>, SliceError> {
 /// The parts on a 3MF's bed as plain shapes. What a plain shape can't carry
 /// stops the slice, so nothing goes missing from the print unnoticed.
 fn flatten(package: &[u8]) -> Result<Vec<MeshData>, SliceError> {
+    check_prusa_project(package)?;
     let mut archive = open(package).map_err(invalid)?;
     let mut budget = MAX_INFLATED;
-    if let Some(parts) = read_named(&mut archive, PARTS, &mut budget).map_err(invalid)? {
-        if plate_count(&parts).map_err(invalid)? > 1 {
+    let parts = read_named(&mut archive, PARTS, &mut budget).map_err(invalid)?;
+    if let Some(parts) = &parts {
+        if plate_count(parts).map_err(invalid)? > 1 {
             return Err(invalid(
                 "a 3MF with several plates has to be sliced alone, with Creality Print or OrcaSlicer",
             ));
         }
-        if parts.contains("subtype=\"") && has_helper_parts(&parts).map_err(invalid)? {
+        if parts.contains("subtype=\"") && has_helper_parts(parts).map_err(invalid)? {
             return Err(invalid(
                 "a 3MF with modifier or support parts has to be sliced alone, with Creality Print, Bambu Studio or OrcaSlicer",
             ));
@@ -287,9 +297,11 @@ fn flatten(package: &[u8]) -> Result<Vec<MeshData>, SliceError> {
     }
     let layout = Layout::read_with(package, MAX_INFLATED, true).map_err(invalid)?;
     let unit = unit_mm(layout.unit()).map_err(invalid)?;
-    let items = layout.item_triangles().map_err(invalid)?;
-    Ok(items
+    let mut items = layout.item_triangles().map_err(invalid)?;
+    let printed = printed_items(&layout, parts.as_deref())?;
+    Ok(printed
         .into_iter()
+        .map(|n| std::mem::take(&mut items[n]))
         .map(|faces| MeshData {
             name: None,
             triangles: (0..faces.len())
@@ -353,6 +365,90 @@ fn check_filaments(
         )));
     }
     Ok(())
+}
+
+/// Refuse a PrusaSlicer project whose parts need more than their shapes. It
+/// keeps that in a file of its own, which no engine here reads.
+fn check_prusa_project(package: &[u8]) -> Result<(), SliceError> {
+    let mut archive = open(package).map_err(invalid)?;
+    let mut budget = MAX_INFLATED;
+    let mut read = |name: &str| read_named(&mut archive, name, &mut budget).map_err(invalid);
+    let Some(parts) = read("Metadata/Slic3r_PE_model.config")? else {
+        return Ok(());
+    };
+    let mut more = false;
+    each_tag(&parts, |tag| {
+        let value = attr(tag, "value")?;
+        more |= match (attr(tag, "key")?.as_deref(), value.as_deref()) {
+            (Some("extruder"), Some(n)) => !matches!(n, "0" | "1"),
+            (Some("volume_type"), Some(kind)) => kind != "ModelPart",
+            (Some("modifier"), Some(on)) => on != "0",
+            _ => false,
+        };
+        Ok(())
+    })
+    .map_err(invalid)?;
+    if !more {
+        let model = read(&main_entry(package).map_err(invalid)?)?.unwrap_or_default();
+        more = model.contains("mmu_segmentation=\"");
+    }
+    if more {
+        return Err(invalid(
+            "this PrusaSlicer project has painted colors, modifiers or a second filament, which only PrusaSlicer reads. Export its parts as STL files and pick a filament for each",
+        ));
+    }
+    Ok(())
+}
+
+/// The build items that print: those the file doesn't switch off, and with a
+/// list of what is on the plate, only those on it.
+fn printed_items(layout: &Layout, parts: Option<&str>) -> Result<Vec<usize>, SliceError> {
+    let listed = parts.map_or(Ok(HashSet::new()), on_plate);
+    let listed = listed.map_err(invalid)?;
+    let mut copies: HashMap<&str, usize> = HashMap::new();
+    let items: Vec<(usize, bool)> = layout
+        .item_objects()
+        .zip(layout.item_printable())
+        .enumerate()
+        .filter_map(|(n, (object, printable))| {
+            let copy = copies.entry(object).or_default();
+            let here = listed.contains(&(object.to_string(), *copy));
+            *copy += 1;
+            printable.then_some((n, here))
+        })
+        .collect();
+    // A list that names nothing here is about some other file.
+    let any = items.iter().any(|(_, here)| *here);
+    let printed: Vec<usize> = items
+        .into_iter()
+        .filter(|(_, here)| *here || !any)
+        .map(|(n, _)| n)
+        .collect();
+    if printed.is_empty() {
+        return Err(invalid("the 3MF has nothing on the plate that prints"));
+    }
+    Ok(printed)
+}
+
+/// The objects a project lists on its plates, each with the number of its copy.
+fn on_plate(parts: &str) -> Result<HashSet<(String, usize)>, String> {
+    let mut found = HashSet::new();
+    let mut object = None;
+    each_tag(parts, |tag| {
+        if tag.local_name().as_ref() == "model_instance" {
+            object = None;
+        }
+        match attr(tag, "key")?.as_deref() {
+            Some("object_id") => object = attr(tag, "value")?.map(|id| id.into_owned()),
+            Some("instance_id") => {
+                let copy = attr(tag, "value")?.and_then(|n| n.parse().ok());
+                found.extend(object.take().zip(copy));
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 fn plate_count(parts: &str) -> Result<u32, String> {

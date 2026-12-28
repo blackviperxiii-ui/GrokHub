@@ -354,6 +354,23 @@ fn resolve_with(config: &Path, host: &Host, id: EngineId, set: &Settings) -> Opt
         .or_else(|| detect::detect(engine(id), host).map(at(Origin::Found)))
 }
 
+/// Why an engine that isn't here can't be downloaded either, and what to slice
+/// with instead. `None` when it is here, or has a build for this computer.
+pub fn unavailable(config: &Path, host: &Host, id: EngineId) -> Option<String> {
+    let missing = engine(id);
+    if missing.has_build(host.os, host.arm) || resolve(config, host, id).is_some() {
+        return None;
+    }
+    let other = ENGINES
+        .iter()
+        .find(|e| resolve(config, host, e.id).is_some())
+        .or_else(|| ENGINES.iter().find(|e| e.has_build(host.os, host.arm)))?;
+    Some(format!(
+        "{} has no download for this computer. Choose {} under Slicer engines in Settings.",
+        missing.name, other.name
+    ))
+}
+
 /// One engine as Settings shows it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -770,6 +770,9 @@ fn slicer_program(
     if let Some(found) = find() {
         return Ok(found);
     }
+    if let Some(why) = engines::unavailable(config, host, id) {
+        return Err(why);
+    }
     let name = engines::engine(id).name;
     let installer = INSTALLER
         .lock()
@@ -878,6 +881,10 @@ pub fn slice_library_models(
 ) -> Result<SliceReport, String> {
     let _in_use = engines::keep_in_place(slice.engine);
     let engine = engines::engine(slice.engine).name;
+    // An update may have replaced it since it was looked up.
+    if !slice.program.is_file() {
+        return Err(format!("{engine} just changed. Slice again."));
+    }
     let sources = sources(config, slice.models.iter().map(|(name, _)| *name))?;
     let source = &sources.first().ok_or("Pick a model to slice.")?.0;
 
