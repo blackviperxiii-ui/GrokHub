@@ -71,6 +71,7 @@ fn pictures_stay_occasional() {
                 caption: "Hello".into(),
                 at_ms: now,
             },
+            "2026-12-28",
         );
         assert_eq!(
             s.hold(now + 1, "2026-12-28"),
@@ -86,6 +87,35 @@ fn pictures_stay_occasional() {
         Some("today's pictures are done")
     );
     assert_eq!(s.hold(start + DAY_MS, "2026-12-29"), None);
+}
+
+#[test]
+fn a_picture_shared_after_midnight_counts_on_the_new_day() {
+    let mut s = State::default();
+    s.apply(Action::Enable, 1);
+    let picture = |at_ms| Delivered {
+        conversation_id: "shell-1".into(),
+        picture: "/tmp/a.png".into(),
+        caption: "Hello".into(),
+        at_ms,
+    };
+    let start = 10 * DAY_MS;
+    s.start_attempt(start, "2026-12-28");
+    s.delivered("games", picture(start), "2026-12-28");
+    s.start_attempt(start + BETWEEN_MS, "2026-12-28");
+    s.delivered("music", picture(start + BETWEEN_MS + 1), "2026-12-29");
+    assert_eq!(s.day, "2026-12-29");
+    assert_eq!(s.delivered_today, 1);
+
+    let next = start + 2 * BETWEEN_MS + 1;
+    assert_eq!(s.hold(next, "2026-12-29"), None);
+    s.start_attempt(next, "2026-12-29");
+    s.delivered("outdoors", picture(next), "2026-12-29");
+    assert_eq!(s.delivered_today, 2);
+    assert_eq!(
+        s.hold(next + BETWEEN_MS, "2026-12-29"),
+        Some("today's pictures are done")
+    );
 }
 
 #[test]

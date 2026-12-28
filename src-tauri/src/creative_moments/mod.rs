@@ -165,6 +165,53 @@ fn collect(dir: &Path, now: u64) -> (Vec<Inspiration>, Vec<String>) {
     (out, muted)
 }
 
+fn power() -> Option<nyx_core::local_profile::PowerInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        let batt = nyx_agent::device::run("pmset", &["-g", "batt"])?;
+        if !batt.contains("AC Power") && !batt.contains("Battery Power") {
+            return None;
+        }
+        let settings = nyx_agent::device::run("pmset", &["-g"])?;
+        Some(nyx_core::local_governor::parse_pmset_batt(&batt, &settings))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        nyx_agent::device::power_quick()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_gpu_pct(text: &str) -> Option<u8> {
+    text.split("\"Device Utilization %\"=")
+        .skip(1)
+        .filter_map(|rest| {
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse::<u32>().ok()
+        })
+        .map(|v| v.min(100) as u8)
+        .max()
+}
+
+fn gpu_pct() -> Option<u8> {
+    #[cfg(target_os = "macos")]
+    {
+        let text = nyx_agent::device::run(
+            "ioreg",
+            &["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"],
+        )?;
+        macos_gpu_pct(&text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        nyx_desktop::signals::external_gpu_pct(None)
+    }
+}
+
 fn signals() -> Signals {
     #[cfg(target_os = "linux")]
     let thermal = nyx_agent::device::thermal_now();
@@ -172,8 +219,8 @@ fn signals() -> Signals {
     let thermal = nyx_core::local_profile::Thermal::Unknown;
     Signals {
         idle_secs: nyx_desktop::signals::idle_secs(),
-        power: nyx_agent::device::power_quick(),
-        external_gpu_pct: nyx_desktop::signals::external_gpu_pct(None),
+        power: power(),
+        external_gpu_pct: gpu_pct(),
         game: nyx_desktop::signals::game(),
         fullscreen: nyx_desktop::signals::fullscreen(),
         thermal,
@@ -186,7 +233,7 @@ fn signals() -> Signals {
 fn running_hold() -> bool {
     let mut s = Signals {
         idle_secs: nyx_desktop::signals::idle_secs(),
-        power: nyx_agent::device::power_quick(),
+        power: power(),
         external_gpu_pct: Some(0),
         game: nyx_desktop::signals::game(),
         fullscreen: nyx_desktop::signals::fullscreen(),
@@ -342,7 +389,7 @@ fn tick(cx: &Context<'_>) -> Result<Option<Delivered>, String> {
         }
         Err(_) => return Ok(None),
     };
-    if stop() || (cx.interrupted)() {
+    if stop() || (cx.interrupted)() || quiet(dir, (cx.now)(), cx.offset) {
         return Ok(None);
     }
 
@@ -351,7 +398,11 @@ fn tick(cx: &Context<'_>) -> Result<Option<Delivered>, String> {
     let _lock = lock();
     let mut state = load(dir)?;
     let now = (cx.now)();
-    if EPOCH.load(Ordering::SeqCst) != epoch || !state.still_allowed(revision, now) || (cx.busy)() {
+    if EPOCH.load(Ordering::SeqCst) != epoch
+        || !state.still_allowed(revision, now)
+        || (cx.busy)()
+        || quiet(dir, now, cx.offset)
+    {
         return Ok(None);
     }
     let hidden = hidden_chats(dir);
@@ -419,7 +470,8 @@ fn tick(cx: &Context<'_>) -> Result<Option<Delivered>, String> {
             };
         }
     }
-    state.delivered(idea.topic, delivered.clone());
+    let delivery_day = crate::nudges::local_day(now, cx.offset);
+    state.delivered(idea.topic, delivered.clone(), &delivery_day);
     save(dir, &state)?;
     Ok(Some(delivered))
 }

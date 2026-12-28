@@ -40,6 +40,7 @@ struct Fixture {
     unsafe_picture: Cell<bool>,
     checked: Cell<u32>,
     cancel_on_check: Cell<Option<Action>>,
+    advance_on_check: Cell<u64>,
     cloud_calls: Arc<AtomicUsize>,
     _serial: MutexGuard<'static, ()>,
 }
@@ -92,6 +93,7 @@ impl Fixture {
             unsafe_picture: Cell::new(false),
             checked: Cell::new(0),
             cancel_on_check: Cell::new(None),
+            advance_on_check: Cell::new(0),
             cloud_calls: Arc::new(AtomicUsize::new(0)),
             _serial: serial,
         };
@@ -210,6 +212,7 @@ cp "$here/fixture.png" "$out"
                 assert!(picture.is_file());
                 assert!(nyx_core::local_governor::VRAM.owned_here());
                 self.checked.set(self.checked.get() + 1);
+                self.advance(self.advance_on_check.take());
                 if let Some(action) = self.cancel_on_check.take() {
                     self.act(action);
                 }
@@ -416,4 +419,36 @@ fn cloud_fallback_requires_opt_in_and_respects_spending_limits() {
     assert!(f.run().is_some());
     assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 2);
     assert_eq!(load(&f.dir).unwrap().charges.len(), 2);
+}
+
+#[test]
+fn quiet_hours_that_begin_during_generation_prevent_sharing() {
+    let f = Fixture::new();
+    f.act(Action::Enable);
+    {
+        let _config = nyx_agent::perm::ConfigGuard::set(&f.dir);
+        let mut s = crate::settings::load(&f.dir);
+        s.behavior.quiet_start = "07:00".into();
+        s.behavior.quiet_end = "08:00".into();
+        crate::settings::save(&f.dir, &s).unwrap();
+    }
+    f.advance_on_check.set(cm::HOUR_MS);
+    assert_eq!(f.run(), None);
+    assert_eq!(f.checked.get(), 1);
+    assert!(f.pictures().is_empty());
+    assert_eq!(f.staged(), 0);
+    assert_eq!(load(&f.dir).unwrap().delivered_today, 0);
+
+    f.advance(cm::HOUR_MS);
+    assert!(f.run().is_some());
+    assert_eq!(f.pictures().len(), 1);
+}
+
+#[test]
+fn macos_gpu_reading_uses_the_busiest_accelerator() {
+    let text = r#""PerformanceStatistics" = {"Device Utilization %"=4,"Renderer Utilization %"=90}
+"PerformanceStatistics" = {"Device Utilization %"=23}"#;
+    assert_eq!(macos_gpu_pct(text), Some(23));
+    assert_eq!(macos_gpu_pct(r#"{"Device Utilization %"=0}"#), Some(0));
+    assert_eq!(macos_gpu_pct("no accelerator"), None);
 }

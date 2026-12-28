@@ -160,7 +160,14 @@ impl State {
         self.last_attempt_ms = now;
     }
 
-    pub fn delivered(&mut self, topic: &str, delivered: Delivered) {
+    /// Count a picture on the day it was shared, even if making it began the
+    /// day before.
+    pub fn delivered(&mut self, topic: &str, delivered: Delivered, day: &str) {
+        if !self.today(day) {
+            self.day = day.to_string();
+            self.delivered_today = 0;
+            self.attempts_today = 1;
+        }
         self.delivered_today = self.delivered_today.saturating_add(1);
         self.last_delivered_ms = delivered.at_ms;
         self.recent_topics.retain(|t| t != topic);

@@ -62,7 +62,7 @@ pub fn room_now() -> Option<Room> {
     } else {
         None
     })?;
-    let live = crate::device::free_vram_now();
+    let live = crate::device::single_card_free_vram_now();
     let main = profile.main_gpu();
     let free_vram_mb = match (live, main) {
         // One picture runs on one card: never add several cards together.
@@ -113,7 +113,8 @@ fn guard_need(g: &LocalModel, room: Option<&Room>) -> Mem {
 
 /// Checks a picture: models folder, picture, guard model, stop signal.
 /// Returns whether the picture is banned.
-pub type Judge<'a> = dyn Fn(&Path, &Path, &LocalModel, &dyn Fn() -> bool) -> Result<bool, String> + 'a;
+pub type Judge<'a> =
+    dyn Fn(&Path, &Path, &LocalModel, &dyn Fn() -> bool) -> Result<bool, String> + 'a;
 
 /// Engines used by one run; tests replace the hardware and the guard.
 pub struct Engines<'a> {
