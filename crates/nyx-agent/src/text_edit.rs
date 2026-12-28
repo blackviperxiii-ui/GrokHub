@@ -167,6 +167,22 @@ pub fn parse_text_edits(text: &str) -> Vec<TextEditOp> {
     ops
 }
 
+pub(crate) const READ_LINE_CHARS: usize = 2_000;
+pub(crate) const CUT_MARKER_ERROR: &str =
+    "The search text contains a read_file truncation marker, which is not part of the file. Nothing was changed.";
+pub(crate) const CUT_MARKER_HINT: &str =
+    "Use a shorter, exact part of the line before the marker, or match surrounding lines.";
+
+/// Whether `needle` copied the marker read_file adds to a long line.
+pub(crate) fn contains_cut_marker(needle: &str) -> bool {
+    let prefix = format!("[line cut at {READ_LINE_CHARS} of ");
+    needle.match_indices(&prefix).any(|(i, _)| {
+        let rest = &needle[i + prefix.len()..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && rest[digits..].starts_with(" chars]")
+    })
+}
+
 /// Validate every `SEARCH/REPLACE` block matches the target file verbatim once
 /// (never fuzzy). Returns a clear retry message for the model on mismatch.
 pub fn validate_exact_searches(workspace: &Path, edits: &[TextEditOp]) -> Result<(), String> {
@@ -182,15 +198,30 @@ pub fn validate_exact_searches(workspace: &Path, edits: &[TextEditOp]) -> Result
                 "Text edit rejected for `{file_path}`: empty SEARCH block is not allowed; re-read `{file_path}` and provide the exact target lines."
             ));
         }
+        if contains_cut_marker(search) {
+            return Err(format!(
+                "Text edit rejected for `{file_path}`: {CUT_MARKER_ERROR} {CUT_MARKER_HINT}"
+            ));
+        }
         let path = crate::tools::reach(workspace, file_path)?;
         let raw = fs::read_to_string(&path).map_err(|err| {
             format!(
                 "Text edit rejected for `{file_path}`: failed to read file ({err}). Re-check the path and retry."
             )
         })?;
-        let body = raw.replace("\r\n", "\n");
         let needle = search.replace("\r\n", "\n");
-        let count = body.matches(&needle).count();
+        let (body, needle, anchored) = match raw.strip_prefix('\u{feff}') {
+            Some(body) if needle != "\u{feff}" => match needle.strip_prefix('\u{feff}') {
+                Some(rest) => (body.replace("\r\n", "\n"), rest.to_string(), true),
+                None => (body.replace("\r\n", "\n"), needle, false),
+            },
+            _ => (raw.replace("\r\n", "\n"), needle, false),
+        };
+        let count = if anchored {
+            usize::from(body.starts_with(&needle))
+        } else {
+            body.matches(&needle).count()
+        };
         if count == 0 {
             return Err(format!(
                 "Text edit rejected for `{file_path}`: SEARCH block did not match the file verbatim (never applied fuzzily). Re-read `{file_path}` and retry with an exact SEARCH block."

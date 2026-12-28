@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 
 use ignore::WalkBuilder;
 use tree_sitter::{Language, Node, Parser};
@@ -254,7 +255,8 @@ pub fn build(root: &Path, config: &RepoMapConfig) -> RepoMap {
     let candidates = collect_source_files(root, max_files);
 
     let mut parsed_files = Vec::new();
-    let mut parsers: HashMap<u8, Parser> = HashMap::new();
+    let mut parsers: HashMap<u8, Option<Parser>> = HashMap::new();
+    let mut warnings = Vec::new();
 
     for (rel_path, abs_path, lang) in candidates {
         let Ok(src) = std::fs::read_to_string(&abs_path) else {
@@ -262,9 +264,17 @@ pub fn build(root: &Path, config: &RepoMapConfig) -> RepoMap {
         };
         let parser = parsers.entry(lang as u8).or_insert_with(|| {
             let mut p = Parser::new();
-            let _ = p.set_language(&lang.ts_language());
-            p
+            match p.set_language(&lang.ts_language()) {
+                Ok(()) => Some(p),
+                Err(err) => {
+                    report_language_failure(lang, &err, &mut warnings);
+                    None
+                }
+            }
         });
+        let Some(parser) = parser else {
+            continue;
+        };
         if let Some(parsed) = parse_source(parser, &rel_path, &src, lang) {
             parsed_files.push(parsed);
         }
@@ -275,19 +285,22 @@ pub fn build(root: &Path, config: &RepoMapConfig) -> RepoMap {
     let symbols_total = ranked.len();
 
     if ranked.is_empty() {
+        let mut rendered = String::new();
+        append_warnings(&mut rendered, &warnings);
         return RepoMap {
-            rendered: String::new(),
+            estimated_tokens: estimate_tokens(&rendered),
+            rendered,
             symbols: ranked,
             files_scanned,
             symbols_total: 0,
             symbols_included: 0,
-            estimated_tokens: 0,
             budget_tokens,
             truncated: false,
         };
     }
 
-    let (rendered, symbols_included) = render_within_budget(&ranked, budget_tokens);
+    let (mut rendered, symbols_included) = render_within_budget(&ranked, budget_tokens);
+    append_warnings(&mut rendered, &warnings);
     let estimated_tokens = estimate_tokens(&rendered);
     let truncated = symbols_included < symbols_total;
 
@@ -300,6 +313,39 @@ pub fn build(root: &Path, config: &RepoMapConfig) -> RepoMap {
         estimated_tokens,
         budget_tokens,
         truncated,
+    }
+}
+
+static LOGGED_LANGUAGE_FAILURES: LazyLock<Mutex<HashSet<u8>>> = LazyLock::new(Mutex::default);
+
+fn report_language_failure(
+    lang: Lang,
+    err: &tree_sitter::LanguageError,
+    warnings: &mut Vec<String>,
+) {
+    let err = err.to_string();
+    let warning = format!(
+        "repo_map: could not load the {lang:?} parser: {}. Files in this language were skipped.",
+        err.trim_end_matches('.')
+    );
+    let mut logged = LOGGED_LANGUAGE_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if logged.insert(lang as u8) {
+        eprintln!("{warning}");
+    }
+    if !warnings.contains(&warning) {
+        warnings.push(warning);
+    }
+}
+
+fn append_warnings(rendered: &mut String, warnings: &[String]) {
+    for warning in warnings {
+        if !rendered.is_empty() && !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        rendered.push_str(warning);
+        rendered.push('\n');
     }
 }
 
@@ -1307,5 +1353,34 @@ mod tests {
         std::fs::write(cfg.join(CONFIG_NAME), "enabled = true\n").unwrap();
         assert!(enabled(&cfg));
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn encoding_language_failures_are_reported_once_per_language() {
+        let mut warnings = Vec::new();
+        for _ in 0..3 {
+            report_language_failure(
+                Lang::Rust,
+                &tree_sitter::LanguageError::NotParseable,
+                &mut warnings,
+            );
+        }
+        report_language_failure(
+            Lang::Go,
+            &tree_sitter::LanguageError::Version(99),
+            &mut warnings,
+        );
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(
+            warnings[0],
+            "repo_map: could not load the Rust parser: Language cannot be used for parsing. Files in this language were skipped."
+        );
+        assert!(warnings[1].starts_with(
+            "repo_map: could not load the Go parser: Incompatible language version 99."
+        ));
+        let mut rendered = "<repo_map></repo_map>".to_string();
+        append_warnings(&mut rendered, &warnings);
+        assert_eq!(rendered.lines().count(), 3);
+        assert_eq!(rendered.lines().nth(1), Some(warnings[0].as_str()));
     }
 }
