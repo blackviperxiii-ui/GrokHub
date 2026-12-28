@@ -828,6 +828,7 @@ fn successful_edits_mark_dirty_and_sync_only_those_files() {
     let (ws, cfg, _g) = temp_pair("dirty-only");
     write_file(&ws, "a.rs", "pub fn alpha() {}\n");
     write_file(&ws, "b.rs", "pub fn other() {}\n");
+    write_file(&ws, "c.rs", "pub fn untouched() {}\n");
     super::sync::sync_workspace(&ws, &cfg).unwrap();
     let ctx = crate::tools::ToolCtx {
         workspace: &ws,
@@ -855,10 +856,14 @@ fn successful_edits_mark_dirty_and_sync_only_those_files() {
     assert!(!out.failed, "{}", out.text);
     assert!(super::sync::is_dirty(&ws, Path::new("a.rs")));
 
+    // The workspace watch marks an edit made outside the app dirty too.
     write_file(&ws, "b.rs", "pub fn external_change() {}\n");
     let (_, stats) = super::sync::sync_workspace(&ws, &cfg).unwrap();
-    assert_eq!(stats.changed, 1);
-    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["bravo", "other"]);
+    assert_eq!(stats.changed, 2);
+    assert_eq!(
+        symbol_names(&open_db(&ws, &cfg)),
+        vec!["bravo", "external_change", "untouched"]
+    );
     assert!(!super::sync::is_dirty(&ws, Path::new("a.rs")));
 
     let out = crate::tools::dispatch(
@@ -871,11 +876,13 @@ fn successful_edits_mark_dirty_and_sync_only_those_files() {
     std::fs::remove_file(ws.join("a.rs")).unwrap();
     let (_, stats) = super::sync::sync_workspace(&ws, &cfg).unwrap();
     assert_eq!(stats.removed, 1);
-    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["other"]);
+    assert_eq!(
+        symbol_names(&open_db(&ws, &cfg)),
+        vec!["external_change", "untouched"]
+    );
 
     let (_, stats) = super::sync::sync_workspace(&ws, &cfg).unwrap();
-    assert_eq!(stats.changed, 1);
-    assert_eq!(symbol_names(&open_db(&ws, &cfg)), vec!["external_change"]);
+    assert_eq!(stats.changed, 0, "nothing is left to pick up");
 
     let out = crate::tools::dispatch(
         &ctx,
@@ -887,7 +894,7 @@ fn successful_edits_mark_dirty_and_sync_only_those_files() {
     assert_eq!(stats.indexed, 1);
     assert_eq!(
         symbol_names(&open_db(&ws, &cfg)),
-        vec!["created", "external_change"]
+        vec!["created", "external_change", "untouched"]
     );
     let _ = std::fs::remove_dir_all(ws.parent().unwrap());
 }

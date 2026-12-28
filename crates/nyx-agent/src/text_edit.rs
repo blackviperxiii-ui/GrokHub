@@ -558,17 +558,15 @@ mod tests {
             "Here is the update:\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n";
         assert!(parse_text_edits(prose_header).is_empty());
 
-        let nested = "\
-a.rs
-<<<<<<< SEARCH
-unclosed
-b.rs
-<<<<<<< SEARCH
-real_old
-=======
-real_new
->>>>>>> REPLACE
-";
+        let nested = "a.rs\n\
+             <<<<<<< SEARCH\n\
+             unclosed\n\
+             b.rs\n\
+             <<<<<<< SEARCH\n\
+             real_old\n\
+             =======\n\
+             real_new\n\
+             >>>>>>> REPLACE\n";
         let ops = parse_text_edits(nested);
         assert_eq!(
             ops,
@@ -584,22 +582,20 @@ real_new
     fn validate_and_apply_handles_chained_edits_to_same_file_under_one_lock() {
         let ws = temp_ws("chained-lock");
         fs::write(ws.join("lib.rs"), "let a = 1;\nlet b = 2;\n").unwrap();
-        let reply = "\
-lib.rs
-<<<<<<< SEARCH
-let a = 1;
-=======
-let a = 10;
->>>>>>> REPLACE
-lib.rs
-<<<<<<< SEARCH
-let a = 10;
-let b = 2;
-=======
-let a = 10;
-let b = 20;
->>>>>>> REPLACE
-";
+        let reply = "lib.rs\n\
+             <<<<<<< SEARCH\n\
+             let a = 1;\n\
+             =======\n\
+             let a = 10;\n\
+             >>>>>>> REPLACE\n\
+             lib.rs\n\
+             <<<<<<< SEARCH\n\
+             let a = 10;\n\
+             let b = 2;\n\
+             =======\n\
+             let a = 10;\n\
+             let b = 20;\n\
+             >>>>>>> REPLACE\n";
         apply_all(&ws, reply).expect("chained edits should validate and apply under one lock");
         assert_eq!(
             fs::read_to_string(ws.join("lib.rs")).unwrap(),
