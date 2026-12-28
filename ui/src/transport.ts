@@ -5,8 +5,9 @@
 // server-sent event stream. The protocol is in docs/cross-platform/README.md.
 //
 // The pairing code is a secret. It lives in this module's memory only, never
-// in localStorage, sessionStorage, IndexedDB or a cookie, so a reload asks for
-// it again.
+// in localStorage, sessionStorage, IndexedDB or a cookie. "Remember this phone"
+// swaps it for a revocable token kept in localStorage, so a reload reconnects;
+// without that, a reload asks for the code again.
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { PRODUCT_NAME } from "./brand";
