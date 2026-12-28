@@ -1,13 +1,15 @@
 .print-lab-trash {
-  margin-top: 12px;
+  margin-top: var(--space-12);
+  padding-top: var(--space-12);
+  border-top: 1px solid var(--border);
 }
 
 .print-lab-trash ul {
-  max-height: 260px;
-  margin: 8px 0 0;
+  margin: var(--space-8) 0 0;
   padding: 0;
-  overflow-y: auto;
   list-style: none;
+  display: grid;
+  gap: var(--space-8);
 }
 
 .print-lab-trash li {
@@ -15,14 +17,17 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 8px 0;
-  border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
 }
 
 .print-lab-trash li > div {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-8);
 }
+
