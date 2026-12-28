@@ -11518,7 +11518,13 @@ fieldset.channel label {
   flex: 1;
 }
 
-/* Core -> Home: fill height continuously and adapt column count to container width. */
+/* Core -> Home: center within 1520px on ultrawide and adapt column count to container width. */
+.home.page-shell {
+  width: 100%;
+  max-width: 1520px;
+  margin-inline: auto;
+}
+
 .home.page-shell > * {
   flex-shrink: 0;
 }
@@ -11527,20 +11533,14 @@ fieldset.channel label {
   overflow: visible;
 }
 
-.home.page-shell > .home-grid {
+.home.page-shell .home-grid {
   flex: 0 0 auto;
   gap: var(--page-gap);
   grid-auto-rows: minmax(96px, auto);
 }
 
-@container page (min-width: 1680px) {
-  .home.page-shell > .home-grid {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-  }
-}
-
 @container page (max-width: 49em) {
-  .home.page-shell > .home-grid {
+  .home.page-shell .home-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-auto-rows: minmax(136px, auto);
   }
@@ -11551,7 +11551,7 @@ fieldset.channel label {
 }
 
 @container page (max-width: 33em) {
-  .home.page-shell > .home-grid {
+  .home.page-shell .home-grid {
     grid-template-columns: minmax(0, 1fr);
     grid-auto-rows: auto;
   }
