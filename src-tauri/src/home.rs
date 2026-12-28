@@ -1051,10 +1051,10 @@ mod tests {
         assert_eq!(layout.version, 2);
         assert_eq!(layout.preset, "streamer");
         assert_eq!(layout.large, "pulse");
-        // An id the catalog dropped falls back to the default's slot (empty).
+        // An id the catalog dropped falls back to the default's slot (PC Rig).
         assert_eq!(
             layout.medium,
-            vec!["recent_chats".to_string(), String::new()]
+            vec!["recent_chats".to_string(), "pc_loadout".to_string()]
         );
         assert_eq!(
             layout.small,
@@ -1073,7 +1073,14 @@ mod tests {
             .collect();
         assert_eq!(
             slots,
-            ["large", "medium-1", "small-1", "small-3", "small-4"]
+            [
+                "large",
+                "medium-1",
+                "medium-2",
+                "small-1",
+                "small-3",
+                "small-4"
+            ]
         );
         let _ = fs::remove_dir_all(&d);
     }
