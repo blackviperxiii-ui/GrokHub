@@ -266,6 +266,97 @@ pub fn direct_load(f: LoadFacts) -> bool {
             .is_some_and(|free| free < f.file_mb.saturating_add(DIO_SPARE_MB))
 }
 
+const WARM_BACKENDS_FILE: &str = "warm_backends.json";
+
+static WARM_BACKENDS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Stable key identifying a `(backend, engine_build)` kernel/shader cache pair.
+/// Any engine upgrade or switch to a new GPU backend (e.g. ROCm, Vulkan, SYCL,
+/// CUDA, Metal) produces a fresh key so first-load compilation timeouts apply.
+pub fn backend_warm_key(
+    backend: nyx_core::local_profile::Backend,
+    engine_build: Option<u32>,
+) -> String {
+    let build = engine_build
+        .map(|b| format!("b{b}"))
+        .unwrap_or_else(|| "unknown".into());
+    format!("{}:{build}", backend.label().to_ascii_lowercase())
+}
+
+fn warm_backends_path(config_dir: &Path) -> std::path::PathBuf {
+    config_dir.join("local").join(WARM_BACKENDS_FILE)
+}
+
+fn read_warm_backends(config_dir: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_to_string(warm_backends_path(config_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// True when `(backend, engine_build)` has not yet completed a healthy load on
+/// this machine, meaning shader/kernel caches (such as ROCm Tensile/HIPRTC or
+/// Vulkan SPIR-V pipelines) may still need cold compilation.
+pub fn is_first_load_backend(
+    config_dir: &Path,
+    backend: nyx_core::local_profile::Backend,
+    engine_build: Option<u32>,
+) -> bool {
+    let key = backend_warm_key(backend, engine_build);
+    let mem_hit = WARM_BACKENDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key);
+    if mem_hit {
+        return false;
+    }
+    let disk = read_warm_backends(config_dir);
+    if disk.contains(&key) {
+        WARM_BACKENDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+        return false;
+    }
+    true
+}
+
+/// Record that `(backend, engine_build)` completed a healthy load so future
+/// starts on the same backend and engine build use the warm timeout.
+pub fn mark_backend_warm(
+    config_dir: &Path,
+    backend: nyx_core::local_profile::Backend,
+    engine_build: Option<u32>,
+) {
+    let key = backend_warm_key(backend, engine_build);
+    WARM_BACKENDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone());
+    let path = warm_backends_path(config_dir);
+    let mut disk = read_warm_backends(config_dir);
+    if disk.insert(key) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&disk) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, format!("{text}\n")).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_warm_backends_for_test() {
+    WARM_BACKENDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,6 +496,26 @@ mod tests {
         );
 
         assert_eq!(resident_pct(&dir.join("missing")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_load_backend_tracks_warmth_per_backend_and_engine_build() {
+        use nyx_core::local_profile::Backend;
+        clear_warm_backends_for_test();
+        let dir = crate::harness::test_dir("warm-backends");
+        assert!(is_first_load_backend(&dir, Backend::Rocm, Some(13695)));
+        assert!(is_first_load_backend(&dir, Backend::Vulkan, Some(13695)));
+
+        mark_backend_warm(&dir, Backend::Rocm, Some(13695));
+        assert!(!is_first_load_backend(&dir, Backend::Rocm, Some(13695)));
+        // A different backend or newer engine build still counts as first load.
+        assert!(is_first_load_backend(&dir, Backend::Vulkan, Some(13695)));
+        assert!(is_first_load_backend(&dir, Backend::Rocm, Some(14000)));
+
+        // Persisted to disk: survives clearing the in-memory set.
+        clear_warm_backends_for_test();
+        assert!(!is_first_load_backend(&dir, Backend::Rocm, Some(13695)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1324,3 +1324,11 @@ fn a_measured_speed_shows_one_decimal() {
     bench.insert(m.id.to_string(), 6.11616933660476);
     assert_eq!(speed(&p, m, &bench), "6.1 tok/s measured");
 }
+
+#[test]
+fn default_idle_timeout_is_twenty_minutes() {
+    let cfg = LocalAiConfig::default();
+    assert_eq!(cfg.manual.idle_minutes, 20);
+    assert_eq!(cfg.idle_unload_secs(), local_perf::IDLE_UNLOAD_SECS);
+    assert_eq!(cfg.idle_unload_secs(), 1_200);
+}

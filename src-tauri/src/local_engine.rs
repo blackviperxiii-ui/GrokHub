@@ -786,9 +786,19 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
     let Some(busy) = Busy::claim(&ENGINE_BUSY) else {
         return Ok(engine_info_for(&config_dir, (Some(manifest), note)));
     };
+    // L20: hold the global engine lock immediately for a fresh install so any
+    // incoming local chat queues cleanly until the binary is Ready. Background
+    // upgrades over an already-working binary claim the lock right before
+    // stopping the old sidecar to replace files.
+    let mut install_lock = (!available).then(local_sidecar::begin_engine_install);
     let ctl = Arc::new(Control::default());
     let done = rd::partial_bytes(&rd::bin_dir(&config_dir), &manifest.asset).unwrap_or(0);
-    claim_engine_job(state(), &manifest, &ctl, done)?;
+    if let Err(e) = claim_engine_job(state(), &manifest, &ctl, done) {
+        if let Some(lock) = install_lock.take() {
+            lock.finish_failed(e.clone());
+        }
+        return Err(e);
+    }
     let event_state = if upgrade { "ready" } else { "downloading" };
     let _ = app.emit(
         ENGINE_EVENT,
@@ -830,8 +840,12 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
                 }
             }
             // Windows can't overwrite DLLs a running llama-server has loaded,
-            // so an upgrade stops it before the new files go in.
+            // so an upgrade stops it before the new files go in and queues any
+            // new chats behind the global engine lock until extraction finishes.
             if upgrade && verifying {
+                if install_lock.is_none() {
+                    install_lock = Some(local_sidecar::begin_engine_install());
+                }
                 local_sidecar::stop_global();
             }
             let progress = state().lock().ok().and_then(|s| {
@@ -868,6 +882,7 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
         let (state_name, error) = match &out {
             EngineOutcome::Done { .. } => {
                 local_sidecar::stop_global();
+                local_sidecar::clear_paths_cache();
                 if replacing {
                     let _ = std::fs::write(
                         cfg.join(FALLBACK_ENGINE_MARK),
@@ -877,10 +892,20 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
                 } else if man.variant.is_some() {
                     let _ = std::fs::remove_file(cfg.join(FALLBACK_ENGINE_MARK));
                 }
+                if let Some(lock) = install_lock.take() {
+                    lock.finish_ready();
+                }
                 ("ready", None)
             }
             EngineOutcome::Failed(_) | EngineOutcome::BadChecksum => {
                 // A failed pin upgrade leaves the old binary usable.
+                if let Some(lock) = install_lock.take() {
+                    if upgrade {
+                        lock.finish_ready();
+                    } else {
+                        lock.finish_failed(message.clone());
+                    }
+                }
                 if upgrade {
                     ("ready", Some(message.clone()))
                 } else {
@@ -888,6 +913,13 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
                 }
             }
             EngineOutcome::Paused { .. } | EngineOutcome::Cancelled => {
+                if let Some(lock) = install_lock.take() {
+                    if upgrade {
+                        lock.finish_ready();
+                    } else {
+                        lock.finish_failed(message.clone());
+                    }
+                }
                 if upgrade {
                     ("ready", None)
                 } else {
@@ -1221,7 +1253,10 @@ mod tests {
         assert!(!keep_fallback_engine(&dir, 1_000));
         std::fs::write(dir.join(FALLBACK_ENGINE_MARK), "1000").unwrap();
         assert!(keep_fallback_engine(&dir, 2_000));
-        assert!(!keep_fallback_engine(&dir, 1_000 + 14 * 24 * 60 * 60 * 1000));
+        assert!(!keep_fallback_engine(
+            &dir,
+            1_000 + 14 * 24 * 60 * 60 * 1000
+        ));
         std::fs::write(
             bin.join("engine.json"),
             r#"{"version":"b13695","variant":"rocm"}"#,
