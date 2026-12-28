@@ -403,7 +403,6 @@ endsolid part
     fn slicer_preparation_uses_disposable_inputs_and_new_outputs() {
         use crate::print3d::slicer::{self, PlateOperation, SliceRequest};
         use crate::print3d::threemf::MeshData;
-
         use std::os::unix::fs::PermissionsExt;
         let dir = Scratch::new().unwrap();
         let source = dir.0.join("part.3mf");
