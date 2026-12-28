@@ -16,7 +16,7 @@ export const AUTO_FIXES_HELP =
 export const REMINDERS_TITLE = "Reminder notifications";
 export const DONE_FOR_YOU_TITLE = "Done for you";
 export const REMINDERS_HELP =
-  "One notice when a Pulse card is due within the hour. At most three a day, never during a game or quiet hours.";
+  "One notice when a Pulse card is due within the hour. At most two a day, shared with proactive conversations, never during a game or quiet hours.";
 
 /**
  * Settings → Pulse: fixes that run on their own, reminder notifications and

@@ -61,6 +61,7 @@ import {
   type ActivityItem,
 } from "./activity";
 import { ActivityDock } from "./ActivityDock";
+import { ProactiveConversationBanner } from "./features/proactive-conversations/ProactiveConversations";
 import { Automations, resultLine, type RunNotice } from "./Automations";
 import { NoticeBell } from "./NoticeBell";
 import { ToastStack } from "./features/toasts/ToastStack";
@@ -1448,6 +1449,9 @@ export function App() {
         />
       )}
       <CloseDirtyPrompt />
+      {!caps.remote && (
+        <ProactiveConversationBanner onOpen={openSaved} openedId={open?.id} suppressed={modalOpen} />
+      )}
       <ToastStack notices={notices} onAction={noticeAction} suppressed={modalOpen} />
     </div>
   );

@@ -5390,6 +5390,7 @@ pub fn run() {
                     move || background_busy(&watched),
                     move || chat_client(&proactive_dir).is_ok(),
                 );
+                proactive::conversations::start(app.handle().clone(), background_busy);
             }
             // The local indexers read the scopes allowed in Permissions.
             #[cfg(desktop)]
@@ -5592,6 +5593,12 @@ pub fn run() {
             decision_inbox,
             bg_runs::durable::agent_inbox,
             bg_runs::durable::agent_inbox_action,
+            #[cfg(desktop)]
+            proactive::conversations::proactive_conversations,
+            #[cfg(desktop)]
+            proactive::conversations::proactive_conversations_dial,
+            #[cfg(desktop)]
+            proactive::conversations::proactive_conversations_action,
             answer_inbox,
             reply_pick,
             cancel_chat,
