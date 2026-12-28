@@ -212,7 +212,8 @@ enum EntryKind {
 }
 
 /// One step as shown by `/rewind step`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct StepInfo {
     pub step: u64,
     pub created_at: u64,

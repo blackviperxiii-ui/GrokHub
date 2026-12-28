@@ -3,7 +3,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as appApi from "../../api";
 import * as api from "./api";
-import { ChatActionBar, ChatActionCard, NO_CHANGES, type ChatActionItem } from "./ChatActions";
+import { NO_CHANGES } from "./ChangesCard";
+import { ChatActionBar, ChatActionCard, type ChatActionItem } from "./ChatActions";
 import {
   awaitReview,
   chatActionOf,
@@ -17,8 +18,12 @@ import {
 
 vi.mock("./api", () => ({
   chatTurnMark: vi.fn(),
-  chatTurnChanges: vi.fn(),
-  chatTurnDiff: vi.fn(),
+  chatRangeChanges: vi.fn(),
+  chatRangeDiff: vi.fn(),
+  chatTurnHunk: vi.fn(),
+  chatTurnUndoAll: vi.fn(),
+  chatRewindSteps: vi.fn(),
+  chatRewindRestore: vi.fn(),
   chatTurnUndo: vi.fn(),
   chatTurnKeep: vi.fn(),
 }));
@@ -151,7 +156,7 @@ describe("ChatActionBar", () => {
 
 describe("Changes", () => {
   it("lists the files the turn changed and undoes one only after a yes", async () => {
-    vi.mocked(api.chatTurnChanges)
+    vi.mocked(api.chatRangeChanges)
       .mockResolvedValueOnce({ files: [{ path: "src/app.rs", status: "modified", staged: false }], more: false, base: null })
       .mockResolvedValueOnce({ files: [], more: false, base: null });
     vi.mocked(api.chatTurnUndo).mockResolvedValue();
@@ -167,25 +172,25 @@ describe("Changes", () => {
   });
 
   it("shows a file's diff on request", async () => {
-    vi.mocked(api.chatTurnChanges).mockResolvedValue({
+    vi.mocked(api.chatRangeChanges).mockResolvedValue({
       files: [{ path: "a.txt", status: "modified", staged: false }],
       more: false,
       base: null,
     });
-    vi.mocked(api.chatTurnDiff).mockResolvedValue({ path: "a.txt", text: "@@ -1 +1 @@\n-old\n+new\n", cut: false });
+    vi.mocked(api.chatRangeDiff).mockResolvedValue({ path: "a.txt", text: "@@ -1 +1 @@\n-old\n+new\n", cut: false });
     render(<ChatActionCard item={card("changes")} />);
     await userEvent.click(await screen.findByRole("button", { name: "Show" }));
-    expect(api.chatTurnDiff).toHaveBeenCalledWith(CHAT, "a.txt");
+    expect(api.chatRangeDiff).toHaveBeenCalledWith(CHAT, "a.txt", "turn");
     expect(await screen.findByRole("button", { name: "Hide" })).toBeInTheDocument();
   });
 
   it("drops a file's shown diff once it is kept", async () => {
-    vi.mocked(api.chatTurnChanges).mockResolvedValue({
+    vi.mocked(api.chatRangeChanges).mockResolvedValue({
       files: [{ path: "a.txt", status: "modified", staged: false }],
       more: false,
       base: null,
     });
-    vi.mocked(api.chatTurnDiff).mockResolvedValue({ path: "a.txt", text: "@@ -1 +1 @@\n-old\n+new\n", cut: false });
+    vi.mocked(api.chatRangeDiff).mockResolvedValue({ path: "a.txt", text: "@@ -1 +1 @@\n-old\n+new\n", cut: false });
     vi.mocked(api.chatTurnKeep).mockResolvedValue();
     render(<ChatActionCard item={card("changes")} />);
     await userEvent.click(await screen.findByRole("button", { name: "Show" }));
