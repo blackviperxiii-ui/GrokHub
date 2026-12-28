@@ -1,0 +1,1 @@
+- Chat: add alt text to sent pictures and plain-language wording to the unconfirmed-files banner.

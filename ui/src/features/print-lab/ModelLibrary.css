@@ -149,3 +149,85 @@
 .print-lab-library-edit label {
   margin-bottom: 8px;
 }
+
+.print-lab-library[data-collapsed="true"] {
+  padding: 6px 10px;
+  margin-bottom: 8px;
+}
+
+.print-lab-library[data-collapsed="true"] .print-lab-library-head {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.print-lab-library[data-collapsed="true"] .print-lab-library-head h3 {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.print-lab-library-active {
+  flex: 1 1 0;
+  padding-left: 10px;
+  border-left: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.print-lab-library-count,
+.print-lab-library .print-lab-library-toggle {
+  flex: none;
+  white-space: nowrap;
+}
+
+.print-lab-library-count {
+  font-size: 0.875rem;
+}
+
+.print-lab-library[data-collapsed="true"] .print-lab-library-toggle {
+  padding: 4px 10px;
+  font-size: 0.875rem;
+}
+
+@media (max-width: 480px) {
+  .print-lab-library[data-collapsed="true"] .print-lab-library-head {
+    gap: 6px;
+  }
+
+  .print-lab-library-active {
+    padding-left: 0;
+    border-left: 0;
+  }
+
+  .print-lab-library[data-collapsed="true"] .print-lab-library-head h3 {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+/* Show the 3D view directly below the collapsed library, keeping all controls below it. */
+.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) {
+  display: flex;
+  flex-direction: column;
+}
+
+.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) > .print-lab-library {
+  order: -2;
+}
+
+.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) > [role="alert"] {
+  order: -1;
+}
+
+.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) > div:has(canvas) {
+  order: -1;
+  margin-bottom: 12px;
+}

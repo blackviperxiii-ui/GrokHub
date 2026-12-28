@@ -216,6 +216,16 @@ const ReactionPills = lazy(() =>
   import("./features/chat/EmojiPicker").then((m) => ({ default: m.ReactionPills })),
 );
 
+export interface SentPicture {
+  src: string;
+  label?: string;
+}
+
+export function sentPictureAlt(pic: SentPicture, index: number): string {
+  const label = pic.label?.trim();
+  return label || `Picture ${index + 1} you sent`;
+}
+
 export type Item =
   /** `sent` is what went to the model when the bubble shows something else:
    * a shell line's message, shown as `$ <line>`. */
@@ -229,7 +239,7 @@ export type Item =
       replyTo?: ReplyRef;
       reactions?: ReactionEntry[];
       /** Small copies of the pictures that went with it. */
-      pictures?: string[];
+      pictures?: SentPicture[];
     }
   | {
       kind: "assistant";
@@ -849,7 +859,7 @@ const UserBubble = memo(function UserBubble({
   onToggleReaction,
 }: {
   text: string;
-  pictures?: string[];
+  pictures?: SentPicture[];
   steered?: boolean;
   msgId?: string;
   replyTo?: ReplyRef;
@@ -888,8 +898,13 @@ const UserBubble = memo(function UserBubble({
           {steered && <span className="steer-badge">Steered</span>}
           {pictures && pictures.length > 0 && (
             <span className="sent-pictures">
-              {pictures.map((src, i) => (
-                <img key={i} className="sent-picture" src={src} alt="" />
+              {pictures.map((pic, i) => (
+                <img
+                  key={i}
+                  className="sent-picture"
+                  src={pic.src}
+                  alt={sentPictureAlt(pic, i)}
+                />
               ))}
             </span>
           )}
@@ -970,9 +985,17 @@ const AssistantBubble = memo(function AssistantBubble({
           onContextMenu={contextMenuAt(onMenu)}
         >
           {unverified && unverified.length > 0 && (
-            <div className="unverified-banner" role="status" aria-label="Unverified paths">
-              <strong>Unverified</strong>
-              <span> — unverified repo refs: {unverified.join(", ")}</span>
+            <div
+              className="unverified-banner"
+              role="status"
+              aria-label={unverified.length === 1 ? "Unconfirmed file" : "Unconfirmed files"}
+            >
+              <strong>
+                {unverified.length === 1
+                  ? `${PRODUCT_NAME} couldn't confirm this file exists:`
+                  : `${PRODUCT_NAME} couldn't confirm these files exist:`}
+              </strong>{" "}
+              <span>{unverified.join(", ")}</span>
             </div>
           )}
           {split ? (
@@ -3697,7 +3720,9 @@ function ChatInner({
     const display = shown ?? displayPromptText(text);
     const label = display !== text ? display : undefined;
     const said = [label ?? text, ...files.map((f) => f.label)].filter(Boolean).join("\n");
-    const pictures = files.flatMap((f) => (f.thumb ? [f.thumb] : []));
+    const pictures: SentPicture[] = files.flatMap((f) =>
+      f.thumb ? [{ src: f.thumb, label: f.label.trim() || undefined }] : [],
+    );
     if (!again) {
       const extra = { ...(activeReply ? { replyTo: activeReply } : {}), ...(pictures.length ? { pictures } : {}) };
       applyToChat(from, (now) => [

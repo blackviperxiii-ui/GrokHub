@@ -1,0 +1,1 @@
+- Print Lab: collapse the model library into a compact bar to show the 3D viewport; the choice is remembered across reloads.

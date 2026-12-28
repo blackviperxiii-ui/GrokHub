@@ -39,6 +39,7 @@ function opened(): string[] {
 
 describe("Print Lab model library", () => {
   beforeEach(() => {
+    localStorage.removeItem("nyx.print-lab.library-collapsed");
     vi.clearAllMocks();
     clearModelThumbnails();
     files = [
@@ -245,5 +246,107 @@ describe("Print Lab model library", () => {
     await user.click(await screen.findByRole("button", { name: "Open long.stl" }));
     await user.click(await screen.findByRole("button", { name: "Split for K2 Plus" }));
     expect(await screen.findByRole("button", { name: "Open splits/long/long_1.stl" })).toBeVisible();
+  });
+  function summary(): HTMLElement {
+    const expand = screen.getByRole("button", { name: "Expand model library" });
+    const header = expand.parentElement;
+    if (!header) throw new Error("Model library header is missing");
+    return header;
+  }
+
+  it("collapses to a summary, remembers the choice, and restores the library", async () => {
+    const user = userEvent.setup({ delay: null });
+    const view = render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: `Open ${PART}` }));
+    const scene = await screen.findByTestId("scene");
+    await user.type(screen.getByRole("searchbox", { name: "Search models" }), "bar");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Format" }), "obj");
+
+    const collapse = screen.getByRole("button", { name: "Collapse model library" });
+    expect(collapse).toHaveAttribute("aria-expanded", "true");
+    await user.click(collapse);
+
+    const expand = screen.getByRole("button", { name: "Expand model library" });
+    expect(expand).toHaveAttribute("aria-expanded", "false");
+    expect(expand).toHaveFocus();
+    expect(within(summary()).getByText("bar_1.obj")).toBeVisible();
+    expect(within(summary()).getByText("4 models")).toBeVisible();
+    expect(screen.getByRole("searchbox", { name: "Search models", hidden: true })).not.toBeVisible();
+    expect(screen.getByRole("button", { name: `Open ${PART}`, hidden: true })).not.toBeVisible();
+    expect(screen.queryByRole("button", { name: "Refresh models" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("scene")).toBe(scene);
+
+    view.unmount();
+    const reloaded = render(<Viewport picked={PART} />);
+    expect(await screen.findByRole("button", { name: "Expand model library" })).toBeVisible();
+    expect(await screen.findByText("4 models")).toBeVisible();
+    expect(within(summary()).getByText("bar_1.obj")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Expand model library" }));
+    expect(screen.getByRole("button", { name: "Open bar.stl" })).toBeVisible();
+    expect(screen.getByRole("button", { name: `Open ${PART}` })).toHaveAttribute("aria-pressed", "true");
+
+    reloaded.unmount();
+    render(<Viewport />);
+    expect(await screen.findByRole("button", { name: "Collapse model library" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    await user.type(screen.getByRole("searchbox", { name: "Search models" }), "bar");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Format" }), "obj");
+    await user.click(screen.getByRole("button", { name: "Collapse model library" }));
+    expect(within(screen.getByRole("region", { name: "Model library" })).getByText("Sample cube")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Expand model library" }));
+    expect(screen.getByRole("searchbox", { name: "Search models" })).toHaveValue("bar");
+    expect(screen.getByRole("combobox", { name: "Format" })).toHaveValue("obj");
+    expect(opened()).toEqual([`Open ${PART}`]);
+    expect(screen.getByRole("button", { name: `Open ${PART}` })).toBeVisible();
+  });
+
+  it("imports a dropped model while the library is collapsed", async () => {
+    const user = userEvent.setup({ delay: null });
+    files = [];
+    vi.mocked(api.printLabImportDropped).mockImplementation(async (file) => {
+      const added = { name: file.name, format: "stl", size: file.size };
+      files.push(added);
+      return added;
+    });
+    render(<Viewport />);
+    await screen.findByText(/No saved models yet/);
+    await user.click(screen.getByRole("button", { name: "Collapse model library" }));
+    const library = screen.getByRole("region", { name: "Model library" });
+    expect(within(summary()).getByText("Sample cube")).toBeVisible();
+    expect(within(summary()).getByText("0 models")).toBeVisible();
+
+    const file = new File(["solid model"], "dropped.stl");
+    const dataTransfer = { types: ["Files"], files: [file], dropEffect: "none" };
+    fireEvent.dragOver(library, { dataTransfer });
+    expect(within(summary()).getByText("Drop to import these models.")).toBeVisible();
+    fireEvent.drop(library, { dataTransfer });
+
+    expect(await within(summary()).findByText("dropped.stl")).toBeVisible();
+    expect(within(summary()).getByText("1 model")).toBeVisible();
+    expect(api.printLabImportDropped).toHaveBeenCalledWith(file);
+    expect(screen.getByRole("button", { name: "Expand model library" })).toBeVisible();
+  });
+
+  it("still collapses and expands when browser storage is unavailable", async () => {
+    const user = userEvent.setup({ delay: null });
+    const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("Storage unavailable");
+    });
+    const set = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("Storage unavailable");
+    });
+    try {
+      render(<Viewport />);
+      await screen.findByRole("button", { name: "Open bar.stl" });
+      await user.click(screen.getByRole("button", { name: "Collapse model library" }));
+      expect(screen.getByRole("button", { name: "Open bar.stl", hidden: true })).not.toBeVisible();
+      await user.click(screen.getByRole("button", { name: "Expand model library" }));
+      expect(screen.getByRole("button", { name: "Open bar.stl" })).toBeVisible();
+    } finally {
+      get.mockRestore();
+      set.mockRestore();
+    }
   });
 });
