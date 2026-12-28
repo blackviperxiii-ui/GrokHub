@@ -5719,7 +5719,10 @@ pub enum ContendedStop {
 /// The running server's pid and whether one is starting, without waiting on
 /// a busy slot.
 pub(crate) fn contention_view() -> (Option<u32>, bool) {
-    let starting = STARTING.load(Ordering::SeqCst) || RELAUNCHING.load(Ordering::SeqCst);
+    // The profiler's trial launches run outside the slot but are ours.
+    let starting = STARTING.load(Ordering::SeqCst)
+        || RELAUNCHING.load(Ordering::SeqCst)
+        || super::local_profiler::running();
     match global_slot().try_lock() {
         Ok(slot) => (
             slot.as_ref().filter(|s| s.alive()).map(Sidecar::pid),

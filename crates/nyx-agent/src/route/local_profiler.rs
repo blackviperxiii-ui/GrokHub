@@ -780,6 +780,11 @@ fn progress(mode: Mode, phase: Phase, step: usize, steps: usize, label: impl Int
     }
 }
 
+/// A measurement is running.
+pub(super) fn running() -> bool {
+    BUSY_JOB.load(Ordering::SeqCst)
+}
+
 /// Ask the running measurement to stop after its current step.
 pub fn cancel() {
     if BUSY_JOB.load(Ordering::SeqCst) {

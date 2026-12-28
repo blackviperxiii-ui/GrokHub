@@ -481,3 +481,21 @@ fn an_unnamed_backend_only_counts_for_the_engines_own_pick() {
         Some("the model ran on CPU instead of CUDA")
     );
 }
+
+#[test]
+fn a_running_measurement_counts_as_the_models_own_work() {
+    let _slot = local_sidecar::test_lock();
+    local_sidecar::stop_global();
+    assert_eq!(local_sidecar::contention_view(), (None, false));
+    let job = JobGuard::start(Mode::Tune).unwrap();
+    assert_eq!(local_sidecar::contention_view(), (None, true));
+    drop(job);
+    assert_eq!(local_sidecar::contention_view(), (None, false));
+    let _forcing = Forcing::hold(Forced {
+        backend: None,
+        preset: Some(Preset::Standard),
+    });
+    assert!(trial());
+    drop(_forcing);
+    assert!(!trial());
+}
