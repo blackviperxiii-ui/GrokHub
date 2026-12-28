@@ -40,7 +40,7 @@ function rigAt(width = 1600, height = 670, scene = BRACKET) {
 type Rig = ReturnType<typeof rigAt>;
 
 function settle({ rig }: Rig) {
-  for (let i = 0; i < 300; i++) rig.controls.update();
+  for (let i = 0; i < 300; i++) rig.update();
 }
 
 /** Drag the way a mouse does, one frame per step. */
@@ -50,7 +50,7 @@ function drag({ rig, element }: Rig, dx: number, dy: number, init: PointerEventI
   send("pointerdown", 0, 0);
   for (let i = 1; i <= 20; i++) {
     send("pointermove", (dx * i) / 20, (dy * i) / 20);
-    rig.controls.update();
+    rig.update();
   }
   send("pointerup", dx, dy);
 }
@@ -58,7 +58,7 @@ function drag({ rig, element }: Rig, dx: number, dy: number, init: PointerEventI
 function wheel({ rig, element }: Rig, deltaY: number, times: number) {
   for (let i = 0; i < times; i++) {
     element.dispatchEvent(new WheelEvent("wheel", { deltaY, bubbles: true, cancelable: true }));
-    rig.controls.update();
+    rig.update();
   }
 }
 
@@ -99,6 +99,14 @@ describe("frameView", () => {
     const { min, max } = onScreen(BRACKET.model, camera);
     // Of the 2 units the screen is tall.
     expect(max.y - min.y).toBeGreaterThan(0.6);
+  });
+
+  it("shows a tiny part as big as a small one", () => {
+    const heightOf = (scene: CameraScene) => {
+      const { min, max } = onScreen(scene.model, rigAt(1600, 670, scene).camera);
+      return max.y - min.y;
+    };
+    expect(heightOf({ model: modelOf(5, 5, 5), plate: PLATE })).toBeGreaterThan(0.4);
   });
 
   it("looks from the side each preset names", () => {
@@ -148,7 +156,7 @@ describe("CameraRig", () => {
     const at = rigAt();
     drag(at, 200, 0);
     const released = at.rig.controls.getAzimuthalAngle();
-    at.rig.controls.update();
+    at.rig.update();
     expect(at.rig.controls.getAzimuthalAngle()).not.toBeCloseTo(released, 4);
     settle(at);
     const stopped = at.rig.controls.getAzimuthalAngle();
@@ -174,6 +182,33 @@ describe("CameraRig", () => {
     settle(at);
     const middle = new THREE.Vector3(0, 0, 175);
     expect(at.rig.controls.target.distanceTo(middle)).toBeLessThanOrEqual(Math.hypot(175, 175, 175) + 0.001);
+  });
+
+  it("can't pan under the bed", () => {
+    const at = rigAt();
+    at.rig.show("front");
+    for (let i = 0; i < 5; i++) drag(at, 0, -600, { button: 2 });
+    settle(at);
+    expect(at.rig.controls.target.z).toBeCloseTo(0, 6);
+    expect(at.camera.position.z).toBeGreaterThanOrEqual(-1e-6);
+  });
+
+  it("follows a big change of scale and comes back when it is undone", () => {
+    const at = rigAt();
+    const opened = at.camera.position.clone();
+    at.rig.setScene({ model: modelOf(6000, 4000, 5000), plate: PLATE });
+    expect(at.camera.position.length()).toBeGreaterThan(5000);
+    at.rig.setScene(BRACKET);
+    settle(at);
+    expect(at.camera.position.distanceTo(opened)).toBeLessThan(0.01);
+  });
+
+  it("stays put for a small edit, so a move shows as the model moving", () => {
+    const at = rigAt();
+    const opened = at.camera.position.clone();
+    at.rig.setScene({ model: modelOf(60, 40, 50, [50, 0]), plate: PLATE });
+    settle(at);
+    expect(at.camera.position.distanceTo(opened)).toBeLessThan(0.01);
   });
 
   it("zooms within bounds that never clip the model", () => {

@@ -25,6 +25,9 @@ export interface CameraScene {
 /** Room left around the framed box. */
 const MARGIN = 1.08;
 
+/** A fitted view is fitted again when an edit changes the model's size by more than this. */
+const REFIT_RATIO = 2;
+
 /** What a fitted view shows: the model with enough bed around it to judge its
  * place and size. The whole bed would leave a small part as a speck. */
 function framedBox({ model, plate }: CameraScene): THREE.Box3 {
@@ -32,8 +35,9 @@ function framedBox({ model, plate }: CameraScene): THREE.Box3 {
   if (!plate) return box;
   const center = model.getCenter(new THREE.Vector3());
   const size = model.getSize(new THREE.Vector3());
-  const x = Math.max(plate[0] / 4, size.x * 0.6);
-  const y = Math.max(plate[1] / 4, size.y * 0.6);
+  const around = Math.max(size.x, size.y, size.z) * 1.5;
+  const x = Math.max(Math.min(plate[0] / 4, around), size.x * 0.6);
+  const y = Math.max(Math.min(plate[1] / 4, around), size.y * 0.6);
   return box
     .expandByPoint(new THREE.Vector3(center.x - x, center.y - y, 0))
     .expandByPoint(new THREE.Vector3(center.x + x, center.y + y, 0));
@@ -69,6 +73,8 @@ export class CameraRig {
   private scene: CameraScene | null = null;
   /** The fitted view on screen, or null once the user has moved the camera. */
   private view: ViewName | null = "iso";
+  /** The model's radius when the view was last fitted. */
+  private fittedRadius: number | null = null;
   private readonly camera: THREE.PerspectiveCamera;
 
   constructor(camera: THREE.PerspectiveCamera, element: HTMLElement) {
@@ -85,7 +91,8 @@ export class CameraRig {
   }
 
   /** Set how far the camera may go. The camera itself stays put, so an edit to
-   * the model shows as the model moving. */
+   * the model shows as the model moving. Only a much bigger or smaller model
+   * is fitted again. */
   setScene(scene: CameraScene): void {
     this.scene = scene;
     const all = scene.model.clone();
@@ -106,6 +113,10 @@ export class CameraRig {
     camera.near = radius / 50;
     camera.far = reach.radius * 10;
     camera.updateProjectionMatrix();
+    if (this.view && this.fittedRadius !== null) {
+      const ratio = radius / this.fittedRadius;
+      if (ratio > REFIT_RATIO || ratio < 1 / REFIT_RATIO) this.show(this.view);
+    }
   }
 
   /** Match the canvas. A fitted view is fitted again, and a view the user chose is kept. */
@@ -127,6 +138,18 @@ export class CameraRig {
     this.controls.update();
     this.controls.enableDamping = true;
     this.view = view;
+    this.fittedRadius = this.scene.model.getBoundingSphere(new THREE.Sphere()).radius;
+  }
+
+  /** Move one frame. */
+  update(): void {
+    this.controls.update();
+    const { target } = this.controls;
+    // Panning can't sink the view under the bed either.
+    if (this.scene?.plate && target.z < 0) {
+      this.camera.position.z -= target.z;
+      target.z = 0;
+    }
   }
 
   dispose(): void {

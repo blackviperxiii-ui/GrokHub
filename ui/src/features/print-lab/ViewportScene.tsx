@@ -42,7 +42,7 @@ function Controls({ scene, rigRef }: { scene: CameraScene; rigRef: RefObject<Cam
     rigRef.current?.resize(width, height);
   }, [camera, element, rigRef, width, height, plate]);
   useFrame(() => {
-    rigRef.current?.controls.update();
+    rigRef.current?.update();
   });
   return null;
 }
@@ -351,8 +351,17 @@ export function ViewportScene({ object, pose, artifact = false, volume = DEFAULT
       event.stopPropagation();
       setExpanded(false);
     };
+    // Nothing can show above the top layer, so make way when a dialog such as
+    // the command palette, or the page behind, takes the focus.
+    const onFocusIn = (event: FocusEvent) => {
+      if (event.target instanceof Node && !stage.current?.contains(event.target)) setExpanded(false);
+    };
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    document.addEventListener("focusin", onFocusIn);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("focusin", onFocusIn);
+    };
   }, [expanded]);
 
   const show = (view: ViewName) => rig.current?.show(view);
