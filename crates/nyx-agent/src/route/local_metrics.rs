@@ -60,7 +60,7 @@ fn rate(v: &Value) -> Option<f64> {
 }
 
 fn per_second(tokens: f64, secs: f64) -> Option<f64> {
-    (tokens > 0.0 && secs > 0.0).then(|| tokens / secs)
+    (tokens > 0.0 && secs > 0.0).then_some(tokens / secs)
 }
 
 struct Meter {
