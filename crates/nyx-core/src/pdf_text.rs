@@ -83,14 +83,14 @@ fn pages_within(bytes: &[u8], work: usize) -> Result<Vec<String>, PdfError> {
     let mut left = TEXT_MAX;
     let mut out = Vec::new();
     for page in doc.pages() {
-        if left == 0 || doc.work.get() == 0 {
-            out.push(CUT_NOTE.to_string());
-            break;
-        }
         let mut show = Show::new(&doc, left);
         show.run(&doc.contents(page.contents), page.resources, 0);
         left = show.left;
         out.push(tidy(&show.out));
+        if left == 0 || doc.work.get() == 0 {
+            out.push(CUT_NOTE.to_string());
+            break;
+        }
     }
     if out.is_empty() && doc.objs.values().all(|e| e.stream.is_none()) {
         // No page and nothing packed: read whatever text the file shows.
@@ -98,7 +98,8 @@ fn pages_within(bytes: &[u8], work: usize) -> Result<Vec<String>, PdfError> {
         show.run(bytes, &Obj::Null, 0);
         out.push(tidy(&show.out));
     }
-    if out.iter().all(|p| !p.contains(char::is_alphanumeric)) {
+    let blank = |p: &String| p == CUT_NOTE || !p.contains(char::is_alphanumeric);
+    if out.iter().all(blank) {
         return Err(PdfError::NoText);
     }
     Ok(out)

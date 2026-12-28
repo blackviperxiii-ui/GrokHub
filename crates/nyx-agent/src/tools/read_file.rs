@@ -22,7 +22,7 @@ pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": "read_file",
-        "description": "Read a text file or a PDF's text, or return a PNG or JPEG as an input_image data URL.",
+        "description": "Read a text file or PDF, or return a PNG or JPEG as an input_image.",
         "parameters": {
             "type": "object",
             "properties": {

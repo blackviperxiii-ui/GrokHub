@@ -254,7 +254,7 @@ fn hostile_files_end() {
 
 #[test]
 fn a_pdf_past_its_allowance_says_the_rest_is_missing() {
-    let words = format!("BT /F1 10 Tf (page one) Tj ET {}", " ".repeat(100_000));
+    let words = format!("{}BT /F1 10 Tf (a page) Tj ET", " ".repeat(100_000));
     let file = pdf(&[
         CATALOG,
         (2, "<</Type /Pages /Kids [3 0 R 7 0 R] /Count 2>>", None),
@@ -263,10 +263,11 @@ fn a_pdf_past_its_allowance_says_the_rest_is_missing() {
         (5, &half_wide(""), None),
         (7, "<</Type /Page /Contents 4 0 R>>", None),
     ]);
-    assert_eq!(pages(&file).map(|p| p.len()), Ok(2));
+    let page = "a page".to_string();
+    assert_eq!(pages(&file), Ok(vec![page.clone(), page.clone()]));
     assert_eq!(
         pages_within(&file, 150_000),
-        Ok(vec!["page one".to_string(), CUT_NOTE.to_string()])
+        Ok(vec![page, String::new(), CUT_NOTE.to_string()])
     );
 }
 
