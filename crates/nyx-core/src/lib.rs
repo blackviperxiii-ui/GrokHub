@@ -112,6 +112,7 @@ pub mod git_cmd;
 pub mod goal;
 pub mod governor;
 pub mod gpu_arch;
+pub mod gpu_list;
 pub mod greeting;
 pub mod grok_loop;
 pub mod hands;

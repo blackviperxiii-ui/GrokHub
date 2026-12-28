@@ -281,8 +281,7 @@ fn probes_fall_through_to_the_first_reader_that_finds_a_gpu() {
     });
     assert_eq!(p.gpus, vec![gpu(GpuVendor::Amd, "AMD Radeon GPU", 16_384)]);
     // A hybrid laptop without `nvidia-smi`: DRM sees only the iGPU (it skips
-    // NVIDIA), so Vulkan's card wins though Vulkan reads no VRAM; Vulkan drops
-    // software renderers, so without a card the iGPU stays.
+    // NVIDIA) and Vulkan adds the card, though Vulkan reads no VRAM.
     let drm_igpu = Gpus(vec![igpu(GpuVendor::Intel, "Intel iGPU")]);
     let vk_card = Gpus(vec![gpu(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4060", 0)]);
     let vk_none = Gpus(vec![]);
@@ -298,7 +297,10 @@ fn probes_fall_through_to_the_first_reader_that_finds_a_gpu() {
     };
     assert_eq!(
         hybrid(&vk_card),
-        vec![gpu(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4060", 0)]
+        vec![
+            igpu(GpuVendor::Intel, "Intel iGPU"),
+            gpu(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4060", 0)
+        ]
     );
     assert_eq!(hybrid(&vk_none), vec![igpu(GpuVendor::Intel, "Intel iGPU")]);
     assert_eq!((p.cpu.p_cores, p.cpu.e_cores), (8, 8));
@@ -690,6 +692,19 @@ fn vulkan_summary_names_devices_and_skips_software_renderers() {
         Some(9_216)
     );
     assert_eq!(parse_meminfo_mb("MemTotal: 1 kB\n", "MemAvailable:"), None);
+}
+
+#[test]
+fn an_exhausted_gpu_gets_no_share_of_the_split() {
+    let mut full = gpu(GpuVendor::Nvidia, "RTX 4090", 24_000);
+    full.free_vram_mb = Some(0);
+    let mut open = gpu(GpuVendor::Nvidia, "RTX 3060", 12_000);
+    open.free_vram_mb = Some(12_000);
+    let p = machine("linux", vec![full.clone(), open], 65_536, CpuSimd::Avx2);
+    assert_eq!(p.device_plan().tensor_split, Some(vec![0, 12_000]));
+    let unread = gpu(GpuVendor::Nvidia, "RTX 3060", 12_000);
+    let p = machine("linux", vec![full, unread], 65_536, CpuSimd::Avx2);
+    assert_eq!(p.device_plan().tensor_split, Some(vec![0, 12_000]));
 }
 
 #[test]

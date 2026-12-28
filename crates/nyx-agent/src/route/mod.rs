@@ -79,6 +79,7 @@ pub mod local_repeat;
 pub mod local_resident;
 pub mod local_sampler;
 pub mod local_scale;
+mod local_scan;
 pub mod local_sidecar;
 pub mod local_spec;
 pub mod local_swap;
@@ -636,6 +637,9 @@ pub fn call_model(
                 break;
             }
             Err(err) => {
+                if on_provider && live::no_endpoint(&err) {
+                    live::cool_down_for(&dir, &sent.model, &err, nyx_core::now_ms());
+                }
                 out = Err(err);
                 break;
             }

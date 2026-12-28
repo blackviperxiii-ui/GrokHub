@@ -439,7 +439,7 @@ pub fn verdict_keep(device: &str, orch_file: &str, worker_file: &str) -> Option<
 /// Device key for pair-bench verdicts (same shape as the drafter bench).
 fn pair_device_key() -> Option<String> {
     let dir = super::local_autoconfig::tune_dir()?;
-    let profile = super::local_autoconfig::profile()?;
+    let profile = super::local_autoconfig::launch_profile()?;
     let backend = if profile.device_plan().gpus.is_empty() {
         nyx_core::local_profile::Backend::Cpu
     } else {
