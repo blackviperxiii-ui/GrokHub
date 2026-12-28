@@ -382,7 +382,7 @@ fn planned_ramp_up_uses_a_larger_batch_only_after_measurement() {
     assert_eq!(value(&measured.to_args(), "--batch-size"), Some("2048"));
     assert_eq!(value(&measured.to_args(), "--ubatch-size"), Some("1024"));
 
-    let Retry::Again(retry) = after_oom(&measured, 1) else {
+    let Retry::Again(retry) = after_oom(&measured, 1, &OomReport::default()) else {
         panic!("expected a smaller batch");
     };
     assert_eq!(value(&retry.to_args(), "--batch-size"), Some("512"));

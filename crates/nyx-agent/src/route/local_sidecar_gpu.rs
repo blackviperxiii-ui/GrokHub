@@ -1,4 +1,5 @@
-//! What the user is told when a GPU backend didn't load the model.
+//! What the user is told when a GPU backend didn't load the model, or only
+//! part of it.
 
 use std::sync::Mutex;
 
@@ -43,6 +44,23 @@ pub(super) fn publish(on_vulkan: bool, reason: &str) {
             "Use Get engine in Settings → Local AI to install the standard engine with Vulkan, or update the graphics driver.",
         )
     };
+    show(title, reason, next_step, !on_vulkan);
+}
+
+/// The model only started with part of its layers on the CPU.
+pub(super) fn publish_partial_cpu(l: &LaunchArgs) {
+    show(
+        "Running partly on the CPU — not enough free GPU memory",
+        &format!(
+            "The model ran out of GPU memory, so {} of its {} layers are on the GPU and the rest run on the CPU. Replies will be slower.",
+            l.ngl, l.all_layers
+        ),
+        "Close other apps that use the GPU and load the model again, or pick a smaller model in Settings → Local AI.",
+        false,
+    );
+}
+
+fn show(title: &str, reason: &str, next_step: &str, get_engine: bool) {
     let changed = {
         let mut n = NOTICE.lock().unwrap_or_else(|e| e.into_inner());
         let same = n
@@ -56,7 +74,7 @@ pub(super) fn publish(on_vulkan: bool, reason: &str) {
                 title: title.into(),
                 reason: reason.into(),
                 next_step: next_step.into(),
-                get_engine: !on_vulkan,
+                get_engine,
             });
             true
         }

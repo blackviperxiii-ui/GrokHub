@@ -192,6 +192,7 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q8k_q4v() {
             ngl: 49,
             all_layers: 49,
             n_cpu_moe: None,
+            expert_part: None,
             experts_mb: None,
             fallback_offload: None,
             ctx: 8_192,
@@ -507,7 +508,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
     let mut ngls = Vec::new();
     let mut cur = a.clone();
     for attempt in 1..=3 {
-        match after_oom(&cur, attempt) {
+        match after_oom(&cur, attempt, &OomReport::default()) {
             Retry::Again(next) => {
                 ngls.push(next.ngl);
                 cur = *next;
@@ -516,14 +517,20 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         }
     }
     assert_eq!(ngls, [44, 39, 35]);
-    assert_eq!(after_oom(&cur, 4), Retry::SmallerModel);
+    assert_eq!(
+        after_oom(&cur, 4, &OomReport::default()),
+        Retry::SmallerModel
+    );
     let cpu = LaunchArgs {
         ngl: 0,
         ctx: 4_096,
         kv: KvType::Q4,
         ..cur.clone()
     };
-    assert_eq!(after_oom(&cpu, 1), Retry::SmallerModel);
+    assert_eq!(
+        after_oom(&cpu, 1, &OomReport::default()),
+        Retry::SmallerModel
+    );
     // A CPU launch with a larger context shrinks context and KV first before giving up.
     let cpu_big_ctx = LaunchArgs {
         ngl: 0,
@@ -531,7 +538,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         kv: KvType::Q8,
         ..cur
     };
-    let Retry::Again(shrunk_cpu) = after_oom(&cpu_big_ctx, 1) else {
+    let Retry::Again(shrunk_cpu) = after_oom(&cpu_big_ctx, 1, &OomReport::default()) else {
         panic!("expected context shrink before SmallerModel");
     };
     // OOM ladder steps Q8 → q8K+q4V before full q4/q4.
@@ -548,7 +555,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         })),
         ..a.clone()
     };
-    let Retry::Again(shed) = after_oom(&drafted, 1) else {
+    let Retry::Again(shed) = after_oom(&drafted, 1, &OomReport::default()) else {
         panic!("expected drafter shed on first OOM");
     };
     assert!(shed.draft.is_none());
@@ -571,7 +578,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
     );
     // First OOM drops `--fit on` to the computed fallback (31, Some(14)),
     // second OOM steps MoE offload to (31, Some(17)).
-    let step1 = match after_oom(&moe, 1) {
+    let step1 = match after_oom(&moe, 1, &OomReport::default()) {
         Retry::Again(next) => {
             assert!(!next.fit);
             assert_eq!((next.ngl, next.n_cpu_moe), (31, Some(14)));
@@ -579,7 +586,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         }
         Retry::SmallerModel => panic!("MoE gave up on fit fallback"),
     };
-    match after_oom(&step1, 2) {
+    match after_oom(&step1, 2, &OomReport::default()) {
         Retry::Again(next) => assert_eq!((next.ngl, next.n_cpu_moe), (31, Some(17))),
         Retry::SmallerModel => panic!("MoE gave up"),
     }
@@ -897,6 +904,7 @@ fn whole_gpu_12b() -> LaunchArgs {
         ngl: 49,
         all_layers: 49,
         n_cpu_moe: None,
+        expert_part: None,
         experts_mb: None,
         fallback_offload: None,
         ctx: 16_384,
@@ -2632,12 +2640,12 @@ fn oom_ladder_steps_through_q8k_q4v_before_full_q4() {
             None,
         )
     };
-    let Retry::Again(step1) = after_oom(&base, 1) else {
+    let Retry::Again(step1) = after_oom(&base, 1, &OomReport::default()) else {
         panic!("expected rung step from q8");
     };
     assert_eq!((step1.ctx, step1.kv), (16_384, KvType::Q8kQ4v));
 
-    let Retry::Again(step2) = after_oom(&step1, 2) else {
+    let Retry::Again(step2) = after_oom(&step1, 2, &OomReport::default()) else {
         panic!("expected rung step from q8k_q4v");
     };
     assert_eq!((step2.ctx, step2.kv), (8_192, KvType::Q4));
@@ -2648,7 +2656,7 @@ fn oom_ladder_steps_through_q8k_q4v_before_full_q4() {
         ngl: 49,
         ..base.clone()
     };
-    let Retry::Again(cut) = after_oom(&big, 1) else {
+    let Retry::Again(cut) = after_oom(&big, 1, &OomReport::default()) else {
         panic!("expected large-ctx OOM shrink");
     };
     assert_eq!((cut.ctx, cut.kv), (32_768, KvType::Q8kQ4v));
@@ -2972,3 +2980,6 @@ fn free_ram_moving_the_prompt_cache_cap_does_not_relaunch_the_model() {
     // The CPU fallback after a GPU crash gives the cache's RAM to the weights.
     assert_eq!(on_cpu(&running).run.slots.cache_ram_mb, Some(0));
 }
+
+#[path = "local_moe_launch_tests.rs"]
+mod moe_launch_tests;
