@@ -8,7 +8,7 @@
 
 use serde_json::{json, Value};
 
-use super::local_calls::{json_arguments, json_call, Written, PAIRS};
+use super::local_calls::{json_arguments, json_call, offered_name, Written, PAIRS};
 use crate::prompt::local::CallSyntax;
 
 /// How deep a call's arguments may nest.
@@ -43,15 +43,15 @@ pub(super) fn spans(text: &str, syntaxes: &[CallSyntax], offered: &[&str]) -> Ve
     let mut at = 0;
     // JSON that runs off the end does so from every `{` inside it too.
     let mut json_cut = false;
-    while let Some(step) = text[at..].find(['<', '[', '{', '`']) {
+    while let Some(step) = text[at..].find(['<', '[', '{', '`', '~']) {
         at += step;
         let rest = &text[at..];
-        if rest.starts_with('`') {
+        if rest.starts_with(['`', '~']) {
             at = after_code(text, at);
             continue;
         }
-        let read = if rest.starts_with('{') {
-            let object = rest[1..].trim_start().starts_with('"') && !json_cut;
+        let read = if let Some(fields) = rest.strip_prefix('{') {
+            let object = fields.trim_start().starts_with('"') && !json_cut;
             match object.then(|| first_json(rest)).flatten() {
                 Some(Ok((value, len))) => Some((Kind::Json(value), len)),
                 Some(Err(e)) => {
@@ -65,8 +65,8 @@ pub(super) fn spans(text: &str, syntaxes: &[CallSyntax], offered: &[&str]) -> Ve
                 .iter()
                 .find_map(|syntax| match syntax {
                     CallSyntax::Harmony | CallSyntax::Muse => None,
-                    CallSyntax::Gemma => gemma(rest),
-                    CallSyntax::Mistral => mistral(rest),
+                    CallSyntax::Gemma => gemma(rest, offered),
+                    CallSyntax::Mistral => mistral(rest, offered),
                     CallSyntax::Tags => tags(text, at, offered),
                     CallSyntax::Json => python_tag(text, at),
                 })
@@ -91,33 +91,79 @@ pub(super) fn spans(text: &str, syntaxes: &[CallSyntax], offered: &[&str]) -> Ve
 /// Where the code that opens at `at` ends, or just past the backticks when
 /// they open none.
 fn after_code(text: &str, at: usize) -> usize {
-    let ticks = run_of_ticks(&text[at..]);
+    let ticks = marks_run(&text[at..]);
     let inside = at + ticks;
+    let mark = &text[at..inside];
     let line = text[inside..].split('\n').next().unwrap_or("");
-    if ticks >= 3 && starts_line(text, at) && !line.contains("```") {
-        let mut from = inside + line.len();
-        for line in text[from..].split_inclusive('\n') {
-            let words = line.trim_start();
-            if words.starts_with("```") {
-                return from + line.len() - words.len() + run_of_ticks(words);
-            }
-            from += line.len();
-        }
-        let left = thinking_end(&text[inside..]);
-        return left.map_or(text.len(), |end| inside + end);
+    if ticks >= 3 && !line.contains(mark) {
+        return after_fence(text, at, mark, inside + line.len());
     }
     // A backtick after a letter is an apostrophe.
-    if text[..at].ends_with(char::is_alphanumeric) {
+    if mark.starts_with('~') || text[..at].ends_with(char::is_alphanumeric) {
         return inside;
     }
-    match line.find(&text[at..inside]) {
+    match line.find(mark) {
         Some(end) if !leaves_thinking(&line[..end]) => inside + end + ticks,
         _ => inside,
     }
 }
 
-fn run_of_ticks(text: &str) -> usize {
-    text.len() - text.trim_start_matches('`').len()
+/// Where the code block that `mark` opens at `at` ends. Its first line ends
+/// at `from`.
+fn after_fence(text: &str, at: usize, mark: &str, from: usize) -> usize {
+    let mut close = None;
+    let mut line_at = from;
+    for line in text[from..].split_inclusive('\n') {
+        let words = line.trim_start_matches(|c: char| c == '>' || c.is_whitespace());
+        if words.starts_with(mark) {
+            let run = marks_run(words);
+            let after = words[run..].trim_start();
+            if after.is_empty() || after.starts_with(['<', '[']) {
+                close = Some(line_at + line.len() - words.len() + run);
+                break;
+            }
+        }
+        line_at += line.len();
+    }
+    // A block left open in the thinking ends with the thinking.
+    let end = close.unwrap_or(text.len());
+    if thinking_open(&text[..at]) {
+        if let Some(left) = orphan_end(&text[from..end]) {
+            return from + left;
+        }
+    }
+    // After words, marks that nothing closes are only marks.
+    if close.is_none() && !starts_line(text, at) {
+        return at + mark.len();
+    }
+    end
+}
+
+/// How many of the same mark `text` starts with.
+fn marks_run(text: &str) -> usize {
+    let mark = text.chars().next().unwrap_or('`');
+    text.len() - text.trim_start_matches(mark).len()
+}
+
+/// Thinking can still be open after `before`. With no tag at all it can too:
+/// some templates open it in the prompt.
+fn thinking_open(before: &str) -> bool {
+    let last = |tags: fn(&(&'static str, &'static str)) -> &'static str| {
+        PAIRS
+            .iter()
+            .filter_map(|pair| before.rfind(tags(pair)))
+            .max()
+    };
+    last(|pair| pair.0) >= last(|pair| pair.1)
+}
+
+/// Where thinking closes in `code` without having opened there.
+fn orphan_end(code: &str) -> Option<usize> {
+    let ends = PAIRS.iter().filter_map(|(open, close)| {
+        let end = code.find(close)?;
+        (!code[..end].contains(open)).then_some(end)
+    });
+    ends.min()
 }
 
 /// Thinking closes in `code` and did not open there. Code that only names the
@@ -149,10 +195,12 @@ fn broken_end(text: &str, close: &str) -> usize {
     ends.into_iter().flatten().min().unwrap_or(text.len())
 }
 
-/// `end`, moved past `close` when that comes next.
+/// `end`, moved past `close` when that comes next. Models can write a bracket
+/// too many before it.
 fn past(text: &str, end: usize, close: &str) -> usize {
     let after = &text[end..];
-    match after.trim_start().strip_prefix(close) {
+    let extra = |c: char| c.is_whitespace() || matches!(c, '}' | ']');
+    match after.trim_start_matches(extra).strip_prefix(close) {
         Some(rest) => text.len() - rest.len(),
         None => end,
     }
@@ -164,6 +212,13 @@ fn tool_word(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
+}
+
+/// `text` starts with the name of a tool on offer.
+fn starts_with_tool(text: &str, offered: &[&str]) -> bool {
+    let text = text.trim_start();
+    let end = text.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')));
+    offered_name(&text[..end.unwrap_or(text.len())], offered).is_some()
 }
 
 /// The JSON value `text` starts with, and its length.
@@ -241,7 +296,8 @@ fn tags(text: &str, at: usize, offered: &[&str]) -> Read {
     if !calls.is_empty() {
         return Some((calls, open + past(inner, end, CLOSE)));
     }
-    (inner.trim().is_empty() || starts_line(text, at)).then(|| broken(CUT))
+    (inner.trim().is_empty() || starts_line(text, at) || starts_with_tool(inner, offered))
+        .then(|| broken(CUT))
 }
 
 /// `<function=NAME><parameter=KEY>VALUE</parameter></function>`
@@ -259,9 +315,13 @@ fn function(rest: &str, wrapped: bool) -> Read {
         // Never closed: the call is what its parameters are.
         _ => body.rfind("</parameter>")? + "</parameter>".len(),
     };
-    let first = body[..len].find("<parameter=").unwrap_or(len);
-    if thinking_end(&body[..first]).is_some() {
-        return None;
+    // Named in the thinking, it is not the start of the call that follows.
+    let inside = &body[..len];
+    if let Some(end) = thinking_end(inside) {
+        let first = inside.find("<parameter=").unwrap_or(len);
+        if end < first || inside[end..].contains("<function=") {
+            return None;
+        }
     }
     let len = rest.len() - body.len() + len;
     let calls: Vec<Written> = nyx_core::tool_tags::written_calls(&rest[..len])
@@ -337,7 +397,7 @@ fn python_tag(text: &str, at: usize) -> Read {
 }
 
 /// `[TOOL_CALLS]NAME[ARGS]{…}`, or a list of JSON calls after the marker.
-fn mistral(rest: &str) -> Read {
+fn mistral(rest: &str, offered: &[&str]) -> Read {
     const ARGS: &str = "[ARGS]";
     let inner = rest.strip_prefix(MISTRAL_MARK)?;
     let open = rest.len() - inner.len();
@@ -362,6 +422,9 @@ fn mistral(rest: &str) -> Read {
         };
         return Some((calls, lead + past(part, end, "</s>")));
     }
+    if part.starts_with('{') {
+        return Some(object(part, MISTRAL_MARK, "</s>", lead));
+    }
     let args = part.find(ARGS);
     let stops = [
         args,
@@ -373,7 +436,11 @@ fn mistral(rest: &str) -> Read {
     let name = part[..stop].split("[CALL_ID]").next().unwrap_or("").trim();
     let marked = args == Some(stop);
     if !tool_word(name) && !(marked && name.is_empty()) {
-        return None;
+        return starts_with_tool(part, offered).then(|| {
+            let end = broken_end(part, MISTRAL_MARK);
+            let why = "the [TOOL_CALLS] call has no JSON arguments";
+            (vec![Written::broken(why, &part[..end])], lead + end)
+        });
     }
     let raw = part[stop..].strip_prefix(ARGS).unwrap_or(&part[stop..]);
     let raw_at = part.len() - raw.len();
@@ -400,19 +467,40 @@ fn mistral(rest: &str) -> Read {
     Some((vec![call], lead + past(part, end, "</s>")))
 }
 
-fn gemma(rest: &str) -> Read {
+/// `{"name": …}` right after a marker that has a format of its own.
+fn object(part: &str, stop: &str, close: &str, lead: usize) -> (Vec<Written>, usize) {
+    let (calls, end) = match leading_json(part) {
+        Some((value, len)) => (listed(&value, "the call has no tool name"), len),
+        None => {
+            let end = broken_end(part, stop);
+            let why = json_arguments(&part[..end]).err();
+            let why = why.unwrap_or_else(|| "not valid JSON".into());
+            let call = Written::broken(&format!("the call is {why}"), &part[..end]);
+            (vec![call], end)
+        }
+    };
+    (calls, lead + past(part, end, close))
+}
+
+fn gemma(rest: &str, offered: &[&str]) -> Read {
     let (open, close) = GEMMA_MARKS
         .iter()
         .find(|(open, _)| rest.starts_with(open))?;
     let inner = &rest[open.len()..];
+    let words = inner.trim_start();
+    if words.starts_with('{') {
+        let lead = rest.len() - words.len();
+        return Some(object(words, close, close, lead));
+    }
     let mut reader = GemmaArgs { text: inner, at: 0 };
     let (name, arguments, end) = match reader.call() {
         // A readable call says where it ends. Otherwise the closer does.
         Ok((name, arguments)) => (name, Ok(arguments.to_string()), reader.at),
         Err(why) => {
             let name = gemma_name(inner);
-            let words = inner.trim_start();
-            if name.is_none() && !words.is_empty() && !words.starts_with("call:") {
+            let marked =
+                words.is_empty() || words.starts_with("call:") || starts_with_tool(words, offered);
+            if name.is_none() && !marked {
                 return None;
             }
             let name = name.unwrap_or_default().to_string();

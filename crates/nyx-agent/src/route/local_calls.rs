@@ -110,8 +110,9 @@ pub(crate) fn settle_turn(turn: &mut TurnOutput, tools: &[Value], reader: Reader
         add_thought(turn, &parsed.thought);
         return Settled::Recovered(count);
     }
-    // Some models write the call before they close their thinking.
-    if parsed.text.is_empty() {
+    // Some models write the call before they close their thinking. A call in the
+    // reply that can't run is the one the model meant, so it is not replaced.
+    if parsed.text.is_empty() && settled == Ok(None) {
         let inside = if turn.reasoning.trim().is_empty() {
             &parsed.thought
         } else {
@@ -131,8 +132,8 @@ pub(crate) fn settle_turn(turn: &mut TurnOutput, tools: &[Value], reader: Reader
                     .join("\n\n");
                 return Settled::Recovered(count);
             }
-            Err(why) if settled.is_ok() => return Settled::Malformed(why),
-            _ => {}
+            Err(why) => return Settled::Malformed(why),
+            Ok(None) => {}
         }
     }
     if let Err(why) = settled {
@@ -194,7 +195,7 @@ fn take_calls(written: &[Written], tools: &[Value]) -> Result<Option<Vec<Functio
 }
 
 /// The offered tool a written name means. Families prefix it their own way.
-fn offered_name<'a>(name: &str, offered: &[&'a str]) -> Option<&'a str> {
+pub(super) fn offered_name<'a>(name: &str, offered: &[&'a str]) -> Option<&'a str> {
     let bare = ["functions.", "tools.", "recipient."]
         .iter()
         .find_map(|prefix| name.strip_prefix(prefix))
@@ -362,8 +363,9 @@ fn parse_reply(text: &str, reader: Reader, offered: &[&str]) -> Parsed {
             }
         }
     }
-    let (thought, body) = split_reply(&hold(text, &spans, |_| true));
-    let thought = release(&thought, text, &spans);
+    let (mut thought, body) = split_reply(&hold(text, &spans, |_| true));
+    let mut calls = unclosed_calls(&mut thought, &body, text, &spans);
+    let thought = release(&thought, text, &spans).trim().to_string();
     if reader.json_only || syntaxes.contains(&CallSyntax::Json) {
         if let Some(calls) = json_reply(&body, &spans, reader.json_only, offered) {
             return Parsed {
@@ -373,7 +375,6 @@ fn parse_reply(text: &str, reader: Reader, offered: &[&str]) -> Parsed {
             };
         }
     }
-    let mut calls = Vec::new();
     let mut words = String::new();
     for piece in pieces(&body, &spans) {
         match piece {
@@ -401,6 +402,33 @@ fn parse_reply(text: &str, reader: Reader, offered: &[&str]) -> Parsed {
         text: words.to_string(),
         thought,
     }
+}
+
+/// Takes the calls a reply ends with out of a `thought` that never closed: the
+/// model went on to its call without the closer.
+fn unclosed_calls(thought: &mut String, body: &str, text: &str, spans: &[Span]) -> Vec<Written> {
+    let is_call = |span: &Span| matches!(span.kind, Kind::Calls(_));
+    let ends = spans
+        .last()
+        .is_some_and(|span| text[span.end..].trim().is_empty());
+    if !ends || pieces(body, spans).any(|piece| piece.is_err_and(is_call)) {
+        return Vec::new();
+    }
+    let mut calls = Vec::new();
+    for (number, span) in spans.iter().enumerate().rev() {
+        let Kind::Calls(written) = &span.kind else {
+            break;
+        };
+        let Some(rest) = thought
+            .trim_end()
+            .strip_suffix(&format!("{HOLD}{number}{HOLD}"))
+        else {
+            break;
+        };
+        *thought = rest.trim_end().to_string();
+        calls.splice(0..0, written.iter().cloned());
+    }
+    calls
 }
 
 /// Llama 3, and any request that asked for one JSON object: the reply is JSON
@@ -1018,6 +1046,128 @@ mod tests {
             assert_eq!(paths(&turn), run, "{text}");
             assert_eq!(turn.text, words, "{text}");
         }
+    }
+
+    #[test]
+    fn a_rejected_call_does_not_stand_in_for_one_that_cannot_run() {
+        let no = r#"[TOOL_CALLS]read_file[ARGS]{"path":"no"}"#;
+        for (call, why) in [
+            (
+                r#"[TOOL_CALLS]read_file[ARGS]{"path": "a"#,
+                "the arguments of read_file are not valid JSON (EOF while parsing a string at line 1 column 11)",
+            ),
+            (
+                "[TOOL_CALLS]open_door[ARGS]{}",
+                "there is no tool named open_door",
+            ),
+        ] {
+            let text = format!("[THINK]Not {no}, too risky.[/THINK]{call}");
+            let (settled, turn) = settle(Family::Mistral, &text);
+            assert_eq!(settled, Settled::Malformed(why.into()), "{text}");
+            assert_eq!(turn.calls, []);
+            // The same with the thinking already split out by the server.
+            let mut turn = TurnOutput {
+                text: call.into(),
+                reasoning: format!("Not {no}, too risky."),
+                ..TurnOutput::default()
+            };
+            let settled = settle_turn(&mut turn, &tools(), Reader::default());
+            assert_eq!(settled, Settled::Malformed(why.into()), "{call}");
+        }
+    }
+
+    #[test]
+    fn a_format_named_in_the_thinking_does_not_swallow_the_call() {
+        let call = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>";
+        for thought in [
+            "Format is <function=write_file> then <parameter=path> for the path.",
+            "<tool_call>\n<function=write_file>\n<parameter=path>\nb",
+        ] {
+            let text = format!("<think>\n{thought}\n</think>\n\n{call}");
+            let (settled, turn) = settle(Family::Qwen, &text);
+            assert_eq!(settled, Settled::Recovered(1), "{text}");
+            assert_eq!(turn.calls[0].name, "read_file", "{text}");
+            assert_eq!(paths(&turn), ["a"], "{text}");
+            assert_eq!(turn.reasoning, thought, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_code_block_in_the_thinking_ends_with_it() {
+        let fenced = r#"<|tool_call>call:read_file{path:<|"|>a\n```\nb\n```\n<|"|>}<tool_call|>"#
+            .replace("\\n", "\n");
+        for thought in ["1. ```bash\n   ls\n   ```\n2. Go.", "Draft:\n```bash\nls"] {
+            let text = format!("<|channel>thought\n{thought}\n<channel|>{fenced}");
+            let (_, turn) = settle(Family::Gemma4, &text);
+            assert_eq!(paths(&turn), ["a\n```\nb\n```\n"], "{text}");
+        }
+        let text = format!(
+            "<think>\nDraft:\n```bash\nls\n</think>\nExample:\n```\n{}\n```",
+            reads("a")
+        );
+        let (settled, turn) = settle(Family::Qwen, &text);
+        assert_eq!(settled, Settled::None);
+        assert_eq!(turn.text, format!("Example:\n```\n{}\n```", reads("a")));
+    }
+
+    #[test]
+    fn an_example_in_any_code_block_is_not_run() {
+        let call = reads("a");
+        for text in [
+            format!("- ```xml\n  {call}\n  ```"),
+            format!("> ```\n> {call}\n> ```"),
+            format!("~~~\n{call}\n~~~"),
+            format!("````markdown\n```xml\n{call}\n```\n{call}\n````"),
+            format!("Example: ```xml\n{call}\n```\nThat is all."),
+            format!("<think>Show it.</think>```\nIt ends with </think>\n{call}\n```"),
+        ] {
+            let (settled, turn) = settle(Family::Qwen, &text);
+            assert_eq!(settled, Settled::None, "{text}");
+            assert_eq!(turn.calls, [], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_call_in_another_familys_shape_is_read_or_reported() {
+        let json = r#"{"name":"read_file","arguments":{"path":"a"}}"#;
+        for (family, text) in [
+            (Family::Mistral, format!("[TOOL_CALLS]{json}")),
+            (Family::Gemma4, format!("<|tool_call>{json}<tool_call|>")),
+            (Family::Qwen, format!("<tool_call>{json}}}\n</tool_call>")),
+        ] {
+            let (settled, turn) = settle(family, &text);
+            assert_eq!(settled, Settled::Recovered(1), "{text}");
+            assert_eq!(paths(&turn), ["a"], "{text}");
+            assert_eq!(turn.text, "", "{text}");
+        }
+        for (family, text) in [
+            (Family::Mistral, "[TOOL_CALLS]read_file(path=\"a\")"),
+            (
+                Family::Mistral,
+                "[TOOL_CALLS]read_file\n```json\n{\"path\":\"a\"}\n```",
+            ),
+            (
+                Family::Gemma4,
+                "<|tool_call>read_file(path=\"a\")<tool_call|>",
+            ),
+        ] {
+            let (settled, _) = settle(family, text);
+            assert!(matches!(settled, Settled::Malformed(_)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_call_after_thinking_that_never_closed_runs() {
+        let text = format!(
+            "Reading it.\n<think>hm, not {}. So:\n{}",
+            reads("b"),
+            reads("a")
+        );
+        let (settled, turn) = settle(Family::Qwen, &text);
+        assert_eq!(settled, Settled::Recovered(1));
+        assert_eq!(paths(&turn), ["a"]);
+        assert_eq!(turn.text, "Reading it.");
+        assert_eq!(turn.reasoning, format!("hm, not {}. So:", reads("b")));
     }
 
     #[test]
