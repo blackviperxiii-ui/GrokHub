@@ -71,7 +71,7 @@ fn slot(id: i64, state: SlotState, material: &str, name: &str, percent: Option<f
         state,
         material: material.into(),
         name: name.into(),
-        color: None,
+        color: Some("#808080".into()),
         percent,
         min_temp: None,
         max_temp: None,
