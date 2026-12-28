@@ -411,7 +411,13 @@ impl Ledger {
         true
     }
 
+    /// Take a use's grams off a spool. Nothing comes off one weighed after the
+    /// job ended, because that weight has it already.
     fn take(&mut self, job: usize, nth: usize, spool: &str, now_ms: u64) {
+        let Some(since) = self.spools.iter().find(|s| s.id == spool).map(|s| s.since) else {
+            return;
+        };
+        let weighed_after = self.jobs[job].ended_before(since) == Some(true);
         let used = &mut self.jobs[job].spent[nth];
         let (Some(grams), Some(spool)) = (
             used.need.grams,
@@ -419,7 +425,11 @@ impl Ledger {
         ) else {
             return;
         };
-        let off = grams.min(spool.grams).max(0.0);
+        let off = if weighed_after {
+            0.0
+        } else {
+            grams.min(spool.grams).max(0.0)
+        };
         spool.grams -= off;
         used.taken = Some(Taken {
             spool: spool.id.clone(),
@@ -448,7 +458,7 @@ impl Ledger {
         let found = match (&color[..], &fits[..]) {
             ([one], _) => one.id.clone(),
             ([], [one])
-                if need.color.is_none() || (one_feed && on.len() == 1 && one.slot.is_none()) =>
+                if one_feed && (need.color.is_none() || (on.len() == 1 && one.slot.is_none())) =>
             {
                 one.id.clone()
             }
@@ -685,19 +695,9 @@ pub fn assign(
             return Err("The spool this print came off was weighed again since, so its grams already count it. Change the spools' grams instead.".into());
         }
         ledger.jobs[at].spent[nth].by_hand = true;
-        let Some(on) = spool.and_then(|id| ledger.spools.iter().find(|s| s.id == id)) else {
-            return Ok(0.0);
-        };
-        let (id, since) = (on.id.clone(), on.since);
-        if ledger.jobs[at].ended_before(since) == Some(true) {
-            ledger.jobs[at].spent[nth].taken = Some(Taken {
-                spool: id,
-                grams: 0.0,
-                at_ms: now_ms.max(since),
-            });
-            return Ok(0.0);
+        if let Some(id) = spool {
+            ledger.take(at, nth, id, now_ms);
         }
-        ledger.take(at, nth, &id, now_ms);
         let taken = ledger.jobs[at].spent[nth].taken.as_ref();
         Ok(taken.map_or(0.0, |t| t.grams))
     })

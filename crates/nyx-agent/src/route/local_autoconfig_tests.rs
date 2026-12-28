@@ -649,7 +649,7 @@ fn autotune_records_cap_the_next_plan_per_model_device_and_driver() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-fn tiny_gguf() -> Vec<u8> {
+pub(crate) fn tiny_gguf() -> Vec<u8> {
     let mut kv = Vec::new();
     let mut put_key = |k: &str, t: u32| {
         kv.extend((k.len() as u64).to_le_bytes());
@@ -1003,7 +1003,7 @@ fn the_running_models_own_memory_is_added_back_for_a_fresh_plan() {
 }
 
 /// Tests that set the global profile run one at a time.
-static LIVE_TESTS: Mutex<()> = Mutex::new(());
+pub(crate) static LIVE_TESTS: Mutex<()> = Mutex::new(());
 
 #[cfg(unix)]
 #[test]

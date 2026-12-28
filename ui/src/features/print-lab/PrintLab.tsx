@@ -137,7 +137,7 @@ export function PrintLab({
               <HeadlessPreviews model={pickedModel || undefined} reloadKey={previewReload} />
             </>
           )}
-          {tab === "slicer" && <SlicerTab sliced={sliced} clone={clone} picked={pickedModel} modelsKey={modelsKey} />}
+          {tab === "slicer" && <SlicerTab sliced={sliced} clone={clone} onCloseClone={() => setClone(null)} picked={pickedModel} modelsKey={modelsKey} />}
           {tab === "printers" && <PrintersTab />}
           {tab === "filament" && (
             <FilamentTab

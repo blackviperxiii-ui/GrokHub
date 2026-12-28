@@ -18,6 +18,7 @@ use nyx_core::print_ledger::{
 use serde::Serialize;
 use tauri::State;
 
+use super::library::file_below;
 use super::{read_model_bytes, require_print_lab, PreviewAsset, MODELS_DIR, PREVIEW_MAX_BYTES};
 use crate::{off_main, ShellState};
 
@@ -114,24 +115,32 @@ fn clone(config: &Path, printer: &str, job: &str) -> Result<ClonedSlice, String>
     })
 }
 
-fn read_clone(config: &Path, name: &str) -> Result<PreviewAsset, String> {
+/// Where a cloned slice is, from its plain file name.
+pub(super) fn clone_path(config: &Path, name: &str) -> Result<PathBuf, String> {
     let file = Path::new(name);
     let plain = matches!(
         file.components().collect::<Vec<_>>()[..],
         [Component::Normal(_)]
     );
-    if !plain || file.extension().is_none_or(|e| e != "gcode") {
+    if !plain || name.contains('/') || file.extension().is_none_or(|e| e != "gcode") {
         return Err("That isn't a cloned slice.".into());
     }
-    let path = known_good(config).join(file);
+    file_below(
+        known_good(config),
+        name,
+        "That cloned slice isn't in the Print Lab folder any more.",
+    )
+}
+
+fn read_clone(config: &Path, name: &str) -> Result<PreviewAsset, String> {
+    let path = clone_path(config, name)?;
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > PREVIEW_MAX_BYTES) {
         return Err("It is over 32 MiB, too large to preview. The file itself is saved.".into());
     }
-    let bytes = read_model_bytes(&path)?;
     Ok(PreviewAsset {
         name: name.to_string(),
         format: "gcode".into(),
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        bytes_base64: base64::engine::general_purpose::STANDARD.encode(read_model_bytes(&path)?),
     })
 }
 

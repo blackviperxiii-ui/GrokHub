@@ -16,6 +16,16 @@ export interface PrintLabContextRequest {
 let selected: { model: string | null } | null = null;
 let measured: { model: string; geometry: PrintLabGeometry } | null = null;
 let activeResin: string | null = null;
+let snapshotPrinter: string | null = null;
+
+/** Use the printer of the latest camera snapshot for subsequent chat context. */
+export function setPrintLabPrinter(printer: string): void {
+  snapshotPrinter = printer;
+}
+
+export function clearPrintLabPrinter(printer: string): void {
+  if (snapshotPrinter === printer) snapshotPrinter = null;
+}
 
 export function setPrintLabModel(model: string): void {
   const next = model || null;
@@ -40,14 +50,15 @@ export function setPrintLabResin(fileId: string | null): void {
 
 /** The selection for a Print Lab chat; nothing for any other chat. */
 export function printLabViewFor(conversationId: string): { printLabView?: PrintLabContextRequest } {
-  if (!conversationId.startsWith("shell-printlab-") || !selected) return {};
+  if (!conversationId.startsWith("shell-printlab-") || (!selected && !snapshotPrinter)) return {};
   const geometry =
-    measured && measured.model === selected.model
+    measured && selected && measured.model === selected.model
       ? { size: { ...measured.geometry.size }, fitsBuildVolume: measured.geometry.fitsBuildVolume }
       : null;
   return {
     printLabView: {
-      model: selected.model,
+      model: selected?.model ?? null,
+      ...(snapshotPrinter ? { printer: snapshotPrinter } : {}),
       ...(geometry ? { geometry } : {}),
       ...(activeResin ? { resinFile: activeResin } : {}),
     },

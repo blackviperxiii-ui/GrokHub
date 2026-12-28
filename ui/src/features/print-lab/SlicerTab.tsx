@@ -5,6 +5,8 @@ import { decodeBase64 } from "./decode";
 import { duration } from "./duration";
 import { readClone } from "./ledgerApi";
 import { PreviewBoundary } from "./PreviewBoundary";
+import { SendPanel } from "./SendPanel";
+import { DEFAULT_WASTE_REDUCTION, type WasteReduction } from "./sendApi";
 import { SliceForm } from "./SliceForm";
 import { SliceJobCard } from "./SliceJobCard";
 import { useSliceJob } from "./useSliceJob";
@@ -12,20 +14,33 @@ import "./GcodePreview.css";
 
 const GcodePreview = lazy(() => import("./GcodePreview").then((m) => ({ default: m.GcodePreview })));
 
-export function SlicerTab({ sliced = null, clone = null, picked = "", modelsKey = 0 }: {
+function isSendable(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.endsWith(".3mf") || lower.endsWith(".gcode.3mf") || lower.endsWith(".gcode");
+}
+
+export function SlicerTab({ sliced = null, clone = null, onCloseClone, picked = "", modelsKey = 0 }: {
   sliced?: PrintLabOutput | null;
   /** A cloned slice to open instead of the last sliced file. */
   clone?: string | null;
+  onCloseClone?: () => void;
   /** The model open in the viewport. */
   picked?: string;
   modelsKey?: number;
 }) {
   const slicing = useSliceJob();
   const { job } = slicing;
-  const [selected, setSelected] = useState<{ file: File; id: number } | null>(null);
+  const [selected, setSelected] = useState<{ file: File; id: number; local: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [waste, setWaste] = useState<WasteReduction>(DEFAULT_WASTE_REDUCTION);
   const request = useRef(0);
+
+  // What is sent has to be what the preview shows. A file opened from this
+  // computer isn't in the library, so it can't be sent.
+  const latest = sliced?.name ?? (job?.state === "done" ? job.saved : null);
+  const library = clone !== null ? `known-good/${clone}` : (latest ?? (isSendable(picked) ? picked : null));
+  const sendFile = selected?.local ? null : library;
 
   useEffect(() => {
     const name = clone ?? sliced?.name;
@@ -37,13 +52,15 @@ export function SlicerTab({ sliced = null, clone = null, picked = "", modelsKey 
         try {
           const file = new File([decodeBase64(asset.bytesBase64)], name);
           setError(null);
-          setSelected((previous) => ({ file, id: (previous?.id ?? 0) + 1 }));
+          setSelected((previous) => ({ file, id: (previous?.id ?? 0) + 1, local: false }));
         } catch (err) {
+          setSelected(null);
           setError(`Couldn't open ${name}: ${errorText(err)}`);
         }
       },
       (err) => {
         if (request.current === current) {
+          setSelected(null);
           setError(`Couldn't open ${name}: ${errorText(err)}`);
         }
       },
@@ -66,7 +83,7 @@ export function SlicerTab({ sliced = null, clone = null, picked = "", modelsKey 
       return;
     }
     setError(null);
-    setSelected((previous) => ({ file, id: (previous?.id ?? 0) + 1 }));
+    setSelected((previous) => ({ file, id: (previous?.id ?? 0) + 1, local: true }));
   }
 
   return (
@@ -75,6 +92,7 @@ export function SlicerTab({ sliced = null, clone = null, picked = "", modelsKey 
         candidates={[picked, sliced?.source ?? "", job?.model ?? ""]}
         modelsKey={modelsKey}
         busy={slicing.starting || job?.state === "running"}
+        waste={waste}
         onSlice={(request) => void slicing.start(request)}
       />
       {slicing.error && <p role="alert">{slicing.error}</p>}
@@ -85,6 +103,13 @@ export function SlicerTab({ sliced = null, clone = null, picked = "", modelsKey 
           {sliced.predictionS !== null && ` Estimated print time: ${duration(sliced.predictionS)}.`}
         </p>
       )}
+      <SendPanel
+        key={sendFile}
+        file={sendFile}
+        modelsKey={modelsKey}
+        waste={waste}
+        onWasteChange={setWaste}
+      />
       <div
         className="gcode-drop"
         data-dragging={dragging}
@@ -118,6 +143,7 @@ export function SlicerTab({ sliced = null, clone = null, picked = "", modelsKey 
               request.current += 1;
               setSelected(null);
               setError(null);
+              onCloseClone?.();
             }}
           >
             Close preview

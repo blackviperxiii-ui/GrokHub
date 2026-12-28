@@ -275,6 +275,16 @@ fn a_print_already_in_a_spools_weight_takes_nothing_when_picked() {
             at_ms: NOW + 9
         })
     );
+
+    // Its last grams listed late change nothing either.
+    let mut cut = job(2, &[("PLA", "#ff0000", 0.0)]);
+    cut.end = JobEnd::Unfinished;
+    let id = &load(&lab.0).unwrap().spools[0].id;
+    lab.count(vec![cut.clone()]);
+    assign(&lab.0, "Shop", &cut.key, 0, Some(id), NOW + 9).unwrap();
+    cut.uses[0].grams = Some(12.0);
+    lab.count_as(vec![cut], true, NOW + 20);
+    assert_eq!(lab.grams(id), 500.0);
 }
 
 #[test]
@@ -309,7 +319,8 @@ fn another_color_counts_only_where_one_spool_can_feed() {
     let id = lab.spool("PLA", "#ffffff");
     let black = job(1, &[("PLA", "#000000", 30.0)]);
     // The CFS didn't answer, so the print may have fed from another slot.
-    lab.count_as(vec![black.clone()], false, NOW);
+    let plain = job(2, &[("PLA", "", 30.0)]);
+    lab.count_as(vec![plain, black.clone()], false, NOW);
     assert_eq!(lab.grams(&id), 500.0);
     lab.count_as(vec![black], true, NOW);
     assert_eq!(lab.grams(&id), 470.0);

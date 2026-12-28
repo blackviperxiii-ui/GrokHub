@@ -1,5 +1,6 @@
 //! Moonraker (`:7125`): K2 Plus, rooted K1.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use serde_json::Value;
@@ -260,4 +261,29 @@ pub(super) fn totals(ip: IpAddr, port: u16, key: Option<&str>) -> Option<Value> 
     get(ip, port, "/server/history/totals", key)?
         .get("result")
         .cloned()
+}
+
+/// Active CFS slot map from Moonraker `result.status.box.map`, when present.
+pub(super) fn box_map(
+    ip: IpAddr,
+    port: u16,
+    key: Option<&str>,
+) -> Option<BTreeMap<String, String>> {
+    let body = get(ip, port, "/printer/objects/query?box", key)?;
+    parse_box_map(&body)
+}
+
+pub(super) fn parse_box_map(body: &Value) -> Option<BTreeMap<String, String>> {
+    let map = body.pointer("/result/status/box/map")?.as_object()?;
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(val) = string_or_scalar(v) {
+            out.insert(key.to_string(), val);
+        }
+    }
+    Some(out)
 }

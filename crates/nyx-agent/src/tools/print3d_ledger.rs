@@ -93,7 +93,11 @@ fn read(args: &Value) -> Result<String, String> {
     if now.spools.is_empty() && now.resins.is_empty() {
         out.push("No filament or resin is recorded yet.".into());
     }
-    out.extend(now.spools.iter().map(spool_line));
+    // Names and materials can come off a printer's tag.
+    if !now.spools.is_empty() {
+        let spools: Vec<String> = now.spools.iter().map(spool_line).collect();
+        out.push(fence("network", &spools.join("\n")));
+    }
     out.extend(now.resins.iter().map(|r| {
         let what: Vec<String> = [&r.vendor, &r.name, &r.kind, &r.color]
             .into_iter()
@@ -240,7 +244,7 @@ fn write(args: &Value) -> Result<String, String> {
             let mut change: SpoolEdit = fields(args, "spool")?;
             place(&mut change)?;
             let saved = ledger::save_spool(&config, change, now)?;
-            Ok(format!("Saved. {}", spool_line(&saved)))
+            Ok(format!("Saved.\n{}", fence("network", &spool_line(&saved))))
         }
         "remove_spool" => {
             ledger::remove_spool(&config, &id()?)?;
@@ -264,7 +268,9 @@ fn write(args: &Value) -> Result<String, String> {
             let saved = ledger::load(&config)?;
             let known = ledger::jobs_of(&saved, &name)
                 .iter()
-                .any(|j| j.job.key == job && j.job.end != JobEnd::Running);
+                .filter(|j| j.job.key == job && j.job.end != JobEnd::Running)
+                .flat_map(|j| &j.spent)
+                .any(|u| u.need.tool == tool && u.need.grams.is_some());
             if !known && matches!(target.link, Link::Lan { .. }) {
                 ledger::sync(&config, &name, &target, now)?;
             }
@@ -287,10 +293,11 @@ fn write(args: &Value) -> Result<String, String> {
                 .and_then(|f| ledger::slice_presets(BufReader::new(f)))
                 .unwrap_or_default();
             let mut out = vec![format!(
-                "Copied the exact file from {name} to {}. Nothing was started.",
-                path.display()
+                "Copied the exact file from {name} into {}. Nothing was started.",
+                folder.display()
             )];
-            let mut made_with = Vec::new();
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            let mut made_with = vec![format!("File: {}", line(&file))];
             for (what, value) in [
                 ("Printer preset", presets.printer),
                 ("Process preset", presets.process),
@@ -304,9 +311,7 @@ fn write(args: &Value) -> Result<String, String> {
                     made_with.push(format!("{what}: {}", one_line(&value, 200)));
                 }
             }
-            if !made_with.is_empty() {
-                out.push(fence("network", &made_with.join("\n")));
-            }
+            out.push(fence("network", &made_with.join("\n")));
             Ok(out.join("\n"))
         }
         _ => Err("Pick an action: save_spool, remove_spool, save_resin, remove_resin, count_job or clone_slice.".into()),

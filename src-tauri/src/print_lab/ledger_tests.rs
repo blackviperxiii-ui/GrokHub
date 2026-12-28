@@ -157,6 +157,13 @@ fn the_tab_reads_a_printer_counts_its_print_and_clones_the_slice() {
             .unwrap(),
         SLICE.as_bytes()
     );
+    let sent = super::super::send::load_library_file(&bench.dir, "known-good/bracket.gcode");
+    let sent = sent.unwrap();
+    assert_eq!(sent.upload_name, "bracket.gcode");
+    assert_eq!(sent.gcode_bytes.unwrap(), SLICE.as_bytes());
+    assert!(
+        super::super::send::load_library_file(&bench.dir, "known-good/../bracket.gcode").is_err()
+    );
     // The clone is a sliced file, so the model library doesn't list it.
     assert!(super::super::list_models(&bench.dir).unwrap().is_empty());
     for name in ["../bracket.gcode", "/etc/passwd", "a/b.gcode", "", "x.stl"] {

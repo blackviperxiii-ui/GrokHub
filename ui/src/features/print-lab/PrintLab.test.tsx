@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PrintLab } from "./PrintLab";
 import * as api from "./api";
 import * as ledgerApi from "./ledgerApi";
+import { sendInspect } from "./sendApi";
 import { loadMesh } from "./loadMesh";
 
 vi.mock("./api", () => ({
@@ -31,6 +32,12 @@ vi.mock("./api", () => ({
   printLabImportArtifact: vi.fn(),
   printLabOpenFolder: vi.fn(),
   printLabBlenderPreviews: vi.fn(),
+}));
+
+vi.mock("./sendApi", async (original) => ({
+  ...(await original<typeof import("./sendApi")>()),
+  sendFleet: vi.fn(() => Promise.resolve({ printers: [] })),
+  sendInspect: vi.fn(() => Promise.reject(new Error("no printer"))),
 }));
 
 vi.mock("./ledgerApi", async (original) => ({
@@ -519,8 +526,16 @@ describe("PrintLab", () => {
     expect(await screen.findByText(/0.20mm Standard · Hyper PLA/)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Open in Slicer" }));
     expect(ledgerApi.readClone).toHaveBeenCalledWith("bracket.gcode");
-    expect(await screen.findByText(/bracket\.gcode/)).toBeVisible();
     expect(screen.getByRole("tab", { name: "Slicer" })).toHaveAttribute("aria-selected", "true");
+    // What can be sent to a printer is the clone on screen.
+    await waitFor(() => expect(sendInspect).toHaveBeenLastCalledWith("known-good/bracket.gcode", null));
+    expect(screen.getByRole("button", { name: /Upload only/ })).toBeInTheDocument();
+    // A file from this computer takes the preview over, so nothing is offered to send.
+    await user.upload(screen.getByLabelText("Open sliced file"), new File(["G28\n"], "other.gcode"));
+    expect(screen.queryByRole("button", { name: /Upload only/ })).not.toBeInTheDocument();
+    // Closing the preview lets the clone go too.
+    await user.click(screen.getByRole("button", { name: "Close preview" }));
+    expect(screen.queryByRole("button", { name: /Upload only/ })).not.toBeInTheDocument();
   });
 
   it("reloads the library and opens copies that agent tools save", async () => {

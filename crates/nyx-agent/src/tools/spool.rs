@@ -5,15 +5,16 @@
 //! workspace's folder ([`find`]). Nothing is written in the workspace, so a
 //! helper's sealed work and the project's git status never see these files.
 
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use nyx_core::autotune::device::fnv1a;
 
 const SPOOL_DIR: &str = "tool-output";
-/// Saved outputs kept, newest first, across every workspace's folder. A file
-/// is at most about 385 KiB (the shell keeps 96 KiB head and tail per
-/// stream), so about 7.5 MiB at worst.
+/// Saved outputs kept, newest first, across every workspace's folder. Each
+/// file holds the whole output of its command.
 pub(crate) const SPOOL_KEEP: usize = 20;
 const PREFIX: &str = "shell-";
 const SUFFIX: &str = ".txt";
@@ -21,6 +22,73 @@ const SUFFIX: &str = ".txt";
 const FETCHED: &str = "-fetched";
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// One stream's full output while its command runs. The file is private and
+/// removed when dropped; only the redacted copy made by [`save`] is kept.
+pub(crate) struct Capture {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl Capture {
+    pub(crate) fn create() -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "grokhub-shell-output-{}-{}-{n}.tmp",
+                std::process::id(),
+                nyx_core::now_ms()
+            ));
+            match opts.open(&path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        file: Some(file),
+                        path,
+                    })
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    pub(crate) fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        match self.file.as_mut() {
+            Some(file) => file.write_all(data),
+            None => Err(io::ErrorKind::NotFound.into()),
+        }
+    }
+
+    pub(crate) fn read(mut self) -> io::Result<Vec<u8>> {
+        let file = self.file.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut out = Vec::new();
+        file.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn make_read_only_for_test(&mut self) {
+        self.file = Some(File::open(&self.path).unwrap());
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 /// What to keep a long output for.
 pub(crate) struct Keep<'a> {

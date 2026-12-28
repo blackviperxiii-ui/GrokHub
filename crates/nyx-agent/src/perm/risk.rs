@@ -148,10 +148,32 @@ pub fn trusted_head(token: &str) -> bool {
 }
 
 pub fn is_dangerous(words: &[String]) -> bool {
+    dangerous_at(words, 0)
+}
+
+fn dangerous_at(words: &[String], depth: usize) -> bool {
     let Some(head_tok) = words.first() else {
         return false;
     };
     let head = program_name(head_tok);
+    let head = head.strip_suffix(".com").unwrap_or(&head).to_string();
+    if crate::harness::destructive_head(&head) {
+        return true;
+    }
+    // `reg add HKLM\...` and similar registry writes.
+    if head == "reg"
+        && words.get(1).is_some_and(|verb| {
+            matches!(
+                verb.to_ascii_lowercase().as_str(),
+                "add" | "delete" | "import" | "restore" | "copy" | "load" | "unload"
+            )
+        })
+    {
+        return true;
+    }
+    if matches!(head.as_str(), "powershell" | "pwsh" | "cmd") {
+        return depth > 4 || nested_windows_dangerous(&head, &words[1..], depth + 1);
+    }
     if matches!(
         head.as_str(),
         "rm" | "chmod"
@@ -185,6 +207,71 @@ pub fn is_dangerous(words: &[String]) -> bool {
         return true;
     }
     false
+}
+
+/// A command run through `powershell`, `pwsh` or `cmd /c`, judged by the
+/// head of each inner statement.
+fn nested_windows_dangerous(shell: &str, args: &[String], depth: usize) -> bool {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        let flag = arg.to_ascii_lowercase();
+        if shell == "cmd" {
+            if flag.starts_with('/') {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if !(flag.starts_with(['-', '/']) && flag.len() > 1) {
+            break;
+        }
+        let flag = format!("-{}", &flag[1..]);
+        if flag == "-ec" || "-encodedcommand".starts_with(&flag) {
+            // The encoded script can't be read here.
+            return true;
+        }
+        i += if matches!(
+            flag.as_str(),
+            "-executionpolicy"
+                | "-ep"
+                | "-ex"
+                | "-exec"
+                | "-windowstyle"
+                | "-w"
+                | "-workingdirectory"
+                | "-wd"
+                | "-configurationname"
+                | "-inputformat"
+                | "-if"
+                | "-outputformat"
+                | "-of"
+                | "-psconsolefile"
+                | "-settingsfile"
+                | "-version"
+                | "-v"
+        ) {
+            2
+        } else {
+            1
+        };
+    }
+    let Some(rest) = args.get(i..) else {
+        return false;
+    };
+    rest.join(" ")
+        .split([';', '|', '&', '\n', '\r', '{', '}', '(', ')'])
+        .any(|part| {
+            let mut inner: Vec<String> = part
+                .split_whitespace()
+                .map(|w| w.trim_matches(['"', '\'']).to_string())
+                .filter(|w| !w.is_empty())
+                .collect();
+            // `$x = Remove-Item a.txt`
+            if inner.len() >= 2 && inner[0].starts_with('$') && inner[1] == "=" {
+                inner.drain(..2);
+            }
+            dangerous_at(&inner, depth)
+        })
 }
 
 pub fn is_readonly(words: &[String]) -> bool {
@@ -1024,4 +1111,74 @@ fn rg_pre(words: &[String]) -> bool {
             || word == "--pre-glob"
             || word.starts_with("--pre-glob=")
     })
+}
+
+#[cfg(test)]
+mod powershell_risk_tests {
+    use super::*;
+
+    fn words(command: &str) -> Vec<String> {
+        command.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn powershell_destructive_cmdlets_are_dangerous_and_never_read_only() {
+        for command in [
+            "Remove-Item C:\\work\\a.txt -Recurse",
+            "REMOVE-ITEM a.txt",
+            "Microsoft.PowerShell.Management\\Remove-Item a.txt",
+            "Set-Content a.txt hello",
+            "Add-Content a.txt hello",
+            "Clear-Content a.txt",
+            "Stop-Process -Name notepad",
+            "Move-Item a.txt b.txt",
+            "Out-File a.txt",
+            "Set-ItemProperty HKCU:\\Software\\x a 1",
+            "Format-Volume -DriveLetter D",
+            "Stop-Computer",
+            "del a.txt",
+            "ri a.txt",
+        ] {
+            let w = words(command);
+            assert!(is_dangerous(&w), "{command}");
+            assert!(!is_readonly(&w), "{command}");
+            let facts = crate::perm::split::analyze_with(command, true);
+            assert!(facts.dangerous, "{command}: {facts:?}");
+        }
+        for inner in [
+            "Get-ChildItem; Remove-Item a.txt",
+            "Get-Process | Stop-Process",
+            "$x = Set-Content a.txt hello",
+        ] {
+            let w = vec![
+                "pwsh".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                inner.into(),
+            ];
+            assert!(is_dangerous(&w), "{inner}");
+        }
+        let cmd = vec!["cmd.exe".into(), "/c".into(), "del".into(), "a.txt".into()];
+        assert!(is_dangerous(&cmd));
+    }
+
+    #[test]
+    fn powershell_reads_and_mentions_of_writers_stay_read_only() {
+        for command in [
+            "Get-ChildItem",
+            "Get-Content Remove-Item",
+            "Get-Process",
+            "ls",
+        ] {
+            let w = words(command);
+            assert!(!is_dangerous(&w), "{command}");
+            assert!(is_readonly(&w), "{command}");
+        }
+        let w = vec![
+            "powershell".into(),
+            "-Command".into(),
+            "Get-ChildItem".into(),
+        ];
+        assert!(!is_dangerous(&w));
+    }
 }

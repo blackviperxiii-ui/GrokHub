@@ -193,7 +193,7 @@ export function PrintHistory({ printer, printers, state, spools, onPrinter, onRe
               Sliced with {[cloned.presets.printer, cloned.presets.process, ...cloned.presets.filaments].filter(Boolean).join(" · ")}
             </p>
           )}
-          <p className="ledger-muted">To print it again, ask in Chat to upload it to a printer.</p>
+          <p className="ledger-muted">Open it in the Slicer to look it over and send it to a printer.</p>
           <div className="ledger-row">
             <button type="button" onClick={() => onOpenClone(cloned.name)}>Open in Slicer</button>
             <button type="button" className="quiet" onClick={() => setCloned(null)}>Dismiss</button>

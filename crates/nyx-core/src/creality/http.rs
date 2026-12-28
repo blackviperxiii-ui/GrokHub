@@ -4,6 +4,8 @@ use std::io::Read;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde_json::Value;
 
 use super::control::ControlError;
@@ -195,4 +197,233 @@ pub(super) fn encode(raw: &str) -> String {
     url::form_urlencoded::byte_serialize(raw.as_bytes())
         .collect::<String>()
         .replace('+', "%20")
+}
+
+const CAMERA_PORT: u16 = 8000;
+const SDP_CAP: usize = 64 * 1024;
+
+/// Exchange a receive-only WebRTC offer with a saved printer's camera.
+pub fn camera_offer(target: &super::Target, offer: &str) -> Result<String, String> {
+    camera_offer_at(target, offer, CAMERA_PORT)
+}
+
+fn camera_offer_at(target: &super::Target, offer: &str, port: u16) -> Result<String, String> {
+    let super::Link::Lan { ip, .. } = &target.link else {
+        return Err("The chamber camera needs a network printer.".into());
+    };
+    if !crate::print_alerts::is_lan_ip(ip) {
+        return Err("Only printers on this network can be used.".into());
+    }
+    if offer.len() > SDP_CAP || !offer.starts_with("v=0") {
+        return Err("The camera offer isn't valid.".into());
+    }
+    let offer = numeric_camera_candidates(offer, *ip, port);
+    let body = serde_json::to_vec(&serde_json::json!({"type": "offer", "sdp": offer}))
+        .map_err(|e| e.to_string())?;
+    let response = agent(READ)
+        .post(&url(*ip, port, "/call/webrtc_local"))
+        // Creality's camera service expects this literal content type.
+        .header("Content-Type", "plain/text")
+        .send_string(&STANDARD.encode(body))
+        .map_err(|e| format!("Couldn't reach the chamber camera: {e}"))?;
+    if !(200..300).contains(&response.status()) {
+        return Err(format!(
+            "The chamber camera answered HTTP {}.",
+            response.status()
+        ));
+    }
+    let mut encoded = String::new();
+    response
+        .into_reader()
+        .take((SDP_CAP * 2 + 1) as u64)
+        .read_to_string(&mut encoded)
+        .map_err(|e| format!("Couldn't read the chamber camera's answer: {e}"))?;
+    let invalid = || "The chamber camera didn't return a valid answer.".to_string();
+    if encoded.len() > SDP_CAP * 2 {
+        return Err(invalid());
+    }
+    let compact: String = encoded
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let decoded = STANDARD.decode(compact).map_err(|_| invalid())?;
+    let answer: Value = serde_json::from_slice(&decoded).map_err(|_| invalid())?;
+    if answer.get("type").and_then(Value::as_str) != Some("answer") {
+        return Err(invalid());
+    }
+    answer
+        .get("sdp")
+        .and_then(Value::as_str)
+        .filter(|sdp| sdp.len() <= SDP_CAP && sdp.starts_with("v=0"))
+        .map(str::to_string)
+        .ok_or_else(invalid)
+}
+
+/// Creality firmware may not resolve the mDNS names browsers put in ICE
+/// candidates. Use this computer's address on the route to the printer.
+fn numeric_camera_candidates(offer: &str, ip: IpAddr, port: u16) -> String {
+    if !ip.is_ipv4() || !offer.contains(".local") {
+        return offer.to_string();
+    }
+    // Connecting a UDP socket only selects a local route; it sends no packet.
+    let local = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|socket| {
+            socket.connect((ip, port))?;
+            socket.local_addr()
+        })
+        .ok()
+        .map(|addr| addr.ip())
+        .filter(|local| !local.is_unspecified());
+    let Some(local) = local else {
+        return offer.to_string();
+    };
+    offer
+        .split_inclusive('\n')
+        .map(|line| {
+            let body = line.trim_end_matches(['\r', '\n']);
+            let ending = &line[body.len()..];
+            let Some(candidate) = body.strip_prefix("a=candidate:") else {
+                return line.to_string();
+            };
+            let mut fields: Vec<String> = candidate.split(' ').map(str::to_string).collect();
+            if fields.len() >= 8
+                && fields[6] == "typ"
+                && fields[7] == "host"
+                && fields[4].ends_with(".local")
+            {
+                fields[4] = local.to_string();
+                format!("a=candidate:{}{ending}", fields.join(" "))
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    fn target(ip: &str) -> super::super::Target {
+        super::super::Target {
+            link: super::super::Link::Lan {
+                ip: ip.parse().unwrap(),
+                ports: super::super::Ports::default(),
+            },
+            key: None,
+        }
+    }
+
+    fn serve(status: &str, body: String) -> (u16, std::thread::JoinHandle<(String, String)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status = status.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = String::new();
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        len = value.trim().parse().unwrap();
+                    }
+                }
+                headers.push_str(&line);
+            }
+            let mut request = vec![0; len];
+            reader.read_exact(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nLocation: http://127.0.0.1:1/\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            (headers, String::from_utf8(request).unwrap())
+        });
+        (port, handle)
+    }
+
+    fn encoded(value: Value) -> String {
+        STANDARD.encode(serde_json::to_vec(&value).unwrap())
+    }
+
+    #[test]
+    fn camera_exchanges_base64_json_and_rewrites_mdns_candidates() {
+        let answer = "v=0\r\ns=answer\r\n";
+        let (port, server) = serve(
+            "200 OK",
+            encoded(serde_json::json!({"type": "answer", "sdp": answer})),
+        );
+        let offer = "v=0\r\na=candidate:1 1 udp 2122 browser.local 50000 typ host\r\na=candidate:2 1 udp 100 192.168.1.9 50001 typ host\r\n";
+        assert_eq!(
+            camera_offer_at(&target("127.0.0.1"), offer, port).unwrap(),
+            answer
+        );
+        let (headers, body) = server.join().unwrap();
+        assert!(headers.starts_with("POST /call/webrtc_local HTTP/1.1\r\n"));
+        assert!(headers
+            .to_ascii_lowercase()
+            .contains("content-type: plain/text\r\n"));
+        let decoded: Value = serde_json::from_slice(&STANDARD.decode(body).unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            serde_json::json!({
+                "type": "offer",
+                "sdp": "v=0\r\na=candidate:1 1 udp 2122 127.0.0.1 50000 typ host\r\na=candidate:2 1 udp 100 192.168.1.9 50001 typ host\r\n"
+            })
+        );
+    }
+
+    #[test]
+    fn camera_rejects_bad_answers_redirects_and_non_lan_printers() {
+        for (status, body) in [
+            ("200 OK", String::new()),
+            ("200 OK", "not base64!".to_string()),
+            (
+                "200 OK",
+                encoded(serde_json::json!({"type": "offer", "sdp": "v=0\r\n"})),
+            ),
+            (
+                "200 OK",
+                encoded(serde_json::json!({"type": "answer", "sdp": "invalid"})),
+            ),
+            ("302 Found", String::new()),
+            ("503 Service Unavailable", String::new()),
+        ] {
+            let (port, server) = serve(status, body);
+            assert!(camera_offer_at(&target("127.0.0.1"), "v=0\r\n", port).is_err());
+            server.join().unwrap();
+        }
+        assert_eq!(
+            camera_offer(&target("8.8.8.8"), "v=0\r\n").unwrap_err(),
+            "Only printers on this network can be used."
+        );
+        let usb = super::super::Target {
+            link: super::super::Link::Usb {
+                path: "/dev/ttyUSB0".into(),
+            },
+            key: None,
+        };
+        assert_eq!(
+            camera_offer(&usb, "v=0\r\n").unwrap_err(),
+            "The chamber camera needs a network printer."
+        );
+        assert_eq!(
+            camera_offer(&target("127.0.0.1"), "invalid").unwrap_err(),
+            "The camera offer isn't valid."
+        );
+    }
 }

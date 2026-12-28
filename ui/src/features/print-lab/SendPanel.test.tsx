@@ -1,0 +1,269 @@
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as sendApi from "./sendApi";
+import { SendPanel } from "./SendPanel";
+
+vi.mock("./sendApi", async () => {
+  const actual = await vi.importActual<typeof sendApi>("./sendApi");
+  return {
+    ...actual,
+    sendFleet: vi.fn(),
+    sendInspect: vi.fn(),
+    sendUpload: vi.fn(),
+    sendPreparePrint: vi.fn(),
+    sendApprovePrint: vi.fn(),
+    sendDiscardCard: vi.fn(),
+  };
+});
+
+const INSPECT: sendApi.SendInspect = {
+  file: "bird.gcode.3mf",
+  uploadName: "bird.gcode",
+  isSliced: true,
+  hasPaintColor: true,
+  hasSliceInfo: true,
+  predictionS: 1200,
+  printer: "K2 Plus",
+  hasCfs: true,
+  printerError: null,
+  filaments: [
+    {
+      index: 1,
+      tool: 0,
+      toolId: "T1A",
+      color: "#FF0000",
+      material: "PLA",
+      grams: 10,
+      meters: 3.3,
+      paintedTriangles: 12,
+      fromPaint: true,
+      fromSliceInfo: true,
+      suggestedSlot: { boxId: 1, slotId: 0 },
+      suggestedLabel: "A1",
+      materialMatch: true,
+      warning: null,
+    },
+    {
+      index: 2,
+      tool: 1,
+      toolId: "T1B",
+      color: "#00FF00",
+      material: "PETG",
+      grams: 15,
+      meters: 5.0,
+      paintedTriangles: 8,
+      fromPaint: true,
+      fromSliceInfo: true,
+      suggestedSlot: { boxId: 1, slotId: 1 },
+      suggestedLabel: "A2",
+      materialMatch: true,
+      warning: null,
+    },
+  ],
+  slots: [
+    { boxId: 1, slotId: 0, label: "A1", tCode: "T1A", state: "rfid", material: "PLA", name: "Red PLA", color: "#ff0000", percent: 90, selected: false },
+    { boxId: 1, slotId: 1, label: "A2", tCode: "T1B", state: "rfid", material: "PETG", name: "Green PETG", color: "#00ff00", percent: 80, selected: false },
+    { boxId: 1, slotId: 2, label: "A3", tCode: "T1C", state: "manual", material: "ABS", name: "Black ABS", color: "#111111", percent: 50, selected: false },
+    { boxId: 1, slotId: 3, label: "A4", tCode: "T1D", state: "rfid", material: "PLA", name: "Blue PLA", color: "#0000ff", percent: 70, selected: false },
+  ],
+};
+
+const CARD: sendApi.SendApprovalCard = {
+  cardId: 7,
+  printer: "K2 Plus",
+  address: "192.168.1.50",
+  file: "bird.gcode",
+  canStart: true,
+  checks: [
+    { what: "Material", verdict: "pass", detail: "filament 1 (PLA) from box 1 slot 1" },
+    { what: "Build plate", verdict: "confirm", detail: "The plate is on, clean and empty." },
+  ],
+  mappings: [
+    { tool: 0, toolId: "T1A", slotLabel: "A1", tCode: "T1A" },
+    { tool: 1, toolId: "T1B", slotLabel: "A2", tCode: "T1B" },
+  ],
+  wasteNotes: [],
+};
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(sendApi.sendFleet).mockResolvedValue({
+    printers: [{ name: "K2 Plus", link: "192.168.1.50", lan: true, k2Plus: true }],
+  });
+  vi.mocked(sendApi.sendInspect).mockResolvedValue(INSPECT);
+  vi.mocked(sendApi.sendUpload).mockResolvedValue({
+    printer: "K2 Plus",
+    file: "bird.gcode.3mf",
+    uploadedName: "bird.gcode",
+    bytes: 4096,
+  });
+  vi.mocked(sendApi.sendPreparePrint).mockResolvedValue(CARD);
+  vi.mocked(sendApi.sendApprovePrint).mockResolvedValue({
+    printer: "K2 Plus",
+    file: "bird.gcode",
+    confirmed: true,
+  });
+  vi.mocked(sendApi.sendDiscardCard).mockResolvedValue(undefined);
+});
+
+describe("SendPanel", () => {
+  it("renders painted filaments and A1-A4 CFS slot cards", async () => {
+    render(
+      <SendPanel
+        file="bird.gcode.3mf"
+        waste={sendApi.DEFAULT_WASTE_REDUCTION}
+        onWasteChange={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId("cfs-slot-A1")).toHaveTextContent("F1");
+    expect(screen.getByTestId("cfs-slot-A2")).toHaveTextContent("F2");
+    expect(screen.getByTestId("cfs-slot-A3")).toHaveTextContent("ABS");
+    expect(screen.getByTestId("cfs-slot-A4")).toHaveTextContent("Blue".length > 0 ? "PLA" : "");
+    expect(screen.getByText("12 tris")).toBeVisible();
+    expect(screen.getByText("8 tris")).toBeVisible();
+  });
+
+  it("supports manual slot override, mismatch warning, and Auto Mapping reset", async () => {
+    const user = userEvent.setup();
+    render(
+      <SendPanel
+        file="bird.gcode.3mf"
+        waste={sendApi.DEFAULT_WASTE_REDUCTION}
+        onWasteChange={vi.fn()}
+      />,
+    );
+    const select = await screen.findByLabelText("Slot for Filament 1");
+    expect(select).toHaveValue("1:0");
+
+    await user.selectOptions(select, "1:2");
+    expect(select).toHaveValue("1:2");
+    expect(screen.getByText(/Material mismatch: job needs PLA, slot A3 has ABS/)).toBeVisible();
+    expect(screen.getByTestId("cfs-slot-A3")).toHaveTextContent("F1");
+
+    await user.click(screen.getByRole("button", { name: "Auto Mapping" }));
+    expect(select).toHaveValue("1:0");
+    expect(screen.queryByText(/Material mismatch/)).not.toBeInTheDocument();
+  });
+
+  it("toggles waste-reduction checkboxes via onWasteChange", async () => {
+    const user = userEvent.setup();
+    const onWasteChange = vi.fn();
+    render(
+      <SendPanel
+        file="bird.gcode.3mf"
+        waste={sendApi.DEFAULT_WASTE_REDUCTION}
+        onWasteChange={onWasteChange}
+      />,
+    );
+    await screen.findByTestId("cfs-slot-A1");
+    await user.click(screen.getByLabelText("Flush into infill"));
+    expect(onWasteChange).toHaveBeenLastCalledWith({
+      flushIntoInfill: true,
+      flushIntoSupport: false,
+      reducePurgeVolume: false,
+    });
+    await user.click(screen.getByLabelText("Flush into supports"));
+    expect(onWasteChange).toHaveBeenLastCalledWith({
+      flushIntoInfill: false,
+      flushIntoSupport: true,
+      reducePurgeVolume: false,
+    });
+    await user.click(screen.getByLabelText("Reduce purge volume"));
+    expect(onWasteChange).toHaveBeenLastCalledWith({
+      flushIntoInfill: false,
+      flushIntoSupport: false,
+      reducePurgeVolume: true,
+    });
+  });
+
+  it("Upload only uploads without preparing or starting a print", async () => {
+    const user = userEvent.setup();
+    render(
+      <SendPanel
+        file="bird.gcode.3mf"
+        waste={sendApi.DEFAULT_WASTE_REDUCTION}
+        onWasteChange={vi.fn()}
+      />,
+    );
+    const btn = await screen.findByRole("button", { name: "Upload only" });
+    await waitFor(() => expect(btn).toBeEnabled());
+    await user.click(btn);
+    expect(sendApi.sendUpload).toHaveBeenCalledWith("bird.gcode.3mf", "K2 Plus");
+    expect(sendApi.sendPreparePrint).not.toHaveBeenCalled();
+    expect(sendApi.sendApprovePrint).not.toHaveBeenCalled();
+    expect(await screen.findByText(/Uploaded bird\.gcode \(4096 bytes\) to K2 Plus/)).toBeVisible();
+  });
+
+  it("Upload & print opens a one-tap Tier-2 approval card and never auto-retries on error", async () => {
+    const user = userEvent.setup();
+    render(
+      <SendPanel
+        file="bird.gcode.3mf"
+        waste={sendApi.DEFAULT_WASTE_REDUCTION}
+        onWasteChange={vi.fn()}
+      />,
+    );
+    const btn = await screen.findByRole("button", { name: "Upload & print" });
+    await waitFor(() => expect(btn).toBeEnabled());
+    await user.click(btn);
+
+    const group = await screen.findByRole("group", { name: "Approve print start" });
+    expect(within(group).getByText("T1A → A1 (T1A)")).toBeVisible();
+    expect(within(group).getByText("T1B → A2 (T1B)")).toBeVisible();
+    expect(sendApi.sendApprovePrint).not.toHaveBeenCalled();
+
+    vi.mocked(sendApi.sendApprovePrint).mockRejectedValueOnce(
+      new Error("Moonraker box.map did not match filament 1 to A1"),
+    );
+    await user.click(within(group).getByRole("button", { name: "Approve & start print" }));
+    expect(sendApi.sendApprovePrint).toHaveBeenCalledTimes(1);
+    expect(sendApi.sendApprovePrint).toHaveBeenCalledWith(7);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Moonraker box.map did not match");
+    expect(screen.queryByRole("group", { name: "Approve print start" })).not.toBeInTheDocument();
+  });
+
+  it("discards an open approval card when the panel goes to another file", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <SendPanel key="a" file="a.gcode" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />,
+    );
+    await user.click(await screen.findByRole("button", { name: /Upload & print/i }));
+    await screen.findByText(/Confirm print start/);
+    rerender(<SendPanel key="b" file="b.gcode" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    expect(sendApi.sendDiscardCard).toHaveBeenCalledWith(CARD.cardId);
+    expect(screen.queryByText(/Confirm print start/)).not.toBeInTheDocument();
+  });
+
+  it("disables approve when preflight fails and discards on Not now", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendApi.sendPreparePrint).mockResolvedValueOnce({
+      ...CARD,
+      cardId: null,
+      canStart: false,
+      checks: [{ what: "Material", verdict: "fail", detail: "Materials don't match." }],
+    });
+    render(
+      <SendPanel
+        file="bird.gcode.3mf"
+        waste={sendApi.DEFAULT_WASTE_REDUCTION}
+        onWasteChange={vi.fn()}
+      />,
+    );
+    const btn = await screen.findByRole("button", { name: "Upload & print" });
+    await waitFor(() => expect(btn).toBeEnabled());
+    await user.click(btn);
+
+    const group = await screen.findByRole("group", { name: "Approve print start" });
+    expect(within(group).getByRole("button", { name: "Approve & start print" })).toBeDisabled();
+
+    vi.mocked(sendApi.sendPreparePrint).mockResolvedValueOnce(CARD);
+    await user.click(within(group).getByRole("button", { name: "Not now" }));
+    expect(screen.queryByRole("group", { name: "Approve print start" })).not.toBeInTheDocument();
+
+    await user.click(btn);
+    const second = await screen.findByRole("group", { name: "Approve print start" });
+    await user.click(within(second).getByRole("button", { name: "Not now" }));
+    expect(sendApi.sendDiscardCard).toHaveBeenCalledWith(7);
+  });
+});
