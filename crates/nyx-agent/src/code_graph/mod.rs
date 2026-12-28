@@ -3,7 +3,7 @@
 //! `code_explore` (and tests) call [`explore`]. The DB lives under the config
 //! dir, never inside the workspace. `repo_map` stays the in-memory ranked map.
 
-mod extract;
+pub(crate) mod extract;
 mod query;
 mod resolve;
 pub(crate) mod sampling;
@@ -22,21 +22,26 @@ pub fn explore(
     config_dir: &Path,
     req: &ExploreRequest,
 ) -> Result<String, String> {
-    if req.query.trim().is_empty() {
+    let path = req.path.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    let query = req.query.trim();
+    if req.mode == ExploreMode::Outline {
+        if path.is_none() {
+            return Err("path is required when mode is outline".into());
+        }
+    } else if query.is_empty() {
         return Err("query is required".into());
     }
     let root = workspace
         .canonicalize()
         .map_err(|e| format!("workspace: {e}"))?;
     let mut focus = Vec::new();
-    if let Some(path) = req.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        focus.push(path.to_string());
+    if let Some(p) = path {
+        focus.push(p.to_string());
     }
-    let query = req.query.trim();
-    if req.mode == ExploreMode::Outline
-        || query.contains('/')
-        || query.contains('\\')
-        || extract::Lang::from_path(Path::new(query)).is_some()
+    if !query.is_empty()
+        && (query.contains('/')
+            || query.contains('\\')
+            || extract::Lang::from_path(Path::new(query)).is_some())
     {
         focus.push(query.to_string());
     }

@@ -81,11 +81,18 @@ pub fn render(
     let snippet_lines = snippet_cap(stats.files);
     let mut out = String::new();
 
-    if stats.indexed + stats.changed + stats.removed > 0 {
-        out.push_str(&format!(
-            "Sync: indexed {}, changed {}, removed {}\n",
-            stats.indexed, stats.changed, stats.removed
-        ));
+    if stats.indexed + stats.changed + stats.removed + stats.skipped > 0 {
+        if stats.skipped > 0 {
+            out.push_str(&format!(
+                "Sync: indexed {}, changed {}, removed {}, skipped {}\n",
+                stats.indexed, stats.changed, stats.removed, stats.skipped
+            ));
+        } else {
+            out.push_str(&format!(
+                "Sync: indexed {}, changed {}, removed {}\n",
+                stats.indexed, stats.changed, stats.removed
+            ));
+        }
     }
     if stats.capped {
         out.push_str(&format!(
@@ -107,9 +114,9 @@ pub fn render(
         return Ok(clip(out, budget));
     }
     hits.sort_by(|a, b| {
-        b.exported
-            .cmp(&a.exported)
-            .then(b.callers.cmp(&a.callers))
+        b.callers
+            .cmp(&a.callers)
+            .then(b.exported.cmp(&a.exported))
             .then(a.path.cmp(&b.path))
             .then(a.start_line.cmp(&b.start_line))
     });
@@ -141,7 +148,7 @@ pub fn render(
         }
     }
     if matches!(mode, ExploreMode::Auto | ExploreMode::Callers) {
-        let block = callers(conn, workspace, best.id)?;
+        let block = callers(conn, workspace, best.id, &best.name)?;
         if !block.is_empty() {
             out.push_str("Callers:\n");
             out.push_str(&block);
@@ -172,18 +179,63 @@ pub fn render(
     Ok(clip(out, budget))
 }
 
+fn filter_path(hits: &mut Vec<Hit>, path: Option<&str>) {
+    if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = p.replace('\\', "/");
+        let p = p.trim_start_matches("./");
+        hits.retain(|h| {
+            h.path == p || h.path.starts_with(&format!("{p}/")) || h.path.starts_with(p)
+        });
+    }
+}
+
 fn lookup(conn: &Connection, query: &str, path: Option<&str>) -> Result<Vec<Hit>, String> {
     let q = query.trim();
     let mut hits = lookup_exact(conn, q)?;
-    if hits.is_empty() {
-        hits = lookup_fts(conn, q)?;
+    filter_path(&mut hits, path);
+    if !hits.is_empty() {
+        return Ok(hits);
     }
-    if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = p.replace('\\', "/");
-        hits.retain(|h| {
-            h.path == p || h.path.starts_with(&format!("{p}/")) || h.path.starts_with(&p)
-        });
+    let raw_terms: Vec<&str> = q
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| t.len() >= 2)
+        .collect();
+    if raw_terms.is_empty() {
+        return Ok(Vec::new());
     }
+    // 1) FTS exact (AND quoted)
+    let and_q = raw_terms
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut hits = query_fts(conn, &and_q)?;
+    filter_path(&mut hits, path);
+    if !hits.is_empty() {
+        return Ok(hits);
+    }
+    // 2) FTS OR quoted
+    if raw_terms.len() > 1 {
+        let or_q = raw_terms
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let mut hits = query_fts(conn, &or_q)?;
+        filter_path(&mut hits, path);
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+    }
+    // 3) FTS prefix on longest token
+    let longest =
+        raw_terms.iter().copied().fold(
+            raw_terms[0],
+            |best, t| if t.len() > best.len() { t } else { best },
+        );
+    let prefix_q = format!("\"{longest}\"*");
+    let mut hits = query_fts(conn, &prefix_q)?;
+    filter_path(&mut hits, path);
     Ok(hits)
 }
 
@@ -191,37 +243,30 @@ fn lookup_exact(conn: &Connection, q: &str) -> Result<Vec<Hit>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT s.id, f.path, s.kind, s.name, s.qualified, s.signature, s.start_line, s.end_line, s.exported,
-                    (SELECT count(*) FROM edges e WHERE e.dst_symbol = s.id AND e.kind = 'calls')
+                    (SELECT count(*) FROM edges e WHERE e.dst_symbol = s.id AND e.kind = 'calls') AS caller_count
              FROM symbols s JOIN files f ON f.id = s.file_id
-             WHERE s.name = ?1 OR s.qualified = ?1",
+             WHERE s.name = ?1 OR s.qualified = ?1
+             ORDER BY caller_count DESC, s.exported DESC, f.path, s.start_line",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt.query_map([q], row_hit).map_err(|e| e.to_string())?;
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
-fn lookup_fts(conn: &Connection, q: &str) -> Result<Vec<Hit>, String> {
-    let terms: Vec<String> = q
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|t| t.len() >= 2)
-        .map(|t| format!("\"{t}\""))
-        .collect();
-    if terms.is_empty() {
-        return Ok(Vec::new());
-    }
-    let match_q = terms.join(" ");
+fn query_fts(conn: &Connection, match_q: &str) -> Result<Vec<Hit>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT s.id, f.path, s.kind, s.name, s.qualified, s.signature, s.start_line, s.end_line, s.exported,
-                    (SELECT count(*) FROM edges e WHERE e.dst_symbol = s.id AND e.kind = 'calls')
+                    (SELECT count(*) FROM edges e WHERE e.dst_symbol = s.id AND e.kind = 'calls') AS caller_count
              FROM symbols_fts
              JOIN symbols s ON s.id = symbols_fts.rowid
              JOIN files f ON f.id = s.file_id
-             WHERE symbols_fts MATCH ?1",
+             WHERE symbols_fts MATCH ?1
+             ORDER BY caller_count DESC, s.exported DESC, bm25(symbols_fts), f.path, s.start_line",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([&match_q], row_hit)
+        .query_map([match_q], row_hit)
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
@@ -258,36 +303,74 @@ fn snippet(workspace: &Path, hit: &Hit, max_lines: usize) -> Option<String> {
     Some(out)
 }
 
-fn callers(conn: &Connection, workspace: &Path, id: i64) -> Result<String, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT f.path, e.line, COALESCE(s.qualified, ''), e.src_file
-             FROM edges e
-             JOIN files f ON f.id = e.src_file
-             LEFT JOIN symbols s ON s.id = e.src_symbol
-             WHERE e.dst_symbol = ?1 AND e.kind = 'calls'
-             ORDER BY f.path, e.line",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?;
+fn callers(conn: &Connection, workspace: &Path, id: i64, name: &str) -> Result<String, String> {
     let mut out = String::new();
-    for row in rows {
-        let (path, line, enclosing) = row.map_err(|e| e.to_string())?;
-        let src_line = read_line(workspace, &path, line as usize).unwrap_or_default();
-        let who = if enclosing.is_empty() {
-            path.clone()
-        } else {
-            enclosing
-        };
-        out.push_str(&format!("{path}:{line}  {who}  {src_line}\n"));
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.path, e.line, COALESCE(s.qualified, ''), e.soft
+                 FROM edges e
+                 JOIN files f ON f.id = e.src_file
+                 LEFT JOIN symbols s ON s.id = e.src_symbol
+                 WHERE e.dst_symbol = ?1 AND e.kind = 'calls'
+                 ORDER BY e.soft, f.path, e.line",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (path, line, enclosing, soft) = row.map_err(|e| e.to_string())?;
+            let src_line = read_line(workspace, &path, line as usize).unwrap_or_default();
+            let who = if enclosing.is_empty() {
+                path.clone()
+            } else {
+                enclosing
+            };
+            if soft {
+                out.push_str(&format!("{path}:{line}  {who}  [same-dir]  {src_line}\n"));
+            } else {
+                out.push_str(&format!("{path}:{line}  {who}  {src_line}\n"));
+            }
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.path, e.line, COALESCE(s.qualified, '')
+                 FROM edges e
+                 JOIN files f ON f.id = e.src_file
+                 LEFT JOIN symbols s ON s.id = e.src_symbol
+                 WHERE e.dst_symbol IS NULL AND e.dst_name = ?1 AND e.kind = 'calls'
+                 ORDER BY f.path, e.line",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([name], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (path, line, enclosing) = row.map_err(|e| e.to_string())?;
+            let src_line = read_line(workspace, &path, line as usize).unwrap_or_default();
+            let who = if enclosing.is_empty() {
+                path.clone()
+            } else {
+                enclosing
+            };
+            out.push_str(&format!("{path}:{line}  {who}  [unresolved]  {src_line}\n"));
+        }
     }
     Ok(out)
 }
@@ -397,12 +480,17 @@ fn outline(
     budget: usize,
     out: &mut String,
 ) -> Result<String, String> {
-    let path = req
+    let raw_path = req
         .path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(req.query.trim());
+        .ok_or_else(|| "path is required when mode is outline".to_string())?;
+    let path = raw_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string();
     let mut stmt = conn
         .prepare(
             "SELECT f.path, s.start_line, s.end_line, s.kind, s.qualified, s.signature
@@ -411,7 +499,7 @@ fn outline(
              ORDER BY f.path, s.start_line",
         )
         .map_err(|e| e.to_string())?;
-    let like = format!("{}/%", path.trim_end_matches('/'));
+    let like = format!("{path}/%");
     let rows = stmt
         .query_map(rusqlite::params![path, like], |r| {
             Ok(format!(
@@ -433,8 +521,7 @@ fn outline(
     }
     if n == 0 {
         out.push_str(&format!(
-            "No symbol matched `{}`. Try grep with that query.\n",
-            req.query.trim()
+            "No symbol matched `{path}`. Try grep with that path.\n"
         ));
     }
     Ok(clip(out.clone(), budget))
