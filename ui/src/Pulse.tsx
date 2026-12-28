@@ -269,12 +269,15 @@ function useFeedDwell(listRef: { current: HTMLUListElement | null }, idsKey: str
  * chat box (an idea's action, or a post to discuss); nothing runs until it
  * is sent there. */
 export function Pulse({
+  focus,
   onRun,
   onOpenInterests,
   onOpenPersonal,
   onOpenModel,
   remote = false,
 }: {
+  /** A card or idea another page asked to show. `n` repeats the same item. */
+  focus?: { id: string; n: number };
   /** `conversationId`: the card's own chat, opened (or reopened) first. */
   onRun: (text: string, conversationId?: string) => void;
   /** Settings → Pulse, where interests are added. */
@@ -455,6 +458,58 @@ export function Pulse({
       el.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
     }
   }
+
+  const handledFocus = useRef<{ id: string; n: number } | null>(null);
+  const refreshedFocus = useRef<{ id: string; n: number } | null>(null);
+
+  useEffect(() => {
+    if (!focus || !page || handledFocus.current === focus) return;
+    const index = page.feed.findIndex((post) => post.id === focus.id);
+    const idea = page.ideas.some((group) => group.ideas.some((item) => item.id === focus.id));
+    const wanted: Tab | null = index >= 0 ? "feed" : idea ? "ideas" : null;
+    const timer = window.setTimeout(() => {
+      if (!wanted) {
+        // Home may show a card newer than the Pulse page kept in memory.
+        if (refreshedFocus.current !== focus) {
+          refreshedFocus.current = focus;
+          const seq = ++loadSeq.current;
+          void getPulse().then(
+            (next) => {
+              if (!closed.current && seq === loadSeq.current) landed(next);
+            },
+            () => {},
+          );
+        }
+        return;
+      }
+      if (tab !== wanted) {
+        setTab(wanted);
+        return;
+      }
+      if (index >= 0 && index >= shown) {
+        setPaged(index + 1);
+        return;
+      }
+      const root = document.querySelector<HTMLElement>(".page-shell.pulse");
+      if (!root) return;
+      const el = Array.from(root.querySelectorAll<HTMLElement>("[data-card-id], [data-idea-id]")).find(
+        (item) => (wanted === "feed" ? item.dataset.cardId : item.dataset.ideaId) === focus.id,
+      );
+      if (!el) return;
+      handledFocus.current = focus;
+      if (wanted === "feed") {
+        setSelected({ id: focus.id, index });
+        focusCard(focus.id);
+      } else {
+        el.focus({ preventScroll: true });
+        if (typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
+        }
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+    // focusCard reads the current DOM; the listed values determine when the target renders.
+  }, [focus, page, tab, shown, landed]);
 
   function togglePostOpen(post: { id: string; review?: string }) {
     setOpenById((prev) => ({

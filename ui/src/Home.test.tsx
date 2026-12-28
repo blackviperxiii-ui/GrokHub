@@ -242,7 +242,7 @@ describe("Home", () => {
 
     expect(within(tile("Recent Chats")).getByRole("button", { name: "Untitled chat" })).toBeInTheDocument();
     expect(tile("Automations")).toHaveTextContent("2 on");
-    expect(tile("Automations")).toHaveTextContent("Morning briefdaily at 08:00 · next today 8:00 AM");
+    expect(within(tile("Automations")).getByRole("button", { name: "Morning brief daily at 08:00 · next today 8:00 AM" })).toBeInTheDocument();
     expect(tile("Pulse · For You")).toHaveTextContent("New GPU driver2h ago");
     expect(tile("Up Next")).toHaveTextContent("Portal 2");
 
