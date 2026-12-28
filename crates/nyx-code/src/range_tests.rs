@@ -658,6 +658,29 @@ fn undo_all_names_a_file_it_cannot_name_to_git_and_still_puts_the_rest_back() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_file_with_an_odd_name_never_costs_the_file_its_name_reads_as() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some((root, dir)) = fixture("odd-twin") else {
+        return;
+    };
+    let config = root.join("cfg");
+    let twin = dir.join("new\u{fffd}.txt");
+    std::fs::write(&twin, "there before\n").unwrap();
+    mark_turn(&config, &dir).unwrap();
+    let odd = dir.join(std::ffi::OsStr::from_bytes(b"new\xff.txt"));
+    std::fs::write(&odd, "the turn's\n").unwrap();
+    std::fs::write(dir.join("a.txt"), "a3\n").unwrap();
+
+    assert_eq!(undo(&config, &dir, "new\u{fffd}.txt"), Err(ODD_NAME.into()));
+    assert_eq!(undo_all(&config, &dir).unwrap(), ["new\u{fffd}.txt"]);
+    assert_eq!(read(&twin), "there before\n");
+    assert_eq!(read(&odd), "the turn's\n");
+    assert_eq!(read(&dir.join("a.txt")), "a2\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Write `path` as if long before the turn.
 fn write_old(path: &Path, body: &str) {
     std::fs::write(path, body).unwrap();

@@ -40,6 +40,12 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
   const [range, setRange] = useState<ChangesRange>("turn");
   const [layout, setLayout] = useState<DiffLayout>(readDiffLayout);
   const [said, setSaid] = useState("");
+  // The result of a click that already shows on screen is only read aloud.
+  const [quiet, setQuiet] = useState(false);
+  function say(text: string, onlyAloud = false) {
+    setSaid(text);
+    setQuiet(onlyAloud);
+  }
   const [showSteps, setShowSteps] = useState(false);
   // A new reply or a restore makes the lists, diffs and open questions stale,
   // so each one starts the parts that show them over.
@@ -60,7 +66,7 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
           value={range}
           onPick={(next) => {
             setRange(next);
-            setSaid("");
+            say("");
           }}
         />
         <Choice
@@ -70,14 +76,14 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
           onPick={(next) => {
             setLayout(next);
             writeDiffLayout(next);
-            setSaid(next === "split" ? "Diffs show side by side." : "Diffs show in one column.");
+            say(next === "split" ? "Diffs show side by side." : "Diffs show in one column.", true);
           }}
         />
         <button type="button" className="link" aria-expanded={showSteps} onClick={() => setShowSteps((on) => !on)}>
           Rewind steps
         </button>
       </div>
-      <p className="card-detail-line plain" role="status">
+      <p className={quiet ? "sr-only" : "card-detail-line plain"} role="status">
         {said}
       </p>
       {showSteps && (
@@ -86,7 +92,7 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
           conversationId={conversationId}
           busy={busy}
           onRestored={(message) => {
-            setSaid(message);
+            say(message);
             setRestores((n) => n + 1);
           }}
         />
@@ -97,7 +103,7 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
         range={range}
         layout={layout}
         busy={busy}
-        onSaid={setSaid}
+        onSaid={say}
       />
     </>
   );
@@ -150,7 +156,7 @@ function RangeFiles({
   range: ChangesRange;
   layout: DiffLayout;
   busy: boolean;
-  onSaid: (text: string) => void;
+  onSaid: (text: string, onlyAloud?: boolean) => void;
 }) {
   const [list, setList] = useState<CodeRangeChanges | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -186,7 +192,7 @@ function RangeFiles({
     try {
       const said = await step();
       setError(null);
-      onSaid(said || done || "");
+      onSaid(said || done || "", !said);
     } catch (err) {
       setError(errorText(err));
     }
@@ -206,7 +212,7 @@ function RangeFiles({
     try {
       await chatTurnHunk(conversationId, path, hunk, choice);
       setError(null);
-      onSaid(choice === "accept" ? "Change accepted." : "Change rejected.");
+      onSaid(choice === "accept" ? "Change accepted." : "Change rejected.", true);
     } catch (err) {
       setError(errorText(err));
     }
