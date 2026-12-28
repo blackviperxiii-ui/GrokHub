@@ -462,9 +462,11 @@ pub fn orchestrator(rt: Arc<dyn LocalRuntime>) -> Arc<dyn LocalRuntime> {
 
 type Managed = super::local_sidecar::safety::Managed;
 
+type WorkerServers = Mutex<Vec<(usize, std::sync::Weak<Managed>)>>;
+
 /// Worker runtimes and the servers behind them, by runtime address.
-fn worker_servers() -> &'static Mutex<Vec<(usize, std::sync::Weak<Managed>)>> {
-    static W: OnceLock<Mutex<Vec<(usize, std::sync::Weak<Managed>)>>> = OnceLock::new();
+fn worker_servers() -> &'static WorkerServers {
+    static W: OnceLock<WorkerServers> = OnceLock::new();
     W.get_or_init(Default::default)
 }
 
