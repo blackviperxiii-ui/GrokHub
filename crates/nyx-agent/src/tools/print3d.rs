@@ -28,6 +28,9 @@ use super::{reach, str_field, ToolCtx, ToolOutput, ToolSet};
 use crate::mcp;
 use crate::web_origin::{self, RunOrigin};
 
+#[path = "print3d_prepare.rs"]
+pub mod prepare;
+
 pub const PRINTERS: &str = "print3d_printers";
 pub const STATUS: &str = "print3d_status";
 pub const PREFLIGHT: &str = "print3d_preflight";

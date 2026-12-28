@@ -5170,6 +5170,7 @@ pub fn run() {
                     },
                 ));
             }
+            print_lab::register_agent_tools(app.handle());
             #[cfg(desktop)]
             home_tiles::start_warmer(app.state::<ShellState>().config_dir.clone());
             #[cfg(desktop)]

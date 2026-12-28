@@ -227,31 +227,41 @@ pub(crate) async fn print_lab_plate_install_slicer(
 ) -> Result<(), String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = SLICER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        nyx_core::offline::refuse()?;
-        let key = nyx_core::runtime_download::platform_key()
-            .ok_or("OrcaSlicer has no build for this computer.")?;
-        use nyx_core::runtime_download::Outcome;
-        slicer::download(
-            &dir,
-            key,
-            &crate::local_engine::HttpEngineFetch,
-            &nyx_core::model_download::Control::default(),
-            &mut |_| {},
-        )
-        .map(|_| ())
-        .map_err(|e| match e {
-            Outcome::Failed(message) => message,
-            Outcome::BadChecksum => "The OrcaSlicer download failed its checksum check.".into(),
-            Outcome::Cancelled | Outcome::Paused { .. } => {
-                "The OrcaSlicer download stopped.".into()
+    tauri::async_runtime::spawn_blocking(move || install_slicer(&dir, &|| false))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Install the pinned OrcaSlicer, for the plate tools or the agent's slice tool.
+pub(crate) fn install_slicer(dir: &Path, stop: &dyn Fn() -> bool) -> Result<(), String> {
+    require_print_lab()?;
+    let _guard = SLICER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if slicer::installed(dir) {
+        return Ok(());
+    }
+    nyx_core::offline::refuse()?;
+    let key = nyx_core::runtime_download::platform_key()
+        .ok_or("OrcaSlicer has no build for this computer.")?;
+    use nyx_core::runtime_download::Outcome;
+    let control = nyx_core::model_download::Control::default();
+    slicer::download(
+        dir,
+        key,
+        &crate::local_engine::HttpEngineFetch,
+        &control,
+        &mut |_| {
+            if stop() {
+                control.cancel();
             }
-            Outcome::Done { .. } => "Couldn't install OrcaSlicer.".into(),
-        })
+        },
+    )
+    .map(|_| ())
+    .map_err(|e| match e {
+        Outcome::Failed(message) => message,
+        Outcome::BadChecksum => "The OrcaSlicer download failed its checksum check.".into(),
+        Outcome::Cancelled | Outcome::Paused { .. } => "The OrcaSlicer download stopped.".into(),
+        Outcome::Done { .. } => "Couldn't install OrcaSlicer.".into(),
     })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
