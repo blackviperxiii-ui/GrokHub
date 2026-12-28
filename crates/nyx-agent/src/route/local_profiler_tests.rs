@@ -498,4 +498,8 @@ fn a_running_measurement_counts_as_the_models_own_work() {
     assert!(trial());
     drop(_forcing);
     assert!(!trial());
+    let plain = Forcing::hold(Forced::default());
+    assert!(measuring());
+    drop(plain);
+    assert!(!measuring());
 }

@@ -24,6 +24,8 @@ const COLOAD_MODELS_MAX: u32 = 2;
 pub const SLOT_CHAT: &str = "chat";
 /// Canonical section ID for the managed local embeddings slot.
 pub const SLOT_EMBED: &str = "embed";
+/// The small model that takes micro-tasks beside the chat model.
+pub const SLOT_SMALL: &str = "small";
 
 /// One model entry inside a `llama-server --models-preset` INI file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +50,7 @@ pub struct RouterPreset {
     /// The embeddings model's room beside the chat model, or why it has
     /// none ([`RouterPreset::configure_coload`]).
     embed_room: Result<Slice, String>,
+    small_room: Option<Slice>,
 }
 
 /// The preset's embeddings model.
@@ -172,7 +175,79 @@ impl RouterPreset {
             models_max: DEFAULT_MODELS_MAX,
             models,
             embed_room: Err(EMBED_UNSIZED.into()),
+            small_room: None,
         }
+    }
+
+    /// Add a small model on the GPU beside the chat model, which must then
+    /// stay loaded with it. Run after [`Self::configure_coload`].
+    pub(crate) fn add_small(
+        &mut self,
+        model: &Path,
+        template: Option<PathBuf>,
+        (ctx, layers): (u32, u32),
+        room: Slice,
+        launch: &LaunchArgs,
+        help: &str,
+    ) {
+        let options = super::local_flags::parse_options(help);
+        let has = |flag: &str| options.contains(flag);
+        if let Some(chat) = self.models.iter_mut().find(|m| m.id == SLOT_CHAT) {
+            let cache = chat.extra.iter().find(|(k, _)| k == "cache-ram").cloned();
+            chat_launch_flags(chat, launch, help);
+            if let Some((k, v)) = cache {
+                put_extra(chat, &k, &v);
+            }
+            if has("--cache-prompt") {
+                put_extra(chat, "cache-prompt", "true");
+            }
+            if has("--cache-reuse") && launch.run.slots.cache_reuse.is_none() {
+                put_extra(
+                    chat,
+                    "cache-reuse",
+                    &super::local_flags::CACHE_REUSE.to_string(),
+                );
+            }
+        }
+        let mut small = PresetModel {
+            id: SLOT_SMALL.into(),
+            model: model.to_path_buf(),
+            mmproj: None,
+            draft_model: None,
+            draft_max: None,
+            draft_min: None,
+            n_gpu_layers: Some(layers),
+            ctx_size: Some(ctx),
+            embeddings: false,
+            extra: vec![
+                ("fit".into(), "off".into()),
+                ("parallel".into(), "1".into()),
+            ],
+        };
+        if let Some(path) = template {
+            put_extra(
+                &mut small,
+                "chat-template-file",
+                &path.display().to_string(),
+            );
+        }
+        if let Some(device) = launch.device.as_deref().filter(|_| has("--device")) {
+            put_extra(&mut small, "device", device);
+        }
+        if has("--cache-ram") {
+            put_extra(&mut small, "cache-ram", "0");
+        }
+        if has("--flash-attn") && launch.flash_attn {
+            put_extra(&mut small, "flash-attn", "on");
+        }
+        self.models.push(small);
+        self.small_room = Some(room);
+        let embed = u32::from(self.embed_room.is_ok());
+        self.models_max = 2 + embed;
+    }
+
+    pub(crate) fn small_slot(&self) -> Option<Slice> {
+        self.small_room
     }
 
     /// Pin the secondary model to CPU memory and admit simultaneous
@@ -205,137 +280,7 @@ impl RouterPreset {
             return Err(EMBED_UNSIZED.into());
         };
         if let Some(l) = launch {
-            // Do not undo explicit placement (including dedicated Windows
-            // budgets) just because this is an INI child rather than argv.
-            if !l.fit && has("--fit") {
-                put_extra(chat, "fit", "off");
-            }
-            let (whole, split) = if has("--override-tensor") {
-                super::local_moe::expert_flags(l)
-            } else {
-                (l.n_cpu_moe, None)
-            };
-            if let Some(n) = whole
-                && has("--n-cpu-moe")
-            {
-                put_extra(chat, "n-cpu-moe", &n.to_string());
-            }
-            if let Some(pattern) = split {
-                put_extra(chat, "override-tensor", &pattern);
-            }
-            if l.cpu_only && has("--device") {
-                put_extra(chat, "device", "none");
-            }
-            // The projector may load its own GPU backend even with
-            // `device=none` for the chat weights.
-            if has("--no-mmproj-offload")
-                && l.projector.as_ref().is_some_and(|p| p.off_gpu_flag)
-                && (l.cpu_only || (!l.fit && l.ngl == 0))
-            {
-                put_extra(chat, "no-mmproj-offload", "true");
-            }
-            if let Some(draft) = &l.draft {
-                if has("--spec-type") {
-                    put_extra(chat, "spec-type", draft.kind.spec_type());
-                }
-                // Modern llama-server still lists the removed draft-max/min
-                // aliases in help and parses them from INI, but its child
-                // rejects them at launch. Choose only live flags, as argv
-                // does, and leave an unsupported limit unset.
-                let draft_help = nyx_core::local_draft::help_flags(help);
-                let live = |flag: &str| draft_help.get(flag) == Some(&false);
-                for (legacy, modern, limit) in [
-                    ("draft-max", "spec-draft-n-max", &mut chat.draft_max),
-                    ("draft-min", "spec-draft-n-min", &mut chat.draft_min),
-                ] {
-                    chat.extra.retain(|(key, _)| key != modern);
-                    if let Some(n) = *limit {
-                        if live(&format!("--{modern}")) {
-                            chat.extra.push((modern.into(), n.to_string()));
-                        } else if !live(&format!("--{legacy}")) {
-                            *limit = None;
-                        }
-                    }
-                }
-                if draft.model.is_some() && has("--spec-draft-ngl") {
-                    put_extra(
-                        chat,
-                        "spec-draft-ngl",
-                        if draft.on_gpu { "all" } else { "0" },
-                    );
-                }
-            }
-            if has("--cache-type-k") {
-                put_extra(chat, "cache-type-k", l.kv.flag_k());
-            }
-            if has("--cache-type-v") {
-                put_extra(chat, "cache-type-v", l.kv.flag_v());
-            }
-            if has("--parallel") {
-                put_extra(chat, "parallel", &l.run.seqs().to_string());
-            }
-            chat.extra
-                .retain(|(key, _)| key != "kv-unified" && key != "no-kv-unified");
-            if let Some(unified) = l.run.slots.kv_unified {
-                let flag = if unified {
-                    "kv-unified"
-                } else {
-                    "no-kv-unified"
-                };
-                if has(&format!("--{flag}")) {
-                    put_extra(chat, flag, "true");
-                }
-            }
-            if let Some((flag, value)) = l
-                .load_mode()
-                .value()
-                .and_then(|mode| super::local_load::flag_for(mode, &options))
-            {
-                let key = flag.trim_start_matches('-');
-                put_extra(chat, key, value.as_deref().unwrap_or("true"));
-            }
-            // The preset child does not receive the single-model argv.
-            // Keep measured tuning knobs and governor sharing settings in
-            // its section, never the embedding child's.
-            for (key, value) in [
-                ("threads", Some(l.threads.to_string())),
-                ("threads-batch", l.threads_batch.map(|v| v.to_string())),
-                ("batch-size", l.batch.map(|v| v.to_string())),
-                ("ubatch-size", l.run.ubatch.map(|v| v.to_string())),
-                ("poll", l.run.poll.map(|v| v.to_string())),
-                ("prio", l.run.prio.map(|v| v.to_string())),
-                ("numa", l.run.numa.map(|n| n.value().to_string())),
-                (
-                    "cache-reuse",
-                    l.run.slots.cache_reuse.map(|v| v.to_string()),
-                ),
-                ("cache-ram", l.run.slots.cache_ram_mb.map(|v| v.to_string())),
-                (
-                    "no-cache-idle-slots",
-                    l.run.slots.keep_idle.then(|| "true".into()),
-                ),
-                (
-                    "slot-prompt-similarity",
-                    l.run
-                        .slots
-                        .match_chat
-                        .then(|| super::local_flags::SAME_CHAT.into()),
-                ),
-                (
-                    "flash-attn",
-                    Some(if l.flash_attn { "on" } else { "off" }.into()),
-                ),
-            ] {
-                if let Some(value) = value.filter(|_| has(&format!("--{key}"))) {
-                    put_extra(chat, key, &value);
-                }
-            }
-            if !l.cpu_only
-                && let Some(device) = &l.device
-                && has("--device")
-            {
-                put_extra(chat, "device", device);
-            }
+            chat_launch_flags(chat, l, help);
         }
         let chat_ctx = chat.ctx_size;
         let chat_ram = model_ram_mb(&chat.model, chat_ctx);
@@ -480,6 +425,143 @@ impl RouterPreset {
     }
 }
 
+/// Copy the chat launch's placement and tuning onto its preset section.
+fn chat_launch_flags(chat: &mut PresetModel, l: &LaunchArgs, help: &str) {
+    let options = super::local_flags::parse_options(help);
+    let has = |flag: &str| options.contains(flag);
+    // Do not undo explicit placement (including dedicated Windows
+    // budgets) just because this is an INI child rather than argv.
+    if !l.fit && has("--fit") {
+        put_extra(chat, "fit", "off");
+    }
+    let (whole, split) = if has("--override-tensor") {
+        super::local_moe::expert_flags(l)
+    } else {
+        (l.n_cpu_moe, None)
+    };
+    if let Some(n) = whole
+        && has("--n-cpu-moe")
+    {
+        put_extra(chat, "n-cpu-moe", &n.to_string());
+    }
+    if let Some(pattern) = split {
+        put_extra(chat, "override-tensor", &pattern);
+    }
+    if l.cpu_only && has("--device") {
+        put_extra(chat, "device", "none");
+    }
+    // The projector may load its own GPU backend even with
+    // `device=none` for the chat weights.
+    if has("--no-mmproj-offload")
+        && l.projector.as_ref().is_some_and(|p| p.off_gpu_flag)
+        && (l.cpu_only || (!l.fit && l.ngl == 0))
+    {
+        put_extra(chat, "no-mmproj-offload", "true");
+    }
+    if let Some(draft) = &l.draft {
+        if has("--spec-type") {
+            put_extra(chat, "spec-type", draft.kind.spec_type());
+        }
+        // Modern llama-server still lists the removed draft-max/min
+        // aliases in help and parses them from INI, but its child
+        // rejects them at launch. Choose only live flags, as argv
+        // does, and leave an unsupported limit unset.
+        let draft_help = nyx_core::local_draft::help_flags(help);
+        let live = |flag: &str| draft_help.get(flag) == Some(&false);
+        for (legacy, modern, limit) in [
+            ("draft-max", "spec-draft-n-max", &mut chat.draft_max),
+            ("draft-min", "spec-draft-n-min", &mut chat.draft_min),
+        ] {
+            chat.extra.retain(|(key, _)| key != modern);
+            if let Some(n) = *limit {
+                if live(&format!("--{modern}")) {
+                    chat.extra.push((modern.into(), n.to_string()));
+                } else if !live(&format!("--{legacy}")) {
+                    *limit = None;
+                }
+            }
+        }
+        if draft.model.is_some() && has("--spec-draft-ngl") {
+            put_extra(
+                chat,
+                "spec-draft-ngl",
+                if draft.on_gpu { "all" } else { "0" },
+            );
+        }
+    }
+    if has("--cache-type-k") {
+        put_extra(chat, "cache-type-k", l.kv.flag_k());
+    }
+    if has("--cache-type-v") {
+        put_extra(chat, "cache-type-v", l.kv.flag_v());
+    }
+    if has("--parallel") {
+        put_extra(chat, "parallel", &l.run.seqs().to_string());
+    }
+    chat.extra
+        .retain(|(key, _)| key != "kv-unified" && key != "no-kv-unified");
+    if let Some(unified) = l.run.slots.kv_unified {
+        let flag = if unified {
+            "kv-unified"
+        } else {
+            "no-kv-unified"
+        };
+        if has(&format!("--{flag}")) {
+            put_extra(chat, flag, "true");
+        }
+    }
+    if let Some((flag, value)) = l
+        .load_mode()
+        .value()
+        .and_then(|mode| super::local_load::flag_for(mode, &options))
+    {
+        let key = flag.trim_start_matches('-');
+        put_extra(chat, key, value.as_deref().unwrap_or("true"));
+    }
+    // The preset child does not receive the single-model argv.
+    // Keep measured tuning knobs and governor sharing settings in
+    // its section, never the embedding child's.
+    for (key, value) in [
+        ("threads", Some(l.threads.to_string())),
+        ("threads-batch", l.threads_batch.map(|v| v.to_string())),
+        ("batch-size", l.batch.map(|v| v.to_string())),
+        ("ubatch-size", l.run.ubatch.map(|v| v.to_string())),
+        ("poll", l.run.poll.map(|v| v.to_string())),
+        ("prio", l.run.prio.map(|v| v.to_string())),
+        ("numa", l.run.numa.map(|n| n.value().to_string())),
+        (
+            "cache-reuse",
+            l.run.slots.cache_reuse.map(|v| v.to_string()),
+        ),
+        ("cache-ram", l.run.slots.cache_ram_mb.map(|v| v.to_string())),
+        (
+            "no-cache-idle-slots",
+            l.run.slots.keep_idle.then(|| "true".into()),
+        ),
+        (
+            "slot-prompt-similarity",
+            l.run
+                .slots
+                .match_chat
+                .then(|| super::local_flags::SAME_CHAT.into()),
+        ),
+        (
+            "flash-attn",
+            Some(if l.flash_attn { "on" } else { "off" }.into()),
+        ),
+    ] {
+        if let Some(value) = value.filter(|_| has(&format!("--{key}"))) {
+            put_extra(chat, key, &value);
+        }
+    }
+    if !l.cpu_only
+        && let Some(device) = &l.device
+        && has("--device")
+    {
+        put_extra(chat, "device", device);
+    }
+}
+
 fn put_extra(model: &mut PresetModel, key: &str, value: &str) {
     model.extra.retain(|(k, _)| k != key);
     model.extra.push((key.to_string(), value.to_string()));
@@ -487,12 +569,12 @@ fn put_extra(model: &mut PresetModel, key: &str, value: &str) {
 
 /// A conservative RAM bound, using the real GGUF and the child context.
 /// Both the weights and F16 cache are counted even for a GPU target.
-fn model_ram_mb(path: &Path, ctx: Option<u32>) -> Option<u64> {
+pub(super) fn model_ram_mb(path: &Path, ctx: Option<u32>) -> Option<u64> {
     let meta = gguf::read_meta(path).ok()?;
     ram_need_mb(&meta, ctx?)
 }
 
-fn ram_need_mb(meta: &GgufMeta, ctx: u32) -> Option<u64> {
+pub(super) fn ram_need_mb(meta: &GgufMeta, ctx: u32) -> Option<u64> {
     if meta.block_count == 0 || meta.kv_width() == 0 || ctx == 0 {
         return None;
     }
@@ -846,6 +928,100 @@ mod tests {
             .unwrap()
             .set_len(file_mb * 1024 * 1024)
             .unwrap();
+    }
+
+    #[test]
+    fn tier_two_machines_pool_a_small_model_beside_chat() {
+        use crate::local_harness::Memory;
+        use crate::route::local_pool::{plan, Candidate};
+        let dir = crate::harness::test_dir("router-pool");
+        let (chat, small, tiny, big) = (
+            dir.join("chat.gguf"),
+            dir.join("small.gguf"),
+            dir.join("tiny.gguf"),
+            dir.join("big.gguf"),
+        );
+        model_fixture(&chat, 600);
+        model_fixture(&small, 120);
+        model_fixture(&tiny, 40);
+        model_fixture(&big, 400);
+        let mut l = LaunchArgs {
+            backend: Backend::Rocm,
+            fit: false,
+            placement: crate::route::local_autoconfig::Placement::Gpu,
+            ngl: 17,
+            all_layers: 17,
+            n_cpu_moe: None,
+            expert_part: None,
+            experts_mb: None,
+            fallback_offload: None,
+            ctx: 16_384,
+            kv: KvType::Q8,
+            threads: 8,
+            cpu_threads: 8,
+            threads_batch: None,
+            flash_attn: true,
+            load: Default::default(),
+            ple: None,
+            rocm_table: false,
+            device: None,
+            tensor_split: None,
+            draft: None,
+            cpu_only: false,
+            run: Default::default(),
+            projector: None,
+            batch: None,
+        };
+        l.run.slots.cache_ram_mb = Some(4_096);
+        let help = include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b13695.txt");
+        let cands: Vec<Candidate> = [&big, &tiny, &small]
+            .into_iter()
+            .map(|p| Candidate {
+                path: p.clone(),
+                template: None,
+            })
+            .collect();
+        let machine = |vram_mb| Memory {
+            vram_mb,
+            ram_mb: 32_768,
+            unified: false,
+        };
+        let roomy = FreeNow {
+            vram_free_mb: Some(16_000),
+            ram_free_mb: Some(24_000),
+        };
+        let fresh = || RouterPreset::from_sidecar_plan(&chat, Some(&l), Some(&dir));
+        for low in [2_048, 8_192] {
+            let mut p = fresh();
+            assert!(!plan(&mut p, &l, machine(low), roomy, help, &cands));
+            assert_eq!(p.models.len(), 1);
+        }
+        let cramped = FreeNow {
+            vram_free_mb: Some(1_000),
+            ..roomy
+        };
+        assert!(!plan(
+            &mut fresh(),
+            &l,
+            machine(16_384),
+            cramped,
+            help,
+            &cands
+        ));
+
+        let mut p = fresh();
+        assert!(plan(&mut p, &l, machine(16_384), roomy, help, &cands));
+        assert_eq!(p.models_max, 2);
+        assert_eq!(p.models[1].model, small);
+        let ini = p.render_ini();
+        let (chat_ini, small_ini) = ini.split_once("[small]\n").unwrap();
+        assert!(chat_ini.contains("cache-reuse = 256\n"), "{ini}");
+        assert!(chat_ini.contains("cache-prompt = true\n"), "{ini}");
+        assert!(chat_ini.contains("fit = off\n"), "{ini}");
+        assert!(small_ini.contains("ctx-size = 8192\n"), "{ini}");
+        assert!(small_ini.contains("n-gpu-layers = 17\n"), "{ini}");
+        assert_eq!(p.small_slot().map(|s| s.kind), Some(Kind::Worker));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

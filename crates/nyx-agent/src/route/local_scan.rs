@@ -8,7 +8,7 @@
 
 use serde_json::{json, Value};
 
-use super::local_calls::{json_arguments, json_call, offered_name, Written, PAIRS};
+use super::local_calls::{json_arguments, json_call, offered_name, quoted, Written, PAIRS};
 use crate::prompt::local::CallSyntax;
 
 /// How deep a call's arguments may nest.
@@ -179,7 +179,8 @@ fn thinking_open(before: &str) -> bool {
 /// Where thinking closes in `code` without having opened there.
 fn orphan_end(code: &str) -> Option<usize> {
     let ends = PAIRS.iter().filter_map(|(open, close)| {
-        let end = code.find(close)?;
+        let mut ends = code.match_indices(close).map(|(at, _)| at);
+        let end = ends.find(|&at| !quoted(code, at, close))?;
         (!code[..end].contains(open)).then_some(end)
     });
     ends.min()

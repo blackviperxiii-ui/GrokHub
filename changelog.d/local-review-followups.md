@@ -1,0 +1,2 @@
+- On-device models: a code example that mentions a thinking tag no longer runs the call it shows, and an answer that follows unclosed thinking is shown again.
+- A tool call written right after inline code is run again instead of showing as markup.

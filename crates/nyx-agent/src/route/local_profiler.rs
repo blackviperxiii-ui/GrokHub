@@ -635,6 +635,7 @@ pub(super) struct Forced {
 
 thread_local! {
     static FORCED: Cell<Forced> = const { Cell::new(Forced { backend: None, preset: None }) };
+    static MEASURING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Plans launches on this thread with `forced` until dropped.
@@ -643,6 +644,7 @@ struct Forcing(PhantomData<*const ()>);
 impl Forcing {
     fn hold(forced: Forced) -> Self {
         FORCED.with(|f| f.set(forced));
+        MEASURING.with(|m| m.set(true));
         Forcing(PhantomData)
     }
 }
@@ -650,7 +652,13 @@ impl Forcing {
 impl Drop for Forcing {
     fn drop(&mut self) {
         FORCED.with(|f| f.set(Forced::default()));
+        MEASURING.with(|m| m.set(false));
     }
+}
+
+/// This thread is starting a launch the profiler times.
+pub(super) fn measuring() -> bool {
+    MEASURING.with(Cell::get)
 }
 
 /// This thread is starting one of the profiler's trial launches.

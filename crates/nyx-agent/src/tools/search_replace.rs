@@ -55,6 +55,7 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         .get("replace_all")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let _labels = crate::local_harness::hashline::Labels::for_session(session);
     let mut swap = match Swap::new(old, new, replace_all) {
         Ok(swap) => swap,
         Err(missed) => return missed.into_output(),
@@ -258,7 +259,11 @@ pub(super) fn utf8(bytes: Vec<u8>) -> Result<String, Missed> {
 
 fn apply(session: Option<&str>, path: &Path, raw: &str, swap: &Swap) -> Result<Replaced, Missed> {
     let text = utf8(load(session, path, raw)?)?;
-    let replaced = replace(&text, swap)?;
+    let replaced = if crate::local_harness::hashline::active() && !swap.all {
+        replace_anchored(&text, swap)?
+    } else {
+        replace(&text, swap)?
+    };
     crate::checkpoint::before_write(path)?;
     crate::atomic_write::atomic_write(path, replaced.text.as_bytes())
         .map_err(|err| format!("could not write file: {err}"))?;
@@ -268,8 +273,33 @@ fn apply(session: Option<&str>, path: &Path, raw: &str, swap: &Swap) -> Result<R
     Ok(replaced)
 }
 
+/// [`replace`] that also reads line labels and forgives copied labels or
+/// changed spacing.
+fn replace_anchored(text: &str, swap: &Swap) -> Result<Replaced, Missed> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let plain = body.replace("\r\n", "\n");
+    match crate::local_harness::hashline::resolve(&plain, &swap.old, &swap.new)? {
+        Some(r) if r.old == r.new => Err(Missed::from(
+            "Old string and new string are the same".to_string(),
+        )),
+        Some(r) => {
+            let swap = Swap {
+                old: r.old,
+                new: r.new,
+                all: false,
+            };
+            replace_at(text, &swap, Some(r.at))
+        }
+        None => replace(text, swap),
+    }
+}
+
 /// `text` with `swap` made. Its BOM and line endings stay.
 pub(super) fn replace(text: &str, swap: &Swap) -> Result<Replaced, Missed> {
+    replace_at(text, swap, None)
+}
+
+fn replace_at(text: &str, swap: &Swap, at: Option<usize>) -> Result<Replaced, Missed> {
     // An explicit search for the BOM alone still addresses the BOM itself.
     let (bom, original) = match text.strip_prefix('\u{feff}') {
         Some(body) if swap.old != "\u{feff}" => ("\u{feff}", body),
@@ -290,7 +320,9 @@ pub(super) fn replace(text: &str, swap: &Swap) -> Result<Replaced, Missed> {
     } else {
         Cow::Borrowed(original)
     };
-    let positions: Vec<usize> = if explicit_bom {
+    let positions: Vec<usize> = if let Some(at) = at {
+        vec![at]
+    } else if explicit_bom {
         if match_text.starts_with(needle) {
             vec![0]
         } else {

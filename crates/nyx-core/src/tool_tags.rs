@@ -49,6 +49,8 @@ pub struct ToolTagFilter {
     ticks: Option<u8>,
     /// The last character shown.
     last: char,
+    /// Between backticks on this line.
+    code: bool,
     /// Inside backticks that opened right before a tag: an example call.
     quoted: bool,
 }
@@ -127,7 +129,7 @@ impl ToolTagFilter {
                 if self.quoted {
                     self.quoted = !matches!(c, '`' | '\n');
                 } else {
-                    self.quoted = c == '<' && !fence && self.last == '`';
+                    self.quoted = c == '<' && !fence && self.code && self.last == '`';
                 }
                 if c == '<' && !fence && !self.quoted {
                     self.held.push(c);
@@ -136,6 +138,13 @@ impl ToolTagFilter {
                     out.push(c);
                 }
                 self.track_fence(c);
+                self.code = match c {
+                    '\n' => false,
+                    _ if self.fence != fence => false,
+                    // A backtick after a letter is an apostrophe.
+                    '`' => !self.code && !self.last.is_alphanumeric(),
+                    _ => self.code,
+                };
                 // The end of a code block opens no quote.
                 self.last = if self.fence == fence { c } else { '\0' };
             }
@@ -508,6 +517,18 @@ mod tests {
         }
         let mut f = ToolTagFilter::new();
         assert_eq!(f.feed("cp <dest_dir> now"), "cp <dest_dir> now");
+    }
+
+    #[test]
+    fn a_call_right_after_inline_code_is_a_call() {
+        for text in [
+            "I will inspect `a.rs`<load_tool_schema/>",
+            "The user`s file `a.rs`<load_tool_schema/>",
+            "`a`\n`b`<load_tool_schema/>",
+        ] {
+            assert_eq!(one(text).name, "load_tool_schema");
+        }
+        assert_eq!(written_calls("`a.rs` or `<load_tool_schema/>`"), []);
     }
 
     #[test]

@@ -718,6 +718,7 @@ pub(crate) fn apply_slim_local_profile_for_model(
 
 /// Apply the slim local profile (plus small-model tool examples) for an on-device
 /// step, else the Order 27 lean prompt, and append the repo map when enabled.
+#[cfg(test)]
 pub(crate) fn apply_coding_prompt(
     wire: &mut [InputItem],
     nested: &mut crate::prompt::NestedAgents,
@@ -726,8 +727,29 @@ pub(crate) fn apply_coding_prompt(
     user_text: &str,
     context_length: u64,
 ) {
+    apply_session_prompt(
+        "",
+        wire,
+        nested,
+        workspace,
+        model,
+        user_text,
+        context_length,
+    );
+}
+
+/// The lean coding prompt, with `id`'s prefix held steady across turns.
+pub(crate) fn apply_session_prompt(
+    id: &str,
+    wire: &mut [InputItem],
+    nested: &mut crate::prompt::NestedAgents,
+    workspace: &Path,
+    model: &str,
+    user_text: &str,
+    context_length: u64,
+) {
     if should_apply(model) {
-        let report = apply_slim_local_profile_for_model(wire, user_text, model);
+        let report = crate::local_harness::prefix::slim(id, wire, user_text, model);
         nested.defer_sections(report.deferred_agents);
     } else {
         crate::tools::coding::apply_lean_prompt(wire);
@@ -738,7 +760,7 @@ pub(crate) fn apply_coding_prompt(
         } else {
             crate::repo_map::DEFAULT_TOKEN_BUDGET
         };
-        crate::tools::coding::apply_repo_map(wire, workspace, user_text, budget);
+        crate::local_harness::prefix::repo_map(id, wire, workspace, user_text, budget);
     }
 }
 
@@ -1001,6 +1023,44 @@ Push with `git push origin <branch>` on its own.",
         };
         assert!(!frontier_on_device.contains("## Tool Examples"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_coding_session_keeps_one_slim_prefix_across_asks() {
+        let ws = crate::harness::test_dir("slim-steady");
+        std::fs::write(ws.join("lib.rs"), "pub fn parse_line() -> u8 { 1 }\n").unwrap();
+        let _on_device = crate::route::live::StepOnDeviceForTests::set(true);
+        let model = crate::route::local::live_tier();
+        let turn = |ask: &str, time: &str| {
+            let mut wire = vec![InputItem::Message {
+                role: "system".into(),
+                content: vec![ContentPart::InputText(format!(
+                    "{}\n\n<turn-context>\nTime: {time}\n</turn-context>",
+                    full_code_system_prompt()
+                ))],
+            }];
+            let mut nested = crate::prompt::NestedAgents::new(&ws);
+            apply_session_prompt(
+                "slim-steady",
+                &mut wire,
+                &mut nested,
+                &ws,
+                model,
+                ask,
+                32_768,
+            );
+            crate::local_harness::prefix::slim("slim-steady", &mut wire, ask, model);
+            crate::local_harness::prefix::split(&system_text(&wire))
+        };
+        let (a, ca) = turn("bump the version for a release to main", "1");
+        let (b, cb) = turn("fix the secrets handling and run clippy tests", "2");
+        assert!(a.contains("<repo_map "), "{a}");
+        assert_eq!(a, b);
+        assert!(
+            ca.starts_with("Time: 1") && cb.starts_with("Time: 2"),
+            "{cb}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

@@ -501,14 +501,16 @@ fn warm_up(base_url: &str, token: &str) {
         ..Default::default()
     });
     let started = std::time::Instant::now();
+    let mut body = json!({
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 1,
+        "stream": false,
+    });
+    super::local_pool::aim(token, &mut body, false);
     let ok = agent
         .post(&format!("{base_url}/v1/chat/completions"))
         .header("Authorization", &format!("Bearer {token}"))
-        .send_json(json!({
-            "messages": [{"role": "user", "content": "Hi"}],
-            "max_tokens": 1,
-            "stream": false,
-        }))
+        .send_json(body)
         .is_ok_and(|r| r.status() == 200);
     if ok {
         let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
