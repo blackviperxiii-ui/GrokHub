@@ -180,6 +180,7 @@ import { splitSources } from "./replySources";
 import { SourceChips } from "./SourceChips";
 import { HelperStrip } from "./HelperStrip";
 import { RunPhaseBar } from "./features/run-phase/RunPhaseBar";
+import { LocalMetricsStrip } from "./features/local-metrics/LocalMetrics";
 import { publishRunEvent } from "./features/run-phase/runBus";
 import { ShellUpdateStrip } from "./features/shell-update/ShellUpdateStrip";
 import { useShellUpdate } from "./features/shell-update/useShellUpdate";
@@ -4900,6 +4901,7 @@ function ChatInner({
         />
       )}
       {!remote && <RunPhaseBar conversationId={conversationId} runSeq={runSeq} />}
+      {!remote && <LocalMetricsStrip conversationId={conversationId} busy={busy} />}
       {!remote && <HelperStrip conversationId={conversationId} />}
       {replyTo && (
         <div className="reply-banner" role="region" aria-label="Replying to message">
