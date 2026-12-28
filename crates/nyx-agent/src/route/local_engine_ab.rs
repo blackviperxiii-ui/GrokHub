@@ -239,13 +239,13 @@ pub fn run(config_dir: &Path, fetch: &dyn rd::Fetch) -> Result<String, String> {
             r.candidate.manifest.version
         ));
     }
-    not_now()?;
+    not_now(config_dir)?;
     install(config_dir, &r.candidate, fetch)?;
     // Requests wait until the result is kept, instead of loading a second
     // copy or an engine that is being removed. Both run the model alone.
     let _gate = local_sidecar::speed_test_gate();
     // The download may have taken minutes: a reply may be streaming by now.
-    not_now()?;
+    not_now(config_dir)?;
     let _plain = local_spec::PlainRuns::hold();
     let c = compare(config_dir, &r)?;
     re::save(config_dir, &c)?;
@@ -258,14 +258,16 @@ pub fn run(config_dir: &Path, fetch: &dyn rd::Fetch) -> Result<String, String> {
 }
 
 /// Why the model can't be stopped and timed now.
-fn not_now() -> Result<(), String> {
+fn not_now(config_dir: &Path) -> Result<(), String> {
     if !super::local::switched_on() {
         return Err("Local AI is off.".into());
     }
     if local_gov::gpu_contended() {
         return Err("A game is using the GPU. Compare the engines after it.".into());
     }
-    if local_sidecar::in_flight() > 0 {
+    // A request counts as in flight only once its model has loaded.
+    let loading = local_sidecar::runtime(config_dir) == local_sidecar::Runtime::Loading;
+    if loading || local_sidecar::in_flight() > 0 {
         return Err("The model is busy with a reply. Compare the engines after it.".into());
     }
     Ok(())
