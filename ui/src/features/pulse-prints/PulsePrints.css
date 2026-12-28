@@ -1,0 +1,174 @@
+.pulse.pulse--prints .pulse-head,
+.pulse.pulse--prints .pulse-head .switch {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.pulse-prints {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pulse-prints-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 16px 0;
+}
+
+.pulse-prints-head h2 {
+  margin: 0;
+}
+
+.pulse-prints-head [aria-pressed="true"],
+.pulse-print-actions [aria-pressed="true"] {
+  font-weight: 600;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.pulse-prints-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+  gap: 16px;
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+.pulse-print-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.pulse-print-thumb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  flex: none;
+  overflow: hidden;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+
+.pulse-print-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.pulse-print-thumb svg {
+  width: 64px;
+  height: 64px;
+  opacity: 0.4;
+}
+
+.pulse-print-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px;
+}
+
+.pulse-print-body h3,
+.pulse-print-body p {
+  margin: 0;
+}
+
+.pulse-print-meta,
+.pulse-print-list,
+.pulse-print-search,
+.pulse-print-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pulse-print-meta {
+  font-size: 0.85em;
+}
+
+.pulse-print-badge {
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 8px;
+  font-size: 0.85em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.pulse-print-price--free,
+.pulse-print-fit--fits {
+  border-color: color-mix(in srgb, #3f9d6b 75%, transparent);
+  background: color-mix(in srgb, #3f9d6b 14%, transparent);
+}
+
+.pulse-print-price--paid,
+.pulse-print-fit--too_large {
+  border-color: color-mix(in srgb, #c98a2e 75%, transparent);
+  background: color-mix(in srgb, #c98a2e 14%, transparent);
+}
+
+.pulse-print-why {
+  font-weight: 600;
+}
+
+.pulse-print-summary {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.pulse-print-tags {
+  gap: 4px 12px;
+  font-size: 0.85em;
+  opacity: 0.8;
+}
+
+.pulse-prints button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.pulse-print-search button {
+  padding: 4px 10px;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 16px;
+}
+
+.pulse-print-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+@media (max-width: 480px) {
+  .pulse-prints-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .pulse-print-body {
+    padding: 12px;
+  }
+}

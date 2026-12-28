@@ -29,15 +29,18 @@ export const TAB_LABELS: Record<PrintLabTab, string> = {
 export function PrintLab({
   startTab,
   importPath,
+  initialModel,
   onOpenChat,
 }: {
   startTab?: PrintLabTab;
   importPath?: string;
+  /** A model already saved in the Print Lab library. */
+  initialModel?: string;
   /** Opens a saved chat in Chat. */
   onOpenChat?: (chat: string) => void;
 } = {}) {
   const [tab, setTab] = useState<PrintLabTab>(startTab ?? "viewport");
-  const [pickedModel, setPickedModel] = useState<string>("");
+  const [pickedModel, setPickedModel] = useState<string>(initialModel ?? "");
   const [previewReload, setPreviewReload] = useState(0);
   const [modelsKey, setModelsKey] = useState(0);
   const [importError, setImportError] = useState<string | null>(null);
