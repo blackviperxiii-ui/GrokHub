@@ -162,7 +162,6 @@ import { onCreativePicture } from "./features/creative-moments/api";
 import "./features/creative-moments/creative-moments.css";
 import { deskLook, deskSpeaker, leaveDesk, updateDesk } from "./nyxLife";
 import { modelResume, onModelBack, type ModelResume } from "./modelWait";
-import { BudgetCard } from "./BudgetCard";
 import { DeviceGlanceRow } from "./DeviceGlance";
 import { useSignedOutCard } from "./features/signed-out/SignedOutCard";
 import { PanelCard, panelActionText } from "./PanelCard";
@@ -4917,7 +4916,6 @@ function ChatInner({
       {goalAsk && !busy ? (
         <GoalAsk key={goalAsk.id} id={goalAsk.id} title={goalAsk.title} onDone={() => setGoalAsk(null)} onOpenObjectives={onOpenView ? () => onOpenView("objectives") : undefined} />
       ) : null}
-      {!remote && <BudgetCard busy={busy} />}
       {noteSaved && (
         <p className="note" role="status">
           {noteSaved}

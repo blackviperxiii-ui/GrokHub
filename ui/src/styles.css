@@ -6217,8 +6217,10 @@ a.feed-title:focus-visible {
   border-top: 1px solid var(--border);
 }
 
-.notice-item button {
-  align-self: flex-start;
+.notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .notice-item.error .notice-text {

@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { Tooltip } from "./features/floating/Tooltip";
 import { useDismiss } from "./ui";
-import { noticeAge, shownText, unreadBadge, type Notice, type Notices } from "./notices";
+import { noticeAge, shownText, unreadBadge, type Notice, type NoticeAction, type Notices } from "./notices";
 
 /** The Notifications menu in the views bar, beside Activity: the record of
  * what finished, failed or wants a look, so nothing pops up over the page.
@@ -17,7 +17,8 @@ export function NoticeBell({
   /** Opening the menu marks everything read. */
   onOpen: () => void;
   onClear: () => void;
-  onAction: (notice: Notice) => void;
+  /** `action` is the button pressed: the notice's `action` or its `decline`. */
+  onAction: (notice: Notice, action: NoticeAction) => void;
   /** Tests pin the clock. */
   now?: number;
 }) {
@@ -89,16 +90,24 @@ export function NoticeBell({
                     {n.from ? `${n.from} · ${noticeAge(n.at, now)}` : noticeAge(n.at, now)}
                   </span>
                   {n.action && (
-                    <button
-                      type="button"
-                      className="quiet"
-                      onClick={() => {
-                        setOpen(false);
-                        onAction(n);
-                      }}
-                    >
-                      {n.action.label}
-                    </button>
+                    <div className="notice-actions">
+                      {[n.action, n.decline].map(
+                        (action) =>
+                          action && (
+                            <button
+                              key={action.kind}
+                              type="button"
+                              className="quiet"
+                              onClick={() => {
+                                setOpen(false);
+                                onAction(n, action);
+                              }}
+                            >
+                              {action.label}
+                            </button>
+                          ),
+                      )}
+                    </div>
                   )}
                 </li>
               ))}

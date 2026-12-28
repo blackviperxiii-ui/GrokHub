@@ -7,6 +7,7 @@ import {
   noticeAge,
   pushNotice,
   pushToastOnly,
+  removeNotice,
   shownText,
   spendAction,
   unreadBadge,
@@ -80,6 +81,19 @@ describe("the Notifications menu's model", () => {
       id: "c1",
     });
     expect(spendAction(open, open.items[0].id).items[0].action).toEqual({ kind: "chat", label: "Open chat", id: "c1" });
+  });
+
+  it("removing an answered notice only lowers the unread count when it was unread", () => {
+    let n = pushNotice(NO_NOTICES, "info", "older", 1);
+    n = markRead(n);
+    n = pushNotice(n, "info", "newer", 2);
+    n = pushToastOnly(n, "info", "clicked", 3);
+    const [older, newer] = ["older", "newer"].map((t) => n.items.find((i) => i.text === t)!.id);
+    const withoutOlder = removeNotice(n, older);
+    expect(withoutOlder.items.map((i) => i.text)).toEqual(["clicked", "newer"]);
+    expect(withoutOlder.unread).toBe(1);
+    expect(removeNotice(n, newer).unread).toBe(0);
+    expect(removeNotice(n, 999)).toBe(n);
   });
 
   it("an entry keeps where it came from, and the same words from another place don't fold", () => {

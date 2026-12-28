@@ -183,7 +183,8 @@ export function Settings({
     clear();
   }
 
-  // Runs each time Settings shows.
+  // Runs each time Settings shows, and when a link lands here while it is open.
+  const landed = goTo?.n;
   useEffect(() => {
     if (!shown) return;
     const seq = ++loadSeq.current;
@@ -195,7 +196,7 @@ export function Settings({
         if (seq === loadSeq.current) fail(err);
       },
     );
-  }, [fail, shown]);
+  }, [fail, shown, landed]);
 
   function retryLoad() {
     clear();
@@ -825,6 +826,12 @@ export function Settings({
             onToggleCliProxy={(on) => void flip(() => setGrokCliProxy(on))}
             onChange={setSettings}
           />
+        )}
+        {loaded.planUsage && (
+          <div className="settings-group" role="group" aria-label="Your plan">
+            <h2>Your plan</h2>
+            <p className="note">{loaded.planUsage}</p>
+          </div>
         )}
         {loaded.hasApiKey && <PriorityServiceTier />}
         <div className="key">
