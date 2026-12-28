@@ -38,6 +38,8 @@ import { useCardFocus, useModalFocus } from "./ui";
 import { VoiceRouteSettings } from "./VoiceRouteSettings";
 import { WakeWordSettings } from "./WakeWordSettings";
 import { PRODUCT_NAME } from "./brand";
+import { MemoryFix } from "./features/memory-fix/MemoryFix";
+import { applyMemoryFix, type MemoryFixId } from "./features/memory-fix/memoryFixApi";
 import "./features/fleet/Fleet.css";
 import "./features/settings/Settings.css";
 
@@ -580,6 +582,20 @@ export function LocalAi({
     }
   }
 
+  function fixMemory(fix: MemoryFixId) {
+    return runAction("memoryFix", async () => {
+      try {
+        const next = await applyMemoryFix(fix);
+        show(next);
+        if (next.loadError) fail(next.loadError);
+        else if (next.memoryFix) fail(next.memoryFix.line);
+        else tell("Fixed: the model is loaded.");
+      } catch (err) {
+        fail(cleanBlockedText(err));
+      }
+    });
+  }
+
   function unloadNow() {
     return runAction("unloadNow", async () => {
       try {
@@ -884,6 +900,13 @@ export function LocalAi({
               Back to Auto
             </button>
           </div>
+        )}
+        {view.memoryFix && (
+          <MemoryFix
+            offer={view.memoryFix}
+            busy={Boolean(pendingActions.memoryFix)}
+            onFix={(fix) => void fixMemory(fix)}
+          />
         )}
         {view.forcedLabel && !view.loadError && (
           <p className="note local-forced-chip" aria-label={`Local: ${view.forcedLabel}`}>

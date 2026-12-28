@@ -5,11 +5,12 @@
 //! [`best_drafter`] when the catalog loads. A model whose GGUF carries
 //! multi-token-prediction heads drafts with them instead. Any pair, catalog
 //! or community file, must hash to the same tokenizer. The engine's own
-//! `--help` says which flags it has. A paired model loads with its drafter
-//! when both fit; when they don't, the model runs alone. The pair
-//! stays off only when the speed test or live replies found it didn't help
-//! (at least 40% of its guesses kept and 10% faster); that verdict is kept
-//! per device. Every shell downloads drafters into one folder,
+//! `--help` says which flags it has. A model loads with its drafter only once
+//! the speed test measured that it helps here (at least 40% of its guesses
+//! kept and 10% faster) and both fit with [`ROOM_MARGIN_MB`] to spare; until
+//! then it runs alone. Live replies that keep too few guesses, or run
+//! [`REGRESSION_PCT`] slower than the model alone, turn a kept pair off again.
+//! Verdicts are kept per model, device, backend and driver. Every shell downloads drafters into one folder,
 //! `~/GrokHub/models/drafters`. Everything here is pure apart from the
 //! verdict file and the home folder.
 
@@ -26,6 +27,14 @@ pub const VERDICTS_FILE: &str = "draft_bench.json";
 pub const MIN_ACCEPT: f64 = 0.40;
 /// Speed-up the drafter must give.
 pub const MIN_GAIN: f64 = 1.10;
+/// A drafted model this many percent slower than the model alone is a
+/// regression. A 26B with its MTP heads measured 37.48 tok/s against 45.14
+/// alone (17% slower) while keeping 77% of its guesses, so acceptance alone
+/// doesn't catch it.
+pub const REGRESSION_PCT: u32 = 17;
+/// GPU memory (MB) that must stay free once the model and its drafter are
+/// both loaded; with less, the drafter is left off.
+pub const ROOM_MARGIN_MB: u64 = 512;
 /// Tokens drafted per step for a separate draft model.
 pub const DRAFT_MAX: u32 = 16;
 /// Tokens drafted per step from a separate MTP heads file: the heads predict
@@ -390,11 +399,25 @@ pub fn same_tokenizer(a: Option<&str>, b: Option<&str>) -> bool {
 }
 
 /// One timed reply from the server.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Timing {
     pub tok_s: f64,
     pub drafted: u64,
     pub accepted: u64,
+    /// Tokens in the reply.
+    pub reply_tokens: u64,
+    /// Tokens of chat the reply was written after, cached ones included.
+    pub context_tokens: u64,
+}
+
+impl Timing {
+    /// Long enough a reply, after little enough chat, to compare with the
+    /// speed test's own short prompt.
+    fn comparable(&self) -> bool {
+        self.tok_s > 0.0
+            && self.reply_tokens >= SPEED_MIN_REPLY
+            && self.context_tokens <= SPEED_MAX_CONTEXT
+    }
 }
 
 /// `timings` of a llama-server reply (`predicted_per_second`, `draft_n`,
@@ -406,13 +429,13 @@ pub fn parse_timings(json: &str) -> Option<Timing> {
 /// [`parse_timings`] for a reply or stream chunk already parsed.
 pub fn timings_of(v: &serde_json::Value) -> Option<Timing> {
     let t = v.get("timings")?;
+    let n = |key: &str| t.get(key).and_then(|n| n.as_u64()).unwrap_or(0);
     Some(Timing {
         tok_s: t.get("predicted_per_second")?.as_f64()?,
-        drafted: t.get("draft_n").and_then(|n| n.as_u64()).unwrap_or(0),
-        accepted: t
-            .get("draft_n_accepted")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0),
+        drafted: n("draft_n"),
+        accepted: n("draft_n_accepted"),
+        reply_tokens: n("predicted_n"),
+        context_tokens: n("prompt_n") + n("cache_n"),
     })
 }
 
@@ -429,6 +452,10 @@ pub struct Verdict {
     /// changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retest_at: Option<u64>,
+    /// The model's speed alone in the speed test, which live replies are
+    /// held against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_tok_s: Option<f64>,
 }
 
 impl Verdict {
@@ -436,6 +463,17 @@ impl Verdict {
     pub fn standing(&self, now_secs: u64) -> bool {
         self.retest_at.is_none_or(|t| now_secs < t)
     }
+
+    /// The pair ran at least [`REGRESSION_PCT`] slower than the model alone.
+    pub fn regressed(&self) -> bool {
+        regressed(self.gain)
+    }
+}
+
+/// Whether `gain` (drafted speed over plain) is a regression. `0` is a pair
+/// whose speed wasn't measured.
+fn regressed(gain: f64) -> bool {
+    gain > 0.0 && ((1.0 - gain) * 100.0).round() >= f64::from(REGRESSION_PCT)
 }
 
 /// How long a draft model turned off by live replies stays off before the
@@ -443,38 +481,67 @@ impl Verdict {
 pub const RETEST_SECS: u64 = 7 * 24 * 3600;
 /// Drafted replies the live check averages before it can turn drafting off.
 pub const LIVE_REPLIES: u32 = 20;
+/// Comparable drafted replies averaged before their speed can turn drafting
+/// off.
+pub const SPEED_REPLIES: u32 = 10;
+/// The shortest reply whose speed says anything.
+const SPEED_MIN_REPLY: u64 = 32;
+/// The most chat before a reply whose speed still compares with the speed
+/// test's: a long chat slows the model down with or without a drafter.
+const SPEED_MAX_CONTEXT: u64 = 2_048;
 
-/// Acceptance over the last [`LIVE_REPLIES`] drafted replies. The speed test
-/// times one short prompt; real chats can draft worse, and this catches it.
+/// Acceptance over the last [`LIVE_REPLIES`] drafted replies, and speed over
+/// the last [`SPEED_REPLIES`] comparable ones. The speed test times one short
+/// prompt; real chats can draft worse, and this catches it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Live {
     replies: u32,
     drafted: u64,
     accepted: u64,
+    /// Comparable replies, their tokens and the seconds those took.
+    timed: u32,
+    tokens: u64,
+    secs: f64,
 }
 
 impl Live {
-    /// Count one reply's timings. After [`LIVE_REPLIES`] drafted replies it
-    /// returns an Off verdict (due for a retest) when under [`MIN_ACCEPT`] of
-    /// the guesses were kept, and starts a fresh window either way.
-    pub fn add(&mut self, t: &Timing, now_secs: u64) -> Option<Verdict> {
+    /// Count one reply's timings. It returns an Off verdict (due for a
+    /// retest) when a full window ran [`REGRESSION_PCT`] slower than
+    /// `plain_tok_s`, the model alone, or kept under [`MIN_ACCEPT`] of the
+    /// guesses. A full window starts fresh either way.
+    pub fn add(&mut self, t: &Timing, plain_tok_s: Option<f64>, now_secs: u64) -> Option<Verdict> {
         if t.drafted == 0 {
             return None;
         }
         self.replies += 1;
         self.drafted += t.drafted;
         self.accepted += t.accepted.min(t.drafted);
+        let acceptance = self.accepted as f64 / self.drafted as f64;
+        let off = |gain: f64| Verdict {
+            keep: false,
+            acceptance,
+            gain,
+            retest_at: Some(now_secs + RETEST_SECS),
+            plain_tok_s,
+        };
+        if let Some(plain) = plain_tok_s.filter(|p| *p > 0.0 && t.comparable()) {
+            self.timed += 1;
+            self.tokens += t.reply_tokens;
+            self.secs += t.reply_tokens as f64 / t.tok_s;
+            if self.timed == SPEED_REPLIES {
+                let gain = self.tokens as f64 / self.secs / plain;
+                (self.timed, self.tokens, self.secs) = (0, 0, 0.0);
+                if regressed(gain) {
+                    *self = Live::default();
+                    return Some(off(gain));
+                }
+            }
+        }
         if self.replies < LIVE_REPLIES {
             return None;
         }
-        let acceptance = self.accepted as f64 / self.drafted as f64;
-        *self = Live::default();
-        (acceptance < MIN_ACCEPT).then_some(Verdict {
-            keep: false,
-            acceptance,
-            gain: 0.0,
-            retest_at: Some(now_secs + RETEST_SECS),
-        })
+        (self.replies, self.drafted, self.accepted) = (0, 0, 0);
+        (acceptance < MIN_ACCEPT).then(|| off(0.0))
     }
 }
 
@@ -527,13 +594,28 @@ pub fn judge(plain: &Timing, drafted: &Timing) -> Verdict {
         acceptance,
         gain,
         retest_at: None,
+        plain_tok_s: (plain.tok_s > 0.0).then_some(plain.tok_s),
+    }
+}
+
+impl Verdict {
+    /// A regression is tested again after a while; any other result stands
+    /// until the engine or the launch changes.
+    pub fn with_retest(mut self, now_secs: u64) -> Self {
+        self.retest_at = self.regressed().then_some(now_secs + RETEST_SECS);
+        self
     }
 }
 
 /// The Settings line for a verdict.
 pub fn verdict_line(drafter: &str, v: &Verdict) -> String {
     let accepted = (v.acceptance * 100.0).round() as u32;
-    if v.keep {
+    if v.regressed() {
+        format!(
+            "{drafter} made replies {:.0}% slower ({accepted}% of its guesses were kept), so {product} turned it off.",
+            (1.0 - v.gain) * 100.0, product = crate::brand::product_name()
+        )
+    } else if v.keep {
         format!(
             "{drafter} made replies {:.1}× as fast ({accepted}% of its guesses were kept), so it stays on.",
             v.gain
@@ -546,7 +628,8 @@ pub fn verdict_line(drafter: &str, v: &Verdict) -> String {
     }
 }
 
-/// Verdicts are per device, model file and drafter file.
+/// Verdicts are per device (the launch's tune key), model file and drafter
+/// file.
 pub fn verdict_key(device: &str, target_file: &str, drafter: &str) -> String {
     format!("{device}|{target_file}|{drafter}")
 }
@@ -576,12 +659,14 @@ pub enum Decision {
     Off(&'static str),
     /// The pair doesn't fit: the model loads alone, without its drafter.
     NoRoom,
-    /// The pair loads, and the speed test hasn't run on this device yet.
+    /// The pair fits, and the speed test hasn't measured it on this device
+    /// yet: the model loads alone until it has.
     NeedsTest,
-    /// The pair could load, but this launch runs the model alone until the
-    /// speed test says the drafter helps here: a drafter that competes for
-    /// the same cores or a small memory costs more than a wrong guess saves.
+    /// [`Decision::NeedsTest`] for a pair with a reason to expect no help: a
+    /// drafter that competes for the same cores or a small memory costs more
+    /// than a wrong guess saves.
     Held(&'static str),
+    /// The speed test measured that the pair helps: it loads.
     On,
 }
 
@@ -595,6 +680,9 @@ pub struct Check {
     pub verdict: Option<bool>,
 }
 
+/// Why a pair the speed test failed stays off.
+pub const TEST_OFF: &str = "the speed test found the draft model didn't help";
+
 /// A pair turned off needs no room, so the verdict comes before the fit.
 pub fn decide(c: Check) -> Decision {
     if !c.engine_ok {
@@ -604,7 +692,7 @@ pub fn decide(c: Check) -> Decision {
         return Decision::Off("the draft model's tokenizer doesn't match the model");
     }
     if c.verdict == Some(false) {
-        return Decision::Off("the speed test found the draft model didn't help");
+        return Decision::Off(TEST_OFF);
     }
     if !c.fits {
         return Decision::NoRoom;
