@@ -12,6 +12,12 @@ vi.mock("./api", () => ({
   printLabModels: vi.fn(),
   printLabTrash: vi.fn(() => Promise.resolve([])),
   printLabPreview: vi.fn(),
+  printLabInspectMesh: vi.fn((name: string, build: [number, number, number]) => Promise.resolve({
+    model: name, build_volume_mm: build, ok: true, checks: [],
+    inspection: { is_watertight: true, is_winding_consistent: true, surface_area_mm2: 100,
+      overhang_area_ratio: 0.1, needs_supports: true, fits_build_volume: true },
+  })),
+  printLabRepairMesh: vi.fn(),
   printLabSplit: vi.fn(),
   onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),
   printLabImport: vi.fn(),
@@ -53,6 +59,57 @@ describe("Viewport", () => {
     );
   });
   afterEach(() => vi.restoreAllMocks());
+
+  it("checks a saved model against the full K2 Plus volume and loads the repaired copy", async () => {
+    const user = userEvent.setup();
+    vi.mocked(loadMesh).mockImplementation(async () => boxModel(300, 20, 20).mesh);
+    vi.mocked(api.printLabInspectMesh).mockResolvedValueOnce({
+      model: "bracket.stl", build_volume_mm: [350, 350, 350], ok: false, checks: [],
+      inspection: { is_watertight: false, is_winding_consistent: false, surface_area_mm2: 200,
+        overhang_area_ratio: 0.25, needs_supports: true, fits_build_volume: true },
+    });
+    vi.mocked(api.printLabRepairMesh).mockResolvedValue({ name: "bracket-repaired.stl", format: "stl" });
+    render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
+    expect(await screen.findByText(/Not watertight/)).toBeVisible();
+    expect(screen.getByText(/Overhang area: 25.0%/)).toHaveTextContent("50.0 mm²");
+    expect(api.printLabInspectMesh).toHaveBeenCalledWith("bracket.stl", [350, 350, 350], false);
+    vi.mocked(api.printLabModels).mockResolvedValue([
+      { name: "bracket.stl", format: "stl" }, { name: "bracket-repaired.stl", format: "stl" },
+    ]);
+    await user.click(screen.getByRole("button", { name: "Repair copy" }));
+    expect(api.printLabRepairMesh).toHaveBeenCalledWith("bracket.stl", [350, 350, 350]);
+    expect(await screen.findByText(/Saved bracket-repaired.stl. The original model is unchanged/)).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Open bracket-repaired.stl" })).toHaveAttribute("aria-pressed", "true");
+    expect(api.printLabPreview).toHaveBeenCalledWith("bracket-repaired.stl");
+  });
+
+  it("offers an explicit first-use mesh check after the worker is missing", async () => {
+    const user = userEvent.setup();
+    vi.mocked(loadMesh).mockImplementation(async () => boxModel(20, 20, 20).mesh);
+    vi.mocked(api.printLabInspectMesh).mockRejectedValueOnce(new Error("the mesh repair tool is not installed"));
+    render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
+    const check = await screen.findByRole("button", { name: "Check mesh" });
+    await user.click(check);
+    expect(api.printLabInspectMesh).toHaveBeenLastCalledWith("bracket.stl", [350, 350, 350], true);
+    expect(await screen.findByText(/Overhang area:/)).toBeVisible();
+  });
+
+  it("does not switch models or claim a copy if repair fails", async () => {
+    const user = userEvent.setup();
+    vi.mocked(loadMesh).mockImplementation(async () => boxModel(20, 20, 20).mesh);
+    vi.mocked(api.printLabRepairMesh).mockRejectedValueOnce(new Error("The repaired mesh isn't watertight. Nothing was saved."));
+    render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
+    const repair = await screen.findByRole("button", { name: "Repair copy" });
+    await waitFor(() => expect(repair).toBeEnabled());
+    await user.click(repair);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Nothing was saved.");
+    expect(screen.getByRole("button", { name: "Open bracket.stl" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText(/The original model is unchanged/)).not.toBeInTheDocument();
+    expect(repair).toBeEnabled();
+  });
 
   it("frees a model when another one is picked and when the page closes", async () => {
     const user = userEvent.setup();

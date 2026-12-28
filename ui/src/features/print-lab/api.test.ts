@@ -6,6 +6,8 @@ import {
   printLabDiscoverPrinters,
   printLabImportDropped,
   printLabPurge,
+  printLabInspectMesh,
+  printLabRepairMesh,
   printLabRemovePrinter,
   printLabRestore,
   printLabTrash,
@@ -53,6 +55,15 @@ describe("Print Lab library API", () => {
       id: "1000-1/part.stl",
       confirmed: true,
     });
+  });
+
+  it("passes the explicit selected volume to inspection and repair", async () => {
+    await printLabInspectMesh("part.stl", [350, 350, 350]);
+    expect(call).toHaveBeenLastCalledWith("print_lab_inspect_mesh", { name: "part.stl", buildVolumeMm: [350, 350, 350], install: false });
+    await printLabInspectMesh("part.stl", [220, 220, 250], true);
+    expect(call).toHaveBeenLastCalledWith("print_lab_inspect_mesh", { name: "part.stl", buildVolumeMm: [220, 220, 250], install: true });
+    await printLabRepairMesh("part.stl", [220, 220, 250]);
+    expect(call).toHaveBeenLastCalledWith("print_lab_repair_mesh", { name: "part.stl", buildVolumeMm: [220, 220, 250] });
   });
 
   it("routes fleet add, remove, and discover commands", async () => {

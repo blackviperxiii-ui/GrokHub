@@ -11,6 +11,7 @@ import {
   printLabPurge,
   printLabRename,
   printLabRestore,
+  printLabRepairMesh,
   printLabSplit,
   type MeshWorkerProgress,
   type ModelFile,
@@ -19,6 +20,7 @@ import {
 } from "./api";
 import { asModelFormat, decodeBase64, type ModelFormat } from "./decode";
 import { plateInfo, plateSetup, type PlateSetup, type Vec3 } from "./plateApi";
+import { MeshHealthBadge } from "./MeshHealthBadge";
 import { PlateTools } from "./PlateTools";
 import { ModelLibrary } from "./ModelLibrary";
 import { clearModelThumbnails } from "./thumbnail";
@@ -106,7 +108,7 @@ function splitSummary(name: string, outcome: SplitOutcome): string {
  * the 3D view. Key it by model, so a new pick never shows the freed one. */
 function PickedModel({
   model, split, onSplit, actions, models, setup, onSetup,
-  selectedVolume, onVolume, disabled, plateBusy, onBusy, onSaved, onOriginal,
+  selectedVolume, onVolume, disabled, plateBusy, onBusy, onSaved, onOriginal, onRepair, repairing,
 }: {
   model: string;
   split: SplitState;
@@ -122,6 +124,8 @@ function PickedModel({
   onBusy: (busy: boolean) => void;
   onSaved: (saved: ModelFile) => Promise<void>;
   onOriginal: (name: string) => void;
+  onRepair: (volume: BuildVolume) => void;
+  repairing: boolean;
 }) {
   const [load, setLoad] = useState<Load>({ kind: "loading" });
   const [history, setHistory] = useState<History>(() => ({ past: [], present: ZERO, future: [] }));
@@ -226,7 +230,7 @@ function PickedModel({
       )}
       {showSplit && (
         <p>
-          <button type="button" onClick={onSplit} disabled={split.kind === "busy" || plateBusy}>
+          <button type="button" onClick={onSplit} disabled={disabled || split.kind === "busy" || plateBusy}>
             {split.kind === "busy" ? "Splitting…" : "Split for K2 Plus"}
           </button>
         </p>
@@ -235,7 +239,7 @@ function PickedModel({
       {split.kind === "failed" && (
         <p role="alert">
           {split.text}{" "}
-          <button type="button" onClick={onSplit}>
+          <button type="button" onClick={onSplit} disabled={disabled}>
             Retry
           </button>
         </p>
@@ -243,6 +247,9 @@ function PickedModel({
       {split.kind === "done" && <p role="status">{split.text}</p>}
       {load.kind === "ready" && (
         <>
+          {model && (
+            <MeshHealthBadge key={volume.size.join(":")} model={model} object={load.object} volume={volume} disabled={disabled} repairing={repairing} onRepair={() => onRepair(volume)} />
+          )}
           <PlateTools
             model={model}
             format={load.format}
@@ -308,6 +315,7 @@ export function Viewport({
   const [revision, setRevision] = useState(0);
   const [previewRevision, setPreviewRevision] = useState(0);
   const [mutating, setMutating] = useState(false);
+  const [repairing, setRepairing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const listRequest = useRef(0);
   const splitHere = split.kind !== "idle" && split.model === picked ? split : { kind: "idle" as const };
@@ -368,7 +376,7 @@ export function Viewport({
   };
 
   async function splitForK2Plus() {
-    if (!picked || splitHere.kind === "busy") return;
+    if (!picked || busy) return;
     const model = picked;
     setSplit({ kind: "busy", model, progress: null });
     const stop = await onMeshWorkerProgress((progress) => {
@@ -406,7 +414,7 @@ export function Viewport({
     setRevision((n) => n + 1);
   }
 
-  const busy = importing || mutating || plateBusy || split.kind === "busy";
+  const busy = importing || mutating || repairing || plateBusy || split.kind === "busy";
 
   async function importModel() {
     if (importing || mutating) return;
@@ -549,6 +557,22 @@ export function Viewport({
     }
   }
 
+  async function repairModel(volume: BuildVolume) {
+    if (busy || !picked) return;
+    const source = picked;
+    setRepairing(true);
+    setActionError(null);
+    setNotice(null);
+    try {
+      const saved = await printLabRepairMesh(source, volume.size);
+      await savedCopy(saved, source);
+    } catch (err) {
+      setActionError(errorText(err));
+    } finally {
+      setRepairing(false);
+    }
+  }
+
   async function openFolder() {
     setActionError(null);
     try {
@@ -643,6 +667,8 @@ export function Viewport({
         onBusy={setPlateBusy}
         onSaved={(saved) => savedCopy(saved, picked)}
         onOriginal={pickModel}
+        onRepair={(volume) => void repairModel(volume)}
+        repairing={repairing}
       />
     </div>
   );

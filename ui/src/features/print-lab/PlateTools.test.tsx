@@ -14,6 +14,12 @@ vi.mock("./api", () => ({
   printLabModels: vi.fn(),
   printLabTrash: vi.fn(() => Promise.resolve([])),
   printLabPreview: vi.fn(),
+  printLabInspectMesh: vi.fn((name: string, build: [number, number, number]) => Promise.resolve({
+    model: name, build_volume_mm: build, ok: true, checks: [],
+    inspection: { is_watertight: true, is_winding_consistent: true, surface_area_mm2: 100,
+      overhang_area_ratio: 0.1, needs_supports: true, fits_build_volume: true },
+  })),
+  printLabRepairMesh: vi.fn(),
   printLabSplit: vi.fn(),
   onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),
   printLabImport: vi.fn(),
@@ -219,6 +225,7 @@ describe("plate tools", () => {
     expect(screen.getByText(/Bounding box 20 × 40 × 90 mm/)).toBeVisible();
     await user.selectOptions(screen.getByRole("combobox", { name: "Printer build volume" }), SMALL.machine);
     expect(screen.getByText(/Too big for the Small printer 100 × 80 × 60 mm build volume/)).toBeVisible();
+    await waitFor(() => expect(api.printLabInspectMesh).toHaveBeenLastCalledWith("bracket.obj", SMALL.size, false));
 
     await user.click(screen.getByRole("button", { name: "Rotate" }));
     await enter(user, "Rotate X (°)", "90");

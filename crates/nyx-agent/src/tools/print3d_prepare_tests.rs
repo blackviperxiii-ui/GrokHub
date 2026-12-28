@@ -272,6 +272,38 @@ fn inspection_uses_the_k2_plus_build_volume_and_writes_nothing() {
 }
 
 #[test]
+fn desktop_reuses_the_confined_worker_and_publishes_only_a_new_copy() {
+    let lab = Lab::new("desktop");
+    let dir = lab.dir.path();
+    let build = [350.0, 320.0, 310.0];
+    let inspected = inspect_library_model(dir, "part.stl", build, 45.0, &|| false).unwrap();
+    assert_eq!(inspected["build_volume_mm"], json!(build));
+    assert_eq!(inspected["inspection"]["fits_build_volume"], true);
+    let repaired = repair_library_model(dir, "part.stl", build, "stl", &|| false, false).unwrap();
+    assert_eq!(repaired["saved"], "part-repaired.stl");
+    assert_eq!(
+        fs::read_to_string(lab.lib("part-repaired.stl")).unwrap(),
+        format!("repaired: {ORIGINAL}")
+    );
+    lab.original_unchanged();
+    assert!(events().is_empty(), "desktop owns its refresh");
+    for call in lab.log().iter().filter(|call| call["method"] != "shutdown") {
+        assert_eq!(call["params"]["build_volume_mm"], json!(build));
+    }
+    assert!(inspect_library_model(dir, "../part.stl", build, 45.0, &|| false).is_err());
+    assert!(repair_library_model(
+        dir,
+        "part.stl",
+        [0.0, 350.0, 350.0],
+        "stl",
+        &|| false,
+        false
+    )
+    .is_err());
+    assert_eq!(lab.files(), ["part-repaired.stl", "part.stl", "splits"]);
+}
+
+#[test]
 fn repair_saves_new_copies_and_announces_each_one() {
     let lab = Lab::new("repair");
     fs::write(lab.lib("part-repaired.stl"), "existing copy").unwrap();

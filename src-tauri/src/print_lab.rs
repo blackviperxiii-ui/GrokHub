@@ -670,6 +670,72 @@ fn ensure_mesh_worker(app: &AppHandle, config_dir: &Path) -> Result<(), String> 
     .map(|_| ())
 }
 
+fn validate_mesh_request(dir: &Path, name: &str, build: [f64; 3]) -> Result<(), String> {
+    if !build.iter().all(|d| d.is_finite() && *d > 0.0) {
+        return Err("Printer build volume must have three positive finite dimensions.".into());
+    }
+    let path = library::library_path(dir, name)?;
+    if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > PREVIEW_MAX_BYTES {
+        return Err("This model is too large to inspect in the viewport.".into());
+    }
+    Ok(())
+}
+
+/// Inspect the saved model, not a temporary viewport transform. Installation
+/// is opt-in; an already installed worker runs without another download.
+#[tauri::command]
+pub(crate) async fn print_lab_inspect_mesh(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    name: String,
+    build_volume_mm: [f64; 3],
+    install: bool,
+) -> Result<serde_json::Value, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        validate_mesh_request(&dir, &name, build_volume_mm)?;
+        if install {
+            ensure_mesh_worker(&app, &dir)?;
+        }
+        nyx_agent::inspect_print_lab_model(&dir, &name, build_volume_mm, 45.0, &|| false)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Repair is deliberately a new STL copy: the original, including any paint
+/// and per-part data, stays in the library.
+#[tauri::command]
+pub(crate) async fn print_lab_repair_mesh(
+    app: AppHandle,
+    state: State<'_, ShellState>,
+    name: String,
+    build_volume_mm: [f64; 3],
+) -> Result<ModelFile, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        validate_mesh_request(&dir, &name, build_volume_mm)?;
+        ensure_mesh_worker(&app, &dir)?;
+        let result = nyx_agent::repair_print_lab_model(
+            &dir,
+            &name,
+            build_volume_mm,
+            "stl",
+            &|| false,
+            false,
+        )?;
+        let saved = result["saved"]
+            .as_str()
+            .ok_or("Repair didn't return a saved model.")?;
+        let path = library::library_path(&dir, saved)?;
+        Ok(library::model_file(saved.to_string(), "stl", &path, None))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Split a Print Lab model that exceeds the K2 Plus build volume.
 #[tauri::command]
 pub(crate) async fn print_lab_split(

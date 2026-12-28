@@ -6210,6 +6210,8 @@ pub fn run() {
             print_lab::print_lab_preview,
             print_lab::print_lab_filament,
             print_lab::print_lab_ensure_mesh_worker,
+            print_lab::print_lab_inspect_mesh,
+            print_lab::print_lab_repair_mesh,
             print_lab::print_lab_split,
             print_lab::print_lab_import,
             print_lab::print_lab_import_artifact,
