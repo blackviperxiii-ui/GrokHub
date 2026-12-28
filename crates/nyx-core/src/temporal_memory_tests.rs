@@ -366,10 +366,14 @@ fn direct_memory_remains_distinct_from_an_identical_summary() {
     assert_eq!(
         remaining
             .iter()
-            .map(|m| (m.id.as_str(), m.derived))
+            .map(|m| (m.content.as_str(), m.derived))
             .collect::<Vec<_>>(),
-        vec![(direct.id.as_str(), false)]
+        vec![
+            ("The user grows orchids The user plays chess", false),
+            ("The user plays chess", false)
+        ]
     );
+    assert_eq!(remaining[0].id, direct.id);
 }
 
 #[test]
