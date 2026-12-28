@@ -608,6 +608,24 @@ pub fn class_of(
         workspace,
         policy,
     ) {
+        if crate::harness::is_missing_consent(&why) {
+            // Keep the strict probe's permission refusal when it also refuses
+            // the step. The step remains a hard refusal.
+            if let Decision::Refuse(strict) = decide_with_in(
+                gate,
+                name,
+                arguments,
+                latched_always,
+                desk,
+                workspace,
+                policy,
+                true,
+            ) {
+                if !crate::harness::is_missing_consent(&strict) {
+                    return Class::Refused(strict);
+                }
+            }
+        }
         return Class::Refused(why);
     }
     match decide_with_in(
