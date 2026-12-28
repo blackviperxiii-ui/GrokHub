@@ -109,7 +109,6 @@ import { appendDraft, MAX_MS, Mic, REMOTE_MAX_MS } from "./Mic";
 import { Loading } from "./features/loading/Loading";
 import VoiceProvider from "./features/voice/VoiceProvider";
 import { useChatVoice } from "./features/voice/voiceContext";
-import { useReadAloud } from "./features/voice/useReadAloud";
 
 import { ElicitCard, type ElicitItem } from "./Modes";
 import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
@@ -949,14 +948,12 @@ const AssistantBubble = memo(function AssistantBubble({
   msgId,
   reactions,
   highlighted,
-  speaking,
   onMenu,
   onReply,
   onToggleReaction,
   onCopy,
   onCopyThoughts,
   onRegenerate,
-  onSpeak,
 }: {
   text: string;
   streaming: boolean;
@@ -964,14 +961,12 @@ const AssistantBubble = memo(function AssistantBubble({
   msgId?: string;
   reactions?: ReactionEntry[];
   highlighted?: boolean;
-  speaking?: boolean;
   onMenu?: MenuAt;
   onReply?: (ref: ReplyRef) => void;
   onToggleReaction?: (msgId: string, emoji: string) => void;
   onCopy?: (msgId: string, text: string) => void;
   onCopyThoughts?: (msgId: string, text: string) => void;
   onRegenerate?: (msgId: string, text: string, direction?: RegenDirection) => void;
-  onSpeak?: (id: string, text: string) => void;
 }) {
   "use memo";
   const longPress = useLongPressReveal();
@@ -1034,17 +1029,6 @@ const AssistantBubble = memo(function AssistantBubble({
               }
             />
           </Suspense>
-        )}
-        {!streaming && onSpeak && shown.trim() && (
-          <button
-            type="button"
-            className="quiet msg-speak-btn"
-            aria-label={speaking ? "Stop reading reply aloud" : "Listen to reply"}
-            aria-pressed={Boolean(speaking)}
-            onClick={() => onSpeak(msgId ?? text, split?.answer || shown)}
-          >
-            {speaking ? "Stop" : "Listen"}
-          </button>
         )}
       </div>
       {msgId && onToggleReaction && (
@@ -1252,7 +1236,6 @@ function LogItem({
   item,
   msgId,
   highlighted,
-  speaking,
   busy,
   onMenu,
   onReply,
@@ -1261,7 +1244,6 @@ function LogItem({
   onCopy,
   onCopyThoughts,
   onRegenerate,
-  onSpeak,
   onAnswerCard,
   onConfirm,
   onPanelAction,
@@ -1274,7 +1256,6 @@ function LogItem({
   item: Item;
   msgId?: string;
   highlighted?: boolean;
-  speaking?: boolean;
   busy: boolean;
   /** The bubble's Delete message… menu; absent where it can't be offered. */
   onMenu?: MenuAt;
@@ -1284,7 +1265,6 @@ function LogItem({
   onCopy?: (msgId: string, text: string) => void;
   onCopyThoughts?: (msgId: string, text: string) => void;
   onRegenerate?: (msgId: string, text: string, direction?: RegenDirection) => void;
-  onSpeak?: (id: string, text: string) => void;
   /** Nyx's face beside each reply, when Nyx is on. */
   nyxUrl?: string;
   onAnswerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
@@ -1332,14 +1312,12 @@ function LogItem({
           msgId={msgId}
           reactions={item.reactions}
           highlighted={highlighted}
-          speaking={speaking}
           onMenu={menu}
           onReply={busy || item.streaming ? undefined : onReply}
           onToggleReaction={item.streaming ? undefined : onToggleReaction}
           onCopy={busy || item.streaming ? undefined : onCopy}
           onCopyThoughts={busy || item.streaming ? undefined : onCopyThoughts}
           onRegenerate={busy || item.streaming ? undefined : onRegenerate}
-          onSpeak={item.streaming ? undefined : onSpeak}
         />
       );
       const shown = nyxUrl ? (
@@ -1352,14 +1330,12 @@ function LogItem({
             msgId={msgId}
             reactions={item.reactions}
             highlighted={highlighted}
-            speaking={speaking}
             onMenu={menu}
             onReply={busy || item.streaming ? undefined : onReply}
             onToggleReaction={item.streaming ? undefined : onToggleReaction}
             onCopy={busy || item.streaming ? undefined : onCopy}
             onCopyThoughts={busy || item.streaming ? undefined : onCopyThoughts}
             onRegenerate={busy || item.streaming ? undefined : onRegenerate}
-            onSpeak={item.streaming ? undefined : onSpeak}
           />
         </div>
       ) : bubble;
@@ -1640,7 +1616,6 @@ type VirtualRowHandlers = {
   copyReply: (msgId: string, text: string) => void;
   copyWithThoughts: (msgId: string, text: string) => void;
   regenerateReply: (msgId: string, text: string, direction?: RegenDirection) => void;
-  speak: (id: string, text: string) => void;
   answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   settleConfirm: (item: Item, yes: boolean) => void;
   applyFix: (text: string) => void;
@@ -1718,8 +1693,6 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   item,
   msgId,
   highlighted,
-  speaking,
-  canSpeak,
   busy,
   hasThoughts,
   canAct,
@@ -1730,8 +1703,6 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   item: Item;
   msgId?: string;
   highlighted: boolean;
-  speaking: boolean;
-  canSpeak: boolean;
   busy: boolean;
   /** Thoughts show above this reply, so they can be copied with it. */
   hasThoughts: boolean;
@@ -1747,7 +1718,6 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         item={item}
         msgId={msgId}
         highlighted={highlighted}
-        speaking={speaking}
         busy={busy}
         onMenu={canAct ? (x, y) => handlers.openMenu(index, x, y) : undefined}
         onReply={canAct ? handlers.startReply : undefined}
@@ -1756,7 +1726,6 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         onCopy={canAct ? handlers.copyReply : undefined}
         onCopyThoughts={canAct && hasThoughts ? handlers.copyWithThoughts : undefined}
         onRegenerate={canAct ? handlers.regenerateReply : undefined}
-        onSpeak={canSpeak ? handlers.speak : undefined}
         nyxUrl={nyxUrl}
         onAnswerCard={handlers.answerCard}
         onConfirm={handlers.settleConfirm}
@@ -1956,7 +1925,6 @@ function ChatInner({
   /** Which engine push to talk heard the last words with, and why. */
   const [micLine, setMicLine] = useState("");
   const voiced = voice.state !== "off";
-  const readAloud = useReadAloud({ conversationId, remote, hushed: voiced || !active, onError: setError });
   /** The next message: it sends after this render. */
   const [nextUp, setNextUp] = useState<{
     text: string;
@@ -4361,7 +4329,6 @@ function ChatInner({
     regenerateReply: (msgId, text, direction) => {
       void regenerateReply(msgId, text, direction);
     },
-    speak: readAloud.toggle,
     answerCard,
     settleConfirm,
     applyFix,
@@ -4398,7 +4365,6 @@ function ChatInner({
       regenerateReply: (msgId, text, direction) => {
         void regenerateReply(msgId, text, direction);
       },
-      speak: readAloud.toggle,
       answerCard,
       settleConfirm,
       applyFix,
@@ -4445,9 +4411,6 @@ function ChatInner({
     },
     [],
   );
-  const stableSpeak = useCallback((id: string, text: string) => {
-    rawRowHandlersRef.current.speak(id, text);
-  }, []);
   const stableAnswerCard = useCallback(
     (item: ElicitItem, action: ElicitAction, value: string, field?: string) => {
       rawRowHandlersRef.current.answerCard(item, action, value, field);
@@ -4497,7 +4460,6 @@ function ChatInner({
       copyReply: stableCopyReply,
       copyWithThoughts: stableCopyWithThoughts,
       regenerateReply: stableRegenerateReply,
-      speak: stableSpeak,
       answerCard: stableAnswerCard,
       settleConfirm: stableSettleConfirm,
       applyFix: stableApplyFix,
@@ -4517,7 +4479,6 @@ function ChatInner({
       stableCopyReply,
       stableCopyWithThoughts,
       stableRegenerateReply,
-      stableSpeak,
       stableAnswerCard,
       stableSettleConfirm,
       stableApplyFix,
@@ -4726,12 +4687,6 @@ function ChatInner({
                       highlighted={Boolean(
                         rowMsgIds[row.index] && rowMsgIds[row.index] === highlightedMsgId,
                       )}
-                      speaking={Boolean(
-                        readAloud.speakingId &&
-                          row.item.kind === "assistant" &&
-                          readAloud.speakingId === (rowMsgIds[row.index] ?? row.item.text),
-                      )}
-                      canSpeak={remote || !voiced}
                       busy={busy}
                       hasThoughts={
                         row.item.kind === "assistant" &&
