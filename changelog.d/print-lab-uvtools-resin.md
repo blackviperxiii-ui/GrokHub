@@ -1,0 +1,1 @@
+- Print Lab: add out-of-process UVtoolsCmd (v7.2.4) resin inspection (properties, islands, suction cups), layer PNG preview scrubber, format conversion, and `print_lab_context` resin enrichment in Halot Resin.

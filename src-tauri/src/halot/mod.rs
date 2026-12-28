@@ -339,12 +339,12 @@ fn status(config_dir: &Path, printer: &str) -> Result<StatusView, String> {
     })
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileView {
-    id: String,
-    name: String,
-    size: usize,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) size: usize,
 }
 
 fn select(config_dir: &Path, name: String, bytes: Vec<u8>) -> Result<FileView, String> {
@@ -372,11 +372,30 @@ fn select(config_dir: &Path, name: String, bytes: Vec<u8>) -> Result<FileView, S
             order: NEXT.fetch_add(1, Ordering::Relaxed),
         },
     );
+    drop(ws);
+    crate::print_lab::resin::record_selected(config_dir, &id, &file.name);
     Ok(FileView {
         id,
         name: file.name.clone(),
         size: file.bytes.len(),
     })
+}
+
+pub(crate) fn selected_file(config_dir: &Path, file_id: &str) -> Option<Arc<HalotFile>> {
+    workspace()
+        .ok()?
+        .files
+        .get(file_id)
+        .filter(|entry| entry.config_dir == config_dir)
+        .map(|entry| Arc::clone(&entry.file))
+}
+
+pub(crate) fn register_file(
+    config_dir: &Path,
+    name: String,
+    bytes: Vec<u8>,
+) -> Result<FileView, String> {
+    select(config_dir, name, bytes)
 }
 
 #[cfg(any(desktop, test))]
