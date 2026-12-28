@@ -275,11 +275,35 @@ export function LocalAi({
     if (!edited) return show(next);
     keepForm(next);
   });
+  const checkedEngineOnOpen = useRef(false);
   useEffect(() => {
+    let active = true;
     getLocalAi().then(
-      (next) => refresh(next),
+      (next) => {
+        refresh(next);
+        if (
+          !active ||
+          checkedEngineOnOpen.current ||
+          !next.engine.needsUpdate ||
+          next.engine.progress ||
+          next.engine.state === "downloading"
+        ) {
+          return;
+        }
+        checkedEngineOnOpen.current = true;
+        startLocalEngineDownload().then(
+          (started) => {
+            if (started.state !== "downloading") idleButton.current = started.button;
+            setEngine(started);
+          },
+          (err: unknown) => setNote({ text: errorText(err), error: true, scope: "engine" }),
+        );
+      },
       (err: unknown) => setNote({ text: errorText(err), error: true }),
     );
+    return () => {
+      active = false;
+    };
   }, []);
 
   const retry = () => {

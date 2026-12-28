@@ -11,13 +11,44 @@ use std::sync::{LazyLock, Mutex};
 use nyx_core::autotune::device::fnv1a;
 use serde_json::Value;
 
-/// Past this many entries the map starts over. That only lets a stale edit
-/// through; it never refuses a good one.
+/// Past this many entries the least recently used entry is evicted. That only
+/// lets a stale edit through; it never refuses a good one.
 const MAX_ENTRIES: usize = 4_096;
 
 type Key = (String, PathBuf);
 
-static SEEN: LazyLock<Mutex<HashMap<Key, u64>>> = LazyLock::new(Mutex::default);
+#[derive(Default)]
+struct SeenMap {
+    /// File hash and the clock value of its last use.
+    entries: HashMap<Key, (u64, u64)>,
+    clock: u64,
+}
+
+impl SeenMap {
+    fn get(&mut self, key: &Key) -> Option<u64> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock += 1;
+        entry.1 = self.clock;
+        Some(entry.0)
+    }
+
+    fn insert(&mut self, key: Key, hash: u64) {
+        if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(&key) {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.clock += 1;
+        self.entries.insert(key, (hash, self.clock));
+    }
+}
+
+static SEEN: LazyLock<Mutex<SeenMap>> = LazyLock::new(Mutex::default);
 
 /// The key for `path` in `session`'s chat. No session, or an empty one (a
 /// bare loop, most tests), records and refuses nothing. The path is the
@@ -30,8 +61,8 @@ fn key(session: Option<&str>, path: &Path) -> Option<Key> {
 }
 
 fn seen(key: &Key) -> Option<u64> {
-    let map = SEEN.lock().unwrap_or_else(|err| err.into_inner());
-    map.get(key).copied()
+    let mut map = SEEN.lock().unwrap_or_else(|err| err.into_inner());
+    map.get(key)
 }
 
 /// Record that `session`'s chat now knows `path` as `bytes`.
@@ -40,9 +71,6 @@ pub(crate) fn note(session: Option<&str>, path: &Path, bytes: &[u8]) {
         return;
     };
     let mut map = SEEN.lock().unwrap_or_else(|err| err.into_inner());
-    if map.len() >= MAX_ENTRIES && !map.contains_key(&key) {
-        map.clear();
-    }
     map.insert(key, fnv1a(bytes));
 }
 
@@ -103,6 +131,32 @@ pub(crate) fn after_hook(session: &str, workspace: &Path, name: &str, arguments:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoding_seen_evicts_only_the_least_recently_used_entry() {
+        let mut map = SeenMap::default();
+        let k = |i: usize| -> Key { ("chat".into(), PathBuf::from(format!("/home/user/{i}.txt"))) };
+        for i in 0..4096 {
+            map.insert(k(i), i as u64);
+        }
+        assert_eq!(map.get(&k(0)), Some(0));
+        map.insert(k(1), 100);
+        assert_eq!(map.entries.len(), 4096);
+
+        map.insert(k(4096), 4096);
+        assert_eq!(map.entries.len(), 4096);
+        assert_eq!(map.get(&k(2)), None);
+        assert_eq!(map.get(&k(0)), Some(0));
+        assert_eq!(map.get(&k(1)), Some(100));
+        assert_eq!(map.get(&k(3)), Some(3));
+        assert_eq!(map.get(&k(4095)), Some(4095));
+        assert_eq!(map.get(&k(4096)), Some(4096));
+
+        map.insert(k(4097), 4097);
+        assert_eq!(map.entries.len(), 4096);
+        assert_eq!(map.get(&k(4)), None);
+        assert_eq!(map.get(&k(3)), Some(3));
+    }
 
     #[cfg(unix)]
     #[test]

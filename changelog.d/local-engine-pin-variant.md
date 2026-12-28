@@ -1,0 +1,1 @@
+- Local AI: update outdated engines, switch to the backend that matches this computer, and restore the previous engine if replacement fails.

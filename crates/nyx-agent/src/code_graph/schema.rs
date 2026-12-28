@@ -45,6 +45,7 @@ CREATE TABLE edges (
 CREATE INDEX edges_dst ON edges(dst_symbol, kind);
 CREATE INDEX edges_src ON edges(src_symbol, kind);
 CREATE INDEX edges_dst_name ON edges(dst_name);
+CREATE INDEX edges_src_file ON edges(src_file, dst_name);
 CREATE VIRTUAL TABLE symbols_fts USING fts5(name, qualified, signature, content='symbols', content_rowid='id');
 CREATE TRIGGER symbols_fts_ai AFTER INSERT ON symbols BEGIN
   INSERT INTO symbols_fts(rowid, name, qualified, signature)
@@ -93,6 +94,10 @@ fn try_open(path: &Path) -> Result<Connection, String> {
             let _: i64 = conn
                 .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
                 .map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS edges_src_file ON edges(src_file, dst_name);",
+            )
+            .map_err(|e| e.to_string())?;
             Ok(conn)
         }
         Some(_) => Err("schema version mismatch".into()),

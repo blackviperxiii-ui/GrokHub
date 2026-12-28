@@ -6,6 +6,7 @@
 mod extract;
 mod query;
 mod resolve;
+pub(crate) mod sampling;
 mod schema;
 mod sync;
 
@@ -27,7 +28,19 @@ pub fn explore(
     let root = workspace
         .canonicalize()
         .map_err(|e| format!("workspace: {e}"))?;
-    let (conn, stats) = sync::sync_workspace(&root, config_dir)?;
+    let mut focus = Vec::new();
+    if let Some(path) = req.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        focus.push(path.to_string());
+    }
+    let query = req.query.trim();
+    if req.mode == ExploreMode::Outline
+        || query.contains('/')
+        || query.contains('\\')
+        || extract::Lang::from_path(Path::new(query)).is_some()
+    {
+        focus.push(query.to_string());
+    }
+    let (conn, stats) = sync::sync_focused(&root, config_dir, &focus, sync::DEFAULT_LIMIT)?;
     query::render(&conn, &root, req, &stats)
 }
 

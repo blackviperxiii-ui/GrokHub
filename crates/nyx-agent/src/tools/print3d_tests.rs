@@ -869,3 +869,6 @@ fn an_unconfirmed_control_is_not_replayed_without_a_new_tap() {
         assert_eq!(bed.told(), ["pause"]);
     }
 }
+
+#[path = "print3d_ledger_tests.rs"]
+mod ledger_tests;

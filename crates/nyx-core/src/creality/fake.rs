@@ -22,8 +22,8 @@ type Shared = Arc<Mutex<Map<String, Value>>>;
 pub(super) struct Fake {
     pub ports: Ports,
     log: Log,
-    /// The stock printer's status fields, `boxsInfo` and
-    /// `retGcodeFileInfo2` included.
+    /// The stock printer's status fields, `boxsInfo`, `retGcodeFileInfo2`
+    /// and `historyList` included.
     pub state: Shared,
 }
 
@@ -147,11 +147,24 @@ impl Fake {
                         }
                         frame = now.clone();
                     }
-                    for only_asked in ["boxsInfo", "retGcodeFileInfo2"] {
+                    for only_asked in ["boxsInfo", "retGcodeFileInfo2", "historyList", "totalJob"] {
                         frame.remove(only_asked);
                     }
                     if params.get("boxsInfo").is_some() {
                         frame = only(&now, "boxsInfo");
+                    } else if params.get("reqHistory").is_some() {
+                        // K1 firmware answers the whole ask, or nothing.
+                        if params.get("reqGcodeFile").is_none() {
+                            continue;
+                        }
+                        frame = only(&now, "retGcodeFileInfo2");
+                        for key in ["historyList", "totalJob", "totalUsageTime"] {
+                            frame.extend(now.get(key).map(|v| (key.to_string(), v.clone())));
+                        }
+                        frame.extend(
+                            now.get("totalUsageMaterial")
+                                .map(|v| ("totalUsageMaterial".to_string(), v.clone())),
+                        );
                     } else if params.get("reqGcodeFile").is_some() {
                         frame = only(&now, "retGcodeFileInfo2");
                     }

@@ -53,6 +53,13 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     if old.is_empty() {
         return ToolOutput::err("old_string must not be empty");
     }
+    if crate::text_edit::contains_cut_marker(old) {
+        return ToolOutput::err_kind(
+            crate::text_edit::CUT_MARKER_ERROR,
+            super::ToolErrorKind::BadArguments,
+            crate::text_edit::CUT_MARKER_HINT,
+        );
+    }
     let needle = old.replace("\r\n", "\n");
     let replacement = new.replace("\r\n", "\n");
     if needle == replacement {
@@ -83,7 +90,13 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
         replacement: &redacted,
         replace_all,
     };
-    let replaced = with_file_lock(&path, || apply(&edit));
+    let replaced = with_file_lock(&path, || {
+        let edited = apply(&edit);
+        if edited.is_ok() {
+            crate::code_graph::mark_dirty(workspace, std::slice::from_ref(&path));
+        }
+        edited
+    });
     match replaced {
         Ok(Edited { count, shown }) => {
             crate::memory::after_model_write(workspace, &path);
@@ -200,20 +213,46 @@ fn apply(edit: &Edit<'_>) -> Result<Edited, Missed> {
         });
     }
     let text = String::from_utf8(bytes).map_err(|_| "file is not utf-8".to_string())?;
-    let has_crlf = text.contains("\r\n");
-    let match_text = if has_crlf {
-        text.replace("\r\n", "\n")
+    // An explicit search for the BOM alone still addresses the BOM itself.
+    let (bom, original) = match text.strip_prefix('\u{feff}') {
+        Some(body) if edit.needle != "\u{feff}" => ("\u{feff}", body),
+        _ => ("", text.as_str()),
+    };
+    let explicit_bom = !bom.is_empty() && edit.needle.starts_with('\u{feff}');
+    let needle = if explicit_bom {
+        &edit.needle['\u{feff}'.len_utf8()..]
     } else {
-        text
+        edit.needle
+    };
+    let replacement = if explicit_bom {
+        edit.replacement
+            .strip_prefix('\u{feff}')
+            .unwrap_or(edit.replacement)
+    } else {
+        edit.replacement
+    };
+    let has_crlf = original.contains("\r\n");
+    let match_text = if has_crlf {
+        Cow::Owned(original.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(original)
     };
     let sparse = crate::diet::current().sparse_line_numbers;
-    let positions: Vec<usize> = match_text
-        .match_indices(edit.needle)
-        .map(|(index, _)| index)
-        .collect();
+    let positions: Vec<usize> = if explicit_bom {
+        if match_text.starts_with(needle) {
+            vec![0]
+        } else {
+            Vec::new()
+        }
+    } else {
+        match_text
+            .match_indices(needle)
+            .map(|(index, _)| index)
+            .collect()
+    };
     if positions.is_empty() {
         let lines: Vec<&str> = match_text.lines().collect();
-        let (head, near) = closest(&lines, edit.needle, sparse).unwrap_or_default();
+        let (head, near) = closest(&lines, needle, sparse).unwrap_or_default();
         return Err(Missed {
             why: format!(
                 "The string to replace was not found in the file, use the read_file tool to see the correct string.{head}"
@@ -237,16 +276,27 @@ fn apply(edit: &Edit<'_>) -> Result<Edited, Missed> {
     // Before the text is built: a short needle can match millions of times.
     let grown = used
         .len()
-        .saturating_mul(edit.replacement.len())
-        .saturating_add(match_text.len() - used.len() * edit.needle.len());
+        .saturating_mul(replacement.len())
+        .saturating_add(match_text.len() - used.len() * needle.len());
     check_edit_size(grown as u64)?;
-    let (new_text, starts) =
-        replace_using_positions(&match_text, used, edit.needle, edit.replacement);
-    let write_text = if has_crlf {
+    let (new_text, starts) = replace_using_positions(&match_text, used, needle, replacement);
+    let (crlf, lf) = super::write::line_ending_counts(original.as_bytes());
+    let mut write_text = if crlf > 0 && lf > 0 {
+        Cow::Owned(replace_mixed(
+            original,
+            &match_text,
+            used,
+            needle,
+            replacement,
+        ))
+    } else if has_crlf {
         Cow::Owned(new_text.replace("\r\n", "\n").replace('\n', "\r\n"))
     } else {
         Cow::Borrowed(new_text.as_str())
     };
+    if !bom.is_empty() {
+        write_text.to_mut().insert_str(0, bom);
+    }
     check_edit_size(write_text.len() as u64)?;
     crate::checkpoint::before_write(path)?;
     crate::atomic_write::atomic_write(path, write_text.as_bytes())
@@ -254,10 +304,9 @@ fn apply(edit: &Edit<'_>) -> Result<Edited, Missed> {
     // The chat's own edit is what it knows of the file now: its next edit
     // needs no read first.
     super::seen::note(edit.session, path, write_text.as_bytes());
-    let span = edit
-        .replacement
+    let span = replacement
         .strip_suffix('\n')
-        .unwrap_or(edit.replacement)
+        .unwrap_or(replacement)
         .matches('\n')
         .count();
     let mut sites = Vec::with_capacity(starts.len());
@@ -384,6 +433,72 @@ fn closest(lines: &[&str], needle: &str, sparse: bool) -> Option<(String, String
     ))
 }
 
+/// Replace in a file with mixed line endings, copying every untouched byte.
+/// Newlines in a replacement reuse the matched text's endings in order; any
+/// additional newline takes the ending of the line being edited.
+fn replace_mixed(
+    original: &str,
+    normalized: &str,
+    positions: &[usize],
+    old: &str,
+    new: &str,
+) -> String {
+    let mut crlf = Vec::new();
+    for (i, _) in original.match_indices("\r\n") {
+        crlf.push(i - crlf.len());
+    }
+    let to_original = |p: usize| p + crlf.partition_point(|&x| x < p);
+    let ending_at = |p: usize| {
+        if crlf.binary_search(&p).is_ok() {
+            "\r\n"
+        } else {
+            "\n"
+        }
+    };
+    let newlines: Vec<usize> = if new.contains('\n') {
+        normalized.match_indices('\n').map(|(i, _)| i).collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut out = String::with_capacity(original.len() + new.len());
+    let mut last = 0;
+    for &pos in positions {
+        let end = pos + old.len();
+        let orig_start = to_original(pos);
+        let orig_end = to_original(end);
+        out.push_str(&original[last..orig_start]);
+        if new.contains('\n') {
+            let first = newlines.partition_point(|&p| p < pos);
+            let after = newlines.partition_point(|&p| p < end);
+            let matched = &newlines[first..after];
+            let local = if let Some(&p) = matched.last() {
+                ending_at(p)
+            } else if let Some(&p) = newlines.get(first) {
+                ending_at(p)
+            } else if let Some(&p) = newlines.last() {
+                ending_at(p)
+            } else {
+                "\n"
+            };
+            let mut matched = matched.iter();
+            for piece in new.split_inclusive('\n') {
+                if let Some(content) = piece.strip_suffix('\n') {
+                    out.push_str(content);
+                    out.push_str(matched.next().map_or(local, |&p| ending_at(p)));
+                } else {
+                    out.push_str(piece);
+                }
+            }
+        } else {
+            out.push_str(new);
+        }
+        last = orig_end;
+    }
+    out.push_str(&original[last..]);
+    out
+}
+
 /// `text` with `old` at each of `positions` replaced by `new`, and where each
 /// replacement starts in the result.
 fn replace_using_positions(
@@ -487,7 +602,7 @@ mod tests {
         assert!(!mid.failed, "{}", mid.text);
         assert_eq!(
             std::fs::read(&mixed).unwrap(),
-            b"line1\r\nREPLACED\r\nline4\r\n"
+            b"line1\r\nREPLACED\r\nline4\n"
         );
 
         let all_crlf = dir.join("all.txt");
@@ -815,5 +930,129 @@ mod tests {
         assert!(out.text.contains("search_replace:stored"), "{}", out.text);
         assert!(out.text.contains("2|MORE"), "{}", out.text);
         crate::tools::fence::reset_run_nonce_for_tests();
+    }
+
+    #[test]
+    fn encoding_bom_is_hidden_and_preserved_by_reads_and_edits() {
+        let (ws, _cfg) = pinned("encoding-bom");
+        let path = ws.join("bom.txt");
+        std::fs::write(&path, "\u{feff}alpha\r\nbeta\u{feff}\r\n").unwrap();
+        let read = call(
+            &ws,
+            Some("bom"),
+            "read_file",
+            serde_json::json!({"target_file":"bom.txt"}),
+        );
+        assert_eq!(read.text, "1|alpha\n2|beta\u{feff}\n");
+
+        let out = replace(&ws, Some("bom"), "bom.txt", "alpha", "gamma");
+        assert!(!out.failed, "{}", out.text);
+        assert!(!out.text.contains("1|\u{feff}"), "{}", out.text);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}gamma\r\nbeta\u{feff}\r\n"
+        );
+
+        let explicit = replace(
+            &ws,
+            Some("bom"),
+            "bom.txt",
+            "\u{feff}gamma",
+            "\u{feff}delta",
+        );
+        assert!(!explicit.failed, "{}", explicit.text);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}delta\r\nbeta\u{feff}\r\n"
+        );
+
+        let edits = crate::text_edit::parse_text_edits(
+            "bom.txt\n<<<<<<< SEARCH\n\u{feff}delta\n=======\nepsilon\n>>>>>>> REPLACE\n",
+        );
+        crate::text_edit::validate_exact_searches(&ws, &edits).unwrap();
+        let out = replace(&ws, Some("bom"), "bom.txt", "\u{feff}delta", "epsilon");
+        assert!(!out.failed, "{}", out.text);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}epsilon\r\nbeta\u{feff}\r\n"
+        );
+        let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+    }
+
+    #[test]
+    fn encoding_mixed_endings_keep_each_untouched_line() {
+        let (ws, _cfg) = pinned("encoding-mixed");
+        let path = ws.join("mixed.txt");
+        let original = "é一\r\ntwo\nthree\r\nfour\nfive";
+        std::fs::write(&path, original).unwrap();
+
+        let out = replace(&ws, None, "mixed.txt", "two", "TWO");
+        assert!(!out.failed, "{}", out.text);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "é一\r\nTWO\nthree\r\nfour\nfive"
+        );
+
+        let out = replace(
+            &ws,
+            None,
+            "mixed.txt",
+            "TWO\nthree\n",
+            "second\nthird\nextra\n",
+        );
+        assert!(!out.failed, "{}", out.text);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "é一\r\nsecond\nthird\r\nextra\r\nfour\nfive"
+        );
+
+        let out = edit(&ws, "mixed.txt", "i", "I", true);
+        assert!(!out.failed, "{}", out.text);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "é一\r\nsecond\nthIrd\r\nextra\r\nfour\nfIve"
+        );
+
+        let out = replace(&ws, None, "mixed.txt", "fIve", "last\nline");
+        assert!(!out.failed, "{}", out.text);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "é一\r\nsecond\nthIrd\r\nextra\r\nfour\nlast\nline"
+        );
+        let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+    }
+
+    #[test]
+    fn encoding_cut_marker_in_needle_is_rejected_with_hint() {
+        let (ws, _cfg) = pinned("encoding-cut");
+        let path = ws.join("long.txt");
+        let original = format!("{}\n", "a".repeat(2100));
+        std::fs::write(&path, &original).unwrap();
+        let read = call(
+            &ws,
+            None,
+            "read_file",
+            serde_json::json!({"target_file":"long.txt"}),
+        );
+        let displayed = read.text.strip_prefix("1|").unwrap().trim_end_matches('\n');
+        assert!(displayed.ends_with("…[line cut at 2000 of 2100 chars]"));
+
+        let out = replace(&ws, None, "long.txt", displayed, "short");
+        assert!(out.failed, "{}", out.text);
+        assert!(out.text.contains("truncation marker"), "{}", out.text);
+        assert!(out.text.contains("shorter"), "{}", out.text);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let edits = vec![crate::text_edit::TextEditOp::SearchReplace {
+            file_path: "long.txt".into(),
+            search: displayed.into(),
+            replace: "short".into(),
+        }];
+        let err = crate::text_edit::validate_exact_searches(&ws, &edits).unwrap_err();
+        assert!(err.contains("truncation marker"), "{err}");
+
+        let out = replace(&ws, None, "long.txt", "aaa\n", "end\n");
+        assert!(!out.failed, "{}", out.text);
+        let _ = std::fs::remove_dir_all(ws.parent().unwrap());
     }
 }
