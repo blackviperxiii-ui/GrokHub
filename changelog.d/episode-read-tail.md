@@ -1,0 +1,1 @@
+- Fixed: a desktop task that reads a long file sees how the file ends again, not only its start.
