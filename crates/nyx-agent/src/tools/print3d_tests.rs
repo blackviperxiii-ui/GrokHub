@@ -738,8 +738,50 @@ fn taps_are_made_only_here() {
         }
     }
     makers.sort();
-    // The other two are tests: this file, and the core's.
-    assert_eq!(makers, ["print3d.rs", "print3d_tests.rs", "tests.rs"]);
+    // control.rs makes taps for the CFS tray card, and preflight.rs for the
+    // Halot resin card. print3d_tests.rs and tests.rs are tests.
+    assert_eq!(
+        makers,
+        [
+            "control.rs",
+            "preflight.rs",
+            "print3d.rs",
+            "print3d_tests.rs",
+            "tests.rs"
+        ]
+    );
+}
+
+#[test]
+fn halot_taps_are_made_only_by_the_approved_draft() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let text = std::fs::read_to_string(crates.join("nyx-core/src/creality/preflight.rs")).unwrap();
+    let mut owner = "";
+    let mut function = "";
+    let mut approved_by = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("impl ") {
+            owner = rest.trim_end_matches(" {");
+        } else if line.starts_with("pub fn ") || line.starts_with("fn ") {
+            owner = "";
+        }
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix("pub fn ")
+            .or_else(|| trimmed.strip_prefix("pub(crate) fn "))
+            .or_else(|| trimmed.strip_prefix("pub(super) fn "))
+            .or_else(|| trimmed.strip_prefix("fn "))
+        {
+            function = rest.split(['(', '<']).next().unwrap_or("");
+        }
+        for _ in line.matches("UserTap::on_card(") {
+            approved_by.push(format!("{owner}::{function}"));
+        }
+    }
+    assert_eq!(
+        approved_by,
+        ["HalotDraft::run", "HalotDraft::run", "HalotDraft::run"]
+    );
 }
 
 /// Each operation is otherwise valid for the reported state. A decline,
