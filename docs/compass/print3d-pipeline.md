@@ -6,7 +6,6 @@
 - `src-tauri/src/bg_runs.rs`: cancellable background job handle (`start_job`, `cancel_run`, `job_phase`).
 ## Quick commands
 - `cargo test -p nyx-core --lib print3d --locked` and `tool_engine --locked`; `cargo test --manifest-path src-tauri/Cargo.toml --lib bg_runs --locked`
-
 ## Key files
 - `crates/nyx-core/src/print3d/slicer.rs`: `ORCA_SLICER`, `build_cli_args`, `slice_headless`, `slice_with_progress`, `export_stls`. `crates/nyx-core/src/print3d/slice_progress.rs` reads the CLI's `--pipe` progress. `crates/nyx-core/src/print3d/profiles.rs`: bundled Creality presets and `starting_presets`; `crates/nyx-core/src/print3d/profiles/tuning.rs`: purpose, easy-removal supports and brim, and a measured pressure advance. `crates/nyx-agent/src/tools/print3d_prepare.rs`: agent tools for listing, inspecting and repairing models, choosing profiles and slicing. `slice_library_models` there also runs the Slicer tab's job in `src-tauri/src/print_lab/slice.rs`. Repair and slice publish new copies; `src-tauri/src/print_lab.rs` forwards each save to the UI as `print-lab://output-written`.
 - `crates/nyx-core/src/print3d/plate.rs`: reversible plate copies. `src-tauri/src/print_lab/plate.rs` saves them to the library; `ui/src/features/print-lab/PlateTools.tsx` provides Move, Rotate, Scale, Lay on face, Auto-Orient, Arrange and Convert units. `crates/nyx-core/src/print3d/split.rs`: `FALLBACK_ORDER`, `split_oversized`, `split_on_host`. `src-tauri/src/print_lab/library.rs` and `src-tauri/src/print_lab/trash.rs`: the model library and Recently deleted. A deleted model keeps its library path under `print-lab-trash/<ms>-<n>/`, so Restore puts split parts back in their folder.
@@ -24,7 +23,6 @@
 ## What breaks it
 - Linking AGPL-3.0 OrcaSlicer, AGPL-3.0 UVtools, GPL-3.0 EasySlice Print, or GPL-3.0 PyMeshLab into Rust or `src-tauri/tauri.conf.json`.
 - Omitting `--` before input file paths, allowing `;` in profile paths, spawning without `capture_cancellable`, or purchasing Cleave.
-
 ## What depends on it
 - [creality](creality.md) consumes `JobFacts` from sliced `.3mf` plate gcode entries.
 

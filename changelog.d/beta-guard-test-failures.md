@@ -1,0 +1,1 @@
+- Tests: shorten the 3D print pipeline compass and document the offline behavior of two agent files.
