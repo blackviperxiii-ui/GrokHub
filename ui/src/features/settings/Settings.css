@@ -539,6 +539,13 @@
   .settings-pane .settings > :is(.local-ai, .ai-models) > :is(h2, h3) {
     break-after: avoid;
   }
+
+  /* On its own row, so opening it can't move it to another column. */
+  .settings-pane .settings > :is(.local-ai, .ai-models) > details {
+    column-span: all;
+    max-width: 760px;
+    margin-top: var(--space-16);
+  }
 }
 
 .settings .settings-group,
