@@ -48,6 +48,7 @@ mod show_panel;
 pub(crate) mod spool;
 pub(crate) mod taint;
 pub(crate) mod talk;
+pub(crate) mod term_text;
 mod web_fetch;
 pub(crate) mod web_search;
 pub(crate) mod workspace_tools;
@@ -317,6 +318,8 @@ pub struct ToolCtx<'a> {
     pub owner: Option<&'a str>,
     /// Chat session id for deferred tool schema state (R4).
     pub session: Option<&'a str>,
+    /// Shows a shell command's output while it runs, on the calling thread.
+    pub live: Option<&'a dyn Fn(&str)>,
 }
 
 pub fn tool_schemas() -> Vec<Value> {
@@ -382,6 +385,7 @@ pub fn execute(workspace: &Path, session: &str, name: &str, arguments: &str) -> 
         tasks: None,
         owner: None,
         session: Some(session),
+        live: None,
     };
     dispatch_readonly(&ctx, name, &args)
 }
@@ -532,7 +536,14 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         // Where background tasks are on, a command that outlives its timeout
         // keeps running as one instead of being killed.
         let Some(tasks) = ctx.tasks.as_ref() else {
-            return shell::run_adoptable(ctx.workspace, ctx.session, args, ctx.stop, None);
+            return shell::run_adoptable(
+                ctx.workspace,
+                ctx.session,
+                args,
+                ctx.stop,
+                None,
+                ctx.live,
+            );
         };
         let command = args
             .get("command")
@@ -540,7 +551,14 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
             .unwrap_or("")
             .to_string();
         let mut adopt = |proc| tasks.adopt(proc, ctx.workspace, &command, ctx.owner);
-        return shell::run_adoptable(ctx.workspace, ctx.session, args, ctx.stop, Some(&mut adopt));
+        return shell::run_adoptable(
+            ctx.workspace,
+            ctx.session,
+            args,
+            ctx.stop,
+            Some(&mut adopt),
+            ctx.live,
+        );
     }
     let Some(tasks) = ctx.tasks.as_ref() else {
         return ToolOutput::err("background tasks are not available on this run");
@@ -553,10 +571,15 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     if command.is_empty() {
         return ToolOutput::err("command is required");
     }
+    let run_in = match shell::working_dir(ctx.workspace, args) {
+        Ok(dir) => dir,
+        Err(why) => return ToolOutput::err(why),
+    };
     // Snapshot first, as a foreground command does, so `/rewind step` can
     // undo what it does to the tree.
     crate::file_checkpoint::before_shell(ctx.workspace, command);
-    match tasks.spawn_for(ctx.workspace, command, ctx.owner) {
+    let launch = shell::Launch::new(run_in.as_deref().unwrap_or(ctx.workspace), command, args);
+    match tasks.spawn_for(ctx.workspace, &launch, ctx.owner) {
         Ok(id) => ToolOutput::ok(format!("task id: {id}\nstatus: running")),
         Err(err) => ToolOutput::err(err),
     }
@@ -1243,6 +1266,7 @@ mod tests {
             tasks: Some(crate::tasks::TaskHub::new("tools-bg")),
             owner: None,
             session: None,
+            live: None,
         };
         let out = dispatch(
             &ctx,
@@ -1540,6 +1564,7 @@ mod tests {
                 tasks: None,
                 owner: None,
                 session,
+                live: None,
             };
             ["click", "look_at_screen"]
                 .iter()
@@ -1617,6 +1642,7 @@ mod tests {
                 tasks: None,
                 owner: None,
                 session,
+                live: None,
             };
             let out = dispatch(&ctx, run_routine::NAME, r#"{"name":"open-notes"}"#);
             let said: Vec<&str> = out.text.lines().collect();
@@ -1670,6 +1696,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some("chat-ws-test"),
+            live: None,
         };
         let wrote = dispatch(
             &ctx,
@@ -1694,6 +1721,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         };
         dispatch(&ctx, tool, &args.to_string())
     }
@@ -1905,6 +1933,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some(&scratch_id),
+            live: None,
         };
         let out = dispatch_readonly(
             &ctx,

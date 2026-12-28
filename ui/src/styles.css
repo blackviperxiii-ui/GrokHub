@@ -7028,6 +7028,15 @@ button.trace-row:hover {
   margin: 0;
 }
 
+/* A running command's output scrolls in place, so it never pushes the reply
+   off the screen. */
+.trace-live {
+  box-sizing: border-box;
+  max-height: min(40vh, 24em);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
 .trace-tool-name {
   flex: none;
   max-width: 60%;

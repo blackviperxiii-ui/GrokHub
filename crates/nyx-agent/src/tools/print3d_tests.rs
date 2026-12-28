@@ -161,6 +161,7 @@ impl Bed {
             tasks: None,
             owner,
             session: Some(&self.session),
+            live: None,
         }
     }
 

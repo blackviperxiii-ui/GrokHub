@@ -5535,6 +5535,63 @@ fn a_failed_command_comes_back_twice_with_nobody_asked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_running_commands_output_comes_as_events_before_its_result() {
+    let dir = workspace("live-output");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let conv = "live-output-events";
+    crate::perm::clear_conversation(conv);
+    let args = serde_json::json!({
+        "command": "pwd | sed 's|.*/||'; sleep 0.4; echo second",
+        "working_directory": "sub",
+        "pty": true,
+    });
+    let script = script_calls(vec![vec![call(
+        "live-1",
+        "run_terminal_command",
+        &args.to_string(),
+    )]]);
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, _, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "run it",
+        chat(gate::PermMode::Auto, true, false),
+        None,
+        &permits,
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(permits.asks.load(Ordering::SeqCst), 0);
+    let row: Vec<String> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            LoopEvent::Tool {
+                id, status, detail, ..
+            } if status != "in_progress" => Some(format!("{id} {status}: {detail}")),
+            LoopEvent::Tool { id, status, .. } => Some(format!("{id} {status}")),
+            LoopEvent::ToolOutput { id, chunk } => Some(format!("{id} wrote {chunk:?}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        row,
+        [
+            "live-1 in_progress",
+            r#"live-1 wrote "sub\n""#,
+            r#"live-1 wrote "second\n""#,
+            "live-1 completed: exit 0\nsub\nsecond",
+        ]
+    );
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_soft_shell_step_saves_no_grant_and_shows_no_store_error() {
     let dir = workspace("grant-err");
@@ -10038,6 +10095,13 @@ fn a_soft_write_runs_alike_in_every_style_and_personality() {
 
 #[test]
 fn the_card_line_is_built_from_what_the_tool_runs() {
+    assert_eq!(
+        action_line(
+            "run_terminal_command",
+            r#"{"command":"rm -rf build","working_directory":"/srv/other"}"#
+        ),
+        "cd '/srv/other' && rm -rf build"
+    );
     // A connection that starts a program: the program and every argument,
     // whatever other keys the model added.
     assert_eq!(

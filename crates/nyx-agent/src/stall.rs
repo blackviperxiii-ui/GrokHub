@@ -242,10 +242,7 @@ fn failure_target(tool: &str, args: &str) -> String {
     let value: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
     crate::tools::tool_path_arg(tool, &value)
         .or_else(|| {
-            value
-                .get("command")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
+            crate::tools::shell::command_with_dir(&value)
         })
         .unwrap_or_else(|| args.trim().to_string())
         .trim()

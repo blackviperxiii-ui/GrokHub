@@ -1,0 +1,3 @@
+- Chat shows a command's output while it runs, in the step's own row.
+- The agent can run a command in a terminal (`pty`) for programs that act differently without one, and in a folder it names (`working_directory`). The safety checks read that folder like a typed `cd`.
+- Stopping a command asks it to end first and forces it after 2 seconds, and the result says which it took. On Linux this now reaches the jobs an interactive shell started.

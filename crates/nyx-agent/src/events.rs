@@ -922,6 +922,7 @@ impl NativeEngine {
                 tasks: None,
                 owner: None,
                 session: Some(&session),
+                live: None,
             };
             crate::tools::dispatch(&ctx, &call.name, &call.arguments)
         };
@@ -1217,6 +1218,7 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
                 .collect(),
         ),
         LoopEvent::Findings(body) => AcpEvent::Findings(body),
+        LoopEvent::ToolOutput { id, chunk } => AcpEvent::ToolOutput { id, chunk },
         LoopEvent::Panel { id, spec } => AcpEvent::Panel { id, spec },
         LoopEvent::Unverified {
             paths,

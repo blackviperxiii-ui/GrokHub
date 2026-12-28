@@ -128,6 +128,8 @@ pub(crate) struct Shown {
     session: String,
     text: Stream,
     thought: Stream,
+    /// The running command's output.
+    output: Stream,
     /// Where the thoughts go among the turn's calls and runs of reply text.
     pub(crate) marks: crate::session::ThoughtMarks,
 }
@@ -138,6 +140,7 @@ impl Shown {
             session: session.to_string(),
             text: Stream::default(),
             thought: Stream::default(),
+            output: Stream::default(),
             marks: crate::session::ThoughtMarks::default(),
         }
     }
@@ -169,6 +172,13 @@ impl Shown {
                     out.push(LoopEvent::Thought(text));
                 }
             }
+            LoopEvent::ToolOutput { id, chunk } => {
+                self.flush_all(&held, &mut out);
+                let chunk = self.output.push(&held, &chunk);
+                if !chunk.is_empty() {
+                    out.push(LoopEvent::ToolOutput { id, chunk });
+                }
+            }
             LoopEvent::Tool {
                 id,
                 name,
@@ -177,6 +187,8 @@ impl Shown {
                 image,
             } => {
                 self.flush_all(&held, &mut out);
+                // The row's own result replaces what still waits.
+                self.output = Stream::default();
                 self.marks.tool(&id, &status);
                 out.push(LoopEvent::Tool {
                     id,
@@ -309,6 +321,31 @@ mod tests {
             detail: detail.into(),
             image: None,
         }
+    }
+
+    #[test]
+    fn a_running_commands_output_loses_held_values_split_across_chunks() {
+        let chat = "held-live-output";
+        hold_secret(chat, TOKEN);
+        let mut shown = Shown::new(chat);
+        let chunk = |text: &str| LoopEvent::ToolOutput {
+            id: "call-1".into(),
+            chunk: text.into(),
+        };
+        let mut page = shown.pass(chunk("key sk-abcdefghij"));
+        page.extend(shown.pass(chunk("klmnopqrstuv\nsk-abc")));
+        page.extend(shown.pass(tool("call-1", "done")));
+        // What waited belongs to the ended row, never to the next one.
+        page.extend(shown.pass(chunk("next")));
+        assert_eq!(
+            page,
+            vec![
+                chunk("key "),
+                chunk("[redacted]\n"),
+                tool("call-1", "done"),
+                chunk("next"),
+            ]
+        );
     }
 
     #[test]

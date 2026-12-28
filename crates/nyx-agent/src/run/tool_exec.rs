@@ -344,11 +344,7 @@ pub(super) fn execute_tool_batch(
         if !refused && call.name == "run_terminal_command" {
             if let Some(cmd) = serde_json::from_str::<serde_json::Value>(&call.arguments)
                 .ok()
-                .and_then(|v| {
-                    v.get("command")
-                        .and_then(|c| c.as_str())
-                        .map(str::to_string)
-                })
+                .and_then(|v| tools::shell::command_with_dir(&v))
             {
                 state.edit_verify.note_manual_command(&cmd, !output.failed);
             }
@@ -726,7 +722,8 @@ fn gate_tool_call(
 /// the tool call it stands for, with the same call id. The gate, the hooks
 /// and the tool's own checks then see the real call, and nothing runs in a
 /// shell. Each repair is counted for the model that wrote the call. Any
-/// other call comes back as it was.
+/// other call comes back as it was, less a `working_directory` that only
+/// names the workspace.
 fn repair_shell_lookup(input: &LoopIn<'_>, call: &FunctionCall) -> FunctionCall {
     let repaired = (call.name == "run_terminal_command")
         .then(|| serde_json::from_str::<serde_json::Value>(&call.arguments).ok())
@@ -737,7 +734,7 @@ fn repair_shell_lookup(input: &LoopIn<'_>, call: &FunctionCall) -> FunctionCall 
                 .and_then(tools::shell::lookup_in_shell)
         });
     let Some((tool, args)) = repaired else {
-        return call.clone();
+        return tools::shell::drop_workspace_dir(input.workspace, call);
     };
     let model = crate::route::handoff::last_served(input.conversation_id)
         .unwrap_or_else(|| input.model.to_string());
@@ -1215,9 +1212,9 @@ fn note_tool(
         &call.arguments,
     );
     let dispatched = if holds {
-        send_once(input, gate, call, on_event)
+        send_once(input, gate, call, id, on_event)
     } else {
-        Ok(dispatch_tool_call(input, gate, call, on_event))
+        Ok(dispatch_tool_call(input, gate, call, id, on_event))
     };
     let (mut output, mut usage) = match dispatched {
         Ok(done) => done,
@@ -1236,7 +1233,7 @@ fn note_tool(
         if !holds {
             let first_kind = kind;
             let (retried_out, did_retry) = tools::retry_transient_once(output, || {
-                let (retried, extra) = dispatch_tool_call(input, gate, call, on_event);
+                let (retried, extra) = dispatch_tool_call(input, gate, call, id, on_event);
                 usage.add(&extra);
                 note_tool_error_span(
                     input.conversation_id,
@@ -1562,6 +1559,7 @@ fn run_readonly_tool_batch(
             tasks: tasks.clone(),
             owner,
             session: Some(session),
+            live: None,
         };
         let set = turn_tool_set(session, input.model);
         tools::registry::note_tool_used(session, &call.name);
@@ -1659,6 +1657,7 @@ fn dispatch_tool_call(
     input: &LoopIn<'_>,
     gate: &mut Gate,
     call: &FunctionCall,
+    id: &str,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> (ToolOutput, Usage) {
     let attended = gate.attended;
@@ -1668,14 +1667,6 @@ fn dispatch_tool_call(
     let tasks = input.tasks.clone();
     let halt = input.halt;
     let _budget = tools::output_budget::bind(input.context_length);
-    let ctx = ToolCtx {
-        workspace: input.workspace,
-        desktop: input.desktop,
-        stop: &|| input.cancel.is_cancelled() || stop_for_halt(input),
-        tasks: input.tasks.clone(),
-        owner: input.agent_id,
-        session: Some(input.conversation_id),
-    };
     let halted = || halt.halted() || tasks.as_ref().is_some_and(|hub| hub.is_halted());
     // A job's tool set (or the lean coding set on a local coding turn) holds
     // for the tools the loop runs itself too: a helper, a message to an
@@ -1734,8 +1725,26 @@ fn dispatch_tool_call(
     }) {
         return done;
     }
+    // A question card and a command's live output both go out while the tool
+    // runs, from this thread.
+    let on_event = std::cell::RefCell::new(on_event);
+    let live = |chunk: &str| {
+        (*on_event.borrow_mut())(LoopEvent::ToolOutput {
+            id: id.to_string(),
+            chunk: chunk.to_string(),
+        });
+    };
+    let ctx = ToolCtx {
+        workspace: input.workspace,
+        desktop: input.desktop,
+        stop: &|| input.cancel.is_cancelled() || stop_for_halt(input),
+        tasks: input.tasks.clone(),
+        owner: input.agent_id,
+        session: Some(input.conversation_id),
+        live: Some(&live),
+    };
     let mut emit_card = |view: crate::mcp::ElicitView| {
-        on_event(LoopEvent::Elicit(view));
+        (*on_event.borrow_mut())(LoopEvent::Elicit(view));
     };
     let mut wait_card = |eid: &str| crate::mcp::wait_elicit(&session, eid, &cancel, &halted);
     let output =
@@ -1752,6 +1761,7 @@ fn send_once(
     input: &LoopIn<'_>,
     gate: &mut Gate,
     call: &FunctionCall,
+    id: &str,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Result<(ToolOutput, Usage), ToolOutput> {
     use crate::harness::side_effects::{self, Start};
@@ -1766,7 +1776,7 @@ fn send_once(
     claim.dispatched();
     let wire = side_effects::wire_key(claim.key());
     let (out, usage) =
-        crate::mcp::idem::pinned(&wire, || dispatch_tool_call(input, gate, call, on_event));
+        crate::mcp::idem::pinned(&wire, || dispatch_tool_call(input, gate, call, id, on_event));
     claim.ended(side_effects::ended_from(
         out.failed,
         out.error_kind == Some(ToolErrorKind::Timeout),
@@ -1834,6 +1844,11 @@ pub(super) fn action_line(name: &str, arguments: &str) -> String {
                 })
             })
             .or_else(|| field("url")),
+        "run_terminal_command" => {
+            tools::shell::command_with_dir(&value)
+                .map(|line| line.trim().to_string())
+                .filter(|line| !line.is_empty())
+        }
         // `message` is what gets sent when both are set.
         "send_subagent_message" if field("message").is_some() => None,
         // Who gets the work, then the work.

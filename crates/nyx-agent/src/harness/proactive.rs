@@ -293,6 +293,7 @@ fn dispatch_ledgered(
         tasks: None,
         owner: None,
         session: None,
+        live: None,
     };
     let out = crate::tools::dispatch(&ctx, tool, arguments);
     let wrote = ChangeLedger::load_kind(config_dir, kind)
@@ -321,6 +322,7 @@ pub fn run_approved_once(workspace: &Path, tool: &str, arguments: &str) -> (Stri
         tasks: None,
         owner: None,
         session: None,
+        live: None,
     };
     let out = crate::tools::dispatch(&ctx, tool, arguments);
     (out.text, out.failed)

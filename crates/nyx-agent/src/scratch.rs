@@ -147,6 +147,7 @@ mod tests {
                 tasks: None,
                 owner: None,
                 session: Some(session),
+                live: None,
             };
             crate::tools::dispatch(&ctx, "grep", &args.to_string()).text
         };

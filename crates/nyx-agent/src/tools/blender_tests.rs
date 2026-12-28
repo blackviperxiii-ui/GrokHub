@@ -47,6 +47,7 @@ impl Bed {
             tasks: None,
             owner: None,
             session: Some(&self.session),
+            live: None,
         };
         crate::tools::dispatch(&ctx, name, &args.to_string())
     }

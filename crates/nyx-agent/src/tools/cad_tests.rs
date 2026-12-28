@@ -205,6 +205,7 @@ fn cad_tools_run_repair_export_and_gen3d_license_guard() {
         tasks: None,
         owner: None,
         session: Some("cad-test"),
+        live: None,
     };
 
     // 1. cad_status works and exposes MIT defaults + hunyuan restriction.
@@ -336,6 +337,7 @@ fn cad_compile_runs_openscad_and_loopback_vlm_critique() {
         tasks: None,
         owner: None,
         session: Some("cad-compile-test"),
+        live: None,
     };
     let out = dispatch_for_job(
         &ctx,

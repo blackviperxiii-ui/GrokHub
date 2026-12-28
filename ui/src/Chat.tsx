@@ -185,6 +185,7 @@ import {
   isTraceItem,
   isNewCall,
   joinsThought,
+  liveTool,
   onlyFoldsChanged,
   sameContent,
   savedTraceItems,
@@ -196,6 +197,7 @@ import {
   traceLabel,
   restartClock,
   updatedTool,
+  withLive,
   withThoughts,
   type Fold,
   type TraceClock,
@@ -269,6 +271,8 @@ export type Item =
       detail: string;
       /** What the call was given, once `detail` holds its output. */
       args?: string;
+      /** The newest output of a shell command that still runs. */
+      live?: string;
       picture?: string;
       video?: string;
       fold?: Fold;
@@ -613,6 +617,10 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       const was = items[at];
       if (was?.kind !== "tool" || isNewCall(was, event)) return [...items, { ...event }];
       return items.map((item, i) => (i === at ? updatedTool(was, event) : item));
+    }
+    case "toolOutput": {
+      const at = liveTool(items, event.id);
+      return at < 0 ? items : items.map((item, i) => (i === at && item.kind === "tool" ? withLive(item, event.chunk) : item));
     }
     // Nothing asks for a person's yes: no permission card is drawn.
     case "permission":

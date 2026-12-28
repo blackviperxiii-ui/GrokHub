@@ -1550,6 +1550,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some("conv-dispatch"),
+            live: None,
         };
         begin_turn("conv-dispatch");
         let loaded = crate::tools::dispatch(&ctx, LOAD_TOOL_SCHEMA, r#"{"name":"scheduler_list"}"#);
@@ -2039,6 +2040,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some(chat_session),
+            live: None,
         };
         let committed = crate::tools::dispatch_for_job(
             &ctx,
@@ -2090,6 +2092,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some(session),
+            live: None,
         };
         let step = crate::file_checkpoint::begin_step(session).unwrap();
         let edited = crate::tools::dispatch_for_job(
@@ -2156,6 +2159,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some(chat_session),
+            live: None,
         };
         for forbidden in [
             "repo_map",

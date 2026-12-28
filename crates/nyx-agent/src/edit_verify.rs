@@ -1307,7 +1307,7 @@ pub fn run_verify(
         "command": cmd.command,
         "timeout": VERIFY_TIMEOUT_MS,
     });
-    crate::tools::shell::run_adoptable(workspace, session, &args, stop, None)
+    crate::tools::shell::run_adoptable(workspace, session, &args, stop, None, None)
 }
 
 #[cfg(test)]

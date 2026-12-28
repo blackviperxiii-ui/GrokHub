@@ -32,6 +32,16 @@ describe("foldReply", () => {
     ]);
   });
 
+  it("grows a running step with what its command writes", () => {
+    const step = { kind: "tool", id: "c1", title: "run_terminal_command", detail: "{}" } as const;
+    const reply = fold([
+      [2_000, { ...step, status: "in_progress" }],
+      [3_000, { kind: "toolOutput", id: "c1", chunk: "one\n" }],
+      [4_000, { kind: "toolOutput", id: "other", chunk: "no" }],
+    ]);
+    expect(reply.trace).toEqual([{ ...step, status: "in_progress", live: "one\n", startedAt: 1_000, endedAt: 3_000 }]);
+  });
+
   it("leaves the time spent on the answer out when thinking picks up again", () => {
     const { trace } = fold([
       [6_000, { kind: "thought", text: "One." }],

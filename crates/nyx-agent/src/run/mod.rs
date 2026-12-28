@@ -258,6 +258,12 @@ pub enum LoopEvent {
         detail: String,
         image: Option<String>,
     },
+    /// Output a running shell command just wrote, for the open tool row `id`.
+    /// The [`LoopEvent::Tool`] that ends the call carries the whole result.
+    ToolOutput {
+        id: String,
+        chunk: String,
+    },
     Usage(Usage),
     /// Context meter for the usage event that follows.
     Meter {

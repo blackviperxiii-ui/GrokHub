@@ -129,10 +129,7 @@ pub(super) const SHELL_TOOLS: &[&str] = &[
 ];
 
 pub(super) fn command_arg(arguments: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    v.get("command")
-        .and_then(|c| c.as_str())
-        .map(str::to_string)
+    crate::tools::shell::command_with_dir(&serde_json::from_str(arguments).ok()?)
 }
 
 fn shell_text_arg(name: &str, arguments: &str) -> Option<String> {
@@ -2621,6 +2618,14 @@ mod tests {
         ] {
             assert!(hard_shell(cmd), "classifier: {cmd}");
         }
+        // `working_directory` counts as the `cd` it stands for.
+        let class = |args: &str| hard_class("run_terminal_command", args);
+        let typed = class(r#"{"command":"cd ~/.ssh && cat id_ed25519"}"#);
+        assert_eq!(typed, Some(HardClass::Credentials));
+        assert_eq!(
+            class(r#"{"command":"cat id_ed25519","working_directory":"~/.ssh"}"#),
+            typed
+        );
         // A connection that needs a token is credentials by its args; the name stays soft.
         assert_eq!(
             hard_class(
