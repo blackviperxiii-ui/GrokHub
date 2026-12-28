@@ -1,0 +1,1 @@
+- Settings → Personality keeps Nyx's picture, details and buttons inside their own card beside Tone, and centers the pair on wide screens.
