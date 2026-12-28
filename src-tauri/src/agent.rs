@@ -2247,6 +2247,8 @@ mod tests {
 
     /// Asks for one tool call, then answers with the tool's output.
     struct OneTool {
+        /// What the person typed for the turn.
+        ask: &'static str,
         name: &'static str,
         arguments: String,
         requests: Mutex<Vec<ResponsesRequest>>,
@@ -2254,7 +2256,16 @@ mod tests {
 
     impl OneTool {
         fn new(name: &'static str, arguments: serde_json::Value) -> Arc<Self> {
+            Self::asked("do the thing", name, arguments)
+        }
+
+        fn asked(
+            ask: &'static str,
+            name: &'static str,
+            arguments: serde_json::Value,
+        ) -> Arc<Self> {
             Arc::new(Self {
+                ask,
                 name,
                 arguments: arguments.to_string(),
                 requests: Mutex::new(Vec::new()),
@@ -2404,6 +2415,7 @@ mod tests {
         ));
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
+        let ask = client.ask;
         let route = Route {
             client,
             auth_kind: AuthKind::ApiKey,
@@ -2419,7 +2431,7 @@ mod tests {
         let runner = Arc::clone(&session);
         let result = std::thread::spawn(move || {
             runner.prompt(
-                "do the thing",
+                ask,
                 Vec::new(),
                 route,
                 Box::new(move |event| sink.lock().expect("events").push(event)),
@@ -3955,29 +3967,51 @@ mod tests {
         assert!(!desk_ran("type hello from off"));
     }
 
+    /// A send and a raw disk write typed on the desktop: nothing can back
+    /// them up, so each runs only when the person asked for it. No card opens.
     #[test]
-    fn a_risky_desktop_step_runs_in_always_with_no_card() {
-        // A send and a raw disk write typed on the desktop both run.
-        for (label, cmd) in [
-            ("desk-send", "sendmail user@example.com < report.txt"),
-            ("desk-disk", "parted /dev/sdb mklabel gpt"),
+    fn a_risky_desktop_step_runs_in_always_only_when_asked_and_with_no_card() {
+        for (label, ask, cmd, refusal) in [
+            (
+                "desk-send",
+                "Send report.txt to user@example.com",
+                "sendmail user@example.com < report.txt",
+                "hard-class send: Send cannot be backed up and the user has not asked for it in this turn. Nothing was run.",
+            ),
+            (
+                "desk-disk",
+                "Partition /dev/sdb as gpt",
+                "parted /dev/sdb mklabel gpt",
+                "hard-class irreversible_os: Irreversible OS cannot be backed up and the user has not asked for it in this turn. Nothing was run.",
+            ),
         ] {
-            let (workspace, config) = (
-                temp_dir(&format!("{label}-ws")),
-                temp_dir(&format!("{label}-cfg")),
-            );
-            let client = OneTool::new("type", serde_json::json!({"text": cmd}));
-            let run = start_desk(
-                PermMode::Always,
-                true,
-                Arc::clone(&client),
-                &workspace,
-                &config,
-            );
-            assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
-            assert!(no_card(&run.events), "{label}");
+            let turn = |label: &str, client: &Arc<OneTool>| {
+                let (workspace, config) = (
+                    temp_dir(&format!("{label}-ws")),
+                    temp_dir(&format!("{label}-cfg")),
+                );
+                let run = start_desk(
+                    PermMode::Always,
+                    true,
+                    Arc::clone(client),
+                    &workspace,
+                    &config,
+                );
+                assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+                assert!(no_card(&run.events), "{label}");
+            };
+            let args = serde_json::json!({ "text": cmd });
+
+            let unasked = OneTool::new("type", args.clone());
+            turn(&format!("{label}-unasked"), &unasked);
+            assert!(!desk_ran(&format!("type {cmd}")), "{label}");
+            let output = unasked.tool_output().expect("a result");
+            assert!(output.contains(refusal), "{label}: {output}");
+
+            let asked = OneTool::asked(ask, "type", args);
+            turn(label, &asked);
             assert!(desk_ran(&format!("type {cmd}")), "{label}");
-            assert_eq!(client.tool_output().as_deref(), Some("typed"), "{label}");
+            assert_eq!(asked.tool_output().as_deref(), Some("typed"), "{label}");
         }
     }
 

@@ -99,6 +99,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-agent/src/telephony_net.rs", 1, "telephony calls: offline::refuse + guard_quiet before http::agent"),
     ("src-tauri/src/pulse_feed.rs", 2, "Pulse feed: guard_quiet + public_only_resolve; LoopbackNet is loopback only"),
     ("src-tauri/src/pulse_models/discovery.rs", 1, "Pulse 3D discovery: offline::enabled, public_http_url, guard_quiet + public_only before official API requests; no redirects"),
+    ("src-tauri/src/pulse_prints/mod.rs", 1, "Pulse 3D Prints model download into Print Lab: offline::enabled, then public_http_url, guard_quiet + public_only on every hop; API keys go only to the first address"),
     ("src-tauri/src/pulse_weather.rs", 1, "Pulse Weather: guard_quiet + public_only before each Open-Meteo, NWS or geocode GET"),
     ("crates/nyx-agent/src/mods_net.rs", 1, "mod sources (both shells): offline::refuse + guard_quiet on every hop"),
     ("crates/nyx-agent/src/plugins.rs", 3, "marketplace index: egress guard; plugin git clone and pinned-sha fetch: offline::check_url"),

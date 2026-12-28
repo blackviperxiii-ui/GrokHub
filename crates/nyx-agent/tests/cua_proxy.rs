@@ -141,7 +141,17 @@ fn fake_child_gets_the_bounded_env_a_click_a_key_and_nothing_after_a_halt() {
         )
         .unwrap();
     assert!(out.contains("click done"), "{out}");
-    // A session-ending key reaches the child with no card.
+    // A plain key reaches the child.
+    let out = proxy
+        .handle_line(
+            &call("hotkey", json!({"keys":["ctrl","c"]})),
+            ON,
+            &dir,
+            &mut || false,
+        )
+        .unwrap();
+    assert!(out.contains("hotkey done"), "{out}");
+    // A session-ending key nobody asked for is refused before the child.
     let out = proxy
         .handle_line(
             &call("hotkey", json!({"keys":["ctrl","alt","backspace"]})),
@@ -150,7 +160,10 @@ fn fake_child_gets_the_bounded_env_a_click_a_key_and_nothing_after_a_halt() {
             &mut || false,
         )
         .unwrap();
-    assert!(out.contains("hotkey done"), "{out}");
+    assert!(
+        out.contains("hard-class irreversible_os: Irreversible OS cannot be backed up and the user has not asked for it in this turn. Nothing was run."),
+        "{out}"
+    );
     // Halt arrives with the next call: the child is stopped and nothing
     // after it is sent.
     let out = proxy
@@ -183,7 +196,7 @@ fn fake_child_gets_the_bounded_env_a_click_a_key_and_nothing_after_a_halt() {
     assert_eq!(
         tools,
         vec!["get_window_state", "click", "get_window_state", "hotkey"],
-        "a click and a key, nothing after the halt"
+        "a click and a plain key, not the refused key or anything after the halt"
     );
 
     let spans = hx::read_spans(&dir, "chat-p").unwrap();
@@ -196,10 +209,11 @@ fn fake_child_gets_the_bounded_env_a_click_a_key_and_nothing_after_a_halt() {
         vec![
             ("click", "allow", "cua"),
             ("key", "allow", "cua"),
+            ("key", "deny", "cua"),
             ("type", "deny", "cua")
         ]
     );
-    assert_eq!(spans[2].args_redacted, r#"{"chars":5}"#);
+    assert_eq!(spans[3].args_redacted, r#"{"chars":5}"#);
     drop(proxy);
     let _ = std::fs::remove_dir_all(dir);
 }
