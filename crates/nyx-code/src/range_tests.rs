@@ -1,6 +1,11 @@
 use super::*;
 use crate::repo;
 
+/// The paths Undo all left as they are.
+fn undo_all(config: &Path, dir: &Path) -> Result<Vec<String>, String> {
+    super::undo_all(config, dir).map(|undone| undone.left)
+}
+
 /// A repo on `feature` that diverged from `main` (a.txt), with an
 /// uncommitted edit made before the turn (b.txt), a turn mark, then one edit
 /// in the turn (c.txt) and one new file in the turn (d.txt).
@@ -862,29 +867,13 @@ fn undo_all_never_reaches_into_a_repository_inside_this_one() {
         assert_eq!(git_env(&vendor, args, &[]).unwrap().0, 0);
     }
     std::fs::remove_dir_all(&gone).unwrap();
+    git_env(&dir, &["config", "diff.ignoreSubmodules", "all"], &[]).unwrap();
     std::fs::write(dir.join("c.txt"), "c3\n").unwrap();
 
     assert_eq!(undo_all(&config, &dir).unwrap(), ["gone", "vendor"]);
     let git_dir = git_env(&vendor, &["rev-parse", "--git-dir"], &[]).unwrap();
     assert_eq!((git_dir.0, git_dir.1.trim()), (0, ".git"));
     assert!(vendor.join("logs/empty").is_dir());
-    assert_eq!(read(&dir.join("c.txt")), "c2\n");
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn new_files_stay_when_an_ignored_file_is_gone_since_one_may_hold_it() {
-    let Some((root, dir)) = fixture("copied") else {
-        return;
-    };
-    let config = root.join("cfg");
-    mark_turn(&config, &dir).unwrap();
-    std::fs::rename(dir.join("skip.log"), dir.join("moved.txt")).unwrap();
-    std::fs::write(dir.join("moved.txt"), "ignored\nand more\n").unwrap();
-    std::fs::write(dir.join("c.txt"), "c3\n").unwrap();
-    assert_eq!(undo(&config, &dir, "moved.txt"), Err(MAY_PREDATE.into()));
-    assert_eq!(undo_all(&config, &dir).unwrap(), ["moved.txt"]);
-    assert_eq!(read(&dir.join("moved.txt")), "ignored\nand more\n");
     assert_eq!(read(&dir.join("c.txt")), "c2\n");
     let _ = std::fs::remove_dir_all(root);
 }
@@ -902,5 +891,98 @@ fn a_renamed_file_stays_when_its_old_name_cannot_be_put_back() {
     std::fs::write(dir.join("b.txt/skip.log"), "ignored\n").unwrap();
     assert_eq!(undo_all(&config, &dir).unwrap(), ["b.txt", "b.txt/main"]);
     assert_eq!(read(&dir.join("b.txt/main")), "b2\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Undos kept under `config`, oldest first.
+fn undone(config: &Path) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(config.join("code-undone"));
+    let mut all: Vec<PathBuf> = all
+        .into_iter()
+        .flatten()
+        .map(|e| e.unwrap().path())
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn an_undo_keeps_every_file_it_removes_or_writes_over() {
+    let Some((root, dir)) = fixture("kept") else {
+        return;
+    };
+    let config = root.join("cfg");
+    mark_turn(&config, &dir).unwrap();
+    // The turn backs up an ignored file, then writes over it.
+    std::fs::create_dir(dir.join("bak")).unwrap();
+    std::fs::write(dir.join("bak/skip.txt"), "ignored\n").unwrap();
+    std::fs::write(dir.join("skip.log"), "the turn's\n").unwrap();
+    std::fs::write(dir.join("a.txt"), "a3\n").unwrap();
+    std::fs::remove_file(dir.join("b.txt")).unwrap();
+
+    let all = super::undo_all(&config, &dir).unwrap();
+    assert_eq!(all.left, [""; 0]);
+    assert!(!dir.join("bak/skip.txt").exists());
+    let kept = all.kept.unwrap();
+    assert_eq!(read(&kept.join("bak/skip.txt")), "ignored\n");
+    assert_eq!(read(&kept.join("a.txt")), "a3\n");
+    assert!(!kept.join("b.txt").exists());
+
+    std::fs::write(dir.join("a.txt"), "a4\n").unwrap();
+    undo(&config, &dir, "a.txt").unwrap();
+    std::fs::write(dir.join("a.txt"), "a5\n").unwrap();
+    let shown = hunks(&config, &dir, "a.txt").remove(0);
+    hunk(&config, &dir, "a.txt", &shown, HunkChoice::Reject).unwrap();
+    assert_eq!(read(&dir.join("a.txt")), "a2\n");
+    let all = undone(&config);
+    assert_eq!(all.len(), 3);
+    assert_eq!(read(&all[1].join("a.txt")), "a4\n");
+    assert_eq!(read(&all[2].join("a.txt")), "a5\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn nothing_is_undone_when_the_files_cannot_be_kept() {
+    let Some((root, dir)) = fixture("unkept") else {
+        return;
+    };
+    let config = root.join("cfg");
+    std::fs::write(config.join("code-undone"), "in the way").unwrap();
+    let shown = hunks(&config, &dir, "c.txt").remove(0);
+    let refused = [
+        undo_all(&config, &dir).map(|_| ()),
+        undo(&config, &dir, "c.txt"),
+        undo(&config, &dir, "d.txt"),
+        hunk(&config, &dir, "c.txt", &shown, HunkChoice::Reject),
+    ];
+    for result in refused {
+        assert_eq!(result, Err(NOT_KEPT.into()));
+    }
+    assert_eq!(read(&dir.join("c.txt")), "c2\n");
+    assert_eq!(read(&dir.join("d.txt")), "d1\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn only_the_newest_undos_are_kept() {
+    let Some((root, dir)) = fixture("pruned") else {
+        return;
+    };
+    let config = root.join("cfg");
+    for n in 0..50 {
+        let old = config.join("code-undone").join(format!("{n:013}-000000-1"));
+        std::fs::create_dir_all(old).unwrap();
+    }
+    let kept = super::undo_all(&config, &dir).unwrap().kept.unwrap();
+    let all = undone(&config);
+    assert_eq!(all.len(), 50);
+    assert!(all[0].ends_with("0000000000001-000000-1"));
+    assert_eq!(all[49], kept);
     let _ = std::fs::remove_dir_all(root);
 }

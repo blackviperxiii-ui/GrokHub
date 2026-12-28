@@ -16,6 +16,7 @@ import {
   chatTurnUndoAll,
   type ChangesRange,
   type RewindStep,
+  type Undone,
 } from "./api";
 
 export const NO_CHANGES = "Nothing changed since the last reply started.";
@@ -104,13 +105,14 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
 
 const LEFT_NAMED = 3;
 
-/** What Undo all says, naming the files it left alone. */
-function undoneAll(left: string[]): string {
-  if (left.length === 0) return "Put every file back.";
+/** What Undo all says: the files it left alone, and where the undone ones are. */
+function undoneAll({ left, kept }: Undone): string {
+  const where = kept ? ` The undone files are kept in ${kept}.` : "";
+  if (left.length === 0) return `Put every file back.${where}`;
   const more = left.length - LEFT_NAMED;
   return `Put the files back, but left these alone: ${left.slice(0, LEFT_NAMED).join(", ")}${
     more > 0 ? ` and ${more} more` : ""
-  }.`;
+  }.${where}`;
 }
 
 function Choice<T extends string>({
@@ -297,7 +299,7 @@ function RangeFiles({
         (undoingAll ? (
           <ConfirmRow
             question="Put every file back?"
-            detail="Everything changed since the last reply started is thrown away, and new files are removed."
+            detail="Everything changed since the last reply started is undone, and new files are removed. A copy of them is kept."
             action="Undo all"
             cancelLabel="Keep them"
             busy={wait}

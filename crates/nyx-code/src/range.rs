@@ -22,7 +22,13 @@ pub const HUNK_STALE: &str = "This change moved since it was shown. Look at the 
 pub const HUNK_FAILED: &str = "git couldn't apply this one change. Nothing was changed.";
 pub const MAY_PREDATE: &str =
     "This file may be older than the reply, and there's no copy to put back. It was left alone.";
+pub const NOT_KEPT: &str =
+    "The files couldn't be copied somewhere safe first, so nothing was undone.";
 const MARKS: &str = "code-turn-marks.json";
+/// Holds a folder per undo: the files it removed or wrote over.
+const UNDONE: &str = "code-undone";
+/// Undos whose files are kept.
+const UNDONE_KEEP: usize = 50;
 /// Workspaces whose turn mark is kept.
 const MARKS_KEEP: usize = 64;
 /// Bases tried, in order, after `origin/HEAD`.
@@ -59,6 +65,8 @@ const DIFF_ARGS: &[&str] = &[
     "--no-ext-diff",
     "--no-textconv",
     "--no-renames",
+    // A repository inside this one may be set to never show as changed.
+    "--ignore-submodules=none",
 ];
 
 /// What a patch needs on top of [`DIFF_ARGS`], whatever the person's git
@@ -259,15 +267,9 @@ fn only_copies(
     mark: &Mark,
     changed: &[Changed],
 ) -> Result<BTreeSet<String>, String> {
-    // An ignored file that is gone may live on in any new file, edited since.
-    let gone = mark.ignored.iter().flatten().any(|p| {
-        top.join(p.trim_end_matches('/'))
-            .symlink_metadata()
-            .is_err()
-    });
     let mut only: BTreeSet<String> = changed
         .iter()
-        .filter(|f| f.status == "added" && (gone || mark.may_predate(&f.path)))
+        .filter(|f| f.status == "added" && mark.may_predate(&f.path))
         .map(|f| f.path.clone())
         .collect();
     let moved: Vec<&Changed> = changed
@@ -610,6 +612,77 @@ fn check_copy(dir: &Path, top: &Path, mark: &Mark, rel: &str, there: bool) -> Re
     }
 }
 
+/// Copy the files an undo is about to remove or write over into a folder of
+/// their own under `config_dir`, and return it. git can't always tell a file
+/// the turn made from the last copy of an older one, so nothing is undone
+/// until this worked. `None` when none of `rels` is on disk.
+fn keep_undone<'a>(
+    config_dir: &Path,
+    top: &Path,
+    rels: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<PathBuf>, String> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let all = config_dir.join(UNDONE);
+    let seq = N.fetch_add(1, Ordering::Relaxed);
+    // Named by time, so the oldest sorts first.
+    let name = format!("{:013}-{seq:06}-{}", nyx_core::now_ms(), std::process::id());
+    let folder = all.join(name);
+    let mut any = false;
+    for rel in rels {
+        let Ok(path) = one_file(rel).and_then(|rel| file_on_disk(top, rel)) else {
+            continue;
+        };
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !any {
+            private_dir(&folder).map_err(|_| NOT_KEPT)?;
+            any = true;
+        }
+        let copy = folder.join(rel);
+        let made = copy.parent().map_or(Ok(()), std::fs::create_dir_all);
+        made.and_then(|()| {
+            if meta.is_symlink() {
+                // Where it leads, the way git stores a link.
+                let to = std::fs::read_link(&path)?;
+                std::fs::write(&copy, to.as_os_str().as_encoded_bytes())
+            } else {
+                std::fs::copy(&path, &copy).map(|_| ())
+            }
+        })
+        .map_err(|_| {
+            let _ = std::fs::remove_dir_all(&folder);
+            NOT_KEPT
+        })?;
+    }
+    if !any {
+        return Ok(None);
+    }
+    let mut kept: Vec<PathBuf> = std::fs::read_dir(&all)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    kept.sort();
+    for old in kept.iter().rev().skip(UNDONE_KEEP) {
+        let _ = std::fs::remove_dir_all(old);
+    }
+    Ok(Some(folder))
+}
+
+/// A folder only this person can open: ignored files may hold secrets.
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    let mut make = std::fs::DirBuilder::new();
+    make.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        make.mode(0o700);
+    }
+    make.create(path)
+}
+
 /// Undo one file of the last turn: it goes back to how the turn found it.
 /// A file the turn added is removed. Only that file is touched; the repo's
 /// index and other files stay as they are.
@@ -621,6 +694,7 @@ pub fn undo(config_dir: &Path, dir: &Path, rel: &str) -> Result<(), String> {
     let path = file_on_disk(&top, rel)?;
     let there = file_at_mark(dir, &mark.tree, rel)?;
     check_copy(dir, &top, &mark, rel, there)?;
+    keep_undone(config_dir, &top, [rel])?;
     if !there {
         return match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -725,6 +799,7 @@ pub fn hunk(
                     save_mark(config_dir, dir, Mark { tree, ..mark })
                 }
                 HunkChoice::Reject => {
+                    keep_undone(config_dir, &top, [rel])?;
                     let args = [line_endings(&path), &apply("--reverse")].concat();
                     match git_env(&top, &args, &[])? {
                         (0, _) => Ok(()),
@@ -790,16 +865,27 @@ fn alone(at: &str, choice: HunkChoice) -> Option<String> {
     Some(format!("@@ -{old_at},{old_n} +{new_at},{new_n} @@"))
 }
 
-/// Undo every file of the last turn, past [`FILES_CAP`] too, and return the
-/// paths that are still changed: a file that may be older than the turn, a
+/// What [`undo_all`] did.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Undone {
+    /// Paths that are still changed.
+    pub left: Vec<String>,
+    /// The folder with the files it removed or wrote over, as they were.
+    pub kept: Option<PathBuf>,
+}
+
+/// Undo every file of the last turn, past [`FILES_CAP`] too. Left as they are,
+/// and named: a file that may be older than the turn, a
 /// repository inside this one, or one git or the disk refused. One such file
 /// never stops the others. The repo's index stays as it is.
-pub fn undo_all(config_dir: &Path, dir: &Path) -> Result<Vec<String>, String> {
+pub fn undo_all(config_dir: &Path, dir: &Path) -> Result<Undone, String> {
     let mark = turn_mark(config_dir, dir)?;
     let mut files = changed_since(dir, &mark.tree)?;
     let top = top(dir)?;
     let only = only_copies(dir, &top, &mark, &files)?;
     files.retain(|f| !only.contains(&f.path));
+    let kept = keep_undone(config_dir, &top, files.iter().map(|f| f.path.as_str()))?;
     let before = working_tree(dir)?;
     let ids = |tree: &str| -> Result<BTreeMap<String, (String, String)>, String> {
         let entries = entries(dir, tree)?.into_iter();
@@ -867,7 +953,10 @@ pub fn undo_all(config_dir: &Path, dir: &Path) -> Result<Vec<String>, String> {
         }
         left = changed_since(dir, &mark.tree)?;
     }
-    Ok(left.into_iter().map(|f| f.path).collect())
+    Ok(Undone {
+        left: left.into_iter().map(|f| f.path).collect(),
+        kept,
+    })
 }
 
 #[cfg(test)]

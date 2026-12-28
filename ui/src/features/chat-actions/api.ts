@@ -28,10 +28,17 @@ export function chatTurnHunk(
   return call<void>("code_range_hunk", { path, hunk, choice, conversationId });
 }
 
-/** Puts every file back on disk as the turn found it, and names the ones left
- * alone, such as a file git ignored when the turn started. */
-export function chatTurnUndoAll(conversationId: string): Promise<string[]> {
-  return call<string[]>("code_range_undo_all", { conversationId });
+/** What Undo all did. */
+export interface Undone {
+  /** Files left alone, such as one git ignored when the turn started. */
+  left: string[];
+  /** The folder with the files it removed or wrote over, as they were. */
+  kept: string | null;
+}
+
+/** Puts every file back on disk as the turn found it. */
+export function chatTurnUndoAll(conversationId: string): Promise<Undone> {
+  return call<Undone>("code_range_undo_all", { conversationId });
 }
 
 /** One saved step of the agent's file edits, as `/rewind step` lists it. */

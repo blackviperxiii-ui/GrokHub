@@ -48,7 +48,7 @@ beforeEach(() => {
   });
   vi.mocked(api.chatTurnUndoAll).mockImplementation(async () => {
     files = {};
-    return [];
+    return { left: [], kept: "/home/user/.grokhub/code-undone/1" };
   });
 });
 
@@ -128,12 +128,15 @@ describe("Undo all", () => {
     await userEvent.click(within(ask).getByRole("button", { name: "Undo all" }));
     expect(await screen.findByText(NO_CHANGES)).toBeInTheDocument();
     expect(api.chatTurnUndoAll).toHaveBeenCalledExactlyOnceWith(CHAT);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Put every file back. The undone files are kept in /home/user/.grokhub/code-undone/1.",
+    );
   });
 });
 
 describe("Undo all and new replies", () => {
   it("names the files that were left alone", async () => {
-    vi.mocked(api.chatTurnUndoAll).mockResolvedValue([".env", "lib", "x", "y"]);
+    vi.mocked(api.chatTurnUndoAll).mockResolvedValue({ left: [".env", "lib", "x", "y"], kept: null });
     render(<ChangesCard conversationId={CHAT} busy={false} />);
     await userEvent.click(await screen.findByRole("button", { name: "Undo all" }));
     const ask = screen.getByRole("group", { name: "Put every file back?" });
