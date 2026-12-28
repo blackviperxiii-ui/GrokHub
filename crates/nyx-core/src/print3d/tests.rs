@@ -732,3 +732,22 @@ fn live_tuned_slice_reports_progress_and_estimates() {
     assert_eq!(plates[0].filaments.len(), 1);
     assert!(plates[0].filaments[0].grams.unwrap() > 0.5);
 }
+
+#[test]
+fn the_worker_download_asks_the_guard_before_it_connects() {
+    use crate::matter_sidecar::Fetch;
+    let asked = std::sync::Mutex::new(Vec::new());
+    let fetch = super::mesh_worker::HttpFetch(|hop: &str| {
+        asked.lock().unwrap().push(hop.to_string());
+        Err("not sent: the net log is full".to_string())
+    });
+    let url = super::mesh_worker::manifest_for_host().unwrap().asset.url;
+    assert_eq!(
+        fetch.open(&url).unwrap_err(),
+        "not sent: the net log is full"
+    );
+    assert_eq!(*asked.lock().unwrap(), [url]);
+    // A host off the list never gets as far as the guard.
+    assert!(fetch.open("https://example.org/worker.zip").is_err());
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}

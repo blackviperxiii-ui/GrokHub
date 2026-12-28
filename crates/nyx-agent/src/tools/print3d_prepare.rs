@@ -394,7 +394,8 @@ fn worker(
         None if install => {
             static INSTALL: Mutex<()> = Mutex::new(());
             let _guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
-            mesh_worker::ensure_installed(config, &mesh_worker::HttpFetch, &mut |_| {})?;
+            let fetch = crate::tools::cad::worker_fetch(config);
+            mesh_worker::ensure_installed(config, &fetch, &mut |_| {})?;
             check_stop(stop)?;
             mesh_worker::launch_without_download(config)
                 .ok_or_else(|| mesh_worker::MISSING.to_string())?

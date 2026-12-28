@@ -754,7 +754,12 @@ fn ensure_mesh_worker(app: &AppHandle, config_dir: &Path) -> Result<(), String> 
     }
     nyx_core::print3d::mesh_worker::ensure_installed(
         config_dir,
-        &nyx_core::print3d::mesh_worker::HttpFetch,
+        &nyx_core::print3d::mesh_worker::HttpFetch(|hop: &str| {
+            nyx_agent::harness::guard_quiet(
+                config_dir,
+                &nyx_agent::harness::EgressReq::new(hop, &[]),
+            )
+        }),
         &mut |progress| {
             let _ = app.emit(MESH_WORKER_EVENT, progress);
         },
