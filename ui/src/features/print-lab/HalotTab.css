@@ -1,0 +1,100 @@
+.halot-tab,
+.halot-workspace {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.halot-panel {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.halot-tab h3,
+.halot-tab p,
+.halot-tab ul {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.halot-tab h3 {
+  font-size: var(--font-body);
+}
+
+.halot-tab ul {
+  padding-left: 20px;
+}
+
+.halot-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.halot-between {
+  justify-content: space-between;
+}
+
+.halot-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.halot-field select,
+.halot-field input {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.halot-details {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.halot-details dt,
+.halot-tab .halot-muted {
+  color: var(--muted);
+}
+
+.halot-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.halot-panel progress {
+  width: 100%;
+  accent-color: var(--ok);
+}
+
+.halot-progress {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.halot-approval {
+  border-color: var(--amber);
+}
+
+.halot-tab .halot-warning {
+  color: var(--amber);
+}
+
+.halot-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}

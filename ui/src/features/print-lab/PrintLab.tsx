@@ -5,6 +5,7 @@ import { PageHead } from "../../ui";
 import { ErrorCard } from "../page-boundary/ErrorCard";
 import { useRovingTabs } from "../../features/roving-tabs/useRovingTabs";
 import { printLabFilament, printLabImportArtifact } from "./api";
+import { HalotTab } from "./HalotTab";
 import { HeadlessPreviews } from "./HeadlessPreviews";
 import { PrintersTab } from "./PrintersTab";
 import { PrintLabChat, PrintLabChatToggle } from "./PrintLabChat";
@@ -13,7 +14,7 @@ import { useLoad } from "./useLoad";
 import { Viewport } from "./Viewport";
 import "./PrintLab.css";
 
-export const PRINT_LAB_TABS = ["viewport", "slicer", "printers", "filament"] as const;
+export const PRINT_LAB_TABS = ["viewport", "slicer", "printers", "filament", "halot"] as const;
 export type PrintLabTab = (typeof PRINT_LAB_TABS)[number];
 
 export const TAB_LABELS: Record<PrintLabTab, string> = {
@@ -21,6 +22,7 @@ export const TAB_LABELS: Record<PrintLabTab, string> = {
   slicer: "Slicer",
   printers: "Printers & CFS",
   filament: "Filament Ledger",
+  halot: "Halot Resin",
 };
 
 /** One tab's data: a Refresh button over a loading line, an error with Retry, or the content. */
@@ -152,6 +154,7 @@ export function PrintLab({
           {tab === "slicer" && <SlicerTab />}
           {tab === "printers" && <PrintersTab />}
           {tab === "filament" && <FilamentTab />}
+          {tab === "halot" && <HalotTab />}
         </div>
         <PrintLabChat model={pickedModel} onOpenChat={onOpenChat} />
       </div>

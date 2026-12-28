@@ -86,6 +86,7 @@ pub mod game_companion;
 pub mod game_watch;
 pub mod games;
 pub mod goals;
+pub mod halot;
 #[cfg(desktop)]
 pub mod headless_service;
 mod held_followups;
@@ -6210,6 +6211,14 @@ pub fn run() {
             print_lab::print_lab_open_folder,
             print_lab::print_lab_blender_previews,
             print_lab::blender_status,
+            halot::halot_printers,
+            halot::halot_status,
+            halot::halot_pick,
+            halot::halot_select_data,
+            halot::halot_prepare,
+            halot::halot_approve,
+            halot::halot_discard,
+            halot::halot_credential,
             home_turn_on,
             home_setup,
             home_setup_steps,
