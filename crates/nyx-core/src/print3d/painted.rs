@@ -232,7 +232,12 @@ impl Painted {
             let color = slice_entry
                 .and_then(|s| s.color.clone())
                 .filter(|c| !c.trim().is_empty())
-                .or_else(|| palette.get(zero_idx).cloned().filter(|c| !c.trim().is_empty()));
+                .or_else(|| {
+                    palette
+                        .get(zero_idx)
+                        .cloned()
+                        .filter(|c| !c.trim().is_empty())
+                });
             let material = slice_entry
                 .and_then(|s| s.material.clone())
                 .filter(|m| !m.trim().is_empty())

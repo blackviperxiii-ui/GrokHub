@@ -4962,8 +4962,7 @@ mod tests {
                 Dest::Other,
             ),
         ] {
-            let (body, _) =
-                request_body_for(route, kind, model, None, &req_with_tool, None, dest);
+            let (body, _) = request_body_for(route, kind, model, None, &req_with_tool, None, dest);
             assert_eq!(
                 body.get("parallel_tool_calls"),
                 None,

@@ -2809,11 +2809,12 @@ fn tune(
         .and_then(nyx_core::runtime_download::installed_build);
     // Compare arms within the same config envelope. Slots and microbatch
     // intentionally vary; different memory/compute settings do not share scores.
-    let embed = (options.contains("--models-preset") && super::local_preset::can_preserve_placement(args))
-        .then(|| super::local_preset::models_dir_for(model))
-        .flatten()
-        .and_then(super::local_preset::discover_embedding_model)
-        .filter(|file| file != model);
+    let embed = (options.contains("--models-preset")
+        && super::local_preset::can_preserve_placement(args))
+    .then(|| super::local_preset::models_dir_for(model))
+    .flatten()
+    .and_then(super::local_preset::discover_embedding_model)
+    .filter(|file| file != model);
     let routed = embed.is_some();
     let fingerprint = |path: &Path| {
         let metadata = std::fs::metadata(path).ok()?;

@@ -2657,7 +2657,8 @@ fn removed_flash_next_shards_no_longer_match_catalog_for() {
     );
 
     // A single-file row still joins on_disk / with_own when complete.
-    let m = nyx_core::local_setup::model_by_id("nvidia-nemotron3.5-lightning-30b-a3b-q4_0").unwrap();
+    let m =
+        nyx_core::local_setup::model_by_id("nvidia-nemotron3.5-lightning-30b-a3b-q4_0").unwrap();
     let path = nyx_core::model_download::final_path(&dir, m);
     std::fs::write(&path, b"gguf").unwrap();
     let found = on_disk(std::slice::from_ref(&dir));

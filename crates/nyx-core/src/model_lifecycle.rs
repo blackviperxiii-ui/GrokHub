@@ -184,9 +184,9 @@ fn successor<'a>(
     // Catalog replacements can change both publisher and family. Keep the
     // installed predecessor until its exact successor has downloaded safely.
     if old.id == "qwen3-coder-30b-a3b-q4_k_m"
-        && let Some(row) = new.iter().find(|n| {
-            n.id == "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m" && n.kind == old.kind
-        })
+        && let Some(row) = new
+            .iter()
+            .find(|n| n.id == "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m" && n.kind == old.kind)
     {
         return Some(row);
     }

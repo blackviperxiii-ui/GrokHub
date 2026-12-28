@@ -167,8 +167,11 @@ fn git_project_files(root: &Path) -> Option<Vec<String>> {
     let mut cmd = nyx_core::git_cmd::git();
     cmd.current_dir(root)
         .args(["ls-files", "--cached", "--others", "--exclude-standard"]);
-    let stdout =
-        nyx_core::proc_util::output_within(&mut cmd, std::time::Duration::from_secs(3), 512 * 1024)?;
+    let stdout = nyx_core::proc_util::output_within(
+        &mut cmd,
+        std::time::Duration::from_secs(3),
+        512 * 1024,
+    )?;
     let files: Vec<String> = stdout
         .lines()
         .map(str::trim)

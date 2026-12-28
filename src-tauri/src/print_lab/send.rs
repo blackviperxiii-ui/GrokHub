@@ -318,11 +318,7 @@ pub struct SendStartResult {
     pub confirmed: bool,
 }
 
-fn inspect(
-    config: &Path,
-    file: &str,
-    printer: Option<&str>,
-) -> Result<SendInspectView, String> {
+fn inspect(config: &Path, file: &str, printer: Option<&str>) -> Result<SendInspectView, String> {
     let loaded = load_library_file(config, file)?;
     let job = build_job_facts(&loaded);
 
@@ -350,10 +346,8 @@ fn inspect(
                             selected: slot.selected,
                         });
                     }
-                    let needs: Vec<ToolNeed> = job
-                        .as_ref()
-                        .map(|j| j.tools.clone())
-                        .unwrap_or_default();
+                    let needs: Vec<ToolNeed> =
+                        job.as_ref().map(|j| j.tools.clone()).unwrap_or_default();
                     suggestions = suggest_cfs_mapping(cfs, &needs);
                 }
             }
@@ -573,8 +567,8 @@ fn approve_print_with_pace(card_id: u64, pace: Pace) -> Result<SendStartResult, 
         map.remove(&card_id)
     }
     .ok_or("This approval card was already used or expired. Run preflight again.")?;
-    let permit =
-        StartPermit::new(pending.receipt, UserTap::on_card(pending.shown)).map_err(|e| e.to_string())?;
+    let permit = StartPermit::new(pending.receipt, UserTap::on_card(pending.shown))
+        .map_err(|e| e.to_string())?;
     let sent = start(permit, pace, &|| false).map_err(|e| e.to_string())?;
     Ok(SendStartResult {
         printer: pending.printer,
