@@ -703,6 +703,7 @@ fn prusaslicer_gets_the_presets_in_its_own_words() {
         "filament_max_volumetric_speed = 23",
         "autoemit_temperature_commands = 0",
         "end_gcode = END_PRINT",
+        "filament_notes = \"manual pressure advance\"",
     ] {
         assert!(lines.contains(&line), "{line} is not in\n{ini}");
     }
@@ -1297,6 +1298,9 @@ fn live_engines_slice_two_models() {
                 || machine != DEFAULT_MACHINE
         );
         assert!(gcode.contains("SET_PRESSURE_ADVANCE ADVANCE=0.036") || machine != DEFAULT_MACHINE);
+        // Print Lab turns calibration off for a measured pressure advance.
+        let facts = crate::creality::JobFacts::from_gcode(gcode.as_bytes());
+        assert!(facts.unwrap().unwrap().manual_pa);
         // The tuned process arrived whole: slicers skip what they can't read
         // without a word.
         let walls = match id {

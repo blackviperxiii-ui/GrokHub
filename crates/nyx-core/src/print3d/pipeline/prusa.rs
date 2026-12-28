@@ -410,6 +410,10 @@ fn ini(s: &Settings<'_>, part: &Part) -> Result<String, SliceError> {
     let quoted = |text: &str| format!("\"{}\"", escaped(text).replace('"', "\\\""));
     set("start_filament_gcode", quoted(&start));
     set("end_filament_gcode", quoted(&gcode("filament_end_gcode")?));
+    // It writes its own notes in the G-code, so they can't be added later.
+    if let Some(notes) = s.text("filament_notes") {
+        set("filament_notes", quoted(&notes));
+    }
     // These run on every layer. PrusaSlicer has the names they use itself.
     let before = s.text("before_layer_change_gcode").unwrap_or_default();
     let mut after = s.text("layer_change_gcode").unwrap_or_default();

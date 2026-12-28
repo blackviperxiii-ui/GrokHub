@@ -250,9 +250,9 @@ pub fn read_obj(path: &Path) -> Result<MeshData, String> {
                     .collect::<Option<Vec<_>>>()
                     .filter(|corners| corners.len() >= 3)
                     .ok_or_else(|| bad("a face names a missing point"))?;
-                for pair in corners[1..].windows(2) {
-                    mesh.triangles.push([corners[0], pair[0], pair[1]]);
-                }
+                let triangles = fill_face(&mesh.vertices, corners);
+                let triangles = triangles.ok_or_else(|| bad("a face crosses itself"))?;
+                mesh.triangles.extend(triangles);
             }
             _ => {}
         }
@@ -261,6 +261,62 @@ pub fn read_obj(path: &Path) -> Result<MeshData, String> {
         return Err("the obj has no faces".into());
     }
     Ok(mesh)
+}
+
+/// Triangles that fill a flat face, all turned the way it is. `None` when its
+/// sides cross.
+fn fill_face(vertices: &[[f64; 3]], mut ring: Vec<usize>) -> Option<Vec<[usize; 3]>> {
+    let fan = |ring: &[usize]| -> Vec<_> {
+        let pairs = ring[1..].windows(2);
+        pairs.map(|pair| [ring[0], pair[0], pair[1]]).collect()
+    };
+    // Look at the face from the side it is widest from.
+    let sides = |axis: usize| [(axis + 1) % 3, (axis + 2) % 3];
+    let turn = |[a, b, c]: [usize; 3], [x, y]: [usize; 2]| {
+        let [a, b, c] = [vertices[a], vertices[b], vertices[c]];
+        (b[x] - a[x]) * (c[y] - a[y]) - (b[y] - a[y]) * (c[x] - a[x])
+    };
+    let whole = fan(&ring);
+    let area = |axis| whole.iter().map(|t| turn(*t, sides(axis))).sum::<f64>();
+    let areas = [area(0), area(1), area(2)];
+    let axis = (0..3).max_by(|a, b| areas[*a].abs().total_cmp(&areas[*b].abs()))?;
+    let least = areas[axis].abs() * 1e-9;
+    let turn = |t| turn(t, sides(axis)) * areas[axis].signum();
+    if least == 0.0 || whole.iter().all(|t| turn(*t) >= -least) {
+        return Some(whole);
+    }
+    // Cut off one corner after another that has no other point in it. None is
+    // turned over, so together they cover the face once.
+    let mut filled = Vec::with_capacity(whole.len());
+    while ring.len() > 3 {
+        let count = ring.len();
+        let corner = |at: usize| {
+            [
+                ring[(at + count - 1) % count],
+                ring[at],
+                ring[(at + 1) % count],
+            ]
+        };
+        let free = |at: &usize| {
+            let [a, b, c] = corner(*at);
+            turn([a, b, c]) > least
+                && ring.iter().all(|&p| {
+                    [a, b, c].iter().any(|&q| vertices[q] == vertices[p])
+                        || [[a, b, p], [b, c, p], [c, a, p]]
+                            .into_iter()
+                            .any(|t| turn(t) < -least)
+                })
+        };
+        let straight = |at: &usize| turn(corner(*at)).abs() <= least;
+        let at = (0..count)
+            .find(free)
+            .or_else(|| (0..count).find(straight))?;
+        filled.push(corner(at));
+        ring.remove(at);
+    }
+    let last = [ring[0], ring[1], ring[2]];
+    filled.push(last);
+    (turn(last) >= -least).then_some(filled)
 }
 
 /// Convert an STL file into a native `.3mf` file and return the parsed summary.
