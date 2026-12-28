@@ -138,12 +138,15 @@ pub(crate) fn retry_body_for_parse_failure(body: &Value) -> Value {
 }
 
 /// Attempt to recover structured tool calls from raw Harmony channel markup in
-/// `turn.text` (and, if none found there, `turn.reasoning`).
+/// `turn.text` (and, if none found there, `turn.reasoning`). Either way, a
+/// reply in Harmony channels keeps only its final words: the analysis channel
+/// becomes the turn's thinking.
 pub(crate) fn recover_harmony_turn(
     turn: &mut TurnOutput,
     offered_tools: &[&str],
 ) -> HarmonyOutcome {
     if !turn.calls.is_empty() || offered_tools.is_empty() {
+        split_channels(turn, parse_harmony_stream(&turn.text, &[]));
         return HarmonyOutcome::None;
     }
 
@@ -171,7 +174,21 @@ pub(crate) fn recover_harmony_turn(
     if text_parsed.saw_tool_attempt || reasoning_parsed.saw_tool_attempt {
         HarmonyOutcome::Malformed
     } else {
+        split_channels(turn, text_parsed);
         HarmonyOutcome::None
+    }
+}
+
+/// Put a reply written in Harmony channels where it belongs. Text with no
+/// channel in it stays as it came; one cut off in its analysis has no words.
+fn split_channels(turn: &mut TurnOutput, parsed: ParsedHarmony) {
+    if !parsed.final_text.is_empty() {
+        turn.text = parsed.final_text;
+    } else if !parsed.analysis_text.is_empty() {
+        turn.text.clear();
+    }
+    if turn.reasoning.trim().is_empty() {
+        turn.reasoning = parsed.analysis_text;
     }
 }
 
@@ -248,7 +265,7 @@ fn parse_harmony_segment(segment: &str, offered_tools: &[&str], out: &mut Parsed
         out.saw_tool_attempt = true;
         if let Some(tool_name) = match_offered_tool(&recipient, offered_tools) {
             if let Some(arguments) = parse_harmony_arguments(body) {
-                let id = format!("harmony_call_{}", out.calls.len() + 1);
+                let id = crate::client::fresh_call_id("harmony_call_");
                 out.calls.push(FunctionCall {
                     call_id: id,
                     name: tool_name.to_string(),
@@ -426,7 +443,7 @@ mod tests {
             HarmonyOutcome::Recovered(1)
         );
         assert_eq!(turn.calls.len(), 1);
-        assert_eq!(turn.calls[0].call_id, "harmony_call_1");
+        assert!(turn.calls[0].call_id.starts_with("harmony_call_"));
         assert_eq!(turn.calls[0].name, "read_file");
         assert_eq!(turn.calls[0].arguments, r#"{"target_file":"src/lib.rs"}"#);
         assert_eq!(turn.text, "");
@@ -505,6 +522,37 @@ mod tests {
             HarmonyOutcome::None
         );
         assert_eq!(plain.text, "The tests pass.");
+    }
+
+    #[test]
+    fn analysis_channels_become_the_thought_with_no_tools_and_beside_real_calls() {
+        let raw = "<|channel|>analysis<|message|>Greet them.<|end|><|start|>assistant<|channel|>final<|message|>Hello.";
+        let mut chat = TurnOutput {
+            text: raw.into(),
+            ..TurnOutput::default()
+        };
+        assert_eq!(recover_harmony_turn(&mut chat, &[]), HarmonyOutcome::None);
+        assert_eq!(
+            (chat.text.as_str(), chat.reasoning.as_str()),
+            ("Hello.", "Greet them.")
+        );
+
+        let real = FunctionCall {
+            call_id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        };
+        let mut with_call = TurnOutput {
+            text: raw.into(),
+            calls: vec![real.clone()],
+            ..TurnOutput::default()
+        };
+        recover_harmony_turn(&mut with_call, &["read_file"]);
+        assert_eq!(with_call.calls, [real]);
+        assert_eq!(
+            (with_call.text.as_str(), with_call.reasoning.as_str()),
+            ("Hello.", "Greet them.")
+        );
     }
 
     #[test]

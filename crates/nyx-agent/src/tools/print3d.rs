@@ -28,6 +28,8 @@ use super::{reach, str_field, ToolCtx, ToolOutput, ToolSet};
 use crate::mcp;
 use crate::web_origin::{self, RunOrigin};
 
+#[path = "print3d_ledger.rs"]
+pub mod ledger;
 #[path = "print3d_prepare.rs"]
 pub mod prepare;
 

@@ -35,6 +35,9 @@ pub struct EngineInfo {
     pub button: String,
     pub progress: Option<EngineProgress>,
     pub error: Option<String>,
+    /// The installed engine needs a newer build or a different backend.
+    pub needs_update: bool,
+    pub outdated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -210,18 +213,41 @@ pub fn draft_offers(config_dir: &Path) -> Vec<DraftOffer> {
         .collect()
 }
 
-fn host_manifest() -> (Option<Manifest>, Option<&'static str>) {
-    static SELECTED: OnceLock<(Option<Manifest>, Option<&'static str>)> = OnceLock::new();
-    SELECTED
-        .get_or_init(|| {
-            let gpus = nyx_agent::route::local_autoconfig::profile()
-                .map(|p| p.gpus)
-                .unwrap_or_else(|| crate::local_ai::read_gpus().0);
-            rd::selected_manifest_for_host(&gpus)
-                .map(|(m, n)| (Some(m), n))
-                .unwrap_or((None, None))
-        })
-        .clone()
+fn host_manifest(config_dir: &Path) -> (Option<Manifest>, Option<&'static str>) {
+    let Some(key) = rd::platform_key() else {
+        return (None, None);
+    };
+    let has_variants = ["cuda", "rocm"]
+        .iter()
+        .any(|backend| rd::variant_for_key(key, backend).is_some());
+    let gpus = if has_variants {
+        crate::local_ai::read_gpus().0
+    } else {
+        Vec::new()
+    };
+    if keep_fallback_engine(config_dir, nyx_core::now_ms())
+        && let Some(standard) = rd::manifest_for_host()
+    {
+        return (Some(standard), None);
+    }
+    rd::selected_manifest_for_host(&gpus)
+        .map(|selected| rd::replacement_manifest(config_dir, selected))
+        .map(|(m, n)| (Some(m), n))
+        .unwrap_or((None, None))
+}
+
+const FALLBACK_ENGINE_MARK: &str = "local-fallback-engine";
+
+/// Keep the standard engine the user installed after a GPU failure, so an
+/// automatic update doesn't reinstall the backend that failed.
+fn keep_fallback_engine(config_dir: &Path, now: u64) -> bool {
+    const KEEP_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+    rd::server_path(config_dir).is_file()
+        && rd::installed_variant(config_dir).is_none()
+        && std::fs::read_to_string(config_dir.join(FALLBACK_ENGINE_MARK))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .is_some_and(|at| now.saturating_sub(at) < KEEP_MS)
 }
 
 /// After a GPU backend failure, the managed CUDA or ROCm engine can be
@@ -238,6 +264,13 @@ fn fallback_engine(config_dir: &Path) -> Option<Manifest> {
 }
 
 pub fn engine_info(config_dir: &Path) -> EngineInfo {
+    engine_info_for(config_dir, host_manifest(config_dir))
+}
+
+fn engine_info_for(
+    config_dir: &Path,
+    (manifest_opt, note): (Option<Manifest>, Option<&'static str>),
+) -> EngineInfo {
     let ready = rd::engine_binary_available(config_dir);
     let st = state().lock().ok();
     let downloading = st.as_ref().is_some_and(|s| s.engine.is_some());
@@ -262,8 +295,8 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
     // An installed engine stays ready while a newer pin downloads in the
     // background so chat is not blocked on the upgrade.
     if ready {
-        let (manifest, note) = host_manifest();
-        let version = manifest
+        let manifest = manifest_opt;
+        let mut version = manifest
             .as_ref()
             .map(|m| m.version.clone())
             .unwrap_or_else(|| "installed".into());
@@ -271,6 +304,27 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
             "llama-server is ready at {}",
             rd::server_path(config_dir).display()
         );
+        let outdated = manifest
+            .as_ref()
+            .is_some_and(|m| rd::own_engine_below_pin(config_dir, &m.version));
+        let needs_update = manifest
+            .as_ref()
+            .is_some_and(|m| should_background_upgrade(config_dir, m));
+        if let Some(m) = manifest.as_ref() {
+            if outdated {
+                let installed = rd::own_engine_build(config_dir)
+                    .map(|b| format!("b{b}"))
+                    .unwrap_or_default();
+                hint = format!(
+                    "Engine outdated: {installed} is installed; update to {} · {}",
+                    m.version,
+                    rd::server_path(config_dir).display()
+                );
+                version = installed;
+            } else if rd::own_engine_variant_mismatch(config_dir, m) {
+                hint.push_str(" · the installed engine uses a different GPU backend");
+            }
+        }
         if downloading {
             hint.push_str(" · updating engine in the background");
         }
@@ -285,13 +339,13 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
                 " · its GPU backend can't load without {}, so models run on the CPU",
                 missing.join(" and ")
             ));
-            if let Some(m) = manifest.as_ref().filter(|_| !downloading) {
-                button = format!(
-                    "Get engine {} ({})",
-                    m.version,
-                    ls::size_label(m.asset.size / MIB)
-                );
-            }
+        }
+        if let Some(m) = manifest.as_ref().filter(|_| needs_update && !downloading) {
+            button = format!(
+                "Update engine {} ({})",
+                m.version,
+                ls::size_label(m.total_size() / MIB)
+            );
         }
         if let Some(m) = fallback_engine(config_dir)
             && !downloading
@@ -312,11 +366,12 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
             hint,
             button,
             progress,
-            error: None,
+            error,
+            needs_update,
+            outdated,
         };
     }
 
-    let (manifest_opt, note) = host_manifest();
     let Some(manifest) = manifest_opt else {
         return EngineInfo {
             state: "noBuild".into(),
@@ -326,6 +381,8 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
             button: String::new(),
             progress: None,
             error,
+            needs_update: false,
+            outdated: false,
         };
     };
 
@@ -345,15 +402,23 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
             button: "Cancel".into(),
             progress,
             error: None,
+            needs_update: false,
+            outdated: false,
         };
     }
 
     let partial = rd::partial_bytes(&rd::bin_dir(config_dir), &manifest.asset);
+    let outdated = rd::own_engine_below_pin(config_dir, &manifest.version);
     let button = match partial {
         Some(b) => format!(
             "Resume engine {} ({})",
             manifest.version,
             md::progress_line(b, Some(manifest.asset.size))
+        ),
+        None if outdated => format!(
+            "Update engine {} ({})",
+            manifest.version,
+            ls::size_label(manifest.total_size() / MIB)
         ),
         None => format!(
             "Get engine {} ({})",
@@ -366,7 +431,8 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
         version: manifest.version.clone(),
         size_label: ls::size_label(manifest.asset.size / MIB),
         hint: format!(
-            "llama.cpp {} · {} · from {}{}",
+            "{}llama.cpp {} · {} · from {}{}",
+            if outdated { "Engine outdated · " } else { "" },
             manifest.version,
             ls::size_label(manifest.asset.size / MIB),
             manifest.asset.source_host().unwrap_or("github.com"),
@@ -375,6 +441,8 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
         button,
         progress: None,
         error,
+        needs_update: outdated,
+        outdated,
     }
 }
 
@@ -674,10 +742,11 @@ fn claim_drafter_job(
 }
 
 /// True when the app's own `{config}/bin` engine should be replaced in the
-/// background: it is older than the pinned build for this host, or its GPU
-/// backend needs libraries this computer doesn't have.
+/// background: it is older than the pinned build for this host, its backend
+/// differs from the selected one, or its GPU backend needs missing libraries.
 fn should_background_upgrade(config_dir: &Path, manifest: &Manifest) -> bool {
     rd::own_engine_below_pin(config_dir, &manifest.version)
+        || rd::own_engine_variant_mismatch(config_dir, manifest)
         || !rd::missing_engine_libs(config_dir).is_empty()
 }
 
@@ -686,7 +755,7 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
     let replacing = fallback.is_some();
     let (manifest_opt, note) = match fallback {
         Some(m) => (Some(m), None),
-        None => host_manifest(),
+        None => host_manifest(&config_dir),
     };
     let available = rd::engine_binary_available(&config_dir);
     let upgrade = replacing
@@ -694,13 +763,13 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
             .as_ref()
             .is_some_and(|m| should_background_upgrade(&config_dir, m));
     if available && !upgrade {
-        return Ok(engine_info(&config_dir));
+        return Ok(engine_info_for(&config_dir, (manifest_opt, note)));
     }
     let manifest = manifest_opt.ok_or_else(|| {
         "There's no llama.cpp build for this computer. Install llama-server and put it on PATH, or set GROKHUB_LLAMA_SERVER to its path.".to_string()
     })?;
     let Some(busy) = Busy::claim(&ENGINE_BUSY) else {
-        return Ok(engine_info(&config_dir));
+        return Ok(engine_info_for(&config_dir, (Some(manifest), note)));
     };
     let ctl = Arc::new(Control::default());
     let done = rd::partial_bytes(&rd::bin_dir(&config_dir), &manifest.asset).unwrap_or(0);
@@ -785,7 +854,13 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
             EngineOutcome::Done { .. } => {
                 local_sidecar::stop_global();
                 if replacing {
+                    let _ = std::fs::write(
+                        cfg.join(FALLBACK_ENGINE_MARK),
+                        nyx_core::now_ms().to_string(),
+                    );
                     local_sidecar::clear_gpu_notice();
+                } else if man.variant.is_some() {
+                    let _ = std::fs::remove_file(cfg.join(FALLBACK_ENGINE_MARK));
                 }
                 ("ready", None)
             }
@@ -821,7 +896,7 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
             },
         );
     });
-    Ok(engine_info(&config_dir))
+    Ok(engine_info_for(&config_dir, (Some(manifest), note)))
 }
 
 pub fn cancel_engine() -> Result<(), String> {
@@ -1121,7 +1196,28 @@ mod tests {
     }
 
     #[test]
-    fn background_upgrade_is_only_for_an_own_engine_below_the_pin() {
+    fn fallback_engine_stays_until_the_gpu_failure_expires() {
+        let dir = std::env::temp_dir().join(format!("gh-shell-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = rd::bin_dir(&dir);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(rd::server_path(&dir), b"fake").unwrap();
+        std::fs::write(bin.join("engine.json"), r#"{"version":"b13695"}"#).unwrap();
+        assert!(!keep_fallback_engine(&dir, 1_000));
+        std::fs::write(dir.join(FALLBACK_ENGINE_MARK), "1000").unwrap();
+        assert!(keep_fallback_engine(&dir, 2_000));
+        assert!(!keep_fallback_engine(&dir, 1_000 + 14 * 24 * 60 * 60 * 1000));
+        std::fs::write(
+            bin.join("engine.json"),
+            r#"{"version":"b13695","variant":"rocm"}"#,
+        )
+        .unwrap();
+        assert!(!keep_fallback_engine(&dir, 2_000));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn background_upgrade_replaces_old_or_mismatched_own_engines() {
         let dir = std::env::temp_dir().join(format!("gh-shell-upgrade-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let bin = rd::bin_dir(&dir);
@@ -1134,7 +1230,7 @@ mod tests {
         std::fs::write(rd::server_path(&dir), b"fake").unwrap();
         assert!(
             !should_background_upgrade(&dir, &pin),
-            "unmarked install is left alone"
+            "unmarked install without a readable version is left alone"
         );
         std::fs::write(bin.join("engine.json"), "{\"version\":\"b12977\"}").unwrap();
         assert!(
@@ -1154,9 +1250,59 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !should_background_upgrade(&dir, &pin),
-            "a build whose backend needs nothing extra stays"
+            should_background_upgrade(&dir, &pin),
+            "a CUDA build is replaced when the standard build is selected"
         );
+        let (cuda, _) = rd::variant_for_key("linux-x86_64", "cuda").unwrap();
+        assert!(!should_background_upgrade(&dir, &cuda));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_info_offers_an_update_for_marked_and_unmarked_old_engines() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gh-shell-outdated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = rd::bin_dir(&dir);
+        std::fs::create_dir_all(&bin).unwrap();
+        let server = rd::server_path(&dir);
+        std::fs::write(&server, "#!/bin/sh\necho 'version: 12977 (abc)' >&2\n").unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pin = rd::manifest_for_key("linux-x86_64").unwrap();
+
+        for marked in [false, true] {
+            if marked {
+                std::fs::write(bin.join("engine.json"), r#"{"version":"b12977"}"#).unwrap();
+            }
+            assert!(should_background_upgrade(&dir, &pin));
+            let info = engine_info_for(&dir, (Some(pin.clone()), None));
+            assert_eq!(info.state, "ready");
+            assert_eq!(info.version, "b12977");
+            assert!(info.outdated);
+            assert!(info.needs_update);
+            assert!(info.hint.starts_with("Engine outdated: b12977"));
+            assert!(info.button.starts_with("Update engine b13695"));
+        }
+
+        std::fs::write(
+            bin.join("engine.json"),
+            format!(r#"{{"version":"{}","variant":"rocm"}}"#, pin.version),
+        )
+        .unwrap();
+        let info = engine_info_for(&dir, (Some(pin.clone()), None));
+        assert!(!info.outdated);
+        assert!(info.needs_update);
+        assert!(info.button.starts_with("Update engine b13695"));
+
+        std::fs::write(
+            bin.join("engine.json"),
+            format!(r#"{{"version":"{}"}}"#, pin.version),
+        )
+        .unwrap();
+        let info = engine_info_for(&dir, (Some(pin), None));
+        assert!(!info.needs_update);
+        assert_eq!(info.button, "");
         let _ = std::fs::remove_dir_all(dir);
     }
 

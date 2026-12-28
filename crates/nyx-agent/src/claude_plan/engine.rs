@@ -76,6 +76,8 @@ pub struct ClaudePlanEngine {
     /// This turn only plans or answers: it gets the read tools and none of
     /// the "Always allow" grants, as a native turn in that mode does.
     read_only: bool,
+    /// This `claude` can be asked to print its thinking.
+    shows_thinking: bool,
 }
 
 fn unix_now() -> u64 {
@@ -103,6 +105,7 @@ impl ClaudePlanEngine {
             approvals: None,
             always: Vec::new(),
             read_only: false,
+            shows_thinking: false,
         }
     }
 
@@ -157,6 +160,12 @@ impl ClaudePlanEngine {
         self.cli = cli;
     }
 
+    /// Whether this `claude` takes the thinking flag
+    /// ([`super::shows_thinking`]), set with [`Self::set_cli`].
+    pub fn set_shows_thinking(&mut self, shows: bool) {
+        self.shows_thinking = shows;
+    }
+
     /// The plan's limit reading from the last turn that sent one, once.
     pub fn take_headroom(&mut self) -> Option<(Headroom, u64)> {
         self.headroom.take()
@@ -196,6 +205,9 @@ impl ClaudePlanEngine {
         .iter()
         .map(|a| a.to_string())
         .collect();
+        if self.shows_thinking {
+            args.extend(super::THINKING_DISPLAY.map(String::from));
+        }
         let grants = self.approvals.is_some() && !self.read_only;
         let mode = if grants && ask::accepts_edits(&self.always) {
             "acceptEdits"
@@ -452,6 +464,7 @@ impl ClaudePlanEngine {
             METER,
             text,
         );
+        let _ = crate::session::note_failed_calls(chat, &turn.marks.failed);
     }
 }
 
@@ -487,7 +500,7 @@ impl PlanTurn {
             }
             AcpEvent::Thought(text) => self.marks.thought(text),
             AcpEvent::Tool(card) => {
-                if self.marks.tool(&card.id) {
+                if self.marks.tool(&card.id, &card.status) {
                     self.items.push(InputItem::FunctionCall {
                         call_id: card.id.clone(),
                         name: card.title.clone(),
@@ -781,6 +794,15 @@ mod tests {
         assert_eq!(
             session_flag(&e.args()),
             ("--resume", "3f1c2a4e-8b7d-4c6e-9a1b-2d3e4f5a6b7c")
+        );
+        e.set_shows_thinking(true);
+        assert_eq!(
+            e.args().join(" "),
+            "-p --input-format stream-json --output-format stream-json --verbose \
+             --include-partial-messages --restricted --strict-mcp-config \
+             --thinking-display summarized \
+             --permission-mode default --permission-prompts none --resume 3f1c2a4e-8b7d-4c6e-9a1b-2d3e4f5a6b7c \
+             --tools Read Grep Glob"
         );
     }
 

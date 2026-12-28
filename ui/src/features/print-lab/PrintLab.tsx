@@ -1,17 +1,16 @@
-import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { errorText } from "../../errorText";
 import { PageShell } from "../../LayoutPrimitives";
 import { PageHead } from "../../ui";
-import { ErrorCard } from "../page-boundary/ErrorCard";
 import { useRovingTabs } from "../../features/roving-tabs/useRovingTabs";
-import { onPrintLabOutput, printLabFilament, printLabImportArtifact, type PrintLabOutput } from "./api";
+import { onPrintLabOutput, printLabImportArtifact, type PrintLabOutput } from "./api";
 import { setPrintLabModel } from "./contextView";
+import { FilamentTab } from "./FilamentTab";
 import { HalotTab } from "./HalotTab";
 import { HeadlessPreviews } from "./HeadlessPreviews";
 import { PrintersTab } from "./PrintersTab";
 import { PrintLabChat, PrintLabChatToggle } from "./PrintLabChat";
 import { SlicerTab } from "./SlicerTab";
-import { useLoad } from "./useLoad";
 import { Viewport } from "./Viewport";
 import { VisionAlertsBanner } from "./VisionGuard";
 import "./PrintLab.css";
@@ -26,53 +25,6 @@ export const TAB_LABELS: Record<PrintLabTab, string> = {
   filament: "Filament Ledger",
   halot: "Halot Resin",
 };
-
-/** One tab's data: a Refresh button over a loading line, an error with Retry, or the content. */
-function LoadedTab<T>({
-  load,
-  what,
-  children,
-}: {
-  load: () => Promise<T>;
-  what: string;
-  children: (value: T) => ReactNode;
-}) {
-  const { state, reload } = useLoad(load);
-  return (
-    <>
-      <div className="print-lab-tab-actions">
-        <button type="button" onClick={reload} disabled={state.kind === "loading"}>
-          Refresh
-        </button>
-      </div>
-      {state.kind === "loading" && <p role="status">Loading {what}…</p>}
-      {state.kind === "failed" && (
-        <ErrorCard message={`Couldn't load ${what}: ${state.text}`} label={`Error loading ${what}`} onRetry={reload} />
-      )}
-      {state.kind === "ready" && children(state.value)}
-    </>
-  );
-}
-
-function FilamentTab() {
-  return (
-    <LoadedTab load={printLabFilament} what="the filament ledger">
-      {({ spools }) =>
-        spools.length === 0 ? (
-          <p>No filament recorded yet.</p>
-        ) : (
-          <ul>
-            {spools.map((spool) => (
-              <li key={spool.id}>
-                {spool.material} {spool.color} · {Math.round(spool.grams)} g · {spool.printer}
-              </li>
-            ))}
-          </ul>
-        )
-      }
-    </LoadedTab>
-  );
-}
 
 export function PrintLab({
   startTab,
@@ -93,6 +45,7 @@ export function PrintLab({
   const [modelsKey, setModelsKey] = useState(0);
   const [importError, setImportError] = useState<string | null>(null);
   const [sliced, setSliced] = useState<PrintLabOutput | null>(null);
+  const [clone, setClone] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -102,7 +55,10 @@ export function PrintLab({
       setPickedModel(output.name);
       setModelsKey((n) => n + 1);
       setPreviewReload((n) => n + 1);
-      if (output.tool === "print3d_slice") setSliced(output);
+      if (output.tool === "print3d_slice") {
+        setSliced(output);
+        setClone(null);
+      }
     }).then(
       (unlisten) => {
         if (live) stop = unlisten;
@@ -186,9 +142,16 @@ export function PrintLab({
               <HeadlessPreviews model={pickedModel || undefined} reloadKey={previewReload} />
             </>
           )}
-          {tab === "slicer" && <SlicerTab sliced={sliced} picked={pickedModel} modelsKey={modelsKey} />}
+          {tab === "slicer" && <SlicerTab sliced={sliced} clone={clone} onCloseClone={() => setClone(null)} picked={pickedModel} modelsKey={modelsKey} />}
           {tab === "printers" && <PrintersTab />}
-          {tab === "filament" && <FilamentTab />}
+          {tab === "filament" && (
+            <FilamentTab
+              onOpenClone={(name) => {
+                setClone(name);
+                setTab("slicer");
+              }}
+            />
+          )}
           {tab === "halot" && <HalotTab />}
         </div>
         <PrintLabChat model={pickedModel} onOpenChat={onOpenChat} />

@@ -1535,6 +1535,8 @@ pub(crate) fn view_isolated(config_dir: &Path) -> LocalAiView {
         button: String::new(),
         progress: None,
         error: None,
+        needs_update: false,
+        outdated: false,
     };
     view_with(
         config_dir,
