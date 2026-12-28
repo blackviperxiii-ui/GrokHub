@@ -17,6 +17,7 @@ vi.mock("./api", () => ({
   printLabSplit: vi.fn(),
   printLabEnsureMeshWorker: vi.fn(),
   onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),
+  onPrintLabOutput: vi.fn(() => Promise.resolve(() => {})),
   printLabImport: vi.fn(),
   printLabImportArtifact: vi.fn(),
   printLabOpenFolder: vi.fn(),
@@ -463,5 +464,57 @@ describe("PrintLab", () => {
     vi.mocked(api.printLabFilament).mockResolvedValue({ spools: [] });
     await user.click(screen.getByRole("button", { name: "Refresh" }));
     expect(await screen.findByText("No filament recorded yet.")).toBeVisible();
+  });
+  it("reloads the library and opens copies that agent tools save", async () => {
+    const user = userEvent.setup();
+    let emit: (output: api.PrintLabOutput) => void = () => {};
+    const unlisten = vi.fn();
+    vi.mocked(api.onPrintLabOutput).mockImplementation((handler) => {
+      emit = handler;
+      return Promise.resolve(unlisten);
+    });
+    const { unmount } = render(<PrintLab />);
+    await screen.findByRole("button", { name: "Open bracket.stl" });
+    await waitFor(() => expect(api.onPrintLabOutput).toHaveBeenCalled());
+    const listCalls = vi.mocked(api.printLabModels).mock.calls.length;
+
+    vi.mocked(api.printLabModels).mockResolvedValue([
+      { name: "bracket.stl", format: "stl" },
+      { name: "bracket-repaired.stl", format: "stl" },
+    ]);
+    act(() => emit({ tool: "print3d_repair", source: "bracket.stl", name: "bracket-repaired.stl", predictionS: null }));
+    expect(await screen.findByRole("button", { name: "Open bracket-repaired.stl" })).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledWith("bracket-repaired.stl"));
+    expect(vi.mocked(api.printLabModels).mock.calls.length).toBeGreaterThan(listCalls);
+
+    await user.click(screen.getByRole("tab", { name: "Slicer" }));
+    vi.mocked(api.printLabModels).mockResolvedValue([
+      { name: "bracket.stl", format: "stl" },
+      { name: "bracket-repaired.stl", format: "stl" },
+      { name: "bracket-sliced.gcode.3mf", format: "3mf" },
+    ]);
+    act(() => emit({ tool: "print3d_slice", source: "bracket.stl", name: "bracket-sliced.gcode.3mf", predictionS: 3723 }));
+    expect(await screen.findByText(/Saved sliced file bracket-sliced\.gcode\.3mf\. Estimated print time: 1 h 2 min\./)).toBeVisible();
+    await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledWith("bracket-sliced.gcode.3mf"));
+    expect(await screen.findByText("bracket-sliced.gcode.3mf")).toBeVisible();
+    await user.click(screen.getByRole("tab", { name: "Viewport" }));
+    expect(await screen.findByRole("button", { name: "Open bracket-sliced.gcode.3mf" })).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledWith("bracket-sliced.gcode.3mf"));
+
+    unmount();
+    expect(unlisten).toHaveBeenCalledTimes(1);
+    vi.mocked(api.onPrintLabOutput).mockImplementation(() => Promise.resolve(() => {}));
+  });
+
+  it("unsubscribes when Print Lab closes before the output listener is ready", async () => {
+    let resolve: (stop: () => void) => void = () => {};
+    const unlisten = vi.fn();
+    vi.mocked(api.onPrintLabOutput).mockImplementationOnce(
+      () => new Promise<() => void>((done) => { resolve = done; }),
+    );
+    const { unmount } = render(<PrintLab />);
+    unmount();
+    await act(async () => resolve(unlisten));
+    expect(unlisten).toHaveBeenCalledTimes(1);
   });
 });

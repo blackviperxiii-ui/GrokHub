@@ -1,0 +1,1 @@
+- Home tiles show the running game and its session time, pick another game on request, draft Daily Drop ideas in Chat, and open the right settings, objectives and Pulse posts.

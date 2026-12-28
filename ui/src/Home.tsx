@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 import {
   getHomeLayout,
   getHomeSlot,
@@ -30,6 +30,8 @@ import { GameNote, useNoteStatus } from "./GameNote";
 import { PcSheet } from "./PcSheet";
 import { openExternal } from "./external";
 import { copyText } from "./features/clipboard/copyText";
+import { UpNextGames } from "./features/home-tiles/UpNextGames";
+import { useReroll } from "./features/home-tiles/useReroll";
 import { readCachedHomePage, writeCachedHomePage } from "./features/home-center/snapshot";
 import { useHomeCenter } from "./features/home-center/useHomeCenter";
 import { PageShell } from "./LayoutPrimitives";
@@ -37,8 +39,9 @@ import { NyxCard } from "./NyxCard";
 import { COMPANION_NAME } from "./brand";
 import { useArtUrl } from "./nyx";
 import type { View } from "./Palette";
+import { isHomeView, type HomeDeepLink } from "./features/home-links/homeDeepLink";
 import type { Section } from "./sections";
-import { NO_STEPS, Weeks, XpBar } from "./xp";
+import { Weeks, XpBar } from "./xp";
 
 export const SETUP_COPIED = "Setup steps copied. Paste them in a terminal.";
 export const SETUP_NOT_COPIED = "Couldn't copy the setup steps. Try again.";
@@ -52,6 +55,7 @@ const PRESETS: Record<string, string> = {
 export interface HomeRoutes {
   onOpen: (view: View) => void;
   onOpenChat: (id: string) => void;
+  onDeepLink?: (link: HomeDeepLink) => void;
   /** Opens an editable idea draft; nothing is sent until Send. */
   onAsk: (text: string) => void;
   /** Runs a complete action prompt through Chat immediately. */
@@ -63,30 +67,24 @@ export interface HomeRoutes {
   onDetails?: (module: string) => void;
 }
 
-/** The pages a tile may open; anything else stays put. */
-const VIEWS: readonly string[] = [
-  "objectives",
-  "chat",
-  "history",
-  "pulse",
-  "journal",
-  "automations",
-  "memory",
-  "connectors",
-  "library",
-  "workboard",
-  "updates",
-];
+function openLink(go: HomeRoutes, link: HomeDeepLink) {
+  if (go.onDeepLink) {
+    go.onDeepLink(link);
+    return;
+  }
+  if (link.tab === "chat" && link.entityId) go.onOpenChat(link.entityId);
+  else go.onOpen(link.tab);
+}
 
 /** Where a feature's switch lives when the tile can't turn it on itself. */
-const FEATURE_SECTION: Record<string, Section> = { net_log: "privacy", local_ai: "localAi" };
+const FEATURE_SECTION: Record<string, Section> = { net_log: "pcHelpers", local_ai: "localAi" };
 
 /** Switches a tile turns on in place on the PC (they need nothing else). */
 const TURN_ON_HERE = new Set(["net_log"]);
 
 /** How much of a tile each size shows (core's `fit`). */
 const FIT: Record<SlotSize, { rows: number; buttons: number }> = {
-  small: { rows: 0, buttons: 0 },
+  small: { rows: 2, buttons: 1 },
   medium: { rows: 4, buttons: 2 },
   large: { rows: 8, buttons: 3 },
 };
@@ -100,15 +98,31 @@ export function runAction(
   remote: boolean,
   reload: () => void,
   say: (text: string) => void = () => {},
+  reroll: () => void = reload,
 ) {
   switch (a.kind) {
     case "ask":
       return go.onAskNow(a.ask);
+    case "draftIdea":
+      void pulseAct(a.id, "accept").catch((err) =>
+        say(errorText(err, "Couldn't record that you took this idea.")),
+      );
+      return go.onAsk(a.text);
     case "openChat":
-      return go.onOpenChat(a.id);
+      return openLink(go, { tab: "chat", entityId: a.id, action: "open" });
     case "nav":
       // Updates & Drivers reads this computer, so a paired browser stays put.
-      if (VIEWS.includes(a.page) && !(remote && a.page === "updates")) go.onOpen(a.page as View);
+      if (isHomeView(a.page) && !(remote && a.page === "updates")) {
+        if (a.entityId || a.anchorId) {
+          return openLink(go, {
+            tab: a.page,
+            ...(a.entityId ? { entityId: a.entityId } : {}),
+            ...(a.anchorId ? { anchorId: a.anchorId } : {}),
+            action: "focus",
+          });
+        }
+        go.onOpen(a.page);
+      }
       return;
     case "settings":
       return go.onSettings(a.section as Section);
@@ -125,7 +139,7 @@ export function runAction(
       );
       return;
     case "review":
-      return go.onOpen("workboard");
+      return openLink(go, { tab: "workboard", ...(a.id ? { entityId: a.id } : {}), action: "focus" });
     case "turnOn":
       if (!remote && TURN_ON_HERE.has(a.feature)) {
         void homeTurnOn(a.feature).then(reload, (err) => {
@@ -184,8 +198,13 @@ export function runAction(
       }
       return;
     case "reroll":
+      return reroll();
     case "retry":
       return reload();
+    default: {
+      const unknown: never = a;
+      return unknown;
+    }
   }
 }
 
@@ -222,6 +241,7 @@ function ViewBody({
   reload,
   say,
   stale,
+  reroll,
 }: {
   slotName: string;
   view: TileView;
@@ -231,15 +251,26 @@ function ViewBody({
   reload: () => void;
   say: (text: string) => void;
   stale: string | null;
+  reroll: () => void;
 }) {
   const fit = FIT[size];
-  const run = (a: TileAction) => runAction(a, go, remote, reload, say);
-  const rows = view.rows.slice(0, fit.rows);
+  const run = (a: TileAction) => runAction(a, go, remote, reload, say, reroll);
   // A paired browser can't open this computer's Details sheet, so it gets
   // neither the button nor that tap; a Small tile falls back to its button.
   const here = (a: TileAction | null) => (a && !(remote && a.kind === "details") ? a : null);
   const usable = view.buttons.filter((b) => here(b.action));
-  const buttons = usable.slice(0, fit.buttons);
+  // A Small tile shows its first two rows, or its primary action when it has
+  // no rows or the action is the one the tile wants pressed.
+  const primary = usable.find((b) => b.primary);
+  const rows = view.rows.slice(0, fit.rows);
+  const buttons =
+    size === "small"
+      ? primary
+        ? [primary]
+        : rows.length === 0
+          ? usable.slice(0, fit.buttons)
+          : []
+      : usable.slice(0, fit.buttons);
   const head = (
     <>
       <span className={`home-big tone-${view.text.tone}`}>{view.text.big}</span>
@@ -358,29 +389,31 @@ function body(
   say: (text: string) => void,
   now: number,
   xpBar: boolean,
+  reroll: () => void,
 ): ReactNode {
   switch (tile.kind) {
     case "objectives": {
-      const steps = tile.mission?.steps.filter((s) => s.status !== "cancelled") ?? [];
+      const today = tile.today ?? [];
       return (
         <>
           <Go label="Open Objectives" onClick={() => go.onOpen("objectives")}>
-            {tile.mission && steps.length > 0 ? (
+            {today.length > 0 ? (
               <>
                 <span className="home-count">
-                  {tile.mission.done} / {tile.mission.total}
+                  {today.filter((o) => o.done).length} / {today.length}
                 </span>
-                {tile.mission.title && <span className="home-strong">{tile.mission.title}</span>}
+                <span className="home-strong">Today</span>
                 <span className="home-steps">
-                  {steps.slice(0, slot.size === "small" ? 2 : 4).map((s) => (
-                    <span key={s.id} className={s.status === "verified" ? "done" : ""}>
-                      {s.text}
+                  {today.slice(0, slot.size === "small" ? 2 : 4).map((o) => (
+                    <span key={o.id} className={o.done ? "done" : ""}>
+                      {o.title}
+                      {o.detail && <span className="home-muted"> · {o.detail}</span>}
                     </span>
                   ))}
                 </span>
               </>
             ) : (
-              <span className="home-muted">{NO_STEPS}</span>
+              <span className="home-muted">No objectives for today. Add one on Objectives.</span>
             )}
             <XpBar xp={tile.xp} compact={xpBar} />
           </Go>
@@ -391,7 +424,7 @@ function body(
     case "streak":
       return (
         <Go label="Open Objectives" onClick={() => go.onOpen("objectives")}>
-          {!xpBar && <XpBar xp={tile.xp} />}
+          <XpBar xp={tile.xp} compact={xpBar} />
           <Weeks week={tile.xp.week} />
         </Go>
       );
@@ -400,9 +433,9 @@ function body(
         <span className="home-muted">No chats yet.</span>
       ) : (
         <ul className="home-rows">
-          {tile.chats.map((c) => (
+          {tile.chats.slice(0, slot.size === "small" ? 2 : tile.chats.length).map((c) => (
             <li key={c.id}>
-              <button type="button" className="home-row" onClick={() => go.onOpenChat(c.id)}>
+              <button type="button" className="home-row" onClick={() => openLink(go, { tab: "chat", entityId: c.id, action: "open" })}>
                 {c.title || "Untitled chat"}
               </button>
             </li>
@@ -410,6 +443,29 @@ function body(
         </ul>
       );
     case "automations":
+      if (tile.next.length > 0) {
+        return (
+          <div className="home-stack">
+            <Go label="Open Automations" onClick={() => go.onOpen("automations")}>
+              <span className="home-count">{tile.active} on</span>
+            </Go>
+            <ul className="home-rows">
+              {tile.next.map((a) => (
+                <li key={a.id}>
+                  <button
+                    type="button"
+                    className="home-row"
+                    onClick={() => openLink(go, { tab: "automations", entityId: a.id, action: "focus" })}
+                  >
+                    <span className="home-strong">{a.name}</span>{" "}
+                    <span className="home-muted">{a.summary}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        );
+      }
       return (
         <Go label="Open Automations" onClick={() => go.onOpen("automations")}>
           <span className="home-count">{tile.active} on</span>
@@ -417,7 +473,7 @@ function body(
             <span className="home-muted">Nothing scheduled.</span>
           ) : (
             <span className="home-rows">
-              {tile.next.map((a) => (
+              {tile.next.slice(0, slot.size === "small" ? 2 : tile.next.length).map((a) => (
                 <span key={a.id}>
                   <span className="home-strong">{a.name}</span>
                   <span className="home-muted">{a.summary}</span>
@@ -429,12 +485,13 @@ function body(
       );
     case "pulse": {
       const idea = tile.idea;
+      const post = tile.post;
       return (
         <div className="home-stack">
-          {tile.post ? (
-            <Go label="Open Pulse" onClick={() => go.onOpen("pulse")}>
-              <span className="home-strong">{tile.post.title}</span>
-              <span className="home-muted">{tile.post.ago}</span>
+          {post ? (
+            <Go label="Open Pulse" onClick={() => openLink(go, { tab: "pulse", entityId: post.id, action: "focus" })}>
+              <span className="home-strong">{post.title}</span>
+              <span className="home-muted">{post.ago}</span>
             </Go>
           ) : (
             <span className="home-muted">All quiet. New finds land here.</span>
@@ -447,7 +504,7 @@ function body(
               onClick={() => {
                 // A skill idea is added from Pulse, where Add skill says what it saved.
                 if (idea.skill) {
-                  go.onOpen("pulse");
+                  openLink(go, { tab: "pulse", entityId: idea.id, action: "focus" });
                   return;
                 }
                 // Taking the idea is its accept, as in Pulse; the box still waits on Send.
@@ -469,11 +526,7 @@ function body(
           {tile.games.length === 0 ? (
             <span className="home-muted">No Steam games found.</span>
           ) : (
-            <span className="home-rows">
-              {tile.games.map((g) => (
-                <span key={g.appId}>{g.name}</span>
-              ))}
-            </span>
+            <UpNextGames games={tile.games} size={slot.size} />
           )}
         </Go>
       );
@@ -490,6 +543,7 @@ function body(
           reload={reload}
           say={say}
           stale={tile.view.state === "warming" ? null : staleLabel(tile.view.updatedMs, slot.refreshSecs, now)}
+          reroll={reroll}
         />
       );
   }
@@ -541,8 +595,9 @@ function HomeSkeleton() {
 export function Home({
   conversationId,
   remote,
+  printLab = false,
   ...go
-}: HomeRoutes & { conversationId?: string; remote: boolean }) {
+}: HomeRoutes & { conversationId?: string; remote: boolean; printLab?: boolean }) {
   const [initialSnap] = useState(() => readCachedHomePage(conversationId, remote));
   const [page, setPage] = useState<HomePage | null>(() => initialSnap?.page ?? null);
   const [note, setNote] = useState<string | null>(null);
@@ -597,6 +652,27 @@ export function Home({
   const inFlightSlots = useRef<Set<string>>(new Set());
   const cycleBusy = useRef(false);
   const genRef = useRef(0);
+  // Counts rerolls so a read that started before one never shows the old pick.
+  const rerolls = useRef(0);
+  // The read cycle whose reroll is still pending.
+  const rerolling = useRef<number | null>(null);
+
+  const reroll = useReroll(
+    rerolls,
+    rerolling,
+    genRef,
+    conversationId,
+    (tile) => {
+      const nextTiles = { ...slotTilesRef.current, what_to_play: tile };
+      slotTilesRef.current = nextTiles;
+      setSlotTiles(nextTiles);
+      if (pageRef.current) {
+        writeCachedHomePage(pageRef.current, nextTiles, conversationId, remote);
+      }
+    },
+    setNow,
+    say,
+  );
 
   const loadSlot = (module: string, convId: string | undefined, gen: number): Promise<void> => {
     if (inFlightSlots.current.has(module)) return Promise.resolve();
@@ -608,11 +684,13 @@ export function Home({
       delete next[module];
       return next;
     });
+    const rerollAtStart = rerolls.current;
     return Promise.resolve()
       .then(() => getHomeSlot(module, convId))
       .then(
         (tile) => {
           if (gen !== genRef.current) return;
+          if (module === "what_to_play" && (rerolling.current === gen || rerollAtStart !== rerolls.current)) return;
           const nextTiles = { ...slotTilesRef.current, [module]: tile };
           slotTilesRef.current = nextTiles;
           setSlotTiles(nextTiles);
@@ -743,6 +821,38 @@ export function Home({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [every, conversationId, reads]);
 
+  // Frame Rate reads only its own slot at its own cadence, so the rest of
+  // Home keeps its slower cycle.
+  const frameRateSecs =
+    page?.slots.find((s) => s.module === "frame_rate")?.refreshSecs ?? null;
+  const readFrameRate = useEffectEvent(() =>
+    loadSlot("frame_rate", conversationId, genRef.current),
+  );
+  useEffect(() => {
+    if (frameRateSecs === null || frameRateSecs <= 0) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      clearTimeout(timer);
+      if (!active || document.visibilityState === "hidden") return;
+      timer = setTimeout(() => {
+        if (!active || document.visibilityState === "hidden") return;
+        void readFrameRate().finally(arm);
+      }, frameRateSecs * 1000);
+    };
+    const onShow = () => {
+      if (document.visibilityState === "hidden") clearTimeout(timer);
+      else arm();
+    };
+    arm();
+    document.addEventListener("visibilitychange", onShow);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onShow);
+    };
+  }, [frameRateSecs, conversationId, reads]);
+
   return (
     <PageShell
       className="home"
@@ -836,7 +946,7 @@ export function Home({
                   ) : pending ? (
                     <span className="home-muted">Loading…</span>
                   ) : (
-                    body(tile, slot, routes, remote, reload, say, now, page.xpBar)
+                    body(tile, slot, routes, remote, reload, say, now, page.xpBar, reroll)
                   )}
                 </li>
               );
@@ -865,6 +975,16 @@ export function Home({
               Connectors · {page.glance.connected} / {page.glance.connectors} connected
               {page.glance.failing > 0 && ` · ${page.glance.failing} failing`}
             </button>
+            {printLab && !remote && (
+              <>
+                <button type="button" onClick={() => openLink(go, { tab: "print-lab", anchorId: "viewport", action: "open" })}>
+                  Print Lab · Viewport
+                </button>
+                <button type="button" onClick={() => openLink(go, { tab: "print-lab", anchorId: "printers", action: "open" })}>
+                  Print Lab · Printers
+                </button>
+              </>
+            )}
           </div>
           <p className="home-muted home-foot">
             {PRESETS[page.preset] ?? "Your own"} layout.{" "}

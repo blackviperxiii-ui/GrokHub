@@ -8,7 +8,7 @@
 - `cargo test -p nyx-core --lib print3d --locked` and `tool_engine --locked`; `cargo test --manifest-path src-tauri/Cargo.toml --lib bg_runs --locked`
 
 ## Key files
-- `crates/nyx-core/src/print3d/slicer.rs`: `ORCA_SLICER`, `build_cli_args`, `slice_headless`, `export_stls`.
+- `crates/nyx-core/src/print3d/slicer.rs`: `ORCA_SLICER`, `build_cli_args`, `slice_headless`, `export_stls`. `crates/nyx-agent/src/tools/print3d_prepare.rs`: agent tools for listing, inspecting and repairing models, choosing profiles and slicing. Repair and slice publish new copies; `src-tauri/src/print_lab.rs` forwards each save to the UI as `print-lab://output-written`.
 - `crates/nyx-core/src/print3d/plate.rs`: reversible plate copies. `src-tauri/src/print_lab/plate.rs` saves them to the library; `ui/src/features/print-lab/PlateTools.tsx` provides Move, Rotate, Scale, Lay on face, Auto-Orient, Arrange and Convert units. `crates/nyx-core/src/print3d/split.rs`: `FALLBACK_ORDER`, `split_oversized`, `split_on_host`.
 - `crates/nyx-core/src/print3d/threemf.rs`: `read_3mf`, `write_3mf`, `read_stl`, `stl_to_3mf`. `read_3mf` sizes files with `Layout` in `crates/nyx-core/src/print3d/layout.rs`, the parts of a 3MF and where each sits.
 - `crates/nyx-core/src/pulse_models.rs`: persistent SQLite index keyed by BLAKE3 content hash, with 3MF metadata and geometry cues. `crates/nyx-core/src/model_drop.rs` discovers files in Downloads and the folders listed in `{config}/pulse-models.json` and groups multi-part folders into Model Packs. The opt-in model-drop helper runs the scan. `crates/nyx-core/src/print3d/threemf.rs` `profile_3mf` reads 3MF metadata, thumbnails and paint after checking archive paths.
