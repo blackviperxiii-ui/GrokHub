@@ -9,6 +9,7 @@ import { setPrintLabModel } from "./contextView";
 import { HeadlessPreviews } from "./HeadlessPreviews";
 import { PrintersTab } from "./PrintersTab";
 import { PrintLabChat, PrintLabChatToggle } from "./PrintLabChat";
+import { SlicerTab } from "./SlicerTab";
 import { useLoad } from "./useLoad";
 import { Viewport } from "./Viewport";
 import "./PrintLab.css";
@@ -22,14 +23,6 @@ export const TAB_LABELS: Record<PrintLabTab, string> = {
   printers: "Printers & CFS",
   filament: "Filament Ledger",
 };
-
-function SlicerTab() {
-  return (
-    <div>
-      <p>Slicing stays in a later phase. Pick a model on Viewport and check that it fits the build volume first.</p>
-    </div>
-  );
-}
 
 /** One tab's data: a Refresh button over a loading line, an error with Retry, or the content. */
 function LoadedTab<T>({
