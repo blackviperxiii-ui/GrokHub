@@ -1,0 +1,1 @@
+- A paired browser no longer saves a copy of Home, recent chat titles included, in its storage, and removes one an earlier version left there.

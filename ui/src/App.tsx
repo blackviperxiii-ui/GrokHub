@@ -132,7 +132,7 @@ import {
 import { AutoNote, useAutoSetup } from "./features/first-run/autoSetupNote";
 import { LocalSetupNote } from "./features/first-run/LocalSetupNote";
 import { useLocalSetup } from "./features/first-run/useLocalSetup";
-import { CloseDirtyPrompt } from "./features/code/CloseDirtyPrompt";
+import { CloseDirtyPrompt } from "./features/unsaved/CloseDirtyPrompt";
 import { WindowControls } from "./WindowControls";
 import { Loading } from "./features/loading/Loading";
 import { retryableLazy } from "./features/page-boundary/retryableLazy";

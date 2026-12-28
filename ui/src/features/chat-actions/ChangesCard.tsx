@@ -47,6 +47,7 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
     setQuiet(onlyAloud);
   }
   const [showSteps, setShowSteps] = useState(false);
+  const [focusStep, setFocusStep] = useState<number | null>(null);
   // A new reply or a restore makes the lists, diffs and open questions stale,
   // so each one starts the parts that show them over.
   const [restores, setRestores] = useState(0);
@@ -88,11 +89,13 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
       </p>
       {showSteps && (
         <RewindSteps
-          key={turns}
+          key={`${turns}-${restores}`}
           conversationId={conversationId}
           busy={busy}
+          focusStep={focusStep}
           onRestored={(message) => {
             say(message);
+            setFocusStep(null);
             setRestores((n) => n + 1);
           }}
         />
@@ -104,6 +107,11 @@ export function ChangesCard({ conversationId, busy }: { conversationId: string; 
         layout={layout}
         busy={busy}
         onSaid={say}
+        onJumpStep={(step) => {
+          setShowSteps(true);
+          setFocusStep(step);
+        }}
+        onUndone={() => setRestores((n) => n + 1)}
       />
     </>
   );
@@ -151,12 +159,16 @@ function RangeFiles({
   layout,
   busy,
   onSaid,
+  onJumpStep,
+  onUndone,
 }: {
   conversationId: string;
   range: ChangesRange;
   layout: DiffLayout;
   busy: boolean;
   onSaid: (text: string, onlyAloud?: boolean) => void;
+  onJumpStep: (step: number) => void;
+  onUndone: () => void;
 }) {
   const [list, setList] = useState<CodeRangeChanges | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -166,6 +178,7 @@ function RangeFiles({
   const [working, setWorking] = useState(false);
   const [reads, setReads] = useState(0);
   const review = range === "turn";
+  const fromCheckpoints = list?.base === "saved steps (no git)";
   const wait = working || busy;
 
   useEffect(() => {
@@ -186,13 +199,15 @@ function RangeFiles({
 
   /** Runs one step on the files, then drops the diffs it made stale: `path`'s,
    * or every one when it names none. */
-  async function act(step: () => Promise<string | void>, done?: string, path?: string) {
+  async function act(step: () => Promise<string | void>, done?: string, path?: string, refreshSteps = false) {
     setWorking(true);
     onSaid("");
+    let ok = false;
     try {
       const said = await step();
       setError(null);
       onSaid(said || done || "", !said);
+      ok = true;
     } catch (err) {
       setError(errorText(err));
     }
@@ -203,6 +218,7 @@ function RangeFiles({
     });
     setReads((n) => n + 1);
     setWorking(false);
+    if (ok && refreshSteps) onUndone();
   }
 
   /** Accepts or rejects one hunk, then shows what is left of the file's diff. */
@@ -270,19 +286,38 @@ function RangeFiles({
                     <button type="button" className="link" disabled={wait} onClick={() => setUndoing(f.path)}>
                       Undo
                     </button>
+                    {f.rewindStep !== undefined && (
+                      <button
+                        type="button"
+                        className="link"
+                        aria-label={`View rewind step ${f.rewindStep} for ${f.path}`}
+                        onClick={() => onJumpStep(f.rewindStep!)}
+                      >
+                        Step {f.rewindStep}
+                      </button>
+                    )}
                   </>
                 )}
               </div>
               {undoing === f.path && (
                 <ConfirmRow
                   question={`Put ${f.path} back?`}
-                  detail="The last reply's change to this file is undone. A copy is kept in code-undone, in the app's data folder."
+                  detail={
+                    f.rewindStep !== undefined
+                      ? `The last reply's change to this file is undone (linked to /rewind step ${f.rewindStep}). A copy is saved before putting it back.`
+                      : "The last reply's change to this file is undone. A copy is kept in code-undone, in the app's data folder."
+                  }
                   action="Undo"
                   cancelLabel="Keep it"
                   busy={wait}
                   onConfirm={() => {
                     setUndoing(null);
-                    void act(() => chatTurnUndo(conversationId, f.path), `Put ${f.path} back.`, f.path);
+                    void act(
+                      () => chatTurnUndo(conversationId, f.path),
+                      `Put ${f.path} back.`,
+                      f.path,
+                      fromCheckpoints || f.rewindStep !== undefined,
+                    );
                   }}
                   onCancel={() => setUndoing(null)}
                 />
@@ -292,7 +327,7 @@ function RangeFiles({
                   diff={diffs[f.path]}
                   layout={layout}
                   busy={wait}
-                  onHunk={review ? (hunk, choice) => void actOnHunk(f.path, hunk, choice) : undefined}
+                  onHunk={review && !fromCheckpoints ? (hunk, choice) => void actOnHunk(f.path, hunk, choice) : undefined}
                 />
               )}
             </li>
@@ -311,7 +346,12 @@ function RangeFiles({
             busy={wait}
             onConfirm={() => {
               setUndoingAll(false);
-              void act(async () => undoneAll(await chatTurnUndoAll(conversationId)));
+              void act(
+                async () => undoneAll(await chatTurnUndoAll(conversationId)),
+                undefined,
+                undefined,
+                fromCheckpoints || list.files.some((f) => f.rewindStep !== undefined),
+              );
             }}
             onCancel={() => setUndoingAll(false)}
           />
@@ -337,10 +377,12 @@ function RangeFiles({
 function RewindSteps({
   conversationId,
   busy,
+  focusStep,
   onRestored,
 }: {
   conversationId: string;
   busy: boolean;
+  focusStep: number | null;
   onRestored: (message: string) => void;
 }) {
   const [steps, setSteps] = useState<RewindStep[] | null>(null);
@@ -390,7 +432,11 @@ function RewindSteps({
       {steps && steps.length > 0 && (
         <ul className="chat-action-steps" aria-label="Rewind steps">
           {steps.map((s) => (
-            <li key={s.step}>
+            <li
+              key={s.step}
+              data-focused={focusStep === s.step ? "true" : undefined}
+              aria-current={focusStep === s.step ? "step" : undefined}
+            >
               <div className="chat-action-file">
                 <span>Step {s.step}</span>
                 <span className="chat-action-tag">{new Date(s.createdAt * 1000).toLocaleString()}</span>

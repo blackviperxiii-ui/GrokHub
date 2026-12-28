@@ -30,8 +30,6 @@ pub mod credit_guard;
 mod denials;
 pub mod device;
 pub mod dialogue_reflect;
-pub mod temporal_memory;
-pub mod personal_evolve;
 mod diet;
 pub mod dream_gate;
 mod dream_model;
@@ -71,6 +69,7 @@ pub mod outbound_hooks;
 mod pace;
 pub mod package_age;
 pub mod perm;
+pub mod personal_evolve;
 pub mod plan_room;
 mod plan_skills;
 pub mod plugins;
@@ -78,6 +77,7 @@ mod post_check;
 pub mod prefix_cache;
 pub mod prefix_guard;
 mod print_lab_chat;
+pub mod temporal_memory;
 pub use print_lab_chat::fence_context as fence_print_lab_context;
 mod prompt;
 pub mod providers;
@@ -134,13 +134,11 @@ pub mod xai_keychain;
 pub use agent_message::MAX_MESSAGE as AGENT_MESSAGE_CHARS;
 pub use client::{
     apply_service_tier, is_hosted_call, is_server_tool_output, map_http_status, request_headers,
-    CompactOutput, CompactRequest,
     resource_id_error, responses_body, take_watermarked, xai_resource_path, AuthKind, CancelToken,
-    ClientError, ContentPart, FunctionCall, InputItem, ModelClient, ResponsesRequest, ServiceTier,
-    StreamEvent, TextFormat, TurnOutput, Usage, XaiClient, DEFAULT_MODEL, HOSTED_CALLS,
-    PRIORITY_SERVICE_TIER_KEY, RESPONSES_URL, USER_AGENT,
+    ClientError, CompactOutput, CompactRequest, ContentPart, FunctionCall, InputItem, ModelClient,
+    ResponsesRequest, ServiceTier, StreamEvent, TextFormat, TurnOutput, Usage, XaiClient,
+    DEFAULT_MODEL, HOSTED_CALLS, PRIORITY_SERVICE_TIER_KEY, RESPONSES_URL, USER_AGENT,
 };
-pub use tools::shell::command_with_dir;
 pub use compact::{estimate_input_tokens, message_text};
 pub use config_file::config_warnings;
 pub use dream_model::sleep_dream;
@@ -150,13 +148,6 @@ pub use eval::effort_sweep::{
     EffortArmMetrics, EffortSweepReport,
 };
 pub use eval::harness_behavior::{run_harness_behavior_eval, CaseResult, HarnessBehaviorReport};
-pub use eval::regression_fixture::{
-    capture_from_builtin, capture_from_session, case_from_spans, load_cases, regressions_dir,
-    run_regression_case, run_regression_dir, run_regression_fixtures, scrub_case, scrub_check,
-    seed_action_loop_session, write_case, CaseMiss, CaseResult as RegressionCaseResult,
-    CaseSource, CaseSpan, RegressionCase, RegressionReport, EXPECT_ABSENT, EXPECT_PRESENT,
-    FIXTURE_ACTION_LOOP, REGRESSIONS_DIR,
-};
 pub use eval::live::{
     ab_flag as live_ab_flag, ab_passed as live_ab_passed,
     check_tool_calls as check_live_tool_calls, compare_rt05_arms, dream_lessons_passed,
@@ -167,8 +158,17 @@ pub use eval::live::{
     Provider as LiveProvider, RetryPolicy as LiveRetryPolicy, RoutingArm, Rt05ArmComparison,
     AB_FLAGS as LIVE_AB_FLAGS, DEFAULT_K as LIVE_DEFAULT_K,
 };
-pub use eval::orchestrator::{local_only as orchestrator_local_only, passed as orchestrator_passed};
 pub use eval::memory_index::{render_memory_index_bench, run_memory_index_bench, MemoryIndexBench};
+pub use eval::orchestrator::{
+    local_only as orchestrator_local_only, passed as orchestrator_passed,
+};
+pub use eval::regression_fixture::{
+    capture_from_builtin, capture_from_session, case_from_spans, load_cases, regressions_dir,
+    run_regression_case, run_regression_dir, run_regression_fixtures, scrub_case, scrub_check,
+    seed_action_loop_session, write_case, CaseMiss, CaseResult as RegressionCaseResult, CaseSource,
+    CaseSpan, RegressionCase, RegressionReport, EXPECT_ABSENT, EXPECT_PRESENT, FIXTURE_ACTION_LOOP,
+    REGRESSIONS_DIR,
+};
 pub use eval::skills::{
     fixtures as skill_ablation_fixtures, render_report as render_skill_ablation,
     run_skill_ablation, run_skill_ablation_with, write_results as write_skill_ablation_results,
@@ -183,7 +183,9 @@ pub use eval::{
 };
 pub use events::{Engine, EngineParts, EpisodeSeed, NativeEngine, StampHalt};
 pub use file_checkpoint::{
-    before_shell, before_write, begin_step, format_steps, list_steps, restore_step, StepInfo,
+    before_shell, before_write, begin_step, checkpoint_changes, checkpoint_diff,
+    checkpoint_keep_file, checkpoint_mark_turn, checkpoint_undo_all, checkpoint_undo_file,
+    format_steps, latest_step_for_files, list_steps, restore_step, CheckpointChangedFile, StepInfo,
     MAX_BYTES, MAX_RUNS,
 };
 pub use gate::{
@@ -243,22 +245,22 @@ pub use retry::{
     TRANSPORT_REBUILD_BACKOFF,
 };
 pub use run::{
-    bind_background_checkpoint, BackgroundCheckpoint, BackgroundCheckpointGuard,
-    bind_job_tool_set, clear_job_tool_set, run_loop, run_loop_pictures, EndCause, HaltCheck,
-    JobToolSetGuard, LoopEvent, LoopIn, LoopOut, RetryPhase, SteerQueue, StopReason, TurnKept,
-    BUSY_GAVE_UP, REPEAT_REPLAN, TRUNCATED_TOOL,
+    bind_background_checkpoint, bind_job_tool_set, clear_job_tool_set, run_loop, run_loop_pictures,
+    BackgroundCheckpoint, BackgroundCheckpointGuard, EndCause, HaltCheck, JobToolSetGuard,
+    LoopEvent, LoopIn, LoopOut, RetryPhase, SteerQueue, StopReason, TurnKept, BUSY_GAVE_UP,
+    REPEAT_REPLAN, TRUNCATED_TOOL,
 };
 pub use session::{
     active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,
     cancel_session, compacted_messages, delete_forks_of, delete_session, ensure_background_chat,
     export_markdown, forget_message, fork_session, format_cost_ticks, history_generation,
-    list_session_heads, list_sessions, load_session, local_title, media_dir as session_media_dir, merge_history, message_pairs,
-    notify_history_changed, reaction_rows, record_background_result, record_compaction,
-    record_turn, rename_session, reply_links, resume_input, session_file, session_intact,
-    shown_pairs, shown_rows, transcript_pairs, turn_is_open, turn_routes, turn_was_interrupted,
-    usage_label, user_lines, BackgroundSave, Forget, Forgotten, HistoryRow, RunGuard, SessionHead,
-    SessionInfo, ShownRow, TurnOrigin, TurnThought, UserKind, UserLine, FORGET_BUSY,
-    INTERRUPTED_HERE,
+    list_session_heads, list_sessions, load_session, local_title, media_dir as session_media_dir,
+    merge_history, message_pairs, notify_history_changed, reaction_rows, record_background_result,
+    record_compaction, record_turn, rename_session, reply_links, resume_input, session_file,
+    session_intact, shown_pairs, shown_rows, transcript_pairs, turn_is_open, turn_routes,
+    turn_was_interrupted, usage_label, user_lines, BackgroundSave, Forget, Forgotten, HistoryRow,
+    RunGuard, SessionHead, SessionInfo, ShownRow, TurnOrigin, TurnThought, UserKind, UserLine,
+    FORGET_BUSY, INTERRUPTED_HERE,
 };
 pub use session_tools::{
     cancel_open_todos, match_workflow, seed_from_card, seed_from_workflow, seed_session_from_card,
@@ -308,22 +310,23 @@ pub use tools::lsp::{
 };
 pub use tools::mods::{set_host as set_mods_host, ModsOps};
 pub use tools::print3d::prepare::{
-    inspect_library_model as inspect_print_lab_model, repair_library_model as repair_print_lab_model,
+    inspect_library_model as inspect_print_lab_model,
+    repair_library_model as repair_print_lab_model,
     set_output_observer as set_print_lab_output_observer,
     set_slicer_installer as set_print_lab_slicer_installer,
     slice_library_models as slice_print_lab_models, LibrarySlice as PrintLabSlice,
     SliceReport as PrintLabSliceReport,
 };
+pub use tools::shell::command_with_dir;
 pub use tools::{
     brave_key_present, confine as confine_workspace, creative_cloud_image, deferred_tools_enabled,
     deferred_tools_settings, dispatch_for_job, execute, fetch_public_markdown,
-    generative_ui_enabled, imagine_client, is_code_only_tool, is_readonly, public_only_resolve,
-    run_media_tool, schemas_for, schemas_for_job, seal_brave_key, searxng_url_problem,
-    tool_schemas, tool_set_for_kind, tool_set_refusal, DeferredToolsSettings, DesktopOps,
-    ImagineApi, ImagineSource, ToolErrorKind, ToolOutput, ToolSet, WebSearchBackend,
-    WebSearchSettings,
-    CHAT_CODE_TOOL_REFUSED, CHAT_FILE_TOOLS, CODE_ONLY_TOOLS, PC_TOOLS, READ_ONLY_PHASE,
-    TOOL_SET_OUTSIDE, WEB_SEARCH_BACKENDS,
+    generative_ui_enabled, imagine_client, is_code_only_tool, is_project_nav_tool, is_readonly,
+    public_only_resolve, run_media_tool, schemas_for, schemas_for_job, seal_brave_key,
+    searxng_url_problem, tool_schemas, tool_set_for_kind, tool_set_refusal, DeferredToolsSettings,
+    DesktopOps, ImagineApi, ImagineSource, ToolErrorKind, ToolOutput, ToolSet, WebSearchBackend,
+    WebSearchSettings, CHAT_CODE_TOOL_REFUSED, CHAT_FILE_TOOLS, CODE_ONLY_TOOLS, PC_TOOLS,
+    PROJECT_NAV_TOOLS, READ_ONLY_PHASE, TOOL_SET_OUTSIDE, WEB_SEARCH_BACKENDS,
 };
 pub use unattended::{run_unattended, UnattendedDone, UnattendedRun};
 pub use work::{
