@@ -878,7 +878,8 @@ pub fn read_meta(path: &Path) -> Result<GgufMeta, String> {
                 && let Ok(info) = parse_scan_info(&mut BufReader::new(sf), s_bytes)
             {
                 if info.meta.expert_bytes > 0 {
-                    first_expert.get_or_insert(info.meta.first_expert_block);
+                    let block = info.meta.first_expert_block;
+                    first_expert = Some(first_expert.map_or(block, |b| b.min(block)));
                 }
                 meta.expert_bytes = meta.expert_bytes.saturating_add(info.meta.expert_bytes);
             }
@@ -1469,6 +1470,39 @@ mod tests {
         let meta = read_meta(&s1).unwrap();
         assert_eq!(meta.file_mb, expected_bytes / (1_024 * 1_024));
         assert_eq!(meta.expert_bytes, 1_024 * 144);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_expert_layer_is_the_lowest_of_all_shards() {
+        let dir = std::env::temp_dir().join(format!("gh-gguf-moe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |shard: u32, header: Header, block: u32| {
+            let mut raw = b"GGUF".to_vec();
+            raw.extend(3u32.to_le_bytes());
+            raw.extend(1u64.to_le_bytes());
+            raw.extend(header.1.to_le_bytes());
+            raw.extend(&header.0);
+            let name = format!("blk.{block}.ffn_up_exps.weight");
+            raw.extend((name.len() as u64).to_le_bytes());
+            raw.extend(name.as_bytes());
+            raw.extend(1u32.to_le_bytes());
+            raw.extend(256u64.to_le_bytes());
+            raw.extend(12u32.to_le_bytes());
+            raw.extend(0u64.to_le_bytes());
+            let path = dir.join(format!("model-0000{shard}-of-00003.gguf"));
+            std::fs::write(&path, raw).unwrap();
+            path
+        };
+        let main = Header::new()
+            .text("general.architecture", "qwen3moe")
+            .u32("qwen3moe.block_count", 12)
+            .u32("qwen3moe.expert_count", 64);
+        let first = write(1, main, 10);
+        write(2, Header::new().u32("split.no", 1), 2);
+        write(3, Header::new().u32("split.no", 2), 5);
+        assert_eq!(read_meta(&first).unwrap().first_expert_block, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
