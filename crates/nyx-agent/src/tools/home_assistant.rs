@@ -2191,13 +2191,16 @@ mod tests {
 
         assert_eq!(UNCOVERABLE_CLASSES.len(), 6);
 
-        assert_eq!(
-            decide(Step::Tool {
-                name: "pi__home_unlock",
-                arguments: r#"{"device":"ha:lock.front"}"#,
-            }),
-            GateOutcome::Allow
-        );
+        let unlock = Step::Tool {
+            name: "pi__home_unlock",
+            arguments: r#"{"device":"ha:lock.front"}"#,
+        };
+        assert!(matches!(
+            decide(unlock),
+            GateOutcome::Refuse { reason } if crate::harness::is_missing_consent(&reason)
+        ));
+        let _ask = crate::harness::provenance::ask_for_test("Unlock the front door");
+        assert_eq!(decide(unlock), GateOutcome::Allow);
 
         let gate = Gate {
             mode: PermMode::Always,
