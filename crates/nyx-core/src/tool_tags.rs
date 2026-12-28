@@ -47,6 +47,10 @@ pub struct ToolTagFilter {
     /// Backticks seen at the start of the current line; `None` once the line
     /// has other text.
     ticks: Option<u8>,
+    /// The last character shown.
+    last: char,
+    /// Inside backticks that opened right before a tag: an example call.
+    quoted: bool,
 }
 
 impl ToolTagFilter {
@@ -119,13 +123,21 @@ impl ToolTagFilter {
     fn push(&mut self, c: char, out: &mut String) {
         match &mut self.state {
             State::Text => {
-                if c == '<' && !self.fence {
+                let fence = self.fence;
+                if self.quoted {
+                    self.quoted = !matches!(c, '`' | '\n');
+                } else {
+                    self.quoted = c == '<' && !fence && self.last == '`';
+                }
+                if c == '<' && !fence && !self.quoted {
                     self.held.push(c);
                     self.state = State::Open;
                 } else {
                     out.push(c);
                 }
                 self.track_fence(c);
+                // The end of a code block opens no quote.
+                self.last = if self.fence == fence { c } else { '\0' };
             }
             State::Open => {
                 self.held.push(c);
@@ -476,6 +488,8 @@ mod tests {
             "x<y_",
             "```\n<report_findings>{}</report_findings>\n```",
             "Press <Enter> to go",
+            "It writes `<read_file>{}</read_file>` to read.",
+            "It writes `<tool_call><function=read_file></function></tool_call>`.",
         ] {
             assert_eq!(strip_tool_tags(text), text, "{text}");
         }

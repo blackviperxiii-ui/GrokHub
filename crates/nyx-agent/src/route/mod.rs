@@ -61,6 +61,7 @@ pub mod local_health;
 pub mod local_history;
 pub mod local_http;
 pub(crate) mod local_calls;
+mod local_scan;
 pub mod local_creative;
 pub mod local_image;
 pub mod local_kv;
