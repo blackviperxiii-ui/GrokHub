@@ -68,7 +68,12 @@ fn run_chain(
         save(config_dir, &config)?;
         local_sidecar::clear_paths_cache();
         // The mismatch was only the walk moving past `first`.
-        set_manual_load_error(failed);
+        let elsewhere = failed.is_none()
+            && local_sidecar::loaded().is_some()
+            && !local_sidecar::loaded_matches_preferred(config_dir);
+        if !elsewhere {
+            set_manual_load_error(failed);
+        }
     }
     Ok(refresh(config_dir))
 }

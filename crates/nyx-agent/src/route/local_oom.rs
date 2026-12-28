@@ -169,17 +169,16 @@ pub(super) fn walk_chain<T>(
     model: &Path,
     mut start: impl FnMut(&Path) -> Result<T, String>,
 ) -> Option<(Result<T, String>, PathBuf)> {
-    let steps = chain()
+    let (steps, mut at) = chain()
         .as_ref()
-        .filter(|c| c.reached.is_none())
         .filter(|c| {
             c.steps
                 .first()
                 .is_some_and(|(_, p)| super::local_sidecar::same_file(p, model))
         })
-        .map(|c| c.steps.clone())?;
-    let mut at = 0;
-    let mut started = start(&steps[0].1);
+        // A start that has to be made again goes on from where it was.
+        .map(|c| (c.steps.clone(), c.reached.unwrap_or(0)))?;
+    let mut started = start(&steps[at].1);
     while let Err(err) = &started
         && out_of_memory(err)
         && at + 1 < steps.len()

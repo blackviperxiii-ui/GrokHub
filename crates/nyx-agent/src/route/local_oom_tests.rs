@@ -245,6 +245,8 @@ fn a_fix_caps_the_next_launch_and_a_good_start_clears_the_offer() {
     });
     assert_eq!(walked, Some((Ok(7), q3.clone())));
     assert_eq!(tried, [q4.clone(), q3.clone()]);
+    // A start made again goes on from where the chain was.
+    assert_eq!(walk_chain(&q4, |_| Ok(8)), Some((Ok(8), q3.clone())));
     assert_eq!(chain_end(), Some(id(&q3)));
     assert_eq!(chain_end(), None);
 
