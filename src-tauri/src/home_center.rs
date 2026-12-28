@@ -446,7 +446,7 @@ fn build_needs_attention(
                 .and_then(|m| m.progress.clone())
                 .or_else(|| card.body.clone()),
             severity: severity.to_string(),
-            target_view: "print_lab".to_string(),
+            target_view: "print-lab".to_string(),
             target_id: Some(
                 meta.map(|m| m.printer_key.clone())
                     .unwrap_or_else(|| card.id.clone()),
@@ -554,7 +554,7 @@ fn live_printer_from(card: FleetCard, telem: Option<Result<TelemetryView, String
                 layer: t.layer,
                 layers: t.layers,
                 error: t.error,
-                target_view: "print_lab".to_string(),
+                target_view: "print-lab".to_string(),
             }
         }
         Some(Err(err)) => LivePrinter {
@@ -571,7 +571,7 @@ fn live_printer_from(card: FleetCard, telem: Option<Result<TelemetryView, String
             layer: None,
             layers: None,
             error: Some(err),
-            target_view: "print_lab".to_string(),
+            target_view: "print-lab".to_string(),
         },
         None => LivePrinter {
             name: card.name,
@@ -591,7 +591,7 @@ fn live_printer_from(card: FleetCard, telem: Option<Result<TelemetryView, String
             } else {
                 Some("USB telemetry needs an explicit connection in Chat.".to_string())
             },
-            target_view: "print_lab".to_string(),
+            target_view: "print-lab".to_string(),
         },
     }
 }
@@ -774,7 +774,7 @@ fn collect_model_drops(raw_cards: &[UpdateCard], now_ms: u64) -> Vec<ModelDropIt
             title: card.title.clone(),
             summary: card.body.clone().unwrap_or_default(),
             created_at_ms: card.created_at,
-            target_view: "print_lab".to_string(),
+            target_view: "print-lab".to_string(),
         });
     }
     drops.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
@@ -1005,7 +1005,7 @@ fn build_quick_actions(
             id: "open_print_lab".to_string(),
             label: "Print Lab".to_string(),
             description: "Check live printer status and models.".to_string(),
-            target_view: "print_lab".to_string(),
+            target_view: "print-lab".to_string(),
             target_id: None,
             action_kind: "nav".to_string(),
             risk: "low".to_string(),
@@ -1168,6 +1168,33 @@ pub(crate) async fn get_home_center(
 ) -> Result<HomeCenterSnapshot, String> {
     let dir = state.config_dir.clone();
     off_main(move || collect_live(&dir, conversation_id.as_deref(), nyx_core::now_ms())).await
+}
+
+/// Dismiss an open loop by key, stamping `closed_ms` and recording its dismissal key.
+pub fn dismiss_open_loop(config_dir: &Path, key: &str, now_ms: u64) -> Result<(), String> {
+    let trimmed = key.trim();
+    let clean = trimmed
+        .strip_prefix("open_loop:")
+        .or_else(|| trimmed.strip_prefix("loop:"))
+        .unwrap_or(trimmed);
+    if clean.is_empty() {
+        return Err("Open loop key is required.".to_string());
+    }
+    let chip_id = format!("anticipate:loop:{clean}");
+    anticipation::update_store(config_dir, |store| {
+        anticipation::dismiss_at(store, &chip_id, now_ms);
+        Ok(())
+    })
+}
+
+/// Dismiss an open loop surfaced in the Home Command Center Needs Attention zone.
+#[tauri::command]
+pub(crate) async fn dismiss_home_open_loop(
+    state: State<'_, ShellState>,
+    key: String,
+) -> Result<(), String> {
+    let dir = state.config_dir.clone();
+    off_main(move || dismiss_open_loop(&dir, &key, nyx_core::now_ms())).await?
 }
 
 #[cfg(test)]
@@ -1369,6 +1396,7 @@ mod tests {
                 calibration_default: true,
                 message: None,
                 exclude_object: None,
+                light: None,
                 box_status: None,
                 boxes: Vec::new(),
                 sampled_at_ms: Some(now),
@@ -1424,6 +1452,7 @@ mod tests {
             .find(|i| i.source == "printer_alert")
             .unwrap();
         assert_eq!(printer_item.severity, "high");
+        assert_eq!(printer_item.target_view, "print-lab");
         assert!(printer_item.actions.iter().any(|a| a.risk == "confirm"));
         assert!(!att.items.iter().any(|i| i.title == "Old finished card"));
         assert!(!att.items.iter().any(|i| i.title == "Expired"));
@@ -1434,6 +1463,7 @@ mod tests {
         let live = &snap.payload.live;
         assert_eq!(live.printers.len(), 1);
         assert!(live.printers[0].active);
+        assert_eq!(live.printers[0].target_view, "print-lab");
         assert_eq!(live.printers[0].progress_pct, Some(42.0));
         assert_eq!(live.printers[0].eta_secs, Some(900));
         assert_eq!(live.bg_runs.live_count, 1);
@@ -1447,6 +1477,7 @@ mod tests {
         assert!(wn.updates_tile.checked);
         assert_eq!(wn.model_drops.len(), 1);
         assert_eq!(wn.model_drops[0].name, "bracket.3mf");
+        assert_eq!(wn.model_drops[0].target_view, "print-lab");
         assert!(wn
             .pulse_posts
             .iter()
@@ -1466,8 +1497,71 @@ mod tests {
         let review = qa.iter().find(|q| q.id == "review_attention").unwrap();
         assert_eq!(review.badge_count, Some(6));
         let lab = qa.iter().find(|q| q.id == "open_print_lab").unwrap();
+        assert_eq!(lab.target_view, "print-lab");
         assert_eq!(lab.badge_count, Some(1));
         assert!(lab.enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dismiss_open_loop_persists_and_hides_item() {
+        let dir = tmp_dir("dismiss-loop");
+        let now = 1_750_000_000_000u64;
+        anticipation::save(
+            &dir,
+            &OpenLoopsStore {
+                loops: vec![OpenLoop {
+                    key: "check-logs".into(),
+                    summary: "Check gateway logs".into(),
+                    status: LoopStatus::Open,
+                    opened_ms: now - 5_000,
+                    expires_ms: now + 60_000,
+                    closed_ms: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(dismiss_open_loop(&dir, "   ", now).is_err());
+        assert!(dismiss_open_loop(&dir, "open_loop:", now).is_err());
+
+        let fake_telemetry = |name: &str| Err(format!("offline: {name}"));
+        let before = collect_with(
+            &dir,
+            now,
+            LiveInputs {
+                decisions: Vec::new(),
+                helper_ids: HashSet::new(),
+                bg_jobs: Vec::new(),
+                updates_sources: None,
+                update_phase: UpdatePhase::Idle,
+                print_lab_enabled: false,
+                pulse_enabled: false,
+                telemetry_reader: &fake_telemetry,
+            },
+        );
+        assert_eq!(before.payload.needs_attention.counts.open_loops, 1);
+
+        dismiss_open_loop(&dir, "open_loop:check-logs", now).unwrap();
+
+        let after = collect_with(
+            &dir,
+            now + 1_000,
+            LiveInputs {
+                decisions: Vec::new(),
+                helper_ids: HashSet::new(),
+                bg_jobs: Vec::new(),
+                updates_sources: None,
+                update_phase: UpdatePhase::Idle,
+                print_lab_enabled: false,
+                pulse_enabled: false,
+                telemetry_reader: &fake_telemetry,
+            },
+        );
+        assert_eq!(after.payload.needs_attention.counts.open_loops, 0);
+        assert!(after.payload.needs_attention.items.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

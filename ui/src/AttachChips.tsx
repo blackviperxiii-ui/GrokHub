@@ -23,6 +23,9 @@ import { Tooltip } from "./features/floating/Tooltip";
 export { ATTACH_MAX, TOO_MANY };
 /** The biggest file the desktop takes (`IMAGE_FILE_CAP`), checked before reading. */
 export const ATTACH_BYTES_MAX = 8 * 1024 * 1024;
+/** The biggest 3D model it takes (`MODEL_FILE_CAP`), the same as Print Lab. */
+export const MODEL_BYTES_MAX = 32 * 1024 * 1024;
+const MODEL_FILE = /\.(stl|3mf|obj|glb)$/i;
 /** The web app's calls stop at 1 MB, and base64 grows a file by a third. */
 export const REMOTE_ATTACH_BYTES_MAX = 700 * 1024;
 export const TOO_LARGE = "file is too large";
@@ -100,12 +103,13 @@ export function useAttachments(conversationId: string, { remote }: { remote: boo
   }
 
   async function add(list: File[]) {
-    const limit = remote ? REMOTE_ATTACH_BYTES_MAX : ATTACH_BYTES_MAX;
+    const limit = (name: string) =>
+      remote ? REMOTE_ATTACH_BYTES_MAX : MODEL_FILE.test(name) ? MODEL_BYTES_MAX : ATTACH_BYTES_MAX;
     show(
       await stageFiles(session, list, {
         limit,
         tooBig: (name) => (remote ? `${name} ${REMOTE_TOO_BIG}` : `${name}: ${TOO_LARGE}`),
-        fit: (file) => fitPicture(file, limit),
+        fit: (file) => fitPicture(file, limit(file.name)),
         stage: async (id, name, blob) => stageAttachment(id, name, await base64(blob)),
         unstage,
       }),

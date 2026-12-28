@@ -22,7 +22,7 @@ pub fn schema() -> Value {
     json!({
         "type": "function",
         "name": "read_file",
-        "description": "Read a text file, or return a PNG or JPEG as an input_image data URL.",
+        "description": "Read a text file or PDF, or return a PNG or JPEG as an input_image.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -111,9 +111,16 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     if let Some(mime) = image_mime(&bytes) {
         return encode_image(&bytes, mime);
     }
-    let text = match String::from_utf8(bytes) {
-        Ok(t) => t,
-        Err(_) => return ToolOutput::err("file is binary and not a PNG or JPEG"),
+    let text = if nyx_core::pdf_text::is_pdf(&bytes) {
+        match nyx_core::pdf_text::pages(&bytes) {
+            Ok(pages) => page_lines(&pages),
+            Err(e) => return ToolOutput::err(e.to_string()),
+        }
+    } else {
+        match String::from_utf8(bytes) {
+            Ok(t) => t,
+            Err(_) => return ToolOutput::err("file is binary and not a PDF, PNG or JPEG"),
+        }
     };
     let offset = u32_field(args, "offset").unwrap_or(1).max(1);
     let limit = u32_field(args, "limit")
@@ -187,6 +194,20 @@ pub(super) fn numbered_lines(lines: &[&str], start: usize, end: usize, sparse: b
         out.push_str(&row);
     }
     out
+}
+
+/// A PDF's text with a line ahead of each page saying which it is, so an
+/// answer can name the page and a scanned one isn't taken for a blank one.
+fn page_lines(pages: &[String]) -> String {
+    let of = pages.len();
+    pages
+        .iter()
+        .enumerate()
+        .map(|(i, text)| match text.is_empty() {
+            true => format!("[page {} of {of}: no text, maybe a scan]\n", i + 1),
+            false => format!("[page {} of {of}]\n{text}\n", i + 1),
+        })
+        .collect()
 }
 
 fn image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -432,6 +453,51 @@ mod tests {
         assert!(url.starts_with("data:image/png;base64,"), "{url}");
         assert!(!img.text.contains("base64,"), "the picture goes once");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two pages, the second a picture only. The text is plain in the file;
+    /// packed ones have their tests beside the reader.
+    const PDF: &[u8] = b"%PDF-1.4\n1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj\n\
+        2 0 obj <</Type /Pages /Kids [3 0 R 5 0 R] /Count 2>> endobj\n\
+        3 0 obj <</Type /Page /Contents 4 0 R>> endobj\n\
+        4 0 obj <<>>\nstream\n\
+        BT /F1 12 Tf 72 700 Td (Bed: 60 C) Tj 0 -14 Td (Nozzle: 220 C) Tj ET\n\
+        endstream endobj\n5 0 obj <</Type /Page>> endobj\n\xff\n%%EOF\n";
+
+    #[test]
+    fn a_pdf_reads_as_its_pages_and_an_offset_works_on_them() {
+        let dir = crate::harness::test_dir("read-pdf");
+        fs::write(dir.join("manual.pdf"), PDF).unwrap();
+        let out = run(&dir, None, &json!({"target_file": "manual.pdf"}));
+        assert!(!out.failed, "{}", out.text);
+        assert_eq!(
+            out.text,
+            "1|[page 1 of 2]\n2|Bed: 60 C\n3|Nozzle: 220 C\n4|[page 2 of 2: no text, maybe a scan]\n"
+        );
+        let args = json!({"target_file": "manual.pdf", "offset": 3, "limit": 1});
+        assert_eq!(run(&dir, None, &args).text, "3|Nozzle: 220 C\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pdf_with_no_text_and_another_binary_say_why() {
+        let dir = crate::harness::test_dir("read-pdf-scan");
+        let scan = b"%PDF-1.4\n1 0 obj <</Type /Page>> endobj\n%%EOF\n";
+        fs::write(dir.join("scan.pdf"), scan).unwrap();
+        let out = run(&dir, None, &json!({"target_file": "scan.pdf"}));
+        assert!(
+            out.failed && out.text.contains("scanned images"),
+            "{}",
+            out.text
+        );
+        fs::write(dir.join("part.stl"), [0xff_u8; 90]).unwrap();
+        let out = run(&dir, None, &json!({"target_file": "part.stl"}));
+        assert!(
+            out.failed && out.text.contains("file is binary"),
+            "{}",
+            out.text
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
