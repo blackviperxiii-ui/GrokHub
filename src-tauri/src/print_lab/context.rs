@@ -239,7 +239,7 @@ fn collect(
     config_dir: &Path,
     request: &ContextRequest,
     strict: bool,
-    printer_read: impl FnOnce(&Target) -> PrinterRead,
+    printer_read: impl FnOnce(&Target) -> PrinterRead + Send,
 ) -> Result<ContextReply, String> {
     let mut model = None;
     let mut slice = None;
