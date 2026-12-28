@@ -277,18 +277,9 @@
   gap: var(--space-24);
 }
 
-.settings-page.page-shell .settings-body[data-single="true"] {
-  flex-direction: column;
-  gap: var(--space-8);
-}
-
 .settings-page.page-shell .settings-pane {
-  padding-right: var(--space-12);
-  padding-bottom: var(--space-32);
-}
-
-.settings-page.page-shell .settings-body[data-single="true"] > .settings-pane {
   padding-right: 0;
+  padding-bottom: var(--space-32);
 }
 
 /* The body scrolls, not the pane, so the scrollbar stays on the window's edge
@@ -308,7 +299,7 @@
     overflow: visible;
   }
 
-  .settings-page.page-shell .settings-body:not([data-single="true"]) > .settings-side {
+  .settings-page.page-shell .settings-body > .settings-side {
     position: sticky;
     top: 0;
     align-self: flex-start;
@@ -333,10 +324,10 @@
 }
 
 .settings-page.page-shell .settings-side {
-  width: clamp(180px, 14rem, 240px);
-  padding-left: var(--space-16);
-  padding-right: var(--space-4);
-  border-left: 1px solid color-mix(in srgb, var(--border) 42%, transparent);
+  width: clamp(200px, 18cqi, 260px);
+  padding-left: 0;
+  padding-right: var(--space-16);
+  border-right: 1px solid color-mix(in srgb, var(--border) 42%, transparent);
   overflow-x: hidden;
   overflow-wrap: anywhere;
 }
@@ -416,41 +407,14 @@
   }
 }
 
-.settings-page.page-shell .settings-side[data-single="true"] {
-  order: -1;
-  flex: none;
-  width: auto;
-  padding-left: 0;
-  padding-right: 0;
-  border-left: 0;
-  overflow: visible;
-}
-
 .settings-page.page-shell .settings-side[data-single="true"] h2 {
   display: none;
 }
 
-.settings-page.page-shell .settings-side[data-single="true"] .settings-nav {
-  flex-direction: row;
-  flex-wrap: wrap;
-}
-
-.settings-page.page-shell .settings-side[data-single="true"] .settings-nav button,
-.settings-page.page-shell .settings-side[data-single="true"] .settings-nav button[aria-pressed="true"] {
-  min-height: 28px;
-  padding: var(--space-4) var(--space-8);
-  border-color: transparent;
-  background: transparent;
-  color: var(--muted);
-  font-size: var(--font-caption);
-  box-shadow: none;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .settings-page.page-shell .settings-side[data-single="true"] .settings-nav button[aria-pressed="true"]:hover:not(:disabled) {
-    background: transparent;
-    color: var(--muted);
-    box-shadow: none;
+/* Stacked above the page, a lone section's row would only repeat its title. */
+@container page (max-width: 720px) {
+  .settings-page.page-shell .settings-side[data-single="true"] {
+    display: none;
   }
 }
 
@@ -458,101 +422,17 @@
    2. Settings content rhythm, section breaks, forms, and controls
    ------------------------------------------------------------------------- */
 
-.settings {
-  gap: var(--space-24);
-  max-width: min(100%, 640px);
-}
-
-.settings > :is(
-  .settings-group,
-  .grok-sign-in,
-  .key,
-  .appearance,
-  .behavior,
-  .privacy,
-  .ai-models,
-  .updates,
-  form,
-  [role="group"]
-) + :is(
-  .settings-group,
-  .grok-sign-in,
-  .key,
-  .appearance,
-  .behavior,
-  .privacy,
-  .ai-models,
-  .updates,
-  form,
-  [role="group"]
-) {
-  padding-top: var(--space-24);
-  border-top: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
-}
-
-/* Wide pages: setting groups sit side by side at a readable width. Loose
-   labels and notes keep a row to themselves so they still read top to bottom. */
-@container page (min-width: 1400px) {
-  .settings-pane .settings {
-    max-width: none;
-  }
-
-  .settings-pane .settings,
-  .settings-pane .settings > .behavior {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 520px), 1fr));
-    align-items: start;
-    column-gap: var(--space-40);
-  }
-
-  .settings-pane .settings > .behavior,
-  .settings-pane .settings > :is(p, label) {
-    grid-column: 1 / -1;
-  }
-
-  /* Every cell carries the same rule, so tops line up across a row. */
-  .settings-pane .settings > :not(.behavior, p, label),
-  .settings-pane .settings > .behavior > * {
-    margin-top: 0;
-    padding-top: var(--space-24);
-    border-top: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
-  }
-
-  .settings-pane .settings > :is(p, label) {
-    max-width: 640px;
-  }
-
-  /* The two long model sections flow down one column and on into the next, so
-     they read in order without a long scroll beside an empty page. */
-  .settings-pane .settings > :is(.local-ai, .ai-models) {
-    display: block;
-    grid-column: 1 / -1;
-    columns: 520px;
-    column-gap: var(--space-40);
-  }
-
-  .settings-pane .settings > :is(.local-ai, .ai-models) > * {
-    break-inside: avoid;
-    margin-block: 0 var(--space-16);
-  }
-
-  .settings-pane .settings > :is(.local-ai, .ai-models) > :is(h2, h3) {
-    break-after: avoid;
-  }
-
-  /* On its own row, so opening it can't move it to another column. */
-  .settings-pane .settings > :is(.local-ai, .ai-models) > details {
-    column-span: all;
-    max-width: 760px;
-    margin-top: var(--space-16);
-  }
+.settings,
+.settings :has(> .settings-cards) {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
 }
 
 .settings .settings-group,
 .settings .grok-sign-in,
 .settings .key,
 .settings .appearance,
-.settings .behavior,
 .settings .privacy,
 .settings .updates,
 .settings form {
@@ -569,6 +449,105 @@
 .settings .settings-group,
 .settings form {
   align-items: flex-start;
+}
+
+/* Every section's groups share one grid of equal cards: as many columns as fit,
+   stretched to fill the row. Notes and disclosures that span the page sit
+   outside it, because a spanning child would hold empty columns open. */
+.settings-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, clamp(340px, 26cqi, 560px)), 1fr));
+  gap: var(--space-16);
+  width: 100%;
+  min-width: 0;
+  max-width: 1360px;
+}
+
+/* One or two cards stop at a readable width. Three or more fill the page. */
+.settings-cards:has(> :nth-child(3)) {
+  max-width: none;
+}
+
+.settings .settings-cards > * {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-12);
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: var(--space-16);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  box-shadow: none;
+}
+
+.settings .settings-cards input[type="file"] {
+  max-width: 100%;
+}
+
+/* A card whose content has nothing to show yet draws no empty box. */
+.settings .settings-cards > :empty {
+  display: none;
+}
+
+/* A long label wraps before it squeezes its value. On a phone they stack. */
+@media (min-width: 481px) {
+  .settings .settings-cards dl {
+    grid-template-columns: fit-content(45%) minmax(0, 1fr);
+  }
+}
+
+/* Chat cards hug the left at 80%; here they fill their column. */
+.settings .settings-cards .card {
+  align-self: stretch;
+  max-width: 100%;
+}
+
+.settings .settings-cards > * > button {
+  align-self: flex-start;
+}
+
+.settings .settings-cards :is(h2, h3, .card-title):first-child {
+  margin: 0;
+  font-family: var(--font-family-display);
+  font-size: var(--font-prose);
+  line-height: var(--lh-prose);
+}
+
+/* Short cards that share a column beside a tall one, each at its own height. */
+.settings .settings-cards > .settings-stack {
+  gap: var(--space-16);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.settings .settings-stack > * {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  width: 100%;
+  margin: 0;
+  padding: var(--space-16);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  box-shadow: none;
+}
+
+.settings .settings-cards > details {
+  align-self: start;
+}
+
+/* A panel inside a card reads as a card in a card, so it drops its frame. */
+.settings .settings-cards :is(.local-running, .pulse-auto-item) {
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 
 .settings .note,
@@ -590,13 +569,6 @@
   font-weight: 600;
   color: var(--text);
   margin: var(--space-8) 0 0;
-}
-
-.settings .behavior > h2,
-.settings .privacy > h2 {
-  margin-top: var(--space-8);
-  padding-top: var(--space-24);
-  border-top: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
 }
 
 .settings-empty-state {
@@ -964,8 +936,6 @@ span.profile-avatar {
 .local-ai {
   gap: var(--space-24);
   width: 100%;
-  border-top: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
-  padding-top: var(--space-24);
 }
 
 .local-empty-state {

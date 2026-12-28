@@ -56,30 +56,35 @@ export function Appearance({
 
   return (
     <div className="appearance" role="group" aria-label="Appearance">
-      <p className="note">{APPEARANCE_NOTE}</p>
-      <div className="chip-group" role="group" aria-label="Theme">
-        {CHOICES.map((c) => (
-          <button
-            key={c.value}
-            type="button"
-            className="chip"
-            aria-pressed={shown === c.value}
-            onClick={() => void choose(c.value)}
-          >
-            <span className="theme-swatch" data-swatch={c.value} aria-hidden="true">
-              <i />
-              <i />
-            </span>
-            {c.label}
-          </button>
-        ))}
+      <div className="settings-cards">
+        <div className="settings-group">
+          <h2>Theme</h2>
+          <p className="note">{APPEARANCE_NOTE}</p>
+          <div className="chip-group" role="group" aria-label="Theme">
+            {CHOICES.map((c) => (
+              <button
+                key={c.value}
+                type="button"
+                className="chip"
+                aria-pressed={shown === c.value}
+                onClick={() => void choose(c.value)}
+              >
+                <span className="theme-swatch" data-swatch={c.value} aria-hidden="true">
+                  <i />
+                  <i />
+                </span>
+                {c.label}
+              </button>
+            ))}
+          </div>
+          {error && (
+            <p className="note warn" role="alert">
+              {error}
+            </p>
+          )}
+        </div>
+        {textSize && <LookRows />}
       </div>
-      {error && (
-        <p className="note warn" role="alert">
-          {error}
-        </p>
-      )}
-      {textSize && <LookRows />}
       {!onToast && <ToastStack notices={localNotices} onAction={() => {}} />}
     </div>
   );
