@@ -680,14 +680,15 @@ mod tests {
     #[test]
     fn saving_searxng_writes_app_json_without_legacy_spend_keys() {
         let config = dir("web-searx");
-        let v = save_web_search(&config, "searxng", "  https://searx.example  ").unwrap();
+        // A literal address avoids depending on the machine's DNS.
+        let v = save_web_search(&config, "searxng", "  https://192.168.1.5  ").unwrap();
         assert_eq!(v.status, "Saved.");
         assert_eq!(v.web_search.backend, "searxng");
-        assert_eq!(v.web_search.searxng_url, "https://searx.example");
+        assert_eq!(v.web_search.searxng_url, "https://192.168.1.5");
         let app = read_app_json(&config);
         assert_eq!(
             app["webSearch"],
-            json!({ "backend": "searxng", "searxngUrl": "https://searx.example" })
+            json!({ "backend": "searxng", "searxngUrl": "https://192.168.1.5" })
         );
         assert!(app.get("legacyCeiling").is_none());
     }

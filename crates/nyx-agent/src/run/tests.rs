@@ -1022,23 +1022,13 @@ fn stop_during_a_rate_limit_wait_clears_the_retry() {
             sink: &mut dyn FnMut(StreamEvent),
         ) -> Result<crate::TurnOutput, ClientError> {
             sink(StreamEvent::RateWait(Duration::from_secs(1)));
-            let start = std::time::Instant::now();
-            while !cancel.is_cancelled() {
-                if start.elapsed() > Duration::from_secs(5) {
-                    return Err(ClientError::Protocol("cancel never arrived".into()));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            // Cancel only after the rate-limit wait has started.
+            cancel.cancel();
             Err(ClientError::Cancelled)
         }
     }
     let dir = workspace("rate-stop");
     let cancel = CancelToken::new();
-    let flag = cancel.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(40));
-        flag.cancel();
-    });
     let (out, _history, events) = run_with(
         &WaitThenCancel,
         &dir,

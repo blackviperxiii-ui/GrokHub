@@ -13,7 +13,7 @@
 //! Prices are USD cents per 100M tokens ($1 per 1M is 10_000).
 
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde::Deserialize;
 
@@ -173,7 +173,7 @@ pub fn apply_overrides(base: &[Profile], overrides: &[Profile]) -> Vec<Profile> 
 }
 
 struct Installed {
-    rows: Vec<Profile>,
+    rows: Arc<[Profile]>,
     error: Option<String>,
 }
 
@@ -202,7 +202,10 @@ pub fn install_overrides(config_dir: &Path) {
         Err(_) => (bundled_rows().to_vec(), None),
     };
     if let Ok(mut cell) = installed().write() {
-        *cell = Some(Installed { rows, error });
+        *cell = Some(Installed {
+            rows: rows.into(),
+            error,
+        });
     }
 }
 
@@ -211,14 +214,35 @@ pub fn override_error() -> Option<String> {
     installed().read().ok()?.as_ref()?.error.clone()
 }
 
-/// Every profile in effect: bundled rows with the user's overrides.
-pub fn all() -> Vec<Profile> {
-    if let Ok(cell) = installed().read() {
-        if let Some(i) = cell.as_ref() {
-            return i.rows.clone();
+/// A snapshot of the profiles in effect, shared so lookups don't copy the catalog.
+enum Current {
+    Bundled(&'static [Profile]),
+    Installed(Arc<[Profile]>),
+}
+
+impl std::ops::Deref for Current {
+    type Target = [Profile];
+
+    fn deref(&self) -> &[Profile] {
+        match self {
+            Self::Bundled(rows) => rows,
+            Self::Installed(rows) => rows,
         }
     }
-    bundled_rows().to_vec()
+}
+
+fn current() -> Current {
+    if let Ok(cell) = installed().read() {
+        if let Some(i) = cell.as_ref() {
+            return Current::Installed(Arc::clone(&i.rows));
+        }
+    }
+    Current::Bundled(bundled_rows())
+}
+
+/// Every profile in effect: bundled rows with the user's overrides.
+pub fn all() -> Vec<Profile> {
+    current().to_vec()
 }
 
 /// The bundled rows alone, before any override.
@@ -289,15 +313,15 @@ pub(crate) fn openai_family_key(id: &str) -> Option<String> {
         return None;
     }
     let suffix = format!("-{family}");
-    all()
-        .into_iter()
+    current()
+        .iter()
         .filter(|p| {
             p.key
                 .strip_prefix("openai/")
                 .is_some_and(|s| s.starts_with("gpt-6") && s.ends_with(&suffix))
         })
         .max_by_key(|p| gpt6_rank(&p.key))
-        .map(|p| p.key)
+        .map(|p| p.key.clone())
 }
 
 /// Rank `openai/gpt-6-luna` as 6.0 and `openai/gpt-6.3-astra` as 6.3.
@@ -379,13 +403,13 @@ fn find_in<'a>(rows: &'a [Profile], id: &str) -> Option<&'a Profile> {
 /// The profile for a registry id (`grok-4.7-0414`, `anthropic/claude-sonnet-5-5`,
 /// `openrouter/anthropic/claude-sonnet-5.5`, `openrouter/x-ai/grok-4.7`, …).
 pub fn get(id: &str) -> Option<Profile> {
-    find_in(&all(), id).cloned()
+    find_in(&current(), id).cloned()
 }
 
 /// The Grok lane seed for an id: its own row's, or a family row's when
 /// the id's stem extends a key (`grok-4.7-fast` takes `grok-4.7`'s).
 pub fn lane_for(id: &str) -> Option<Lane> {
-    let rows = all();
+    let rows = current();
     if let Some(p) = find_in(&rows, id) {
         return p.lane.clone();
     }
