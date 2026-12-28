@@ -182,8 +182,12 @@ export interface MeshHealth {
   checks: { name: string; verdict: string; detail: string }[];
 }
 
-export function printLabInspectMesh(name: string, buildVolumeMm: [number, number, number], install = false): Promise<MeshHealth> {
-  return call<MeshHealth>("print_lab_inspect_mesh", { name, buildVolumeMm, install });
+export function printLabInspectMesh(name: string, buildVolumeMm: [number, number, number], install: boolean, requestId: string): Promise<MeshHealth> {
+  return call<MeshHealth>("print_lab_inspect_mesh", { name, buildVolumeMm, install, requestId });
+}
+
+export function printLabCancelMeshInspection(requestId: string): Promise<void> {
+  return call<void>("print_lab_cancel_mesh_inspection", { requestId });
 }
 
 export function printLabRepairMesh(name: string, buildVolumeMm: [number, number, number]): Promise<ModelFile> {

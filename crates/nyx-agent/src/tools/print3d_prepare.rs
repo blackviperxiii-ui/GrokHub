@@ -595,6 +595,7 @@ pub fn inspect_library_model(
     stop: &dyn Fn() -> bool,
 ) -> Result<Value, String> {
     validate_build_volume(build)?;
+    check_stop(stop)?;
     let (name, path) = resolve_model(config, model)?;
     let scratch = Scratch::new()?;
     let input = snapshot(&path, &scratch.0, 0)?;
@@ -630,7 +631,7 @@ fn repair(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, Strin
     } else {
         volume(&CrealityProfiles::bundled()?, args)?
     };
-    let result = repair_library_model(config, name, build, format, ctx.stop, true)?;
+    let result = repair_library_model(config, name, build, format, ctx.stop, true, None)?;
     if let (Some(source), Some(saved)) = (result["source"].as_str(), result["saved"].as_str()) {
         notify(&OutputWritten {
             tool: REPAIR.into(),
@@ -659,6 +660,7 @@ pub fn repair_library_model(
     format: &str,
     stop: &dyn Fn() -> bool,
     install: bool,
+    max_output_bytes: Option<u64>,
 ) -> Result<Value, String> {
     validate_build_volume(build)?;
     if !matches!(format, "stl" | "3mf" | "obj") {
@@ -683,6 +685,14 @@ pub fn repair_library_model(
     let (before, after) = result?;
     if !after.repaired || !after.is_watertight {
         return Err("The repaired mesh isn't watertight. Nothing was saved.".into());
+    }
+    if let Some(limit) = max_output_bytes {
+        let bytes = fs::symlink_metadata(&output)
+            .map_err(|_| "The tool didn't write an output file. Nothing was saved.")?
+            .len();
+        if bytes > limit {
+            return Err("The repaired STL is too large for the viewport. Nothing was saved; the original is unchanged.".into());
+        }
     }
     let saved = publish(stop, config, &output, &name, "repaired", format)?;
     let mut after = json!(after);

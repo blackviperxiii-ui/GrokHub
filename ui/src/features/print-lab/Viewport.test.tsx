@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import * as THREE from "three";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +17,7 @@ vi.mock("./api", () => ({
     inspection: { is_watertight: true, is_winding_consistent: true, surface_area_mm2: 100,
       overhang_area_ratio: 0.1, needs_supports: true, fits_build_volume: true },
   })),
+  printLabCancelMeshInspection: vi.fn(() => Promise.resolve()),
   printLabRepairMesh: vi.fn(),
   printLabSplit: vi.fn(),
   onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),
@@ -73,7 +74,7 @@ describe("Viewport", () => {
     await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
     expect(await screen.findByText(/Not watertight/)).toBeVisible();
     expect(screen.getByText(/Overhang area: 25.0%/)).toHaveTextContent("50.0 mm²");
-    expect(api.printLabInspectMesh).toHaveBeenCalledWith("bracket.stl", [350, 350, 350], false);
+    expect(api.printLabInspectMesh).toHaveBeenCalledWith("bracket.stl", [350, 350, 350], false, expect.any(String));
     vi.mocked(api.printLabModels).mockResolvedValue([
       { name: "bracket.stl", format: "stl" }, { name: "bracket-repaired.stl", format: "stl" },
     ]);
@@ -92,8 +93,35 @@ describe("Viewport", () => {
     await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
     const check = await screen.findByRole("button", { name: "Check mesh" });
     await user.click(check);
-    expect(api.printLabInspectMesh).toHaveBeenLastCalledWith("bracket.stl", [350, 350, 350], true);
+    expect(api.printLabInspectMesh).toHaveBeenLastCalledWith("bracket.stl", [350, 350, 350], true, expect.any(String));
     expect(await screen.findByText(/Overhang area:/)).toBeVisible();
+  });
+
+  it("cancels an obsolete inspection on switching models and on leaving Print Lab", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabCancelMeshInspection).mockClear();
+    vi.mocked(loadMesh).mockImplementation(async () => boxModel(20, 20, 20).mesh);
+    let finishOld = (_: api.MeshHealth) => {};
+    vi.mocked(api.printLabInspectMesh)
+      .mockReturnValueOnce(new Promise((resolve) => { finishOld = resolve; }))
+      .mockReturnValueOnce(new Promise(() => {}));
+    const { unmount } = render(<Viewport />);
+    await user.click(await screen.findByRole("button", { name: "Open bracket.stl" }));
+    await waitFor(() => expect(api.printLabInspectMesh).toHaveBeenLastCalledWith("bracket.stl", [350, 350, 350], false, expect.any(String)));
+    const first = vi.mocked(api.printLabInspectMesh).mock.lastCall![3];
+    await user.click(await screen.findByRole("button", { name: "Open broken.stl" }));
+    await waitFor(() => expect(api.printLabInspectMesh).toHaveBeenLastCalledWith("broken.stl", [350, 350, 350], false, expect.any(String)));
+    const second = vi.mocked(api.printLabInspectMesh).mock.lastCall![3];
+    expect(first).not.toBe(second);
+    expect(api.printLabCancelMeshInspection).toHaveBeenCalledWith(first);
+    await act(async () => {
+      finishOld({ model: "bracket.stl", build_volume_mm: [350,350,350], ok: true, checks: [],
+        inspection: { is_watertight: true, is_winding_consistent: true, surface_area_mm2: 100,
+          overhang_area_ratio: 0.1, needs_supports: true, fits_build_volume: true } });
+    });
+    expect(screen.queryByText(/Overhang area:/)).not.toBeInTheDocument();
+    unmount();
+    expect(api.printLabCancelMeshInspection).toHaveBeenCalledWith(second);
   });
 
   it("does not switch models or claim a copy if repair fails", async () => {

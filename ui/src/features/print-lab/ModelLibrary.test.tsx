@@ -16,6 +16,7 @@ vi.mock("./api", () => ({
     inspection: { is_watertight: true, is_winding_consistent: true, surface_area_mm2: 100,
       overhang_area_ratio: 0.1, needs_supports: true, fits_build_volume: true },
   })),
+  printLabCancelMeshInspection: vi.fn(() => Promise.resolve()),
   printLabRepairMesh: vi.fn(),
   printLabSplit: vi.fn(),
   onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),

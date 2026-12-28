@@ -4,6 +4,7 @@ import {
   answersTo,
   chatRows,
   commandRows,
+  paletteRowFrecencyId,
   rankPaletteRows,
   SETTINGS_KEYS,
   slashRows,
@@ -11,6 +12,13 @@ import {
   type PaletteExtras,
   type SlashHit,
 } from "./paletteCommands";
+import {
+  frecencyWeight,
+  hasFrecencyData,
+  loadFrecencyStore,
+  rankByFrecency,
+  recordFrecencyUse,
+} from "./features/home-center/frecency";
 import { ariaKeyShortcuts, keyLabel } from "./features/rail/keyLabel";
 import {
   NO_SOURCES,
@@ -87,13 +95,28 @@ export function paletteRows(caps: Capabilities, query: string, extras: PaletteEx
   const suggested = q ? [] : (extras.chips ?? []).flatMap((chip) => chipRow(chip, views) ?? []);
   const commands = commandRows(caps, extras);
   const slashOrChats = slash ? slashRows(extras.slash) : chatRows(extras.chats);
-  if (!q) return [...suggested, ...pages, ...commands, ...slashOrChats, ...settings];
-  const ranked = rankPaletteRows([...pages, ...commands, ...slashOrChats, ...settings], q, (row) =>
-    row.action.kind === "settings"
-      ? settingMatches.has(row.action.section)
-      : row.action.kind === "view"
-        ? (VIEW_WORDS[row.action.view] ?? []).some((w) => w.startsWith(q))
-        : false,
+  const frecencyActive = hasFrecencyData(extras.frecency);
+  if (!q) {
+    const base = [...pages, ...commands, ...slashOrChats, ...settings];
+    return [
+      ...suggested,
+      ...(frecencyActive
+        ? rankByFrecency(base, paletteRowFrecencyId, extras.frecency, extras.frecencyNowMs)
+        : base),
+    ];
+  }
+  const ranked = rankPaletteRows(
+    [...pages, ...commands, ...slashOrChats, ...settings],
+    q,
+    (row) =>
+      row.action.kind === "settings"
+        ? settingMatches.has(row.action.section)
+        : row.action.kind === "view"
+          ? (VIEW_WORDS[row.action.view] ?? []).some((w) => w.startsWith(q))
+          : false,
+    frecencyActive
+      ? (row) => frecencyWeight(extras.frecency, paletteRowFrecencyId(row), extras.frecencyNowMs)
+      : undefined,
   );
   return [...ranked, { label: `Ask ${PRODUCT_NAME}: ${query.trim()}`, action: { kind: "ask", text: query.trim() } }];
 }
@@ -129,6 +152,7 @@ export function Palette({
 }) {
   const [query, setQuery] = useState("");
   const [pick, setPick] = useState(0);
+  const [frecency] = useState(() => loadFrecencyStore());
   const [found, setFound] = useState<{ chats: readonly ChatHit[]; slash: readonly SlashHit[] }>(NOTHING_FOUND);
   const input = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLDivElement>(null);
@@ -159,7 +183,12 @@ export function Palette({
       : [];
   const rows = [
     ...inboxRow,
-    ...paletteRows(caps, query, { ...sources, ...found, showDeveloper: sources.showDeveloper ?? dev.visible }),
+    ...paletteRows(caps, query, {
+      ...sources,
+      ...found,
+      showDeveloper: sources.showDeveloper ?? dev.visible,
+      frecency,
+    }),
   ];
   const none = rows.length === 0;
   const { onChip } = sources;
@@ -199,6 +228,12 @@ export function Palette({
   function choose(row: PaletteRow | undefined) {
     if (!row) return;
     restoreFocus.current = false;
+    if (row.action.kind !== "ask") {
+      recordFrecencyUse(paletteRowFrecencyId(row), {
+        label: row.label,
+        kind: row.action.kind === "chat" ? "thread" : row.action.kind,
+      });
+    }
     if (row.chip) onChip?.(row.chip);
     onClose();
     onPick(row.action);

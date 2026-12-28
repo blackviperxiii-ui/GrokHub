@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Object3D } from "three";
 import { errorText } from "../../errorText";
-import { printLabInspectMesh, type MeshHealth } from "./api";
+import { printLabCancelMeshInspection, printLabInspectMesh, type MeshHealth } from "./api";
 import { countNonManifoldEdges } from "./meshHealth";
 import type { BuildVolume } from "./volume";
 
@@ -21,11 +21,22 @@ export function MeshHealthBadge({ model, object, volume, disabled, repairing, on
   const [x, y, z] = volume.size;
   useEffect(() => {
     let live = true;
-    printLabInspectMesh(model, [x, y, z], attempt > 0).then(
-      (data) => { if (live) setHealth({ kind: "ready", data }); },
-      (err) => { if (live) setHealth({ kind: "failed", error: errorText(err) }); },
+    let pending = true;
+    const requestId = crypto.getRandomValues(new Uint32Array(4)).join("-");
+    printLabInspectMesh(model, [x, y, z], attempt > 0, requestId).then(
+      (data) => {
+        pending = false;
+        if (live) setHealth({ kind: "ready", data });
+      },
+      (err) => {
+        pending = false;
+        if (live) setHealth({ kind: "failed", error: errorText(err) });
+      },
     );
-    return () => { live = false; };
+    return () => {
+      live = false;
+      if (pending) void printLabCancelMeshInspection(requestId).catch(() => {});
+    };
   }, [model, x, y, z, attempt]);
   useEffect(() => {
     let live = true;
@@ -53,7 +64,7 @@ export function MeshHealthBadge({ model, object, volume, disabled, repairing, on
           Overhang area: {(metrics.overhang_area_ratio * 100).toFixed(1)}% of surface
           ({(metrics.overhang_area_ratio * metrics.surface_area_mm2).toFixed(1)} mm²).
           {metrics.needs_supports && " Supports may be needed."}
-          {" Saved model: "}
+          {" Saved dimensions: "}
           {metrics.fits_build_volume ? "fits" : "too large for"} the selected {volume.model} {x} × {y} × {z} mm build volume.
         </p>
       )}

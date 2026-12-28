@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import { dockItems, stepsLine, type ActivityItem } from "../../activity";
 import { errorText } from "../../errorText";
 import { NO_NOTICES, pushNotice, spendAction, type Notice, type Notices } from "../../notices";
@@ -8,7 +16,6 @@ import type {
   AttentionItem,
   HomeCenterSnapshot,
   ItemAction,
-  QuickActionMeta,
   WhatsNewItem,
 } from "./api";
 import { ConfirmActionSheet } from "./ConfirmActionSheet";
@@ -21,6 +28,17 @@ import {
   whatsNewDeepLink,
 } from "./deepLink";
 import {
+  hasFrecencyData,
+  loadFrecencyStore,
+  rankByFrecency,
+  recordFrecencyUse,
+  resetFrecencyRanking,
+  SHORTCUT_FRECENCY_EVENT,
+  toggleFrecencyPin,
+  type FrecencyStore,
+  type ShortcutKind,
+} from "./frecency";
+import {
   buildConfirmSpec,
   commitLowRiskAttentionAction,
   commitWhatsNewAction,
@@ -32,6 +50,7 @@ import {
   undoSeenUpdate,
   type ConfirmSpec,
 } from "./triage";
+import { isEditableTarget } from "./useRovingGrid";
 import "./HomeCommandCenter.css";
 
 const MAX_VISIBLE_ATTENTION = 4;
@@ -41,6 +60,15 @@ const BADGE_LABEL: Record<string, string> = {
   new: "New",
   updated: "Updated",
   idea: "Idea",
+};
+
+const QUICK_ACTION_FRECENCY_IDS: Record<string, { id: string; kind: ShortcutKind }> = {
+  new_chat: { id: "command:new-chat", kind: "command" },
+  review_attention: { id: "view:workboard", kind: "view" },
+  open_print_lab: { id: "view:print-lab", kind: "view" },
+  open_pulse: { id: "view:pulse", kind: "view" },
+  open_updates: { id: "view:updates", kind: "view" },
+  open_automations: { id: "view:automations", kind: "view" },
 };
 
 interface PendingCommit {
@@ -73,10 +101,38 @@ interface LivePillEntry {
   link: HomeDeepLink;
 }
 
+interface ShortcutCandidate {
+  id: string;
+  label: string;
+  kind: ShortcutKind;
+  badgeCount: number | null;
+  link: HomeDeepLink;
+}
+
 function visibleAttentionActions(item: AttentionItem): ItemAction[] {
   const nonNav = item.actions.filter((a) => !isNavAction(a) || isConfirmAction(a));
   const list = nonNav.length > 0 ? nonNav : item.actions;
-  return list.slice(0, 2);
+  return list.slice(0, 3);
+}
+
+function frecencyForDeepLink(link: HomeDeepLink, label: string): {
+  id: string;
+  kind: ShortcutKind;
+  label: string;
+} {
+  if (link.tab === "chat" && link.action === "newChat") {
+    return { id: "command:new-chat", kind: "command", label };
+  }
+  if (link.tab === "chat" && link.entityId) {
+    return { id: `chat:${link.entityId}`, kind: "thread", label };
+  }
+  if (link.tab === "print-lab" && link.entityId) {
+    return { id: `model:${link.entityId}`, kind: "model", label };
+  }
+  if (link.tab === "workboard" && link.entityId) {
+    return { id: `objective:${link.entityId}`, kind: "objective", label };
+  }
+  return { id: `view:${link.tab}`, kind: "view", label };
 }
 
 export function HomeCommandCenter({
@@ -91,11 +147,17 @@ export function HomeCommandCenter({
   onUndoToast,
   onErrorToast,
 }: HomeCommandCenterProps) {
+  const attentionHeadingId = useId();
+  const liveHeadingId = useId();
+  const whatsNewHeadingId = useId();
+  const shortcutsHeadingId = useId();
+
   const [now, setNow] = useState(() => Date.now());
   const [expandedAttention, setExpandedAttention] = useState(false);
   const [hiddenAttentionIds, setHiddenAttentionIds] = useState<Set<string>>(() => new Set());
   const [hiddenWhatsNewIds, setHiddenWhatsNewIds] = useState<Set<string>>(() => new Set());
   const [seenUpdateIds, setSeenUpdateIds] = useState<Set<string>>(() => readSeenUpdates());
+  const [frecencyStore, setFrecencyStore] = useState<FrecencyStore>(() => loadFrecencyStore());
   const [confirmSpec, setConfirmSpec] = useState<ConfirmSpec | null>(null);
   const [localNotices, setLocalNotices] = useState<Notices>(NO_NOTICES);
 
@@ -108,6 +170,25 @@ export function HomeCommandCenter({
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    const onSync = () => setFrecencyStore(loadFrecencyStore());
+    window.addEventListener(SHORTCUT_FRECENCY_EVENT, onSync);
+    window.addEventListener("storage", onSync);
+    return () => {
+      window.removeEventListener(SHORTCUT_FRECENCY_EVENT, onSync);
+      window.removeEventListener("storage", onSync);
+    };
+  }, []);
+
+  const openTrackedLink = useCallback(
+    (link: HomeDeepLink, label: string, override?: { id: string; kind: ShortcutKind }) => {
+      const meta = override ?? frecencyForDeepLink(link, label);
+      setFrecencyStore(recordFrecencyUse(meta.id, { label, kind: meta.kind }));
+      onDeepLink(link);
+    },
+    [onDeepLink],
+  );
 
   const showError = useCallback(
     (message: string) => {
@@ -161,7 +242,7 @@ export function HomeCommandCenter({
     for (const [, entry] of entries) {
       clearTimeout(entry.timer);
       void entry.commit().catch(() => {
-        // Best-effort commit during unload/unmount.
+        // Best-effort commit during unload.
       });
     }
   }, []);
@@ -216,7 +297,7 @@ export function HomeCommandCenter({
       }
       if (isNavAction(action)) {
         const link = attentionDeepLink(item);
-        if (link) onDeepLink(link);
+        if (link) openTrackedLink(link, item.title);
         return;
       }
 
@@ -245,7 +326,7 @@ export function HomeCommandCenter({
         },
       );
     },
-    [onAskNow, onDeepLink, scheduleReversible],
+    [onAskNow, onDeepLink, openTrackedLink, scheduleReversible],
   );
 
   const handleWhatsNewTriage = useCallback(
@@ -286,6 +367,54 @@ export function HomeCommandCenter({
     },
     [scheduleReversible],
   );
+
+  /** Scoped Home triage hotkeys: J/K move between rows; 1–3 trigger inline action pills. */
+  const onTriageKeyDown = useCallback((event: KeyboardEvent<HTMLElement>) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (isEditableTarget(event.target)) return;
+    const section = event.currentTarget;
+    if (!section.contains(document.activeElement)) return;
+
+    const key = event.key;
+    if (key === "j" || key === "J" || key === "k" || key === "K") {
+      const jumps = Array.from(section.querySelectorAll<HTMLButtonElement>("[data-triage-jump]"));
+      if (jumps.length === 0) return;
+      const activeRow =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement.closest<HTMLElement>("[data-triage-row]")
+          : null;
+      const currentIdx = activeRow
+        ? jumps.findIndex((btn) => btn.closest("[data-triage-row]") === activeRow)
+        : -1;
+      const down = key === "j" || key === "J";
+      const targetIdx =
+        currentIdx < 0
+          ? down
+            ? 0
+            : jumps.length - 1
+          : down
+            ? Math.min(currentIdx + 1, jumps.length - 1)
+            : Math.max(currentIdx - 1, 0);
+      event.preventDefault();
+      jumps[targetIdx]?.focus();
+      jumps[targetIdx]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      return;
+    }
+
+    if (key === "1" || key === "2" || key === "3") {
+      const activeRow =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement.closest<HTMLElement>("[data-triage-row]")
+          : null;
+      if (!activeRow || !section.contains(activeRow)) return;
+      const actionBtn = activeRow.querySelector<HTMLButtonElement>(
+        `[data-triage-action="${Number(key) - 1}"]:not(:disabled)`,
+      );
+      if (!actionBtn) return;
+      event.preventDefault();
+      actionBtn.click();
+    }
+  }, []);
 
   const allAttention = useMemo(() => {
     if (!snapshot) return [];
@@ -421,15 +550,106 @@ export function HomeCommandCenter({
     );
   }, [visibleDigest, scheduleReversible]);
 
-  const quickActions = useMemo<QuickActionMeta[]>(() => {
-    if (!snapshot) return [];
-    return snapshot.payload.quickActions.filter((qa) => {
-      if (!qa.enabled) return false;
-      if (qa.id === "open_print_lab" && !printLab) return false;
-      if (qa.id === "open_updates" && remote) return false;
-      return quickActionDeepLink(qa) !== null;
-    });
-  }, [snapshot, printLab, remote]);
+  const shortcuts = useMemo<ShortcutCandidate[]>(() => {
+    const out: ShortcutCandidate[] = [];
+    const seenIds = new Set<string>();
+    const add = (candidate: ShortcutCandidate) => {
+      if (seenIds.has(candidate.id)) return;
+      seenIds.add(candidate.id);
+      out.push(candidate);
+    };
+
+    if (snapshot) {
+      for (const qa of snapshot.payload.quickActions) {
+        if (!qa.enabled) continue;
+        if (qa.id === "open_print_lab" && !printLab) continue;
+        if (qa.id === "open_updates" && remote) continue;
+        const link = quickActionDeepLink(qa);
+        if (!link) continue;
+        const mapped = QUICK_ACTION_FRECENCY_IDS[qa.id] ?? {
+          id: `action:${qa.id}`,
+          kind: "action" as ShortcutKind,
+        };
+        add({
+          id: mapped.id,
+          label: qa.label,
+          kind: mapped.kind,
+          badgeCount: qa.badgeCount,
+          link,
+        });
+      }
+
+      // Recent threads from attention items.
+      for (const item of snapshot.payload.needsAttention.items) {
+        if (
+          (item.source === "decision_inbox" || item.source === "helper_question") &&
+          item.targetId
+        ) {
+          add({
+            id: `chat:${item.targetId}`,
+            label: item.title,
+            kind: "thread",
+            badgeCount: null,
+            link: { tab: "chat", entityId: item.targetId, action: "open" },
+          });
+        }
+        if (item.source === "workboard") {
+          const link = attentionDeepLink(item);
+          if (link) {
+            add({
+              id: `objective:${item.id.replace(/^workboard:/, "")}`,
+              label: item.title,
+              kind: "objective",
+              badgeCount: null,
+              link,
+            });
+          }
+        }
+      }
+
+      // Recent models from model drops and active printers.
+      if (printLab) {
+        for (const drop of snapshot.payload.whatsNew.modelDrops) {
+          add({
+            id: `model:${drop.name}`,
+            label: drop.name,
+            kind: "model",
+            badgeCount: null,
+            link: { tab: "print-lab", anchorId: "viewport", entityId: drop.name, action: "open" },
+          });
+        }
+        for (const printer of snapshot.payload.live.printers) {
+          if (printer.active && printer.file) {
+            add({
+              id: `model:${printer.file}`,
+              label: printer.file,
+              kind: "model",
+              badgeCount: null,
+              link: { tab: "print-lab", anchorId: "viewport", entityId: printer.file, action: "open" },
+            });
+          }
+        }
+      }
+    }
+
+    // Active chat threads from live Activity stream.
+    for (const item of dockItems(activity, now)) {
+      if (item.kind !== "chat") continue;
+      const chatId = item.key.replace(/^chat:/, "").split("~side-")[0];
+      if (!chatId) continue;
+      add({
+        id: `chat:${chatId}`,
+        label: item.title,
+        kind: "thread",
+        badgeCount: null,
+        link: { tab: "chat", entityId: chatId, action: "open" },
+      });
+    }
+
+    return rankByFrecency(out, (s) => s.id, frecencyStore, now);
+  }, [snapshot, activity, printLab, remote, frecencyStore, now]);
+
+  const frecencyDirty = hasFrecencyData(frecencyStore);
 
   if (!snapshot && livePills.length === 0) return null;
 
@@ -441,15 +661,28 @@ export function HomeCommandCenter({
     >
       {/* Zone 1: Needs Attention */}
       {snapshot && (
-        <section className="home-zone home-zone-attention" aria-label="Needs attention">
+        <section
+          className="home-zone home-zone-attention"
+          aria-labelledby={attentionHeadingId}
+          onKeyDown={onTriageKeyDown}
+        >
           <div className="home-zone-head">
-            <h3>
-              Needs attention
+            <div className="home-zone-title-wrap">
+              <h3 id={attentionHeadingId}>Needs attention</h3>
               {allAttention.length > 0 && (
-                <span className="home-zone-count">{allAttention.length}</span>
+                <span className="home-zone-count" aria-hidden="true">
+                  {allAttention.length}
+                </span>
               )}
-            </h3>
-            {snapshot.stale && <span className="home-digest-ago">Updating…</span>}
+            </div>
+            <div className="home-zone-meta-actions">
+              {allAttention.length > 0 && (
+                <span className="home-kbd-hint" aria-hidden="true">
+                  J/K move · 1–3 act
+                </span>
+              )}
+              {snapshot.stale && <span className="home-digest-ago">Updating…</span>}
+            </div>
           </div>
           {allAttention.length === 0 ? (
             <p className="home-all-clear" role="status">
@@ -464,6 +697,7 @@ export function HomeCommandCenter({
                   return (
                     <li
                       key={item.id}
+                      data-triage-row={item.id}
                       className={`home-attention-row ${item.severity === "high" ? "high" : "normal"}`}
                     >
                       <span
@@ -472,19 +706,21 @@ export function HomeCommandCenter({
                       />
                       <button
                         type="button"
+                        data-triage-jump="true"
                         className="home-attention-jump"
                         onClick={() => {
-                          if (jumpLink) onDeepLink(jumpLink);
+                          if (jumpLink) openTrackedLink(jumpLink, item.title);
                         }}
                       >
                         <span className="home-attention-title">{item.title}</span>
                         {item.detail && <span className="home-attention-detail">{item.detail}</span>}
                       </button>
                       <div className="home-attention-actions">
-                        {actions.map((action) => (
+                        {actions.map((action, actionIdx) => (
                           <button
                             key={action.id}
                             type="button"
+                            data-triage-action={actionIdx}
                             className={`home-pill-btn${isConfirmAction(action) ? " confirm" : ""}`}
                             onClick={() => handleAttentionAction(item, action)}
                           >
@@ -512,12 +748,17 @@ export function HomeCommandCenter({
 
       {/* Zone 2: Live / In-Motion (auto-hides when nothing is active) */}
       {livePills.length > 0 && (
-        <section className="home-zone home-zone-live" aria-label="Live and in motion">
+        <section className="home-zone home-zone-live" aria-labelledby={liveHeadingId}>
           <div className="home-zone-head">
-            <h3>
-              Live
-              <span className="home-zone-count">{livePills.length}</span>
-            </h3>
+            <div className="home-zone-title-wrap">
+              <h3 id={liveHeadingId}>
+                Live{" "}
+                <span className="sr-only">and in motion</span>
+              </h3>
+              <span className="home-zone-count" aria-hidden="true">
+                {livePills.length}
+              </span>
+            </div>
           </div>
           <ul className="home-live-pills">
             {livePills.map((pill) => (
@@ -525,7 +766,7 @@ export function HomeCommandCenter({
                 <button
                   type="button"
                   className={`home-live-pill status-${pill.status}`}
-                  onClick={() => onDeepLink(pill.link)}
+                  onClick={() => openTrackedLink(pill.link, pill.label)}
                 >
                   <span className="home-live-label">{pill.label}</span>
                   {pill.pct !== null && (
@@ -546,9 +787,9 @@ export function HomeCommandCenter({
 
       {/* Zone 3: What's New / Changed / Ideas */}
       {snapshot && (
-        <section className="home-zone home-zone-whats-new" aria-label="What's new">
+        <section className="home-zone home-zone-whats-new" aria-labelledby={whatsNewHeadingId}>
           <div className="home-zone-head">
-            <h3>What&apos;s new</h3>
+            <h3 id={whatsNewHeadingId}>What&apos;s new</h3>
             {visibleDigest.length > 0 && (
               <button
                 type="button"
@@ -566,7 +807,7 @@ export function HomeCommandCenter({
                 <button
                   type="button"
                   className="home-pill-btn"
-                  onClick={() => onDeepLink({ tab: "pulse", action: "open" })}
+                  onClick={() => openTrackedLink({ tab: "pulse", action: "open" }, "Pulse")}
                 >
                   Open Pulse
                 </button>
@@ -574,7 +815,7 @@ export function HomeCommandCenter({
                   <button
                     type="button"
                     className="home-pill-btn"
-                    onClick={() => onDeepLink({ tab: "updates", action: "open" })}
+                    onClick={() => openTrackedLink({ tab: "updates", action: "open" }, "Updates")}
                   >
                     Check updates
                   </button>
@@ -582,7 +823,9 @@ export function HomeCommandCenter({
                   <button
                     type="button"
                     className="home-pill-btn"
-                    onClick={() => onDeepLink({ tab: "chat", action: "newChat" })}
+                    onClick={() =>
+                      openTrackedLink({ tab: "chat", action: "newChat" }, "New chat")
+                    }
                   >
                     Start a chat
                   </button>
@@ -606,7 +849,7 @@ export function HomeCommandCenter({
                       type="button"
                       className="home-digest-jump"
                       onClick={() => {
-                        if (jumpLink) onDeepLink(jumpLink);
+                        if (jumpLink) openTrackedLink(jumpLink, item.title);
                       }}
                     >
                       <span className="home-digest-title">{item.title}</span>
@@ -638,27 +881,68 @@ export function HomeCommandCenter({
         </section>
       )}
 
-      {/* Zone 4: Quick Shortcuts bar (leads into existing tile grid below) */}
-      {quickActions.length > 0 && (
-        <nav className="home-quick-bar" aria-label="Quick shortcuts">
-          {quickActions.map((qa) => {
-            const link = quickActionDeepLink(qa);
-            if (!link) return null;
-            return (
+      {/* Zone 4: Frecency-ranked Quick Shortcuts (leads into existing tile grid below) */}
+      {shortcuts.length > 0 && (
+        <section
+          className="home-zone home-zone-shortcuts"
+          aria-labelledby={shortcutsHeadingId}
+        >
+          <div className="home-zone-head">
+            <h3 id={shortcutsHeadingId}>Quick shortcuts</h3>
+            {frecencyDirty && (
               <button
-                key={qa.id}
                 type="button"
-                className="home-quick-chip"
-                onClick={() => onDeepLink(link)}
+                className="quiet home-reset-ranking"
+                onClick={() => setFrecencyStore(resetFrecencyRanking())}
               >
-                <span>{qa.label}</span>
-                {qa.badgeCount !== null && qa.badgeCount > 0 && (
-                  <span className="home-quick-badge">{qa.badgeCount}</span>
-                )}
+                Reset ranking
               </button>
-            );
-          })}
-        </nav>
+            )}
+          </div>
+          <div className="home-quick-bar">
+            {shortcuts.map((shortcut) => {
+              const pinned = Boolean(frecencyStore.entries[shortcut.id]?.pinned);
+              return (
+                <div
+                  key={shortcut.id}
+                  className={`home-shortcut-group${pinned ? " pinned" : ""}`}
+                >
+                  <button
+                    type="button"
+                    className="home-quick-chip"
+                    onClick={() =>
+                      openTrackedLink(shortcut.link, shortcut.label, {
+                        id: shortcut.id,
+                        kind: shortcut.kind,
+                      })
+                    }
+                  >
+                    <span>{shortcut.label}</span>
+                    {shortcut.badgeCount !== null && shortcut.badgeCount > 0 && (
+                      <span className="home-quick-badge">{shortcut.badgeCount}</span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="home-pin-btn"
+                    aria-pressed={pinned}
+                    aria-label={pinned ? `Unpin ${shortcut.label}` : `Pin ${shortcut.label}`}
+                    onClick={() =>
+                      setFrecencyStore(
+                        toggleFrecencyPin(shortcut.id, {
+                          label: shortcut.label,
+                          kind: shortcut.kind,
+                        }),
+                      )
+                    }
+                  >
+                    {pinned ? "★" : "☆"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
       )}
 
       {confirmSpec && (

@@ -7,6 +7,7 @@ import {
   printLabImportDropped,
   printLabPurge,
   printLabInspectMesh,
+  printLabCancelMeshInspection,
   printLabRepairMesh,
   printLabRemovePrinter,
   printLabRestore,
@@ -58,10 +59,12 @@ describe("Print Lab library API", () => {
   });
 
   it("passes the explicit selected volume to inspection and repair", async () => {
-    await printLabInspectMesh("part.stl", [350, 350, 350]);
-    expect(call).toHaveBeenLastCalledWith("print_lab_inspect_mesh", { name: "part.stl", buildVolumeMm: [350, 350, 350], install: false });
-    await printLabInspectMesh("part.stl", [220, 220, 250], true);
-    expect(call).toHaveBeenLastCalledWith("print_lab_inspect_mesh", { name: "part.stl", buildVolumeMm: [220, 220, 250], install: true });
+    await printLabInspectMesh("part.stl", [350, 350, 350], false, "check-1");
+    expect(call).toHaveBeenLastCalledWith("print_lab_inspect_mesh", { name: "part.stl", buildVolumeMm: [350, 350, 350], install: false, requestId: "check-1" });
+    await printLabInspectMesh("part.stl", [220, 220, 250], true, "check-2");
+    expect(call).toHaveBeenLastCalledWith("print_lab_inspect_mesh", { name: "part.stl", buildVolumeMm: [220, 220, 250], install: true, requestId: "check-2" });
+    await printLabCancelMeshInspection("check-1");
+    expect(call).toHaveBeenLastCalledWith("print_lab_cancel_mesh_inspection", { requestId: "check-1" });
     await printLabRepairMesh("part.stl", [220, 220, 250]);
     expect(call).toHaveBeenLastCalledWith("print_lab_repair_mesh", { name: "part.stl", buildVolumeMm: [220, 220, 250] });
   });
