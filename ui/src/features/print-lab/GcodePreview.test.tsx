@@ -130,7 +130,8 @@ describe("G-code preview", () => {
     expect(first.model).toBeCloseTo(0.2002, 3);
     expect(second.model).toBeCloseTo(0.2061, 3);
     expect(analysis.ranges.fan).toEqual([0, 100]);
-    expect(analysis.ranges.temp?.[1]).toBe(240);
+    // The 240 °C setting returns to 220 °C before the next movement.
+    expect(analysis.ranges.temp).toEqual([220, 220]);
   });
 
   it("separates support and absolute extrusion and ignores retractions", async () => {
