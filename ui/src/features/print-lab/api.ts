@@ -169,6 +169,33 @@ export function printLabSplit(name: string): Promise<SplitOutcome> {
   return call<SplitOutcome>("print_lab_split", { name });
 }
 
+export interface MeshHealth {
+  model: string;
+  build_volume_mm: [number, number, number];
+  inspection: {
+    is_watertight: boolean;
+    is_winding_consistent: boolean;
+    surface_area_mm2: number;
+    overhang_area_ratio: number;
+    needs_supports: boolean;
+    fits_build_volume: boolean;
+  };
+  ok: boolean;
+  checks: { name: string; verdict: string; detail: string }[];
+}
+
+export function printLabInspectMesh(name: string, buildVolumeMm: [number, number, number], install: boolean, requestId: string): Promise<MeshHealth> {
+  return call<MeshHealth>("print_lab_inspect_mesh", { name, buildVolumeMm, install, requestId });
+}
+
+export function printLabCancelMeshInspection(requestId: string): Promise<void> {
+  return call<void>("print_lab_cancel_mesh_inspection", { requestId });
+}
+
+export function printLabRepairMesh(name: string, buildVolumeMm: [number, number, number]): Promise<ModelFile> {
+  return call<ModelFile>("print_lab_repair_mesh", { name, buildVolumeMm });
+}
+
 export interface MeshWorkerProgress {
   received: number;
   total: number | null;
