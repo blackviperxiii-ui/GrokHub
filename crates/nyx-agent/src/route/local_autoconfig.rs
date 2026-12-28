@@ -421,7 +421,7 @@ pub fn set_gaming_test(on: bool) {
     GAMING_TEST.store(on, Ordering::SeqCst);
 }
 
-fn gaming_test() -> bool {
+pub(super) fn gaming_test() -> bool {
     GAMING_TEST.load(Ordering::SeqCst)
 }
 
@@ -741,7 +741,13 @@ fn autoconfig_beside(
     beside: Beside<'_>,
 ) -> LaunchArgs {
     let reserve = beside.drafter;
-    let (gpu_mb, ram_mb) = budgets(p, backend, state);
+    let (mut gpu_mb, ram_mb) = budgets(p, backend, state);
+    if gpu_mb > 0 && (reserve.is_some() || beside.mtp) {
+        // A pair must leave this much over (see `local_spec::fits`).
+        gpu_mb = gpu_mb
+            .saturating_sub(nyx_core::local_draft::ROOM_MARGIN_MB)
+            .max(1);
+    }
     let steps: Vec<u32> = ctx_steps(meta, state, o.ctx, beside.coding).collect();
     let base_floor = Q8_FLOOR_CTX
         .min(meta.context_length.max(4_096))
@@ -926,6 +932,9 @@ pub fn oom_in_log(log: &str) -> bool {
         "cudamalloc failed",
         "hipmalloc failed",
         "erroroutofdevicememory",
+        "erroroutofhostmemory",
+        "bad_alloc",
+        "bad allocation",
         "insufficient memory",
     ]
     .iter()
@@ -1812,7 +1821,6 @@ fn planned_as(
     let bytes = gguf::model_bytes(model);
     let key = tune_key(model, bytes, &p, backend);
     let flags = local_spec::help_flags(binary);
-    let device = device_label(&p, backend);
     let projector_mb = projector.map_or(0, |v| v.mb);
     let coding = is_coding_model(model);
     let catalog = catalog_model_for(model);
@@ -1858,7 +1866,8 @@ fn planned_as(
             Some(off) => local_spec::Pairing::Unpaired(off.clone()),
             None => local_spec::pairing(&flags, model, &meta, &dir, device),
         };
-        let pairing = pairing_on(&device);
+        // The verdict is kept under the launch's own tune key.
+        let pairing = pairing_on(&key);
         let beside = Beside {
             drafter: pairing.reserve(),
             mtp: pairing.is_mtp(),
@@ -1897,7 +1906,7 @@ fn planned_as(
         }
         // The drafter's room check counts the projector too.
         args.projector = projector.cloned().map(Box::new);
-        let mut plan = launch(&args, &device, pairing);
+        let mut plan = launch(&args, &key, pairing);
         args.draft = plan.draft.clone().map(Box::new);
         // Gaming mode: a game holds the GPU, so the model runs on the CPU
         // with half the threads and the game keeps its frame rate. Its
@@ -1954,6 +1963,10 @@ fn planned_as(
             ..plan
         };
         (args, plan) = size(Some(&off));
+    } else if matches!(plan.decision, Decision::NeedsTest | Decision::Held(_)) {
+        // Until the speed test measures the pair, the model has the room to
+        // itself.
+        (args, plan) = size(Some(&plan));
     }
     let options = super::local_flags::engine_options(binary);
     // A tuned or gaming launch may have cut the context or left the GPU:

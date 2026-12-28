@@ -561,6 +561,9 @@ pub fn no_runtime_msg() -> String {
         if super::local_sidecar::stop_pending() {
             return UNLOADING_MSG.into();
         }
+        if super::local_spec::tools_in_use() && super::local_sidecar::drafting_a_reply() {
+            return OTHER_REPLY_MSG.into();
+        }
         return format!(
             "{START_FAILED_HEAD}the local server isn't running yet. It tries again on your next message."
         );
@@ -571,6 +574,9 @@ pub fn no_runtime_msg() -> String {
 /// How [`no_runtime_msg`] starts when the files are there but didn't start.
 pub const START_FAILED_HEAD: &str = "The model is on this computer, but it didn't start: ";
 const LOCAL_OFF_MSG: &str = "Use Local AI on this computer is turned off in Settings.";
+/// A tool request met a server that drafts and is still replying.
+const OTHER_REPLY_MSG: &str =
+    "The on-device model is still writing another reply. Try again in a moment.";
 const UNLOADING_MSG: &str = "The on-device model is unloading right now. Try again in a moment.";
 
 /// `error` is a local turn's refusal before it reached the server
@@ -1599,6 +1605,8 @@ fn ensure_production_runtime_for(
         {
             None
         }
+        // Nor is a call that met a restart without the draft model.
+        Err(e) if e == super::local_sidecar::DROPPING_DRAFT => None,
         Err(e) => {
             set_bootstrap_error(Some(e));
             None
@@ -1994,6 +2002,9 @@ pub(super) fn serve_request_streaming(
         }
         return out;
     }
+    if !req.tools.is_empty() || req.text_format.is_some() {
+        super::local_spec::note_tools();
+    }
     // After the turn's model choice and surface guards are set, so a switch is
     // the same one the load is about to make. The note is sent before that
     // load waits.
@@ -2181,11 +2192,16 @@ fn serve_within_at(
     if requested_model.is_some_and(|m| m.trim() == FLEET_GPU_ROUTE_ID) {
         return try_fleet_gpu_within(class, text, effort, cancel);
     }
+    let class = class_row(class).map(|r| r.class).unwrap_or(class);
+    let chat = matches!(class, "chat:quick" | "chat:default" | "desktop:soft");
+    // Every other class answers in JSON.
+    if !chat {
+        super::local_spec::note_tools();
+    }
     let Some(rt) = runtime_for(requested_model, false) else {
         return Err(ClientError::Protocol(no_runtime_msg()));
     };
-    let class = class_row(class).map(|r| r.class).unwrap_or(class);
-    if matches!(class, "chat:quick" | "chat:default" | "desktop:soft") {
+    if chat {
         let mut deltas = String::new();
         let out = rt
             .chat_stream_at(

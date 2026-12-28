@@ -343,6 +343,11 @@ pub fn background_in_flight() -> usize {
     BACKGROUND_IN_FLIGHT.load(Ordering::SeqCst)
 }
 
+/// Of [`in_flight`], the replies someone reads.
+fn replies_in_flight() -> usize {
+    in_flight().saturating_sub(background_in_flight())
+}
+
 /// Counts a request in flight; true when it is the app's own background
 /// work (this thread's need).
 fn count_in() -> bool {
@@ -411,6 +416,7 @@ impl Sidecar {
             unified: slots.is_some_and(|s| s.kv_unified == Some(true)),
             in_flight: self.in_flight.clone(),
             sees_pictures: self.sees_pictures(),
+            drafting: self.drafting(),
             routed: self.routed,
             model_name,
         }
@@ -1155,19 +1161,23 @@ pub(super) fn note_lazy_chat_allocation_failure(token: &str) {
     let Some(side) = slot.as_ref().filter(|s| s.routed && s.token == token) else {
         return;
     };
-    let Some(tag) = side.launch.as_ref().and_then(|l| l.run.tune.as_deref()).filter(|t| t.routed) else {
+    let (Some(launch), Some(dir)) = (side.launch.as_ref(), autoconfig::tune_dir()) else {
         return;
     };
     if !chat_allocation_failed(&side.log_text(), true) {
         return;
     }
-    if let Some(dir) = autoconfig::tune_dir()
-        && super::local_tune::failed_allocation(&dir, tag)
-    {
+    let trial = launch.run.tune.as_deref().filter(|t| t.routed);
+    if trial.is_some_and(|tag| super::local_tune::failed_allocation(&dir, tag)) {
         side.failed_chat_allocation.store(true, Ordering::SeqCst);
         super::local_tune::clear_for(token);
         drop(slot);
         local_gov::request_restart();
+    } else if let Some(p) = autoconfig::profile() {
+        // No trial to take back: the plan itself doesn't fit.
+        let bytes = nyx_core::gguf::model_bytes(&side.model);
+        let key = autoconfig::tune_key(&side.model, bytes, &p, launch.backend);
+        super::local_oom::failed(&side.model, launch, &key, &dir);
     }
 }
 
@@ -1568,6 +1578,9 @@ fn start_planned(
                 // A healthy router parent alone says nothing about
                 // whether its lazily loaded chat child fits, either as the
                 // original plan or as a safety fallback.
+                if !routed {
+                    super::local_oom::ran(&paths.model);
+                }
                 if !routed
                     && let (Some(l), Some((_, key, dir))) = (launch.as_ref(), planned.as_ref())
                 {
@@ -1685,6 +1698,9 @@ fn start_planned(
                     .and_then(|m| autoconfig::next_smaller(m.id))
                     .map(|m| format!(" Try {} in Settings → Local model.", m.name))
                     .unwrap_or_default();
+                if let Some((_, key, dir)) = planned.as_ref() {
+                    super::local_oom::failed(&paths.model, prev, key, dir);
+                }
                 return Err(oom_error(prev, &smaller));
             }
         }
@@ -2585,6 +2601,34 @@ fn load(config_dir: &Path, want: Want) -> Result<Busy, String> {
     load_for(config_dir, want, None, false).map(|(b, _)| b)
 }
 
+/// How long a restart without the drafter waits for replies still running on
+/// the drafting server. It never cuts them: the request gives up instead, and
+/// the restart follows once the server is idle.
+#[cfg(not(test))]
+const PLAIN_DRAIN: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const PLAIN_DRAIN: Duration = Duration::from_millis(300);
+
+/// Why a request got no server: the running one drafts and is busy, and it is
+/// restarting without its drafter (see [`super::local_spec::note_tools`]).
+pub(crate) const DROPPING_DRAFT: &str = "the on-device model is restarting without its draft model";
+
+/// `side` drafts and chats now use tools, so it must restart without its
+/// drafter before it answers.
+fn must_drop_draft(side: &Sidecar) -> bool {
+    side.drafting() && super::local_spec::tools_in_use()
+}
+
+/// A reply is running on a server that drafts.
+pub(super) fn drafting_a_reply() -> bool {
+    replies_in_flight() > 0
+        && global_slot()
+            .lock()
+            .expect("sidecar global")
+            .as_ref()
+            .is_some_and(Sidecar::drafting)
+}
+
 enum PromotedPlan {
     Ready(Plan),
     DeferredLater(PathBuf, Option<super::local_swap::StandIn>),
@@ -2700,6 +2744,34 @@ fn load_for(
                 Plan::Keep
             }
         };
+        // Tool calls never run on a server that drafts: the same model starts
+        // again without its drafter. Background work doesn't wait for that.
+        let drop_draft = matches!(want, Want::Any | Want::Request)
+            && slot.as_ref().is_some_and(must_drop_draft);
+        if drop_draft && want_need(want) == super::local_scale::Need::Background {
+            local_gov::request_restart();
+            if in_flight() == 0 {
+                restart_locked(&mut slot, true);
+            }
+            return Err(DROPPING_DRAFT.into());
+        }
+        let again_plain = drop_draft && matches!(swap, Plan::Keep | Plan::Later { .. });
+        let (swap, vision) = match (swap, slot.as_ref()) {
+            (Plan::Keep | Plan::Later { .. }, Some(side)) if again_plain => {
+                health::log_to(
+                    config_dir,
+                    "draft_off",
+                    Some(super::local_spec::TOOLS_OFF),
+                    None,
+                );
+                let again = Plan::Load {
+                    model: side.model.clone(),
+                    stand_in: side.stand_in,
+                };
+                (again, vision || side.sees_pictures())
+            }
+            (swap, _) => (swap, vision),
+        };
         // A heavy skill without LocalAnyway never keeps or starts on a silent
         // capacity stand-in (tight memory, OOM, lighter, battery, game).
         if super::local_swap::heavy_no_downgrade() {
@@ -2744,9 +2816,13 @@ fn load_for(
                 // The same file, already serving, is not a switch. A path
                 // that only looks different (a symlink, a prefix) must not
                 // stop the server and start it again on the next turn.
-                if slot.as_ref().is_some_and(|side| {
-                    side.alive() && same_file(&side.model, &model) && side.sees_pictures() == vision
-                }) {
+                if !drop_draft
+                    && slot.as_ref().is_some_and(|side| {
+                        side.alive()
+                            && same_file(&side.model, &model)
+                            && side.sees_pictures() == vision
+                    })
+                {
                     let side = slot.as_ref().expect("same model file");
                     side.last_used_secs.store(unix_secs(), Ordering::SeqCst);
                     note_chat_request(want);
@@ -2759,10 +2835,18 @@ fn load_for(
                 if slot.is_some() && in_flight() > 0 {
                     STARTING.store(true, Ordering::SeqCst);
                     drop(slot);
-                    let idle = wait_for_idle(ASK_DRAIN);
+                    let idle = wait_for_idle(if again_plain && replies_in_flight() > 0 {
+                        PLAIN_DRAIN
+                    } else {
+                        ASK_DRAIN
+                    });
                     slot = global_slot().lock().expect("sidecar global");
                     STARTING.store(false, Ordering::SeqCst);
                     LOAD_DONE.notify_all();
+                    if !idle && again_plain && replies_in_flight() > 0 {
+                        local_gov::request_restart();
+                        return Err(DROPPING_DRAFT.into());
+                    }
                     if !idle {
                         health::log_to(
                             config_dir,
@@ -3189,6 +3273,11 @@ fn restart_locked(slot: &mut Option<Sidecar>, reload: bool) {
         return;
     };
     if RELAUNCHING.load(Ordering::SeqCst) {
+        return;
+    }
+    // A warm relaunch cuts what still runs after its drain. Dropping a drafter
+    // is never worth a reply, so the restart stays due until nothing runs.
+    if must_drop_draft(side) && in_flight() > 0 {
         return;
     }
     let kind = if side.failed_chat_allocation.load(Ordering::SeqCst) {
@@ -4344,6 +4433,8 @@ pub struct Endpoint {
     pub in_flight: Arc<AtomicUsize>,
     /// [`Sidecar::sees_pictures`].
     pub sees_pictures: bool,
+    /// [`Sidecar::drafting`].
+    pub drafting: bool,
     /// True when launched in router mode (`--models-preset`).
     pub routed: bool,
     /// Friendly name or file stem of the loaded chat model.
@@ -4353,7 +4444,7 @@ pub struct Endpoint {
 /// Two paths name one model file. Equal paths match even when the file is
 /// not on disk yet; otherwise the canonical path does, so a symlink is not
 /// a different model.
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -4411,7 +4502,7 @@ pub(crate) fn will_start_or_switch_for(config_dir: &Path, requested_model: Optio
     let Some(side) = slot.as_ref().filter(|s| s.alive()) else {
         return true;
     };
-    if idle_would_unload(side) {
+    if idle_would_unload(side) || must_drop_draft(side) {
         return true;
     }
     let Ok(paths) = runtime_paths(config_dir) else {

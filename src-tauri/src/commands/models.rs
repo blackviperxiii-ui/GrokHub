@@ -340,6 +340,16 @@ pub(crate) async fn set_local_preferred(
 }
 
 #[tauri::command]
+pub(crate) async fn apply_memory_fix(
+    state: State<'_, ShellState>,
+    fix: nyx_agent::route::local_oom::MemoryFix,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::apply_memory_fix(&dir, fix)).await?
+}
+
+#[tauri::command]
 pub(crate) async fn unload_local_model(
     state: State<'_, ShellState>,
 ) -> Result<local_ai::LocalAiView, String> {

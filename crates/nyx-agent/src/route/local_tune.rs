@@ -4,7 +4,7 @@
 //! The planner's own launch is the first promoted arm. The planner proposes
 //! the other arms that pass a shadow check (they need no more memory than
 //! the plan has: no more slots than it sized the KV for). The drafter is
-//! never tuned: a paired model always runs with it. One of them at a time runs as a canary. It takes effect
+//! never tuned: its own speed test decides whether it runs. One of them at a time runs as a canary. It takes effect
 //! at the next launch the app makes anyway (a cold start or a relaunch
 //! already due), never through a restart of its own. A canary that beats
 //! the promoted arm by [`PROMOTE_MARGIN`] over [`CANARY_SAMPLES`] chat
