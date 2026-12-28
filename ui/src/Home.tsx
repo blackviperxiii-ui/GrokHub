@@ -630,7 +630,8 @@ export function Home({
   const genRef = useRef(0);
   // Counts rerolls so a read that started before one never shows the old pick.
   const rerolls = useRef(0);
-  const rerolling = useRef(false);
+  // The read cycle whose reroll is still pending.
+  const rerolling = useRef<number | null>(null);
 
   const reroll = useReroll(
     rerolls,
@@ -665,7 +666,7 @@ export function Home({
       .then(
         (tile) => {
           if (gen !== genRef.current) return;
-          if (module === "what_to_play" && (rerolling.current || rerollAtStart !== rerolls.current)) return;
+          if (module === "what_to_play" && (rerolling.current === gen || rerollAtStart !== rerolls.current)) return;
           const nextTiles = { ...slotTilesRef.current, [module]: tile };
           slotTilesRef.current = nextTiles;
           setSlotTiles(nextTiles);

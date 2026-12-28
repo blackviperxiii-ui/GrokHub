@@ -502,8 +502,9 @@ export function Pulse({
     };
   }, [requestedPost, pulseLoaded, landed, fail]);
 
+  const focusedPost = useRef<{ id: string } | null>(null);
   useEffect(() => {
-    if (!focusPost || tab !== "feed") return;
+    if (!focusPost || tab !== "feed" || focusedPost.current === focusPost) return;
     const list = feedList.current;
     const el = list
       ? Array.from(list.children).find(
@@ -512,6 +513,7 @@ export function Pulse({
         )
       : undefined;
     if (!el) return;
+    focusedPost.current = focusPost;
     el.focus({ preventScroll: true });
     if (typeof el.scrollIntoView === "function") {
       el.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });

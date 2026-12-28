@@ -4,7 +4,7 @@ import { errorText } from "../../errorText";
 
 export function useReroll(
   rerolls: RefObject<number>,
-  rerolling: RefObject<boolean>,
+  rerolling: RefObject<number | null>,
   genRef: RefObject<number>,
   conversationId: string | undefined,
   storeTile: (tile: HomeTile) => void,
@@ -12,14 +12,14 @@ export function useReroll(
   say: (text: string) => void,
 ) {
   return () => {
-    if (rerolling.current) return;
-    rerolling.current = true;
-    const n = ++rerolls.current;
     const gen = genRef.current;
+    if (rerolling.current === gen) return;
+    rerolling.current = gen;
+    const n = ++rerolls.current;
     void getHomeSlot("what_to_play", conversationId, true)
       .then(
         (tile) => {
-          if (n !== rerolls.current) return;
+          if (n !== rerolls.current || gen !== genRef.current) return;
           storeTile(tile);
           setNow(Date.now());
         },
@@ -28,7 +28,7 @@ export function useReroll(
         },
       )
       .finally(() => {
-        rerolling.current = false;
+        if (n === rerolls.current) rerolling.current = null;
       });
   };
 }

@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HomePage, HomeSlot, HomeTile, PulseAct, PulsePage, QuickChip, TileRow, TileView, Xp } from "./api";
@@ -1108,6 +1108,35 @@ describe("Home", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Another" }));
     expect(await screen.findByText("Celeste")).toBeInTheDocument();
     expect(api.getHomeSlot).toHaveBeenLastCalledWith("what_to_play", "c1", true);
+  });
+
+  it("drops a rerolled game that arrives after switching to another chat", async () => {
+    const pick = (name: string): HomeTile => ({
+      kind: "view",
+      view: view({
+        text: { big: name, caption: "Never played · installed", detail: null, tone: "normal" },
+        buttons: [{ label: "Another", action: { kind: "reroll" }, primary: false }],
+      }),
+    });
+    api.getHome.mockResolvedValue({
+      ...PAGE,
+      slots: [slot({ slot: "medium-1", size: "medium", module: "what_to_play", name: "What To Play", tile: pick("Hades") })],
+    });
+    const go = routes();
+    const { rerender } = render(<Home {...go} conversationId="c1" remote={false} />);
+    await waitFor(() => expect(api.getHomeSlot).toHaveBeenCalledWith("what_to_play", "c1"));
+    let finish: (tile: HomeTile) => void = () => {};
+    api.getHomeSlot.mockImplementation(async (_module, conv, reroll) => {
+      if (reroll) return new Promise<HomeTile>((resolve) => { finish = resolve; });
+      return pick(conv === "c2" ? "Portal 2" : "Hades");
+    });
+    await userEvent.click(await screen.findByRole("button", { name: "Another" }));
+    await waitFor(() => expect(api.getHomeSlot).toHaveBeenCalledWith("what_to_play", "c1", true));
+    rerender(<Home {...go} conversationId="c2" remote={false} />);
+    expect(await screen.findByText("Portal 2")).toBeInTheDocument();
+    await act(async () => { finish(pick("Celeste")); });
+    expect(screen.getByText("Portal 2")).toBeInTheDocument();
+    expect(screen.queryByText("Celeste")).toBeNull();
   });
 
   it("shows two rows in a small list tile and cover art with play details in Up Next", async () => {
