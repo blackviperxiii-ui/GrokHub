@@ -15628,3 +15628,84 @@ fn post_edit_lsp_diagnostics_skips_when_no_server_installed() {
     assert_eq!(notes_with(&history, "LSP diagnostics after edit:"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stripped_jinja_force_schema_check_stays_scoped_to_local_turns() {
+    use crate::route::local_worker::{set_on_worker, ToolGrammarCaps, ToolGrammarCapsGuard};
+
+    struct OnWorkerGuard(bool);
+    impl OnWorkerGuard {
+        fn set(on: bool) -> Self {
+            let prev = crate::route::local_worker::on_worker();
+            set_on_worker(on);
+            Self(prev)
+        }
+    }
+    impl Drop for OnWorkerGuard {
+        fn drop(&mut self) {
+            set_on_worker(self.0);
+        }
+    }
+
+    let dir = workspace("schema-local-scope");
+    let _caps = ToolGrammarCapsGuard::set(ToolGrammarCaps {
+        jinja_stripped: true,
+        accepts_gbnf: true,
+        force_schema_check: true,
+    });
+
+    // Cloud turn: stripped-jinja local flag must not hijack cloud tool execution.
+    let _cloud = OnWorkerGuard::set(false);
+    let cloud_script = script_of(vec![
+        ScriptTurn::calls(
+            vec![call("c1", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::calls(
+            vec![call("c2", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::text("cloud done"),
+    ]);
+    let (cloud_out, cloud_history) = loop_on(&cloud_script, &dir, "grok-4.7", 6, false);
+    assert_eq!(cloud_out.stop, StopReason::EndTurn);
+    assert_eq!(cloud_out.cause, EndCause::Finished);
+    assert_eq!(cloud_script.seen.lock().unwrap().len(), 3);
+    let cloud_outputs = outputs_of(&cloud_history);
+    assert!(
+        cloud_outputs
+            .iter()
+            .all(|o| !o.starts_with(tools::SCHEMA_MISS_START) && *o != tools::PLAIN_SCHEMA_ERROR),
+        "cloud turn should not run local schema_check: {cloud_outputs:?}"
+    );
+    drop(_cloud);
+
+    // Local worker turn: stripped-jinja local flag enforces schema_check.
+    let _local = OnWorkerGuard::set(true);
+    let local_script = script_of(vec![
+        ScriptTurn::calls(
+            vec![call("l1", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::calls(
+            vec![call("l2", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::text("never"),
+    ]);
+    let (local_out, local_history) = loop_on(&local_script, &dir, "grok-4.7", 6, false);
+    assert_eq!(local_out.stop, StopReason::EndTurn);
+    let local_outputs = outputs_of(&local_history);
+    assert_eq!(
+        local_out.cause,
+        EndCause::SchemaGaveUp,
+        "local_outputs={local_outputs:?} seen={}",
+        local_script.seen.lock().unwrap().len()
+    );
+    assert!(
+        local_outputs[0].starts_with(tools::SCHEMA_MISS_START),
+        "expected local schema_check repair message: {local_outputs:?}"
+    );
+    assert_eq!(local_outputs[1], tools::PLAIN_SCHEMA_ERROR);
+    let _ = std::fs::remove_dir_all(&dir);
+}

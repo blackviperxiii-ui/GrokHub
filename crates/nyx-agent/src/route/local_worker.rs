@@ -110,13 +110,34 @@ impl ToolGrammarCaps {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CAPS_OVERRIDE: std::cell::Cell<Option<ToolGrammarCaps>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Read the active local engine tool-grammar capability flags.
 pub fn tool_grammar_caps() -> ToolGrammarCaps {
+    #[cfg(test)]
+    if let Some(caps) = TEST_CAPS_OVERRIDE.with(std::cell::Cell::get) {
+        return caps;
+    }
     ToolGrammarCaps::from_bits(TOOL_GRAMMAR_CAPS.load(Ordering::Acquire))
 }
 
 /// Update the active local engine tool-grammar capability flags.
 pub fn set_tool_grammar_caps(caps: ToolGrammarCaps) {
+    #[cfg(test)]
+    if TEST_CAPS_OVERRIDE.with(|c| {
+        if c.get().is_some() {
+            c.set(Some(caps));
+            true
+        } else {
+            false
+        }
+    }) {
+        return;
+    }
     TOOL_GRAMMAR_CAPS.store(caps.to_bits(), Ordering::Release);
 }
 
@@ -130,28 +151,32 @@ pub fn accepts_gbnf() -> bool {
     tool_grammar_caps().accepts_gbnf
 }
 
-/// True when runtime `schema_check` must be forced (for example because `--jinja` was stripped).
+/// True when runtime `schema_check` must be forced on local turns (for example because `--jinja` was stripped).
 pub fn force_schema_check() -> bool {
     tool_grammar_caps().force_schema_check
 }
 
-/// RAII guard restoring [`tool_grammar_caps`] on drop (for isolated unit tests).
+/// True when runtime `schema_check` is forced for this turn. Scoped strictly to
+/// on-device turns so a stripped `--jinja` flag never leaks into cloud turns.
+pub fn force_schema_check_for_turn(on_device: bool) -> bool {
+    on_device && force_schema_check()
+}
+
+/// RAII guard pinning [`tool_grammar_caps`] on the current test thread until drop.
 #[cfg(test)]
-pub(crate) struct ToolGrammarCapsGuard(ToolGrammarCaps);
+pub(crate) struct ToolGrammarCapsGuard(Option<ToolGrammarCaps>);
 
 #[cfg(test)]
 impl ToolGrammarCapsGuard {
     pub(crate) fn set(caps: ToolGrammarCaps) -> Self {
-        let prev = tool_grammar_caps();
-        set_tool_grammar_caps(caps);
-        Self(prev)
+        Self(TEST_CAPS_OVERRIDE.with(|c| c.replace(Some(caps))))
     }
 }
 
 #[cfg(test)]
 impl Drop for ToolGrammarCapsGuard {
     fn drop(&mut self) {
-        set_tool_grammar_caps(self.0);
+        TEST_CAPS_OVERRIDE.with(|c| c.set(self.0));
     }
 }
 

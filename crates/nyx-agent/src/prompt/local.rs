@@ -529,6 +529,7 @@ pub(crate) enum Mode {
 #[derive(Debug, Clone)]
 pub(crate) struct Prepared {
     pub(crate) mode: Mode,
+    pub(crate) require_tool: bool,
     pub(crate) tools: Vec<Value>,
     pub(crate) family: Family,
     pub(crate) raw: bool,
@@ -837,6 +838,7 @@ pub(crate) fn prepare(
         .family
         .unwrap_or_else(|| Family::detect("", info.model));
     let tools = body["tools"].as_array().cloned().unwrap_or_default();
+    let require_tool = body["tool_choice"] == "required";
     let mut mode = Mode::Native;
     let mut moved_context = false;
     let thinking_limit = thinking_limit(info.effort);
@@ -865,7 +867,7 @@ pub(crate) fn prepare(
             let jinja_stripped = crate::route::local_worker::jinja_stripped();
             if caps.native_tools == Some(false) || jinja_stripped {
                 mode = Mode::FallbackTools;
-                let required = body["tool_choice"] == "required";
+                let required = require_tool;
                 let instruction = format!(
                     "Available tools:\n{}\nTo call a tool, reply with a JSON object {{\"name\": tool name, \"arguments\": {{...}}}}.{}",
                     Value::Array(compiled.tools.clone()),
@@ -938,6 +940,7 @@ pub(crate) fn prepare(
 
     let mut prepared = Prepared {
         mode,
+        require_tool,
         tools,
         family,
         raw,
@@ -984,7 +987,8 @@ pub(crate) fn raw_completion(body: &Value, prepared: &mut Prepared) -> Result<Va
     }
     if let Some(tools) = body["tools"].as_array().filter(|t| !t.is_empty()) {
         let compiled = compiled_tools(tools);
-        let required = body["tool_choice"] == "required";
+        let required = prepared.require_tool || body["tool_choice"] == "required";
+        prepared.require_tool = required;
         let instruction = format!(
             "Available tools:\n{}\nTo call a tool, reply with a JSON object {{\"name\": tool name, \"arguments\": {{...}}}}.{}",
             Value::Array(compiled.tools.clone()),
@@ -1020,7 +1024,8 @@ pub(crate) fn raw_completion(body: &Value, prepared: &mut Prepared) -> Result<Va
     }
     if prepared.mode == Mode::FallbackTools {
         let compiled = compiled_tools(&prepared.tools);
-        let required = body["tool_choice"] == "required"
+        let required = prepared.require_tool
+            || body["tool_choice"] == "required"
             || body
                 .pointer("/response_format/json_schema/name")
                 .and_then(Value::as_str)

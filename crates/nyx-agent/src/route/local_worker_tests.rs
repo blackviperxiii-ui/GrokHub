@@ -96,6 +96,8 @@ fn tool_grammar_keeps_jinja_only_when_help_lists_it() {
     assert!(caps_without.accepts_gbnf);
     assert!(jinja_stripped());
     assert!(force_schema_check());
+    assert!(force_schema_check_for_turn(true));
+    assert!(!force_schema_check_for_turn(false));
     assert!(accepts_gbnf());
 
     // Empty probe keeps jinja (fail open) and clears stripped capability flag.
@@ -104,6 +106,7 @@ fn tool_grammar_keeps_jinja_only_when_help_lists_it() {
     assert!(!caps_unknown.jinja_stripped);
     assert!(!caps_unknown.force_schema_check);
     assert!(!force_schema_check());
+    assert!(!force_schema_check_for_turn(true));
 }
 
 #[test]
@@ -125,7 +128,12 @@ fn minimal_tool_call_gbnf_constrains_names_and_required_mode() {
         "response_format": {"type": "json_schema"},
         "json_schema": {"type": "object"}
     });
-    assert!(!apply_tool_call_gbnf(&mut body, &["read_file"], false, false));
+    assert!(!apply_tool_call_gbnf(
+        &mut body,
+        &["read_file"],
+        false,
+        false
+    ));
     assert!(body.get("grammar").is_none());
     assert!(body.get("response_format").is_some());
 
