@@ -277,3 +277,21 @@ fn the_run_starts_at_the_soft_line_and_swaps_at_the_hard_one() {
     assert!(!has(&key));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn stale_background_compact_is_rejected_on_model_switch_or_same_role_edit() {
+    let key = "bg-stale-model-edit";
+    forget(key);
+    let client = Arc::new(Router::new(Vec::new()));
+    let history = vec![text("user", "original question"), call("c1"), out("c1")];
+    start_for(key, &client, &history);
+    // Different active model rejects the cached background compaction.
+    assert!(take_for_model(key, Some("other/model"), &history).is_none());
+    assert!(!has(key));
+
+    // Same role sequence ("user", call, out), but user text changed (e.g. rewind + new prompt).
+    start_for(key, &client, &history);
+    let edited = vec![text("user", "rewound new question"), call("c1"), out("c1")];
+    assert!(take_for_model(key, Some("test/model"), &edited).is_none());
+    assert!(!has(key));
+}

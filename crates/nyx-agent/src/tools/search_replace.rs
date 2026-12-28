@@ -66,10 +66,10 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     if let Some(why) = super::person_only_file(&crate::perm::config_dir(), &path) {
         return ToolOutput::err(why);
     }
-    let note = if swap.redact(&path) {
-        " (secrets redacted)"
-    } else {
-        ""
+    let note = match swap.redact(&path) {
+        Ok(true) => " (secrets redacted)",
+        Ok(false) => "",
+        Err(missed) => return missed.into_output(),
     };
     let replaced = with_file_lock(&path, || {
         let edited = apply(session, &path, &raw, &swap);
@@ -147,12 +147,17 @@ impl Swap {
     }
 
     /// Take secrets out of new text bound for a `MEMORY.md`. True when it
-    /// held some.
-    pub(super) fn redact(&mut self, path: &Path) -> bool {
+    /// held some. Fails if redaction leaves `new` identical to `old`.
+    pub(super) fn redact(&mut self, path: &Path) -> Result<bool, Missed> {
         let redacted = crate::memory::redact_model_text(path, &self.new);
         let held = redacted != self.new;
         self.new = redacted;
-        held
+        if self.old == self.new {
+            return Err(Missed::from(
+                "Old string and new string are the same after secrets redaction".to_string(),
+            ));
+        }
+        Ok(held)
     }
 }
 
@@ -447,8 +452,17 @@ pub(super) fn closest(lines: &[&str], needle: &str) -> Option<(String, String)> 
     let wanted: Vec<&str> = needle.lines().map(str::trim).collect();
     let k = wanted.len();
     let nonblank = wanted.iter().filter(|line| !line.is_empty()).count();
-    if nonblank == 0 || lines.is_empty() || lines.len().saturating_mul(k) > CLOSEST_WORK {
+    if nonblank == 0 || lines.is_empty() {
         return None;
+    }
+    if lines.len().saturating_mul(k) > CLOSEST_WORK {
+        return Some((
+            format!(
+                "\n(closest-line scan skipped: file has {} lines and search has {k} lines, exceeding the scan limit)",
+                lines.len()
+            ),
+            String::new(),
+        ));
     }
     let need = nonblank.div_ceil(2).max(1);
     let mut best: Option<(usize, usize)> = None;
@@ -1105,6 +1119,41 @@ mod tests {
 
         let out = replace(&ws, None, "long.txt", "aaa\n", "end\n");
         assert!(!out.failed, "{}", out.text);
+        let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+    }
+
+    #[test]
+    fn closest_notes_when_scan_is_skipped_past_work_limit() {
+        let lines: Vec<&str> = vec!["alpha"; 20_001];
+        let needle = "beta\n".repeat(101);
+        let (head, near) = closest(&lines, &needle).expect("skipped note should be returned");
+        assert!(head.contains("closest-line scan skipped"), "{head}");
+        assert!(near.is_empty());
+    }
+
+    #[test]
+    fn search_replace_rejects_noop_after_secrets_redaction() {
+        let (ws, _cfg) = pinned("redact-noop");
+        let path = ws.join("MEMORY.md");
+        std::fs::write(&path, "token: [redacted]\n").unwrap();
+        let secret = "sk-abcdefghijklmnopqrstuv";
+        let out = replace(
+            &ws,
+            Some("redact-noop"),
+            "MEMORY.md",
+            "token: [redacted]",
+            &format!("token: {secret}"),
+        );
+        assert!(out.failed, "{}", out.text);
+        assert!(
+            out.text.contains("same after secrets redaction"),
+            "{}",
+            out.text
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "token: [redacted]\n"
+        );
         let _ = std::fs::remove_dir_all(ws.parent().unwrap());
     }
 }

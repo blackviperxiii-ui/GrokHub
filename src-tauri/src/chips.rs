@@ -20,7 +20,8 @@ pub const COMPOSER: &str = "composer";
 pub const HOME: &str = "home";
 /// The command palette before anything is typed.
 pub const PALETTE: &str = "palette";
-/// The Code agent's composer: the open chat's row with coding starters.
+/// Project-attached Chat composer (wire name `"code"`, kept for chip log
+/// compatibility): the open chat's row with coding starters.
 pub const CODE: &str = "code";
 /// The reply's chips, saved per chat (`FollowUps`).
 const FOLLOW_UPS_FILE: &str = "shell_follow_ups.json";

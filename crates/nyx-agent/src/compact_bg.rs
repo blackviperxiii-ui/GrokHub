@@ -11,11 +11,13 @@
 //! the end of one turn is used by the next. `background = false` in
 //! `compaction.toml` turns it off.
 
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use super::{compact_transcript, Compacted, InputItem};
-use crate::client::{CancelToken, ModelClient};
+use crate::client::{CancelToken, ContentPart, ModelClient};
 
 /// Percent of the window where a background compaction starts (the hard line
 /// is [`super::AUTO_COMPACT_PERCENT`]).
@@ -25,22 +27,37 @@ const _: () = assert!(SOFT_COMPACT_PERCENT < super::AUTO_COMPACT_PERCENT);
 pub const SOFT_PRICE_MARGIN: u64 = 30_000;
 /// Jobs kept at once; the oldest goes first.
 const JOBS: usize = 16;
+/// Maximum age of a background compaction before it is treated as stale.
+pub(crate) const MAX_STALE_AGE: Duration = Duration::from_secs(15 * 60);
 
 /// What each history item is, to tell that the history only grew since the
-/// snapshot. Contents may shrink in place (trims, masked images); order,
-/// kind, role and call ids may not change.
+/// snapshot. Tool outputs and images may shrink/mask in place; order, kind,
+/// role, message text, and call ids/names may not change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Shape {
-    Message(String),
-    Call(String),
+    Message(String, u64),
+    Call(String, String),
     Output(String),
     Other(std::mem::Discriminant<InputItem>),
 }
 
+fn text_fingerprint(parts: &[ContentPart]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for part in parts {
+        if let ContentPart::InputText(text) = part {
+            text.hash(&mut h);
+            0u8.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
 fn shape(item: &InputItem) -> Shape {
     match item {
-        InputItem::Message { role, .. } => Shape::Message(role.clone()),
-        InputItem::FunctionCall { call_id, .. } => Shape::Call(call_id.clone()),
+        InputItem::Message { role, content } => {
+            Shape::Message(role.clone(), text_fingerprint(content))
+        }
+        InputItem::FunctionCall { call_id, name, .. } => Shape::Call(call_id.clone(), name.clone()),
         InputItem::FunctionCallOutput { call_id, .. } => Shape::Output(call_id.clone()),
         other => Shape::Other(std::mem::discriminant(other)),
     }
@@ -50,6 +67,8 @@ type Outcome = Result<(Vec<InputItem>, Compacted), String>;
 
 struct Job {
     key: String,
+    model: String,
+    started_at: Instant,
     shapes: Vec<Shape>,
     cancel: CancelToken,
     handle: JoinHandle<Outcome>,
@@ -105,14 +124,39 @@ fn fits(shapes: &[Shape], history: &[InputItem]) -> bool {
             .eq(shapes.iter().cloned())
 }
 
+fn job_fresh(job: &Job, history: &[InputItem], model: Option<&str>) -> bool {
+    if job.started_at.elapsed() > MAX_STALE_AGE {
+        return false;
+    }
+    if let Some(expected_model) = model {
+        if job.model != expected_model {
+            return false;
+        }
+    }
+    fits(&job.shapes, history)
+}
+
 /// Start compacting the history on a worker thread, unless a job for the key
-/// already fits it (the history only grew since). A job that no longer fits
-/// (a manual `/compact`, a rewound chat) is replaced. `make` is called only
-/// when a job starts, so the history is copied once.
+/// already fits it (the history only grew since, same model, not expired).
+/// A job that no longer fits (a manual `/compact`, a rewound chat, a model
+/// switch) is replaced. `make` is called only when a job starts, so the
+/// history is copied once.
+#[cfg(test)]
 pub fn start_unless_fresh(key: &str, history: &[InputItem], make: impl FnOnce() -> Start) {
+    start_unless_fresh_for_model(key, None, history, make);
+}
+
+/// Like [`start_unless_fresh_for_model`], also replacing an existing job if `model`
+/// changed since the job was started.
+pub fn start_unless_fresh_for_model(
+    key: &str,
+    model: Option<&str>,
+    history: &[InputItem],
+    make: impl FnOnce() -> Start,
+) {
     let mut list = jobs().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(at) = list.iter().position(|j| j.key == key) {
-        if fits(&list[at].shapes, history) {
+        if job_fresh(&list[at], history, model) {
             return;
         }
         let stale = list.remove(at);
@@ -120,6 +164,7 @@ pub fn start_unless_fresh(key: &str, history: &[InputItem], make: impl FnOnce() 
     }
     let start = make();
     let shapes = start.history.iter().map(shape).collect();
+    let job_model = start.model.clone();
     // The worker keeps the run's fence, origin and recall lines, as a batch
     // worker does, so its calls are logged like the run's own, and its config
     // folder, so an agent's summary stays the agent's.
@@ -158,6 +203,8 @@ pub fn start_unless_fresh(key: &str, history: &[InputItem], make: impl FnOnce() 
     };
     list.push(Job {
         key,
+        model: job_model,
+        started_at: Instant::now(),
         shapes,
         cancel,
         handle,
@@ -172,13 +219,25 @@ pub fn start_unless_fresh(key: &str, history: &[InputItem], make: impl FnOnce() 
 /// if it is still running: the job's result with everything added since
 /// appended. `None` when there is no job, it failed, or the history changed
 /// other than by additions. The job is used up either way.
+#[cfg(test)]
 pub fn take(key: &str, history: &[InputItem]) -> Option<(Vec<InputItem>, Compacted)> {
+    take_for_model(key, None, history)
+}
+
+/// Like [`take`], also rejecting a stale job started for a different model or
+/// past [`MAX_STALE_AGE`], or one whose rebuilt history is no smaller than the
+/// current history.
+pub fn take_for_model(
+    key: &str,
+    model: Option<&str>,
+    history: &[InputItem],
+) -> Option<(Vec<InputItem>, Compacted)> {
     let job = {
         let mut list = jobs().lock().unwrap_or_else(|e| e.into_inner());
         let at = list.iter().position(|j| j.key == key)?;
         list.remove(at)
     };
-    if !fits(&job.shapes, history) {
+    if !job_fresh(&job, history, model) {
         job.cancel.cancel();
         return None;
     }
@@ -190,6 +249,10 @@ pub fn take(key: &str, history: &[InputItem]) -> Option<(Vec<InputItem>, Compact
         }
         Err(_) => return None,
     };
+    // Re-check freshness after joining in case the worker finished late.
+    if !fits(&job.shapes, history) {
+        return None;
+    }
     rebuilt.extend_from_slice(&history[job.shapes.len()..]);
     crate::image_budget::apply_image_budget(&mut rebuilt);
     Some((rebuilt, done))

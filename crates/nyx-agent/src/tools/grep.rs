@@ -83,105 +83,148 @@ pub fn run_in(workspace: &Path, args: &Value, skip_memory: bool) -> ToolOutput {
         Ok(p) => p,
         Err(e) => return ToolOutput::err(e.to_string()),
     };
-    let mut hits = Vec::new();
-    // Hit lines from files that hold stored outside text; fenced on the way out.
-    let mut stored = Vec::new();
-    let mut shown = 0usize;
-    let mut bytes = 0usize;
-    let mut skipped_big = 0usize;
-    // Sorted, so the same search gives the same bytes (and the same cache).
-    let walker = ignore::WalkBuilder::new(&root)
+    let byte_budget = super::output_budget::for_tool(OUTPUT_BYTES);
+    let threads = if root.is_file() {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+    };
+    let skipped_big = std::sync::atomic::AtomicUsize::new(0);
+    // Each matching file's hits are bounded independently, then merged in sorted
+    // path order so parallel traversal keeps output bytes deterministic.
+    struct FileHits {
+        rel: String,
+        tainted: bool,
+        lines: Vec<String>,
+    }
+    let collected: std::sync::Mutex<Vec<FileHits>> = std::sync::Mutex::new(Vec::new());
+    let mut builder = ignore::WalkBuilder::new(&root);
+    builder
         .standard_filters(false)
         .follow_links(false)
         .git_ignore(true)
         .git_exclude(true)
         .require_git(false)
         .hidden(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(|ent| ent.file_name() != ".git")
-        .build();
-    let byte_budget = super::output_budget::for_tool(OUTPUT_BYTES);
-    let mut push = |hits: &mut Vec<String>, line: String| -> bool {
-        bytes += line.len() + 1;
-        shown += 1;
-        hits.push(line);
-        shown < MAX_HITS && bytes < byte_budget
-    };
-    let mut room = true;
-    for ent in walker.flatten() {
-        if !room {
-            break;
-        }
-        if !ent.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let path = ent.path();
-        if skip_memory && crate::memory::is_memory_file(path) {
-            continue;
-        }
-        if let Some(glob) = &glob {
-            let rel = path.strip_prefix(&workspace_c).unwrap_or(path);
-            if !glob.is_match(rel) {
-                continue;
-            }
-        }
-        if ent.metadata().is_ok_and(|meta| meta.len() > MAX_FILE_BYTES) {
-            skipped_big += 1;
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        if text.as_bytes().iter().take(8_192).any(|&b| b == 0) {
-            continue;
-        }
-        let lines: Vec<&str> = text.lines().collect();
-        let rel = path
-            .strip_prefix(&workspace_c)
-            .unwrap_or(path)
-            .display()
-            .to_string()
-            .replace('\\', "/");
-        match mode {
-            Mode::Files => {
-                if lines.iter().any(|line| re.is_match(line)) {
-                    room = push(&mut hits, rel);
-                }
-                continue;
-            }
-            Mode::Count => {
-                let n = lines.iter().filter(|line| re.is_match(line)).count();
-                if n > 0 {
-                    room = push(&mut hits, format!("{rel}:{n}"));
-                }
-                continue;
-            }
-            Mode::Content => {}
-        }
-        let mut tainted = None;
-        // Context windows that touch print each line once.
-        let mut printed_to = 0usize;
-        for (i, line) in lines.iter().enumerate() {
-            if !re.is_match(line) {
-                continue;
-            }
-            let from = i.saturating_sub(before).max(printed_to);
-            let to = (i + after + 1).min(lines.len());
-            let sink = if *tainted.get_or_insert_with(|| super::taint::is_tainted(workspace, path))
-            {
-                &mut stored
-            } else {
-                &mut hits
+        .threads(threads)
+        .filter_entry(|ent| ent.file_name() != ".git");
+    builder.build_parallel().run(|| {
+        let re = &re;
+        let glob = &glob;
+        let workspace_c = &workspace_c;
+        let skipped_big = &skipped_big;
+        let collected = &collected;
+        Box::new(move |entry| {
+            let Ok(ent) = entry else {
+                return ignore::WalkState::Continue;
             };
-            for (n, row) in lines[from..to].iter().enumerate() {
-                room = push(sink, format!("{rel}:{}:{}", from + n + 1, clip_line(row)));
-                if !room {
-                    break;
+            if !ent.file_type().is_some_and(|t| t.is_file()) {
+                return ignore::WalkState::Continue;
+            }
+            let path = ent.path();
+            if skip_memory && crate::memory::is_memory_file(path) {
+                return ignore::WalkState::Continue;
+            }
+            if let Some(glob) = glob {
+                let rel = path.strip_prefix(workspace_c).unwrap_or(path);
+                if !glob.is_match(rel) {
+                    return ignore::WalkState::Continue;
                 }
             }
-            printed_to = printed_to.max(to);
-            if !room {
-                break;
+            if ent.metadata().is_ok_and(|meta| meta.len() > MAX_FILE_BYTES) {
+                skipped_big.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return ignore::WalkState::Continue;
+            }
+            let Ok(text) = std::fs::read_to_string(path) else {
+                return ignore::WalkState::Continue;
+            };
+            if text.as_bytes().iter().take(8_192).any(|&b| b == 0) {
+                return ignore::WalkState::Continue;
+            }
+            let lines: Vec<&str> = text.lines().collect();
+            let rel = path
+                .strip_prefix(workspace_c)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+                .replace('\\', "/");
+            let mut file_lines = Vec::new();
+            let mut tainted = false;
+            match mode {
+                Mode::Files => {
+                    if lines.iter().any(|line| re.is_match(line)) {
+                        file_lines.push(rel.clone());
+                    }
+                }
+                Mode::Count => {
+                    let n = lines.iter().filter(|line| re.is_match(line)).count();
+                    if n > 0 {
+                        file_lines.push(format!("{rel}:{n}"));
+                    }
+                }
+                Mode::Content => {
+                    let mut printed_to = 0usize;
+                    let mut local_bytes = 0usize;
+                    let mut tainted_checked = None;
+                    for (i, line) in lines.iter().enumerate() {
+                        if !re.is_match(line) {
+                            continue;
+                        }
+                        let from = i.saturating_sub(before).max(printed_to);
+                        let to = (i + after + 1).min(lines.len());
+                        tainted = *tainted_checked
+                            .get_or_insert_with(|| super::taint::is_tainted(workspace, path));
+                        for (n, row) in lines[from..to].iter().enumerate() {
+                            let formatted = format!("{rel}:{}:{}", from + n + 1, clip_line(row));
+                            local_bytes += formatted.len() + 1;
+                            file_lines.push(formatted);
+                            if file_lines.len() >= MAX_HITS || local_bytes >= byte_budget {
+                                break;
+                            }
+                        }
+                        printed_to = printed_to.max(to);
+                        if file_lines.len() >= MAX_HITS || local_bytes >= byte_budget {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !file_lines.is_empty() {
+                collected
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(FileHits {
+                        rel,
+                        tainted,
+                        lines: file_lines,
+                    });
+            }
+            ignore::WalkState::Continue
+        })
+    });
+
+    let mut per_file = collected.into_inner().unwrap_or_else(|e| e.into_inner());
+    per_file.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let skipped_big = skipped_big.load(std::sync::atomic::Ordering::Relaxed);
+
+    let mut hits = Vec::new();
+    // Hit lines from files that hold stored outside text; fenced on the way out.
+    let mut stored = Vec::new();
+    let mut shown = 0usize;
+    let mut bytes = 0usize;
+    let mut room = true;
+    'merge: for file in per_file {
+        let sink = if file.tainted { &mut stored } else { &mut hits };
+        for line in file.lines {
+            bytes += line.len() + 1;
+            shown += 1;
+            sink.push(line);
+            if shown >= MAX_HITS || bytes >= byte_budget {
+                room = false;
+                break 'merge;
             }
         }
     }
@@ -493,6 +536,33 @@ mod tests {
                 "a.txt:5:5"
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_grep_across_many_dirs_is_sorted_and_deterministic() {
+        let dir = std::env::temp_dir().join(format!("gh-grep-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in 0..8 {
+            let sub = dir.join(format!("dir_{d:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..4 {
+                std::fs::write(
+                    sub.join(format!("f_{f:02}.rs")),
+                    format!("fn hit_{d}_{f}() {{}}\n"),
+                )
+                .unwrap();
+            }
+        }
+        let first = execute(&dir, "shell-a-b", "grep", r#"{"pattern":"fn hit_"}"#);
+        let second = execute(&dir, "shell-a-b", "grep", r#"{"pattern":"fn hit_"}"#);
+        assert!(!first.failed, "{}", first.text);
+        assert_eq!(first.text, second.text);
+        let lines: Vec<&str> = first.text.lines().collect();
+        assert_eq!(lines.len(), 32);
+        let mut sorted = lines.clone();
+        sorted.sort_unstable();
+        assert_eq!(lines, sorted);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

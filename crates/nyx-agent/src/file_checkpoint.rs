@@ -93,11 +93,15 @@ impl Manifest {
                     // An edit before the command kept its own copy. A copy made
                     // after it may already hold what the command changed.
                     let key = format!("{}/{rel}", snap.root);
-                    !self
-                        .files
-                        .iter()
-                        .take(snap.edits_before)
-                        .any(|f| f.path == key)
+                    let canon = canonical_key(&PathBuf::from(
+                        key.replace('/', std::path::MAIN_SEPARATOR_STR),
+                    ));
+                    !self.files.iter().take(snap.edits_before).any(|f| {
+                        f.path == key
+                            || canonical_key(&PathBuf::from(
+                                f.path.replace('/', std::path::MAIN_SEPARATOR_STR),
+                            )) == canon
+                    })
                 })
                 .collect();
             if !missing.is_empty() {
@@ -286,7 +290,13 @@ fn keep_before_write(path: &Path) -> Result<(), String> {
         manifest.note_unsaved(Unsaved::PrivateFile);
         return save_manifest(&step_dir, &manifest);
     }
-    if manifest.files.iter().any(|f| f.path == key) || in_snapshot(&manifest, &canonical_key(path))
+    let canon = canonical_key(path);
+    if manifest.files.iter().any(|f| {
+        f.path == key
+            || canonical_key(&PathBuf::from(
+                f.path.replace('/', std::path::MAIN_SEPARATOR_STR),
+            )) == canon
+    }) || in_snapshot(&manifest, &canon)
     {
         return Ok(());
     }
@@ -298,7 +308,7 @@ fn keep_before_write(path: &Path) -> Result<(), String> {
         Err(err) => return Err(err.to_string()),
     };
     let entry = if exists {
-        let blob = blob_name(&key);
+        let blob = blob_name(&canon);
         copy_file_bytes(path, &step_dir.join("blobs").join(&blob))?;
         FileEntry {
             path: key,
@@ -1617,6 +1627,579 @@ pub fn restore_step(conversation_id: &str, step: u64) -> Result<String, String> 
     Ok(msg)
 }
 
+/// One changed file derived from `file_checkpoint` (used for Changes without git
+/// and for linking Changes rows to their `/rewind` step).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointChangedFile {
+    /// Workspace-relative path with `/` separators.
+    pub path: String,
+    /// `added`, `modified`, or `deleted`.
+    pub status: String,
+    /// Earliest `/rewind` step holding this file's pre-change baseline.
+    pub step: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnMark {
+    since_step: u64,
+    #[serde(default)]
+    kept: std::collections::HashMap<String, String>,
+}
+
+fn turn_mark_path(conv: &str) -> PathBuf {
+    conv_dir(conv).join("turn-mark.json")
+}
+
+fn load_turn_mark(conv: &str) -> TurnMark {
+    let Ok(bytes) = fs::read(turn_mark_path(conv)) else {
+        return TurnMark {
+            since_step: 1,
+            kept: std::collections::HashMap::new(),
+        };
+    };
+    serde_json::from_slice(&bytes).unwrap_or(TurnMark {
+        since_step: 1,
+        kept: std::collections::HashMap::new(),
+    })
+}
+
+fn save_turn_mark(conv: &str, mark: &TurnMark) -> Result<(), String> {
+    let dir = conv_dir(conv);
+    fs::create_dir_all(&dir).map_err(|e| format!("could not create checkpoint dir: {e}"))?;
+    let body = serde_json::to_vec_pretty(mark).map_err(|e| e.to_string())?;
+    fs::write(turn_mark_path(conv), body).map_err(|e| format!("could not save turn mark: {e}"))
+}
+
+/// Mark the start of a new turn (or `Keep all`) for non-git Changes tracking.
+pub fn checkpoint_mark_turn(conversation_id: &str) -> Result<(), String> {
+    let conv = sanitize_id(conversation_id);
+    if conv.is_empty() {
+        return Err("No conversation id".into());
+    }
+    let since_step = next_step_id(&conv_dir(&conv));
+    save_turn_mark(
+        &conv,
+        &TurnMark {
+            since_step,
+            kept: std::collections::HashMap::new(),
+        },
+    )
+}
+
+fn disk_state_tag(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => sha_hex(&bytes),
+        Err(_) => "<missing>".to_string(),
+    }
+}
+
+/// Mark one file as kept at its current on-disk state so non-git Changes hides it
+/// until the file changes again.
+pub fn checkpoint_keep_file(
+    conversation_id: &str,
+    workspace: &Path,
+    rel_path: &str,
+) -> Result<(), String> {
+    let conv = sanitize_id(conversation_id);
+    if conv.is_empty() {
+        return Err("No conversation id".into());
+    }
+    let rel = safe_rel_path(rel_path, "path")?;
+    let key = rel.to_string_lossy().replace('\\', "/");
+    let mut mark = load_turn_mark(&conv);
+    let ws = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    mark.kept.insert(key, disk_state_tag(&ws.join(&rel)));
+    save_turn_mark(&conv, &mark)
+}
+
+struct Baseline {
+    step: u64,
+    kind: EntryKind,
+    /// Pre-change bytes for `EntryKind::Content` (None for `Created`).
+    bytes: Option<Vec<u8>>,
+    /// Optional SHA-256 hex (present for snapshot entries to avoid reading unchanged objects).
+    object_sha: Option<String>,
+    /// Optional path to the saved object/blob on disk (for lazy read).
+    store_path: Option<PathBuf>,
+}
+
+fn rel_under_workspace(entry_path: &str, ws_prefix: &str) -> Option<String> {
+    let canon = canonical_key(&PathBuf::from(
+        entry_path.replace('/', std::path::MAIN_SEPARATOR_STR),
+    ));
+    let rel = canon.strip_prefix(ws_prefix)?;
+    if rel.is_empty() {
+        return None;
+    }
+    Some(rel.to_string())
+}
+
+fn workspace_prefix(workspace: &Path) -> String {
+    let key = canonical_key(workspace);
+    if key.ends_with('/') {
+        key
+    } else {
+        format!("{key}/")
+    }
+}
+
+fn collect_baselines(
+    conv: &str,
+    workspace: &Path,
+    min_step: u64,
+) -> std::collections::BTreeMap<String, Baseline> {
+    let mut out = std::collections::BTreeMap::new();
+    let root = conv_dir(conv);
+    let Ok(rd) = fs::read_dir(&root) else {
+        return out;
+    };
+    let mut steps: Vec<u64> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<u64>().ok())
+        .filter(|&s| s >= min_step)
+        .collect();
+    steps.sort_unstable();
+    let ws_prefix = workspace_prefix(workspace);
+    let objects_dir = root.join("objects");
+
+    for step in steps {
+        let dir = step_dir(conv, step);
+        let Some(manifest) = load_manifest(&dir) else {
+            continue;
+        };
+        for entry in &manifest.files {
+            let Some(rel) = rel_under_workspace(&entry.path, &ws_prefix) else {
+                continue;
+            };
+            if out.contains_key(&rel) {
+                continue;
+            }
+            let store_path = match entry.kind {
+                EntryKind::Created => None,
+                EntryKind::Content => {
+                    let Some(blob) = entry.blob.as_deref() else {
+                        continue;
+                    };
+                    let Ok(blob_name) = safe_bare_name(blob, "checkpoint blob") else {
+                        continue;
+                    };
+                    let p = dir.join("blobs").join(blob_name);
+                    if check_regular_store_file(&p, "checkpoint blob").is_err() {
+                        continue;
+                    }
+                    Some(p)
+                }
+            };
+            out.insert(
+                rel,
+                Baseline {
+                    step,
+                    kind: entry.kind,
+                    bytes: None,
+                    object_sha: None,
+                    store_path,
+                },
+            );
+        }
+        if let Some(snap) = &manifest.snapshot {
+            let snap_prefix = workspace_prefix(&PathBuf::from(
+                snap.root.replace('/', std::path::MAIN_SEPARATOR_STR),
+            ));
+            if snap_prefix == ws_prefix {
+                for f in &snap.files {
+                    if out.contains_key(&f.path) {
+                        continue;
+                    }
+                    let Ok(obj_name) = safe_bare_name(&f.object, "snapshot object") else {
+                        continue;
+                    };
+                    let p = objects_dir.join(obj_name);
+                    if check_regular_store_file(&p, "snapshot object").is_err() {
+                        continue;
+                    }
+                    out.insert(
+                        f.path.clone(),
+                        Baseline {
+                            step,
+                            kind: EntryKind::Content,
+                            bytes: None,
+                            object_sha: Some(f.object.clone()),
+                            store_path: Some(p),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_baseline_bytes(base: &Baseline) -> Option<Vec<u8>> {
+    if base.kind == EntryKind::Created {
+        return None;
+    }
+    if let Some(bytes) = &base.bytes {
+        return Some(bytes.clone());
+    }
+    base.store_path.as_ref().and_then(|p| fs::read(p).ok())
+}
+
+/// Map workspace-relative paths to their latest `/rewind` step id for linking
+/// Changes entries directly to `/rewind` steps (works in both git and non-git folders).
+pub fn latest_step_for_files(
+    conversation_id: &str,
+    workspace: &Path,
+) -> std::collections::HashMap<String, u64> {
+    let mut map = std::collections::HashMap::new();
+    let conv = sanitize_id(conversation_id);
+    if conv.is_empty() {
+        return map;
+    }
+    let root = conv_dir(&conv);
+    let Ok(rd) = fs::read_dir(&root) else {
+        return map;
+    };
+    let mut steps: Vec<u64> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<u64>().ok())
+        .collect();
+    steps.sort_unstable();
+    let ws_prefix = workspace_prefix(workspace);
+    for step in steps {
+        let dir = step_dir(&conv, step);
+        let Some(manifest) = load_manifest(&dir) else {
+            continue;
+        };
+        for entry in &manifest.files {
+            if let Some(rel) = rel_under_workspace(&entry.path, &ws_prefix) {
+                map.insert(rel, step);
+            }
+        }
+    }
+    map
+}
+
+/// List workspace files changed relative to saved `file_checkpoint` steps since
+/// the last turn mark (or conversation start), enabling Changes without git.
+pub fn checkpoint_changes(conversation_id: &str, workspace: &Path) -> Vec<CheckpointChangedFile> {
+    let conv = sanitize_id(conversation_id);
+    if conv.is_empty() {
+        return Vec::new();
+    }
+    let mark = load_turn_mark(&conv);
+    let baselines = collect_baselines(&conv, workspace, mark.since_step.max(1));
+    let ws = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let mut changed = Vec::new();
+    for (rel, base) in baselines {
+        let Ok(rel_path) = safe_rel_path(&rel, "path") else {
+            continue;
+        };
+        let abs = ws.join(&rel_path);
+        let current = fs::read(&abs).ok();
+        let current_tag = match &current {
+            Some(bytes) => sha_hex(bytes),
+            None => "<missing>".to_string(),
+        };
+        if mark.kept.get(&rel) == Some(&current_tag) {
+            continue;
+        }
+        let status = match (base.kind, current) {
+            (EntryKind::Created, Some(_)) => Some("added"),
+            (EntryKind::Created, None) => None,
+            (EntryKind::Content, None) => Some("deleted"),
+            (EntryKind::Content, Some(cur_bytes)) => {
+                if let Some(expected_sha) = &base.object_sha {
+                    if *expected_sha == current_tag {
+                        None
+                    } else {
+                        Some("modified")
+                    }
+                } else {
+                    match read_baseline_bytes(&base) {
+                        Some(before) if before == cur_bytes => None,
+                        Some(_) => Some("modified"),
+                        None => None,
+                    }
+                }
+            }
+        };
+        if let Some(status) = status {
+            changed.push(CheckpointChangedFile {
+                path: rel,
+                status: status.to_string(),
+                step: base.step,
+            });
+        }
+    }
+    changed
+}
+
+/// Unified diff of `rel_path` comparing its saved `file_checkpoint` pre-edit
+/// baseline against the current file on disk (no git required).
+pub fn checkpoint_diff(
+    conversation_id: &str,
+    workspace: &Path,
+    rel_path: &str,
+) -> Result<(String, bool), String> {
+    const DIFF_CAP_BYTES: usize = 256 * 1024;
+    let conv = sanitize_id(conversation_id);
+    if conv.is_empty() {
+        return Err("No conversation id".into());
+    }
+    let rel = safe_rel_path(rel_path, "path")?;
+    let rel_key = rel.to_string_lossy().replace('\\', "/");
+    let mark = load_turn_mark(&conv);
+    let baselines = collect_baselines(&conv, workspace, mark.since_step.max(1));
+    let base = baselines
+        .get(&rel_key)
+        .ok_or_else(|| format!("No saved checkpoint baseline for {rel_key}"))?;
+    let ws = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let before = read_baseline_bytes(base);
+    let after = fs::read(ws.join(&rel)).ok();
+    if before == after {
+        return Ok((String::new(), false));
+    }
+    let before_bytes = before.as_deref().unwrap_or(&[]);
+    let after_bytes = after.as_deref().unwrap_or(&[]);
+    let (Ok(old_text), Ok(new_text)) = (
+        std::str::from_utf8(before_bytes),
+        std::str::from_utf8(after_bytes),
+    ) else {
+        return Ok((
+            format!(
+                "diff --git a/{rel_key} b/{rel_key}\nBinary files a/{rel_key} and b/{rel_key} differ\n"
+            ),
+            false,
+        ));
+    };
+    let mut text = build_unified_diff(
+        &rel_key,
+        before.is_some(),
+        after.is_some(),
+        old_text,
+        new_text,
+    );
+    let cut = text.len() > DIFF_CAP_BYTES;
+    if cut {
+        let mut end = DIFF_CAP_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    Ok((text, cut))
+}
+
+fn build_unified_diff(
+    rel: &str,
+    had_before: bool,
+    has_after: bool,
+    old_text: &str,
+    new_text: &str,
+) -> String {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    let old_header = if had_before {
+        format!("a/{rel}")
+    } else {
+        "/dev/null".to_string()
+    };
+    let new_header = if has_after {
+        format!("b/{rel}")
+    } else {
+        "/dev/null".to_string()
+    };
+    let mut out = format!("diff --git a/{rel} b/{rel}\n--- {old_header}\n+++ {new_header}\n");
+
+    // Trim shared prefix and suffix so typical edits yield crisp, small hunks.
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+
+    let ctx = 3usize;
+    let hunk_old_start = prefix.saturating_sub(ctx);
+    let hunk_new_start = prefix.saturating_sub(ctx);
+    let hunk_old_end = (old_end + ctx).min(old_lines.len());
+    let hunk_new_end = (new_end + ctx).min(new_lines.len());
+    let old_count = hunk_old_end - hunk_old_start;
+    let new_count = hunk_new_end - hunk_new_start;
+    let old_start_1 = if old_count == 0 {
+        0
+    } else {
+        hunk_old_start + 1
+    };
+    let new_start_1 = if new_count == 0 {
+        0
+    } else {
+        hunk_new_start + 1
+    };
+
+    out.push_str(&format!(
+        "@@ -{old_start_1},{old_count} +{new_start_1},{new_count} @@\n"
+    ));
+    for line in &old_lines[hunk_old_start..prefix] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &old_lines[prefix..old_end] {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &new_lines[prefix..new_end] {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &old_lines[old_end..hunk_old_end] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Undo one changed file from `file_checkpoint` (without git), saving the
+/// current on-disk version into a new `/rewind` step first. Returns the new
+/// undo step number.
+pub fn checkpoint_undo_file(
+    conversation_id: &str,
+    workspace: &Path,
+    rel_path: &str,
+) -> Result<u64, String> {
+    let conv = sanitize_id(conversation_id);
+    if conv.is_empty() {
+        return Err("No conversation id".into());
+    }
+    let rel = safe_rel_path(rel_path, "path")?;
+    let rel_key = rel.to_string_lossy().replace('\\', "/");
+    let mark = load_turn_mark(&conv);
+    let baselines = collect_baselines(&conv, workspace, mark.since_step.max(1));
+    let base = baselines
+        .get(&rel_key)
+        .ok_or_else(|| format!("No saved checkpoint baseline for {rel_key}"))?;
+    let ws = workspace
+        .canonicalize()
+        .map_err(|e| format!("workspace unavailable: {e}"))?;
+    check_no_symlinks_under(&ws, &rel, base.kind == EntryKind::Content)?;
+    let abs = ws.join(&rel);
+    let undo = begin_step(&conv).ok_or_else(|| "Could not open undo step".to_string())?;
+    let saved = before_write(&abs);
+    ACTIVE.with(|slot| *slot.borrow_mut() = None);
+    saved?;
+
+    match base.kind {
+        EntryKind::Created => {
+            if abs.exists() {
+                fs::remove_file(&abs).map_err(|e| format!("could not remove {rel_key}: {e}"))?;
+            }
+        }
+        EntryKind::Content => {
+            let bytes = read_baseline_bytes(base)
+                .ok_or_else(|| format!("missing saved bytes for {rel_key}"))?;
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("could not restore folder for {rel_key}: {e}"))?;
+            }
+            fs::write(&abs, bytes).map_err(|e| format!("could not restore {rel_key}: {e}"))?;
+        }
+    }
+    prune_keeping(Some(&conv));
+    Ok(undo)
+}
+
+/// Undo every currently changed file from `file_checkpoint` (without git),
+/// saving their current on-disk versions into one new `/rewind` step first.
+/// Returns `(left_alone, undo_step)`.
+pub fn checkpoint_undo_all(
+    conversation_id: &str,
+    workspace: &Path,
+) -> Result<(Vec<String>, Option<u64>), String> {
+    let conv = sanitize_id(conversation_id);
+    if conv.is_empty() {
+        return Err("No conversation id".into());
+    }
+    let changed = checkpoint_changes(conversation_id, workspace);
+    if changed.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let mark = load_turn_mark(&conv);
+    let baselines = collect_baselines(&conv, workspace, mark.since_step.max(1));
+    let ws = workspace
+        .canonicalize()
+        .map_err(|e| format!("workspace unavailable: {e}"))?;
+
+    let undo = begin_step(&conv).ok_or_else(|| "Could not open undo step".to_string())?;
+    let mut left = Vec::new();
+    let mut ready = Vec::new();
+    for item in &changed {
+        let Ok(rel) = safe_rel_path(&item.path, "path") else {
+            left.push(item.path.clone());
+            continue;
+        };
+        let Some(base) = baselines.get(&item.path) else {
+            left.push(item.path.clone());
+            continue;
+        };
+        if check_no_symlinks_under(&ws, &rel, base.kind == EntryKind::Content).is_err() {
+            left.push(item.path.clone());
+            continue;
+        }
+        let abs = ws.join(&rel);
+        if before_write(&abs).is_err() {
+            left.push(item.path.clone());
+            continue;
+        }
+        ready.push((item.path.clone(), abs, base));
+    }
+    ACTIVE.with(|slot| *slot.borrow_mut() = None);
+
+    for (rel_key, abs, base) in ready {
+        match base.kind {
+            EntryKind::Created => {
+                if abs.exists() && fs::remove_file(&abs).is_err() {
+                    left.push(rel_key);
+                }
+            }
+            EntryKind::Content => {
+                let Some(bytes) = read_baseline_bytes(base) else {
+                    left.push(rel_key);
+                    continue;
+                };
+                if let Some(parent) = abs.parent() {
+                    if fs::create_dir_all(parent).is_err() {
+                        left.push(rel_key);
+                        continue;
+                    }
+                }
+                if fs::write(&abs, bytes).is_err() {
+                    left.push(rel_key);
+                }
+            }
+        }
+    }
+    prune_keeping(Some(&conv));
+    Ok((left, Some(undo)))
+}
+
 /// Drop oldest conversation runs past [`MAX_RUNS`] or over [`MAX_BYTES`], but
 /// never the run named `keep`: the one being written or restored right now
 /// still counts toward the caps, it just isn't a victim.
@@ -2797,6 +3380,115 @@ mod tests {
         assert_eq!(fs::read(&shelled).unwrap(), b"one");
         assert_ne!(ino(&edited), before.0);
         assert_ne!(ino(&shelled), before.1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkpoint_dedupes_paths_canonically_within_a_step() {
+        let (base, ws, _guard) = scratch("canon-dedupe");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        let file = ws.join("a.txt");
+        let dotted = ws.join("sub").join("..").join("a.txt");
+        fs::write(&file, b"original").unwrap();
+
+        let step = begin_step("conv-canon").unwrap();
+        before_write(&file).unwrap();
+        fs::write(&file, b"after-first").unwrap();
+        before_write(&dotted).unwrap();
+        fs::write(&file, b"after-second").unwrap();
+
+        let manifest = load_manifest(&step_dir("conv-canon", step)).unwrap();
+        assert_eq!(manifest.files.len(), 1, "{:?}", manifest.files);
+
+        restore_step("conv-canon", step).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"original");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkpoint_changes_diff_keep_and_undo_work_without_git() {
+        let (base, ws, _guard) = scratch("nogit-changes");
+        let conv = "conv-nogit";
+        let existing = ws.join("src").join("app.txt");
+        let created = ws.join("notes.txt");
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, "line 1\nline 2\nline 3\n").unwrap();
+
+        // Mark turn start before edits (simulating Chat turn start without git).
+        checkpoint_mark_turn(conv).unwrap();
+
+        let step = begin_step(conv).unwrap();
+        before_write(&existing).unwrap();
+        fs::write(&existing, "line 1\nline TWO\nline 3\n").unwrap();
+        before_write(&created).unwrap();
+        fs::write(&created, "brand new\n").unwrap();
+        ACTIVE.with(|slot| *slot.borrow_mut() = None);
+
+        let changes = checkpoint_changes(conv, &ws);
+        assert_eq!(
+            changes,
+            vec![
+                CheckpointChangedFile {
+                    path: "notes.txt".into(),
+                    status: "added".into(),
+                    step,
+                },
+                CheckpointChangedFile {
+                    path: "src/app.txt".into(),
+                    status: "modified".into(),
+                    step,
+                },
+            ]
+        );
+
+        let steps_map = latest_step_for_files(conv, &ws);
+        assert_eq!(steps_map.get("src/app.txt"), Some(&step));
+        assert_eq!(steps_map.get("notes.txt"), Some(&step));
+
+        // Unified diff renders cleanly without git.
+        let (diff, cut) = checkpoint_diff(conv, &ws, "src/app.txt").unwrap();
+        assert!(!cut);
+        assert!(diff.contains("--- a/src/app.txt"), "{diff}");
+        assert!(diff.contains("+++ b/src/app.txt"), "{diff}");
+        assert!(diff.contains("-line 2"), "{diff}");
+        assert!(diff.contains("+line TWO"), "{diff}");
+
+        // Keep hides one file while leaving the other.
+        checkpoint_keep_file(conv, &ws, "notes.txt").unwrap();
+        let after_keep = checkpoint_changes(conv, &ws);
+        assert_eq!(after_keep.len(), 1);
+        assert_eq!(after_keep[0].path, "src/app.txt");
+
+        // Undo restores the modified file and records a reversible /rewind step.
+        let undo_step = checkpoint_undo_file(conv, &ws, "src/app.txt").unwrap();
+        assert!(undo_step > step);
+        assert_eq!(
+            fs::read_to_string(&existing).unwrap(),
+            "line 1\nline 2\nline 3\n"
+        );
+        assert!(checkpoint_changes(conv, &ws).is_empty());
+
+        // Re-edit both and test undo_all removes created file and restores modified file.
+        checkpoint_mark_turn(conv).unwrap();
+        let step2 = begin_step(conv).unwrap();
+        before_write(&existing).unwrap();
+        fs::write(&existing, "changed again\n").unwrap();
+        let extra = ws.join("extra.txt");
+        before_write(&extra).unwrap();
+        fs::write(&extra, "temp\n").unwrap();
+        ACTIVE.with(|slot| *slot.borrow_mut() = None);
+
+        assert_eq!(checkpoint_changes(conv, &ws).len(), 2);
+        let (left, all_undo) = checkpoint_undo_all(conv, &ws).unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(all_undo.is_some_and(|u| u > step2));
+        assert_eq!(
+            fs::read_to_string(&existing).unwrap(),
+            "line 1\nline 2\nline 3\n"
+        );
+        assert!(!extra.exists());
+        assert!(checkpoint_changes(conv, &ws).is_empty());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1436,3 +1436,29 @@ fn sync_skips_unparseable_file_counts_it_and_continues() {
     let _ = std::fs::remove_dir_all(ws.parent().unwrap());
     let _ = std::fs::remove_dir_all(ws2.parent().unwrap());
 }
+
+#[test]
+fn external_file_edit_triggers_watch_mark_dirty_within_ttl() {
+    let (ws, cfg, _g) = temp_pair("watch-dirty");
+    write_file(&ws, "src/lib.rs", "pub fn alpha_watch_v1() -> i32 { 1 }\n");
+
+    // Initial sync establishes the DB and workspace file_watch baseline.
+    let out1 = explore(&ws, &cfg, &req("alpha_watch_v1")).unwrap();
+    assert!(out1.contains("alpha_watch_v1"), "{out1}");
+
+    // Modify file directly on disk (bypassing agent write tools and mark_dirty)
+    // and ensure mtime/size changes within HASH_TTL_MS.
+    write_file(
+        &ws,
+        "src/lib.rs",
+        "pub fn alpha_watch_v1() -> i32 { 1 }\npub fn beta_watch_v2_external() -> i32 { 2 }\n",
+    );
+
+    // Syncing again polls file_watch -> mark_dirty and re-indexes the changed file.
+    let out2 = explore(&ws, &cfg, &req("beta_watch_v2_external")).unwrap();
+    assert!(
+        out2.contains("beta_watch_v2_external"),
+        "file_watch should mark externally edited file dirty and re-index it:\n{out2}"
+    );
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}

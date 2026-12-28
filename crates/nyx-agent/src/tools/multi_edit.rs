@@ -74,8 +74,8 @@ fn edit(
     }
     let path = file_ops::target(workspace, raw)?;
     let mut redacted = false;
-    for swap in &mut swaps {
-        redacted |= swap.redact(&path);
+    for (i, swap) in swaps.iter_mut().enumerate() {
+        redacted |= swap.redact(&path).map_err(|missed| which(i, missed))?;
     }
     let (change, count, sites) = with_file_lock(&path, || {
         let old = load(session, &path, raw)?;
