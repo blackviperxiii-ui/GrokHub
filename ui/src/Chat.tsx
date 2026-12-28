@@ -158,6 +158,8 @@ import { FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
 import { Inbox } from "./Inbox";
 import { desktopNyxLook, desktopNyxTalk } from "./desktopNyxApi";
 import { inShell } from "./transport";
+import { onCreativePicture } from "./features/creative-moments/api";
+import { CreativeMoments } from "./features/creative-moments/CreativeMoments";
 import { deskLook, deskSpeaker, leaveDesk, updateDesk } from "./nyxLife";
 import { modelResume, onModelBack, type ModelResume } from "./modelWait";
 import { BudgetCard } from "./BudgetCard";
@@ -244,6 +246,7 @@ export type Item =
       kind: "assistant";
       text: string;
       streaming: boolean;
+      picture?: string;
       unverified?: string[];
       localOnly?: true;
       msgId?: string;
@@ -479,6 +482,7 @@ export function itemsFrom(transcript: Transcript): Item[] {
         kind: "assistant",
         text,
         streaming: false,
+        ...(line.picture ? { picture: line.picture } : {}),
         ...(line.unverified?.length ? { unverified: line.unverified } : {}),
         ...(line.id ? { msgId: line.id } : {}),
         ...(line.reactions?.length ? { reactions: line.reactions } : {}),
@@ -1492,28 +1496,7 @@ function LogItem({
       );
     case "assistant": {
       const menu = busy || item.streaming ? undefined : onMenu;
-      if (nyxUrl)
-        return (
-          <div className="nyx-row">
-            <NyxFace url={nyxUrl} size={32} />
-            <AssistantBubble
-              text={item.text}
-              streaming={Boolean(item.streaming)}
-              unverified={item.unverified}
-              msgId={msgId}
-              reactions={item.reactions}
-              highlighted={highlighted}
-              speaking={speaking}
-              onMenu={menu}
-              onReply={busy || item.streaming ? undefined : onReply}
-              onToggleReaction={item.streaming ? undefined : onToggleReaction}
-              onCopy={busy || item.streaming ? undefined : onCopy}
-              onRegenerate={busy || item.streaming ? undefined : onRegenerate}
-              onSpeak={item.streaming ? undefined : onSpeak}
-            />
-          </div>
-        );
-      return (
+      const bubble = (
         <AssistantBubble
           text={item.text}
           streaming={Boolean(item.streaming)}
@@ -1530,6 +1513,38 @@ function LogItem({
           onSpeak={item.streaming ? undefined : onSpeak}
         />
       );
+      const shown = nyxUrl ? (
+        <div className="nyx-row">
+          <NyxFace url={nyxUrl} size={32} />
+          <AssistantBubble
+            text={item.text}
+            streaming={Boolean(item.streaming)}
+            unverified={item.unverified}
+            msgId={msgId}
+            reactions={item.reactions}
+            highlighted={highlighted}
+            speaking={speaking}
+            onMenu={menu}
+            onReply={busy || item.streaming ? undefined : onReply}
+            onToggleReaction={item.streaming ? undefined : onToggleReaction}
+            onCopy={busy || item.streaming ? undefined : onCopy}
+            onRegenerate={busy || item.streaming ? undefined : onRegenerate}
+            onSpeak={item.streaming ? undefined : onSpeak}
+          />
+        </div>
+      ) : bubble;
+
+      if (item.picture) {
+        return (
+          <div>
+            {shown}
+            <div className="creative-moment-picture">
+              <ChatToolMedia title="Creative Moments" detail={item.text} picture={item.picture} />
+            </div>
+          </div>
+        );
+      }
+      return shown;
     }
     case "thought":
       return <ThoughtCard text={item.text} fold={foldOf(item.fold, thoughtsFolded)} onFold={onFold} />;
@@ -2855,6 +2870,23 @@ function ChatInner({
     );
   }
   const openPicked = useEffectEvent((id: string) => openChat(id));
+
+  useEffect(() => {
+    if (remote) return;
+    return onCreativePicture((delivered) => {
+      const add = (now: Item[]): Item[] => {
+        if (now.some((item) => item.kind === "assistant" && item.picture === delivered.picture)) return now;
+        return [
+          ...now,
+          { kind: "assistant", text: delivered.caption, streaming: false, picture: delivered.picture },
+        ];
+      };
+      if (openNow.current === delivered.conversationId) setItems(add);
+      else if (parkedRuns.current.has(delivered.conversationId)) {
+        parkItems(parkedRuns.current, delivered.conversationId, add);
+      }
+    });
+  }, [remote]);
 
   useEffect(() => {
     if (open) openPicked(open.id);
@@ -5062,6 +5094,7 @@ function ChatInner({
           </button>
         </div>
       )}
+      {!remote && !embedded && <CreativeMoments conversationId={conversationId} onOpen={openChat} />}
       <QueuedTasks lines={queued} />
       <form className={glow && busyHere ? "composer slash-wrap glowing" : "composer slash-wrap"} onSubmit={send}>
         {slashOpen && (

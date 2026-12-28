@@ -1489,6 +1489,7 @@ fn start_planned(
     paths: &SidecarPaths,
     planned: Option<autoconfig::Planned>,
 ) -> Result<Sidecar, String> {
+    let _vram = nyx_core::local_governor::VRAM.enter_model(true)?;
     #[cfg(test)]
     {
         let res = TEST_START_HOOK
@@ -2889,6 +2890,7 @@ fn load_for(
     wait_for_speed_test(want);
     tick_idle_unload();
     *LAST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(config_dir.to_path_buf());
+    let mut _vram_permit = None;
     loop {
         if local_gov::paused() {
             tick_governor();
@@ -2909,6 +2911,17 @@ fn load_for(
         // second copy, without holding the slot through its cold start.
         while STARTING.load(Ordering::SeqCst) {
             slot = LOAD_DONE.wait(slot).unwrap_or_else(|e| e.into_inner());
+        }
+        if nyx_core::local_governor::VRAM.held_by_other() {
+            drop(slot);
+            let foreground = !unprompted(want)
+                && super::local_scale::current_need() != super::local_scale::Need::Background;
+            let permit = nyx_core::local_governor::VRAM.enter_model(foreground)?;
+            slot = global_slot().lock().expect("sidecar global");
+            if STARTING.load(Ordering::SeqCst) || nyx_core::local_governor::VRAM.held_by_other() {
+                continue;
+            }
+            _vram_permit = Some(permit);
         }
         if let Some(why) = refused(want) {
             return Err(why.into());
@@ -5160,6 +5173,36 @@ pub fn unload_for_opts(reason: &str, model: &Path, even_if_kept: bool) -> bool {
         health::log("stop", Some(reason));
     }
     true
+}
+
+/// Take the graphics memory for a background picture. An idle chat model is
+/// unloaded; a busy one, a model the user keeps loaded, or any other running
+/// local model declines the picture.
+pub(crate) fn background_image_lock() -> Result<nyx_core::local_governor::VramImage<'static>, String> {
+    let mut slot = global_slot()
+        .try_lock()
+        .map_err(|_| "the local model is busy".to_string())?;
+    if STARTING.load(Ordering::SeqCst)
+        || RELAUNCHING.load(Ordering::SeqCst)
+        || in_flight() > 0
+    {
+        return Err("the local model is busy".into());
+    }
+    if slot.is_some() && keep_loaded() {
+        return Err("the local model is set to stay loaded".into());
+    }
+    let lock = nyx_core::local_governor::VRAM
+        .try_image()
+        .ok_or_else(|| "the graphics card is busy".to_string())?;
+    if let Some(side) = slot.take() {
+        save_kv(&side);
+        retire(side);
+        health::log("stop", Some("made room for a background picture"));
+    }
+    if safety::any_alive() {
+        return Err("another local model is running".into());
+    }
+    Ok(lock)
 }
 
 /// Stop the global sidecar (tests / quit).

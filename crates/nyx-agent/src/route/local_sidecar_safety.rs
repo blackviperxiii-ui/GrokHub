@@ -296,6 +296,11 @@ fn registry() -> &'static Mutex<Vec<Arc<Managed>>> {
     R.get_or_init(Default::default)
 }
 
+pub(crate) fn any_alive() -> bool {
+    let all = lock(registry()).clone();
+    all.iter().any(|m| m.alive())
+}
+
 pub(crate) fn find(token: &str) -> Option<Arc<Managed>> {
     lock(registry()).iter().find(|m| m.token == token).cloned()
 }
@@ -341,6 +346,7 @@ pub(crate) fn launch(
     port: u16,
     token: &str,
 ) -> Result<(Child, Arc<Managed>), String> {
+    let _vram = nyx_core::local_governor::VRAM.enter_model(true)?;
     let dir = records_dir();
     let id = super::random_token();
     let owner = std::process::id();

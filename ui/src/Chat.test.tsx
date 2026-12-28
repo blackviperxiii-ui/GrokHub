@@ -3122,6 +3122,27 @@ describe("Chat history", () => {
     expect(document.querySelector('[data-role="user"]')).toHaveTextContent("https://mine.example/a");
   });
 
+  it("shows a saved Creative Moments picture inline with its caption", async () => {
+    const picture = "/home/user/.config/my-app/sessions/shell-creative/media/creative-1.png";
+    api.chatPicture.mockResolvedValue("data:image/png;base64,iVBORw0KGgo=");
+    api.getStartChat.mockResolvedValue({
+      id: "shell-creative",
+      title: "Weekend",
+      lines: [
+        { role: "user", text: "I played chess today" },
+        { role: "assistant", text: "A little game world for you.", picture },
+      ],
+      earlier: 0,
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    expect(await screen.findByText("A little game world for you.")).toBeVisible();
+    expect(await screen.findByRole("img", { name: "The picture this made" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,iVBORw0KGgo=",
+    );
+    expect(api.chatPicture).toHaveBeenCalledWith(picture);
+  });
+
   it("turns a saved chat's lines into bubbles and one muted tools line", () => {
     expect(itemsFrom(SAVED)).toEqual([
       { kind: "user", text: "pick a paint colour" },
