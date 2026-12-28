@@ -635,15 +635,18 @@ pub fn game_launch(app: &AppHandle, card: &nyx_core::UpdateCard) {
 static REMINDERS: Mutex<()> = Mutex::new(());
 
 /// A proactive card is due within the hour (Settings → Pulse → Reminder
-/// notifications): one notice, at most three a day, never mid-game or in
-/// quiet hours. The day's count lives in `ping_gate.json` beside
-/// `proactive.json`, so a relaunch keeps it.
+/// notifications): one notice, at most two a day shared with proactive
+/// conversations, never mid-game or in quiet hours. The day's count lives in
+/// `ping_gate.json` beside `proactive.json`, so a relaunch keeps it.
 pub fn proactive_reminder(app: &AppHandle, title: &str) {
     let state = app.state::<ShellState>();
     let settings = crate::current(&state);
     let now = nyx_core::now_ms();
+    if !crate::proactive::conversations::toasts_allowed(&state.config_dir, now) {
+        return;
+    }
     let quiet = quiet_now(&state.config_dir, now);
-    let gaming = nyx_desktop::game_guard::peek().gaming;
+    let gaming = nyx_desktop::signals::outreach_presence().busy;
     let preview = decide_delivery(DeliveryInput {
         kind: NotificationKind::ProactiveReminder,
         enabled: settings.notifications && capabilities::current().notifications,
@@ -669,7 +672,12 @@ pub fn proactive_reminder(app: &AppHandle, title: &str) {
         if !gate.take(&ask) {
             return;
         }
-        let _ = gate.save(&state.config_dir);
+        if gate.save(&state.config_dir).is_err() {
+            return;
+        }
+    }
+    if nyx_desktop::signals::outreach_presence().busy {
+        return;
     }
     deliver(
         app,
@@ -680,6 +688,64 @@ pub fn proactive_reminder(app: &AppHandle, title: &str) {
         &short(title, DETAIL_CHARS),
         false,
     );
+}
+
+/// Reserve one of the day's proactive notifications. A count that cannot be
+/// saved reserves nothing.
+pub(crate) fn reserve_proactive_toast(dir: &std::path::Path, day: &str) -> bool {
+    let _lock = REMINDERS.lock().unwrap_or_else(|e| e.into_inner());
+    let path = dir.join(nyx_core::pulse::PING_GATE_FILE);
+    // An unreadable count must not reset the daily limit.
+    if path.exists() {
+        let readable = std::fs::read(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<nyx_core::pulse::PingGate>(&raw).ok())
+            .is_some();
+        if !readable {
+            return false;
+        }
+    }
+    let mut gate = nyx_core::pulse::PingGate::load(dir);
+    gate.take(&crate::proactive::conversations::ping_ask(day)) && gate.save(dir).is_ok()
+}
+
+pub(crate) fn refund_proactive_toast(dir: &std::path::Path, day: &str) {
+    let _lock = REMINDERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gate = nyx_core::pulse::PingGate::load(dir);
+    gate.refund(day);
+    let _ = gate.save(dir);
+}
+
+/// Announce a proactive chat whose notification was already reserved.
+pub(crate) fn proactive_conversation(
+    app: &AppHandle,
+    out: &nyx_core::proactive::outreach::Outreach,
+) {
+    let state = app.state::<ShellState>();
+    let now = nyx_core::now_ms();
+    let allowed = crate::proactive::conversations::toasts_allowed(&state.config_dir, now)
+        && !quiet_now(&state.config_dir, now);
+    let sent = allowed && {
+        let presence = nyx_desktop::signals::outreach_presence();
+        !presence.busy
+            && !presence.low_power
+            && deliver(
+                app,
+                NotificationKind::ProactiveReminder,
+                Some(&out.conversation_id),
+                || state.notified.fresh_id(),
+                &short(&out.title, DETAIL_CHARS),
+                &short(&out.text, DETAIL_CHARS),
+                false,
+            )
+    };
+    // Only an OS notification uses the daily toast allowance. The in-app
+    // banner remains available when the window is focused.
+    if !sent {
+        let day =
+            crate::nudges::local_day(out.created_ms, crate::scheduler::utc_offset().unwrap_or(0));
+        refund_proactive_toast(&state.config_dir, &day);
+    }
 }
 
 fn hotkey(app: &AppHandle, on: bool) -> Result<(), String> {
@@ -1026,13 +1092,12 @@ mod tests {
             let mut gate = nyx_core::pulse::PingGate::load(&dir);
             assert!(gate.take(&ask));
             assert!(gate.take(&ask));
-            assert!(gate.take(&ask));
             assert!(!gate.take(&ask));
             gate.save(&dir).expect("save");
         }
         assert!(dir.join(nyx_core::pulse::PING_GATE_FILE).is_file());
         let again = nyx_core::pulse::PingGate::load(&dir);
-        assert_eq!(again.sent_on(day), 3);
+        assert_eq!(again.sent_on(day), 2);
         assert!(!again.may_ping(&ask));
         let _ = std::fs::remove_dir_all(&dir);
     }
