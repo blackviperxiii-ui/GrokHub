@@ -805,6 +805,12 @@ export function voiceReplyHush(): Promise<void> {
   return invoke<void>("voice_reply_hush");
 }
 
+/** A reply already in the chat, cut into pieces for `voiceSpeak`: no thoughts,
+ * code or markdown. The desktop app only. */
+export function voicePieces(text: string): Promise<string[]> {
+  return invoke<string[]>("voice_pieces", { text });
+}
+
 /** One piece of the reply as speech, in the chat's voice, with the engine
  * `conversationId` needs (bounded on the phone companion). */
 export function voiceSpeak(text: string, conversationId?: string | null): Promise<Spoken> {
