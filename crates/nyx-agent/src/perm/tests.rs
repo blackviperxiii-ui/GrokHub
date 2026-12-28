@@ -1194,7 +1194,7 @@ fn always_allow_stops_only_for_the_users_deny_rules() {
         }
     }
     // A secret store read is a credentials step: Always and attended Auto
-    // both run it.
+    // run it only when the user asks.
     for command in [
         "secret-tool lookup service nextdns",
         "cat ~/.local/share/keyrings/login.keyring",
@@ -1204,27 +1204,34 @@ fn always_allow_stops_only_for_the_users_deny_rules() {
             Some(crate::harness::HardClass::Credentials),
             "hard class: {command:?}"
         );
-        assert_eq!(
-            decide(PermMode::Always, "run_terminal_command", &shell(command)),
-            Decision::Run,
-            "{command:?}"
+        for mode in [PermMode::Always, PermMode::Auto] {
+            let refused = decide(mode, "run_terminal_command", &shell(command));
+            assert!(
+                matches!(&refused, Decision::Refuse(reason) if reason.contains("hard-class credentials")),
+                "{mode:?} refuses unasked {command:?}: {refused:?}"
+            );
+            let _ask = crate::harness::provenance::ask_for_test(&format!("Run {command}"));
+            assert_eq!(
+                decide(mode, "run_terminal_command", &shell(command)),
+                Decision::Run,
+                "{command:?}"
+            );
+        }
+    }
+    // A send runs only when the user asks.
+    let sendmail = shell("sendmail user@example.com < report.txt");
+    for mode in [PermMode::Always, PermMode::Auto] {
+        let refused = decide(mode, "run_terminal_command", &sendmail);
+        assert!(
+            matches!(&refused, Decision::Refuse(reason) if reason.contains("hard-class send")),
+            "{mode:?}: {refused:?}"
         );
+        let _ask = crate::harness::provenance::ask_for_test("Send the report to user@example.com");
         assert_eq!(
-            decide(PermMode::Auto, "run_terminal_command", &shell(command)),
-            Decision::Run,
-            "{command:?}"
+            decide(mode, "run_terminal_command", &sendmail),
+            Decision::Run
         );
     }
-    // A send Nyx Agent puts on the wire itself runs as any shell command.
-    let sendmail = shell("sendmail user@example.com < report.txt");
-    assert_eq!(
-        decide(PermMode::Always, "run_terminal_command", &sendmail),
-        Decision::Run
-    );
-    assert_eq!(
-        decide(PermMode::Auto, "run_terminal_command", &sendmail),
-        Decision::Run
-    );
     // Reversible Delete commands run via AutoBackup under Always, and run
     // under attended Auto too.
     let rm_docs = "rm -rf ~/Documents";

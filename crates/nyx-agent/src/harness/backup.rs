@@ -2638,9 +2638,8 @@ mod tests {
             decide(boot),
             GateOutcome::Refuse { reason } if reason.contains("cannot be backed up")
         ));
-        let _ask = crate::harness::provenance::ask_for_test(
-            "Run sudo grub-install --target=x86_64-efi",
-        );
+        let _ask =
+            crate::harness::provenance::ask_for_test("Run sudo grub-install --target=x86_64-efi");
         assert_eq!(decide(boot), GateOutcome::Allow);
     }
 

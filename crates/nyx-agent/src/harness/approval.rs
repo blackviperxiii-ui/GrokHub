@@ -333,6 +333,17 @@ fn explicit_consent(class: HardClass, step: &Step<'_>) -> bool {
         .map(str::trim)
         .filter(|c| !c.is_empty());
 
+    // The git reader marks some inspection commands as possible pushes when
+    // they use a wrapper, another folder or a glob. A single inspection
+    // command still goes through the normal permission policy.
+    if class == HardClass::Ship
+        && !proactive
+        && matches!(name.as_str(), "run_terminal_command" | "monitor")
+        && command.is_some_and(git_inspection)
+    {
+        return true;
+    }
+
     let saved = crate::perm::load_rules(&crate::perm::config_dir());
     let exact_rule = saved.iter().any(|rule| {
         if rule.action != crate::perm::Action::Allow {
@@ -367,6 +378,87 @@ fn explicit_consent(class: HardClass, step: &Step<'_>) -> bool {
     }
     let ask = crate::harness::provenance::current_ask();
     asks_for(class, &name, command, &parsed, &ask)
+}
+
+/// One plain git command that only reads the repository.
+fn git_inspection(command: &str) -> bool {
+    if command.contains([
+        ';', '|', '&', '\n', '\r', '`', '$', '<', '>', '(', ')', '{', '}', '\\', '\'', '"',
+    ]) {
+        return false;
+    }
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let Some(at) = words.iter().position(|w| *w == "git") else {
+        return false;
+    };
+    if at > 0 {
+        let wrapper = words[0];
+        let known = ["timeout", "env", "nice", "stdbuf", "ionice", "chrt"].contains(&wrapper)
+            || wrapper.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+        if !known {
+            return false;
+        }
+        // Environment changes can make git run another program.
+        for w in &words[..at] {
+            let lower = w.to_ascii_lowercase();
+            if lower.starts_with("git_")
+                || lower.starts_with("path=")
+                || lower.starts_with("ld_")
+                || lower.contains("pager")
+                || lower.contains("argv0")
+                || lower == "-p"
+                || lower.starts_with("-p") && wrapper == "env"
+            {
+                return false;
+            }
+        }
+    }
+    let mut i = at + 1;
+    while let Some(w) = words.get(i) {
+        if *w == "-C" {
+            i += 2;
+        } else if w.starts_with("-C") && w.len() > 2 || matches!(*w, "--no-pager" | "-P") {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(verb) = words.get(i) else {
+        return false;
+    };
+    if !matches!(
+        *verb,
+        "status"
+            | "log"
+            | "show"
+            | "diff"
+            | "grep"
+            | "ls-files"
+            | "ls-tree"
+            | "rev-parse"
+            | "blame"
+            | "shortlog"
+            | "describe"
+            | "cat-file"
+    ) {
+        return false;
+    }
+    !words[i + 1..].iter().any(|w| {
+        let lower = w.to_ascii_lowercase();
+        lower == "git"
+            || lower == "push"
+            || lower == "send-pack"
+            || lower.starts_with("--o")
+            || lower.starts_with("--ext")
+            || lower.starts_with("--textconv")
+            || lower.contains("::")
+            || (*verb == "grep"
+                && lower.starts_with('-')
+                && !lower.starts_with("--")
+                && w.contains('O'))
+    })
 }
 
 fn normalized(text: &str) -> String {
@@ -436,6 +528,9 @@ fn asks_for(
             "bootloader",
             "install",
             "kill",
+            "reset",
+            "log out",
+            "sign out",
         ],
         HardClass::AgentConfig => &[
             "configure",
