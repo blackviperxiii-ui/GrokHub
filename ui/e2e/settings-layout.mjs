@@ -23,6 +23,7 @@ const THEME = process.env.SHOTS_THEME || "ops-dark";
 const ONLY = process.env.SHOT_SECTIONS?.split(",").map((s) => s.trim());
 
 const SIZES = [
+  [390, 844],
   [640, 900],
   [900, 640],
   [1366, 768],
@@ -131,9 +132,9 @@ function measure() {
     issues.push(`the page uses ${Math.round(box(list).width)}px of ${Math.round(box(pane).width)}px`);
   }
 
-  // Text cut off or pushed outside its group.
+  // Text cut off or pushed outside its group. The model tabs are a strip that scrolls.
   for (const el of list.querySelectorAll("button, input, select, p, h2, h3, label, .card, .settings-group")) {
-    if (!el.checkVisibility() || el.closest("pre")) continue;
+    if (!el.checkVisibility() || el.closest("pre, .local-library-tabs")) continue;
     if (box(el).width > 1 && box(el).right > box(list).right + 1) {
       issues.push(`${el.tagName}.${el.className} "${el.textContent.trim().slice(0, 30)}" sticks out ${Math.round(box(el).right - box(list).right)}px`);
       break;
@@ -151,6 +152,12 @@ function measure() {
       const short = box(card).right - box(row).right;
       if (box(row).width > 0 && short > 40) issues.push(`"${row.textContent}" stops ${Math.round(short)}px short of its card`);
     }
+  }
+
+  // On a phone each value sits under its label.
+  const label = list.querySelector(".settings-cards dl > dt");
+  if (window.innerWidth <= 480 && label && box(label.nextElementSibling).top < box(label).bottom) {
+    issues.push(`"${label.textContent}" shares a row with its value`);
   }
 
   // One scrollbar: the page or the body, never both.

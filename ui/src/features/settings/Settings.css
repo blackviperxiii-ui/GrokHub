@@ -484,14 +484,20 @@
   box-shadow: none;
 }
 
+.settings .settings-cards input[type="file"] {
+  max-width: 100%;
+}
+
 /* A card whose content has nothing to show yet draws no empty box. */
 .settings .settings-cards > :empty {
   display: none;
 }
 
-/* A long label wraps before it squeezes its value. */
-.settings .settings-cards dl {
-  grid-template-columns: fit-content(45%) minmax(0, 1fr);
+/* A long label wraps before it squeezes its value. On a phone they stack. */
+@media (min-width: 481px) {
+  .settings .settings-cards dl {
+    grid-template-columns: fit-content(45%) minmax(0, 1fr);
+  }
 }
 
 /* Chat cards hug the left at 80%; here they fill their column. */
