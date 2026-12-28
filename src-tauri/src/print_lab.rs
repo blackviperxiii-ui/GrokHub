@@ -27,7 +27,7 @@ pub(crate) mod trash;
 
 pub const MODELS_DIR: &str = "print-lab";
 pub const LEDGER_FILE: &str = "print-lab-filament.json";
-const PREVIEW_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const PREVIEW_MAX_BYTES: u64 = nyx_core::attach::MODEL_FILE_CAP;
 const MODEL_EXTS: &[&str] = &["stl", "3mf", "obj", "glb"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

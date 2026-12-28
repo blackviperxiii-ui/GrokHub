@@ -15,7 +15,6 @@ import {
 } from "react";
 import { MoreHorizontal, X } from "lucide-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { errorText } from "./errorText";
 import {
   addAutomation,
   answerElicit,
@@ -106,10 +105,10 @@ import type { View } from "./features/views/viewRegistry";
 import { Markdown } from "./Markdown";
 import { displayText } from "./md";
 import { appendDraft, MAX_MS, Mic, REMOTE_MAX_MS } from "./Mic";
-import { fetchRemoteTtsAudio } from "./transport";
 import { Loading } from "./features/loading/Loading";
 import VoiceProvider from "./features/voice/VoiceProvider";
 import { useChatVoice } from "./features/voice/voiceContext";
+import { useReadAloud } from "./features/voice/useReadAloud";
 
 import { ElicitCard, type ElicitItem } from "./Modes";
 import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
@@ -491,13 +490,11 @@ export function itemsFrom(transcript: Transcript): Item[] {
 /** How many more older lines each Show earlier loads. */
 export const EARLIER_STEP = 200;
 
-export const OPEN_BUSY = "A reply is still running. Stop it or wait, then open the chat again.";
-
 export const EVENTS_LOST = `Lost touch with ${PRODUCT_NAME} on your computer for a while. Part of this reply may be missing.`;
 export const MISSION_BUSY = "A reply is still running. Stop it or wait, then press To mission again.";
 /** Drops a leftover busy error once the open chat is free. */
 function stillBusy(now: string | null) {
-  return now === OPEN_BUSY || now === MISSION_BUSY ? null : now;
+  return now === MISSION_BUSY ? null : now;
 }
 /** Slash lines that leave the running reply alone, so they run beside it. */
 const BESIDE_REPLY = /^\/(bg|background|send|consult)(\s|$)/i;
@@ -1029,7 +1026,7 @@ const AssistantBubble = memo(function AssistantBubble({
             className="quiet msg-speak-btn"
             aria-label={speaking ? "Stop reading reply aloud" : "Listen to reply"}
             aria-pressed={Boolean(speaking)}
-            onClick={() => onSpeak(msgId ?? shown, shown)}
+            onClick={() => onSpeak(msgId ?? text, split?.answer || shown)}
           >
             {speaking ? "Stop" : "Listen"}
           </button>
@@ -1843,7 +1840,7 @@ type VirtualRowHandlers = {
   toggleReaction: (msgId: string, emoji: string) => void;
   copyReply: (msgId: string, text: string) => void;
   regenerateReply: (msgId: string, text: string, direction?: RegenDirection) => void;
-  speakRemote: (id: string, text: string) => void;
+  speak: (id: string, text: string) => void;
   answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   settleConfirm: (item: Item, yes: boolean) => void;
   applyFix: (text: string) => void;
@@ -1942,7 +1939,7 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   msgId,
   highlighted,
   speaking,
-  remote,
+  canSpeak,
   busy,
   thoughtsFolded,
   canAct,
@@ -1954,7 +1951,7 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   msgId?: string;
   highlighted: boolean;
   speaking: boolean;
-  remote: boolean;
+  canSpeak: boolean;
   busy: boolean;
   thoughtsFolded: boolean;
   canAct: boolean;
@@ -1979,7 +1976,7 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         onToggleReaction={canAct ? handlers.toggleReaction : undefined}
         onCopy={canAct ? handlers.copyReply : undefined}
         onRegenerate={canAct ? handlers.regenerateReply : undefined}
-        onSpeak={remote ? handlers.speakRemote : undefined}
+        onSpeak={canSpeak ? handlers.speak : undefined}
         nyxUrl={nyxUrl}
         onAnswerCard={handlers.answerCard}
         onConfirm={handlers.settleConfirm}
@@ -2181,58 +2178,8 @@ function ChatInner({
   const { VoiceButton, VoiceCaption, VoiceLine } = voice;
   /** Which engine push to talk heard the last words with, and why. */
   const [micLine, setMicLine] = useState("");
-  /** Message currently being read aloud over `/remote/v1/tts`. */
-  const [speakingId, setSpeakingId] = useState<string | null>(null);
-  const remoteAudioRef = useRef<{ audio: HTMLAudioElement; url: string } | null>(null);
-  const remoteAudioGen = useRef(0);
-  function stopRemoteAudio() {
-    remoteAudioGen.current += 1;
-    const cur = remoteAudioRef.current;
-    if (cur) {
-      cur.audio.onended = null;
-      cur.audio.onerror = null;
-      cur.audio.pause();
-      URL.revokeObjectURL(cur.url);
-      remoteAudioRef.current = null;
-    }
-    setSpeakingId(null);
-  }
-  useEffect(() => () => stopRemoteAudio(), []);
-  async function speakRemoteMsg(id: string, text: string) {
-    if (speakingId === id) {
-      stopRemoteAudio();
-      return;
-    }
-    stopRemoteAudio();
-    const gen = remoteAudioGen.current;
-    setSpeakingId(id);
-    try {
-      const { blob } = await fetchRemoteTtsAudio(text, conversationId);
-      if (remoteAudioGen.current !== gen) return;
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      remoteAudioRef.current = { audio, url };
-      const done = () => {
-        if (remoteAudioRef.current?.url === url) {
-          URL.revokeObjectURL(url);
-          remoteAudioRef.current = null;
-          setSpeakingId(null);
-        }
-      };
-      audio.onended = done;
-      audio.onerror = done;
-      await audio.play();
-      if (remoteAudioGen.current !== gen) {
-        audio.pause();
-        done();
-      }
-    } catch (err) {
-      if (remoteAudioGen.current === gen) {
-        stopRemoteAudio();
-        setError(errorText(err));
-      }
-    }
-  }
+  const voiced = voice.state !== "off";
+  const readAloud = useReadAloud({ conversationId, remote, hushed: voiced || !active, onError: setError });
   /** The next message: it sends after this render. */
   const [nextUp, setNextUp] = useState<{
     text: string;
@@ -2323,7 +2270,6 @@ function ChatInner({
   // chat's activity. A live voice speaks for her, else the chat last on
   // screen, so a reply that ends while Settings is open still settles her.
   const look = deskLook(voice.state, busyHere);
-  const voiced = voice.state !== "off";
   useEffect(() => {
     if (!inShell()) return;
     const send = () => void desktopNyxLook(look, activity).catch(() => {});
@@ -4601,9 +4547,7 @@ function ChatInner({
     regenerateReply: (msgId, text, direction) => {
       void regenerateReply(msgId, text, direction);
     },
-    speakRemote: (id, text) => {
-      void speakRemoteMsg(id, text);
-    },
+    speak: readAloud.toggle,
     answerCard,
     settleConfirm,
     applyFix,
@@ -4638,9 +4582,7 @@ function ChatInner({
       regenerateReply: (msgId, text, direction) => {
         void regenerateReply(msgId, text, direction);
       },
-      speakRemote: (id, text) => {
-        void speakRemoteMsg(id, text);
-      },
+      speak: readAloud.toggle,
       answerCard,
       settleConfirm,
       applyFix,
@@ -4687,8 +4629,8 @@ function ChatInner({
     },
     [],
   );
-  const stableSpeakRemote = useCallback((id: string, text: string) => {
-    rawRowHandlersRef.current.speakRemote(id, text);
+  const stableSpeak = useCallback((id: string, text: string) => {
+    rawRowHandlersRef.current.speak(id, text);
   }, []);
   const stableAnswerCard = useCallback(
     (item: ElicitItem, action: ElicitAction, value: string, field?: string) => {
@@ -4739,7 +4681,7 @@ function ChatInner({
       toggleReaction: stableToggleReaction,
       copyReply: stableCopyReply,
       regenerateReply: stableRegenerateReply,
-      speakRemote: stableSpeakRemote,
+      speak: stableSpeak,
       answerCard: stableAnswerCard,
       settleConfirm: stableSettleConfirm,
       applyFix: stableApplyFix,
@@ -4759,7 +4701,7 @@ function ChatInner({
       stableToggleReaction,
       stableCopyReply,
       stableRegenerateReply,
-      stableSpeakRemote,
+      stableSpeak,
       stableAnswerCard,
       stableSettleConfirm,
       stableApplyFix,
@@ -4977,11 +4919,11 @@ function ChatInner({
                         rowMsgIds[row.index] && rowMsgIds[row.index] === highlightedMsgId,
                       )}
                       speaking={Boolean(
-                        speakingId &&
+                        readAloud.speakingId &&
                           row.item.kind === "assistant" &&
-                          speakingId === (rowMsgIds[row.index] ?? row.item.text),
+                          readAloud.speakingId === (rowMsgIds[row.index] ?? row.item.text),
                       )}
-                      remote={remote}
+                      canSpeak={remote || !voiced}
                       busy={busy}
                       thoughtsFolded={thoughtsFolded}
                       canAct={!remote}

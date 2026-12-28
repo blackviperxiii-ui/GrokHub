@@ -5530,6 +5530,7 @@ pub fn run() {
             voice_live::voice_reply_feed,
             voice_live::voice_reply_finish,
             voice_live::voice_reply_hush,
+            voice_live::voice_pieces,
             voice_live::voice_speak,
             voice_live::get_voice_route,
             voice_live::set_voice_route,
