@@ -8,6 +8,7 @@ import {
   type PlaybookRow,
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { errorText } from "./errorText";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 import "./features/workboard/Workboard.css";
 
@@ -150,7 +151,7 @@ export function Playbooks() {
       ok(`Saved playbook ${name}.`);
     } catch (err) {
       // The editor stays open with the reason.
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -198,7 +199,7 @@ export function Playbooks() {
           </>
         )}
       </p>
-      <StatusLine note={note} />
+      <StatusLine note={note} errorRole="alert" />
       {draft && (
         <form
           ref={editorRef}
@@ -221,7 +222,7 @@ export function Playbooks() {
               setPendingDiscard(null);
             }}
           />
-          {error && <p className="note warn">{error}</p>}
+          {error && <p className="note warn" role="alert">{error}</p>}
           {pendingDiscard && (
             <div ref={discardRef}>
               <ConfirmRow

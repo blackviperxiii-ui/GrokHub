@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { getLivingWall, setLivingWall } from "./api";
 import { PRODUCT_NAME } from "./brand";
+import { errorText } from "./errorText";
 import { Toggle } from "./Toggle";
 
 /** The cabin's words for Settings → Behavior → Living wall. */
@@ -30,7 +31,7 @@ export function LivingWall() {
       setOn((await setLivingWall(next)).on);
       setNote(null);
     } catch (err) {
-      setNote(String(err));
+      setNote(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -44,7 +45,7 @@ export function LivingWall() {
       </Toggle>
       <p className="note">{LIVING_WALL_HELP}</p>
       {note && (
-        <p className="note warn" role="status">
+        <p className="note warn" role="alert">
           {note}
         </p>
       )}

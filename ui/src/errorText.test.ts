@@ -37,6 +37,7 @@ describe("errorText", () => {
     expect(errorText("Catalog unreadable")).toBe("Catalog unreadable");
     expect(errorText("tauriError: pairing code expired.")).toBe("pairing code expired.");
     expect(errorText("Error: TauriError: Model file is missing.")).toBe("Model file is missing.");
+    expect(errorText("Error: invoke failed: Model file is missing.")).toBe("Model file is missing.");
     expect(
       errorText(
         "Failed to start OTBR\nstack backtrace:\n   0: rust_begin_unwind\n   1: core::panicking::panic",

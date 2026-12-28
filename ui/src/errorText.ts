@@ -7,7 +7,7 @@ const INLINE_STACK_RE =
   /\s+at\s+(?:async\s+)?(?:new\s+)?[\w.$<>[\]]*\s*\([^)]*:\d+(?::\d+)?\).*$/;
 
 const ERROR_PREFIX_RE =
-  /^(?:Uncaught\s+)?(?:(?:[A-Z][A-Za-z0-9_]*)?Error|DOMException|TauriError|InvokeError|Rejection)\s*:\s*/i;
+  /^(?:Uncaught\s+)?(?:(?:[A-Z][A-Za-z0-9_]*)?Error|DOMException|TauriError|InvokeError|Rejection|invoke failed)\s*:\s*/i;
 
 const OBJECT_TAG_RE = /^\[object [^\]]+\]$/i;
 const BARE_NOISE_RE = /^(?:undefined|null|NaN|Error|TypeError|InvokeError|Unknown error)$/i;
