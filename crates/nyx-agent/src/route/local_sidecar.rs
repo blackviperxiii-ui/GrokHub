@@ -1604,7 +1604,7 @@ fn note_dead_out_of_memory(side: &Sidecar) {
     match (
         side.launch.as_ref(),
         autoconfig::tune_dir(),
-        autoconfig::profile(),
+        autoconfig::launch_profile(),
     ) {
         (Some(launch), Some(dir), Some(p)) => {
             let bytes = nyx_core::gguf::model_bytes(&side.model);

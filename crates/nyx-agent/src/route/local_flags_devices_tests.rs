@@ -800,3 +800,18 @@ fn a_split_card_the_engine_does_not_list_drops_the_split() {
     let (args, _) = multi(Backend::Cuda, &g, &g, split, &probe(one), &[]);
     assert_eq!(args, strings(&["--device", "CUDA0", "--main-gpu", "0"]));
 }
+
+#[test]
+fn a_cuda_engine_that_also_has_vulkan_leaves_the_other_makers_card_out() {
+    let g = vec![
+        card(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4080", 16_384),
+        card(GpuVendor::Amd, "AMD Radeon RX 7600", 8_192),
+    ];
+    let both = "Available devices:
+  CUDA0: NVIDIA GeForce RTX 4080 (16384 MiB, 16000 MiB free)
+  Vulkan0: NVIDIA GeForce RTX 4080 (16384 MiB, 16000 MiB free)
+  Vulkan1: AMD Radeon RX 7600 (8192 MiB, 8000 MiB free)
+";
+    let (args, _) = multi(Backend::Cuda, &g, &g[..1], None, &probe(both), &[]);
+    assert_eq!(args, strings(&["--device", "CUDA0", "--main-gpu", "0"]));
+}

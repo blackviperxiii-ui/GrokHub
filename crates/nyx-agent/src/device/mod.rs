@@ -151,14 +151,25 @@ fn vram_rows(text: &str) -> Vec<(u64, u64)> {
 }
 
 /// Free VRAM right now (MB) on the cards in `plan`, the ones a model runs
-/// on: `nvidia-smi` for NVIDIA, else (Linux) the DRM sysfs of AMD and other
-/// cards with their own memory. Another vendor's card never stands in. An
+/// on: `nvidia-smi` for NVIDIA, (Linux) the DRM sysfs for AMD, whose driver
+/// alone reports it there. Another vendor's card never stands in. An
 /// empty plan takes whichever reads first. `None` without a reading. Cheap
 /// enough for the governor's slow tick and a launch.
 pub fn free_vram_now(plan: &[Gpu]) -> Option<u64> {
     let vendor = plan.first().map(|g| g.vendor);
     let nvidia = || nvidia_vram_text().map_or_else(Vec::new, |t| vram_rows(&t));
     free_vram_from(vendor, plan, nvidia, drm_vram_rows)
+}
+
+/// [`free_vram_now`] for each card in `plan`, in its order. `None` unless all
+/// of them have a reading.
+pub fn free_vram_each(plan: &[Gpu]) -> Option<Vec<u64>> {
+    let rows = match plan.first()?.vendor {
+        lp::GpuVendor::Nvidia => vram_rows(&nvidia_vram_text()?),
+        lp::GpuVendor::Amd => drm_vram_rows(),
+        _ => return None,
+    };
+    gpu_list::free_per_card(plan, &rows)
 }
 
 fn free_vram_from(
@@ -170,7 +181,8 @@ fn free_vram_from(
     let free = |rows: Vec<(u64, u64)>| gpu_list::free_on(plan, &rows);
     match vendor {
         Some(lp::GpuVendor::Nvidia) => free(nvidia()),
-        Some(_) => free(drm()),
+        Some(lp::GpuVendor::Amd) => free(drm()),
+        Some(_) => None,
         None => free(nvidia()).or_else(|| free(drm())),
     }
 }
@@ -185,7 +197,7 @@ pub fn single_card_free_vram_now(main: Option<&Gpu>) -> Option<u64> {
         .then(nvidia_vram_text)
         .flatten()
         .and_then(|text| nvidia_single_card_free(&text));
-    if discrete.is_some_and(|g| g.vendor == lp::GpuVendor::Nvidia) {
+    if discrete.is_some_and(|g| g.vendor != lp::GpuVendor::Amd) {
         return nvidia;
     }
     nvidia.or_else(|| largest_card_free(&drm_vram_rows()))
@@ -1204,6 +1216,11 @@ mod tests {
             Some(11_000)
         );
         assert_eq!(free(&[]), Some(31_000));
+        // Only AMD's driver reports memory in DRM: an Arc has no reading.
+        assert_eq!(
+            free(&[card(lp::GpuVendor::Intel, "Arc B580", 12_288)]),
+            None
+        );
         assert_eq!(
             free_vram_from(Some(lp::GpuVendor::Amd), &rx, nvidia, Vec::new),
             None

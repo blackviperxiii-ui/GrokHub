@@ -700,7 +700,12 @@ pub(crate) fn resolve(
                 remove_split(args);
                 return pin;
             }
-            if split.is_none() && !lists_unplanned(ctx, &devices, &probe.pci) {
+            // An engine with a second backend also lists another maker's card.
+            let other_maker = !ctx.planned.is_empty()
+                && all
+                    .iter()
+                    .any(|d| !software(d) && ctx.planned.iter().all(|g| other_vendor(d, g)));
+            if split.is_none() && !other_maker && !lists_unplanned(ctx, &devices, &probe.pci) {
                 return pin;
             }
             selected = select_discrete(ctx.gpus, ctx.planned, &devices, &probe.pci, false);

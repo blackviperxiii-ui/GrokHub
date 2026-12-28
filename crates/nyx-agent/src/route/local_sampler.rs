@@ -363,6 +363,7 @@ pub fn start(config_dir: PathBuf, game: impl Fn() -> Option<bool> + Send + 'stat
                 vram_free_mb: crate::device::free_vram_now(&local_autoconfig::launch_gpus_now()),
                 ram_free_mb: crate::device::free_ram_now(),
             }));
+            local_autoconfig::set_card_probe(std::sync::Arc::new(crate::device::free_vram_each));
             run(&config_dir, &game)
         });
     if spawned.is_err() {
@@ -370,11 +371,12 @@ pub fn start(config_dir: PathBuf, game: impl Fn() -> Option<bool> + Send + 'stat
     }
 }
 
-/// Free dedicated VRAM the Windows budget left on the profile, when it read
-/// any. It already counts what the loaded model holds.
+/// Free dedicated VRAM the Windows budget left on the cards a model runs on,
+/// when it read any. It already counts what the loaded model holds.
 fn os_room_mb(p: Option<&nyx_core::local_profile::LocalProfile>) -> Option<u64> {
     let p = p.filter(|p| p.os == "windows")?;
     let mb: u64 = p
+        .device_plan()
         .gpus
         .iter()
         .filter(|g| g.discrete())

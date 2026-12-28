@@ -198,3 +198,30 @@ fn free_memory_counts_only_the_planned_cards() {
     assert_eq!(free_on(&[], &rows), Some(36_000));
     assert_eq!(free_on(&[nvidia("RTX 4090", 24_576)], &[]), None);
 }
+
+#[test]
+fn free_memory_is_shared_by_what_each_card_has_free() {
+    let plan = [nvidia("RTX 4090", 24_000), nvidia("RTX 3060", 12_000)];
+    // A game holds half of the big card.
+    let live = free_per_card(&plan, &[(12_000, 12_000), (24_000, 12_000)]);
+    assert_eq!(live, Some(vec![12_000, 12_000]));
+    assert_eq!(share_free(&plan, 24_000, live.as_deref()), [12_000, 12_000]);
+    // 6,000 MB more comes back when the running model stops.
+    assert_eq!(share_free(&plan, 30_000, live.as_deref()), [16_000, 12_000]);
+    // A plan told to use less scales both down.
+    assert_eq!(share_free(&plan, 12_000, live.as_deref()), [6_000, 6_000]);
+    // Without readings it goes by size.
+    assert_eq!(share_free(&plan, 24_000, None), [16_000, 8_000]);
+    // One card without a reading: no split by readings.
+    assert_eq!(free_per_card(&plan, &[(24_000, 12_000)]), None);
+    assert_eq!(share_free(&[], 24_000, None), Vec::<u64>::new());
+}
+
+#[test]
+fn a_busy_twin_keeps_the_pair_to_its_own_free_memory() {
+    let plan = [nvidia("RTX 3090", 24_000), nvidia("RTX 3090", 24_000)];
+    assert_eq!(
+        share_free(&plan, 30_000, Some(&[24_000, 6_000])),
+        [6_000, 6_000]
+    );
+}

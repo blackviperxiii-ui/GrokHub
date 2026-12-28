@@ -444,6 +444,21 @@ fn uneven_gpus_split_by_their_free_vram() {
 }
 
 #[test]
+fn a_game_on_one_card_shrinks_only_that_cards_share() {
+    let free = FreeNow {
+        vram_free_mb: Some(24_000),
+        ram_free_mb: None,
+    };
+    let split = |cards: Option<&[u64]>| {
+        with_free_cards(mixed_cards(), free, cards)
+            .device_plan()
+            .tensor_split
+    };
+    assert_eq!(split(Some(&[12_000, 12_000])), Some(vec![12_000, 12_000]));
+    assert_eq!(split(None), Some(vec![16_000, 8_000]));
+}
+
+#[test]
 fn a_launch_plans_on_the_cards_its_engine_can_drive() {
     let dir = std::env::temp_dir().join(format!("gh-usable-gpus-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

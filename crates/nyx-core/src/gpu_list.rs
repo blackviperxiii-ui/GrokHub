@@ -137,26 +137,69 @@ pub fn one_discrete(gpus: Vec<Gpu>) -> Vec<Gpu> {
         .collect()
 }
 
-/// Free VRAM (MB) of the cards in `plan` from a reader's `(total, free)`
-/// rows, matched by size. Of same-sized cards the fullest counts first. With
-/// no card to match, the free memory of every row.
-pub fn free_on(plan: &[Gpu], rows: &[(u64, u64)]) -> Option<u64> {
+/// Free VRAM (MB) of each card in `plan` from a reader's `(total, free)`
+/// rows, matched by size. Of same-sized cards the fullest counts first.
+fn matched(plan: &[Gpu], rows: &[(u64, u64)]) -> Vec<Option<u64>> {
     let mut left: Vec<(u64, u64)> = rows.to_vec();
     left.sort_by_key(|(_, free)| *free);
-    let mut sum = None;
-    for g in plan.iter().filter(|g| g.vram_mb > 0) {
-        // The two readings may round differently.
-        let near = left
-            .iter()
-            .enumerate()
-            .filter(|(_, (total, _))| total.abs_diff(g.vram_mb) <= 256)
-            .min_by_key(|(_, (total, _))| total.abs_diff(g.vram_mb))
-            .map(|(i, _)| i);
-        if let Some(i) = near {
-            sum = Some(sum.unwrap_or(0) + left.remove(i).1);
-        }
+    plan.iter()
+        .map(|g| {
+            // The two readings may round differently.
+            let near = left
+                .iter()
+                .enumerate()
+                .filter(|(_, (total, _))| g.vram_mb > 0 && total.abs_diff(g.vram_mb) <= 256)
+                .min_by_key(|(_, (total, _))| total.abs_diff(g.vram_mb))
+                .map(|(i, _)| i)?;
+            Some(left.remove(near).1)
+        })
+        .collect()
+}
+
+/// Free VRAM (MB) across the cards in `plan`, from one maker's rows. With no
+/// card to match, the free memory of every row.
+pub fn free_on(plan: &[Gpu], rows: &[(u64, u64)]) -> Option<u64> {
+    let found: Vec<u64> = matched(plan, rows).into_iter().flatten().collect();
+    if !found.is_empty() {
+        return Some(found.iter().sum());
     }
-    sum.or_else(|| (!rows.is_empty()).then(|| rows.iter().map(|r| r.1).sum()))
+    (!rows.is_empty()).then(|| rows.iter().map(|r| r.1).sum())
+}
+
+/// Free VRAM (MB) of every card in `plan`, in its order. `None` unless each
+/// one has a row.
+pub fn free_per_card(plan: &[Gpu], rows: &[(u64, u64)]) -> Option<Vec<u64>> {
+    matched(plan, rows).into_iter().collect()
+}
+
+/// `total` free MB shared over the cards in `plan`. With each card's own
+/// reading in `live`, a card gets what it has free, and memory beyond the
+/// readings (what the running model gives back) goes by size, as does all of
+/// it without readings. Same-sized cards get the smaller reading of the two:
+/// nothing tells which one the engine lists first.
+pub fn share_free(plan: &[Gpu], total: u64, live: Option<&[u64]>) -> Vec<u64> {
+    let size: u64 = plan.iter().map(|g| g.vram_mb).sum();
+    let by_size = |mb: u64, g: &Gpu| mb.saturating_mul(g.vram_mb).checked_div(size).unwrap_or(mb);
+    let live = live.filter(|l| l.len() == plan.len());
+    let read: u64 = live.map_or(0, |l| l.iter().sum());
+    plan.iter()
+        .map(|g| {
+            let own = live.map_or(0, |l| {
+                plan.iter()
+                    .zip(l)
+                    .filter(|(o, _)| o.vram_mb == g.vram_mb)
+                    .map(|(_, free)| *free)
+                    .min()
+                    .unwrap_or(0)
+            });
+            let mb = if total >= read {
+                own + by_size(total - read, g)
+            } else {
+                own.saturating_mul(total) / read
+            };
+            mb.min(g.vram_mb)
+        })
+        .collect()
 }
 
 #[cfg(test)]

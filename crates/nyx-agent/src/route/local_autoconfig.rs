@@ -1593,6 +1593,8 @@ struct Live {
     overrides: Overrides,
     /// The cabin's live free-memory read, taken at every launch.
     free_probe: Option<Arc<dyn Fn() -> FreeNow + Send + Sync>>,
+    /// The same read for each card, for a plan across several.
+    card_probe: Option<CardProbe>,
     /// Free VRAM once the running model was resident (MB): what is left with
     /// our own model loaded, so only someone else's use counts as a drop.
     launch_free_vram_mb: Option<u64>,
@@ -1623,23 +1625,35 @@ pub fn set_free_probe(probe: Arc<dyn Fn() -> FreeNow + Send + Sync>) {
     }
 }
 
+/// Free VRAM (MB) of each of the given cards, `None` when one can't be read.
+type CardProbe = Arc<dyn Fn(&[Gpu]) -> Option<Vec<u64>> + Send + Sync>;
+
+/// The live read of each card on its own, for a plan across several. The sum
+/// in [`FreeNow`] can't say which of them a game is using.
+pub fn set_card_probe(probe: CardProbe) {
+    if let Ok(mut l) = live().lock() {
+        l.card_probe = Some(probe);
+    }
+}
+
 /// The profile with its free memory replaced by a live reading. Free VRAM
 /// goes to the plan's GPUs in proportion to their size.
-pub fn with_free_now(mut p: LocalProfile, now: FreeNow) -> LocalProfile {
+pub fn with_free_now(p: LocalProfile, now: FreeNow) -> LocalProfile {
+    with_free_cards(p, now, None)
+}
+
+/// [`with_free_now`], with what each card of the plan has free when known.
+fn with_free_cards(mut p: LocalProfile, now: FreeNow, cards: Option<&[u64]>) -> LocalProfile {
     if let Some(vram) = now.vram_free_mb {
-        let plan = p.device_plan();
-        let total: u64 = plan.gpus.iter().map(|g| g.vram_mb).sum();
+        let plan = p.device_plan().gpus;
+        let shares = gpu_list::share_free(&plan, vram, cards);
         for g in p.gpus.iter_mut() {
-            if plan
-                .gpus
+            if let Some((_, share)) = plan
                 .iter()
-                .any(|pg| pg.name == g.name && pg.vram_mb == g.vram_mb)
+                .zip(&shares)
+                .find(|(pg, _)| pg.name == g.name && pg.vram_mb == g.vram_mb)
             {
-                let share = vram
-                    .saturating_mul(g.vram_mb)
-                    .checked_div(total)
-                    .unwrap_or(vram);
-                g.free_vram_mb = Some(share.min(g.vram_mb));
+                g.free_vram_mb = Some(*share);
             }
         }
     }
@@ -1711,6 +1725,7 @@ pub fn free_now() -> FreeNow {
 pub(crate) fn reset_free_probe() {
     if let Ok(mut l) = live().lock() {
         l.free_probe = None;
+        l.card_probe = None;
         l.launch_free_vram_mb = None;
         l.before_launch = FreeNow::default();
         l.own = FreeNow::default();
@@ -1755,6 +1770,7 @@ fn live() -> &'static Mutex<Live> {
             state: GovState::Normal,
             overrides: Overrides::default(),
             free_probe: None,
+            card_probe: None,
             launch_free_vram_mb: None,
             before_launch: FreeNow::default(),
             own: FreeNow::default(),
@@ -2373,7 +2389,7 @@ fn planned_as(
     gaming: bool,
     projector: Option<&ProjectorArgs>,
 ) -> Option<Planning> {
-    let (p, dir, state, o, probe) = {
+    let (p, dir, state, o, probe, card_probe) = {
         let l = live().lock().ok()?;
         (
             l.profile.clone()?,
@@ -2381,6 +2397,7 @@ fn planned_as(
             l.state,
             l.overrides.clone(),
             l.free_probe.clone(),
+            l.card_probe.clone(),
         )
     };
     let p = LocalProfile {
@@ -2389,7 +2406,11 @@ fn planned_as(
     };
     // Plan against the memory free right now, not the probe's at setup.
     let now = free.unwrap_or_else(|| probe.as_ref().map(|f| f()).unwrap_or_default());
-    let p = with_free_now(p, now);
+    let plan = p.device_plan().gpus;
+    let cards = card_probe
+        .filter(|_| plan.len() > 1)
+        .and_then(|read| read(&plan));
+    let p = with_free_cards(p, now, cards.as_deref());
     #[cfg(windows)]
     let p = crate::device::windows_vram::limit_profile(p);
     let mut meta = gguf::read_meta(model).ok()?;
