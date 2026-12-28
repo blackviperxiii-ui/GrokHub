@@ -76,7 +76,7 @@ fn parse_transform(text: &str) -> Result<PlateMatrix, String> {
         .ok_or_else(|| "The 3MF has an invalid build transform.".into())
 }
 
-fn unit_mm(unit: &str) -> Result<f64, String> {
+pub(super) fn unit_mm(unit: &str) -> Result<f64, String> {
     match unit {
         "micron" => Ok(0.001),
         "millimeter" => Ok(1.0),
@@ -90,12 +90,16 @@ fn unit_mm(unit: &str) -> Result<f64, String> {
 
 /// Rewrite only the build items, keeping meshes, paint and other package data.
 fn transform_3mf(package: &[u8], m: &PlateMatrix) -> Result<Vec<u8>, String> {
+    transform_items(package, |_| *m)
+}
+
+/// Do `matrix(n)` to the n-th build item, from 0, in millimetres.
+pub(super) fn transform_items(
+    package: &[u8],
+    matrix: impl Fn(usize) -> PlateMatrix,
+) -> Result<Vec<u8>, String> {
     let info = read_3mf_bytes(package)?;
     let unit = unit_mm(&info.unit)?;
-    let mut local = *m;
-    for v in &mut local[9..] {
-        *v /= unit;
-    }
     let main = super::layout::main_entry(package)?;
     let mut archive = open(package)?;
     let mut budget = MAX_INFLATED;
@@ -124,6 +128,10 @@ fn transform_3mf(package: &[u8], m: &PlateMatrix) -> Result<Vec<u8>, String> {
                         Some(t) => parse_transform(&t)?,
                         None => [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.],
                     };
+                    let mut local = matrix(items);
+                    for v in &mut local[9..] {
+                        *v /= unit;
+                    }
                     let mut combined = [0.0; 12];
                     for row in 0..4 {
                         for col in 0..3 {

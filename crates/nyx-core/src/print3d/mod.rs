@@ -6,6 +6,8 @@
 //!   one, and puts them back after an edit.
 //! - [`slicer`] runs the managed, pinned OrcaSlicer CLI out-of-process.
 //! - [`engines`] lists the slicers to choose from and installs them on request.
+//! - [`pipeline`] slices with the chosen engine and packs what it wrote.
+//! - [`estimates`] reads the time, weight, length and cost of a sliced file.
 //! - [`threemf`] provides native 3MF/STL I/O backed by `lib3mf` (MIT).
 //! - [`mesh_worker`] drives the sealed Python geometry sidecar (`manifold3d` + `trimesh`).
 //!
@@ -15,12 +17,14 @@
 
 pub mod cad;
 pub mod engines;
+pub mod estimates;
 pub mod gen3d;
 mod layout;
 pub mod mesh_worker;
 pub mod paint;
-pub mod plate;
 pub mod painted;
+pub mod pipeline;
+pub mod plate;
 pub mod profiles;
 mod slice_progress;
 pub mod slicer;
@@ -56,14 +60,12 @@ pub use mesh_worker::{
     BrepCompileRequest, BrepCompileResult, CadCapabilities, MeshCheck, MeshCheckItem, MeshInspect,
     MeshRepair, MeshSplit, MeshWorkerClient, SplitRequest, WorkerError, WorkerLaunch,
 };
-pub use painted::{
-    extract_plate_gcode, Painted, PaintedFilament, PaintedSummary, SlicedFilament,
-};
+pub use painted::{extract_plate_gcode, Painted, PaintedFilament, PaintedSummary, SlicedFilament};
 pub use profiles::{CrealityProfiles, ResolvedProfiles, WasteReduction};
 pub use slice_progress::SliceProgress;
 pub use slicer::{
-    build_cli_args, export_stls, export_stls_args, slice_headless, slice_repaired,
-    slice_with_progress, SliceError, SliceRequest, SliceResult, ORCA_SLICER, ORCA_VERSION,
+    build_cli_args, export_stls, export_stls_args, slice_headless, slice_repaired, SliceError,
+    SliceRequest, SliceResult, ORCA_SLICER, ORCA_VERSION,
 };
 pub use split::{
     split_on_host, split_oversized, HostDrivers, RouteSkip, SplitDrivers, SplitJob, SplitOutcome,

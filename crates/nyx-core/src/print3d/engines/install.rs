@@ -8,7 +8,6 @@
 //! the app's own only when they weren't on the computer before.
 
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -19,11 +18,14 @@ use crate::model_download::{Control, Progress};
 use crate::proc_util::{capture_cancellable, capture_within, command, CaptureOutcome, Captured};
 use crate::runtime_download::{self as rd, ArchiveFormat, Fetch, Outcome};
 
-use super::super::slicer::change_files;
+use super::super::plate::Scratch;
 use super::detect::{find_program, in_program_folders, Host, FLATPAK_USER_BIN};
 use super::jobs::{End, Step};
+use super::launch;
 use super::release::{self, Target};
-use super::{engine, engines_dir, orca_mark, remember_check, Engine, EngineId, Os, ORCA_SLICER};
+use super::{
+    change_files, engine, engines_dir, orca_mark, remember_check, Engine, EngineId, Os, ORCA_SLICER,
+};
 
 const CURRENT: &str = "current.json";
 const OUTPUT_CAP: u64 = 256 * 1024;
@@ -181,7 +183,9 @@ fn install_release(
         Place::Folder { build, .. } => Some(build),
         _ => None,
     });
-    drop_builds(&home, old.as_deref());
+    if let Ok(_free) = change_files(engine.id) {
+        drop_builds(&home, old.as_deref());
+    }
     let part = rd::fetch_asset(&home, &asset, ports.fetch, ctl, &mut |p| {
         on(download_step(p))
     })
@@ -220,7 +224,10 @@ fn install_release(
         let _ = fs::remove_dir_all(&into);
         return Err(End::Failed(why));
     }
-    drop_builds(&home, Some(&build));
+    // A slice that still runs the old build keeps it; the next install drops it.
+    if let Ok(_free) = change_files(engine.id) {
+        drop_builds(&home, Some(&build));
+    }
     Ok(())
 }
 
@@ -236,6 +243,7 @@ fn install_setup(
 ) -> Result<(), End> {
     let ours = managed(config, host, engine.id).map(|m| m.program);
     let had = in_program_folders(engine, host).is_some();
+    let _free = change_files(engine.id).map_err(End::Failed)?;
     let setup = with_extension(part, "exe").map_err(End::Failed)?;
     let ran = run_setup(host, &setup, "/S", true);
     let _ = fs::remove_file(setup);
@@ -353,7 +361,7 @@ fn install_orca(
         return check_in_place(config, host, engine, ports, &program);
     }
     // Asked before the download too, so it isn't wasted.
-    drop(change_files().map_err(End::Failed)?);
+    drop(change_files(engine.id).map_err(End::Failed)?);
     // Unpacked and started elsewhere first, so a bad release never replaces
     // the copy the Slicer tab runs.
     let trial = dir(config, engine).join("trial");
@@ -363,7 +371,7 @@ fn install_orca(
     on(Step::Checking);
     let health = (ports.check)(engine.id, &program);
     let placed = started(engine, &health)
-        .and_then(|()| change_files())
+        .and_then(|()| change_files(engine.id))
         .and_then(|_free| replace(engine, &ORCA_SLICER.dir(&trial), &ORCA_SLICER.dir(config)));
     let _ = fs::remove_dir_all(&trial);
     placed.map_err(End::Failed)?;
@@ -595,8 +603,8 @@ fn copy_from_disk_image(
 /// Remove the app's own copy. Slicers found elsewhere are never touched.
 pub fn remove(config: &Path, host: &Host, id: EngineId) -> Result<(), String> {
     let engine = engine(id);
+    let _free = change_files(id)?;
     if id == EngineId::OrcaSlicer && orca_mark(config).is_some() {
-        let _free = change_files()?;
         return discard(engine, &ORCA_SLICER.dir(config));
     }
     let Some(current) = read_current(config, id) else {
@@ -645,18 +653,13 @@ fn discard(engine: &Engine, dir: &Path) -> Result<(), String> {
 /// Start the program with its help option and read the version it reports.
 pub fn check(id: EngineId, program: &Path) -> Health {
     let engine = engine(id);
-    let mut cmd = command(program);
-    cmd.arg(engine.help);
-    if let Some(dir) = program.parent() {
-        cmd.current_dir(dir);
-        // CuraEngine's libraries sit beside it once it is out of its AppImage.
-        if id == EngineId::CuraEngine && dir.ancestors().any(|d| d.ends_with("squashfs-root")) {
-            cmd.env("LD_LIBRARY_PATH", dir);
-        }
+    let mut cmd = launch::command_for(id, program, None);
+    // Some leave a log in the folder they start in.
+    let folder = Scratch::new().ok();
+    if let (None, Some(folder)) = (cmd.get_current_dir(), &folder) {
+        cmd.current_dir(&folder.0);
     }
-    if is_appimage(program) && !can_mount_appimages() {
-        cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
-    }
+    cmd.args(engine.help);
     match capture_within(&mut cmd, CHECK_TIMEOUT, OUTPUT_CAP) {
         Some(out) => read_check(engine, &out),
         None => Health {
@@ -698,18 +701,6 @@ fn reason(out: &Captured) -> String {
             Some(code) => format!("it stopped with code {code}"),
             None => "it was stopped by the system".into(),
         })
-}
-
-/// AppImages carry `AI` at byte 8.
-fn is_appimage(path: &Path) -> bool {
-    let mut head = [0u8; 10];
-    fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .is_ok_and(|()| &head[8..] == b"AI")
-}
-
-fn can_mount_appimages() -> bool {
-    Path::new("/dev/fuse").exists() && rd::system_lib_found("libfuse.so.2")
 }
 
 /// The first dotted number: `PrusaSlicer-2.9.8+linux` is `2.9.8`.

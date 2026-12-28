@@ -57,3 +57,7 @@
 .slice-job progress {
   width: 100%;
 }
+
+.slice-path {
+  overflow-wrap: anywhere;
+}

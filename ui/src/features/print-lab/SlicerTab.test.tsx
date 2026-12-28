@@ -12,6 +12,7 @@ vi.mock("./sliceApi", () => ({
   sliceStart: vi.fn(),
   sliceStatus: vi.fn(),
   sliceCancel: vi.fn(),
+  onSliceProgress: vi.fn(),
 }));
 
 const K2 = "Creality K2 Plus 0.4 nozzle";
@@ -21,13 +22,19 @@ const ABS = "Hyper ABS @K2 Plus-all";
 
 const RUNNING: sliceApi.SliceJob = { id: 4, model: "part.stl", state: "running", percent: 16, message: "Generating walls" };
 const DONE: sliceApi.SliceJob = {
-  id: 4, model: "part.stl", state: "done", saved: "part-sliced.gcode.3mf", predictionS: 2036, totalGrams: 33.5,
+  id: 4, model: "part.stl", state: "done", slicer: "Creality Print", saved: "part-sliced.gcode.3mf",
+  path: "/home/user/.config/nyx-agent/print-lab/part-sliced.gcode.3mf", predictionS: 2036, layers: [120],
+  totalGrams: 33.5, cost: 0.84,
   filaments: [
-    { number: 1, name: HYPER, material: "PLA", color: "#F2754E", grams: 31 },
-    { number: 2, name: ABS, material: "ABS", color: null, grams: 2.5 },
+    { number: 1, name: HYPER, material: "PLA", color: "#F2754E", grams: 31, lengthM: 10.39 },
+    { number: 2, name: ABS, material: "ABS", color: null, grams: 2.5, lengthM: 0.84 },
   ],
   calibration: true,
 };
+
+/** Sends a slice event the way the app does. */
+let progress: (job: sliceApi.SliceJob) => void;
+const unlisten = vi.fn();
 
 function sliceButton() {
   return screen.findByRole("button", { name: "Slice" });
@@ -42,7 +49,8 @@ beforeEach(() => {
   ]);
   vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({
     defaultMachine: K2,
-    slicerInstalled: true,
+    slicer: "Creality Print",
+    slicerInstalled: true, slicerProblem: null,
     printers: [
       { model: "Creality Ender-5 Max", machines: ["Creality Ender-5 Max 0.4 nozzle", "Creality Ender-5 Max 0.8 nozzle"] },
       { model: "Creality K2 Plus", machines: ["Creality K2 Plus 0.2 nozzle", K2] },
@@ -57,6 +65,11 @@ beforeEach(() => {
   vi.mocked(sliceApi.sliceStatus).mockReset().mockResolvedValue(null);
   vi.mocked(sliceApi.sliceStart).mockReset().mockResolvedValue(RUNNING);
   vi.mocked(sliceApi.sliceCancel).mockReset().mockResolvedValue(undefined);
+  unlisten.mockReset();
+  vi.mocked(sliceApi.onSliceProgress).mockReset().mockImplementation(async (handler) => {
+    progress = handler;
+    return unlisten;
+  });
 });
 
 afterEach(() => vi.useRealTimers());
@@ -106,16 +119,25 @@ describe("SlicerTab", () => {
     }));
   });
 
-  it("explains a nozzle without filaments and asks before downloading OrcaSlicer", async () => {
+  it("explains a nozzle without filaments and offers to download the chosen slicer", async () => {
     const user = userEvent.setup();
     const catalog = await sliceApi.slicerCatalog();
     vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...catalog, slicerInstalled: false });
     render(<SlicerTab />);
-    await user.click(await screen.findByRole("button", { name: "Download OrcaSlicer and slice" }));
+    await user.click(await screen.findByRole("button", { name: "Download Creality Print and slice" }));
     expect(sliceApi.sliceStart).toHaveBeenCalledWith(expect.objectContaining({ install: true }));
     await user.selectOptions(screen.getByLabelText("Printer"), "Creality Ender-5 Max");
     expect(await screen.findByText(/No bundled filament fits this printer and nozzle/)).toBeVisible();
     expect(screen.queryByRole("button", { name: /slice/i })).not.toBeInTheDocument();
+  });
+
+  it("offers no download this computer can't use", async () => {
+    const catalog = await sliceApi.slicerCatalog();
+    const slicerProblem = "Creality Print has no download for this computer. Choose OrcaSlicer under Slicer engines in Settings.";
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...catalog, slicerInstalled: false, slicerProblem });
+    render(<SlicerTab />);
+    expect(await screen.findByText(slicerProblem)).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Slice" })).toBeDisabled();
   });
 
   it("picks up a running slice, stops it, and shows a refused start", async () => {
@@ -126,7 +148,7 @@ describe("SlicerTab", () => {
     await user.click(screen.getByRole("button", { name: "Stop" }));
     expect(sliceApi.sliceCancel).toHaveBeenCalledWith(4);
     expect(screen.getByRole("button", { name: "Stopping…" })).toBeDisabled();
-    vi.mocked(sliceApi.sliceStatus).mockResolvedValue({ id: 4, model: "part.stl", state: "stopped" });
+    act(() => progress({ id: 4, model: "part.stl", state: "stopped" }));
     expect(await screen.findByText("Stopped slicing part.stl. Nothing was saved.")).toBeVisible();
 
     vi.mocked(sliceApi.sliceStart).mockRejectedValue(new Error("3 background tasks are already running."));
@@ -134,13 +156,40 @@ describe("SlicerTab", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("3 background tasks are already running.");
   });
 
+  it("follows progress events and ignores a late answer about a slice that ended", async () => {
+    let answer: (job: sliceApi.SliceJob) => void = () => {};
+    vi.mocked(sliceApi.sliceStatus).mockResolvedValueOnce(RUNNING)
+      .mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    const { unmount } = render(<SlicerTab />);
+    expect(await screen.findByText("Slicing part.stl: Generating walls (16%)")).toBeVisible();
+    act(() => progress({ ...RUNNING, percent: 71, message: "Exporting G-code" } as sliceApi.SliceJob));
+    expect(screen.getByText("Slicing part.stl: Exporting G-code (71%)")).toBeVisible();
+    act(() => progress(DONE));
+    await act(async () => answer(RUNNING));
+    expect(screen.getByText(/Saved part-sliced\.gcode\.3mf with Creality Print/)).toBeVisible();
+    unmount();
+    expect(unlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it("still follows a slice when events can't be heard", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(sliceApi.onSliceProgress).mockRejectedValue(new Error("no events"));
+    vi.mocked(sliceApi.sliceStatus).mockResolvedValueOnce(RUNNING).mockResolvedValue(DONE);
+    render(<SlicerTab />);
+    expect(await screen.findByText("Slicing part.stl: Generating walls (16%)")).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(2100));
+    expect(screen.getByText(/Saved part-sliced\.gcode\.3mf/)).toBeVisible();
+  });
+
   it("drops a failed progress read once the next one works", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.mocked(sliceApi.sliceStatus)
       .mockResolvedValueOnce(RUNNING)
       .mockRejectedValueOnce("busy")
       .mockResolvedValue(DONE);
     render(<SlicerTab />);
     expect(await screen.findByText("Couldn't read the slicing progress: busy")).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(2100));
     expect(await screen.findByText(/Saved part-sliced\.gcode\.3mf/)).toBeVisible();
     expect(screen.queryByText(/Couldn't read the slicing progress/)).not.toBeInTheDocument();
   });
@@ -152,11 +201,16 @@ describe("SlicerTab", () => {
     const { rerender } = render(<SlicerTab picked="part.stl" />);
     await user.click(await sliceButton());
     vi.mocked(sliceApi.sliceStatus).mockResolvedValue(DONE);
-    await act(() => vi.advanceTimersByTimeAsync(600));
+    act(() => progress(DONE));
     const result = await screen.findByRole("region", { name: "Slice estimate" });
     expect(result).toHaveTextContent("Print time: 34 min");
     const rows = within(result).getAllByRole("row").map((row) => row.textContent);
-    expect(rows).toEqual(["FilamentWeight", `1. ${HYPER}31.0 g`, `2. ${ABS}2.5 g`, "Total33.5 g"]);
+    expect(rows).toEqual([
+      "FilamentWeightLength", `1. ${HYPER}31.0 g10.39 m`, `2. ${ABS}2.5 g0.84 m`, "Total33.5 g11.23 m",
+    ]);
+    expect(result).toHaveTextContent("Layers: 120");
+    expect(result).toHaveTextContent("Filament cost: 0.84");
+    expect(result).toHaveTextContent("/home/user/.config/nyx-agent/print-lab/part-sliced.gcode.3mf");
     expect(result).toHaveTextContent("Calibration: on.");
 
     const reads = vi.mocked(api.printLabModels).mock.calls.length;
@@ -167,7 +221,7 @@ describe("SlicerTab", () => {
     expect(screen.queryByText(/Saved sliced file/)).not.toBeInTheDocument();
 
     const polls = vi.mocked(sliceApi.sliceStatus).mock.calls.length;
-    await act(() => vi.advanceTimersByTimeAsync(2000));
+    await act(() => vi.advanceTimersByTimeAsync(5000));
     expect(vi.mocked(sliceApi.sliceStatus).mock.calls.length).toBe(polls);
   });
 });

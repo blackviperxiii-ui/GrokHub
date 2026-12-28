@@ -337,7 +337,8 @@ const PRINT_LAB = {
   },
   catalog: {
     defaultMachine: "K2 Plus 0.4 nozzle",
-    slicerInstalled: true,
+    slicer: "Creality Print",
+    slicerInstalled: true, slicerProblem: null,
     printers: [{ model: "K2 Plus", machines: ["K2 Plus 0.4 nozzle"] }],
   },
   options: {

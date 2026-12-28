@@ -115,8 +115,8 @@ export function SlicerEngines() {
       <div className="slicer-engines-head">
         <p className="note">
           A slicer turns a 3D model into a file your printer can print. Each one is a separate program, downloaded from
-          its own makers. For now the Slicer tab slices only with the OrcaSlicer that {PRODUCT_NAME} installs, on
-          Windows and Linux; your default is saved for when it can use the others.
+          its own makers. Print Lab slices with the one you make the default. Creality Print, Bambu Studio and OrcaSlicer
+          can print with several filaments; PrusaSlicer and CuraEngine take one.
         </p>
         <button type="button" className="quiet" disabled={looking} onClick={() => void look(true)}>
           {looking ? "Looking…" : "Re-detect"}

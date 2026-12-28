@@ -173,13 +173,20 @@ impl Lists {
         }
     }
 
-    fn facts(self, mut used: BTreeSet<u8>, bytes: Option<u64>) -> Option<JobFacts> {
+    fn facts(mut self, mut used: BTreeSet<u8>, bytes: Option<u64>) -> Option<JobFacts> {
         if self.materials.iter().all(String::is_empty) {
             return None;
         }
         // A file with no tool change prints with its first filament.
         if used.is_empty() {
             used.insert(0);
+        }
+        // Bambu Studio puts commas between the notes, with no quotes.
+        if let [all] = &self.notes[..] {
+            let each: Vec<_> = all.split(',').map(|n| n.trim().to_string()).collect();
+            if each.len() == self.materials.len() {
+                self.notes = each;
+            }
         }
         let manual_pa = used.iter().any(|&t| {
             self.notes

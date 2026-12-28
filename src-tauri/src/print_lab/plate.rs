@@ -227,7 +227,7 @@ pub(crate) async fn print_lab_plate_install_slicer(
 ) -> Result<(), String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || install_slicer(&dir, &|| false, &mut |_| {}))
+    tauri::async_runtime::spawn_blocking(move || install_slicer(&dir))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -247,41 +247,23 @@ pub(crate) fn lock_slicer(stop: &dyn Fn() -> bool) -> Option<MutexGuard<'static,
     }
 }
 
-/// Install the pinned OrcaSlicer, for the plate tools, the Slicer tab or the
-/// agent's slice tool. `on` gets the percent downloaded, when known.
-pub(crate) fn install_slicer(
-    dir: &Path,
-    stop: &dyn Fn() -> bool,
-    on: &mut dyn FnMut(Option<u8>),
-) -> Result<(), String> {
+/// Install the pinned OrcaSlicer for the plate tools.
+fn install_slicer(dir: &Path) -> Result<(), String> {
     require_print_lab()?;
-    let _guard = lock_slicer(stop).ok_or("The OrcaSlicer download stopped.")?;
+    let _guard = SLICER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if slicer::installed(dir) {
         return Ok(());
     }
     nyx_core::offline::refuse()?;
     let key = nyx_core::runtime_download::platform_key()
         .ok_or("OrcaSlicer has no build for this computer.")?;
-    use nyx_core::model_download::Progress;
     use nyx_core::runtime_download::Outcome;
-    let control = nyx_core::model_download::Control::default();
     slicer::download(
         dir,
         key,
         &crate::local_engine::HttpEngineFetch,
-        &control,
-        &mut |progress| {
-            if stop() {
-                control.cancel();
-            }
-            on(match progress {
-                Progress::Bytes {
-                    done,
-                    total: Some(total),
-                } if total > 0 => Some((done.min(total) * 100 / total) as u8),
-                _ => None,
-            });
-        },
+        &nyx_core::model_download::Control::default(),
+        &mut |_| {},
     )
     .map(|_| ())
     .map_err(|e| match e {
