@@ -66,6 +66,7 @@ fn dense_12b() -> GgufMeta {
         key_length_swa: 0,
         value_length_swa: 0,
         full_attention_interval: 0,
+        ..GgufMeta::default()
     }
 }
 
@@ -1705,6 +1706,7 @@ fn coding_36l(file_mb: u64) -> GgufMeta {
         key_length_swa: 0,
         value_length_swa: 0,
         full_attention_interval: 0,
+        ..GgufMeta::default()
     }
 }
 
@@ -1946,6 +1948,7 @@ fn s4_ac2_measured_expert_bytes_beat_80pct_heuristic_for_large_moe() {
         key_length_swa: 0,
         value_length_swa: 0,
         full_attention_interval: 0,
+        ..GgufMeta::default()
     };
     let a = autoconfig(
         &p,
