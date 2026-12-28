@@ -763,9 +763,9 @@ fn atem_calls(text: &str) -> Vec<Written> {
             };
             // Lists and objects are JSON. Everything else is the text itself.
             let nested = value.trim_start().starts_with(['{', '[']);
-            let value = Some(value)
-                .filter(|_| nested)
-                .and_then(|value| serde_json::from_str(value).ok())
+            let value = nested
+                .then(|| serde_json::from_str(value).ok())
+                .flatten()
                 .unwrap_or_else(|| json!(value));
             fields.insert(xml_text(key), value);
         }

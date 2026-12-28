@@ -304,7 +304,7 @@ mod tests {
             .collect();
         assert!(chat.len() >= 10, "{}", chat.len());
         for model in chat {
-            let family = Family::known("", &model.id);
+            let family = Family::known("", model.id);
             let expected = match model.id {
                 id if id.starts_with("qwen") => Family::Qwen,
                 id if id.starts_with("nvidia-nemotron") => Family::Qwen,
