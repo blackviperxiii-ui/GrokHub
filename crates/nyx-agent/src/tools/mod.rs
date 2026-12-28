@@ -547,7 +547,9 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         // Asking `stop` first lets a halt seen there reach the tasks.
         let halted = || {
             (ctx.stop)();
-            ctx.tasks.as_ref().is_some_and(|hub| hub.is_halted())
+            ctx.tasks
+                .as_ref()
+                .is_some_and(|hub| hub.is_halted_everywhere())
         };
         // Where background tasks are on, a command that outlives its timeout
         // keeps running as one instead of being killed.

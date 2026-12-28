@@ -5,7 +5,8 @@ use std::path::Path;
 use crate::{ContentPart, InputItem};
 
 use super::events::{
-    cabin_note, drop_failed_draft, drop_refused_draft, stop_for_halt, stop_with_note, take_steers,
+    cabin_note, drop_failed_draft, drop_refused_draft, halted_everywhere, stop_for_halt,
+    stop_with_note, take_steers,
 };
 use super::{LoopEvent, LoopIn, StopReason};
 
@@ -778,7 +779,7 @@ fn run_edit_verification(
             input.workspace,
             Some(input.conversation_id),
             lint,
-            (&stop, &|| stop_for_halt(input)),
+            (&stop, &|| halted_everywhere(input)),
         );
         on_event(LoopEvent::Tool {
             id: lint_id,
@@ -894,7 +895,7 @@ fn run_edit_verification(
             input.workspace,
             Some(input.conversation_id),
             &cmd,
-            (&stop, &|| stop_for_halt(input)),
+            (&stop, &|| halted_everywhere(input)),
         );
         on_event(LoopEvent::Tool {
             id: verify_id,

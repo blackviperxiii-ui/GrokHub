@@ -139,10 +139,22 @@ pub(super) fn stop_for_halt(input: &LoopIn<'_>) -> bool {
     let stop = input.halt.halted() || input.tasks.as_ref().is_some_and(|hub| hub.is_halted());
     if stop {
         if let Some(tasks) = &input.tasks {
+            if input.halt.everywhere() {
+                tasks.mark_halted_everywhere();
+            }
             tasks.halt_all();
         }
     }
     stop
+}
+
+/// Whether everything was halted, which gives a command no time to end.
+pub(super) fn halted_everywhere(input: &LoopIn<'_>) -> bool {
+    input.halt.everywhere()
+        || input
+            .tasks
+            .as_ref()
+            .is_some_and(|hub| hub.is_halted_everywhere())
 }
 
 pub(super) fn inject_notices(input: &LoopIn<'_>, history: &mut Vec<InputItem>) {

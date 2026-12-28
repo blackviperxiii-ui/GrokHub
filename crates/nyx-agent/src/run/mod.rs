@@ -21,12 +21,12 @@ use crate::tasks::TaskHub;
 use crate::tools::DesktopOps;
 use crate::{CancelToken, InputItem, ModelClient, Usage};
 
-#[allow(unused_imports)]
-pub(crate) use events::{emit_panel, emit_tool, emit_tool_with_app};
-pub(crate) use finalize::citation_note;
 pub use background_checkpoint::{
     bind_background_checkpoint, BackgroundCheckpoint, BackgroundCheckpointGuard,
 };
+#[allow(unused_imports)]
+pub(crate) use events::{emit_panel, emit_tool, emit_tool_with_app};
+pub(crate) use finalize::citation_note;
 pub use job_tools::{bind_job_tool_set, clear_job_tool_set, JobToolSetGuard};
 pub(crate) use job_tools::{bind_narrower_tool_set, has_job_tool_set};
 #[allow(unused_imports)]
@@ -406,6 +406,11 @@ impl Default for SteerQueue {
 
 pub trait HaltCheck {
     fn halted(&self) -> bool;
+
+    /// Halted with everything else, not by this chat's own Stop.
+    fn everywhere(&self) -> bool {
+        self.halted()
+    }
 }
 
 pub struct LoopIn<'a> {

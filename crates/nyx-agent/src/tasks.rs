@@ -281,6 +281,8 @@ struct HubInner {
     /// finish notice would only repeat it.
     joined: HashSet<String>,
     halted: bool,
+    /// Everything was halted, not only this session.
+    halted_everywhere: bool,
     pending_usage: crate::Usage,
 }
 
@@ -363,6 +365,7 @@ impl TaskHub {
                 notices: VecDeque::new(),
                 joined: HashSet::new(),
                 halted: false,
+                halted_everywhere: false,
                 pending_usage: crate::Usage::default(),
             }),
             nonce: crate::work::random_base36(12),
@@ -384,7 +387,19 @@ impl TaskHub {
 
     /// A new user turn may start tasks again. Processes killed by Halt stay dead.
     pub fn reopen(&self) {
-        self.lock().halted = false;
+        let mut hub = self.lock();
+        hub.halted = false;
+        hub.halted_everywhere = false;
+    }
+
+    /// Whether Halt stopped everything. The chat's own Stop halts its hub
+    /// too, but leaves a running command time to clean up.
+    pub(crate) fn is_halted_everywhere(&self) -> bool {
+        self.lock().halted_everywhere
+    }
+
+    pub(crate) fn mark_halted_everywhere(&self) {
+        self.lock().halted_everywhere = true;
     }
 
     pub fn spawn(self: &Arc<Self>, cwd: &Path, command: &str) -> Result<String, String> {
@@ -1487,8 +1502,17 @@ pub fn halt_session(session_id: &str) {
 /// foreground and `/bg` alike. A later user turn reopens its own hub.
 pub fn halt_all_sessions() {
     for id in live_session_ids() {
-        halt_session(&id);
+        halt_with_everything(&id);
     }
+}
+
+/// [`halt_session`] for a session that ends because everything does.
+fn halt_with_everything(id: &str) {
+    let hub = lock_world().hubs.get(id).cloned();
+    if let Some(hub) = hub {
+        hub.mark_halted_everywhere();
+    }
+    halt_session(id);
 }
 
 /// Every session with a task hub or a registered cancel token.
@@ -2027,6 +2051,58 @@ mod tests {
             "{read}"
         );
         assert!(read.contains("exit_code: 0"), "{read}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The chat's Stop and Halt, on a command that cleans up on SIGTERM and
+    /// runs through the tool the way a turn runs it.
+    /// Bash's own note about its ended `sleep` goes to stderr, left out here.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_command_may_clean_up_and_a_halted_one_may_not() {
+        let dir = scratch("stop-or-halt");
+        let ends: [(&str, fn(&str), &str); 2] = [
+            (
+                "stop",
+                halt_session,
+                "killed\ntidied\n(stopped with SIGTERM)",
+            ),
+            (
+                "halt",
+                halt_with_everything,
+                "killed\n(ended at once by Halt)",
+            ),
+        ];
+        for (tag, end, expected) in ends {
+            let session = format!("native-{tag}-command-{}", std::process::id());
+            let hub = hub_for(&session);
+            let ready = dir.join(tag);
+            let ended = std::cell::Cell::new(false);
+            let stop = || {
+                if !ended.get() && ready.exists() {
+                    ended.set(true);
+                    end(&session);
+                }
+                ended.get()
+            };
+            let ctx = crate::tools::ToolCtx {
+                workspace: &dir,
+                desktop: None,
+                stop: &stop,
+                tasks: Some(Arc::clone(&hub)),
+                owner: None,
+                session: Some(&session),
+                live: None,
+            };
+            let command = format!(
+                "exec 2>/dev/null; trap 'echo tidied; exit 0' TERM; touch {tag}; while :; do sleep 0.05; done"
+            );
+            let args = serde_json::json!({ "command": command });
+            let out = crate::tools::dispatch(&ctx, "run_terminal_command", &args.to_string());
+            assert_eq!(out.text, expected);
+            hub.reopen();
+            assert!(!hub.is_halted_everywhere());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
