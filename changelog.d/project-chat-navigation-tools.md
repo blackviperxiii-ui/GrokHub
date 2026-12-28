@@ -1,0 +1,1 @@
+- Local and frontier project-bound chats offer repository map, code exploration, and language server tools up front.

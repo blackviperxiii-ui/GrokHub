@@ -506,6 +506,31 @@ fn the_self_test_is_off_only_for_tpu_or_when_asked() {
 }
 
 #[test]
+fn a_file_sliced_with_a_measured_pressure_advance_skips_the_self_test() {
+    let sent = |notes: &str| {
+        let fake = k2("PLA", prints);
+        let gcode = format!("T0\n; filament_type = PLA;PLA\n; filament_notes = {notes}\n");
+        let mut job = JobFacts::from_gcode(gcode.as_bytes()).unwrap().unwrap();
+        // The fake printer holds a file of another size.
+        job.bytes = None;
+        let ask = PreflightAsk {
+            job: Some(job),
+            ..ask()
+        };
+        let permit = StartPermit::new(receipt(&fake, ask), tapped()).unwrap();
+        start(permit, PACE, &GO).unwrap();
+        let start: Value =
+            serde_json::from_str(fake.heard().last().unwrap().strip_prefix("set ").unwrap())
+                .unwrap();
+        start["multiColorPrint"]["enableSelfTest"].clone()
+    };
+    assert_eq!(sent("\"manual pressure advance\";\"\""), json!(0));
+    // Only the second filament was measured, and this file never uses it.
+    assert_eq!(sent("\"\";\"manual pressure advance\""), json!(1));
+    assert_eq!(sent("\"\";\"dry before use\""), json!(1));
+}
+
+#[test]
 fn a_refused_match_never_reaches_the_start() {
     let fake = k2("PLA", |set, state| {
         if set.get("colorMatch").is_some() {

@@ -29,7 +29,13 @@ pub struct JobFacts {
     pub tools: Vec<ToolNeed>,
     /// The file's size, to tell it from another file of the same name.
     pub bytes: Option<u64>,
+    /// Sliced with a pressure advance the person measured. Calibration
+    /// would replace it, so the print skips calibration.
+    pub manual_pa: bool,
 }
+
+/// The filament note that marks a measured pressure advance in a sliced file.
+pub const MANUAL_PA_NOTE: &str = "manual pressure advance";
 
 /// A slicer's per-filament lists, before the used ones are picked out.
 #[derive(Default)]
@@ -38,6 +44,7 @@ struct Lists {
     colors: Vec<String>,
     grams: Vec<f32>,
     temps: Vec<f32>,
+    notes: Vec<String>,
 }
 
 impl JobFacts {
@@ -136,6 +143,7 @@ impl JobFacts {
                 nozzle_temp: None,
             }],
             bytes: None,
+            manual_pa: false,
         })
     }
 }
@@ -160,6 +168,7 @@ impl Lists {
             "filament_colour" => self.colors = words(),
             "filament used [g]" => self.grams = numbers(),
             "nozzle_temperature" => self.temps = numbers(),
+            "filament_notes" => self.notes = words(),
             _ => {}
         }
     }
@@ -172,6 +181,11 @@ impl Lists {
         if used.is_empty() {
             used.insert(0);
         }
+        let manual_pa = used.iter().any(|&t| {
+            self.notes
+                .get(usize::from(t))
+                .is_some_and(|n| n == MANUAL_PA_NOTE)
+        });
         let tools = used
             .iter()
             .enumerate()
@@ -198,6 +212,10 @@ impl Lists {
                 }
             })
             .collect();
-        Some(JobFacts { tools, bytes })
+        Some(JobFacts {
+            tools,
+            bytes,
+            manual_pa,
+        })
     }
 }

@@ -11,7 +11,7 @@
 ## Key files
 - `crates/nyx-core/src/creality/router.rs`: the ports asked, in order, and `Fingerprint`.
 - `crates/nyx-core/src/creality/control.rs`: `UserTap`, `ActionPermit`, `StartPermit`, `watch_slots`. `ControlDraft` prepares the single-use approval cards in `src-tauri/src/printer_controls/mod.rs` for `ui/src/features/print-lab/PrinterControls.tsx`.
-- `crates/nyx-core/src/creality/preflight.rs`: `Check`, `Receipt`, `SelfTest`. `HalotDraft` checks one approved resin action over `crates/nyx-core/src/creality/halot.rs`; `src-tauri/src/halot/mod.rs` holds its cards for `ui/src/features/print-lab/HalotTab.tsx`.
+- `crates/nyx-core/src/creality/preflight.rs`: `Check`, `Receipt`, `SelfTest`. `HalotDraft` checks one approved resin action over `crates/nyx-core/src/creality/halot.rs`; `src-tauri/src/halot/mod.rs` holds its cards for `ui/src/features/print-lab/HalotTab.tsx`. `crates/nyx-core/src/creality/http.rs`: `camera_offer` exchanges base64 SDP with the K2 Plus camera on port 8000. `src-tauri/src/print_lab/camera.rs` keeps the latest JPEG snapshot's metadata for `print_lab_context`; `ui/src/features/print-lab/CameraFeed.tsx` shows the live feed or the job thumbnail.
 - `crates/nyx-core/src/creality/cfs.rs`: CFS slots. `MaterialDraft` and `modify_material` in `crates/nyx-core/src/creality/control.rs` edit non-RFID spools after one approval; `src-tauri/src/cfs_tray/mod.rs` holds the approval cards for `ui/src/features/print-lab/CfsTray.tsx`. Rescanning from the app (`refreshBox`) remains experimental and disabled.
 - `crates/nyx-agent/src/gate.rs`: `is_physical` refuses these tools with nobody here.
 

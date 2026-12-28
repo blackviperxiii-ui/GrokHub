@@ -180,9 +180,20 @@ pub fn extract_signatures(output: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen = BTreeSet::new();
 
+    let cleaned = strip_ansi(output);
+    let output = cleaned.as_str();
+    let jest = is_jest_output(output);
+
     push_cargo_tests(output, &mut out, &mut seen);
     push_rustc_clippy(output, &mut out, &mut seen);
-    push_vitest(output, &mut out, &mut seen);
+    push_pytest(output, &mut out, &mut seen);
+    if jest {
+        push_jest(output, &mut out, &mut seen);
+    }
+    push_go(output, &mut out, &mut seen);
+    if !jest {
+        push_vitest(output, &mut out, &mut seen);
+    }
     push_eslint(output, &mut out, &mut seen);
     push_judge(output, &mut out, &mut seen);
 
@@ -342,6 +353,9 @@ fn push_vitest(output: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>)
     for line in output.lines() {
         let t = line.trim();
         // FAIL  src/app.test.ts > does the thing
+        if go_package_failure(t).is_some() {
+            continue;
+        }
         if let Some(rest) = t.strip_prefix("FAIL ") {
             let rest = rest.trim();
             if !rest.is_empty() {
@@ -355,6 +369,262 @@ fn push_vitest(output: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>)
             if !name.is_empty() && name.len() < 80 {
                 push_unique(clip(&format!("vitest:{name}"), SIG_MAX), out, seen);
             }
+        }
+    }
+}
+
+fn strip_ansi(output: &str) -> String {
+    if !output.contains('\u{1b}') {
+        return output.to_string();
+    }
+    let mut out = String::with_capacity(output.len());
+    let mut chars = output.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Splits a pytest node id from its message, keeping separators inside
+/// parametrized test names.
+fn pytest_node(rest: &str) -> &str {
+    let mut depth = 0usize;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && rest[i..].starts_with(" - ") {
+            return rest[..i].trim();
+        }
+    }
+    rest.trim()
+}
+
+fn push_pytest(output: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+    let mut found = false;
+    for line in output.lines() {
+        let t = line.trim();
+        let summary = t
+            .strip_prefix("FAILED ")
+            .or_else(|| t.strip_prefix("ERROR "));
+        if let Some(rest) = summary {
+            let node = pytest_node(rest);
+            if node.contains(".py") && (node.contains("::") || node.ends_with(".py")) {
+                let node = node.replace('\\', "/");
+                push_unique(clip(&format!("pytest:{node}"), SIG_MAX), out, seen);
+                found = true;
+            }
+            continue;
+        }
+        // Verbose output: tests/test_a.py::test_one FAILED [ 50%]
+        if let Some((node, status)) = t.split_once(" FAILED")
+            && node.contains(".py::")
+            && (status.trim().is_empty() || status.trim().starts_with('['))
+        {
+            let node = node.trim().replace('\\', "/");
+            push_unique(clip(&format!("pytest:{node}"), SIG_MAX), out, seen);
+            found = true;
+        }
+    }
+    if found {
+        return;
+    }
+    // Without a short summary, use the headings in pytest's failure sections.
+    let mut in_failures = false;
+    for line in output.lines() {
+        let t = line.trim();
+        if t.starts_with('=') && t.ends_with('=') {
+            let title = t.trim_matches('=').trim();
+            in_failures = matches!(title, "FAILURES" | "ERRORS");
+            continue;
+        }
+        if in_failures && t.starts_with("___") && t.ends_with("___") {
+            let name = t.trim_matches('_').trim();
+            if !name.is_empty() {
+                push_unique(clip(&format!("pytest:{name}"), SIG_MAX), out, seen);
+            }
+        }
+    }
+}
+
+fn is_jest_output(output: &str) -> bool {
+    output
+        .lines()
+        .map(str::trim)
+        .any(|t| t.starts_with("● ") || t.starts_with("Test Suites:") || t.starts_with("✕ "))
+}
+
+fn jest_file(t: &str) -> Option<&str> {
+    let rest = t.strip_prefix("FAIL ")?.trim();
+    let file = match rest.rsplit_once(" (") {
+        Some((file, duration)) if duration.ends_with(')') => file.trim(),
+        _ => rest,
+    };
+    (!file.is_empty()).then_some(file)
+}
+
+fn push_jest(output: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+    let mut file: Option<String> = None;
+    let mut suites: Vec<(String, bool)> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
+    let mut verbose: Vec<String> = Vec::new();
+
+    for line in output.lines() {
+        let t = line.trim();
+        if let Some(name) = jest_file(t) {
+            file = Some(name.replace('\\', "/"));
+            suites.push((name.replace('\\', "/"), false));
+            continue;
+        }
+        if t.starts_with("PASS ") {
+            file = None;
+            continue;
+        }
+        let qualify = |name: &str| match &file {
+            Some(f) => format!("jest:{f} > {name}"),
+            None => format!("jest:{name}"),
+        };
+        if let Some(name) = t.strip_prefix("● ") {
+            let name = name.trim();
+            if name.is_empty() || name == "Console" {
+                continue;
+            }
+            details.push(qualify(name));
+            if let Some((_, has_detail)) = suites.last_mut() {
+                *has_detail = true;
+            }
+        } else if let Some(name) = t.strip_prefix("✕ ") {
+            let name = name.trim();
+            let name = match name.rsplit_once(" (") {
+                Some((before, duration))
+                    if duration.ends_with("ms)") || duration.ends_with("s)") =>
+                {
+                    before.trim()
+                }
+                _ => name,
+            };
+            if !name.is_empty() {
+                verbose.push(qualify(name));
+            }
+        }
+    }
+
+    for detail in &details {
+        push_unique(clip(detail, SIG_MAX), out, seen);
+    }
+    for (suite, has_detail) in &suites {
+        if !has_detail {
+            let prefix = format!("jest:{suite} > ");
+            let matching: Vec<&String> =
+                verbose.iter().filter(|v| v.starts_with(&prefix)).collect();
+            if matching.is_empty() {
+                push_unique(clip(&format!("jest:{suite}"), SIG_MAX), out, seen);
+            } else {
+                for v in matching {
+                    push_unique(clip(v, SIG_MAX), out, seen);
+                }
+            }
+        }
+    }
+    if suites.is_empty() && details.is_empty() {
+        for v in &verbose {
+            push_unique(clip(v, SIG_MAX), out, seen);
+        }
+    }
+}
+
+/// Go prints package failures as `FAIL\tpackage\t0.01s` or
+/// `FAIL\tpackage [build failed]`.
+fn go_package_failure(t: &str) -> Option<&str> {
+    let rest = t.strip_prefix("FAIL")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim();
+    let (package, status) = rest.split_once(char::is_whitespace)?;
+    let status = status.trim();
+    let duration = status
+        .strip_suffix('s')
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.'));
+    (duration
+        || matches!(
+            status,
+            "[build failed]" | "[setup failed]" | "[no tests to run]" | "(cached)"
+        ))
+    .then_some(package)
+}
+
+fn push_go(output: &str, out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+    let mut pending_tests = false;
+    let mut in_build = false;
+    let mut build_errors = false;
+    for line in output.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("--- FAIL: ") {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if !name.is_empty() {
+                push_unique(clip(&format!("go:{name}"), SIG_MAX), out, seen);
+                pending_tests = true;
+            }
+            in_build = false;
+            continue;
+        }
+        if let Some(package) = go_package_failure(t) {
+            if !pending_tests && !build_errors {
+                push_unique(clip(&format!("go:{package}"), SIG_MAX), out, seen);
+            }
+            pending_tests = false;
+            in_build = false;
+            continue;
+        }
+        if t.starts_with("# ") {
+            in_build = true;
+            continue;
+        }
+        if in_build {
+            // ./main.go:8:2: undefined: missing
+            if let Some(pos) = t.find(".go:") {
+                let after = &t[pos + 4..];
+                let mut parts = after.splitn(3, ':');
+                let line_no = parts.next().unwrap_or("");
+                if !line_no.is_empty() && line_no.chars().all(|c| c.is_ascii_digit()) {
+                    let file = &t[..pos + 3];
+                    let short = file.rsplit(['/', '\\']).next().unwrap_or(file);
+                    let message = t[pos + 4..]
+                        .split_once(':')
+                        .map(|(_, rest)| rest.trim())
+                        .unwrap_or("");
+                    let message = match message.split_once(':') {
+                        Some((column, rest))
+                            if !column.is_empty() && column.chars().all(|c| c.is_ascii_digit()) =>
+                        {
+                            rest.trim()
+                        }
+                        _ => message,
+                    };
+                    push_unique(
+                        clip(&format!("go:{short}:{line_no}: {message}"), SIG_MAX),
+                        out,
+                        seen,
+                    );
+                    build_errors = true;
+                }
+            }
+            continue;
+        }
+        if t.starts_with("panic: ") {
+            push_unique(clip(&format!("go:{t}"), SIG_MAX), out, seen);
         }
     }
 }
@@ -572,5 +842,83 @@ AssertionError: expected 'hi' to be 'hello'
         ledger.clear();
         assert!(ledger.is_empty());
         assert_eq!(ledger.summary_line(), "");
+    }
+    #[test]
+    fn pytest_signatures_name_failed_tests_and_collection_errors() {
+        let output = "\
+tests/test_math.py::test_add FAILED [ 50%]
+=========================== short test summary info ============================
+FAILED tests/test_math.py::test_add - assert 3 == 4
+FAILED tests/test_math.py::test_param[a - b] - AssertionError
+ERROR tests/test_import.py - ImportError: missing
+========================= 2 failed, 1 error in 0.12s ===========================
+";
+        assert_eq!(
+            extract_signatures(output),
+            vec![
+                "pytest:tests/test_math.py::test_add",
+                "pytest:tests/test_math.py::test_param[a - b]",
+                "pytest:tests/test_import.py",
+            ]
+        );
+        assert_eq!(
+            extract_signatures(
+                "===== FAILURES =====\n_____ test_divide _____\nE   ZeroDivisionError\n"
+            ),
+            vec!["pytest:test_divide"]
+        );
+    }
+
+    #[test]
+    fn jest_signatures_name_failed_tests_and_suites() {
+        let output = "\
+\u{1b}[31mFAIL\u{1b}[0m src/sum.test.js
+  ● sum › adds numbers
+
+    expect(received).toBe(expected)
+  ● Console
+
+FAIL src/broken.test.js (5.1 s)
+  ● Test suite failed to run
+
+FAIL src/other.test.js
+Test Suites: 3 failed, 3 total
+Tests:       1 failed, 1 total
+";
+        assert_eq!(
+            extract_signatures(output),
+            vec![
+                "jest:src/sum.test.js > sum › adds numbers",
+                "jest:src/broken.test.js > Test suite failed to run",
+                "jest:src/other.test.js",
+            ]
+        );
+    }
+
+    #[test]
+    fn go_signatures_name_failed_tests_packages_and_build_errors() {
+        let output = "\
+=== RUN   TestAdd
+    math_test.go:10: got 3, want 4
+--- FAIL: TestAdd (0.00s)
+    --- FAIL: TestGroup/sub (0.00s)
+FAIL
+FAIL\texample.com/my-app\t0.002s
+FAIL\texample.com/my-app/other\t[setup failed]
+";
+        assert_eq!(
+            extract_signatures(output),
+            vec![
+                "go:TestAdd",
+                "go:TestGroup/sub",
+                "go:example.com/my-app/other",
+            ]
+        );
+        assert_eq!(
+            extract_signatures(
+                "# example.com/my-app\n./main.go:8:2: undefined: missing\nFAIL\texample.com/my-app [build failed]\n"
+            ),
+            vec!["go:main.go:8: undefined: missing"]
+        );
     }
 }

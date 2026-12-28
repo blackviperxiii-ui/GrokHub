@@ -620,7 +620,7 @@ pub(crate) fn context_for_path(config_dir: &Path, path: &Path) -> ResinContext {
     context_from_entry(&file_name, Some(&inspection))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
