@@ -225,10 +225,42 @@ fn host_manifest(config_dir: &Path) -> (Option<Manifest>, Option<&'static str>) 
     } else {
         Vec::new()
     };
+    if keep_fallback_engine(config_dir, nyx_core::now_ms())
+        && let Some(standard) = rd::manifest_for_host()
+    {
+        return (Some(standard), None);
+    }
     rd::selected_manifest_for_host(&gpus)
         .map(|selected| rd::replacement_manifest(config_dir, selected))
         .map(|(m, n)| (Some(m), n))
         .unwrap_or((None, None))
+}
+
+const FALLBACK_ENGINE_MARK: &str = "local-fallback-engine";
+
+/// Keep the standard engine the user installed after a GPU failure, so an
+/// automatic update doesn't reinstall the backend that failed.
+fn keep_fallback_engine(config_dir: &Path, now: u64) -> bool {
+    const KEEP_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+    rd::server_path(config_dir).is_file()
+        && rd::installed_variant(config_dir).is_none()
+        && std::fs::read_to_string(config_dir.join(FALLBACK_ENGINE_MARK))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .is_some_and(|at| now.saturating_sub(at) < KEEP_MS)
+}
+
+/// After a GPU backend failure, the managed CUDA or ROCm engine can be
+/// replaced by the standard engine, which uses Vulkan.
+fn fallback_engine(config_dir: &Path) -> Option<Manifest> {
+    if !local_sidecar::gpu_notice().is_some_and(|n| n.get_engine) {
+        return None;
+    }
+    rd::installed_variant(config_dir)?;
+    if rd::find_engine(config_dir).as_deref() != Some(rd::server_path(config_dir).as_path()) {
+        return None;
+    }
+    rd::manifest_for_host()
 }
 
 pub fn engine_info(config_dir: &Path) -> EngineInfo {
@@ -313,6 +345,18 @@ fn engine_info_for(
                 "Update engine {} ({})",
                 m.version,
                 ls::size_label(m.total_size() / MIB)
+            );
+        }
+        if let Some(m) = fallback_engine(config_dir)
+            && !downloading
+        {
+            if let Some(n) = local_sidecar::gpu_notice() {
+                hint.push_str(&format!(" · {}: {}", n.title, n.reason));
+            }
+            button = format!(
+                "Get engine {} ({})",
+                m.version,
+                ls::size_label(m.asset.size / MIB)
             );
         }
         return EngineInfo {
@@ -707,11 +751,17 @@ fn should_background_upgrade(config_dir: &Path, manifest: &Manifest) -> bool {
 }
 
 pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, String> {
-    let (manifest_opt, note) = host_manifest(&config_dir);
+    let fallback = fallback_engine(&config_dir);
+    let replacing = fallback.is_some();
+    let (manifest_opt, note) = match fallback {
+        Some(m) => (Some(m), None),
+        None => host_manifest(&config_dir),
+    };
     let available = rd::engine_binary_available(&config_dir);
-    let upgrade = manifest_opt
-        .as_ref()
-        .is_some_and(|m| should_background_upgrade(&config_dir, m));
+    let upgrade = replacing
+        || manifest_opt
+            .as_ref()
+            .is_some_and(|m| should_background_upgrade(&config_dir, m));
     if available && !upgrade {
         return Ok(engine_info_for(&config_dir, (manifest_opt, note)));
     }
@@ -803,6 +853,15 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
         let (state_name, error) = match &out {
             EngineOutcome::Done { .. } => {
                 local_sidecar::stop_global();
+                if replacing {
+                    let _ = std::fs::write(
+                        cfg.join(FALLBACK_ENGINE_MARK),
+                        nyx_core::now_ms().to_string(),
+                    );
+                    local_sidecar::clear_gpu_notice();
+                } else if man.variant.is_some() {
+                    let _ = std::fs::remove_file(cfg.join(FALLBACK_ENGINE_MARK));
+                }
                 ("ready", None)
             }
             EngineOutcome::Failed(_) | EngineOutcome::BadChecksum => {
@@ -1133,6 +1192,27 @@ mod tests {
         let info = engine_info(&dir);
         assert_eq!(info.state, "ready");
         assert!(info.button.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fallback_engine_stays_until_the_gpu_failure_expires() {
+        let dir = std::env::temp_dir().join(format!("gh-shell-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = rd::bin_dir(&dir);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(rd::server_path(&dir), b"fake").unwrap();
+        std::fs::write(bin.join("engine.json"), r#"{"version":"b13695"}"#).unwrap();
+        assert!(!keep_fallback_engine(&dir, 1_000));
+        std::fs::write(dir.join(FALLBACK_ENGINE_MARK), "1000").unwrap();
+        assert!(keep_fallback_engine(&dir, 2_000));
+        assert!(!keep_fallback_engine(&dir, 1_000 + 14 * 24 * 60 * 60 * 1000));
+        std::fs::write(
+            bin.join("engine.json"),
+            r#"{"version":"b13695","variant":"rocm"}"#,
+        )
+        .unwrap();
+        assert!(!keep_fallback_engine(&dir, 2_000));
         let _ = std::fs::remove_dir_all(dir);
     }
 

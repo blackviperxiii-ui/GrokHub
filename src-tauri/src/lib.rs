@@ -5941,6 +5941,7 @@ pub fn run() {
             commands::models::run_local_speed_test,
             commands::models::set_local_keep_loaded,
             commands::models::set_local_preferred,
+            commands::models::apply_memory_fix,
             commands::models::set_local_dynamic,
             commands::models::set_local_use,
             commands::models::set_prompt_tidy,

@@ -1,0 +1,1 @@
+- Local AI stops a GPU start that silently loads on the CPU, retries Vulkan, and shows a notice with Get engine when it runs on the CPU; tuning results are saved under the backend that actually loaded the model.

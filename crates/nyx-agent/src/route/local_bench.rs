@@ -373,6 +373,7 @@ pub fn apply_caps(bench: &BenchReport, eval: &EvalReport) {
 pub fn run_cli() -> i32 {
     let dir = crate::perm::app_config_dir();
     local::set_enabled(true);
+    let _plain = super::local_spec::PlainRuns::hold();
     let load_start = Instant::now();
     if let Err(e) = super::local_sidecar::ensure_global(&dir) {
         eprintln!("grokhub bench local: {e}");
@@ -414,6 +415,7 @@ pub fn run_cli() -> i32 {
 /// In-process bench for Settings (uses the live runtime when installed).
 pub fn run_for_ui() -> Result<String, String> {
     local::set_enabled(true);
+    let plain = super::local_spec::PlainRuns::hold();
     let load_start = Instant::now();
     let _ = super::local_sidecar::ensure_global(&crate::perm::app_config_dir());
     let load_ms = load_start.elapsed().as_millis() as u64;
@@ -431,6 +433,7 @@ pub fn run_for_ui() -> Result<String, String> {
     let eval = run_eval(rt.as_ref());
     apply_caps(&bench, &eval);
     let report = format_full_report(&bench, &eval);
+    drop(plain);
     // Then the draft model, when there is one: with and without it.
     Ok(
         match super::local_spec::run_bench(&crate::perm::app_config_dir()) {

@@ -31,6 +31,7 @@ import {
   type LocalManual,
   type LocalModelLoadEvent,
 } from "./api";
+import { GpuFallbackNotice } from "./features/gpu-fallback/GpuFallback";
 import { ModelLibrary, type LibraryFocus } from "./ModelLibrary";
 import { DownloadProgress, GlowBar, pctOf } from "./Progress";
 import { Toggle } from "./Toggle";
@@ -38,6 +39,8 @@ import { useCardFocus, useModalFocus } from "./ui";
 import { VoiceRouteSettings } from "./VoiceRouteSettings";
 import { WakeWordSettings } from "./WakeWordSettings";
 import { PRODUCT_NAME } from "./brand";
+import { MemoryFix } from "./features/memory-fix/MemoryFix";
+import { applyMemoryFix, type MemoryFixId } from "./features/memory-fix/memoryFixApi";
 import "./features/fleet/Fleet.css";
 import "./features/settings/Settings.css";
 
@@ -342,6 +345,9 @@ export function LocalAi({
     let stop: (() => void) | undefined;
     let dropped = false;
     void onLocalModelLoad?.((event) => {
+      if ((event.phase as string) === "gpu_fallback") {
+        return;
+      }
       if (event.phase === "idle") {
         setLiveLoadStep(null);
       } else {
@@ -578,6 +584,20 @@ export function LocalAi({
         setPendingPreferred(null);
       }
     }
+  }
+
+  function fixMemory(fix: MemoryFixId) {
+    return runAction("memoryFix", async () => {
+      try {
+        const next = await applyMemoryFix(fix);
+        show(next);
+        if (next.loadError) fail(next.loadError);
+        else if (next.memoryFix) fail(next.memoryFix.line);
+        else tell("Fixed: the model is loaded.");
+      } catch (err) {
+        fail(cleanBlockedText(err));
+      }
+    });
   }
 
   function unloadNow() {
@@ -885,6 +905,13 @@ export function LocalAi({
             </button>
           </div>
         )}
+        {view.memoryFix && (
+          <MemoryFix
+            offer={view.memoryFix}
+            busy={Boolean(pendingActions.memoryFix)}
+            onFix={(fix) => void fixMemory(fix)}
+          />
+        )}
         {view.forcedLabel && !view.loadError && (
           <p className="note local-forced-chip" aria-label={`Local: ${view.forcedLabel}`}>
             Local: {view.forcedLabel}
@@ -921,6 +948,7 @@ export function LocalAi({
       )}
       <div className="local-engine" aria-label="Local engine">
         <h3>Local engine</h3>
+        <GpuFallbackNotice view={view} />
         <p className="note">{engine.hint || "Checking the local engine…"}</p>
         {engine.progress && (
           <DownloadProgress

@@ -11,6 +11,7 @@ import {
   type UnlistenFn,
 } from "./transport";
 import { announcePersonalWrite } from "./features/memory/personalChanges";
+import type { MemoryFixOffer } from "./features/memory-fix/memoryFixApi";
 import { printLabViewFor } from "./features/print-lab/contextView";
 import type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme } from "./features/api-types/apiTypes";
 
@@ -3524,6 +3525,8 @@ export interface LocalAiView {
   forcedLabel: string | null;
   /** Last failed preferred-model load; cleared on Auto or a good load. */
   loadError: string | null;
+  /** One-click fixes for the last model that ran out of memory. */
+  memoryFix?: MemoryFixOffer | null;
   /** Preferred model is loading right now. */
   loadingModel: boolean;
   /** Active unload/load step when a model transition is in progress. */

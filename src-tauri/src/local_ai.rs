@@ -960,11 +960,17 @@ pub struct LocalAiView {
     pub forced_label: Option<String>,
     /// Last failed preferred-model load; cleared on Auto or a good load.
     pub load_error: Option<String>,
+    /// One-click fixes for the last model that ran out of memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_fix: Option<nyx_agent::route::local_oom::Offer>,
     /// Preferred model is loading right now.
     pub loading_model: bool,
     /// Active unload/load step when a model transition is in progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loading_step: Option<local_sidecar::LoadStep>,
+    /// The GPU backend failed and the model runs on another backend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_notice: Option<local_sidecar::GpuNotice>,
     /// Quiet badge when this weak client borrows a paired host's GPU.
     #[cfg(desktop)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1096,6 +1102,29 @@ fn set_preferred_with(
         }
     }
     Ok(refresh(config_dir))
+}
+
+/// Save one of [`LocalAiView::memory_fix`]'s fixes and load the model again.
+pub fn apply_memory_fix(
+    config_dir: &Path,
+    fix: nyx_agent::route::local_oom::MemoryFix,
+) -> Result<LocalAiView, String> {
+    use nyx_agent::route::local_oom::{self, Next};
+    let pick = match local_oom::apply(config_dir, fix)? {
+        Next::Pick(id) => id.to_string(),
+        Next::Reload => load(config_dir).preferred_model.trim().to_string(),
+    };
+    local_sidecar::stop_global();
+    nyx_agent::route::local::clear_start_error();
+    if !pick.is_empty() {
+        return set_preferred(config_dir, &pick);
+    }
+    local_sidecar::clear_refusals();
+    match local_sidecar::ensure_global(config_dir) {
+        // Still too big: the page offers what is left.
+        Err(err) if local_oom::offer(config_dir).is_none() => Err(err),
+        _ => Ok(refreshed(config_dir)),
+    }
 }
 
 #[cfg(unix)]
@@ -1413,6 +1442,9 @@ fn view_with(
             }
         })
     };
+    let memory_fix = crate::local_use::is_on(config_dir)
+        .then(|| nyx_agent::route::local_oom::offer(config_dir))
+        .flatten();
     LocalAiView {
         limits: limits(machine, std::env::consts::OS, &env),
         engine,
@@ -1429,8 +1461,10 @@ fn view_with(
         model_choices,
         forced_label,
         load_error,
+        memory_fix,
         loading_model,
         loading_step,
+        gpu_notice: local_sidecar::gpu_notice(),
         #[cfg(desktop)]
         host_gpu: crate::hub_join::current_host_gpu_badge(),
     }
