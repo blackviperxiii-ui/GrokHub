@@ -58,9 +58,11 @@ pub mod dialogue_reflect;
 // old module names stay so the commands below and settings read the same.
 pub use nyx_code::activity as code_activity;
 pub use nyx_code::commit as code_commit;
+pub use nyx_code::conflict as code_conflict;
 pub use nyx_code::push as code_push;
 pub use nyx_code::range as code_range;
 pub use nyx_code::repo as code;
+pub use nyx_code::rollback as code_rollback;
 pub use nyx_code::runs as code_runs;
 pub use nyx_code::secrets as code_secrets;
 pub use nyx_code::ship as code_ship;
@@ -5739,6 +5741,12 @@ pub fn run() {
             commands::code::code_ship_plan,
             commands::code::code_ship_run,
             commands::code::code_new_branch,
+            commands::code::code_revert_list,
+            commands::code::code_revert_plan,
+            commands::code::code_revert_run,
+            commands::code::code_conflicts,
+            commands::code::code_conflict_pick,
+            commands::code::code_conflict_resolved,
             commands::code::code_activity_list,
             answer_heavy_skill_confirm,
             answer_reasoning_where_confirm,

@@ -165,7 +165,7 @@ Coding happens in **Chat with a project attached**. There is no separate Code pa
 - **Changes** lists the files changed since the last reply started. **Show** opens a file's diff, **Keep** accepts that file, **Undo** puts it back after a confirm, and **Keep all** accepts every file.
 - **Review** asks the chat to start one read-only helper that reads the change. The card lists its findings, and a high finding is a **Blocker**. **Fix blockers** sends them to the chat as the next message.
 - **Test** runs the project's test command on the click, with no confirm, and shows the result, the failed tests and the output. **Fix failing tests** sends them to the chat. **Run again** repeats the run.
-- **Ship** checks the change, then offers **Commit**, **Push** and **Open PR**. Each asks first and shows the exact text or command it will run.
+- **Ship** checks the change, then offers **Commit**, **Push** and **Open PR**. Each asks first and shows the exact text or command it will run. A button that can't run yet is off, and the card lists why before you click. The Ship card also settles merge conflicts and reverts a commit.
 
 **What Ship checks.** The card lists what is in the way of a commit. The main ones:
 
@@ -177,6 +177,10 @@ Coding happens in **Chat with a project attached**. There is no separate Code pa
 - Git has no `user.name` or `user.email`, the repository signs its commits, or its own git config names a program to run.
 
 The commit holds exactly the reviewed files. No hook, signing program or editor runs. A push sends that commit by its id, and only while HEAD is still that commit and no file changed since. A pull request waits for the push.
+
+**Conflicts.** While a merge, rebase, cherry-pick or revert has files in conflict, the **Ship** button shows how many, and the card lists each file. **Ours** and **Theirs** put that side's version on disk, **Manual** leaves the markers for you to edit, and **Mark resolved** stages the file. A file that still has conflict markers can't be marked. A file you edited by hand is copied into the app's folder before a side replaces it. Links and submodules are left to git. The app never finishes or aborts the merge; the card shows the command that does.
+
+**Revert a commit.** The list shows the branch's last commits. **Revert** asks first, with the commands and the name of the backup. A yes keeps the branch as it was under `nyx-backup/<branch>-<commit>`, then adds a commit that undoes the one you picked. It is pushed only when the branch had nothing unpushed. A revert that hits a conflict is undone. It is refused with uncommitted files, when it could write over a file git doesn't hold (such as an ignored one), on a protected branch, while a reply runs or a merge is open, and in a repository that signs its commits.
 
 **Helpers.** Helpers a chat started show in the strip in Chat, each with its model, last step and time. A running helper has **Steer** and **Stop**, and the arrow opens its steps and result. The **Running now** page lists the open chat's helpers and background tasks, with **Details**, and the helper work that waits to be merged.
 

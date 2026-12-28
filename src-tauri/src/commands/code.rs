@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::{
-    code, code_activity, code_range, code_runs, code_ship, current, lead, off_main, projects,
-    settings, ship_gate, vstack_sync, workspace, workspace_of, ShellState,
+    code, code_activity, code_conflict, code_range, code_rollback, code_runs, code_ship, current,
+    lead, off_main, projects, settings, ship_gate, vstack_sync, workspace, workspace_of,
+    ShellState,
 };
 #[cfg(test)]
 use crate::{code_keep, turns};
@@ -310,6 +311,92 @@ pub(crate) async fn code_new_branch(
     let config = state.config_dir.clone();
     let cfg = current(&state).code_ship;
     off_main(move || code_ship::new_branch(&config, &dir, &cfg, &name)).await?
+}
+
+/// Chat's Ship card: the branch's newest commits, for Revert. Read only.
+#[tauri::command]
+pub(crate) async fn code_revert_list(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<Vec<code_rollback::Commit>, String> {
+    let dir = crate::workspace_for_code_cmd(&state, Some(&conversation_id))?;
+    off_main(move || code_rollback::commits(&dir, code_rollback::SHOW)).await
+}
+
+/// Chat's Ship card: what reverting `sha` would run, and why it won't when it
+/// won't. Read only.
+#[tauri::command]
+pub(crate) async fn code_revert_plan(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    sha: String,
+) -> Result<code_rollback::RevertPlan, String> {
+    let dir = crate::workspace_for_code_cmd(&state, Some(&conversation_id))?;
+    let config = state.config_dir.clone();
+    let cfg = current(&state).code_ship;
+    off_main(move || ship_gate::revert_plan(&config, &dir, &conversation_id, &cfg, &sha)).await
+}
+
+/// Chat's Ship card: back up the branch, revert `sha` as a new commit and
+/// push it. `confirmed` must be true and `seen` what the confirm showed.
+#[tauri::command]
+pub(crate) async fn code_revert_run(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    sha: String,
+    confirmed: bool,
+    seen: code_rollback::Seen,
+) -> Result<code_rollback::Reverted, String> {
+    let dir = crate::workspace_for_code_cmd(&state, Some(&conversation_id))?;
+    let config = state.config_dir.clone();
+    let cfg = current(&state).code_ship;
+    off_main(move || {
+        ship_gate::revert(
+            &config,
+            &dir,
+            &conversation_id,
+            &cfg,
+            &sha,
+            confirmed,
+            &seen,
+        )
+    })
+    .await?
+}
+
+/// Chat's Ship card and its badge: the files in conflict. Read only.
+#[tauri::command]
+pub(crate) async fn code_conflicts(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<code_conflict::Conflicts, String> {
+    let dir = crate::workspace_for_code_cmd(&state, Some(&conversation_id))?;
+    off_main(move || code_conflict::list(&dir)).await?
+}
+
+/// Chat's Ship card: write our version of a file in conflict, theirs, or the
+/// one with both and the markers.
+#[tauri::command]
+pub(crate) async fn code_conflict_pick(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    path: String,
+    pick: code_conflict::Pick,
+) -> Result<code_conflict::Picked, String> {
+    let dir = crate::workspace_for_code_cmd(&state, Some(&conversation_id))?;
+    let config = state.config_dir.clone();
+    off_main(move || ship_gate::conflict_pick(&config, &dir, &conversation_id, &path, pick)).await?
+}
+
+/// Chat's Ship card: stage a file in conflict as it is now.
+#[tauri::command]
+pub(crate) async fn code_conflict_resolved(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    path: String,
+) -> Result<code_conflict::Conflicts, String> {
+    let dir = crate::workspace_for_code_cmd(&state, Some(&conversation_id))?;
+    off_main(move || ship_gate::conflict_resolved(&dir, &conversation_id, &path)).await?
 }
 
 /// Project chat: this project's newest pushes, PRs, branches and blocked attempts.
