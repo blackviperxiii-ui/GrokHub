@@ -16,6 +16,8 @@ pub(crate) use rand_token::random_token;
 
 #[path = "local_sidecar_pin.rs"]
 mod pin;
+#[path = "local_sidecar_safety.rs"]
+pub(crate) mod safety;
 pub use pin::{pin_state, restore_quarantined, FileTrouble, PinState, Restored};
 
 use super::local_autoconfig::{self as autoconfig, LaunchArgs, Retry};
@@ -94,6 +96,8 @@ pub struct Sidecar {
     in_flight: Arc<AtomicUsize>,
     /// See [`health_timeout`].
     health_timeout: Duration,
+    /// Process-tree ownership; `None` for stand-in children in tests.
+    managed: Option<Arc<safety::Managed>>,
 }
 
 impl std::fmt::Debug for Sidecar {
@@ -282,6 +286,9 @@ impl Busy {
 
 impl Drop for Busy {
     fn drop(&mut self) {
+        if let Some(end) = &self.end {
+            safety::forget(&end.token);
+        }
         if let Some(side) = &self.side {
             side.fetch_sub(1, Ordering::SeqCst);
         }
@@ -377,6 +384,7 @@ impl Sidecar {
     fn busy(&self) -> Busy {
         let background = count_in();
         self.in_flight.fetch_add(1, Ordering::SeqCst);
+        safety::remember(self.managed.as_ref());
         Busy {
             side: Some(self.in_flight.clone()),
             end: Some(self.endpoint()),
@@ -415,6 +423,9 @@ impl Sidecar {
 
     /// `true` when `/health` answers 200 with the bearer token.
     pub fn healthy(&self) -> bool {
+        if let Some(m) = &self.managed {
+            return m.healthy(Duration::from_millis(400));
+        }
         health_ok(
             &self.host,
             self.port,
@@ -427,6 +438,23 @@ impl Sidecar {
     pub fn wait_healthy(&self) -> Result<(), String> {
         let deadline = Instant::now() + self.health_timeout;
         while Instant::now() < deadline {
+            if let Some(m) = &self.managed {
+                match m.check_start() {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {
+                        std::thread::sleep(HEALTH_POLL);
+                        continue;
+                    }
+                    Err(e) if e == DIED => {
+                        // The child may have exited because it lost the port.
+                        if safety::log_says_port_taken(&self.log_text()) {
+                            return Err(safety::PORT_CONFLICT.into());
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             if self.healthy() {
                 return Ok(());
             }
@@ -441,13 +469,20 @@ impl Sidecar {
     /// How the child ended, once it has.
     pub fn exit_status(&self) -> Option<std::process::ExitStatus> {
         let mut child = self.child.lock().expect("sidecar lock");
+        if let Some(m) = &self.managed {
+            return m.try_wait(&mut child).ok().flatten();
+        }
         child.try_wait().ok().flatten()
     }
 
     /// Child still running.
     pub fn alive(&self) -> bool {
         let mut child = self.child.lock().expect("sidecar lock");
-        match child.try_wait() {
+        let status = match &self.managed {
+            Some(m) => m.try_wait(&mut child),
+            None => child.try_wait(),
+        };
+        match status {
             Ok(None) => true,
             Ok(Some(_)) | Err(_) => false,
         }
@@ -480,6 +515,10 @@ impl Sidecar {
     /// Stop the child (best effort). Called from [`Drop`].
     pub fn stop(&self) {
         let mut child = self.child.lock().expect("sidecar lock");
+        if let Some(m) = &self.managed {
+            m.stop(&mut child, true);
+            return;
+        }
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -913,8 +952,8 @@ fn spawn_llama(
         super::local_flags::below_normal(&mut cmd);
     }
     // Tied to the app, so a killed app doesn't leave it holding GPU memory.
-    let child = super::local_tie::spawn(cmd)
-        .map_err(|e| format!("could not start local model server: {e}"))?;
+    let (child, managed) = safety::launch(cmd, binary, host, port, token)?;
+    managed.set_routed(use_router);
     if run.low_priority {
         super::local_flags::lower_priority(child.id());
     }
@@ -1375,6 +1414,7 @@ fn start_planned(
         ));
     }
     verify_model_before_launch(&paths.model)?;
+    safety::cleanup_orphans();
     let host = "127.0.0.1".to_string();
     autoconfig::clear_resident();
     let wait = health_timeout(load_bytes(
@@ -1402,6 +1442,7 @@ fn start_planned(
     // Router mode is tried first; a start it stops runs as one model.
     let mut router_ok = true;
     let mut retry = false;
+    let mut conflicted_ports: Vec<u16> = Vec::new();
     loop {
         // A fallback may change the engine mode, the drafter, memory layout
         // or placement. It is a safety recovery, not a trial of the arm.
@@ -1409,7 +1450,7 @@ fn start_planned(
             l.run.tune = None;
         }
         retry = true;
-        let port = free_loopback_port()?;
+        let port = safety::choose_port(&host, &conflicted_ports)?;
         let token = random_token();
         let bench_engine = super::local_bench::ManagedBenchEngine::capture(&paths.binary);
         let (child, routed, embedding_model, launch_log) = spawn_llama(
@@ -1445,7 +1486,12 @@ fn start_planned(
             refused: Default::default(),
             in_flight: Arc::new(AtomicUsize::new(0)),
             health_timeout: wait,
+            managed: None,
         };
+        side.managed = safety::find(&side.token);
+        if let Some(m) = &side.managed {
+            m.set_in_flight(side.in_flight.clone());
+        }
         let err = match side.wait_healthy() {
             Ok(()) => {
                 // Free VRAM with the model loaded: the governor's drop baseline.
@@ -1523,6 +1569,24 @@ fn start_planned(
         let status = side.exit_status();
         side.stop();
         let log = side.log_text();
+        // A taken port says nothing about the engine or the model: keep the
+        // same launch and try another port, leaving a foreign server alone.
+        if err == safety::PORT_CONFLICT
+            || (err == DIED && safety::log_says_port_taken(&log))
+        {
+            safety::cleanup_orphans();
+            conflicted_ports.push(port);
+            health::log("port_conflict", Some(&format!("port {port}")));
+            if conflicted_ports.len() <= 3 {
+                retry = false;
+                continue;
+            }
+            return Err(format!(
+                "{} (tried {} ports)",
+                safety::PORT_CONFLICT,
+                conflicted_ports.len()
+            ));
+        }
         if chat_allocation_failed(&log, routed)
             && let Some(tag) = launch.as_ref().and_then(|l| l.run.tune.as_deref())
             && tag.routed == routed
@@ -3189,6 +3253,12 @@ fn relaunch_warm(
                     new.refused = refused;
                     new.idle_unload_secs = idle;
                     let old = slot.replace(new);
+                    if let (Some(o), Some(n)) = (
+                        old.as_ref().and_then(|o| o.managed.as_ref()),
+                        slot.as_ref().and_then(|n| n.managed.as_ref()),
+                    ) {
+                        safety::transfer(o, n);
+                    }
                     drop(slot);
                     health::log("relaunch", Some("warm"));
                     if let Some(old) = old {

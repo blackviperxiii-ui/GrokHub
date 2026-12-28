@@ -14,7 +14,13 @@ use std::process::{Child, Command};
 
 /// Spawn `cmd` tied to this process.
 pub fn spawn(cmd: Command) -> io::Result<Child> {
-    imp::spawn(cmd)
+    imp::spawn(cmd, false)
+}
+
+/// Spawn a llama-server as the leader of its own process group. On Linux the
+/// app's death sends it SIGTERM; the next start removes any leftover group.
+pub fn spawn_sidecar(cmd: Command) -> io::Result<Child> {
+    imp::spawn(cmd, true)
 }
 
 #[cfg(target_os = "linux")]
@@ -27,14 +33,22 @@ mod imp {
 
     type Ask = (Command, Sender<io::Result<Child>>);
 
-    pub fn spawn(mut cmd: Command) -> io::Result<Child> {
+    pub fn spawn(mut cmd: Command, grouped: bool) -> io::Result<Child> {
         // SAFETY: getpid can't fail.
         let parent = unsafe { libc::getpid() };
-        // SAFETY: prctl and getppid are async-signal-safe and only touch the
-        // child.
+        // SAFETY: setpgid, prctl and getppid are async-signal-safe and only
+        // touch the child.
         unsafe {
             cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                let sig = if grouped {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    libc::SIGTERM
+                } else {
+                    libc::SIGKILL
+                };
+                if libc::prctl(libc::PR_SET_PDEATHSIG, sig) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 // The app died before the signal was set: don't start.
@@ -89,7 +103,7 @@ mod imp {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
-    pub fn spawn(mut cmd: Command) -> io::Result<Child> {
+    pub fn spawn(mut cmd: Command, _grouped: bool) -> io::Result<Child> {
         let child = cmd.spawn()?;
         if let Some(job) = job() {
             // SAFETY: both handles are live; a failure leaves the child as it was.
@@ -130,7 +144,12 @@ mod imp {
     use std::io;
     use std::process::{Child, Command};
 
-    pub fn spawn(mut cmd: Command) -> io::Result<Child> {
+    pub fn spawn(mut cmd: Command, _grouped: bool) -> io::Result<Child> {
+        #[cfg(unix)]
+        if _grouped {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         cmd.spawn()
     }
 }
