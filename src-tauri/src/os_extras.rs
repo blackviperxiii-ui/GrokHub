@@ -742,10 +742,8 @@ pub(crate) fn proactive_conversation(
     // Only an OS notification uses the daily toast allowance. The in-app
     // banner remains available when the window is focused.
     if !sent {
-        let day = crate::nudges::local_day(
-            out.created_ms,
-            crate::scheduler::utc_offset().unwrap_or(0),
-        );
+        let day =
+            crate::nudges::local_day(out.created_ms, crate::scheduler::utc_offset().unwrap_or(0));
         refund_proactive_toast(&state.config_dir, &day);
     }
 }
