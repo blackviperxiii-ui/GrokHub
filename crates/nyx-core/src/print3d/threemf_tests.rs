@@ -1,7 +1,8 @@
 use std::io::{Cursor, Write};
 
+use super::plate::Scratch;
 use super::split::{split_oversized, HostDrivers, SplitJob, SplitRoute};
-use super::threemf::{measure_3mf, read_3mf_bytes};
+use super::threemf::{measure_3mf, read_3mf_bytes, read_obj};
 
 const CORE: &str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
 const RELS: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#;
@@ -191,4 +192,28 @@ fn the_split_check_counts_the_space_between_saved_parts() {
     );
     assert_eq!(route("plates.3mf", TWO_PLATES), SplitRoute::AlreadyFits);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_obj_file_is_read_with_its_faces_split_into_triangles() {
+    let dir = Scratch::new().unwrap();
+    let read = |text: &str| {
+        let path = dir.0.join("part.obj");
+        std::fs::write(&path, text).unwrap();
+        read_obj(&path)
+    };
+    // A square with texture and normal numbers, then a triangle counted back
+    // from the newest point.
+    let mesh = read("# part\nmtllib a.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0.5\nvn 0 0 1\nf 1/1/1 2/2/1 3//1 4\nf -4 -3 -1\n").unwrap();
+    assert_eq!(mesh.name.as_deref(), Some("part"));
+    assert_eq!(mesh.vertices[3], [0.0, 1.0, 0.5]);
+    assert_eq!(mesh.triangles, [[0, 1, 2], [0, 2, 3], [0, 1, 3]]);
+    assert_eq!(
+        read("v 0 0 0\nv 1 0 0\nf 1 2 3\n").unwrap_err(),
+        "invalid obj, line 3: a face names a missing point"
+    );
+    assert_eq!(
+        read("v 0 0 0\nv 1 zero 0\n").unwrap_err(),
+        "invalid obj, line 2: a point is not three numbers"
+    );
 }

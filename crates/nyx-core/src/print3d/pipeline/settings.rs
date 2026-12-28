@@ -1,0 +1,206 @@
+//! One job's preset values, for the engines whose settings have other names.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value};
+
+use super::super::profiles::{BuildVolume, ResolvedProfiles};
+use super::{invalid, SliceError};
+
+/// The presets of a job with one filament.
+pub(super) struct Settings<'a> {
+    filament: &'a Map<String, Value>,
+    process: &'a Map<String, Value>,
+    machine: &'a Map<String, Value>,
+    pub nozzle: f64,
+    pub layer: f64,
+    pub first_layer: f64,
+    pub bed: BuildVolume,
+}
+
+/// A preset value as text. Lists have one value per extruder; `nil` leaves the
+/// value to another preset.
+pub(super) fn text(profile: &Map<String, Value>, key: &str) -> Option<String> {
+    let value = match profile.get(key)? {
+        Value::Array(list) => list.first()?,
+        value => value,
+    };
+    let text = match value {
+        Value::String(text) => text.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => u8::from(*b).to_string(),
+        _ => return None,
+    };
+    let text = if text == "\"\"" { String::new() } else { text };
+    (!text.is_empty() && text != "nil").then_some(text)
+}
+
+impl<'a> Settings<'a> {
+    pub fn new(profiles: &'a ResolvedProfiles) -> Result<Self, SliceError> {
+        let mut found = Self {
+            filament: &profiles.filaments[0],
+            process: &profiles.process,
+            machine: &profiles.machine,
+            nozzle: 0.0,
+            layer: 0.0,
+            first_layer: 0.0,
+            bed: profiles
+                .build_volume()
+                .ok_or_else(|| invalid("this printer has no build volume"))?,
+        };
+        found.nozzle = found.positive("nozzle_diameter")?;
+        found.layer = found.positive("layer_height")?;
+        found.first_layer = found
+            .positive("initial_layer_print_height")
+            .unwrap_or(found.layer);
+        Ok(found)
+    }
+
+    pub fn text(&self, key: &str) -> Option<String> {
+        text(self.filament, key)
+            .or_else(|| text(self.process, key))
+            .or_else(|| text(self.machine, key))
+    }
+
+    /// The numbers of a list such as a printer's speed limits.
+    pub fn list(&self, key: &str) -> Option<String> {
+        match self.machine.get(key)? {
+            Value::Array(list) => {
+                let list: Option<Vec<_>> = list.iter().map(Value::as_str).collect();
+                Some(list?.join(","))
+            }
+            value => value.as_str().map(String::from),
+        }
+    }
+
+    pub fn number(&self, key: &str) -> Option<f64> {
+        // A two-nozzle printer writes `0.4,0.4`.
+        let text = self.text(key)?;
+        text.split(',').next()?.trim().parse().ok().filter(finite)
+    }
+
+    pub fn on(&self, key: &str) -> bool {
+        self.text(key).as_deref() == Some("1")
+    }
+
+    /// Presets that don't say extrude by relative lengths, as every engine of
+    /// the Bambu family does by default.
+    pub fn relative_extrusion(&self) -> bool {
+        self.text("use_relative_e_distances").as_deref() != Some("0")
+    }
+
+    fn positive(&self, key: &str) -> Result<f64, SliceError> {
+        self.number(key)
+            .filter(|n| *n > 0.0)
+            .ok_or_else(|| invalid(format!("the presets have no {key}")))
+    }
+
+    /// A plain number, or a percentage of `whole`. `None` when unset or zero.
+    pub fn of(&self, key: &str, whole: f64) -> Option<f64> {
+        let text = self.text(key)?;
+        let value = match text.trim().strip_suffix('%') {
+            Some(percent) => percent.trim().parse::<f64>().ok()? * whole / 100.0,
+            None => text.trim().parse().ok()?,
+        };
+        Some(value).filter(|n| n.is_finite() && *n > 0.0)
+    }
+
+    /// A line's width, in millimetres.
+    pub fn width(&self, key: &str) -> f64 {
+        self.of(key, self.nozzle)
+            .or_else(|| self.of("line_width", self.nozzle))
+            .unwrap_or(self.nozzle * 1.125)
+    }
+
+    /// A speed in mm/s, or `other` when the presets leave it open.
+    pub fn speed(&self, key: &str, other: f64) -> f64 {
+        self.of(key, other).unwrap_or(other)
+    }
+
+    /// The filament's own retraction setting, or else the printer's.
+    pub fn retraction(&self, key: &str) -> Option<f64> {
+        self.number(&format!("filament_{key}"))
+            .or_else(|| self.number(key))
+    }
+
+    /// The bed temperature for the plate the printer comes with. Creality
+    /// Print and OrcaSlicer use the same one when nobody picks a plate.
+    pub fn bed_temperature(&self, first_layer: bool) -> Option<f64> {
+        let suffix = if first_layer { "_initial_layer" } else { "" };
+        let of = |plate: &str| self.number(&format!("{plate}_plate_temp{suffix}"));
+        of("cool").filter(|t| *t > 0.0).or_else(|| of("hot"))
+    }
+
+    pub fn nozzle_temperature(&self, first_layer: bool) -> Option<f64> {
+        let first = first_layer
+            .then(|| self.number("nozzle_temperature_initial_layer"))
+            .flatten();
+        first.or_else(|| self.number("nozzle_temperature"))
+    }
+
+    pub fn infill(&self) -> f64 {
+        self.percent("sparse_infill_density", 15.0)
+    }
+
+    /// How far infill reaches into the walls, in percent of their width.
+    pub fn infill_overlap(&self) -> f64 {
+        self.percent("infill_wall_overlap", 25.0)
+    }
+
+    /// A value that is always a percentage: some presets leave out the sign.
+    fn percent(&self, key: &str, other: f64) -> f64 {
+        self.text(key)
+            .and_then(|t| t.trim().trim_end_matches('%').parse().ok())
+            .filter(finite)
+            .unwrap_or(other)
+            .clamp(0.0, 100.0)
+    }
+
+    /// The brim's width, when there is one all around the part.
+    pub fn brim(&self) -> Option<f64> {
+        let kind = self.text("brim_type")?;
+        matches!(kind.as_str(), "outer_only" | "outer_and_inner")
+            .then(|| self.number("brim_width"))
+            .flatten()
+            .filter(|w| *w > 0.0)
+    }
+
+    /// The G-code that sets the filament's pressure advance on this printer.
+    pub fn pressure_advance(&self) -> Option<String> {
+        if !self.on("enable_pressure_advance") {
+            return None;
+        }
+        let advance = self.number("pressure_advance")?;
+        Some(match self.text("gcode_flavor").as_deref() {
+            Some("klipper") => format!("SET_PRESSURE_ADVANCE ADVANCE={advance}"),
+            _ => format!("M900 K{advance}"),
+        })
+    }
+
+    /// Everything the presets set, for the templates to look up.
+    pub fn all(&self) -> BTreeMap<String, String> {
+        [self.machine, self.process, self.filament]
+            .into_iter()
+            .flat_map(|profile| {
+                profile
+                    .keys()
+                    .filter_map(|key| Some((key.clone(), text(profile, key)?)))
+            })
+            .collect()
+    }
+}
+
+fn finite(n: &f64) -> bool {
+    n.is_finite()
+}
+
+/// A number the way slicers write it: up to five decimals, no trailing zeros.
+pub(super) fn plain(n: f64) -> String {
+    let n = (n * 1e5).round() / 1e5;
+    // Rust prints `-0` with its sign.
+    if n == 0.0 {
+        "0".into()
+    } else {
+        n.to_string()
+    }
+}

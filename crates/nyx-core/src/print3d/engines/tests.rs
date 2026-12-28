@@ -648,7 +648,8 @@ fn an_appimage_is_started_for_real_before_it_counts() {
     );
     assert_eq!(view(&config, &host, CrealityPrint).origin, None);
 
-    let good = b"#!/bin/sh\n[ \"$1\" = --help ] || exit 9\necho 'CrealityPrint-7.3.3.1234:'\necho 'Usage: crealityprint [ OPTIONS ]'\n".to_vec();
+    // Without `--cli` its help needs a screen.
+    let good = b"#!/bin/sh\n[ \"$*\" = '--cli --help' ] || exit 9\necho 'CrealityPrint-7.3.3.1234:'\necho 'Usage: crealityprint [ OPTIONS ]'\n".to_vec();
     let size = good.len() as u64;
     let (end, _) = Try {
         check: &install::check,
@@ -1173,7 +1174,7 @@ fn a_bad_orcaslicer_update_keeps_the_one_the_slicer_tab_runs() {
     assert_eq!(fs::read(&live).unwrap(), b"old");
     assert!(view(&config, &host, OrcaSlicer).update);
 
-    let slicing = super::super::slicer::keep_in_place();
+    let slicing = super::keep_in_place(OrcaSlicer);
     let why = "OrcaSlicer is slicing a model. Let it finish, then try again.";
     assert_eq!(run(&healthy), End::Failed(why.into()));
     assert_eq!(fs::read(&live).unwrap(), b"old");

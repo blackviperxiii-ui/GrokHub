@@ -208,6 +208,59 @@ pub fn read_stl(path: &Path) -> Result<MeshData, String> {
     }
 }
 
+/// Read the shape in a Wavefront OBJ file. Its materials are left out.
+pub fn read_obj(path: &Path) -> Result<MeshData, String> {
+    let text = fs::read(path).map_err(|e| format!("read obj {}: {e}", path.display()))?;
+    let text = String::from_utf8_lossy(&text);
+    let mut mesh = MeshData {
+        name: path.file_stem().map(|s| s.to_string_lossy().into_owned()),
+        vertices: Vec::new(),
+        triangles: Vec::new(),
+    };
+    for (n, line) in text.lines().enumerate() {
+        let bad = |what: &str| format!("invalid obj, line {}: {what}", n + 1);
+        let mut words = line.split_whitespace();
+        match words.next() {
+            Some("v") => {
+                let mut point = [0.0; 3];
+                for value in &mut point {
+                    *value = words
+                        .next()
+                        .and_then(|w| w.parse().ok())
+                        .filter(|v: &f64| v.is_finite())
+                        .ok_or_else(|| bad("a point is not three numbers"))?;
+                }
+                mesh.vertices.push(point);
+            }
+            Some("f") => {
+                let known = mesh.vertices.len();
+                let corners = words
+                    .map(|word| {
+                        // `7/1/3`: the point, then its texture and normal.
+                        // Counted from 1, or back from the newest when negative.
+                        let index: i64 = word.split('/').next()?.parse().ok()?;
+                        let index = match index {
+                            1.. => usize::try_from(index).ok()? - 1,
+                            _ => known.checked_sub(usize::try_from(index.unsigned_abs()).ok()?)?,
+                        };
+                        (index < known).then_some(index)
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .filter(|corners| corners.len() >= 3)
+                    .ok_or_else(|| bad("a face names a missing point"))?;
+                for pair in corners[1..].windows(2) {
+                    mesh.triangles.push([corners[0], pair[0], pair[1]]);
+                }
+            }
+            _ => {}
+        }
+    }
+    if mesh.triangles.is_empty() {
+        return Err("the obj has no faces".into());
+    }
+    Ok(mesh)
+}
+
 /// Convert an STL file into a native `.3mf` file and return the parsed summary.
 pub fn stl_to_3mf(stl: &Path, out_3mf: &Path) -> Result<ThreeMfInfo, String> {
     let mesh = read_stl(stl)?;

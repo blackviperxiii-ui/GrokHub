@@ -151,9 +151,26 @@ impl Layout {
     /// when a part can't be found or never ends, since the rest would measure
     /// too small.
     pub(super) fn bounds(&self) -> Option<(Point, Point)> {
+        self.bounds_of(&self.main.items)
+    }
+
+    /// [`Self::bounds`] of each build item on its own, in file order.
+    pub(super) fn item_bounds(&self) -> Option<Vec<(Point, Point)>> {
+        let items = self.main.items.iter();
+        items
+            .map(|item| self.bounds_of(std::slice::from_ref(item)))
+            .collect()
+    }
+
+    /// The object each build item places, in file order.
+    pub(super) fn item_objects(&self) -> impl Iterator<Item = &str> {
+        self.main.items.iter().map(|item| item.object.as_str())
+    }
+
+    fn bounds_of(&self, items: &[Placed]) -> Option<(Point, Point)> {
         let mut bounds = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         let mut points = 0;
-        for item in &self.main.items {
+        for item in items {
             self.add(&self.main, item, &IN_PLACE, 0, &mut points, &mut bounds)?;
         }
         bounds.0[0].is_finite().then_some(bounds)
@@ -161,12 +178,21 @@ impl Layout {
 
     /// Every triangle on the bed, transformed, in the file's unit.
     pub(super) fn placed_triangles(&self) -> Result<Vec<[Point; 3]>, String> {
-        let mut out = Vec::new();
+        Ok(self.item_triangles()?.concat())
+    }
+
+    /// [`Self::placed_triangles`] of each build item, in file order.
+    pub(super) fn item_triangles(&self) -> Result<Vec<Vec<[Point; 3]>>, String> {
+        let mut all = Vec::new();
         let mut visits = 0;
+        let mut starts = Vec::new();
         for item in &self.main.items {
-            self.collect(&self.main, item, &IN_PLACE, 0, &mut visits, &mut out)?;
+            starts.push(all.len());
+            self.collect(&self.main, item, &IN_PLACE, 0, &mut visits, &mut all)?;
         }
-        Ok(out)
+        let mut items: Vec<_> = starts.iter().rev().map(|at| all.split_off(*at)).collect();
+        items.reverse();
+        Ok(items)
     }
 
     fn collect(

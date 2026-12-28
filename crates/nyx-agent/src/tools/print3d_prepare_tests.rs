@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
 
+use nyx_core::print3d::slicer;
+
 use super::*;
 use crate::gate::{self, Decision, Gate, PermMode};
 use crate::perm::ConfigGuard;
@@ -507,7 +509,7 @@ fn profiles_default_to_k2_plus_and_reject_incompatible_presets() {
         out["selected"]["build_volume_mm"],
         json!([350.0, 350.0, 350.0])
     );
-    assert_eq!(out["slicer_installed"], false);
+    assert_eq!(out["slicer"], "Creality Print");
     assert!(!out.to_string().contains("machine_start_gcode"));
 
     let filtered = lab.ok(PROFILES, json!({"filter": "PETG"}));
@@ -589,6 +591,7 @@ with open(os.path.join(value("--outputdir"), "result.json"), "w") as f:
         slicer::ORCA_VERSION,
     )
     .unwrap();
+    engines::set_default(lab.dir.path(), EngineId::OrcaSlicer).unwrap();
 }
 
 #[cfg(unix)]
@@ -658,17 +661,110 @@ fn slicing_saves_new_copies_with_time_and_filament_estimates() {
     assert!(why.contains("fake slicing failure"), "{why}");
     fs::write(slicer_dir.join("mode"), "no-gcode").unwrap();
     let why = lab.fails(SLICE, json!({"model": "part.stl"}));
-    assert!(why.contains("without G-code"), "{why}");
+    assert!(why.contains("no G-code"), "{why}");
     assert_eq!(lab.files(), before);
     assert_eq!(events().len(), 3);
     lab.original_unchanged();
 }
 
+/// Creality Print from a path the person chose, as a script that keeps its job
+/// and writes G-code.
+#[cfg(unix)]
+#[test]
+fn the_default_slicer_gets_the_filament_of_each_model() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new("default-slicer");
+    let program = lab.dir.path().join("CrealityPrint");
+    let script = r##"#!/usr/bin/env python3
+import os, sys, zipfile
+args = sys.argv[1:]
+assert args[0] == "--cli"
+with zipfile.ZipFile(args[-1]) as job:
+    parts = job.read("Metadata/model_settings.config")
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "parts"), "wb") as f:
+    f.write(parts)
+with open(os.path.join(args[args.index("--outputdir") + 1], "plate_1.gcode"), "w") as f:
+    f.write("; filament used [mm] = 1000.00, 500.00\n; filament used [g] = 3.00, 1.50\n; total layers count = 7\n; estimated printing time (normal mode) = 1h 2m 3s\n")
+"##;
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let host = Host::current().unwrap();
+    let path = program.to_str().unwrap();
+    engines::set_custom_path(lab.dir.path(), &host, EngineId::CrealityPrint, path).unwrap();
+    let solid = "solid s\nfacet normal 0 0 0\nouter loop\nvertex 0 0 0\nvertex 0 9 0\nvertex 9 0 0\nendloop\nendfacet\nfacet normal 0 0 0\nouter loop\nvertex 0 0 0\nvertex 9 0 0\nvertex 0 0 9\nendloop\nendfacet\nfacet normal 0 0 0\nouter loop\nvertex 0 0 0\nvertex 0 0 9\nvertex 0 9 0\nendloop\nendfacet\nfacet normal 0 0 0\nouter loop\nvertex 9 0 0\nvertex 0 9 0\nvertex 0 0 9\nendloop\nendfacet\nendsolid s\n";
+    fs::write(lab.lib("base.stl"), solid).unwrap();
+    fs::write(lab.lib("lid.stl"), solid).unwrap();
+
+    let hyper = "Hyper PLA @K2 Plus-all";
+    let slice = |filaments: Value| {
+        json!({
+            "model": "base.stl",
+            "additional_models": ["lid.stl"],
+            "filaments": [hyper, hyper],
+            "model_filaments": filaments,
+        })
+    };
+    let done = lab.ok(SLICE, slice(json!([2, 1])));
+    assert_eq!(done["slicer"], "Creality Print");
+    assert_eq!(done["saved"], "base-sliced.gcode.3mf");
+    assert_eq!(done["prediction_s"], 3723.0);
+    assert_eq!(done["plates"][0]["layers"], 7);
+    assert_eq!(done["filaments"][1]["grams"], 1.5);
+    assert_eq!(done["filaments"][1]["length_mm"], 500.0);
+    assert_eq!(done["cost"], 0.09);
+    let parts = fs::read_to_string(lab.dir.path().join("parts")).unwrap();
+    let extruders: Vec<&str> = parts
+        .split(r#"key="extruder" value=""#)
+        .skip(1)
+        .map(|rest| &rest[..1])
+        .collect();
+    assert_eq!(extruders, ["2", "1"]);
+
+    let why = lab.fails(SLICE, slice(json!([1])));
+    assert!(why.contains("each of the 2 models"), "{why}");
+    let why = lab.fails(SLICE, slice(json!([0, 1])));
+    assert!(why.contains("start at 1"), "{why}");
+    let why = lab.fails(SLICE, slice(json!([3, 1])));
+    assert!(why.contains("filament 3 is not in this job"), "{why}");
+}
+
+#[test]
+fn a_filament_with_an_unknown_part_has_no_total() {
+    let plate = |grams, length_mm: Option<f64>| PlateEstimate {
+        filaments: vec![ToolNeed {
+            tool: 1,
+            grams,
+            ..ToolNeed::default()
+        }],
+        lengths_mm: length_mm.map(|mm| (1, mm)).into_iter().collect(),
+        ..PlateEstimate::default()
+    };
+    let sums = filament_totals(&[plate(Some(2.0), Some(10.0)), plate(Some(3.0), None)]);
+    assert_eq!(sums.len(), 1);
+    assert_eq!(sums[0].need.grams, Some(5.0));
+    assert_eq!(sums[0].length_mm, None);
+    assert_eq!(total([Some(1.0), Some(2.5)].into_iter()), Some(3.5));
+    assert_eq!(total([Some(1.0), None].into_iter()), None);
+    assert_eq!(total(std::iter::empty()), None);
+}
+
 #[test]
 fn slicing_without_a_slicer_saves_nothing() {
     let lab = Lab::new("no-slicer");
-    let why = lab.fails(SLICE, json!({"model": "part.stl"}));
-    assert!(why.contains("OrcaSlicer isn't installed"), "{why}");
+    let host = Host {
+        os: engines::Os::Linux,
+        arm: false,
+        home: None,
+        path: vec![],
+        roots: vec![],
+        flatpak: vec![],
+        tools: None,
+    };
+    let why = slicer_program(lab.dir.path(), &host, &|| false).unwrap_err();
+    assert_eq!(
+        why,
+        "Creality Print isn't installed. Install it under Slicer engines in Settings, then slice again."
+    );
     fs::write(lab.lib("view.glb"), "glb").unwrap();
     let why = lab.fails(SLICE, json!({"model": "view.glb"}));
     assert!(why.contains("GLB"), "{why}");

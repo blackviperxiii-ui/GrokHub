@@ -3,14 +3,14 @@
 //! and Settings reads their step from [`slicer_engines_list`].
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use nyx_agent::harness as hx;
 use nyx_core::print3d::engines::detect::Host;
 use nyx_core::print3d::engines::install::{self, Ports};
-use nyx_core::print3d::engines::jobs::{End, JobView, Jobs};
+use nyx_core::print3d::engines::jobs::{End, JobView, Jobs, Step};
 use nyx_core::print3d::engines::{self, EngineId, EngineView};
 use serde::Serialize;
 use tauri::{AppHandle, State};
@@ -88,32 +88,69 @@ pub(crate) async fn slicer_engine_install(
     state: State<'_, ShellState>,
     id: EngineId,
 ) -> Result<Vec<EngineRow>, String> {
-    then_list(state, move |config, host| {
-        nyx_core::offline::refuse()?;
-        let ticket = JOBS.begin_install(id)?;
-        let (config, host) = (config.to_path_buf(), host.clone());
-        std::thread::spawn(move || {
-            let ports = Ports {
-                release: &|url| release_list(&config, url),
-                fetch: &HttpEngineFetch,
-                check: &install::check,
-                webkit_41: nyx_core::runtime_download::system_lib_found("libwebkit2gtk-4.1.so.0"),
-            };
-            let run =
-                || install::install(&config, &host, id, &ports, &ticket.ctl, &|s| ticket.step(s));
-            let end = if id == EngineId::OrcaSlicer {
-                match lock_slicer(&|| ticket.ctl.cancelled()) {
-                    Some(_guard) => run(),
-                    None => End::Cancelled,
+    then_list(state, move |config, host| start_install(config, host, id)).await
+}
+
+fn start_install(config: &Path, host: &Host, id: EngineId) -> Result<(), String> {
+    nyx_core::offline::refuse()?;
+    let ticket = JOBS.begin_install(id)?;
+    let (config, host) = (config.to_path_buf(), host.clone());
+    std::thread::spawn(move || {
+        let ports = Ports {
+            release: &|url| release_list(&config, url),
+            fetch: &HttpEngineFetch,
+            check: &install::check,
+            webkit_41: nyx_core::runtime_download::system_lib_found("libwebkit2gtk-4.1.so.0"),
+        };
+        let run = || install::install(&config, &host, id, &ports, &ticket.ctl, &|s| ticket.step(s));
+        let end = if id == EngineId::OrcaSlicer {
+            match lock_slicer(&|| ticket.ctl.cancelled()) {
+                Some(_guard) => run(),
+                None => End::Cancelled,
+            }
+        } else {
+            run()
+        };
+        ticket.end(end);
+    });
+    Ok(())
+}
+
+/// The program `id` slices with, installed first when it is missing. Joins an
+/// install Settings already started. `on` gets each new step.
+pub(crate) fn ensure_installed(
+    config: &Path,
+    id: EngineId,
+    stop: &dyn Fn() -> bool,
+    on: &mut dyn FnMut(&Step),
+) -> Result<PathBuf, String> {
+    let host = host()?;
+    let find = || engines::resolve(config, &host, id).map(|found| found.path);
+    if let Some(program) = find() {
+        return Ok(program);
+    }
+    let name = engines::engine(id).name;
+    if !matches!(JOBS.view(id), Some(JobView::Running { .. })) {
+        start_install(config, &host, id)?;
+    }
+    let mut shown = None;
+    loop {
+        match JOBS.view(id) {
+            Some(JobView::Running { step, .. }) => {
+                if stop() {
+                    JOBS.cancel(id);
+                    return Err(format!("The {name} download stopped."));
                 }
-            } else {
-                run()
-            };
-            ticket.end(end);
-        });
-        Ok(())
-    })
-    .await
+                if shown.as_ref() != Some(&step) {
+                    on(&step);
+                    shown = Some(step);
+                }
+            }
+            Some(JobView::Failed { message }) => return Err(message),
+            None => return find().ok_or_else(|| format!("The {name} download stopped.")),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[tauri::command]

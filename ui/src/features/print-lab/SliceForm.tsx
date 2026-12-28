@@ -217,7 +217,7 @@ export function SliceForm({ candidates, modelsKey, busy, waste, onSlice }: {
         key={current}
         machine={current}
         blocked={busy}
-        label={catalog.slicerInstalled ? "Slice" : "Download OrcaSlicer and slice"}
+        label={catalog.slicerInstalled ? "Slice" : `Download ${catalog.slicer} and slice`}
         onSlice={(job) => {
           // The viewport moves on to the sliced copy; this form stays on its source.
           setModel(source);
@@ -233,6 +233,7 @@ export function SliceForm({ candidates, modelsKey, busy, waste, onSlice }: {
           });
         }}
       />
+      <p className="slice-note">Slices with {catalog.slicer}. Pick another under Slicer engines in Settings.</p>
     </section>
   );
 }

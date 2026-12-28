@@ -7,11 +7,13 @@
 //! - [`detect`] finds an engine that is already on the computer.
 //! - [`release`] picks the maker's file for this computer.
 //! - [`install`] unpacks, checks and removes the app's own copy.
+//! - [`launch`] starts an engine the way its package needs.
 //! - [`jobs`] tracks one install or remove per engine.
 
 pub mod detect;
 pub mod install;
 pub mod jobs;
+pub(super) mod launch;
 pub mod release;
 
 #[cfg(test)]
@@ -19,7 +21,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -78,7 +80,8 @@ pub struct Engine {
     /// The maker ships Linux builds only through Flathub.
     linux_flatpak_only: bool,
     linux_arm: bool,
-    help: &'static str,
+    /// Asks for the help text, which also proves the program starts.
+    help: &'static [&'static str],
 }
 
 impl Engine {
@@ -118,7 +121,8 @@ pub const ENGINES: &[Engine] = &[
         flatpak: None,
         linux_flatpak_only: false,
         linux_arm: false,
-        help: "--help",
+        // Without `--cli` it opens its window, which crashes with no display.
+        help: &["--cli", "--help"],
     },
     Engine {
         id: EngineId::PrusaSlicer,
@@ -135,7 +139,7 @@ pub const ENGINES: &[Engine] = &[
         flatpak: Some("com.prusa3d.PrusaSlicer"),
         linux_flatpak_only: true,
         linux_arm: true,
-        help: "--help",
+        help: &["--help"],
     },
     Engine {
         id: EngineId::BambuStudio,
@@ -152,7 +156,7 @@ pub const ENGINES: &[Engine] = &[
         flatpak: Some("com.bambulab.BambuStudio"),
         linux_flatpak_only: false,
         linux_arm: false,
-        help: "--help",
+        help: &["--help"],
     },
     Engine {
         id: EngineId::CuraEngine,
@@ -170,7 +174,7 @@ pub const ENGINES: &[Engine] = &[
         flatpak: None,
         linux_flatpak_only: false,
         linux_arm: false,
-        help: "help",
+        help: &["help"],
     },
     Engine {
         id: EngineId::OrcaSlicer,
@@ -187,7 +191,7 @@ pub const ENGINES: &[Engine] = &[
         flatpak: Some("com.orcaslicer.OrcaSlicer"),
         linux_flatpak_only: false,
         linux_arm: true,
-        help: "--help",
+        help: &["--help"],
     },
 ];
 
@@ -204,6 +208,29 @@ const _: () = {
 
 pub fn engine(id: EngineId) -> &'static Engine {
     &ENGINES[id as usize]
+}
+
+/// Held by every slice, so the files it runs aren't replaced or removed.
+static IN_USE: [RwLock<()>; ENGINES.len()] = [const { RwLock::new(()) }; ENGINES.len()];
+
+/// Keep an engine's files in place until the guard is dropped.
+pub fn keep_in_place(id: EngineId) -> RwLockReadGuard<'static, ()> {
+    IN_USE[id as usize]
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Permission to replace or remove an engine's files; an error while a slice
+/// needs them.
+fn change_files(id: EngineId) -> Result<RwLockWriteGuard<'static, ()>, String> {
+    match IN_USE[id as usize].try_write() {
+        Ok(guard) => Ok(guard),
+        Err(TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+        Err(TryLockError::WouldBlock) => Err(format!(
+            "{} is slicing a model. Let it finish, then try again.",
+            engine(id).name
+        )),
+    }
 }
 
 const SETTINGS_FILE: &str = "slicer-engines.json";

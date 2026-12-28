@@ -1,8 +1,10 @@
-import { call } from "../../transport";
+import { call, subscribe } from "../../transport";
 import type { WasteReduction } from "./sendApi";
 
 export interface SlicerCatalog {
   defaultMachine: string;
+  /** The slicer chosen in Settings. */
+  slicer: string;
   slicerInstalled: boolean;
   /** `machines` holds one exact preset name per nozzle. */
   printers: { model: string; machines: string[] }[];
@@ -34,7 +36,7 @@ export interface SliceRequest {
   supports: boolean;
   brim: boolean;
   waste?: WasteReduction;
-  /** Download the pinned OrcaSlicer first when it is missing. */
+  /** Download the slicer first when it is missing. */
   install: boolean;
 }
 
@@ -42,15 +44,24 @@ export type SliceState =
   | { state: "running"; percent: number | null; message: string }
   | {
       state: "done";
+      /** The slicer's name. */
+      slicer: string;
       saved: string;
+      /** Where the saved file is on this computer. */
+      path: string;
       predictionS: number | null;
+      /** One count per plate. */
+      layers: number[];
       totalGrams: number | null;
+      /** In the currency of the filament presets' prices. */
+      cost: number | null;
       filaments: {
         number: number;
         name: string | null;
         material: string | null;
         color: string | null;
         grams: number | null;
+        lengthM: number | null;
       }[];
       calibration: boolean;
     }
@@ -74,6 +85,11 @@ export function sliceStart(request: SliceRequest): Promise<SliceJob> {
 /** The newest slice since the app started, or null before the first one. */
 export function sliceStatus(): Promise<SliceJob | null> {
   return call<SliceJob | null>("print_lab_slice_status");
+}
+
+/** Hear about the newest slice each time its progress or state changes. */
+export function onSliceProgress(handler: (job: SliceJob) => void): Promise<() => void> {
+  return subscribe<SliceJob>("print-lab://slice-progress", handler);
 }
 
 export function sliceCancel(id: number): Promise<void> {

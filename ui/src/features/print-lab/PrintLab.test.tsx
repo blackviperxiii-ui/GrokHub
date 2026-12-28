@@ -50,13 +50,14 @@ vi.mock("./ledgerApi", async (original) => ({
 
 vi.mock("./sliceApi", () => ({
   slicerCatalog: vi.fn(() => Promise.resolve({
-    defaultMachine: "Creality K2 Plus 0.4 nozzle", slicerInstalled: true,
+    defaultMachine: "Creality K2 Plus 0.4 nozzle", slicer: "Creality Print", slicerInstalled: true,
     printers: [{ model: "Creality K2 Plus", machines: ["Creality K2 Plus 0.4 nozzle"] }],
   })),
   slicerOptions: vi.fn(() => Promise.resolve({ processes: [], filaments: [], process: null, filament: null })),
   sliceStatus: vi.fn(() => Promise.resolve(null)),
   sliceStart: vi.fn(),
   sliceCancel: vi.fn(),
+  onSliceProgress: vi.fn(() => Promise.resolve(() => {})),
 }));
 
 vi.mock("./loadMesh", async (original) => ({

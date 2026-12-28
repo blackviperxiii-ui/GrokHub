@@ -2,6 +2,7 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
+use nyx_core::print3d::slicer;
 use serde_json::{json, Value};
 
 use super::*;
@@ -70,7 +71,11 @@ fn request() -> Value {
 }
 
 fn begin(lab: &Lab, request: Value) -> Result<SliceView, String> {
-    start(lab.0.clone(), serde_json::from_value(request).unwrap())
+    start(
+        lab.0.clone(),
+        serde_json::from_value(request).unwrap(),
+        Box::new(|_| {}),
+    )
 }
 
 #[test]
@@ -78,7 +83,7 @@ fn the_picker_lists_every_bundled_printer_and_starts_on_the_k2_plus() {
     let lab = Lab::new("catalog");
     let found = catalog(&lab.0).unwrap();
     assert_eq!(found.default_machine, "Creality K2 Plus 0.4 nozzle");
-    assert!(!found.slicer_installed);
+    assert_eq!(found.slicer, "Creality Print");
     assert_eq!(found.printers.len(), 57);
     let machines: usize = found.printers.iter().map(|p| p.machines.len()).sum();
     assert_eq!(machines, 120);
@@ -105,7 +110,10 @@ fn a_slice_that_cannot_run_is_refused_before_it_starts() {
         let error = begin(&lab, asked).unwrap_err();
         assert!(error.contains(why), "{error}");
     };
-    refuse(&|_| {}, "Download OrcaSlicer");
+    // This computer may have its own Creality Print.
+    if !installed(&lab.0, EngineId::CrealityPrint) {
+        refuse(&|_| {}, "Download Creality Print to slice this model.");
+    }
     refuse(
         &|r| r["model"] = json!("gone.stl"),
         "isn't in the Print Lab",
@@ -150,7 +158,7 @@ if os.path.exists(os.path.join(here, "fail")):
     sys.exit(1)
 with zipfile.ZipFile(os.path.join(value("--outputdir"), value("--export-3mf")), "w") as z:
     z.writestr("3D/3dmodel.model", '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build><item objectid="1"/></build></model>')
-    z.writestr("Metadata/plate_1.gcode", "T0\nT1\n; filament_type = PLA;PLA\n")
+    z.writestr("Metadata/plate_1.gcode", "; total layer number: 120\nT0\nT1\n; filament_type = PLA;PLA\n; total filament cost = 0.84\n")
     z.writestr("Metadata/slice_info.config", '<config><plate><metadata key="index" value="1"/><metadata key="prediction" value="2036"/><metadata key="weight" value="33.50"/><filament id="1" type="PLA" color="#F2754E" used_m="10.39" used_g="31.00"/><filament id="2" type="PLA" color="#000000" used_m="0.84" used_g="2.50"/></plate></config>')
 "##;
     let binary = slicer::cli_path(&lab.0);
@@ -163,6 +171,7 @@ with zipfile.ZipFile(os.path.join(value("--outputdir"), value("--export-3mf")), 
         slicer::ORCA_VERSION,
     )
     .unwrap();
+    engines::set_default(&lab.0, EngineId::OrcaSlicer).unwrap();
     dir
 }
 
@@ -193,6 +202,8 @@ fn walls() -> SliceState {
 fn a_slice_shows_progress_then_time_and_grams_per_filament() {
     let lab = Lab::new("done");
     let slicer_dir = install_fake_slicer(&lab);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let heard = seen.clone();
     let mut asked = request();
     asked["filaments"] = json!([
         {"name": HYPER, "pressureAdvance": null},
@@ -200,7 +211,9 @@ fn a_slice_shows_progress_then_time_and_grams_per_filament() {
         // Picked, but nothing in the sliced file uses it.
         {"name": "Generic TPU @K2 Plus-all", "pressureAdvance": 0.05},
     ]);
-    let begun = begin(&lab, asked).unwrap();
+    let observer = move |job: &SliceView| lock(&heard).push(job.clone());
+    let asked = serde_json::from_value(asked).unwrap();
+    let begun = start(lab.0.clone(), asked, Box::new(observer)).unwrap();
     assert!(matches!(begun.state, SliceState::Running { .. }));
     wait_for(|s| *s == walls());
     let busy = begin(&lab, request()).unwrap_err();
@@ -214,17 +227,27 @@ fn a_slice_shows_progress_then_time_and_grams_per_filament() {
             "id": begun.id,
             "model": "part.stl",
             "state": "done",
+            "slicer": "OrcaSlicer",
             "saved": "part-sliced.gcode.3mf",
+            "path": lab.0.join("print-lab/part-sliced.gcode.3mf"),
             "predictionS": 2036.0,
+            "layers": [120],
             "totalGrams": 33.5,
+            "cost": 0.84,
             "filaments": [
-                {"number": 1, "name": HYPER, "material": "PLA", "color": "#F2754E", "grams": 31.0},
-                {"number": 2, "name": "Generic PLA @K2 Plus-all", "material": "PLA", "color": "#000000", "grams": 2.5},
+                {"number": 1, "name": HYPER, "material": "PLA", "color": "#F2754E", "grams": 31.0, "lengthM": 10.39},
+                {"number": 2, "name": "Generic PLA @K2 Plus-all", "material": "PLA", "color": "#000000", "grams": 2.5, "lengthM": 0.84},
             ],
             "calibration": true,
         })
     );
     assert_eq!(lab.files(), ["part-sliced.gcode.3mf", "part.stl"]);
+    let settle = Instant::now();
+    while lock(&seen).last() != Some(&done) {
+        assert!(settle.elapsed() < Duration::from_secs(20), "{seen:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(lock(&seen).iter().any(|job| job.state == walls()));
 
     // A measured pressure advance turns calibration off.
     let mut measured = request();
@@ -262,6 +285,18 @@ fn orcaslicer_cannot_be_removed_while_it_slices() {
     assert!(matches!(done.state, SliceState::Done { .. }), "{done:?}");
     remove().unwrap();
     assert!(!slicer::installed(&lab.0));
+}
+
+#[test]
+fn an_install_shows_its_download_percent() {
+    let step = |done, total| install_step(&Step::Downloading { done, total }, "Creality Print");
+    let text = "Downloading Creality Print".to_string();
+    assert_eq!(step(50, Some(200)), (Some(25), text.clone()));
+    assert_eq!(step(50, None), (None, text));
+    assert_eq!(
+        install_step(&Step::Unpacking, "Creality Print"),
+        (None, "Installing Creality Print".into())
+    );
 }
 
 #[cfg(target_os = "linux")]
