@@ -505,7 +505,7 @@ impl Live {
     pub fn reply_finish(&mut self, whole: &str) -> Vec<String> {
         match self.reply.take() {
             Some(mut r) => r.finish(whole),
-            None => ReplyVoice::new().finish(&nyx_core::voice_tts_script(whole)),
+            None => reply_pieces(whole),
         }
     }
 
@@ -515,6 +515,11 @@ impl Live {
             r.hush();
         }
     }
+}
+
+/// A finished reply as the pieces to speak: no thoughts, code or markdown.
+fn reply_pieces(whole: &str) -> Vec<String> {
+    ReplyVoice::new().finish(&nyx_core::voice_tts_script(whole))
 }
 
 static SESSION: Mutex<Option<Live>> = Mutex::new(None);
@@ -1218,6 +1223,13 @@ pub(crate) fn voice_reply_feed(delta: String) -> Result<Vec<String>, String> {
 #[tauri::command]
 pub(crate) fn voice_reply_finish(whole: String) -> Result<Vec<String>, String> {
     with(|live| live.reply_finish(&whole))
+}
+
+/// A reply already in the chat as pieces for [`voice_speak`], for its Listen
+/// button. Voice mode need not be on.
+#[tauri::command]
+pub(crate) async fn voice_pieces(text: String) -> Result<Vec<String>, String> {
+    crate::off_main(move || reply_pieces(&text)).await
 }
 
 #[tauri::command]

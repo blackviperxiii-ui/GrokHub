@@ -78,6 +78,7 @@ export interface TelemetryView {
   calibrationDefault: boolean;
   message?: string | null;
   excludeObject?: ExcludeObjectView | null;
+  light?: boolean;
   boxStatus?: BoxStatusView | null;
   boxes?: CfsBoxView[];
   sampledAtMs?: number | null;

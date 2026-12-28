@@ -184,6 +184,28 @@ fn parse_box_status(status: &Value) -> Option<BoxStatus> {
     })
 }
 
+/// One named object, as a Moonraker request. An empty name would make Klipper
+/// list objects, and extra syntax could add parameters or commands.
+pub(super) fn exclude_object_path(name: &str) -> Result<String, super::control::ControlError> {
+    let plain = !name.is_empty()
+        && name.len() <= 200
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '(' | ')' | ' '));
+    if !plain || name.trim() != name {
+        return Err(super::control::ControlError::refused(format!(
+            "the object name {:?} can't be sent safely. Exclude it at the printer",
+            name.chars().take(80).collect::<String>()
+        )));
+    }
+    let script = if name.contains(' ') {
+        format!("EXCLUDE_OBJECT NAME=\"{name}\"")
+    } else {
+        format!("EXCLUDE_OBJECT NAME={name}")
+    };
+    Ok(format!("/printer/gcode/script?script={}", encode(&script)))
+}
+
 /// What Moonraker read from the sliced file `name`, or `None` when the
 /// printer has no such file.
 pub(super) fn file(ip: IpAddr, port: u16, key: Option<&str>, name: &str) -> Option<Value> {

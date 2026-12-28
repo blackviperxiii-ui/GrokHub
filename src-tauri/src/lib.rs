@@ -169,6 +169,7 @@ pub mod playbooks;
 pub mod plugins;
 pub mod cfs_tray;
 pub mod print_lab;
+pub mod printer_controls;
 pub mod privacy;
 pub mod proactive;
 pub mod project_hooks;
@@ -5530,6 +5531,7 @@ pub fn run() {
             voice_live::voice_reply_feed,
             voice_live::voice_reply_finish,
             voice_live::voice_reply_hush,
+            voice_live::voice_pieces,
             voice_live::voice_speak,
             voice_live::get_voice_route,
             voice_live::set_voice_route,
@@ -6238,6 +6240,9 @@ pub fn run() {
             cfs_tray::cfs_tray_prepare,
             cfs_tray::cfs_tray_approve,
             cfs_tray::cfs_tray_discard,
+            printer_controls::printer_control_prepare,
+            printer_controls::printer_control_approve,
+            printer_controls::printer_control_discard,
             print_lab::print_lab_open_folder,
             print_lab::print_lab_blender_previews,
             print_lab::blender_status,
