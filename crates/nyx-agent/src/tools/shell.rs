@@ -964,14 +964,29 @@ impl Drop for BgProc {
     }
 }
 
-/// Bash for one agent command in its own process group, so a stop kills the
-/// whole tree. On Linux it is also its own session with no terminal, so
-/// `sudo` asks GrokHub's helper ([`crate::sudo_pass`]) through the OS
-/// password dialog, never a terminal nobody is looking at. `session` asks
-/// for that on every system: a terminal needs one ([`in_terminal`]).
+/// Start the child in its own Unix session (and therefore its own process
+/// group whose pgid and sid equal the child's pid). Unifies Linux and macOS so
+/// `live_members` / `signal_tree` catch descendants even if they create child
+/// process groups, and `sudo` never tries to prompt on a hidden terminal.
 #[cfg(unix)]
-fn bash(cwd: &Path, command: &str, session: bool) -> std::process::Command {
+fn start_new_session(cmd: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
+    // SAFETY: `setsid` is async-signal-safe and only changes the child.
+    // The new session's process group id is the child's pid.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Bash for one agent command in its own session and process group, so a stop
+/// kills the whole tree uniformly on Linux and macOS.
+#[cfg(unix)]
+fn bash(cwd: &Path, command: &str) -> std::process::Command {
     use std::process::Stdio;
 
     let mut cmd = nyx_core::proc_util::command("bash");
@@ -986,20 +1001,7 @@ fn bash(cwd: &Path, command: &str, session: bool) -> std::process::Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if session || cfg!(target_os = "linux") {
-        // SAFETY: `setsid` is async-signal-safe and only changes the child.
-        // The new session's process group id is the child's pid, as before.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    } else {
-        cmd.process_group(0);
-    }
+    start_new_session(&mut cmd);
     cmd
 }
 
@@ -1009,7 +1011,7 @@ type Pipes = [Option<Box<dyn std::io::Read + Send>>; 2];
 
 #[cfg(unix)]
 fn start(launch: &Launch<'_>) -> Result<(std::process::Child, Pipes), String> {
-    let mut cmd = bash(launch.cwd, launch.command, launch.pty);
+    let mut cmd = bash(launch.cwd, launch.command);
     if launch.pty {
         let (child, screen) =
             in_terminal(cmd).map_err(|err| format!("could not start a terminal: {err}"))?;
@@ -1626,7 +1628,6 @@ pub(crate) fn run_hook_command(
     source_dir: &Path,
 ) -> Result<HookProc, String> {
     use std::io::Write;
-    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
     let (program, args) = hook_argv(command, source_dir);
@@ -1635,8 +1636,8 @@ pub(crate) fn run_hook_command(
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    start_new_session(&mut cmd);
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -2986,6 +2987,76 @@ mod tests {
         assert!(!elsewhere.failed, "{}", elsewhere.text);
         assert!(elsewhere.text.contains(&middle.text), "{}", elsewhere.text);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_bash_starts_its_own_session_and_kills_child_process_groups() {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-sh009-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Verify bash() puts non-PTY commands in their own session (sid == pgid == pid)
+        // uniformly on Unix (Linux and macOS alike), so grandchildren that join a
+        // separate process group still belong to the same session and die on kill_group.
+        let out = super::bash(&dir, "ps -o pid=,pgid=,sid= -p $$")
+            .output()
+            .expect("spawn bash");
+        assert!(out.status.success(), "{:?}", out);
+        let line = String::from_utf8_lossy(&out.stdout);
+        let nums: Vec<i32> = line
+            .split_whitespace()
+            .filter_map(|s| s.parse::<i32>().ok())
+            .collect();
+        assert_eq!(nums.len(), 3, "expected pid pgid sid, got: {line:?}");
+        assert_eq!(
+            nums[0], nums[1],
+            "bash must lead its own process group: {line:?}"
+        );
+        assert_eq!(
+            nums[0], nums[2],
+            "bash must lead its own session for unified kill-tree: {line:?}"
+        );
+
+        // Spawn a background shell that starts a child in a new process group (`set -m`)
+        // and verify kill_group terminates the whole session tree.
+        let pidfile = dir.join("sub.pid");
+        let cmd_str = format!("set -m; sleep 30 & echo $! > {}; wait", pidfile.display());
+        let launch = super::Launch::new(&dir, &cmd_str, &json!({}));
+        let mut bg = super::spawn_background(&launch).expect("spawn_background");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut sub_pid = 0i32;
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(n) = text.trim().parse::<i32>() {
+                    if n > 1 {
+                        sub_pid = n;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(super::POLL);
+        }
+        assert!(sub_pid > 1, "sub-group child pid was not written");
+
+        bg.kill_tree();
+        let reap_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < reap_deadline {
+            let _ = bg.poll();
+            // SAFETY: signal 0 only checks liveness.
+            if unsafe { libc::kill(sub_pid, 0) } != 0 {
+                break;
+            }
+            std::thread::sleep(super::POLL);
+        }
+        assert_ne!(
+            unsafe { libc::kill(sub_pid, 0) },
+            0,
+            "sub-group descendant {sub_pid} must be killed with session"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -70,6 +70,15 @@ pub(crate) fn code_resume_noted(
     Ok(prompt)
 }
 
+/// True when `dir` (or an ancestor) has a `.git` directory or gitdir file.
+fn is_git_repo(dir: &Path) -> bool {
+    dir.ancestors()
+        .any(|ancestor| ancestor.join(".git").exists())
+}
+
+const NO_GIT_BRANCH: &str = "Branch comparison requires a git repository.";
+const CHECKPOINT_BASE_LABEL: &str = "saved steps (no git)";
+
 /// Project chat: mark the start of an agent turn, for the "Last turn" diff range.
 /// With `conversation_id`, in the folder that chat works in.
 #[tauri::command]
@@ -79,7 +88,17 @@ pub(crate) async fn code_turn_mark(
 ) -> Result<(), String> {
     let dir = range_dir(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
-    off_main(move || code_range::mark_turn(&config, &dir)).await?
+    off_main(move || {
+        if is_git_repo(&dir) {
+            code_range::mark_turn(&config, &dir)
+        } else if let Some(conv) = conversation_id.as_deref() {
+            let _guard = nyx_agent::perm::ConfigGuard::set(&config);
+            nyx_agent::checkpoint_mark_turn(conv)
+        } else {
+            Ok(())
+        }
+    })
+    .await?
 }
 
 /// Project chat: the files a diff range changed, read only. With
@@ -92,7 +111,54 @@ pub(crate) async fn code_range_changes(
 ) -> Result<code_range::Changes, String> {
     let dir = range_dir(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
-    off_main(move || code_range::changes(&config, &dir, range)).await?
+    off_main(move || range_changes_for(&config, &dir, range, conversation_id.as_deref())).await?
+}
+
+fn range_changes_for(
+    config: &Path,
+    dir: &Path,
+    range: code_range::Range,
+    conversation_id: Option<&str>,
+) -> Result<code_range::Changes, String> {
+    if is_git_repo(dir) {
+        let mut out = code_range::changes(config, dir, range)?;
+        if let Some(conv) = conversation_id {
+            let _guard = nyx_agent::perm::ConfigGuard::set(config);
+            let steps = nyx_agent::latest_step_for_files(conv, dir);
+            for file in &mut out.files {
+                file.rewind_step = steps.get(&file.path).copied();
+            }
+        }
+        return Ok(out);
+    }
+    if range == code_range::Range::Branch {
+        return Err(NO_GIT_BRANCH.into());
+    }
+    let Some(conv) = conversation_id else {
+        return Ok(code_range::Changes {
+            files: Vec::new(),
+            more: false,
+            base: Some(CHECKPOINT_BASE_LABEL.into()),
+        });
+    };
+    let _guard = nyx_agent::perm::ConfigGuard::set(config);
+    let mut rows = nyx_agent::checkpoint_changes(conv, dir);
+    let more = rows.len() > code::FILES_CAP;
+    rows.truncate(code::FILES_CAP);
+    let files = rows
+        .into_iter()
+        .map(|row| code::Changed {
+            path: row.path,
+            status: row.status,
+            staged: false,
+            rewind_step: Some(row.step),
+        })
+        .collect();
+    Ok(code_range::Changes {
+        files,
+        more,
+        base: Some(CHECKPOINT_BASE_LABEL.into()),
+    })
 }
 
 /// Project chat: one file's diff in a diff range, read only. With
@@ -106,7 +172,20 @@ pub(crate) async fn code_range_diff(
 ) -> Result<code::Diff, String> {
     let dir = range_dir(&state, conversation_id.as_deref())?;
     let config = state.config_dir.clone();
-    off_main(move || code_range::diff(&config, &dir, &path, range)).await?
+    off_main(move || {
+        if is_git_repo(&dir) {
+            code_range::diff(&config, &dir, &path, range)
+        } else if range == code_range::Range::Branch {
+            Err(NO_GIT_BRANCH.into())
+        } else if let Some(conv) = conversation_id.as_deref() {
+            let _guard = nyx_agent::perm::ConfigGuard::set(&config);
+            let (text, cut) = nyx_agent::checkpoint_diff(conv, &dir, &path)?;
+            Ok(code::Diff { path, text, cut })
+        } else {
+            Err("No saved steps for this chat.".into())
+        }
+    })
+    .await?
 }
 
 const TURN_RUNS: &str = "Wait for the reply to finish, then try again.";
@@ -130,7 +209,15 @@ pub(crate) async fn code_range_undo(
     conversation_id: String,
 ) -> Result<(), String> {
     let (config, dir) = chat_project(&state, &conversation_id)?;
-    off_main(move || code_range::undo(&config, &dir, &path)).await?
+    off_main(move || {
+        if is_git_repo(&dir) {
+            code_range::undo(&config, &dir, &path)
+        } else {
+            let _guard = nyx_agent::perm::ConfigGuard::set(&config);
+            nyx_agent::checkpoint_undo_file(&conversation_id, &dir, &path).map(|_| ())
+        }
+    })
+    .await?
 }
 
 /// Chat's Changes sheet: keep one file as it is, so it leaves the list.
@@ -141,7 +228,15 @@ pub(crate) async fn code_range_keep(
     conversation_id: String,
 ) -> Result<(), String> {
     let (config, dir) = chat_project(&state, &conversation_id)?;
-    off_main(move || code_range::keep(&config, &dir, &path)).await?
+    off_main(move || {
+        if is_git_repo(&dir) {
+            code_range::keep(&config, &dir, &path)
+        } else {
+            let _guard = nyx_agent::perm::ConfigGuard::set(&config);
+            nyx_agent::checkpoint_keep_file(&conversation_id, &dir, &path)
+        }
+    })
+    .await?
 }
 
 /// Chat's Changes sheet: accept or reject one hunk of a file's last-turn
@@ -166,7 +261,19 @@ pub(crate) async fn code_range_undo_all(
     conversation_id: String,
 ) -> Result<code_range::Undone, String> {
     let (config, dir) = chat_project(&state, &conversation_id)?;
-    off_main(move || code_range::undo_all(&config, &dir)).await?
+    off_main(move || {
+        if is_git_repo(&dir) {
+            code_range::undo_all(&config, &dir)
+        } else {
+            let _guard = nyx_agent::perm::ConfigGuard::set(&config);
+            let (left, undo_step) = nyx_agent::checkpoint_undo_all(&conversation_id, &dir)?;
+            Ok(code_range::Undone {
+                left,
+                kept: undo_step.map(|step| PathBuf::from(format!("/rewind step {step}"))),
+            })
+        }
+    })
+    .await?
 }
 
 /// Chat's Changes sheet: the steps `/rewind step` lists, oldest first.
@@ -532,6 +639,38 @@ mod tests {
         rewind_restore(&config, id, 2).expect("undo the restore");
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "after");
         assert!(rewind_restore(&config, id, 99).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn non_git_range_changes_use_file_checkpoints_and_link_rewind_steps() {
+        let root =
+            std::env::temp_dir().join(format!("nyx-code-nogit-changes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (config, work) = (root.join("cfg"), root.join("ws"));
+        std::fs::create_dir_all(&work).expect("folder");
+        let id = "shell-nogit-changes";
+        let file = work.join("notes.txt");
+        std::fs::write(&file, "before\n").expect("seed");
+        {
+            let _config = nyx_agent::perm::ConfigGuard::set(&config);
+            nyx_agent::checkpoint_mark_turn(id).expect("mark");
+            nyx_agent::begin_step(id).expect("step");
+            nyx_agent::before_write(&file).expect("copy");
+        }
+        std::fs::write(&file, "after\n").expect("edit");
+
+        let changes =
+            range_changes_for(&config, &work, code_range::Range::Turn, Some(id)).expect("changes");
+        assert_eq!(changes.base.as_deref(), Some(CHECKPOINT_BASE_LABEL));
+        assert_eq!(changes.files.len(), 1, "{changes:?}");
+        assert_eq!(changes.files[0].path, "notes.txt");
+        assert_eq!(changes.files[0].status, "modified");
+        assert_eq!(changes.files[0].rewind_step, Some(1));
+
+        let branch_err = range_changes_for(&config, &work, code_range::Range::Branch, Some(id))
+            .expect_err("branch diff should fail without git");
+        assert_eq!(branch_err, NO_GIT_BRANCH);
         let _ = std::fs::remove_dir_all(root);
     }
 }
