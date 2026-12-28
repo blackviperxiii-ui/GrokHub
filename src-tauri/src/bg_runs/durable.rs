@@ -297,7 +297,7 @@ impl ModelClient for CheckpointClient {
     ) -> Result<TurnOutput, ClientError> {
         let store = &self.saved.store;
         let id = self.saved.id;
-        let before = store.get(id).map_err(|_| ClientError::Protocol)?;
+        let before = store.get(id).map_err(|e| ClientError::Protocol(e))?;
         if !before.checkpoint.inflight.is_empty() {
             let outputs: Vec<_> = req
                 .input
@@ -321,7 +321,7 @@ impl ModelClient for CheckpointClient {
                         }
                         Ok(())
                     })
-                    .map_err(|_| ClientError::Protocol)?;
+                    .map_err(|e| ClientError::Protocol(e))?;
             }
         }
         let out = self.inner.stream(req, cancel, sink)?;
@@ -347,7 +347,7 @@ impl ModelClient for CheckpointClient {
                     }
                     Ok(())
                 })
-                .map_err(|_| ClientError::Protocol)?;
+                .map_err(|e| ClientError::Protocol(e))?;
         }
         Ok(out)
     }
