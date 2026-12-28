@@ -131,12 +131,15 @@ export function MessageActionBar({
   onReply,
   onToggleReaction,
   onCopy,
+  onCopyThoughts,
   onRegenerate,
 }: {
   activeEmojis: string[];
   onReply: () => void;
   onToggleReaction: (emoji: string) => void;
   onCopy?: () => void;
+  /** Offered when the reply has thoughts to copy with it. */
+  onCopyThoughts?: () => void;
   onRegenerate?: (direction?: RegenDirectionId) => void;
 }) {
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -179,6 +182,11 @@ export function MessageActionBar({
           onClick={onCopy}
         >
           Copy
+        </button>
+      )}
+      {onCopyThoughts && (
+        <button type="button" className="msg-action-btn" onClick={onCopyThoughts}>
+          Copy with thoughts
         </button>
       )}
       {onRegenerate && (

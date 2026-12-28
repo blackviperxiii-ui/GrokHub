@@ -145,6 +145,7 @@ vi.mock("./api", () => ({
   tellMain: api.tellMain,
   closeChat: api.closeChat,
   clearChat: api.clearChat,
+  recordChatFeedback: vi.fn(() => Promise.resolve(true)),
   forgetMessage: api.forgetMessage,
   getStartChat: api.getStartChat,
   loadChat: api.loadChat,
@@ -206,7 +207,6 @@ import {
   CHAT_EMPTY,
   EARLIER_STEP,
   EVENTS_LOST,
-  formatToolDetail,
   HALTED_LINE,
   NO_PLAN,
   isScratchChat,
@@ -214,9 +214,6 @@ import {
   MISSION_BUSY,
   newConversationId,
   PLAN_NEXT,
-  previewToolDetail,
-  TOOL_DETAIL_CHAR_CAP,
-  ToolCard,
   type Item,
 } from "./Chat";
 import { ASK_TRACKED } from "./Goals";
@@ -224,7 +221,14 @@ import { PRODUCT_NAME } from "./brand";
 import { CODE_REVIEW_JSON_SCHEMA } from "./codeReview";
 import { NEEDS_YOU_ANNOUNCE_LABEL } from "./features/chat/NeedsYouLiveRegion";
 import { PRINT_LAB_BUSY, printLabChat } from "./features/print-lab/chatStore";
+import type { ChatProject } from "./features/projects/api";
 import { DISMISSED_KEY } from "./features/signed-out/SignedOutCard";
+
+const projectGet = vi.hoisted(() => vi.fn<(id: string) => Promise<ChatProject | null>>(() => Promise.resolve(null)));
+vi.mock("./features/projects/api", async (load) => ({
+  ...(await load<typeof import("./features/projects/api")>()),
+  chatProjectGet: projectGet,
+}));
 
 const SAVED: Transcript = {
   id: "shell-saved",
@@ -466,6 +470,49 @@ describe("Chat", () => {
     expect(screen.getAllByText("Summarize inbox")).toHaveLength(1);
     expect(screen.queryByText(paused)).toBeNull();
     wait.modelResume.mockReset().mockResolvedValue(null);
+  });
+
+  it("an ask that goes again by itself counts from then, not from the first try", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100_000);
+    try {
+      api.sendChat.mockRejectedValueOnce("protocol error: No model in your plan is answering right now.");
+      render(<Chat onOpenSettings={() => {}} />);
+      const id = await startTurn("Summarize inbox");
+      wait.modelResume.mockResolvedValue({ conversationId: id, ask: "Summarize inbox", note: "Back." });
+      const finish = holdTurn();
+      clock.mockReturnValue(7_300_000);
+      act(() => wait.back?.());
+      await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+      clock.mockReturnValue(7_305_000);
+      emit(id, { kind: "thought", text: "Look." });
+      emit(id, { kind: "text", text: "Done." });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      expect(await screen.findByRole("button", { name: "Thought for 5s" })).toBeVisible();
+    } finally {
+      clock.mockRestore();
+      wait.modelResume.mockReset().mockResolvedValue(null);
+    }
+  });
+
+  it("with activity hidden, the wait keeps its timer after a hidden thought", async () => {
+    localStorage.setItem("shell.showThinking", "false");
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: false });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100_000);
+    try {
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      const id = await startTurn("think hard");
+      emit(id, { kind: "thought", text: "Hidden." });
+      clock.mockReturnValue(112_000);
+      expect(await screen.findByText("12s", {}, { timeout: 2_500 })).toHaveClass("trace-timer");
+      expect(document.querySelector('[data-role="trace"]')).toBeNull();
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+    } finally {
+      clock.mockRestore();
+      localStorage.removeItem("shell.showThinking");
+    }
   });
 
   it("puts a prefill in the box without sending it, and a new one replaces it", async () => {
@@ -1022,8 +1069,8 @@ describe("Chat", () => {
     const scroll = vi.fn();
     Element.prototype.scrollIntoView = scroll;
     try {
-      await userEvent.click(screen.getByRole("button", { name: "Expand" }));
-      await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
+      await userEvent.click(screen.getByRole("button", { name: "Thought" }));
+      await userEvent.click(screen.getByRole("button", { name: "Thought" }));
       expect(screen.getByText("Thought")).toBeVisible();
       expect(scroll).not.toHaveBeenCalled();
     } finally {
@@ -1046,14 +1093,14 @@ describe("Chat", () => {
       detail: `IMAGINE: ${made}`,
       picture: made,
     });
-    const tools = screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement;
-    expect(within(tools).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    const tools = screen.getByText("Thinking…", { selector: "button" }).closest('[data-role="trace"]') as HTMLElement;
+    expect(within(tools).getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
     const picture = await screen.findByRole("img", { name: "The picture this made" });
     expect(picture).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
     expect(screen.getByRole("button", { name: "Save to Library" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Open" })).toBeVisible();
     expect(api.chatPicture.mock.calls).toEqual([[made]]);
-    await userEvent.click(within(tools).getByRole("button", { name: "Expand" }));
+    await userEvent.click(within(tools).getByRole("button", { name: "Thinking…" }));
     expect(screen.getAllByRole("img", { name: "The picture this made" })).toHaveLength(1);
     expect(screen.getByText("read_file")).toBeVisible();
     emit(id, { kind: "done", stop: "end_turn" });
@@ -1073,12 +1120,13 @@ describe("Chat", () => {
       detail: "IMAGINE: /etc/a.png",
       picture: "/etc/a.png",
     });
-    const tools = screen.getByText("Used 1 tool").closest('[data-role="tools"]') as HTMLElement;
-    expect(within(tools).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    const tools = screen.getByText("Thinking…", { selector: "button" }).closest('[data-role="trace"]') as HTMLElement;
+    expect(within(tools).getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
     await waitFor(() => expect(api.chatPicture).toHaveBeenCalledWith("/etc/a.png"));
     expect(screen.queryByRole("img", { name: "The picture this made" })).toBeNull();
-    await userEvent.click(within(tools).getByRole("button", { name: "Expand" }));
+    await userEvent.click(within(tools).getByRole("button", { name: "Thinking…" }));
     expect(screen.queryByRole("img", { name: "The picture this made" })).toBeNull();
+    await userEvent.click(within(tools).getByRole("button", { name: /image_generate/ }));
     expect(screen.getByText("IMAGINE: /etc/a.png")).toBeInTheDocument();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
@@ -1098,7 +1146,7 @@ describe("Chat", () => {
     emit(offId, { kind: "draftDropped" });
     expect(screen.queryByText(draft)).toBeNull();
     expect(draftBubble(draft)).toBe(false);
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
     emit(offId, { kind: "text", text: "The card is 0.09." });
     emit(offId, { kind: "done", stop: "end_turn" });
     finishOff();
@@ -1116,15 +1164,14 @@ describe("Chat", () => {
     emit(onId, { kind: "text", text: draft });
     emit(onId, { kind: "draftDropped" });
     expect(draftBubble(draft)).toBe(false);
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
-    expect(screen.queryByText(draft)).toBeNull();
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
     emit(onId, { kind: "text", text: "The card is 0.09." });
     emit(onId, { kind: "done", stop: "end_turn" });
     finishOn();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
     expect(document.querySelectorAll(".bubble.assistant")).toHaveLength(1);
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
-    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: "Thought" }));
     expect(screen.getByText(draft)).toBeInTheDocument();
   });
 
@@ -1137,8 +1184,7 @@ describe("Chat", () => {
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     emit(offId, { kind: "thought", text: line });
     emit(offId, { kind: "text", text: "Rough week, sorry you're sick." });
-    expect(screen.queryAllByText("Thought process")).toHaveLength(0);
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
     expect(screen.getByText("Rough week, sorry you're sick.")).toBeInTheDocument();
     finishOff();
     off.unmount();
@@ -1149,16 +1195,14 @@ describe("Chat", () => {
     const onId = await startTurn("hey, what's up");
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     emit(onId, { kind: "thought", text: line });
-    expect(screen.getAllByText("Thought")).toHaveLength(1);
-    expect(screen.queryByText(line)).toBeNull();
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
-    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
-    expect(screen.getByText("Thought process")).toBeVisible();
-    expect(screen.getByText(line)).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Thinking…" })).toHaveLength(1);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: "Thinking…" }));
+    expect(screen.getByText(line).closest(".trace-nodes")).not.toBeNull();
     finishOn();
   });
 
-  it("a live thought stays after the async settings load when Show thinking is on", async () => {
+  it("a live thought shows before settings load and stays when Show thinking is on", async () => {
     const line = "Need a snapshot.";
     let release!: (value: Settings) => void;
     api.getSettings.mockImplementation(
@@ -1171,23 +1215,22 @@ describe("Chat", () => {
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("snap it");
     emit(id, { kind: "thought", text: line });
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
     await act(async () => {
       release({ ...SETTINGS, showThinking: true });
     });
-    await waitFor(() => expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1));
-    expect(screen.getByText("Thought")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    await waitFor(() => expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1));
+    expect(screen.getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
     emit(id, { kind: "text", text: "Saved." });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
     expect(screen.getByText("Thought")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Expand" })).toBeVisible();
   });
 
   it("Show thinking off never flashes a live thought while settings are still loading", async () => {
+    localStorage.setItem("shell.showThinking", "false");
     const line = "Need a snapshot.";
     let release!: (value: Settings) => void;
     api.getSettings.mockImplementation(
@@ -1200,18 +1243,18 @@ describe("Chat", () => {
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("snap it");
     emit(id, { kind: "thought", text: line });
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
-    expect(screen.queryByText("Thought")).toBeNull();
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
+    expect(screen.queryByText("Thinking…")).toBeNull();
     await act(async () => {
       release({ ...SETTINGS, showThinking: false });
     });
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
-    expect(screen.queryByText("Thought")).toBeNull();
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
+    expect(screen.queryByText("Thinking…")).toBeNull();
     emit(id, { kind: "text", text: "Saved." });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
     expect(screen.getByText("Saved.")).toBeVisible();
   });
 
@@ -1233,63 +1276,120 @@ describe("Chat", () => {
     await userEvent.keyboard("{Shift>}{Enter}{/Shift}");
     expect(bar).toHaveTextContent("2 of 3");
     const current = document.querySelector('[data-find="current"]') as HTMLElement;
-    expect(current.getAttribute("data-role")).toBe("thought");
-    await userEvent.click(within(current).getByRole("button", { name: "Expand" }));
+    expect(current.getAttribute("data-role")).toBe("trace");
+    await userEvent.click(within(current).getByRole("button", { name: "Thought · 1 tool" }));
     expect(screen.getByText("Write the snapshot.")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
+    await userEvent.click(screen.getByRole("button", { name: "Thought · 1 tool" }));
     expect(screen.queryByText("Write the snapshot.")).toBeNull();
     expect(bar).toHaveTextContent("2 of 3");
   });
 
-  it("Collapse folds every thought in the chat and Expand opens one", async () => {
+  it("an interleaved turn is one tree, and opening it opens no other", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
-    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     const id = await startTurn("snap it");
     emit(id, { kind: "thought", text: "Need a snapshot." });
-    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" });
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "in_progress", detail: '{"path":"a.rs"}' });
+    expect(screen.getByText("Running read_file…")).toBeVisible();
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "fn main() {}" });
     emit(id, { kind: "thought", text: "Now write." });
+    expect(screen.getByText("Now write.")).toHaveClass("trace-preview");
     emit(id, { kind: "text", text: "Done." });
+    // The answer folds it, before the turn is over.
+    expect(screen.queryByText("Now write.")).toBeNull();
+    emit(id, { kind: "tool", id: "t2", title: "web_search", status: "done", detail: "" });
+    emit(id, { kind: "text", text: "Checked." });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
 
-    expect(screen.queryByText("Thought process")).toBeNull();
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(2);
+    const toggle = screen.getByRole("button", { name: "Thought · 1 tool" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(toggle);
+    expect(screen.getAllByRole("listitem").filter((el) => el.matches(".trace-node")).map((el) => el.textContent)).toEqual([
+      "Need a snapshot.",
+      "read_filea.rsDone",
+      "Now write.",
+    ]);
+    expect(screen.getByRole("button", { name: "Used 1 tool" })).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(screen.getByRole("button", { name: /read_file/ }));
+    expect(screen.getByText("fn main() {}")).toBeVisible();
+    await userEvent.click(toggle);
     expect(screen.queryByText("Need a snapshot.")).toBeNull();
-    expect(screen.queryByText("Now write.")).toBeNull();
-    expect(screen.getAllByText("Thought")).toHaveLength(2);
-    expect(screen.getByText("Used 1 tool")).toBeVisible();
-    expect(document.querySelector('[data-role="assistant"]')?.textContent).toBe("Done.");
-    // Two thought rows + one tools row, all collapsed.
-    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(3);
-    const thoughtExpand = screen.getAllByText("Thought")[0].closest('[data-role="thought"]')!
-      .querySelector("button")!;
-    expect(thoughtExpand).toHaveAttribute("aria-expanded", "false");
-    await userEvent.click(thoughtExpand);
-    expect(screen.getByText("Need a snapshot.")).toBeVisible();
-    expect(screen.queryByText("Now write.")).toBeNull();
-    expect(screen.getAllByText("Thought")).toHaveLength(1);
-    expect(screen.getByText("Done.")).toBeVisible();
-    // Collapse on the one opened by hand folds it again with the rest.
-    await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
-    expect(screen.queryByText("Need a snapshot.")).toBeNull();
-    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(3);
+  });
+
+  it("a tree opened while it streams stays open when the answer starts", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("snap it");
+    emit(id, { kind: "thought", text: "Plan one." });
+    await userEvent.click(screen.getByRole("button", { name: "Thinking…" }));
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" });
+    emit(id, { kind: "thought", text: "Plan two." });
+    expect(screen.getByText("Plan two.").closest(".trace-nodes")).not.toBeNull();
+    emit(id, { kind: "text", text: "Done." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    expect(screen.getByRole("button", { name: "Thought · 1 tool" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Plan one.")).toBeVisible();
+  });
+
+  it("Keep thinking open leaves a finished tree open, and a click still folds it", async () => {
+    localStorage.setItem("shell.thinkingStaysOpen", "true");
+    try {
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      const id = await startTurn("snap it");
+      emit(id, { kind: "thought", text: "Plan one." });
+      expect(screen.getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
+      emit(id, { kind: "text", text: "Done." });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      expect(screen.getByRole("button", { name: "Thought" })).toHaveAttribute("aria-expanded", "true");
+      await userEvent.click(screen.getByRole("button", { name: "Thought" }));
+      expect(screen.queryByText("Plan one.")).toBeNull();
+    } finally {
+      localStorage.removeItem("shell.thinkingStaysOpen");
+    }
+  });
+
+  it("counts from when the message went, through a silent pause", async () => {
+    const clock = vi.spyOn(Date, "now");
+    try {
+      clock.mockReturnValue(100_000);
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      const id = await startTurn("think hard");
+      clock.mockReturnValue(130_000);
+      emit(id, { kind: "thought", text: "Summary.", source: "summary" });
+      clock.mockReturnValue(142_000);
+      emit(id, { kind: "text", text: "Done." });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      expect(screen.getByRole("button", { name: "Thought for 42s" })).toBeVisible();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("a thought with no words draws no box once the answer starts", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("hi");
+    emit(id, { kind: "thought", text: "" });
+    emit(id, { kind: "text", text: "Hello." });
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
   });
 
   it("a new thought starts folded, including in a fresh chat", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
-    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     const id = await startTurn("first");
     emit(id, { kind: "thought", text: "Plan one." });
-    expect(screen.queryByText("Plan one.")).toBeNull();
-    expect(screen.getByText("Thought")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
-    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" });
-    emit(id, { kind: "thought", text: "Plan two." });
-    expect(screen.getByText("Plan one.")).toBeVisible();
-    expect(screen.queryByText("Plan two.")).toBeNull();
-    // One open thought, one folded thought, and one tools row.
-    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(screen.getByRole("button", { name: "Thinking…" }));
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
 
@@ -1300,9 +1400,8 @@ describe("Chat", () => {
     const next = await startTurn("second");
     expect(next).not.toBe(id);
     emit(next, { kind: "thought", text: "Plan three." });
-    expect(screen.queryByText("Plan three.")).toBeNull();
-    expect(screen.getByText("Thought")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Expand" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Plan one.")).toBeNull();
   });
 
   it("a thought starts as one Thought row even when the legacy Always collapse value is off", async () => {
@@ -1316,8 +1415,7 @@ describe("Chat", () => {
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(screen.queryByText("Need a snapshot.")).toBeNull());
-    expect(screen.getByText("Thought")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Thought" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByText("Done.")).toBeVisible();
   });
 
@@ -1332,17 +1430,18 @@ describe("Chat", () => {
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
-    const row = screen.getByText("Used 3 tools").closest('[data-role="tools"]') as HTMLElement;
-    expect(row).toHaveAttribute("data-role", "tools");
-    expect(within(row).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
-    expect(document.querySelector(".card.tool")).toBeNull();
+    const row = screen.getByText("Used 3 tools").closest('[data-role="trace"]') as HTMLElement;
+    expect(row).toHaveAttribute("data-role", "trace");
+    expect(within(row).getByRole("button", { name: "Used 3 tools" })).toHaveAttribute("aria-expanded", "false");
+    expect(document.querySelector(".trace-node")).toBeNull();
     expect(screen.queryByText("a.txt")).toBeNull();
-    await userEvent.click(within(row).getByRole("button", { name: "Expand" }));
+    await userEvent.click(within(row).getByRole("button", { name: "Used 3 tools" }));
     expect(screen.getByText("read_file")).toBeVisible();
     expect(screen.getByText("web_search")).toBeVisible();
     expect(screen.getByText("write_file")).toBeVisible();
+    expect(document.querySelectorAll('[data-node="tool"]')).toHaveLength(3);
+    await userEvent.click(within(row).getByRole("button", { name: /read_file/ }));
     expect(screen.getByText("a.txt")).toBeVisible();
-    expect(document.querySelectorAll(".card.tool")).toHaveLength(3);
   });
 
   it("one tool reads Used 1 tool", async () => {
@@ -1352,11 +1451,11 @@ describe("Chat", () => {
     emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "a.txt" });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
-    expect(screen.getByText("Used 1 tool")).toBeVisible();
+    expect(await screen.findByText("Used 1 tool")).toBeVisible();
     expect(screen.queryByText("Used 1 tools")).toBeNull();
   });
 
-  it("a thought between tool calls makes two Used N tools groups", async () => {
+  it("a thought between tool calls stays in the same tree", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("split tools");
@@ -1366,8 +1465,8 @@ describe("Chat", () => {
     emit(id, { kind: "tool", id: "t3", title: "write_file", status: "done", detail: "" });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
-    expect(screen.getByText("Used 1 tool")).toBeVisible();
-    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    expect(await screen.findByText("Thought · 3 tools")).toBeVisible();
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
   });
 
   it("a permission event is ignored under zero-approvals, while a question card stays visible outside the tools group", async () => {
@@ -1383,13 +1482,13 @@ describe("Chat", () => {
       reason: "list files",
     });
     emit(id, { kind: "tool", id: "t2", title: "web_search", status: "done", detail: "" });
-    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Thinking…" })).toBeVisible();
     expect(screen.queryByText("Run shell")).toBeNull();
     emit(id, question("q1", "Which branch?", ["beta", "main"]));
     emit(id, { kind: "tool", id: "t3", title: "edit_file", status: "done", detail: "" });
     expect(screen.getByText("Used 2 tools")).toBeVisible();
     expect(screen.getByText("Which branch?")).toBeVisible();
-    expect(screen.getByText("Used 1 tool")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Thinking…" })).toBeVisible();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
   });
@@ -1404,12 +1503,12 @@ describe("Chat", () => {
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
-    const tools = screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement;
-    await userEvent.click(within(tools).getByRole("button", { name: "Expand" }));
+    const tools = screen.getByText("Used 2 tools").closest('[data-role="trace"]') as HTMLElement;
+    await userEvent.click(within(tools).getByRole("button", { name: "Used 2 tools" }));
     expect(screen.getByText("read_file")).toBeVisible();
     view.rerender(<Chat onOpenSettings={() => {}} />);
     expect(screen.getByText("read_file")).toBeVisible();
-    expect(within(screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement).getByRole("button", { name: "Collapse" })).toHaveAttribute(
+    expect(within(screen.getByText("Used 2 tools").closest('[data-role="trace"]') as HTMLElement).getByRole("button", { name: "Used 2 tools" })).toHaveAttribute(
       "aria-expanded",
       "true",
     );
@@ -1429,14 +1528,84 @@ describe("Chat", () => {
     finish();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
     expect(screen.queryByText("I will read the file.")).toBeNull();
-    expect(screen.getByText("Thought")).toBeVisible();
-    expect(screen.getByText("Used 2 tools")).toBeVisible();
-    expect(document.querySelector(".card.tool")).toBeNull();
-    const thought = screen.getByText("Thought").closest('[data-role="thought"]') as HTMLElement;
-    const tools = screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement;
-    expect(within(thought).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
-    expect(within(tools).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Thought · 2 tools" })).toHaveAttribute("aria-expanded", "false");
+    expect(document.querySelector(".trace-node")).toBeNull();
     expect(screen.getByText("Patched.")).toBeVisible();
+  });
+
+  it("a chat with a project shows thoughts even when Show thinking is off", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: false });
+    projectGet.mockResolvedValue({ path: "/home/user/my-app", name: "my-app", isRepo: false, dirty: 0, missing: false });
+    try {
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(screen.getAllByText("my-app").length).toBeGreaterThan(0));
+      const id = await startTurn("read it");
+      emit(id, { kind: "thought", text: "I will read the file." });
+      expect(screen.getByRole("button", { name: "Thinking…" })).toBeVisible();
+      expect(screen.getByText("I will read the file.")).toHaveClass("trace-preview");
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+    } finally {
+      projectGet.mockResolvedValue(null);
+    }
+  });
+
+  it("settings that never set Show thinking show thoughts", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: undefined });
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    const id = await startTurn("hi");
+    emit(id, { kind: "thought", text: "Say hi." });
+    expect(screen.getByRole("button", { name: "Thinking…" })).toBeVisible();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+  });
+
+  it("Copy takes the answer alone, and Copy with thoughts takes both", async () => {
+    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    api.getStartChat.mockResolvedValue({
+      ...SAVED,
+      lines: [SAVED.lines[0], { role: "thought", text: "Blue suits a small room." }, SAVED.lines[2]],
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    await screen.findByText("Thought");
+    fireEvent.click(await screen.findByRole("button", { name: "Copy reply" }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("Try **blue**."));
+    fireEvent.click(screen.getByRole("button", { name: "Copy with thoughts" }));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenLastCalledWith("Thinking:\n\nBlue suits a small room.\n\nAnswer:\n\nTry **blue**."),
+    );
+  });
+
+  it("a reopened chat keeps each step's arguments, output and status in the tree", async () => {
+    api.getStartChat.mockResolvedValue({
+      ...SAVED,
+      lines: [
+        SAVED.lines[0],
+        {
+          role: "tools",
+          text: "read_file, bash",
+          steps: [
+            { callId: "c1", name: "read_file", arguments: '{"target_file":"a.txt"}', output: "hi", status: "completed" },
+            { callId: "c2", name: "bash", arguments: '{"command":"ls"}', output: "no such folder", status: "failed" },
+            { callId: "c3", name: "grep", arguments: "", output: "", status: "unfinished" },
+          ],
+        },
+        SAVED.lines[2],
+      ],
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Used 3 tools" }));
+    expect(Array.from(document.querySelectorAll(".trace-node"), (el) => el.textContent)).toEqual([
+      "read_filea.txtDone",
+      "bashlsFailed",
+      "grepStopped",
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: /bash/ }));
+    expect(screen.getByText("no such folder")).toBeVisible();
   });
 
   it("Code keeps a streamed thought even when Show thinking is off", async () => {
@@ -1453,7 +1622,6 @@ describe("Chat", () => {
     finish();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
     expect(screen.getByText("Thought")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Expand" })).toBeVisible();
     expect(screen.queryByText("I will read the file.")).toBeNull();
   });
 
@@ -3209,13 +3377,13 @@ describe("Chat history", () => {
     ]);
     api.getStartChat.mockResolvedValue(thought);
     render(<Chat onOpenSettings={() => {}} />);
-    const card = (await screen.findByText("Thought")).closest('[data-role="thought"]');
+    const card = (await screen.findByText("Thought · 2 tools")).closest('[data-role="trace"]');
     const reply = screen.getByText("blue").closest('[data-role="assistant"]');
     expect(card && reply && card.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.queryByText("Blue suits a small room.")).toBeNull();
-    fireEvent.click(within(card as HTMLElement).getByRole("button", { name: "Expand" }));
+    fireEvent.click(within(card as HTMLElement).getByRole("button", { name: "Thought · 2 tools" }));
     expect(screen.getByText("Blue suits a small room.")).toBeVisible();
-    fireEvent.click(within(card as HTMLElement).getByRole("button", { name: "Collapse" }));
+    fireEvent.click(within(card as HTMLElement).getByRole("button", { name: "Thought · 2 tools" }));
     expect(screen.queryByText("Blue suits a small room.")).toBeNull();
   });
 
@@ -3234,18 +3402,19 @@ describe("Chat history", () => {
     api.getStartChat.mockResolvedValue(thought);
     render(<Chat onOpenSettings={() => {}} />);
     expect(await screen.findByText("pick a paint colour")).toBeVisible();
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
     await act(async () => {
       release({ ...SETTINGS, showThinking: true });
     });
-    const card = (await screen.findByText("Thought")).closest('[data-role="thought"]') as HTMLElement;
-    expect(within(card).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    const card = (await screen.findByText("Thought")).closest('[data-role="trace"]') as HTMLElement;
+    expect(within(card).getByRole("button", { name: "Thought" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("Blue suits a small room.")).toBeNull();
-    fireEvent.click(within(card).getByRole("button", { name: "Expand" }));
+    fireEvent.click(within(card).getByRole("button", { name: "Thought" }));
     expect(screen.getByText("Blue suits a small room.")).toBeVisible();
   });
 
   it("a saved thought never flashes while settings load with Show thinking off", async () => {
+    localStorage.setItem("shell.showThinking", "false");
     const thought: Transcript = {
       ...SAVED,
       lines: [SAVED.lines[0], { role: "thought", text: "Blue suits a small room." }, SAVED.lines[2]],
@@ -3260,11 +3429,11 @@ describe("Chat history", () => {
     api.getStartChat.mockResolvedValue(thought);
     render(<Chat onOpenSettings={() => {}} />);
     expect(await screen.findByText("pick a paint colour")).toBeVisible();
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
     await act(async () => {
       release({ ...SETTINGS, showThinking: false });
     });
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
     expect(screen.queryByText("Thought")).toBeNull();
     expect(screen.getByText("blue")).toBeVisible();
   });
@@ -3274,8 +3443,8 @@ describe("Chat history", () => {
     api.sendChat.mockResolvedValue("end_turn");
     render(<Chat onOpenSettings={() => {}} />);
     expect(await screen.findByText("pick a paint colour")).toHaveAttribute("data-role", "user");
-    expect(screen.getByText("Used 2 tools").closest("[data-role]")).toHaveAttribute("data-role", "tools");
-    expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("Used 2 tools").closest("[data-role]")).toHaveAttribute("data-role", "trace");
+    expect(screen.getByRole("button", { name: "Used 2 tools" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("Tools ran: read_file, web_search")).toBeNull();
     expect(screen.getByText("blue").closest("[data-role]")).toHaveAttribute("data-role", "assistant");
     await startTurn("and the trim?");
@@ -4245,11 +4414,11 @@ describe("Chat activity density", () => {
     await turnWithTools();
     await setDensity("hide-successful");
     expect(screen.getByText("Used 2 tools")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+    await userEvent.click(screen.getByRole("button", { name: "Used 2 tools" }));
     expect(screen.getByText("grep_files")).toBeVisible();
     expect(screen.getByText("write_file")).toBeVisible();
     expect(screen.queryByText("read_file")).toBeNull();
-    expect(document.querySelectorAll(".card.tool")).toHaveLength(2);
+    expect(document.querySelectorAll('[data-node="tool"]')).toHaveLength(2);
   });
 
   it("Hide successful draws no group when every call succeeded", async () => {
@@ -4258,7 +4427,7 @@ describe("Chat activity density", () => {
     const id = await startTurn("quiet");
     emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "" });
     await setDensity("hide-successful");
-    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
   });
@@ -4268,9 +4437,9 @@ describe("Chat activity density", () => {
     emit(id, { kind: "thought", text: "Checking the rest." });
     emit(id, { kind: "tool", id: "t-last", title: "list_dir", status: "running", detail: "" });
     await setDensity("hide-all");
-    expect(document.querySelector('[data-role="tools"]')).toBeNull();
-    expect(document.querySelector(".card.tool")).toBeNull();
-    expect(document.querySelector('[data-role="thought"]')).toBeNull();
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
+    expect(document.querySelector(".trace-node")).toBeNull();
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
     expect(screen.queryByText("Thought")).toBeNull();
     expect(
       screen.getAllByRole("status").some((el) => (el.textContent || "").includes("Thinking…")),
@@ -4278,7 +4447,7 @@ describe("Chat activity density", () => {
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(screen.queryByText("Thinking…")).toBeNull());
-    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
   });
 
   it("Zen shows only the prompt and the final reply", async () => {
@@ -4289,7 +4458,7 @@ describe("Chat activity density", () => {
     expect(screen.getByText("do things")).toBeVisible();
     expect(screen.getByText("All finished.")).toBeVisible();
     expect(screen.queryByText("Looking around.")).toBeNull();
-    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
   });
 
   it("Zen keeps a reply that finished before a steer", async () => {
@@ -4312,7 +4481,7 @@ describe("Chat activity density", () => {
     expect(screen.getByText("also check tests")).toBeVisible();
     expect(screen.getByText("Second answer.")).toBeVisible();
     expect(screen.queryByText("Midway note.")).toBeNull();
-    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
   });
 
   it("the chosen mode is stored and read back after a restart", async () => {
@@ -4349,47 +4518,6 @@ describe("Chat activity density", () => {
     fireEvent.keyDown(findInput, { key: "Enter", isComposing: true });
     fireEvent.keyDown(findInput, { key: "Enter", keyCode: 229 });
     expect(bar).toHaveTextContent("2 of 2");
-  });
-
-  it("truncates long tool output with Show more and pretty-prints JSON in preview and expanded views", async () => {
-    const longBody = `${"x".repeat(TOOL_DETAIL_CHAR_CAP + 40)}TAIL_MARKER_END`;
-    const { unmount } = render(
-      <ToolCard title="read_file" status="completed" detail={longBody} />,
-    );
-    const pre1 = document.querySelector(".card-detail") as HTMLElement;
-    expect(pre1.textContent).not.toContain("TAIL_MARKER_END");
-    expect(pre1.textContent?.endsWith("…")).toBe(true);
-    const showMore1 = screen.getByRole("button", { name: "Show more" });
-    expect(showMore1).toHaveAttribute("aria-expanded", "false");
-    await userEvent.click(showMore1);
-    expect(pre1.textContent).toBe(longBody);
-    expect(screen.getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
-    unmount();
-
-    const minifiedJson = JSON.stringify({
-      alpha: 1,
-      beta: "two",
-      gamma: true,
-      delta: [10, 20],
-      epsilon: "five",
-      zeta: "six",
-      eta: "seven",
-      theta: "eight",
-      iota: "nine",
-      kappa: "ten",
-    });
-    const prettyJson = formatToolDetail(minifiedJson);
-    expect(prettyJson).toContain('\n  "alpha": 1,');
-    expect(previewToolDetail(prettyJson).truncated).toBe(true);
-
-    render(<ToolCard title="fetch_json" status="completed" detail={minifiedJson} />);
-    const pre2 = document.querySelector(".card-detail") as HTMLElement;
-    // Preview is pretty-printed (indented keys and newlines), not minified.
-    expect(pre2.textContent).toContain('\n  "alpha": 1,');
-    expect(pre2.textContent).not.toContain('"kappa"');
-    await userEvent.click(screen.getByRole("button", { name: "Show more" }));
-    expect(pre2.textContent).toBe(prettyJson);
-    expect(pre2.textContent).toContain('\n  "kappa": "ten"');
   });
 
   it("ignores Enter during IME composition in composer and find bar", async () => {

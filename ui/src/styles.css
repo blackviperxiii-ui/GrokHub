@@ -1853,10 +1853,6 @@ span.profile-avatar {
   padding-bottom: 0;
 }
 
-.log-virtual-row[data-after-thought="true"] {
-  margin-top: -8px;
-}
-
 /* A scratch chat says so above its log for as long as it is open. */
 .scratch-mark {
   margin: 0 2px 4px;
@@ -4938,10 +4934,6 @@ textarea.code {
   font-weight: 600;
 }
 
-.work-chat-line.tools {
-  color: var(--muted);
-}
-
 .work-chat-say textarea {
   width: 100%;
   box-sizing: border-box;
@@ -6915,9 +6907,9 @@ button.primary:not(.quick-chip) {
   box-shadow: var(--ring);
 }
 
-/* The model's thinking above its reply: muted internal text, never a chat
-   bubble. Folded, it is one indented "Thought" line with Expand. Expanded,
-   a thin quiet left rule marks the trace. */
+/* The thinking-and-tool tree above a reply: muted internal text, never a chat
+   bubble. Folded, it is one indented line, with a preview while it streams.
+   Open, a thin quiet left rule marks the trace. */
 .thought {
   display: grid;
   gap: 2px;
@@ -6935,9 +6927,6 @@ button.primary:not(.quick-chip) {
 }
 
 .thought.minimized {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   border-left: none;
 }
 
@@ -6971,9 +6960,110 @@ button.primary:not(.quick-chip) {
   margin-bottom: 0;
 }
 
-/* Find's hidden row marker sits between two rows. */
-.log > .thought + [data-row] + .thought {
-  margin-top: -8px;
+.trace-row,
+button.trace-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 0;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  font-weight: 500;
+  text-align: left;
+  text-decoration: none;
+}
+
+button.trace-row:hover {
+  color: var(--text);
+}
+
+.trace-chevron {
+  flex: none;
+  transition: transform var(--t-fast) var(--ease-out);
+}
+
+.trace-row[aria-expanded="true"] > .trace-chevron {
+  transform: rotate(90deg);
+}
+
+.trace-timer {
+  font-variant-numeric: tabular-nums;
+}
+
+.bubble .trace-timer,
+.activity-thinking .trace-timer {
+  margin-inline-start: 8px;
+  color: var(--muted);
+  font-size: var(--font-caption);
+}
+
+.trace-preview {
+  margin: 0;
+  padding-inline-start: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trace-nodes {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.trace-node {
+  display: grid;
+  gap: 4px;
+  justify-items: start;
+  min-width: 0;
+}
+
+.trace-node > .card-detail {
+  justify-self: stretch;
+  min-width: 0;
+  margin: 0;
+}
+
+.trace-tool-name {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trace-tool-args {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+}
+
+.trace-tool-state {
+  flex: none;
+  font-size: var(--font-caption);
+  font-weight: 400;
+}
+
+.trace-tool-state[data-state="failed"] {
+  color: var(--danger, var(--muted));
+}
+
+/* Card and Print Lab chats keep line breaks as typed; a tree lays out its own. */
+.work-chat-line.trace-line {
+  white-space: normal;
+}
+
+.work-chat-line .thought {
+  max-width: 100%;
 }
 
 /* A web-search reply's Sources list: one quiet pill per site, wrapping, with
@@ -7018,22 +7108,6 @@ button.primary:not(.quick-chip) {
     box-shadow: none;
     color: var(--text);
   }
-}
-
-/* Used N tools: same deck row as Thought; expanded lists each ToolCard. */
-.tools-used-body {
-  display: grid;
-  gap: 8px;
-}
-
-.tools-used-marker {
-  color: var(--muted);
-  font-size: var(--font-caption);
-  line-height: var(--lh-caption);
-}
-
-.tools-used-marker[data-marker="failed"] {
-  color: var(--danger, var(--muted));
 }
 
 /* Activity log density (Settings → Behavior), and the Thinking line
@@ -12860,6 +12934,8 @@ fieldset.channel label {
 
   .msg-actions {
     position: static;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
     opacity: 1;
     visibility: visible;
     transform: none;
@@ -12894,6 +12970,10 @@ fieldset.channel label {
   border-radius: var(--radius-sm);
   font-size: var(--font-caption);
   line-height: var(--lh-caption);
+}
+
+.msg-action-btn {
+  white-space: nowrap;
 }
 
 .msg-action-btn:focus-visible,

@@ -313,7 +313,7 @@ describe("Settings", () => {
 
     await openSection("Defaults");
     await userEvent.type(screen.getByLabelText("Work folder"), "/work{Enter}");
-    expect(api.saveDefaults).toHaveBeenCalledWith("/work", "always", false, false);
+    expect(api.saveDefaults).toHaveBeenCalledWith("/work", "always", false, true);
     await openSection("Behavior");
     await userEvent.click(screen.getByRole("button", { name: "Behavior panel" }));
 

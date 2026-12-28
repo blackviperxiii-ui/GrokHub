@@ -11,6 +11,7 @@ const transport = vi.hoisted(() => ({
 
 vi.mock("./transport", () => transport);
 vi.mock("./App", () => ({ App: () => <p>The app</p> }));
+vi.mock("./features/gpu-fallback/GpuFallback", () => ({ GpuFallbackToast: () => null }));
 
 import { Pair, PAIR_HELP, Root, takeCodeFromLink } from "./Pair";
 

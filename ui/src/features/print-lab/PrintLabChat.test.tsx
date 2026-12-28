@@ -172,6 +172,20 @@ describe("PrintLabChat", () => {
     expect(screen.getByText("You chose: Start print")).toBeVisible();
   });
 
+  it("takes a secret typed on a card out of the steps already shown", async () => {
+    localStorage.setItem(PRINT_LAB_CHAT_KEY, SAVED);
+    const user = userEvent.setup();
+    const store = createPrintLabChat();
+    store.setOpen(true);
+    show(store);
+    await user.type(box(), "Print it{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    await act(async () => emit({ conversationId: SAVED, event: { kind: "thought", text: "Use sk-abcdefghijklmnopqrstuv" } }));
+    expect(screen.getByText("Use sk-abcdefghijklmnopqrstuv")).toBeVisible();
+    await act(async () => store.answer({ ...PREFLIGHT, secret: true, answer: null }, "accept", "sk-abcdefghijklmnopqrstuv"));
+    expect(screen.getByText("Use [redacted]")).toBeVisible();
+  });
+
   it("gives the card back when the answer didn't reach the agent", async () => {
     localStorage.setItem(PRINT_LAB_CHAT_KEY, SAVED);
     const user = userEvent.setup();

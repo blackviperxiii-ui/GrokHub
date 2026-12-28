@@ -44,7 +44,7 @@ type Row = { kind: string; status?: string };
 
 function isDone(status: string): boolean {
   const s = status.toLowerCase();
-  return !["failed", "error", "pending", "running", "in_progress"].includes(s);
+  return !["failed", "error", "pending", "running", "in_progress", "unfinished"].includes(s);
 }
 
 /** Rows Zen drops. Anything that asks the person something, or shows a
