@@ -24,6 +24,9 @@ use nyx_core::proactive::{self as pro, Candidate, ProactiveBudget};
 use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
 use nyx_core::UpdateCard;
 
+#[cfg(desktop)]
+pub(crate) mod conversations;
+
 /// The budget file, shared with the cabin.
 pub const BUDGET_FILE: &str = "proactive.json";
 /// The proactive span log MindCheck reads, shared with the cabin.

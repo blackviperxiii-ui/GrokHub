@@ -99,7 +99,7 @@ pub(super) fn check_name(name: &str) -> Result<(), String> {
 }
 
 /// Resolve a library identifier without following links below the models folder.
-pub(super) fn library_path(config_dir: &Path, name: &str) -> Result<PathBuf, String> {
+pub(crate) fn library_path(config_dir: &Path, name: &str) -> Result<PathBuf, String> {
     check_name(name)?;
     file_below(
         models_dir(config_dir),
@@ -465,6 +465,55 @@ pub fn import_dropped(
                 return Ok(model_file(candidate, format, &dest, None));
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Couldn't save the model: {e}")),
+        }
+    }
+    Err("Too many models have that name. Rename the file and try again.".into())
+}
+
+/// Save a model handed over from Pulse. Reuse an identical copy and keep any
+/// different model that already has the same name.
+pub(crate) fn import_reusing(
+    config_dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<ModelFile, String> {
+    validate_filename(name)?;
+    if bytes.len() as u64 > PREVIEW_MAX_BYTES {
+        return Err("That model is over 32 MiB.".into());
+    }
+    let _guard = LIBRARY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = models_folder(config_dir)?;
+    let path = Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    let format = format_of(path).ok_or(UNSUPPORTED)?;
+    for n in 1..=10_000 {
+        let candidate = if n == 1 {
+            name.to_string()
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        let dest = dir.join(&candidate);
+        match OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&dest);
+                    return Err(format!("Couldn't save the model: {e}"));
+                }
+                return Ok(model_file(candidate, format, &dest, None));
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let same_size = fs::symlink_metadata(&dest)
+                    .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64);
+                if same_size && fs::read(&dest).is_ok_and(|existing| existing == bytes) {
+                    return Ok(model_file(candidate, format, &dest, None));
+                }
+            }
             Err(e) => return Err(format!("Couldn't save the model: {e}")),
         }
     }
