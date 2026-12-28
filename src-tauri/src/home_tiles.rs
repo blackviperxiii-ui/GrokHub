@@ -75,21 +75,78 @@ pub fn view(module: &str, src: &Sources<'_>) -> Option<TileView> {
             crate::local_use::is_on(src.config_dir),
             nyx_agent::route::local::available(),
         ),
+        "now_playing"
+            if !cfg!(mobile)
+                && src.caps.library
+                && STEAM_LIBRARY_SNAP
+                    .get()
+                    .is_some_and(|(page, _)| !page.steam_found)
+                && session()
+                    .game
+                    .is_some_and(|g| g.steam_app.is_none() && g.process.is_some()) =>
+        {
+            let name = session().game.and_then(|g| g.process).unwrap_or_default();
+            TileView::ready(TileText::new(name, "Playing now", Tone::Normal))
+                .tag("LIVE")
+                .on_tap(TileAction::nav("library"))
+        }
         "now_playing" => library_or(src, |games| {
-            tiles::now_playing_view(&played(games), now, None)
+            let running = session().game;
+            let steam = running.as_ref().and_then(|g| g.steam_app);
+            if let Some(g) = running {
+                let listed = steam.is_some_and(|id| games.iter().any(|game| game.app_id == id));
+                if !listed {
+                    let name = match (g.steam_app, g.process) {
+                        (Some(id), _) => Some(format!("Steam app {id}")),
+                        (None, process) => process,
+                    };
+                    if let Some(name) = name {
+                        let rows = played(games)
+                            .into_iter()
+                            .filter(|p| p.last_played > 0)
+                            .take(ROWS)
+                            .map(|p| TileRow::new(p.name, "", Tone::Normal))
+                            .collect();
+                        return TileView::ready(TileText::new(name, "Playing now", Tone::Normal))
+                            .tag("LIVE")
+                            .rows(rows)
+                            .on_tap(TileAction::nav("library"));
+                    }
+                }
+            }
+            tiles::now_playing_view(&played(games), now, steam)
         }),
         "game_library" => library_or(src, |games| tiles::game_library_view(&played(games))),
         "what_to_play" => library_or(src, |games| {
-            tiles::what_to_play_view(&played(games), now, !src.web(), None)
+            tiles::what_to_play_view(
+                &played(games),
+                now,
+                !src.web(),
+                Some(WHAT_TO_PLAY_SKIP.load(Ordering::SeqCst)),
+            )
         }),
         "workboard" => match workboard::load(src.config_dir) {
             Ok(page) => workboard_view(&page),
             Err(e) => TileView::error(&e),
         },
-        "decisions" => match workboard::load(src.config_dir) {
-            Ok(page) => decisions_view(&page),
-            Err(e) => TileView::error(&e),
-        },
+        "decisions" => {
+            let chats: Vec<_> = crate::inbox::decisions(src.config_dir)
+                .into_iter()
+                .filter(|d| !src.web() || (!d.chat_id.is_empty() && src.viewer.sees(&d.chat_id)))
+                .collect();
+            match workboard::load(src.config_dir) {
+                Ok(page) => with_chat_decisions(decisions_view(&page), &chats),
+                Err(e) if chats.is_empty() => TileView::error(&e),
+                Err(e) => {
+                    let mut v = with_chat_decisions(
+                        TileView::ready(TileText::new("0", "", Tone::Quiet)),
+                        &chats,
+                    );
+                    v.text.detail = Some(format!("Workboard: {e}"));
+                    v
+                }
+            }
+        }
         "journal" => match journal::load(src.config_dir) {
             Ok(page) => journal_view(&page, &src.viewer),
             Err(e) => TileView::error(&e),
@@ -117,8 +174,11 @@ pub fn view(module: &str, src: &Sources<'_>) -> Option<TileView> {
         }),
         "achievements" | "patch_notes" | "deals" => feed(module, src.config_dir, now),
         "session_timer" => pc_only(&|| {
-            let clock = session(guard().gaming.then_some(0), now);
-            tiles::session_timer_view(None, clock.started_ms, now)
+            let s = session();
+            match STEAM_LIBRARY_SNAP.get() {
+                Some((page, _)) => session_view(&s, &page.games, now),
+                None => session_view(&s, &[], now),
+            }
         }),
         "hype_line" => tiles::hype_line_view(Some(&crate::home::personality_name()), now),
         "audio_check" => pc_only(&|| match AUDIO_SNAP.get() {
@@ -134,7 +194,7 @@ pub fn view(module: &str, src: &Sources<'_>) -> Option<TileView> {
             None => TileView::warming("Checking Steam friends…"),
         }),
         "tonight" => match crate::automations::load(src.config_dir) {
-            Ok(list) => tiles::tonight_view(&tonight_due(&list), now),
+            Ok(list) => tiles::tonight_view(&tonight_due(&list), src.clock),
             Err(message) => TileView::error(&message),
         },
         _ => return None,
@@ -309,6 +369,9 @@ pub fn start_warmer(config_dir: PathBuf) {
 }
 
 fn warm_due_probes(config_dir: &Path) {
+    // Time the game from when it starts, even while Home is closed.
+    let _ = sample_session();
+    crate::home_updates::warm(config_dir);
     let dir = config_dir.to_path_buf();
     MACHINE_SNAP.refresh_if_due_async(move || local_ai::read_machine(&dir));
     TEMPS_SNAP.refresh_if_due_async(|| {
@@ -422,19 +485,73 @@ fn stream_facts_snapshot(_config_dir: &Path) -> Option<(tiles::StreamFacts, u64)
     Some((tiles::StreamFacts::default(), nyx_core::now_ms()))
 }
 
-static SESSION: Mutex<tiles::SessionClock> = Mutex::new(tiles::SessionClock {
+/// The game running now, by Steam app id or by process name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunningGame {
+    steam_app: Option<u32>,
+    process: Option<String>,
+}
+
+type Session = tiles::SessionClock<RunningGame>;
+
+static SESSION: Mutex<Session> = Mutex::new(Session {
     game: None,
     started_ms: None,
 });
+/// Serializes samples so an older reading never lands after a newer one.
+static SESSION_SAMPLE: Mutex<()> = Mutex::new(());
 
-/// The play session as of this sample. The guard sees a game by process
-/// name only, so the shell times "a game" rather than naming it.
-fn session(game: Option<u32>, now: u64) -> tiles::SessionClock {
-    let Ok(mut clock) = SESSION.lock() else {
-        return tiles::SessionClock::default();
-    };
-    clock.note(game, now);
-    *clock
+#[cfg(desktop)]
+fn read_running_game() -> Option<RunningGame> {
+    nyx_desktop::game_guard::running_game().map(|g| RunningGame {
+        steam_app: g.steam_app,
+        process: g.process,
+    })
+}
+
+#[cfg(mobile)]
+fn read_running_game() -> Option<RunningGame> {
+    None
+}
+
+fn record_session(game: Option<RunningGame>, now: u64) -> Session {
+    let mut s = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    s.note(game, now);
+    s.clone()
+}
+
+/// Samples the running game. The background warmer calls this every few
+/// seconds, whether or not Home is open.
+fn sample_session() -> Session {
+    let _one = SESSION_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+    let game = read_running_game();
+    record_session(game, nyx_core::now_ms())
+}
+
+/// The latest background sample. Reading a tile never probes the OS.
+fn session() -> Session {
+    SESSION.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn session_view(s: &Session, games: &[library::Game], now: u64) -> TileView {
+    let name = s.game.as_ref().and_then(|g| match g.steam_app {
+        Some(id) => Some(
+            games
+                .iter()
+                .find(|game| game.app_id == id)
+                .map(|game| game.name.clone())
+                .unwrap_or_else(|| format!("Steam app {id}")),
+        ),
+        None => g.process.clone(),
+    });
+    tiles::session_timer_view(name.as_deref(), s.started_ms, now)
+}
+
+static WHAT_TO_PLAY_SKIP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// "Another": the next pick on What To Play.
+pub fn reroll_what_to_play() {
+    WHAT_TO_PLAY_SKIP.fetch_add(1, Ordering::SeqCst);
 }
 
 /// The newest clips and captures on this PC, newest first. Names and times
@@ -527,14 +644,7 @@ pub fn feed_turn(module: &str, mut view: TileView, note: Option<String>) -> Tile
 fn scans_disk(module: &str) -> bool {
     matches!(
         module,
-        "now_playing"
-            | "game_library"
-            | "what_to_play"
-            | "clips"
-            | "storage"
-            | "audio_check"
-            | "systems_brief"
-            | "coach_tip"
+        "game_library" | "clips" | "storage" | "audio_check" | "systems_brief" | "coach_tip"
     )
 }
 
@@ -831,10 +941,11 @@ pub fn storage_view(drives: &[nyx_core::disk::DiskUse]) -> TileView {
         .primary("Free up storage", TileAction::ask(FREE_STORAGE_ASK))
 }
 
-/// The Updates & Drivers tile: what the page last found, or a plain "tap to
-/// check" before the page has been opened this run (nothing is read from
-/// the tile itself). Tap and button open the page.
+/// The Updates & Drivers tile: what the background warmer or the page last
+/// found, or a plain "tap to check" before the first read. Tap and button
+/// open the page.
 pub fn updates_view(version: &str, last: Option<&nyx_core::home::updates::Sources>) -> TileView {
+    use nyx_core::home::updates::{Drivers, Found};
     let open = TileAction::nav("updates");
     let text = match last {
         None => TileText::new(
@@ -843,23 +954,74 @@ pub fn updates_view(version: &str, last: Option<&nyx_core::home::updates::Source
             Tone::Normal,
         ),
         Some(s) => {
-            let os = match &s.system {
-                Some(f @ nyx_core::home::updates::Found::Items { .. }) => {
-                    tt::OsUpdates::Pending(f.count())
+            let parts = nyx_core::home::updates::waiting_parts(s);
+            let mut failed = Vec::new();
+            let mut checked = Vec::new();
+            for (found, name) in [
+                (&s.system, "system"),
+                (&s.apps, "apps"),
+                (&s.windows, "Windows Update"),
+            ] {
+                match found {
+                    Some(Found::Items { .. }) => checked.push(name),
+                    Some(Found::CantCheck { .. }) => failed.push(name),
+                    _ => {}
                 }
-                _ => tt::OsUpdates::NoChecker,
-            };
-            let facts = tt::UpdateFacts {
-                os,
-                steam: s.steam.clone().unwrap_or_default(),
-            };
-            let mut text =
-                tt::updates_text(s.loadout_newer.is_some(), &facts, s.gpu_driver.as_deref());
-            let big = nyx_core::home::updates::waiting_line(s);
-            if text.big == "Up to date" && big != text.big {
-                text.caption = "App, Windows or driver updates are waiting".into();
             }
-            text.big = big;
+            if s.steam.is_some() {
+                checked.insert(0, "Steam");
+            }
+            if s.drivers.is_some() {
+                checked.push("drivers");
+            }
+            let held = match &s.drivers {
+                Some(Drivers::Held { items, .. }) => items.len(),
+                _ => 0,
+            };
+            let mut caption = if parts.is_empty() {
+                if checked.is_empty() {
+                    "No update sources checked".to_string()
+                } else {
+                    let list = checked.join(", ");
+                    let mut chars = list.chars();
+                    let first = chars.next().map(|c| c.to_uppercase().collect::<String>());
+                    format!("{}{} checked", first.unwrap_or_default(), chars.as_str())
+                }
+            } else {
+                parts
+                    .iter()
+                    .map(|(_, label)| label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            if held > 0 {
+                caption.push_str(&format!(
+                    " · {held} driver update{} held",
+                    if held == 1 { "" } else { "s" }
+                ));
+            }
+            if !failed.is_empty() {
+                caption.push_str(&format!(" · couldn't check {}", failed.join(", ")));
+            }
+            let mut big = nyx_core::home::updates::waiting_line(s);
+            if parts.is_empty() && (!failed.is_empty() || checked.is_empty()) {
+                big = "Check incomplete".into();
+            }
+            let mut text = TileText::new(
+                big,
+                caption,
+                if parts.is_empty() {
+                    Tone::Normal
+                } else {
+                    Tone::Warn
+                },
+            );
+            text.detail = s
+                .gpu_driver
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(|d| format!("GPU driver {d}"));
             text
         }
     };
@@ -1117,6 +1279,61 @@ pub fn decisions_view(page: &workboard::Page) -> TileView {
     .on_tap(TileAction::nav("workboard"))
 }
 
+/// Puts the chats' pending approvals and questions ahead of the Workboard's
+/// decisions; each opens its chat.
+pub fn with_chat_decisions(mut board: TileView, chats: &[crate::inbox::Decision]) -> TileView {
+    if chats.is_empty() {
+        return board;
+    }
+    let on_board = board.text.big.parse::<usize>().unwrap_or(0);
+    let n = on_board + chats.len();
+    let mut rows: Vec<TileRow> = chats
+        .iter()
+        .take(ROWS)
+        .map(|d| {
+            let row = TileRow::new(
+                d.what.clone(),
+                if d.kind == "elicit" {
+                    "Question"
+                } else {
+                    "Approval"
+                },
+                if d.hard { Tone::Alert } else { Tone::Warn },
+            );
+            if d.chat_id.is_empty() {
+                row
+            } else {
+                row.on_tap(TileAction::OpenChat {
+                    id: d.chat_id.clone(),
+                })
+            }
+        })
+        .collect();
+    rows.append(&mut board.rows);
+    rows.truncate(ROWS);
+    board.text.big = n.to_string();
+    board.text.caption = if n == 1 {
+        "waits on you"
+    } else {
+        "wait on you"
+    }
+    .into();
+    board.text.tone = Tone::Warn;
+    board.rows = rows;
+    if let Some(first) = chats.iter().find(|d| !d.chat_id.is_empty()) {
+        let open = TileAction::OpenChat {
+            id: first.chat_id.clone(),
+        };
+        board.buttons = vec![nyx_core::home::TileButton {
+            label: "Review".into(),
+            action: open.clone(),
+            primary: true,
+        }];
+        board.tap = Some(open);
+    }
+    board
+}
+
 pub fn journal_view(page: &journal::Page, viewer: &Viewer) -> TileView {
     if page.active.is_empty() {
         return TileView::empty(
@@ -1151,28 +1368,44 @@ pub fn journal_view(page: &journal::Page, viewer: &Viewer) -> TileView {
 
 pub fn playbooks_view(page: &playbooks::Page) -> TileView {
     if page.rows.is_empty() {
+        if let Some(first) = page.problems.first() {
+            return TileView::error(first)
+                .rows(
+                    page.problems
+                        .iter()
+                        .skip(1)
+                        .take(ROWS)
+                        .map(|p| {
+                            TileRow::new(p.clone(), "Needs a fix", Tone::Alert)
+                                .on_tap(TileAction::settings("playbooks"))
+                        })
+                        .collect(),
+                )
+                .button("Playbooks", TileAction::settings("playbooks"));
+        }
         return TileView::empty(
             "No playbooks yet",
             "Playbooks",
             TileAction::settings("playbooks"),
         );
     }
-    let rows = page
-        .rows
-        .iter()
-        .take(ROWS)
-        .map(|r| {
-            // A tap starts it on a new Workboard card; the chat box gets the
-            // ask, and the run's own approvals still apply.
-            TileRow::new(r.name.clone(), r.steps.clone(), Tone::Normal)
-                .on_tap(TileAction::RunPlaybook { id: r.id.clone() })
-        })
-        .collect();
+    let problems = page.problems.iter().map(|p| {
+        TileRow::new(p.clone(), "Needs a fix", Tone::Alert)
+            .on_tap(TileAction::settings("playbooks"))
+    });
+    let ready = page.rows.iter().map(|r| {
+        // A tap starts it on a new Workboard card; the chat box gets the
+        // ask, and the run's own approvals still apply.
+        TileRow::new(r.name.clone(), r.steps.clone(), Tone::Normal)
+            .on_tap(TileAction::RunPlaybook { id: r.id.clone() })
+    });
+    let rows = problems.chain(ready).take(ROWS).collect();
     let caption = match page.problems.len() {
         0 => "ready to run".to_string(),
+        1 => "ready · 1 needs a fix".to_string(),
         n => format!("ready · {n} need a fix"),
     };
-    TileView::ready(TileText::new(
+    let mut text = TileText::new(
         page.rows.len().to_string(),
         caption,
         if page.problems.is_empty() {
@@ -1180,7 +1413,11 @@ pub fn playbooks_view(page: &playbooks::Page) -> TileView {
         } else {
             Tone::Warn
         },
-    ))
+    );
+    if let Some(first) = page.problems.first() {
+        text.detail = Some(first.clone());
+    }
+    TileView::ready(text)
     .rows(rows)
     .button("Playbooks", TileAction::settings("playbooks"))
     .on_tap(TileAction::settings("playbooks"))
@@ -1204,7 +1441,13 @@ pub fn daily_drop_view(page: &pulse::Page) -> TileView {
     if idea.skill {
         return view.primary("Open Pulse", open.clone()).on_tap(open);
     }
-    view.primary("Let's do it", TileAction::ask(&idea.action))
+    view.primary(
+        "Let's do it",
+        TileAction::DraftIdea {
+            id: idea.id.clone(),
+            text: idea.action.clone(),
+        },
+    )
         .button("Open Pulse", open.clone())
         .on_tap(open)
 }
