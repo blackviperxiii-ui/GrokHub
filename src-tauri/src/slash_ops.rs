@@ -1054,12 +1054,12 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        match go_code(&h, "/qa-walkthrough check the Code tab") {
+        match go_code(&h, "/qa-walkthrough check project chat") {
             Ok(Effect::Mode { mode, text }) => {
                 assert_eq!(mode, "chat");
                 let body = text.expect("skill prompt");
                 assert!(
-                    body.contains("check the Code tab"),
+                    body.contains("check project chat"),
                     "args must be preserved: {body}"
                 );
             }

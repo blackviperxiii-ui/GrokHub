@@ -40,7 +40,7 @@ pub fn redact_secret_words(input: &str) -> String {
 /// or a password in it. Three redactors are asked, and each counts a key
 /// only where one can start, so a branch named `fix/desk-sessions-halt` or a
 /// file named `task-runner-notes.md` is not taken for a key:
-/// - the one the Code tab's terminal uses for typed commands (`sk-…`,
+/// - the one used for typed commands (`sk-…`,
 ///   `xai-…`, GitHub tokens, `Bearer …`);
 /// - the debug bundle's token shapes (AWS, Slack, Hugging Face, GitLab, npm
 ///   and the like, a password in a URL, a JWT);

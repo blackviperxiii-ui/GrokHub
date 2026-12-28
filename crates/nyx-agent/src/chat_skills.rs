@@ -1,5 +1,5 @@
 //! Preloaded Chat skills: short playbooks that ship with the app and load only
-//! in normal Chat sessions (never in the Code tab, where the vstack and coding
+//! in normal Chat sessions (never in a project chat, where the vstack and coding
 //! skills live).
 //!
 //! The text is compiled in, so an app update refreshes it without copying

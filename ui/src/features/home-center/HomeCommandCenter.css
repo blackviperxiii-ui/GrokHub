@@ -1,11 +1,14 @@
+/* The zones share a row while each keeps a readable width, then wrap. */
 .home-center {
   display: flex;
-  flex-direction: column;
-  gap: 12px;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: var(--page-gap, 12px);
   min-width: 0;
 }
 
 .home-zone {
+  flex: 1 1 min(100%, 560px);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -49,8 +52,8 @@
   list-style: none;
   margin: 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr));
   gap: 6px;
 }
 
@@ -229,7 +232,7 @@
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
   gap: 8px;
 }
 
@@ -344,6 +347,10 @@
 }
 
 /* Zone 4: Quick shortcuts row above the tile grid */
+.home-zone-shortcuts {
+  flex-basis: 100%;
+}
+
 .home-quick-bar {
   display: flex;
   align-items: center;
@@ -491,10 +498,26 @@
   font-size: var(--font-caption);
 }
 
+/* Zones over tiles; on an ultrawide page they sit side by side instead. */
+.home-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--page-gap, 12px);
+  min-width: 0;
+}
+
+@container page (min-width: 2700px) {
+  .home-main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    align-items: start;
+  }
+}
+
 .home-zone-tiles {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--page-gap, 12px);
   min-width: 0;
 }
 

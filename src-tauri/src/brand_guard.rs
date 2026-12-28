@@ -36,7 +36,7 @@ fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 fn shell_strings_take_the_name_from_brand_json() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut hits = Vec::new();
-    // The shell's own sources (feature folders too) and the Code tab's shared
+    // The shell's own sources (feature folders too) and project chat's shared
     // crate it shows.
     let mut files = Vec::new();
     for dir in [root.join("src"), root.join("../crates/nyx-code/src")] {

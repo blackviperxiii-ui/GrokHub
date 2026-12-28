@@ -29,12 +29,6 @@ export interface SplitRow {
   new: DiffLine | null;
 }
 
-export const DIFF_RANGES: readonly { id: DiffRange; label: string }[] = [
-  { id: "turn", label: "Last turn" },
-  { id: "uncommitted", label: "Uncommitted" },
-  { id: "branch", label: "Branch vs base" },
-];
-
 const HUNK = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 // git's file header, before the first hunk. Anything else there is a note.
 const GIT_HEADER =

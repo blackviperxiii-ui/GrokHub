@@ -1,4 +1,4 @@
-//! Read-only import of Claude Code session context for the Code tab.
+//! Read-only import of Claude Code session context for project chat.
 //!
 //! Reads local transcripts under `~/.claude/projects/` (or a user-picked
 //! `.jsonl` file). Never writes under `.claude`, and never spawns `claude` or

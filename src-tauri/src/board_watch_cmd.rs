@@ -1,4 +1,4 @@
-//! Code tab board watcher settings. One row per open project, plus the
+//! Project chat board watcher settings. One row per open project, plus the
 //! process-wide on/off toggle. The toggle defaults off. Saving a board does
 //! not approve anything.
 
@@ -38,7 +38,7 @@ pub struct BoardWatchView {
     pub cards: Vec<StartedCard>,
 }
 
-/// The Code tab's Done or Blocked button on a started card.
+/// Project chat's Done or Blocked button on a started card.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardWatchMark {

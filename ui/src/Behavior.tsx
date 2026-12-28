@@ -4,6 +4,7 @@ import { getBehavior, saveBehavior, type Behavior as Shape, type BehaviorPage, t
 import { PRODUCT_NAME } from "./brand";
 import { ChangeRows } from "./ChangeRows";
 import { ActivityDensityPicker } from "./features/activity-density/ActivityDensityPicker";
+import { CreativeMomentsSetting } from "./features/creative-moments/CreativeMoments";
 import { ProactiveDialSetting } from "./features/proactive-conversations/ProactiveConversations";
 import {
   loadActivityDensity,
@@ -287,6 +288,7 @@ export function Behavior({
         </form>
         <p className="note">{SCHEDULE_NOTE}</p>
         <ProactiveDialSetting />
+        <CreativeMomentsSetting />
         {error && errorScope === "notifications" && (
           <p className="note warn" role="alert">
             {error}

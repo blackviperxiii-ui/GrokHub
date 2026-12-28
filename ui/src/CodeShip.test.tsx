@@ -52,7 +52,7 @@ function Tab({ shown }: { shown: boolean }) {
 /** Let every answer already on its way land before looking at the page. */
 const settle = () => act(() => new Promise<void>((done) => setTimeout(done, 0)));
 
-describe("Code tab → Push and PR", () => {
+describe("Project chat → Push and PR", () => {
   beforeEach(() => {
     api.codeShipPlan.mockReset();
     api.codeShipRun.mockReset();
@@ -98,7 +98,7 @@ describe("Code tab → Push and PR", () => {
     expect(api.codeActivity.mock.calls.every((call) => call[0] === "shell-c1")).toBe(true);
   });
 
-  it("on the Code tab the calls name no session, as before", async () => {
+  it("with no session the calls name none", async () => {
     render(<CodeShip />);
     await userEvent.click(await screen.findByRole("button", { name: "Push code/fix" }));
     expect(api.codeShipPlan.mock.calls.slice(0, 2)).toEqual([["push"], ["pr"]]);
@@ -110,7 +110,7 @@ describe("Code tab → Push and PR", () => {
     api.codeShipPlan.mockResolvedValue(plan("push", { skipsHook: true }));
     render(<CodeShip />);
     expect(await screen.findByText(SHIP_SKIPS_HOOK)).toBeInTheDocument();
-    expect(SHIP_SKIPS_HOOK).toBe("This repo has a pre-push hook. The Code tab pushes without running it.");
+    expect(SHIP_SKIPS_HOOK).toBe("This repo has a pre-push hook. Pushes from this chat skip it.");
   });
 
   it("says nothing about hooks when the repo has none", async () => {

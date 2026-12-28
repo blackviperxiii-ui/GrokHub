@@ -1,0 +1,1 @@
+- Docs and labels now describe coding in Chat with a project attached (Changes, Review, Test, Ship and helpers) instead of the Code tab that was removed.

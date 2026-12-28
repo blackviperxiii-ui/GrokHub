@@ -955,7 +955,7 @@ mod tests {
     }
 
     /// AC-3: no saved value asks. The old "ask" (and any unknown value)
-    /// loads cleanly as Always, and the Code tab runs `cargo test` on it.
+    /// loads cleanly as Always, and project chat runs `cargo test` on it.
     #[test]
     fn an_old_ask_or_unknown_approvals_value_reads_as_always() {
         let dir = temp_dir("approvals");
@@ -970,7 +970,7 @@ mod tests {
         assert_eq!(load(&dir).approvals, Approvals::Always);
         std::fs::write(path(&dir), r#"{"approvals":"auto"}"#).expect("write");
         assert_eq!(load(&dir).approvals, Approvals::Auto);
-        // The Code tab's gate on the loaded setting: the agent crate's
+        // Project chat's gate on the loaded setting: the agent crate's
         // `a_code_tab_first_turn_runs_cargo_test` runs `cargo test` on it.
         assert_eq!(
             crate::agent::shell_gate(

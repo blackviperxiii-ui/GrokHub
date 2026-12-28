@@ -288,7 +288,7 @@ fn dirty_trees_merges_and_strangers_are_refused() {
         plan(&f.config, &f.work, &both_hosts(), &merge)
             .blocked
             .as_deref(),
-        Some("That's a merge commit. The Code tab reverts one commit at a time.")
+        Some("That's a merge commit. A project chat reverts one commit at a time.")
     );
     assert_eq!(head(&f), merge);
 }

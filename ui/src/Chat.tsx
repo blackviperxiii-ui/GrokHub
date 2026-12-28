@@ -160,7 +160,7 @@ import { Inbox } from "./Inbox";
 import { desktopNyxLook, desktopNyxTalk } from "./desktopNyxApi";
 import { inShell } from "./transport";
 import { onCreativePicture } from "./features/creative-moments/api";
-import { CreativeMoments } from "./features/creative-moments/CreativeMoments";
+import "./features/creative-moments/creative-moments.css";
 import { deskLook, deskSpeaker, leaveDesk, updateDesk } from "./nyxLife";
 import { modelResume, onModelBack, type ModelResume } from "./modelWait";
 import { BudgetCard } from "./BudgetCard";
@@ -417,7 +417,7 @@ export const UNDO_NA = "N/A on native threads: the session is append-only.";
 export const BTW_HINT =
   "Use /btw or /side followed by a question to ask beside a running reply.";
 export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
-/** The Code tab's agent window, before its first message. */
+/** An embedded chat, before its first message. No page embeds one now. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
 export const AGENT_PLACEHOLDER = "Message the agent";
 /** Harness steering and discarded stubs never become chat bubbles (defense in depth). */
@@ -1836,7 +1836,7 @@ function ChatInner({
   remote?: boolean;
   /** Settings → Account offers Sign in with Grok here. */
   grokSignIn?: boolean;
-  /** The Code tab's agent window: it starts on a new session instead of the
+  /** An embedded chat, which no page uses now: it starts on a new session instead of the
    * last chat, has no dock, and names itself Agent. */
   embedded?: boolean;
   /** Cards for the right column under the docked companion, on wide windows. */
@@ -4878,7 +4878,6 @@ function ChatInner({
           </button>
         </div>
       )}
-      {!remote && !embedded && <CreativeMoments conversationId={conversationId} onOpen={openChat} />}
       <QueuedTasks lines={queued} />
       <form className={glow && busyHere ? "composer slash-wrap glowing" : "composer slash-wrap"} onSubmit={send}>
         {slashOpen && (

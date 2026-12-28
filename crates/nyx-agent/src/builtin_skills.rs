@@ -6025,7 +6025,7 @@ pub const BUILTIN_SKILL_BINARIES: &[(&str, &str, &[u8])] = &[
     ),
 ];
 
-/// Bundled skills every Code tab session carries in full, in this order.
+/// Bundled skills every project chat carries in full, in this order.
 pub const BUILTIN_ALWAYS_ON: &[&str] = &[
     "qa-walkthrough",
     "av-qa-walkthrough",
