@@ -543,6 +543,52 @@ fn regression_code_tab_with_warm_runtime_keeps_warm_local_coding_first() {
 }
 
 #[test]
+fn a_busy_machine_sends_warm_local_code_turns_to_the_cloud() {
+    let dir = setup_env("contended-code-warm", true, true, false, None);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _holder = HolderGuard::set(Some(SidecarHolder::Code));
+    let _code = CodeSessionGuard::set("code-contended");
+    let _on = ForceOn::with(Some(Arc::new(CountingLocalRt {
+        calls: Arc::new(AtomicUsize::new(0)),
+    })));
+    let call = RouteCall {
+        provider: "xai",
+        class: "code:edit-small",
+        model: "grok-4.3",
+        episode: "code-contended",
+        session: "code-contended",
+        text: "rename helper to parse_line",
+        ctx_tokens: 600,
+        providers: true,
+        ..RouteCall::default()
+    };
+    let calm = live::decide(&dir, &call, NOW);
+    assert!(
+        local::is_local(&calm.route.model),
+        "{:?}",
+        calm.route.rule_ids
+    );
+
+    let _busy = super::contention::ForceContendedGuard::set(true);
+    let busy = live::decide(&dir, &call, NOW + 1);
+    assert!(!busy.route.no_route);
+    assert!(
+        !local::is_local(&busy.route.model),
+        "{:?}",
+        busy.route.rule_ids
+    );
+    assert!(
+        busy.route
+            .rule_ids
+            .iter()
+            .any(|r| r == "auto:contended_online"),
+        "{:?}",
+        busy.route.rule_ids
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn live_path_chat_routes_to_cloud_while_code_holds_local() {
     let dir = setup_env("c0117-live-path", true, true, false, None);
     let _cfg = crate::perm::ConfigGuard::set(&dir);

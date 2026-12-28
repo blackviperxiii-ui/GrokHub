@@ -15,6 +15,7 @@
 //!
 //! Every reader is slow (it spawns processes): never call one on a UI thread.
 
+pub mod contention;
 mod live;
 mod look;
 pub mod usage;
