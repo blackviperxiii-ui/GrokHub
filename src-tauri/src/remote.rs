@@ -3,7 +3,8 @@
 //! device can use this computer's GrokHub (`ui/src/transport.ts`). The
 //! protocol is in docs/cross-platform/README.md (Phase 5).
 //!
-//! - Every API call and the event stream need the pairing code, a fresh
+//! - Every API call and the event stream need a remembered phone's token or
+//!   the pairing code, a fresh
 //!   random one each time web access turns on. It's never saved, so quitting
 //!   GrokHub or turning web access off ends every pairing made with it. After [`IDLE`]
 //!   with no paired browser using it, the code is swapped for a new one and

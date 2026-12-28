@@ -534,10 +534,13 @@ the browser holds no key.
 - **Remember this phone** on the pairing screen is ticked by default. After
   pairing, the browser swaps the code for a long-lived token of its own and
   keeps it in localStorage (`nyx.web.remembered_token`), so a reload connects
-  without asking. Anyone who can use that browser can use the token, so untick
-  the box on a shared or borrowed device. With the box unticked no token is
-  saved, and a reload asks to pair again. The browser deletes the token when
-  the desktop refuses it.
+  without asking. With the box unticked no new token is saved, and a reload
+  asks to pair again. The browser deletes the token when the desktop refuses
+  it.
+- Anyone who can use a remembered browser can use its token. A pairing link or
+  QR code connects at once with the box ticked. So on a shared or borrowed
+  device, type the code by hand with the box unticked, or use **Forget** on
+  the desktop's Devices page afterwards.
 - The web app gets chat (with tool approvals), automations, memory and
   connectors (`WEB` in `api.ts`). Settings shows the desktop's model, folder,
   approvals and whether a key is saved, read-only. Settings and the key are
@@ -585,11 +588,13 @@ Local AI and desktop control.
 report).
 
 - Turning it on serves `ui/dist` (the shell's own embedded UI) and the API
-  above over HTTPS on port 4620 of every interface, with a fresh 48-character pairing
-  code. Settings shows the LAN and localhost pairing links. The code is never
+  above over HTTPS on port 4620, with a fresh 48-character pairing code. It listens
+  on this computer only, unless LAN access is allowed in Settings; then it
+  listens on every interface and Settings shows LAN links too. The code is never
   saved, so turning web access off or quitting GrokHub ends every pairing
   made with it, and the next start needs a new code. A remembered phone
-  connects again with its token once web access is back on.
+  connects again with its token once web access is back on, as long as it
+  opens the same address (a browser stores the token per address).
 - After 30 minutes with no paired browser calling, opening a stream or
   getting a chat event, the code is swapped for a new one. That ends every
   stream and forgets the browsers' chats, so each browser pairs again with
@@ -599,8 +604,10 @@ report).
 - Remembered phones are listed on the Devices page, up to 16; past that the
   least recently used goes. The desktop saves only a SHA-256 hash of each
   token, in `{config}/web-access/remembered-phones.json`. A token has no
-  expiry date. **Forget** ends one phone's token at once, and signing out
-  every browser ends them all and makes a new code.
+  expiry date. **Forget** ends one phone's token at once. It also closes
+  every browser's event stream and web chats; the other browsers stay paired
+  and reconnect. Signing out every browser ends all tokens and makes a new
+  code.
 - The code is compared in constant time. Only the commands listed above run;
   the rest get `ok: false`. Pages carry a strict CSP (`connect-src 'self'`,
   `frame-ancestors 'none'`), `nosniff` and `no-referrer`. Bodies are capped
@@ -610,7 +617,8 @@ report).
   stop or close only those, so a chat in the window stays in the window.
 - The event stream writes its own chunks and flushes each event, because
   tiny_http's chunked writer holds 8 KB. Turning web access off ends the
-  stream, so a paired page drops back to the pairing screen.
+  stream, and an open page keeps trying to reconnect. Once web access is back
+  on, a remembered page reconnects and any other drops to the pairing screen.
 - `ui/e2e/smoke.mjs` gets a web step (`SMOKE_WEB=1`, on in the Linux CI
   job). Settings turns web access on in the real shell, and Chromium pairs
   from the localhost link and chats through the shell's engine and the mock
