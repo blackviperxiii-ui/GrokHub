@@ -10,7 +10,8 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::local::{ChatMessage, LocalRuntime};
-use crate::client::{CancelToken, ResponsesRequest, StreamEvent, TurnOutput};
+use super::local_calls::{settle_turn, Reader, Settled};
+use crate::client::{CancelToken, InputItem, ResponsesRequest, StreamEvent, TurnOutput};
 use crate::prompt::local as lp;
 use crate::route::providers::{openai_body, parse_openai_reply};
 
@@ -860,48 +861,65 @@ impl LocalRuntime for HttpLocalRuntime {
         });
         // Stop also hangs up while the server is still reading the prompt,
         // before any token, so the GPU goes back to the game at once.
-        let offered = super::local_harmony::offered_tool_names(&req.tools);
-        match self.send_and_read_tools(&mut body, budget, &stop, cancel, on_event) {
-            Ok(mut turn) => match super::local_harmony::recover_harmony_turn(&mut turn, &offered) {
-                super::local_harmony::HarmonyOutcome::None
-                | super::local_harmony::HarmonyOutcome::Recovered(_) => Ok(turn),
-                super::local_harmony::HarmonyOutcome::Malformed => {
-                    let mut retry_body = super::local_harmony::retry_body_for_parse_failure(&body);
-                    let retried =
-                        self.send_and_read_tools(&mut retry_body, budget, &stop, cancel, on_event)?;
-                    retry_outcome(retried, &offered)
-                }
+        let sent = self
+            .send_and_read_tools(&mut body, budget, &stop, cancel, on_event)
+            .map(|turn| settle(turn, &req.tools));
+        let why = match sent {
+            Ok((turn, Settled::None | Settled::Recovered(_))) => {
+                return Ok(self.keep_thinking(turn))
             }
+            Ok((_, Settled::Malformed(why))) => Some(why),
             Err(err) => {
-                if offered.is_empty()
+                if super::local_harmony::offered_tool_names(&req.tools).is_empty()
                     || cancel.is_cancelled()
                     || super::local_sidecar::cut_reason().is_some()
                     || !super::local_harmony::is_tool_parse_error(&err)
                 {
                     return Err(err);
                 }
-                let mut retry_body = super::local_harmony::retry_body_for_parse_failure(&body);
-                let retried =
-                    self.send_and_read_tools(&mut retry_body, budget, &stop, cancel, on_event)?;
-                retry_outcome(retried, &offered)
+                None
             }
+        };
+        let mut retry_body =
+            super::local_harmony::retry_body_for_parse_failure(&body, why.as_deref());
+        let retried = self.send_and_read_tools(&mut retry_body, budget, &stop, cancel, on_event)?;
+        // Markup that still can't be read is an error, so it never reaches the
+        // chat as the model's words.
+        match settle(retried, &req.tools) {
+            (_, Settled::Malformed(why)) => Err(format!(
+                "{}: {why}",
+                super::local_harmony::UNREADABLE_TOOL_CALL
+            )),
+            (turn, _) => Ok(self.keep_thinking(turn)),
         }
     }
 }
 
-/// The turn a parse-failure retry produced: its calls (recovered from Harmony
-/// markup when need be), or its plain reply. Markup that still can't be read
-/// is an error, so it never reaches the chat as the model's words.
-fn retry_outcome(mut retried: TurnOutput, offered: &[&str]) -> Result<TurnOutput, String> {
-    if super::local_harmony::recover_harmony_turn(&mut retried, offered)
-        == super::local_harmony::HarmonyOutcome::Malformed
-    {
-        return Err(super::local_harmony::UNREADABLE_TOOL_CALL.to_string());
-    }
-    Ok(retried)
+/// Moves the thinking and the calls this turn wrote as text where they belong.
+fn settle(mut turn: TurnOutput, tools: &[Value]) -> (TurnOutput, Settled) {
+    let reader = local_prompt_state().map(|state| Reader {
+        family: state.prepared.known,
+        json_only: state.prepared.mode == lp::Mode::FallbackTools,
+    });
+    let settled = settle_turn(&mut turn, tools, reader.unwrap_or_default());
+    (turn, settled)
 }
 
 impl HttpLocalRuntime {
+    /// Puts this step's thinking in the history, for this model alone, so the
+    /// next step can send it back ([`lp::prepare`]).
+    fn keep_thinking(&self, mut turn: TurnOutput) -> TurnOutput {
+        turn.reasoning_items = Some(turn.reasoning.trim())
+            .filter(|text| !text.is_empty())
+            .and_then(|text| {
+                let details = json!([{"type": "reasoning.text", "text": text}]);
+                InputItem::provider_reasoning(&details, &self.model)
+            })
+            .into_iter()
+            .collect();
+        turn
+    }
+
     fn send_and_read_tools(
         &self,
         body: &mut Value,
@@ -1081,6 +1099,18 @@ fn read_tool_reply(
     token: &str,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<TurnOutput, String> {
+    // Thinking written in the reply text goes out live as well. The folded text
+    // is only shown: the whole reply is taken apart once it is all here.
+    let mut inline = nyx_core::ThinkTagFold::new();
+    let on_event = &mut |event| {
+        if let StreamEvent::TextDelta(text) = &event {
+            let thought = inline.push(text).thought;
+            if !thought.is_empty() {
+                on_event(StreamEvent::ReasoningDelta(thought));
+            }
+        }
+        on_event(event);
+    };
     let state = local_prompt_state();
     let raw = state.as_ref().is_some_and(|s| s.prepared.raw);
     let text = if resp.content_type().contains("event-stream") {
@@ -1574,7 +1604,8 @@ fn assemble_sse_deltas(
     }
     let calls: Vec<Value> = calls
         .into_iter()
-        .filter(|c| !c.name.is_empty())
+        // A call with no name stays, so it is reported and not lost.
+        .filter(|c| !c.name.is_empty() || !c.arguments.is_empty())
         .map(|c| {
             json!({
                 "id": c.id,
@@ -2090,7 +2121,18 @@ impl FleetGpuRuntime {
             resp.into_string()
                 .map_err(|e| self.fail_peer(format!("fleet compute read: {e}")))?
         };
-        parse_openai_reply(&text).map_err(|e| self.fail_peer(e.to_string()))
+        let mut turn = parse_openai_reply(&text).map_err(|e| self.fail_peer(e.to_string()))?;
+        let reader = Reader {
+            family: lp::Family::known("", &self.model),
+            json_only: false,
+        };
+        match settle_turn(&mut turn, &req.tools, reader) {
+            Settled::Malformed(why) => Err(format!(
+                "{}: {why}",
+                super::local_harmony::UNREADABLE_TOOL_CALL
+            )),
+            Settled::None | Settled::Recovered(_) => Ok(turn),
+        }
     }
 }
 
@@ -3496,7 +3538,10 @@ mod tests {
         let rt = HttpLocalRuntime::new(&base, "t");
         let req = tool_followup(Vec::new());
         let err = rt.chat_tools(&req, &CancelToken::new()).unwrap_err();
-        assert_eq!(err, "the on-device model produced an unreadable tool call");
+        assert_eq!(
+            err,
+            "the on-device model produced an unreadable tool call: the arguments of read_file are not valid JSON (EOF while parsing a value at line 1 column 8)"
+        );
         let hits = server.join().unwrap();
         let posts: Vec<_> = hits
             .iter()
@@ -3545,7 +3590,7 @@ mod tests {
         let req = tool_followup(Vec::new());
         let out = rt.chat_tools(&req, &CancelToken::new()).unwrap();
         assert_eq!(out.calls.len(), 1);
-        assert!(out.calls[0].call_id.starts_with("harmony_call_"));
+        assert!(out.calls[0].call_id.starts_with("local_call_"));
         assert_eq!(out.calls[0].name, "read_file");
         assert_eq!(out.calls[0].arguments, r#"{"path":"src/lib.rs"}"#);
         assert_eq!(out.text, "");

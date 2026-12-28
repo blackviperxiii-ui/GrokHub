@@ -439,7 +439,7 @@ pub use chat_view::{
     chat_find_step, cluster_gap, collapse_exact_repeat, effective_thought_fold,
     is_skill_saved_mark, is_workload_user, merge_thinking, merge_thinking_capped, message_origin,
     prompt_echo_index, quote_for_reply, refresh_last_stretch, scrolled_off_tail, scrub_thought,
-    session_thoughts_start_collapsed, stretch_saved_skill, strip_known_prompt_echo,
+    session_thoughts_start_collapsed, split_thought, stretch_saved_skill, strip_known_prompt_echo,
     strip_prompt_echo, strip_thinking, thought_body_key, thought_control_act,
     thought_fold_controls, thought_fold_draws, thought_fold_transition, thought_shows_acts,
     thought_shows_label, visible_chat, visible_chat_refs, visible_turn_count,
