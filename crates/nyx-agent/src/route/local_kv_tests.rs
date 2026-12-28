@@ -18,6 +18,7 @@ fn args(slots: u32) -> LaunchArgs {
         ngl: 49,
         all_layers: 49,
         n_cpu_moe: None,
+        expert_part: None,
         experts_mb: None,
         fallback_offload: None,
         ctx: 16_384,

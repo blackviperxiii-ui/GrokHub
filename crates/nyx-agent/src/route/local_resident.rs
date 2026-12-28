@@ -226,7 +226,11 @@ pub fn ram_share(mb: u64, launch: Option<&LaunchArgs>, bare_cpu: bool, unified: 
             // A mixture of experts keeps the experts of `n_cpu_moe` of its
             // GPU layers in RAM.
             let cpu_experts = u64::from(a.n_cpu_moe.unwrap_or(0)).min(on_gpu);
-            mb * (all - on_gpu) / all + experts * cpu_experts / all
+            let split = a
+                .expert_part
+                .map_or(0, super::local_moe::ExpertPart::thirds);
+            let cpu_thirds = (3 * cpu_experts).saturating_sub(split);
+            mb * (all - on_gpu) / all + experts * cpu_thirds / (3 * all)
         }
         None if bare_cpu => mb,
         None => 0,
@@ -1225,6 +1229,7 @@ mod tests {
             ngl: 30,
             all_layers: 40,
             n_cpu_moe: None,
+            expert_part: None,
             experts_mb: None,
             fallback_offload: None,
             ctx: 8192,
@@ -1268,6 +1273,7 @@ mod tests {
             ngl: 30,
             all_layers: 40,
             n_cpu_moe: None,
+            expert_part: None,
             experts_mb: None,
             fallback_offload: None,
             ctx: 8192,

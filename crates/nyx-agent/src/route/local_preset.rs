@@ -169,10 +169,18 @@ impl RouterPreset {
             if !l.fit && has("--fit") {
                 put_extra(chat, "fit", "off");
             }
-            if let Some(n) = l.n_cpu_moe
+            let (whole, split) = if has("--override-tensor") {
+                super::local_moe::expert_flags(l)
+            } else {
+                (l.n_cpu_moe, None)
+            };
+            if let Some(n) = whole
                 && has("--n-cpu-moe")
             {
                 put_extra(chat, "n-cpu-moe", &n.to_string());
+            }
+            if let Some(pattern) = split {
+                put_extra(chat, "override-tensor", &pattern);
             }
             if l.cpu_only && has("--device") {
                 put_extra(chat, "device", "none");
@@ -566,6 +574,7 @@ mod tests {
             ngl: 32,
             all_layers: 32,
             n_cpu_moe: None,
+            expert_part: None,
             experts_mb: None,
             fallback_offload: None,
             ctx: 16_384,
@@ -625,6 +634,23 @@ mod tests {
 
         let written = preset.write_to(&dir.join("preset.ini")).unwrap();
         assert_eq!(std::fs::read_to_string(written).unwrap(), ini);
+        // A mixture of experts keeps its split layer in router mode too.
+        let split = LaunchArgs {
+            n_cpu_moe: Some(12),
+            expert_part: Some(crate::route::local_moe::ExpertPart::TwoThirds),
+            ..launch.clone()
+        };
+        let mut moe = RouterPreset::from_sidecar_plan(&chat, Some(&split), Some(&dir));
+        let help = include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b13695.txt");
+        moe.configure_coload(Some(&split), FreeNow::default(), help);
+        let ini = moe.render_ini();
+        assert!(ini.contains("n-cpu-moe = 11\n"));
+        assert!(ini.contains("override-tensor = blk[.]11[.]ffn_down_exps[.]weight=CPU\n"));
+        // An engine without `-ot` keeps the split layer wholly in RAM.
+        let mut old = RouterPreset::from_sidecar_plan(&chat, Some(&split), Some(&dir));
+        old.configure_coload(Some(&split), FreeNow::default(), "--n-cpu-moe N\n");
+        let ini = old.render_ini();
+        assert!(ini.contains("n-cpu-moe = 12\n") && !ini.contains("override-tensor"));
         // The actual current engine recognizes the preset's old aliases
         // but rejects them while starting a draft-enabled child.
         let help = include_str!("../../../nyx-core/tests/fixtures/llama_server_help_b13695.txt");

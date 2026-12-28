@@ -17,6 +17,76 @@ use super::local_autoconfig::{self as autoconfig, LaunchArgs, Tuned};
 /// The shortest context a fix goes down to.
 const MIN_CTX: u32 = 4_096;
 
+/// What the engine's log says about the allocation that failed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OomReport {
+    /// MB the largest failed allocation asked for, when a line says so.
+    pub mb: Option<u64>,
+    /// RAM ran out, not the GPU's memory.
+    pub host: bool,
+}
+
+impl OomReport {
+    pub fn parse(log: &str) -> Self {
+        let failed: Vec<String> = log
+            .lines()
+            .map(str::to_ascii_lowercase)
+            .filter(|l| autoconfig::oom_in_log(l) || l.contains("memory allocation of size"))
+            .collect();
+        let names = |l: &str, keys: &[&str]| keys.iter().any(|k| l.contains(k));
+        // `CUDA_Host` and `Vulkan_Host` buffers are RAM the GPU can reach.
+        let ram = |l: &str| names(l, &["cpu buffer", "cpu_", "_host", "hostmemory"]);
+        let gpu = |l: &str| {
+            let devices = ["cuda", "rocm", "hip", "vulkan", "metal", "sycl", "device"];
+            !ram(l) && names(l, &devices)
+        };
+        let any = |test: &dyn Fn(&str) -> bool| failed.iter().any(|l| test(l));
+        Self {
+            mb: failed.iter().filter_map(|l| asked_mb(l)).max(),
+            // Lines that name no memory follow either kind of failure, and so
+            // does a `bad_alloc`, which means RAM only on its own.
+            host: !any(&gpu)
+                && (any(&ram)
+                    || (!failed.is_empty()
+                        && failed
+                            .iter()
+                            .all(|l| names(l, &["bad_alloc", "bad allocation"])))),
+        }
+    }
+
+    /// Layers to move into RAM after this failure, out of `blocks`: what the
+    /// allocation asked for, at least a tenth. At most a quarter, since a
+    /// failed weight buffer asks for far more than it is short.
+    pub(super) fn expert_layers(&self, experts_mb: Option<u64>, blocks: u32) -> u32 {
+        let tenth = (blocks / 10).max(1);
+        let per_layer = experts_mb.map(|e| e / u64::from(blocks.max(1)));
+        self.mb
+            .zip(per_layer.filter(|mb| *mb > 0))
+            .map_or(tenth, |(mb, layer)| {
+                u32::try_from(mb.div_ceil(layer)).unwrap_or(u32::MAX)
+            })
+            .clamp(tenth, (blocks / 4).max(tenth))
+    }
+}
+
+/// The MB a (lowercase) failure line asked for: `of size 1048576` in bytes,
+/// or `allocating 9000.00 MiB` and `size = 9000.00 MiB`.
+fn asked_mb(line: &str) -> Option<u64> {
+    let number = |after: &str| {
+        let rest = line.split_once(after)?.1.trim_start();
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        let n: f64 = rest[..end].trim_end_matches('.').parse().ok()?;
+        Some((n, rest[end..].trim_start().starts_with("mib")))
+    };
+    ["of size ", "allocating ", "size = "]
+        .iter()
+        .find_map(|k| number(k))
+        .map(|(n, mib)| if mib { n } else { n / 1_048_576.0 })
+        .map(|mb| mb.ceil() as u64)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MemoryFix {
