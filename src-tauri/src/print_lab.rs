@@ -34,6 +34,8 @@ pub(crate) mod resin;
 pub(crate) mod slice;
 #[path = "print_lab/trash.rs"]
 pub(crate) mod trash;
+#[path = "print_lab/vision.rs"]
+pub(crate) mod vision;
 
 pub const MODELS_DIR: &str = "print-lab";
 pub const LEDGER_FILE: &str = "print-lab-filament.json";
