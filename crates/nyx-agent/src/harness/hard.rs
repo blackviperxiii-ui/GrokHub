@@ -1852,6 +1852,63 @@ const DELETE_HEADS: &[&str] = &[
     "recycle",
     "clear-recyclebin",
 ];
+/// PowerShell and Windows commands that write, stop processes or change the
+/// system, beyond the delete and irreversible heads.
+const WINDOWS_WRITE_HEADS: &[&str] = &[
+    "set-content",
+    "add-content",
+    "clear-content",
+    "out-file",
+    "tee-object",
+    "new-item",
+    "set-item",
+    "copy-item",
+    "move-item",
+    "rename-item",
+    "clear-item",
+    "set-itemproperty",
+    "new-itemproperty",
+    "remove-itemproperty",
+    "rename-itemproperty",
+    "clear-itemproperty",
+    "stop-process",
+    "spps",
+    "taskkill",
+    "stop-service",
+    "restart-service",
+    "set-service",
+    "remove-service",
+    "initialize-disk",
+    "remove-partition",
+    "set-executionpolicy",
+    "enable-computerrestore",
+    "disable-computerrestore",
+    "set-mppreference",
+    "add-mppreference",
+    "remove-mppreference",
+    "set-netfirewallprofile",
+    "invoke-expression",
+    "iex",
+    "runas",
+    "gsudo",
+    "ac",
+    "clc",
+    "cpi",
+    "mi",
+    "rni",
+    "ren",
+    "move",
+    "copy",
+    "ni",
+];
+
+/// Whether a lowercase program name deletes, writes or changes the system.
+pub(crate) fn destructive_head(head: &str) -> bool {
+    DELETE_HEADS.contains(&head)
+        || IRREVERSIBLE_HEADS.contains(&head)
+        || WINDOWS_WRITE_HEADS.contains(&head)
+}
+
 const SEND_HEADS: &[&str] = &["sendmail", "mail", "mutt"];
 const CREDENTIAL_HEADS: &[&str] = &["passwd", "chpasswd"];
 /// Phrases anywhere in a segment.

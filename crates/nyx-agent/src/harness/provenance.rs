@@ -29,6 +29,8 @@ struct Sets {
     yours: HashSet<String>,
     outside: HashSet<String>,
     trusted_hosts: HashSet<String>,
+    /// What the person wrote for this turn, without attached or app-supplied text.
+    ask: String,
 }
 
 /// One run's value sets, shared with its batch workers and subagents.
@@ -109,6 +111,25 @@ pub fn begin(history: &[InputItem], recall: &[String], workspace: &Path, depth: 
                 add_yours(&mut sets.yours, line);
             }
             sets.trusted_hosts.extend(remote_hosts(workspace));
+            if depth == 0 {
+                sets.ask = history
+                    .iter()
+                    .rev()
+                    .find_map(|item| match item {
+                        InputItem::Message { role, content } if role == "user" => Some(
+                            content
+                                .iter()
+                                .filter_map(|part| match part {
+                                    ContentPart::InputText(text) => Some(own_ask(text)),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+            }
         }
         for item in history {
             if let InputItem::FunctionCallOutput { output, .. } = item {
@@ -120,6 +141,49 @@ pub fn begin(history: &[InputItem], recall: &[String], workspace: &Path, depth: 
     }
     let prev = CURRENT.with(|slot| slot.borrow_mut().replace(trace));
     TraceScope { prev }
+}
+
+fn own_ask(text: &str) -> String {
+    let text = crate::prefix_cache::visible_user_text(text);
+    let text = text
+        .split(nyx_core::at_context::ATTACHED_CONTEXT_HEADER)
+        .next()
+        .unwrap_or("");
+    let own = nyx_core::at_context::without_print_lab(text);
+    let lead = own.trim_start();
+    if crate::tools::fence::looks_fenced(&own)
+        || lead.starts_with(BACKGROUND_NOTICE)
+        || lead.starts_with(nyx_core::panel_spec::PANEL_ACTION_PREFIX)
+    {
+        return String::new();
+    }
+    own
+}
+
+/// Record the current turn's own words. A subagent keeps its parent's.
+pub(crate) fn set_ask(text: &str, depth: u32) {
+    if depth == 0 {
+        if let Some(trace) = current() {
+            trace.lock().ask = own_ask(text);
+        }
+    }
+}
+
+/// A trace whose current user message is `text`.
+#[cfg(test)]
+pub(crate) fn ask_for_test(text: &str) -> TraceScope {
+    let history = [InputItem::Message {
+        role: "user".into(),
+        content: vec![ContentPart::InputText(text.into())],
+    }];
+    begin(&history, &[], &std::env::temp_dir(), 0)
+}
+
+/// The person's words for the current turn; empty outside a run.
+pub(crate) fn current_ask() -> String {
+    current()
+        .map(|trace| trace.lock().ask.clone())
+        .unwrap_or_default()
 }
 
 /// This thread's trace, for a batch worker or a subagent to enter.

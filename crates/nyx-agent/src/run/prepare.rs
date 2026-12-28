@@ -396,6 +396,7 @@ pub(super) fn prepare_turn_context(
     // ROPE / PACT: which addresses, sites and numbers came from you.
     let trace =
         crate::harness::provenance::begin(history, &recall_lines, input.workspace, input.depth);
+    crate::harness::provenance::set_ask(user_text, input.depth);
     // A chat opened again, or a helper that starts from the chat's history,
     // runs on a thread that has fenced nothing yet.
     if holds_outside_text(history) {
