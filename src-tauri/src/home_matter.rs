@@ -216,7 +216,7 @@ pub fn scan_view_in(config_dir: &Path) -> HomeMatterView {
             view_from_scan(&scan)
         }
         Err(e) => HomeMatterView {
-            note: format!("Couldn't browse the LAN: {e}"),
+            note: format!("Couldn't check your home network: {e}"),
             ..HomeMatterView::default()
         },
     }

@@ -59,7 +59,10 @@ describe("Bot Desktop setting", () => {
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     await userEvent.click(toggle);
     expect(api.setBotDesktop).toHaveBeenCalledWith(true);
-    expect(await screen.findByText("Running on display :90.")).toBeTruthy();
+    const status = await screen.findByText("Nyx Agent's desktop is running.");
+    expect(status).toBeTruthy();
+    expect(status.getAttribute("title")).toBe("Display :90");
+    expect(screen.queryByText(/Running on display/i)).toBeNull();
     expect(toggle.getAttribute("aria-checked")).toBe("true");
   });
 
