@@ -151,6 +151,8 @@ impl Fixture {
                 kv: autoconfig::KvType::Q8,
                 cpu_only: false,
                 clean: 0,
+        batch: None,
+                batch: None,
             },
         )
         .unwrap();
