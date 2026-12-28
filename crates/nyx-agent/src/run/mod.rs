@@ -59,6 +59,23 @@ Reply to the greeting. Offer an automation only when they ask for one.";
 pub const REPEAT_REPLAN: &str = "not run: the same call already ran twice. Stop repeating it. \
 Re-read the goal, say in one line what you tried, then pick a different approach \
 (another tool, another route or a smaller sub-step) and go on.";
+
+/// [`REPEAT_REPLAN`] for a repeat of tool `name`, ending in the one thing to do next.
+pub(crate) fn repeat_refusal(name: &str) -> String {
+    let next = match name {
+        "run_terminal_command" => {
+            "work from the output it already gave, errors included. Run it again only after you change a file it reads"
+        }
+        "write" | "search_replace" => {
+            "call read_file on that file to see what it holds now, then make a different edit or go on to the next step"
+        }
+        n if crate::gate::is_readonly(n) || crate::gate::is_web_lookup(n) => {
+            "if it worked, use that result; if it failed, fix the path or arguments, or look somewhere else"
+        }
+        _ => "if it worked, use that result; if it failed, change the arguments or use another tool",
+    };
+    format!("{REPEAT_REPLAN} Next: {next}.")
+}
 /// Told to the user after two searches in one turn come back empty.
 pub const SEARCH_EMPTY_STOP: &str =
     "I stopped searching. Two searches in this turn came back with nothing.";
@@ -1167,6 +1184,7 @@ fn run_turn(
             // The turn was read as small talk and offered no tools, yet the
             // model asked for one. The read was wrong: drop those calls and
             // run the step again with the tools on.
+            events::drop_failed_draft(history, on_event, &last_assistant);
             state.tools_forced = true;
             state.turns = state.turns.saturating_sub(1);
             continue;

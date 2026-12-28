@@ -1832,7 +1832,11 @@ mod tests {
         {
             let _config = ConfigGuard::set(&config);
             nyx_agent::begin_step(id).expect("step");
-            nyx_agent::before_write(&file);
+            nyx_agent::before_write(&file).expect("copy");
+            // A newer step that saved nothing: the filesystem root is never walked.
+            nyx_agent::begin_step(id).expect("step");
+            let root = work.ancestors().last().expect("root");
+            nyx_agent::before_shell(root, "make");
         }
         std::fs::write(&file, "after").expect("edit");
         let list_text = applied_text(run(Op::RewindList, &ctx(&config, id)).expect("list"));
@@ -1842,6 +1846,10 @@ mod tests {
             panic!("expected a question");
         };
         assert!(prompt.contains("notes.txt"), "{prompt}");
+        assert!(
+            prompt.contains("Step 2 can't be undone: a shell command's changes"),
+            "{prompt}"
+        );
         assert_eq!(yes, "/rewind files yes");
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "after");
         applied_text(run(Op::RewindFiles { yes: true }, &ctx(&config, id)).expect("restore"));
