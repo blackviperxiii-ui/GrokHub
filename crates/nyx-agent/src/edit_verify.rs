@@ -1297,7 +1297,7 @@ pub fn run_verify(
     workspace: &Path,
     session: Option<&str>,
     cmd: &VerifyCommand,
-    stop: &dyn Fn() -> bool,
+    stop: crate::tools::shell::StopChecks<'_>,
 ) -> ToolOutput {
     #[cfg(test)]
     if let Some(mock) = next_test_override(workspace, cmd) {
@@ -1307,7 +1307,7 @@ pub fn run_verify(
         "command": cmd.command,
         "timeout": VERIFY_TIMEOUT_MS,
     });
-    crate::tools::shell::run_adoptable(workspace, session, &args, stop, None)
+    crate::tools::shell::run_adoptable(workspace, session, &args, stop, None, None)
 }
 
 #[cfg(test)]
@@ -1669,7 +1669,7 @@ mod tests {
             command: "echo verify-ok > verify.txt; echo done".to_string(),
             label: "echo".to_string(),
         };
-        let out = run_verify(&dir, None, &cmd, &|| false);
+        let out = run_verify(&dir, None, &cmd, (&|| false, &|| false));
         assert!(!out.failed, "{}", out.text);
         assert!(out.text.contains("done"), "{}", out.text);
         assert_eq!(

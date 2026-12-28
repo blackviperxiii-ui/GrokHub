@@ -697,6 +697,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         };
         let made = dispatch(
             &ctx,
@@ -897,6 +898,7 @@ mod tests {
                 tasks: None,
                 owner: None,
                 session: Some(session),
+                live: None,
             };
             let out = dispatch(&ctx, name, args);
             assert!(!out.failed, "{}", out.text);
@@ -976,6 +978,7 @@ mod tests {
                 tasks: None,
                 owner: None,
                 session,
+                live: None,
             };
             dispatch(&ctx, name, args)
         };
@@ -1091,6 +1094,7 @@ mod tests {
             tasks: None,
             owner,
             session,
+            live: None,
         }
     }
 
@@ -1177,6 +1181,7 @@ mod tests {
             tasks: Some(Arc::clone(&hub)),
             owner: None,
             session: Some(&session),
+            live: None,
         };
 
         let started = crate::tools::dispatch(&ctx, "monitor", r#"{"command":"git status"}"#);

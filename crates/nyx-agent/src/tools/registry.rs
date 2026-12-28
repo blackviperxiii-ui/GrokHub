@@ -1201,6 +1201,9 @@ mod tests {
     /// (-> chat/agent 20_171, plan/ask +1_164 -> 13_167; background stays under).
     /// `multi_edit`, `apply_patch`, `delete_file` and `rename_path` add their
     /// index lines; short blurbs keep them under, so no budget moved.
+    /// `working_directory` and `pty` on the shell tool, with longer blurbs for
+    /// the two code map tools, add +177 bytes
+    /// (-> chat/agent 20_348; plan/ask and background stay under).
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1214,13 +1217,13 @@ mod tests {
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                20_171,
+                20_348,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                20_171,
+                20_348,
             ),
             (
                 "plan/ask",
@@ -1553,6 +1556,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some("conv-dispatch"),
+            live: None,
         };
         begin_turn("conv-dispatch");
         let loaded = crate::tools::dispatch(&ctx, LOAD_TOOL_SCHEMA, r#"{"name":"scheduler_list"}"#);
@@ -2042,6 +2046,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some(chat_session),
+            live: None,
         };
         let committed = crate::tools::dispatch_for_job(
             &ctx,
@@ -2093,6 +2098,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some(session),
+            live: None,
         };
         let step = crate::file_checkpoint::begin_step(session).unwrap();
         let edited = crate::tools::dispatch_for_job(
@@ -2159,6 +2165,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some(chat_session),
+            live: None,
         };
         for forbidden in [
             "repo_map",

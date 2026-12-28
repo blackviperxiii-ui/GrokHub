@@ -7,7 +7,7 @@ The router starts every cloud model from a profile, so it doesn't have to learn 
 
 ## What a row holds
 
-Each `[[model]]` row is one model, keyed by its wire id (`grok-4.7`, `claude-sonnet-5.5`, `deepseek/deepseek-v4.1-flash-1017`). Every field except `key` is optional, and a missing field means unknown, never zero.
+Each `[[model]]` row is one model, keyed by its wire id (`grok-4.7`, `claude-sonnet-5.5`, `deepseek/deepseek-v4.1-flash-1214`). Every field except `key` is optional, and a missing field means unknown, never zero.
 
 | Field | Meaning |
 | --- | --- |
@@ -61,6 +61,8 @@ Direct xAI prices and windows come only from the xAI API listing, or from the pr
   ```
   Direct Claude and xAI rows have no public price list. Check them against the providers' pricing pages, set `verified`, and run `format`. `check` reports when a direct row differs from its OpenRouter mirror.
 - **A new model:** add a row with the provider's facts, set `source` and `verified`, put judgment values in `caps` and list `caps` under `estimate`. The tests in `model_registry::builtin` and `test_model_profiles.py` check the file.
+
+- **Retiring a superseded OpenRouter model:** remove its profile and add the exact wire id to the top-level `retired` list. The updater preserves this list and skips these ids and all `~` floating aliases in both new-free and new-paid discovery. The registry also excludes them from Auto discovery and retires existing cached records, so an available alias cannot silently become a separate measured model. Keep pinned versions and distinct direct/failover routes. Retirements are a bundled-catalog policy, not a user price or capability override.
 
 ## User overrides
 

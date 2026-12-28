@@ -11,6 +11,7 @@ describe("scrubHeld", () => {
       { kind: "thought", text: `They gave ${TOKEN}.` },
       { kind: "tool", id: "t1", title: "Run", status: "done", detail: `curl -H "Bearer ${TOKEN}"`, args: `{"key":"${TOKEN}"}` },
       { kind: "tool", id: "t2", title: "Run a command", status: "done", detail: `export KEY=${TOKEN}` },
+      { kind: "tool", id: "t3", title: "Run", status: "in_progress", detail: "", live: `key ${TOKEN}\n` },
       { kind: "assistant", text: `Saved ${TOKEN} and ${TOKEN}.`, streaming: true },
     ];
     expect(scrubHeld(items, ` ${TOKEN} `)).toEqual([
@@ -18,6 +19,7 @@ describe("scrubHeld", () => {
       { kind: "thought", text: "They gave [redacted]." },
       { kind: "tool", id: "t1", title: "Run", status: "done", detail: 'curl -H "Bearer [redacted]"', args: '{"key":"[redacted]"}' },
       { kind: "tool", id: "t2", title: "Run a command", status: "done", detail: "export KEY=[redacted]" },
+      { kind: "tool", id: "t3", title: "Run", status: "in_progress", detail: "", live: "key [redacted]\n" },
       { kind: "assistant", text: "Saved [redacted] and [redacted].", streaming: true },
     ]);
   });

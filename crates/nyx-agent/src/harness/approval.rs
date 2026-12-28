@@ -344,6 +344,10 @@ fn explicit_consent(class: HardClass, step: &Step<'_>) -> bool {
         return true;
     }
 
+    // A rule names what runs and where, so a folder counts as the `cd` it
+    // stands for.
+    let line = command.and_then(|_| crate::tools::shell::command_with_dir(&parsed));
+    let command = line.as_deref().map(str::trim);
     let saved = crate::perm::load_rules(&crate::perm::config_dir());
     let exact_rule = saved.iter().any(|rule| {
         if rule.action != crate::perm::Action::Allow {
@@ -864,6 +868,11 @@ mod tests {
         assert_refused(decide(Step::Tool {
             name: "run_terminal_command",
             arguments: r#"{"command":"git push origin main"}"#,
+        }));
+        // The rule covers the workspace, not another folder.
+        assert_refused(decide(Step::Tool {
+            name: "run_terminal_command",
+            arguments: r#"{"command":"git push origin feature","working_directory":"/srv/other"}"#,
         }));
         let _ = std::fs::remove_dir_all(&root);
     }

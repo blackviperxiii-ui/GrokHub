@@ -1239,3 +1239,85 @@ fn gone_since_models_are_skipped_by_auto() {
     );
     assert_eq!(r.model, live_id, "rules: {:?}", r.rule_ids);
 }
+
+#[test]
+fn superseded_cloud_rows_cannot_split_auto_picks() {
+    let paid = "openrouter/deepseek/deepseek-v4.1-flash-1214";
+    let free = [
+        "openrouter/recursive/flint-v1.1:free",
+        "openrouter/z-ai/glm-5.3:free",
+    ];
+    let excluded = [
+        "openrouter/deepseek/deepseek-v4.1-flash-1017",
+        "openrouter/recursive/flint-v1.0:free",
+        "openrouter/~recursive/flint-latest:free",
+        "openrouter/~z-ai/glm-latest:free",
+    ];
+    let mut reg = Registry::default();
+    reg.apply_refresh(
+        &[Listing::new(
+            SourceKind::OpenAiCompatible,
+            [paid]
+                .iter()
+                .chain(&free)
+                .chain(&excluded)
+                .map(|id| ModelMeta::bare(id))
+                .collect(),
+        )],
+        &[],
+        NOW,
+    );
+    assert!(excluded.iter().all(|id| reg.get(id).is_none()));
+    let profiles = BTreeMap::new();
+    let table = table::RoutingTable::default();
+    let spend = super::spend::Spend {
+        providers: vec!["openrouter".into()],
+        ..Default::default()
+    };
+    let mut quota = nyx_core::model_registry::quota::QuotaLedger::default();
+    quota.openrouter.state = nyx_core::model_registry::quota::OpenRouterState::Paid;
+    quota.openrouter.is_free_tier = Some(false);
+    quota.openrouter.free_daily_remaining = Some(0);
+    let code = Router::choose(
+        &RouteInput {
+            lane: Some("code:edit-small"),
+            ask_kind: Some(super::ask::AskKind::CodeSmall),
+            spend: spend.clone(),
+            quota,
+            text: "write a function that adds two numbers",
+            ..ask("code:edit-small", "grok-4.7")
+        },
+        &reg,
+        &profiles,
+        &table,
+        NOW,
+    );
+    assert_eq!(code.model, paid, "rules: {:?}", code.rule_ids);
+    let mut quota = nyx_core::model_registry::quota::QuotaLedger::default();
+    quota.openrouter.state = nyx_core::model_registry::quota::OpenRouterState::FreeOnly;
+    quota.openrouter.is_free_tier = Some(true);
+    quota.openrouter.free_daily_remaining = Some(10);
+    let quick = Router::choose(
+        &RouteInput {
+            lane: Some("chat:quick"),
+            ask_kind: Some(super::ask::AskKind::Chat),
+            light_chat: true,
+            chat_online_first: true,
+            needs_tools: false,
+            spend,
+            quota,
+            text: "hello",
+            ..ask("chat:default", "grok-4.7")
+        },
+        &reg,
+        &profiles,
+        &table,
+        NOW,
+    );
+    assert!(
+        free.contains(&quick.model.as_str()),
+        "picked {}: {:?}",
+        quick.model,
+        quick.rule_ids
+    );
+}

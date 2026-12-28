@@ -58,6 +58,7 @@ export function chatActivity(
   const restart = fresh ? { ...base, steps: 0 } : base;
   switch (event.kind) {
     case "draftDropped":
+    case "toolOutput":
       return prev;
     case "text":
       // More reply text leaves a running item as it is, `at` included (so a

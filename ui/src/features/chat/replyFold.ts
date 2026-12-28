@@ -1,5 +1,5 @@
 import type { ChatEvent } from "../../api";
-import { isNewCall, joinsThought, updatedTool, type TraceItem } from "../trace-tree/trace";
+import { isNewCall, joinsThought, liveTool, updatedTool, withLive, type TraceItem } from "../trace-tree/trace";
 
 /** A reply as it streams. `mark` is where the text after the last tool starts:
  * a dropped draft takes back only what came after it. */
@@ -59,6 +59,12 @@ export function foldReply(fold: ReplyFold, event: ChatEvent, now = Date.now()): 
       if (was?.kind !== "tool" || isNewCall(was, event)) return { ...added, afterTool: true };
       const next = { ...updatedTool(was, event), endedAt: now };
       return { ...added, afterTool: true, trace: trace.map((item, i) => (i === at ? next : item)) };
+    }
+    case "toolOutput": {
+      const at = liveTool(fold.trace, event.id);
+      if (at < 0) return fold;
+      const grown = (item: TraceItem) => (item.kind === "tool" ? { ...withLive(item, event.chunk), endedAt: now } : item);
+      return { ...fold, trace: fold.trace.map((item, i) => (i === at ? grown(item) : item)) };
     }
     case "draftDropped":
       return { ...fold, text: fold.text.slice(0, fold.mark), afterTool: false };

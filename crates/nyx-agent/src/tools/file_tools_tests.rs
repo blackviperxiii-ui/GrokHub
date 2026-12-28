@@ -49,6 +49,7 @@ impl Desk {
             tasks: None,
             owner: None,
             session: Some(&self.chat),
+            live: None,
         };
         dispatch(&ctx, tool, &args.to_string())
     }

@@ -149,6 +149,7 @@ impl Lab {
             tasks: None,
             owner: None,
             session: Some(&self.session),
+            live: None,
         };
         crate::tools::dispatch(&ctx, name, &args.to_string())
     }
@@ -440,6 +441,7 @@ fn failed_or_stopped_repairs_save_nothing() {
         tasks: None,
         owner: None,
         session: Some(&lab.session),
+        live: None,
     };
     let out = crate::tools::dispatch(&ctx, REPAIR, r#"{"model":"part.stl"}"#);
     assert!(out.failed);

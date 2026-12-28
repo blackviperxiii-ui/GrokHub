@@ -688,6 +688,7 @@ mod tests {
             tasks: None,
             owner: None,
             session,
+            live: None,
         };
         crate::tools::dispatch(&ctx, name, &args.to_string())
     }

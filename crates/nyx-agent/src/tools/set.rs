@@ -484,6 +484,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         };
         let out = dispatch_for_job(
             &ctx,

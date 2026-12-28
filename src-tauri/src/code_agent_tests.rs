@@ -81,6 +81,21 @@ fn front_matter_is_dropped_and_a_plain_body_kept() {
 }
 
 #[test]
+fn a_push_in_a_working_directory_is_read_as_the_cd_it_stands_for() {
+    let dir = std::env::temp_dir().join(format!("code-agent-wd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let ask = |args: &str| check(&dir, "run_terminal_command", args, &dir);
+    let typed = ask(&shell("cd '/srv/other' && git push origin code/x"));
+    assert!(matches!(typed, Some(Decision::Refuse(_))), "{typed:?}");
+    let named = serde_json::json!({
+        "command": "git push origin code/x",
+        "working_directory": "/srv/other",
+    });
+    assert_eq!(ask(&named.to_string()), typed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn only_shell_tools_with_a_push_reach_the_guard() {
     let dir = std::env::temp_dir().join(format!("code-agent-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");

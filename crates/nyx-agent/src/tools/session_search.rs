@@ -505,6 +505,7 @@ mod tests {
             tasks: None,
             owner: None,
             session,
+            live: None,
         };
         let out = crate::tools::dispatch(&ctx, name, &args.to_string());
         (out.failed, out.text)

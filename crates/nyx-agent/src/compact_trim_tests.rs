@@ -377,6 +377,7 @@ fn real_read(ws: &Path, conv: &str, id: &str) -> (InputItem, InputItem, bool) {
         tasks: None,
         owner: None,
         session: None,
+        live: None,
     };
     let result = crate::tools::dispatch(&ctx, "read_file", args);
     note_tool_result(conv, id, "read_file", result.failed);

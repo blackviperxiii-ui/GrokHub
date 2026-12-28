@@ -1,5 +1,5 @@
 import { ChevronRight } from "lucide-react";
-import { memo, useState } from "react";
+import { memo, useLayoutEffect, useRef, useState } from "react";
 import { Markdown } from "../../Markdown";
 import { displayText } from "../../md";
 import { usePoll } from "../poll/usePoll";
@@ -9,6 +9,7 @@ import {
   LIVE_LABEL,
   REDACTED_LABEL,
   seconds,
+  shownLive,
   SUMMARY_LABEL,
   toolState,
   traceLabel,
@@ -50,13 +51,41 @@ function ThoughtNode({ text, source }: Extract<TraceNode, { kind: "thought" }>) 
 
 const STATE_LABEL = { running: "Running", failed: "Failed", done: "Done", stopped: "Stopped" };
 
+/** What a running command wrote so far. It follows the newest line until the
+ * person scrolls up to read, and again once they are back at the end. */
+function LiveOutput({ text }: { text: string }) {
+  const box = useRef<HTMLPreElement>(null);
+  const follow = useRef(true);
+  useLayoutEffect(() => {
+    if (box.current && follow.current) box.current.scrollTop = box.current.scrollHeight;
+  }, [text]);
+  return (
+    <pre
+      ref={box}
+      className="card-detail trace-live"
+      role="log"
+      aria-label="Live output"
+      aria-live="off"
+      tabIndex={0}
+      onScroll={(e) => {
+        const { scrollTop, scrollHeight, clientHeight } = e.currentTarget;
+        follow.current = scrollHeight - scrollTop - clientHeight < 24;
+      }}
+    >
+      {text}
+    </pre>
+  );
+}
+
 /** One call: its name, what it was about and how it went. It opens to its
- * output. `active` is false once its turn ended, when nothing runs any more. */
+ * output, and by itself while a command streams some. `active` is false once its turn ended, when nothing runs any more. */
 export function ToolNode({ tool, active = false }: { tool: ToolItem; active?: boolean }) {
-  const [open, setOpen] = useState(false);
+  const [chosen, setChosen] = useState<boolean | null>(null);
   const [all, setAll] = useState(false);
   const running = toolState(tool.status) === "running";
   const state = running && !active ? "stopped" : toolState(tool.status);
+  const live = running ? shownLive(tool.live ?? "") : "";
+  const open = chosen ?? (active && live !== "");
   // Until a call ends, its detail is its arguments.
   const args = argPreview(tool.args ?? (running ? tool.detail : undefined));
   const output = formatToolDetail(tool.detail);
@@ -72,15 +101,16 @@ export function ToolNode({ tool, active = false }: { tool: ToolItem; active?: bo
   );
   return (
     <li className="trace-node" data-node="tool" data-status={tool.status}>
-      {tool.detail ? (
-        <button type="button" className="link trace-row" aria-expanded={open} onClick={() => setOpen(!open)}>
+      {tool.detail || live ? (
+        <button type="button" className="link trace-row" aria-expanded={open} onClick={() => setChosen(!open)}>
           <ChevronRight className="trace-chevron" size={12} aria-hidden />
           {line}
         </button>
       ) : (
         <span className="trace-row">{line}</span>
       )}
-      {open && tool.detail && (
+      {open && live && <LiveOutput text={live} />}
+      {open && !live && tool.detail && (
         <>
           <pre className="card-detail">{all ? output : preview.text}</pre>
           {preview.truncated && (

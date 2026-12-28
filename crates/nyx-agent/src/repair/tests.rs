@@ -839,6 +839,7 @@ fn repair_tools_are_registered_and_apply_undo_are_wired() {
         tasks: None,
         owner: None,
         session: Some(session),
+        live: None,
     };
     // restore_point / repair_step stay stubs; apply/undo need args and refuse
     // when nobody is at the computer (dispatch has no elicit hook).

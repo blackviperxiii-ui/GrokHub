@@ -5,7 +5,8 @@ use std::path::Path;
 use crate::{ContentPart, InputItem};
 
 use super::events::{
-    cabin_note, drop_failed_draft, drop_refused_draft, stop_for_halt, stop_with_note, take_steers,
+    cabin_note, drop_failed_draft, drop_refused_draft, halted_everywhere, stop_for_halt,
+    stop_with_note, take_steers,
 };
 use super::{LoopEvent, LoopIn, StopReason};
 
@@ -508,8 +509,15 @@ pub(super) fn handle_empty_reply(
     // Last of the checks that can send the run back, so it grades the
     // answer that would go out.
     if !state.judge_done {
-        if let Some(outcome) = run_judge(input, history, last_assistant, kept, state, drive_blocked, on_event)
-        {
+        if let Some(outcome) = run_judge(
+            input,
+            history,
+            last_assistant,
+            kept,
+            state,
+            drive_blocked,
+            on_event,
+        ) {
             return outcome;
         }
     }
@@ -771,7 +779,7 @@ fn run_edit_verification(
             input.workspace,
             Some(input.conversation_id),
             lint,
-            &stop,
+            (&stop, &|| halted_everywhere(input)),
         );
         on_event(LoopEvent::Tool {
             id: lint_id,
@@ -887,7 +895,7 @@ fn run_edit_verification(
             input.workspace,
             Some(input.conversation_id),
             &cmd,
-            &stop,
+            (&stop, &|| halted_everywhere(input)),
         );
         on_event(LoopEvent::Tool {
             id: verify_id,
