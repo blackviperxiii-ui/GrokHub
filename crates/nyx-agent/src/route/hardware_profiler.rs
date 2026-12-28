@@ -105,6 +105,10 @@ pub fn load_or_build(
 
 /// Profiles this machine once its hardware is read.
 pub fn start(config_dir: &Path, profile: &LocalProfile) {
+    let profile = &LocalProfile {
+        gpus: autoconfig::launch_gpus(profile.gpus.clone()),
+        ..profile.clone()
+    };
     let binary = local_sidecar::find_binary(config_dir);
     let (engine, backends) = match &binary {
         Some(b) => (
@@ -214,7 +218,7 @@ fn quiet_enough(q: &Quiet) -> bool {
 /// Starts the micro-benchmark in the background when this hardware has
 /// none yet and the machine is idle.
 pub fn tick(config_dir: &Path, q: &Quiet) {
-    if !quiet_enough(q) {
+    if !quiet_enough(q) || super::contention::holds_back() {
         return;
     }
     {
@@ -274,6 +278,7 @@ fn run_bench(config_dir: &Path) -> Result<MicroBench, String> {
         return Err("Local AI is off".into());
     }
     if local_gov::gpu_contended()
+        || super::contention::holds_back()
         || local_sidecar::in_flight() > 0
         || super::local_resident::held()
         || local_sidecar::runtime(config_dir) == local_sidecar::Runtime::Loading
