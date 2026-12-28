@@ -283,7 +283,7 @@ export function LocalProfiler({ enabled, revision, onChanged }: Props) {
           {problem}
         </p>
       )}
-      {latest && !view.saved && (
+      {latest && (!view.saved || (latest.source === "bench" && latest.atMs > view.saved.atMs)) && (
         <p className="local-profiler-latest" role="status">
           Latest: {rate(latest.decodeTokS)} on {latest.backend}
           {latest.prefillTokS ? `, reading prompts at ${rate(latest.prefillTokS)}` : ""}
@@ -295,7 +295,7 @@ export function LocalProfiler({ enabled, revision, onChanged }: Props) {
       {view.comparison.length > 1 && <Comparison rows={view.comparison} />}
       {(view.history.length > 0 || view.calibration.length > 0) && (
         <details className="local-profiler-more">
-          <summary>History and calibration</summary>
+          <summary>Recent benches and calibration</summary>
           {view.history.length > 0 && (
             <ul className="local-profiler-list" aria-label="Bench history">
               {view.history.map((t, i) => (

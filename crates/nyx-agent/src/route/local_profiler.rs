@@ -26,7 +26,7 @@ use super::local_autoconfig::{self as autoconfig, GovState, LaunchArgs, Override
 use super::local_bench::{self, FirstLoadSpeed};
 use super::local_sidecar::{self, SidecarPaths};
 use super::{
-    local, local_engine_ab, local_gov, local_health, local_spec, local_tune,
+    local, local_engine_ab, local_gov, local_health, local_history, local_spec, local_tune,
 };
 use crate::device;
 
@@ -306,6 +306,25 @@ fn record(dir: &Path, timing: Timing) -> Result<(), String> {
         let over = all.len().saturating_sub(HISTORY_MAX);
         all.drain(..over);
     })
+}
+
+/// Keep a one-click bench here and in the speed history the export reads.
+fn record_bench(config_dir: &Path, dir: &Path, timing: Timing) -> Result<(), String> {
+    let shared = local_history::Run {
+        seq: 0,
+        ts_ms: timing.at_ms,
+        source: local_history::Source::SpeedTest,
+        decode_tps: timing.decode_tok_s,
+        prefill_tps: timing.prefill_tok_s,
+        ttft_ms: None,
+        load_ms: None,
+        eval_pass_rate: None,
+        backend: Some(timing.backend.clone()),
+    };
+    let model = timing.model.clone();
+    record(dir, timing)?;
+    let _ = local_history::record(config_dir, &model, shared);
+    Ok(())
 }
 
 /// The device a launch on `backend` runs on.
@@ -632,6 +651,14 @@ impl Drop for Forcing {
     fn drop(&mut self) {
         FORCED.with(|f| f.set(Forced::default()));
     }
+}
+
+/// This thread is starting one of the profiler's trial launches.
+pub(super) fn trial() -> bool {
+    FORCED.with(|f| {
+        let f = f.get();
+        f.backend.is_some() || f.preset.is_some()
+    })
 }
 
 pub(super) fn forced_backend() -> Option<Backend> {
@@ -1157,7 +1184,7 @@ fn compare(
 }
 
 /// Time the model that is loaded now. `false` when none is.
-fn bench_loaded(dir: &Path, p: &LocalProfile) -> Result<bool, String> {
+fn bench_loaded(config_dir: &Path, dir: &Path, p: &LocalProfile) -> Result<bool, String> {
     let Some(loaded) = local_sidecar::loaded() else {
         return Ok(false);
     };
@@ -1195,7 +1222,7 @@ fn bench_loaded(dir: &Path, p: &LocalProfile) -> Result<bool, String> {
         model: &loaded.model,
         speed,
     };
-    record(dir, run.timing(Source::Bench, None))?;
+    record_bench(config_dir, dir, run.timing(Source::Bench, None))?;
     calibrate(dir, &run, launch.draft.is_some())?;
     Ok(true)
 }
@@ -1248,7 +1275,7 @@ pub fn run(config_dir: &Path, mode: Mode) -> Result<View, String> {
         return Err("This computer is busy. Tune the model once it's quieter.".into());
     }
     let was_loaded = local_sidecar::loaded().is_some();
-    if mode == Mode::Bench && was_loaded && bench_loaded(&dir, &p)? {
+    if mode == Mode::Bench && was_loaded && bench_loaded(config_dir, &dir, &p)? {
         drop(_job);
         return Ok(view(config_dir));
     }
@@ -1279,7 +1306,7 @@ pub fn run(config_dir: &Path, mode: Mode) -> Result<View, String> {
                             model: &paths.model,
                             speed: t.speed,
                         };
-                        record(&dir, run.timing(Source::Bench, None))
+                        record_bench(config_dir, &dir, run.timing(Source::Bench, None))
                             .and_then(|()| calibrate(&dir, &run, false))
                     }
                     Err(Miss::Stopped) => Err("Stopped the bench.".into()),

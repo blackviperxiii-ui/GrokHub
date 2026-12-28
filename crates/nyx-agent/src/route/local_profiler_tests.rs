@@ -442,3 +442,42 @@ fn one_timing_picks_the_faster_of_two_replies_from_a_server() {
     assert!(s.decode_tok_s > 0.0 && s.prefill_tok_s.is_some());
     assert_eq!(fake.completion_hits(), 4);
 }
+
+#[test]
+fn a_one_click_bench_also_joins_the_speed_history() {
+    let root = crate::harness::test_dir("profiler-shared-history");
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = store_dir(&root);
+    let p = machine();
+    let model = PathBuf::from("sample.gguf");
+    let run = Measured {
+        profile: &p,
+        backend: Backend::Cuda,
+        placement: Placement::Gpu,
+        model: &model,
+        speed: speed(45.0, 900.0),
+    };
+    record_bench(&root, &dir, run.timing(Source::Bench, None)).unwrap();
+    assert_eq!(history(&dir).len(), 1);
+    let shared = local_history::load(&root);
+    let kept = &shared.models[0];
+    assert_eq!(kept.model, "sample");
+    assert_eq!(kept.runs[0].source, local_history::Source::SpeedTest);
+    assert_eq!(kept.runs[0].backend.as_deref(), Some("CUDA"));
+    assert_eq!(kept.runs[0].decode_tps, 45.0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_unnamed_backend_only_counts_for_the_engines_own_pick() {
+    assert_eq!(ran_elsewhere(Backend::Cuda, None, false), None);
+    assert_eq!(ran_elsewhere(Backend::Cpu, None, true), None);
+    assert_eq!(
+        ran_elsewhere(Backend::Vulkan, None, true).as_deref(),
+        Some("the model ran on an unknown backend instead of Vulkan")
+    );
+    assert_eq!(
+        ran_elsewhere(Backend::Cuda, Some(Backend::Cpu), false).as_deref(),
+        Some("the model ran on CPU instead of CUDA")
+    );
+}

@@ -115,6 +115,32 @@ describe("LocalProfiler", () => {
     await waitFor(() => expect(screen.queryByRole("group", { name: "Saved preset" })).toBeNull());
   });
 
+  it("shows a bench taken after tuning beside the saved preset", async () => {
+    const saved = {
+      label: "Standard",
+      model: "my-model",
+      device: "Test GPU",
+      backend: "Vulkan",
+      decodeTokS: 40,
+      prefillTokS: null,
+      gainPct: 0,
+      trials: [],
+      goldenArgv: [],
+      atMs: 1_700_000_000_000,
+    };
+    const before = timing("Vulkan", 39, { atMs: saved.atMs - 1 });
+    serve({
+      get_local_profiler: () => sample({ saved, history: [before] }),
+      run_local_profiler: () =>
+        sample({ saved, history: [timing("Vulkan", 41, { atMs: saved.atMs + 1 }), before] }),
+    });
+    render(<LocalProfiler enabled />);
+    await screen.findByRole("group", { name: "Saved preset" });
+    expect(screen.queryByText(/Latest:/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Bench this model" }));
+    expect(await screen.findByText(/Latest: 41.0 tok\/s on Vulkan/)).toBeInTheDocument();
+  });
+
   it("compares backends fastest first and reports failures", async () => {
     serve({
       get_local_profiler: () => sample({ comparison: [timing("Vulkan", 40), timing("CPU", 10)] }),
