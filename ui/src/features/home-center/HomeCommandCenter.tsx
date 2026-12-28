@@ -46,6 +46,7 @@ import {
   isNavAction,
   markSeen,
   readSeen,
+  seenKeyOf,
   snoozeWhatsNewItem,
   UNDO_TOAST_MS,
   unmarkSeen,
@@ -157,7 +158,7 @@ export function HomeCommandCenter({
   const [expandedAttention, setExpandedAttention] = useState(false);
   const [hiddenAttentionIds, setHiddenAttentionIds] = useState<Set<string>>(() => new Set());
   const [snoozedIds, setSnoozedIds] = useState<Set<string>>(() => new Set());
-  const [seenIds, setSeenIds] = useState<Set<string>>(() => readSeen());
+  const [seenKeys, setSeenKeys] = useState<Set<string>>(() => readSeen());
   const [frecencyStore, setFrecencyStore] = useState<FrecencyStore>(() => loadFrecencyStore());
   const [confirmSpec, setConfirmSpec] = useState<ConfirmSpec | null>(null);
   const [localNotices, setLocalNotices] = useState<Notices>(NO_NOTICES);
@@ -332,9 +333,10 @@ export function HomeCommandCenter({
 
   /** Clears items from What's new right away; Pulse is never told. */
   const clearFromWhatsNew = useCallback(
-    (ids: string[], message: string) => {
-      setSeenIds(markSeen(ids));
-      showUndo(message, () => setSeenIds(unmarkSeen(ids)));
+    (items: WhatsNewItem[], message: string) => {
+      const keys = items.map(seenKeyOf);
+      setSeenKeys(markSeen(keys));
+      showUndo(message, () => setSeenKeys(unmarkSeen(keys)));
     },
     [showUndo],
   );
@@ -491,16 +493,16 @@ export function HomeCommandCenter({
   const unseen = useMemo(
     () =>
       snapshot?.payload.whatsNew.items.filter(
-        (item) => !snoozedIds.has(item.id) && !seenIds.has(item.id),
+        (item) => !snoozedIds.has(item.id) && !seenKeys.has(seenKeyOf(item)),
       ) ?? [],
-    [snapshot, snoozedIds, seenIds],
+    [snapshot, snoozedIds, seenKeys],
   );
   const visibleDigest = unseen.slice(0, MAX_VISIBLE_DIGEST);
 
   const handleMarkAllSeen = useCallback(() => {
     if (unseen.length === 0) return;
     clearFromWhatsNew(
-      unseen.map((item) => item.id),
+      unseen,
       `Marked ${unseen.length} ${unseen.length === 1 ? "item" : "items"} seen`,
     );
   }, [unseen, clearFromWhatsNew]);
@@ -529,7 +531,8 @@ export function HomeCommandCenter({
           id: mapped.id,
           label: qa.label,
           kind: mapped.kind,
-          badgeCount: qa.badgeCount,
+          badgeCount:
+            qa.id === "open_pulse" ? Math.min(unseen.length, MAX_VISIBLE_DIGEST) : qa.badgeCount,
           link,
         });
       }
@@ -602,7 +605,7 @@ export function HomeCommandCenter({
     }
 
     return rankByFrecency(out, (s) => s.id, frecencyStore, now);
-  }, [snapshot, activity, printLab, remote, frecencyStore, now]);
+  }, [snapshot, activity, printLab, remote, frecencyStore, now, unseen]);
 
   const frecencyDirty = hasFrecencyData(frecencyStore);
 
@@ -823,7 +826,7 @@ export function HomeCommandCenter({
                       <button
                         type="button"
                         className="home-pill-btn"
-                        onClick={() => clearFromWhatsNew([item.id], `Dismissed: ${item.title}`)}
+                        onClick={() => clearFromWhatsNew([item], `Dismissed: ${item.title}`)}
                       >
                         Dismiss
                       </button>

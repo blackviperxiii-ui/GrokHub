@@ -550,6 +550,49 @@ describe("HomeCommandCenter", () => {
     expect(within(again).getByText("Bulk post 10")).toBeInTheDocument();
   });
 
+  it("shows a seen card again when the same card reports something new", () => {
+    const base = sampleSnapshot();
+    const failure = (at: number, title: string) =>
+      sampleSnapshot({
+        whatsNew: {
+          ...base.payload.whatsNew,
+          items: [
+            {
+              ...base.payload.whatsNew.items[2]!,
+              id: "pulse:fail-workflow:w1",
+              seenKey: `pulse:fail-workflow:w1@${at}`,
+              title,
+            },
+          ],
+        },
+      });
+    const first = renderHome(failure(1, "Nightly blocked"));
+    fireEvent.click(screen.getByRole("button", { name: "Mark all seen" }));
+    expect(screen.queryByText("Nightly blocked")).toBeNull();
+
+    first.unmount();
+    renderHome(failure(2, "Nightly blocked again"));
+    expect(screen.getByText("Nightly blocked again")).toBeInTheDocument();
+  });
+
+  it("the Pulse shortcut's badge counts what is still unseen on Home", () => {
+    const base = sampleSnapshot();
+    const openPulse = {
+      ...base.payload.quickActions[0]!,
+      id: "open_pulse",
+      label: "Pulse",
+      targetView: "pulse",
+      badgeCount: 4,
+    };
+    renderHome(sampleSnapshot({ quickActions: [openPulse] }));
+    const chip = within(screen.getByRole("region", { name: "Quick shortcuts" }))
+      .getAllByRole("button")
+      .find((b) => b.classList.contains("home-quick-chip") && b.textContent?.startsWith("Pulse"))!;
+    expect(chip).toHaveTextContent("Pulse4");
+    fireEvent.click(screen.getByRole("button", { name: "Mark all seen" }));
+    expect(chip.textContent).toBe("Pulse");
+  });
+
   it("Undo brings back what Mark all seen cleared, also after a remount", () => {
     const first = renderHome(sampleSnapshot());
     const whatsNew = screen.getByRole("region", { name: "What's new" });

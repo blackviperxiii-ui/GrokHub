@@ -222,17 +222,21 @@ function writeSeen(ids: Set<string>): void {
   }
 }
 
+export function seenKeyOf(item: WhatsNewItem): string {
+  return item.seenKey || item.id;
+}
+
 /** Clears items from Home's What's new only. Their Pulse cards stay as they are. */
-export function markSeen(ids: string[]): Set<string> {
+export function markSeen(keys: string[]): Set<string> {
   const seen = readSeen();
-  for (const id of ids) seen.add(id);
+  for (const key of keys) seen.add(key);
   writeSeen(seen);
   return seen;
 }
 
-export function unmarkSeen(ids: string[]): Set<string> {
+export function unmarkSeen(keys: string[]): Set<string> {
   const seen = readSeen();
-  for (const id of ids) seen.delete(id);
+  for (const key of keys) seen.delete(key);
   writeSeen(seen);
   return seen;
 }
