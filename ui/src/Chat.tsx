@@ -160,7 +160,7 @@ import { Inbox } from "./Inbox";
 import { desktopNyxLook, desktopNyxTalk } from "./desktopNyxApi";
 import { inShell } from "./transport";
 import { onCreativePicture } from "./features/creative-moments/api";
-import { CreativeMoments } from "./features/creative-moments/CreativeMoments";
+import "./features/creative-moments/creative-moments.css";
 import { deskLook, deskSpeaker, leaveDesk, updateDesk } from "./nyxLife";
 import { modelResume, onModelBack, type ModelResume } from "./modelWait";
 import { BudgetCard } from "./BudgetCard";
@@ -4878,7 +4878,6 @@ function ChatInner({
           </button>
         </div>
       )}
-      {!remote && !embedded && <CreativeMoments conversationId={conversationId} onOpen={openChat} />}
       <QueuedTasks lines={queued} />
       <form className={glow && busyHere ? "composer slash-wrap glowing" : "composer slash-wrap"} onSubmit={send}>
         {slashOpen && (

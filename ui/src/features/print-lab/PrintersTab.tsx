@@ -402,136 +402,144 @@ function PrinterCard({
         )}
       </div>
       <p>{card.link}</p>
-      {!loaded && !problem && !usbNote && <p role="status">Checking this printer…</p>}
-      {usbNote && <p>{usbNote}</p>}
-      {problem && (
-        <div role="alert">
-          <p>{problem}</p>
-          <button type="button" className="quiet" onClick={retry} aria-label={`Retry ${card.name}`}>
-            Retry
-          </button>
+      <div className="print-lab-printer">
+        <div className="print-lab-printer-status">
+          {!loaded && !problem && !usbNote && <p role="status">Checking this printer…</p>}
+          {usbNote && <p>{usbNote}</p>}
+          {problem && (
+            <div role="alert">
+              <p>{problem}</p>
+              <button type="button" className="quiet" onClick={retry} aria-label={`Retry ${card.name}`}>
+                Retry
+              </button>
+            </div>
+          )}
+          {telemetry?.reachable && (
+            <>
+              <p>{telemetry.model ?? telemetry.bucket ?? "Printer"}</p>
+              <p>{telemetry.state ?? "unknown"}</p>
+              {telemetry.message && (
+                <p className="print-lab-fault" role="alert">
+                  {telemetry.message}
+                </p>
+              )}
+              {telemetry.file && <p>{telemetry.file}</p>}
+              {layerLine(telemetry.layer, telemetry.layers) && (
+                <p>{layerLine(telemetry.layer, telemetry.layers)}</p>
+              )}
+              {telemetry.etaSecs !== null && <p>{etaLine(telemetry.etaSecs)}</p>}
+              <p>{tempLine("Nozzle", telemetry.nozzle)}</p>
+              <p>{tempLine("Bed", telemetry.bed)}</p>
+              {telemetry.chamber && <p>{tempLine("Chamber", telemetry.chamber)}</p>}
+              {telemetry.progressPct !== null && <p>Progress {Math.round(telemetry.progressPct)}%</p>}
+              <ThermalChart name={card.name} samples={samples} />
+              {excludeObject && (
+                <p className="print-lab-objects">
+                  Objects: {excludeObject.objects.length}
+                  {excludeObject.current ? ` · current ${excludeObject.current}` : ""}
+                  {excludeObject.excluded.length > 0 ? ` · excluded ${excludeObject.excluded.length}` : ""}
+                </p>
+              )}
+              {showBoxStatus && boxStatus && (
+                <p className="print-lab-box-meta">
+                  CFS
+                  {boxStatus.state ? ` · ${boxStatus.state}` : ""}
+                  {boxStatus.activeSlot ? ` · slot ${boxStatus.activeSlot}` : ""}
+                  {boxStatus.temp !== null ? ` · ${Math.round(boxStatus.temp)} °C` : ""}
+                  {boxStatus.humidity !== null ? ` · ${Math.round(boxStatus.humidity)}% RH` : ""}
+                </p>
+              )}
+              {boxStatus?.error && (
+                <p className="print-lab-fault" role="alert">
+                  {boxStatus.error}
+                </p>
+              )}
+            </>
+          )}
         </div>
-      )}
-      {telemetry?.reachable && (
-        <>
-          <p>{telemetry.model ?? telemetry.bucket ?? "Printer"}</p>
-          <p>{telemetry.state ?? "unknown"}</p>
-          {telemetry.message && (
-            <p className="print-lab-fault" role="alert">
-              {telemetry.message}
-            </p>
-          )}
-          {telemetry.file && <p>{telemetry.file}</p>}
-          {layerLine(telemetry.layer, telemetry.layers) && (
-            <p>{layerLine(telemetry.layer, telemetry.layers)}</p>
-          )}
-          {telemetry.etaSecs !== null && <p>{etaLine(telemetry.etaSecs)}</p>}
-          <p>{tempLine("Nozzle", telemetry.nozzle)}</p>
-          <p>{tempLine("Bed", telemetry.bed)}</p>
-          {telemetry.chamber && <p>{tempLine("Chamber", telemetry.chamber)}</p>}
-          {telemetry.progressPct !== null && <p>Progress {Math.round(telemetry.progressPct)}%</p>}
-          <ThermalChart name={card.name} samples={samples} />
-          {excludeObject && (
-            <p className="print-lab-objects">
-              Objects: {excludeObject.objects.length}
-              {excludeObject.current ? ` · current ${excludeObject.current}` : ""}
-              {excludeObject.excluded.length > 0 ? ` · excluded ${excludeObject.excluded.length}` : ""}
-            </p>
-          )}
-          {showBoxStatus && boxStatus && (
-            <p className="print-lab-box-meta">
-              CFS
-              {boxStatus.state ? ` · ${boxStatus.state}` : ""}
-              {boxStatus.activeSlot ? ` · slot ${boxStatus.activeSlot}` : ""}
-              {boxStatus.temp !== null ? ` · ${Math.round(boxStatus.temp)} °C` : ""}
-              {boxStatus.humidity !== null ? ` · ${Math.round(boxStatus.humidity)}% RH` : ""}
-            </p>
-          )}
-          {boxStatus?.error && (
-            <p className="print-lab-fault" role="alert">
-              {boxStatus.error}
-            </p>
-          )}
-        </>
-      )}
-      {card.lan && telemetry && (
-        <PrinterControls
-          key={`controls-${card.name}-${card.link}`}
-          printer={card.name}
-          telemetry={telemetry}
-          disabled={!telemetry.reachable || Boolean(pollError)}
-          onChanged={() => pollNowRef.current?.()}
-        />
-      )}
-      {card.lan && telemetry && (telemetry.reachable ? telemetry.k2Plus : card.k2Plus || lastCameraJob !== null) ? (
-        <CameraFeed
-          key={`camera-${card.name}-${card.link}`}
-          printer={card.name}
-          thumbnail={telemetry.reachable ? thumb : (lastCameraJob?.thumbnail ?? null)}
-          enabled={telemetry.reachable && !pollError}
-        />
-      ) : (
-        thumb && <img className="print-lab-thumb" src={thumb} alt={`${card.name} print preview`} />
-      )}
-      {card.lan &&
-        ((telemetry && (telemetry.reachable ? telemetry.k2Plus : card.k2Plus || lastCameraJob !== null)) ||
-          (vision && vision.phase !== "off")) && (
-          <VisionGuard
-            key={`vision-${card.name}-${card.link}`}
+        {card.lan && telemetry && (
+          <PrinterControls
+            key={`controls-${card.name}-${card.link}`}
             printer={card.name}
-            link={card.link}
             telemetry={telemetry}
-            disabled={!telemetry?.reachable || Boolean(pollError)}
+            disabled={!telemetry.reachable || Boolean(pollError)}
             onChanged={() => pollNowRef.current?.()}
           />
         )}
-      {boxes.map((box) => {
-        const hasMeta = box.temp !== null || box.humidity !== null;
-        return (
-          <div key={`box-${box.id}`}>
-            {hasMeta && (
-              <p className="print-lab-box-meta">
-                Box {box.id}
-                {box.temp !== null ? ` · ${Math.round(box.temp)} °C` : ""}
-                {box.humidity !== null ? ` · ${Math.round(box.humidity)}% RH` : ""}
-              </p>
-            )}
-            {box.error && (
-              <p className="print-lab-fault" role="alert">
-                Box {box.id}: {box.error}
-              </p>
-            )}
-          </div>
-        );
-      })}
-      {telemetry && (
-        <CfsTray
-          key={`${card.name}-${card.link}`}
-          printer={card.name}
-          slots={telemetry.slots}
-          boxes={boxes}
-          printerState={telemetry.state}
-          errors={[telemetry.message, boxStatus?.error, ...boxes.map((box) => box.error)].filter(
-            (text): text is string => Boolean(text),
+        <div className="print-lab-printer-watch">
+          {card.lan && telemetry && (telemetry.reachable ? telemetry.k2Plus : card.k2Plus || lastCameraJob !== null) ? (
+            <CameraFeed
+              key={`camera-${card.name}-${card.link}`}
+              printer={card.name}
+              thumbnail={telemetry.reachable ? thumb : (lastCameraJob?.thumbnail ?? null)}
+              enabled={telemetry.reachable && !pollError}
+            />
+          ) : (
+            thumb && <img className="print-lab-thumb" src={thumb} alt={`${card.name} print preview`} />
           )}
-          disabled={!telemetry.reachable || Boolean(pollError)}
-          onChanged={() => pollNowRef.current?.()}
-        />
-      )}
-      {boxes.some((box) => box.kind === "unknown") && (
-        <ul className="print-lab-slots">
-          {(telemetry?.slots ?? [])
-            .filter((slot) => boxes.some((box) => box.id === slot.boxId && box.kind === "unknown"))
-            .map((slot) => (
-              <li key={`${slot.boxId}-${slot.slotId}`}>
-                Box {slot.boxId} slot {slot.slotId + 1}: {slot.material || slot.state}
-                {slot.color ? ` ${slot.color}` : ""}
-                {slot.percent !== null ? ` · ${Math.round(slot.percent)}%` : ""}
-                {slot.selected ? " (active)" : ""}
-              </li>
-            ))}
-        </ul>
-      )}
+          {card.lan &&
+            ((telemetry && (telemetry.reachable ? telemetry.k2Plus : card.k2Plus || lastCameraJob !== null)) ||
+              (vision && vision.phase !== "off")) && (
+              <VisionGuard
+                key={`vision-${card.name}-${card.link}`}
+                printer={card.name}
+                link={card.link}
+                telemetry={telemetry}
+                disabled={!telemetry?.reachable || Boolean(pollError)}
+                onChanged={() => pollNowRef.current?.()}
+              />
+            )}
+        </div>
+        <div className="print-lab-printer-cfs">
+          {boxes.map((box) => {
+            const hasMeta = box.temp !== null || box.humidity !== null;
+            return (
+              <div key={`box-${box.id}`}>
+                {hasMeta && (
+                  <p className="print-lab-box-meta">
+                    Box {box.id}
+                    {box.temp !== null ? ` · ${Math.round(box.temp)} °C` : ""}
+                    {box.humidity !== null ? ` · ${Math.round(box.humidity)}% RH` : ""}
+                  </p>
+                )}
+                {box.error && (
+                  <p className="print-lab-fault" role="alert">
+                    Box {box.id}: {box.error}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+          {telemetry && (
+            <CfsTray
+              key={`${card.name}-${card.link}`}
+              printer={card.name}
+              slots={telemetry.slots}
+              boxes={boxes}
+              printerState={telemetry.state}
+              errors={[telemetry.message, boxStatus?.error, ...boxes.map((box) => box.error)].filter(
+                (text): text is string => Boolean(text),
+              )}
+              disabled={!telemetry.reachable || Boolean(pollError)}
+              onChanged={() => pollNowRef.current?.()}
+            />
+          )}
+          {boxes.some((box) => box.kind === "unknown") && (
+            <ul className="print-lab-slots">
+              {(telemetry?.slots ?? [])
+                .filter((slot) => boxes.some((box) => box.id === slot.boxId && box.kind === "unknown"))
+                .map((slot) => (
+                  <li key={`${slot.boxId}-${slot.slotId}`}>
+                    Box {slot.boxId} slot {slot.slotId + 1}: {slot.material || slot.state}
+                    {slot.color ? ` ${slot.color}` : ""}
+                    {slot.percent !== null ? ` · ${Math.round(slot.percent)}%` : ""}
+                    {slot.selected ? " (active)" : ""}
+                  </li>
+                ))}
+            </ul>
+          )}
+        </div>
+      </div>
       {/* The rule each print follows (nyx-core SelfTest). Nothing saves a choice per printer. */}
       {(telemetry?.calibrationDefault ?? card.k2Plus) && (
         <p>

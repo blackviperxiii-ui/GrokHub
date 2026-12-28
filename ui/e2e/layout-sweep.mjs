@@ -37,6 +37,7 @@ export const NAV_VIEWS = [
   { id: "connectors", label: "Connectors" },
   { id: "marketplace", label: "Marketplace" },
   { id: "mods", label: "Mods" },
+  { id: "print-lab", label: "Print Lab" },
   { id: "memory", label: "Personal" },
   { id: "pulse", label: "Pulse" },
   { id: "journal", label: "Journal" },
@@ -77,6 +78,9 @@ export const LIVE_RESIZE_WIDTHS = (() => {
   for (let w = 960; w <= 5120; w += 320) step.push(w);
   return step;
 })();
+
+const PRINT_LAB_TABS = ["Viewport", "Slicer", "Printers & CFS", "Filament Ledger", "Halot Resin"];
+const PRINT_LAB_WIDTHS = [640, 960, 1280, 1600, 1920, 2560, 3440, 5120];
 
 const LIVE_RESIZE_VIEWS = ["home", "chat", "library", "workboard", "settings"];
 
@@ -168,6 +172,91 @@ function measureInPage() {
     }
   }
 
+  // Home is the page the mock once left on its error card; a sweep of that
+  // card proves nothing.
+  if (activeWrapper && activeWrapper.querySelector(".page-error-actions")) {
+    issues.push({ rule: "page-crashed", element: "error card", detail: "the page did not render" });
+  }
+
+  // The page reaches the window's right edge, starts at the pane's left edge,
+  // and can scroll content taller than itself, with that scrollbar on the edge.
+  if (viewsRect && pageContainer && !pageContainer.closest(".dock")) {
+    const pr = pageContainer.getBoundingClientRect();
+    if (Math.abs(pr.right - window.innerWidth) > 1 || Math.abs(pr.left - viewsRect.left) > 1) {
+      issues.push({
+        rule: "page-edge",
+        element: pageContainer.className,
+        detail: `page ${pr.left.toFixed(1)}..${pr.right.toFixed(1)}, pane starts ${viewsRect.left.toFixed(1)}, window ${window.innerWidth}`,
+      });
+    }
+    // Chat and Library scroll columns inside the page, beside a side panel.
+    const host = pageContainer.matches(".chat-frame, .library")
+      ? null
+      : pageContainer.querySelector(".settings-pane, .mods-main") ||
+        (pageContainer.matches(".mods") ? null : pageContainer);
+    if (host) {
+      const tall = document.createElement("div");
+      tall.style.cssText = "height:9000px;flex:none;width:1px";
+      host.append(tall);
+      let scroller = host;
+      while (
+        scroller &&
+        !(/auto|scroll/.test(getComputedStyle(scroller).overflowY) && scroller.scrollHeight > scroller.clientHeight + 50)
+      ) {
+        scroller = scroller.parentElement;
+      }
+      const gap = scroller ? window.innerWidth - scroller.getBoundingClientRect().right : null;
+      tall.remove();
+      if (gap === null || Math.abs(gap) > 1) {
+        issues.push({
+          rule: "scrollbar-edge",
+          element: pageContainer.className,
+          detail: gap === null ? "nothing scrolls tall content" : `scrollbar ${gap.toFixed(1)}px from the window edge`,
+        });
+      }
+    }
+  }
+
+  // Home's tiles gain columns with the page and sit beside the zones on an ultrawide.
+  const homeGrid = pageContainer && pageContainer.matches(".home") && pageContainer.querySelector(".home-grid");
+  if (homeGrid) {
+    const cs = getComputedStyle(pageContainer);
+    const width = pageContainer.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    const columns = getComputedStyle(homeGrid).gridTemplateColumns.split(" ").length;
+    const beside =
+      homeGrid.getBoundingClientRect().left > pageContainer.querySelector(".home-center").getBoundingClientRect().right;
+    if (width >= 1200 && columns !== (width >= 2000 ? 6 : 4)) {
+      issues.push({ rule: "home-columns", element: ".home-grid", detail: `${columns} columns at ${width}px` });
+    }
+    if (beside !== width >= 2700) {
+      issues.push({ rule: "home-zones", element: ".home-main", detail: `side by side: ${beside} at ${width}px` });
+    }
+  }
+
+  // Print Lab's panels reach the right end of the room beside the chat, none
+  // is a thin strip, and a printer's panels share a row once two fit.
+  for (const row of document.querySelectorAll(
+    ".print-lab-fleet, .print-lab-printer, .gcode-slicer, .ledger, .halot-workspace, .print-lab-workbench",
+  )) {
+    const cells = Array.from(row.children)
+      .map((el) => el.getBoundingClientRect())
+      .filter((r) => r.width > 0 && r.height > 0);
+    if (cells.length === 0) continue;
+    const box = row.getBoundingClientRect();
+    const right = Math.max(...cells.map((r) => r.right));
+    const thinnest = Math.min(...cells.map((r) => r.width));
+    if (box.right - right > 2 || thinnest < Math.min(280, box.width - 2)) {
+      issues.push({
+        rule: "print-lab-fill",
+        element: row.className,
+        detail: `panels end ${(box.right - right).toFixed(1)}px short, thinnest ${thinnest.toFixed(1)}px of ${box.width.toFixed(1)}px`,
+      });
+    }
+    if (row.matches(".print-lab-printer") && box.width >= 700 && Math.abs(cells[0].top - cells[1].top) > 1) {
+      issues.push({ rule: "print-lab-columns", element: row.className, detail: `one column at ${box.width.toFixed(1)}px` });
+    }
+  }
+
   // Visible interactive controls inside active view + topbar.
   const scopeRoots = [document.querySelector(".topbar"), activeWrapper].filter(Boolean);
   const controls = [];
@@ -178,6 +267,8 @@ function measureInPage() {
       seen.add(el);
       const cs = getComputedStyle(el);
       if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) continue;
+      // A closed <details> keeps boxes for controls it does not show.
+      if (!el.checkVisibility()) continue;
       if (cs.clipPath && cs.clipPath !== "none") continue;
       const r = el.getBoundingClientRect();
       if (r.width < 2 || r.height < 2) continue;
@@ -189,7 +280,10 @@ function measureInPage() {
         const acs = getComputedStyle(scrollAnc);
         const oy = acs.overflowY;
         const ox = acs.overflowX;
-        if (oy === "auto" || oy === "scroll" || ox === "auto" || ox === "scroll") {
+        // A box with nothing to scroll can't bring a control into view; the page around it can.
+        const scrolls =
+          scrollAnc.scrollHeight > scrollAnc.clientHeight + 2 || scrollAnc.scrollWidth > scrollAnc.clientWidth + 2;
+        if (scrolls && (oy === "auto" || oy === "scroll" || ox === "auto" || ox === "scroll")) {
           const sr = scrollAnc.getBoundingClientRect();
           scrollRect = {
             left: Math.max(0, sr.left),
@@ -479,7 +573,38 @@ export async function runLayoutSweep({
       await liveCtx.close();
     }
 
-    // 4. Chat-lane fill: Chat/Hangout at every size in CHAT_LANE_SIZES.
+    // 4. Every Print Lab tab, with its chat closed and open.
+    const { ctx: labCtx, page: labPage } = await openFreshPage(browser, baseOrigin, 1, { width: 1920, height: 1080 });
+    try {
+      for (const chat of chatLaneOnly ? [] : ["closed", "open"]) {
+        await labPage.setViewportSize({ width: 1920, height: 1080 });
+        if (chat === "closed") await openView(labPage, "Print Lab");
+        const toggle = labPage.locator(".print-lab-chat-toggle");
+        await toggle.waitFor({ timeout: 15_000 });
+        if ((await toggle.getAttribute("aria-expanded")) !== String(chat === "open")) await toggle.click();
+        for (const tab of PRINT_LAB_TABS) {
+          await labPage.getByRole("tab", { name: tab }).click();
+          // Wait for the mocked printer, ledger or model, not only its frame.
+          await sleep(400);
+          for (const width of PRINT_LAB_WIDTHS) {
+            await labPage.setViewportSize({ width, height: 1080 });
+            await labPage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+            const issues = await labPage.evaluate(measureInPage);
+            const panels = await labPage
+              .locator(".print-lab-printer, .gcode-slicer, .ledger, .halot-workspace, .print-lab-workbench")
+              .count();
+            if (panels === 0) issues.push({ rule: "print-lab-empty", element: tab, detail: "the tab showed no panels" });
+            checksRun += 1;
+            if (issues.length === 0) passedChecks += 1;
+            else violations.push({ view: "print-lab", size: `${tab}-chat-${chat}-${width}x1080`, issues: issues.slice(0, 5) });
+          }
+        }
+      }
+    } finally {
+      await labCtx.close();
+    }
+
+    // 5. Chat-lane fill: Chat/Hangout at every size in CHAT_LANE_SIZES.
     const lane = await runChatLaneChecks({ origin: baseOrigin, browser });
     chatLaneRows = lane.rows;
     for (const row of lane.rows) {
