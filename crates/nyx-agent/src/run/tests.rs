@@ -14700,3 +14700,128 @@ fn multi_step_hybrid_chat_maps_both_sources_then_uses_one_cloud_answer() {
 }
 
 mod hybrid_eval;
+
+#[test]
+fn local_model_steps_and_tool_outputs_are_checkpointed() {
+    use std::sync::Arc;
+
+    struct Local {
+        calls: AtomicUsize,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+    impl crate::route::local::LocalRuntime for Local {
+        fn classify(&self, _: &str, labels: &[&str]) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({
+                "label": labels.first().copied().unwrap_or("routine"),
+                "score": 1.0
+            }))
+        }
+        fn summarize(&self, _: &str, _: u32) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "summary": "noted" }))
+        }
+        fn difficulty(&self, _: &str) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({ "d": 0.2 }))
+        }
+        fn chat_tools(
+            &self,
+            _: &ResponsesRequest,
+            _: &CancelToken,
+        ) -> Result<crate::TurnOutput, String> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(crate::TurnOutput {
+                    text: "Reading the timetable.".into(),
+                    calls: vec![FunctionCall {
+                        call_id: "local-read".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"target_file":"notes.txt"}"#.into(),
+                    }],
+                    ..Default::default()
+                });
+            }
+            let events = self.events.lock().unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.starts_with("output local-read:") && e.contains("Ferry at seven")),
+                "{events:?}"
+            );
+            Ok(crate::TurnOutput {
+                text: "The ferry leaves at seven.".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let _config = crate::perm::ConfigGuard::set(&cfg);
+    std::fs::write(dir.path().join("notes.txt"), "Ferry at seven.").unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let local = Arc::new(Local {
+        calls: AtomicUsize::new(0),
+        events: events.clone(),
+    });
+    let _local = crate::route::local::ForceOn::with(Some(local.clone()));
+    let session = "shell-local-checkpoint";
+    let saved = events.clone();
+    let _guard = crate::bind_background_checkpoint(session, move |event| {
+        let line = match event {
+            crate::BackgroundCheckpoint::Step { text, calls } => format!(
+                "step {text} [{}]",
+                calls
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            crate::BackgroundCheckpoint::Output { call_id, output } => {
+                format!("output {call_id}: {output}")
+            }
+        };
+        saved.lock().unwrap().push(line);
+        Ok(())
+    });
+    let fallback = scripted(Vec::new());
+    let (cancel, steer) = (CancelToken::new(), SteerQueue::new());
+    let input = LoopIn {
+        client: &fallback,
+        workspace: dir.path(),
+        model: "local:qwen3-coder-30b-a3b",
+        effort: Some("low"),
+        system: "sys",
+        conversation_id: session,
+        max_turns: 4,
+        usage_base: Usage::default(),
+        cancel: &cancel,
+        steer: &steer,
+        halt: &NeverHalt,
+        gate: chat(gate::PermMode::Always, true, false),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let mut history = Vec::new();
+    let out = run_loop(
+        &input,
+        &mut history,
+        "Read notes.txt and tell me when the ferry leaves.",
+        None,
+        &mut |_| {},
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(fallback.seen.lock().unwrap().is_empty());
+    assert_eq!(local.calls.load(Ordering::SeqCst), 2);
+    let events = events.lock().unwrap().clone();
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(events[0], "step Reading the timetable. [read_file]");
+    assert!(events[1].contains("Ferry at seven"), "{events:?}");
+    assert_eq!(events[2], "step The ferry leaves at seven. []");
+}

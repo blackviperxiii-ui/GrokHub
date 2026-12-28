@@ -1,15 +1,18 @@
 //! `/bg`, `/send` and `/consult`: one prompt run beside the chat on the
 //! engine's unattended path. Ask mode, read-only session: nobody can answer
 //! a permission card, so anything that would change a file is refused, the
-//! same as the cabin's `native_unattended.rs`. A run's result stays here
-//! until the app closes; a bare `/bg` lists them.
+//! same as the cabin's `native_unattended.rs`. `/bg` and `/send` runs are saved
+//! and their results are posted into the chat that started them; a bare `/bg` lists them.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use nyx_agent::web_origin::RunOrigin;
 use nyx_agent::{CancelToken, ModelClient, UnattendedDone};
-use nyx_core::{bg_task_prompt, bg_task_title, BgEnd, BG_TASK_MAX};
+use nyx_core::bg_runs::Status;
+use nyx_core::{bg_task_title, BgEnd, BG_TASK_MAX};
+
+pub(crate) mod durable;
 
 #[derive(Clone)]
 enum Phase {
@@ -24,6 +27,7 @@ struct Run {
     /// `/bg stop` asked for it; the engine can also end a token on its own.
     stop_asked: bool,
     phase: Phase,
+    saved: Option<durable::Saved>,
 }
 
 static RUNS: Mutex<Vec<Run>> = Mutex::new(Vec::new());
@@ -76,6 +80,7 @@ pub fn active_runs() -> Vec<(u64, String)> {
 
 /// Starts `task` on its own thread, as `origin`'s run, and returns its
 /// title at once.
+#[cfg(test)]
 pub fn start(
     config_dir: PathBuf,
     client: Arc<dyn ModelClient + Send + Sync>,
@@ -85,50 +90,33 @@ pub fn start(
     scratch: bool,
     origin: RunOrigin,
 ) -> Result<String, String> {
-    let task = task.trim();
-    if task.is_empty() {
-        return Err("Nothing to run".into());
-    }
-    let title = bg_task_title(task);
-    let cancel = CancelToken::new();
-    let id = {
-        let mut all = runs();
-        let live = all
-            .iter()
-            .filter(|r| matches!(r.phase, Phase::Running))
-            .count();
-        // Resumed run cards take the same room.
-        if live + crate::run_resume::live_count() >= BG_TASK_MAX {
-            return Err(format!(
-                "{BG_TASK_MAX} background tasks are already running. Stop one first."
-            ));
-        }
-        let id = all.iter().map(|r| r.id).max().unwrap_or(0) + 1;
-        all.push(Run {
-            id,
-            title: title.clone(),
-            cancel: cancel.clone(),
-            stop_asked: false,
-            phase: Phase::Running,
-        });
-        id
-    };
-    let prompt = bg_task_prompt(task);
-    std::thread::spawn(move || {
-        let _config = nyx_agent::perm::ConfigGuard::set(&config_dir);
-        let session =
-            nyx_agent::scratch::shell_id(scratch, &format!("bg-{id}-{}", nyx_core::now_ms()));
-        let done = ask_once(client, &model, workspace, session, prompt, cancel, origin);
-        let end = if done.stop_reason == "halted" {
-            BgEnd::Stopped
-        } else if !done.error.is_empty() {
-            BgEnd::Failed(done.error.clone())
-        } else {
-            BgEnd::Done
-        };
-        finish(id, end, &done.text);
-    });
-    Ok(title)
+    durable::start(
+        config_dir, client, model, workspace, task, scratch, origin, None,
+    )
+}
+
+/// Starts a saved run whose result goes back into `conversation_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn start_in_chat(
+    config_dir: PathBuf,
+    client: Arc<dyn ModelClient + Send + Sync>,
+    model: String,
+    workspace: PathBuf,
+    task: &str,
+    scratch: bool,
+    origin: RunOrigin,
+    conversation_id: Option<&str>,
+) -> Result<String, String> {
+    durable::start(
+        config_dir,
+        client,
+        model,
+        workspace,
+        task,
+        scratch,
+        origin,
+        conversation_id,
+    )
 }
 
 fn finish(id: u64, end: BgEnd, reply: &str) {
@@ -144,30 +132,55 @@ fn finish(id: u64, end: BgEnd, reply: &str) {
     }
 }
 
-/// Bare `/bg`: what is running and what ended.
+fn ended_line(end: &BgEnd, title: &str, body: &str) -> String {
+    let head = match end {
+        BgEnd::Done => "Done",
+        BgEnd::Failed(_) => "Failed",
+        BgEnd::Stopped => "Stopped",
+    };
+    if body.is_empty() {
+        format!("{head} · {title}")
+    } else {
+        format!("{head} · {title}\n{body}")
+    }
+}
+
+/// Bare `/bg`: what is running and what ended, including saved runs from
+/// before the app restarted.
 pub fn status() -> String {
     let all = runs();
     let resumed = crate::run_resume::status_lines();
-    if all.is_empty() && resumed.is_empty() {
+    let active = durable::active();
+    let saved = active
+        .as_deref()
+        .map(durable::saved_runs)
+        .unwrap_or_default();
+    if all.is_empty() && resumed.is_empty() && saved.is_empty() {
         return "No background tasks. /bg <task> starts one.".into();
     }
+    let saved_lines = saved.iter().map(|r| match r.status {
+        Status::Queued => format!("Queued · {}", r.title),
+        Status::Running => format!("Running · {}", r.title),
+        Status::Paused => format!("Paused · {}\n{}", r.title, r.result),
+        Status::Done => ended_line(&BgEnd::Done, &r.title, &r.result),
+        Status::Failed => ended_line(&BgEnd::Failed(r.result.clone()), &r.title, &r.result),
+        Status::Stopped => ended_line(&BgEnd::Stopped, &r.title, &r.result),
+    });
+    let other = all
+        .iter()
+        .filter(|r| {
+            r.saved
+                .as_ref()
+                .is_none_or(|s| active.as_deref() != Some(s.config.as_path()))
+        })
+        .map(|r| match &r.phase {
+            Phase::Running => format!("Running · {}", r.title),
+            Phase::Ended(end, body) => ended_line(end, &r.title, body),
+        });
     resumed
         .into_iter()
-        .chain(all.iter().map(|r| match &r.phase {
-            Phase::Running => format!("Running · {}", r.title),
-            Phase::Ended(end, body) => {
-                let head = match end {
-                    BgEnd::Done => "Done",
-                    BgEnd::Failed(_) => "Failed",
-                    BgEnd::Stopped => "Stopped",
-                };
-                if body.is_empty() {
-                    format!("{head} · {}", r.title)
-                } else {
-                    format!("{head} · {}\n{body}", r.title)
-                }
-            }
-        }))
+        .chain(saved_lines)
+        .chain(other)
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -179,9 +192,13 @@ pub fn stop_all() -> usize {
     let mut stopped = crate::run_resume::stop_all();
     for run in all.iter_mut().filter(|r| matches!(r.phase, Phase::Running)) {
         run.stop_asked = true;
+        if let Some(saved) = &run.saved {
+            durable::mark_stopped(saved);
+        }
         run.cancel.cancel();
         stopped += 1;
     }
+    stopped += durable::stop_waiting();
     stopped
 }
 
@@ -264,13 +281,14 @@ where
                 "{BG_TASK_MAX} background tasks are already running. Stop one first."
             ));
         }
-        let id = all.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        let id = durable::local_id(&all);
         all.push(Run {
             id,
             title: title.clone(),
             cancel: cancel.clone(),
             stop_asked: false,
             phase: Phase::Running,
+            saved: None,
         });
         id
     };
@@ -283,6 +301,9 @@ where
             Err(err) => (BgEnd::Failed(err), String::new()),
         };
         finish(id, end.0, &end.1);
+        if let Some(config) = durable::active() {
+            durable::pump(&config);
+        }
     });
     Ok(BgJobHandle { id, title, cancel })
 }
@@ -295,6 +316,9 @@ pub fn cancel_run(id: u64) -> bool {
         .find(|r| r.id == id && matches!(r.phase, Phase::Running))
     {
         run.stop_asked = true;
+        if let Some(saved) = &run.saved {
+            durable::mark_stopped(saved);
+        }
         run.cancel.cancel();
         return true;
     }
@@ -318,6 +342,7 @@ pub fn job_phase(id: u64) -> Option<BgJobPhase> {
 #[cfg(test)]
 pub fn clear_for_test() {
     runs().clear();
+    durable::clear_for_test();
 }
 
 #[cfg(test)]
@@ -328,7 +353,7 @@ mod tests {
     };
 
     /// The tests share the one run list.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 
     /// Asks to write a file, then answers with text.
     struct WantsToWrite {
@@ -540,6 +565,7 @@ mod tests {
                 cancel: token.clone(),
                 stop_asked: false,
                 phase: Phase::Running,
+                saved: None,
             });
         }
         let client = Arc::new(WantsToWrite {
@@ -638,3 +664,7 @@ mod tests {
         clear_for_test();
     }
 }
+
+#[cfg(test)]
+#[path = "bg_runs/durable_tests.rs"]
+mod durable_tests;

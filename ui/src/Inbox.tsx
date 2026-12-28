@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { answerInbox, decisionInbox, listChats, type Decision } from "./api";
+import { AgentInbox } from "./features/agent-inbox/AgentInbox";
 import { startPoll } from "./features/poll/startPoll";
 import { ConfirmRow } from "./ui";
 
@@ -19,6 +20,15 @@ export function needsLine(count: number): string {
  * row opens its chat instead, and its Deny cancels the ask. Hard rows
  * never offer Always. */
 export function Inbox({ onOpenChat }: { onOpenChat: (chatId: string) => void }) {
+  return (
+    <>
+      <DecisionInbox onOpenChat={onOpenChat} />
+      <AgentInbox onOpenChat={onOpenChat} />
+    </>
+  );
+}
+
+function DecisionInbox({ onOpenChat }: { onOpenChat: (chatId: string) => void }) {
   const [rows, setRows] = useState<Decision[]>([]);
   const [titles, setTitles] = useState<Record<string, string>>({});
   const [open, setOpen] = useState(false);

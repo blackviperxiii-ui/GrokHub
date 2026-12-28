@@ -26,7 +26,7 @@ export interface ToastState {
 export const NO_TOASTS: ToastState = { ids: [], seen: null };
 
 export function toastDuration(notice: Notice): number {
-  return notice.action ? TOAST_ACTION_MS : TOAST_MS;
+  return notice.durationMs ?? (notice.action ? TOAST_ACTION_MS : TOAST_MS);
 }
 
 /** Raises a toast when the newest notice is one not yet shown, or folded

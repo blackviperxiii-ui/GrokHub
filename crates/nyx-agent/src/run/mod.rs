@@ -2,6 +2,7 @@
 //! checklist has nothing open ([`crate::drive`]), or at the caller's turn cap
 //! (`max_turns` 0 means none).
 
+mod background_checkpoint;
 mod compact;
 mod events;
 mod finalize;
@@ -23,6 +24,9 @@ use crate::{CancelToken, InputItem, ModelClient, Usage};
 #[allow(unused_imports)]
 pub(crate) use events::{emit_panel, emit_tool, emit_tool_with_app};
 pub(crate) use finalize::citation_note;
+pub use background_checkpoint::{
+    bind_background_checkpoint, BackgroundCheckpoint, BackgroundCheckpointGuard,
+};
 pub use job_tools::{bind_job_tool_set, clear_job_tool_set, JobToolSetGuard};
 pub(crate) use job_tools::{bind_narrower_tool_set, has_job_tool_set};
 #[allow(unused_imports)]
@@ -1119,6 +1123,18 @@ fn run_turn(
                 );
             }
         };
+        // Save before any tool runs, whichever transport answered.
+        if let Err(error) = background_checkpoint::step(input, &turn.text, &turn.calls) {
+            return finish(
+                input,
+                StopReason::Error(error),
+                state.end,
+                state.usage,
+                state.compacted_once,
+                state.disk_at,
+                true,
+            );
+        }
         if turn.calls.is_empty() {
             match finalize::handle_empty_reply(
                 input,
@@ -1193,6 +1209,18 @@ fn run_turn(
                     );
                 }
             };
+        if let Err(error) = background_checkpoint::check(input) {
+            flush_turn_disk(input, history, &mut state, thoughts, false);
+            return finish(
+                input,
+                StopReason::Error(error),
+                state.end,
+                state.usage,
+                state.compacted_once,
+                state.disk_at,
+                true,
+            );
+        }
         if !input.conversation_id.is_empty() {
             // Check the step off here, before the next model turn, so the
             // plan card crosses it out even when the model batches todo_write.

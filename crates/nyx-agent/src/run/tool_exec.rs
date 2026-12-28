@@ -774,6 +774,9 @@ fn push_result(
         call_id: call.call_id.clone(),
         output: output.text,
     });
+    if let Some(item) = history.last() {
+        super::background_checkpoint::output(conversation_id, item);
+    }
     if let Some(url) = output.image_data_url {
         history.push(InputItem::Message {
             role: "user".into(),
