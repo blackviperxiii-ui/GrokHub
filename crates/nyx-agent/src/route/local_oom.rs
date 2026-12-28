@@ -128,6 +128,7 @@ impl Failure {
             kv: l.kv,
             cpu_only: l.cpu_only,
             clean: 0,
+            batch: l.batch,
         }
     }
 

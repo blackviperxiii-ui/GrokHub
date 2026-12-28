@@ -18,6 +18,7 @@ fn moe() -> LaunchArgs {
         threads: 4,
         cpu_threads: 4,
         threads_batch: None,
+        batch: None,
         flash_attn: true,
         mlock: false,
         ple: None,
