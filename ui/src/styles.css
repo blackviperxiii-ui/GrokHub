@@ -2907,7 +2907,6 @@ button.md-copy {
   .settings-body {
     flex-direction: column;
     gap: 12px;
-    flex: none;
   }
 
   .settings-pane {
@@ -10893,6 +10892,8 @@ fieldset.channel label {
 
 .mods-main {
   min-height: 0;
+  margin-right: calc(-1 * var(--page-bleed, 0px));
+  padding-right: var(--page-bleed, 0px);
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -11597,13 +11598,16 @@ fieldset.channel label {
   flex: 1;
 }
 
-/* Core -> Home: center within 1520px on ultrawide and adapt column count to container width. */
-.home.page-shell {
-  width: 100%;
-  max-width: 1520px;
-  margin-inline: auto;
+/* A page's scrollbar belongs on the window's edge, not the app margin's: the
+   page reaches over that margin and pads its content back by the same amount. */
+.views .page-shell:not(.dock *) {
+  --page-bleed: var(--page-pad);
+  width: auto;
+  margin-inline: 0 calc(-1 * var(--page-bleed));
+  padding-right: var(--page-bleed);
 }
 
+/* Core -> Home: fills the page; the tile grid's column count follows its width. */
 .home.page-shell > * {
   flex-shrink: 0;
 }
@@ -11616,6 +11620,12 @@ fieldset.channel label {
   flex: 0 0 auto;
   gap: var(--page-gap);
   grid-auto-rows: minmax(96px, auto);
+}
+
+@container page (min-width: 2000px) {
+  .home.page-shell .home-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
 }
 
 @container page (max-width: 49em) {
@@ -11841,7 +11851,6 @@ fieldset.channel label {
 .objectives.page-shell,
 .workboard.page-shell {
   max-width: none;
-  margin-inline: 0;
 }
 
 .objectives.page-shell > *,
@@ -11926,7 +11935,10 @@ fieldset.channel label {
 .marketplace.page-shell,
 .mods.page-shell {
   max-width: none;
-  margin-inline: 0;
+}
+
+.marketplace.page-shell {
+  scrollbar-gutter: stable;
 }
 
 .skills.page-shell .card,
@@ -12357,7 +12369,6 @@ fieldset.channel label {
 .settings.page-shell,
 .settings-page.page-shell {
   max-width: none;
-  margin-inline: 0;
 }
 
 .pulse.page-shell .rows.feed,
@@ -12447,12 +12458,6 @@ fieldset.channel label {
 }
 
 @container page (max-width: 720px) {
-  .settings-page.page-shell {
-    overflow-y: auto;
-    min-height: 0;
-    height: auto;
-  }
-
   .settings-page.page-shell .settings-tabs {
     flex-wrap: wrap;
     overflow-x: visible;
@@ -12469,7 +12474,6 @@ fieldset.channel label {
   .settings-page.page-shell .settings-body {
     flex-direction: column;
     gap: 12px;
-    flex: none;
   }
 
   .settings-page.page-shell .settings-pane {

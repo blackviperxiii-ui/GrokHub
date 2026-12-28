@@ -1,3 +1,8 @@
+.print-lab.page-shell {
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
 .print-lab-bar {
   display: flex;
   flex-wrap: wrap;
@@ -22,8 +27,14 @@
 
 @container page (min-width: 860px) {
   .print-lab-body:has(> .print-lab-chat) {
-    grid-template-columns: minmax(0, 1fr) minmax(300px, 380px);
+    grid-template-columns: minmax(0, 1fr) minmax(300px, clamp(380px, 18cqi, 560px));
   }
+}
+
+/* The tabs lay out by the room the chat leaves them. */
+.print-lab-body > [role="tabpanel"] {
+  container: print-panel / inline-size;
+  min-width: 0;
 }
 
 .print-lab-chat {
@@ -78,7 +89,7 @@
 
 .print-lab-fleet {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 640px), 1fr));
   gap: 12px;
 }
 
