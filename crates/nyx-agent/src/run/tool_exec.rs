@@ -365,7 +365,7 @@ pub(super) fn execute_tool_batch(
                 &serde_json::from_str(&call.arguments).unwrap_or_default(),
             );
             for path in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
-                state.edit_verify.note_edit(&path);
+                state.edit_verify.note_edit_in(input.workspace, &path);
                 if !kept.modified_paths.iter().any(|p| p == &path) {
                     kept.modified_paths.push(path);
                 }

@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::{
-    code, code_activity, code_conflict, code_range, code_rollback, code_runs, code_ship, current,
-    lead, off_main, projects, settings, ship_gate, vstack_sync, workspace, workspace_of,
-    ShellState,
+    code, code_activity, code_conflict, code_locate, code_range, code_rollback, code_runs,
+    code_ship, current, lead, off_main, projects, settings, ship_gate, vstack_sync, workspace,
+    workspace_of, ShellState,
 };
 #[cfg(test)]
 use crate::{code_keep, turns};
@@ -188,6 +188,32 @@ fn chat_project(state: &ShellState, conversation_id: &str) -> Result<(PathBuf, P
     }
     let dir = projects::chat::folder(&state.config_dir, conversation_id).ok_or(NO_CHAT_PROJECT)?;
     Ok((state.config_dir.clone(), dir))
+}
+
+/// The lines around a `path:line` that command output named, read only. With
+/// `conversation_id`, for the folder that chat works in.
+#[tauri::command]
+pub(crate) async fn code_file_range(
+    state: State<'_, ShellState>,
+    path: String,
+    line: usize,
+    conversation_id: Option<String>,
+) -> Result<code_locate::Excerpt, String> {
+    let dir = crate::workspace_for_code_cmd(&state, conversation_id.as_deref())?;
+    off_main(move || code_locate::excerpt(&dir, &path, line)).await?
+}
+
+/// Opens a `path:line` that command output named in the person's own editor.
+#[tauri::command]
+pub(crate) async fn code_open_editor(
+    state: State<'_, ShellState>,
+    path: String,
+    line: usize,
+    column: Option<usize>,
+    conversation_id: Option<String>,
+) -> Result<(), String> {
+    let dir = crate::workspace_for_code_cmd(&state, conversation_id.as_deref())?;
+    off_main(move || code_locate::open_in_editor(&dir, &path, line, column)).await?
 }
 
 /// Project chat: the test command to show. With `conversation_id`, for the

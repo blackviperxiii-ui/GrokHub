@@ -4,9 +4,15 @@
 //! When a root coding turn modifies source files and tries to finish without a
 //! passing test or check run covering its latest edits, the runner first runs
 //! the detected workspace lint ([`detect_lint`]: clippy, eslint, or ruff) when
-//! one exists, then the test/check ([`detect_command`]) through the shell tool.
-//! Failures feed back into the conversation so the model can fix them, bounded
-//! by [`MAX_ATTEMPTS`]. Missing lint is a logged skip, not a failure.
+//! one exists, then the checks that cover the edited files
+//! ([`plan_edit_checks`]) through the shell tool. Failures feed back into the
+//! conversation so the model can fix them: [`MAX_LINT_ATTEMPTS`] times for
+//! lint, which then stops holding up the tests, and [`MAX_ATTEMPTS`] times for
+//! the tests. Missing lint is a logged skip, not a failure.
+
+pub(crate) mod e2e;
+pub(crate) mod scope;
+pub mod timeouts;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -15,11 +21,11 @@ use serde_json::Value;
 
 use crate::tools::ToolOutput;
 
-/// Maximum automatic verify-fix attempts per coding turn before stopping.
+/// Maximum automatic test-fix attempts per coding turn before stopping.
 pub const MAX_ATTEMPTS: u8 = 3;
 
-/// Default timeout per verification run (milliseconds).
-pub const VERIFY_TIMEOUT_MS: u64 = 120_000;
+/// Maximum automatic lint-fix attempts before the tests run without it.
+pub const MAX_LINT_ATTEMPTS: u8 = 2;
 
 /// Maximum characters of failure output included in exhaustion / escalate notes.
 const NOTE_OUTPUT_MAX: usize = 3_000;
@@ -50,6 +56,32 @@ pub struct VerifyCommand {
     pub label: String,
 }
 
+/// One check of the plan for a set of edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditCheck {
+    pub command: VerifyCommand,
+    /// The whole suite, to run when `command` turns out to select no test.
+    pub full: Option<VerifyCommand>,
+}
+
+impl EditCheck {
+    fn whole(command: VerifyCommand) -> Self {
+        Self {
+            command,
+            full: None,
+        }
+    }
+}
+
+/// A lint failure the turn has not fixed yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenLint {
+    command: String,
+    attempts: u8,
+    /// The edit it was found at.
+    edit_gen: u64,
+}
+
 /// Result of one automatic verification step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyOutcome {
@@ -60,6 +92,7 @@ pub enum VerifyOutcome {
         command: String,
         output: String,
         attempt: u8,
+        max: u8,
     },
     Exhausted {
         command: String,
@@ -74,6 +107,11 @@ pub struct EditVerifyState {
     edit_gen: u64,
     verified_gen: u64,
     attempts: u8,
+    lint_attempts: u8,
+    lint_ledger: nyx_core::defect_ledger::DefectLedger,
+    open_lint: Option<OpenLint>,
+    /// Checks started, for a tool card id of its own each.
+    runs: u32,
     edited_paths: Vec<String>,
     last_outcome: Option<VerifyOutcome>,
     /// Open defects for this turn; kept across local→frontier escalation.
@@ -88,10 +126,20 @@ pub struct EditVerifyState {
 impl EditVerifyState {
     /// Records a successful write/edit tool call. Non-code files are ignored.
     pub fn note_edit(&mut self, path: &str) {
-        let trimmed = path.trim();
-        if trimmed.is_empty() || !is_code_path(trimmed) {
-            return;
+        if is_code_path(path) {
+            self.arm(path.trim());
         }
+    }
+
+    /// [`note_edit`](Self::note_edit) for a known project, where a stylesheet
+    /// or page counts too when a browser check can cover it.
+    pub fn note_edit_in(&mut self, workspace: &Path, path: &str) {
+        if is_code_path(path) || (e2e::is_ui_asset(path) && e2e::runner(workspace).is_some()) {
+            self.arm(path.trim());
+        }
+    }
+
+    fn arm(&mut self, trimmed: &str) {
         if !self.edited_paths.iter().any(|p| p == trimmed) {
             self.edited_paths.push(trimmed.to_string());
         }
@@ -115,6 +163,9 @@ impl EditVerifyState {
     pub fn note_manual_command(&mut self, command: &str, ok: bool) {
         if self.edit_gen == 0 {
             return;
+        }
+        if ok && is_lint_command(command) {
+            self.open_lint = None;
         }
         if ok && is_verify_command(command) {
             self.manual_candidates.clear();
@@ -196,9 +247,39 @@ impl EditVerifyState {
         self.live = LiveLink(Some(live));
     }
 
-    /// True when code edits remain unverified and attempts remain under [`MAX_ATTEMPTS`].
+    /// True when code edits remain unverified, or a lint failure was edited
+    /// since, and attempts remain under [`MAX_ATTEMPTS`].
     pub fn needs_verify(&self) -> bool {
-        self.edit_gen > self.verified_gen && self.attempts < MAX_ATTEMPTS
+        let relint = self
+            .open_lint
+            .as_ref()
+            .is_some_and(|lint| lint.edit_gen != self.edit_gen);
+        (self.untested() || relint) && self.attempts < MAX_ATTEMPTS
+    }
+
+    /// True when no passing check covers the latest edit.
+    pub fn untested(&self) -> bool {
+        self.edit_gen > self.verified_gen
+    }
+
+    /// The next check's number in this turn.
+    pub(crate) fn next_run(&mut self) -> u32 {
+        self.runs += 1;
+        self.runs
+    }
+
+    /// The line for a reply that goes out with lint still failing.
+    pub fn lint_banner(&self) -> Option<String> {
+        let lint = self.open_lint.as_ref()?;
+        let times = if lint.attempts == 1 {
+            "attempt"
+        } else {
+            "attempts"
+        };
+        Some(format!(
+            "LINT NOT CLEAN: {} still failing after {} {times}",
+            lint.command, lint.attempts
+        ))
     }
 
     /// Code files edited during this turn.
@@ -220,6 +301,7 @@ impl EditVerifyState {
     /// The defect ledger is kept so the frontier model sees prior defect history.
     pub fn reset_attempts_for_escalation(&mut self) {
         self.attempts = 0;
+        self.lint_attempts = 0;
     }
 
     /// Most recent verification outcome recorded in this turn.
@@ -255,41 +337,64 @@ impl EditVerifyState {
             self.last_delta = None;
             VerifyOutcome::Passed { command: cmd }
         } else {
-            self.attempts = self.attempts.saturating_add(1);
-            let delta = self.ledger.observe(output, self.edit_gen);
-            let early = delta.same_unchanged && self.attempts >= 2;
+            let (outcome, delta) = failed_attempt(
+                &mut self.ledger,
+                &mut self.attempts,
+                MAX_ATTEMPTS,
+                self.edit_gen,
+                cmd,
+                output,
+            );
             self.last_delta = Some(delta);
-            let trimmed_out = clip_output(output, NOTE_OUTPUT_MAX);
-            if early || self.attempts >= MAX_ATTEMPTS {
-                let reported = self.attempts;
-                if early && self.attempts < MAX_ATTEMPTS {
-                    // Same defect, unchanged diff: stop before attempt 3.
-                    self.attempts = MAX_ATTEMPTS;
-                }
-                VerifyOutcome::Exhausted {
-                    command: cmd,
-                    output: trimmed_out,
-                    attempts: reported,
-                }
-            } else {
-                VerifyOutcome::Failed {
-                    command: cmd,
-                    output: trimmed_out,
-                    attempt: self.attempts,
-                }
-            }
+            outcome
         };
         self.last_outcome = Some(outcome.clone());
         outcome
     }
 
+    /// Records a lint run. It has its own [`MAX_LINT_ATTEMPTS`], so a lint the
+    /// model can't satisfy never uses up the tests' attempts, and a pass says
+    /// nothing about the tests.
+    pub fn record_lint(&mut self, command: &str, ok: bool, output: &str) -> VerifyOutcome {
+        let command = command.trim().to_string();
+        if ok {
+            self.clear_lint();
+            return VerifyOutcome::Passed { command };
+        }
+        let (outcome, delta) = failed_attempt(
+            &mut self.lint_ledger,
+            &mut self.lint_attempts,
+            MAX_LINT_ATTEMPTS,
+            self.edit_gen,
+            command.clone(),
+            output,
+        );
+        self.last_delta = Some(delta);
+        self.open_lint = Some(OpenLint {
+            command,
+            attempts: self.lint_attempts,
+            edit_gen: self.edit_gen,
+        });
+        outcome
+    }
+
+    /// Forgets lint failures: lint passed, or no longer applies.
+    pub(crate) fn clear_lint(&mut self) {
+        self.lint_attempts = 0;
+        self.lint_ledger.clear();
+        self.open_lint = None;
+    }
+
     fn failure_summary(outcome: &VerifyOutcome) -> Option<String> {
         match outcome {
             VerifyOutcome::Failed {
-                command, attempt, ..
+                command,
+                attempt,
+                max,
+                ..
             } => Some(format!(
                 "Verification failed before completing your coding turn \
-                 (attempt {attempt} of {MAX_ATTEMPTS}).\n\
+                 (attempt {attempt} of {max}).\n\
                  Command: `{command}`\n\
                  Fix the failing defects, then finish so verification can re-run."
             )),
@@ -310,9 +415,47 @@ impl EditVerifyState {
         let delta = self.last_delta.as_ref()?;
         note.push('\n');
         note.push_str(&nyx_core::defect_ledger::delta_note(delta));
+        if !self.ledger.artifacts().is_empty() {
+            note.push_str("\nFiles the failed check kept: ");
+            note.push_str(&self.ledger.artifacts().join(", "));
+        }
         append_failure_output(&mut note, outcome);
         Some(note)
     }
+}
+
+/// Counts a failed run against `max` and says whether another try is left.
+/// The same defects with no edit in between end it early: trying again can't
+/// change the result.
+fn failed_attempt(
+    ledger: &mut nyx_core::defect_ledger::DefectLedger,
+    attempts: &mut u8,
+    max: u8,
+    edit_gen: u64,
+    command: String,
+    output: &str,
+) -> (VerifyOutcome, nyx_core::defect_ledger::DefectDelta) {
+    *attempts = attempts.saturating_add(1).min(max);
+    let delta = ledger.observe(output, edit_gen);
+    let output = clip_output(output, NOTE_OUTPUT_MAX);
+    let early = delta.same_unchanged && *attempts >= 2;
+    let outcome = if early || *attempts >= max {
+        let reported = *attempts;
+        *attempts = max;
+        VerifyOutcome::Exhausted {
+            command,
+            output,
+            attempts: reported,
+        }
+    } else {
+        VerifyOutcome::Failed {
+            command,
+            output,
+            attempt: *attempts,
+            max,
+        }
+    };
+    (outcome, delta)
 }
 
 /// Maximum bytes of raw output appended to a failed verification note.
@@ -537,14 +680,22 @@ pub fn exhausted_note(command: &str, output: &str, attempts: u8) -> String {
 }
 
 /// Findings card body emitted when coding verification ends exhausted.
-pub fn exhausted_findings_card(command: &str, output: &str, attempts: u8) -> String {
+pub fn exhausted_findings_card(
+    command: &str,
+    output: &str,
+    attempts: u8,
+    artifacts: &[String],
+) -> String {
     let detail = output
         .lines()
         .find(|line| !line.trim().is_empty())
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .unwrap_or("verification check failed");
-    let detail = clip_output(detail, 240);
+    let mut detail = clip_output(detail, 240);
+    if !artifacts.is_empty() {
+        detail.push_str(&format!(" (kept files: {})", artifacts.join(", ")));
+    }
     let card = nyx_core::findings::Findings {
         items: vec![nyx_core::findings::Finding {
             severity: nyx_core::findings::Severity::High,
@@ -612,6 +763,13 @@ pub fn is_verify_command(command: &str) -> bool {
             }
             PREFIXES.iter().any(|p| seg.starts_with(p)) || classify_check(seg).is_some()
         })
+}
+
+/// A lint the model ran itself.
+fn is_lint_command(command: &str) -> bool {
+    ["cargo clippy", "eslint", "ruff check"]
+        .iter()
+        .any(|lint| command.contains(lint))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -934,17 +1092,23 @@ pub fn detect_lint(workspace: &Path, modified_paths: &[String]) -> Option<Verify
             .iter()
             .any(|p| has_ext(p, "rs") || file_name_eq(p, "cargo.toml"))
     {
-        if let Some(pkg) = single_workspace_crate(workspace, modified_paths) {
-            return Some(VerifyCommand {
-                kind: "cargo-clippy",
-                command: format!("cargo clippy -p {pkg}"),
-                label: format!("cargo clippy -p {pkg}"),
-            });
+        let (which, dirs) = scope::rust_packages(workspace, modified_paths)
+            .or_else(|| {
+                let dir = single_workspace_crate(workspace, modified_paths)?;
+                let name = package_name(workspace, &dir);
+                Some((format!(" -p {name}"), vec![dir]))
+            })
+            .unwrap_or_default();
+        let mut command = format!("cargo clippy{which}");
+        // Clippy exits 0 on warnings, so a lint step that denies none of them
+        // could never fail.
+        if !denies_lints(workspace, &dirs) {
+            command.push_str(" -- -D warnings");
         }
         return Some(VerifyCommand {
             kind: "cargo-clippy",
-            command: "cargo clippy".to_string(),
-            label: "cargo clippy".to_string(),
+            label: command.clone(),
+            command,
         });
     }
 
@@ -1030,7 +1194,8 @@ pub fn detect_command(workspace: &Path, modified_paths: &[String]) -> Option<Ver
             .iter()
             .any(|p| has_ext(p, "rs") || file_name_eq(p, "cargo.toml"))
     {
-        if let Some(pkg) = single_workspace_crate(workspace, modified_paths) {
+        if let Some(dir) = single_workspace_crate(workspace, modified_paths) {
+            let pkg = package_name(workspace, &dir);
             return Some(VerifyCommand {
                 kind: "cargo-crate",
                 command: format!("cargo test -p {pkg}"),
@@ -1058,7 +1223,7 @@ pub fn detect_command(workspace: &Path, modified_paths: &[String]) -> Option<Ver
                 || file_name_eq(p, "tsconfig.json")
         })
     {
-        if has_real_npm_test(&pkg_json) {
+        if has_real_npm_test(workspace) {
             let command = if workspace.join("pnpm-lock.yaml").is_file() {
                 "pnpm test"
             } else if workspace.join("yarn.lock").is_file() {
@@ -1073,11 +1238,7 @@ pub fn detect_command(workspace: &Path, modified_paths: &[String]) -> Option<Ver
             });
         }
         if workspace.join("tsconfig.json").is_file() {
-            return Some(VerifyCommand {
-                kind: "tsc",
-                command: "npx tsc --noEmit".to_string(),
-                label: "npx tsc --noEmit".to_string(),
-            });
+            return Some(scope::tsc(workspace));
         }
     }
 
@@ -1118,6 +1279,29 @@ pub fn plan_verification(workspace: &Path, modified_paths: &[String]) -> Option<
     }
 }
 
+/// Everything a finished turn runs for its edits, in order: the tests that
+/// cover them (or the whole suite when that can't be told), the type check or
+/// dependents those tests leave out, and a browser smoke check for UI files.
+pub fn plan_edit_checks(workspace: &Path, modified_paths: &[String]) -> Vec<EditCheck> {
+    let mut checks = Vec::new();
+    if let Some(full) = detect_command(workspace, modified_paths) {
+        let type_check = (full.kind == "npm-test")
+            .then(|| scope::type_check(workspace))
+            .flatten();
+        checks = scope::narrow(workspace, modified_paths, &full)
+            .unwrap_or_else(|| vec![EditCheck::whole(full)]);
+        checks.extend(type_check.map(EditCheck::whole));
+    }
+    checks.extend(e2e::smoke(workspace, modified_paths).map(EditCheck::whole));
+    checks
+}
+
+/// The project's own files from its root, or `None` for more than can be read
+/// at once.
+pub fn project_files(workspace: &Path) -> Option<Vec<String>> {
+    scope::files(workspace)
+}
+
 /// Project-wide test command, using the same detection as edit verification.
 pub fn plan_project_check(workspace: &Path) -> Option<VerifyCommand> {
     for (manifest, probe) in [
@@ -1141,6 +1325,68 @@ pub fn plan_project_check(workspace: &Path) -> Option<VerifyCommand> {
     None
 }
 
+/// The name in a package's manifest, or its folder's name.
+fn package_name(workspace: &Path, dir: &str) -> String {
+    let manifest = std::fs::read_to_string(workspace.join(dir).join("Cargo.toml"));
+    manifest
+        .unwrap_or_default()
+        .lines()
+        .skip_while(|l| l.trim() != "[package]")
+        .skip(1)
+        .take_while(|l| !l.trim_start().starts_with('['))
+        .filter_map(|l| l.split_once('='))
+        .find(|(key, _)| key.trim() == "name")
+        .map(|(_, name)| name.trim().trim_matches(['"', '\'']).to_string())
+        .unwrap_or_else(|| dir.rsplit('/').next().unwrap_or(dir).to_string())
+}
+
+/// True when the project already says which lints fail its build, in its
+/// Cargo config, a `[lints]` table, or a crate attribute.
+fn denies_lints(workspace: &Path, dirs: &[String]) -> bool {
+    use std::sync::LazyLock;
+    static FLAG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?m)^[^#\n]*(?:-D|-F|--deny|--forbid)["',\s=]*(?:warnings|clippy)"#)
+            .expect("lint flag pattern")
+    });
+    static ATTRIBUTE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?m)^\s*#!\[[^\]]*(?:deny|forbid)\([^)]*(?:warnings|clippy)")
+            .expect("lint attribute pattern")
+    });
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    if ["config.toml", "config"]
+        .iter()
+        .any(|name| FLAG.is_match(&read(workspace.join(".cargo").join(name))))
+        || lints_table_denies(&read(workspace.join("Cargo.toml")))
+    {
+        return true;
+    }
+    std::iter::once("")
+        .chain(dirs.iter().map(String::as_str))
+        .map(|dir| workspace.join(dir))
+        .any(|dir| {
+            lints_table_denies(&read(dir.join("Cargo.toml")))
+                || ["lib.rs", "main.rs"]
+                    .iter()
+                    .any(|file| ATTRIBUTE.is_match(&read(dir.join("src").join(file))))
+        })
+}
+
+fn lints_table_denies(manifest: &str) -> bool {
+    let mut table = String::new();
+    manifest.lines().any(|line| {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if let Some(name) = line.strip_prefix('[') {
+            table = name.trim_end_matches(']').replace(' ', "");
+            return false;
+        }
+        let key = format!("{table}.{}", line.split('=').next().unwrap_or(""));
+        let key = key.strip_prefix("workspace.").unwrap_or(&key);
+        let lint = key.starts_with("lints.clippy") || key.trim().starts_with("lints.rust.warnings");
+        lint && (line.contains("\"deny\"") || line.contains("\"forbid\""))
+    })
+}
+
+/// The one `crates/<name>` folder every Rust edit is in.
 fn single_workspace_crate(workspace: &Path, modified_paths: &[String]) -> Option<String> {
     let mut found: Option<String> = None;
     for raw in modified_paths {
@@ -1161,9 +1407,9 @@ fn single_workspace_crate(workspace: &Path, modified_paths: &[String]) -> Option
             return None;
         }
         match &found {
-            Some(prev) if prev != pkg => return None,
+            Some(prev) if prev.strip_prefix("crates/") != Some(pkg) => return None,
             Some(_) => {}
-            None => found = Some(pkg.to_string()),
+            None => found = Some(format!("crates/{pkg}")),
         }
     }
     found
@@ -1249,22 +1495,22 @@ fn shell_single_arg(path: &str) -> String {
     format!("'{}'", path.replace('\'', "'\\''"))
 }
 
-fn has_real_npm_test(package_json: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(package_json) else {
+/// True when `npm test` runs something. `npm init` writes a script that only
+/// fails, and some templates one that only prints or exits.
+fn has_real_npm_test(workspace: &Path) -> bool {
+    let Some(pkg) = scope::package_json(workspace) else {
         return false;
     };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
-    let Some(script) = val
+    let script = pkg
         .get("scripts")
         .and_then(|s| s.get("test"))
         .and_then(Value::as_str)
-    else {
-        return false;
-    };
-    let trimmed = script.trim();
-    !trimmed.is_empty() && !trimmed.to_ascii_lowercase().contains("no test specified")
+        .unwrap_or("");
+    !script.to_ascii_lowercase().contains("no test specified")
+        && script
+            .split(['&', '|', ';'])
+            .filter_map(|part| part.split_whitespace().next())
+            .any(|program| !matches!(program, "echo" | "exit" | "true" | "false" | ":"))
 }
 
 fn has_ext(path: &str, ext: &str) -> bool {
@@ -1303,11 +1549,14 @@ pub fn run_verify(
     if let Some(mock) = next_test_override(workspace, cmd) {
         return mock;
     }
-    let args = serde_json::json!({
-        "command": cmd.command,
-        "timeout": VERIFY_TIMEOUT_MS,
-    });
-    crate::tools::shell::run_adoptable(workspace, session, &args, stop, None, None)
+    let args = serde_json::json!({ "command": cmd.command });
+    let limit = timeouts::timeout_ms(workspace, cmd.kind);
+    let mut out =
+        crate::tools::shell::run_limited(workspace, session, &args, limit, stop, None, None);
+    if out.error_kind == Some(crate::tools::ToolErrorKind::Timeout) {
+        out.text.push_str(&timeouts::hint(cmd.kind, limit));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1407,7 +1656,7 @@ mod tests {
         let paths = vec!["crates/alpha/src/lib.rs".to_string()];
         let lint = detect_lint(&dir, &paths).expect("clippy for rust edit");
         assert_eq!(lint.kind, "cargo-clippy");
-        assert_eq!(lint.command, "cargo clippy -p alpha");
+        assert_eq!(lint.command, "cargo clippy -p alpha -- -D warnings");
 
         let test = detect_command(&dir, &paths).expect("cargo test after lint");
         assert_eq!(test.kind, "cargo-crate");
@@ -1423,7 +1672,7 @@ mod tests {
         st.note_edit("crates/alpha/src/lib.rs");
         assert!(st.needs_verify());
 
-        let outcome = st.record_result(
+        let outcome = st.record_lint(
             "cargo clippy -p alpha",
             false,
             "error: this function has too many arguments\n  --> crates/alpha/src/lib.rs:12:1\n   = note: `#[deny(clippy::too_many_arguments)]` on by default\n",
@@ -1431,7 +1680,7 @@ mod tests {
         assert!(matches!(outcome, VerifyOutcome::Failed { attempt: 1, .. }));
         let note = st.failure_note_with_delta(&outcome).expect("retry message");
         assert!(
-            note.contains("attempt 1 of 3"),
+            note.contains("attempt 1 of 2"),
             "expected bounded retry note, got: {note}"
         );
         assert!(
@@ -1447,7 +1696,119 @@ mod tests {
             "retry note must include the raw output: {note}"
         );
         assert!(st.needs_verify());
-        assert_eq!(st.attempts(), 1);
+        assert_eq!(st.attempts(), 0, "lint has its own attempts");
+    }
+
+    #[test]
+    fn lint_has_two_attempts_and_leaves_three_for_the_tests() {
+        let mut st = EditVerifyState::default();
+        st.note_edit("src/lib.rs");
+        let first = st.record_lint("cargo clippy", false, "error: unused variable: `a`");
+        assert!(matches!(
+            first,
+            VerifyOutcome::Failed {
+                attempt: 1,
+                max: 2,
+                ..
+            }
+        ));
+        st.note_edit("src/lib.rs");
+        let second = st.record_lint("cargo clippy", false, "error: unused variable: `b`");
+        assert!(matches!(
+            second,
+            VerifyOutcome::Exhausted { attempts: 2, .. }
+        ));
+        assert!(st.needs_verify() && !st.exhausted());
+
+        for attempt in 1..=2 {
+            let out = st.record_result("cargo test", false, &format!("failed {attempt}"));
+            assert!(
+                matches!(out, VerifyOutcome::Failed { max: 3, .. }),
+                "{out:?}"
+            );
+        }
+        st.record_result("cargo test", true, "ok");
+        assert!(!st.needs_verify());
+        assert_eq!(
+            st.lint_banner().as_deref(),
+            Some("LINT NOT CLEAN: cargo clippy still failing after 2 attempts")
+        );
+
+        // A later edit is linted again even when the model ran the tests itself.
+        st.note_edit("src/lib.rs");
+        st.note_manual_command("cargo test", true);
+        assert!(st.needs_verify() && !st.untested());
+        st.record_lint("cargo clippy", true, "");
+        assert!(!st.needs_verify());
+        assert_eq!(st.lint_banner(), None);
+    }
+
+    #[test]
+    fn clippy_denies_warnings_only_when_the_project_does_not_decide() {
+        let dir = temp_ws("clippy-deny");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+        let package = "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n";
+        let command = |lints: &str, code: &str, config: &str| {
+            std::fs::write(dir.join("Cargo.toml"), format!("{package}{lints}")).unwrap();
+            std::fs::write(dir.join("src/lib.rs"), code).unwrap();
+            std::fs::write(dir.join(".cargo/config.toml"), config).unwrap();
+            detect_lint(&dir, &["src/lib.rs".to_string()])
+                .unwrap()
+                .command
+        };
+        let denied = "cargo clippy -- -D warnings";
+        assert_eq!(command("", "", ""), denied);
+        assert_eq!(command("", "#![forbid(unsafe_code)]\n", ""), denied);
+        assert_eq!(command("[lints.clippy]\nall = \"warn\"\n", "", ""), denied);
+        assert_eq!(
+            command("", "", "[build]\n# rustflags = [\"-D\", \"warnings\"]\n"),
+            denied
+        );
+        assert_eq!(
+            command("[lints.clippy]\nall = \"deny\"\n", "", ""),
+            "cargo clippy"
+        );
+        assert_eq!(
+            command("[lints]\nclippy.all = \"deny\"\n", "", ""),
+            "cargo clippy"
+        );
+        assert_eq!(
+            command("[lints.rust]\nwarnings = { level = \"deny\" }\n", "", ""),
+            "cargo clippy"
+        );
+        assert_eq!(command("", "#![deny(clippy::all)]\n", ""), "cargo clippy");
+        assert_eq!(
+            command("", "", "[build]\nrustflags = [\"-D\", \"warnings\"]\n"),
+            "cargo clippy"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_check_that_times_out_names_the_file_that_raises_its_limit() {
+        let dir = temp_ws("verify-timeout");
+        std::fs::create_dir_all(dir.join(".nyxagent")).unwrap();
+        std::fs::write(
+            dir.join(timeouts::FILE),
+            r#"{"timeouts":{"shell-check":5}}"#,
+        )
+        .unwrap();
+        let cmd = VerifyCommand {
+            kind: "shell-check",
+            command: "sleep 30".to_string(),
+            label: "sleep".to_string(),
+        };
+        let started = std::time::Instant::now();
+        let out = run_verify(&dir, None, &cmd, (&|| false, &|| false));
+        assert!(out.failed);
+        assert!(started.elapsed() < std::time::Duration::from_secs(25));
+        assert!(
+            out.text.contains(".nyxagent/verify.json") && out.text.contains("5 seconds"),
+            "{}",
+            out.text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1915,6 +2276,7 @@ mod tests {
             command: "pytest -q".into(),
             output,
             attempt: 1,
+            max: 3,
         };
         st.record_result(
             "pytest -q",
@@ -1941,6 +2303,7 @@ mod tests {
             command: "pytest -q".into(),
             output: String::new(),
             attempt: 1,
+            max: 3,
         };
         assert!(EditVerifyState::failure_note(&empty)
             .unwrap()

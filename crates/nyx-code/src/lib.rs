@@ -13,6 +13,7 @@ pub mod claude_import;
 pub mod commit;
 pub mod conflict;
 pub mod link;
+pub mod locate;
 pub mod push;
 pub mod range;
 pub mod repo;

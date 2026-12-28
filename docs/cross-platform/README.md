@@ -436,6 +436,11 @@ described in [the archive](../archive/code-tab.md).
   (`src-tauri/src/code_sessions.rs`).
 - Actions: `ChatActionBar` (`ui/src/features/chat-actions`) has Changes,
   Review, Test and Ship. Each adds a card to the chat.
+- Places in output: `OutputText` (`ui/src/features/code`) links each
+  `path:line` in test and tool output. `code_file_range` and
+  `code_open_editor` (`crates/nyx-code/src/locate.rs`) read the lines around it
+  or start the person's editor. Neither asks first, and neither opens a path on
+  another computer.
 - What runs with no confirm: Test, and the agent's own `git push` when the
   push guard lets it through.
 - What asks first: Undo of a file, and Ship's Commit, Push and Open PR.

@@ -82,7 +82,7 @@
   opacity: 1;
 }
 
-.chat-action-output pre {
+.chat-action-output > pre {
   max-height: 240px;
   overflow: auto;
   white-space: pre-wrap;
