@@ -1082,13 +1082,16 @@ mod tests {
         for thought in [
             "Format is <function=write_file> then <parameter=path> for the path.",
             "<tool_call>\n<function=write_file>\n<parameter=path>\nb",
+            "<tool_call>\n<function=write_file>\n<parameter=path>\nb\n</parameter>\nWait.",
         ] {
-            let text = format!("<think>\n{thought}\n</think>\n\n{call}");
-            let (settled, turn) = settle(Family::Qwen, &text);
-            assert_eq!(settled, Settled::Recovered(1), "{text}");
-            assert_eq!(turn.calls[0].name, "read_file", "{text}");
-            assert_eq!(paths(&turn), ["a"], "{text}");
-            assert_eq!(turn.reasoning, thought, "{text}");
+            for call in [call, &reads("a")] {
+                let text = format!("<think>\n{thought}\n</think>\n\n{call}");
+                let (settled, turn) = settle(Family::Qwen, &text);
+                assert_eq!(settled, Settled::Recovered(1), "{text}");
+                assert_eq!(turn.calls[0].name, "read_file", "{text}");
+                assert_eq!(paths(&turn), ["a"], "{text}");
+                assert_eq!(turn.reasoning, thought, "{text}");
+            }
         }
     }
 
@@ -1128,6 +1131,22 @@ mod tests {
     }
 
     #[test]
+    fn a_call_after_a_code_block_runs_and_one_inside_does_not() {
+        let (a, b) = (reads("a"), reads("b"));
+        for shown in [
+            format!("```markdown\n# T\n```bash\nls\n```\n{b}\n```\nSaving it."),
+            "```bash\nls\n``` Now I read.".into(),
+            "```bash\nls\n```: that lists.".into(),
+            "``` bash\nls\n```\n```py\nx\n```".into(),
+        ] {
+            let (settled, turn) = settle(Family::Qwen, &format!("{shown}\n{a}"));
+            assert_eq!(settled, Settled::Recovered(1), "{shown}");
+            assert_eq!(paths(&turn), ["a"], "{shown}");
+            assert_eq!(turn.text, shown);
+        }
+    }
+
+    #[test]
     fn a_call_in_another_familys_shape_is_read_or_reported() {
         let json = r#"{"name":"read_file","arguments":{"path":"a"}}"#;
         for (family, text) in [
@@ -1140,6 +1159,8 @@ mod tests {
             assert_eq!(paths(&turn), ["a"], "{text}");
             assert_eq!(turn.text, "", "{text}");
         }
+        let two = format!("[TOOL_CALLS]{json}\n{json}");
+        assert_eq!(settle(Family::Mistral, &two).0, Settled::Recovered(2));
         for (family, text) in [
             (Family::Mistral, "[TOOL_CALLS]read_file(path=\"a\")"),
             (
@@ -1220,6 +1241,7 @@ mod tests {
             ),
             (Family::Gemma4, "The <|tool_call> token opens a call. {x}"),
             (Family::Qwen, "The <tool_call> tag wraps a call."),
+            (Family::Qwen, "Inside <tool_call> read_file goes as JSON."),
         ] {
             for tools in [tools(), vec![]] {
                 let mut turn = TurnOutput {

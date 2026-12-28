@@ -111,20 +111,31 @@ fn after_code(text: &str, at: usize) -> usize {
 /// Where the code block that `mark` opens at `at` ends. Its first line ends
 /// at `from`.
 fn after_fence(text: &str, at: usize, mark: &str, from: usize) -> usize {
-    let mut close = None;
+    // A block can hold blocks of its own. When they don't add up, the first
+    // closer ends it.
+    let mut first = None;
+    let mut last = None;
+    let mut depth = 1;
     let mut line_at = from;
     for line in text[from..].split_inclusive('\n') {
         let words = line.trim_start_matches(|c: char| c == '>' || c.is_whitespace());
         if words.starts_with(mark) {
             let run = marks_run(words);
-            let after = words[run..].trim_start();
-            if after.is_empty() || after.starts_with(['<', '[']) {
-                close = Some(line_at + line.len() - words.len() + run);
-                break;
+            if names_language(&words[run..]) {
+                depth += 1;
+            } else {
+                depth -= 1;
+                let end = line_at + line.len() - words.len() + run;
+                first = first.or(Some(end));
+                if depth == 0 {
+                    last = Some(end);
+                    break;
+                }
             }
         }
         line_at += line.len();
     }
+    let close = last.or(first);
     // A block left open in the thinking ends with the thinking.
     let end = close.unwrap_or(text.len());
     if thinking_open(&text[..at]) {
@@ -137,6 +148,14 @@ fn after_fence(text: &str, at: usize, mark: &str, from: usize) -> usize {
         return at + mark.len();
     }
     end
+}
+
+/// What follows the marks of a code block names its language, so the block
+/// opens here. After a closer come nothing, a tag or a sentence.
+fn names_language(after: &str) -> bool {
+    let word = after.trim();
+    word.starts_with(char::is_alphanumeric)
+        && (!after.starts_with(' ') || !word.contains(char::is_whitespace))
 }
 
 /// How many of the same mark `text` starts with.
@@ -214,11 +233,13 @@ fn tool_word(name: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
 }
 
-/// `text` starts with the name of a tool on offer.
+/// `text` starts with the name of a tool on offer and something like its
+/// arguments.
 fn starts_with_tool(text: &str, offered: &[&str]) -> bool {
     let text = text.trim_start();
     let end = text.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')));
-    offered_name(&text[..end.unwrap_or(text.len())], offered).is_some()
+    let (name, after) = text.split_at(end.unwrap_or(text.len()));
+    after.trim_start().starts_with(['(', '{', '[', '`']) && offered_name(name, offered).is_some()
 }
 
 /// The JSON value `text` starts with, and its length.
@@ -319,7 +340,11 @@ fn function(rest: &str, wrapped: bool) -> Read {
     let inside = &body[..len];
     if let Some(end) = thinking_end(inside) {
         let first = inside.find("<parameter=").unwrap_or(len);
-        if end < first || inside[end..].contains("<function=") {
+        if end < first
+            || ["<function=", "<tool_call>"]
+                .iter()
+                .any(|open| inside[end..].contains(open))
+        {
             return None;
         }
     }
@@ -467,10 +492,25 @@ fn mistral(rest: &str, offered: &[&str]) -> Read {
     Some((vec![call], lead + past(part, end, "</s>")))
 }
 
-/// `{"name": …}` right after a marker that has a format of its own.
+/// `{"name": …}`, once or more, after a marker that has a format of its own.
 fn object(part: &str, stop: &str, close: &str, lead: usize) -> (Vec<Written>, usize) {
     let (calls, end) = match leading_json(part) {
-        Some((value, len)) => (listed(&value, "the call has no tool name"), len),
+        Some((value, len)) => {
+            let mut calls = listed(&value, "the call has no tool name");
+            let mut end = len;
+            loop {
+                let next = part[end..]
+                    .trim_start_matches(|c: char| matches!(c, ',' | ';') || c.is_whitespace());
+                let read =
+                    leading_json(next).and_then(|(item, len)| Some((json_call(&item)?, len)));
+                let Some((call, len)) = read else {
+                    break;
+                };
+                calls.push(call);
+                end = part.len() - next.len() + len;
+            }
+            (calls, end)
+        }
         None => {
             let end = broken_end(part, stop);
             let why = json_arguments(&part[..end]).err();
