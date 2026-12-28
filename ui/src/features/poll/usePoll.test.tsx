@@ -1,5 +1,6 @@
 import { act, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { startPoll } from "./startPoll";
 import { usePoll } from "./usePoll";
 
 function setVisibility(state: DocumentVisibilityState) {
@@ -105,6 +106,30 @@ describe("usePoll", () => {
       vi.advanceTimersByTime(1);
     });
     expect(tick).toHaveBeenCalledTimes(3);
+  });
+
+  it("flushes on becoming visible when it started hidden", () => {
+    const tick = vi.fn();
+    setVisibility("hidden");
+    render(<Probe tick={tick} intervalMs={1000} />);
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(tick).toHaveBeenCalledTimes(0);
+
+    act(() => {
+      setVisibility("visible");
+    });
+    expect(tick).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays stopped when the resume tick stops it", () => {
+    const tick = vi.fn(() => stop());
+    const stop = startPoll(tick, { intervalMs: 1000 });
+    setVisibility("hidden");
+    setVisibility("visible");
+    expect(tick).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("clears the timer on unmount", () => {

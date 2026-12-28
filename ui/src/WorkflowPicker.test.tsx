@@ -95,4 +95,14 @@ describe("WorkflowPicker", () => {
     await userEvent.type(screen.getByRole("textbox", { name: "test command" }), "true");
     expect(onPick).toHaveBeenLastCalledWith({ template: "default", vars: { test_command: "true" } });
   });
+
+  it("says why the list didn't load, and the button loads it on a second try", async () => {
+    api.workflowTemplates.mockRejectedValueOnce(new Error("invoke failed: disk full\n    at save (src/api.ts:42:9)")).mockResolvedValueOnce([]);
+    render(<Harness onPick={() => {}} />);
+    await userEvent.click(screen.getByRole("button", { name: "Add a workflow" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^disk full$/);
+    await userEvent.click(screen.getByRole("button", { name: "Add a workflow" }));
+    expect(await screen.findByRole("combobox", { name: "Workflow" })).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

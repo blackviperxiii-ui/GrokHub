@@ -25,6 +25,7 @@ import {
 } from "./api";
 import { dialogOpen, isChatShortcut } from "./chatKeys";
 import { ClearChatDialog } from "./ClearChat";
+import { errorText } from "./errorText";
 import { Tooltip } from "./features/floating/Tooltip";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import { Menu, MenuItem } from "./Menu";
@@ -90,7 +91,7 @@ export function ChatTabs({
         setDeleted(trash);
       },
       (err) => {
-        if (n === tick.current) onError(String(err));
+        if (n === tick.current) onError(errorText(err));
       },
     );
   }
@@ -109,7 +110,7 @@ export function ChatTabs({
       onSwitch(id);
       await refresh();
     } catch (err) {
-      onError(String(err));
+      onError(errorText(err));
     }
   }
 
@@ -118,7 +119,7 @@ export function ChatTabs({
       await chatTabPin(id);
       await refresh();
     } catch (err) {
-      onError(String(err));
+      onError(errorText(err));
     }
   }
 
@@ -129,7 +130,7 @@ export function ChatTabs({
       if (id === activeId) onNew();
       await refresh();
     } catch (err) {
-      onError(String(err));
+      onError(errorText(err));
     }
   }
 
@@ -140,7 +141,7 @@ export function ChatTabs({
       if (id === activeId) onNew();
       await refresh();
     } catch (err) {
-      onError(String(err));
+      onError(errorText(err));
     }
   }
 
@@ -150,7 +151,7 @@ export function ChatTabs({
       onSwitch(id);
       await refresh();
     } catch (err) {
-      onError(String(err));
+      onError(errorText(err));
     }
   }
 
@@ -160,7 +161,7 @@ export function ChatTabs({
       onSwitch(id);
       await refresh();
     } catch (err) {
-      onError(String(err));
+      onError(errorText(err));
     }
   }
 
@@ -174,7 +175,7 @@ export function ChatTabs({
       await chatTabRename(id, title);
       await refresh();
     } catch (err) {
-      onError(String(err));
+      onError(errorText(err));
     }
   }
 
@@ -193,7 +194,8 @@ export function ChatTabs({
     if (!live.some((t) => t.id === id) && !arch.some((t) => t.id === id)) {
       try {
         [live, arch] = await Promise.all([listChatTabs(), listArchivedChats()]);
-      } catch {
+      } catch (err) {
+        onError(errorText(err));
         return;
       }
     }
@@ -220,7 +222,7 @@ export function ChatTabs({
     try {
       await onClear(id);
     } catch (err) {
-      onError(String(err));
+      onError(errorText(err));
     }
     refresh();
   }
