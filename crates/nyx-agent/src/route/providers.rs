@@ -1640,7 +1640,7 @@ pub fn anthropic_body(
                 push_block(
                     &mut messages,
                     "assistant",
-                    json!({"type": "tool_use", "id": call_id, "name": name, "input": input}),
+                    json!({"type": "tool_use", "id": anthropic_id(call_id), "name": name, "input": input}),
                 );
             }
             InputItem::FunctionCallOutput { call_id, output } => {
@@ -1648,7 +1648,7 @@ pub fn anthropic_body(
                 push_block(
                     &mut messages,
                     "user",
-                    json!({"type": "tool_result", "tool_use_id": call_id, "content": output}),
+                    json!({"type": "tool_result", "tool_use_id": anthropic_id(call_id), "content": output}),
                 );
             }
             // xAI's sealed compaction: its plain-text digest stands in, when it has one.
@@ -1725,6 +1725,12 @@ pub fn anthropic_body(
         body["output_config"] = json!({"effort": e});
     }
     body
+}
+
+/// A call id as Anthropic takes one: letters, digits, `_` and `-` only. Another
+/// provider's can hold more.
+fn anthropic_id(id: &str) -> String {
+    id.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_")
 }
 
 /// Whether a Claude model takes `output_config.effort`. Before 4.6 only Opus
@@ -1883,6 +1889,7 @@ pub fn openai_responses_body(
     let mut body = json!({
         "model": model,
         "stream": false,
+        "store": false,
         "input": input,
     });
     if !tools.is_empty() {
@@ -1982,7 +1989,13 @@ pub fn gemini_body(model: &str, req: &ResponsesRequest, hosted: bool) -> Value {
                 call_id, output, ..
             } => {
                 step.end();
-                let name = call_id.split(':').next().unwrap_or(call_id);
+                let called = req.input.iter().rev().find_map(|i| match i {
+                    InputItem::FunctionCall {
+                        call_id: c, name, ..
+                    } if c == call_id => Some(name),
+                    _ => None,
+                });
+                let name = called.unwrap_or(call_id);
                 push_part(
                     &mut contents,
                     "user",
@@ -2014,7 +2027,8 @@ pub fn gemini_body(model: &str, req: &ResponsesRequest, hosted: bool) -> Value {
             json!({
                 "name": name,
                 "description": description,
-                "parameters": parameters,
+                // `parameters` takes only a part of JSON Schema.
+                "parametersJsonSchema": parameters,
             })
         })
         .collect();
@@ -2431,7 +2445,7 @@ impl StreamFold for GeminiStream {
                 ));
                 let args = &part["functionCall"]["args"];
                 out.calls.push(FunctionCall {
-                    call_id: crate::client::fresh_call_id(&format!("{name}:gemini-")),
+                    call_id: crate::client::fresh_call_id("gemini-"),
                     name: name.to_string(),
                     arguments: if args.is_null() {
                         "{}".into()
@@ -3604,6 +3618,16 @@ impl ReadyCall {
     }
 }
 
+/// Take out of an OpenAI `body` the reasoning another account sealed.
+pub(crate) fn drop_sealed_reasoning(body: &mut serde_json::Map<String, Value>) -> bool {
+    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let before = input.len();
+    input.retain(|i| i["type"] != "reasoning");
+    input.len() < before
+}
+
 /// Take out of `body` the optional field that `reply`, an error, is about.
 fn drop_refused_field(body: &mut Value, reply: &str) -> bool {
     let error = reply.to_ascii_lowercase();
@@ -3612,7 +3636,7 @@ fn drop_refused_field(body: &mut Value, reply: &str) -> bool {
     };
     // Thinking blocks Anthropic can no longer match to their chat: the answer
     // goes on without them.
-    if error.contains("signature") {
+    if error.contains("signature") || error.contains("cannot be modified") {
         let mut dropped = false;
         let messages = fields.get_mut("messages").and_then(Value::as_array_mut);
         for m in messages.into_iter().flatten() {
@@ -3639,16 +3663,8 @@ fn drop_refused_field(body: &mut Value, reply: &str) -> bool {
             return true;
         }
     }
-    // Reasoning another OpenAI account sealed.
-    if error.contains("encrypted") {
-        let input = fields.get_mut("input").and_then(Value::as_array_mut);
-        if input.is_some_and(|items| {
-            let before = items.len();
-            items.retain(|i| i["type"] != "reasoning");
-            items.len() < before
-        }) {
-            return true;
-        }
+    if error.contains("encrypted") && drop_sealed_reasoning(fields) {
+        return true;
     }
     // An OpenAI account that isn't verified gets no reasoning summaries.
     if error.contains("summar") {
@@ -3799,6 +3815,11 @@ fn prepare_call(
     // The same for a Claude model, which thinks only when asked to.
     let claude = p.kind == ProviderKind::Anthropic;
     if claude && effort.is_none() && shown && body["thinking"].is_null() {
+        // The thinking comes out of the same allowance as the answer.
+        if claude_version(wire_model) >= Some((3, 7)) {
+            let room = max_output.filter(|m| *m > 0);
+            body["max_tokens"] = json!(ANTHROPIC_THINKING_MAX_TOKENS.min(room.unwrap_or(u64::MAX)));
+        }
         ask_for_thinking(&mut body, wire_model, Some("low"));
     }
     // Gemini's stream is its own address, with nothing in the body.
@@ -3849,8 +3870,11 @@ fn with_thoughts(
 /// Whether a failed call may go again over `/chat/completions`: it used the
 /// provider's own API or its hosted search.
 fn has_plainer_route(config_dir: &Path, class: &str, model: &str, req: &ResponsesRequest) -> bool {
-    use nyx_core::adult_guard::Dest;
-    let own_api = matches!(dest(config_dir, model), Dest::OpenAi | Dest::Gemini);
+    use crate::tools::search_route::{classify_provider, SearchRoute};
+    let own_api = split_provider_model(model).is_some_and(|(_, wire_model)| {
+        let provider = classify_provider(dest(config_dir, model), None, wire_model);
+        with_thoughts(SearchRoute::LocalChain, provider, wire_model) != SearchRoute::LocalChain
+    });
     req.hosted_search || (own_api && super::policy::shows_thinking(class))
 }
 

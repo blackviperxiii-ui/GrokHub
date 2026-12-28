@@ -364,3 +364,52 @@ fn plan_calls_never_target_backend_api() {
     assert!(!src.contains("backend-api"));
     assert!(src.contains("https://api.openai.com/v1/responses"));
 }
+
+/// Signing in to another ChatGPT account must not strand the chats the first
+/// one reasoned in.
+#[test]
+fn a_chat_another_plan_account_reasoned_in_still_gets_an_answer() {
+    install_fakes(0);
+    let dir = temp_dir();
+    install_signed_plan_for_tests(&dir);
+    *TEST_STREAM.lock().unwrap() = Some(
+        concat!(
+            r#"data: {"type":"response.output_text.delta","delta":"Hi."}"#,
+            "\n\n",
+            r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":1},"output":[]}}"#,
+            "\n\n",
+        )
+        .into(),
+    );
+    let sealed =
+        r#"{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"enc-other-account"}"#;
+    let say = |role: &str, text: &str| InputItem::Message {
+        role: role.into(),
+        content: vec![ContentPart::InputText(text.into())],
+    };
+    let req = ResponsesRequest {
+        model: "chatgpt/gpt-plan".into(),
+        effort: None,
+        input: vec![
+            say("user", "Hi"),
+            InputItem::reasoning(sealed, "chatgpt/gpt-plan").unwrap(),
+            say("assistant", "Hello."),
+            say("user", "Again"),
+        ],
+        conversation_id: "c1".into(),
+        tools: Vec::new(),
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    };
+    let out = stream_model(
+        &dir,
+        "chatgpt/gpt-plan",
+        None,
+        &req,
+        CALL_DATA,
+        &CancelToken::new(),
+        &mut |_| {},
+    );
+    assert_eq!(out.unwrap().text, "Hi.");
+}

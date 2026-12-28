@@ -499,6 +499,12 @@ fn gemini_thoughts_stream_and_its_signature_goes_back_on_the_call() {
     let again = again.step(&[ask("weather?")], None, true).1.unwrap();
     assert_eq!(again.calls[0].name, turn.calls[0].name);
     assert_ne!(again.calls[0].call_id, turn.calls[0].call_id);
+    // Claude takes no other sign in an id than `_` and `-`, OpenAI no more than 64.
+    let id = &turn.calls[0].call_id;
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    assert!(id.len() <= 64 && id.chars().all(plain), "{id}");
+    let answer = &host.wire.body(1)["contents"][2]["parts"][0]["functionResponse"];
+    assert_eq!(answer["name"], "weather");
     // A call some other model made has no signature: Google's stand-in goes.
     let body = providers::gemini_body("gemini-3-pro", &turn_of("high"), true);
     assert_eq!(
@@ -782,6 +788,7 @@ fn openai_and_gemini_show_thoughts_when_the_app_does_the_searching() {
     assert_eq!(host.wire.sent(0).0, "https://api.openai.com/v1/responses");
     assert_eq!(host.wire.body(0)["reasoning"], json!({"summary": "auto"}));
     assert!(!host.wire.body(0).to_string().contains("web_search"));
+    assert_eq!(host.wire.body(0)["store"], false);
 
     let said = sse(&[
         json!({"candidates":[{"content":{"parts":[{"text":"Say hi.","thought":true},{"text":"Hi."}]},"finishReason":"STOP"}]}),
@@ -810,6 +817,13 @@ fn openai_and_gemini_show_thoughts_when_the_app_does_the_searching() {
             .map(|t| t["type"].as_str().unwrap().to_string())
             .collect::<Vec<_>>()
     };
+    let gemini = providers::gemini_body("gemini-3-pro", &req, false);
+    assert_eq!(
+        gemini["tools"],
+        json!([{"functionDeclarations": [
+            {"name": "web_search", "description": "d", "parametersJsonSchema": {"type": "object"}}
+        ]}])
+    );
     assert_eq!(names(false), ["function"]);
     assert_eq!(names(true), ["web_search"]);
 }
@@ -852,6 +866,40 @@ fn a_claude_with_no_efforts_is_asked_to_think_when_the_chat_shows_it() {
         host.wire.body(0)["thinking"],
         json!({"type": "enabled", "budget_tokens": 2048})
     );
+    assert_eq!(host.wire.body(0)["max_tokens"], 32_000);
+}
+
+/// A chat saved with ids Claude refuses goes on when it moves to Claude.
+#[test]
+fn claude_gets_another_providers_call_ids_in_its_own_letters() {
+    let id = "read_file:gemini-1";
+    let input = vec![
+        ask("read it"),
+        InputItem::FunctionCall {
+            call_id: id.into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        },
+        InputItem::FunctionCallOutput {
+            call_id: id.into(),
+            output: "ok".into(),
+        },
+    ];
+    let req = ResponsesRequest { input, ..hello() };
+    let body = request_body(ProviderKind::Anthropic, "claude-opus-5-6", None, &req, None);
+    let block = |m: usize| body["messages"][m]["content"][0].clone();
+    assert_eq!(block(1)["id"], "read_file_gemini-1");
+    assert_eq!(block(2)["tool_use_id"], "read_file_gemini-1");
+}
+
+/// A model with no plainer route isn't sent the same request twice.
+#[test]
+fn a_refused_plain_call_is_not_sent_again() {
+    let _shown = Shown::on();
+    let refused = r#"{"error":{"message":"bad request"}}"#;
+    let host = Host::new("plain-once", OPENAI, "gpt-4o", &[(400, refused)]);
+    assert!(host.step(&[ask("hey")], None, false).1.is_err());
+    assert_eq!(host.wire.count(), 1);
 }
 
 /// Some hosts leave out a call's `index`, or send 0 for every call.

@@ -81,11 +81,11 @@ impl SseParser {
         let words = delta.chars().filter(|c| !c.is_whitespace());
         self.reasoning[at].1.extend(words);
         let mine = &self.reasoning[at].1;
-        !self
-            .reasoning
-            .iter()
-            .enumerate()
-            .any(|(i, (_, text))| i != at && text.starts_with(mine.as_str()))
+        !self.reasoning.iter().enumerate().any(|(i, (_, text))| {
+            // A space right where both kinds stand is part of the words.
+            let ahead = !delta.trim().is_empty() || text.len() > mine.len();
+            i != at && ahead && text.starts_with(mine.as_str())
+        })
     }
 
     /// A stream that ends without `response.completed` or an error event is a disconnect.

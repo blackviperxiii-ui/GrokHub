@@ -311,9 +311,11 @@ fn listed_efforts(row: &Value) -> Option<Vec<String>> {
 }
 
 /// Anthropic's own form: `{"supported": true, "low": {"supported": true}, …}`.
+/// Its `max` is left out: the app's top level is `xhigh`, and a step up to
+/// `max` would go out as an `xhigh` the model may not take.
 fn anthropic_efforts(effort: &Value) -> Option<Vec<String>> {
     let takes = |v: &Value| v["supported"] == true;
-    let levels: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
+    let levels: Vec<String> = ["low", "medium", "high", "xhigh"]
         .into_iter()
         .filter(|level| takes(effort) && takes(&effort[*level]))
         .map(str::to_string)
@@ -635,7 +637,7 @@ mod tests {
         ]}"#;
         let got = parse_anthropic_catalog("anthropic", body).unwrap();
         let efforts = got[0].efforts.as_deref().unwrap();
-        assert_eq!(efforts, ["low", "medium", "high", "max"]);
+        assert_eq!(efforts, ["low", "medium", "high"]);
         assert_eq!(got[1].efforts, None);
     }
 

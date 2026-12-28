@@ -438,10 +438,21 @@ pub fn stream_model(
     guard_plan(config_dir, RESPONSES_URL, data).map_err(ClientError::Protocol)?;
     let draft =
         crate::route::providers::openai_responses_body(slug, effort, req, true, &account(slug));
-    let body =
+    let mut body =
         plan_responses_body(slug, draft, req.hosted_search).map_err(ClientError::Protocol)?;
     let raw = serde_json::to_string(&body).map_err(|e| ClientError::Protocol(e.to_string()))?;
-    let resp = post_stream(RESPONSES_URL, &token, &raw)?;
+    let mut resp = post_stream(RESPONSES_URL, &token, &raw);
+    // Reasoning sealed by an account signed in here before this one.
+    let unread =
+        matches!(&resp, Err(e) if e.to_string().to_ascii_lowercase().contains("encrypted"));
+    if unread
+        && body
+            .as_object_mut()
+            .is_some_and(crate::route::providers::drop_sealed_reasoning)
+    {
+        resp = post_stream(RESPONSES_URL, &token, &body.to_string());
+    }
+    let resp = resp?;
     fold_sse(resp, slug, cancel, sink)
 }
 
@@ -574,6 +585,10 @@ fn stream_error(err: &http::Error) -> ClientError {
             }
             let message = format!("ChatGPT plan request failed ({code}).");
             match *code {
+                // Kept in words: the caller sends the turn again without it.
+                400 if body.to_ascii_lowercase().contains("encrypted") => ClientError::Protocol(
+                    "Your ChatGPT plan can't read this chat's encrypted reasoning.".into(),
+                ),
                 401 | 403 => ClientError::Auth {
                     status: *code,
                     message,
@@ -593,13 +608,13 @@ fn stream_error(err: &http::Error) -> ClientError {
     }
 }
 
-/// `slug` is the model's own name: its sealed reasoning goes back to it alone.
 /// Who seals this plan's reasoning: an API key's account can't read it back,
 /// nor the plan a key's.
 fn account(slug: &str) -> String {
     format!("chatgpt/{slug}")
 }
 
+/// `slug` is the model's own name: its sealed reasoning goes back to it alone.
 fn fold_sse(
     mut reader: Box<dyn Read + Send>,
     slug: &str,
@@ -770,6 +785,14 @@ fn fake_stream(_url: &str, body: &str) -> Option<Result<Box<dyn Read + Send>, Cl
         return Some(Err(ClientError::Protocol(
             "plan body was not sanitized".into(),
         )));
+    }
+    if body.contains("enc-other-account") {
+        return Some(Err(stream_error(&http::Error::Status {
+            code: 400,
+            body: r#"{"error":{"message":"The encrypted content could not be verified."}}"#.into(),
+            retry_after: None,
+            message: "status code 400".into(),
+        })));
     }
     let sse = TEST_STREAM
         .lock()
