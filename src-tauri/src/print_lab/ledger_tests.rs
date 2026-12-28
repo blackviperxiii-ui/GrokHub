@@ -224,6 +224,18 @@ fn a_print_that_just_ended_is_counted_without_opening_the_ledger() {
     super::super::telemetry_view(&bench.dir, "Shop").unwrap();
     super::super::telemetry_view(&bench.dir, "Desk").unwrap();
     assert_eq!(bench.grams(), 500.0);
+
+    // A list that can't be read, or still has the print running, is read again.
+    let (_, shop) = Fleet::load(&bench.dir).unwrap().known(&bench.dir)[1].clone();
+    let mut gone = shop.clone();
+    let Link::Lan { ports, .. } = &mut gone.link else {
+        unreachable!()
+    };
+    ports.moonraker = 1;
+    assert!(!counted(&bench.dir, "Shop", &gone, false));
+    assert!(!counted(&bench.dir, "Shop", &shop, false));
+    assert!(counted(&bench.dir, "Shop", &shop, true));
+
     *bench.printing.lock().unwrap() = false;
     super::super::telemetry_view(&bench.dir, "Shop").unwrap();
     let until = std::time::Instant::now() + Duration::from_secs(20);

@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use base64::Engine;
-use nyx_core::creality::{Fleet, Link, Target, Totals};
+use nyx_core::creality::{Fleet, JobEnd, Link, Target, Totals};
 use nyx_core::print_ledger::{
     self as ledger, Job, Resin, ResinEdit, SlicePresets, Spool, SpoolEdit, Tag, Untracked,
     KNOWN_GOOD_DIR,
@@ -171,6 +171,10 @@ pub(crate) fn saw_at(config: &Path, at: SocketAddr, printing: bool) {
     }
 }
 
+/// Seconds to wait before each try at counting. The printer writes its list a
+/// moment after the last move, and a read can fail.
+const TRIES: [u64; 3] = [5, 15, 60];
+
 /// Note what a status read said. When a print just ended, count it in the
 /// ledger while the printer still shows why. One just started is noted too, so
 /// a printer with a wrong clock can't misplace it. A miss is caught up the next
@@ -183,15 +187,26 @@ pub(crate) fn saw(config: &Path, name: &str, target: &Target, printing: bool) {
     let _ = std::thread::Builder::new()
         .name("print-ledger".into())
         .spawn(move || {
-            // The printer writes its list a moment after the last move.
-            std::thread::sleep(Duration::from_secs(5));
-            count(&config, &name, &target);
+            for wait in TRIES {
+                std::thread::sleep(Duration::from_secs(wait));
+                if counted(&config, &name, &target, printing) {
+                    break;
+                }
+            }
         });
 }
 
-fn count(config: &Path, name: &str, target: &Target) {
-    if let Err(why) = ledger::sync(config, name, target, nyx_core::now_ms()) {
-        eprintln!("print ledger: a finished print wasn't counted yet: {why}");
+/// Whether the printer's list was read and agrees that the print ended.
+fn counted(config: &Path, name: &str, target: &Target, printing: bool) -> bool {
+    match ledger::sync(config, name, target, nyx_core::now_ms()) {
+        Ok((now, _)) => {
+            let newest = ledger::jobs_of(&now, name).first().map(|j| j.job.end);
+            printing || newest != Some(JobEnd::Running)
+        }
+        Err(why) => {
+            eprintln!("print ledger: a print wasn't counted yet: {why}");
+            false
+        }
     }
 }
 
