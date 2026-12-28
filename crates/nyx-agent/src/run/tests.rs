@@ -11540,7 +11540,7 @@ fn edit_verify_chat_test_uses_shared_plan_and_clears_live_verification() {
     assert_eq!(
         *commands.lock().unwrap(),
         vec![
-            "cargo clippy -p alpha".to_string(),
+            "cargo clippy -p alpha -- -D warnings".to_string(),
             "cargo test -p alpha".to_string()
         ]
     );
@@ -11966,6 +11966,167 @@ fn edit_verify_lint_failure_produces_one_retry_message() {
     // First attempt: lint only (failed). Second: lint + test.
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     drop(seen);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs a turn that writes each of `writes` to `path` and then says "done",
+/// with `answer` standing in for every check.
+fn checked_turn(
+    dir: &std::path::Path,
+    path: &str,
+    writes: usize,
+    answer: impl Fn(&str) -> ToolOutput + Send + 'static,
+) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>, Vec<String>) {
+    let ran = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ran_ref = ran.clone();
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, cmd| {
+        ran_ref.lock().unwrap().push(cmd.kind.to_string());
+        answer(cmd.kind)
+    });
+    let mut turns = Vec::new();
+    for n in 0..writes {
+        let args = serde_json::json!({ "path": path, "content": format!("// {n}\n") });
+        turns.push(ScriptTurn::calls(
+            vec![call(&format!("w{n}"), "write", &args.to_string())],
+            Usage::default(),
+        ));
+        turns.push(ScriptTurn::text("done"));
+    }
+    let script = Script {
+        turns: Mutex::new(turns),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (out, history, events) = once_for(
+        &script,
+        dir,
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        12,
+    );
+    let ran = ran.lock().unwrap().clone();
+    (out, history, events, ran)
+}
+
+#[test]
+fn edit_verify_runs_the_tests_once_lint_is_out_of_attempts() {
+    let dir = workspace("edit-verify-lint-exhausted");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    let (out, history, _, ran) = checked_turn(&dir, "src/lib.rs", 2, |kind| {
+        if kind == "cargo-clippy" {
+            ToolOutput::err("error: unused variable: `a`")
+        } else {
+            ToolOutput::ok("ok")
+        }
+    });
+    assert_eq!(ran, ["cargo-clippy", "cargo-clippy", "cargo"]);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(
+        honesty_final_text(&history),
+        "LINT NOT CLEAN: cargo clippy -- -D warnings still failing after 2 attempts\n\ndone"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn node_project(tag: &str) -> std::path::PathBuf {
+    let dir = workspace(tag);
+    for (path, text) in [
+        (
+            "package.json",
+            r#"{"scripts":{"test":"vitest run"},"devDependencies":{"typescript":"5"}}"#,
+        ),
+        ("tsconfig.json", "{}"),
+        ("playwright.config.ts", ""),
+        ("node_modules/.bin/playwright", ""),
+        ("e2e/smoke.spec.ts", "import '@playwright/test';"),
+    ] {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn edit_verify_type_checks_and_opens_the_page_after_the_tests() {
+    let dir = node_project("edit-verify-node");
+    let (out, history, _, ran) = checked_turn(&dir, "src/App.tsx", 1, |_| ToolOutput::ok("ok"));
+    assert_eq!(ran, ["npm-test", "tsc", "e2e"]);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(honesty_final_text(&history), "done");
+
+    // A failure later in the list goes back to the model like any other.
+    let (_, _, events, ran) = checked_turn(&dir, "src/App.tsx", 3, |kind| {
+        if kind == "tsc" {
+            ToolOutput::err("src/App.tsx(3,1): error TS2322: no")
+        } else {
+            ToolOutput::ok("ok")
+        }
+    });
+    assert_eq!(
+        ran,
+        ["npm-test", "tsc", "npm-test", "tsc", "npm-test", "tsc"]
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        LoopEvent::Findings(card) if card.contains("npx tsc --noEmit")
+    )));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_a_browser_that_cannot_start_is_no_failure() {
+    let dir = node_project("edit-verify-no-browser");
+    let (out, history, events, ran) = checked_turn(&dir, "src/style.css", 1, |_| {
+        ToolOutput::err("browserType.launch: Executable doesn't exist at /x")
+    });
+    assert_eq!(ran, ["e2e"]);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(honesty_final_text(&history), "done");
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        LoopEvent::Thought(t)
+            if t == "The browser check could not run: Playwright's browser is not installed."
+    )));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_runs_the_whole_suite_when_the_narrow_one_is_empty() {
+    let dir = node_project("edit-verify-none-related");
+    std::fs::remove_file(dir.join("tsconfig.json")).unwrap();
+    let (_, _, events, ran) = checked_turn(&dir, "src/util.ts", 1, |_| {
+        ToolOutput::ok("No test files found, exiting with code 0")
+    });
+    assert_eq!(ran, ["npm-test", "npm-test"]);
+    let started: Vec<&str> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            LoopEvent::Tool { status, detail, .. } if status == "in_progress" => {
+                Some(detail.as_str())
+            }
+            _ => None,
+        })
+        .filter(|detail| detail.contains("vitest") || detail.contains("npm"))
+        .collect();
+    assert_eq!(
+        started,
+        [
+            "npx vitest related src/util.ts --run --coverage.enabled=false",
+            "npm test"
+        ]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -15626,5 +15787,86 @@ fn post_edit_lsp_diagnostics_skips_when_no_server_installed() {
     );
     assert_eq!(out.stop, StopReason::EndTurn);
     assert_eq!(notes_with(&history, "LSP diagnostics after edit:"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stripped_jinja_force_schema_check_stays_scoped_to_local_turns() {
+    use crate::route::local_worker::{set_on_worker, ToolGrammarCaps, ToolGrammarCapsGuard};
+
+    struct OnWorkerGuard(bool);
+    impl OnWorkerGuard {
+        fn set(on: bool) -> Self {
+            let prev = crate::route::local_worker::on_worker();
+            set_on_worker(on);
+            Self(prev)
+        }
+    }
+    impl Drop for OnWorkerGuard {
+        fn drop(&mut self) {
+            set_on_worker(self.0);
+        }
+    }
+
+    let dir = workspace("schema-local-scope");
+    let _caps = ToolGrammarCapsGuard::set(ToolGrammarCaps {
+        jinja_stripped: true,
+        accepts_gbnf: true,
+        force_schema_check: true,
+    });
+
+    // Cloud turn: stripped-jinja local flag must not hijack cloud tool execution.
+    let _cloud = OnWorkerGuard::set(false);
+    let cloud_script = script_of(vec![
+        ScriptTurn::calls(
+            vec![call("c1", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::calls(
+            vec![call("c2", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::text("cloud done"),
+    ]);
+    let (cloud_out, cloud_history) = loop_on(&cloud_script, &dir, "grok-4.7", 6, false);
+    assert_eq!(cloud_out.stop, StopReason::EndTurn);
+    assert_eq!(cloud_out.cause, EndCause::Finished);
+    assert_eq!(cloud_script.seen.lock().unwrap().len(), 3);
+    let cloud_outputs = outputs_of(&cloud_history);
+    assert!(
+        cloud_outputs
+            .iter()
+            .all(|o| !o.starts_with(tools::SCHEMA_MISS_START) && *o != tools::PLAIN_SCHEMA_ERROR),
+        "cloud turn should not run local schema_check: {cloud_outputs:?}"
+    );
+    drop(_cloud);
+
+    // Local worker turn: stripped-jinja local flag enforces schema_check.
+    let _local = OnWorkerGuard::set(true);
+    let local_script = script_of(vec![
+        ScriptTurn::calls(
+            vec![call("l1", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::calls(
+            vec![call("l2", "read_file", r#"{"limit":1}"#)],
+            Usage::default(),
+        ),
+        ScriptTurn::text("never"),
+    ]);
+    let (local_out, local_history) = loop_on(&local_script, &dir, "grok-4.7", 6, false);
+    assert_eq!(local_out.stop, StopReason::EndTurn);
+    let local_outputs = outputs_of(&local_history);
+    assert_eq!(
+        local_out.cause,
+        EndCause::SchemaGaveUp,
+        "local_outputs={local_outputs:?} seen={}",
+        local_script.seen.lock().unwrap().len()
+    );
+    assert!(
+        local_outputs[0].starts_with(tools::SCHEMA_MISS_START),
+        "expected local schema_check repair message: {local_outputs:?}"
+    );
+    assert_eq!(local_outputs[1], tools::PLAIN_SCHEMA_ERROR);
     let _ = std::fs::remove_dir_all(&dir);
 }

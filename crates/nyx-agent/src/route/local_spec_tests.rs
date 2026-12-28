@@ -637,6 +637,7 @@ fn every_launch_flag_is_live_in(help: &str) {
         ngl: 49,
         all_layers: 49,
         n_cpu_moe: Some(4),
+        expert_part: None,
         experts_mb: None,
         fallback_offload: None,
         ctx: 16_384,

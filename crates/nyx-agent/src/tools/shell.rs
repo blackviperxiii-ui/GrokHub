@@ -523,6 +523,28 @@ pub(crate) fn run_adoptable(
     adopt: Option<Adopt<'_>>,
     live: Option<&dyn Fn(LiveChunk)>,
 ) -> ToolOutput {
+    run_limited(
+        workspace,
+        session,
+        args,
+        timeout_ms(args),
+        stop,
+        adopt,
+        live,
+    )
+}
+
+/// [`run_adoptable`] with a time limit the app chose, which may be longer
+/// than the one a model can ask for.
+pub(crate) fn run_limited(
+    workspace: &Path,
+    session: Option<&str>,
+    args: &Value,
+    timeout_ms: u64,
+    stop: StopChecks<'_>,
+    adopt: Option<Adopt<'_>>,
+    live: Option<&dyn Fn(LiveChunk)>,
+) -> ToolOutput {
     let command = args
         .get("command")
         .and_then(|v| v.as_str())
@@ -541,7 +563,6 @@ pub(crate) fn run_adoptable(
     if let Some(why) = too_long(&command) {
         return ToolOutput::err(why);
     }
-    let timeout_ms = timeout_ms(args);
     let cwd = match workspace.canonicalize() {
         Ok(path) => path,
         Err(err) => return ToolOutput::err(super::workspace_unavailable_error(workspace, &err)),
@@ -2925,6 +2946,7 @@ mod tests {
             "a short output is not saved"
         );
 
+        let _budget = super::super::output_budget::bind(131_072);
         let out =
             crate::tools::dispatch(&ctx, "run_terminal_command", r#"{"command":"seq 1 6000"}"#);
         assert!(!out.failed, "{}", out.text);

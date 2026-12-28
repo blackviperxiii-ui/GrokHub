@@ -1806,6 +1806,22 @@ fn load_bytes(model: &Path, launch: Option<&LaunchArgs>) -> u64 {
     nyx_core::gguf::model_bytes(model) + drafter + projector
 }
 
+/// What a retry after running out of memory changed, for the health log.
+fn oom_step(prev: &LaunchArgs, next: &LaunchArgs, attempt: u8) -> String {
+    let place = |l: &LaunchArgs| {
+        if l.fit {
+            return format!("engine-fitted layers, context {}", l.ctx);
+        }
+        let experts = l
+            .n_cpu_moe
+            .map(|n| format!(", {n} layers' experts in RAM"))
+            .unwrap_or_default();
+        let (ngl, all) = (l.ngl, l.all_layers);
+        format!("{ngl}/{all} layers on the GPU{experts}, context {}", l.ctx)
+    };
+    format!("retry {attempt}: {} -> {}", place(prev), place(next))
+}
+
 /// The error for a start planned as `prev` that ran out of memory;
 /// `smaller` names a model to try instead, or is empty.
 fn oom_error(prev: &LaunchArgs, smaller: &str) -> String {
@@ -2148,6 +2164,17 @@ fn start_planned(
                     // A later start planned on Vulkan because the preferred
                     // backend failed earlier.
                     gpu::publish(true, &why);
+                } else if let Some(l) = launch.as_ref()
+                    && autoconfig::is_partial_cpu(l)
+                    // Now, or on the earlier start this one is capped to.
+                    && (attempt > 0
+                        || planned.as_ref().is_some_and(|(_, key, dir)| {
+                            autoconfig::load_tuned(dir)
+                                .get(key)
+                                .is_some_and(|t| t.ngl == l.ngl)
+                        }))
+                {
+                    gpu::publish_partial_cpu(l);
                 } else {
                     gpu::clear();
                 }
@@ -2344,8 +2371,10 @@ fn start_planned(
             return Err(err);
         };
         attempt += 1;
-        match autoconfig::after_oom(prev, attempt) {
+        let oom = super::local_oom::OomReport::parse(&log);
+        match autoconfig::after_oom(prev, attempt, &oom) {
             Retry::Again(next) => {
+                health::log("oom_retry", Some(&oom_step(prev, &next, attempt)));
                 if prev.draft.is_some() && next.draft.is_none() {
                     shed_draft_oom = true;
                 }

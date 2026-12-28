@@ -14,6 +14,8 @@ use nyx_core::local_profile::{self, Backend, LocalProfile};
 use nyx_core::local_setup::{self, LocalModel};
 use serde::{Deserialize, Serialize};
 
+use super::local_moe::{self, ExpertPart};
+use super::local_oom::OomReport;
 use super::local_spec::{self, DraftArgs};
 
 /// What the governor allows right now. `Unload` never launches, so it isn't here.
@@ -99,7 +101,7 @@ impl KvType {
     }
 
     /// Quality rank for ties (higher is better).
-    fn quality_rank(self) -> u8 {
+    pub(super) fn quality_rank(self) -> u8 {
         match self {
             KvType::Q8 => 2,
             KvType::Q8kQ4v => 1,
@@ -155,6 +157,9 @@ pub struct LaunchArgs {
     pub all_layers: u32,
     /// MoE: layers whose experts stay in RAM (`--n-cpu-moe`).
     pub n_cpu_moe: Option<u32>,
+    /// MoE: how much of the last of those layers' experts stays on the GPU
+    /// after all (`-ot`). Set only by the computed plan.
+    pub expert_part: Option<ExpertPart>,
     /// Exact total MoE expert tensor size in MiB from GGUF (`ffn_*_exps`).
     pub experts_mb: Option<u64>,
     /// Computed `(ngl, n_cpu_moe)` fallback if `--fit on` fails or is benched slow.
@@ -238,7 +243,7 @@ impl LaunchArgs {
     }
 
     /// Placement precedence: `--fit on`, else explicit `-ngl`, then
-    /// `--n-cpu-moe` for the experts that stay in RAM.
+    /// `--n-cpu-moe` and `-ot` for the experts that stay in RAM.
     pub fn to_args(&self) -> Vec<String> {
         let cpu = self.runs_on_cpu();
         let mut a = if self.fit && !cpu {
@@ -263,10 +268,14 @@ impl LaunchArgs {
             "--flash-attn".into(),
             if self.flash_attn { "on" } else { "off" }.into(),
         ]);
+        // One `-ot`, comma-separated: the engine warns about a repeated flag.
+        let mut overrides = Vec::new();
         if !cpu && !self.fit && self.ngl > 0 {
-            if let Some(n) = self.n_cpu_moe {
+            let (whole, split) = local_moe::expert_flags(self);
+            if let Some(n) = whole {
                 a.extend(["--n-cpu-moe".into(), n.to_string()]);
             }
+            overrides.extend(split);
         }
         if let Some(t) = self.threads_batch {
             a.extend(["--threads-batch".into(), t.to_string()]);
@@ -289,7 +298,10 @@ impl LaunchArgs {
             a.extend(["--load-mode".into(), "mmap+mlock".into()]);
         }
         if self.rocm_table && !cpu {
-            a.extend(["-ot".into(), "per_layer_token_embd=CPU".into()]);
+            overrides.push("per_layer_token_embd=CPU".into());
+        }
+        if !overrides.is_empty() {
+            a.extend(["-ot".into(), overrides.join(",")]);
         }
         if let Some(split) = self
             .tensor_split
@@ -358,23 +370,26 @@ pub fn launch_need_mb(meta: &GgufMeta, l: &LaunchArgs) -> (u64, u64) {
     if l.cpu_only || l.placement == Placement::Cpu || (!l.fit && l.ngl == 0) {
         return (0, meta.file_mb + kv + over);
     }
-    let blocks = u64::from(meta.block_count.max(1));
-    let experts = expert_share_mb(meta);
     let weights_gpu = if let Some(n) = l.n_cpu_moe {
-        let on_gpu = blocks.saturating_sub(u64::from(n).min(blocks));
-        meta.file_mb - experts + experts * on_gpu / blocks
+        local_moe::weights_on_gpu_mb(meta, (l.ngl, l.all_layers), n, l.expert_part)
     } else if l.fit && l.placement == Placement::Split {
         if let Some((fb_ngl, Some(fb_moe))) = l.fallback_offload {
-            let on_gpu = blocks.saturating_sub(u64::from(fb_moe).min(blocks));
-            let base = (meta.file_mb - experts) + experts * on_gpu / blocks;
-            base * u64::from(fb_ngl.min(l.all_layers)) / u64::from(l.all_layers.max(1))
+            local_moe::weights_on_gpu_mb(meta, (fb_ngl, l.all_layers), fb_moe, l.expert_part)
         } else {
-            meta.file_mb - experts
+            meta.file_mb - expert_share_mb(meta)
         }
     } else {
         meta.file_mb * u64::from(l.ngl.min(l.all_layers)) / u64::from(l.all_layers.max(1))
     };
     (weights_gpu + kv + over, meta.file_mb - weights_gpu + 512)
+}
+
+/// What a token costs a mixture of experts launched as `l`; a `--fit on`
+/// launch is judged by its computed placement.
+fn launch_cost(meta: &GgufMeta, l: &LaunchArgs, ram_cost: f64) -> f64 {
+    let (ngl, n) = l.fallback_offload.unwrap_or((l.ngl, l.n_cpu_moe));
+    let layers = (ngl, l.all_layers);
+    local_moe::token_cost(meta, layers, n.unwrap_or(0), l.expert_part, ram_cost)
 }
 
 /// MB of RAM the engine's prompt cache may grow to for launch `l`: from what
@@ -422,6 +437,7 @@ pub fn on_cpu(prev: &LaunchArgs) -> LaunchArgs {
         placement: Placement::Cpu,
         ngl: 0,
         n_cpu_moe: None,
+        expert_part: None,
         fallback_offload: None,
         rocm_table: false,
         device: None,
@@ -844,7 +860,18 @@ fn autoconfig_beside(
         CPU_CTX_CAP
     };
     let capped: Vec<u32> = steps.iter().copied().filter(|c| *c <= cap).collect();
+    // A mixture of experts trades its context and cache against the experts
+    // left on the GPU; a dense model takes the longest context.
     let (ctx, kv) = full
+        .or_else(|| {
+            (gpu_mb > 0 && meta.is_moe())
+                .then(|| {
+                    let cost = local_moe::ram_cost(p);
+                    moe_grid(meta, &beside, &capped, (gpu_mb, ram_mb), o.kv, &slots, cost)
+                })
+                .and_then(|points| local_moe::choose(&points, PROMPT_FLOOR_CTX.min(cap_top)))
+                .map(|p| (p.ctx, p.kv))
+        })
         .or_else(|| pick_ctx(meta, &beside, &capped, gpu_mb + ram_mb, floor, o.kv, &slots))
         .unwrap_or((4_096, o.kv.unwrap_or(KvType::Q4)));
     let all_layers = meta.block_count + 1;
@@ -856,7 +883,7 @@ fn autoconfig_beside(
     // The drafter (and a projector) sit on the GPU beside a whole model, so
     // the layers get what they leave.
     let gpu_left = gpu_mb.saturating_sub(beside.mb(meta, ctx, kv, seqs));
-    let (computed_ngl, computed_n_cpu_moe) = offload(meta, gpu_left, ctx, kv, seqs);
+    let (computed_ngl, computed_n_cpu_moe, computed_part) = offload(meta, gpu_left, ctx, kv, seqs);
     // Windows driver-reported free VRAM may include shared memory. Use the
     // explicit offload calculated from the OS dedicated-memory budget instead.
     // Precedence: automatic fit, then explicit layers, then expert placement.
@@ -947,6 +974,9 @@ fn autoconfig_beside(
         ngl,
         all_layers,
         n_cpu_moe,
+        // On a `--fit on` launch it belongs to the fallback; the user's own
+        // layer count is taken as it is.
+        expert_part: computed_part.filter(|_| o.ngl.is_none() && manual_moe.is_none()),
         experts_mb,
         fallback_offload,
         ctx,
@@ -993,30 +1023,70 @@ pub fn run_with_slots(n: u32) -> super::local_flags::RunFlags {
     }
 }
 
-/// `-ngl` and `--n-cpu-moe` for the GPU memory left after KV and buffers.
-fn offload(meta: &GgufMeta, gpu_mb: u64, ctx: u32, kv: KvType, seqs: u32) -> (u32, Option<u32>) {
+/// Every cache type and context of a mixture of experts that fits the GPU
+/// and RAM together, each with the fewest expert layers in RAM it can run
+/// with (more would only be slower) and what a token then costs.
+fn moe_grid(
+    meta: &GgufMeta,
+    beside: &Beside<'_>,
+    steps: &[u32],
+    (gpu_mb, ram_mb): (u64, u64),
+    kv: Option<KvType>,
+    slots: &dyn Fn(u32) -> u32,
+    ram_cost: f64,
+) -> Vec<local_moe::Point> {
+    let all = meta.block_count + 1;
+    let mut out = Vec::new();
+    for kv in [KvType::Q8, KvType::Q8kQ4v, KvType::Q4]
+        .into_iter()
+        .filter(|k| kv.is_none_or(|want| want == *k))
+    {
+        for &ctx in steps {
+            if !fits(meta, beside, ctx, kv, gpu_mb + ram_mb, slots) {
+                continue;
+            }
+            let seqs = slots(ctx);
+            let left = gpu_mb.saturating_sub(beside.mb(meta, ctx, kv, seqs));
+            let (ngl, n, part) = offload(meta, left, ctx, kv, seqs);
+            out.push(local_moe::Point {
+                ctx,
+                kv,
+                draft: beside.drafter.is_some() || beside.mtp,
+                cost: local_moe::token_cost(meta, (ngl, all), n.unwrap_or(0), part, ram_cost),
+            });
+        }
+    }
+    out
+}
+
+/// `-ngl`, `--n-cpu-moe` and the split layer's part for the GPU memory left
+/// after KV and buffers.
+fn offload(
+    meta: &GgufMeta,
+    gpu_mb: u64,
+    ctx: u32,
+    kv: KvType,
+    seqs: u32,
+) -> (u32, Option<u32>, Option<ExpertPart>) {
     let all = meta.block_count + 1;
     let blocks = u64::from(meta.block_count.max(1));
     let room = gpu_mb.saturating_sub(kv_mb_for(meta, ctx, kv, seqs) + overhead_mb(ctx));
     if gpu_mb == 0 {
-        return (0, None);
+        return (0, None, None);
     }
     if room >= meta.file_mb {
-        return (all, None);
+        return (all, None, None);
     }
     if meta.is_moe() {
-        let experts = expert_share_mb(meta);
-        let dense = meta.file_mb - experts;
+        let dense = meta.file_mb - expert_share_mb(meta);
         if room >= dense {
-            let per_layer = (experts / blocks).max(1);
-            let on_gpu = (room - dense) / per_layer;
-            let cpu_layers = blocks.saturating_sub(on_gpu);
-            return (all, Some(u32::try_from(cpu_layers).unwrap_or(u32::MAX)));
+            let (n, part) = local_moe::place_experts(meta, room - dense);
+            return (all, Some(n), part);
         }
     }
     let per_layer = (meta.file_mb / blocks).max(1);
     let n = (room / per_layer).min(u64::from(all));
-    (u32::try_from(n).unwrap_or(0), None)
+    (u32::try_from(n).unwrap_or(0), None, None)
 }
 
 /// Load-log lines that mean the launch ran out of memory.
@@ -1047,13 +1117,42 @@ pub enum Retry {
     SmallerModel,
 }
 
-/// After the `attempt`th out-of-memory failure: shed a draft model first, drop
-/// `--fit on`, shrink large context windows, then step down GPU layers (for
-/// MoE, step more layers' experts into RAM), up to [`MAX_OOM_RETRIES`] times
-/// before asking for a smaller model.
-pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
+/// The last try for a mixture of experts: every expert in RAM and half its
+/// layers on the CPU. Slow, but its few active experts keep it usable, where
+/// a dense model split like that is not. `None` when this isn't less than
+/// what `prev` already put on the GPU.
+fn partial_cpu(prev: &LaunchArgs) -> Option<LaunchArgs> {
+    let moe = prev.experts_mb.is_some() || prev.n_cpu_moe.is_some();
+    if !moe || prev.runs_on_cpu() || (!prev.fit && prev.ngl < 2) {
+        return None;
+    }
+    let mut next = fallback_from_fit(prev);
+    next.ngl = (next.ngl / 2).max(1);
+    next.n_cpu_moe = Some(prev.all_layers.saturating_sub(1));
+    next.expert_part = None;
+    next.placement = Placement::Split;
+    next.ctx = prev.ctx.min(CPU_CTX_CAP);
+    next.draft = None;
+    Some(next)
+}
+
+/// A mixture of experts with whole layers on the CPU, not only experts in RAM.
+pub(super) fn is_partial_cpu(l: &LaunchArgs) -> bool {
+    !l.fit && !l.runs_on_cpu() && l.ngl > 0 && l.ngl < l.all_layers && l.n_cpu_moe.is_some()
+}
+
+/// After the `attempt`th out-of-memory failure, which the engine's log told
+/// as `oom`: shed a draft model first, drop `--fit on`, shrink large context
+/// windows, then step down GPU layers (for MoE, step more layers' experts
+/// into RAM, by what the failed allocation asked for). After
+/// [`MAX_OOM_RETRIES`] times a mixture of experts tries once more partly on
+/// the CPU; then a smaller model is asked for.
+pub fn after_oom(prev: &LaunchArgs, attempt: u8, oom: &OomReport) -> Retry {
     if attempt > MAX_OOM_RETRIES {
-        return Retry::SmallerModel;
+        // Moving more of the model to RAM can't help when RAM ran out.
+        return partial_cpu(prev)
+            .filter(|_| attempt == MAX_OOM_RETRIES + 1 && !oom.host)
+            .map_or(Retry::SmallerModel, |l| Retry::Again(Box::new(l)));
     }
     // A larger prompt batch is the cheapest thing to give back.
     if prev.batch.is_some_and(|b| b > local_profile::BATCH_DEFAULT)
@@ -1084,7 +1183,7 @@ pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
             ..prev.clone()
         }));
     }
-    if prev.ngl == 0 {
+    if prev.ngl == 0 || oom.host {
         if prev.ctx > 4_096 || prev.kv != KvType::Q4 {
             return Retry::Again(Box::new(LaunchArgs {
                 ctx: (prev.ctx / 2).max(4_096),
@@ -1095,9 +1194,18 @@ pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
         return Retry::SmallerModel;
     }
     let blocks = prev.all_layers.saturating_sub(1);
-    if let Some(n) = prev.n_cpu_moe.filter(|n| *n < blocks) {
+    let whole_moe = prev.experts_mb.is_some() && prev.ngl >= prev.all_layers;
+    // Experts of a layer that isn't on the GPU are in RAM already.
+    let off_gpu = prev.all_layers.saturating_sub(prev.ngl);
+    let in_ram = prev
+        .n_cpu_moe
+        .map(|n| n.max(off_gpu))
+        .or(whole_moe.then_some(0));
+    if let Some(n) = in_ram.filter(|n| *n < blocks) {
         return Retry::Again(Box::new(LaunchArgs {
-            n_cpu_moe: Some((n + (blocks / 10).max(1)).min(blocks)),
+            n_cpu_moe: Some((n + oom.expert_layers(prev.experts_mb, blocks)).min(blocks)),
+            expert_part: None,
+            placement: Placement::Split,
             ..prev.clone()
         }));
     }
@@ -1111,7 +1219,10 @@ pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
     };
     Retry::Again(Box::new(LaunchArgs {
         ngl,
-        n_cpu_moe: None,
+        // The experts stay in RAM: back on the GPU they would take far more
+        // than the layers just given up.
+        n_cpu_moe: prev.n_cpu_moe.filter(|_| ngl > 0),
+        expert_part: None,
         placement,
         ..prev.clone()
     }))
@@ -1421,6 +1532,8 @@ pub fn apply_tuned(mut args: LaunchArgs, t: &Tuned) -> LaunchArgs {
         (None, Some(b)) if args.ngl >= t.ngl => Some(b),
         (a, _) => a,
     };
+    // The record says how many layers ran, not that a part more did.
+    let expert_part = args.expert_part.filter(|_| t.n_cpu_moe.is_none());
     let has_cap = ngl < args.all_layers || n_cpu_moe.is_some();
     let fit = args.fit && !has_cap;
     let placement = if args.cpu_only || (!fit && ngl == 0) {
@@ -1441,6 +1554,7 @@ pub fn apply_tuned(mut args: LaunchArgs, t: &Tuned) -> LaunchArgs {
         ctx,
         kv,
         n_cpu_moe,
+        expert_part,
         fallback_offload,
         ..args
     }
@@ -2349,8 +2463,38 @@ fn planned_as(
         // Until the speed test measures the pair, the model has the room to
         // itself.
         (args, plan) = size(Some(&plan));
+    } else if plan.decision == Decision::On
+        && meta.is_moe()
+        && args.placement == Placement::Split
+        && !local_spec::forced()
+    {
+        // The drafter pushed experts into RAM, which can cost more than its
+        // guesses save.
+        let off = local_spec::Plan {
+            decision: Decision::Off(local_spec::DRAFT_COSTS_EXPERTS),
+            draft: None,
+            ..plan.clone()
+        };
+        let alone = size(Some(&off));
+        let point = |a: &LaunchArgs, gain: f64| local_moe::Point {
+            ctx: a.ctx,
+            kv: a.kv,
+            draft: a.draft.is_some(),
+            cost: launch_cost(&meta, a, local_moe::ram_cost(&p)) / gain,
+        };
+        let gain = plan
+            .key
+            .as_deref()
+            .and_then(|k| local_spec::measured_gain(&dir, k))
+            .unwrap_or(1.0);
+        if !local_moe::draft_pays(point(&args, gain), point(&alone.0, 1.0)) {
+            (args, plan) = alone;
+        }
     }
     let options = super::local_flags::engine_options(binary);
+    if !options.contains("-ot") {
+        args.expert_part = None;
+    }
     // A tuned or gaming launch may have cut the context or left the GPU:
     // never more slots than memory was planned for, nor than now fit.
     let on_cpu = args.cpu_only || (!args.fit && args.ngl == 0);
@@ -2524,6 +2668,11 @@ fn tune(
         args.threads,
         args.threads_batch,
     );
+    // Added only when set, so what other launches learned keeps its key.
+    let scope = match args.expert_part.filter(|_| !args.fit) {
+        Some(part) => format!("{scope}|{part:?}"),
+        None => scope,
+    };
     let key = t::performance_key(key, &scope);
     // Only the explicitly long request class reliably predicts heavy
     // prefill on a new process. Absence of a request (e.g. a prewarm),

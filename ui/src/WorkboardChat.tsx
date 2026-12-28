@@ -12,6 +12,7 @@ import {
 import { newConversationId } from "./Chat";
 import { ChatTail } from "./features/chat/ChatTail";
 import { EMPTY_REPLY, foldReply } from "./features/chat/replyFold";
+import { OutputChat } from "./features/code/locateApi";
 
 /** How many of the card chat's newest lines the card shows. */
 export const CARD_CHAT_LINES = 12;
@@ -155,21 +156,23 @@ export function CardChat({
   }
 
   return (
-    <ChatTail
-      label="Card chat"
-      inputLabel="Message the card's agent"
-      placeholder={chatHint(Boolean(chat), done)}
-      lines={lines}
-      said={said}
-      reply={reply}
-      running={running}
-      draft={draft}
-      onDraft={setDraft}
-      sendLabel={chat ? "Send" : "Work on it"}
-      canSend={!chat || Boolean(draft.trim())}
-      onSend={() => void say()}
-      canStop={Boolean(chat)}
-      onStop={() => void stop()}
-    />
+    <OutputChat value={chat ?? undefined}>
+      <ChatTail
+        label="Card chat"
+        inputLabel="Message the card's agent"
+        placeholder={chatHint(Boolean(chat), done)}
+        lines={lines}
+        said={said}
+        reply={reply}
+        running={running}
+        draft={draft}
+        onDraft={setDraft}
+        sendLabel={chat ? "Send" : "Work on it"}
+        canSend={!chat || Boolean(draft.trim())}
+        onSend={() => void say()}
+        canStop={Boolean(chat)}
+        onStop={() => void stop()}
+      />
+    </OutputChat>
   );
 }

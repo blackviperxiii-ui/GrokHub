@@ -1,0 +1,89 @@
+/* A place in command output: text that opens, inside a line of a `pre`. */
+.place-link {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  white-space: inherit;
+  overflow-wrap: inherit;
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.place-link[aria-expanded="true"] {
+  text-decoration-style: solid;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .place-link:hover {
+    background: color-mix(in srgb, currentColor 12%, transparent);
+    text-decoration-style: solid;
+  }
+}
+
+.place-peek {
+  box-sizing: border-box;
+  display: grid;
+  gap: 8px;
+  justify-self: stretch;
+  width: 100%;
+  min-width: 0;
+  margin-block-start: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.place-peek-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.place-peek-name {
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.place-peek-note {
+  margin: 0;
+  color: var(--muted);
+}
+
+/* Long lines scroll sideways inside the excerpt. It is short, so it never
+   scrolls down on its own. */
+.place-peek .place-peek-code {
+  margin: 0;
+  overflow-x: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.place-peek-line {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+}
+
+.place-peek-line[aria-current] {
+  background: color-mix(in srgb, var(--warn-text) 18%, transparent);
+}
+
+.place-peek-number {
+  display: inline-block;
+  min-width: 4ch;
+  margin-inline-end: 2ch;
+  color: var(--muted);
+  text-align: end;
+  user-select: none;
+}

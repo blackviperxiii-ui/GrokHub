@@ -106,6 +106,7 @@ pub fn orch_launch(meta: &GgufMeta, ctx: u32, kv: KvType, n_cpu_moe: Option<u32>
         ngl: all,
         all_layers: all,
         n_cpu_moe,
+        expert_part: None,
         experts_mb: meta.is_moe().then(|| meta.expert_mb()),
         fallback_offload: None,
         ctx,
@@ -132,6 +133,7 @@ pub fn worker_launch(meta: &GgufMeta, ctx: u32, kv: KvType) -> LaunchArgs {
     let all = meta.block_count.saturating_add(1).max(1);
     LaunchArgs {
         n_cpu_moe: None,
+        expert_part: None,
         experts_mb: None,
         placement: Placement::Gpu,
         ngl: all,

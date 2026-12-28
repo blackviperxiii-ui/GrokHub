@@ -358,6 +358,7 @@ mod tests {
 
     #[test]
     fn a_big_file_reads_in_capped_pages_that_reach_the_end() {
+        let _budget = super::super::output_budget::bind(131_072);
         let dir = crate::harness::test_dir("read-capped");
         let body: String = (1..=3000)
             .map(|i| {

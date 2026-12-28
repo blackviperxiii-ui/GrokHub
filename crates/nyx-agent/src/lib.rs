@@ -75,7 +75,7 @@ pub mod plan_room;
 mod plan_skills;
 pub mod plugins;
 mod post_check;
-mod prefix_cache;
+pub mod prefix_cache;
 pub mod prefix_guard;
 mod print_lab_chat;
 pub use print_lab_chat::fence_context as fence_print_lab_context;

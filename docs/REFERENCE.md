@@ -170,8 +170,16 @@ Coding happens in **Chat with a project attached**. There is no separate Code pa
 
 - **Changes** lists the files changed since the last reply started. **Show** opens a file's diff, **Keep** accepts that file, **Undo** puts it back after a confirm, and **Keep all** accepts every file.
 - **Review** asks the chat to start one read-only helper that reads the change. The card lists its findings, and a high finding is a **Blocker**. **Fix blockers** sends them to the chat as the next message.
-- **Test** runs the project's test command on the click, with no confirm, and shows the result, the failed tests and the output. **Fix failing tests** sends them to the chat. **Run again** repeats the run.
+- **Test** runs the project's test command on the click, with no confirm, and shows the result, the failed tests and the output. **Fix failing tests** sends them to the chat. **Run again** repeats the run. In the desktop app, a place such as `src/app.ts:12` in the output, or in a tool step's output, is a link: a click shows the lines around it, and **Open in editor** opens the file there.
 - **Ship** checks the change, then offers **Commit**, **Push** and **Open PR**. Each asks first and shows the exact text or command it will run. A button that can't run yet is off, and the card lists why before you click. The Ship card also settles merge conflicts and reverts a commit.
+
+**Checks after an edit.** Before a reply that changed code goes out, the app lints it and runs the tests that cover the changed files. It runs the whole suite when it can't tell which tests those are. A TypeScript project is also type-checked, and a change to a UI file runs a short Playwright or Cypress check when the project has one installed. What fails goes back to the model: twice for lint and three times for the tests. A reply that still has a problem says so in its first line. Each kind of check has a time limit. To change one, add `.nyxagent/verify.json` to the project, with the limits in seconds:
+
+```json
+{ "timeouts": { "cargo": 1200, "npm": 600, "e2e": 600, "default": 300 } }
+```
+
+The names are `cargo`, `clippy`, `npm`, `tsc`, `eslint`, `pytest`, `ruff`, `go`, `e2e` and `rustc`. `default` covers each one not listed.
 
 **What Ship checks.** The card lists what is in the way of a commit. The main ones:
 

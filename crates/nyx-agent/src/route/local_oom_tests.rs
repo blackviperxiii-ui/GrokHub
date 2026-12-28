@@ -11,6 +11,7 @@ fn moe() -> LaunchArgs {
         ngl: 31,
         all_layers: 31,
         n_cpu_moe: None,
+        expert_part: None,
         experts_mb: Some(12_000),
         fallback_offload: None,
         ctx: 16_384,
@@ -61,6 +62,7 @@ fn only_fixes_that_change_the_failed_launch_are_offered() {
     );
     // A dense model has no experts to move.
     let dense = LaunchArgs {
+        expert_part: None,
         experts_mb: None,
         ..moe()
     };
@@ -182,4 +184,64 @@ fn allocation_errors_from_every_backend_count_as_out_of_memory() {
         assert!(autoconfig::oom_in_log(line), "{line}");
     }
     assert!(!autoconfig::oom_in_log("unknown model architecture: 'x'"));
+}
+
+#[test]
+fn the_failed_allocation_is_read_from_each_engines_log() {
+    let report = |mb, host| OomReport { mb, host };
+    let cases = [
+        (
+            "ggml_backend_cuda_buffer_type_alloc_buffer: allocating 9000.50 MiB on device 0: cudaMalloc failed: out of memory",
+            report(Some(9_001), false),
+        ),
+        (
+            "ggml_vulkan: Device memory allocation of size 1073741824 failed.\nggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory",
+            report(Some(1_024), false),
+        ),
+        (
+            "alloc_tensor_range: failed to allocate ROCm0 buffer of size 2097152000\nllama_model_load: error loading model: unable to allocate ROCm0 buffer",
+            report(Some(2_000), false),
+        ),
+        (
+            "ggml_metal_buffer_type_alloc_buffer: error: failed to allocate buffer, size = 312.00 MiB",
+            report(Some(312), false),
+        ),
+        // The GPU's failure ends in a C++ exception: still the GPU's.
+        (
+            "failed to allocate SYCL0 buffer of size 1048576\nterminate called after throwing an instance of 'std::bad_alloc'",
+            report(Some(1), false),
+        ),
+        (
+            "ggml_backend_cpu_buffer_type_alloc_buffer: failed to allocate buffer of size 734003200\nalloc_tensor_range: failed to allocate CPU buffer of size 734003200",
+            report(Some(700), true),
+        ),
+        // The lines after it that name no memory don't make it the GPU's.
+        (
+            "ggml_backend_cpu_buffer_type_alloc_buffer: failed to allocate buffer of size 734003200\nfailed to initialize the context: failed to allocate buffer for kv cache",
+            report(Some(700), true),
+        ),
+        (
+            "alloc_tensor_range: failed to allocate CUDA_Host buffer of size 734003200",
+            report(Some(700), true),
+        ),
+        ("vk::Device::allocateMemory: ErrorOutOfHostMemory", report(None, true)),
+        ("terminate called: std::bad_alloc", report(None, true)),
+        ("failed to allocate buffer for kv cache", report(None, false)),
+        ("CUDA error: out of memory", report(None, false)),
+        ("main: allocating 512.00 MiB for the cache", report(None, false)),
+    ];
+    for (log, want) in cases {
+        assert_eq!(OomReport::parse(log), want, "{log}");
+    }
+}
+
+#[test]
+fn a_failure_moves_the_layers_it_asked_for_between_a_tenth_and_a_quarter() {
+    let layers = |mb, experts| OomReport { mb, host: false }.expert_layers(experts, 40);
+    // 12,000 MB over 40 layers: 300 each.
+    assert_eq!(layers(None, Some(12_000)), 4);
+    assert_eq!(layers(Some(100), Some(12_000)), 4);
+    assert_eq!(layers(Some(2_000), Some(12_000)), 7);
+    assert_eq!(layers(Some(9_000), Some(12_000)), 10);
+    assert_eq!(layers(Some(9_000), None), 4);
 }

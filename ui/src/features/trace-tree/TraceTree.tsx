@@ -2,6 +2,7 @@ import { ChevronRight } from "lucide-react";
 import { memo, useLayoutEffect, useRef, useState } from "react";
 import { Markdown } from "../../Markdown";
 import { displayText } from "../../md";
+import { OutputText } from "../code/OutputText";
 import { usePoll } from "../poll/usePoll";
 import { formatToolDetail, previewToolDetail } from "./toolDetail";
 import {
@@ -112,7 +113,7 @@ export function ToolNode({ tool, active = false }: { tool: ToolItem; active?: bo
       {open && live && <LiveOutput text={live} />}
       {open && !live && tool.detail && (
         <>
-          <pre className="card-detail">{all ? output : preview.text}</pre>
+          <OutputText className="card-detail" text={all ? output : preview.text} />
           {preview.truncated && (
             <button type="button" className="quiet" aria-expanded={all} onClick={() => setAll(!all)}>
               {all ? "Show less" : "Show more"}

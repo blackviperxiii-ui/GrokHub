@@ -912,6 +912,10 @@ impl NativeEngine {
             return false;
         }
         let output = {
+            let _budget = crate::tools::output_budget::bind(
+                self.context_length
+                    .max(crate::tools::output_budget::MIN_CONTEXT_TOKENS),
+            );
             let _origin = crate::harness::OriginScope::enter(self.origin);
             let cancel = self.cancel.clone();
             let stop = move || cancel.is_cancelled();
