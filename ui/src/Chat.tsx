@@ -417,7 +417,7 @@ export const UNDO_NA = "N/A on native threads: the session is append-only.";
 export const BTW_HINT =
   "Use /btw or /side followed by a question to ask beside a running reply.";
 export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
-/** An embedded project chat, before its first message. */
+/** An embedded chat, before its first message. No page embeds one now. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
 export const AGENT_PLACEHOLDER = "Message the agent";
 /** Harness steering and discarded stubs never become chat bubbles (defense in depth). */
@@ -1836,7 +1836,7 @@ function ChatInner({
   remote?: boolean;
   /** Settings → Account offers Sign in with Grok here. */
   grokSignIn?: boolean;
-  /** An embedded project chat: it starts on a new session instead of the
+  /** An embedded chat, which no page uses now: it starts on a new session instead of the
    * last chat, has no dock, and names itself Agent. */
   embedded?: boolean;
   /** Cards for the right column under the docked companion, on wide windows. */

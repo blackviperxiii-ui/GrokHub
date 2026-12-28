@@ -32,8 +32,8 @@ const KIND_LABEL: Record<CodeActivityEntry["kind"], string> = {
   review: "Review",
 };
 
-/** The session as the last argument of a call, when there is one: the
- * project chat's own card calls exactly as it did before there was a session. */
+/** The session as the last argument of a call, when there is one;
+ * with none, the call names no session. */
 function forSession(conversationId?: string): [] | [string] {
   return conversationId === undefined ? [] : [conversationId];
 }

@@ -11539,16 +11539,6 @@ fieldset.channel label {
   }
 }
 
-@container code-side (max-width: 540px) {
-  .code-split {
-    grid-template-columns: 1fr;
-  }
-
-  .code > .code-split > .code-changed {
-    max-height: 35vh;
-  }
-}
-
 /* Core -> Library: fluid game cover tracks + container-driven detail reflow. */
 .library.page-shell .library-head .switch {
   flex-wrap: wrap;

@@ -110,7 +110,8 @@ pub fn check(config_dir: &Path, name: &str, arguments: &str, workspace: &Path) -
     )
 }
 
-/// Turns the guard on for a project chat, or marks normal Chat sessions
+/// Turns only the push guard on (`coding`); a chat with a project attached
+/// uses [`bind_project`]. Otherwise marks a normal Chat session
 /// isolated from coding/repo/shell tools and repository context.
 pub fn bind(config_dir: &Path, conversation_id: &str, coding: bool) {
     let guard: Option<code_guard::Guard> = coding.then(|| {

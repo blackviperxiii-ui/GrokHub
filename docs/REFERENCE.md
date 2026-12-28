@@ -167,13 +167,13 @@ Coding happens in **Chat with a project attached**. There is no separate Code pa
 - **Test** runs the project's test command on the click, with no confirm, and shows the result, the failed tests and the output. **Fix failing tests** sends them to the chat. **Run again** repeats the run.
 - **Ship** checks the change, then offers **Commit**, **Push** and **Open PR**. Each asks first and shows the exact text or command it will run.
 
-**What Ship checks.** The card lists what is in the way of a commit. These block it:
+**What Ship checks.** The card lists what is in the way of a commit. The main ones:
 
 - A reply is running, helper work is open, or the project is in the middle of a merge.
 - The change has no review, the review has blockers, or files or commits changed since the review.
 - The tests failed, or have not run on these files. A project with no known test command skips this check.
 - The secret scan flagged an added line or a file name (`.env*` except `.env.example`, `auth.json`, `secrets.json`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`). The scan reads added lines only and is not a full scanner.
-- The branch is the default branch or a protected one, or HEAD is detached. The card then offers **Make branch**.
+- The branch is the default branch or a protected one, HEAD is detached, or the default branch isn't known and the app didn't make this branch. The card then offers **Make branch**.
 - Git has no `user.name` or `user.email`, the repository signs its commits, or its own git config names a program to run.
 
 The commit holds exactly the reviewed files. No hook, signing program or editor runs. A push sends that commit by its id, and only while HEAD is still that commit and no file changed since. A pull request waits for the push.
@@ -194,7 +194,8 @@ A press that is refused shows the reason on its row and changes nothing. One mer
 
 - It never pushes `main`, the repo's default branch (read from the local `origin/HEAD`) or a branch protected in Settings → Code.
 - It never force-pushes and never deletes a branch.
-- It doesn't push from a detached HEAD, without an `origin` remote, or to a host other than GitHub unless that is turned on. A pull request opens on GitHub only.
+- The Ship card never pushes from a detached HEAD, and the agent's `git push origin HEAD` is refused there.
+- It doesn't push without an `origin` remote, or to a host other than GitHub unless that is turned on. A pull request opens on GitHub only.
 - The agent never merges a pull request, and never merges into a protected branch. That stays your call.
 
 **Settings → Code** holds the PR base, the protected branches, the other-hosts switch (`codeShip` in `shell.json`) and the board watcher.

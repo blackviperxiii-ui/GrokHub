@@ -137,7 +137,7 @@ describe("paletteRows", () => {
     expect(labels({ ...WEB, mods: true }, "")).not.toContain("Mods");
   });
 
-  it("keeps project chat off the palette while gating Settings: Code on developer mode", () => {
+  it("has no Code page row, and gates Settings: Code on developer mode", () => {
     const rows = labels({ ...DESKTOP, code: true }, "");
     expect(rows.slice(rows.indexOf("Chat"), rows.indexOf("Chat") + 2)).toEqual(["Chat", "History"]);
     expect(rows).not.toContain("Settings: Code");

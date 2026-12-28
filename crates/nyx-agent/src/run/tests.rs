@@ -7249,7 +7249,8 @@ fn after_a_resume_prompt_a_steer_is_the_last_user_item() {
         steer: Some(steer.clone()),
     };
     // Resume-shaped ask: Continue + Ask + Blocker (Order 0.109).
-    let resume = "Continue this project chat where it left off.\nAsk: check Notion\nBlocker: under the bar.";
+    let resume =
+        "Continue this project chat where it left off.\nAsk: check Notion\nBlocker: under the bar.";
     let input = LoopIn {
         client: &script,
         workspace: &dir,

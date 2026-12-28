@@ -441,7 +441,8 @@ described in [the archive](../archive/code-tab.md).
 - What asks first: Undo of a file, and Ship's Commit, Push and Open PR.
 - What is always refused: a push of `main`, of the repo's default branch or
   of a branch protected in Settings → Code; a force-push; deleting a branch;
-  a push from a detached HEAD or with no `origin` remote; and the agent
+  a Ship push, or the agent's `git push origin HEAD`, from a detached HEAD;
+  a push with no `origin` remote; and the agent
   merging a pull request or merging into a protected branch
   (`crates/nyx-code/src/chat_merge.rs`). A host other than GitHub is refused
   until it is turned on. A PR opens on GitHub only.

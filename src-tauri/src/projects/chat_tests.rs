@@ -240,7 +240,7 @@ fn an_attached_chat_hands_merges_into_main_to_the_person() {
         code_guard::apply(id, "merge_work", "{}", &work, None, Decision::Run),
         Decision::Run
     );
-    // Project chat's own guard is unchanged: it reads pushes only.
+    // The push guard alone (`check`) reads pushes only.
     assert_eq!(
         crate::code_agent::check(
             &config,

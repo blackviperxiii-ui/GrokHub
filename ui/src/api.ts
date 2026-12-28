@@ -6637,7 +6637,7 @@ export interface CodeActivityEntry {
 
 /** The session a push card belongs to: the agent window's Tasks panel,
  * which pushes the commit made there and works in that session's folder.
- * Left out, project chat's own card. */
+ * Left out, the app's own folder. */
 function forSession(conversationId?: string): { conversationId?: string } {
   return conversationId === undefined ? {} : { conversationId };
 }
