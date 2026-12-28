@@ -236,11 +236,17 @@ pub(super) fn after_tool_batch(
     {
         // A checkpoint between phases: name the Brief's done items still uncovered, once per change.
         state.checkpoint_at = state.evidence;
-        let due = crate::checkpoint::uncovered(
-            state.brief.as_ref(),
-            &crate::session_tools::todos_for(input.conversation_id),
-            state.evidence,
-        );
+        let due = if input.depth == 0
+            && crate::session_tools::self_update::active(input.conversation_id)
+        {
+            Vec::new()
+        } else {
+            crate::checkpoint::uncovered(
+                state.brief.as_ref(),
+                &crate::session_tools::todos_for(input.conversation_id),
+                state.evidence,
+            )
+        };
         if !due.is_empty() && due != state.checkpoint_due {
             let gaps = crate::checkpoint::Gaps {
                 uncovered: due.clone(),

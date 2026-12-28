@@ -10,6 +10,8 @@ export interface RailCardSpec {
   id: string;
   /** Lower number = higher placement priority (0 highest). */
   priority: number;
+  /** Visual top-to-bottom position when it differs from the space-allocation priority. */
+  displayPriority?: number;
   /** Importance tier for tight-space visibility and drop order. */
   value: RailValue;
   /** Cards without active content never claim a slot in the rail. */
@@ -125,7 +127,11 @@ export function layoutRail(
   }
 
   // Re-order admitted cards by priority for visual top-to-bottom placement.
-  kept.sort((a, b) => a.card.priority - b.card.priority || a.index - b.index);
+  kept.sort(
+    (a, b) =>
+      (a.card.displayPriority ?? a.card.priority) - (b.card.displayPriority ?? b.card.priority) ||
+      a.index - b.index,
+  );
 
   const keptIds = new Set(kept.map((item) => item.card.id));
   for (const item of eligible) {

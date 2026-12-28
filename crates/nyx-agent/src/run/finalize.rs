@@ -308,8 +308,11 @@ pub(super) fn handle_empty_reply(
     let mut drive_blocked = false;
     if let Some(drive) = state.drive.as_mut() {
         let todos = crate::session_tools::todos_for(input.conversation_id);
-        let gaps =
+        let mut gaps =
             crate::checkpoint::Gaps::of(state.brief.as_ref(), &todos, state.evidence, &kept.fresh);
+        if crate::session_tools::self_update::active(input.conversation_id) && input.depth == 0 {
+            gaps.uncovered.clear();
+        }
         match drive.check_with(&todos, state.evidence, &gaps) {
             crate::drive::Verdict::Push(note) => {
                 // A push that only lists open todos is the checklist, not a

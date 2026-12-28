@@ -605,6 +605,7 @@ export function RailTodoPlan({
   const slot = useRailSlot({
     id: "todos",
     priority: 0,
+    displayPriority: -2,
     value: "critical",
     hasContent: total > 0 && !dismissed,
     minHeight: 96,

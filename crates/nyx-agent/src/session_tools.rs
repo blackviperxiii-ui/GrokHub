@@ -19,6 +19,8 @@ use crate::mcp::{self, ElicitView};
 use crate::tools::ToolOutput;
 use crate::{CancelToken, LoopEvent, Usage};
 
+pub(crate) mod self_update;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TodoItem {
     pub id: String,
@@ -215,6 +217,7 @@ pub fn forget_session(session: &str) {
     if session.is_empty() {
         return;
     }
+    self_update::forget(session);
     todo_cache()
         .lock()
         .unwrap_or_else(|err| err.into_inner())
@@ -248,13 +251,20 @@ fn read_sidecar_todos(session: &str) -> Option<Vec<TodoItem>> {
 }
 
 fn load_todos(session: &str) -> Vec<TodoItem> {
-    if let Some(sidecar) = read_sidecar_todos(session) {
-        return sidecar;
-    }
-    let Ok(info) = crate::session::load_session(session) else {
-        return Vec::new();
+    let rows = if let Some(sidecar) = read_sidecar_todos(session) {
+        sidecar
+    } else {
+        let Ok(info) = crate::session::load_session(session) else {
+            return Vec::new();
+        };
+        replay_todos(&info.input())
     };
-    replay_todos(&info.input())
+    if self_update::saved_self_update(session, &rows) {
+        // Keep an empty sidecar so the old checklist is not replayed from history.
+        persist_todos(session, &[]);
+        return Vec::new();
+    }
+    rows
 }
 
 fn replay_todos(items: &[crate::InputItem]) -> Vec<TodoItem> {
@@ -283,6 +293,16 @@ fn todo_write(session: &str, arguments: &str, on_event: &mut dyn FnMut(LoopEvent
         _ => return ToolOutput::err("todo_write arguments must be a JSON object"),
     };
     let mut current = todos_for(session);
+    if self_update::active(session) {
+        if let Err(err) = apply_todos(&mut current.clone(), &value) {
+            return ToolOutput::err(err);
+        }
+        // Preserve the existing plan so a restart does not replay this ignored write.
+        persist_todos(session, &current);
+        return ToolOutput::ok(
+            "Updating this app does not use a Plan. Continue the update and verify the new version without writing todos.",
+        );
+    }
     if let Err(err) = apply_todos(&mut current, &value) {
         return ToolOutput::err(err);
     }

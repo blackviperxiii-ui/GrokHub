@@ -29,6 +29,7 @@ vi.mock("./transport", async (importOriginal) => ({
 
 import { ChatLeft, ChatSide, ChatSnapshot, RECENT_EMPTY, recentChats } from "./ChatSide";
 import { NyxDock } from "./NyxDock";
+import { RailTodoPlan } from "./features/todos/TodoPlan";
 import { RailProvider } from "./features/rail/RailContext";
 import { NO_STEPS } from "./xp";
 
@@ -226,6 +227,32 @@ describe("ChatSide", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each([320, 180])("places an active Plan between Nyx and Objectives in a %ipx rail", async (width) => {
+    const plan = [{ id: "1", content: "Fix the parser", status: "in_progress" }];
+    const view = (todos: typeof plan) => (
+      <RailProvider className="chat-side" bounds={{ width, height: 1400 }}>
+        <RailTodoPlan todos={todos} conversationId="c1" />
+        <ChatSide active conversationId="c1" pulse onOpen={() => {}} />
+        <NyxDock url="/nyx.jpg" mood="hanging-out" />
+      </RailProvider>
+    );
+    const { container, rerender } = render(view(plan));
+    await screen.findByRole("region", { name: "From Pulse" });
+    await screen.findByRole("region", { name: "Objectives" });
+    await screen.findByRole("region", { name: "PC rig" });
+    const ordered = () =>
+      Array.from(container.querySelectorAll<HTMLElement>("[data-rail-card]"))
+        .sort((a, b) => Number(a.style.order) - Number(b.style.order))
+        .map((el) => el.getAttribute("aria-label"));
+
+    await act(async () => {});
+    expect(ordered()).toEqual(["Nyx", "Agent plan", "Objectives", "PC rig", "From Pulse"]);
+
+    rerender(view([]));
+    await act(async () => {});
+    expect(ordered()).toEqual(["Nyx", "Objectives", "PC rig", "From Pulse"]);
   });
 
   it("drops overflowing From Pulse cleanly under calibrated 900px wide and 700px narrow heights when NyxDock is present", async () => {
