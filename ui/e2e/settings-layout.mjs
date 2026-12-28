@@ -32,6 +32,47 @@ const SIZES = [
   [5120, 1440],
 ];
 const EXPECTED_SECTIONS = 20;
+/** Filled-in answers for cards that otherwise stay on "Loading…". */
+const LONG_FOLDER = "/home/user/projects/a-long-folder-name/with-another-long-folder-name/inside";
+const REPLIES = {
+  get_pc_helpers: {
+    focusHelp: true,
+    windDown: false,
+    autoSleepMin: 30,
+    sleepChoices: [{ minutes: 0, label: "Never" }, { minutes: 30, label: "30 minutes" }],
+    sleepBlind: false,
+    rhythm: true,
+    rhythmGames: false,
+    rhythmMinutes: 120,
+    rhythmSummary: "Most active in the evening.",
+  },
+  get_pc_files: {
+    downloadsTidy: true,
+    modelDrop: true,
+    modelsFolder: LONG_FOLDER,
+    backupNudge: true,
+    importantFolders: [LONG_FOLDER, "/home/user/Documents"],
+    resumeCode: true,
+    codeFolders: [LONG_FOLDER],
+    netLog: true,
+    netDrops: 2,
+    netByHour: Array.from({ length: 24 }, (_, hour) => hour % 3),
+    netDown: false,
+    netLastSpeedMbps: 480,
+    printAlerts: true,
+    printCamera: true,
+    printers: [],
+  },
+  get_voice_route: { mode: "auto", redactPii: true },
+  get_storage: {
+    filesLine: `Your files are in ${LONG_FOLDER}`,
+    canReset: true,
+    folders: [{ key: "exports", line: `Exports: ${LONG_FOLDER}/exports` }],
+    models: { key: "models", line: `Local models: ${LONG_FOLDER}/models` },
+    waiting: `Files are waiting in ${LONG_FOLDER}`,
+    moves: [`${LONG_FOLDER} → /home/user/Documents`],
+  },
+};
 /** Browser tabs measuring at once. */
 const TABS = 3;
 
@@ -58,7 +99,7 @@ function measure() {
   const body = root.querySelector(".settings-body");
   const side = root.querySelector(".settings-side");
   const pane = root.querySelector(".settings-pane");
-  const list = root.querySelector("section.settings");
+  const list = root.querySelector(".settings");
   const box = (el) => el.getBoundingClientRect();
   const wide = box(root).width > 720;
 
@@ -67,7 +108,8 @@ function measure() {
   if (body.scrollWidth > body.clientWidth + 1) issues.push(`settings scroll sideways: ${body.scrollWidth} > ${body.clientWidth}`);
 
   const right = Math.max(0, ...[...list.children].map((el) => box(el).right));
-  const single = side.hasAttribute("data-single");
+  // The browser view has no section list.
+  const single = !side || side.hasAttribute("data-single");
   if (wide && !single) {
     if (box(side).left > box(pane).left) issues.push("the section list is right of the page");
     const gap = box(list).left - box(side).right;
@@ -111,41 +153,29 @@ function measure() {
     if (box(last).bottom > window.innerHeight + 1) issues.push("the last control can't be scrolled to");
     for (const el of scrolls) el.scrollTop = 0;
   }
-  const geo = { side: Math.round(box(side).left), list: [Math.round(box(list).left), Math.round(right)], tall: Math.round(box(list).height) };
+  const geo = { side: side && Math.round(box(side).left), list: [Math.round(box(list).left), Math.round(right)], tall: Math.round(box(list).height) };
   return { issues, geo };
 }
 
 const tabsNav = (page) => page.getByRole("navigation", { name: "Settings categories" }).getByRole("button");
 const sectionsNav = (page) => page.getByRole("navigation", { name: "Settings sections" }).getByRole("button");
 
-/** A tab on Settings with every section available. */
-async function openSettings(browser) {
+/** A tab on Settings with every section available, or the short page a paired browser gets. */
+async function openSettings(browser, remote = false) {
   const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
   await page.addInitScript(initScript(THEME));
-  await page.addInitScript(() => {
+  await page.addInitScript(({ remote, replies }) => {
     localStorage.setItem("nyx-show-developer-settings", "1");
     const invoke = window.__TAURI_INTERNALS__.invoke;
     window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
-      if (cmd === "get_pc_helpers") {
-        return {
-          focusHelp: true,
-          windDown: false,
-          autoSleepMin: 30,
-          sleepChoices: [{ minutes: 0, label: "Never" }, { minutes: 30, label: "30 minutes" }],
-          sleepBlind: false,
-          rhythm: true,
-          rhythmGames: false,
-          rhythmMinutes: 120,
-          rhythmSummary: "Most active in the evening.",
-        };
-      }
+      if (cmd in replies) return replies[cmd];
       const reply = await invoke(cmd, args);
-      return cmd === "get_capabilities" ? { ...reply, autoSetup: true } : reply;
+      return cmd === "get_capabilities" ? { ...reply, autoSetup: true, remote } : reply;
     };
-  });
+  }, { remote, replies: REPLIES });
   await page.goto(ORIGIN);
   await (await navButton(page, "Settings")).click();
-  await tabsNav(page).first().waitFor();
+  await page.locator(".settings-page .settings").waitFor();
   return page;
 }
 
@@ -159,10 +189,14 @@ async function listSections(page) {
 }
 
 async function checkSection(page, { tab, name }) {
-  const rows = [];
   await page.setViewportSize({ width: 1920, height: 1080 });
   await tabsNav(page).nth(tab).click();
-  await sectionsNav(page).filter({ hasText: new RegExp(`^${name}$`) }).click();
+  await sectionsNav(page).and(page.getByRole("button", { name, exact: true })).click();
+  return checkSizes(page, name);
+}
+
+async function checkSizes(page, name) {
+  const rows = [];
   await page.waitForTimeout(500);
   for (const [width, height] of SIZES) {
     await page.setViewportSize({ width, height });
@@ -192,6 +226,7 @@ try {
       for (let next = queue.shift(); next; next = queue.shift()) rows.push(...(await checkSection(page, next)));
     }),
   );
+  if (!ONLY) rows.push(...(await checkSizes(await openSettings(browser, true), "From a browser")));
   for (const { name, size, geo, issues } of rows) {
     if (issues.length > 0) failed += 1;
     console.log(`${issues.length ? "FAIL" : "ok  "} ${name} ${size} ${JSON.stringify(geo)} ${issues.join("; ")}`);

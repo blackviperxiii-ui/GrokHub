@@ -1839,17 +1839,24 @@ describe("LocalAi", () => {
     );
   });
 
-  it("shows the refused-task switch among its cards, and while the PC is still being read", async () => {
+  it("shows the refused-task switch among its cards, once the PC has been read", async () => {
     const base = PROFILES["8 GB GPU"];
     let answer!: (view: typeof base) => void;
     api.getLocalAi.mockReturnValue(new Promise((done) => (answer = done)));
     render(<LocalAi refusedTasks={<p>Refused tasks card</p>} />);
     expect(screen.getByText("Reading this PC's hardware…")).toBeInTheDocument();
-    expect(screen.getByText("Refused tasks card")).toBeInTheDocument();
+    expect(screen.queryByText("Refused tasks card")).toBeNull();
 
     act(() => answer(base));
     await waitFor(() => expect(screen.queryByText("Reading this PC's hardware…")).toBeNull());
     expect(screen.getAllByText("Refused tasks card")).toHaveLength(1);
     expect(screen.getByText("Refused tasks card").closest(".settings-cards")).not.toBeNull();
+  });
+
+  it("still offers the refused-task switch when the PC can't be read", async () => {
+    api.getLocalAi.mockRejectedValue("No hardware report");
+    render(<LocalAi refusedTasks={<p>Refused tasks card</p>} />);
+    expect(await screen.findByText("No hardware report")).toBeInTheDocument();
+    expect(screen.getByText("Refused tasks card")).toBeInTheDocument();
   });
 });

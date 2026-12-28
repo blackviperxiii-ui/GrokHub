@@ -398,7 +398,9 @@ export function LocalAi({
   if (!view || !draft) {
     return (
       <section className="local-ai" aria-label="Local AI">
-        {refusedTasks && <div className="settings-cards">{refusedTasks}</div>}
+        {/* Not while reading: the card would remount among the others and drop
+            the focus a Settings search just put on it. */}
+        {note?.error && refusedTasks && <div className="settings-cards">{refusedTasks}</div>}
         <div className="local-empty-state">
           <p className={noteClass} role="status">
             {note?.text ?? "Reading this PC's hardware…"}

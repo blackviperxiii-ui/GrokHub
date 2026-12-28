@@ -934,30 +934,35 @@ function RemoteSettings({
         <div className="settings-pane">
           <div className="settings">
             <p className="note">{REMOTE_NOTE}</p>
-            <dl>
-              <dt>xAI API key</dt>
-              <dd>{settings.hasApiKey ? "Saved on your computer." : "Not set yet."}</dd>
-              <dt>Grok sign-in</dt>
-              <dd>{settings.signedIn ? "Signed in on your computer." : "Not signed in."}</dd>
-              <dt>Version</dt>
-              <dd>{settings.version}</dd>
-            </dl>
-            <section className="settings-group" aria-label={SECTION_LABELS.defaults}>
-              <h2>{SECTION_LABELS.defaults}</h2>
-              <Defaults settings={settings} readOnly />
-            </section>
-            <section className="settings-group" aria-label={SECTION_LABELS.behavior}>
-              <h2>{SECTION_LABELS.behavior}</h2>
-              <Behavior tray readOnly />
-            </section>
-            <section className="settings-group" aria-label={SECTION_LABELS.privacy}>
-              <h2>{SECTION_LABELS.privacy}</h2>
-              <Privacy readOnly />
-            </section>
-            <section className="settings-group" aria-label={SECTION_LABELS.background}>
-              <h2>{SECTION_LABELS.background}</h2>
-              <Background />
-            </section>
+            <div className="settings-cards">
+              <section className="settings-group" aria-label={SECTION_LABELS.account}>
+                <h2>{SECTION_LABELS.account}</h2>
+                <dl>
+                  <dt>xAI API key</dt>
+                  <dd>{settings.hasApiKey ? "Saved on your computer." : "Not set yet."}</dd>
+                  <dt>Grok sign-in</dt>
+                  <dd>{settings.signedIn ? "Signed in on your computer." : "Not signed in."}</dd>
+                  <dt>Version</dt>
+                  <dd>{settings.version}</dd>
+                </dl>
+              </section>
+              <section className="settings-group" aria-label={SECTION_LABELS.defaults}>
+                <h2>{SECTION_LABELS.defaults}</h2>
+                <Defaults settings={settings} readOnly />
+              </section>
+              <section className="settings-group" aria-label={SECTION_LABELS.behavior}>
+                <h2>{SECTION_LABELS.behavior}</h2>
+                <Behavior tray readOnly />
+              </section>
+              <section className="settings-group" aria-label={SECTION_LABELS.privacy}>
+                <h2>{SECTION_LABELS.privacy}</h2>
+                <Privacy readOnly />
+              </section>
+              <section className="settings-group" aria-label={SECTION_LABELS.background}>
+                <h2>{SECTION_LABELS.background}</h2>
+                <Background />
+              </section>
+            </div>
           </div>
         </div>
       </div>
@@ -972,13 +977,15 @@ const SETTING_ROW_SELECTORS = [
   "summary",
   ".chip-group",
   "form",
-  ".settings-group",
-  ".card",
   "li",
   "dt",
   "h2",
   "h3",
   "p",
+  // Whole cards last: a jump to a card's heading or note must not focus the
+  // card's first switch or button, where a second Enter would press it.
+  ".settings-group",
+  ".card",
 ] as const;
 
 const FOCUSABLE_SELECTOR =

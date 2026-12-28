@@ -10315,20 +10315,7 @@ fieldset.channel label {
   line-height: var(--lh-caption);
 }
 
-/* Settings → PC helpers, files and printers: each helper's extras sit under
-   its own note, and the next helper starts a step lower. */
-.pc-files > * + * {
-  margin-top: var(--space-8);
-}
-
-.pc-files > .toggle-row {
-  margin-top: var(--space-16);
-}
-
-.pc-files > .toggle-row:first-child {
-  margin-top: 0;
-}
-
+/* Settings → PC helpers, files and printers. */
 .pc-files .list {
   padding-left: var(--space-16);
 }

@@ -138,7 +138,16 @@ vi.mock("./features/settings/KeepThingsTidy", () => ({
   KeepThingsTidy: () => <p>Keep things tidy: Automatic</p>,
 }));
 vi.mock("./Privacy", () => ({
-  Privacy: ({ readOnly }: { readOnly?: boolean }) => <p>{readOnly ? "Privacy read-only" : "Privacy panel"}</p>,
+  Privacy: ({ readOnly }: { readOnly?: boolean }) =>
+    readOnly ? (
+      <p>Privacy read-only</p>
+    ) : (
+      <section className="settings-group">
+        <button type="button">Offline switch</button>
+        <p>Privacy panel</p>
+        <p>Encrypted memory: on</p>
+      </section>
+    ),
 }));
 vi.mock("./features/error-reports/ErrorReports", () => ({
   ErrorReports: ({ onOpenDiagnostics }: { onOpenDiagnostics?: () => void }) => (
@@ -661,7 +670,15 @@ describe("Settings", () => {
     render(<Settings caps={{ ...BASICS, remote: true }} />);
     expect(await screen.findByText(REMOTE_NOTE)).toBeInTheDocument();
     expect(screen.queryByText(/^Game companion row/)).toBeNull();
-    // Wide pages lay these out in columns, so each heading travels with its own values.
+    // Each heading travels with its own values, as a card in the shared grid.
+    const cards = screen.getAllByRole("region").filter((el) => el.parentElement?.matches(".settings-cards"));
+    expect(cards.map((el) => el.getAttribute("aria-label"))).toEqual([
+      "Account",
+      "Defaults",
+      "Behavior",
+      "Privacy & data",
+      "Background",
+    ]);
     const defaults = screen.getByRole("region", { name: "Defaults" });
     expect(within(defaults).getByRole("heading", { name: "Defaults" })).toBeInTheDocument();
     expect(within(defaults).getByText("Work folder")).toBeInTheDocument();
@@ -1043,6 +1060,15 @@ describe("Settings", () => {
     expect(stylesCss).toMatch(
       /\.settings-nav button\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
     );
+  });
+
+  it("lands a search on the note it names, not on the first control of that note's card", async () => {
+    render(<Settings caps={DESKTOP} />);
+    const search = await screen.findByRole("combobox", { name: "Search settings" });
+    await userEvent.type(search, "Encrypted memory{Enter}");
+    await waitFor(() => expect(screen.getByText("Encrypted memory: on")).toHaveFocus());
+    expect(screen.getByText("Encrypted memory: on")).toHaveClass("setting-search-hit");
+    expect(screen.getByRole("button", { name: "Offline switch" })).not.toHaveFocus();
   });
 
   it("clears settings search on Escape without closing Settings and shows empty state when unmatched", async () => {
