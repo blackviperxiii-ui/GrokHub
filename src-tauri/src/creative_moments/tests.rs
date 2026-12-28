@@ -182,7 +182,17 @@ cp "$here/fixture.png" "$out"
     }
 
     fn act(&self, action: Action) {
-        act(&self.dir, action, self.now.get()).unwrap();
+        act(&self.dir, action).unwrap();
+    }
+
+    /// Limits an earlier build saved to the state file.
+    fn caps(&self, daily: u32, monthly: u32) {
+        update(&self.dir, |s| {
+            s.daily_cap_cents = daily;
+            s.monthly_cap_cents = monthly;
+            Ok(())
+        })
+        .unwrap();
     }
 
     fn advance(&self, ms: u64) {
@@ -323,23 +333,42 @@ fn unsafe_pictures_and_missing_safety_checker_share_nothing() {
 }
 
 #[test]
-fn snooze_and_mute_discard_a_picture_in_progress() {
-    for action in [Action::Snooze, Action::Mute] {
-        let f = Fixture::new();
-        f.act(Action::Enable);
-        f.act(Action::CloudOn);
-        f.cancel_on_check.set(Some(action));
-        assert_eq!(f.run(), None);
-        assert_eq!(f.checked.get(), 1);
-        assert!(f.pictures().is_empty());
-        assert_eq!(f.staged(), 0);
-        f.advance(2 * cm::HOUR_MS);
-        assert_eq!(f.run(), None);
-        assert_eq!(f.runs(), 1);
-        assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 0);
-        f.act(Action::Enable);
-        assert!(f.run().is_some());
-    }
+fn turning_it_off_discards_a_picture_in_progress() {
+    let f = Fixture::new();
+    f.act(Action::Enable);
+    f.act(Action::CloudOn);
+    f.cancel_on_check.set(Some(Action::Mute));
+    assert_eq!(f.run(), None);
+    assert_eq!(f.checked.get(), 1);
+    assert!(f.pictures().is_empty());
+    assert_eq!(f.staged(), 0);
+    f.advance(2 * cm::HOUR_MS);
+    assert_eq!(f.run(), None);
+    assert_eq!(f.runs(), 1);
+    assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 0);
+    f.act(Action::Enable);
+    assert!(f.run().is_some());
+}
+
+#[test]
+fn the_question_is_asked_until_yes_or_no_is_saved() {
+    let f = Fixture::new();
+    // The wire shape the window reads: no limits, spending or snooze.
+    let shown = || serde_json::to_value(view(&f.dir).unwrap()).unwrap();
+    assert_eq!(
+        shown(),
+        serde_json::json!({"enabled": false, "cloud": false, "answered": false, "cloudImageCents": 2})
+    );
+    f.act(Action::Mute);
+    assert_eq!(
+        shown(),
+        serde_json::json!({"enabled": false, "cloud": false, "answered": true, "cloudImageCents": 2})
+    );
+    // A memory wipe keeps the answer.
+    clear(&f.dir).unwrap();
+    assert_eq!(shown()["answered"], true);
+    f.act(Action::Enable);
+    assert_eq!(shown()["enabled"], true);
 }
 
 #[test]
@@ -388,7 +417,7 @@ fn cloud_fallback_requires_opt_in_and_respects_spending_limits() {
     assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 0);
 
     f.act(Action::CloudOn);
-    set_caps(&f.dir, 2, 4).unwrap();
+    f.caps(2, 4);
     // Use a day early in a month so the next day is in the same month.
     while !crate::nudges::local_day(f.now.get(), 0).ends_with("-01") {
         f.advance(cm::DAY_MS);
@@ -410,12 +439,12 @@ fn cloud_fallback_requires_opt_in_and_respects_spending_limits() {
     assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 1);
 
     // Keep the monthly limit across days within the same month.
-    set_caps(&f.dir, 2, 2).unwrap();
+    f.caps(2, 2);
     f.advance(cm::DAY_MS);
     assert_eq!(f.run(), None);
     assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 1);
 
-    set_caps(&f.dir, 2, 4).unwrap();
+    f.caps(2, 4);
     assert!(f.run().is_some());
     assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 2);
     assert_eq!(load(&f.dir).unwrap().charges.len(), 2);

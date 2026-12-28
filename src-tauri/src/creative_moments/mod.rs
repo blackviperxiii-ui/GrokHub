@@ -50,24 +50,11 @@ fn update<T>(dir: &Path, f: impl FnOnce(&mut State) -> Result<T, String>) -> Res
     Ok(out)
 }
 
-fn act(dir: &Path, action: Action, now: u64) -> Result<(), String> {
+fn act(dir: &Path, action: Action) -> Result<(), String> {
     let _lock = lock();
     EPOCH.fetch_add(1, Ordering::SeqCst);
     let mut state = load(dir)?;
-    state.apply(action, now);
-    save(dir, &state)
-}
-
-fn set_caps(dir: &Path, daily: u32, monthly: u32) -> Result<(), String> {
-    if daily > 1000 || monthly > 10_000 || daily > monthly {
-        return Err("Set a daily limit of at most $10 and a monthly limit of at most $100, with the daily limit no higher than the monthly one.".into());
-    }
-    let _lock = lock();
-    EPOCH.fetch_add(1, Ordering::SeqCst);
-    let mut state = load(dir)?;
-    state.daily_cap_cents = daily;
-    state.monthly_cap_cents = monthly;
-    state.revision = state.revision.wrapping_add(1);
+    state.apply(action);
     save(dir, &state)
 }
 
@@ -323,9 +310,8 @@ fn tick(cx: &Context<'_>) -> Result<Option<Delivered>, String> {
         if stopped.get() {
             return true;
         }
-        let now = (cx.now)();
         let mut no = EPOCH.load(Ordering::SeqCst) != epoch
-            || !load(dir).is_ok_and(|s| s.still_allowed(revision, now))
+            || !load(dir).is_ok_and(|s| s.still_allowed(revision))
             || (cx.busy)()
             || halted(dir);
         if !no && last_os.get().elapsed() >= Duration::from_secs(2) {
@@ -343,7 +329,7 @@ fn tick(cx: &Context<'_>) -> Result<Option<Delivered>, String> {
     }
 
     update(dir, |s| {
-        if !s.still_allowed(revision, (cx.now)()) {
+        if !s.still_allowed(revision) {
             return Err("Creative Moments stopped".into());
         }
         s.start_attempt((cx.now)(), &day);
@@ -378,7 +364,7 @@ fn tick(cx: &Context<'_>) -> Result<Option<Delivered>, String> {
                 return Ok(None);
             }
             let day = crate::nudges::local_day((cx.now)(), cx.offset);
-            update(dir, |s| s.reserve_cloud(revision, (cx.now)(), &day))?;
+            update(dir, |s| s.reserve_cloud(revision, &day))?;
             let cloud_dir = staging.dir.join("cloud");
             let p =
                 crate::imagine::creative_cloud(client.as_ref(), &idea.prompt, &stop, &cloud_dir)?;
@@ -393,13 +379,13 @@ fn tick(cx: &Context<'_>) -> Result<Option<Delivered>, String> {
         return Ok(None);
     }
 
-    // Delivery and the user's controls share this lock: once a snooze or mute
-    // returns, no earlier run can share a picture.
+    // Delivery and the user's controls share this lock: once turning it
+    // off returns, no earlier run can share a picture.
     let _lock = lock();
     let mut state = load(dir)?;
     let now = (cx.now)();
     if EPOCH.load(Ordering::SeqCst) != epoch
-        || !state.still_allowed(revision, now)
+        || !state.still_allowed(revision)
         || (cx.busy)()
         || quiet(dir, now, cx.offset)
     {
@@ -484,7 +470,7 @@ pub(crate) fn start(app: AppHandle, chat_busy: fn(&AppHandle) -> bool) {
                 let dir = tauri::Manager::state::<crate::ShellState>(&app)
                     .config_dir
                     .clone();
-                let enabled = load(&dir).is_ok_and(|s| s.active(nyx_core::now_ms()));
+                let enabled = load(&dir).is_ok_and(|s| s.enabled);
                 let may_fire = nyx_core::scheduler_lease::shell_may_fire(
                     nyx_core::scheduler_lease::read_lease(&dir).as_ref(),
                     std::process::id(),
@@ -556,34 +542,19 @@ pub(crate) fn clear(dir: &Path) -> Result<(), String> {
 pub(crate) struct View {
     enabled: bool,
     cloud: bool,
-    snoozed_until: u64,
-    daily_cap_cents: u32,
-    monthly_cap_cents: u32,
-    spent_today_cents: u32,
-    spent_month_cents: u32,
+    /// Yes or No was picked, so the app doesn't ask again.
+    answered: bool,
     cloud_image_cents: u32,
-    latest: Option<Delivered>,
 }
 
 fn view(dir: &Path) -> Result<View, String> {
     let _lock = lock();
     let s = load(dir)?;
-    let now = nyx_core::now_ms();
-    let day = crate::nudges::local_day(now, crate::scheduler::utc_offset().unwrap_or(0));
     Ok(View {
         enabled: s.enabled,
         cloud: s.cloud,
-        snoozed_until: if s.snoozed_until > now {
-            s.snoozed_until
-        } else {
-            0
-        },
-        daily_cap_cents: s.daily_cap_cents,
-        monthly_cap_cents: s.monthly_cap_cents,
-        spent_today_cents: s.spent_day(&day),
-        spent_month_cents: s.spent_month(&day),
+        answered: s.answered(),
         cloud_image_cents: cm::CLOUD_CENTS,
-        latest: s.latest,
     })
 }
 
@@ -610,21 +581,7 @@ pub(crate) async fn creative_moments_action(
 ) -> Result<View, String> {
     let dir = state.config_dir.clone();
     blocking(move || {
-        act(&dir, action, nyx_core::now_ms())?;
-        view(&dir)
-    })
-    .await
-}
-
-#[tauri::command]
-pub(crate) async fn creative_moments_caps(
-    state: tauri::State<'_, crate::ShellState>,
-    daily_cents: u32,
-    monthly_cents: u32,
-) -> Result<View, String> {
-    let dir = state.config_dir.clone();
-    blocking(move || {
-        set_caps(&dir, daily_cents, monthly_cents)?;
+        act(&dir, action)?;
         view(&dir)
     })
     .await

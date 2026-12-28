@@ -3311,6 +3311,36 @@ describe("Chat history", () => {
     expect(api.chatPicture).toHaveBeenCalledWith(picture);
   });
 
+  it("never shows Creative Moments settings, even on the desktop before Yes or No", async () => {
+    const desktop = window as unknown as Record<string, unknown>;
+    const invoke = vi.fn(async (command: string): Promise<unknown> => {
+      if (command === "creative_moments") return { enabled: true, cloud: true, answered: false, cloudImageCents: 2 };
+      if (command.startsWith("plugin:event|")) return 1;
+      throw new Error(`not mocked: ${command}`);
+    });
+    desktop.__TAURI_INTERNALS__ = { invoke, transformCallback: (fn: unknown) => fn };
+    desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+    try {
+      const { unmount } = render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith(
+          "plugin:event|listen",
+          expect.objectContaining({ event: "creative-moments" }),
+          undefined,
+        ),
+      );
+      await act(() => new Promise<void>((done) => setTimeout(done, 0)));
+      expect(screen.queryByText(/Creative Moments|limit \(\$\)|Cloud spending/)).toBeNull();
+      expect(screen.queryByRole("button", { name: /Creative Moments|Snooze|Mute|Save limits/ })).toBeNull();
+      expect(screen.queryByRole("spinbutton")).toBeNull();
+      expect(invoke.mock.calls.map(([command]) => command)).not.toContain("creative_moments");
+      unmount();
+    } finally {
+      delete desktop.__TAURI_INTERNALS__;
+      delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+    }
+  });
+
   it("turns a saved chat's lines into bubbles and one muted tools line", () => {
     expect(itemsFrom(SAVED)).toEqual([
       { kind: "user", text: "pick a paint colour" },
