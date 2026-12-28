@@ -27,6 +27,7 @@ The format follows Meta's "compass, not encyclopedia" write-up (Engineering at M
 | [pulse-weather](pulse-weather.md) | Pulse Weather: early-AM Open-Meteo forecast and US NWS alerts |
 | [print-alerts](print-alerts.md) | Command Centre card 60: LAN 3D printer finish/fail Pulse alerts |
 | [creality](creality.md) | `crates/nyx-core/src/creality/`: 3D printer router, print checks, and the tap-gated print3d tools |
+| [print-ledger](print-ledger.md) | `crates/nyx-core/src/print_ledger.rs`: the filament and resin ledger, print history and cloned slices |
 | [print3d](print3d.md) | `crates/nyx-core/src/print3d/`: the paint in a 3MF, read, kept through edits, and written back |
 | [print3d-pipeline](print3d-pipeline.md) | `crates/nyx-core/src/print3d/` and `sidecars/mesh-worker/`: OrcaSlicer CLI, `lib3mf` I/O, mesh worker |
 | [blender](blender.md) | `crates/nyx-core/src/blender/` and `addons/blender/`: headless runs, four-view previews, the live bridge add-on |

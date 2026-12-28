@@ -17,10 +17,11 @@ use nyx_core::creality::{
     PreflightAsk, Receipt, SlotRef, StartPermit, Target, ToolNeed, UserTap, Verdict, RECEIPT_TTL,
 };
 use nyx_core::print3d::{extract_plate_gcode, Painted, PaintedSummary, WasteReduction};
+use nyx_core::print_ledger::KNOWN_GOOD_DIR;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-use super::{library, require_print_lab};
+use super::{ledger, library, require_print_lab};
 use crate::{off_main, ShellState};
 
 const MAX_PENDING_CARDS: usize = 16;
@@ -82,20 +83,27 @@ fn gcode_name_for(file: &str) -> String {
     }
 }
 
-struct LoadedFile {
-    upload_name: String,
-    gcode_bytes: Option<Vec<u8>>,
+pub(super) struct LoadedFile {
+    pub(super) upload_name: String,
+    pub(super) gcode_bytes: Option<Vec<u8>>,
     summary: Option<PaintedSummary>,
     has_paint_color: bool,
     has_slice_info: bool,
     prediction_s: Option<f64>,
 }
 
-fn load_library_file(config: &Path, file: &str) -> Result<LoadedFile, String> {
-    let path = library::library_path(config, file)?;
+pub(super) fn load_library_file(config: &Path, file: &str) -> Result<LoadedFile, String> {
+    // A copy of a print that went well is kept beside the models.
+    let clone = file
+        .strip_prefix(KNOWN_GOOD_DIR)
+        .and_then(|rest| rest.strip_prefix('/'));
+    let path = match clone {
+        Some(name) => ledger::clone_path(config, name)?,
+        None => library::library_path(config, file)?,
+    };
     let raw = fs::read(&path).map_err(|e| format!("Couldn't read {file}: {e}"))?;
     let lower = file.to_ascii_lowercase();
-    let upload_name = gcode_name_for(file);
+    let upload_name = gcode_name_for(clone.unwrap_or(file));
     if lower.ends_with(".gcode") {
         return Ok(LoadedFile {
             upload_name,
