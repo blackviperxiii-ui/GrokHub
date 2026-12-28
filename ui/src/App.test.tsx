@@ -1624,7 +1624,7 @@ describe("App", () => {
     }
   });
 
-  it("hides Settings: Code in the command palette until Code in a project has been used", async () => {
+  it("hides Settings: Code in the command palette until Attach project in Chat has been used", async () => {
     api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
     render(<App />);
     await screen.findByRole("navigation", { name: "Views" });
@@ -1632,11 +1632,12 @@ describe("App", () => {
     await userEvent.keyboard("{Control>}k{/Control}");
     let paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });
     expect(within(paletteDialog).queryByRole("option", { name: "Settings: Code" })).toBeNull();
+    expect(within(paletteDialog).queryByRole("option", { name: "Code in a project" })).toBeNull();
     await userEvent.keyboard("{Escape}");
 
     await userEvent.keyboard("{Control>}k{/Control}");
     paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });
-    await userEvent.click(within(paletteDialog).getByRole("option", { name: "Code in a project" }));
+    await userEvent.click(within(paletteDialog).getByRole("option", { name: "Attach project in Chat" }));
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
 
     await userEvent.keyboard("{Control>}k{/Control}");

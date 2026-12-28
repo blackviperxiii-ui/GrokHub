@@ -89,7 +89,11 @@ import "./features/chat-handoff/busy-mode.css";
 import { OutputChat } from "./features/code/locateApi";
 import { GoalAsk } from "./features/chat/GoalAsk";
 import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachChips";
-import { ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
+import { ProjectFilePicker } from "./features/composer-attach/ProjectFilePicker";
+import { activeFileMention, hasUnattachedMention, insertFileMention } from "./features/composer-attach/mentions";
+import { chatProjectFiles } from "./features/projects/api";
+import { openProjectPicker, ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
+import { ProjectResumeChip } from "./features/projects/ProjectResumeChip";
 import { ChatActionBar, ChatActionCard, type ChatActionItem } from "./features/chat-actions/ChatActions";
 import { chatTurnMark } from "./features/chat-actions/api";
 import { REVIEW_ASK, chatActionOf, type ChatAction } from "./features/chat-actions/actions";
@@ -1967,12 +1971,62 @@ function ChatInner({
   const ghostTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const attach = useAttachments(conversationId, { remote });
-  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, embedded);
+  const hasProject = !remote && !embedded && Boolean(bound && !bound.missing);
+  const { rows: slashRows, fresh: slashFresh } = useSlashHits(draft, Boolean(embedded || actionsIn));
   const [slashAt, setSlashAt] = useState(0);
   // Escape hides the list until the draft changes.
   const [slashShut, setSlashShut] = useState<string | null>(null);
   const slashOpen = slashRows.length > 0 && slashShut !== draft;
   const slashPick = Math.min(slashAt, slashRows.length - 1);
+  const showMentionHint = !remote && !embedded && !hasProject && hasUnattachedMention(draft);
+  const [draftCaret, setDraftCaret] = useState(0);
+  const [mentionShut, setMentionShut] = useState<string | null>(null);
+  const [mentionAt, setMentionAt] = useState(0);
+  const [mentionHits, setMentionHits] = useState<{ chat: string; query: string; files: string[] }>({
+    chat: "",
+    query: "",
+    files: [],
+  });
+  const mentionSeq = useRef(0);
+  const fileMention =
+    hasProject && !slashOpen && mentionShut !== draft ? activeFileMention(draft, draftCaret) : null;
+  const fileMentionQuery = fileMention?.query ?? null;
+  useEffect(() => {
+    if (!hasProject || fileMentionQuery === null) return;
+    const seq = ++mentionSeq.current;
+    const chat = conversationId;
+    const query = fileMentionQuery;
+    chatProjectFiles(chat, query).then(
+      (files) => {
+        if (mentionSeq.current === seq) {
+          setMentionHits({ chat, query, files: Array.isArray(files) ? files : [] });
+        }
+      },
+      () => {
+        if (mentionSeq.current === seq) setMentionHits({ chat, query, files: [] });
+      },
+    );
+  }, [hasProject, conversationId, fileMentionQuery]);
+  const mentionFiles =
+    fileMention && mentionHits.chat === conversationId && mentionHits.query === fileMention.query
+      ? mentionHits.files
+      : [];
+  const mentionOpen = Boolean(fileMention && mentionFiles.length > 0);
+  const mentionPick = mentionOpen ? Math.min(mentionAt, mentionFiles.length - 1) : 0;
+  function insertPickedFile(relPath: string, replaceRange?: { start: number; end: number }) {
+    const caret = composerRef.current?.selectionStart ?? draft.length;
+    const next = insertFileMention(draft, caret, relPath, replaceRange);
+    setDraft(next.text);
+    setDraftCaret(next.caret);
+    setMentionShut(null);
+    setMentionAt(0);
+    window.requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(next.caret, next.caret);
+    });
+  }
   // The game a "Leave a note" chip opened the note dialog for.
   const [noteFor, setNoteFor] = useState<number | null>(null);
   const [noteSaved, setNoteSaved] = useNoteStatus();
@@ -4253,6 +4307,26 @@ function ChatInner({
           return;
         }
       }
+    } else if (mentionOpen && fileMention) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        setMentionAt((mentionPick + step + mentionFiles.length) % mentionFiles.length);
+        return;
+      }
+      if ((event.key === "Tab" || event.key === "Enter") && !event.shiftKey) {
+        const picked = mentionFiles[mentionPick];
+        if (picked) {
+          event.preventDefault();
+          insertPickedFile(picked, { start: fileMention.start, end: fileMention.end });
+          return;
+        }
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMentionShut(draft);
+        return;
+      }
     } else if (event.key === "Tab" && !event.shiftKey && ghost) {
       event.preventDefault();
       // A model wrote the suggestion: taken with Tab, it isn't typed.
@@ -4530,6 +4604,16 @@ function ChatInner({
         />
       )}
       {!remote && !embedded && <ProjectHeader state={project} />}
+      {hasProject && (
+        <ProjectResumeChip
+          conversationId={conversationId}
+          enabled={hasProject}
+          busy={busy}
+          onResume={(prompt) => {
+            void deliver(prompt, [], false);
+          }}
+        />
+      )}
       {actionsIn && <ChatActionBar conversationId={actionsIn} busy={busy} onRun={(action) => runChatAction(action, actionsIn)} />}
       <QuickChips
         chips={stripChips}
@@ -4836,6 +4920,14 @@ function ChatInner({
         </div>
       )}
       <QueuedTasks lines={queued} />
+      {showMentionHint && (
+        <div id="composer-mention-hint" className="composer-mention-hint" role="status">
+          <span>Attach a project to use @file mentions.</span>
+          <button type="button" className="link" onClick={openProjectPicker}>
+            Attach project
+          </button>
+        </div>
+      )}
       <form className={glow && busyHere ? "composer slash-wrap glowing" : "composer slash-wrap"} onSubmit={send}>
         {slashOpen && (
           <SlashMenu
@@ -4845,10 +4937,37 @@ function ChatInner({
             onPick={(hit) => pickSlash(hit, true)}
           />
         )}
+        {mentionOpen && fileMention && (
+          <ul className="file-mention-menu" id="file-mention-menu" role="listbox" aria-label="Project files">
+            {mentionFiles.map((relPath, i) => (
+              <li
+                key={relPath}
+                id={`file-mention-row-${i}`}
+                role="option"
+                aria-selected={i === mentionPick}
+                className={i === mentionPick ? "project-file-row on" : "project-file-row"}
+                onMouseEnter={() => setMentionAt(i)}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  insertPickedFile(relPath, { start: fileMention.start, end: fileMention.end });
+                }}
+              >
+                <code>{relPath}</code>
+              </li>
+            ))}
+          </ul>
+        )}
         {!remote && (
           <AttachButton onPick={() => void attach.pick()} busy={busy} full={attach.files.length >= ATTACH_MAX} />
         )}
         {!remote && !embedded && <ProjectChip state={project} busy={busy} />}
+        {hasProject && (
+          <ProjectFilePicker
+            conversationId={conversationId}
+            busy={busy}
+            onPick={(relPath) => insertPickedFile(relPath)}
+          />
+        )}
         <div className="composer-ghost-wrap">
           {ghost ? (
             <div className="composer-ghost" aria-hidden="true">
@@ -4859,18 +4978,30 @@ function ChatInner({
           <textarea
             ref={composerRef}
             aria-label={embedded ? AGENT_PLACEHOLDER : "Message"}
+            aria-describedby={showMentionHint ? "composer-mention-hint" : undefined}
             placeholder={embedded ? AGENT_PLACEHOLDER : PLACEHOLDER}
             value={draft}
             rows={2}
-            role={slashOpen ? "combobox" : undefined}
-            aria-expanded={slashOpen ? true : undefined}
-            aria-controls={slashOpen ? "slash-menu" : undefined}
-            aria-activedescendant={slashOpen ? `slash-row-${slashPick}` : undefined}
+            role={slashOpen || mentionOpen ? "combobox" : undefined}
+            aria-expanded={slashOpen || mentionOpen ? true : undefined}
+            aria-controls={slashOpen ? "slash-menu" : mentionOpen ? "file-mention-menu" : undefined}
+            aria-activedescendant={
+              slashOpen
+                ? `slash-row-${slashPick}`
+                : mentionOpen
+                  ? `file-mention-row-${mentionPick}`
+                  : undefined
+            }
             onChange={(e) => {
               if (!e.target.value.trim()) boxUntyped.current = [];
               setDraft(e.target.value);
+              setDraftCaret(e.target.selectionStart ?? e.target.value.length);
               setSlashAt(0);
+              setMentionAt(0);
               ghostGen.current += 1;
+            }}
+            onSelect={(e) => {
+              setDraftCaret(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
             }}
             onKeyDown={onKeyDown}
             onPaste={attach.onPaste}

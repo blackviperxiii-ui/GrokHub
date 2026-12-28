@@ -2,7 +2,7 @@
 // them without loading Settings.
 import type { Capabilities } from "./api";
 
-export type Section = "general" | "account" | "defaults" | "behavior" | "appearance" | "personality" | "playbooks" | "permissions" | "privacy" | "background" | "autoSetup" | "pcHelpers" | "code" | "pulse" | "localAi" | "aiModels" | "webAccess" | "labs" | "errorReports" | "about";
+export type Section = "general" | "account" | "defaults" | "behavior" | "appearance" | "personality" | "playbooks" | "permissions" | "privacy" | "background" | "autoSetup" | "pcHelpers" | "slicerEngines" | "code" | "pulse" | "localAi" | "aiModels" | "webAccess" | "labs" | "errorReports" | "about";
 
 export const SECTION_LABELS: Record<Section, string> = {
   general: "General",
@@ -17,6 +17,7 @@ export const SECTION_LABELS: Record<Section, string> = {
   background: "Background",
   autoSetup: "Auto setup",
   pcHelpers: "PC helpers",
+  slicerEngines: "Slicer engines",
   code: "Code",
   pulse: "Pulse",
   localAi: "Local AI",
@@ -47,6 +48,7 @@ export function sections(caps: Capabilities, opts: SectionsOptions = {}): Sectio
     "background",
     ...(caps.autoSetup ? (["autoSetup"] as const) : []),
     ...(caps.autoSetup ? (["pcHelpers"] as const) : []),
+    ...(caps.printLab && !caps.remote ? (["slicerEngines"] as const) : []),
     ...(caps.code && opts.showDeveloper ? (["code"] as const) : []),
     ...(caps.pulse ? (["pulse"] as const) : []),
     ...(caps.localAi ? (["localAi"] as const) : []),
@@ -76,7 +78,7 @@ const CATEGORY_SECTIONS: Record<SettingsCategory, readonly Section[]> = {
   account: ["account"],
   look: ["appearance"],
   ai: ["defaults", "personality", "playbooks", "pulse", "localAi", "aiModels"],
-  pc: ["general", "behavior", "background", "autoSetup", "pcHelpers", "code"],
+  pc: ["general", "behavior", "background", "autoSetup", "pcHelpers", "slicerEngines", "code"],
   privacy: ["privacy", "permissions", "webAccess"],
   // About first: the version is what people come here for.
   help: ["about", "errorReports", "labs"],

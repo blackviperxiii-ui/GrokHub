@@ -430,12 +430,23 @@ described in [the archive](../archive/code-tab.md).
 
 - Desktops only. The capability report's `code` flag is off on phones, and no
   `code_*` command is in `WEB_COMMANDS`.
-- Attaching: the composer's Project chip (`ui/src/features/projects`) keeps the
-  folder with the chat (`src-tauri/src/projects/chat.rs`). Saved Code sessions
-  become chats with their folder attached at launch
-  (`src-tauri/src/code_sessions.rs`).
+- Attaching: the composer's Project chip (`ui/src/features/projects`) and the
+  palette's **Attach project in Chat** keep the folder with the chat
+  (`src-tauri/src/projects/chat.rs`). Saved Code sessions become chats with
+  their folder attached at launch (`src-tauri/src/code_sessions.rs`).
+- Review surface (no built-in file editor): edit files in an external editor
+  and review, accept/reject hunks, keep, undo, or rewind edits through the
+  **Changes** card (`/changes` or `/diff`).
+- Mentions, picker, and resume: project chats support `@file:rel/path` (with a
+  composer file picker and inline `@file:` autocomplete), `@symbol:Name`
+  (definition snippets via LSP `workspace/symbol`, `ctags`, or the local code
+  graph), and a **Resume session** chip when a checkpoint exists (falling back
+  to git repo status otherwise). Typing `@file` without a project shows an
+  inline hint to attach one.
 - Actions: `ChatActionBar` (`ui/src/features/chat-actions`) has Changes,
-  Review, Test and Ship. Each adds a card to the chat.
+  Review, Test and Ship (`/diff` aliases `/changes` and `/commit` aliases
+  `/ship`; without a git project, those slash commands show disabled with a
+  tooltip). Each adds a card to the chat.
 - Places in output: `OutputText` (`ui/src/features/code`) links each
   `path:line` in test and tool output. `code_file_range` and
   `code_open_editor` (`crates/nyx-code/src/locate.rs`) read the lines around it

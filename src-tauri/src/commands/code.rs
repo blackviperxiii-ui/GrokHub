@@ -5,12 +5,10 @@ use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::{
-    code, code_activity, code_conflict, code_locate, code_range, code_rollback, code_runs,
-    code_ship, current, lead, off_main, projects, settings, ship_gate, vstack_sync, workspace,
-    workspace_of, ShellState,
+    code, code_activity, code_conflict, code_keep, code_locate, code_range, code_rollback,
+    code_runs, code_ship, current, lead, off_main, projects, settings, ship_gate, turns,
+    vstack_sync, workspace, workspace_of, ShellState,
 };
-#[cfg(test)]
-use crate::{code_keep, turns};
 
 /// Project chat: the project list and which project is open.
 #[tauri::command]
@@ -31,10 +29,31 @@ pub(crate) fn code_session_plan(
     lead::read_plan(&state.config_dir, &conversation_id)
 }
 
+/// Project chat: where this session left off (`checkpoint.json`), or `None`
+/// when no checkpoint exists or the chat has no project attached.
+#[tauri::command]
+pub(crate) fn code_session_left(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Option<code_keep::LeftOff> {
+    projects::chat::folder(&state.config_dir, &conversation_id)?;
+    code_keep::read(&state.config_dir, &conversation_id)
+}
+
+/// Project chat: builds and notes the resume prompt for `conversation_id` as
+/// untyped text so saved plan/todo references never expand `@` mentions.
+#[tauri::command]
+pub(crate) fn code_session_resume(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<String, String> {
+    let (config, _) = chat_project(&state, &conversation_id)?;
+    code_resume_noted(&config, &conversation_id)
+}
+
 /// Project chat's resume prompt for `conversation_id`, noted with the chat
 /// as typed by no one: it is built from the session's plan and to-dos,
 /// which the model wrote.
-#[cfg(test)]
 pub(crate) fn code_resume_noted(
     config_dir: &Path,
     conversation_id: &str,

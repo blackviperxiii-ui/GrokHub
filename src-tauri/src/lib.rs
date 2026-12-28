@@ -222,6 +222,7 @@ pub mod skill_install;
 pub mod skills;
 pub mod slash;
 pub mod slash_ops;
+pub mod slicer_engines;
 pub mod spend_cards;
 pub mod startup_timing;
 mod steam_checks;
@@ -5762,7 +5763,10 @@ pub fn run() {
             commands::chat_project::chat_project_attach,
             commands::chat_project::chat_project_pick,
             commands::chat_project::chat_project_detach,
+            commands::chat_project::chat_project_files,
             commands::code::code_session_plan,
+            commands::code::code_session_left,
+            commands::code::code_session_resume,
             commands::code::get_code_ship,
             commands::code::save_code_ship,
             commands::code::vstack_sync_status,
@@ -6353,6 +6357,14 @@ pub fn run() {
             print_lab::plate::print_lab_plate_setup,
             print_lab::plate::print_lab_plate_save,
             print_lab::plate::print_lab_plate_install_slicer,
+            slicer_engines::slicer_engines_list,
+            slicer_engines::slicer_engines_redetect,
+            slicer_engines::slicer_engine_install,
+            slicer_engines::slicer_engine_cancel,
+            slicer_engines::slicer_engine_remove,
+            slicer_engines::slicer_engine_set_default,
+            slicer_engines::slicer_engine_set_path,
+            slicer_engines::slicer_engine_browse,
             print_lab::slice::print_lab_slicer_catalog,
             print_lab::slice::print_lab_slicer_options,
             print_lab::slice::print_lab_slice_start,

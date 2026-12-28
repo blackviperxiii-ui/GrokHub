@@ -336,8 +336,8 @@ pub use ask_offers::{
     WINDOW_MS as ASK_OFFER_WINDOW_MS,
 };
 pub use at_context::{
-    find_at_refs, AtKind, AtRef, Typed, ATTACHED_CONTEXT_HEADER, ATTACHED_TOTAL_CAP,
-    FOLDER_ENTRY_CAP, GIT_COMMIT_CAP,
+    attach_at_context_with, find_at_refs, read_symbol_snippet, resolve_symbol_ctags, AtKind,
+    AtRef, Typed, ATTACHED_CONTEXT_HEADER, ATTACHED_TOTAL_CAP, FOLDER_ENTRY_CAP, GIT_COMMIT_CAP,
 };
 pub use attach::{
     append_composer, attach_chip_label, attach_kind, attach_name, attach_prompt_line,

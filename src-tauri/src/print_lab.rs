@@ -163,7 +163,7 @@ pub struct PreviewAsset {
     pub bytes_base64: String,
 }
 
-fn require_print_lab() -> Result<(), String> {
+pub(crate) fn require_print_lab() -> Result<(), String> {
     capabilities::needs(capabilities::current().print_lab, "Print Lab")
 }
 

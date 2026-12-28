@@ -56,6 +56,7 @@ import { Workflows } from "./Workflows";
 import { Learned } from "./Learned";
 import { Privacy } from "./Privacy";
 import { ErrorReports } from "./features/error-reports/ErrorReports";
+import { SlicerEngines } from "./features/slicer-engines/SlicerEngines";
 import {
   CATEGORY_LABELS,
   SECTION_LABELS,
@@ -670,6 +671,7 @@ export function Settings({
               )}
               {section === "autoSetup" && caps.autoSetup && <AutoSetupPage />}
               {section === "pcHelpers" && caps.autoSetup && <PcHelpers />}
+              {section === "slicerEngines" && caps.printLab && !caps.remote && <SlicerEngines />}
               {section === "code" && caps.code && dev.visible && <CodeSettings showDeveloper={dev.visible} />}
               {section === "pulse" && caps.pulse && (
                 <>

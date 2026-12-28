@@ -7304,6 +7304,14 @@ button.trace-row:hover {
   opacity: 0.55;
   cursor: default;
 }
+.slash-row .gh-tooltip-anchor,
+.slash-row-body {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  gap: inherit;
+  align-items: baseline;
+}
 .slash-hint {
   flex: 1;
 }
