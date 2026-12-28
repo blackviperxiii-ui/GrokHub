@@ -772,7 +772,7 @@ describe("Settings", () => {
     const onClose = vi.fn();
     const { container } = render(<Settings caps={DESKTOP} onClose={onClose} backTo="Chat" />);
     await openSection("Playbooks");
-    const pane = container.querySelector<HTMLElement>(".settings-pane")!;
+    const pane = container.querySelector<HTMLElement>(".settings-body")!;
     expect(screen.getByRole("heading", { level: 1, name: "Playbooks" })).toBeTruthy();
     pane.scrollTop = 400;
     await openSection("Permissions");

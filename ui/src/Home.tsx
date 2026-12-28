@@ -33,6 +33,7 @@ import { openExternal } from "./external";
 import type { ActivityItem } from "./activity";
 import { copyText } from "./features/clipboard/copyText";
 import { HomeCommandCenter } from "./features/home-center/HomeCommandCenter";
+import { useGridColumns } from "./features/home-center/useGridColumns";
 import { chunkGridRows, useRovingGrid } from "./features/home-center/useRovingGrid";
 import { semanticTagTone, TileIcon } from "./features/home-tiles/tileVisuals";
 import { UpNextGames } from "./features/home-tiles/UpNextGames";
@@ -665,7 +666,9 @@ export function Home({
     refreshKey: reads,
   });
   const tilesHeadingId = useId();
-  const tileRows = chunkGridRows(page?.slots ?? []);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const columns = useGridColumns(gridRef, page !== null);
+  const tileRows = chunkGridRows(page?.slots ?? [], columns);
   const tileGrid = useRovingGrid(page?.slots.length ?? 0, tileRows);
   const [editing, setEditing] = useState(false);
   const editTriggerRef = useRef<HTMLButtonElement>(null);
@@ -967,147 +970,152 @@ export function Home({
           {status}
         </p>
       )}
-      <HomeCommandCenter
-        snapshot={homeCenter}
-        refreshing={homeCenterRefreshing}
-        activity={activity}
-        remote={remote}
-        printLab={printLab}
-        onDeepLink={(link) => openLink(go, link)}
-        onAsk={go.onAsk}
-        onAskNow={go.onAskNow}
-        onReload={reload}
-        onUndoToast={onUndoToast}
-        onErrorToast={onErrorToast}
-      />
-      {page === null && homeCenter === null && !note && <HomeSkeleton />}
+      <div className="home-main">
+        <HomeCommandCenter
+          snapshot={homeCenter}
+          refreshing={homeCenterRefreshing}
+          activity={activity}
+          remote={remote}
+          printLab={printLab}
+          onDeepLink={(link) => openLink(go, link)}
+          onAsk={go.onAsk}
+          onAskNow={go.onAskNow}
+          onReload={reload}
+          onUndoToast={onUndoToast}
+          onErrorToast={onErrorToast}
+        />
+        {page === null && homeCenter === null && !note && <HomeSkeleton />}
+        {page && (
+            <section className="home-zone-tiles" aria-labelledby={tilesHeadingId}>
+              <h3 id={tilesHeadingId} className="sr-only">
+                Tiles
+              </h3>
+              <div
+                ref={gridRef}
+                className="home-grid"
+                role="grid"
+                aria-labelledby={tilesHeadingId}
+                onKeyDown={tileGrid.onKeyDown}
+              >
+                {tileRows.map((rowCells, rowIdx) => (
+                  <div key={rowIdx} className="home-grid-row" role="row">
+                    {rowCells.map(({ item: slot, index }) => {
+                      const tile = slotTiles[slot.module] ?? slot.tile;
+                      const refreshing =
+                        SLOW_MODULES.has(slot.module) &&
+                        Boolean(slotPending[slot.module]) &&
+                        slot.module in slotTiles;
+                      const pending =
+                        SLOW_MODULES.has(slot.module) &&
+                        Boolean(slotPending[slot.module]) &&
+                        !(slot.module in slotTiles);
+                      const err = slotErrors[slot.module];
+                      const isStale =
+                        tile.kind === "view" &&
+                        staleLabel(tile.view.updatedMs, slot.refreshSecs, now) !== null;
+                      const tileState = err
+                        ? "error"
+                        : offline
+                          ? "degraded"
+                          : tile.kind === "view" && tile.view.state === "empty"
+                            ? "empty"
+                            : isStale
+                              ? "stale"
+                              : "live";
+                      const tagText = !pending && !err && tile.kind === "view" ? tile.view.tag : null;
+                      const cachedAge =
+                        offline && tile.kind === "view" && tile.view.updatedMs !== null
+                          ? `Cached · ${ago(tile.view.updatedMs, now)}`
+                          : offline
+                            ? "Cached"
+                            : null;
+                      return (
+                        <div
+                          key={slot.slot}
+                          role="gridcell"
+                          tabIndex={index === tileGrid.activeIndex ? 0 : -1}
+                          data-grid-index={index}
+                          data-tile-state={tileState}
+                          data-refreshing={refreshing ? "true" : undefined}
+                          className={`home-tile ${slot.size}${tile.kind === "objectives" ? " objective-tile" : ""}${!pending && !err && away(tile) ? " away" : ""}${err ? " is-error" : ""}${offline && !err ? " is-degraded" : ""}`}
+                          aria-label={slot.name}
+                          onFocus={() => tileGrid.setActiveIndex(index)}
+                        >
+                          <h3>
+                            <TileIcon moduleId={slot.module} />
+                            <span className="home-tile-heading-text">{slot.name}</span>
+                            {refreshing && (
+                              <span className="home-tile-refresh-dot" aria-hidden="true" />
+                            )}
+                            {err ? (
+                              <span className="home-tag tag-error">Error</span>
+                            ) : tagText && tile.kind === "view" ? (
+                              <span
+                                className={`home-tag tag-${semanticTagTone(tagText, tile.view.state, tile.view.text.tone)}`}
+                              >
+                                {tagText}
+                              </span>
+                            ) : cachedAge ? (
+                              <span className="home-tag tag-warn home-stale-pill">{cachedAge}</span>
+                            ) : null}
+                          </h3>
+                          {err ? (
+                            <div className="home-stack state-error">
+                              <span className="home-muted">{err}</span>
+                              <button
+                                type="button"
+                                className="quiet home-tile-retry"
+                                onClick={() => void loadSlot(slot.module, conversationId, genRef.current)}
+                              >
+                                Try again
+                              </button>
+                            </div>
+                          ) : pending ? (
+                            <span className="home-muted">Loading…</span>
+                          ) : (
+                            <>
+                              {body(tile, slot, routes, remote, reload, say, now, page.xpBar, reroll)}
+                              {offline && (
+                                <div className="home-tile-state-bar">
+                                  <button
+                                    type="button"
+                                    className="quiet home-tile-retry"
+                                    onClick={reload}
+                                  >
+                                    Retry
+                                  </button>
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            {!remote && (
+              <div className="home-tile home-phone-tile" aria-label="Message me from my phone">
+                <h3>
+                  <TileIcon moduleId="phone" />
+                  <span className="home-tile-heading-text">Phone &amp; chat apps</span>
+                </h3>
+                <Go
+                  label="Message me from my phone"
+                  description={[phoneStatus, phoneWarning].filter(Boolean).join(". ")}
+                  onClick={() => (go.onOpenChannels ? go.onOpenChannels() : go.onOpen("connectors"))}
+                >
+                  <span className="home-strong">Message me from my phone</span>
+                  <span className="home-muted">{phoneStatus}</span>
+                  {phoneWarning && <span className="home-muted">{phoneWarning}</span>}
+                </Go>
+              </div>
+            )}
+            </section>
+        )}
+      </div>
       {page && (
         <>
-          <section className="home-zone-tiles" aria-labelledby={tilesHeadingId}>
-            <h3 id={tilesHeadingId} className="sr-only">
-              Tiles
-            </h3>
-            <div
-              className="home-grid"
-              role="grid"
-              aria-labelledby={tilesHeadingId}
-              onKeyDown={tileGrid.onKeyDown}
-            >
-              {tileRows.map((rowCells, rowIdx) => (
-                <div key={rowIdx} className="home-grid-row" role="row">
-                  {rowCells.map(({ item: slot, index }) => {
-                    const tile = slotTiles[slot.module] ?? slot.tile;
-                    const refreshing =
-                      SLOW_MODULES.has(slot.module) &&
-                      Boolean(slotPending[slot.module]) &&
-                      slot.module in slotTiles;
-                    const pending =
-                      SLOW_MODULES.has(slot.module) &&
-                      Boolean(slotPending[slot.module]) &&
-                      !(slot.module in slotTiles);
-                    const err = slotErrors[slot.module];
-                    const isStale =
-                      tile.kind === "view" &&
-                      staleLabel(tile.view.updatedMs, slot.refreshSecs, now) !== null;
-                    const tileState = err
-                      ? "error"
-                      : offline
-                        ? "degraded"
-                        : tile.kind === "view" && tile.view.state === "empty"
-                          ? "empty"
-                          : isStale
-                            ? "stale"
-                            : "live";
-                    const tagText = !pending && !err && tile.kind === "view" ? tile.view.tag : null;
-                    const cachedAge =
-                      offline && tile.kind === "view" && tile.view.updatedMs !== null
-                        ? `Cached · ${ago(tile.view.updatedMs, now)}`
-                        : offline
-                          ? "Cached"
-                          : null;
-                    return (
-                      <div
-                        key={slot.slot}
-                        role="gridcell"
-                        tabIndex={index === tileGrid.activeIndex ? 0 : -1}
-                        data-grid-index={index}
-                        data-tile-state={tileState}
-                        data-refreshing={refreshing ? "true" : undefined}
-                        className={`home-tile ${slot.size}${tile.kind === "objectives" ? " objective-tile" : ""}${!pending && !err && away(tile) ? " away" : ""}${err ? " is-error" : ""}${offline && !err ? " is-degraded" : ""}`}
-                        aria-label={slot.name}
-                        onFocus={() => tileGrid.setActiveIndex(index)}
-                      >
-                        <h3>
-                          <TileIcon moduleId={slot.module} />
-                          <span className="home-tile-heading-text">{slot.name}</span>
-                          {refreshing && (
-                            <span className="home-tile-refresh-dot" aria-hidden="true" />
-                          )}
-                          {err ? (
-                            <span className="home-tag tag-error">Error</span>
-                          ) : tagText && tile.kind === "view" ? (
-                            <span
-                              className={`home-tag tag-${semanticTagTone(tagText, tile.view.state, tile.view.text.tone)}`}
-                            >
-                              {tagText}
-                            </span>
-                          ) : cachedAge ? (
-                            <span className="home-tag tag-warn home-stale-pill">{cachedAge}</span>
-                          ) : null}
-                        </h3>
-                        {err ? (
-                          <div className="home-stack state-error">
-                            <span className="home-muted">{err}</span>
-                            <button
-                              type="button"
-                              className="quiet home-tile-retry"
-                              onClick={() => void loadSlot(slot.module, conversationId, genRef.current)}
-                            >
-                              Try again
-                            </button>
-                          </div>
-                        ) : pending ? (
-                          <span className="home-muted">Loading…</span>
-                        ) : (
-                          <>
-                            {body(tile, slot, routes, remote, reload, say, now, page.xpBar, reroll)}
-                            {offline && (
-                              <div className="home-tile-state-bar">
-                                <button
-                                  type="button"
-                                  className="quiet home-tile-retry"
-                                  onClick={reload}
-                                >
-                                  Retry
-                                </button>
-                              </div>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
-          </section>
-          {!remote && (
-            <div className="home-tile home-phone-tile" aria-label="Message me from my phone">
-              <h3>
-                <TileIcon moduleId="phone" />
-                <span className="home-tile-heading-text">Phone &amp; chat apps</span>
-              </h3>
-              <Go
-                label="Message me from my phone"
-                description={[phoneStatus, phoneWarning].filter(Boolean).join(". ")}
-                onClick={() => (go.onOpenChannels ? go.onOpenChannels() : go.onOpen("connectors"))}
-              >
-                <span className="home-strong">Message me from my phone</span>
-                <span className="home-muted">{phoneStatus}</span>
-                {phoneWarning && <span className="home-muted">{phoneWarning}</span>}
-              </Go>
-            </div>
-          )}
           <div className="home-glance" role="group" aria-label="At a glance">
             <button type="button" onClick={() => go.onOpen("memory")}>
               Memory · {page.glance.memories ?? "—"}

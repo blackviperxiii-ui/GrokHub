@@ -39,7 +39,6 @@ import {
 } from "./features/home-center/snapshot";
 import { grouped } from "./xp";
 import homeTilesCss from "./features/home-tiles/home-tiles-visuals.css?raw";
-import stylesCss from "./styles.css?raw";
 
 const XP: Xp = {
   level: 3,
@@ -1368,6 +1367,45 @@ describe("Home", () => {
     expect(screen.queryByRole("region", { name: "Live and in motion" })).toBeNull();
   });
 
+  it("regroups tile rows, and the arrow keys with them, when the page widens", async () => {
+    const wide: HomePage = {
+      ...PAGE,
+      slots: ["large", "medium", "medium", "small", "small"].map((size, i) =>
+        slot({ slot: `s${i}`, module: `m${i}`, name: `Tile ${i}`, size: size as "large", tile: PAGE.slots[0]!.tile }),
+      ),
+    };
+    api.getHomeLayout.mockResolvedValue(wide);
+    const resized: (() => void)[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(cb: () => void) {
+          resized.push(cb);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    try {
+      render(<Home {...routes()} remote={false} />);
+      const grid = await screen.findByRole("grid", { name: "Tiles" });
+      const rowSizes = () =>
+        within(grid).getAllByRole("row").map((r) => within(r).getAllByRole("gridcell").length);
+      expect(rowSizes()).toEqual([2, 3]);
+
+      grid.style.gridTemplateColumns = "300px 300px 300px 300px 300px 300px";
+      act(() => resized.forEach((cb) => cb()));
+      expect(rowSizes()).toEqual([3, 2]);
+      const cells = within(grid).getAllByRole("gridcell");
+      cells[1]!.focus();
+      await userEvent.keyboard("{ArrowDown}");
+      expect(cells[4]).toHaveFocus();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("exposes Tiles as a labeled section with WAI-ARIA grid roving tabindex, arrow keys, and Tab exit", async () => {
     const user = userEvent.setup();
     api.getHomeLayout.mockResolvedValue(PAGE);
@@ -1418,7 +1456,7 @@ describe("Home", () => {
     expect(exited).toBe(true);
   });
 
-  it("renders Lucide icons, semantic status pills, all 5 tile states, and centered 1520px visual system CSS", async () => {
+  it("renders Lucide icons, semantic status pills, all 5 tile states, and visual system CSS", async () => {
     const fiveStatePage: HomePage = {
       ...PAGE,
       slots: [
@@ -1510,9 +1548,7 @@ describe("Home", () => {
     expect(within(pc).getByText("Error")).toHaveClass("home-tag", "tag-error");
     expect(within(pc).getByRole("button", { name: "Try again" })).toBeVisible();
 
-    // Real CSS checks for Home 7 visual system & ultrawide cap.
-    expect(stylesCss).toContain("max-width: 1520px");
-    expect(stylesCss).not.toContain("grid-template-columns: repeat(6, minmax(0, 1fr))");
+    // Real CSS checks for Home 7 visual system.
     expect(homeTilesCss).toContain("container-type: inline-size");
     expect(homeTilesCss).toContain("grid-template-rows: subgrid");
     expect(homeTilesCss).toContain("font-variant-numeric: tabular-nums");

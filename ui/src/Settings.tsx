@@ -574,8 +574,8 @@ export function Settings({
           </button>
         ))}
       </nav>
-      <div className="settings-body" data-single={singleSection ? "true" : undefined}>
-        <div className="settings-pane" ref={pane}>
+      <div className="settings-body" data-single={singleSection ? "true" : undefined} ref={pane}>
+        <div className="settings-pane">
           <header className="settings-head">
             <h1>{SECTION_LABELS[section]}</h1>
           </header>

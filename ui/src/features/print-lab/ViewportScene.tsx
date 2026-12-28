@@ -326,7 +326,7 @@ export function ViewportScene({ object, pose, artifact = false, volume = DEFAULT
   return (
     <Canvas
       camera={{ position: [distance, -distance, distance * 0.67], fov: 40, near: artifact ? radius / 100 : 1, far: artifact ? radius * 100 : 4000 }}
-      style={{ width: "100%", height: artifact ? 240 : 420, background: "#121417", cursor: onFace ? "crosshair" : undefined }}
+      style={{ width: "100%", height: artifact ? 240 : "var(--print-lab-scene-height, 420px)", background: "#121417", cursor: onFace ? "crosshair" : undefined }}
     >
       <ambientLight intensity={0.7} />
       <directionalLight position={[200, -120, 300]} intensity={0.9} />
