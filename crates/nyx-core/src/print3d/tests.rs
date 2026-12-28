@@ -667,3 +667,22 @@ fn live_bundled_k2_plus_profile_slice() {
         done.info.triangle_count, done.info.gcode_entries, done.info.job_facts
     );
 }
+
+#[test]
+fn the_worker_download_asks_the_guard_before_it_connects() {
+    use crate::matter_sidecar::Fetch;
+    let asked = std::sync::Mutex::new(Vec::new());
+    let fetch = super::mesh_worker::HttpFetch(|hop: &str| {
+        asked.lock().unwrap().push(hop.to_string());
+        Err("not sent: the net log is full".to_string())
+    });
+    let url = super::mesh_worker::manifest_for_host().unwrap().asset.url;
+    assert_eq!(
+        fetch.open(&url).unwrap_err(),
+        "not sent: the net log is full"
+    );
+    assert_eq!(*asked.lock().unwrap(), [url]);
+    // A host off the list never gets as far as the guard.
+    assert!(fetch.open("https://example.org/worker.zip").is_err());
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}

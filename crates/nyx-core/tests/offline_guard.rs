@@ -138,7 +138,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("crates/nyx-core/src/creality/stock.rs", 1, "a 3D printer's WebSocket at an IP on this network only, after the same is_lan_ip check"),
     ("crates/nyx-core/src/blender/bridge.rs", 1, "the Nyx add-on in a Blender the person has open: 127.0.0.1 only, on the port in its session file"),
     ("crates/nyx-core/src/print3d/gen3d.rs", 1, "local ComfyUI ROCm Gen3D: validate_loopback_base_url + offline::check_url + loopback_only_resolve, no redirects (on-device)"),
-    ("crates/nyx-core/src/print3d/mesh_worker.rs", 1, "mesh-worker archive download: runtime_download_url_ok on every hop, public_only, SHA-256 before seal"),
+    ("crates/nyx-core/src/print3d/mesh_worker.rs", 1, "mesh-worker archive download: runtime_download_url_ok + the caller's guard_quiet on every hop, public_only, SHA-256 before seal"),
     ("crates/nyx-agent/src/tools/cad.rs", 1, "local VLM CAD 4-view critique: validate_loopback_vlm_url + offline::check_url + loopback_only_resolve, no redirects (on-device)"),
     // Game companions: loopback game clients only (game-data paths are not changed).
     ("crates/nyx-core/src/game_watch_league.rs", 1, "League live client API on 127.0.0.1 (facade agent, loopback-only resolver)"),
