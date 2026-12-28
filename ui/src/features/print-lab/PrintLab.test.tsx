@@ -13,6 +13,7 @@ vi.mock("./api", () => ({
   printLabDiscoverPrinters: vi.fn(),
   printLabTelemetry: vi.fn(),
   printLabModels: vi.fn(),
+  printLabTrash: vi.fn(() => Promise.resolve([])),
   printLabPreview: vi.fn(),
   printLabSplit: vi.fn(),
   printLabEnsureMeshWorker: vi.fn(),
