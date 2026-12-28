@@ -13,6 +13,7 @@
 - `crates/nyx-core/src/creality/control.rs`: `UserTap`, `ActionPermit`, `StartPermit`, `watch_slots`.
 - `crates/nyx-core/src/creality/preflight.rs`: `Check`, `Receipt`, `SelfTest`.
 - `crates/nyx-core/src/creality/cfs.rs`: CFS slots. `MaterialDraft` and `modify_material` in `crates/nyx-core/src/creality/control.rs` edit non-RFID spools after one approval; `src-tauri/src/cfs_tray/mod.rs` holds the approval cards for `ui/src/features/print-lab/CfsTray.tsx`. Rescanning from the app (`refreshBox`) remains experimental and disabled.
+- `src-tauri/src/printer_controls/mod.rs`: single-use approval cards for `ui/src/features/print-lab/PrinterControls.tsx`, prepared by `ControlDraft` in `crates/nyx-core/src/creality/control.rs`.
 - `crates/nyx-agent/src/gate.rs`: `is_physical` refuses these tools with nobody here.
 
 ## Change recipe

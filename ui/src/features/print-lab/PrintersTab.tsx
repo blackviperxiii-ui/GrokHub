@@ -14,6 +14,7 @@ import {
   type TelemetryView,
 } from "./api";
 import { CfsTray } from "./CfsTray";
+import { PrinterControls } from "./PrinterControls";
 import { safePrintThumbnail } from "./thumbnail";
 import "./PrintersTab.css";
 
@@ -441,6 +442,15 @@ function PrinterCard({
             </p>
           )}
         </>
+      )}
+      {card.lan && telemetry && (
+        <PrinterControls
+          key={`controls-${card.name}-${card.link}`}
+          printer={card.name}
+          telemetry={telemetry}
+          disabled={!telemetry.reachable || Boolean(pollError)}
+          onChanged={() => pollNowRef.current?.()}
+        />
       )}
       {thumb && <img className="print-lab-thumb" src={thumb} alt={`${card.name} print preview`} />}
       {boxes.map((box) => {

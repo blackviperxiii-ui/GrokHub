@@ -125,6 +125,10 @@ pub enum Action {
     },
     /// Raw G-code, one command a line.
     Gcode(String),
+    /// The Creality printer's light (`lightSw`).
+    Light(bool),
+    /// Skip one named object of the current print, through Moonraker.
+    ExcludeObject(String),
 }
 
 /// Leave to run one [`Action`] once.
@@ -134,6 +138,8 @@ pub struct ActionPermit {
     seen: Snapshot,
     action: Action,
     tap: UserTap,
+    /// A card on the Printers tab also requires the printer state it showed.
+    desktop: bool,
 }
 
 impl ActionPermit {
@@ -150,6 +156,7 @@ impl ActionPermit {
             seen,
             action,
             tap,
+            desktop: false,
         })
     }
 }
@@ -255,13 +262,56 @@ pub fn act(
         seen,
         action,
         tap,
+        desktop,
     } = permit;
     tap.check()?;
     let now = recheck(&target, &seen.fingerprint)?;
     same_job(&seen.telemetry, &now.telemetry)?;
+    if desktop {
+        desktop_unchanged(&action, &seen.telemetry, &now.telemetry)?;
+    }
     allowed(&action, &now)?;
     halted(stop)?;
+    if desktop {
+        tap.check()?;
+    }
     let key = target.key.as_deref();
+    if let Action::ExcludeObject(name) = &action {
+        let Link::Lan { ip, ports } = &target.link else {
+            return Err(ControlError::refused(
+                "objects are excluded through Moonraker",
+            ));
+        };
+        let path = moonraker::exclude_object_path(name)?;
+        let mr = moonraker::status(*ip, ports.moonraker, key)
+            .ok_or_else(|| ControlError::not_sent("Moonraker didn't report the print"))?;
+        same_job(&seen.telemetry, &mr)?;
+        if mr.file != seen.telemetry.file {
+            return Err(ControlError::refused(
+                "Moonraker reports a different print. Check the printer and ask again",
+            ));
+        }
+        let fresh = Snapshot {
+            fingerprint: now.fingerprint.clone(),
+            telemetry: mr,
+            cfs: None,
+        };
+        allowed(&action, &fresh)?;
+        halted(stop)?;
+        tap.check()?;
+        http::post(*ip, ports.moonraker, &path, key, None)?;
+        // Read back once; never send the exclusion again to find out.
+        let confirmed = moonraker::status(*ip, ports.moonraker, key).is_some_and(|t| {
+            t.file == seen.telemetry.file
+                && t.exclude_object.is_some_and(|objects| {
+                    objects
+                        .excluded
+                        .iter()
+                        .any(|excluded| excluded.to_uppercase() == name.to_uppercase())
+                })
+        });
+        return Ok(Sent { confirmed });
+    }
     // A failed move must not leave the printer reading later moves as
     // relative ones.
     let jog = matches!(action, Action::Jog { .. });
@@ -286,6 +336,19 @@ pub fn act(
     if now.fingerprint.creality_ws {
         let mut ws = stock::Session::open(ip, ports.stock).map_err(ControlError::not_sent)?;
         same_job(&seen.telemetry, &ws.telemetry())?;
+        if desktop {
+            // Fill fields the socket left out from the read just before it.
+            let mut latest = ws.telemetry();
+            latest.merge_moonraker(now.telemetry.clone());
+            desktop_unchanged(&action, &seen.telemetry, &latest)?;
+            let fresh = Snapshot {
+                fingerprint: now.fingerprint.clone(),
+                telemetry: latest,
+                cfs: None,
+            };
+            allowed(&action, &fresh)?;
+            tap.check()?;
+        }
         halted(stop)?;
         let sent = act_stock(&mut ws, &action, pace);
         if jog && sent.is_err() {
@@ -311,6 +374,25 @@ pub fn act(
                 Action::Pause => "/printer/print/pause".to_string(),
                 Action::Resume => "/printer/print/resume".to_string(),
                 Action::Cancel => "/printer/print/cancel".to_string(),
+                Action::Temps {
+                    nozzle,
+                    bed,
+                    chamber: Some(chamber),
+                } if desktop => {
+                    let mut lines = Action::Temps {
+                        nozzle,
+                        bed,
+                        chamber: None,
+                    }
+                    .gcode();
+                    lines.push(format!(
+                        "SET_HEATER_TEMPERATURE HEATER=chamber_heater TARGET={chamber:.0}"
+                    ));
+                    format!(
+                        "/printer/gcode/script?script={}",
+                        http::encode(&lines.join("\n"))
+                    )
+                }
                 _ => format!(
                     "/printer/gcode/script?script={}",
                     http::encode(&action.gcode().join("\n"))
@@ -382,6 +464,48 @@ pub fn allowed(action: &Action, now: &Snapshot) -> Result<(), ControlError> {
                 return no(format!("a move is up to {MAX_JOG_MM:.0} mm on an axis"));
             }
             state.ready()
+        }
+        Action::Light(_) => {
+            if !now.fingerprint.creality_ws {
+                return no("this printer has no Creality connection for its light".into());
+            }
+            if now.telemetry.light.is_none() {
+                return no("the printer didn't report its light".into());
+            }
+            true
+        }
+        Action::ExcludeObject(name) => {
+            if bucket != Bucket::Moonraker {
+                return no("objects are excluded through Moonraker on this printer".into());
+            }
+            moonraker::exclude_object_path(name)?;
+            let objects =
+                now.telemetry.exclude_object.as_ref().ok_or_else(|| {
+                    ControlError::refused("the printer didn't report any objects")
+                })?;
+            let same = |other: &String| other.to_uppercase() == name.to_uppercase();
+            if !objects.objects.contains(name) {
+                return no(format!("the current print has no object named {name}"));
+            }
+            if objects.excluded.iter().any(same) {
+                return no(format!("{name} is already excluded"));
+            }
+            let remaining = objects
+                .objects
+                .iter()
+                .filter(|object| {
+                    !objects
+                        .excluded
+                        .iter()
+                        .any(|excluded| excluded.to_uppercase() == object.to_uppercase())
+                })
+                .count();
+            if remaining <= 1 {
+                return no(
+                    "this is the last object in the print. Cancel the print to stop it".into(),
+                );
+            }
+            matches!(state, JobState::Printing | JobState::Paused)
         }
         Action::Home(_) => state.ready(),
         Action::Gcode(code) => {
@@ -542,6 +666,8 @@ impl Action {
             // `allowed` turned down anything that is not one plain command a
             // line, before anything is sent.
             Self::Gcode(code) => bare_lines(code),
+            // Sent over their own connections in `act`.
+            Self::Light(_) | Self::ExcludeObject(_) => Vec::new(),
         }
     }
 }
@@ -575,6 +701,12 @@ fn act_stock(ws: &mut stock::Session, action: &Action, pace: Pace) -> Result<Sen
             Axes::Xy => vec![json!({"autohome": "X Y"})],
             Axes::Z => vec![json!({"autohome": "Z"})],
         },
+        Action::Light(on) => vec![json!({"lightSw": u8::from(*on)})],
+        Action::ExcludeObject(_) => {
+            return Err(ControlError::not_sent(
+                "objects are excluded through Moonraker",
+            ))
+        }
         Action::Jog { .. } | Action::Gcode(_) => action
             .gcode()
             .into_iter()
@@ -599,6 +731,7 @@ fn act_stock(ws: &mut stock::Session, action: &Action, pace: Pace) -> Result<Sen
                 bed,
                 chamber,
             } => at(t.nozzle, nozzle) && at(t.bed, bed) && at(t.chamber, chamber),
+            Action::Light(on) => t.light == Some(*on),
             // Nothing in the status says a move ran.
             _ => false,
         }
@@ -1256,4 +1389,138 @@ pub fn modify_material(permit: MaterialPermit, confirm: Duration) -> Result<Sent
             .and_then(|c| c.slot(at).cloned())
             .is_some_and(|s| edit.matches(&s));
     Ok(Sent { confirmed })
+}
+
+/// The Printers tab's card showed this state. A change means asking again.
+fn desktop_unchanged(
+    action: &Action,
+    seen: &Telemetry,
+    now: &Telemetry,
+) -> Result<(), ControlError> {
+    // The light doesn't depend on what the print is doing.
+    if let Action::Light(_) = action {
+        if now.light.is_some() && now.light != seen.light {
+            return Err(ControlError::refused(
+                "the light changed since the card was up. Check the printer and ask again",
+            ));
+        }
+        return Ok(());
+    }
+    if seen.state != now.state || (seen.state.busy() && seen.file != now.file) {
+        return Err(ControlError::refused(format!(
+            "the printer changed since the card was up (now {}). Check it and ask again",
+            now.state.label()
+        )));
+    }
+    Ok(())
+}
+
+/// A control from the Printers tab, waiting for one approval. Preparing it
+/// writes nothing.
+#[derive(Debug)]
+pub struct ControlDraft {
+    target: Target,
+    seen: Snapshot,
+    action: Action,
+    shown: Instant,
+}
+
+impl ControlDraft {
+    /// `shown_state` and `shown_file` are what the Printers tab displayed.
+    pub fn prepare(
+        target: Target,
+        action: Action,
+        shown_state: &str,
+        shown_file: Option<&str>,
+    ) -> Result<Self, ControlError> {
+        if matches!(target.link, Link::Usb { .. }) {
+            return Err(ControlError::refused(
+                "the Printers tab controls printers over the network",
+            ));
+        }
+        let action = match action {
+            Action::Temps {
+                nozzle,
+                bed,
+                chamber,
+            } => Action::Temps {
+                nozzle: nozzle.map(f32::round),
+                bed: bed.map(f32::round),
+                chamber: chamber.map(f32::round),
+            },
+            Action::Jog { .. } | Action::Gcode(_) => {
+                return Err(ControlError::refused(
+                    "that control isn't available on the Printers tab",
+                ))
+            }
+            other => other,
+        };
+        let seen = snapshot(&target).map_err(ControlError::not_sent)?;
+        let t = &seen.telemetry;
+        if t.state.label() != shown_state
+            || ((t.state.busy() || !matches!(action, Action::Light(_)))
+                && t.file.as_deref() != shown_file)
+        {
+            return Err(ControlError::refused(
+                "the printer changed since it was shown. Check it and ask again",
+            ));
+        }
+        allowed(&action, &seen)?;
+        match &action {
+            Action::Temps {
+                nozzle,
+                bed,
+                chamber,
+            } => {
+                for (what, asked, have) in [
+                    ("nozzle", nozzle, t.nozzle),
+                    ("bed", bed, t.bed),
+                    ("chamber", chamber, t.chamber),
+                ] {
+                    if asked.is_some() && have.is_none() {
+                        return Err(ControlError::refused(format!(
+                            "the printer didn't report a {what} heater"
+                        )));
+                    }
+                }
+            }
+            Action::Light(on) if t.light == Some(*on) => {
+                return Err(ControlError::refused(format!(
+                    "the light is already {}",
+                    if *on { "on" } else { "off" }
+                )))
+            }
+            _ => {}
+        }
+        Ok(Self {
+            target,
+            seen,
+            action,
+            shown: Instant::now(),
+        })
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    pub fn seen(&self) -> &Snapshot {
+        &self.seen
+    }
+
+    pub fn action(&self) -> &Action {
+        &self.action
+    }
+
+    pub fn expired(&self) -> bool {
+        self.shown.elapsed() > TAP_TTL
+    }
+
+    /// One tap on the card that showed this draft makes one permit.
+    pub fn approve(self) -> Result<ActionPermit, ControlError> {
+        let tap = UserTap::on_card(self.shown);
+        let mut permit = ActionPermit::new(self.target, self.seen, self.action, tap)?;
+        permit.desktop = true;
+        Ok(permit)
+    }
 }

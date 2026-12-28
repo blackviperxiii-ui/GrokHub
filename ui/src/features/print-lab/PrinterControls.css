@@ -1,0 +1,111 @@
+.printer-controls {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.printer-controls h4,
+.printer-controls h5,
+.printer-controls p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.printer-controls h4 {
+  font-size: var(--font-body);
+}
+
+.printer-controls h5 {
+  margin-bottom: 6px;
+  font-size: var(--font-body);
+}
+
+.printer-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.printer-controls-temps {
+  display: grid;
+  gap: 8px;
+}
+
+.printer-controls-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr));
+  gap: 8px;
+}
+
+.printer-controls-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: var(--font-caption);
+}
+
+.printer-controls-fields input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+}
+
+.printer-controls-axes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--font-caption);
+}
+
+.printer-controls-muted {
+  color: var(--muted);
+  font-size: var(--font-caption);
+}
+
+.printer-controls-objects ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.printer-controls-objects li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.printer-controls-objects li > span:first-child {
+  min-width: 0;
+}
+
+.printer-control-approval {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--amber);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.printer-control-approval ul {
+  margin: 0;
+  padding-left: 20px;
+  overflow-wrap: anywhere;
+}
+
+.printer-controls button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

@@ -116,6 +116,8 @@ pub struct TelemetryView {
     pub calibration_default: bool,
     pub message: Option<String>,
     pub exclude_object: Option<ExcludeObjectView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light: Option<bool>,
     pub box_status: Option<BoxStatusView>,
     pub boxes: Vec<CfsBoxView>,
     pub sampled_at_ms: Option<u64>,
@@ -283,6 +285,7 @@ fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
         message,
         thumbnail,
         exclude_object,
+        light,
         box_status,
         ..
     } = snap.telemetry;
@@ -307,6 +310,7 @@ fn telemetry_from_snapshot(name: &str, snap: Snapshot) -> TelemetryView {
         calibration_default: k2_plus,
         message,
         exclude_object: exclude_object_view(exclude_object),
+        light: light.filter(|_| snap.fingerprint.creality_ws),
         box_status: box_status_view(box_status),
         boxes: boxes_of(snap.cfs.as_ref()),
         sampled_at_ms: now_ms(),
@@ -335,6 +339,7 @@ fn unreachable(name: &str, k2_plus: bool, error: String) -> TelemetryView {
         calibration_default: k2_plus,
         message: None,
         exclude_object: None,
+        light: None,
         box_status: None,
         boxes: Vec::new(),
         sampled_at_ms: None,

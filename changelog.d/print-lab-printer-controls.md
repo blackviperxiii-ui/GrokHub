@@ -1,0 +1,1 @@
+- Print Lab: Printers & CFS has approval-gated controls to pause, resume and cancel prints, set temperatures, switch the light, home the axes and exclude objects.
