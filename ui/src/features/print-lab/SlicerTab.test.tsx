@@ -1,0 +1,162 @@
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as api from "./api";
+import * as sliceApi from "./sliceApi";
+import { SlicerTab } from "./SlicerTab";
+
+vi.mock("./api", () => ({ printLabModels: vi.fn(), printLabPreview: vi.fn() }));
+vi.mock("./sliceApi", () => ({
+  slicerCatalog: vi.fn(),
+  slicerOptions: vi.fn(),
+  sliceStart: vi.fn(),
+  sliceStatus: vi.fn(),
+  sliceCancel: vi.fn(),
+}));
+
+const K2 = "Creality K2 Plus 0.4 nozzle";
+const STANDARD = "0.20mm Standard @Creality K2 Plus 0.4 nozzle";
+const HYPER = "Hyper PLA @K2 Plus-all";
+const ABS = "Hyper ABS @K2 Plus-all";
+
+const RUNNING: sliceApi.SliceJob = { id: 4, model: "part.stl", state: "running", percent: 16, message: "Generating walls" };
+const DONE: sliceApi.SliceJob = {
+  id: 4, model: "part.stl", state: "done", saved: "part-sliced.gcode.3mf", predictionS: 2036, totalGrams: 33.5,
+  filaments: [
+    { number: 1, name: HYPER, material: "PLA", color: "#F2754E", grams: 31 },
+    { number: 2, name: ABS, material: "ABS", color: null, grams: 2.5 },
+  ],
+  calibration: true,
+};
+
+function sliceButton() {
+  return screen.findByRole("button", { name: "Slice" });
+}
+
+beforeEach(() => {
+  vi.mocked(api.printLabModels).mockResolvedValue([
+    { name: "part-sliced.gcode.3mf", format: "3mf" },
+    { name: "statue.glb", format: "glb" },
+    { name: "bracket.stl", format: "stl" },
+    { name: "part.stl", format: "stl" },
+  ]);
+  vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({
+    defaultMachine: K2,
+    slicerInstalled: true,
+    printers: [
+      { model: "Creality Ender-5 Max", machines: ["Creality Ender-5 Max 0.4 nozzle", "Creality Ender-5 Max 0.8 nozzle"] },
+      { model: "Creality K2 Plus", machines: ["Creality K2 Plus 0.2 nozzle", K2] },
+    ],
+  });
+  vi.mocked(sliceApi.slicerOptions).mockImplementation(async (machine) => machine === K2 ? {
+    processes: ["0.16mm Optimal", STANDARD],
+    filaments: [{ name: ABS, material: "ABS", brim: true }, { name: HYPER, material: "PLA", brim: false }],
+    process: STANDARD,
+    filament: HYPER,
+  } : { processes: ["0.2mm"], filaments: [], process: null, filament: null });
+  vi.mocked(sliceApi.sliceStatus).mockReset().mockResolvedValue(null);
+  vi.mocked(sliceApi.sliceStart).mockReset().mockResolvedValue(RUNNING);
+  vi.mocked(sliceApi.sliceCancel).mockReset().mockResolvedValue(undefined);
+});
+
+afterEach(() => vi.useRealTimers());
+
+describe("SlicerTab", () => {
+  it("starts on the open model with the K2 Plus defaults and slices them", async () => {
+    const user = userEvent.setup();
+    render(<SlicerTab picked="part.stl" />);
+    const button = await sliceButton();
+    expect(screen.getByLabelText("Model")).toHaveValue("part.stl");
+    expect(within(screen.getByLabelText("Model")).getAllByRole("option").map((o) => o.textContent)).toEqual(["bracket.stl", "part.stl"]);
+    expect(screen.getByLabelText("Printer")).toHaveValue("Creality K2 Plus");
+    expect(screen.getByLabelText("Nozzle")).toHaveDisplayValue("0.4 nozzle");
+    await user.click(button);
+    expect(sliceApi.sliceStart).toHaveBeenCalledWith({
+      model: "part.stl", machine: K2, process: STANDARD, filaments: [{ name: HYPER, pressureAdvance: null }],
+      purpose: "standard", supports: true, brim: false, install: false,
+    });
+    expect(await screen.findByText("Slicing part.stl: Generating walls (16%)")).toBeVisible();
+    expect(await sliceButton()).toBeDisabled();
+  });
+
+  it("follows the purpose and material for supports and brim until the person chooses", async () => {
+    const user = userEvent.setup();
+    render(<SlicerTab />);
+    const button = await sliceButton();
+    const supports = screen.getByLabelText("Easy-removal supports");
+    const brim = screen.getByLabelText(/Snap-off brim/);
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Articulated");
+    expect(supports).not.toBeChecked();
+    await user.selectOptions(screen.getByLabelText("Filament"), ABS);
+    expect(brim).toBeChecked();
+    await user.click(brim);
+    await user.click(supports);
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Functional");
+    await user.click(screen.getByRole("button", { name: "Add filament" }));
+    await user.selectOptions(screen.getByLabelText("Filament 2"), HYPER);
+    const advance = screen.getByLabelText("Measured pressure advance 2");
+    await user.type(advance, "3");
+    expect(button).toBeDisabled();
+    await user.clear(advance);
+    await user.type(advance, "0.036");
+    await user.click(button);
+    expect(sliceApi.sliceStart).toHaveBeenCalledWith(expect.objectContaining({
+      purpose: "functional", supports: true, brim: false,
+      filaments: [{ name: ABS, pressureAdvance: null }, { name: HYPER, pressureAdvance: 0.036 }],
+    }));
+  });
+
+  it("explains a nozzle without filaments and asks before downloading OrcaSlicer", async () => {
+    const user = userEvent.setup();
+    const catalog = await sliceApi.slicerCatalog();
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...catalog, slicerInstalled: false });
+    render(<SlicerTab />);
+    await user.click(await screen.findByRole("button", { name: "Download OrcaSlicer and slice" }));
+    expect(sliceApi.sliceStart).toHaveBeenCalledWith(expect.objectContaining({ install: true }));
+    await user.selectOptions(screen.getByLabelText("Printer"), "Creality Ender-5 Max");
+    expect(await screen.findByText(/No bundled filament fits this printer and nozzle/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /slice/i })).not.toBeInTheDocument();
+  });
+
+  it("picks up a running slice, stops it, and shows a refused start", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sliceApi.sliceStatus).mockResolvedValue(RUNNING);
+    render(<SlicerTab />);
+    expect(await screen.findByRole("progressbar", { name: "Slicing progress" })).toHaveValue(16);
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    expect(sliceApi.sliceCancel).toHaveBeenCalledWith(4);
+    expect(screen.getByRole("button", { name: "Stopping…" })).toBeDisabled();
+    vi.mocked(sliceApi.sliceStatus).mockResolvedValue({ id: 4, model: "part.stl", state: "stopped" });
+    expect(await screen.findByText("Stopped slicing part.stl. Nothing was saved.")).toBeVisible();
+
+    vi.mocked(sliceApi.sliceStart).mockRejectedValue(new Error("3 background tasks are already running."));
+    await user.click(await sliceButton());
+    expect(await screen.findByRole("alert")).toHaveTextContent("3 background tasks are already running.");
+  });
+
+  it("shows print time, grams per filament and calibration, and stays on the source model", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    vi.mocked(api.printLabPreview).mockResolvedValue({ name: DONE.model, format: "3mf", bytesBase64: "" });
+    const { rerender } = render(<SlicerTab picked="part.stl" />);
+    await user.click(await sliceButton());
+    vi.mocked(sliceApi.sliceStatus).mockResolvedValue(DONE);
+    await act(() => vi.advanceTimersByTimeAsync(600));
+    const result = await screen.findByRole("region", { name: "Slice estimate" });
+    expect(result).toHaveTextContent("Print time: 34 min");
+    const rows = within(result).getAllByRole("row").map((row) => row.textContent);
+    expect(rows).toEqual(["FilamentWeight", `1. ${HYPER}31.0 g`, `2. ${ABS}2.5 g`, "Total33.5 g"]);
+    expect(result).toHaveTextContent("Calibration: on.");
+
+    const reads = vi.mocked(api.printLabModels).mock.calls.length;
+    const sliced = { tool: "print3d_slice", source: "part.stl", name: "part-sliced.gcode.3mf", predictionS: 2036 };
+    rerender(<SlicerTab picked="part-sliced.gcode.3mf" sliced={sliced} modelsKey={1} />);
+    await waitFor(() => expect(vi.mocked(api.printLabModels).mock.calls.length).toBe(reads + 1));
+    expect(screen.getByLabelText("Model")).toHaveValue("part.stl");
+    expect(screen.queryByText(/Saved sliced file/)).not.toBeInTheDocument();
+
+    const polls = vi.mocked(sliceApi.sliceStatus).mock.calls.length;
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(vi.mocked(sliceApi.sliceStatus).mock.calls.length).toBe(polls);
+  });
+});

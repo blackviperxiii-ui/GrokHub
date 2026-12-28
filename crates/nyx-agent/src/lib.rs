@@ -304,6 +304,8 @@ pub use tools::print3d::prepare::{
     inspect_library_model as inspect_print_lab_model, repair_library_model as repair_print_lab_model,
     set_output_observer as set_print_lab_output_observer,
     set_slicer_installer as set_print_lab_slicer_installer,
+    slice_library_models as slice_print_lab_models, LibrarySlice as PrintLabSlice,
+    SliceReport as PrintLabSliceReport,
 };
 pub use tools::{
     brave_key_present, confine as confine_workspace, deferred_tools_enabled,

@@ -50,8 +50,9 @@ pub enum SelfTest {
 }
 
 impl SelfTest {
-    /// On unless the job prints TPU or the person said no: the calibration
-    /// lines smear soft filament.
+    /// On unless the job prints TPU, whose soft filament the calibration lines
+    /// smear, or the person opted out: they said no, or the file uses a
+    /// pressure advance they measured.
     pub fn for_job(materials: &[&str], opt_out: bool) -> Self {
         let soft = materials
             .iter()
@@ -397,7 +398,8 @@ fn judge(
                         .map(|s| s.material.as_str()),
                 )
                 .collect();
-            let self_test = SelfTest::for_job(&materials, ask.skip_self_test);
+            let manual_pa = job.as_ref().is_some_and(|j| j.manual_pa);
+            let self_test = SelfTest::for_job(&materials, ask.skip_self_test || manual_pa);
             let plan = match snap.fingerprint.bucket {
                 _ if !feed.is_empty() => Plan::Cfs {
                     path,

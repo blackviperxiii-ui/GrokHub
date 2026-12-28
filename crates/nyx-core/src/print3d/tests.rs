@@ -667,3 +667,68 @@ fn live_bundled_k2_plus_profile_slice() {
         done.info.triangle_count, done.info.gcode_entries, done.info.job_facts
     );
 }
+
+/// What the Slicer tab sends: tuned presets, with progress and estimates.
+#[test]
+#[ignore = "requires pinned NYX_TEST_ORCA_BIN and NYX_TEST_SAMPLE_STL"]
+fn live_tuned_slice_reports_progress_and_estimates() {
+    use super::profiles::{CrealityProfiles, Purpose, Tuning, DEFAULT_MACHINE};
+    use super::slicer::{read_estimates, slice_with_progress};
+    use std::io::Read;
+    let bin = PathBuf::from(std::env::var("NYX_TEST_ORCA_BIN").expect("NYX_TEST_ORCA_BIN"));
+    let sample = PathBuf::from(std::env::var("NYX_TEST_SAMPLE_STL").expect("NYX_TEST_SAMPLE_STL"));
+    let tmp = Scratch::new("tuned-live-orca");
+    let c = CrealityProfiles::bundled().unwrap();
+    let (process, filament) = c.starting_presets(DEFAULT_MACHINE);
+    let mut resolved = c
+        .resolve(DEFAULT_MACHINE, process, &[filament.unwrap()])
+        .unwrap();
+    let tuning = Tuning {
+        purpose: Purpose::Functional,
+        supports: true,
+        brim: true,
+    };
+    resolved.tune(tuning, &[Some(0.036)]).unwrap();
+    let mut req = SliceRequest {
+        inputs: vec![sample],
+        output_3mf: tmp.0.join("out/sliced.3mf"),
+        arrange: Some(true),
+        ..SliceRequest::default()
+    };
+    resolved
+        .prepare_slice(&mut req, &tmp.0.join("profiles"))
+        .unwrap();
+    let mut seen = Vec::new();
+    let done = slice_with_progress(&bin, &req, || false, &mut |p| seen.push(p)).expect("slice");
+    println!("progress: {seen:?}");
+    assert!(seen.len() > 3);
+    assert!(seen.windows(2).all(|w| w[0].percent <= w[1].percent));
+    assert_eq!(seen.last().unwrap().percent, 100);
+
+    let mut zip = zip::ZipArchive::new(fs::File::open(&done.output_3mf).unwrap()).unwrap();
+    let mut settings = String::new();
+    zip.by_name("Metadata/project_settings.config")
+        .unwrap()
+        .read_to_string(&mut settings)
+        .unwrap();
+    let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+    for (key, value) in [
+        ("wall_loops", "6"),
+        ("sparse_infill_density", "30%"),
+        ("enable_support", "1"),
+        ("support_top_z_distance", "0.4"),
+        ("brim_type", "outer_only"),
+        ("brim_object_gap", "0.15"),
+    ] {
+        assert_eq!(settings[key], value, "{key}");
+    }
+    assert_eq!(settings["pressure_advance"], serde_json::json!(["0.036"]));
+    assert!(done.info.job_facts.as_ref().unwrap().manual_pa);
+
+    let plates = read_estimates(&done.output_3mf).unwrap();
+    println!("estimates: {plates:?}");
+    assert_eq!(plates.len(), 1);
+    assert!(plates[0].prediction_s.unwrap() > 60.0);
+    assert_eq!(plates[0].filaments.len(), 1);
+    assert!(plates[0].filaments[0].grams.unwrap() > 0.5);
+}

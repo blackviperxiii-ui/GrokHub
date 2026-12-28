@@ -1,0 +1,256 @@
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
+
+use serde_json::{json, Value};
+
+use super::*;
+
+const PROCESS: &str = "0.20mm Standard @Creality K2 Plus 0.4 nozzle";
+const HYPER: &str = "Hyper PLA @K2 Plus-all";
+
+struct Lab(PathBuf);
+
+impl Lab {
+    /// A library with `part.stl`.
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "print-lab-slice-{tag}-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        fs::create_dir_all(dir.join("print-lab")).unwrap();
+        fs::write(
+            dir.join("print-lab/part.stl"),
+            "solid part\nendsolid part\n",
+        )
+        .unwrap();
+        Self(dir)
+    }
+
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.0.join("print-lab"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn request() -> Value {
+    json!({
+        "model": "part.stl",
+        "machine": DEFAULT_MACHINE,
+        "process": PROCESS,
+        "filaments": [{"name": HYPER, "pressureAdvance": null}],
+        "purpose": "standard",
+        "supports": true,
+        "brim": false,
+        "install": false,
+    })
+}
+
+fn begin(lab: &Lab, request: Value) -> Result<SliceView, String> {
+    start(lab.0.clone(), serde_json::from_value(request).unwrap())
+}
+
+#[test]
+fn the_picker_lists_every_bundled_printer_and_starts_on_the_k2_plus() {
+    let lab = Lab::new("catalog");
+    let found = catalog(&lab.0).unwrap();
+    assert_eq!(found.default_machine, "Creality K2 Plus 0.4 nozzle");
+    assert!(!found.slicer_installed);
+    assert_eq!(found.printers.len(), 57);
+    let machines: usize = found.printers.iter().map(|p| p.machines.len()).sum();
+    assert_eq!(machines, 120);
+
+    let k2 = options(DEFAULT_MACHINE).unwrap();
+    assert_eq!(k2.process.as_deref(), Some(PROCESS));
+    assert_eq!(k2.filament.as_deref(), Some(HYPER));
+    let brim = |name: &str| k2.filaments.iter().find(|f| f.name == name).unwrap().brim;
+    assert!(!brim(HYPER));
+    assert!(brim("Hyper ABS @K2 Plus-all"));
+
+    let bare = options("Creality Ender-5 Max 0.8 nozzle").unwrap();
+    assert!(bare.filaments.is_empty());
+    assert_eq!(bare.filament, None);
+    assert!(options("no such printer").is_err());
+}
+
+#[test]
+fn a_slice_that_cannot_run_is_refused_before_it_starts() {
+    let lab = Lab::new("refused");
+    let before = status();
+    let refuse = |change: &dyn Fn(&mut Value), why: &str| {
+        let mut asked = request();
+        change(&mut asked);
+        let error = begin(&lab, asked).unwrap_err();
+        assert!(error.contains(why), "{error}");
+    };
+    refuse(&|_| {}, "Download OrcaSlicer");
+    refuse(
+        &|r| r["model"] = json!("gone.stl"),
+        "isn't in the Print Lab",
+    );
+    refuse(&|r| r["filaments"] = json!([]), "Pick 1 to 16 filaments");
+    let install = |r: &mut Value| r["install"] = json!(true);
+    refuse(
+        &|r| {
+            install(r);
+            r["process"] = json!("no such process");
+        },
+        "compatible process",
+    );
+    refuse(
+        &|r| {
+            install(r);
+            r["filaments"][0]["pressureAdvance"] = json!(9);
+        },
+        "Pressure advance",
+    );
+    assert_eq!(status(), before);
+    assert_eq!(lab.files(), ["part.stl"]);
+}
+
+/// Stands in for the CLI: reports progress on the pipe, then waits for a
+/// `go` file before it writes the sliced 3MF.
+#[cfg(target_os = "linux")]
+fn install_fake_slicer(lab: &Lab) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = r##"#!/usr/bin/env python3
+import json, os, sys, time, zipfile
+args = sys.argv[1:]
+value = lambda flag: args[args.index(flag) + 1]
+here = os.path.dirname(os.path.abspath(__file__))
+with open(value("--pipe"), "w") as pipe:
+    pipe.write('{"message":"Generating walls","plate_percent":15,"total_percent":16}\n')
+    pipe.flush()
+    while not os.path.exists(os.path.join(here, "go")):
+        time.sleep(0.01)
+if os.path.exists(os.path.join(here, "fail")):
+    sys.stderr.write("no object fits the plate")
+    sys.exit(1)
+with zipfile.ZipFile(os.path.join(value("--outputdir"), value("--export-3mf")), "w") as z:
+    z.writestr("3D/3dmodel.model", '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build><item objectid="1"/></build></model>')
+    z.writestr("Metadata/plate_1.gcode", "T0\nT1\n; filament_type = PLA;PLA\n")
+    z.writestr("Metadata/slice_info.config", '<config><plate><metadata key="index" value="1"/><metadata key="prediction" value="2036"/><metadata key="weight" value="33.50"/><filament id="1" type="PLA" color="#F2754E" used_m="10.39" used_g="31.00"/><filament id="2" type="PLA" color="#000000" used_m="0.84" used_g="2.50"/></plate></config>')
+"##;
+    let binary = slicer::cli_path(&lab.0);
+    let dir = binary.parent().unwrap().to_path_buf();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&binary, script).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        slicer::ORCA_SLICER.dir(&lab.0).join("version.txt"),
+        slicer::ORCA_VERSION,
+    )
+    .unwrap();
+    dir
+}
+
+/// Waits for the newest slice to reach a state `want` accepts.
+#[cfg(target_os = "linux")]
+fn wait_for(want: impl Fn(&SliceState) -> bool) -> SliceView {
+    let begun = Instant::now();
+    loop {
+        let now = status().unwrap();
+        if want(&now.state) {
+            return now;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(20), "{now:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn walls() -> SliceState {
+    SliceState::Running {
+        percent: Some(16),
+        message: "Generating walls".into(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_slice_shows_progress_then_time_and_grams_per_filament() {
+    let lab = Lab::new("done");
+    let slicer_dir = install_fake_slicer(&lab);
+    let mut asked = request();
+    asked["filaments"] = json!([
+        {"name": HYPER, "pressureAdvance": null},
+        {"name": "Generic PLA @K2 Plus-all", "pressureAdvance": null},
+    ]);
+    let begun = begin(&lab, asked).unwrap();
+    assert!(matches!(begun.state, SliceState::Running { .. }));
+    wait_for(|s| *s == walls());
+    let busy = begin(&lab, request()).unwrap_err();
+    assert!(busy.contains("Another model is slicing"), "{busy}");
+
+    fs::write(slicer_dir.join("go"), "").unwrap();
+    let done = wait_for(|s| !matches!(s, SliceState::Running { .. }));
+    assert_eq!(
+        serde_json::to_value(&done).unwrap(),
+        json!({
+            "id": begun.id,
+            "model": "part.stl",
+            "state": "done",
+            "saved": "part-sliced.gcode.3mf",
+            "predictionS": 2036.0,
+            "totalGrams": 33.5,
+            "filaments": [
+                {"number": 1, "name": HYPER, "material": "PLA", "color": "#F2754E", "grams": 31.0},
+                {"number": 2, "name": "Generic PLA @K2 Plus-all", "material": "PLA", "color": "#000000", "grams": 2.5},
+            ],
+            "calibration": true,
+        })
+    );
+    assert_eq!(lab.files(), ["part-sliced.gcode.3mf", "part.stl"]);
+
+    // A measured pressure advance turns calibration off.
+    let mut measured = request();
+    measured["filaments"][0]["pressureAdvance"] = json!(0.036);
+    begin(&lab, measured).unwrap();
+    let done = wait_for(|s| !matches!(s, SliceState::Running { .. }));
+    assert!(
+        matches!(
+            done.state,
+            SliceState::Done {
+                calibration: false,
+                ..
+            }
+        ),
+        "{done:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_ends_the_slicer_and_saves_nothing_and_a_failure_says_why() {
+    let lab = Lab::new("stop");
+    let slicer_dir = install_fake_slicer(&lab);
+    let begun = begin(&lab, request()).unwrap();
+    wait_for(|s| *s == walls());
+    assert!(bg_runs::cancel_run(begun.id));
+    let stopped = wait_for(|s| !matches!(s, SliceState::Running { .. }));
+    assert_eq!(stopped.state, SliceState::Stopped);
+    assert_eq!(lab.files(), ["part.stl"]);
+
+    fs::write(slicer_dir.join("go"), "").unwrap();
+    fs::write(slicer_dir.join("fail"), "").unwrap();
+    begin(&lab, request()).unwrap();
+    let failed = wait_for(|s| !matches!(s, SliceState::Running { .. }));
+    assert_eq!(
+        failed.state,
+        SliceState::Failed {
+            error: "OrcaSlicer failed: no object fits the plate".into()
+        }
+    );
+    assert_eq!(lab.files(), ["part.stl"]);
+}

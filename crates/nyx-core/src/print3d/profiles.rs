@@ -13,6 +13,12 @@ use serde_json::{Map, Value};
 use super::slicer::{SliceRequest, ORCA_VERSION};
 use crate::creality::SelfTest;
 
+mod tuning;
+pub use tuning::{brim_by_default, FilamentChoice, Purpose, Tuning};
+
+/// The printer Print Lab starts with.
+pub const DEFAULT_MACHINE: &str = "Creality K2 Plus 0.4 nozzle";
+
 const DATA: &[u8] = include_bytes!("../../data/print3d/creality/profiles.json.gz");
 const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -265,6 +271,33 @@ impl CrealityProfiles {
             .iter()
             .filter(move |(_, p)| compatible(p, machine))
             .map(|(name, _)| name.as_str())
+    }
+
+    /// Print Lab's starting process and filament for a printer. The K2 Plus
+    /// starts with normal Hyper PLA, not a slower tagged-spool preset, and its
+    /// 0.4 mm nozzle with 0.20 mm Standard. The rest are the vendor's defaults;
+    /// `None` when the pinned index names one that doesn't fit.
+    pub fn starting_presets<'a>(&'a self, machine: &'a str) -> (Option<&'a str>, Option<&'a str>) {
+        let vendor = self.machines.get(machine).filter(|p| instantiated(p));
+        let process = if machine == DEFAULT_MACHINE {
+            Some("0.20mm Standard @Creality K2 Plus 0.4 nozzle")
+        } else {
+            vendor.and_then(|m| string(m, "default_print_profile"))
+        };
+        let filament = if machine.starts_with("Creality K2 Plus ") {
+            Some("Hyper PLA @K2 Plus-all")
+        } else {
+            vendor.and_then(|m| strings(m, "default_filament_profile").next())
+        };
+        (
+            process.and_then(|p| self.compatible_processes(machine).find(|n| *n == p)),
+            filament.and_then(|f| self.compatible_filaments(machine).find(|n| *n == f)),
+        )
+    }
+
+    /// The material a filament preset is for, such as `PLA`.
+    pub fn material(&self, filament: &str) -> Option<&str> {
+        strings(self.filaments.get(filament)?, "filament_type").next()
     }
 
     /// Exact machine/nozzle and process/material selections. Missing or
