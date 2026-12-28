@@ -27,6 +27,7 @@ export function NoticeBell({
     setOpen(false);
     if (reason === "escape") toggleRef.current?.focus();
   });
+  const items = notices.items.filter((n) => !n.toastOnly);
   const badge = unreadBadge(notices.unread);
   // The clock for "5 min ago", read each time the menu opens.
   const [clock, setClock] = useState(() => Date.now());
@@ -71,17 +72,17 @@ export function NoticeBell({
         <div className="notice-menu" role="region" aria-label="Notifications">
           <div className="notice-menu-head">
             <span className="activity-title">Notifications</span>
-            {notices.items.length > 0 && (
+            {items.length > 0 && (
               <button type="button" className="link" onClick={onClear}>
                 Clear all
               </button>
             )}
           </div>
-          {notices.items.length === 0 ? (
+          {items.length === 0 ? (
             <p className="activity-detail">Nothing new. Finished work and anything that needs a look shows up here.</p>
           ) : (
             <ul className="notice-list">
-              {notices.items.map((n) => (
+              {items.map((n) => (
                 <li key={n.id} className={`notice-item ${n.kind}`}>
                   <span className="notice-text">{shownText(n)}</span>
                   <span className="activity-detail">

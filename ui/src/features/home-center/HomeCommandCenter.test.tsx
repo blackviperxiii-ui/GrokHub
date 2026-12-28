@@ -485,11 +485,10 @@ describe("HomeCommandCenter", () => {
     expect(onReload).toHaveBeenCalledTimes(1);
   });
 
-  it("supports Mark all seen with optimistic clear and Undo restore", async () => {
-    vi.useFakeTimers();
-    render(
+  function renderHome(snapshot: HomeCenterSnapshot) {
+    return render(
       <HomeCommandCenter
-        snapshot={sampleSnapshot()}
+        snapshot={snapshot}
         refreshing={false}
         activity={[]}
         remote={false}
@@ -500,18 +499,88 @@ describe("HomeCommandCenter", () => {
         onReload={vi.fn()}
       />,
     );
+  }
+
+  it("Mark all seen clears What's new, never touches Pulse, and stays cleared after a remount", async () => {
+    vi.useFakeTimers();
+    const first = renderHome(sampleSnapshot());
 
     const whatsNew = screen.getByRole("region", { name: "What's new" });
     fireEvent.click(within(whatsNew).getByRole("button", { name: "Mark all seen" }));
     expect(within(whatsNew).getByText(/all caught up/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
-    expect(within(whatsNew).getByText("Release notes published")).toBeInTheDocument();
+    // Nothing unseen is left, so there is nothing to click again.
+    expect(within(whatsNew).queryByRole("button", { name: "Mark all seen" })).toBeNull();
 
     await act(async () => {
       vi.advanceTimersByTime(UNDO_TOAST_MS + 100);
     });
     expect(mocks.pulseAct).not.toHaveBeenCalled();
+
+    // The cards are still in the snapshot (Pulse kept them); Home remembers they were seen.
+    first.unmount();
+    renderHome(sampleSnapshot());
+    expect(screen.getByText(/all caught up/i)).toBeInTheDocument();
+  });
+
+  it("Mark all seen covers items past the visible six, and a later post still shows", () => {
+    const base = sampleSnapshot();
+    const post = (n: number) => ({
+      ...base.payload.whatsNew.items[2]!,
+      id: `pulse:bulk-${n}`,
+      title: `Bulk post ${n}`,
+    });
+    const withPosts = (count: number) =>
+      sampleSnapshot({
+        whatsNew: {
+          ...base.payload.whatsNew,
+          items: Array.from({ length: count }, (_, i) => post(i + 1)),
+        },
+      });
+    const first = renderHome(withPosts(9));
+    const whatsNew = screen.getByRole("region", { name: "What's new" });
+    expect(within(whatsNew).getAllByRole("listitem")).toHaveLength(6);
+    fireEvent.click(within(whatsNew).getByRole("button", { name: "Mark all seen" }));
+    expect(within(whatsNew).getByText(/all caught up/i)).toBeInTheDocument();
+    expect(screen.getByText("Marked 9 items seen")).toBeInTheDocument();
+
+    first.unmount();
+    renderHome(withPosts(10));
+    const again = screen.getByRole("region", { name: "What's new" });
+    expect(within(again).getAllByRole("listitem")).toHaveLength(1);
+    expect(within(again).getByText("Bulk post 10")).toBeInTheDocument();
+  });
+
+  it("Undo brings back what Mark all seen cleared, also after a remount", () => {
+    const first = renderHome(sampleSnapshot());
+    const whatsNew = screen.getByRole("region", { name: "What's new" });
+    fireEvent.click(within(whatsNew).getByRole("button", { name: "Mark all seen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(within(whatsNew).getByText("Release notes published")).toBeInTheDocument();
+
+    first.unmount();
+    renderHome(sampleSnapshot());
+    expect(screen.getByText("Release notes published")).toBeInTheDocument();
+  });
+
+  it("Dismiss on a What's new card only marks it seen; Snooze still snoozes it in Pulse", async () => {
+    vi.useFakeTimers();
+    renderHome(sampleSnapshot());
+    const whatsNew = screen.getByRole("region", { name: "What's new" });
+    const card = (title: string) => within(whatsNew).getByText(title).closest("li")!;
+
+    fireEvent.click(within(card("Release notes published")).getByRole("button", { name: "Dismiss" }));
+    expect(within(whatsNew).queryByText("Release notes published")).toBeNull();
+    expect(within(whatsNew).getByText("Tidy Downloads")).toBeInTheDocument();
+    await act(async () => {
+      vi.advanceTimersByTime(UNDO_TOAST_MS + 100);
+    });
+    expect(mocks.pulseAct).not.toHaveBeenCalled();
+
+    fireEvent.click(within(card("Tidy Downloads")).getByRole("button", { name: "Snooze" }));
+    await act(async () => {
+      vi.advanceTimersByTime(UNDO_TOAST_MS + 100);
+    });
+    expect(mocks.pulseAct.mock.calls).toEqual([["i-1", "snooze"]]);
   });
 
   it("opens consequence-labeled confirmation sheet for approve & printer actions without optimistic success", async () => {

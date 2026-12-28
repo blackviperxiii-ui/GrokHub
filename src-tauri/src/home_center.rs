@@ -33,8 +33,11 @@ pub const SNAPSHOT_FILE: &str = "home_snapshot.json";
 pub const SNAPSHOT_VERSION: u32 = 1;
 const SNAPSHOT_CAP: u64 = 4 * 1024 * 1024;
 const MAX_LAN_PRINTER_PROBES: usize = 4;
-const MAX_PULSE_ITEMS: usize = 6;
-const MAX_DIGEST_ITEMS: usize = 6;
+/// Posts and ideas sent to Home, each. Deeper than Home shows, because Home
+/// skips the ones already seen there and Pulse still lists them.
+const MAX_PULSE_ITEMS: usize = 24;
+/// What's New cards Home shows at once.
+const VISIBLE_DIGEST_ITEMS: usize = 6;
 
 static SNAPSHOT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -902,9 +905,6 @@ fn collect_whats_new(
     }
 
     for drop in &model_drops {
-        if items.len() >= MAX_DIGEST_ITEMS {
-            break;
-        }
         items.push(WhatsNewItem {
             id: format!("model_drop:{}", drop.id),
             badge: "new".to_string(),
@@ -919,9 +919,6 @@ fn collect_whats_new(
     }
 
     for post in &pulse_posts {
-        if items.len() >= MAX_DIGEST_ITEMS {
-            break;
-        }
         items.push(WhatsNewItem {
             id: format!("pulse:{}", post.id),
             badge: "new".to_string(),
@@ -936,9 +933,6 @@ fn collect_whats_new(
     }
 
     for idea in &ideas {
-        if items.len() >= MAX_DIGEST_ITEMS {
-            break;
-        }
         items.push(WhatsNewItem {
             id: format!("idea:{}", idea.id),
             badge: "idea".to_string(),
@@ -976,7 +970,7 @@ fn build_quick_actions(
         None
     };
     let active_printers = live.printers.iter().filter(|p| p.active).count();
-    let new_badge = whats_new.items.len();
+    let new_badge = whats_new.items.len().min(VISIBLE_DIGEST_ITEMS);
 
     vec![
         QuickActionMeta {
@@ -1500,6 +1494,77 @@ mod tests {
         assert_eq!(lab.target_view, "print-lab");
         assert_eq!(lab.badge_count, Some(1));
         assert!(lab.enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Home hides what was seen, and Pulse keeps those cards. So items already
+    /// seen must not take every slot and hold newer kinds back.
+    #[test]
+    fn whats_new_sends_more_than_home_shows_so_seen_items_cannot_starve_it() {
+        let dir = tmp_dir("whats-new-depth");
+        let now = 1_750_000_000_000u64;
+        let mut cards: Vec<UpdateCard> = (0..7u64)
+            .map(|n| {
+                ModelOffer {
+                    file: ModelFile {
+                        path: dir.join(format!("part-{n}.3mf")),
+                        name: format!("part-{n}.3mf"),
+                        bytes: 2048,
+                    },
+                    dims: Some([40.0, 30.0, 12.0]),
+                    thumb: None,
+                }
+                .card(None, now - 400 - n)
+            })
+            .collect();
+        cards.push(digest_card(
+            "feed:news-1",
+            "Release notes published",
+            "New improvements landed.",
+            now - 300,
+        ));
+        cards.push(idea_card(
+            "idea:clean-1",
+            "I can tidy Downloads",
+            "Archive old installers",
+            now - 200,
+        ));
+        std::fs::write(
+            dir.join("updates.json"),
+            serde_json::to_string_pretty(&cards).unwrap(),
+        )
+        .unwrap();
+
+        let fake_telemetry = |name: &str| Err(format!("offline: {name}"));
+        let snap = collect_with(
+            &dir,
+            now,
+            LiveInputs {
+                decisions: Vec::new(),
+                helper_ids: HashSet::new(),
+                bg_jobs: Vec::new(),
+                updates_sources: None,
+                update_phase: UpdatePhase::Idle,
+                print_lab_enabled: false,
+                pulse_enabled: true,
+                telemetry_reader: &fake_telemetry,
+            },
+        );
+
+        let items = &snap.payload.whats_new.items;
+        let count = |source: &str| items.iter().filter(|i| i.source == source).count();
+        assert_eq!(count("model_drop"), 7);
+        assert_eq!(count("pulse"), 1);
+        assert_eq!(count("idea"), 1);
+        // The Pulse shortcut's badge still tops out at what Home shows.
+        let pulse = snap
+            .payload
+            .quick_actions
+            .iter()
+            .find(|q| q.id == "open_pulse")
+            .unwrap();
+        assert_eq!(pulse.badge_count, Some(6));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

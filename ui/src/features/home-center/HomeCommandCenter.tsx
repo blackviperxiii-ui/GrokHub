@@ -41,13 +41,14 @@ import {
 import {
   buildConfirmSpec,
   commitLowRiskAttentionAction,
-  commitWhatsNewAction,
   formatEta,
   isConfirmAction,
   isNavAction,
-  readSeenUpdates,
+  markSeen,
+  readSeen,
+  snoozeWhatsNewItem,
   UNDO_TOAST_MS,
-  undoSeenUpdate,
+  unmarkSeen,
   type ConfirmSpec,
 } from "./triage";
 import { isEditableTarget } from "./useRovingGrid";
@@ -155,8 +156,8 @@ export function HomeCommandCenter({
   const [now, setNow] = useState(() => Date.now());
   const [expandedAttention, setExpandedAttention] = useState(false);
   const [hiddenAttentionIds, setHiddenAttentionIds] = useState<Set<string>>(() => new Set());
-  const [hiddenWhatsNewIds, setHiddenWhatsNewIds] = useState<Set<string>>(() => new Set());
-  const [seenUpdateIds, setSeenUpdateIds] = useState<Set<string>>(() => readSeenUpdates());
+  const [snoozedIds, setSnoozedIds] = useState<Set<string>>(() => new Set());
+  const [seenIds, setSeenIds] = useState<Set<string>>(() => readSeen());
   const [frecencyStore, setFrecencyStore] = useState<FrecencyStore>(() => loadFrecencyStore());
   const [confirmSpec, setConfirmSpec] = useState<ConfirmSpec | null>(null);
   const [localNotices, setLocalNotices] = useState<Notices>(NO_NOTICES);
@@ -329,39 +330,27 @@ export function HomeCommandCenter({
     [onAskNow, onDeepLink, openTrackedLink, scheduleReversible],
   );
 
-  const handleWhatsNewTriage = useCallback(
-    (item: WhatsNewItem, act: "dismiss" | "snooze") => {
-      const isUpdate = item.source === "updates_tile" || item.source === "app_update";
-      setHiddenWhatsNewIds((cur) => {
-        const next = new Set(cur);
-        next.add(item.id);
-        return next;
-      });
-      if (isUpdate) {
-        setSeenUpdateIds((cur) => {
-          const next = new Set(cur);
-          next.add(item.id);
-          return next;
-        });
-      }
-      const verb = act === "snooze" ? "Snoozed" : "Dismissed";
+  /** Clears items from What's new right away; Pulse is never told. */
+  const clearFromWhatsNew = useCallback(
+    (ids: string[], message: string) => {
+      setSeenIds(markSeen(ids));
+      showUndo(message, () => setSeenIds(unmarkSeen(ids)));
+    },
+    [showUndo],
+  );
+
+  const handleWhatsNewSnooze = useCallback(
+    (item: WhatsNewItem) => {
+      setSnoozedIds((cur) => new Set(cur).add(item.id));
       scheduleReversible(
-        `${verb}: ${item.title}`,
-        () => commitWhatsNewAction(item, act),
+        `Snoozed: ${item.title}`,
+        () => snoozeWhatsNewItem(item),
         () => {
-          setHiddenWhatsNewIds((cur) => {
+          setSnoozedIds((cur) => {
             const next = new Set(cur);
             next.delete(item.id);
             return next;
           });
-          if (isUpdate) {
-            undoSeenUpdate(item.id);
-            setSeenUpdateIds((cur) => {
-              const next = new Set(cur);
-              next.delete(item.id);
-              return next;
-            });
-          }
         },
       );
     },
@@ -499,56 +488,22 @@ export function HomeCommandCenter({
     return out;
   }, [snapshot, activity, now]);
 
-  const visibleDigest = useMemo(() => {
-    if (!snapshot) return [];
-    return snapshot.payload.whatsNew.items
-      .filter((item) => !hiddenWhatsNewIds.has(item.id) && !seenUpdateIds.has(item.id))
-      .slice(0, MAX_VISIBLE_DIGEST);
-  }, [snapshot, hiddenWhatsNewIds, seenUpdateIds]);
+  const unseen = useMemo(
+    () =>
+      snapshot?.payload.whatsNew.items.filter(
+        (item) => !snoozedIds.has(item.id) && !seenIds.has(item.id),
+      ) ?? [],
+    [snapshot, snoozedIds, seenIds],
+  );
+  const visibleDigest = unseen.slice(0, MAX_VISIBLE_DIGEST);
 
   const handleMarkAllSeen = useCallback(() => {
-    if (visibleDigest.length === 0) return;
-    const batch = [...visibleDigest];
-    const batchIds = batch.map((i) => i.id);
-    const updateIds = batch
-      .filter((i) => i.source === "updates_tile" || i.source === "app_update")
-      .map((i) => i.id);
-
-    setHiddenWhatsNewIds((cur) => {
-      const next = new Set(cur);
-      for (const id of batchIds) next.add(id);
-      return next;
-    });
-    if (updateIds.length > 0) {
-      setSeenUpdateIds((cur) => {
-        const next = new Set(cur);
-        for (const id of updateIds) next.add(id);
-        return next;
-      });
-    }
-
-    scheduleReversible(
-      `Marked ${batch.length} ${batch.length === 1 ? "item" : "items"} seen`,
-      async () => {
-        await Promise.all(batch.map((item) => commitWhatsNewAction(item, "dismiss")));
-      },
-      () => {
-        setHiddenWhatsNewIds((cur) => {
-          const next = new Set(cur);
-          for (const id of batchIds) next.delete(id);
-          return next;
-        });
-        if (updateIds.length > 0) {
-          for (const id of updateIds) undoSeenUpdate(id);
-          setSeenUpdateIds((cur) => {
-            const next = new Set(cur);
-            for (const id of updateIds) next.delete(id);
-            return next;
-          });
-        }
-      },
+    if (unseen.length === 0) return;
+    clearFromWhatsNew(
+      unseen.map((item) => item.id),
+      `Marked ${unseen.length} ${unseen.length === 1 ? "item" : "items"} seen`,
     );
-  }, [visibleDigest, scheduleReversible]);
+  }, [unseen, clearFromWhatsNew]);
 
   const shortcuts = useMemo<ShortcutCandidate[]>(() => {
     const out: ShortcutCandidate[] = [];
@@ -860,7 +815,7 @@ export function HomeCommandCenter({
                         <button
                           type="button"
                           className="home-pill-btn"
-                          onClick={() => handleWhatsNewTriage(item, "snooze")}
+                          onClick={() => handleWhatsNewSnooze(item)}
                         >
                           Snooze
                         </button>
@@ -868,7 +823,7 @@ export function HomeCommandCenter({
                       <button
                         type="button"
                         className="home-pill-btn"
-                        onClick={() => handleWhatsNewTriage(item, "dismiss")}
+                        onClick={() => clearFromWhatsNew([item.id], `Dismissed: ${item.title}`)}
                       >
                         Dismiss
                       </button>
