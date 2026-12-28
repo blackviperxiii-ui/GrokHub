@@ -467,9 +467,7 @@ pub fn vulkan_missing_message(probe: &VulkanProbe) -> Option<String> {
         Some(hint) if hint.starts_with("reinstall") => {
             format!("{what} Please {hint} and rescan to run local models on your GPU.")
         }
-        Some(pkg) => format!(
-            "{what} Install {pkg} and rescan to run local models on your GPU."
-        ),
+        Some(pkg) => format!("{what} Install {pkg} and rescan to run local models on your GPU."),
         None => format!("{what} Install your GPU's Vulkan driver and rescan."),
     })
 }
@@ -585,7 +583,10 @@ pub fn probe_rocm_with(
     let fallback_reason = if !has_hip_libs {
         Some("ROCm/HIP runtime libraries were not found; using Vulkan instead.".into())
     } else if !has_tensile_library {
-        Some("rocBLAS Tensile library is missing from the HIP/ROCm install; using Vulkan instead.".into())
+        Some(
+            "rocBLAS Tensile library is missing from the HIP/ROCm install; using Vulkan instead."
+                .into(),
+        )
     } else {
         gfx_arch.filter(|_| !has_arch_kernels).map(|arch| {
             format!(
@@ -693,12 +694,7 @@ fn probe_rocm_for(gfx_arch: Option<&str>) -> RocmProbe {
             }
         }
     }
-    probe_rocm_with(
-        hip_path.as_deref(),
-        gfx_arch,
-        has_hip_libs,
-        &tensile_files,
-    )
+    probe_rocm_with(hip_path.as_deref(), gfx_arch, has_hip_libs, &tensile_files)
 }
 
 /// Pinned version string for the current host platform, if any.

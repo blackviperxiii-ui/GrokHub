@@ -282,7 +282,8 @@ fn allocation_errors_from_every_backend_count_as_out_of_memory() {
 
 #[test]
 fn a_refused_memory_lock_is_not_out_of_memory() {
-    let linux = "W warning: failed to mlock 147456-byte buffer (after previously locking 0 bytes): \
+    let linux =
+        "W warning: failed to mlock 147456-byte buffer (after previously locking 0 bytes): \
                  Cannot allocate memory\nTry increasing RLIMIT_MEMLOCK ('ulimit -l' as root).\n";
     let windows = "warning: failed to VirtualLock 147456-byte buffer (after previously locking 0 \
                    bytes): Not enough memory resources are available to process this command.\n";

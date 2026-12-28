@@ -177,7 +177,12 @@ impl CrealityProfiles {
     }
 
     /// Write the selected printer's settings for an unsliced preparation job.
-    pub fn prepare_plate(&self, machine: &str, req: &mut SliceRequest, dir: &Path) -> Result<(), String> {
+    pub fn prepare_plate(
+        &self,
+        machine: &str,
+        req: &mut SliceRequest,
+        dir: &Path,
+    ) -> Result<(), String> {
         if let Ok(resolved) = self.resolve(machine, None, &[]) {
             return resolved.prepare_slice(req, dir);
         }
@@ -208,11 +213,10 @@ impl CrealityProfiles {
             let Some(volume) = build_volume(name, machine) else {
                 continue;
             };
-            if let Some(existing) = volumes.iter_mut().find(|v| {
-                v.model == volume.model
-                    && v.min == volume.min
-                    && v.size == volume.size
-            }) {
+            if let Some(existing) = volumes
+                .iter_mut()
+                .find(|v| v.model == volume.model && v.min == volume.min && v.size == volume.size)
+            {
                 if name == "Creality K2 Plus 0.4 nozzle" {
                     *existing = volume;
                 }

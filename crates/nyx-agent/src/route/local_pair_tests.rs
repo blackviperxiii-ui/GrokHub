@@ -535,7 +535,9 @@ fn medium_order_runs_on_orchestrator_not_worker() {
     assert_eq!(model, BIG);
     let lines = rows();
     assert!(
-        lines.iter().any(|l| l.contains("size=small") || l.contains("role split")),
+        lines
+            .iter()
+            .any(|l| l.contains("size=small") || l.contains("role split")),
         "{lines:?}"
     );
     // A small-order admit still gets the worker.
@@ -554,7 +556,9 @@ fn ac3_negative_verdict_disables_the_pair() {
     assert_eq!(worker_name(), None);
     let lines = rows();
     assert!(
-        lines.iter().any(|l| l.contains("didn't help") || l.contains("BenchOff") || l.contains("pair speed test")),
+        lines.iter().any(|l| l.contains("didn't help")
+            || l.contains("BenchOff")
+            || l.contains("pair speed test")),
         "{lines:?}"
     );
     // A negative standing verdict also blocks a fresh start via the host path
@@ -570,16 +574,13 @@ fn ac4_planner_and_bench_reasons_appear_in_running_model_rows() {
     note_plan(
         "Pair fit: Small Worker 3B beside the main model with 21 expert layers in RAM (4096 + 2048 + 1024 MB margin ≤ 16384 MB VRAM; KV q8 keys, q8 values, q8 keys, q8 values).",
     );
-    note_bench(
-        "Worker Small Worker 3B: kept (pass 100% vs single 100%, wall 1.4× faster).",
-    );
+    note_bench("Worker Small Worker 3B: kept (pass 100% vs single 100%, wall 1.4× faster).");
     let lines = rows();
+    assert!(lines.iter().any(|l| l.contains("Pair fit:")), "{lines:?}");
     assert!(
-        lines.iter().any(|l| l.contains("Pair fit:")),
-        "{lines:?}"
-    );
-    assert!(
-        lines.iter().any(|l| l.contains("kept") && l.contains("wall")),
+        lines
+            .iter()
+            .any(|l| l.contains("kept") && l.contains("wall")),
         "{lines:?}"
     );
 }

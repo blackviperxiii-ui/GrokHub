@@ -1571,14 +1571,7 @@ fn score(f: &Features, cx: &AskContext) -> BTreeMap<AskKind, f64> {
             0.0
         },
     );
-    s.insert(
-        AskKind::Chat,
-        if f.casual_reaction {
-            6.0
-        } else {
-            1.5
-        },
-    );
+    s.insert(AskKind::Chat, if f.casual_reaction { 6.0 } else { 1.5 });
     s.insert(AskKind::Creative, f.creative as f64 * 3.0);
     s.insert(
         AskKind::Explain,
@@ -2158,7 +2151,10 @@ mod tests {
         let line = "lol no i said boo because that error that came back saying you couldnt run the local model due to context issues";
         let r = read(line, &none);
         assert_eq!(r.kind, AskKind::Chat, "rules={:?}", r.rules);
-        assert!(r.rules.iter().any(|id| id == "ask:chat" || id == "ask:casual_reaction"));
+        assert!(r
+            .rules
+            .iter()
+            .any(|id| id == "ask:chat" || id == "ask:casual_reaction"));
         assert!(
             r.effort < HIGH,
             "casual follow-up must not be high-effort reasoning (effort={})",

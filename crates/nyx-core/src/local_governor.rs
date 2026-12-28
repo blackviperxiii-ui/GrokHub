@@ -619,11 +619,7 @@ pub fn background_image_hold(s: &Signals) -> Option<&'static str> {
     {
         return Some("waiting for five minutes without input");
     }
-    if !s
-        .power
-        .as_ref()
-        .is_some_and(|p| p.on_ac && !p.power_saver)
-    {
+    if !s.power.as_ref().is_some_and(|p| p.on_ac && !p.power_saver) {
         return Some("waiting for AC power");
     }
     if !s

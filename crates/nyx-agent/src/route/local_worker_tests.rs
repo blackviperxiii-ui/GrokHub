@@ -41,10 +41,7 @@ fn admits_only_small_single_write_short_orders() {
         skip_why(&order(Size::Small, &["a", "b"], 1)),
         Some(SkipWhy::Writes)
     );
-    assert_eq!(
-        skip_why(&order(Size::Small, &[], 9)),
-        Some(SkipWhy::Rounds)
-    );
+    assert_eq!(skip_why(&order(Size::Small, &[], 9)), Some(SkipWhy::Rounds));
 }
 
 #[test]

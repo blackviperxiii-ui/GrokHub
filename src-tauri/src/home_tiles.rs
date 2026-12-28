@@ -1418,9 +1418,9 @@ pub fn playbooks_view(page: &playbooks::Page) -> TileView {
         text.detail = Some(first.clone());
     }
     TileView::ready(text)
-    .rows(rows)
-    .button("Playbooks", TileAction::settings("playbooks"))
-    .on_tap(TileAction::settings("playbooks"))
+        .rows(rows)
+        .button("Playbooks", TileAction::settings("playbooks"))
+        .on_tap(TileAction::settings("playbooks"))
 }
 
 pub fn daily_drop_view(page: &pulse::Page) -> TileView {
@@ -1448,8 +1448,8 @@ pub fn daily_drop_view(page: &pulse::Page) -> TileView {
             text: idea.action.clone(),
         },
     )
-        .button("Open Pulse", open.clone())
-        .on_tap(open)
+    .button("Open Pulse", open.clone())
+    .on_tap(open)
 }
 
 #[cfg(test)]

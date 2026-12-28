@@ -62,6 +62,7 @@ mod changes;
 pub mod chat_record;
 mod consent;
 mod cua;
+pub mod desktop_journal;
 mod detect;
 mod egress;
 #[cfg(test)]
@@ -78,7 +79,6 @@ pub mod replay;
 pub mod safety_events;
 mod self_improve;
 mod self_manage;
-pub mod desktop_journal;
 pub mod side_effects;
 mod span;
 pub mod span_retention;
@@ -171,13 +171,13 @@ pub use git_words::{
     command_may_push, git_call, git_compiled_in, git_may_push, git_path_changed, git_runs_own,
     is_git_name, plain_assignment, read_shell, GitCall, Run, ShellRead, HIDDEN,
 };
-pub(crate) use hard::{destructive_head, script_words};
 pub use hard::{
     classify, click_action, click_rule, click_target, click_target_class, click_target_in,
     creates_automation, credential_action, credential_field, credential_hint, delete_files_action,
     delete_targets, desk_classify, hard_class, needs_window, sends_on_wire, set_mod_roots,
     ClickRule, ClickTarget, HardClass, HardHit, NO_BIN_HINT, TARGET_HINT,
 };
+pub(crate) use hard::{destructive_head, script_words};
 pub use ladder::{hard_target, ladder_span, Ladder, LadderStep, Rung, RECOVERY_TOOL};
 pub use mindcheck::{
     learn, mind_key, note_prior, signals_from_cards, signals_from_changes, signals_from_spans,
