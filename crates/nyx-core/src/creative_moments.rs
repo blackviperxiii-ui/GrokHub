@@ -32,7 +32,7 @@ pub struct State {
     pub enabled: bool,
     pub cloud: bool,
     /// Changes whenever the user changes a control, ending any run in flight.
-    /// Zero means they have never answered the Yes/No question.
+    /// Zero means they have never touched one.
     pub revision: u64,
     pub daily_cap_cents: u32,
     pub monthly_cap_cents: u32,
@@ -99,7 +99,8 @@ impl State {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// The user has answered Yes or No, so the app doesn't ask again.
+    /// The user has answered Yes or No, so the app doesn't ask again. Any
+    /// control used in an earlier build counts too.
     pub fn answered(&self) -> bool {
         self.enabled || self.revision > 0
     }
