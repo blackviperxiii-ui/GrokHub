@@ -748,6 +748,7 @@ fn edits_with_same_size_and_mtime_update_symbols() {
         tasks: None,
         owner: None,
         session: None,
+        live: None,
     };
     let out = crate::tools::dispatch(
         &ctx,
@@ -835,6 +836,7 @@ fn successful_edits_mark_dirty_and_sync_only_those_files() {
         tasks: None,
         owner: None,
         session: None,
+        live: None,
     };
 
     let failed = crate::tools::dispatch(

@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { formatToolDetail, previewToolDetail, TOOL_DETAIL_CHAR_CAP } from "./toolDetail";
@@ -84,6 +84,27 @@ describe("ToolNode", () => {
     expect(screen.getByText("ls")).toBeVisible();
     view.rerender(<ToolNode tool={tool} />);
     expect(screen.getByText("Stopped")).toBeVisible();
+  });
+
+  it("opens by itself while a command writes, follows the newest line, and stays as the person left it", async () => {
+    const tool = { kind: "tool", id: "t1", title: "run_terminal_command", status: "in_progress", detail: '{"command":"make"}' } as const;
+    const view = render(<ToolNode tool={tool} active />);
+    expect(screen.queryByRole("log")).toBeNull();
+    view.rerender(<ToolNode tool={{ ...tool, live: "one\n" }} active />);
+    const log = screen.getByRole("log", { name: "Live output" });
+    expect(log).toHaveTextContent("one");
+    Object.defineProperties(log, { scrollHeight: { value: 500 }, clientHeight: { value: 100 } });
+    view.rerender(<ToolNode tool={{ ...tool, live: "one\ntwo\n" }} active />);
+    expect(log.scrollTop).toBe(500);
+    // Scrolled up to read: new lines leave the view where it is.
+    log.scrollTop = 40;
+    fireEvent.scroll(log);
+    view.rerender(<ToolNode tool={{ ...tool, live: "one\ntwo\nthree\n" }} active />);
+    expect(log.scrollTop).toBe(40);
+
+    await userEvent.click(screen.getByRole("button", { name: /run_terminal_command/ }));
+    view.rerender(<ToolNode tool={{ ...tool, live: "one\ntwo\nthree\nfour\n" }} active />);
+    expect(screen.queryByRole("log")).toBeNull();
   });
 
   it("truncates long tool output with Show more and pretty-prints JSON in preview and expanded views", async () => {

@@ -216,6 +216,9 @@ export type ChatEvent =
       /** The video file a finished video_generate/edit/extend made; read it with `chatMedia`. */
       video?: string;
     }
+  /** Output a running shell command just wrote, for the open tool row `id`.
+   * The tool event that ends the call brings the whole result. */
+  | { kind: "toolOutput"; id: string; chunk: string }
   | {
       kind: "permission";
       id: string;

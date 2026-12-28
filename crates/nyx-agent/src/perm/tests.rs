@@ -686,6 +686,28 @@ fn claude_symlink_settings_are_ignored() {
 }
 
 #[test]
+fn a_rule_for_the_workspace_does_not_cover_a_working_directory() {
+    let run =
+        |policy: &Policy, args: &str| probe(policy, true, false, "run_terminal_command", args);
+    let refused = Decision::Refuse(gate::unattended_deny("run_terminal_command"));
+    let elsewhere = r#"{"command":"make install","working_directory":"/srv/other"}"#;
+    for policy in [
+        policy_of(&[], &["make install"]),
+        policy_of(&[("Bash(make install)", Action::Allow)], &[]),
+    ] {
+        assert_eq!(run(&policy, &shell("make install")), Decision::Run);
+        let typed = run(&policy, &shell("cd '/srv/other' && make install"));
+        assert_eq!(typed, refused);
+        assert_eq!(run(&policy, elsewhere), typed);
+    }
+    // A deny still reads the command behind the folder.
+    let deny = policy_of(&[("Bash(make *)", Action::Deny)], &[]);
+    let typed = run(&deny, &shell("cd '/srv/other' && make install"));
+    assert!(matches!(typed, Decision::Refuse(_)));
+    assert_eq!(run(&deny, elsewhere), typed);
+}
+
+#[test]
 fn a_grant_that_cannot_be_stored_returns_the_error() {
     let root = ws_file("grant-store-fail");
     let project = root.join("proj");

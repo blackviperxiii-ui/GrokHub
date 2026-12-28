@@ -365,12 +365,9 @@ fn head_name(word: &str) -> String {
 
 fn command_text(arguments: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    let text = value.get("command")?.as_str()?.trim();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.to_string())
-    }
+    let text = crate::tools::shell::command_with_dir(&value)?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn apply(name: &str, parsed: Parsed, usage: Option<Usage>) -> Reviewed {
@@ -1558,6 +1555,18 @@ mod tests {
         assert_eq!(judge_req.call_timeout, Some(JUDGE_TIMEOUT));
         assert!(!judge_req.hosted_search);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_working_directory_leaves_the_fast_path_like_a_typed_cd() {
+        let fast = |args: &str| fast_allowed("run_terminal_command", args);
+        assert!(fast(r#"{"command":"git worktree list"}"#));
+        assert!(!fast(
+            r#"{"command":"cd '/srv/other' && git worktree list"}"#
+        ));
+        assert!(!fast(
+            r#"{"command":"git worktree list","working_directory":"/srv/other"}"#
+        ));
     }
 
     #[test]

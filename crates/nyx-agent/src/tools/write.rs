@@ -187,6 +187,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         };
         let out = dispatch(&ctx, "write", r#"{"path":"sub/a.txt","content":"hi"}"#);
         assert!(!out.failed, "{}", out.text);
@@ -231,6 +232,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         };
         let secret = "sk-abcdefghijklmnopqrstuv";
         let out = dispatch(
@@ -269,6 +271,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         };
         let rel = consent
             .strip_prefix(&dir)
@@ -293,6 +296,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         }
     }
 
