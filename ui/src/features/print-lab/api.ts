@@ -27,6 +27,36 @@ export interface SlotView {
   selected: boolean;
 }
 
+export interface ExcludeObjectView {
+  objects: string[];
+  excluded: string[];
+  current: string | null;
+}
+
+export interface BoxStatusView {
+  state: string | null;
+  activeSlot: string | null;
+  temp: number | null;
+  humidity: number | null;
+  error: string | null;
+}
+
+export interface CfsBoxView {
+  id: number;
+  kind: string;
+  temp: number | null;
+  humidity: number | null;
+  error: string | null;
+}
+
+export interface DiscoveredPrinter {
+  name: string;
+  ip: string;
+  model: string | null;
+  bucket: string | null;
+  alreadySaved: boolean;
+}
+
 export interface TelemetryView {
   name: string;
   reachable: boolean;
@@ -46,6 +76,11 @@ export interface TelemetryView {
   slots: SlotView[];
   k2Plus: boolean;
   calibrationDefault: boolean;
+  message?: string | null;
+  excludeObject?: ExcludeObjectView | null;
+  boxStatus?: BoxStatusView | null;
+  boxes?: CfsBoxView[];
+  sampledAtMs?: number | null;
 }
 
 export interface ModelFile {
@@ -79,6 +114,18 @@ export interface FilamentLedger {
 
 export function printLabFleet(): Promise<FleetView> {
   return call<FleetView>("print_lab_fleet");
+}
+
+export function printLabAddPrinter(name: string, address: string): Promise<FleetView> {
+  return call<FleetView>("print_lab_add_printer", { name, address });
+}
+
+export function printLabRemovePrinter(name: string): Promise<FleetView> {
+  return call<FleetView>("print_lab_remove_printer", { name });
+}
+
+export function printLabDiscoverPrinters(): Promise<DiscoveredPrinter[]> {
+  return call<DiscoveredPrinter[]>("print_lab_discover_printers");
 }
 
 export function printLabTelemetry(name: string): Promise<TelemetryView> {

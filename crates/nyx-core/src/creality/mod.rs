@@ -45,14 +45,17 @@ pub use control::{
     act, allowed, slot_fault, start, upload, watch_slots, Action, ActionPermit, Axes, ControlError,
     Pace, Sent, SlotPlan, SlotWatch, StartPermit, UserTap, TAP_TTL,
 };
-pub use discover::{discover, Found, SCAN_WINDOW};
+pub use discover::{discover, probe_leads, Discovered, Found, MAX_DISCOVERED, SCAN_WINDOW};
 pub use fleet::{Fleet, FleetPrinter, FLEET_FILE};
 pub use job::{JobFacts, ToolNeed};
 pub use preflight::{
     hides, preflight, Check, Feed, Preflight, PreflightAsk, Receipt, SelfTest, Verdict, RECEIPT_TTL,
 };
 pub use router::{probe, Bucket, Fingerprint, ProbeError};
-pub use telemetry::{snapshot, JobState, Limits, Snapshot, Telemetry, Temp};
+pub use stock::format_error;
+pub use telemetry::{
+    snapshot, BoxStatus, ExcludeObject, JobState, Limits, Snapshot, Telemetry, Temp,
+};
 
 /// The ports each protocol listens on. Only tests and a port-forwarded
 /// printer change them.

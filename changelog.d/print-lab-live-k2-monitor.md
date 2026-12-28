@@ -1,0 +1,1 @@
+- Print Lab: add live visibility-paused K2 Plus monitoring, thermals chart, Moonraker/CFS telemetry, and fleet Add/Find/Remove.

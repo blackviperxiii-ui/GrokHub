@@ -69,6 +69,12 @@ pub struct MaterialBox {
     pub kind: BoxKind,
     /// As many as the printer lists; a unit does not always have four.
     pub slots: Vec<Slot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub humidity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -129,7 +135,28 @@ fn parse_box(row: &Value) -> Option<MaterialBox> {
         .flatten()
         .filter_map(|m| parse_slot(id, m))
         .collect();
-    Some(MaterialBox { id, kind, slots })
+    let temp = row
+        .get("temp")
+        .or_else(|| row.get("temperature"))
+        .and_then(num)
+        .map(|v| v as f32);
+    let humidity = row
+        .get("humidity")
+        .or_else(|| row.get("dry"))
+        .and_then(num)
+        .map(|v| v as f32);
+    let error = row
+        .get("err")
+        .and_then(super::stock::format_error)
+        .or_else(|| super::stock::format_error(row));
+    Some(MaterialBox {
+        id,
+        kind,
+        slots,
+        temp,
+        humidity,
+        error,
+    })
 }
 
 fn parse_slot(box_id: i64, m: &Value) -> Option<Slot> {
