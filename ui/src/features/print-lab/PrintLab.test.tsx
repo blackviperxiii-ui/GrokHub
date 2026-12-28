@@ -4,6 +4,7 @@ import * as THREE from "three";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PrintLab } from "./PrintLab";
 import * as api from "./api";
+import * as ledgerApi from "./ledgerApi";
 import { loadMesh } from "./loadMesh";
 
 vi.mock("./api", () => ({
@@ -30,7 +31,14 @@ vi.mock("./api", () => ({
   printLabImportArtifact: vi.fn(),
   printLabOpenFolder: vi.fn(),
   printLabBlenderPreviews: vi.fn(),
+}));
+
+vi.mock("./ledgerApi", async (original) => ({
+  ...(await original<typeof import("./ledgerApi")>()),
   printLabFilament: vi.fn(),
+  printHistory: vi.fn(),
+  cloneSlice: vi.fn(),
+  readClone: vi.fn(),
 }));
 
 vi.mock("./sliceApi", () => ({
@@ -119,9 +127,14 @@ describe("PrintLab", () => {
     vi.mocked(api.printLabOpenFolder).mockReset();
     vi.mocked(api.printLabOpenFolder).mockResolvedValue(undefined);
     vi.mocked(api.printLabBlenderPreviews).mockResolvedValue({ shots: [] });
-    vi.mocked(api.printLabFilament).mockResolvedValue({
-      spools: [{ id: "a", material: "PLA", color: "#112233", grams: 800, printer: "K2 Plus" }],
+    vi.mocked(ledgerApi.printLabFilament).mockResolvedValue({
+      spools: [{
+        id: "a", name: "", vendor: "", material: "PLA", color: "#112233", grams: 800, capacity: null,
+        printer: "K2 Plus", slot: null, tag: { kind: "byHand" },
+      }],
+      resins: [],
     });
+    vi.mocked(ledgerApi.printHistory).mockResolvedValue({ jobs: [], totals: null, untracked: [], error: null });
   });
 
   it("renders the four tabs and opens each pane", async () => {
@@ -474,16 +487,42 @@ describe("PrintLab", () => {
   });
 
   it("recovers the filament ledger with Retry and reads it again on Refresh", async () => {
-    vi.mocked(api.printLabFilament).mockRejectedValueOnce(new Error("ledger is locked"));
+    vi.mocked(ledgerApi.printLabFilament).mockRejectedValueOnce(new Error("ledger is locked"));
     const user = await openTab("Filament Ledger");
     expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load the filament ledger: ledger is locked");
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText(/PLA #112233/)).toBeVisible();
 
-    vi.mocked(api.printLabFilament).mockResolvedValue({ spools: [] });
+    vi.mocked(ledgerApi.printLabFilament).mockResolvedValue({ spools: [], resins: [] });
     await user.click(screen.getByRole("button", { name: "Refresh" }));
     expect(await screen.findByText("No filament recorded yet.")).toBeVisible();
   });
+
+  it("clones the slice of a finished print and opens it in the Slicer tab", async () => {
+    vi.mocked(ledgerApi.printHistory).mockResolvedValue({
+      jobs: [{
+        key: "moonraker:7:1", name: "bracket", end: "finished", cause: null, started: 1_790_000_000,
+        ended: 1_790_000_600, printSecs: 600, spent: [], fileKept: true,
+      }],
+      totals: null, untracked: [], error: null,
+    });
+    vi.mocked(ledgerApi.cloneSlice).mockResolvedValue({
+      name: "bracket.gcode", path: "/data/print-lab/known-good/bracket.gcode",
+      presets: { printer: "K2 Plus 0.4 nozzle", process: "0.20mm Standard", filaments: ["Hyper PLA"], layerHeight: "0.2" },
+    });
+    vi.mocked(ledgerApi.readClone).mockResolvedValue({
+      name: "bracket.gcode", format: "gcode", bytesBase64: btoa("G1 X0 Y0 Z0.2\nG1 X10 E1\n"),
+    });
+    const user = await openTab("Filament Ledger");
+    await user.click(await screen.findByRole("button", { name: "Clone the slice of bracket" }));
+    expect(ledgerApi.cloneSlice).toHaveBeenCalledWith("K2 Plus", "moonraker:7:1");
+    expect(await screen.findByText(/0.20mm Standard · Hyper PLA/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Open in Slicer" }));
+    expect(ledgerApi.readClone).toHaveBeenCalledWith("bracket.gcode");
+    expect(await screen.findByText(/bracket\.gcode/)).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Slicer" })).toHaveAttribute("aria-selected", "true");
+  });
+
   it("reloads the library and opens copies that agent tools save", async () => {
     const user = userEvent.setup();
     let emit: (output: api.PrintLabOutput) => void = () => {};

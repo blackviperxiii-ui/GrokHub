@@ -1,0 +1,143 @@
+.ledger {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+}
+
+.ledger-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.ledger-head h3 {
+  margin: 0 auto 0 0;
+}
+
+.ledger p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.ledger-cards,
+.ledger-jobs,
+.ledger-uses {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.ledger-cards {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
+  align-items: start;
+}
+
+.ledger-card,
+.ledger-form,
+.ledger-notice {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.ledger-form {
+  grid-column: 1 / -1;
+  margin-bottom: 8px;
+}
+
+.ledger-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ledger-title strong {
+  overflow-wrap: anywhere;
+}
+
+.ledger-swatch {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+}
+
+.ledger-left {
+  font-size: 1.125rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.ledger-card meter {
+  width: 100%;
+}
+
+.ledger-muted {
+  color: var(--muted);
+  font-size: var(--font-caption);
+}
+
+.ledger-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr));
+  gap: 8px 12px;
+}
+
+.ledger-fields label,
+.ledger-pick {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ledger-fields input,
+.ledger-fields select,
+.ledger-pick select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.ledger-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ledger-badge {
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: var(--font-caption);
+}
+
+.ledger-badge[data-end="finished"] {
+  border-color: var(--ok);
+}
+
+.ledger-badge[data-end="failed"] {
+  border-color: var(--danger-text);
+  color: var(--danger-text);
+}
+
+.ledger-use {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 240px);
+  align-items: center;
+  gap: 8px;
+}
+
+@container page (max-width: 560px) {
+  .ledger-use {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

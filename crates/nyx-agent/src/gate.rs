@@ -53,6 +53,9 @@ const READONLY: &[&str] = &[
     "print3d_printers",
     "print3d_status",
     "print3d_preflight",
+    // Read the filament ledger and a printer's past prints. Neither saves.
+    "print3d_ledger_read",
+    "print3d_history",
     // Read Print Lab models, mesh checks and slicing presets.
     "print_lab_models",
     "print3d_inspect",
@@ -78,6 +81,8 @@ const EDIT: &[&str] = &[
     // Repair and slice Print Lab models; both save new copies.
     "print3d_repair",
     "print3d_slice",
+    // Change the filament ledger, or copy a finished print's file here.
+    "print3d_ledger_write",
 ];
 const SHELL: &[&str] = &["run_terminal_command"];
 const CONTROL: &[&str] = &[

@@ -614,7 +614,18 @@ pub fn beat(config_dir: &Path, pid: u32, now: u64, run: &mut Run) -> Did {
     {
         run.print_ms = now;
         let agent = agent();
-        did.print_posted = print_tick(config_dir, now, &|p| fetch_status(&agent, p), &|p| {
+        let fetch = |p: &SavedPrinter| {
+            let status = fetch_status(&agent, p)?;
+            if let Ok(at) = p.endpoint.parse::<std::net::SocketAddr>() {
+                let printing = matches!(
+                    status.state,
+                    pa::PrintState::Printing | pa::PrintState::Paused | pa::PrintState::Filament
+                );
+                crate::print_lab::ledger::saw(config_dir, at.ip(), printing);
+            }
+            Some(status)
+        };
+        did.print_posted = print_tick(config_dir, now, &fetch, &|p| {
             cache_snapshot(config_dir, &agent, p)
         });
     }

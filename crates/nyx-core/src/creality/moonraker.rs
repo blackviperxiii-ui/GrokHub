@@ -230,3 +230,34 @@ pub(super) fn gcode_root(ip: IpAddr, port: u16, key: Option<&str>) -> Option<Str
     let path = root.get("path")?.as_str()?.trim_end_matches('/');
     path.starts_with('/').then(|| path.to_string())
 }
+
+/// The jobs Moonraker kept, newest first. `None` when it keeps none.
+pub(super) fn history(
+    ip: IpAddr,
+    port: u16,
+    key: Option<&str>,
+    limit: usize,
+) -> Option<Vec<Value>> {
+    get(
+        ip,
+        port,
+        &format!("/server/history/list?limit={limit}&order=desc"),
+        key,
+    )?
+    .pointer("/result/jobs")?
+    .as_array()
+    .cloned()
+}
+
+pub(super) fn past_job(ip: IpAddr, port: u16, key: Option<&str>, id: &str) -> Option<Value> {
+    let id = super::http::encode(id);
+    get(ip, port, &format!("/server/history/job?uid={id}"), key)?
+        .pointer("/result/job")
+        .cloned()
+}
+
+pub(super) fn totals(ip: IpAddr, port: u16, key: Option<&str>) -> Option<Value> {
+    get(ip, port, "/server/history/totals", key)?
+        .get("result")
+        .cloned()
+}

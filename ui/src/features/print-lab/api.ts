@@ -102,18 +102,6 @@ export interface PreviewAsset {
   bytesBase64: string;
 }
 
-export interface FilamentSpool {
-  id: string;
-  material: string;
-  color: string;
-  grams: number;
-  printer: string;
-}
-
-export interface FilamentLedger {
-  spools: FilamentSpool[];
-}
-
 export function printLabFleet(): Promise<FleetView> {
   return call<FleetView>("print_lab_fleet");
 }
@@ -144,10 +132,6 @@ export function printLabPreview(name?: string): Promise<PreviewAsset> {
 
 export function printLabBlenderPreviews(name?: string): Promise<unknown> {
   return call<unknown>("print_lab_blender_previews", { name: name ?? null });
-}
-
-export function printLabFilament(): Promise<FilamentLedger> {
-  return call<FilamentLedger>("print_lab_filament");
 }
 
 export interface SplitPart {

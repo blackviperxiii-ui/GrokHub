@@ -10589,6 +10589,13 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             r#"{"printer":"K2","action":"gcode","gcode":"G28"}"#,
             ALL,
         ),
+        ("print3d_ledger_read", r#"{"printer":"K2"}"#, ALL),
+        (
+            "print3d_ledger_write",
+            r#"{"action":"remove_spool","id":"spool-1"}"#,
+            ALL,
+        ),
+        ("print3d_history", r#"{"printer":"K2"}"#, ALL),
         ("print_lab_models", "{}", ALL),
         ("print3d_inspect", r#"{"model":"cube.stl"}"#, ALL),
         ("print3d_repair", r#"{"model":"cube.stl"}"#, ALL),
@@ -10644,7 +10651,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 130);
+    assert_eq!(native.len(), 133);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }

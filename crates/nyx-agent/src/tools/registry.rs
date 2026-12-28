@@ -38,7 +38,8 @@ pub fn toolset_for(name: &str) -> Option<&'static str> {
         | "scroll" | "type" | "key" => Some("desktop"),
         "print3d_printers" | "print3d_status" | "print3d_preflight" | "print3d_add"
         | "print3d_upload" | "print3d_start" | "print3d_control" | "print_lab_models"
-        | "print3d_inspect" | "print3d_repair" | "print3d_profiles" | "print3d_slice" => {
+        | "print3d_inspect" | "print3d_repair" | "print3d_profiles" | "print3d_slice"
+        | "print3d_ledger_read" | "print3d_ledger_write" | "print3d_history" => {
             Some("print3d")
         }
         "blender_inspect_scene"

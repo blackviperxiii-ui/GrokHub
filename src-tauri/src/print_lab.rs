@@ -11,7 +11,7 @@ use nyx_core::creality::{
     BoxKind, BoxStatus, Cfs, ExcludeObject, Fleet, Link, Snapshot, Telemetry,
 };
 use nyx_core::print3d::{split_on_host, SplitJob, SplitOutcome, K2_PLUS_BUILD_MM};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{capabilities, ShellState};
@@ -20,6 +20,8 @@ use crate::{capabilities, ShellState};
 pub(crate) mod context;
 #[path = "print_lab/fleet.rs"]
 pub(crate) mod fleet;
+#[path = "print_lab/ledger.rs"]
+pub(crate) mod ledger;
 #[path = "print_lab/library.rs"]
 pub(crate) mod library;
 #[path = "print_lab/mesh_jobs.rs"]
@@ -34,7 +36,6 @@ pub(crate) mod slice;
 pub(crate) mod trash;
 
 pub const MODELS_DIR: &str = "print-lab";
-pub const LEDGER_FILE: &str = "print-lab-filament.json";
 const PREVIEW_MAX_BYTES: u64 = nyx_core::attach::MODEL_FILE_CAP;
 const MODEL_EXTS: &[&str] = &["stl", "3mf", "obj", "glb"];
 
@@ -154,23 +155,6 @@ pub struct PreviewAsset {
     pub name: String,
     pub format: String,
     pub bytes_base64: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FilamentSpool {
-    pub id: String,
-    pub material: String,
-    pub color: String,
-    pub grams: f32,
-    pub printer: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FilamentLedger {
-    #[serde(default)]
-    pub spools: Vec<FilamentSpool>,
 }
 
 fn require_print_lab() -> Result<(), String> {
@@ -376,7 +360,14 @@ pub fn telemetry_view(config_dir: &Path, name: &str) -> Result<TelemetryView, St
         ));
     }
     match nyx_core::creality::snapshot(&target) {
-        Ok(snap) => Ok(telemetry_from_snapshot(&found, snap)),
+        Ok(snap) => {
+            let state = snap.telemetry.state;
+            // A fault can sit over a paused print, so it doesn't end one.
+            if let (Link::Lan { ip, .. }, true) = (&target.link, state.busy() || state.ready()) {
+                ledger::saw(config_dir, *ip, state.busy());
+            }
+            Ok(telemetry_from_snapshot(&found, snap))
+        }
         Err(error) => Ok(unreachable(&found, k2_plus, error)),
     }
 }
@@ -572,15 +563,6 @@ pub fn models_folder(config_dir: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-pub fn filament_ledger(config_dir: &Path) -> Result<FilamentLedger, String> {
-    match std::fs::read_to_string(config_dir.join(LEDGER_FILE)) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|_| "The filament ledger can't be read.".to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FilamentLedger::default()),
-        Err(e) => Err(format!("The filament ledger can't be read: {e}")),
-    }
-}
-
 #[tauri::command]
 pub(crate) async fn print_lab_fleet(state: State<'_, ShellState>) -> Result<FleetView, String> {
     require_print_lab()?;
@@ -700,17 +682,6 @@ pub(crate) async fn print_lab_preview(
     require_print_lab()?;
     let dir = state.config_dir.clone();
     tauri::async_runtime::spawn_blocking(move || preview_asset(&dir, name.as_deref()))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub(crate) async fn print_lab_filament(
-    state: State<'_, ShellState>,
-) -> Result<FilamentLedger, String> {
-    require_print_lab()?;
-    let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || filament_ledger(&dir))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1164,21 +1135,6 @@ mod tests {
         );
         let preview = preview_asset(&dir, Some("part.stl")).unwrap();
         assert_eq!(preview.name, "part.stl");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_missing_filament_ledger_is_empty() {
-        let dir = temp_dir("ledger");
-        assert!(filament_ledger(&dir).unwrap().spools.is_empty());
-        std::fs::write(
-            dir.join(LEDGER_FILE),
-            r##"{"spools":[{"id":"a","material":"PLA","color":"#112233","grams":800,"printer":"K2 Plus"}]}"##,
-        )
-        .unwrap();
-        let ledger = filament_ledger(&dir).unwrap();
-        assert_eq!(ledger.spools[0].material, "PLA");
-        assert_eq!(ledger.spools[0].grams, 800.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -54,6 +54,33 @@ pub(super) fn get(ip: IpAddr, port: u16, path: &str, key: Option<&str>) -> Optio
     serde_json::from_str(&body).ok()
 }
 
+/// Copy `path`'s body to `out`, up to `cap` bytes. Returns how many.
+pub(super) fn copy(
+    ip: IpAddr,
+    port: u16,
+    path: &str,
+    key: Option<&str>,
+    cap: u64,
+    out: &mut dyn std::io::Write,
+) -> Result<u64, String> {
+    let mut req = agent(UPLOAD).get(&url(ip, port, path));
+    if let Some(key) = key {
+        req = req.header("X-Api-Key", key);
+    }
+    let resp = req
+        .call()
+        .map_err(|_| "The printer didn't send the file.".to_string())?;
+    if !(200..300).contains(&resp.status()) {
+        return Err("The printer didn't send the file.".into());
+    }
+    let copied = std::io::copy(&mut resp.into_reader().take(cap + 1), out)
+        .map_err(|e| format!("The file didn't copy: {e}"))?;
+    if copied > cap {
+        return Err("That file is too large to copy.".into());
+    }
+    Ok(copied)
+}
+
 /// What a printer's `GET /info` says about itself.
 #[derive(Default)]
 pub(super) struct Info {

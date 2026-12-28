@@ -3,6 +3,7 @@ import { errorText } from "../../errorText";
 import { printLabPreview, type PrintLabOutput } from "./api";
 import { decodeBase64 } from "./decode";
 import { duration } from "./duration";
+import { readClone } from "./ledgerApi";
 import { PreviewBoundary } from "./PreviewBoundary";
 import { SliceForm } from "./SliceForm";
 import { SliceJobCard } from "./SliceJobCard";
@@ -11,8 +12,10 @@ import "./GcodePreview.css";
 
 const GcodePreview = lazy(() => import("./GcodePreview").then((m) => ({ default: m.GcodePreview })));
 
-export function SlicerTab({ sliced = null, picked = "", modelsKey = 0 }: {
+export function SlicerTab({ sliced = null, clone = null, picked = "", modelsKey = 0 }: {
   sliced?: PrintLabOutput | null;
+  /** A cloned slice to open instead of the last sliced file. */
+  clone?: string | null;
   /** The model open in the viewport. */
   picked?: string;
   modelsKey?: number;
@@ -25,29 +28,30 @@ export function SlicerTab({ sliced = null, picked = "", modelsKey = 0 }: {
   const request = useRef(0);
 
   useEffect(() => {
-    if (!sliced) return;
+    const name = clone ?? sliced?.name;
+    if (!name) return;
     const current = ++request.current;
-    printLabPreview(sliced.name).then(
+    (clone === null ? printLabPreview(name) : readClone(name)).then(
       (asset) => {
         if (request.current !== current) return;
         try {
-          const file = new File([decodeBase64(asset.bytesBase64)], sliced.name);
+          const file = new File([decodeBase64(asset.bytesBase64)], name);
           setError(null);
           setSelected((previous) => ({ file, id: (previous?.id ?? 0) + 1 }));
         } catch (err) {
-          setError(`Couldn't open ${sliced.name}: ${errorText(err)}`);
+          setError(`Couldn't open ${name}: ${errorText(err)}`);
         }
       },
       (err) => {
         if (request.current === current) {
-          setError(`Couldn't open ${sliced.name}: ${errorText(err)}`);
+          setError(`Couldn't open ${name}: ${errorText(err)}`);
         }
       },
     );
     return () => {
       request.current += 1;
     };
-  }, [sliced]);
+  }, [sliced, clone]);
 
   function open(file: File | undefined) {
     if (!file) return;
