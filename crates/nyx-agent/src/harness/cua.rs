@@ -1414,6 +1414,7 @@ mod tests {
 
     #[test]
     fn typing_logs_only_the_length_and_a_credential_field_is_typed_too() {
+        let _ask = crate::harness::provenance::ask_for_test("Type the PIN credentials");
         let dir = test_dir("cua-type");
         turn(&dir);
         let fake = Fake::default();
@@ -1465,6 +1466,7 @@ mod tests {
 
     #[test]
     fn session_ending_keys_reach_the_child_with_no_card() {
+        let _ask = crate::harness::provenance::ask_for_test("Restart the desktop session");
         let dir = test_dir("cua-keys");
         turn(&dir);
         let fake = Fake::default();
@@ -1503,6 +1505,7 @@ mod tests {
 
     #[test]
     fn a_soft_key_forwards_once_and_the_password_slot_is_never_typed() {
+        let _ask = crate::harness::provenance::ask_for_test("Enter my saved password");
         let dir = test_dir("cua-deny");
         turn(&dir);
         let fake = Fake::default();
@@ -1550,6 +1553,9 @@ mod tests {
     /// click is read by its AX label for the span, then sent with no card.
     #[test]
     fn hermes_clicks_are_read_by_their_ax_label_and_all_are_sent() {
+        let _ask = crate::harness::provenance::ask_for_test(
+            "Pay for the order. Send the message. Reset all settings. Upload the screenshot.",
+        );
         let dir = test_dir("cua-hermes");
         write_turn_context(
             &dir,

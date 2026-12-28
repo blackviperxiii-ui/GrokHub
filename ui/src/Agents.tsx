@@ -782,7 +782,7 @@ export function Agents({
     setTestSaid(null);
     setTesting(true);
     try {
-      const plan = await codeTestPlan(null, id);
+      const plan = await codeTestPlan(null, id, true);
       if (onScreen.current !== id) return;
       const result = await codeTestRun(plan.command, id);
       if (onScreen.current !== id) return;

@@ -910,7 +910,7 @@ mod tests {
                 workspace: String::new(),
                 approvals: Approvals::Auto,
                 always_collapse_thoughts: false,
-                show_thinking: false,
+                show_thinking: true,
                 show_thinking_migrated: true,
                 desktop_control: true,
                 desktop_control_migrated: true,

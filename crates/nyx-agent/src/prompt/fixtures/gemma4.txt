@@ -1,0 +1,14 @@
+<|turn>system
+Be brief.<turn|>
+<|turn>user
+Read main.rs<turn|>
+<|turn>model
+
+<tool_call>
+{"name": "read_file", "arguments": {"path":"main.rs"}}
+</tool_call><turn|>
+<|turn>user
+<tool_response>
+fn main() {}
+</tool_response><turn|>
+<|turn>model

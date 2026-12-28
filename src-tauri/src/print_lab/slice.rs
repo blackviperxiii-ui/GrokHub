@@ -108,6 +108,8 @@ pub struct SliceStart {
     purpose: Purpose,
     supports: bool,
     brim: bool,
+    #[serde(default)]
+    waste: nyx_core::print3d::WasteReduction,
     /// Download the pinned OrcaSlicer first when it is missing.
     install: bool,
 }
@@ -202,6 +204,7 @@ fn start(config: PathBuf, request: SliceStart) -> Result<SliceView, String> {
             purpose: request.purpose,
             supports: request.supports,
             brim: request.brim,
+            waste: request.waste,
         },
         &advance,
     )?;

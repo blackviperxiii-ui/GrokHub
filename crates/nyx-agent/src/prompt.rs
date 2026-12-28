@@ -10,6 +10,8 @@ use std::time::{Instant, SystemTime};
 use crate::client::{ContentPart, InputItem};
 use crate::episode::clip_bytes;
 
+pub(crate) mod local;
+
 const TEMPLATE: &str = include_str!("prompt_template.md");
 
 /// The prompt's `<dangerous_actions>` block, word for word, tags included.
@@ -642,7 +644,7 @@ impl DynamicTail {
         if !volatile.is_empty() {
             parts.push(volatile.to_string());
         }
-        parts.join("\n\n")
+        local::compact_context(&parts.join("\n\n"), "")
     }
 }
 
@@ -1039,12 +1041,22 @@ fn lean_template_body_for(tools: bool) -> String {
 
 /// The fixed prompt this thread's switches pick.
 fn fixed_prompt(tools: bool) -> String {
+    static FULL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static NONE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static LEAN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static LEAN_NONE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if crate::diet::current().lean_prompt {
-        lean_template_body_for(tools)
+        if tools {
+            LEAN.get_or_init(|| lean_template_body_for(true)).clone()
+        } else {
+            LEAN_NONE
+                .get_or_init(|| lean_template_body_for(false))
+                .clone()
+        }
     } else if tools {
-        template_body()
+        FULL.get_or_init(template_body).clone()
     } else {
-        no_tool_template_body()
+        NONE.get_or_init(no_tool_template_body).clone()
     }
 }
 

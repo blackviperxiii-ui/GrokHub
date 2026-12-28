@@ -236,10 +236,14 @@ pub fn pick(requested: Option<&str>) -> Pick {
         return Pick::Orchestrator(loaded);
     }
     match worker_for(&*host, model) {
-        Ok(rt) => Pick::Worker(Arc::new(Gated {
-            rt,
-            role: Role::Worker,
-        })),
+        Ok(rt) => {
+            let server = worker_server(&rt);
+            Pick::Worker(Arc::new(Gated {
+                rt,
+                role: Role::Worker,
+                server,
+            }))
+        }
         Err(why) => {
             split(why);
             Pick::Orchestrator(loaded)
@@ -261,6 +265,7 @@ fn worker_for(host: &dyn Host, model: &str) -> Result<Arc<dyn LocalRuntime>, Spl
             .worker
             .as_ref()
             .filter(|w| w.model == model)
+            .filter(|w| worker_server(&w.rt).is_none_or(|m| m.alive()))
             .map(|w| w.rt.clone());
         let recent_fail = s
             .failed
@@ -451,7 +456,32 @@ pub fn orchestrator(rt: Arc<dyn LocalRuntime>) -> Arc<dyn LocalRuntime> {
     Arc::new(Gated {
         rt,
         role: Role::Orchestrator,
+        server: super::local_sidecar::safety::take_remembered(),
     })
+}
+
+type Managed = super::local_sidecar::safety::Managed;
+
+type WorkerServers = Mutex<Vec<(usize, std::sync::Weak<Managed>)>>;
+
+/// Worker runtimes and the servers behind them, by runtime address.
+fn worker_servers() -> &'static WorkerServers {
+    static W: OnceLock<WorkerServers> = OnceLock::new();
+    W.get_or_init(Default::default)
+}
+
+fn runtime_key(rt: &Arc<dyn LocalRuntime>) -> usize {
+    Arc::as_ptr(rt) as *const () as usize
+}
+
+fn worker_server(rt: &Arc<dyn LocalRuntime>) -> Option<Arc<Managed>> {
+    let key = runtime_key(rt);
+    worker_servers()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, w)| w.upgrade())
 }
 
 #[derive(Default)]
@@ -528,6 +558,7 @@ impl Drop for Turn {
 struct Gated {
     rt: Arc<dyn LocalRuntime>,
     role: Role,
+    server: Option<Arc<Managed>>,
 }
 
 impl Gated {
@@ -593,7 +624,9 @@ impl LocalRuntime for Gated {
         cancel: &CancelToken,
     ) -> Result<TurnOutput, String> {
         let _turn = self.turn_or_stop(cancel)?;
-        self.rt.chat_tools(req, cancel)
+        super::local_sidecar::safety::with_cancel(self.server.as_ref(), cancel, || {
+            self.rt.chat_tools(req, cancel)
+        })
     }
 
     fn chat_tools_stream(
@@ -603,7 +636,9 @@ impl LocalRuntime for Gated {
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, String> {
         let _turn = self.turn_or_stop(cancel)?;
-        self.rt.chat_tools_stream(req, cancel, on_event)
+        super::local_sidecar::safety::with_cancel(self.server.as_ref(), cancel, || {
+            self.rt.chat_tools_stream(req, cancel, on_event)
+        })
     }
 }
 
@@ -677,8 +712,8 @@ impl Host for Machine {
             .map(|p| p.binary)
             .ok_or("the on-device engine isn't installed")?;
         let host = "127.0.0.1";
-        let port = super::local_sidecar::free_loopback_port()?;
-        let token = super::local_sidecar::random_token();
+        let main = super::local_sidecar::safety::current_main();
+        super::local_sidecar::safety::cleanup_orphans();
         let mut perf = super::local_perf::current_defaults();
         perf.ctx = WORKER_CTX;
         perf.n_gpu_layers = if self.need(model).is_some_and(|(m, _)| m.vram_mb > 0) {
@@ -686,28 +721,66 @@ impl Host for Machine {
         } else {
             0
         };
-        let mut args = super::local_sidecar::llama_args_with_perf(&file, host, port, &perf);
-        let options = super::local_flags::engine_options(&binary);
-        super::local_worker::apply_tool_grammar(&mut args, &options);
-        let mut cmd = nyx_core::proc_util::command(&binary);
-        cmd.args(&args)
-            .env("LLAMA_API_KEY", &token)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        nyx_core::proc_util::hide_windows_console(&mut cmd);
-        let child = cmd.spawn().map_err(|e| format!("start: {e}"))?;
-        let mut proc = Proc { child, _room: room };
-        let wait = super::local_sidecar::health_timeout(nyx_core::gguf::model_bytes(&file));
-        let until = Instant::now() + wait;
-        while !super::local_sidecar::health_ok(host, port, &token, Duration::from_secs(2)) {
-            if Instant::now() >= until || proc.child.try_wait().ok().flatten().is_some() {
-                return Err("it didn't answer its health check".to_string());
+        let mut avoid = Vec::new();
+        let mut room = Some(room);
+        loop {
+            let port = super::local_sidecar::safety::choose_port(host, &avoid)?;
+            let token = super::local_sidecar::random_token();
+            let mut args = super::local_sidecar::llama_args_with_perf(&file, host, port, &perf);
+            let options = super::local_flags::engine_options(&binary);
+            super::local_worker::apply_tool_grammar(&mut args, &options);
+            let mut cmd = nyx_core::proc_util::command(&binary);
+            cmd.args(&args)
+                .env("LLAMA_API_KEY", &token)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            nyx_core::proc_util::hide_windows_console(&mut cmd);
+            let (child, managed) =
+                super::local_sidecar::safety::launch(cmd, &binary, host, port, &token)
+                    .map_err(|e| format!("start: {e}"))?;
+            let mut proc = Proc {
+                child,
+                managed,
+                _room: Some(room.take().ok_or("worker memory was released")?),
+            };
+            let wait = super::local_sidecar::health_timeout(nyx_core::gguf::model_bytes(&file));
+            let until = Instant::now() + wait;
+            let conflict = loop {
+                match proc.managed.check_start() {
+                    Ok(true) => break false,
+                    Ok(false) => {}
+                    Err(e) if e == super::local_sidecar::safety::PORT_CONFLICT => break true,
+                    Err(_) => return Err("it didn't answer its health check".to_string()),
+                }
+                if Instant::now() >= until {
+                    return Err("it didn't answer its health check".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            };
+            if conflict {
+                super::local_sidecar::safety::cleanup_orphans();
+                avoid.push(port);
+                if avoid.len() > 3 {
+                    return Err(super::local_sidecar::safety::PORT_CONFLICT.to_string());
+                }
+                room = proc._room.take();
+                continue;
             }
-            std::thread::sleep(Duration::from_millis(250));
+            if let Some(main) = main {
+                super::local_sidecar::safety::attach_worker(main, proc.managed.clone());
+            }
+            let managed = Arc::downgrade(&proc.managed);
+            let http =
+                super::local_http::HttpLocalRuntime::new(format!("http://{host}:{port}"), token);
+            let rt: Arc<dyn LocalRuntime> = Arc::new(Running { http, _proc: proc });
+            let mut servers = worker_servers()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            servers.retain(|(_, w)| w.strong_count() > 0);
+            servers.push((runtime_key(&rt), managed));
+            return Ok(rt);
         }
-        let http = super::local_http::HttpLocalRuntime::new(format!("http://{host}:{port}"), token);
-        Ok(Arc::new(Running { http, _proc: proc }))
     }
 }
 
@@ -724,13 +797,13 @@ fn worker_file(model: &str) -> Option<std::path::PathBuf> {
 /// The worker's process and its room; dropping it stops the server.
 struct Proc {
     child: std::process::Child,
-    _room: Room,
+    managed: Arc<Managed>,
+    _room: Option<Room>,
 }
 
 impl Drop for Proc {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.managed.stop(&mut self.child, true);
     }
 }
 

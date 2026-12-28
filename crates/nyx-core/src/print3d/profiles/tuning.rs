@@ -58,6 +58,18 @@ impl Purpose {
     }
 }
 
+/// Multicolor waste-reduction options applied to the process preset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WasteReduction {
+    /// Purge color-change waste into part infill.
+    pub flush_into_infill: bool,
+    /// Purge color-change waste into support material.
+    pub flush_into_support: bool,
+    /// Lower prime-tower purge volume to 25 mm³ when higher.
+    pub reduce_purge_volume: bool,
+}
+
 /// Changes to the process preset.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tuning {
@@ -66,6 +78,8 @@ pub struct Tuning {
     pub supports: bool,
     /// Add an outer brim with a gap that snaps off.
     pub brim: bool,
+    /// Multicolor waste-reduction toggles.
+    pub waste: WasteReduction,
 }
 
 /// One filament of the job.
@@ -106,6 +120,7 @@ impl ResolvedProfiles {
         let slower = slower.filter(|(key, limit)| now(key).is_some_and(|v| v > *limit));
         let stronger = tuning.purpose.at_least().iter().copied();
         let stronger = stronger.filter(|(key, limit)| now(key).is_none_or(|v| v < *limit));
+        let lower_prime = tuning.waste.reduce_purge_volume && now("prime_volume").is_none_or(|v| v > 25.0);
         let changes: Vec<(&str, f64)> = slower.chain(stronger).collect();
         let mut set = |key: &str, value: Value| {
             self.process.insert(key.into(), value);
@@ -136,6 +151,15 @@ impl ResolvedProfiles {
             set("brim_object_gap", json!("0.15"));
         } else {
             set("brim_type", json!("no_brim"));
+        }
+        if tuning.waste.flush_into_infill {
+            set("flush_into_infill", json!("1"));
+        }
+        if tuning.waste.flush_into_support {
+            set("flush_into_support", json!("1"));
+        }
+        if lower_prime {
+            set("prime_volume", json!("25"));
         }
         for (filament, advance) in self.filaments.iter_mut().zip(pressure_advance) {
             let Some(advance) = advance else { continue };
@@ -303,5 +327,26 @@ mod tests {
         for advance in [-0.1, 2.1, f64::NAN] {
             assert!(bad.tune(Tuning::default(), &[Some(advance)]).is_err());
         }
+    }
+
+    #[test]
+    fn waste_reduction_sets_expected_process_keys() {
+        let off = tuned(&[HYPER], Tuning::default(), &[]);
+        assert_eq!(off.process.get("flush_into_infill"), Some(&json!("0")));
+        let on = tuned(
+            &[HYPER],
+            Tuning {
+                waste: WasteReduction {
+                    flush_into_infill: true,
+                    flush_into_support: true,
+                    reduce_purge_volume: true,
+                },
+                ..Tuning::default()
+            },
+            &[],
+        );
+        assert_eq!(on.process["flush_into_infill"], "1");
+        assert_eq!(on.process["flush_into_support"], "1");
+        assert_eq!(on.process["prime_volume"], "25");
     }
 }

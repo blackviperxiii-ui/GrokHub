@@ -13,6 +13,8 @@ import {
   type FleetView,
   type TelemetryView,
 } from "./api";
+import { CameraFeed } from "./CameraFeed";
+import { clearPrintLabPrinter } from "./contextView";
 import { CfsTray } from "./CfsTray";
 import { PrinterControls } from "./PrinterControls";
 import { safePrintThumbnail } from "./thumbnail";
@@ -230,6 +232,7 @@ function PrinterCard({
   onRemoved: (next: FleetView) => void;
 }) {
   const [telemetry, setTelemetry] = useState<TelemetryView | null>(null);
+  const [lastCameraJob, setLastCameraJob] = useState<{ thumbnail: string | null } | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [pollError, setPollError] = useState<string | null>(null);
   const [samples, setSamples] = useState<ThermalSample[]>([]);
@@ -279,6 +282,9 @@ function PrinterCard({
         if (!live) return;
         setLoaded(true);
         setTelemetry(next);
+        if (next.reachable) {
+          setLastCameraJob(next.k2Plus ? { thumbnail: safePrintThumbnail(next.thumbnail) } : null);
+        }
         setPollError(null);
         const sample = sampleFromTelemetry(next);
         if (sample) {
@@ -359,6 +365,7 @@ function PrinterCard({
     setRemoveError(null);
     try {
       const next = await printLabRemovePrinter(card.name);
+      clearPrintLabPrinter(card.name);
       onRemoved(next);
     } catch (err) {
       setRemoveError(errorText(err));
@@ -452,7 +459,16 @@ function PrinterCard({
           onChanged={() => pollNowRef.current?.()}
         />
       )}
-      {thumb && <img className="print-lab-thumb" src={thumb} alt={`${card.name} print preview`} />}
+      {card.lan && telemetry && (telemetry.reachable ? telemetry.k2Plus : card.k2Plus || lastCameraJob !== null) ? (
+        <CameraFeed
+          key={`camera-${card.name}-${card.link}`}
+          printer={card.name}
+          thumbnail={telemetry.reachable ? thumb : (lastCameraJob?.thumbnail ?? null)}
+          enabled={telemetry.reachable && !pollError}
+        />
+      ) : (
+        thumb && <img className="print-lab-thumb" src={thumb} alt={`${card.name} print preview`} />
+      )}
       {boxes.map((box) => {
         const hasMeta = box.temp !== null || box.humidity !== null;
         return (

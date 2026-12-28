@@ -4042,6 +4042,25 @@ fn chat(mode: gate::PermMode, attended: bool, desktop: bool) -> Gate {
     }
 }
 
+thread_local! {
+    static TEST_USER_TEXT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("go") };
+}
+
+struct TestUserText;
+
+impl TestUserText {
+    fn set(text: &'static str) -> Self {
+        TEST_USER_TEXT.with(|t| t.set(text));
+        Self
+    }
+}
+
+impl Drop for TestUserText {
+    fn drop(&mut self) {
+        TEST_USER_TEXT.with(|t| t.set("go"));
+    }
+}
+
 fn once(
     script: &Script,
     dir: &std::path::Path,
@@ -4101,7 +4120,10 @@ fn once_on(
     let mut history = Vec::new();
     let mut events = Vec::new();
     crate::perm::clear_conversation("conv");
-    let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
+    let user_text = TEST_USER_TEXT.with(|text| text.get());
+    let out = run_loop(&input, &mut history, user_text, None, &mut |ev| {
+        events.push(ev)
+    });
     (out, history, events)
 }
 
@@ -6765,6 +6787,7 @@ fn a_pay_in_a_batch_runs_with_the_steps_around_it() {
         answer: PermAnswer::Deny,
         asks: AtomicUsize::new(0),
     };
+    let _user = TestUserText::set("Fill in the address and pay now");
     let (out, history, events) = once(
         &script,
         &dir,
@@ -6852,6 +6875,7 @@ fn enter_in_a_chat_app_is_pressed_with_no_card() {
         answer: PermAnswer::Deny,
         asks: AtomicUsize::new(0),
     };
+    let _user = TestUserText::set("Send the message in Slack");
     let (out, history, events) = once(
         &script(),
         &dir,
@@ -11177,6 +11201,208 @@ fn runtime_turn_records_per_skill_invocation_metrics() {
     assert_eq!(row.cost_in_usd_ticks, 3_000_000);
     assert_eq!(row.stop_reasons.get("end_turn").copied(), Some(1));
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct ChatTestClient {
+    script: Script,
+    dir: std::path::PathBuf,
+    result: Option<bool>,
+    planned: Mutex<Option<String>>,
+}
+
+impl ModelClient for ChatTestClient {
+    fn stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        if self.script.seen.lock().unwrap().len() == 1 {
+            let plan = crate::edit_verify::chat_test_plan(Some("conv"), &self.dir);
+            *self.planned.lock().unwrap() = plan.as_ref().map(|p| p.command.clone());
+            if let Some(ok) = self.result {
+                let command = plan
+                    .map(|p| p.command)
+                    .unwrap_or_else(|| "make test".to_string());
+                crate::edit_verify::begin_chat_test(Some("conv"), &self.dir)
+                    .finish(&command, ok, false);
+            }
+        }
+        self.script.stream(req, cancel, sink)
+    }
+}
+
+fn run_honesty_turn(
+    dir: &std::path::Path,
+    path: &str,
+    content: &str,
+    chat_result: Option<bool>,
+) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>, Option<String>) {
+    let args = serde_json::json!({ "path": path, "content": content }).to_string();
+    let client = ChatTestClient {
+        script: Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(vec![call("w1", "write", &args)], Usage::default()),
+                ScriptTurn::text("done"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        },
+        dir: dir.to_path_buf(),
+        result: chat_result,
+        planned: Mutex::new(None),
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let cancel = CancelToken::new();
+    let steer = SteerQueue::new();
+    let input = LoopIn {
+        client: &client,
+        workspace: dir,
+        model: "grok-4.7",
+        effort: None,
+        system: "",
+        conversation_id: "conv",
+        max_turns: 10,
+        usage_base: Usage::default(),
+        cancel: &cancel,
+        steer: &steer,
+        halt: &NeverHalt,
+        gate: chat(gate::PermMode::Always, true, false),
+        desktop: None,
+        permits: &permits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let mut history = Vec::new();
+    let mut events = Vec::new();
+    crate::perm::clear_conversation("conv");
+    let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
+    let planned = client.planned.lock().unwrap().clone();
+    (out, history, events, planned)
+}
+
+fn honesty_final_text(history: &[InputItem]) -> String {
+    history
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            InputItem::Message { role, content } if role == "assistant" => {
+                content.iter().find_map(|p| match p {
+                    ContentPart::InputText(t) => Some(t.clone()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn edit_verify_unsupported_language_shows_not_verified_banner() {
+    for (i, path) in [
+        "Main.java",
+        "Main.kt",
+        "app.rb",
+        "main.c",
+        "main.cpp",
+        "run.sh",
+        "run.ps1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = workspace(&format!("edit-verify-unsupported-{i}"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, _cmd| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            ToolOutput::ok("unexpected check")
+        });
+        let (out, history, events, _) = run_honesty_turn(&dir, path, "changed\n", None);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let expected =
+            format!("NOT VERIFIED: no test or build command was found for `{path}`.\n\ndone");
+        assert_eq!(honesty_final_text(&history), expected);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, LoopEvent::Text(t) if t == &expected)),
+            "{events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn edit_verify_documentation_and_manual_checks_need_no_banner() {
+    let dir = workspace("edit-verify-honesty-docs");
+    let (_, history, _, _) = run_honesty_turn(&dir, "README.md", "changed\n", None);
+    assert_eq!(honesty_final_text(&history), "done");
+
+    let (_, history, _, _) = run_honesty_turn(&dir, "Main.java", "class Main {}\n", Some(true));
+    assert_eq!(honesty_final_text(&history), "done");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_chat_test_uses_shared_plan_and_clears_live_verification() {
+    let dir = workspace("edit-verify-chat-test");
+    std::fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers=[\"crates/*\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/alpha/Cargo.toml"),
+        "[package]\nname=\"alpha\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+
+    let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+    let commands_ref = commands.clone();
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, cmd| {
+        commands_ref.lock().unwrap().push(cmd.command.clone());
+        ToolOutput::ok("check passed")
+    });
+
+    let (out, history, _, planned) = run_honesty_turn(
+        &dir,
+        "crates/alpha/src/lib.rs",
+        "pub fn n() -> i32 { 2 }\n",
+        Some(true),
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(planned.as_deref(), Some("cargo test -p alpha"));
+    assert!(commands.lock().unwrap().is_empty());
+    assert_eq!(honesty_final_text(&history), "done");
+
+    let (out, _, _, _) = run_honesty_turn(
+        &dir,
+        "crates/alpha/src/lib.rs",
+        "pub fn n() -> i32 { 3 }\n",
+        Some(false),
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(
+        *commands.lock().unwrap(),
+        vec![
+            "cargo clippy -p alpha".to_string(),
+            "cargo test -p alpha".to_string()
+        ]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
