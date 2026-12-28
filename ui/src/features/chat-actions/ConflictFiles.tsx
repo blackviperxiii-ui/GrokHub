@@ -77,12 +77,12 @@ export function ConflictFiles({
             {conflicts.files.map((file) => (
               <li key={file.path}>
                 <div className="chat-action-file">
-                  <code>{file.path}</code>
-                  {file.blocked ? (
-                    <span className="chat-action-tag">{file.blocked}</span>
-                  ) : (
-                    <>
-                      <span className="chat-action-tag">{HOLDS[file.holds]}</span>
+                  <span className="chat-action-subject">
+                    <code>{file.path}</code>{" "}
+                    <span className="chat-action-tag">{file.blocked ?? HOLDS[file.holds]}</span>
+                  </span>
+                  {!file.blocked && (
+                    <div className="chat-action-controls">
                       <div className="chat-action-choice" role="group" aria-label={`Version of ${file.path}`}>
                         {picks(file).map(({ pick, label, on }) => (
                           <button
@@ -112,7 +112,7 @@ export function ConflictFiles({
                       >
                         Mark resolved
                       </button>
-                    </>
+                    </div>
                   )}
                 </div>
               </li>

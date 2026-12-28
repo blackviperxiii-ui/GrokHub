@@ -585,6 +585,22 @@ describe("Conflicts on Ship", () => {
     commit: { ...shipBase.commit!, confirm: null },
   };
 
+  it("takes the badge off the Ship button once the card settles the last file", async () => {
+    vi.mocked(appApi.shipStatus).mockResolvedValue(busyMerge);
+    const one = merge(inConflict("a.txt", { holds: "ours" }));
+    vi.mocked(api.chatConflicts).mockResolvedValueOnce(one).mockResolvedValueOnce(one).mockResolvedValue(merge());
+    vi.mocked(api.chatConflictResolved).mockResolvedValue(merge());
+    render(
+      <>
+        <ChatActionBar conversationId={CHAT} busy={false} onRun={vi.fn()} />
+        <ChatActionCard item={card("ship")} />
+      </>,
+    );
+    expect(await screen.findByRole("button", { name: "Ship 1 conflict" })).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole("button", { name: "Mark a.txt resolved" }));
+    expect(await screen.findByRole("button", { name: "Ship" })).toBeInTheDocument();
+  });
+
   it("picks a side with one click, then marks the file resolved", async () => {
     vi.mocked(appApi.shipStatus).mockResolvedValue(busyMerge);
     vi.mocked(api.chatConflicts).mockResolvedValueOnce(merge(inConflict("a.txt")));

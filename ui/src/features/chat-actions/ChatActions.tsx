@@ -30,6 +30,12 @@ import {
 } from "./actions";
 import "./ChatActions.css";
 
+const CONFLICTS_EVENT = "nyx-chat-conflicts";
+interface ConflictsRead {
+  conversationId: string;
+  count: number;
+}
+
 export function ChatActionBar({
   conversationId,
   busy,
@@ -40,6 +46,15 @@ export function ChatActionBar({
   onRun: (action: ChatAction) => void;
 }) {
   const [conflicts, setConflicts] = useState(0);
+  // The Ship card tells the badge what it read, so settling a file there counts down here.
+  useEffect(() => {
+    const onConflicts = (event: Event) => {
+      const found = (event as CustomEvent<ConflictsRead>).detail;
+      if (found.conversationId === conversationId) setConflicts(found.count);
+    };
+    window.addEventListener(CONFLICTS_EVENT, onConflicts);
+    return () => window.removeEventListener(CONFLICTS_EVENT, onConflicts);
+  }, [conversationId]);
   // Read when the chat opens and after each reply, which may have merged.
   useEffect(() => {
     if (busy) return;
@@ -281,6 +296,12 @@ function ShipCard({ conversationId, busy }: { conversationId: string; busy: bool
       cancelled = true;
     };
   }, [conversationId, reads]);
+
+  useEffect(() => {
+    if (!conflicts) return;
+    const detail: ConflictsRead = { conversationId, count: conflicts.files.length };
+    window.dispatchEvent(new CustomEvent(CONFLICTS_EVENT, { detail }));
+  }, [conversationId, conflicts]);
 
   // `busy` too: a reply that starts or ends changes what is in the way.
   useEffect(() => {

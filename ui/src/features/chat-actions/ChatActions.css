@@ -43,6 +43,18 @@
   overflow-wrap: anywhere;
 }
 
+.chat-action-files li + li {
+  margin-top: 6px;
+}
+
+.chat-action-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
 .chat-action-tag {
   font-size: 0.85em;
   opacity: 0.8;
