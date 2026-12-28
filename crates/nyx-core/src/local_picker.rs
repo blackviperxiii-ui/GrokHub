@@ -275,6 +275,11 @@ impl BenchCache {
         self.entries.len()
     }
 
+    /// Every cached reading, keyed as stored.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &BenchEntry)> {
+        self.entries.iter().map(|(k, e)| (k.as_str(), e))
+    }
+
     pub fn scoped_key(machine: &str, model_id: &str, engine_build: Option<u32>) -> String {
         match engine_build {
             Some(b) => format!("{machine}::{model_id}::b{b}"),

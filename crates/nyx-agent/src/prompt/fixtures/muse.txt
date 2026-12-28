@@ -1,0 +1,7 @@
+<|start|>system<|message|>Be brief.<|eot|><|start|>user<|message|>Read main.rs<|eot|><|start|>assistant to=read_file<|message|><atem:function_calls>
+<atem:invoke name="read_file">
+<atem:parameter name="path">main.rs</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eom|><|start|>tool read_file<|message|><tool_output name="read_file">
+fn main() {}
+</tool_output><|eot|><|start|>assistant to=user<|message|>

@@ -185,16 +185,6 @@ cp "$here/fixture.png" "$out"
         act(&self.dir, action).unwrap();
     }
 
-    /// Limits an earlier build saved to the state file.
-    fn caps(&self, daily: u32, monthly: u32) {
-        update(&self.dir, |s| {
-            s.daily_cap_cents = daily;
-            s.monthly_cap_cents = monthly;
-            Ok(())
-        })
-        .unwrap();
-    }
-
     fn advance(&self, ms: u64) {
         self.now.set(self.now.get() + ms);
     }
@@ -409,7 +399,7 @@ fn graphics_memory_is_exclusive_and_a_local_model_stops_the_picture() {
 }
 
 #[test]
-fn cloud_fallback_requires_opt_in_and_respects_spending_limits() {
+fn cloud_fallback_requires_opt_in_and_ignores_limits_saved_by_earlier_builds() {
     let f = Fixture::new();
     std::fs::remove_file(nyx_core::image_engine::cli_path(&f.dir)).unwrap();
     f.act(Action::Enable);
@@ -417,37 +407,66 @@ fn cloud_fallback_requires_opt_in_and_respects_spending_limits() {
     assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 0);
 
     f.act(Action::CloudOn);
-    f.caps(2, 4);
-    // Use a day early in a month so the next day is in the same month.
-    while !crate::nudges::local_day(f.now.get(), 0).ends_with("-01") {
-        f.advance(cm::DAY_MS);
-    }
-    {
-        let _config = nyx_agent::perm::ConfigGuard::set(&f.dir);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(nyx_agent::session_file(CHAT).unwrap())
-            .unwrap();
-        file.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(f.now.get()))
-            .unwrap();
-    }
+    // An earlier build's file: limits of zero and a month already spent.
+    let path = f.dir.join(cm::FILE_NAME);
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let day = crate::nudges::local_day(f.now.get(), 0);
+    old["dailyCapCents"] = 0.into();
+    old["monthlyCapCents"] = 0.into();
+    old["charges"] = serde_json::json!([{"day": day, "cents": 40}]);
+    std::fs::write(&path, old.to_string()).unwrap();
+
     let first = f.run().expect("a cloud picture");
     assert_eq!(f.pictures(), vec![first.picture]);
     assert_eq!(f.checked.get(), 1);
     f.advance(6 * cm::HOUR_MS);
-    assert_eq!(f.run(), None);
-    assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 1);
-
-    // Keep the monthly limit across days within the same month.
-    f.caps(2, 2);
-    f.advance(cm::DAY_MS);
-    assert_eq!(f.run(), None);
-    assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 1);
-
-    f.caps(2, 4);
     assert!(f.run().is_some());
     assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(load(&f.dir).unwrap().charges.len(), 2);
+    // Two shared pictures are still enough for one day.
+    f.advance(6 * cm::HOUR_MS);
+    assert_eq!(f.run(), None);
+    assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 2);
+
+    f.act(Action::CloudOff);
+    f.advance(cm::DAY_MS);
+    assert_eq!(f.run(), None);
+    assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn rejected_cloud_pictures_wait_an_hour_and_stop_after_four() {
+    let f = Fixture::new();
+    std::fs::remove_file(nyx_core::image_engine::cli_path(&f.dir)).unwrap();
+    f.act(Action::Enable);
+    f.act(Action::CloudOn);
+    f.unsafe_picture.set(true);
+    let mut requests = Vec::new();
+    for _ in 0..6 {
+        assert_eq!(f.run(), None);
+        // Asking again at once sends nothing.
+        assert_eq!(f.run(), None);
+        requests.push(f.cloud_calls.load(Ordering::SeqCst));
+        f.advance(cm::HOUR_MS);
+    }
+    assert_eq!(requests, vec![1, 2, 3, 4, 4, 4]);
+    assert!(f.pictures().is_empty());
+}
+
+#[test]
+fn a_failed_local_picture_uses_cloud_only_when_it_is_on() {
+    let f = Fixture::new();
+    write(&f.engine("fail"), b"");
+    f.act(Action::Enable);
+    assert_eq!(f.run(), None);
+    assert_eq!(f.runs(), 1);
+    assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 0);
+
+    f.act(Action::CloudOn);
+    f.advance(cm::HOUR_MS);
+    assert!(f.run().is_some());
+    assert_eq!(f.runs(), 2);
+    assert_eq!(f.cloud_calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]

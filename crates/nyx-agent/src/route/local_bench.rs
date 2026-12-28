@@ -375,6 +375,7 @@ pub fn run_cli() -> i32 {
     let dir = crate::perm::app_config_dir();
     local::set_enabled(true);
     let _plain = super::local_spec::PlainRuns::hold();
+    let _quiet = super::local_history::Quiet::hold();
     let load_start = Instant::now();
     if let Err(e) = super::local_sidecar::ensure_global(&dir) {
         eprintln!("grokhub bench local: {e}");
@@ -399,6 +400,7 @@ pub fn run_cli() -> i32 {
         Ok(bench) => {
             let eval = run_eval(rt.as_ref());
             apply_caps(&bench, &eval);
+            record_speed_test(&dir, &bench, &eval);
             println!("{}", format_full_report(&bench, &eval));
             if eval.pass_rate() + f64::EPSILON < CI_MIN_EVAL_PASS_RATE {
                 eprintln!("eval below pass floor");
@@ -430,9 +432,13 @@ pub fn run_for_ui() -> Result<String, String> {
         disk_kind: DiskKind::Unknown,
         ram_speed_mhz: None,
     };
+    let _quiet = super::local_history::Quiet::hold();
     let bench = run_bench(rt.as_ref(), &hw, load_ms, "llama-server")?;
     let eval = run_eval(rt.as_ref());
     apply_caps(&bench, &eval);
+    if !cfg!(test) {
+        record_speed_test(&crate::perm::app_config_dir(), &bench, &eval);
+    }
     let report = format_full_report(&bench, &eval);
     drop(plain);
     // Then the draft model, when there is one: with and without it.
@@ -442,6 +448,16 @@ pub fn run_for_ui() -> Result<String, String> {
             None => report,
         },
     )
+}
+
+fn record_speed_test(config_dir: &Path, bench: &BenchReport, eval: &EvalReport) {
+    if let Some(running) = super::local_sidecar::loaded() {
+        let _ = super::local_history::record(
+            config_dir,
+            &super::local_history::model_name(&running.model),
+            super::local_history::Run::speed_test(bench, eval),
+        );
+    }
 }
 
 static BENCH_CACHE_LOCK: Mutex<()> = Mutex::new(());

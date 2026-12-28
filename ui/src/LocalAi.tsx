@@ -33,6 +33,7 @@ import {
   type LocalModelLoadEvent,
 } from "./api";
 import { GpuFallbackNotice } from "./features/gpu-fallback/GpuFallback";
+import { LocalHistoryPanel } from "./features/local-metrics/LocalHistory";
 import { LocalMetricsPanel } from "./features/local-metrics/LocalMetrics";
 import { LocalProfiler } from "./features/local-profiler/LocalProfiler";
 import { ModelLibrary, type LibraryFocus } from "./ModelLibrary";
@@ -942,6 +943,7 @@ export function LocalAi({
                 {note.text}
               </p>
             )}
+            <LocalHistoryPanel />
           </div>
         </div>
         <div className="settings-group">

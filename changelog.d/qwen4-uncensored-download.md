@@ -1,0 +1,1 @@
+- Local AI: Qwen4-35B-A3B Uncensored downloads again. Its publisher replaced the single file with two parts, so the app now fetches the same weights in two parts.
