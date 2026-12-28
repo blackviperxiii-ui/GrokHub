@@ -58,6 +58,9 @@ export interface Settings {
   /** Settings → Account under a live Grok sign-in: the SuperGrok pool's room,
    * or that xAI's plan gate refused the sign-in. */
   planNote?: string | null;
+  /** Settings → Account → Your plan: this week's work your plan's models
+   * couldn't cover. Null when there is none. */
+  planUsage?: string | null;
   /** Settings → Behavior → Dockable panels: the main pages as tabs in panes. */
   dockPanels: boolean;
   /** The dock's pane layout, kept in shell.json. */

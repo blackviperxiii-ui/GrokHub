@@ -19,7 +19,11 @@ export type NoticeAction =
   /** Undoes a soft-deleted Personal memory card within the Undo toast window. */
   | { kind: "undoForget"; label: string; id: string }
   /** Undoes a reversible Home Command Center triage action within the toast window. */
-  | { kind: "undoHomeTriage"; label: string; id: string };
+  | { kind: "undoHomeTriage"; label: string; id: string }
+  /** The plan nudge's Details: opens Settings → Account. */
+  | { kind: "planDetails"; label: string }
+  /** The plan nudge's Not now. */
+  | { kind: "planMute"; label: string };
 
 export interface Notice {
   id: number;
@@ -30,6 +34,8 @@ export interface Notice {
   /** The same words in a row fold into one entry, shown "(x2)". */
   count: number;
   action?: NoticeAction;
+  /** The No beside a Yes / No notice's `action`. Such a notice raises no toast. */
+  decline?: NoticeAction;
   /** Where it came from, shown under the words: "Chat: Trip plans", "Workboard". */
   from?: string;
   /** Optional custom toast lifetime (ms). */
@@ -73,9 +79,10 @@ export function pushNotice(
   action?: NoticeAction,
   from?: string,
   durationMs?: number,
+  decline?: NoticeAction,
 ): Notices {
   const top = notices.items[0];
-  if (top && !top.toastOnly && top.kind === kind && top.text === text && top.from === from && sameAction(top.action, action)) {
+  if (top && !top.toastOnly && top.kind === kind && top.text === text && top.from === from && sameAction(top.action, action) && sameAction(top.decline, decline)) {
     const folded: Notice = {
       ...top,
       at: now,
@@ -91,6 +98,7 @@ export function pushNotice(
     at: now,
     count: 1,
     action,
+    ...(decline ? { decline } : {}),
     from,
     ...(durationMs !== undefined ? { durationMs } : {}),
   };
@@ -132,6 +140,19 @@ export function spendAction(notices: Notices, id: number): Notices {
   return {
     ...notices,
     items: notices.items.map((n) => (n.id === id ? { ...n, action: undefined } : n)),
+  };
+}
+
+/** An answered Yes / No notice leaves the menu, and the unread count with it. */
+export function removeNotice(notices: Notices, id: number): Notices {
+  const kept = notices.items.filter((n) => !n.toastOnly);
+  const at = kept.findIndex((n) => n.id === id);
+  if (at < 0) return notices;
+  return {
+    ...notices,
+    items: notices.items.filter((n) => n.id !== id),
+    // Newest first, so the unread ones are the first `unread`.
+    unread: at < notices.unread ? notices.unread - 1 : notices.unread,
   };
 }
 

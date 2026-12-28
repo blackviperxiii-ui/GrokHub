@@ -826,6 +826,12 @@ export function Settings({
             onChange={setSettings}
           />
         )}
+        {loaded.planUsage && (
+          <div className="settings-group" role="group" aria-label="Your plan">
+            <h2>Your plan</h2>
+            <p className="note">{loaded.planUsage}</p>
+          </div>
+        )}
         {loaded.hasApiKey && <PriorityServiceTier />}
         <div className="key">
           <h2>{caps.grokSignIn ? "Or use an xAI API key" : "xAI API key"}</h2>

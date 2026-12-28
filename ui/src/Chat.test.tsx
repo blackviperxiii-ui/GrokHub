@@ -376,6 +376,33 @@ describe("Chat", () => {
     api.gap = null;
   });
 
+  it("never asks for or shows a plan nudge, even when one is waiting", async () => {
+    const desktop = window as unknown as Record<string, unknown>;
+    const invoke = vi.fn(async (command: string): Promise<unknown> => {
+      if (command === "budget_card") {
+        return { key: "nudge", eyebrow: "Your plan", title: "Want details?", note: "", primary: "Details", secondary: "Not now" };
+      }
+      if (command === "plugin:event|listen") return 1;
+      if (command === "plugin:event|unlisten") return null;
+      throw new Error(`not mocked: ${command}`);
+    });
+    desktop.__TAURI_INTERNALS__ = { invoke, transformCallback: (fn: unknown) => fn };
+    desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+    try {
+      const view = render(<Chat onOpenSettings={() => {}} />);
+      await screen.findByLabelText("Message");
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(screen.queryByText("Want details?")).toBeNull();
+      expect(invoke.mock.calls.map(([command]) => command)).not.toContain("budget_card");
+      view.unmount();
+    } finally {
+      delete desktop.__TAURI_INTERNALS__;
+      delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+    }
+  });
+
   it("Tab accepts a ghost suggestion when slash is closed; typing clears it", async () => {
     api.getBehavior.mockResolvedValue({
       closeToTray: true,
