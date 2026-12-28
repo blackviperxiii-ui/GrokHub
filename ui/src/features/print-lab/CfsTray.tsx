@@ -229,7 +229,14 @@ export function CfsTray({
     panel.kind === "closed"
       ? undefined
       : slots.find((slot) => slot.boxId === panel.slot.boxId && slot.slotId === panel.slot.slotId);
-  const slotChanged = panel.kind !== "closed" && (!liveSlot || liveSlot.state !== "manual");
+  // The write is refused unless the slot still matches what the form opened on.
+  const slotChanged =
+    panel.kind === "editing" &&
+    !panel.saving &&
+    (liveSlot?.state !== "manual" ||
+      liveSlot.material !== panel.slot.material ||
+      liveSlot.name !== panel.slot.name ||
+      liveSlot.color !== panel.slot.color);
 
   return (
     <section className="cfs-tray" aria-label={`${printer} CFS tray`}>
@@ -446,7 +453,7 @@ export function CfsTray({
           </fieldset>
           {slotChanged && (
             <p className="print-lab-fault" role="alert">
-              This slot no longer holds a manual spool. Close the editor and check the tray.
+              This slot changed since you opened the editor. Close it, check the tray and edit again.
             </p>
           )}
           <div className="cfs-actions">

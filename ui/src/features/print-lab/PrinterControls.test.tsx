@@ -84,10 +84,13 @@ describe("PrinterControls", () => {
     ["printing", "Turn light on", { kind: "light", on: true }],
     ["idle", "Home", { kind: "home", axes: "all" }],
   ])("while %s, %s runs on the click with no approval card", async (state, button, control) => {
-    const user = userEvent.setup();
     const { onChanged } = show({ state });
     const headings = screen.getAllByRole("heading").length;
-    await user.click(screen.getByRole("button", { name: button }));
+    // Two clicks in one frame, before the button can be disabled.
+    act(() => {
+      screen.getByRole("button", { name: button }).click();
+      screen.getByRole("button", { name: button }).click();
+    });
     expect(await screen.findByText("K2 Plus confirmed: Send control.")).toBeVisible();
     expect(mocked.mock.calls).toEqual([
       ["printer_control_prepare", { request: { printer: "K2 Plus", control, state, file: "two-parts.gcode" } }],
@@ -230,6 +233,29 @@ describe("PrinterControls", () => {
     rerender(page("visible"));
     expect(screen.queryByRole("group")).not.toBeInTheDocument();
     expect(calls("printer_control_approve")).toHaveLength(0);
+  });
+
+  it("discards a cancel card that arrives while the page is hidden", async () => {
+    const user = userEvent.setup();
+    const base = mocked.getMockImplementation()!;
+    let arrive = () => {};
+    mocked.mockImplementation(async (command, args) => {
+      if (command === "printer_control_prepare") await new Promise<void>((resolve) => (arrive = resolve));
+      return base(command, args);
+    });
+    const page = (mode: "visible" | "hidden") => (
+      <Activity mode={mode}>
+        <PrinterControls printer="K2 Plus" telemetry={telemetry()} disabled={false} onChanged={() => {}} />
+      </Activity>
+    );
+    const { rerender } = render(page("visible"));
+    await user.click(screen.getByRole("button", { name: "Cancel print" }));
+    rerender(page("hidden"));
+    await act(async () => arrive());
+    expect(mocked).toHaveBeenLastCalledWith("printer_control_discard", { id: "card-1" });
+    rerender(page("visible"));
+    expect(screen.queryByRole("group")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel print" })).toBeEnabled();
   });
 
   it("reports failed and unconfirmed controls without sending them again", async () => {

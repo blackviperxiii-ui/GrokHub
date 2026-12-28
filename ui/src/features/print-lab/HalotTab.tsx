@@ -273,13 +273,13 @@ function HalotWorkspace({
     setLayerError(null);
     try {
       const img = await resinLayerImage(fileId, nextIndex);
-      if (!mounted.current || seq !== layerSeq.current) return;
+      if (seq !== layerSeq.current) return;
       setLayerImage(img);
     } catch (err) {
-      if (!mounted.current || seq !== layerSeq.current) return;
+      if (seq !== layerSeq.current) return;
       setLayerError(errorText(err));
     } finally {
-      if (mounted.current && seq === layerSeq.current) {
+      if (seq === layerSeq.current) {
         setLayerLoading(false);
       }
     }

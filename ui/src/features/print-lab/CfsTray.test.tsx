@@ -183,20 +183,26 @@ describe("CfsTray", () => {
     expect(screen.getByRole("button", { name: "Edit A2" })).toBeEnabled();
   });
 
-  it("blocks saving when the slot becomes RFID and editing during a print", async () => {
+  it.each([
+    ["becomes RFID", { state: "rfid" }],
+    ["gets another spool", { name: "Blue PETG", color: "#0000ff" }],
+  ])("blocks saving when the slot %s", async (_, change) => {
     const view = show();
     await userEvent.click(screen.getByRole("button", { name: "Edit A2" }));
     view.rerender(
       <CfsTray
         printer="K2 Plus"
-        slots={slots.map((s) => (s.boxId === 1 && s.slotId === 1 ? { ...s, state: "rfid" } : s))}
+        slots={slots.map((s) => (s.boxId === 1 && s.slotId === 1 ? { ...s, ...change } : s))}
         boxes={boxes}
         printerState="idle"
       />,
     );
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
-    view.unmount();
+    expect(screen.getByRole("alert")).toHaveTextContent("This slot changed since you opened the editor.");
+    expect(call).not.toHaveBeenCalled();
+  });
 
+  it("blocks editing during a print", () => {
     show("printing");
     expect(screen.getByRole("button", { name: "Edit A2" })).toBeDisabled();
     expect(call).not.toHaveBeenCalled();
