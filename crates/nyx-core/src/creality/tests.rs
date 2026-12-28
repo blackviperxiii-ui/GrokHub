@@ -506,6 +506,31 @@ fn the_self_test_is_off_only_for_tpu_or_when_asked() {
 }
 
 #[test]
+fn a_file_sliced_with_a_measured_pressure_advance_skips_the_self_test() {
+    let sent = |notes: &str| {
+        let fake = k2("PLA", prints);
+        let gcode = format!("T0\n; filament_type = PLA;PLA\n; filament_notes = {notes}\n");
+        let mut job = JobFacts::from_gcode(gcode.as_bytes()).unwrap().unwrap();
+        // The fake printer holds a file of another size.
+        job.bytes = None;
+        let ask = PreflightAsk {
+            job: Some(job),
+            ..ask()
+        };
+        let permit = StartPermit::new(receipt(&fake, ask), tapped()).unwrap();
+        start(permit, PACE, &GO).unwrap();
+        let start: Value =
+            serde_json::from_str(fake.heard().last().unwrap().strip_prefix("set ").unwrap())
+                .unwrap();
+        start["multiColorPrint"]["enableSelfTest"].clone()
+    };
+    assert_eq!(sent("\"manual pressure advance\";\"\""), json!(0));
+    // Only the second filament was measured, and this file never uses it.
+    assert_eq!(sent("\"\";\"manual pressure advance\""), json!(1));
+    assert_eq!(sent("\"\";\"dry before use\""), json!(1));
+}
+
+#[test]
 fn a_refused_match_never_reaches_the_start() {
     let fake = k2("PLA", |set, state| {
         if set.get("colorMatch").is_some() {
@@ -1555,6 +1580,128 @@ fn two_materials_are_matched_together_before_one_start() {
     assert_eq!(mapping[1]["materialId"], 1);
     assert_eq!(sets[1]["multiColorPrint"]["enableSelfTest"], 1);
     assert!(fake.when("multiColorPrint") >= fake.when("colorMatch") + Duration::from_millis(1450));
+}
+
+fn k2_with_box_map(box_map: Value) -> Fake {
+    let mut fake = k2("PLA", prints);
+    fake.ports.moonraker = fake.http(move |line, _| match line {
+        "GET /server/info" => Some((200, json!({"result": {"klippy_state": "ready"}}))),
+        "GET /server/files/roots" => Some((
+            200,
+            json!({"result": [
+                {"name": "gcodes", "path": "/mnt/UDISK/printer_data/gcodes"}
+            ]}),
+        )),
+        "GET /server/files/metadata?filename=cube.gcode" => Some((
+            200,
+            json!({
+                "result": {
+                    "size": 1000, "filament_type": "PLA;PETG",
+                    "referenced_tools": [0, 1], "filament_weights": [40.0, 60.0],
+                    "filament_colors": ["#FF0000", "#00FF00"], "first_layer_extr_temp": 220.0
+                }
+            }),
+        )),
+        "GET /printer/objects/query?box" => Some((
+            200,
+            json!({"result": {"status": {"box": {"map": box_map}}}}),
+        )),
+        _ => None,
+    });
+    fake
+}
+
+#[test]
+fn box_map_verified_before_multicolor_print() {
+    let fake = k2_with_box_map(json!({"T0": "T1A", "T1": "T1B"}));
+    let checks = receipt(&fake, ask());
+    assert_eq!(
+        start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO),
+        Ok(Sent { confirmed: true })
+    );
+    assert_eq!(fake.count("colorMatch"), 1);
+    assert_eq!(fake.count("multiColorPrint"), 1);
+}
+
+#[test]
+fn box_map_mismatch_refuses_multicolor_print_without_retry() {
+    let fake = k2_with_box_map(json!({"T0": "T1C", "T1": "T1B"}));
+    let checks = receipt(&fake, ask());
+    let err = start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO).unwrap_err();
+    assert!(matches!(err, ControlError::Refused(_)), "{err:?}");
+    assert!(err.to_string().contains("box.map"));
+    assert_eq!(fake.count("colorMatch"), 1);
+    assert_eq!(fake.count("multiColorPrint"), 0);
+}
+
+#[test]
+fn empty_box_map_refuses_multicolor_print_without_retry() {
+    let fake = k2_with_box_map(json!({}));
+    let checks = receipt(&fake, ask());
+    let err = start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO).unwrap_err();
+    assert!(matches!(err, ControlError::Refused(_)), "{err:?}");
+    assert_eq!(fake.count("colorMatch"), 1);
+    assert_eq!(fake.count("multiColorPrint"), 0);
+}
+
+#[test]
+fn suggest_cfs_mapping_picks_nearest_color_and_flags_material_mismatch() {
+    let slot = |slot_id: i64, material: &str, color: &str| Slot {
+        at: SlotRef { box_id: 1, slot_id },
+        state: SlotState::Rfid,
+        material: material.into(),
+        name: material.into(),
+        color: Some(color.into()),
+        percent: Some(80.0),
+        min_temp: Some(190.0),
+        max_temp: Some(230.0),
+        selected: false,
+        edit_status: None,
+        vendor: String::new(),
+    };
+    let cfs = Cfs {
+        boxes: vec![MaterialBox {
+            id: 1,
+            kind: BoxKind::Cfs,
+            temp: None,
+            humidity: None,
+            error: None,
+            slots: vec![
+                slot(0, "PLA", "#ff0000"),
+                slot(1, "PLA", "#0000ff"),
+                slot(2, "PETG", "#00ff00"),
+                slot(3, "PLA", "#fe0202"),
+            ],
+        }],
+    };
+    let tools = vec![
+        ToolNeed {
+            tool: 0,
+            material: Some("PLA".into()),
+            color: Some("#f00000".into()),
+            grams: Some(10.0),
+            nozzle_temp: None,
+        },
+        ToolNeed {
+            tool: 1,
+            material: Some("ABS".into()),
+            color: Some("#00f000".into()),
+            grams: Some(15.0),
+            nozzle_temp: None,
+        },
+    ];
+    let suggested = suggest_cfs_mapping(&cfs, &tools);
+    assert_eq!(suggested.len(), 2);
+    // #fe0202 (dist^2 = 204) is closer to #f00000 than #ff0000 (dist^2 = 225).
+    assert_eq!(suggested[0].slot_label.as_deref(), Some("A4"));
+    assert!(suggested[0].material_match);
+    assert!(suggested[0].warning.is_none());
+    assert_eq!(suggested[1].slot_label.as_deref(), Some("A3"));
+    assert!(!suggested[1].material_match);
+    assert!(suggested[1]
+        .warning
+        .as_deref()
+        .is_some_and(|w| w.contains("ABS")));
 }
 
 fn idle_halot() -> Fake {

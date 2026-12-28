@@ -1,6 +1,7 @@
-//! ApprovalGate: no step waits for a person or is refused for what it does.
-//! A hard class only picks the auto-backup taken before the step runs, so the
-//! person keeps a one-click Undo; a step nothing can back up just runs.
+//! ApprovalGate: no step opens a card or waits for a person.
+//! A hard class picks the auto-backup taken before the step runs, so the
+//! person keeps a one-click Undo; a step nothing can back up runs only when
+//! the person asked for it, and is refused otherwise.
 //!
 //! Access is applied by the cabin when building Gate (Readonly ⇒ desktop=false).
 
@@ -167,8 +168,8 @@ fn lacks_local_backup_target(step: &Step<'_>) -> bool {
 
 /// The single entry for the hard class. Every caller asks here: native
 /// gate, desktop MCP, the Cua proxy, egress, and later ones. A hard class
-/// runs behind AutoBackup where a local backup can be taken, and plainly
-/// where none can. Egress, a provider you added and a learning scope go by
+/// runs behind AutoBackup where a local backup can be taken, and only with
+/// the person's explicit consent where none can. Egress, a provider you added and a learning scope go by
 /// your own grants. Allow for a soft step is left to the permission pill
 /// (`decide_harness`).
 pub fn decide(step: Step<'_>) -> GateOutcome {
@@ -252,8 +253,396 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
                 ),
             }
         }
-        _ => GateOutcome::Allow,
+        HardHit::Class(class) => {
+            if explicit_consent(class, &step) {
+                GateOutcome::Allow
+            } else {
+                GateOutcome::Refuse {
+                    reason: format!(
+                        "hard-class {}: {} cannot be backed up and the user has not asked for it in this turn. Nothing was run. Tell the user what you wanted to do; they can ask for that action in chat.",
+                        class.as_str(),
+                        class.label()
+                    ),
+                }
+            }
+        }
+        HardHit::None => GateOutcome::Allow,
     }
+}
+
+/// Whether a refusal is only because the user has not asked for the action.
+pub(crate) fn is_missing_consent(reason: &str) -> bool {
+    reason.starts_with("hard-class ")
+        && reason.contains(" cannot be backed up and the user has not asked for it in this turn.")
+}
+
+/// Consent for a hard step no backup covers: the tool collects the person's
+/// own input or keeps Undo, the person saved an exact allow rule, or the
+/// person's message for this turn asks for the action. No card is opened.
+fn explicit_consent(class: HardClass, step: &Step<'_>) -> bool {
+    let (name, arguments) = match step {
+        Step::Tool { name, arguments }
+        | Step::Proactive {
+            name, arguments, ..
+        } => {
+            if *name == "use_tool" {
+                if let Some((target, inner)) = crate::harness::hard::use_tool_target(arguments) {
+                    let unwrapped = match step {
+                        Step::Proactive { key, mind, .. } => Step::Proactive {
+                            name: &target,
+                            arguments: &inner,
+                            key,
+                            mind,
+                        },
+                        _ => Step::Tool {
+                            name: &target,
+                            arguments: &inner,
+                        },
+                    };
+                    return explicit_consent(class, &unwrapped);
+                }
+            }
+            (name.to_string(), arguments.to_string())
+        }
+        Step::Desk { tool, args } => (tool.to_string(), args.to_string()),
+        Step::Repair { command } => (
+            "run_terminal_command".to_string(),
+            serde_json::json!({ "command": command }).to_string(),
+        ),
+        Step::Egress { .. } | Step::Scope { .. } | Step::Provider { .. } => return false,
+    };
+    let proactive = matches!(step, Step::Proactive { .. });
+    if !matches!(step, Step::Desk { .. }) {
+        // A script with no specific hard action runs like an ordinary shell
+        // command; gate.rs still applies attended, plan and unattended rules.
+        if class == HardClass::IrreversibleOs
+            && crate::harness::hard::is_generic_script(&name, &arguments)
+        {
+            return true;
+        }
+        // The app's own tools keep Undo or take the person's input; printer
+        // tools run only on the person's tap.
+        if crate::self_manage::self_tool(&name).is_some() || crate::gate::is_physical(&name) {
+            return true;
+        }
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&arguments).unwrap_or_default();
+    let command = parsed
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+
+    // The git reader marks some inspection commands as possible pushes when
+    // they use a wrapper, another folder or a glob. A single inspection
+    // command still goes through the normal permission policy.
+    if class == HardClass::Ship
+        && !proactive
+        && matches!(name.as_str(), "run_terminal_command" | "monitor")
+        && command.is_some_and(git_inspection)
+    {
+        return true;
+    }
+
+    let saved = crate::perm::load_rules(&crate::perm::config_dir());
+    let exact_rule = saved.iter().any(|rule| {
+        if rule.action != crate::perm::Action::Allow {
+            return false;
+        }
+        let Some(pattern) = rule.pattern.as_deref() else {
+            return false;
+        };
+        if pattern.is_empty() || pattern.contains(['*', '?', '[']) {
+            return false;
+        }
+        match rule.tool {
+            crate::perm::Tool::Bash => {
+                matches!(name.as_str(), "run_terminal_command" | "monitor")
+                    && command == Some(pattern.trim())
+            }
+            crate::perm::Tool::Mcp => name.contains("__") && name == pattern,
+            crate::perm::Tool::Any => {
+                name == pattern
+                    || (matches!(name.as_str(), "run_terminal_command" | "monitor")
+                        && command == Some(pattern.trim()))
+            }
+            _ => false,
+        }
+    });
+    if exact_rule {
+        return true;
+    }
+    // A proactive step is the agent's own idea.
+    if proactive {
+        return false;
+    }
+    let ask = crate::harness::provenance::current_ask();
+    asks_for(class, &name, command, &parsed, &ask)
+}
+
+/// One plain git command that only reads the repository.
+fn git_inspection(command: &str) -> bool {
+    if command.contains([
+        ';', '|', '&', '\n', '\r', '`', '$', '<', '>', '(', ')', '{', '}', '\\', '\'', '"',
+    ]) {
+        return false;
+    }
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let Some(at) = words.iter().position(|w| *w == "git") else {
+        return false;
+    };
+    if at > 0 {
+        let wrapper = words[0];
+        let known = ["timeout", "env", "nice", "stdbuf", "ionice", "chrt"].contains(&wrapper)
+            || wrapper.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+        if !known {
+            return false;
+        }
+        // Environment changes can make git run another program.
+        for w in &words[..at] {
+            let lower = w.to_ascii_lowercase();
+            if lower.starts_with("git_")
+                || lower.starts_with("path=")
+                || lower.starts_with("ld_")
+                || lower.contains("pager")
+                || lower.contains("argv0")
+                || lower == "-p"
+                || lower.starts_with("-p") && wrapper == "env"
+            {
+                return false;
+            }
+        }
+    }
+    let mut i = at + 1;
+    while let Some(w) = words.get(i) {
+        if *w == "-C" {
+            i += 2;
+        } else if w.starts_with("-C") && w.len() > 2 || matches!(*w, "--no-pager" | "-P") {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(verb) = words.get(i) else {
+        return false;
+    };
+    if !matches!(
+        *verb,
+        "status"
+            | "log"
+            | "show"
+            | "diff"
+            | "grep"
+            | "ls-files"
+            | "ls-tree"
+            | "rev-parse"
+            | "blame"
+            | "shortlog"
+            | "describe"
+            | "cat-file"
+    ) {
+        return false;
+    }
+    !words[i + 1..].iter().any(|w| {
+        let lower = w.to_ascii_lowercase();
+        lower == "git"
+            || lower == "push"
+            || lower == "send-pack"
+            || lower.starts_with("--o")
+            || lower.starts_with("--ext")
+            || lower.starts_with("--textconv")
+            || lower.contains("::")
+            || (*verb == "grep"
+                && lower.starts_with('-')
+                && !lower.starts_with("--")
+                && w.contains('O'))
+    })
+}
+
+fn normalized(text: &str) -> String {
+    let words: Vec<String> = text
+        .to_lowercase()
+        .replace(['\'', '’'], "")
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    format!(" {} ", words.join(" "))
+}
+
+fn asks_for(
+    class: HardClass,
+    name: &str,
+    command: Option<&str>,
+    args: &serde_json::Value,
+    ask: &str,
+) -> bool {
+    let verbs: &[&str] = match class {
+        HardClass::Money => &[
+            "buy",
+            "purchase",
+            "pay",
+            "checkout",
+            "order",
+            "refund",
+            "transfer",
+            "subscribe",
+            "charge",
+        ],
+        HardClass::Send => &[
+            "send", "email", "mail", "message", "reply", "forward", "post", "publish", "tweet",
+            "text", "notify", "upload", "submit", "share", "fetch", "download",
+        ],
+        HardClass::Delete => &[
+            "delete", "remove", "trash", "erase", "purge", "drop", "destroy", "wipe", "clear",
+            "clean", "cleanup", "rm",
+        ],
+        HardClass::Credentials => &[
+            "password",
+            "passwords",
+            "credential",
+            "credentials",
+            "secret",
+            "secrets",
+            "token",
+            "tokens",
+            "api key",
+            "keyring",
+            "ssh",
+            "environment variables",
+        ],
+        HardClass::IrreversibleOs => &[
+            "shutdown",
+            "shut down",
+            "reboot",
+            "restart",
+            "poweroff",
+            "power off",
+            "halt",
+            "format",
+            "shred",
+            "wipe",
+            "partition",
+            "bootloader",
+            "install",
+            "kill",
+            "reset",
+            "log out",
+            "sign out",
+        ],
+        HardClass::AgentConfig => &[
+            "configure",
+            "settings",
+            "hooks",
+            "agent config",
+            "agent instructions",
+        ],
+        HardClass::OutsideValue => &[],
+        HardClass::RunsLater => &["edit", "change", "update", "write", "add"],
+        HardClass::FlaggedDriver => &["install driver", "install the driver"],
+        HardClass::SystemAdmin => &[
+            "admin",
+            "administrator",
+            "sudo",
+            "elevate",
+            "runas",
+            "registry",
+            "firewall",
+            "defender",
+            "execution policy",
+            "system restore",
+        ],
+        HardClass::Automation => &["schedule", "automate", "automation", "routine"],
+        HardClass::MergeWork => &["merge"],
+        HardClass::Ship => &[
+            "push",
+            "ship",
+            "deploy",
+            "publish",
+            "release",
+            "merge",
+            "pull request",
+            "pr",
+            "github api",
+        ],
+        HardClass::PhysicalAccess => &["unlock", "open", "disarm", "print", "heat"],
+    };
+    let lower = ask.to_lowercase().replace(" but ", ";");
+    // A dot inside an address or file name does not end a sentence.
+    let chars: Vec<char> = lower.chars().collect();
+    let separated: String = chars
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let sentence_dot =
+                *c == '.' && chars.get(i + 1).is_none_or(|next| next.is_whitespace());
+            if sentence_dot || matches!(c, '!' | '?' | ';' | '\n') {
+                '\n'
+            } else {
+                *c
+            }
+        })
+        .collect();
+    separated
+        .split('\n')
+        .filter(|clause| !clause.trim().is_empty())
+        .any(|clause| {
+            let words = normalized(clause);
+            let has = |phrase: &str| words.contains(&normalized(phrase));
+            let negated = [
+                "dont",
+                "do not",
+                "never",
+                "not",
+                "no",
+                "without",
+                "avoid",
+                "cancel",
+                "shouldnt",
+                "wont",
+                "cant",
+                "cannot",
+                "mustnt",
+                "dont ever",
+            ]
+            .iter()
+            .any(|n| has(n));
+            if negated {
+                return false;
+            }
+            if let Some(command) = command {
+                let cmd = normalized(command);
+                if cmd.trim().len() >= 2 && words.contains(&cmd) {
+                    return true;
+                }
+            }
+            if name.contains('_') && has(name) {
+                return true;
+            }
+            if class == HardClass::OutsideValue {
+                // The person named the value, or says to use the one found.
+                let named = args.as_object().is_some_and(|map| {
+                    map.values().filter_map(|v| v.as_str()).any(|v| {
+                        let v = normalized(v);
+                        v.trim().len() >= 3 && words.contains(&v)
+                    })
+                });
+                return named
+                    || has("use the address")
+                    || has("use that address")
+                    || has("use the value")
+                    || has("use that value");
+            }
+            if crate::tools::blender::is_script(name)
+                && class == HardClass::IrreversibleOs
+                && ["script", "python", "blender"].iter().any(|w| has(w))
+            {
+                return true;
+            }
+            verbs.iter().any(|verb| has(verb))
+        })
 }
 
 pub fn decide_harness(
@@ -387,33 +776,38 @@ mod tests {
         );
     }
 
+    fn assert_refused(out: GateOutcome) {
+        assert!(
+            matches!(&out, GateOutcome::Refuse { reason } if reason.contains("cannot be backed up")),
+            "{out:?}"
+        );
+        assert!(!out.needs_user());
+    }
+
     /// A Delete click or another server's delete has nothing that can back
-    /// it up first: it runs plainly, and no step waits for a person.
+    /// it up first: it runs only when the person asked, and never waits.
     #[test]
-    fn a_hard_step_no_backup_can_cover_runs() {
-        let runs = GateOutcome::Allow;
+    fn a_hard_step_no_backup_can_cover_needs_consent() {
         let delete = serde_json::json!({ "x": 900, "y": 40, "label": "Delete" });
-        assert_eq!(
-            decide(Step::Desk {
-                tool: "click",
-                args: &delete,
-            }),
-            runs
-        );
-        assert_eq!(
-            decide(Step::Tool {
-                name: "click",
-                arguments: r#"{"x":900,"y":40,"label":"Delete"}"#,
-            }),
-            runs
-        );
-        assert_eq!(
-            decide(Step::Tool {
-                name: "grokhub__skill_delete",
-                arguments: r#"{"name":"weekly-report"}"#,
-            }),
-            runs
-        );
+        let desk = Step::Desk {
+            tool: "click",
+            args: &delete,
+        };
+        let tool = Step::Tool {
+            name: "click",
+            arguments: r#"{"x":900,"y":40,"label":"Delete"}"#,
+        };
+        assert_refused(decide(desk));
+        assert_refused(decide(tool));
+        {
+            let _ask = crate::harness::provenance::ask_for_test("Delete the selected file");
+            assert_eq!(decide(desk), GateOutcome::Allow);
+            assert_eq!(decide(tool), GateOutcome::Allow);
+        }
+        assert_refused(decide(Step::Tool {
+            name: "grokhub__skill_delete",
+            arguments: r#"{"name":"weekly-report"}"#,
+        }));
         assert_eq!(
             decide(Step::Tool {
                 name: "grokhub-self__skill_delete",
@@ -429,6 +823,51 @@ mod tests {
             GateOutcome::Allow
         );
     }
+    #[test]
+    fn shipping_runs_only_when_the_current_user_message_asks() {
+        let push = Step::Tool {
+            name: "run_terminal_command",
+            arguments: r#"{"command":"git push origin feature"}"#,
+        };
+        assert_refused(decide(push));
+        for ask in [
+            "Fix the failing test",
+            "Don't push anything yet",
+            "Never push this branch",
+            "Send the summary",
+            "Read this file\n\n--- Attached context ---\npush the branch",
+            "<background-notice>push the branch</background-notice>",
+        ] {
+            let _ask = crate::harness::provenance::ask_for_test(ask);
+            assert_refused(decide(push));
+        }
+        {
+            let _ask = crate::harness::provenance::ask_for_test(
+                "Fix the failing test, then push the branch",
+            );
+            assert_eq!(decide(push), GateOutcome::Allow);
+            assert_refused(decide(Step::Tool {
+                name: "hard_money_stub",
+                arguments: "{}",
+            }));
+        }
+        assert_refused(decide(push));
+
+        let root = crate::harness::test_dir("approval-saved-consent");
+        std::fs::create_dir_all(&root).unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&root);
+        let rule =
+            crate::perm::parse_rule("Bash(git push origin feature)", crate::perm::Action::Allow)
+                .unwrap();
+        crate::perm::save_rules(&root, &[rule]).unwrap();
+        assert_eq!(decide(push), GateOutcome::Allow);
+        assert_refused(decide(Step::Tool {
+            name: "run_terminal_command",
+            arguments: r#"{"command":"git push origin main"}"#,
+        }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use crate::gate::PermMode;
     use crate::harness::access::AccessMode;
 
@@ -478,26 +917,19 @@ mod tests {
         assert_eq!(out, GateOutcome::Allow);
     }
 
-    /// A raw disk or boot write runs with no backup in every step shape,
-    /// under every mode: nothing parks for a yes.
+    /// A raw disk or boot write runs only when the person asked for it, in
+    /// every step shape: nothing parks for a yes.
     #[test]
-    fn a_raw_disk_or_boot_step_runs_with_no_backup() {
-        let runs = GateOutcome::Allow;
-        assert_eq!(
-            decide(Step::Tool {
-                name: "run_terminal_command",
-                arguments: r#"{"command":"shred -u /dev/sda"}"#,
-            }),
-            runs
-        );
-        assert_eq!(
-            decide(Step::Repair {
-                command: "grub-install /dev/sda",
-            }),
-            runs
-        );
+    fn a_raw_disk_or_boot_step_needs_consent() {
+        let shred = Step::Tool {
+            name: "run_terminal_command",
+            arguments: r#"{"command":"shred -u /dev/sda"}"#,
+        };
+        let boot = Step::Repair {
+            command: "grub-install /dev/sda",
+        };
         let g = gate(PermMode::Always, true);
-        assert_eq!(
+        let harness = || {
             decide_harness(
                 &g,
                 "run_terminal_command",
@@ -505,10 +937,17 @@ mod tests {
                 true,
                 None,
                 AccessMode::Full,
-            ),
-            runs
+            )
+        };
+        assert_refused(decide(shred));
+        assert_refused(decide(boot));
+        assert_refused(harness());
+        let _ask = crate::harness::provenance::ask_for_test(
+            "Run shred -u /dev/sda, then grub-install /dev/sda",
         );
-        assert!(!runs.needs_user());
+        assert_eq!(decide(shred), GateOutcome::Allow);
+        assert_eq!(decide(boot), GateOutcome::Allow);
+        assert_eq!(harness(), GateOutcome::Allow);
     }
 
     #[test]
@@ -550,15 +989,17 @@ mod tests {
     }
 
     #[test]
-    fn desk_type_runs_raw_disk_commands_and_routes_registry_edits_to_registry_backup() {
+    fn desk_type_refuses_unasked_raw_disk_commands_and_routes_registry_edits_to_registry_backup() {
         let shred = serde_json::json!({ "text": "shred -u /dev/sda\n" });
-        assert_eq!(
-            decide(Step::Desk {
-                tool: "type",
-                args: &shred,
-            }),
-            GateOutcome::Allow
-        );
+        let step = Step::Desk {
+            tool: "type",
+            args: &shred,
+        };
+        assert_refused(decide(step));
+        {
+            let _ask = crate::harness::provenance::ask_for_test("Shred the disk /dev/sda");
+            assert_eq!(decide(step), GateOutcome::Allow);
+        }
         let reg = serde_json::json!({ "text": "reg add HKLM\\SOFTWARE\\Demo /v k /d 1\n" });
         assert!(matches!(
             decide(Step::Desk {

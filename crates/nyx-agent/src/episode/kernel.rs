@@ -1219,6 +1219,10 @@ impl Run<'_, '_> {
 
     /// [`Self::verdict`] on args already hinted ([`Self::hinted`]).
     fn verdict_on(&self, call: &FunctionCall, hinted: Option<&Value>) -> GateOutcome {
+        // The episode's goal is the task the person gave it.
+        let _ask = (!crate::harness::provenance::has_ask_override()
+            && crate::harness::provenance::current().is_none())
+        .then(|| crate::harness::provenance::with_ask(&self.ep.goal));
         if call.name == tools::control::MERGE_WORK {
             return GateOutcome::Refuse {
                 reason: MERGE_NOT_HERE.into(),

@@ -9,10 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nyx_core::creality::ToolNeed;
 use nyx_core::print3d::plate::Scratch;
+use nyx_core::print3d::profiles::DEFAULT_MACHINE;
+use nyx_core::print3d::slicer::PlateEstimate;
 use nyx_core::print3d::{
-    mesh_worker, slicer, CrealityProfiles, MeshWorkerClient, ResolvedProfiles, SliceRequest,
-    WorkerLaunch, K2_PLUS_BUILD_MM,
+    mesh_worker, slicer, CrealityProfiles, MeshWorkerClient, ResolvedProfiles, SliceProgress,
+    SliceRequest, WorkerLaunch, K2_PLUS_BUILD_MM,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -26,7 +29,6 @@ pub const REPAIR: &str = "print3d_repair";
 pub const PROFILES: &str = "print3d_profiles";
 pub const SLICE: &str = "print3d_slice";
 
-const DEFAULT_MACHINE: &str = "Creality K2 Plus 0.4 nozzle";
 const TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_FILE: u64 = 1024 * 1024 * 1024;
 
@@ -350,22 +352,11 @@ struct Selection {
 
 fn select(profiles: &CrealityProfiles, args: &Value) -> Result<Selection, String> {
     let machine = machine_name(profiles, args)?;
-    let mut process = text(args, "process")?;
+    let (process, filament) = profiles.starting_presets(&machine);
+    let process = text(args, "process")?.or(process);
     let mut filaments = string_list(args, "filaments")?;
-    if machine == DEFAULT_MACHINE {
-        if process.is_none() {
-            process = profiles
-                .compatible_processes(&machine)
-                .find(|p| *p == "0.20mm Standard @Creality K2 Plus 0.4 nozzle");
-        }
-        if filaments.is_empty() {
-            if let Some(f) = profiles
-                .compatible_filaments(&machine)
-                .find(|f| *f == "Hyper PLA @K2 Plus-all")
-            {
-                filaments.push(f);
-            }
-        }
+    if filaments.is_empty() {
+        filaments.extend(filament);
     }
     let resolved = profiles.resolve(&machine, process, &filaments)?;
     Ok(Selection { machine, resolved })
@@ -403,7 +394,8 @@ fn worker(
         None if install => {
             static INSTALL: Mutex<()> = Mutex::new(());
             let _guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
-            mesh_worker::ensure_installed(config, &mesh_worker::HttpFetch, &mut |_| {})?;
+            let fetch = crate::tools::cad::worker_fetch(config);
+            mesh_worker::ensure_installed(config, &fetch, &mut |_| {})?;
             check_stop(stop)?;
             mesh_worker::launch_without_download(config)
                 .ok_or_else(|| mesh_worker::MISSING.to_string())?
@@ -773,11 +765,35 @@ fn slicer_binary(ctx: &ToolCtx<'_>, config: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String> {
-    let mut sources = vec![resolve_model(config, required(args, "model")?)?];
-    for extra in string_list(args, "additional_models")? {
-        sources.push(resolve_model(config, extra)?);
-    }
+/// One slice of saved library models.
+pub struct LibrarySlice<'a> {
+    pub models: Vec<&'a str>,
+    pub profiles: &'a ResolvedProfiles,
+    /// `0` slices all plates; `1..` slices a single plate.
+    pub plate: u32,
+    /// `None` arranges, unless a single 3MF already has a placement.
+    pub arrange: Option<bool>,
+    pub orient: Option<bool>,
+    pub timeout: Duration,
+}
+
+/// What a slice saved, and what the slicer expects printing it to take.
+#[derive(Debug, Clone)]
+pub struct SliceReport {
+    pub sources: Vec<String>,
+    pub saved: String,
+    pub prediction_s: Option<f64>,
+    pub total_grams: Option<f32>,
+    /// Totals per filament over all plates.
+    pub filaments: Vec<ToolNeed>,
+    pub plates: Vec<PlateEstimate>,
+}
+
+fn sources(config: &Path, models: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {
+    let sources = models
+        .iter()
+        .map(|m| resolve_model(config, m))
+        .collect::<Result<Vec<_>, _>>()?;
     for (name, path) in &sources {
         if format_of(path) == Some("glb") {
             return Err(format!(
@@ -785,13 +801,19 @@ fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String
             ));
         }
     }
-    let plate = u32::try_from(whole(args, "plate")?).map_err(|_| "plate is too large.")?;
-    let arrange = flag(args, "arrange")?;
-    let orient = flag(args, "orient")?;
-    let catalog = CrealityProfiles::bundled()?;
-    let selection = select(&catalog, args)?;
-    stopped(ctx)?;
-    let binary = slicer_binary(ctx, config)?;
+    Ok(sources)
+}
+
+/// Slice copies of library models and save the result as a new library file.
+pub fn slice_library_models(
+    config: &Path,
+    binary: &Path,
+    job: &LibrarySlice<'_>,
+    stop: &dyn Fn() -> bool,
+    on: &mut dyn FnMut(SliceProgress),
+) -> Result<SliceReport, String> {
+    let sources = sources(config, &job.models)?;
+    let source = &sources.first().ok_or("Pick a model to slice.")?.0;
 
     // Profiles go to the temporary folder: OrcaSlicer separates profile paths
     // with semicolons, which a library folder name could contain.
@@ -808,16 +830,16 @@ fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String
         inputs,
         output_3mf: PathBuf::from("sliced.gcode.3mf"),
         output_dir: Some(staging.0.join("out")),
-        plate,
-        arrange: Some(arrange.unwrap_or(default_arrange)),
-        orient,
+        plate: job.plate,
+        arrange: Some(job.arrange.unwrap_or(default_arrange)),
+        orient: job.orient,
+        timeout: job.timeout,
         ..SliceRequest::default()
     };
-    selection
-        .resolved
+    job.profiles
         .prepare_slice(&mut req, &scratch.0.join("profiles"))?;
-    stopped(ctx)?;
-    let result = slicer::slice_headless(&binary, &req, ctx.stop).map_err(|e| e.to_string())?;
+    check_stop(stop)?;
+    let result = slicer::slice_with_progress(binary, &req, stop, on).map_err(|e| e.to_string())?;
     if let Some(code) = result
         .result_json
         .as_ref()
@@ -837,15 +859,14 @@ fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String
     if result.info.gcode_entries.is_empty() {
         return Err("OrcaSlicer wrote a file without G-code. Nothing was saved.".into());
     }
-    let estimates = slicer::read_estimates(&result.output_3mf)?;
-    let prediction: Option<f64> = if estimates.is_empty() {
+    let plates = slicer::read_estimates(&result.output_3mf)?;
+    let prediction_s: Option<f64> = if plates.is_empty() {
         None
     } else {
-        estimates.iter().map(|p| p.prediction_s).sum()
+        plates.iter().map(|p| p.prediction_s).sum()
     };
-    let mut filaments: std::collections::BTreeMap<u8, nyx_core::creality::ToolNeed> =
-        std::collections::BTreeMap::new();
-    for filament in estimates.iter().flat_map(|p| p.filaments.iter()) {
+    let mut filaments: std::collections::BTreeMap<u8, ToolNeed> = std::collections::BTreeMap::new();
+    for filament in plates.iter().flat_map(|p| p.filaments.iter()) {
         filaments
             .entry(filament.tool)
             .and_modify(|sum| {
@@ -862,9 +883,8 @@ fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String
     } else {
         filaments.iter().map(|f| f.grams).sum()
     };
-    let source = &sources[0].0;
     let saved = publish(
-        ctx.stop,
+        stop,
         config,
         &result.output_3mf,
         source,
@@ -875,19 +895,50 @@ fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String
         tool: SLICE.into(),
         source: source.clone(),
         name: saved.clone(),
-        prediction_s: prediction.map(|s| s.round() as u64),
+        prediction_s: prediction_s.map(|s| s.round() as u64),
     });
+    Ok(SliceReport {
+        sources: sources.into_iter().map(|(name, _)| name).collect(),
+        saved,
+        prediction_s,
+        total_grams,
+        filaments,
+        plates,
+    })
+}
+
+fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String> {
+    let mut models = vec![required(args, "model")?];
+    models.extend(string_list(args, "additional_models")?);
+    // Refuse a bad name or setting before a possible slicer download.
+    sources(config, &models)?;
+    let plate = u32::try_from(whole(args, "plate")?).map_err(|_| "plate is too large.")?;
+    let arrange = flag(args, "arrange")?;
+    let orient = flag(args, "orient")?;
+    let catalog = CrealityProfiles::bundled()?;
+    let selection = select(&catalog, args)?;
+    stopped(ctx)?;
+    let binary = slicer_binary(ctx, config)?;
+    let job = LibrarySlice {
+        models,
+        profiles: &selection.resolved,
+        plate,
+        arrange,
+        orient,
+        timeout: SliceRequest::default().timeout,
+    };
+    let report = slice_library_models(config, &binary, &job, ctx.stop, &mut |_| {})?;
     Ok(json!({
-        "sources": sources.iter().map(|(n, _)| n).collect::<Vec<_>>(),
-        "saved": saved,
-        "output_path": library(config).join(&saved),
+        "sources": report.sources,
+        "output_path": library(config).join(&report.saved),
+        "saved": report.saved,
         "original_unchanged": true,
         "machine": selection.machine,
         "profiles": selection.resolved.summary(),
-        "prediction_s": prediction,
-        "total_grams": total_grams,
-        "filaments": filaments,
-        "plates": estimates,
+        "prediction_s": report.prediction_s,
+        "total_grams": report.total_grams,
+        "filaments": report.filaments,
+        "plates": report.plates,
         "printing_started": false,
     }))
 }

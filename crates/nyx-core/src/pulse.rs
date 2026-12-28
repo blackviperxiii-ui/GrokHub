@@ -71,6 +71,9 @@ pub struct PulseMeta {
     /// Pulse Weather card: daily forecast or an NWS alert.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weather: Option<WeatherCardMeta>,
+    /// A printable model found through an official discovery API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print3d: Option<crate::pulse_print3d::CardInfo>,
 }
 
 /// Paint fields for a Pulse Weather card.
@@ -407,6 +410,9 @@ pub fn topic_area(text: &str) -> String {
 
 /// Human label for Less / Mute on a card.
 pub fn preference_label(card: &UpdateCard) -> String {
+    if let Some(subject) = crate::pulse_print3d::value_of(&card.pulse.traits, "subject") {
+        return subject.to_string();
+    }
     if let Some(because) = card
         .pulse
         .because
@@ -434,6 +440,9 @@ pub fn preference_words(card: &UpdateCard) -> Vec<String> {
             out.push(clean.to_string());
         }
     };
+    if let Some(subject) = crate::pulse_print3d::value_of(&card.pulse.traits, "subject") {
+        return vec![subject.to_string()];
+    }
     if let Some(because) = card.pulse.because.as_deref() {
         push(because, &mut out);
     }

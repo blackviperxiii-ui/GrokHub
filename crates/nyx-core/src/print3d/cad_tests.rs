@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,6 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::matter_sidecar::installer_forbids;
+use crate::test_support::http::read_request;
 use crate::test_support::mesh_worker::FakeWorker;
 use crate::tool_engine;
 
@@ -570,9 +571,7 @@ fn spawn_fake_comfyui(stl_bytes: Vec<u8>) -> (String, thread::JoinHandle<()>) {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
-            let mut req_buf = vec![0u8; 8192];
-            let n = stream.read(&mut req_buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let req = read_request(&mut stream);
             let first_line = req.lines().next().unwrap_or("");
             let path = first_line.split_whitespace().nth(1).unwrap_or("/");
             let (status, ctype, body): (&str, &str, Vec<u8>) = if path == "/system_stats" {

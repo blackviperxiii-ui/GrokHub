@@ -1,11 +1,12 @@
 //! Tests for the deferred `"cad"` agent toolset.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::thread;
 
+use nyx_core::test_support::http::read_request;
 use nyx_core::test_support::mesh_worker::FakeWorker;
 use serde_json::json;
 
@@ -94,9 +95,7 @@ fn spawn_fake_comfyui(stl_bytes: Vec<u8>) -> (String, thread::JoinHandle<()>) {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
-            let mut req_buf = vec![0u8; 8192];
-            let n = stream.read(&mut req_buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let req = read_request(&mut stream);
             let first_line = req.lines().next().unwrap_or("");
             let path = first_line.split_whitespace().nth(1).unwrap_or("/");
             let (status, ctype, body): (&str, &str, Vec<u8>) = if path == "/prompt" {
@@ -260,8 +259,10 @@ fn cad_tools_run_repair_export_and_gen3d_license_guard() {
         .to_string(),
         None,
     );
-    let _ = server.join();
+    // Only a run that worked sends every request the fake waits for, so a join
+    // before this check would hang on a failure instead of reporting it.
     assert!(!generated.failed, "{}", generated.text);
+    server.join().unwrap();
     assert!(dir.join("gen.3mf").is_file());
     assert!(
         generated.text.contains("trellis2-4b-amd"),
@@ -316,8 +317,7 @@ fn cad_compile_runs_openscad_and_loopback_vlm_critique() {
     let vlm_base = format!("http://{addr}");
     let vlm_server = thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = vec![0u8; 8192];
-            let _ = stream.read(&mut buf);
+            read_request(&mut stream);
             let body = br#"{"choices":[{"message":{"content":"{\"approved\":true,\"summary\":\"clean\",\"issues\":[]}"}}]}"#;
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

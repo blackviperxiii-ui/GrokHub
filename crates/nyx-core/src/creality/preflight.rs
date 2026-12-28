@@ -50,8 +50,9 @@ pub enum SelfTest {
 }
 
 impl SelfTest {
-    /// On unless the job prints TPU or the person said no: the calibration
-    /// lines smear soft filament.
+    /// On unless the job prints TPU, whose soft filament the calibration lines
+    /// smear, or the person opted out: they said no, or the file uses a
+    /// pressure advance they measured.
     pub fn for_job(materials: &[&str], opt_out: bool) -> Self {
         let soft = materials
             .iter()
@@ -397,7 +398,8 @@ fn judge(
                         .map(|s| s.material.as_str()),
                 )
                 .collect();
-            let self_test = SelfTest::for_job(&materials, ask.skip_self_test);
+            let manual_pa = job.as_ref().is_some_and(|j| j.manual_pa);
+            let self_test = SelfTest::for_job(&materials, ask.skip_self_test || manual_pa);
             let plan = match snap.fingerprint.bucket {
                 _ if !feed.is_empty() => Plan::Cfs {
                     path,
@@ -495,6 +497,95 @@ fn best_slot<'a>(cfs: &'a Cfs, need: &ToolNeed) -> Option<&'a Slot> {
     cfs.feed_slots()
         .filter(|s| same_material(&s.material, want))
         .min_by_key(|s| color_gap(s.color.as_deref(), need.color.as_deref()))
+}
+
+/// Auto-mapped CFS slot suggestion for one slicer tool / painted filament.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotSuggestion {
+    pub tool: u8,
+    pub slot: Option<SlotRef>,
+    pub slot_label: Option<String>,
+    pub material_match: bool,
+    pub color_distance: Option<i32>,
+    pub warning: Option<String>,
+}
+
+/// Suggest the best loaded CFS slot (A1–A4, etc.) for each filament in `tools`.
+/// Prefers matching material and nearest color, spreading ties across unused slots.
+/// When no matching material is loaded, falls back to the nearest loaded color with
+/// `material_match: false` and a warning.
+pub fn suggest_cfs_mapping(cfs: &Cfs, tools: &[ToolNeed]) -> Vec<SlotSuggestion> {
+    let loaded: Vec<&Slot> = cfs.feed_slots().collect();
+    let mut used: Vec<SlotRef> = Vec::new();
+    let mut suggestions = Vec::with_capacity(tools.len());
+
+    for need in tools {
+        let Some(&first) = loaded.first() else {
+            suggestions.push(SlotSuggestion {
+                tool: need.tool,
+                slot: None,
+                slot_label: None,
+                material_match: false,
+                color_distance: None,
+                warning: Some("No loaded CFS slots available.".into()),
+            });
+            continue;
+        };
+
+        let want = need.material.as_deref().filter(|m| !m.trim().is_empty());
+        let matching: Vec<&&Slot> = match want {
+            Some(mat) => loaded
+                .iter()
+                .filter(|s| same_material(&s.material, mat))
+                .collect(),
+            None => loaded.iter().collect(),
+        };
+
+        let (chosen, material_match, warning) = if let Some(&&slot) = matching.iter().min_by_key(|&&s| {
+            (
+                color_gap(s.color.as_deref(), need.color.as_deref()),
+                u8::from(used.contains(&s.at)),
+                s.at,
+            )
+        }) {
+            (slot, want.is_some(), None)
+        } else {
+            let slot = loaded
+                .iter()
+                .copied()
+                .min_by_key(|s| {
+                    (
+                        color_gap(s.color.as_deref(), need.color.as_deref()),
+                        u8::from(used.contains(&s.at)),
+                        s.at,
+                    )
+                })
+                .unwrap_or(first);
+            let label = slot.at.label();
+            let warn = match want {
+                Some(mat) => format!(
+                    "No loaded {mat} spool in CFS; nearest slot is {label} ({})",
+                    slot.material
+                ),
+                None => format!("Filament material unknown; nearest slot is {label}"),
+            };
+            (slot, false, Some(warn))
+        };
+
+        used.push(chosen.at);
+        let gap = color_gap(chosen.color.as_deref(), need.color.as_deref());
+        suggestions.push(SlotSuggestion {
+            tool: need.tool,
+            slot: Some(chosen.at),
+            slot_label: Some(chosen.at.label()),
+            material_match,
+            color_distance: (gap != i32::MAX).then_some(gap),
+            warning,
+        });
+    }
+
+    suggestions
 }
 
 fn color_gap(a: Option<&str>, b: Option<&str>) -> i32 {
