@@ -32,9 +32,11 @@ struct Edge {
     dst_name: String,
     kind: String,
     dst_symbol: Option<i64>,
+    soft: bool,
 }
 
-const EDGE_SELECT: &str = "SELECT id, src_file, src_symbol, dst_name, kind, dst_symbol FROM edges";
+const EDGE_SELECT: &str =
+    "SELECT id, src_file, src_symbol, dst_name, kind, dst_symbol, soft FROM edges";
 
 fn edge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Edge> {
     Ok(Edge {
@@ -44,6 +46,7 @@ fn edge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Edge> {
         dst_name: r.get(3)?,
         kind: r.get(4)?,
         dst_symbol: r.get(5)?,
+        soft: r.get::<_, i64>(6)? != 0,
     })
 }
 
@@ -211,7 +214,7 @@ fn resolve_edges(
         HashMap::new()
     };
     let mut update = conn
-        .prepare("UPDATE edges SET dst_symbol = ?1 WHERE id = ?2")
+        .prepare("UPDATE edges SET dst_symbol = ?1, soft = ?2 WHERE id = ?3")
         .map_err(err)?;
 
     for e in edges {
@@ -224,13 +227,13 @@ fn resolve_edges(
                         .find(|s| parents.get(&s.id).copied().flatten() == e.src_symbol)
                 });
             if let Some(child) = child
-                && e.dst_symbol != Some(child.id)
+                && (e.dst_symbol != Some(child.id) || e.soft)
             {
-                update.execute(params![child.id, e.id]).map_err(err)?;
+                update.execute(params![child.id, 0i64, e.id]).map_err(err)?;
             }
             continue;
         }
-        let target = pick(
+        let (target, soft) = match pick(
             &e.dst_name,
             &e.kind,
             e.src_file,
@@ -239,9 +242,14 @@ fn resolve_edges(
             &by_file_name,
             &files,
             imports,
-        );
-        if target != e.dst_symbol {
-            update.execute(params![target, e.id]).map_err(err)?;
+        ) {
+            Some((id, soft)) => (Some(id), soft),
+            None => (None, false),
+        };
+        if target != e.dst_symbol || soft != e.soft {
+            update
+                .execute(params![target, i64::from(soft), e.id])
+                .map_err(err)?;
         }
     }
     Ok(())
@@ -291,6 +299,11 @@ impl Files {
     }
 }
 
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pick(
     dst_name: &str,
     kind: &str,
@@ -300,11 +313,11 @@ fn pick(
     by_file_name: &HashMap<(i64, String), Vec<usize>>,
     files: &Files,
     imports: &HashMap<i64, Vec<ImportBind>>,
-) -> Option<i64> {
+) -> Option<(i64, bool)> {
     if let Some(idxs) = by_file_name.get(&(src_file, dst_name.to_string()))
         && let Some(id) = best_kind(idxs, symbols, kind)
     {
-        return Some(id);
+        return Some((id, false));
     }
     if let Some(imps) = imports.get(&src_file) {
         for (local, orig, path) in imps {
@@ -313,7 +326,7 @@ fn pick(
                 && let Some(idxs) = by_file_name.get(&(file_id, orig.to_string()))
                 && let Some(id) = best_kind(idxs, symbols, kind)
             {
-                return Some(id);
+                return Some((id, false));
             }
             // Imported name may differ from the defining file's symbol when
             // the import names the module; still try unique name in that file.
@@ -327,29 +340,50 @@ fn pick(
                     .filter(|&i| symbols[i].file_id == file_id)
                     .collect();
                 if let Some(id) = best_kind(&in_file, symbols, kind) {
-                    return Some(id);
+                    return Some((id, false));
                 }
             }
         }
     }
     // Generic references need a local definition or an explicit import.
-    // Calls and type relationships may still use a unique workspace match.
+    // Calls and type relationships may still use a unique workspace match
+    // or a same-directory soft match when multiple files define the name.
     if kind == "references" {
         return None;
     }
-    if let Some(idxs) = by_name.get(dst_name)
-        && idxs.len() == 1
-    {
-        return Some(symbols[idxs[0]].id);
-    }
     if let Some(idxs) = by_name.get(dst_name) {
+        if idxs.len() == 1 {
+            return Some((symbols[idxs[0]].id, false));
+        }
         let fitted: Vec<usize> = idxs
             .iter()
             .copied()
             .filter(|&i| kind_fits(&symbols[i].kind, kind))
             .collect();
         if fitted.len() == 1 {
-            return Some(symbols[fitted[0]].id);
+            return Some((symbols[fitted[0]].id, false));
+        }
+        if let Some(src_path) = files.get(&src_file) {
+            let src_dir = parent_dir(src_path);
+            let same_dir: Vec<usize> = idxs
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    files
+                        .get(&symbols[i].file_id)
+                        .is_some_and(|p| parent_dir(p) == src_dir)
+                })
+                .collect();
+            if same_dir.len() == 1 {
+                return Some((symbols[same_dir[0]].id, true));
+            }
+            let same_dir_fitted: Vec<usize> = same_dir
+                .into_iter()
+                .filter(|&i| kind_fits(&symbols[i].kind, kind))
+                .collect();
+            if same_dir_fitted.len() == 1 {
+                return Some((symbols[same_dir_fitted[0]].id, true));
+            }
         }
     }
     None
@@ -474,10 +508,21 @@ fn find_path(norm: &str, files: &Files) -> Option<i64> {
         format!("{stem}.ts"),
         format!("{stem}.tsx"),
         format!("{stem}.js"),
+        format!("{stem}.jsx"),
         format!("{stem}.py"),
         format!("{stem}.go"),
+        format!("{stem}.java"),
+        format!("{stem}.c"),
+        format!("{stem}.h"),
+        format!("{stem}.cpp"),
+        format!("{stem}.hpp"),
+        format!("{stem}.cs"),
+        format!("{stem}.rb"),
+        format!("{stem}.php"),
+        format!("{stem}.sh"),
         format!("{stem}/mod.rs"),
         format!("{stem}/index.ts"),
+        format!("{stem}/index.tsx"),
         format!("{stem}/index.js"),
         format!("{stem}/__init__.py"),
         format!("src/{stem}.rs"),

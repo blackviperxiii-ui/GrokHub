@@ -153,14 +153,14 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: repo_map::NAME,
-            blurb: "Ranked symbol map of the workspace",
+            blurb: "Symbol map (not Kotlin/Swift/Dart/Zig)",
             defer: true,
             schema: repo_map::schema,
             visible: always,
         },
         ToolDef {
             name: code_explore::NAME,
-            blurb: "Local code graph: definition, callers, callees, and impact",
+            blurb: "Code graph: defs/callers/outline (not Kotlin/Swift/Dart/Zig)",
             defer: true,
             schema: code_explore::schema,
             visible: always,
