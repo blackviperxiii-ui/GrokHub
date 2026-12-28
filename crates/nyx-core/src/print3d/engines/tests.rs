@@ -673,7 +673,7 @@ fn cura_engine_is_taken_out_of_the_cura_appimage() {
     let (config, host) = (t.config(), t.host(Os::Linux));
     let e = engine(CuraEngine);
     let file = "UltiMaker-Cura-5.14.1-linux-X64.AppImage";
-    let body = b"#!/bin/sh\n[ \"$1\" = --appimage-extract ] || exit 9\nmkdir -p squashfs-root\nprintf '#!/bin/sh\\n[ \"$1\" = help ] || exit 9\\necho Cura_SteamEngine version 5.14.1\\n' > squashfs-root/CuraEngine\nchmod +x squashfs-root/CuraEngine\n".to_vec();
+    let body = b"#!/bin/sh\n[ \"$1\" = --appimage-extract ] || exit 9\nmkdir -p squashfs-root\nprintf '#!/bin/sh\\n[ \"$1\" = help ] || exit 9\\nprintf \"Cura_SteamEngine version 5.14.1\"\\n' > squashfs-root/CuraEngine\nchmod +x squashfs-root/CuraEngine\n".to_vec();
     let json = release_json(e.repo, e.tag, &[file]).replace(&"a".repeat(64), &sha256_hex(&body));
     let ports = Ports {
         release: &|_| Ok(json.clone()),
@@ -1172,6 +1172,12 @@ fn a_bad_orcaslicer_update_keeps_the_one_the_slicer_tab_runs() {
     assert_eq!(run(&broken), End::Failed(why.into()));
     assert_eq!(fs::read(&live).unwrap(), b"old");
     assert!(view(&config, &host, OrcaSlicer).update);
+
+    let slicing = super::super::slicer::keep_in_place();
+    let why = "OrcaSlicer is slicing a model. Let it finish, then try again.";
+    assert_eq!(run(&healthy), End::Failed(why.into()));
+    assert_eq!(fs::read(&live).unwrap(), b"old");
+    drop(slicing);
 
     assert_eq!(run(&healthy), End::Done);
     assert_eq!(fs::read(&live).unwrap(), b"new");

@@ -19,6 +19,7 @@ use crate::model_download::{Control, Progress};
 use crate::proc_util::{capture_cancellable, capture_within, command, CaptureOutcome, Captured};
 use crate::runtime_download::{self as rd, ArchiveFormat, Fetch, Outcome};
 
+use super::super::slicer::change_files;
 use super::detect::{find_program, in_program_folders, Host, FLATPAK_USER_BIN};
 use super::jobs::{End, Step};
 use super::release::{self, Target};
@@ -351,6 +352,8 @@ fn install_orca(
         let program = ORCA_SLICER.program_path(config);
         return check_in_place(config, host, engine, ports, &program);
     }
+    // Asked before the download too, so it isn't wasted.
+    drop(change_files().map_err(End::Failed)?);
     // Unpacked and started elsewhere first, so a bad release never replaces
     // the copy the Slicer tab runs.
     let trial = dir(config, engine).join("trial");
@@ -360,7 +363,8 @@ fn install_orca(
     on(Step::Checking);
     let health = (ports.check)(engine.id, &program);
     let placed = started(engine, &health)
-        .and_then(|()| replace(engine, &ORCA_SLICER.dir(&trial), &ORCA_SLICER.dir(config)));
+        .and_then(|()| change_files())
+        .and_then(|_free| replace(engine, &ORCA_SLICER.dir(&trial), &ORCA_SLICER.dir(config)));
     let _ = fs::remove_dir_all(&trial);
     placed.map_err(End::Failed)?;
     let program = ORCA_SLICER.program_path(config);
@@ -592,6 +596,7 @@ fn copy_from_disk_image(
 pub fn remove(config: &Path, host: &Host, id: EngineId) -> Result<(), String> {
     let engine = engine(id);
     if id == EngineId::OrcaSlicer && orca_mark(config).is_some() {
+        let _free = change_files()?;
         return discard(engine, &ORCA_SLICER.dir(config));
     }
     let Some(current) = read_current(config, id) else {
