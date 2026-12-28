@@ -503,7 +503,7 @@ fn is_key_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
 }
 
-fn is_credential_key(key: &str) -> bool {
+pub fn is_credential_key(key: &str) -> bool {
     // `max_tokens` / `tokens_used` count tokens; they are not a token.
     let key = key.to_ascii_lowercase().replace("tokens", "");
     CREDENTIAL_KEYS.iter().any(|k| key.contains(k))
@@ -852,6 +852,58 @@ pub fn write_diagnostics_zip(path: &Path, export: &DiagnosticsExport) -> Result<
     zip.write_all(md.as_bytes())
         .map_err(|e| format!("zip md write: {e}"))?;
     zip.finish().map_err(|e| format!("zip finish: {e}"))?;
+    Ok(path)
+}
+
+/// Where another export named `<app>-<kind>-<stamp>.<ext>` goes: the same
+/// folder as a diagnostics bundle.
+pub fn export_path_in(
+    config: &Path,
+    at: SystemTime,
+    kind: &str,
+    ext: &str,
+) -> Result<PathBuf, String> {
+    let name = diagnostics_zip_name(at).replacen("-diagnostics-", &format!("-{kind}-"), 1);
+    Ok(diagnostics_zip_path_in(config, at)?
+        .with_file_name(name)
+        .with_extension(ext))
+}
+
+fn export_file(path: &Path) -> Result<(std::fs::File, PathBuf), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("export folder: {e}"))?;
+    }
+    create_new_numbered(path)
+}
+
+/// Write `files` into a new zip at `path`, numbering the name if it's taken.
+pub fn write_export_zip(path: &Path, files: &[(&str, String)]) -> Result<PathBuf, String> {
+    let (file, path) = export_file(path)?;
+    let written = (|| {
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, body) in files {
+            zip.start_file(*name, opts).map_err(|e| e.to_string())?;
+            zip.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        zip.finish().map(drop).map_err(|e| e.to_string())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("export zip: {e}"));
+    }
+    Ok(path)
+}
+
+/// Write `body` to a new file at `path`, numbering the name if it's taken.
+pub fn write_export_file(path: &Path, body: &str) -> Result<PathBuf, String> {
+    let (mut file, path) = export_file(path)?;
+    if let Err(e) = file.write_all(body.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("export file: {e}"));
+    }
     Ok(path)
 }
 
