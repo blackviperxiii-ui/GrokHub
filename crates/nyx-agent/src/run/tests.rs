@@ -6604,6 +6604,7 @@ fn a_local_coding_turn_offers_only_code_tools() {
             "get_command_or_subagent_output".to_string(),
             "repo_map".to_string(),
             "code_explore".to_string(),
+            "lsp".to_string(),
             "write".to_string(),
             "search_replace".to_string(),
             "run_terminal_command".to_string(),

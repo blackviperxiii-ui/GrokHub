@@ -48,7 +48,7 @@ pub use control::{
 };
 pub use discover::{discover, probe_leads, Discovered, Found, MAX_DISCOVERED, SCAN_WINDOW};
 pub use fleet::{Fleet, FleetPrinter, FLEET_FILE};
-pub use job::{JobFacts, ToolNeed};
+pub use job::{JobFacts, ToolNeed, MANUAL_PA_NOTE};
 pub use preflight::{
     hides, preflight, Check, Feed, Preflight, PreflightAsk, Receipt, SelfTest, Verdict, RECEIPT_TTL,
 };
