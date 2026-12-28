@@ -32,6 +32,7 @@ const api = vi.hoisted(() => ({
 vi.mock("./api", () => api);
 
 import { Home, SETUP_COPIED, pollSecs, runAction, staleLabel } from "./Home";
+import { clearHomeSnapshotCache, writeCachedHomePage } from "./features/home-center/snapshot";
 import { grouped } from "./xp";
 import { clearPulsePost, pendingPulsePost } from "./features/home-tiles/pulseLink";
 
@@ -178,6 +179,7 @@ const tile = (name: string) => screen.getByRole("listitem", { name });
 
 describe("Home", () => {
   beforeEach(() => {
+    clearHomeSnapshotCache();
     let lastPage: HomePage | null = null;
     api.getHome.mockReset();
     api.getHomeLayout.mockReset().mockImplementation(async (conversationId?: string) => {
@@ -1205,5 +1207,43 @@ describe("Home", () => {
     const go = routes();
     runAction({ kind: "turnOn", feature: "net_log" }, go, true, () => {});
     expect(go.onSettings).toHaveBeenCalledWith("pcHelpers");
+  });
+
+  it("paints the cached snapshot immediately on cold start without skeleton and updates in place", async () => {
+    writeCachedHomePage(PAGE, { pc_loadout: { kind: "view", view: PC } }, "shell-snap", false);
+    let resolveLayout: (page: HomePage) => void = () => {};
+    api.getHomeLayout.mockReturnValueOnce(
+      new Promise<HomePage>((resolve) => (resolveLayout = resolve)),
+    );
+
+    render(<Home {...routes()} conversationId="shell-snap" remote={false} />);
+
+    // Frame 0: cached tiles are visible and no skeleton wall appears.
+    expect(screen.queryByRole("list", { name: "Loading tiles" })).toBeNull();
+    expect(tile("Objectives")).toHaveTextContent("Restart the service");
+    expect(tile("PC Rig")).toHaveTextContent("RTX 4070");
+
+    // Live refresh updates values in place.
+    const updatedPage: HomePage = {
+      ...PAGE,
+      slots: PAGE.slots.map((s) =>
+        s.module === "pc_loadout"
+          ? {
+              ...s,
+              tile: {
+                kind: "view",
+                view: { ...PC, text: { ...PC.text, big: "RTX 5080" } },
+              },
+            }
+          : s,
+      ),
+    };
+    api.getHomeSlot.mockResolvedValueOnce(
+      updatedPage.slots.find((s) => s.module === "pc_loadout")!.tile,
+    );
+    resolveLayout(updatedPage);
+
+    await waitFor(() => expect(tile("PC Rig")).toHaveTextContent("RTX 5080"));
+    expect(screen.queryByRole("list", { name: "Loading tiles" })).toBeNull();
   });
 });

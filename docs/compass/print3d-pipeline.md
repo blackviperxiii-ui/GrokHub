@@ -15,6 +15,8 @@
 - `crates/nyx-core/src/print3d/threemf.rs`: `read_3mf`, `write_3mf`, `read_stl`, `stl_to_3mf`. `read_3mf` sizes files with `Layout` in `crates/nyx-core/src/print3d/layout.rs`, the parts of a 3MF and where each sits.
 - `crates/nyx-core/src/print3d/mesh_worker.rs`, `crates/nyx-core/data/mesh_worker_sidecar.json`, `scripts/build-mesh-worker.py`, `.github/workflows/mesh-worker.yml`. Print Lab and CAD call `ensure_installed` to fetch the pinned archive, check SHA-256, then seal. Only a sealed install counts as ready. Print Lab Split tries the routes that do not need the worker first, then downloads. Python (`dev_python`) still runs the worker from a source checkout. Tests use `crates/nyx-core/src/test_support/mesh_worker.rs`.
 
+- `ui/src/features/print-lab/SlicerTab.tsx` and `ui/src/features/print-lab/GcodePreview.tsx`: open local `.gcode` and `.gcode.3mf` files and preview layers and moves. `ui/src/features/print-lab/gcodePreview.worker.ts` parses files and calculates filament usage off the main thread.
+
 ## Change recipe
 - Profile refresh: match `ORCA_VERSION`, regenerate with `scripts/bundle-creality-profiles.py`, and run the bundled K2 Plus live slice test.
 - New slicer option: add to `SliceRequest` and `build_cli_args` using `--flag=0/1` form before `--`.
@@ -34,3 +36,6 @@
 
 ## See also
 - [print3d](print3d.md), [creality](creality.md), [matter-sidecar](matter-sidecar.md), [nyx-core](nyx-core.md)
+
+## Pulse model index
+- `crates/nyx-core/src/pulse_models.rs`: persistent SQLite index keyed by BLAKE3 content hash, with 3MF metadata and geometry cues. `crates/nyx-core/src/model_drop.rs` discovers files in Downloads and the folders listed in `{config}/pulse-models.json` and groups multi-part folders into Model Packs. The opt-in model-drop helper runs the scan. `crates/nyx-core/src/print3d/threemf.rs` `profile_3mf` reads 3MF metadata, thumbnails and paint after checking archive paths.

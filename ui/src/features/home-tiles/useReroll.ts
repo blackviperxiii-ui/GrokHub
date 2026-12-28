@@ -7,7 +7,7 @@ export function useReroll(
   rerolling: RefObject<boolean>,
   genRef: RefObject<number>,
   conversationId: string | undefined,
-  setSlotTiles: Dispatch<SetStateAction<Record<string, HomeTile>>>,
+  storeTile: (tile: HomeTile) => void,
   setNow: Dispatch<SetStateAction<number>>,
   say: (text: string) => void,
 ) {
@@ -20,7 +20,7 @@ export function useReroll(
       .then(
         (tile) => {
           if (n !== rerolls.current) return;
-          setSlotTiles((prev) => ({ ...prev, what_to_play: tile }));
+          storeTile(tile);
           setNow(Date.now());
         },
         (err) => {

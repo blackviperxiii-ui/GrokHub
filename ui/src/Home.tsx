@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 import {
   getHomeLayout,
   getHomeSlot,
@@ -33,6 +33,8 @@ import { copyText } from "./features/clipboard/copyText";
 import { UpNextGames } from "./features/home-tiles/UpNextGames";
 import { useReroll } from "./features/home-tiles/useReroll";
 import { requestPulsePost } from "./features/home-tiles/pulseLink";
+import { readCachedHomePage, writeCachedHomePage } from "./features/home-center/snapshot";
+import { useHomeCenter } from "./features/home-center/useHomeCenter";
 import { PageShell } from "./LayoutPrimitives";
 import { NyxCard } from "./NyxCard";
 import { COMPANION_NAME } from "./brand";
@@ -572,9 +574,12 @@ export function Home({
   remote,
   ...go
 }: HomeRoutes & { conversationId?: string; remote: boolean }) {
-  const [page, setPage] = useState<HomePage | null>(null);
+  const [initialSnap] = useState(() => readCachedHomePage(conversationId, remote));
+  const [page, setPage] = useState<HomePage | null>(() => initialSnap?.page ?? null);
   const [note, setNote] = useState<string | null>(null);
-  const [slotTiles, setSlotTiles] = useState<Record<string, HomeTile>>({});
+  const [slotTiles, setSlotTiles] = useState<Record<string, HomeTile>>(
+    () => initialSnap?.slotTiles ?? {},
+  );
   const [slotPending, setSlotPending] = useState<Record<string, boolean>>({});
   const [slotErrors, setSlotErrors] = useState<Record<string, string>>({});
   const row = useChipRow({ surface: "home" });
@@ -595,6 +600,11 @@ export function Home({
 
   const [reads, setReads] = useState(0);
   const reload = () => setReads((n) => n + 1);
+  const { snapshot: homeCenter } = useHomeCenter({
+    conversationId,
+    enabled: !remote,
+    refreshKey: reads,
+  });
   const [editing, setEditing] = useState(false);
   const editTriggerRef = useRef<HTMLButtonElement>(null);
   const wasEditingRef = useRef(false);
@@ -611,7 +621,9 @@ export function Home({
   const [now, setNow] = useState(() => Date.now());
   // Home has shown data before, so a failed read keeps it and says so.
   const [offline, setOffline] = useState(false);
-  const shown = useRef(false);
+  const shown = useRef(initialSnap !== null);
+  const pageRef = useRef<HomePage | null>(initialSnap?.page ?? null);
+  const slotTilesRef = useRef<Record<string, HomeTile>>(initialSnap?.slotTiles ?? {});
   const shellMarked = useRef(false);
   const inFlightSlots = useRef<Set<string>>(new Set());
   const cycleBusy = useRef(false);
@@ -620,7 +632,22 @@ export function Home({
   const rerolls = useRef(0);
   const rerolling = useRef(false);
 
-  const reroll = useReroll(rerolls, rerolling, genRef, conversationId, setSlotTiles, setNow, say);
+  const reroll = useReroll(
+    rerolls,
+    rerolling,
+    genRef,
+    conversationId,
+    (tile) => {
+      const nextTiles = { ...slotTilesRef.current, what_to_play: tile };
+      slotTilesRef.current = nextTiles;
+      setSlotTiles(nextTiles);
+      if (pageRef.current) {
+        writeCachedHomePage(pageRef.current, nextTiles, conversationId, remote);
+      }
+    },
+    setNow,
+    say,
+  );
 
   const loadSlot = (module: string, convId: string | undefined, gen: number): Promise<void> => {
     if (inFlightSlots.current.has(module)) return Promise.resolve();
@@ -639,7 +666,12 @@ export function Home({
         (tile) => {
           if (gen !== genRef.current) return;
           if (module === "what_to_play" && (rerolling.current || rerollAtStart !== rerolls.current)) return;
-          setSlotTiles((prev) => ({ ...prev, [module]: tile }));
+          const nextTiles = { ...slotTilesRef.current, [module]: tile };
+          slotTilesRef.current = nextTiles;
+          setSlotTiles(nextTiles);
+          if (pageRef.current) {
+            writeCachedHomePage(pageRef.current, nextTiles, convId, remote);
+          }
           setNow(Date.now());
           performance.mark?.(`home_tile_filled:${module}`);
         },
@@ -662,7 +694,9 @@ export function Home({
       const p = await getHomeLayout(convId);
       if (gen !== genRef.current) return;
       shown.current = true;
+      pageRef.current = p;
       setPage(p);
+      writeCachedHomePage(p, slotTilesRef.current, convId, remote);
       setNote(null);
       setOffline(false);
       setNow(Date.now());
@@ -695,8 +729,9 @@ export function Home({
     setSlotErrors({});
     if (prevChat !== conversationId) {
       setPrevChat(conversationId);
-      setSlotTiles({});
-      setPage(null);
+      const cached = readCachedHomePage(conversationId, remote);
+      setSlotTiles(cached?.slotTiles ?? {});
+      setPage(cached?.page ?? null);
     }
   }
 
@@ -704,7 +739,10 @@ export function Home({
   useEffect(() => {
     if (lastChatRef.current !== conversationId) {
       lastChatRef.current = conversationId;
-      shown.current = false;
+      const cached = readCachedHomePage(conversationId, remote);
+      shown.current = cached !== null;
+      pageRef.current = cached?.page ?? null;
+      slotTilesRef.current = cached?.slotTiles ?? {};
     }
     const gen = ++genRef.current;
     inFlightSlots.current.clear();
@@ -762,6 +800,9 @@ export function Home({
   // Home keeps its slower cycle.
   const frameRateSecs =
     page?.slots.find((s) => s.module === "frame_rate")?.refreshSecs ?? null;
+  const readFrameRate = useEffectEvent(() =>
+    loadSlot("frame_rate", conversationId, genRef.current),
+  );
   useEffect(() => {
     if (frameRateSecs === null || frameRateSecs <= 0) return;
     let active = true;
@@ -771,7 +812,7 @@ export function Home({
       if (!active || document.visibilityState === "hidden") return;
       timer = setTimeout(() => {
         if (!active || document.visibilityState === "hidden") return;
-        void loadSlot("frame_rate", conversationId, genRef.current).finally(arm);
+        void readFrameRate().finally(arm);
       }, frameRateSecs * 1000);
     };
     const onShow = () => {
@@ -788,7 +829,11 @@ export function Home({
   }, [frameRateSecs, conversationId, reads]);
 
   return (
-    <PageShell className="home" aria-label="Home">
+    <PageShell
+      className="home"
+      aria-label="Home"
+      data-home-snapshot={homeCenter ? (homeCenter.stale ? "stale" : "live") : "empty"}
+    >
       <div className="home-head">
         <h2>Home</h2>
         {page?.xpBar && <XpBar xp={page.xp} full />}
