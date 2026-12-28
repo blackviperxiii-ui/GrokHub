@@ -17,7 +17,9 @@ export type NoticeAction =
   /** Puts the cards the Workboard tidy archived back in Todo. */
   | { kind: "undoSweep"; label: string }
   /** Undoes a soft-deleted Personal memory card within the Undo toast window. */
-  | { kind: "undoForget"; label: string; id: string };
+  | { kind: "undoForget"; label: string; id: string }
+  /** Undoes a reversible Home Command Center triage action within the toast window. */
+  | { kind: "undoHomeTriage"; label: string; id: string };
 
 export interface Notice {
   id: number;
@@ -30,6 +32,8 @@ export interface Notice {
   action?: NoticeAction;
   /** Where it came from, shown under the words: "Chat: Trip plans", "Workboard". */
   from?: string;
+  /** Optional custom toast lifetime (ms). */
+  durationMs?: number;
 }
 
 export interface Notices {
@@ -57,13 +61,28 @@ export function pushNotice(
   now: number,
   action?: NoticeAction,
   from?: string,
+  durationMs?: number,
 ): Notices {
   const top = notices.items[0];
   if (top && top.kind === kind && top.text === text && top.from === from && sameAction(top.action, action)) {
-    const folded = { ...top, at: now, count: top.count + 1 };
+    const folded: Notice = {
+      ...top,
+      at: now,
+      count: top.count + 1,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    };
     return { ...notices, items: [folded, ...notices.items.slice(1)], unread: Math.max(notices.unread, 1) };
   }
-  const notice: Notice = { id: notices.next, kind, text, at: now, count: 1, action, from };
+  const notice: Notice = {
+    id: notices.next,
+    kind,
+    text,
+    at: now,
+    count: 1,
+    action,
+    from,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  };
   return {
     items: [notice, ...notices.items].slice(0, NOTICE_CAP),
     unread: Math.min(notices.unread + 1, NOTICE_CAP),
@@ -84,7 +103,7 @@ export function clearNotices(notices: Notices): Notices {
  * without it. Buttons that open something stay, since opening twice is fine. */
 export function spendAction(notices: Notices, id: number): Notices {
   const kind = notices.items.find((n) => n.id === id)?.action?.kind;
-  if (kind !== "undoSweep" && kind !== "undoForget") return notices;
+  if (kind !== "undoSweep" && kind !== "undoForget" && kind !== "undoHomeTriage") return notices;
   return {
     ...notices,
     items: notices.items.map((n) => (n.id === id ? { ...n, action: undefined } : n)),

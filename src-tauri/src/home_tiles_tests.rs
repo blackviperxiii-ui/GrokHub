@@ -428,7 +428,7 @@ fn updates_opens_its_page_and_shows_what_the_page_last_found() {
     };
     let v = updates_view("3.5.0", Some(&apps_only));
     assert_eq!(v.text.big, "1 waiting");
-    assert_eq!(v.text.caption, "App, Windows or driver updates are waiting");
+    assert_eq!(v.text.caption, "1 app update");
 }
 
 #[test]
@@ -504,7 +504,10 @@ fn todays_pick_sends_a_skill_idea_to_pulse_instead_of_a_chat() {
     assert_eq!(plain.buttons[0].label, "Let's do it");
     assert_eq!(
         plain.buttons[0].action,
-        TileAction::ask("sort cards by due date")
+        TileAction::DraftIdea {
+            id: "i1".into(),
+            text: "sort cards by due date".into(),
+        }
     );
     assert_eq!(plain.buttons[1].label, "Open Pulse");
 }
@@ -721,4 +724,294 @@ fn home_reads_never_hit_network_with_closed_loopback_env() {
         elapsed < std::time::Duration::from_millis(300),
         "layout + all slot reads took {elapsed:?}"
     );
+}
+
+fn test_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "shell-home-tiles-{tag}-{}-{}",
+        std::process::id(),
+        nyx_core::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn test_game(app_id: u32, name: &str) -> library::Game {
+    library::Game {
+        app_id,
+        name: name.into(),
+        installed: true,
+        last_played: NOW / 1000 - 10 * 86_400,
+        playtime_min: 120,
+    }
+}
+
+#[test]
+fn running_games_show_live_and_restart_the_session_on_a_switch() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = test_dir("running");
+    let settings = crate::settings::ShellSettings::default();
+    let src = Sources {
+        config_dir: &d,
+        workspace: &d,
+        settings: &settings,
+        caps: crate::capabilities::current(),
+        clock: nyx_core::LocalClock::at_offset(NOW, 0),
+        viewer: Viewer::Desktop,
+        conversation_id: None,
+    };
+    let games = vec![
+        test_game(1, "Hades"),
+        test_game(2, "Portal 2"),
+        test_game(3, "Celeste"),
+    ];
+    STEAM_LIBRARY_SNAP.swap(library::Page {
+        steam_found: true,
+        games,
+    });
+    record_session(None, NOW);
+    let idle = view("now_playing", &src).unwrap();
+    assert_eq!(idle.tag, None);
+    assert!(idle.text.caption.starts_with("Last played"));
+
+    let portal = RunningGame {
+        steam_app: Some(2),
+        process: None,
+    };
+    record_session(Some(portal.clone()), NOW - 20 * 60_000);
+    let live = view("now_playing", &src).unwrap();
+    assert_eq!(live.text.big, "Portal 2");
+    assert_eq!(live.text.caption, "Playing now · 2.0 h total");
+    assert_eq!(live.tag.as_deref(), Some("LIVE"));
+    let timer = view("session_timer", &src).unwrap();
+    assert_eq!(timer.text.big, "20 min");
+    assert_eq!(timer.text.caption, "Portal 2 · this session");
+
+    record_session(Some(portal), NOW - 10 * 60_000);
+    assert_eq!(view("session_timer", &src).unwrap().text.big, "20 min");
+
+    record_session(
+        Some(RunningGame {
+            steam_app: None,
+            process: Some("minecraft".into()),
+        }),
+        NOW - 5 * 60_000,
+    );
+    let switched = view("now_playing", &src).unwrap();
+    assert_eq!(switched.text.big, "minecraft");
+    assert_eq!(switched.tag.as_deref(), Some("LIVE"));
+    let timer = view("session_timer", &src).unwrap();
+    assert_eq!(timer.text.big, "5 min");
+    assert_eq!(timer.text.caption, "minecraft · this session");
+
+    record_session(None, NOW);
+    assert_eq!(view("session_timer", &src).unwrap().state, TileState::Empty);
+
+    let first = crate::home::slot_tile("what_to_play", &src);
+    let mut picks = Vec::new();
+    for i in 0..3 {
+        if i > 0 {
+            reroll_what_to_play();
+        }
+        match crate::home::slot_tile("what_to_play", &src) {
+            crate::home::Tile::View { view } => {
+                assert!(view
+                    .buttons
+                    .iter()
+                    .any(|b| b.label == "Another" && b.action == TileAction::Reroll));
+                picks.push(view.text.big);
+            }
+            other => panic!("expected a shared tile, got {other:?}"),
+        }
+    }
+    match first {
+        crate::home::Tile::View { view } => assert_eq!(picks[0], view.text.big),
+        other => panic!("expected a shared tile, got {other:?}"),
+    }
+    assert_ne!(picks[0], picks[1]);
+    assert_ne!(picks[1], picks[2]);
+    assert_ne!(picks[0], picks[2]);
+
+    match crate::home::slot_tile("up_next", &src) {
+        crate::home::Tile::UpNext { games } => {
+            assert_eq!(games[0].name, "Hades");
+            assert!(
+                games[0].detail.starts_with("2.0 h played · last played "),
+                "{}",
+                games[0].detail
+            );
+        }
+        other => panic!("expected Up Next, got {other:?}"),
+    }
+    STEAM_LIBRARY_SNAP.clear_for_test();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn decisions_include_chat_approvals_the_viewer_can_see() {
+    let d = test_dir("decisions");
+    let settings = crate::settings::ShellSettings::default();
+    let mut src = Sources {
+        config_dir: &d,
+        workspace: &d,
+        settings: &settings,
+        caps: crate::capabilities::current(),
+        clock: nyx_core::LocalClock::at_offset(NOW, 0),
+        viewer: Viewer::Desktop,
+        conversation_id: None,
+    };
+    assert_eq!(view("decisions", &src).unwrap().text.big, "All clear");
+    crate::inbox::note(
+        "home-test-chat",
+        &crate::agent::UiEvent::Permission {
+            id: "home-test-ask".into(),
+            title: "run_command".into(),
+            action: "cargo test".into(),
+            reason: "check the fix".into(),
+            hard: true,
+        },
+    );
+    let desktop = view("decisions", &src).unwrap();
+    assert_eq!(desktop.text.big, "1");
+    assert_eq!(desktop.rows[0].value, "Approval");
+    assert_eq!(
+        desktop.rows[0].tap,
+        Some(TileAction::OpenChat {
+            id: "home-test-chat".into()
+        })
+    );
+    let none = |_: &str| false;
+    src.viewer = Viewer::Web(&none);
+    assert_eq!(view("decisions", &src).unwrap().text.big, "All clear");
+    let owns = |id: &str| id == "home-test-chat";
+    src.viewer = Viewer::Web(&owns);
+    assert_eq!(view("decisions", &src).unwrap().text.big, "1");
+    crate::inbox::answered("home-test-chat", "home-test-ask");
+    src.viewer = Viewer::Desktop;
+    assert_eq!(view("decisions", &src).unwrap().text.big, "All clear");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn playbooks_show_the_files_that_could_not_be_read() {
+    let d = test_dir("playbooks");
+    let folder = d.join("playbooks");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("broken.toml"), [0xff, 0xfe, 0xff]).unwrap();
+    std::fs::write(folder.join("bad.toml"), "this is not = [valid").unwrap();
+    let v = playbooks_view(&crate::playbooks::load(&d));
+    assert_eq!(v.text.tone, Tone::Warn);
+    assert!(
+        v.text.caption.contains("2 need a fix"),
+        "{}",
+        v.text.caption
+    );
+    assert!(
+        v.rows[0].label.starts_with("bad.toml:"),
+        "{}",
+        v.rows[0].label
+    );
+    assert!(
+        v.rows[1]
+            .label
+            .starts_with("broken.toml: couldn't read the file"),
+        "{}",
+        v.rows[1].label
+    );
+
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::fs::write(&folder, "not a folder").unwrap();
+    let page = crate::playbooks::load(&d);
+    assert_eq!(page.problems.len(), 1);
+    assert!(page.problems[0].starts_with("Couldn't read the playbooks folder:"));
+
+    let empty = playbooks_view(&crate::playbooks::Page {
+        rows: Vec::new(),
+        problems: vec!["Couldn't read the playbooks folder: denied".into()],
+    });
+    assert_eq!(empty.state, TileState::Error);
+    assert_eq!(
+        empty.text.caption,
+        "Couldn't read the playbooks folder: denied"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn updates_caption_lists_every_source_in_the_count() {
+    use nyx_core::home::updates::{Drivers, Found, Sources as Updates, UpdateItem};
+    let s = Updates {
+        loadout_newer: Some("9.0.0".into()),
+        steam: Some(vec!["Hades".into(), "Portal 2".into()]),
+        system: Some(Found::items(vec![UpdateItem::named("linux")])),
+        apps: Some(Found::items(vec![UpdateItem::named("7-Zip")])),
+        windows: Some(Found::items(vec![
+            UpdateItem::named("KB1"),
+            UpdateItem::named("KB2"),
+        ])),
+        drivers: Some(Drivers::Windows {
+            items: vec![UpdateItem::named("GPU")],
+        }),
+        ..Updates::default()
+    };
+    let v = updates_view("3.5.0", Some(&s));
+    assert_eq!(v.text.big, "8 waiting");
+    assert_eq!(
+        v.text.caption,
+        format!(
+            "{} · 2 Steam games · 1 system package · 1 app update · 2 Windows updates · 1 driver update",
+            nyx_core::brand::product_name()
+        )
+    );
+}
+
+#[test]
+fn objectives_show_todays_app_objectives_whatever_chat_is_open() {
+    use nyx_core::objectives::{self, GoalAct};
+    let d = test_dir("objectives");
+    let settings = crate::settings::ShellSettings::default();
+    let mut src = Sources {
+        config_dir: &d,
+        workspace: &d,
+        settings: &settings,
+        caps: crate::capabilities::current(),
+        clock: nyx_core::LocalClock::at_offset(NOW, 0),
+        viewer: Viewer::Desktop,
+        conversation_id: Some("some-chat".into()),
+    };
+    let mut o = objectives::Objectives::default();
+    objectives::apply(
+        &mut o,
+        &[
+            GoalAct::Add {
+                text: "99 fishing in osrs".into(),
+            },
+            GoalAct::Add {
+                text: "finish hades".into(),
+            },
+        ],
+        &[],
+        NOW,
+    );
+    objectives::save(&d, &o).unwrap();
+    let read = |src: &Sources<'_>| match crate::home::slot_tile("objectives", src) {
+        crate::home::Tile::Objectives { today, .. } => today,
+        other => panic!("expected objectives, got {other:?}"),
+    };
+    let today = read(&src);
+    assert_eq!(today.len(), 1);
+    assert_eq!(today[0].title, "Old School RuneScape · 99 fishing");
+    src.conversation_id = None;
+    assert_eq!(read(&src), today);
+
+    let hades = o.goals[1].id.clone();
+    assert!(o.done(&hades, NOW));
+    objectives::save(&d, &o).unwrap();
+    let today = read(&src);
+    assert_eq!(today.len(), 2);
+    assert!(today[1].done);
+    src.clock = nyx_core::LocalClock::at_offset(NOW + 2 * 86_400_000, 0);
+    assert!(read(&src).iter().all(|g| !g.done));
+    let _ = std::fs::remove_dir_all(&d);
 }
