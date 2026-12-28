@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 
 use super::super::layout::{main_entry, Layout};
 use super::super::painted::{attr, broken, open, read_named, Painted};
-use super::super::plate::{transform_items, unit_mm, PlateMatrix, Scratch};
+use super::super::plate::{apply, transform_items, unit_mm, PlateMatrix, Scratch};
 use super::super::profiles::{BuildVolume, ResolvedProfiles};
 use super::super::threemf::{read_obj, read_stl, write_3mf, MeshData};
 use super::settings::{plain, text};
@@ -94,6 +94,10 @@ pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, 
             let saved = read(SETTINGS)?.and_then(|s| serde_json::from_str(&s).ok());
             check_filaments(&package, parts.as_deref(), only.filament, filaments)?;
             check_prusa_project(&package)?;
+            let package = match only.transform {
+                Some(matrix) => transform_items(&package, |_| matrix).map_err(invalid)?,
+                None => package,
+            };
             (package, parts, saved, None)
         }
         _ => {
@@ -119,6 +123,11 @@ pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, 
     let mut settings = project_settings(job.profiles, saved.as_ref());
     let package = if plates > 1 {
         // The other plates sit beside the bed, so nothing here may move.
+        if job.placed() {
+            return Err(invalid(format!(
+                "this file has {plates} plates of its own. Reset its place on the plate to keep them"
+            )));
+        }
         if job.arrange == Some(true) || job.orient {
             return Err(invalid(format!(
                 "this file has {plates} plates of its own. Leave arranging and orienting off to keep them"
@@ -131,7 +140,7 @@ pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, 
         let all = item_bounds(&layout)?;
         let bounds: Vec<Bounds> = printed.iter().map(|n| all[*n]).collect();
         let gap = gap(job.profiles);
-        let mut moves = place(&bounds, &bed, job.arranges(), gap).map_err(invalid)?;
+        let mut moves = moves(job, &bounds, &bed, gap).map_err(invalid)?;
         if filaments > 1 {
             let side = tower_side(&settings, filaments);
             let placed: Vec<_> = bounds
@@ -208,7 +217,7 @@ pub(super) fn shapes(job: &SliceJob<'_>) -> Result<Vec<MeshData>, SliceError> {
         .collect::<Option<_>>()
         .ok_or_else(|| invalid("a model has no shape"))?;
     let bed = bed(job.profiles)?;
-    let moves = place(&bounds, &bed, job.arranges(), gap(job.profiles)).map_err(invalid)?;
+    let moves = moves(job, &bounds, &bed, gap(job.profiles)).map_err(invalid)?;
     for (mesh, by) in meshes.iter_mut().zip(moves) {
         for vertex in &mut mesh.vertices {
             *vertex = add(*vertex, by);
@@ -257,6 +266,14 @@ fn meshes(job: &SliceJob<'_>) -> Result<Vec<(MeshData, usize)>, SliceError> {
             let mut mesh = weld(&mesh);
             if mesh.triangles.is_empty() {
                 return Err(invalid(format!("{name} has no shape")));
+            }
+            if let Some(matrix) = &model.transform {
+                for vertex in &mut mesh.vertices {
+                    *vertex = apply(matrix, *vertex);
+                }
+                if !mesh.vertices.iter().flatten().all(|v| v.is_finite()) {
+                    return Err(invalid(format!("{name} has invalid coordinates")));
+                }
             }
             mesh.name = Some(name.clone());
             out.push((mesh, model.filament.unwrap_or(1)));
@@ -532,6 +549,29 @@ fn gap(profiles: &ResolvedProfiles) -> f64 {
     };
     let brim = brim.and_then(|w| w.parse::<f64>().ok()).unwrap_or(0.0);
     GAP + 2.0 * brim.max(0.0)
+}
+
+/// A layout the person made stays exactly where they put it, or is refused.
+fn moves(
+    job: &SliceJob<'_>,
+    bounds: &[Bounds],
+    bed: &BuildVolume,
+    gap: f64,
+) -> Result<Vec<Point>, String> {
+    if !job.placed() {
+        return place(bounds, bed, job.arranges(), gap);
+    }
+    const CLOSE: f64 = 0.05;
+    let low = [bed.min[0], bed.min[1], 0.0];
+    for (min, max) in bounds {
+        if (0..3).any(|i| min[i] < low[i] - CLOSE || max[i] > low[i] + bed.size[i] + CLOSE) {
+            return Err(
+                "a model is outside the build volume. Move it back onto the plate or arrange the models"
+                    .into(),
+            );
+        }
+    }
+    Ok(vec![[0.0; 3]; bounds.len()])
 }
 
 /// How far to move each model so all of them stand on the bed. Without

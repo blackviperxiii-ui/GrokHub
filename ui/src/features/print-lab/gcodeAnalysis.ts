@@ -35,6 +35,8 @@ export interface GcodeAnalysis {
   complete: boolean;
   ranges: Record<ScalarMode | "speed", [number, number] | null>;
   channels: Record<ScalarMode, Float32Array>;
+  /** Grams of each filament, in `filaments` order, used up to the end of each layer. */
+  usedByLayer: Float32Array;
 }
 
 type Category = "model" | "support" | "flushed" | "other";
@@ -48,6 +50,7 @@ interface Accumulator {
   e: number;
   extraSeconds: number;
   estimatedFlushVolume: number;
+  byLayer: Float64Array;
 }
 
 export const FILAMENT_COLORS = ["#e76f51", "#3a86ff", "#2a9d8f", "#e9c46a", "#9b5de5", "#f15bb5", "#00bbf9", "#8ac926"];
@@ -132,7 +135,7 @@ export function analyzeGcode(
   const count = s.count;
   const tools = new Map<number, Accumulator>();
   const settings = new Map<string, string>();
-  const transitions: [number, number][] = [];
+  const transitions: [number, number, number][] = [];
   const layerExtra = new Float64Array(ir.layers.length);
   const fan = new Float32Array(count).fill(NaN);
   const temp = new Float32Array(count).fill(NaN);
@@ -152,6 +155,7 @@ export function analyzeGcode(
         e: 0,
         extraSeconds: 0,
         estimatedFlushVolume: 0,
+        byLayer: new Float64Array(ir.layers.length),
       };
       tools.set(id, a);
     }
@@ -253,7 +257,7 @@ export function analyzeGcode(
 
     if (letter === "T") {
       if (num <= 63) {
-        if (usedTool && num !== tool) transitions.push([tool, num]);
+        if (usedTool && num !== tool) transitions.push([tool, num, s.layer[Math.min(seg, count - 1)] ?? 0]);
         if (num !== tool && settings.get("single_extruder_multi_material") !== "0") {
           // A shared nozzle recovers the retraction made before the filament change.
           const previous = tools.get(tool);
@@ -327,6 +331,8 @@ export function analyzeGcode(
         const deposited = delta - recovered;
         const kind: Category = flushing ? "flushed" : !inLayers ? "other" : category;
         a[kind] += deposited;
+        const at = s.layer[Math.min(seg, count - 1)] ?? 0;
+        if (at < a.byLayer.length) a.byLayer[at] = (a.byLayer[at] ?? 0) + deposited;
       }
       if (!moving && feed > 0) {
         const seconds = (Math.abs(delta) / feed) * 60;
@@ -343,11 +349,14 @@ export function analyzeGcode(
   if (!explicitFlush && transitions.length > 0 && matrix.length > 1 && settings.get("single_extruder_multi_material") !== "0") {
     const n = Math.round(Math.sqrt(matrix.length));
     if (n * n === matrix.length) {
-      for (const [from, to] of transitions) {
+      for (const [from, to, at] of transitions) {
         if (from >= n || to >= n) continue;
         const volume = (matrix[from * n + to] ?? 0) * multiplier;
         if (Number.isFinite(volume) && volume > 0) {
-          get(to).estimatedFlushVolume += volume;
+          const next = get(to);
+          next.estimatedFlushVolume += volume;
+          const cross = Math.PI * (positive(numbers(settings.get("filament_diameter")), to, 1.75) / 2) ** 2;
+          if (at < next.byLayer.length) next.byLayer[at] = (next.byLayer[at] ?? 0) + volume / cross;
           flushSource = "matrix";
         }
       }
@@ -439,8 +448,21 @@ export function analyzeGcode(
     if (flushSource === "none" && a.flushed > 0) flushSource = "gcode";
   }
 
+  const usedByLayer = new Float32Array(layers.length * filaments.length);
+  filaments.forEach((f, k) => {
+    const a = tools.get(f.tool);
+    if (!a) return;
+    const perMm = (area(f.tool) * positive(densities, f.tool, 1.24)) / 1000;
+    let sum = 0;
+    for (let i = 0; i < layers.length; i++) {
+      sum += (a.byLayer[i] ?? 0) * perMm;
+      usedByLayer[i * filaments.length + k] = sum;
+    }
+  });
+
   return {
     layers,
+    usedByLayer,
     filaments,
     features: [...features].sort((a, b) => a - b),
     plates: [...(metadata?.plates?.list ?? [])],

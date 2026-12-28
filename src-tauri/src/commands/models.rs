@@ -429,13 +429,14 @@ pub(crate) async fn list_hf_gguf_files(
 
 #[tauri::command]
 pub(crate) async fn download_hf_gguf(
+    app: AppHandle,
     state: State<'_, ShellState>,
     repo: String,
     path: String,
 ) -> Result<String, String> {
     capabilities::needs(capabilities::current().local_ai, "Local AI")?;
     let dir = state.config_dir.clone();
-    off_main(move || model_library::download_hf(&dir, &repo, &path)).await?
+    off_main(move || model_library::download_hf(&app, &dir, &repo, &path)).await?
 }
 
 #[tauri::command]

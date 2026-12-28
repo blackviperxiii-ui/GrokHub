@@ -26,6 +26,7 @@ import { PlateTools } from "./PlateTools";
 import { ModelLibrary } from "./ModelLibrary";
 import { clearModelThumbnails } from "./thumbnail";
 import { PreviewBoundary } from "./PreviewBoundary";
+import { sliceable, type PlateStart } from "./SliceForm";
 import { DEFAULT_BUILD_VOLUME, formatSize, type BuildVolume } from "./volume";
 import type { Object3D } from "three";
 import type { FitVerdict, ModelPose } from "./ViewportScene";
@@ -109,7 +110,7 @@ function splitSummary(name: string, outcome: SplitOutcome): string {
  * the 3D view. Key it by model, so a new pick never shows the freed one. */
 function PickedModel({
   model, split, onSplit, actions, models, setup, onSetup,
-  selectedVolume, onVolume, disabled, plateBusy, onBusy, onSaved, onOriginal, onRepair, repairing,
+  selectedVolume, onVolume, disabled, plateBusy, onBusy, onSaved, onOriginal, onRepair, repairing, onSlice,
 }: {
   model: string;
   split: SplitState;
@@ -127,6 +128,7 @@ function PickedModel({
   onOriginal: (name: string) => void;
   onRepair: (volume: BuildVolume) => void;
   repairing: boolean;
+  onSlice?: (start: PlateStart) => void;
 }) {
   const [load, setLoad] = useState<Load>({ kind: "loading" });
   const [history, setHistory] = useState<History>(() => ({ past: [], present: ZERO, future: [] }));
@@ -251,6 +253,13 @@ function PickedModel({
             Bounding box {formatSize(fit.size)}. {fitNote(fit.verdict, volume, pose.offset !== undefined)}
           </p>
         )}
+        {onSlice && model && load.kind === "ready" && sliceable({ name: model, format: load.format }) && (
+          <p>
+            <button type="button" disabled={disabled || plateBusy} onClick={() => onSlice({ model, pose, machine: volume.machine })}>
+              Lay out and slice
+            </button>
+          </p>
+        )}
         {showSplit && (
           <p>
             <button type="button" onClick={onSplit} disabled={disabled || split.kind === "busy" || plateBusy}>
@@ -312,11 +321,14 @@ export function Viewport({
   onPickedChange,
   onSplitDone,
   modelsKey = 0,
+  onSlice,
 }: {
   picked?: string;
   onPickedChange?: (model: string) => void;
   onSplitDone?: () => void;
   modelsKey?: number;
+  /** Takes the open model and its pose to the slicer's plate. */
+  onSlice?: (start: PlateStart) => void;
 } = {}) {
   const [models, setModels] = useState<ModelFile[]>([]);
   const [localPicked, setLocalPicked] = useState<string>("");
@@ -690,6 +702,7 @@ export function Viewport({
         onOriginal={pickModel}
         onRepair={(volume) => void repairModel(volume)}
         repairing={repairing}
+        onSlice={onSlice}
       />
     </div>
   );

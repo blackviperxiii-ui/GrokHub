@@ -1223,16 +1223,14 @@ fn spawn_llama(
         let file_mb = nyx_core::gguf::model_bytes(model) / (1024 * 1024);
         let facts = super::local_warm::LoadFacts {
             whole_on_gpu: l.whole_on_gpu(),
-            mlock: l.mlock && l.ple.is_none(),
+            mlock: l.load_mode() == super::local_load::LoadMode::Locked,
             file_mb,
             free_ram_mb: autoconfig::free_now().ram_free_mb,
             cached_pct: super::local_warm::resident_pct(model),
-            engine_dio: help
-                .lines()
-                .any(|l| l.contains("--load-mode") && l.contains("dio")),
+            engine_dio: super::local_load::offers_mode(&help, "dio"),
         };
         if l.ple.is_none() && super::local_warm::direct_load(facts) {
-            args.extend(["--load-mode".to_string(), "dio".to_string()]);
+            super::local_load::set_mode(&mut args, "dio");
         }
         let options = super::local_flags::engine_options(binary);
         if let Some(dir) = super::local_kv::spawn_dir(&options) {
@@ -1242,6 +1240,7 @@ fn spawn_llama(
             ]);
         }
     }
+    super::local_load::fit_to_build(&mut args, &options);
     let device_pin = autoconfig::pin_launch(binary, &mut args, launch, bare_cpu, &options);
     let cpu = bare_cpu || launch.is_some_and(LaunchArgs::runs_on_cpu);
     if cpu {
