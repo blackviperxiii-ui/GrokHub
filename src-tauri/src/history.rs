@@ -1587,7 +1587,7 @@ mod tests {
             id,
             &config,
             &workspace,
-            Model::thinking("I can't find it.", "The file is missing."),
+            Model::thinking("The folder holds no a.txt.", "The file is missing."),
             "read a.txt",
         );
         let shown = load(&config, id, LOAD_CAP).expect("load");
