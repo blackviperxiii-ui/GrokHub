@@ -535,6 +535,7 @@ pub(crate) struct Prepared {
     pub(crate) thinking_limit: usize,
     pub(crate) server: String,
     pub(crate) conversation: String,
+    pub(crate) moved_context: bool,
     pub(crate) saved: SavedResults,
     pub(crate) original: Vec<Value>,
 }
@@ -698,27 +699,27 @@ pub(crate) fn compact_context(text: &str, stable: &str) -> String {
 
 /// Keep the system prefix stable by placing generated per-turn context after
 /// the latest message, including the latest completed tool result.
-fn move_dynamic_context(messages: &mut Vec<Value>) {
+fn move_dynamic_context(messages: &mut Vec<Value>) -> bool {
     let Some(first) = messages.first() else {
-        return;
+        return false;
     };
     if first["role"] != "system" || messages.len() < 2 {
-        return;
+        return false;
     }
     let Some(system) = first["content"].as_str() else {
-        return;
+        return false;
     };
     let Some(without_end) = system.strip_suffix("\n</turn-context>") else {
-        return;
+        return false;
     };
     let Some((prefix, tail)) = without_end.split_once("\n\n<turn-context>\n") else {
-        return;
+        return false;
     };
     let compacted = compact_context(tail, prefix);
     let prefix = prefix.to_string();
     messages[0]["content"] = json!(prefix);
     if compacted.is_empty() {
-        return;
+        return false;
     }
     // A separate final message leaves every earlier message unchanged when
     // the next tool result is appended.
@@ -726,6 +727,7 @@ fn move_dynamic_context(messages: &mut Vec<Value>) {
         "role": "user",
         "content": format!("<turn-context>\n{compacted}\n</turn-context>")
     }));
+    true
 }
 
 /// Convert tool history into ordinary messages for templates that omit tool roles.
@@ -836,12 +838,13 @@ pub(crate) fn prepare(
         .unwrap_or_else(|| Family::detect("", info.model));
     let tools = body["tools"].as_array().cloned().unwrap_or_default();
     let mut mode = Mode::Native;
+    let mut moved_context = false;
     let thinking_limit = thinking_limit(info.effort);
 
     if caps.llama {
         body["cache_prompt"] = json!(true);
         if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-            move_dynamic_context(messages);
+            moved_context = move_dynamic_context(messages);
             normalize_messages(messages, caps);
             if caps.tool_calls == Some(false) || caps.native_tools == Some(false) {
                 flatten_tool_history(messages);
@@ -926,6 +929,7 @@ pub(crate) fn prepare(
         thinking_limit,
         server: info.server,
         conversation: info.conversation.to_string(),
+        moved_context,
         saved: SavedResults::default(),
         original: Vec::new(),
     };

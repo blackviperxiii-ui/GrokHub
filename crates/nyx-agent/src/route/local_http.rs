@@ -1132,7 +1132,33 @@ fn oldest_trimmable_span(messages: &[Value]) -> Option<std::ops::Range<usize>> {
 /// Trim tool results, optional tools, and oldest non-system turns once so a
 /// retry fits inside `n_ctx`. Returns `true` if the payload shrank.
 fn trim_body_for_ctx(body: &mut Value, n_ctx: u64) -> bool {
-    let budget = n_ctx.saturating_sub(super::local_fit::reply_reserve(n_ctx));
+    // Generated turn context is not a user request and must not make the
+    // latest real request eligible for removal.
+    let context = if local_prompt_state().is_some_and(|s| s.prepared.moved_context) {
+        body.get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .and_then(Vec::pop)
+    } else {
+        None
+    };
+    let Some(context) = context else {
+        return trim_conversation_for_ctx(
+            body,
+            n_ctx.saturating_sub(super::local_fit::reply_reserve(n_ctx)),
+        );
+    };
+    let context_tokens = (context.to_string().len() as u64).div_ceil(4);
+    let budget = n_ctx
+        .saturating_sub(super::local_fit::reply_reserve(n_ctx))
+        .saturating_sub(context_tokens);
+    let changed = trim_conversation_for_ctx(body, budget);
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        messages.push(context);
+    }
+    changed
+}
+
+fn trim_conversation_for_ctx(body: &mut Value, budget: u64) -> bool {
     let mut changed = compact_old_tool_results(body, budget);
     if body_tokens(body) <= budget {
         return changed;
@@ -3547,5 +3573,53 @@ mod tests {
         assert_eq!(msgs[1]["content"], "only ask");
         assert_eq!(msgs[2]["tool_calls"][0]["id"], "c2");
         assert_eq!(msgs[3]["tool_call_id"], "c2");
+    }
+
+    #[test]
+    fn trimming_keeps_the_latest_user_request_before_generated_context() {
+        let caps = lp::Caps::from_props(
+            &json!({"chat_template": "<|im_start|>", "chat_template_caps": {"supports_tools": true}}),
+            "qwen3",
+        );
+        let ask = "latest request ".repeat(800);
+        let mut body = json!({"messages": [
+            {"role": "system", "content": "Be brief.\n\n<turn-context>\nCurrent time: 10:00\n</turn-context>"},
+            {"role": "user", "content": ask},
+        ]});
+        let prepared = lp::prepare(
+            &mut body,
+            &caps,
+            lp::RequestInfo {
+                server: "trim-test".into(),
+                conversation: "trim-test",
+                model: "qwen3",
+                effort: None,
+                format: None,
+            },
+        )
+        .unwrap();
+        let _guard = LocalPromptGuard::set(LocalPromptState {
+            prepared,
+            caps,
+            exceeded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            retried_thinking: false,
+        });
+        assert!(!trim_body_for_ctx(&mut body, 4096));
+        assert_eq!(body["messages"][1]["content"], ask);
+
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .insert(1, json!({"role": "user", "content": "old request ".repeat(2000)}));
+        body["messages"][2]["content"] = json!("latest request");
+        assert!(trim_body_for_ctx(&mut body, 4096));
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "latest request"},
+                {"role": "user", "content": "<turn-context>\nCurrent time: 10:00\n</turn-context>"}
+            ])
+        );
     }
 }
