@@ -1,0 +1,1 @@
+- Print Lab: the 3D view is much bigger, sits above the plate tools, and can expand to fill the window. The bed now stays flat while you orbit, and the view opens on your model with Fit, Iso, Top, Front and Side buttons.

@@ -4,6 +4,7 @@ import {
   cancelLocalDrafterDownload,
   cancelLocalEngineDownload,
   checkModelFile,
+  compareLocalEngines,
   getLocalAi,
   onLocalDrafterEvent,
   onLocalEngineEvent,
@@ -734,6 +735,17 @@ export function LocalAi({
     });
   }
 
+  function compareEngines() {
+    return runAction("compareEngines", async () => {
+      try {
+        await compareLocalEngines();
+        setView(await getLocalAi());
+      } catch (err) {
+        fail(cleanBlockedText(err), "engine");
+      }
+    });
+  }
+
   function installDraft(targetId: string) {
     return runAction("draft", async () => {
       try {
@@ -1078,6 +1090,22 @@ export function LocalAi({
           >
             {engine.button}
           </button>
+        )}
+        {view.engineCompare && (
+          <>
+            <p className="note" role="status">
+              {view.engineCompare}
+            </p>
+            <button
+              type="button"
+              className="quiet"
+              disabled={!view.localUse.on || Boolean(pendingActions.compareEngines)}
+              aria-busy={Boolean(pendingActions.compareEngines)}
+              onClick={() => void compareEngines()}
+            >
+              {pendingActions.compareEngines ? "Comparing…" : "Compare Vulkan and ROCm"}
+            </button>
+          </>
         )}
         {note?.scope === "engine" && (
           <p className={noteClass} role="status">

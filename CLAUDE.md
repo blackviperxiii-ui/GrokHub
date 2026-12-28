@@ -2,6 +2,38 @@
 
 Rust crates (`crates/`) and the Tauri desktop app (`src-tauri/`, `ui/`). These rules apply to every Cursor, Claude, and Grok chat working here. `.cursor/rules/repo-gates.mdc` holds the same rules.
 
+## Product & UX Guardrails (Allowed / Not Allowed)
+
+These rules are non-negotiable for every Nyx Agent change, including Print Lab. A change that breaks one is not done, whatever the card says.
+
+### Fluid, clean, premium UI across every screen size
+- **Allowed:** Every page, panel, and component is fluid and uses the full screen space cleanly on laptop, 1080p, 1440p, and ultrawide monitors. Keep consistent spacing, alignment, and visual hierarchy, with cohesive premium desktop styling, and make every list and panel scroll to its last item.
+- **Not allowed:** Fixed narrow centered columns that leave dead black voids on the sides. Squeezed control strips (for example a 180px strip). Clipped scroll traps (`overflow-hidden` without `min-h-0` / `overflow-y-auto`). Double scrollbars. Layouts that look thrown together or land inconsistently.
+
+### No approval popups on harmless controls
+- **Allowed:** A confirmation only for genuinely destructive or physical-safety actions: deleting user data, starting or canceling a physical 3D print, or sending external messages.
+- **Not allowed:** Confirmation modals or second-click approval gates on harmless controls the user clicked, such as toggling printer lights, fans, or the camera, editing spool metadata, settings toggles, or view switches.
+
+### No sandboxing / no restrictive jails
+- **Allowed:** Nyx Agent is a full-access, trustworthy desktop super app that relies on intelligence and checkpoints.
+- **Not allowed:** Never propose or add OS sandboxing, workspace filesystem jails, or restrictive shell approval popups.
+
+### No persistent config cards in Chat, and no arbitrary limit clutter
+- **Allowed:** A feature opt-in is a clean, dismissible **Yes / No** notification, plus a simple **Yes / No** toggle in Settings.
+- **Not allowed:** Persistent settings, onboarding, or feature-config boxes injected inline in the Chat view. Arbitrary daily or monthly dollar-cap or quota-limit forms on features.
+
+### Useful notifications only (no self-action spam)
+- **Allowed:** Notifications are reserved for genuinely useful alerts or clean Yes / No opt-ins. Section actions stay scoped strictly to their own section.
+- **Not allowed:** Notifications that confirm an action the user just clicked (for example "Marked N items seen" or "Dismissed: ..."). `Mark all seen` in `What's New` must never dismiss unrelated Pulse cards.
+
+### Hardware-agnostic and cross-platform
+- **Allowed:** Detect and adapt smoothly across any user's hardware (CPU-only laptops, low-to-high VRAM NVIDIA, AMD, and Intel GPUs, Apple Silicon unified memory) and OS (Windows, macOS, Linux).
+- **Not allowed:** Hardcoding, optimizing, or tuning the architecture around one specific machine.
+
+### Print Lab slicer policy
+- **Allowed:** The default built-in slicer engine is **Creality Print CLI**. Every other engine (PrusaSlicer CLI, BambuStudio CLI, CuraEngine, OrcaSlicer) stays an optional choice the user can select, with 1-click install or auto-detect in Settings. Invoke CLI engines strictly out-of-process.
+- **Not allowed:** Linking AGPL slicer code into Rust, or removing the optional engines.
+
 ## Branches, merges, releases
 - **Beta first.** Every new feature and fix PR from every bot (Cursor, Claude, GrokHub) branches off `beta` and targets `beta`. `beta` moves to `main` only with the maintainer's approval, as one squash-merged `beta` → `main` PR. Hotfixes go to `main` only with the maintainer's approval, and then `main` is merged back into `beta` (a merge commit, no force). Never push straight to `main` or `beta`, never force-push, never delete branches unless user asks.
 - **Open the PR, prove it, stop.** Every agent (Cursor, Claude, GrokHub, any bot) gets its PR into `beta` green (`ci-gate` passing; Windows and macOS run nightly in `ci-full.yml`) with the proof of work in the PR body, then stops. Open the PR into beta with the hold label and without `merge-ok`, put the proof in the PR body (what was run and seen, plus the base branch and its starting SHA), and stop. Do not merge it. The maintainer's integrator verifies the PR (`ci-gate` green), removes hold, applies `merge-ok` and squash-merges it. Only an explicit instruction in the task lets an agent merge its own PR. Stop and ask when CI can't go green or a product decision only the maintainer can make comes up. The steps that need the maintainer's approval are promoting `beta` to `main` and the tag/release that follows. Steps: `.cursor/rules/merge-prs.mdc`.
