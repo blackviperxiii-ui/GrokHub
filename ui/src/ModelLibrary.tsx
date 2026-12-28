@@ -5,6 +5,7 @@ import {
   downloadModels,
   getModelLibrary,
   listHfGgufFiles,
+  onHfDownloadEvent,
   onModelLibraryEvent,
   removeLibraryModel,
   removeRetiredModel,
@@ -464,22 +465,27 @@ export function ModelLibrary({ focus }: { focus?: LibraryFocus } = {}) {
     }
   };
 
-  // A split quant is every one of its parts. The first part, which Auto
-  // loads, goes last, so Auto never picks it before the rest are here.
+  // One call fetches a whole split quant and publishes its parts together.
   const downloadHf = async (repo: string, paths: string[]) => {
+    const [first] = paths;
+    if (!first) return;
     setHfBusy(true);
     setHfError(null);
-    setHfNote(null);
+    setHfNote("Starting download…");
+    let live = true;
+    const unlisten = await onHfDownloadEvent((line) => {
+      if (live) setHfNote(line);
+    }).catch(() => undefined);
     try {
-      const [first, ...rest] = paths;
-      let said = "";
-      for (const path of [...rest, first]) {
-        if (path) said = await downloadHfGguf(repo, path);
-      }
+      const said = await downloadHfGguf(repo, first);
+      live = false;
       setHfNote(said);
     } catch (err) {
+      live = false;
+      setHfNote(null);
       setHfError(errorText(err));
     } finally {
+      unlisten?.();
       setHfBusy(false);
     }
   };

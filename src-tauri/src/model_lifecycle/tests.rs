@@ -54,7 +54,7 @@ fn release_checks_model_drafter_mmproj_and_starting() {
         cpu_threads: 4,
         threads_batch: None,
         flash_attn: false,
-        mlock: false,
+        load: Default::default(),
         ple: None,
         rocm_table: false,
         device: None,

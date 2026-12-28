@@ -20,7 +20,7 @@ export interface ModelPose {
   dropToBed?: boolean;
 }
 
-function Controls({ scene, rigRef }: { scene: CameraScene; rigRef: RefObject<CameraRig | null> }) {
+export function Controls({ scene, rigRef }: { scene: CameraScene; rigRef: RefObject<CameraRig | null> }) {
   const camera = useThree((state) => state.camera);
   const element = useThree((state) => state.gl.domElement);
   // The fiber canvas measures its box with a ResizeObserver.
@@ -47,7 +47,7 @@ function Controls({ scene, rigRef }: { scene: CameraScene; rigRef: RefObject<Cam
   return null;
 }
 
-function BuildVolume({ volume }: { volume: PrinterVolume }) {
+export function BuildVolume({ volume }: { volume: PrinterVolume }) {
   const box = useMemo(() => new THREE.BoxGeometry(...volume.size), [volume]);
   return (
     <lineSegments position={[0, 0, volume.size[2] / 2]}>
@@ -317,7 +317,7 @@ export function checkFit(object: THREE.Object3D, pose: ModelPose, printer: Print
   return { size, verdict: fitBrushVolume(object, pose, printer) === 0 ? "outside" : "too-big" };
 }
 
-const PRESETS: { view: ViewName; label: string; title: string }[] = [
+export const PRESETS: { view: ViewName; label: string; title: string }[] = [
   { view: "iso", label: "Iso", title: "View from the front corner" },
   { view: "top", label: "Top", title: "View from above" },
   { view: "front", label: "Front", title: "View from the front" },

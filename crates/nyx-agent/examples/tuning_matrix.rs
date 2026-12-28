@@ -191,13 +191,13 @@ fn row(machine: &str, model: &str, p: &LocalProfile, meta: &GgufMeta) -> String 
         a.threads,
         a.threads_batch.map_or("-".into(), |n| n.to_string()),
         a.run.slots.parallel.map_or("-".into(), |n| n.to_string()),
-        a.mlock,
+        a.load_mode().value().unwrap_or("auto"),
     )
 }
 
 fn main() {
     let mut table = String::from(
-        "| machine | model | backend | placement | ngl | ctx | kv | threads | threads-batch | slots | mlock |\n|---|---|---|---|---|---|---|---|---|---|---|\n",
+        "| machine | model | backend | placement | ngl | ctx | kv | threads | threads-batch | slots | load mode |\n|---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for (mname, p) in targets() {
         for (model, meta) in models() {

@@ -286,8 +286,13 @@ impl RouterPreset {
                     put_extra(chat, flag, "true");
                 }
             }
-            if l.mlock && has("--load-mode") {
-                put_extra(chat, "load-mode", "mmap+mlock");
+            if let Some((flag, value)) = l
+                .load_mode()
+                .value()
+                .and_then(|mode| super::local_load::flag_for(mode, &options))
+            {
+                let key = flag.trim_start_matches('-');
+                put_extra(chat, key, value.as_deref().unwrap_or("true"));
             }
             // The preset child does not receive the single-model argv.
             // Keep measured tuning knobs and governor sharing settings in
@@ -299,6 +304,7 @@ impl RouterPreset {
                 ("ubatch-size", l.run.ubatch.map(|v| v.to_string())),
                 ("poll", l.run.poll.map(|v| v.to_string())),
                 ("prio", l.run.prio.map(|v| v.to_string())),
+                ("numa", l.run.numa.map(|n| n.value().to_string())),
                 (
                     "cache-reuse",
                     l.run.slots.cache_reuse.map(|v| v.to_string()),
@@ -649,7 +655,7 @@ mod tests {
             cpu_threads: 8,
             threads_batch: None,
             flash_attn: true,
-            mlock: false,
+            load: Default::default(),
             ple: None,
             rocm_table: false,
             device: None,
@@ -994,7 +1000,7 @@ mod tests {
             off_gpu_flag: true,
         }));
         l.run.slots.kv_unified = Some(false);
-        l.mlock = true;
+        l.load = crate::route::local_load::LoadMode::Locked;
         let mut vision = RouterPreset::from_sidecar_plan(&chat, Some(&l), Some(&dir));
         vision.configure_coload(Some(&l), free(Some(48_000)), help);
         let vision_ini = vision.render_ini();

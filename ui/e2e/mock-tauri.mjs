@@ -343,6 +343,7 @@ const PRINT_LAB = {
   },
   options: {
     processes: ["0.20mm Standard"],
+    volume: { machine: "K2 Plus 0.4 nozzle", model: "K2 Plus", min: [0, 0], size: [350, 350, 350] },
     filaments: [{ name: "Hyper PLA", material: "PLA", brim: false }],
     process: "0.20mm Standard",
     filament: "Hyper PLA",

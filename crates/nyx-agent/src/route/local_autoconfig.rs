@@ -14,6 +14,7 @@ use nyx_core::local_profile::{self, Backend, LocalProfile};
 use nyx_core::local_setup::{self, LocalModel};
 use serde::{Deserialize, Serialize};
 
+use super::local_load::{self, LoadMode, Numa};
 use super::local_moe::{self, ExpertPart};
 use super::local_oom::OomReport;
 use super::local_spec::{self, DraftArgs};
@@ -131,6 +132,8 @@ pub struct Overrides {
     pub threads_batch: Option<u32>,
     /// Advanced: MoE layers whose experts stay in RAM.
     pub n_cpu_moe: Option<u32>,
+    /// Advanced: spread threads over NUMA nodes, on machines with several.
+    pub numa: Option<Numa>,
 }
 
 /// Where weights and experts sit at runtime.
@@ -175,7 +178,8 @@ pub struct LaunchArgs {
     /// Logical prompt batch (`--batch-size`); `None` when the engine lacks it.
     pub batch: Option<u32>,
     pub flash_attn: bool,
-    pub mlock: bool,
+    /// How the model file is read; see [`LaunchArgs::load_mode`].
+    pub load: LoadMode,
     /// SSD table shard path (`--load-mode mmap --lazy-mode on --ple <path>`).
     pub ple: Option<PathBuf>,
     /// Windows ROCm table-row override (`-ot per_layer_token_embd=CPU` + env vars).
@@ -248,6 +252,19 @@ impl LaunchArgs {
             && self.n_cpu_moe.is_none()
     }
 
+    /// The planned load mode, where it still holds: a launch cut back since
+    /// (layers moved to RAM, a CPU retry) maps the weights again, and an SSD
+    /// table always needs the map.
+    pub fn load_mode(&self) -> LoadMode {
+        match self.load {
+            _ if self.ple.is_some() => LoadMode::Mmap,
+            LoadMode::NoMmap if self.runs_on_cpu() || self.placement != Placement::Gpu => {
+                LoadMode::Auto
+            }
+            mode => mode,
+        }
+    }
+
     /// True when this launch runs on the CPU backend or fell back to it.
     pub fn runs_on_cpu(&self) -> bool {
         self.cpu_only || self.backend == Backend::Cpu
@@ -294,19 +311,17 @@ impl LaunchArgs {
         if let Some(b) = self.batch {
             a.extend(["--batch-size".into(), b.to_string()]);
         }
+        if let Some(mode) = self.load_mode().value() {
+            a.extend(["--load-mode".into(), mode.into()]);
+        }
         if let Some(ple) = &self.ple {
-            // SSD table rows stream lazily via mmap + --ple; never combine with mlock.
+            // SSD table rows stream lazily via mmap + --ple.
             a.extend([
-                "--load-mode".into(),
-                "mmap".into(),
                 "--lazy-mode".into(),
                 "on".into(),
                 "--ple".into(),
                 ple.display().to_string(),
             ]);
-        } else if self.mlock {
-            // The pinned engine folds `--mlock` into the load mode.
-            a.extend(["--load-mode".into(), "mmap+mlock".into()]);
         }
         if self.rocm_table && !cpu {
             overrides.push("per_layer_token_embd=CPU".into());
@@ -348,10 +363,12 @@ impl LaunchArgs {
 /// matters: the same flags, or (with every layer on the GPU in both) only
 /// the CPU thread counts differ, which a whole-GPU launch barely uses. The
 /// prompt cache's cap follows free RAM, and a relaunch to move it would drop
-/// the very cache it is for.
+/// the very cache it is for. The load mode follows free RAM too, and is spent
+/// once the model is loaded.
 pub fn same_launch(running: &LaunchArgs, next: &LaunchArgs) -> bool {
     let mut next = next.clone();
     next.run.slots.cache_ram_mb = running.run.slots.cache_ram_mb;
+    next.load = running.load;
     if *running == next {
         return true;
     }
@@ -461,6 +478,8 @@ pub fn on_cpu(prev: &LaunchArgs) -> LaunchArgs {
             })
         }),
         cpu_only: true,
+        // The weights just moved into RAM: let the system page them.
+        load: LoadMode::Auto,
         threads: prev.cpu_threads,
         batch: prev.batch.map(|b| b.min(local_profile::BATCH_DEFAULT)),
         run: super::local_flags::RunFlags {
@@ -470,6 +489,7 @@ pub fn on_cpu(prev: &LaunchArgs) -> LaunchArgs {
                 match_chat: prev.run.slots.match_chat,
                 ..run_with_slots(1).slots
             },
+            numa: prev.run.numa,
             ..Default::default()
         },
         ..prev.clone()
@@ -949,11 +969,6 @@ fn autoconfig_beside(
             .and_then(|m| m.disk_shard())
             .map(|s| PathBuf::from(s.file))
     });
-    let mlock = if ple.is_some() {
-        false
-    } else {
-        p.free_ram_mb.is_some_and(|free| free > 2 * meta.file_mb)
-    };
     let rocm_table = cfg!(target_os = "windows") && backend == Backend::Rocm && ple.is_some();
     let experts_mb = (meta.expert_bytes > 0).then(|| meta.expert_mb().min(meta.file_mb));
     let pick = |cpu_only: bool| {
@@ -979,7 +994,7 @@ fn autoconfig_beside(
     if batch < local_profile::BATCH_DEFAULT {
         run.ubatch = Some(batch);
     }
-    LaunchArgs {
+    let mut args = LaunchArgs {
         backend,
         fit,
         placement,
@@ -1000,7 +1015,7 @@ fn autoconfig_beside(
         // llama.cpp refuses a quantized V cache without flash attention, and
         // the CPU backend runs it too.
         flash_attn: true,
-        mlock,
+        load: LoadMode::Auto,
         ple,
         rocm_table,
         device: None,
@@ -1019,7 +1034,33 @@ fn autoconfig_beside(
         cpu_only: false,
         run,
         projector: None,
+    };
+    args.load = load_for(p, meta, &args, state, beside.mb(meta, ctx, kv, seqs));
+    args
+}
+
+/// The load mode for `l`, with `beside_mb` loaded next to the model.
+fn load_for(
+    p: &LocalProfile,
+    meta: &GgufMeta,
+    l: &LaunchArgs,
+    state: GovState,
+    beside_mb: u64,
+) -> LoadMode {
+    let (gpu, mut need_ram_mb) = launch_need_mb(meta, l);
+    if l.backend == Backend::Metal {
+        need_ram_mb += gpu;
     }
+    local_load::plan(local_load::LoadPlan {
+        windows: p.os == "windows",
+        backend: l.backend,
+        placement: l.placement,
+        need_ram_mb: need_ram_mb + beside_mb,
+        lock_mb: need_mb(meta, l.ctx, l.kv, l.run.seqs()) + beside_mb,
+        ram_mb: p.ram_mb,
+        free_ram_mb: p.free_ram_mb,
+        shared: state == GovState::Throttle,
+    })
 }
 
 /// Engine flags with `n` slots (unified KV past one); [`planned`] keeps only
@@ -1101,10 +1142,11 @@ fn offload(
     (u32::try_from(n).unwrap_or(0), None, None)
 }
 
-/// Load-log lines that mean the launch ran out of memory.
+/// Load-log lines that mean the launch ran out of memory. A refused memory
+/// lock says so too, but the engine carries on without it.
 pub fn oom_in_log(log: &str) -> bool {
     let l = log.to_ascii_lowercase();
-    [
+    let keys = [
         "out of memory",
         "failed to allocate",
         "unable to allocate",
@@ -1124,9 +1166,10 @@ pub fn oom_in_log(log: &str) -> bool {
         "cannot allocate memory",
         "not enough memory",
         "insufficientmemory",
-    ]
-    .iter()
-    .any(|k| l.contains(k))
+    ];
+    l.lines()
+        .filter(|line| !line.contains("failed to mlock") && !line.contains("failed to virtuallock"))
+        .any(|line| keys.iter().any(|k| line.contains(k)))
 }
 
 /// Out-of-memory retries before dropping to a smaller model.
@@ -1169,6 +1212,12 @@ pub(super) fn is_partial_cpu(l: &LaunchArgs) -> bool {
 /// [`MAX_OOM_RETRIES`] times a mixture of experts tries once more partly on
 /// the CPU; then a smaller model is asked for.
 pub fn after_oom(prev: &LaunchArgs, attempt: u8, oom: &OomReport) -> Retry {
+    // Memory is tighter than planned: the next try locks none of it.
+    let mut unlocked = prev.clone();
+    if prev.load == LoadMode::Locked {
+        unlocked.load = LoadMode::Auto;
+    }
+    let prev = &unlocked;
     if attempt > MAX_OOM_RETRIES {
         // Moving more of the model to RAM can't help when RAM ran out.
         return partial_cpu(prev)
@@ -2550,6 +2599,7 @@ fn planned_as(
         Default::default()
     };
     args.run.slots = slots;
+    args.run.numa = local_load::numa(o.numa, nyx_core::local_sysmem::numa_nodes(), &options);
     // The engine defaults to fit on, even for unset arguments in an explicit
     // launch. Do not let it undo the Windows dedicated-budget plan.
     args.run.fit_off = (mtp_fit_off || (p.os == "windows" && p.gpus.iter().any(|g| g.discrete())))
@@ -2597,6 +2647,10 @@ fn planned_as(
             args.run.ubatch = Some(args.run.ubatch.map_or(b, |u| u.min(b)));
         }
     }
+    // Tuned caps and gaming moved weights since the launch was sized. A game
+    // needs its RAM back, so nothing is locked beside it.
+    let load_state = if in_game { GovState::Throttle } else { state };
+    args.load = load_for(&p, &meta, &args, load_state, projector_used + draft_used);
     // The prompt cache gets RAM last, from what the final launch leaves.
     if args.run.slots.cache_ram_mb.is_some() {
         let beside = projector_used + draft_used;
@@ -2713,6 +2767,10 @@ fn tune(
     // Added only when set, so what other launches learned keeps its key.
     let scope = match args.expert_part.filter(|_| !args.fit) {
         Some(part) => format!("{scope}|{part:?}"),
+        None => scope,
+    };
+    let scope = match args.run.numa {
+        Some(numa) => format!("{scope}|{numa:?}"),
         None => scope,
     };
     let key = t::performance_key(key, &scope);

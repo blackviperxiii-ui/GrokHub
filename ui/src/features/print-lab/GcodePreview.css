@@ -183,3 +183,40 @@
     font-size: 11px;
   }
 }
+
+.gcode-live {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+}
+
+.gcode-live > div {
+  flex: 1 1 140px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 8px;
+}
+
+.gcode-live dt {
+  font-size: 12px;
+  opacity: 0.8;
+}
+
+.gcode-live dd {
+  margin: 2px 0 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The build plate wants the full width; the preview follows below it. */
+@container print-panel (min-width: 1100px) {
+  .gcode-slicer:has(.slice-plate) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .gcode-slicer:has(.slice-plate) .gcode-output {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .gcode-slicer:has(.slice-plate) .gcode-output > .send-panel {
+    order: 1;
+  }
+}
