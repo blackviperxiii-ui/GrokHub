@@ -88,6 +88,11 @@ pub const SELF_TOOLS: &[(&str, SelfClass)] = &[
     ("pulse_steam", SelfClass::Soft),
     ("module_setup", SelfClass::Soft),
     ("know_me_tags", SelfClass::Read),
+    ("remember", SelfClass::Soft),
+    ("forget", SelfClass::Soft),
+    ("recall_memory", SelfClass::Read),
+    ("pulse_read", SelfClass::Read),
+    ("follow_up", SelfClass::Soft),
 ];
 
 /// The table name for a native name (`skill_create`) or a Grok Build MCP name
@@ -148,6 +153,9 @@ pub fn is_read(name: &str) -> bool {
 pub fn self_class(name: &str, args: &Value) -> Option<SelfClass> {
     let tool = self_tool(name)?;
     let base = base_class(tool)?;
+    if tool == "follow_up" && args.get("action").and_then(Value::as_str) == Some("list") {
+        return Some(SelfClass::Read);
+    }
     if matches!(tool, "connection_add" | "connection_modify") && needs_token(args) {
         return Some(SelfClass::Credentials);
     }
@@ -172,6 +180,12 @@ fn tool(name: &str, description: &str, input: Value) -> Value {
 
 /// MCP `tools/list` entries, one per [`SELF_TOOLS`] row.
 pub fn mcp_tools() -> Vec<Value> {
+    let mut tools = base_mcp_tools();
+    tools.extend(crate::temporal_memory::mcp_tools());
+    tools
+}
+
+fn base_mcp_tools() -> Vec<Value> {
     let reason = json!({ "type": "string", "description": "One short line on why. Shown on the Work-tree row." });
     let name = json!({ "type": "string" });
     let named = |extra: Value| {

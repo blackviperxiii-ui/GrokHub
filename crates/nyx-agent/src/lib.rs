@@ -29,6 +29,7 @@ pub mod credit_guard;
 mod denials;
 pub mod device;
 pub mod dialogue_reflect;
+pub mod temporal_memory;
 pub mod personal_evolve;
 mod diet;
 pub mod dream_gate;
