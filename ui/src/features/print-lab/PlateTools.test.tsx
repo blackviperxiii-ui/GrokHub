@@ -12,6 +12,7 @@ import { DEFAULT_BUILD_VOLUME, type BuildVolume } from "./volume";
 
 vi.mock("./api", () => ({
   printLabModels: vi.fn(),
+  printLabTrash: vi.fn(() => Promise.resolve([])),
   printLabPreview: vi.fn(),
   printLabSplit: vi.fn(),
   onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),

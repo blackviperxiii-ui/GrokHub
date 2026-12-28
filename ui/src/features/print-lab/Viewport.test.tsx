@@ -10,6 +10,7 @@ const canvas = vi.hoisted(() => ({ hasWebGl: true }));
 
 vi.mock("./api", () => ({
   printLabModels: vi.fn(),
+  printLabTrash: vi.fn(() => Promise.resolve([])),
   printLabPreview: vi.fn(),
   printLabSplit: vi.fn(),
   onMeshWorkerProgress: vi.fn(() => Promise.resolve(() => {})),

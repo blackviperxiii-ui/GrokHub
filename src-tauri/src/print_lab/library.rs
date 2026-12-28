@@ -15,8 +15,10 @@ use crate::ShellState;
 
 pub(super) static LIBRARY_LOCK: Mutex<()> = Mutex::new(());
 static COUNTER: AtomicU64 = AtomicU64::new(0);
-const TRASH_DIR: &str = "print-lab-trash";
-const BAD_PATH: &str = "That model path isn't allowed.";
+/// Each deleted model sits in its own `<deleted at, ms>-<n>` folder here, under the
+/// path it had in the library, so it can go back where it came from.
+pub(super) const TRASH_DIR: &str = "print-lab-trash";
+pub(super) const BAD_PATH: &str = "That model path isn't allowed.";
 const UNSUPPORTED: &str = "Print Lab opens STL, 3MF, OBJ and GLB files.";
 
 pub(super) fn model_file(
@@ -75,8 +77,8 @@ pub(super) fn index_splits(root: &Path, files: &mut Vec<ModelFile>) -> Result<()
     Ok(())
 }
 
-/// Resolve a library identifier without following links below the models folder.
-pub(super) fn library_path(config_dir: &Path, name: &str) -> Result<PathBuf, String> {
+/// Check the shape of a library identifier: a model, or a part under `splits/<stem>/`.
+pub(super) fn check_name(name: &str) -> Result<(), String> {
     let parts: Vec<&str> = name.split('/').collect();
     if name.trim() != name
         || name.contains(['\\', '\0'])
@@ -93,12 +95,28 @@ pub(super) fn library_path(config_dir: &Path, name: &str) -> Result<PathBuf, Str
     if format_of(Path::new(name)).is_none() {
         return Err(UNSUPPORTED.into());
     }
-    let mut path = models_dir(config_dir);
+    Ok(())
+}
+
+/// Resolve a library identifier without following links below the models folder.
+pub(super) fn library_path(config_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    check_name(name)?;
+    file_below(
+        models_dir(config_dir),
+        name,
+        "That model isn't in the Print Lab folder.",
+    )
+}
+
+/// Find a regular file at a checked relative path, refusing links on the way.
+pub(super) fn file_below(root: PathBuf, name: &str, missing: &str) -> Result<PathBuf, String> {
+    let mut path = root;
+    let parts: Vec<&str> = name.split('/').collect();
     for (i, part) in parts.iter().enumerate() {
         path.push(part);
         let meta = fs::symlink_metadata(&path).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
-                "That model isn't in the Print Lab folder.".to_string()
+                missing.to_string()
             } else {
                 format!("Couldn't read the model: {e}")
             }
@@ -152,8 +170,15 @@ fn sibling(name: &str, file_name: &str) -> String {
     }
 }
 
-/// Move a file only when the destination is free.
-fn move_new(source: &Path, dest: &Path) -> Result<(), String> {
+/// The split folder a part belongs to, from its library identifier.
+pub(super) fn split_parent(name: &str) -> Option<String> {
+    name.strip_prefix("splits/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(parent, _)| parent.to_string())
+}
+
+/// Move a file only when the destination is free. `verb` names the step in errors.
+pub(super) fn move_new(source: &Path, dest: &Path, verb: &str) -> Result<(), String> {
     let exists = || "A model with that name already exists. Choose another name.".to_string();
     match fs::hard_link(source, dest) {
         Ok(()) => {}
@@ -170,7 +195,7 @@ fn move_new(source: &Path, dest: &Path) -> Result<(), String> {
                     if e.kind() == ErrorKind::AlreadyExists {
                         exists()
                     } else {
-                        format!("Couldn't rename the model: {e}")
+                        format!("Couldn't {verb} the model: {e}")
                     }
                 })?;
             let copied = (|| -> std::io::Result<()> {
@@ -185,13 +210,13 @@ fn move_new(source: &Path, dest: &Path) -> Result<(), String> {
             if let Err(e) = copied {
                 drop(output);
                 let _ = fs::remove_file(dest);
-                return Err(format!("Couldn't rename the model: {e}"));
+                return Err(format!("Couldn't {verb} the model: {e}"));
             }
         }
     }
     if let Err(e) = fs::remove_file(source) {
         let _ = fs::remove_file(dest);
-        return Err(format!("Couldn't rename the model: {e}"));
+        return Err(format!("Couldn't {verb} the model: {e}"));
     }
     Ok(())
 }
@@ -320,7 +345,7 @@ pub fn rename_with_splits(
             // Case-insensitive filesystem: the destination names the same file.
             fs::rename(&source, &dest).map_err(|e| format!("Couldn't rename the model: {e}"))?;
         } else {
-            move_new(&source, &dest)?;
+            move_new(&source, &dest, "rename")?;
         }
     }
     let mut renamed = renamed;
@@ -335,7 +360,7 @@ pub fn rename_with_splits(
             {
                 fs::rename(&dest, &source).map_err(|e| e.to_string())
             } else {
-                move_new(&dest, &source)
+                move_new(&dest, &source, "rename")
             };
             return Err(match rollback {
                 Ok(()) => format!("Couldn't rename the split folder: {e}"),
@@ -350,10 +375,7 @@ pub fn rename_with_splits(
             dest.extend(renamed.split('/'));
         }
     }
-    let parent = renamed
-        .strip_prefix("splits/")
-        .and_then(|rest| rest.split_once('/'))
-        .map(|(parent, _)| parent.to_string());
+    let parent = split_parent(&renamed);
     Ok(RenamedModel {
         model: model_file(renamed, format, &dest, parent),
         moved_splits,
@@ -390,11 +412,15 @@ pub fn delete_model(config_dir: &Path, name: &str, confirmed: bool) -> Result<()
             Err(e) => return Err(format!("Couldn't create the Print Lab trash folder: {e}")),
         }
     };
-    let file_name = source.file_name().ok_or(BAD_PATH)?;
-    fs::rename(&source, folder.join(file_name)).map_err(|e| {
-        let _ = fs::remove_dir(&folder);
-        format!("Couldn't delete the model: {e}")
-    })
+    let mut dest = folder.clone();
+    dest.extend(name.split('/'));
+    let parent = dest.parent().unwrap_or(&folder);
+    fs::create_dir_all(parent)
+        .and_then(|()| fs::rename(&source, &dest))
+        .map_err(|e| {
+            super::trash::remove_empty_dirs(parent, &trash);
+            format!("Couldn't delete the model: {e}")
+        })
 }
 
 /// Save a dropped file as a new top-level model, numbering it if the name is taken.
@@ -485,13 +511,13 @@ pub(crate) async fn print_lab_delete_model(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::print_lab::{list_models, preview_asset};
 
-    struct Temp(PathBuf);
+    pub(in crate::print_lab) struct Temp(pub PathBuf);
     impl Temp {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
                 "print-lab-library-{}-{}-{n}",
@@ -504,7 +530,7 @@ mod tests {
             fs::create_dir_all(dir.join("print-lab")).unwrap();
             Self(dir)
         }
-        fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        pub fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
             let mut path = self.0.join("print-lab");
             path.extend(name.split('/'));
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -681,8 +707,10 @@ mod tests {
         let mut recovered: Vec<Vec<u8>> = fs::read_dir(t.0.join(TRASH_DIR))
             .unwrap()
             .map(|entry| {
-                let mut files = fs::read_dir(entry.unwrap().path()).unwrap();
-                fs::read(files.next().unwrap().unwrap().path()).unwrap()
+                let folder = entry.unwrap().path();
+                fs::read(folder.join("part.stl"))
+                    .or_else(|_| fs::read(folder.join("splits/part/piece.stl")))
+                    .unwrap()
             })
             .collect();
         recovered.sort();

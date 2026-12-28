@@ -1,5 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { ModelFile } from "./api";
+import type { ModelFile, TrashedModel } from "./api";
+import { baseName, fileSize } from "./modelText";
+import { RecentlyDeleted } from "./RecentlyDeleted";
 import { modelThumbnail } from "./thumbnail";
 import "./ModelLibrary.css";
 
@@ -30,23 +32,14 @@ interface Props {
   onPick: (name: string) => void;
   onRename: (name: string, newName: string) => Promise<boolean>;
   onDelete: (name: string) => Promise<boolean>;
+  onRestore: (item: TrashedModel) => Promise<void>;
+  onPurge: (item: TrashedModel) => Promise<void>;
   onRefresh: () => void;
-}
-
-function baseName(name: string): string {
-  return name.slice(name.lastIndexOf("/") + 1);
 }
 
 function stem(name: string): string {
   const dot = name.lastIndexOf(".");
   return dot > 0 ? name.slice(0, dot) : name;
-}
-
-function fileSize(bytes: number | undefined): string {
-  if (bytes === undefined) return "Size unknown";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function Thumbnail({ model, revision }: { model: ModelFile; revision: number }) {
@@ -104,6 +97,8 @@ export function ModelLibrary({
   onPick,
   onRename,
   onDelete,
+  onRestore,
+  onPurge,
   onRefresh,
 }: Props) {
   const [collapsed, setCollapsed] = useState(savedCollapsed);
@@ -364,8 +359,8 @@ export function ModelLibrary({
                           aria-label={`Confirm deletion of ${model.name}`}
                         >
                           <p>
-                            Delete <strong>{model.name}</strong>? It will be moved to the{" "}
-                            <code>print-lab-trash</code> folder, where you can recover it.
+                            Delete <strong>{model.name}</strong>? It will move to Recently deleted, where you can
+                            restore it.
                             {models.some((other) => other.splitOf === stem(model.name)) &&
                               model.splitOf === undefined &&
                               " Its split parts will stay in the library."}
@@ -421,6 +416,7 @@ export function ModelLibrary({
             </div>
           ))}
         </div>
+        <RecentlyDeleted busy={busy} revision={revision} onRestore={onRestore} onPurge={onPurge} />
       </div>
     </section>
   );

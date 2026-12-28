@@ -5,7 +5,10 @@ import {
   printLabDelete,
   printLabDiscoverPrinters,
   printLabImportDropped,
+  printLabPurge,
   printLabRemovePrinter,
+  printLabRestore,
+  printLabTrash,
 } from "./api";
 
 vi.mock("../../transport", () => ({ call: vi.fn(), subscribe: vi.fn() }));
@@ -36,6 +39,18 @@ describe("Print Lab library API", () => {
     await printLabDelete("splits/bar/part.stl");
     expect(call).toHaveBeenCalledWith("print_lab_delete_model", {
       name: "splits/bar/part.stl",
+      confirmed: true,
+    });
+  });
+
+  it("lists, restores and purges deleted models", async () => {
+    await printLabTrash();
+    expect(call).toHaveBeenCalledWith("print_lab_trash");
+    await printLabRestore("1000-1/part.stl");
+    expect(call).toHaveBeenCalledWith("print_lab_restore_model", { id: "1000-1/part.stl" });
+    await printLabPurge("1000-1/part.stl");
+    expect(call).toHaveBeenCalledWith("print_lab_purge_model", {
+      id: "1000-1/part.stl",
       confirmed: true,
     });
   });
