@@ -341,7 +341,8 @@ pub(crate) fn split_json_reply(text: &str) -> (String, String) {
     let text = &text.replace(HOLD, "");
     let spans = spans(text, &[], &[]);
     let (mut thought, mut body) = split_reply(&hold(text, &spans, |_| true));
-    if let (true, Some(last)) = (body.is_empty(), spans.len().checked_sub(1)) {
+    let ends = |span: &Span| text[span.end..].trim().is_empty();
+    if let (true, Some(last)) = (body.is_empty(), spans.iter().rposition(ends)) {
         let answer = format!("{HOLD}{last}{HOLD}");
         if let Some(rest) = thought.strip_suffix(&answer) {
             thought = rest.trim_end().to_string();
@@ -1314,6 +1315,16 @@ mod tests {
             split_json_reply(&format!("<think>Answer now.\n{reply}")),
             ("Answer now.".into(), reply.into())
         );
+        // Thinking that closed keeps what it only considered.
+        for thought in [
+            r#"Consider {"name":"read_file","arguments":{"path":"a.rs"}}"#,
+            r#"Maybe {"reply":"Hello"}"#,
+        ] {
+            assert_eq!(
+                split_json_reply(&format!("<think>{thought}</think>")),
+                (thought.into(), String::new())
+            );
+        }
     }
 
     #[test]
