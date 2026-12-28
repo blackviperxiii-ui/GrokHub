@@ -3030,9 +3030,7 @@ impl Router {
                     None if policy::is_new_provider(reg, sent_model) => None,
                     // With no listing, an xAI reasoning model takes low and up:
                     // "none" exists only where a listing names it.
-                    None if takes_effort => {
-                        Some(EFFORT_LADDER[rung.max(LOW_RUNG)].to_string())
-                    }
+                    None if takes_effort => Some(EFFORT_LADDER[rung.max(LOW_RUNG)].to_string()),
                     None => None,
                 };
                 // `minimal` and `max` are not sent: they go out as low and xhigh.

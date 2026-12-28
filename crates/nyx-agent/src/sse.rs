@@ -132,10 +132,7 @@ impl SseParser {
         }
         let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
         if kind == "response.output_text.delta" {
-            return text_delta(v)
-                .into_iter()
-                .map(SseEvent::TextDelta)
-                .collect();
+            return text_delta(v).into_iter().map(SseEvent::TextDelta).collect();
         }
         if is_reasoning_delta(kind) {
             return text_delta(v)
@@ -335,7 +332,10 @@ pub(crate) fn reasoning_item_text(item: &Value) -> String {
         .iter()
         .map(|key| {
             let parts = item.get(*key).and_then(Value::as_array);
-            let texts = parts.into_iter().flatten().filter_map(|p| p["text"].as_str());
+            let texts = parts
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["text"].as_str());
             texts.collect::<Vec<_>>().join("\n\n")
         })
         .find(|text| !text.is_empty())

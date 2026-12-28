@@ -75,7 +75,11 @@ impl Host {
         });
         providers::use_transport_for(&dir, wire.clone());
         let p = add_provider(&dir, url, KEY, NOW).unwrap();
-        let host = url.trim_start_matches("https://").split('/').next().unwrap();
+        let host = url
+            .trim_start_matches("https://")
+            .split('/')
+            .next()
+            .unwrap();
         grant_destination(&dir, host, CALL_DATA, UserClick::from_click()).unwrap();
         let model = format!("{}/{model}", p.id);
         Self { dir, wire, model }
@@ -235,7 +239,10 @@ fn claude_thinking_streams_and_a_tool_step_sends_every_block_back_in_place() {
     );
 
     let (seen, done) = host.step(&after(input, &turn, "4C"), Some("high"), false);
-    assert_eq!((seen, done.unwrap().text), (vec!["text:4C.".to_string()], "4C.".into()));
+    assert_eq!(
+        (seen, done.unwrap().text),
+        (vec!["text:4C.".to_string()], "4C.".into())
+    );
     let messages = host.wire.body(1)["messages"].clone();
     assert_eq!(
         messages[1],
@@ -290,11 +297,20 @@ fn an_older_claude_thinks_on_a_budget_unless_another_model_began_the_step() {
     let old = body("claude-haiku-4-5", Some("high"), &hello);
     assert_eq!(old["thinking"]["type"], "enabled");
     let budget = old["thinking"]["budget_tokens"].as_u64().unwrap();
-    assert!((1024..old["max_tokens"].as_u64().unwrap()).contains(&budget), "{old}");
+    assert!(
+        (1024..old["max_tokens"].as_u64().unwrap()).contains(&budget),
+        "{old}"
+    );
     // `turn` is mid-step, its call made by a model that sealed nothing.
-    assert_eq!(body("claude-haiku-4-5", Some("high"), &turn("high")).get("thinking"), None);
+    assert_eq!(
+        body("claude-haiku-4-5", Some("high"), &turn("high")).get("thinking"),
+        None
+    );
     assert_eq!(body("claude-haiku-4-5", None, &hello).get("thinking"), None);
-    assert_eq!(body("claude-3-5-haiku", Some("high"), &hello).get("thinking"), None);
+    assert_eq!(
+        body("claude-3-5-haiku", Some("high"), &hello).get("thinking"),
+        None
+    );
     assert_eq!(
         body("claude-opus-5-6", Some("high"), &turn("high"))["thinking"]["type"],
         "adaptive"
@@ -361,7 +377,10 @@ fn openai_summaries_stream_and_the_sealed_reasoning_goes_back_before_its_call() 
     let body = host.wire.body(0);
     assert_eq!(host.wire.sent(0).0, "https://api.openai.com/v1/responses");
     assert_eq!(body["stream"], json!(true));
-    assert_eq!(body["reasoning"], json!({"effort": "low", "summary": "auto"}));
+    assert_eq!(
+        body["reasoning"],
+        json!({"effort": "low", "summary": "auto"})
+    );
     assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
 
     let next = after(input, &turn, "4C");
@@ -513,11 +532,17 @@ fn a_host_that_refuses_a_thinking_field_gets_the_turn_without_it() {
         OPENAI,
         "gpt-5.2",
         &[
-            (400, r#"{"error":{"message":"Your organization must be verified to generate reasoning summaries.","param":"reasoning.summary"}}"#),
+            (
+                400,
+                r#"{"error":{"message":"Your organization must be verified to generate reasoning summaries.","param":"reasoning.summary"}}"#,
+            ),
             (200, &openai_done),
         ],
     );
-    assert_eq!(host.step(&[ask("hi")], Some("low"), true).1.unwrap().text, "Hi.");
+    assert_eq!(
+        host.step(&[ask("hi")], Some("low"), true).1.unwrap().text,
+        "Hi."
+    );
     assert_eq!(host.wire.body(1)["reasoning"], json!({"effort": "low"}));
 
     let host = Host::new(
@@ -526,7 +551,10 @@ fn a_host_that_refuses_a_thinking_field_gets_the_turn_without_it() {
         "claude-opus-5-6",
         &[
             (200, &claude_tool_step()),
-            (400, r#"{"error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#),
+            (
+                400,
+                r#"{"error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#,
+            ),
             (200, &claude_done()),
         ],
     );

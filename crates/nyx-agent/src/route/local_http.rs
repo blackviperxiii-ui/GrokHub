@@ -791,22 +791,14 @@ impl LocalRuntime for HttpLocalRuntime {
         // before any token, so the GPU goes back to the game at once.
         let offered = super::local_harmony::offered_tool_names(&req.tools);
         match self.send_and_read_tools(&mut body, budget, &stop, cancel, on_event) {
-            Ok(mut turn) => {
-                match super::local_harmony::recover_harmony_turn(&mut turn, &offered) {
-                    super::local_harmony::HarmonyOutcome::None
-                    | super::local_harmony::HarmonyOutcome::Recovered(_) => Ok(turn),
-                    super::local_harmony::HarmonyOutcome::Malformed => {
-                        let mut retry_body =
-                            super::local_harmony::retry_body_for_parse_failure(&body);
-                        let retried = self.send_and_read_tools(
-                            &mut retry_body,
-                            budget,
-                            &stop,
-                            cancel,
-                            on_event,
-                        )?;
-                        retry_outcome(retried, &offered)
-                    }
+            Ok(mut turn) => match super::local_harmony::recover_harmony_turn(&mut turn, &offered) {
+                super::local_harmony::HarmonyOutcome::None
+                | super::local_harmony::HarmonyOutcome::Recovered(_) => Ok(turn),
+                super::local_harmony::HarmonyOutcome::Malformed => {
+                    let mut retry_body = super::local_harmony::retry_body_for_parse_failure(&body);
+                    let retried =
+                        self.send_and_read_tools(&mut retry_body, budget, &stop, cancel, on_event)?;
+                    retry_outcome(retried, &offered)
                 }
             }
             Err(err) => {
@@ -818,13 +810,8 @@ impl LocalRuntime for HttpLocalRuntime {
                     return Err(err);
                 }
                 let mut retry_body = super::local_harmony::retry_body_for_parse_failure(&body);
-                let retried = self.send_and_read_tools(
-                    &mut retry_body,
-                    budget,
-                    &stop,
-                    cancel,
-                    on_event,
-                )?;
+                let retried =
+                    self.send_and_read_tools(&mut retry_body, budget, &stop, cancel, on_event)?;
                 retry_outcome(retried, &offered)
             }
         }
@@ -2184,7 +2171,9 @@ mod tests {
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first}", first.len() + rest.len()).unwrap();
                     stream.flush().unwrap();
                     // The rest goes only once the first thought was shown.
-                    live = shown_rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
+                    live = shown_rx
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .is_ok();
                     stream.write_all(rest.as_bytes()).unwrap();
                     break;
                 }
@@ -2204,7 +2193,10 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert!(server.join().unwrap(), "{field}: shown before the reply ended");
+            assert!(
+                server.join().unwrap(),
+                "{field}: shown before the reply ended"
+            );
             assert_eq!(seen, ["look ", "it up"], "{field}");
             assert_eq!(out.reasoning, "look it up", "{field}");
             assert_eq!(out.text, "4C.", "{field}");

@@ -104,7 +104,9 @@ const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 /// changed. This has the API drop such a block instead.
 fn anthropic_thinking(model: &str, effort: Option<&str>, max_tokens: u64) -> Option<Value> {
     let version = claude_version(model);
-    if always_thinks(model) || version >= Some((5, 0)) || (effort.is_some() && version >= Some((4, 6)))
+    if always_thinks(model)
+        || version >= Some((5, 0))
+        || (effort.is_some() && version >= Some((4, 6)))
     {
         return Some(json!({
             "type": "adaptive",
@@ -1719,10 +1721,14 @@ pub fn anthropic_body(
     if let Some(thinking) = anthropic_thinking(model, effort, max_tokens) {
         // With a budget, a tool step under way must have opened with thinking:
         // one another model began can't be finished with it on.
-        let open_step = body["messages"].as_array().and_then(|ms| match ms.as_slice() {
-            [.., asked, results] if results["content"][0]["type"] == "tool_result" => Some(asked),
-            _ => None,
-        });
+        let open_step = body["messages"]
+            .as_array()
+            .and_then(|ms| match ms.as_slice() {
+                [.., asked, results] if results["content"][0]["type"] == "tool_result" => {
+                    Some(asked)
+                }
+                _ => None,
+            });
         let adaptive = thinking["type"] == "adaptive";
         if adaptive || open_step.is_none_or(|m| is_thinking_block(&m["content"][0])) {
             body["thinking"] = thinking;
@@ -2488,8 +2494,7 @@ pub fn parse_anthropic_reply(body: &str) -> Result<TurnOutput, ClientError> {
                 collect_citation_urls(&b["citations"], &mut out.sources);
             }
             Some("thinking" | "redacted_thinking") => {
-                out.reasoning
-                    .push_str(b["thinking"].as_str().unwrap_or(""));
+                out.reasoning.push_str(b["thinking"].as_str().unwrap_or(""));
                 // Tagged with its model by the caller ([`tag_reasoning`]).
                 let item = sealed_item(ANTHROPIC_THINKING, "block", b.clone(), &out);
                 out.reasoning_items.extend(item);

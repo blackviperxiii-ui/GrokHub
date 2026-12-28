@@ -589,7 +589,10 @@ fn the_workers_thinking_is_shown_step_by_step() {
     let r = rig("thoughts", clicks_then_done(1));
     let mut ep = r.episode("Turn on Wi-Fi in Settings");
     r.run(&mut ep, &mut EpisodeView::default());
-    assert_eq!(*r.thoughts.lock().unwrap(), [WORKER_THOUGHT, WORKER_THOUGHT]);
+    assert_eq!(
+        *r.thoughts.lock().unwrap(),
+        [WORKER_THOUGHT, WORKER_THOUGHT]
+    );
 }
 
 fn is_step(s: &crate::harness::Span) -> bool {

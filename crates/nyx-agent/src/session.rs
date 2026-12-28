@@ -931,7 +931,10 @@ pub(crate) fn note_failed_calls(id: &str, failed: &[String]) -> Result<(), Strin
         return Ok(());
     }
     let record = Record::FailedCalls(failed.to_vec());
-    append_lines(safe_id(id)?, format!("{}\n", record_json(&record)).as_bytes())
+    append_lines(
+        safe_id(id)?,
+        format!("{}\n", record_json(&record)).as_bytes(),
+    )
 }
 
 /// Append turn items mid-run without a usage line. When `open` is true, also
@@ -1821,7 +1824,9 @@ fn visible_slots(records: &[Record]) -> Vec<(Slot, InputItem)> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) | Record::FailedCalls(_) => {}
+            | Record::TurnOpen { .. }
+            | Record::BackgroundDelivery(_)
+            | Record::FailedCalls(_) => {}
         }
     }
     out
@@ -1987,7 +1992,9 @@ pub fn export_markdown(id: &str) -> Result<String, String> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) | Record::FailedCalls(_) => {}
+            | Record::TurnOpen { .. }
+            | Record::BackgroundDelivery(_)
+            | Record::FailedCalls(_) => {}
         }
     }
     Ok(out)
@@ -2058,7 +2065,9 @@ fn replay(records: &[Record]) -> Replay {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) | Record::FailedCalls(_) => {}
+            | Record::TurnOpen { .. }
+            | Record::BackgroundDelivery(_)
+            | Record::FailedCalls(_) => {}
             Record::Compaction { items, own, folded } => {
                 let at = match records.get(i + 1) {
                     Some(Record::Usage { at, .. }) => *at,
@@ -2250,7 +2259,10 @@ fn pairs_of(info: &SessionInfo, tools: bool, thoughts: bool) -> Vec<(String, Str
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShownRow {
     /// `role` is `user` or `assistant`.
-    Message { role: &'static str, text: String },
+    Message {
+        role: &'static str,
+        text: String,
+    },
     Thought(String),
     Call {
         call_id: String,
@@ -2781,7 +2793,9 @@ fn replay_items(records: &[Record]) -> Vec<InputItem> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) | Record::FailedCalls(_) => {}
+            | Record::TurnOpen { .. }
+            | Record::BackgroundDelivery(_)
+            | Record::FailedCalls(_) => {}
             Record::Compaction { items: rebuilt, .. } => items = rebuilt.clone(),
         }
     }
@@ -2815,7 +2829,9 @@ fn visible_records(records: &[Record]) -> Vec<Record> {
                             | Record::Reaction { .. }
                             | Record::ReplyLink { .. }
                             | Record::TurnRoute { .. }
-                            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) | Record::FailedCalls(_)
+                            | Record::TurnOpen { .. }
+                            | Record::BackgroundDelivery(_)
+                            | Record::FailedCalls(_)
                     )
                 });
                 let first_own = items.len() - own;

@@ -1136,8 +1136,8 @@ mod tests {
     use super::*;
     use crate::agent::{Route, Session, SessionMode};
     use nyx_agent::{
-        AuthKind, CancelToken, ClientError, ContentPart, DesktopOps, FunctionCall, InputItem, ModelClient,
-        PermMode, ResponsesRequest, StreamEvent, ToolOutput, TurnOutput,
+        AuthKind, CancelToken, ClientError, ContentPart, DesktopOps, FunctionCall, InputItem,
+        ModelClient, PermMode, ResponsesRequest, StreamEvent, ToolOutput, TurnOutput,
     };
     use nyx_core::ProjectKind;
     use std::path::PathBuf;
@@ -1633,7 +1633,11 @@ mod tests {
         )
         .expect("saved");
         let lines = lines(&nyx_agent::load_session(id).expect("load"));
-        let steps = &lines.iter().find(|l| l.role == Role::Tools).expect("tools").steps;
+        let steps = &lines
+            .iter()
+            .find(|l| l.role == Role::Tools)
+            .expect("tools")
+            .steps;
         assert_eq!(steps[0].arguments, format!("{}…", "é".repeat(400)));
         assert_eq!(steps[0].output, format!("{}…", "é".repeat(1_000)));
         assert_eq!(steps[0].status, StepStatus::Completed);
