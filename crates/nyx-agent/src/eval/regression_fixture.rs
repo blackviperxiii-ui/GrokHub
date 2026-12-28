@@ -210,11 +210,7 @@ pub fn capture_from_session(
 }
 
 /// Capture from a built-in stall fixture (no config dir needed).
-pub fn capture_from_builtin(
-    name: &str,
-    expect: &str,
-    ask: &str,
-) -> Result<RegressionCase, String> {
+pub fn capture_from_builtin(name: &str, expect: &str, ask: &str) -> Result<RegressionCase, String> {
     let (session_id, spans, detector) = match name {
         FIXTURE_ACTION_LOOP => ("fx", fixture_action_loop(), ACTION_LOOP),
         other => return Err(format!("unknown builtin fixture `{other}`")),
@@ -252,8 +248,8 @@ pub fn load_cases(dir: &Path) -> Result<Vec<RegressionCase>, String> {
     for path in paths {
         let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
         scrub_check(&text)?;
-        let case: RegressionCase = serde_json::from_str(&text)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let case: RegressionCase =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         out.push(case);
     }
     Ok(out)
@@ -263,9 +259,7 @@ pub fn load_cases(dir: &Path) -> Result<Vec<RegressionCase>, String> {
 pub fn run_regression_case(case: &RegressionCase) -> CaseResult {
     let spans = materialize_spans(case);
     let findings = run_detector(&case.miss.detector, &spans);
-    let present = findings
-        .iter()
-        .any(|f| f.detector == case.miss.detector);
+    let present = findings.iter().any(|f| f.detector == case.miss.detector);
     let passed = match case.expect.as_str() {
         EXPECT_PRESENT => present,
         EXPECT_ABSENT => !present,
@@ -431,7 +425,10 @@ fn slice_spans<'a>(spans: &'a [Span], step: Option<&str>) -> Result<&'a [Span], 
     };
     if let Ok(n) = step.parse::<usize>() {
         if n == 0 || n > spans.len() {
-            return Err(format!("step index {n} is out of range 1..={}", spans.len()));
+            return Err(format!(
+                "step index {n} is out of range 1..={}",
+                spans.len()
+            ));
         }
         return Ok(&spans[..n]);
     }
@@ -522,10 +519,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "regfix-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("regfix-{tag}-{}-{nanos}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -566,7 +560,11 @@ mod tests {
         )
         .expect("case");
         let before = run_regression_case(&case);
-        assert!(!before.passed, "today's code still has the miss: {}", before.detail);
+        assert!(
+            !before.passed,
+            "today's code still has the miss: {}",
+            before.detail
+        );
 
         // "After the fix": drop the repeated clicks so the loop no longer fires.
         case.spans.truncate(2);
@@ -598,8 +596,8 @@ mod tests {
     #[test]
     fn written_case_roundtrips_offline() {
         let dir = temp_dir("roundtrip");
-        let case = capture_from_builtin(FIXTURE_ACTION_LOOP, EXPECT_PRESENT, "")
-            .expect("builtin capture");
+        let case =
+            capture_from_builtin(FIXTURE_ACTION_LOOP, EXPECT_PRESENT, "").expect("builtin capture");
         let path = write_case(&dir, &case).expect("write");
         assert!(path.exists());
         let loaded = load_cases(&dir).expect("load");
@@ -636,8 +634,8 @@ mod tests {
     #[test]
     fn write_refuses_dirty_ask() {
         let dir = temp_dir("dirty");
-        let mut case = capture_from_builtin(FIXTURE_ACTION_LOOP, EXPECT_PRESENT, "")
-            .expect("builtin");
+        let mut case =
+            capture_from_builtin(FIXTURE_ACTION_LOOP, EXPECT_PRESENT, "").expect("builtin");
         case.ask = concat!("ping user", "@", "gmail.com").into();
         let err = write_case(&dir, &case).unwrap_err();
         assert!(err.contains("email"), "{err}");

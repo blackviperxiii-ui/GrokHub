@@ -130,9 +130,7 @@ impl Fixtures {
         fs::create_dir_all(config.join("models")).unwrap();
 
         let lm_body = gguf_with_ctx("llama", 8_192);
-        let lm = home.join(
-            ".lmstudio/models/someone/Custom-7B-GGUF/custom-7b-q4_k_m.gguf",
-        );
+        let lm = home.join(".lmstudio/models/someone/Custom-7B-GGUF/custom-7b-q4_k_m.gguf");
         put(&lm, &lm_body);
 
         let ollama_body = gguf_with_ctx("llama", 16_384);
@@ -164,9 +162,8 @@ impl Fixtures {
         .unwrap();
 
         let catalog_body = gguf_with_ctx("gemma4", 8_192);
-        let catalog = config.join(
-            "models/Huihui-gemma-4-E2B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf",
-        );
+        let catalog =
+            config.join("models/Huihui-gemma-4-E2B-it-qat-q4_0-unquantized-abliterated-Q4_K.gguf");
         put(&catalog, &catalog_body);
 
         let drafter_body = gguf_with_ctx("gemma4", 8_192);
@@ -261,7 +258,11 @@ fn ac1_lm_studio_ollama_and_folder_ggufs_appear_once_with_context() {
 
     // Each appears once.
     for stem in ["custom-7b-q4_k_m", "picked-custom", "user-added-9b"] {
-        let n = listing.models.iter().filter(|m| m.id.contains(stem)).count();
+        let n = listing
+            .models
+            .iter()
+            .filter(|m| m.id.contains(stem))
+            .count();
         assert_eq!(n, 1, "{stem} duplicated in {ids:?}");
     }
 }
@@ -286,7 +287,8 @@ fn ac2_blocked_drafter_mmproj_absent_and_catalog_not_duplicated() {
         "blocked listed: {ids:?}"
     );
     assert!(
-        !ids.iter().any(|id| id.contains("mtp") || id.contains("MTP")),
+        !ids.iter()
+            .any(|id| id.contains("mtp") || id.contains("MTP")),
         "drafter listed: {ids:?}"
     );
     assert!(
@@ -296,11 +298,7 @@ fn ac2_blocked_drafter_mmproj_absent_and_catalog_not_duplicated() {
     // Catalog chat file may appear once via on_disk; discovery must not add a
     // second starter row for the same file.
     let catalog_id = "gemma-4-e2b-it-abliterated-q4_k";
-    let catalog_rows = listing
-        .models
-        .iter()
-        .filter(|m| m.id == catalog_id)
-        .count();
+    let catalog_rows = listing.models.iter().filter(|m| m.id == catalog_id).count();
     assert!(catalog_rows <= 1, "catalog id duplicated: {ids:?}");
     assert!(
         !listing.models.iter().any(|m| {
@@ -349,7 +347,11 @@ fn ac3_starter_caps_follow_size_table_and_are_provisional() {
     let _cfg = crate::perm::ConfigGuard::set(&fx.config);
     let _on = ForceOn::with(Some(Arc::new(FakeRt)));
     let listing = LocalSource.fetch().expect("local on");
-    for m in listing.models.iter().filter(|m| m.card.roles.iter().any(|r| r == "starter")) {
+    for m in listing
+        .models
+        .iter()
+        .filter(|m| m.card.roles.iter().any(|r| r == "starter"))
+    {
         assert!(m.card.probation, "{}", m.id);
         assert!(m.card.intelligence.is_some(), "{}", m.id);
         assert!(m.card.caps.chat.is_some(), "{}", m.id);

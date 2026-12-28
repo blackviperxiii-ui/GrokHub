@@ -1,0 +1,1 @@
+- On-device models: a tool call the model only thought about, turned down, or showed as an example no longer runs, and thinking tags inside a call's own text no longer change or lose it.

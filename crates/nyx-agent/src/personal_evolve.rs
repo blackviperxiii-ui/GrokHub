@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::dialogue_reflect::{PersonalUpdate, SoulDriftSignal};
 use crate::harness::{
-    content_hash, private_write, record_change, undo_change, ChangeKind, ChangeLedger, ChangeTarget,
-    Origin, Reverted, UndoAsk,
+    content_hash, private_write, record_change, undo_change, ChangeKind, ChangeLedger,
+    ChangeTarget, Origin, Reverted, UndoAsk,
 };
 use crate::identity::write_user_md;
 use crate::memory::amr_enabled_at;
@@ -445,9 +445,11 @@ fn sync_soul_file(
         .unwrap_or_default();
     let next = merge_soul_line(&current, line)?;
     if next == ensure_safety_closer(&current)
-        && current
-            .lines()
-            .any(|l| l.trim().trim_start_matches(['-', '*', ' ']).eq_ignore_ascii_case(line))
+        && current.lines().any(|l| {
+            l.trim()
+                .trim_start_matches(['-', '*', ' '])
+                .eq_ignore_ascii_case(line)
+        })
     {
         return Ok(());
     }
@@ -510,11 +512,13 @@ pub struct SoulRollbackInfo {
 /// Inspect the snippet ledger for a pending SOUL auto-write the user can roll back.
 pub fn soul_rollback_info(config_dir: &Path) -> Option<SoulRollbackInfo> {
     let ledger = ChangeLedger::load_kind(config_dir, ChangeKind::Snippet);
-    ledger.open_self_change(SOUL_LEDGER_ID).map(|c| SoulRollbackInfo {
-        reason: c.reason.clone(),
-        seq: c.seq,
-        can_rollback: true,
-    })
+    ledger
+        .open_self_change(SOUL_LEDGER_ID)
+        .map(|c| SoulRollbackInfo {
+            reason: c.reason.clone(),
+            seq: c.seq,
+            can_rollback: true,
+        })
 }
 
 #[cfg(test)]
@@ -596,7 +600,8 @@ mod tests {
         assert!(row.text.contains("morning"));
 
         // User edit must survive later reflection.
-        let edited_id = edit_node(&store, &row.id, "I only drink oat milk lattes", now + 2).unwrap();
+        let edited_id =
+            edit_node(&store, &row.id, "I only drink oat milk lattes", now + 2).unwrap();
         let blocked = apply_personal_updates(
             &cfg,
             "sess-c",
@@ -660,8 +665,13 @@ mod tests {
         );
 
         // Manual add_fact stays when a different slot updates.
-        add_fact(&store, "I keep a tortoise named Bramble", PersonalGroup::About, now + 6)
-            .unwrap();
+        add_fact(
+            &store,
+            "I keep a tortoise named Bramble",
+            PersonalGroup::About,
+            now + 6,
+        )
+        .unwrap();
         let _ = apply_personal_updates(
             &cfg,
             "sess-f",

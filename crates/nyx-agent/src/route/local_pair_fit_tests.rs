@@ -150,10 +150,7 @@ fn ac1_dense_31b_refuses_dense_spill_and_role_splits() {
         &|_| None,
     )
     .expect_err("dense 31B must not spill layers for a pair");
-    assert!(
-        matches!(err, Decision::RoleSplit(_)),
-        "{err:?}"
-    );
+    assert!(matches!(err, Decision::RoleSplit(_)), "{err:?}");
     let line = decision_line(err, None);
     assert!(
         line.contains("role split") || line.contains("dense"),

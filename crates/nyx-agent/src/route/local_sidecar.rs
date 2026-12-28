@@ -336,6 +336,21 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Put an idle stand-in server in the global slot.
+#[cfg(test)]
+pub(crate) fn plant_idle_for_test() -> u32 {
+    let side = tests::idle_child_sidecar(600, unix_secs());
+    let pid = side.pid();
+    *global_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(side);
+    pid
+}
+
+/// Whether a keep-warm load would be refused now.
+#[cfg(test)]
+pub(crate) fn warm_refused_for_test() -> Option<&'static str> {
+    refused(Want::Warm(WARM_GEN.load(Ordering::SeqCst)))
+}
+
 #[cfg(test)]
 pub(crate) fn join_co_run_for_test() {
     let handle = CO_RUN_THREAD
@@ -863,7 +878,7 @@ impl Sidecar {
                     gpu::mismatch(Some(l), self.bare_cpu, &self.log_text(), true)
             {
                 health::log("gpu_backend_unloaded", Some(&why));
-                if let Some(p) = autoconfig::profile() {
+                if let Some(p) = autoconfig::launch_profile() {
                     autoconfig::note_backend_failed(&p, failed, &why);
                     if actual == Some(Backend::Cpu)
                         && let Some(dir) = autoconfig::tune_dir()
@@ -1673,7 +1688,7 @@ pub(super) fn note_lazy_chat_allocation_failure(token: &str) {
         super::local_tune::clear_for(token);
         drop(slot);
         local_gov::request_restart();
-    } else if let Some(p) = autoconfig::profile() {
+    } else if let Some(p) = autoconfig::launch_profile() {
         // No trial to take back: the plan itself doesn't fit.
         let bytes = nyx_core::gguf::model_bytes(&side.model);
         let key = autoconfig::tune_key(&side.model, bytes, &p, launch.backend);
@@ -1693,7 +1708,7 @@ fn note_dead_out_of_memory(side: &Sidecar) {
     match (
         side.launch.as_ref(),
         autoconfig::tune_dir(),
-        autoconfig::profile(),
+        autoconfig::launch_profile(),
     ) {
         (Some(launch), Some(dir), Some(p)) => {
             let bytes = nyx_core::gguf::model_bytes(&side.model);
@@ -2286,12 +2301,12 @@ fn start_planned(
                 );
                 if let Some(why) = gpu_err.as_deref() {
                     health::log("gpu_fallback", Some(why));
-                    if let (Some(b), Some(p)) = (gpu_backend, autoconfig::profile()) {
+                    if let (Some(b), Some(p)) = (gpu_backend, autoconfig::launch_profile()) {
                         let why: String = why.chars().take(200).collect();
                         autoconfig::note_backend_failed(&p, b, &why);
                     }
                 }
-                if let Some(p) = autoconfig::profile() {
+                if let Some(p) = autoconfig::launch_profile() {
                     for (b, why) in &failed_backends {
                         let why: String = why.chars().take(200).collect();
                         autoconfig::note_backend_failed(&p, *b, &why);
@@ -2303,7 +2318,7 @@ fn start_planned(
                     let log = side.log_text();
                     for (b, why) in unloaded_backends(&log) {
                         health::log("gpu_backend_unloaded", Some(&why));
-                        if let Some(p) = autoconfig::profile() {
+                        if let Some(p) = autoconfig::launch_profile() {
                             autoconfig::note_backend_failed(&p, b, &why);
                         }
                     }
@@ -3167,7 +3182,7 @@ fn resolve_model_file(config_dir: &Path) -> Option<PathBuf> {
         let model = super::local_swap::catalog_for(&path).filter(|m| m.is_chat());
         push_auto_file(&mut files, &mut seen, path, model);
     }
-    let machine = super::local_autoconfig::profile().map(|lp| lp.picker_profile(None));
+    let machine = super::local_autoconfig::launch_profile().map(|lp| lp.picker_profile(None));
     if let Some(p) = nyx_core::local_picker::auto_home_for(machine.as_ref(), &files) {
         return Some(p);
     }
@@ -4965,7 +4980,7 @@ pub fn tick_prewarm(config_dir: &Path) {
         super::local::switched_on(),
         quiet_hours(),
         in_flight() > 0 || super::local_resident::held() || STARTING.load(Ordering::SeqCst),
-        super::gaming::is_active(),
+        busy_machine(),
         local_gov::level(),
     ) {
         super::local_prewarm::cancel();
@@ -5028,7 +5043,7 @@ pub fn tick_prewarm(config_dir: &Path) {
         super::local::switched_on(),
         quiet_hours(),
         in_flight() > 0 || super::local_resident::held() || STARTING.load(Ordering::SeqCst),
-        super::gaming::is_active(),
+        busy_machine(),
         local_gov::level(),
     ) && super::local_prewarm::start(files, gaming, habit, admission)
         && habit
@@ -5157,7 +5172,7 @@ pub fn tick_swap_back(config_dir: &Path) {
         || STARTING.load(Ordering::SeqCst)
         || keep_loaded()
         || !super::local::toggle_on()
-        || super::gaming::is_active()
+        || busy_machine()
         || quiet_hours()
     {
         return;
@@ -5556,7 +5571,7 @@ pub(crate) fn try_hybrid_background(
         super::local::toggle_on()
             && !quiet_hours()
             && !code_holds_sidecar()
-            && !super::gaming::is_active()
+            && !busy_machine()
             && matches!(
                 local_gov::level(),
                 nyx_core::local_governor::Level::Normal | nyx_core::local_governor::Level::RampUp
@@ -5649,7 +5664,7 @@ pub fn tick_keep_warm(config_dir: &Path, needed: bool) {
     if !needed {
         return;
     }
-    if super::gaming::is_active()
+    if busy_machine()
         || quiet_hours()
         || local_gov::paused()
         || super::local_resident::held()
@@ -5767,12 +5782,67 @@ fn refused(want: Want) -> Option<&'static str> {
         Want::Warm(g) if off || g != WARM_GEN.load(Ordering::SeqCst) => {
             Some("the warm-up was cancelled")
         }
+        Want::Warm(_) | Want::CoRun(_) if super::contention::holds_back() => {
+            Some("the machine is busy")
+        }
         Want::Warm(_) => None,
         Want::CoRun(g) if off || g != WARM_GEN.load(Ordering::SeqCst) => {
             Some("the reload beside the game was cancelled")
         }
         Want::CoRun(_) => None,
     }
+}
+
+/// A game runs, or the machine is busy enough that local AI steps aside.
+fn busy_machine() -> bool {
+    super::gaming::is_active() || super::contention::holds_back()
+}
+
+/// What [`unload_for_contention`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContendedStop {
+    Unloaded,
+    NotLoaded,
+    /// A reply is running or the slot is busy; ask again.
+    Later,
+}
+
+/// The running server's pid and whether one is starting, without waiting on
+/// a busy slot.
+pub(crate) fn contention_view() -> (Option<u32>, bool) {
+    let starting = STARTING.load(Ordering::SeqCst) || RELAUNCHING.load(Ordering::SeqCst);
+    match global_slot().try_lock() {
+        Ok(slot) => (
+            slot.as_ref().filter(|s| s.alive()).map(Sidecar::pid),
+            starting,
+        ),
+        Err(_) => (None, true),
+    }
+}
+
+/// Free the local model's memory now for a busy machine. A reply in flight
+/// finishes first: stopping under it would fail the turn.
+pub fn unload_for_contention(why: &str) -> ContendedStop {
+    let Ok(mut slot) = global_slot().try_lock() else {
+        return ContendedStop::Later;
+    };
+    if slot.is_none() {
+        if STARTING.load(Ordering::SeqCst)
+            || WARMING.load(Ordering::SeqCst)
+            || RELAUNCHING.load(Ordering::SeqCst)
+        {
+            return ContendedStop::Later;
+        }
+        return ContendedStop::NotLoaded;
+    }
+    if in_flight() > 0 {
+        return ContendedStop::Later;
+    }
+    if let Some(side) = slot.take() {
+        retire(side);
+        health::log("stop", Some(why));
+    }
+    ContendedStop::Unloaded
 }
 
 /// A planned server is up: bring back its chat cache (see `local_kv`).

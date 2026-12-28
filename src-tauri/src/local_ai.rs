@@ -58,6 +58,9 @@ pub struct Manual {
     /// MoE layers whose experts stay in RAM.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n_cpu_moe: Option<u32>,
+    /// Split a model across two or more graphics cards; off keeps it on the
+    /// biggest one.
+    pub split_gpus: bool,
     /// `auto`, `q8` or `q4`.
     pub kv: String,
     /// `auto` (the engine's default), `distribute` or `isolate`. Shown and
@@ -81,6 +84,7 @@ impl Default for Manual {
             threads: None,
             threads_batch: None,
             n_cpu_moe: None,
+            split_gpus: true,
             kv: "auto".into(),
             numa: "auto".into(),
             idle_minutes: 20,
@@ -207,6 +211,7 @@ impl LocalAiConfig {
             threads: m.threads,
             threads_batch: m.threads_batch,
             n_cpu_moe: m.n_cpu_moe,
+            one_gpu: !m.split_gpus,
             kv: match m.kv.as_str() {
                 "q8" => Some(local_autoconfig::KvType::Q8),
                 "q4" => Some(local_autoconfig::KvType::Q4),
@@ -594,14 +599,13 @@ pub fn check_fingerprint_at_startup(config_dir: &Path) -> bool {
 }
 
 impl Machine {
-    /// The picker's view. Integrated GPUs share RAM and are left out; a disk
-    /// that couldn't be read never hides a model.
+    /// The picker's view: the graphics cards a launch uses. Integrated GPUs
+    /// share RAM and are left out; a disk that couldn't be read never hides a
+    /// model.
     pub fn profile(&self) -> Profile {
-        let discrete: Vec<&Gpu> = self
-            .gpus
-            .iter()
-            .filter(|g| g.discrete() && g.vram_mb > 0)
-            .collect();
+        let gpus = local_autoconfig::launch_gpus(self.gpus.clone());
+        let plan = nyx_core::gpu_list::plan_discrete(&gpus);
+        let discrete: Vec<&Gpu> = plan.iter().filter(|g| g.vram_mb > 0).collect();
         let main = discrete.iter().copied().max_by_key(|g| g.vram_mb);
         let amd_windows = cfg!(windows) && main.is_some_and(|g| g.vendor == lp::GpuVendor::Amd);
         Profile {
@@ -621,7 +625,10 @@ impl Machine {
 /// files its first-load measurement under: the live hardware profile's when
 /// there is one, else the one this reading gives.
 pub fn bench_machine_key(m: &Machine) -> String {
-    bench_key_from(m, nyx_agent::route::local_autoconfig::profile().as_ref())
+    bench_key_from(
+        m,
+        nyx_agent::route::local_autoconfig::launch_profile().as_ref(),
+    )
 }
 
 fn bench_key_from(m: &Machine, live: Option<&lp::LocalProfile>) -> String {
@@ -957,6 +964,8 @@ pub struct LocalAiView {
     pub status: Status,
     pub picker: Picker,
     pub limits: Vec<String>,
+    /// Two or more graphics cards can share a model, so Advanced offers it.
+    pub can_split_gpus: bool,
     pub max_threads: u32,
     /// NUMA nodes with CPUs; the NUMA setting shows above 1.
     pub numa_nodes: u32,
@@ -1499,6 +1508,7 @@ fn view_with(
     });
     LocalAiView {
         limits: limits(machine, std::env::consts::OS, &env),
+        can_split_gpus: local_autoconfig::can_split(machine.gpus.clone()),
         engine,
         draft_offer,
         draft_offers,

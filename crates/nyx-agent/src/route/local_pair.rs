@@ -80,9 +80,7 @@ impl Split {
             Self::Unmeasured => "free memory hasn't been read yet".to_string(),
             Self::NoFile => "its model file isn't on this computer".to_string(),
             Self::NoStart(e) => format!("its server didn't start ({e})"),
-            Self::BenchOff => {
-                "the pair speed test found the worker didn't help".to_string()
-            }
+            Self::BenchOff => "the pair speed test found the worker didn't help".to_string(),
             Self::RoleSplit(reason) => (*reason).to_string(),
             Self::OrderTooBig => {
                 "the order is not size=small with at most one write and eight steps".to_string()
@@ -441,7 +439,7 @@ pub fn verdict_keep(device: &str, orch_file: &str, worker_file: &str) -> Option<
 /// Device key for pair-bench verdicts (same shape as the drafter bench).
 fn pair_device_key() -> Option<String> {
     let dir = super::local_autoconfig::tune_dir()?;
-    let profile = super::local_autoconfig::profile()?;
+    let profile = super::local_autoconfig::launch_profile()?;
     let backend = if profile.device_plan().gpus.is_empty() {
         nyx_core::local_profile::Backend::Cpu
     } else {

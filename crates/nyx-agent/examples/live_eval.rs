@@ -275,7 +275,10 @@ fn main() {
         fail("--auth signin works with --provider grok only");
     }
     if opts.provider != Provider::Grok
-        && matches!(opts.routing_arm, Some(nyx_agent::RoutingArm::AlwaysFlagship | nyx_agent::RoutingArm::Fixed))
+        && matches!(
+            opts.routing_arm,
+            Some(nyx_agent::RoutingArm::AlwaysFlagship | nyx_agent::RoutingArm::Fixed)
+        )
     {
         fail("fixed and flagship control arms require --provider grok");
     }

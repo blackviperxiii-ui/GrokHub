@@ -62,8 +62,8 @@ pub fn room_now() -> Option<Room> {
     } else {
         None
     })?;
-    let live = crate::device::single_card_free_vram_now();
     let main = profile.main_gpu();
+    let live = crate::device::single_card_free_vram_now(main);
     let free_vram_mb = match (live, main) {
         // One picture runs on one card: never add several cards together.
         (Some(v), Some(g)) if g.discrete() => {

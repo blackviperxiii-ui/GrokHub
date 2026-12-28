@@ -173,14 +173,25 @@ pub(super) fn parse_harmony(text: &str) -> Option<Parsed> {
             rest = rest.strip_prefix(stop).unwrap_or(rest);
         }
     }
-    if let Some(name) = recipient(rest) {
+    after_frames(rest, &mut out);
+    // Words that only name a marker are no frame.
+    (framed || !out.calls.is_empty()).then_some(out)
+}
+
+/// Reads what follows the last whole message: a header cut short, or words.
+pub(super) fn after_frames(rest: &str, out: &mut Parsed) {
+    let header = rest.contains("<|") || rest.contains("to=functions.");
+    if let Some(name) = recipient(rest).filter(|_| header) {
         out.calls.push(Written {
             arguments: Err("missing: the call is cut off".into()),
             ..Written::new(name, "")
         });
+        return;
     }
-    // Words that only name a marker are no frame.
-    (framed || !out.calls.is_empty()).then_some(out)
+    let words = rest.split("<|").next().unwrap_or("").trim();
+    if words != "assistant" {
+        push_line(&mut out.text, words);
+    }
 }
 
 /// Who a message header (`… to=NAME …`) sends the message to, when that is

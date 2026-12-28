@@ -165,7 +165,10 @@ pub fn is_coding_session(conversation_id: &str) -> bool {
 
 #[cfg(test)]
 pub fn tool_output_compact_settings(config_dir: &Path) -> ToolOutputCompactSettings {
-    tool_output_compact_settings_with_default(config_dir, ToolOutputCompactSettings::default().enabled)
+    tool_output_compact_settings_with_default(
+        config_dir,
+        ToolOutputCompactSettings::default().enabled,
+    )
 }
 
 /// Settings for `conversation_id`: coding sessions enable `tool_output_compact`
@@ -2353,12 +2356,12 @@ fn compact_shots(items: &[InputItem]) -> Vec<CompactShot> {
             InputItem::FunctionCallOutput { .. } => last_output = Some(item),
             _ if is_screenshot_image(item) => {
                 let url = match item {
-                    InputItem::Message { content, .. } => content.iter().find_map(|part| {
-                        match part {
+                    InputItem::Message { content, .. } => {
+                        content.iter().find_map(|part| match part {
                             ContentPart::InputImage(url) => Some(url.as_str()),
                             _ => None,
-                        }
-                    }),
+                        })
+                    }
                     _ => None,
                 };
                 let Some(url) = url else {
@@ -2506,7 +2509,8 @@ fn keep_recent_screenshots(original: &[InputItem], compacted: &mut Vec<InputItem
             InputItem::Message { content, .. } => !content
                 .iter()
                 .any(|part| matches!(part, ContentPart::InputImage(have) if have == &url)),
-            InputItem::FunctionCall { call_id, .. } | InputItem::FunctionCallOutput { call_id, .. } => {
+            InputItem::FunctionCall { call_id, .. }
+            | InputItem::FunctionCallOutput { call_id, .. } => {
                 let shot_id = match &shot.call {
                     Some(InputItem::FunctionCall { call_id: id, .. }) => id.as_str(),
                     _ => "",
@@ -2526,7 +2530,9 @@ fn keep_recent_screenshots(original: &[InputItem], compacted: &mut Vec<InputItem
     compacted.extend(kept_block);
     for shot in &shots[..keep_from] {
         let note = screenshot_note(shot);
-        let already = compacted.iter().any(|item| message_text(item) == message_text(&note));
+        let already = compacted
+            .iter()
+            .any(|item| message_text(item) == message_text(&note));
         if !already {
             // Keep the hash line next to the ledger, before the recent tail.
             let at = compacted
@@ -3937,19 +3943,25 @@ mod tests {
                 "run_terminal_command",
                 r#"{"command":"cargo nextest run --workspace"}"#,
                 true,
-                &format!("{header}{kept}"), None),
+                &format!("{header}{kept}"),
+                None,
+            ),
             crate::post_check::Ran::new(
                 "get_command_or_subagent_output",
                 r#"{"task_id":"t1"}"#,
                 true,
-                &format!("{header}{read_kept}"), None),
+                &format!("{header}{read_kept}"),
+                None,
+            ),
         ];
         assert_eq!(crate::post_check::outcome(&ran, 0), "exit 0");
         let lone = crate::post_check::Ran::new(
             "run_terminal_command",
             r#"{"command":"make"}"#,
             true,
-            &format!("{header}{plain}"), None);
+            &format!("{header}{plain}"),
+            None,
+        );
         assert_eq!(lone.ended(), "result not kept");
         set_tool_output_compact_for_tests(None);
         drop(_guard);

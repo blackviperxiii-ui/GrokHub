@@ -690,7 +690,10 @@ mod tests {
             }
         })];
         assert!(unsupported_keywords(&pattern_tools[0]["parameters"]).is_empty());
-        assert_eq!(schema_miss(&pattern_tools, "regex_tool", r#"{"slug":"abc"}"#), None);
+        assert_eq!(
+            schema_miss(&pattern_tools, "regex_tool", r#"{"slug":"abc"}"#),
+            None
+        );
         assert_eq!(
             schema_miss(&pattern_tools, "regex_tool", r#"{"slug":"123"}"#).as_deref(),
             Some("slug does not match pattern ^[a-z]+$")
@@ -734,7 +737,10 @@ mod tests {
             }
         })];
         assert!(unsupported_keywords(&local_ref_tools[0]["parameters"]).is_empty());
-        assert_eq!(schema_miss(&local_ref_tools, "ref_tool", r#"{"a":"ok"}"#), None);
+        assert_eq!(
+            schema_miss(&local_ref_tools, "ref_tool", r#"{"a":"ok"}"#),
+            None
+        );
         assert_eq!(
             schema_miss(&local_ref_tools, "ref_tool", r#"{"a":""}"#).as_deref(),
             Some("a must be at least 1 character(s)")
@@ -749,7 +755,10 @@ mod tests {
         });
         assert_eq!(
             unsupported_keywords(&external_ref),
-            vec!["properties.a.$ref".to_string(), "properties.b.$ref".to_string()]
+            vec![
+                "properties.a.$ref".to_string(),
+                "properties.b.$ref".to_string()
+            ]
         );
     }
 

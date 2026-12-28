@@ -285,7 +285,8 @@ fn dispatch_ledgered(
         .all()
         .last()
         .map(|c| c.seq);
-    let _budget = crate::tools::output_budget::bind(crate::tools::output_budget::MIN_CONTEXT_TOKENS);
+    let _budget =
+        crate::tools::output_budget::bind(crate::tools::output_budget::MIN_CONTEXT_TOKENS);
     let stop = || false;
     let ctx = crate::tools::ToolCtx {
         workspace,
@@ -315,7 +316,8 @@ fn dispatch_ledgered(
 /// A parked proactive hard card the user approved: the step runs once
 /// through the same native dispatch. Returns the tool's text and whether it failed.
 pub fn run_approved_once(workspace: &Path, tool: &str, arguments: &str) -> (String, bool) {
-    let _budget = crate::tools::output_budget::bind(crate::tools::output_budget::MIN_CONTEXT_TOKENS);
+    let _budget =
+        crate::tools::output_budget::bind(crate::tools::output_budget::MIN_CONTEXT_TOKENS);
     let stop = || false;
     let ctx = crate::tools::ToolCtx {
         workspace,
