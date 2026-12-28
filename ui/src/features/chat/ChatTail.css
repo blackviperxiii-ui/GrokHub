@@ -1,0 +1,172 @@
+/* A chat inside another page: Chat's messages in one scrolling column. */
+.work-chat-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.work-chat-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  white-space: normal;
+}
+
+.work-chat-log {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+
+.work-chat-log:empty,
+.work-chat-body:has(.work-chat-log:empty:only-child) {
+  display: none;
+}
+
+.work-chat-line {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.work-chat-line.user {
+  align-items: flex-end;
+}
+
+.work-chat-line.assistant > [role="status"] {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.work-chat .msg-block.user {
+  max-width: 88%;
+}
+
+.work-chat .msg-block.assistant,
+.work-chat .msg-block .bubble.assistant:has(.md-code, .md-table-wrap) {
+  max-width: 100%;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.work-chat .msg-block.assistant .msg-row {
+  align-self: stretch;
+}
+
+.work-chat .bubble.assistant {
+  flex: 1 1 auto;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--text);
+  box-shadow: none;
+}
+
+.work-chat .bubble.user {
+  border: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  color: var(--text);
+  box-shadow: none;
+}
+
+.work-chat .bubble .md-gap {
+  height: var(--space-8);
+}
+
+/* Nothing inside the column scrolls up and down on its own. */
+.work-chat-content pre,
+.work-chat .trace-live {
+  max-width: 100%;
+  max-height: none;
+  overflow: visible;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.work-chat .md-table-wrap {
+  overflow: visible;
+}
+
+.work-chat .md-table th,
+.work-chat .md-table td {
+  overflow-wrap: anywhere;
+}
+
+.work-chat .work-chat-content .card {
+  align-self: stretch;
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+  box-sizing: border-box;
+}
+
+.progress-steps {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-4);
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.progress-list {
+  display: grid;
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+
+.progress-list li {
+  position: relative;
+  min-width: 0;
+  padding-inline-start: var(--space-16);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.progress-list li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.5em;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.progress-list li:last-child::before {
+  background: var(--text);
+}
+
+.work-chat-body > .jump-latest {
+  position: absolute;
+  left: 50%;
+  bottom: var(--space-8);
+  transform: translateX(-50%);
+  z-index: 2;
+  padding: var(--space-4) var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--text);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  box-shadow: var(--elev-1);
+}
+
+.work-chat-body > .jump-latest:active:not(:disabled) {
+  transform: translateX(-50%);
+}

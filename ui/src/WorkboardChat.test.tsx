@@ -199,13 +199,13 @@ describe("CardChat", () => {
       earlier: 0,
     });
     render(<CardChat card={card({ chat: "shell-1" })} done={false} onPage={vi.fn()} onError={vi.fn()} />);
-    const reply = await screen.findByText("Final summary ready.");
+    const reply = (await screen.findByText("Final summary ready.")).closest("[role=status]");
     expect(reply).toHaveAttribute("role", "status");
     expect(reply).toHaveAttribute("aria-live", "polite");
 
     await waitFor(() => expect(api.onChatEvent).toHaveBeenCalled());
     act(() => emit({ conversationId: "shell-1", event: { kind: "text", text: "Streaming reply..." } }));
-    const liveEl = screen.getByText("Streaming reply...");
+    const liveEl = screen.getByText("Streaming reply...").closest("[role=status]");
     expect(liveEl).toHaveAttribute("role", "status");
     expect(liveEl).toHaveAttribute("aria-live", "polite");
   });
