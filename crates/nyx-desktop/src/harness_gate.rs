@@ -1111,7 +1111,9 @@ mod tests {
 
     #[test]
     fn hermes_clicks_are_read_by_the_control_under_the_point_and_every_one_clicks() {
-        let _ask = asked("Pay for the order. Send the message. Reset all settings. Upload the screenshot.");
+        let _ask = asked(
+            "Pay for the order. Send the message. Reset all settings. Upload the screenshot.",
+        );
         let dir = crate::test_root("desk-hermes");
         turn(&dir, "full");
         let mut s = shop();
