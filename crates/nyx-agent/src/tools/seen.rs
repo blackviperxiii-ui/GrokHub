@@ -1,6 +1,6 @@
 //! What each chat last saw of a file: a hash of the bytes `read_file` showed
-//! or an edit wrote. `write` and `search_replace` refuse a file that changed
-//! on disk since then (the person, a helper or a command edited it), so an
+//! or an edit wrote. The tools that change files refuse one that changed on
+//! disk since then (the person, a helper or a command edited it), so an
 //! edit never lands on text the model has not seen. A file the chat never
 //! read has no entry and always passes.
 
@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use nyx_core::autotune::device::fnv1a;
-use serde_json::Value;
 
 /// Past this many entries the least recently used entry is evicted. That only
 /// lets a stale edit through; it never refuses a good one.
@@ -74,6 +73,16 @@ pub(crate) fn note(session: Option<&str>, path: &Path, bytes: &[u8]) {
     map.insert(key, fnv1a(bytes));
 }
 
+/// Forget what `session`'s chat saw at `path`: the file is gone, and one made
+/// there later is not the one it read.
+pub(crate) fn forget(session: Option<&str>, path: &Path) {
+    let Some(key) = key(session, path) else {
+        return;
+    };
+    let mut map = SEEN.lock().unwrap_or_else(|err| err.into_inner());
+    map.entries.remove(&key);
+}
+
 /// True when the chat saw `path` and it now holds other bytes than `bytes`.
 pub(crate) fn changed(session: Option<&str>, path: &Path, bytes: &[u8]) -> bool {
     key(session, path)
@@ -107,24 +116,17 @@ pub(crate) fn is_refusal(text: &str) -> bool {
         .is_some_and(|line| line.ends_with(STALE))
 }
 
-/// After a PostToolUse hook ran on a `write` or `search_replace`: a
-/// formatter may have rewritten the file, so what is on disk now is what the
-/// chat's next edit starts from.
+/// After a PostToolUse hook ran on a file change: a formatter may have
+/// rewritten the files, so what is on disk now is what the chat's next edit
+/// starts from.
 pub(crate) fn after_hook(session: &str, workspace: &Path, name: &str, arguments: &str) {
-    if !matches!(name, "write" | "search_replace") {
-        return;
-    }
-    let Ok(args) = serde_json::from_str::<Value>(arguments) else {
-        return;
-    };
-    let Some(raw) = super::tool_path_arg(name, &args) else {
-        return;
-    };
-    let Ok(path) = super::reach(workspace, &raw) else {
-        return;
-    };
-    if let Ok(bytes) = std::fs::read(&path) {
-        note(Some(session), &path, &bytes);
+    for raw in super::file_ops::changed_paths_in(name, arguments) {
+        let Ok(path) = super::reach(workspace, &raw) else {
+            continue;
+        };
+        if let Ok(bytes) = std::fs::read(&path) {
+            note(Some(session), &path, &bytes);
+        }
     }
 }
 

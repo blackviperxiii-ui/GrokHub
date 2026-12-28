@@ -76,13 +76,13 @@ pub(super) fn note_repeat(
         }
         crate::stall::Did::Nothing | crate::stall::Did::Looked | crate::stall::Did::Worked => {}
     }
-    if let Some(raw) = crate::compact::path_from_write_call(&call.name, &call.arguments)
-        .filter(|_| tools::seen::is_refusal(&output.text))
-    {
-        if let Ok(file) = tools::reach(workspace, &raw) {
-            repeats
-                .counts
-                .retain(|key, _| !reads_file(key, workspace, &file));
+    if tools::seen::is_refusal(&output.text) {
+        for raw in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
+            if let Ok(file) = tools::reach(workspace, &raw) {
+                repeats
+                    .counts
+                    .retain(|key, _| !reads_file(key, workspace, &file));
+            }
         }
     }
     let seen = repeats.counts.entry(key).or_insert(0);

@@ -454,7 +454,7 @@ fn tool_kind(name: &str) -> Option<Tool> {
         "run_terminal_command" => Some(Tool::Bash),
         "read_file" | "list_dir" => Some(Tool::Read),
         "grep" | "glob" => Some(Tool::Grep),
-        "write" | "search_replace" => Some(Tool::Edit),
+        n if crate::tools::file_ops::is_file_change(n) => Some(Tool::Edit),
         _ => None,
     }
 }
@@ -476,11 +476,10 @@ fn collect_paths(name: &str, arguments: &str) -> Vec<String> {
     let keys: &[&str] = match name {
         "read_file" => &["target_file"],
         "list_dir" | "grep" | "glob" => &["path"],
-        "write" => &["path", "file_path", "target_file"],
-        "search_replace" => &["file_path", "path", "target_file"],
-        _ => &[],
+        _ => crate::tools::file_ops::path_keys(name),
     };
-    let mut paths = Vec::new();
+    let mut paths = crate::tools::file_ops::changed_paths(name, &value);
+    paths.retain(|path| path != ".");
     for key in keys {
         if let Some(text) = value.get(*key).and_then(|item| item.as_str()) {
             let text = text.trim();

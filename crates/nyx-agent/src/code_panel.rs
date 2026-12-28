@@ -772,14 +772,13 @@ fn command_arg(arguments: &str) -> Option<String> {
 }
 
 fn path_arg(name: &str, arguments: &str) -> Option<String> {
+    if crate::tools::file_ops::is_file_change(name) {
+        let paths = crate::tools::file_ops::changed_paths_in(name, arguments);
+        return (!paths.is_empty()).then(|| paths.join(", "));
+    }
     let v: Value = serde_json::from_str(arguments).ok()?;
-    let keys: &[&str] = match name {
-        "write" => &["path", "file_path", "target_file"],
-        "search_replace" => &["file_path", "path", "target_file"],
-        _ => &["path", "file_path", "target_file"],
-    };
-    for key in keys {
-        if let Some(p) = v.get(*key).and_then(Value::as_str).map(str::trim) {
+    for key in ["path", "file_path", "target_file"] {
+        if let Some(p) = v.get(key).and_then(Value::as_str).map(str::trim) {
             if !p.is_empty() {
                 return Some(p.to_string());
             }
@@ -806,25 +805,29 @@ pub fn classify_risky_action(
     if lower_name == "delete_files"
         || lower_name.contains("delete")
         || lower_name.contains("remove_file")
+        || crate::tools::file_ops::deletes(name, arguments)
     {
         return Some(RiskyActionKind::Delete);
     }
 
-    if name == "write" || name == "search_replace" {
-        if let Some(raw_path) = path_arg(name, arguments) {
-            let resolved = resolve_in_workspace(workspace, &raw_path);
-            let norm_key = resolved.to_string_lossy().replace('\\', "/");
-            let next_count = if edited_files_in_turn.contains(&norm_key) {
-                edited_files_in_turn.len()
-            } else {
-                edited_files_in_turn.len() + 1
-            };
-            if next_count >= MASS_EDIT_FILE_THRESHOLD {
-                return Some(RiskyActionKind::MassEdit);
-            }
-            if name == "write" && resolved.is_file() {
-                return Some(RiskyActionKind::Overwrite);
-            }
+    if crate::tools::file_ops::is_file_change(name) {
+        let files: Vec<PathBuf> = crate::tools::file_ops::changed_paths_in(name, arguments)
+            .iter()
+            .map(|raw| resolve_in_workspace(workspace, raw))
+            .collect();
+        let fresh: HashSet<String> = files
+            .iter()
+            .map(|file| file.to_string_lossy().replace('\\', "/"))
+            .filter(|key| !edited_files_in_turn.contains(key))
+            .collect();
+        if files.is_empty() {
+            return None;
+        }
+        if edited_files_in_turn.len() + fresh.len() >= MASS_EDIT_FILE_THRESHOLD {
+            return Some(RiskyActionKind::MassEdit);
+        }
+        if name == "write" && files.iter().any(|file| file.is_file()) {
+            return Some(RiskyActionKind::Overwrite);
         }
         return None;
     }

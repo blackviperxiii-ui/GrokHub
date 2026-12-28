@@ -2,7 +2,7 @@
 //! case on a case-blind disk) wait for each other. The map lock is not held
 //! while the file lock is.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -21,14 +21,29 @@ fn lock_for(map: &mut Locks, key: PathBuf) -> Arc<Mutex<()>> {
 }
 
 pub fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+    with_file_locks([path], f)
+}
+
+/// Runs `f` with every file in `paths` locked. The locks are taken in one
+/// order whatever order the paths come in, so two calls never wait for each
+/// other.
+pub fn with_file_locks<'a, T>(
+    paths: impl IntoIterator<Item = &'a Path>,
+    f: impl FnOnce() -> T,
+) -> T {
     // Resolved before the map is locked: a hung network folder must not hold
     // up edits elsewhere.
-    let key = super::canonical_prefix(path);
-    let mutex = lock_for(
-        &mut locks().lock().unwrap_or_else(|err| err.into_inner()),
-        key,
-    );
-    let _guard = mutex.lock().unwrap_or_else(|err| err.into_inner());
+    let keys: BTreeSet<PathBuf> = paths.into_iter().map(super::canonical_prefix).collect();
+    let mutexes: Vec<_> = {
+        let mut map = locks().lock().unwrap_or_else(|err| err.into_inner());
+        keys.into_iter()
+            .map(|key| lock_for(&mut map, key))
+            .collect()
+    };
+    let _guards: Vec<_> = mutexes
+        .iter()
+        .map(|mutex| mutex.lock().unwrap_or_else(|err| err.into_inner()))
+        .collect();
     f()
 }
 
@@ -79,6 +94,26 @@ mod tests {
             }
         });
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "100");
+    }
+
+    #[test]
+    fn overlapping_sets_of_files_never_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let total = Mutex::new(0);
+        std::thread::scope(|scope| {
+            for set in [[&a, &b], [&b, &a], [&a, &a]] {
+                let total = &total;
+                scope.spawn(move || {
+                    for _ in 0..200 {
+                        with_file_locks(set.map(|path| path.as_path()), || {
+                            *total.lock().unwrap() += 1;
+                        });
+                    }
+                });
+            }
+        });
+        assert_eq!(*total.lock().unwrap(), 600);
     }
 
     #[test]

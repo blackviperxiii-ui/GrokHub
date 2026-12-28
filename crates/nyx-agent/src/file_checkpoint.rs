@@ -265,11 +265,16 @@ pub fn before_write(path: &Path) -> Result<(), String> {
         .map_err(|err| format!("could not save an undo copy, so nothing was changed: {err}"))
 }
 
+/// A private file (`~/.ssh`, the app's own settings): steps never copy it.
+pub(crate) fn never_copied(path: &Path) -> bool {
+    let homes = home_keys();
+    sensitive(&path_key(path), &homes) || sensitive(&canonical_key(path), &homes)
+}
+
 fn keep_before_write(path: &Path) -> Result<(), String> {
     let Some(active) = ACTIVE.with(|slot| slot.borrow().clone()) else {
         return Ok(());
     };
-    let homes = home_keys();
     let key = path_key(path);
     if key.is_empty() {
         return Ok(());
@@ -277,7 +282,7 @@ fn keep_before_write(path: &Path) -> Result<(), String> {
     let step_dir = step_dir(&active.conversation, active.step);
     fs::create_dir_all(step_dir.join("blobs")).map_err(|e| e.to_string())?;
     let mut manifest = open_manifest(&step_dir, active.step)?;
-    if sensitive(&key, &homes) || sensitive(&canonical_key(path), &homes) {
+    if never_copied(path) {
         manifest.note_unsaved(Unsaved::PrivateFile);
         return save_manifest(&step_dir, &manifest);
     }
@@ -1779,6 +1784,8 @@ fn save_manifest(step_dir: &Path, manifest: &Manifest) -> Result<(), String> {
     crate::atomic_write::atomic_write(&manifest_path(step_dir), &raw).map_err(|e| e.to_string())
 }
 
+/// Copy a file. A new one gets the source's mode, so a deleted script comes
+/// back executable; one that is there keeps its own.
 fn copy_file_bytes(src: &Path, dest: &Path) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1786,7 +1793,21 @@ fn copy_file_bytes(src: &Path, dest: &Path) -> Result<(), String> {
         }
     }
     let bytes = fs::read(src).map_err(|e| e.to_string())?;
-    crate::atomic_write::atomic_write(dest, &bytes).map_err(|e| e.to_string())
+    let new = !dest.exists();
+    crate::atomic_write::atomic_write(dest, &bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if new {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(src)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(dest, fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    let _ = new;
+    Ok(())
 }
 
 fn now_secs() -> u64 {
