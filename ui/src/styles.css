@@ -4202,7 +4202,6 @@ button.danger:not(:disabled)::before {
   gap: 12px;
 }
 
-.msg-speak-btn,
 .alerts-enable {
   min-height: 36px;
   padding: 4px 12px;
