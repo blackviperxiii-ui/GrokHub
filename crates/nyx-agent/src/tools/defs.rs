@@ -5,10 +5,10 @@ use serde_json::Value;
 use crate::gate::Gate;
 
 use super::{
-    blender, cad, code_explore, connections, control, desktop, glob, grep, home_assistant,
-    list_dir, local_ai, lsp, media, models_check, mods, preference, print3d, ptc, read_file,
-    repo_map, run_routine, save_routine, search_replace, session_search, shell, show_panel,
-    web_fetch, web_search, write,
+    apply_patch, blender, cad, code_explore, connections, control, desktop, file_ops, glob, grep,
+    home_assistant, list_dir, local_ai, lsp, media, models_check, mods, multi_edit, preference,
+    print3d, ptc, read_file, repo_map, run_routine, save_routine, search_replace, session_search,
+    shell, show_panel, web_fetch, web_search, write,
 };
 
 /// One row in the native catalog. When deferred loading is on, `defer` tools ship as
@@ -375,7 +375,7 @@ pub fn read_defs() -> &'static [ToolDef] {
 /// Mutating and gated tools. Edit and shell stay eager (the general coding set);
 /// scheduler, media, desktop, connection and the rest are deferred.
 pub fn action_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 51] = [
+    static DEFS: [ToolDef; 55] = [
         ToolDef {
             name: "send_subagent_message",
             blurb: "Send a message to a spawned subagent",
@@ -395,6 +395,34 @@ pub fn action_defs() -> &'static [ToolDef] {
             blurb: "Replace text in a workspace file",
             defer: false,
             schema: search_replace::schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: file_ops::MULTI_EDIT,
+            blurb: "Several replacements in one file",
+            defer: true,
+            schema: multi_edit::schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: file_ops::APPLY_PATCH,
+            blurb: "Apply a patch across files",
+            defer: true,
+            schema: apply_patch::schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: file_ops::DELETE_FILE,
+            blurb: "Delete one file",
+            defer: true,
+            schema: file_ops::delete_schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: file_ops::RENAME_PATH,
+            blurb: "Rename or move one file",
+            defer: true,
+            schema: file_ops::rename_schema,
             visible: not_readonly,
         },
         ToolDef {

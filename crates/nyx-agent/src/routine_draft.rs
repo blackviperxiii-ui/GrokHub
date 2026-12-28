@@ -24,6 +24,10 @@ pub const SAVED_TOOLS: &[(&str, &str)] = &[
     ("run_terminal_command", "run"),
     ("write", "write"),
     ("search_replace", "edit"),
+    ("multi_edit", "edit"),
+    ("apply_patch", "patch"),
+    ("delete_file", "delete"),
+    ("rename_path", "rename"),
     ("web_fetch", "fetch"),
     ("web_search", "search"),
 ];

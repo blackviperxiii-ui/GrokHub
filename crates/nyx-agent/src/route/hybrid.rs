@@ -269,7 +269,7 @@ pub fn check_tool_scope(
         });
     }
     if crate::tools::is_path_tool(tool_name) && !step.target_files.is_empty() {
-        if let Some(raw_path) = crate::tools::tool_path_arg(tool_name, args) {
+        for raw_path in crate::tools::tool_paths(tool_name, args) {
             if !path_in_scope(&raw_path, &step.target_files, workspace) {
                 return Err(EscalationReason::ScopeViolation {
                     step_id: step.id.clone(),
