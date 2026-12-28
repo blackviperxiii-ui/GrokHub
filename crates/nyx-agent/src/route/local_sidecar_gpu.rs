@@ -142,7 +142,7 @@ pub(super) fn remembered_failure(launch: Option<&LaunchArgs>) -> Option<String> 
     if !(l.cpu_only || l.backend == Backend::Cpu) {
         return None;
     }
-    let p = autoconfig::profile()?;
+    let p = autoconfig::launch_profile()?;
     let dir = autoconfig::tune_dir()?;
     let build = dir
         .parent()

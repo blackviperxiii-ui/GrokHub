@@ -384,6 +384,15 @@ pub fn fits_any_cost(
     if fit.needs_tools && effective_tool_adapter(id, Some(rec), profile) == "none" {
         return false;
     }
+    // OpenRouter refuses a tool request to a model whose listing has no tools.
+    if fit.needs_tools
+        && rec.meta.tool_calling == Some(false)
+        && rec
+            .sources
+            .contains(&nyx_core::model_registry::SourceKind::OpenAiCompatible)
+    {
+        return false;
+    }
     if !fit.grok_build
         && rec
             .meta

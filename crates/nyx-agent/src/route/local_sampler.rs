@@ -363,9 +363,10 @@ pub fn start(config_dir: PathBuf, game: impl Fn() -> Option<bool> + Send + 'stat
             local_gov::set_log_dir(config_dir.join("local"));
             // Every launch plans against the memory free right now.
             local_autoconfig::set_free_probe(std::sync::Arc::new(|| local_autoconfig::FreeNow {
-                vram_free_mb: crate::device::free_vram_now(),
+                vram_free_mb: crate::device::free_vram_now(&local_autoconfig::launch_gpus_now()),
                 ram_free_mb: crate::device::free_ram_now(),
             }));
+            local_autoconfig::set_card_probe(std::sync::Arc::new(crate::device::free_vram_each));
             run(&config_dir, &game)
         });
     if spawned.is_err() {
@@ -373,11 +374,12 @@ pub fn start(config_dir: PathBuf, game: impl Fn() -> Option<bool> + Send + 'stat
     }
 }
 
-/// Free dedicated VRAM the Windows budget left on the profile, when it read
-/// any. It already counts what the loaded model holds.
+/// Free dedicated VRAM the Windows budget left on the cards a model runs on,
+/// when it read any. It already counts what the loaded model holds.
 fn os_room_mb(p: Option<&nyx_core::local_profile::LocalProfile>) -> Option<u64> {
     let p = p.filter(|p| p.os == "windows")?;
     let mb: u64 = p
+        .device_plan()
         .gpus
         .iter()
         .filter(|g| g.discrete())
@@ -431,12 +433,14 @@ fn run(config_dir: &Path, game: &dyn Fn() -> Option<bool>) {
         }
         let room = sampler.slow().then(|| {
             slow = read_slow();
-            let profile = local_autoconfig::profile();
+            let profile = local_autoconfig::launch_profile();
             // Windows: the OS's dedicated budget for one process (DXGI),
             // which AMD cards there have in place of a driver reading.
             #[cfg(windows)]
             let profile = profile.map(crate::device::windows_vram::limit_profile);
-            let now = crate::device::free_vram_now().or_else(|| os_room_mb(profile.as_ref()));
+            let plan = profile.as_ref().map(|p| p.device_plan().gpus);
+            let now = crate::device::free_vram_now(&plan.unwrap_or_default())
+                .or_else(|| os_room_mb(profile.as_ref()));
             slow.free_ram_mb.map(|free_ram_mb| local_scale::Room {
                 free_vram_mb: room_vram_mb(profile, now, loaded_file_mb()),
                 free_ram_mb,

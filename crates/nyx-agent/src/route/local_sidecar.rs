@@ -829,7 +829,7 @@ impl Sidecar {
                     gpu::mismatch(Some(l), self.bare_cpu, &self.log_text(), true)
             {
                 health::log("gpu_backend_unloaded", Some(&why));
-                if let Some(p) = autoconfig::profile() {
+                if let Some(p) = autoconfig::launch_profile() {
                     autoconfig::note_backend_failed(&p, failed, &why);
                     if actual == Some(Backend::Cpu)
                         && let Some(dir) = autoconfig::tune_dir()
@@ -1604,7 +1604,7 @@ pub(super) fn note_lazy_chat_allocation_failure(token: &str) {
         super::local_tune::clear_for(token);
         drop(slot);
         local_gov::request_restart();
-    } else if let Some(p) = autoconfig::profile() {
+    } else if let Some(p) = autoconfig::launch_profile() {
         // No trial to take back: the plan itself doesn't fit.
         let bytes = nyx_core::gguf::model_bytes(&side.model);
         let key = autoconfig::tune_key(&side.model, bytes, &p, launch.backend);
@@ -1624,7 +1624,7 @@ fn note_dead_out_of_memory(side: &Sidecar) {
     match (
         side.launch.as_ref(),
         autoconfig::tune_dir(),
-        autoconfig::profile(),
+        autoconfig::launch_profile(),
     ) {
         (Some(launch), Some(dir), Some(p)) => {
             let bytes = nyx_core::gguf::model_bytes(&side.model);
@@ -2210,12 +2210,12 @@ fn start_planned(
                 );
                 if let Some(why) = gpu_err.as_deref() {
                     health::log("gpu_fallback", Some(why));
-                    if let (Some(b), Some(p)) = (gpu_backend, autoconfig::profile()) {
+                    if let (Some(b), Some(p)) = (gpu_backend, autoconfig::launch_profile()) {
                         let why: String = why.chars().take(200).collect();
                         autoconfig::note_backend_failed(&p, b, &why);
                     }
                 }
-                if let Some(p) = autoconfig::profile() {
+                if let Some(p) = autoconfig::launch_profile() {
                     for (b, why) in &failed_backends {
                         let why: String = why.chars().take(200).collect();
                         autoconfig::note_backend_failed(&p, *b, &why);
@@ -2227,7 +2227,7 @@ fn start_planned(
                     let log = side.log_text();
                     for (b, why) in unloaded_backends(&log) {
                         health::log("gpu_backend_unloaded", Some(&why));
-                        if let Some(p) = autoconfig::profile() {
+                        if let Some(p) = autoconfig::launch_profile() {
                             autoconfig::note_backend_failed(&p, b, &why);
                         }
                     }
@@ -3084,7 +3084,7 @@ fn resolve_model_file(config_dir: &Path) -> Option<PathBuf> {
         let model = super::local_swap::catalog_for(&path).filter(|m| m.is_chat());
         push_auto_file(&mut files, &mut seen, path, model);
     }
-    let machine = super::local_autoconfig::profile().map(|lp| lp.picker_profile(None));
+    let machine = super::local_autoconfig::launch_profile().map(|lp| lp.picker_profile(None));
     if let Some(p) = nyx_core::local_picker::auto_home_for(machine.as_ref(), &files) {
         return Some(p);
     }

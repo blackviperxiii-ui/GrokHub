@@ -1,8 +1,8 @@
 //! This machine's readers, shared by the native cabin and the desktop app.
 //!
 //! - The hardware profile for local models (`read_profile`): GPUs from
-//!   `nvidia-smi`, then Linux DRM sysfs or the Windows display-adapter
-//!   registry, then `vulkaninfo`; CPU cores and SIMD; RAM; battery; thermal
+//!   `nvidia-smi`, Linux DRM sysfs or the Windows display-adapter registry,
+//!   and `vulkaninfo`, merged into one list; CPU cores and SIMD; RAM; battery; thermal
 //!   zones. Anything a reader can't see falls back to the profile's defaults.
 //!   macOS reads Apple Silicon as unified memory at 70% of RAM until a Metal
 //!   reader lands.
@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 use nyx_core::gpu_arch::{kfd_node, pci_device_id};
+use nyx_core::gpu_list;
 use nyx_core::local_picker::CpuSimd;
 use nyx_core::local_profile::{
     self as lp, CpuInfo, CpuProbe, Gpu, GpuProbe, MemoryProbe, PowerInfo, PowerProbe, Thermal,
@@ -131,38 +132,77 @@ pub fn free_disk_mb(_dir: &Path) -> Option<u64> {
 
 struct NvidiaSmi;
 
-/// Free VRAM across NVIDIA GPUs right now (MB), from `nvidia-smi`. `None`
-/// without it. Cheap enough for the governor's slow tick and a launch.
-pub fn nvidia_free_vram_now() -> Option<u64> {
-    let text = run(
-        "nvidia-smi",
-        &["--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-    )?;
-    let frees: Vec<u64> = text
-        .lines()
-        .filter_map(|l| l.trim().parse::<u64>().ok())
-        .collect();
-    (!frees.is_empty()).then(|| frees.iter().sum())
-}
-
-/// Free VRAM right now (MB): `nvidia-smi`, else (Linux) the DRM sysfs of AMD
-/// and other cards with their own memory. `None` without either.
-pub fn free_vram_now() -> Option<u64> {
-    nvidia_free_vram_now().or_else(drm_free_vram_now)
-}
-
-/// Free VRAM (MB) of the card with the most memory, the one a background
-/// picture is sized for. Memory on separate cards is never added together.
-pub fn single_card_free_vram_now() -> Option<u64> {
-    let nvidia = run(
+/// Total and free MB of each NVIDIA GPU right now, as `nvidia-smi` prints it.
+fn nvidia_vram_text() -> Option<String> {
+    run(
         "nvidia-smi",
         &[
             "--query-gpu=memory.total,memory.free",
             "--format=csv,noheader,nounits",
         ],
     )
-    .and_then(|text| nvidia_single_card_free(&text));
-    nvidia.or_else(drm_single_card_free)
+}
+
+fn vram_rows(text: &str) -> Vec<(u64, u64)> {
+    text.lines()
+        .filter_map(|l| {
+            let (total, free) = l.split_once(',')?;
+            Some((total.trim().parse().ok()?, free.trim().parse().ok()?))
+        })
+        .collect()
+}
+
+/// Free VRAM right now (MB) on the cards in `plan`, the ones a model runs
+/// on: `nvidia-smi` for NVIDIA, (Linux) the DRM sysfs for AMD, whose driver
+/// alone reports it there. Another vendor's card never stands in. An
+/// empty plan takes whichever reads first. `None` without a reading. Cheap
+/// enough for the governor's slow tick and a launch.
+pub fn free_vram_now(plan: &[Gpu]) -> Option<u64> {
+    let vendor = plan.first().map(|g| g.vendor);
+    let nvidia = || nvidia_vram_text().map_or_else(Vec::new, |t| vram_rows(&t));
+    free_vram_from(vendor, plan, nvidia, drm_vram_rows)
+}
+
+/// [`free_vram_now`] for each card in `plan`, in its order. `None` unless all
+/// of them have a reading.
+pub fn free_vram_each(plan: &[Gpu]) -> Option<Vec<u64>> {
+    let rows = match plan.first()?.vendor {
+        lp::GpuVendor::Nvidia => vram_rows(&nvidia_vram_text()?),
+        lp::GpuVendor::Amd => drm_vram_rows(),
+        _ => return None,
+    };
+    gpu_list::free_per_card(plan, &rows)
+}
+
+fn free_vram_from(
+    vendor: Option<lp::GpuVendor>,
+    plan: &[Gpu],
+    nvidia: impl Fn() -> Vec<(u64, u64)>,
+    drm: impl Fn() -> Vec<(u64, u64)>,
+) -> Option<u64> {
+    let free = |rows: Vec<(u64, u64)>| gpu_list::free_on(plan, &rows);
+    match vendor {
+        Some(lp::GpuVendor::Nvidia) => free(nvidia()),
+        Some(lp::GpuVendor::Amd) => free(drm()),
+        Some(_) => None,
+        None => free(nvidia()).or_else(|| free(drm())),
+    }
+}
+
+/// Free VRAM (MB) of the card with the most memory, the one a background
+/// picture is sized for. `main` is that card, when the hardware was read.
+/// Memory on separate cards is never added together.
+pub fn single_card_free_vram_now(main: Option<&Gpu>) -> Option<u64> {
+    let discrete = main.filter(|g| g.discrete());
+    let nvidia = discrete
+        .is_none_or(|g| g.vendor == lp::GpuVendor::Nvidia)
+        .then(nvidia_vram_text)
+        .flatten()
+        .and_then(|text| nvidia_single_card_free(&text));
+    if discrete.is_some_and(|g| g.vendor != lp::GpuVendor::Amd) {
+        return nvidia;
+    }
+    nvidia.or_else(|| largest_card_free(&drm_vram_rows()))
 }
 
 fn nvidia_single_card_free(text: &str) -> Option<u64> {
@@ -187,42 +227,16 @@ fn largest_card_free(cards: &[(u64, u64)]) -> Option<u64> {
         .min()
 }
 
-#[cfg(target_os = "linux")]
-fn drm_single_card_free() -> Option<u64> {
-    let cards: Vec<(u64, u64)> = std::fs::read_dir("/sys/class/drm")
-        .ok()?
-        .flatten()
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            n.starts_with("card") && !n.contains('-')
-        })
-        .filter_map(|e| {
-            let dev = e.path().join("device");
-            let total = read_u64(dev.join("mem_info_vram_total"))?;
-            let used = read_u64(dev.join("mem_info_vram_used"))?;
-            (total >= DISCRETE_VRAM_BYTES).then(|| {
-                (
-                    total / (1_024 * 1_024),
-                    total.saturating_sub(used) / (1_024 * 1_024),
-                )
-            })
-        })
-        .collect();
-    largest_card_free(&cards)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn drm_single_card_free() -> Option<u64> {
-    None
-}
-
 /// Discrete cards carry at least this much VRAM; an APU's carve-out is less.
+#[cfg(any(target_os = "linux", test))]
 const DISCRETE_VRAM_BYTES: u64 = 2 * 1_024 * 1_024 * 1_024;
 
+/// `(total, free)` MB of each discrete card with DRM memory counters.
 #[cfg(target_os = "linux")]
-fn drm_free_vram_now() -> Option<u64> {
-    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
-    let cards: Vec<(u64, u64)> = entries
+fn drm_vram_rows() -> Vec<(u64, u64)> {
+    let cards: Vec<(u64, u64)> = std::fs::read_dir("/sys/class/drm")
+        .into_iter()
+        .flatten()
         .flatten()
         .filter(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
@@ -236,22 +250,23 @@ fn drm_free_vram_now() -> Option<u64> {
             ))
         })
         .collect();
-    drm_free_mb(&cards)
+    drm_rows(&cards)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn drm_free_vram_now() -> Option<u64> {
-    None
+fn drm_vram_rows() -> Vec<(u64, u64)> {
+    Vec::new()
 }
 
-/// Free MB across `(total, used)` byte pairs of discrete cards.
-pub fn drm_free_mb(cards: &[(u64, u64)]) -> Option<u64> {
-    let free: Vec<u64> = cards
+/// `(total, free)` MB of the discrete cards among `(total, used)` byte pairs.
+#[cfg(any(target_os = "linux", test))]
+fn drm_rows(cards: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    const MIB: u64 = 1_024 * 1_024;
+    cards
         .iter()
         .filter(|(total, _)| *total >= DISCRETE_VRAM_BYTES)
-        .map(|(total, used)| total.saturating_sub(*used) / (1_024 * 1_024))
-        .collect();
-    (!free.is_empty()).then(|| free.iter().sum())
+        .map(|(total, used)| (total / MIB, total.saturating_sub(*used) / MIB))
+        .collect()
 }
 
 /// Idle and total CPU time from `/proc/stat`'s first line.
@@ -434,7 +449,9 @@ impl GpuProbe for Platform {
     #[cfg(windows)]
     fn gpus(&self) -> Vec<Gpu> {
         // HardwareInformation.qwMemorySize is 64-bit; WMI's AdapterRAM stops at 4 GB.
-        const SCRIPT: &str = "Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue | Where-Object { $_.DriverDesc } | ForEach-Object { [pscustomobject]@{ Name = $_.DriverDesc; Bytes = [uint64]$_.'HardwareInformation.qwMemorySize'; Device = $_.MatchingDeviceId } } | ConvertTo-Csv -NoTypeInformation";
+        // The class key keeps cards that were taken out, so only the driver
+        // keys of adapters present now count (all of them when WMI can't say).
+        const SCRIPT: &str = "$live = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { (Get-ItemProperty -LiteralPath ('HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\' + $_.PNPDeviceID) -ErrorAction SilentlyContinue).Driver } | Where-Object { $_ }); Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue | Where-Object { $_.DriverDesc -and ($live.Count -eq 0 -or $live -contains ('{4d36e968-e325-11ce-bfc1-08002be10318}\\' + $_.PSChildName)) } | ForEach-Object { [pscustomobject]@{ Name = $_.DriverDesc; Bytes = [uint64]$_.'HardwareInformation.qwMemorySize'; Device = $_.MatchingDeviceId } } | ConvertTo-Csv -NoTypeInformation";
         run("powershell", &["-NoProfile", "-Command", SCRIPT])
             .map(|s| lp::parse_windows_gpus(&s))
             .unwrap_or_default()
@@ -793,7 +810,8 @@ fn windows_power(ac: u8, battery_flag: u8, percent: u8, saver: u8) -> PowerInfo 
     }
 }
 
-/// Which GPU reader filled [`read_gpus`].
+/// Which GPU reader found the first discrete card of [`read_gpus`], else the
+/// first GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuSource {
     NvidiaSmi,
@@ -803,27 +821,63 @@ pub enum GpuSource {
     None,
 }
 
-/// GPUs in the same order as [`read_profile`]: `nvidia-smi`, then platform
-/// (DRM / Windows registry), then Vulkan. The first reader that finds a
-/// discrete card wins, so AMD Windows VRAM comes from the registry instead of
-/// a Vulkan summary that reports 0 MB.
+/// Every GPU, from `nvidia-smi`, then the platform (DRM / Windows registry),
+/// then Vulkan, as one list ([`gpu_list::merge_gpus`]). A PC with NVIDIA and
+/// AMD cards lists both, each from the reader that knows its memory.
 pub fn read_gpus() -> (Vec<Gpu>, GpuSource) {
-    let probes: [(&dyn GpuProbe, GpuSource); 3] = [
-        (&NvidiaSmi, GpuSource::NvidiaSmi),
-        (&Platform, GpuSource::Platform),
-        (&Vulkan, GpuSource::Vulkan),
+    read_gpus_with(&NvidiaSmi, &Platform, &Vulkan, &nvidia_in_drm)
+}
+
+/// `unread_nvidia`: the PC has an NVIDIA card, asked only when `nvidia`
+/// listed none. Vulkan reads no memory and wakes every card, so it runs only
+/// when the others found no discrete GPU or can't see that one.
+fn read_gpus_with(
+    nvidia: &dyn GpuProbe,
+    platform: &dyn GpuProbe,
+    vulkan: &dyn GpuProbe,
+    unread_nvidia: &dyn Fn() -> bool,
+) -> (Vec<Gpu>, GpuSource) {
+    let mut lists = vec![
+        (nvidia.gpus(), GpuSource::NvidiaSmi),
+        (platform.gpus(), GpuSource::Platform),
     ];
-    let mut first = (Vec::new(), GpuSource::None);
-    for (probe, source) in probes {
-        let found = probe.gpus();
-        if found.iter().any(|g| g.discrete()) {
-            return (found, source);
-        }
-        if first.0.is_empty() && !found.is_empty() {
-            first = (found, source);
-        }
+    let discrete = |l: &(Vec<Gpu>, GpuSource)| l.0.iter().any(Gpu::discrete);
+    if !lists.iter().any(discrete) || (lists[0].0.is_empty() && unread_nvidia()) {
+        lists.push((vulkan.gpus(), GpuSource::Vulkan));
     }
-    first
+    let source = lists
+        .iter()
+        .find(|l| discrete(l))
+        .or_else(|| lists.iter().find(|l| !l.0.is_empty()))
+        .map_or(GpuSource::None, |l| l.1);
+    let gpus = gpu_list::merge_gpus(lists.into_iter().map(|l| l.0).collect());
+    (gpus, source)
+}
+
+/// Linux: a card with NVIDIA's PCI id, which [`Platform`] skips. The Windows
+/// registry lists every card.
+#[cfg(target_os = "linux")]
+fn nvidia_in_drm() -> bool {
+    std::fs::read_dir("/sys/class/drm")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| read(e.path().join("device/vendor")))
+        .any(|v| lp::GpuVendor::from_pci_id(&v) == lp::GpuVendor::Nvidia)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn nvidia_in_drm() -> bool {
+    false
+}
+
+/// [`read_gpus`] as the profile's one GPU reader.
+struct AllGpus;
+
+impl GpuProbe for AllGpus {
+    fn gpus(&self) -> Vec<Gpu> {
+        read_gpus().0
+    }
 }
 
 /// Read this machine. Slow (it runs `nvidia-smi` and friends): call it off the UI thread.
@@ -832,7 +886,7 @@ pub fn read_profile(home: &Path) -> lp::LocalProfile {
         home: home.to_path_buf(),
     };
     lp::profile(&lp::Probes {
-        gpu: &[&NvidiaSmi, &Platform, &Vulkan],
+        gpu: &[&AllGpus],
         cpu: &system,
         memory: &system,
         power: &system,
@@ -1035,11 +1089,11 @@ mod tests {
         let gib = 1_024 * 1_024 * 1_024;
         // A 16 GiB card with 4 GiB used, and an APU's 512 MiB carve-out.
         assert_eq!(
-            drm_free_mb(&[(16 * gib, 4 * gib), (gib / 2, 0)]),
-            Some(12_288)
+            drm_rows(&[(16 * gib, 4 * gib), (gib / 2, 0)]),
+            [(16_384, 12_288)]
         );
-        assert_eq!(drm_free_mb(&[(gib / 2, 0)]), None);
-        assert_eq!(drm_free_mb(&[]), None);
+        assert_eq!(drm_rows(&[(gib / 2, 0)]), []);
+        assert_eq!(drm_rows(&[]), []);
     }
 
     #[test]
@@ -1087,6 +1141,92 @@ mod tests {
         );
         let charging = windows_power(1, 8, 40, 0);
         assert_eq!((charging.on_ac, charging.percent), (true, Some(40)));
+    }
+
+    fn card(vendor: lp::GpuVendor, name: &str, vram_mb: u64) -> Gpu {
+        Gpu {
+            vendor,
+            name: name.into(),
+            vram_mb,
+            free_vram_mb: None,
+            integrated: false,
+            unified: false,
+            driver: String::new(),
+            device_id: None,
+            gfx: None,
+        }
+    }
+
+    struct Found(Vec<Gpu>, std::cell::Cell<u32>);
+
+    impl GpuProbe for Found {
+        fn gpus(&self) -> Vec<Gpu> {
+            self.1.set(self.1.get() + 1);
+            self.0.clone()
+        }
+    }
+
+    fn found(gpus: &[Gpu]) -> Found {
+        Found(gpus.to_vec(), std::cell::Cell::new(0))
+    }
+
+    #[test]
+    fn a_pc_with_nvidia_and_amd_cards_reads_both() {
+        let rtx = card(lp::GpuVendor::Nvidia, "RTX 4070", 12_282);
+        let rx = card(lp::GpuVendor::Amd, "RX 7800 XT", 16_384);
+        let vulkan = found(&[card(lp::GpuVendor::Nvidia, "RTX 4070", 0)]);
+        let (gpus, source) = read_gpus_with(
+            &found(std::slice::from_ref(&rtx)),
+            &found(std::slice::from_ref(&rx)),
+            &vulkan,
+            &|| panic!("nvidia-smi read the card"),
+        );
+        assert_eq!(gpus, [rtx, rx.clone()]);
+        assert_eq!(source, GpuSource::NvidiaSmi);
+        assert_eq!(vulkan.1.get(), 0);
+
+        // Without nvidia-smi, Vulkan still finds the NVIDIA card.
+        let (gpus, source) = read_gpus_with(
+            &found(&[]),
+            &found(std::slice::from_ref(&rx)),
+            &vulkan,
+            &|| true,
+        );
+        assert_eq!(gpus, [rx, card(lp::GpuVendor::Nvidia, "RTX 4070", 0)]);
+        assert_eq!(source, GpuSource::Platform);
+        assert_eq!(vulkan.1.get(), 1);
+    }
+
+    #[test]
+    fn a_pc_without_a_card_reports_no_gpu_source() {
+        let none = found(&[]);
+        assert_eq!(
+            read_gpus_with(&none, &none, &none, &|| false),
+            (vec![], GpuSource::None)
+        );
+    }
+
+    #[test]
+    fn free_vram_never_comes_from_another_makers_card() {
+        let rx = [card(lp::GpuVendor::Amd, "RX 7800 XT", 16_384)];
+        let nvidia = || vram_rows("24564, 20000\n12288, 11000\n");
+        let drm = || vec![(16_368, 9_000)];
+        let free = |plan: &[Gpu]| free_vram_from(plan.first().map(|g| g.vendor), plan, nvidia, drm);
+        assert_eq!(free(&rx), Some(9_000));
+        assert_eq!(
+            free(&[card(lp::GpuVendor::Nvidia, "RTX 3060", 12_288)]),
+            Some(11_000)
+        );
+        assert_eq!(free(&[]), Some(31_000));
+        // Only AMD's driver reports memory in DRM: an Arc has no reading.
+        assert_eq!(
+            free(&[card(lp::GpuVendor::Intel, "Arc B580", 12_288)]),
+            None
+        );
+        assert_eq!(
+            free_vram_from(Some(lp::GpuVendor::Amd), &rx, nvidia, Vec::new),
+            None
+        );
     }
 
     #[test]
