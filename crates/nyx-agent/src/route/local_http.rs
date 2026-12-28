@@ -369,6 +369,107 @@ impl HttpLocalRuntime {
     }
 }
 
+/// A side call on another router slot: the same lean JSON as
+/// [`HttpLocalRuntime`]'s, without touching the chat model's KV cache
+/// bookkeeping, tuning or circuit breaker.
+pub(crate) struct SideRuntime {
+    base_url: String,
+    token: String,
+    model: &'static str,
+    _busy: Option<super::local_sidecar::Busy>,
+}
+
+impl SideRuntime {
+    pub(crate) fn new(
+        base_url: String,
+        token: String,
+        model: &'static str,
+        busy: Option<super::local_sidecar::Busy>,
+    ) -> Self {
+        Self {
+            base_url,
+            token,
+            model,
+            _busy: busy,
+        }
+    }
+
+    fn ask(&self, system: &str, user: &str, lean: &Lean) -> Result<Value, String> {
+        if !loopback_base(&self.base_url) {
+            return Err("local model URL must be loopback (127.0.0.1 / localhost)".into());
+        }
+        let messages = [
+            ChatMessage {
+                role: "system".into(),
+                content: system.into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: user.into(),
+            },
+        ];
+        let mut body = chat_body(
+            self.model,
+            &messages,
+            false,
+            &super::local_effort::Sent::default(),
+        );
+        lean.apply(&mut body);
+        let agent = nyx_core::http::agent(nyx_core::http::Opts {
+            connect: std::time::Duration::from_secs(2),
+            read: Some(std::time::Duration::from_secs(60)),
+            overall: Some(std::time::Duration::from_secs(90)),
+            redirects: 0,
+            resolve: Some(nyx_core::http::loopback_only_resolve),
+            ..Default::default()
+        });
+        let resp = agent
+            .post(&format!("{}/v1/chat/completions", self.base_url))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Content-Type", "application/json")
+            .send_json(body)
+            .map_err(request_failed_http)?;
+        let v: Value = reject_redirect(resp)?
+            .into_json()
+            .map_err(|e| format!("local side model JSON: {e}"))?;
+        let text = content_from_completion(&v).unwrap_or_default();
+        parse_json_object(&text).ok_or_else(|| "local side model did not return JSON".into())
+    }
+}
+
+impl LocalRuntime for SideRuntime {
+    fn classify(&self, text: &str, labels: &[&str]) -> Result<Value, String> {
+        let labels_csv = labels.join(", ");
+        let system = format!(
+            "Reply with one JSON object only: {{\"label\": \"<one of: {labels_csv}>\", \"score\": <0.0-1.0>}}. No markdown."
+        );
+        let v = self.ask(&system, text, &Lean::classify(labels))?;
+        if v["label"].as_str().is_some_and(|l| labels.contains(&l)) {
+            Ok(v)
+        } else {
+            Err("local side model named no known label".into())
+        }
+    }
+
+    fn summarize(&self, text: &str, max_words: u32) -> Result<Value, String> {
+        let system = format!(
+            "Reply with one JSON object only: {{\"summary\": \"...\"}} of at most {max_words} words. No markdown."
+        );
+        let v = self.ask(&system, text, &Lean::summarize(max_words))?;
+        if v["summary"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+            Ok(v)
+        } else {
+            Err("local side model returned no summary".into())
+        }
+    }
+
+    fn difficulty(&self, text: &str) -> Result<Value, String> {
+        let system =
+            "Reply with one JSON object only: {\"d\": <0.0-1.0>} for task difficulty. No markdown.";
+        self.ask(system, text, &Lean::difficulty())
+    }
+}
+
 /// Request embeddings from the running sidecar's managed local embeddings slot
 /// (router mode). `Err` when there is none, or no room for it beside the chat
 /// model.
@@ -1873,6 +1974,7 @@ pub fn proxy_chat_completions(
     }
     string_content(&mut body);
     body["id_slot"] = json!(slot);
+    super::local_pool::aim(token, &mut body, false);
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let base = base_url.trim_end_matches('/');
     let url = format!("{base}/v1/chat/completions");
@@ -3068,6 +3170,34 @@ mod tests {
             hits
         });
         (base, handle)
+    }
+
+    #[test]
+    fn side_runtime_asks_the_small_router_slot_for_json() {
+        let (base, server) = http_hits_with(2, false, |_, body| {
+            let content = if body.contains("summary") {
+                json!({"summary": "short"}).to_string()
+            } else {
+                json!({"label": "other", "score": 0.5}).to_string()
+            };
+            let reply =
+                json!({"choices": [{"message": {"role": "assistant", "content": content}}]});
+            (200, reply.to_string())
+        });
+        let side = SideRuntime::new(base, "t".into(), "small", None);
+        assert_eq!(
+            side.summarize("long text", 20),
+            Ok(json!({"summary": "short"}))
+        );
+        assert_eq!(
+            side.classify("text", &["a", "b"]),
+            Err("local side model named no known label".into())
+        );
+        let hits = server.join().unwrap();
+        let sent: Value = serde_json::from_str(&hits[0].1).unwrap();
+        assert_eq!(sent["model"], "small");
+        assert_eq!(sent["response_format"]["type"], "json_schema");
+        assert_eq!(sent.get("id_slot"), None);
     }
 
     fn tool_followup(outputs: Vec<(&str, String)>) -> ResponsesRequest {

@@ -546,12 +546,20 @@ fn compiled_tools(tools: &[Value]) -> Arc<CompiledTools> {
         if !seen.insert(name.to_string()) {
             continue;
         }
-        normalized.push(tool.clone());
         let parameters = f
             .get("parameters")
-            .filter(|p| p.is_object() || p.is_boolean())
-            .cloned()
+            .map(crate::local_harness::grammar::sanitize_arguments)
             .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+        let mut clean = tool.clone();
+        let target = if clean.get("function").is_some() {
+            &mut clean["function"]
+        } else {
+            &mut clean
+        };
+        if target.get("parameters").is_some() {
+            target["parameters"] = parameters.clone();
+        }
+        normalized.push(clean);
         branches.push(json!({
             "type": "object",
             "properties": {
@@ -586,7 +594,10 @@ fn structured(format: TextFormat) -> Option<Value> {
         return Some(v.clone());
     }
     let schema: Value = serde_json::from_str(format.schema).ok()?;
-    let value = response_schema(format.name, schema);
+    let value = response_schema(
+        format.name,
+        crate::local_harness::grammar::sanitize(&schema),
+    );
     cache.insert(&key, value.clone());
     Some(value)
 }
@@ -680,14 +691,10 @@ fn move_dynamic_context(messages: &mut Vec<Value>) -> bool {
     let Some(system) = first["content"].as_str() else {
         return false;
     };
-    let Some(without_end) = system.strip_suffix("\n</turn-context>") else {
+    let Some((prefix, tail)) = crate::local_harness::prefix::parts(system) else {
         return false;
     };
-    let Some((prefix, tail)) = without_end.split_once("\n\n<turn-context>\n") else {
-        return false;
-    };
-    let compacted = compact_context(tail, prefix);
-    let prefix = prefix.to_string();
+    let compacted = compact_context(&tail, &prefix);
     messages[0]["content"] = json!(prefix);
     if compacted.is_empty() {
         return false;

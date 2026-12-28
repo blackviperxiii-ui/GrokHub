@@ -882,12 +882,13 @@ const BENCH_PROMPT: &str =
 
 /// One timed reply from a running server.
 pub fn measure(base_url: &str, token: &str) -> Result<Timing, String> {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "messages": [{"role": "user", "content": BENCH_PROMPT}],
         "max_tokens": 128,
         "temperature": 0,
         "stream": false,
     });
+    super::local_pool::aim(token, &mut body, false);
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(5),
         read: Some(Duration::from_secs(300)),
@@ -1052,7 +1053,7 @@ pub fn refusal_line(model: &Path) -> Option<String> {
 /// One reply to `prompt` from a running server, thinking off, or `None` for
 /// an empty one.
 pub fn ask(base_url: &str, token: &str, prompt: &str) -> Result<Option<String>, String> {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": 96,
         "temperature": 0,
@@ -1060,6 +1061,7 @@ pub fn ask(base_url: &str, token: &str, prompt: &str) -> Result<Option<String>, 
         // A thinking model answers in its reply, not in its reasoning.
         "chat_template_kwargs": {"enable_thinking": false},
     });
+    super::local_pool::aim(token, &mut body, false);
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(5),
         read: Some(Duration::from_secs(300)),

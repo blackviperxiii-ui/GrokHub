@@ -780,3 +780,24 @@ fn raw_completion_preserves_required_tool_choice_under_gbnf() {
     assert!(!raw_grammar.contains("root ::= tool-call | reply-obj"));
     assert!(raw_grammar.contains(r#"\"read_file\""#));
 }
+
+#[test]
+fn prepared_tools_and_turn_context_use_the_local_harness() {
+    let mut list = tools();
+    list[0]["function"]["parameters"]["properties"]["path"]["format"] = json!("uri");
+    let system = "Prefix.\n\n<turn-context>\nTime: 1\n</turn-context>\n\nAppended.";
+    let mut body = json!({"messages": [
+        {"role": "system", "content": system},
+        {"role": "user", "content": "hi"},
+    ], "tools": list});
+    prepare(&mut body, &caps(true), info()).unwrap();
+    assert_eq!(body["messages"][0]["content"], "Prefix.\n\nAppended.");
+    assert_eq!(
+        body["messages"][2]["content"],
+        "<turn-context>\nTime: 1\n</turn-context>"
+    );
+    assert_eq!(
+        body["tools"][0]["function"]["parameters"],
+        json!({"type": "object", "properties": {"path": {"type": "string"}}})
+    );
+}

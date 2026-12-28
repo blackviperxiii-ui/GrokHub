@@ -2658,6 +2658,9 @@ pub fn tell_route(seen: &RouteSeen) {
 fn note_here(class: &str, conversation_id: &str, here: bool, must_stay: bool) {
     if !class.trim().starts_with("background:") && !in_helper() {
         super::local_live::note_step_here(conversation_id, here, must_stay);
+        if !here {
+            crate::local_harness::left_device(conversation_id);
+        }
     }
 }
 

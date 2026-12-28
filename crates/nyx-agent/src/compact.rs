@@ -1217,6 +1217,9 @@ pub fn compact_transcript(
     if history.is_empty() {
         return Err(CompactError::Failed("nothing to compact".into()));
     }
+    if let Some(window) = crate::local_harness::window::compacting() {
+        return local::compact(history, window, conversation_id, modified_paths, cancel);
+    }
     // Earlier turns' cabin notes (style, playbook, memory) go now: the prompt
     // is rebuilt anyway, so dropping them costs no cache, and the summary
     // never reads a stale playbook as something the person said.
@@ -2545,6 +2548,9 @@ mod ledger;
 use ledger::own_head;
 pub(crate) use ledger::{head_line, outside_fences, read_head};
 pub(crate) use ledger::{shell_status, NOT_KEPT};
+
+#[path = "compact_local.rs"]
+mod local;
 
 #[path = "compact_bg.rs"]
 pub mod bg;

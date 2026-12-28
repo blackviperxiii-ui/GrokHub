@@ -107,7 +107,8 @@ pub(super) fn execute_tool_batch(
             continue;
         }
         if local_turn {
-            let malformed = tools::schema_miss(&state.last_tools, &call.name, &call.arguments);
+            let malformed =
+                tools::local_schema_miss(&state.last_tools, &call.name, &call.arguments);
             crate::route::session_metrics::note_local_tool(
                 config_dir,
                 input.conversation_id,

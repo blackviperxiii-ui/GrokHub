@@ -219,17 +219,29 @@ fn fit_from(
     let fits = |out: &ResponsesRequest| request_tokens(out) <= budget;
     if s.tools || !fits(&out) {
         let before = out.tools.len();
-        out.tools.retain(|t| {
+        let extras =
+            crate::local_harness::disclosure::kept_extras(&req.conversation_id, CORE_TOOLS);
+        let extra = |t: &serde_json::Value| {
             t["name"]
                 .as_str()
-                .is_some_and(|name| CORE_TOOLS.contains(&name) || keep.contains(&name))
+                .is_some_and(|n| !keep.contains(&n) && extras.iter().any(|e| e == n))
+        };
+        out.tools.retain(|t| {
+            extra(t)
+                || t["name"]
+                    .as_str()
+                    .is_some_and(|name| CORE_TOOLS.contains(&name) || keep.contains(&name))
         });
         done.tools_cut = out.tools.len() < before;
         for t in out.tools.iter_mut() {
             names_only_index(t);
-            if t["name"].as_str().is_some_and(|name| keep.contains(&name)) {
+            if extra(t) || t["name"].as_str().is_some_and(|name| keep.contains(&name)) {
                 required_only(t);
             }
+        }
+        if !extras.is_empty() && !fits(&out) {
+            out.tools.retain(|t| !extra(t));
+            done.tools_cut = true;
         }
         s.tools = true;
     }

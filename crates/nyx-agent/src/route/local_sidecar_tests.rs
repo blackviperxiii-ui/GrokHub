@@ -128,6 +128,7 @@ pub(super) fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> 
         model: PathBuf::from("m.gguf"),
         embed: None,
         _embed_hold: None,
+        _pool: None,
         routed: false,
         launch_log: None,
         loaded_backend: Mutex::new(None),

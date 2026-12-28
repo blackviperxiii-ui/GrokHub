@@ -197,7 +197,14 @@ pub fn fetch_thinking(host: &str, port: u16, token: &str, timeout: Duration) -> 
         ..Default::default()
     });
     let resp = agent
-        .get(&format!("http://{url_host}:{port}/props"))
+        .get(&format!(
+            "http://{url_host}:{port}/props{}",
+            if super::local_sidecar::pooled(token) {
+                "?model=chat"
+            } else {
+                ""
+            }
+        ))
         .header("Authorization", &format!("Bearer {token}"))
         .call();
     match resp {

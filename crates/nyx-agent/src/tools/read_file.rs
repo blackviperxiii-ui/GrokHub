@@ -135,7 +135,8 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     if let Some(mime) = image_mime(&bytes) {
         return encode_image(&bytes, mime);
     }
-    let text = if nyx_core::pdf_text::is_pdf(&bytes) {
+    let is_pdf = nyx_core::pdf_text::is_pdf(&bytes);
+    let text = if is_pdf {
         match nyx_core::pdf_text::pages(&bytes) {
             Ok(pages) => page_lines(&pages),
             Err(e) => return ToolOutput::err(e.to_string()),
@@ -164,7 +165,11 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
     }
     let end = (start + limit as usize).min(lines.len());
     let sparse = crate::diet::current().sparse_line_numbers;
-    let out = numbered_lines(&lines, start, end, sparse);
+    let out = {
+        let _labels = (spooled.is_none() && !is_pdf)
+            .then(|| crate::local_harness::hashline::Labels::for_session(session));
+        numbered_lines(&lines, start, end, sparse)
+    };
     // A saved output reads back as the command's answer did: plain, or
     // fenced when the command fetched from outside.
     if let Some((_, fetched)) = spooled {
@@ -192,11 +197,14 @@ pub fn run(workspace: &Path, session: Option<&str>, args: &Value) -> ToolOutput 
 /// and every tenth line; the rest read `|line`.
 pub(super) fn numbered_lines(lines: &[&str], start: usize, end: usize, sparse: bool) -> String {
     let budget = super::output_budget::for_tool(READ_CHARS);
+    let anchors = crate::local_harness::hashline::active();
     let mut out = String::new();
     let mut used = 0usize;
     for (i, line) in lines[start..end].iter().enumerate() {
         let n = start + i + 1;
-        let label = if !sparse || i == 0 || n.is_multiple_of(10) {
+        let label = if anchors {
+            crate::local_harness::hashline::label(n, line)
+        } else if !sparse || i == 0 || n.is_multiple_of(10) {
             n.to_string()
         } else {
             String::new()
