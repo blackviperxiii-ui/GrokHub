@@ -8,11 +8,14 @@ import {
   printLabModels,
   printLabOpenFolder,
   printLabPreview,
+  printLabPurge,
   printLabRename,
+  printLabRestore,
   printLabSplit,
   type MeshWorkerProgress,
   type ModelFile,
   type SplitOutcome,
+  type TrashedModel,
 } from "./api";
 import { setPrintLabGeometry } from "./contextView";
 import { asModelFormat, decodeBase64, type ModelFormat } from "./decode";
@@ -512,11 +515,50 @@ export function Viewport({
       setSplit((now) => (now.kind !== "idle" && now.model === name ? { kind: "idle" } : now));
       changedModels();
       await refreshModels();
-      setNotice(`Deleted ${name}. A recoverable copy is in print-lab-trash.`);
+      setNotice(`Deleted ${name}. You can restore it from Recently deleted.`);
       return true;
     } catch (err) {
       setActionError(errorText(err));
       return false;
+    } finally {
+      setMutating(false);
+    }
+  }
+
+  async function restoreModel(item: TrashedModel): Promise<void> {
+    if (busy) return;
+    setMutating(true);
+    setActionError(null);
+    setNotice(null);
+    try {
+      const restored = await printLabRestore(item.id);
+      changedModels();
+      await refreshModels();
+      pickModel(restored.name);
+      setNotice(
+        restored.name === item.name
+          ? `Restored ${item.name}.`
+          : `Restored ${item.name} as ${restored.name}, because that name was taken.`,
+      );
+    } catch (err) {
+      setActionError(errorText(err));
+      // A locked file can be copied back and still not leave the trash.
+      await refreshModels();
+    } finally {
+      setMutating(false);
+    }
+  }
+
+  async function purgeModel(item: TrashedModel): Promise<void> {
+    if (busy) return;
+    setMutating(true);
+    setActionError(null);
+    setNotice(null);
+    try {
+      await printLabPurge(item.id);
+      setNotice(`Deleted ${item.name} forever.`);
+    } catch (err) {
+      setActionError(errorText(err));
     } finally {
       setMutating(false);
     }
@@ -563,6 +605,8 @@ export function Viewport({
         onPick={pickModel}
         onRename={renameModel}
         onDelete={deleteModel}
+        onRestore={restoreModel}
+        onPurge={purgeModel}
         onRefresh={() => {
           changedModels();
           setPreviewRevision((n) => n + 1);
