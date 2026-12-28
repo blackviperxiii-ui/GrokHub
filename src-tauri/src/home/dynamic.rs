@@ -735,14 +735,9 @@ mod tests {
         let src = sources(&d.0, &settings);
         let wait = |id: u64| {
             let start = Instant::now();
-            loop {
-                match crate::bg_runs::job_phase(id) {
-                    Some(crate::bg_runs::BgJobPhase::Running) => {
-                        assert!(start.elapsed() < Duration::from_secs(10));
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    _ => break,
-                }
+            while let Some(crate::bg_runs::BgJobPhase::Running) = crate::bg_runs::job_phase(id) {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
             }
         };
         let first = crate::bg_runs::start_job("Slice model", |_| Err("bad mesh".into())).unwrap();
