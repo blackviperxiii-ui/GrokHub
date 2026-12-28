@@ -1,0 +1,96 @@
+.agent-inbox {
+  border-bottom: 1px solid var(--border);
+  padding: 8px 12px;
+}
+
+.agent-inbox-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  white-space: pre-wrap;
+  min-height: 28px;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+}
+
+.agent-inbox-waiting {
+  color: var(--red-text);
+}
+
+.agent-inbox-body {
+  max-height: 40vh;
+  overflow-y: auto;
+  margin-top: 8px;
+}
+
+.agent-inbox-group {
+  margin: 12px 0 6px;
+  font-size: 0.85em;
+  color: var(--muted);
+}
+
+.agent-inbox-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-inbox-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  min-width: 0;
+}
+
+.agent-inbox-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.agent-inbox-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.agent-inbox-meta {
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+p.agent-inbox-meta {
+  margin: 4px 0 0;
+}
+
+.agent-inbox-result,
+.agent-inbox-progress {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 6px 0 0;
+}
+
+.agent-inbox-progress {
+  padding-left: 20px;
+}
+
+.agent-inbox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.agent-inbox-error {
+  color: var(--danger-text);
+  margin: 8px 0 0;
+}

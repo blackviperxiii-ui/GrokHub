@@ -1300,6 +1300,40 @@ pub fn save_report(chat: &str, cwd: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Save a background run's result into `chat` once. `None` when the chat is
+/// in a turn: the result stays in the background store until the turn ends.
+pub fn save_background_result(
+    chat: &str,
+    key: &str,
+    text: &str,
+) -> Result<Option<nyx_agent::BackgroundSave>, String> {
+    let mut late = late();
+    let entry = late.entry(chat.to_string()).or_default();
+    if entry.running {
+        return Ok(None);
+    }
+    let result = nyx_agent::record_background_result(chat, key, text);
+    if matches!(
+        result,
+        Ok(nyx_agent::BackgroundSave::Saved | nyx_agent::BackgroundSave::AlreadySaved)
+    ) {
+        entry.reload = true;
+    }
+    if !entry.reload && entry.pending.is_empty() {
+        late.remove(chat);
+    }
+    result.map(Some)
+}
+
+#[cfg(test)]
+pub(crate) fn background_test_turn(chat: &str, running: bool) {
+    if running {
+        turn_starts(chat);
+    } else {
+        turn_ends(chat);
+    }
+}
+
 /// Save a handled user + assistant exchange (e.g., chat model benching) into
 /// `chat` and mark any live engine to reload its history before its next turn.
 pub fn save_bench_exchange(
@@ -1343,19 +1377,21 @@ fn turn_starts(chat: &str) -> bool {
 
 /// The turn is saved: the reports that came meanwhile go in after it.
 fn turn_ends(chat: &str) {
-    let mut late = late();
-    let Some(entry) = late.get_mut(chat) else {
-        return;
-    };
-    entry.running = false;
-    for (cwd, text) in std::mem::take(&mut entry.pending) {
-        if write_report(chat, &cwd, &text).is_ok() {
-            entry.reload = true;
+    {
+        let mut late = late();
+        if let Some(entry) = late.get_mut(chat) {
+            entry.running = false;
+            for (cwd, text) in std::mem::take(&mut entry.pending) {
+                if write_report(chat, &cwd, &text).is_ok() {
+                    entry.reload = true;
+                }
+            }
+            if !entry.reload {
+                late.remove(chat);
+            }
         }
     }
-    if !entry.reload {
-        late.remove(chat);
-    }
+    crate::bg_runs::durable::turn_ended(chat);
 }
 
 /// The model badge for `conversation_id`'s reply, on-device or cloud, taken

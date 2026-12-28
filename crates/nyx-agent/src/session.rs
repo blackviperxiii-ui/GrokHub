@@ -94,6 +94,8 @@ enum Record {
     TurnOpen {
         at: u64,
     },
+    /// A background run's result was saved with this record, in the same write.
+    BackgroundDelivery(String),
 }
 
 /// What produced an assistant message: ids only.
@@ -298,6 +300,7 @@ const REACTION_RECORD: &str = "reaction";
 const REPLY_LINK_RECORD: &str = "reply_link";
 const TURN_ROUTE_RECORD: &str = "turn_route";
 const TURN_OPEN_RECORD: &str = "turn_open";
+const BACKGROUND_DELIVERY_RECORD: &str = "background_delivery";
 
 /// Shown in the chat when a turn was mid-save and the process died.
 pub const INTERRUPTED_HERE: &str = "Interrupted here";
@@ -730,6 +733,72 @@ fn read_head(path: &Path, fallback_id: &str) -> Option<SessionHead> {
 pub fn load_session(id: &str) -> Result<SessionInfo, String> {
     let _lock = file_lock();
     load_locked(id)
+}
+
+/// Create the originating chat when `/bg` is its first command, so the chat
+/// can be reopened and a later deletion can be told apart from a new chat.
+pub fn ensure_background_chat(id: &str, cwd: &str, model: &str, title: &str) -> Result<(), String> {
+    let id = safe_id(id)?;
+    if tombstoned(id) {
+        return Err("This chat was deleted.".into());
+    }
+    touch(id, cwd, model)?;
+    note_title(id, title)?;
+    bump_history();
+    Ok(())
+}
+
+/// What saving a background result did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundSave {
+    Saved,
+    AlreadySaved,
+    ChatDeleted,
+}
+
+/// Save a background result into its chat at most once. The message and its
+/// delivery key go into one write.
+pub fn record_background_result(
+    id: &str,
+    key: &str,
+    text: &str,
+) -> Result<BackgroundSave, String> {
+    let id = safe_id(id)?.to_string();
+    let path = session_file(&id)?;
+    let _lock = file_lock();
+    if tombstoned(&id) || !path.is_file() {
+        return Ok(BackgroundSave::ChatDeleted);
+    }
+    let info = load_locked(&id)?;
+    if info
+        .records
+        .iter()
+        .any(|r| matches!(r, Record::BackgroundDelivery(k) if k == key))
+    {
+        return Ok(BackgroundSave::AlreadySaved);
+    }
+    let item = InputItem::Message {
+        role: "assistant".into(),
+        content: vec![ContentPart::InputText(text.to_string())],
+    };
+    let mut lines = Vec::new();
+    for value in [
+        record_json(&Record::Item(redact_reply(&id, &item))),
+        usage_json(&Usage::default(), "", Some(nyx_core::now_ms())),
+        record_json(&Record::BackgroundDelivery(key.to_string())),
+    ] {
+        serde_json::to_writer(&mut lines, &value).map_err(|err| err.to_string())?;
+        lines.push(b'\n');
+    }
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .map_err(|err| err.to_string())?;
+    file.write_all(&lines).map_err(|err| err.to_string())?;
+    file.flush().map_err(|err| err.to_string())?;
+    file.sync_all().map_err(|err| err.to_string())?;
+    bump_history();
+    Ok(BackgroundSave::Saved)
 }
 
 /// [`load_session`] for a caller that holds [`file_lock`].
@@ -1700,7 +1769,7 @@ fn visible_slots(records: &[Record]) -> Vec<(Slot, InputItem)> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } => {}
+            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) => {}
         }
     }
     out
@@ -1866,7 +1935,7 @@ pub fn export_markdown(id: &str) -> Result<String, String> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } => {}
+            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) => {}
         }
     }
     Ok(out)
@@ -1937,7 +2006,7 @@ fn replay(records: &[Record]) -> Replay {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } => {}
+            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) => {}
             Record::Compaction { items, own, folded } => {
                 let at = match records.get(i + 1) {
                     Some(Record::Usage { at, .. }) => *at,
@@ -2576,6 +2645,7 @@ fn parse_record(value: &Value) -> Option<Record> {
                 arm: opt_string_field(value, "arm"),
             },
         }),
+        BACKGROUND_DELIVERY_RECORD => Some(Record::BackgroundDelivery(string_field(value, "key"))),
         TURN_OPEN_RECORD => Some(Record::TurnOpen {
             at: value.get("at").and_then(Value::as_u64).unwrap_or(0),
         }),
@@ -2593,7 +2663,7 @@ fn replay_items(records: &[Record]) -> Vec<InputItem> {
             | Record::Reaction { .. }
             | Record::ReplyLink { .. }
             | Record::TurnRoute { .. }
-            | Record::TurnOpen { .. } => {}
+            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_) => {}
             Record::Compaction { items: rebuilt, .. } => items = rebuilt.clone(),
         }
     }
@@ -2627,7 +2697,7 @@ fn visible_records(records: &[Record]) -> Vec<Record> {
                             | Record::Reaction { .. }
                             | Record::ReplyLink { .. }
                             | Record::TurnRoute { .. }
-                            | Record::TurnOpen { .. }
+                            | Record::TurnOpen { .. } | Record::BackgroundDelivery(_)
                     )
                 });
                 let first_own = items.len() - own;
@@ -2710,6 +2780,7 @@ fn record_json(record: &Record) -> Value {
             v
         }
         Record::TurnOpen { at } => json!({"type": TURN_OPEN_RECORD, "at": at}),
+        Record::BackgroundDelivery(key) => json!({"type": BACKGROUND_DELIVERY_RECORD, "key": key}),
     }
 }
 
