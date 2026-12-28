@@ -224,6 +224,19 @@ fn host_manifest() -> (Option<Manifest>, Option<&'static str>) {
         .clone()
 }
 
+/// After a GPU backend failure, the managed CUDA or ROCm engine can be
+/// replaced by the standard engine, which uses Vulkan.
+fn fallback_engine(config_dir: &Path) -> Option<Manifest> {
+    if !local_sidecar::gpu_notice().is_some_and(|n| n.get_engine) {
+        return None;
+    }
+    rd::installed_variant(config_dir)?;
+    if rd::find_engine(config_dir).as_deref() != Some(rd::server_path(config_dir).as_path()) {
+        return None;
+    }
+    rd::manifest_for_host()
+}
+
 pub fn engine_info(config_dir: &Path) -> EngineInfo {
     let ready = rd::engine_binary_available(config_dir);
     let st = state().lock().ok();
@@ -279,6 +292,18 @@ pub fn engine_info(config_dir: &Path) -> EngineInfo {
                     ls::size_label(m.asset.size / MIB)
                 );
             }
+        }
+        if let Some(m) = fallback_engine(config_dir)
+            && !downloading
+        {
+            if let Some(n) = local_sidecar::gpu_notice() {
+                hint.push_str(&format!(" · {}: {}", n.title, n.reason));
+            }
+            button = format!(
+                "Get engine {} ({})",
+                m.version,
+                ls::size_label(m.asset.size / MIB)
+            );
         }
         return EngineInfo {
             state: "ready".into(),
@@ -657,11 +682,17 @@ fn should_background_upgrade(config_dir: &Path, manifest: &Manifest) -> bool {
 }
 
 pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, String> {
-    let (manifest_opt, note) = host_manifest();
+    let fallback = fallback_engine(&config_dir);
+    let replacing = fallback.is_some();
+    let (manifest_opt, note) = match fallback {
+        Some(m) => (Some(m), None),
+        None => host_manifest(),
+    };
     let available = rd::engine_binary_available(&config_dir);
-    let upgrade = manifest_opt
-        .as_ref()
-        .is_some_and(|m| should_background_upgrade(&config_dir, m));
+    let upgrade = replacing
+        || manifest_opt
+            .as_ref()
+            .is_some_and(|m| should_background_upgrade(&config_dir, m));
     if available && !upgrade {
         return Ok(engine_info(&config_dir));
     }
@@ -753,6 +784,9 @@ pub fn start_engine(app: AppHandle, config_dir: PathBuf) -> Result<EngineInfo, S
         let (state_name, error) = match &out {
             EngineOutcome::Done { .. } => {
                 local_sidecar::stop_global();
+                if replacing {
+                    local_sidecar::clear_gpu_notice();
+                }
                 ("ready", None)
             }
             EngineOutcome::Failed(_) | EngineOutcome::BadChecksum => {

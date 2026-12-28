@@ -965,6 +965,9 @@ pub struct LocalAiView {
     /// Active unload/load step when a model transition is in progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loading_step: Option<local_sidecar::LoadStep>,
+    /// The GPU backend failed and the model runs on another backend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_notice: Option<local_sidecar::GpuNotice>,
     /// Quiet badge when this weak client borrows a paired host's GPU.
     #[cfg(desktop)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1431,6 +1434,7 @@ fn view_with(
         load_error,
         loading_model,
         loading_step,
+        gpu_notice: local_sidecar::gpu_notice(),
         #[cfg(desktop)]
         host_gpu: crate::hub_join::current_host_gpu_badge(),
     }
