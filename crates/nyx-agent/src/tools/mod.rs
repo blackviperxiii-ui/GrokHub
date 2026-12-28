@@ -985,7 +985,7 @@ pub(crate) fn dry_imagine_body(args: &Value) -> Result<Value, String> {
     Ok(media::build_media_call("image_generate", args)?.body)
 }
 
-pub use media::{imagine_client, run_media_tool, ImagineApi, ImagineSource};
+pub use media::{creative_cloud_image, imagine_client, run_media_tool, ImagineApi, ImagineSource};
 pub use show_panel::SHOW_PANEL;
 
 /// `web_fetch` and `web_search` outside a turn that installed the network:

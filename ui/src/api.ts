@@ -1058,6 +1058,8 @@ export interface TranscriptLine {
   reactions?: ReactionEntry[];
   model?: string;
   route?: string;
+  /** A Creative Moments picture shared with this message. */
+  picture?: string;
 }
 
 /** A saved chat as Chat shows it: the newest lines, and how many older ones were left out. */

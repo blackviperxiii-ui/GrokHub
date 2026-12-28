@@ -106,6 +106,8 @@ pub mod hub_join;
 pub mod hub_send;
 #[cfg(desktop)]
 pub mod hub_share;
+#[cfg(desktop)]
+pub mod creative_moments;
 pub mod imagine;
 pub mod inbox;
 #[cfg(desktop)]
@@ -5391,6 +5393,7 @@ pub fn run() {
                     move || chat_client(&proactive_dir).is_ok(),
                 );
                 proactive::conversations::start(app.handle().clone(), background_busy);
+                creative_moments::start(app.handle().clone(), background_busy);
             }
             // The local indexers read the scopes allowed in Permissions.
             #[cfg(desktop)]
@@ -5599,6 +5602,12 @@ pub fn run() {
             proactive::conversations::proactive_conversations_dial,
             #[cfg(desktop)]
             proactive::conversations::proactive_conversations_action,
+            #[cfg(desktop)]
+            creative_moments::creative_moments,
+            #[cfg(desktop)]
+            creative_moments::creative_moments_action,
+            #[cfg(desktop)]
+            creative_moments::creative_moments_caps,
             answer_inbox,
             reply_pick,
             cancel_chat,

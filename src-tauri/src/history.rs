@@ -71,6 +71,9 @@ pub struct Line {
     pub reply_to: Option<nyx_core::chat_meta::ReplyRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<nyx_core::chat_meta::ReactionEntry>,
+    /// A Creative Moments picture shared with this message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
 }
 
 /// A saved chat as the Chat page shows it.
@@ -295,9 +298,28 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 if nyx_core::hide_from_transcript("assistant", &text) {
                     continue;
                 }
-                let text = nyx_core::scrub_visible_assistant_text(
-                    &nyx_core::objectives::without_markers(&nyx_core::split_chip_trailer(&text).0),
+                let creative = nyx_core::creative_moments::parse_message(&text).and_then(
+                    |(caption, picture)| {
+                        let media = nyx_agent::session_media_dir(&info.id).ok()?;
+                        let path = Path::new(picture);
+                        let name = path.file_name()?.to_str()?;
+                        (path.parent() == Some(media.as_path())
+                            && name.starts_with("creative-")
+                            && name.ends_with(".png"))
+                        .then(|| (caption.to_string(), picture.to_string()))
+                    },
                 );
+                let (text, picture) = match creative {
+                    Some((caption, picture)) => (caption, Some(picture)),
+                    None => (
+                        nyx_core::scrub_visible_assistant_text(
+                            &nyx_core::objectives::without_markers(
+                                &nyx_core::split_chip_trailer(&text).0,
+                            ),
+                        ),
+                        None,
+                    ),
+                };
                 if text.trim().is_empty() {
                     continue;
                 }
@@ -306,6 +328,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                     role: Role::Assistant,
                     // The reply's chips block was never shown.
                     text,
+                    picture,
                     ..Line::default()
                 });
             }
@@ -632,6 +655,8 @@ fn delete_chats(config_dir: &Path, ids: &[String]) -> Deleted {
     crate::bg_runs::durable::forget_chats(config_dir, &gone);
     #[cfg(desktop)]
     crate::proactive::conversations::chats_deleted(config_dir, &gone);
+    #[cfg(desktop)]
+    crate::creative_moments::chats_deleted(config_dir, &gone);
     crate::claude_chat::forget_chats(config_dir, &gone);
     crate::turns::forget_marks(config_dir, &gone);
     let _pin_guard = PINS_LOCK.lock().unwrap_or_else(|e| e.into_inner());

@@ -136,6 +136,7 @@ pub mod thread_otbr;
 pub use nyx_proto::hub_sync;
 pub mod hygiene;
 pub mod ideas;
+pub mod creative_moments;
 pub mod image_engine;
 pub mod imagine;
 pub use nyx_proto::inhabit;

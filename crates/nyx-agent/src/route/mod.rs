@@ -56,6 +56,7 @@ pub mod local_habit;
 pub mod local_harmony;
 pub mod local_health;
 pub mod local_http;
+pub mod local_creative;
 pub mod local_image;
 pub mod local_kv;
 pub mod local_ladder;

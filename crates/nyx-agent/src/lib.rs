@@ -249,7 +249,7 @@ pub use run::{
 };
 pub use session::{
     active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,
-    ensure_background_chat, record_background_result, BackgroundSave,
+    ensure_background_chat, record_background_result, BackgroundSave, media_dir as session_media_dir,
     cancel_session, compacted_messages, delete_forks_of, delete_session, export_markdown,
     forget_message, fork_session, format_cost_ticks, history_generation, list_session_heads,
     list_sessions, load_session, local_title, merge_history, message_pairs, notify_history_changed,
@@ -311,7 +311,7 @@ pub use tools::print3d::prepare::{
     SliceReport as PrintLabSliceReport,
 };
 pub use tools::{
-    brave_key_present, confine as confine_workspace, deferred_tools_enabled,
+    brave_key_present, confine as confine_workspace, creative_cloud_image, deferred_tools_enabled,
     deferred_tools_settings, dispatch_for_job, execute, fetch_public_markdown,
     generative_ui_enabled, imagine_client, is_code_only_tool, is_readonly, public_only_resolve,
     run_media_tool, schemas_for, schemas_for_job, seal_brave_key, searxng_url_problem,
