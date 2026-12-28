@@ -69,6 +69,8 @@ describe("hunk review", () => {
     expect(within(diff).getByText("third new")).toBeInTheDocument();
     expect(within(diff).getByRole("button", { name: "Reject change 2 of 2" })).toBeEnabled();
     expect(screen.getByRole("status")).toHaveTextContent("Change rejected.");
+    // The diff already shows it, so the words are for screen readers only.
+    expect(screen.getByRole("status")).toHaveClass("sr-only");
     expect(diff).toHaveFocus();
   });
 
@@ -131,6 +133,7 @@ describe("Undo all", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       "Put every listed file back. The undone files are kept in /home/user/.grokhub/code-undone/1.",
     );
+    expect(screen.getByRole("status")).not.toHaveClass("sr-only");
   });
 });
 

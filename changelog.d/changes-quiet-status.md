@@ -1,0 +1,1 @@
+- Chat Changes: accepting, rejecting, keeping or undoing a change no longer prints a line saying so, and Undo all leaves alone a file whose name isn't valid text.

@@ -22,6 +22,7 @@ pub const HUNK_STALE: &str = "This change moved since it was shown. Look at the 
 pub const HUNK_FAILED: &str = "git couldn't apply this one change. Nothing was changed.";
 pub const MAY_PREDATE: &str =
     "This file may be older than the reply, and there's no copy to put back. It was left alone.";
+pub const ODD_NAME: &str = "This file's name isn't valid text, so it was left alone.";
 pub const NOT_KEPT: &str =
     "The files couldn't be copied somewhere safe first, so nothing was undone.";
 const MARKS: &str = "code-turn-marks.json";
@@ -502,8 +503,13 @@ fn top_spec(rel: &str) -> String {
 }
 
 /// `rel` as one file path from the top level: plain names only, no `.`/`..`.
+/// git's output is read as text, so a name that isn't valid text comes with
+/// the replacement character and could be the name of another file.
 fn one_file(rel: &str) -> Result<&str, String> {
     let rel = inside(rel)?;
+    if rel.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(ODD_NAME.into());
+    }
     if Path::new(rel)
         .components()
         .all(|c| matches!(c, std::path::Component::Normal(_)))
