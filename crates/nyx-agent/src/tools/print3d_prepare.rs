@@ -70,8 +70,15 @@ fn notify(event: &OutputWritten) {
 /// 0 reads, 1 writes copies, 2 acts on a printer and needs the person's tap.
 pub fn tier(name: &str) -> Option<u8> {
     match name {
-        MODELS | INSPECT | PROFILES | super::PRINTERS | super::STATUS | super::PREFLIGHT => Some(0),
-        REPAIR | SLICE => Some(1),
+        MODELS
+        | INSPECT
+        | PROFILES
+        | super::PRINTERS
+        | super::STATUS
+        | super::PREFLIGHT
+        | super::ledger::READ
+        | super::ledger::HISTORY => Some(0),
+        REPAIR | SLICE | super::ledger::WRITE => Some(1),
         other if super::PHYSICAL.contains(&other) => Some(2),
         _ => None,
     }

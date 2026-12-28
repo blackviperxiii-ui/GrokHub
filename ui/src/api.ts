@@ -1,5 +1,6 @@
 // Typed wrappers over the Tauri commands in src-tauri/src/lib.rs. In the web
 // app the same commands run on the paired desktop (./transport).
+import type { PulsePrint } from "./features/pulse-prints/api";
 import {
   call as invoke,
   convertFileSrc,
@@ -10,6 +11,7 @@ import {
   type UnlistenFn,
 } from "./transport";
 import { announcePersonalWrite } from "./features/memory/personalChanges";
+import type { MemoryFixOffer } from "./features/memory-fix/memoryFixApi";
 import { printLabViewFor } from "./features/print-lab/contextView";
 import type { ModRow, Mood, NyxLook, RunResult, StageOutcome, Staged, Theme } from "./features/api-types/apiTypes";
 
@@ -206,8 +208,6 @@ export type ChatEvent =
       status: string;
       /** The call's arguments while it runs, then its output. */
       detail: string;
-      /** The call's arguments, when they come apart from `detail`. */
-      args?: string;
       /** The picture file a finished image_generate or image_edit made; read it with `chatPicture`. */
       picture?: string;
       /** The video file a finished video_generate/edit/extend made; read it with `chatMedia`. */
@@ -1055,20 +1055,21 @@ export interface DeleteAllResult {
  * "thought": the model's thinking, saved where it was shown. */
 export type LineRole = "user" | "assistant" | "tools" | "thought";
 
-/** One saved tool step. */
-export interface SavedStep {
-  callId?: string;
+/** One tool call in a saved chat. `arguments` and `output` are cut short.
+ * "unfinished": the chat stopped before the tool gave a result. */
+export interface ToolStep {
+  callId: string;
   name: string;
-  args?: string;
-  output?: string;
-  status?: string;
+  arguments: string;
+  output: string;
+  status: "completed" | "failed" | "unfinished";
 }
 
 export interface TranscriptLine {
   role: LineRole;
   text: string;
-  /** On a "tools" line: its steps in order. Without them, `text` names them. */
-  steps?: SavedStep[];
+  /** What each tool of a "tools" line did, in order. */
+  steps?: ToolStep[];
   /** On a "thought" line. */
   source?: ThoughtSource;
   unverified?: string[];
@@ -1077,6 +1078,8 @@ export interface TranscriptLine {
   reactions?: ReactionEntry[];
   model?: string;
   route?: string;
+  /** A Creative Moments picture shared with this message. */
+  picture?: string;
 }
 
 /** A saved chat as Chat shows it: the newest lines, and how many older ones were left out. */
@@ -2105,6 +2108,8 @@ export interface PulsePost {
   weatherSeverity?: string;
   /** Local expiry line on an alert. */
   weatherUntil?: string;
+  /** Details for a card in the 3D Prints section. */
+  print3d?: PulsePrint;
 }
 
 /** A card kept with Save, on the Saved page. Stored apart from the feed
@@ -3476,6 +3481,8 @@ export interface LocalEngineInfo {
   sizeLabel: string;
   hint: string;
   button: string;
+  needsUpdate?: boolean;
+  outdated?: boolean;
   progress: LocalEngineProgress | null;
   error: string | null;
 }
@@ -3525,6 +3532,8 @@ export interface LocalAiView {
   forcedLabel: string | null;
   /** Last failed preferred-model load; cleared on Auto or a good load. */
   loadError: string | null;
+  /** One-click fixes for the last model that ran out of memory. */
+  memoryFix?: MemoryFixOffer | null;
   /** Preferred model is loading right now. */
   loadingModel: boolean;
   /** Active unload/load step when a model transition is in progress. */
@@ -6547,8 +6556,12 @@ export interface CodeTestResult {
 }
 
 /** With `conversationId`, for the folder that session works in. */
-export function codeTestPlan(command?: string | null, conversationId?: string): Promise<CodeTestPlan> {
-  return invoke<CodeTestPlan>("code_test_plan", { command: command ?? null, conversationId: conversationId ?? null });
+export function codeTestPlan(command?: string | null, conversationId?: string, shared = false): Promise<CodeTestPlan> {
+  return invoke<CodeTestPlan>("code_test_plan", {
+    command: command ?? null,
+    conversationId: conversationId ?? null,
+    ...(shared ? { shared: true } : {}),
+  });
 }
 
 /** With `conversationId`, in the folder that session works in. */

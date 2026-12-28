@@ -266,6 +266,9 @@ pub fn run_episode(
             Err(_) if k.halt.halted() || k.cancel.is_cancelled() => continue,
             Err(err) => return run.out(EpisodeStop::Error(err), String::new()),
         };
+        if !turn.reasoning.trim().is_empty() {
+            on_event(LoopEvent::Thought(turn.reasoning.clone()));
+        }
         on_event(LoopEvent::Usage(run.usage.clone()));
         if turn.truncated {
             if turn.out_of_budget() {
@@ -1219,6 +1222,10 @@ impl Run<'_, '_> {
 
     /// [`Self::verdict`] on args already hinted ([`Self::hinted`]).
     fn verdict_on(&self, call: &FunctionCall, hinted: Option<&Value>) -> GateOutcome {
+        // The episode's goal is the task the person gave it.
+        let _ask = (!crate::harness::provenance::has_ask_override()
+            && crate::harness::provenance::current().is_none())
+        .then(|| crate::harness::provenance::with_ask(&self.ep.goal));
         if call.name == tools::control::MERGE_WORK {
             return GateOutcome::Refuse {
                 reason: MERGE_NOT_HERE.into(),

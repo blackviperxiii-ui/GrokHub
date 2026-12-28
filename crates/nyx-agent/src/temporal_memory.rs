@@ -1002,6 +1002,25 @@ pub(crate) fn reflect_since(
     maintain(dir, now as u64)
 }
 
+/// Pending local follow-ups that are due, for proactive conversation starters.
+pub fn due_followups(dir: &Path, now: u64) -> Vec<String> {
+    if !background_enabled(dir) {
+        return Vec::new();
+    }
+    let vault = LearnedVault::new(dir);
+    let store = Store::at(dir).with_sealer(&vault);
+    if !store.exists() {
+        return Vec::new();
+    }
+    store
+        .followups(false)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f.due_at.is_none_or(|d| d <= now as i64))
+        .map(|f| mask(&f.text))
+        .collect()
+}
+
 /// Consolidate memory and prepare private drafts. No external actions run here.
 pub fn maintain(dir: &Path, now: u64) -> Result<(), String> {
     if !background_enabled(dir) {

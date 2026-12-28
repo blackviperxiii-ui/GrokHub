@@ -1,6 +1,7 @@
 //! Native engine. Sync HTTP, no CLI, no credential files.
 
 mod agent_message;
+mod atomic_write;
 mod auto_review;
 pub mod batch;
 pub mod behavior_prompt;
@@ -181,7 +182,8 @@ pub use eval::{
 };
 pub use events::{Engine, EngineParts, EpisodeSeed, NativeEngine, StampHalt};
 pub use file_checkpoint::{
-    before_write, begin_step, format_steps, list_steps, restore_step, StepInfo, MAX_BYTES, MAX_RUNS,
+    before_shell, before_write, begin_step, format_steps, list_steps, restore_step, StepInfo,
+    MAX_BYTES, MAX_RUNS,
 };
 pub use gate::{
     background_step_is_readonly, ClosedPermits, Gate, NoCards, PermAnswer, PermMode, PermitInbox,
@@ -247,15 +249,15 @@ pub use run::{
 };
 pub use session::{
     active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,
-    ensure_background_chat, record_background_result, BackgroundSave,
-    cancel_session, compacted_messages, delete_forks_of, delete_session, export_markdown,
-    forget_message, fork_session, format_cost_ticks, history_generation, list_session_heads,
-    list_sessions, load_session, local_title, merge_history, message_pairs, notify_history_changed,
-    reaction_rows,
-    record_compaction, record_turn, rename_session, reply_links, resume_input, session_file,
-    session_intact, shown_pairs, transcript_pairs, turn_is_open, turn_routes, turn_was_interrupted,
-    usage_label, user_lines, Forget, Forgotten, HistoryRow, RunGuard, SessionHead, SessionInfo,
-    TurnOrigin, TurnThought, UserKind, UserLine, FORGET_BUSY, INTERRUPTED_HERE,
+    cancel_session, compacted_messages, delete_forks_of, delete_session, ensure_background_chat,
+    export_markdown, forget_message, fork_session, format_cost_ticks, history_generation,
+    list_session_heads, list_sessions, load_session, local_title, media_dir as session_media_dir, merge_history, message_pairs,
+    notify_history_changed, reaction_rows, record_background_result, record_compaction,
+    record_turn, rename_session, reply_links, resume_input, session_file, session_intact,
+    shown_pairs, shown_rows, transcript_pairs, turn_is_open, turn_routes, turn_was_interrupted,
+    usage_label, user_lines, BackgroundSave, Forget, Forgotten, HistoryRow, RunGuard, SessionHead,
+    SessionInfo, ShownRow, TurnOrigin, TurnThought, UserKind, UserLine, FORGET_BUSY,
+    INTERRUPTED_HERE,
 };
 pub use session_tools::{
     cancel_open_todos, match_workflow, seed_from_card, seed_from_workflow, seed_session_from_card,
@@ -309,7 +311,7 @@ pub use tools::print3d::prepare::{
     SliceReport as PrintLabSliceReport,
 };
 pub use tools::{
-    brave_key_present, confine as confine_workspace, deferred_tools_enabled,
+    brave_key_present, confine as confine_workspace, creative_cloud_image, deferred_tools_enabled,
     deferred_tools_settings, dispatch_for_job, execute, fetch_public_markdown,
     generative_ui_enabled, imagine_client, is_code_only_tool, is_readonly, public_only_resolve,
     run_media_tool, schemas_for, schemas_for_job, seal_brave_key, searxng_url_problem,

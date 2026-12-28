@@ -31,7 +31,8 @@ export function isTraceItem(item: { kind: string }): item is TraceItem {
 export function toolState(status: string): ToolState {
   const s = status.toLowerCase();
   if (s === "failed" || s === "error") return "failed";
-  if (s === "pending" || s === "running" || s === "in_progress") return "running";
+  // "unfinished": a saved call that never gave a result.
+  if (s === "pending" || s === "running" || s === "in_progress" || s === "unfinished") return "running";
   return "done";
 }
 
@@ -47,7 +48,7 @@ export function joinsThought(
 /** A tool step after a new event for it. A call reports its arguments while it
  * runs and its output when it ends, so the arguments are kept aside. */
 export function updatedTool(was: ToolItem, event: Extract<ChatEvent, { kind: "tool" }>): ToolItem {
-  const args = event.args ?? was.args ?? (toolState(was.status) === "running" ? was.detail : "");
+  const args = was.args ?? (toolState(was.status) === "running" ? was.detail : "");
   return {
     ...event,
     ...(args ? { args } : {}),
@@ -157,9 +158,9 @@ export function savedTraceItems(line: TranscriptLine): TraceItem[] {
     kind: "tool",
     id: step.callId || `saved-step-${i}-${step.name}`,
     title: step.name,
-    status: step.status ?? "done",
-    detail: step.output ?? "",
-    ...(step.args ? { args: step.args } : {}),
+    status: step.status,
+    detail: step.output,
+    ...(step.arguments ? { args: step.arguments } : {}),
   }));
 }
 
@@ -222,8 +223,9 @@ function plain(line: string): string {
   return line.replace(/^\s*(?:#{1,6}|>|[-*+])\s+/, "").replace(/\*\*|__|`/g, "").trim();
 }
 
-const KEY_ARGS = ["path", "file_path", "file", "command", "cmd", "query", "pattern", "url", "name", "title"];
+const KEY_ARGS = ["path", "file_path", "target_file", "file", "command", "cmd", "query", "pattern", "url", "name", "title"];
 const ARG_PREVIEW_CAP = 80;
+const CLIPPED_PAIR = /"(\w+)"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
 
 /** The one argument that says what a call was about, on one line. */
 export function argPreview(args: string | undefined): string {
@@ -236,7 +238,10 @@ export function argPreview(args: string | undefined): string {
       const key = KEY_ARGS.find((name) => texts.includes(name)) ?? texts[0];
       value = key ? String(parsed[key]) : raw === "{}" ? "" : raw;
     } catch {
-      // Clipped JSON reads as it came.
+      // A saved call's arguments are cut short, so read the pairs that are whole.
+      const pairs = new Map(Array.from(raw.matchAll(CLIPPED_PAIR), (m) => [m[1], m[2]]));
+      const key = KEY_ARGS.find((name) => pairs.get(name));
+      if (key) value = pairs.get(key)!.replace(/\\(["\\/])/g, "$1");
     }
   }
   const line = value.replace(/\s+/g, " ").trim();

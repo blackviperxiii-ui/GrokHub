@@ -142,6 +142,7 @@ pub(super) fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> 
         refused: Default::default(),
         in_flight: Arc::new(AtomicUsize::new(0)),
         health_timeout: HEALTH_TIMEOUT,
+        managed: None,
     }
 }
 
@@ -740,6 +741,7 @@ fn gpu_launch() -> LaunchArgs {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     }
 }
 
@@ -1364,6 +1366,7 @@ fn llama_command_passes_api_key_only_in_child_environment() {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     };
     for args in [
         llama_args(Path::new("/m.gguf"), "127.0.0.1", 4711),
@@ -1398,8 +1401,13 @@ fn llama_args_with_perf_include_gpu_defaults() {
         disk_kind: nyx_core::local_profile::DiskKind::Unknown,
         ram_speed_mhz: None,
     });
-    let args = llama_args_with_perf(Path::new("/m.gguf"), "127.0.0.1", 9, &perf);
-    assert!(args.windows(2).any(|w| w == ["-ngl", "99"]));
+    let dir = crate::harness::test_dir("perf-gguf-layers");
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("m.gguf");
+    std::fs::write(&model, crate::route::local_autoconfig::tests::tiny_gguf()).unwrap();
+    let args = llama_args_with_perf(&model, "127.0.0.1", 9, &perf);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(args.windows(2).any(|w| w == ["-ngl", "17"]));
     assert!(args.windows(2).any(|w| w == ["-c", "16384"]));
     assert!(args.windows(2).any(|w| w == ["--flash-attn", "on"]));
 }
@@ -1430,6 +1438,7 @@ fn s4_ac4_rocm_table_emits_token_embd_cpu_override_and_windows_env() {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     };
     let args = llama_args_with_launch(Path::new("/m.gguf"), "127.0.0.1", 8080, &launch);
     assert!(
@@ -2113,7 +2122,19 @@ fn a_death_names_its_reason_from_the_log_and_the_exit() {
             signal(11)
         )
         .as_deref(),
-        Some("it crashed (segmentation fault) (last log line: load_tensors: loading model)")
+        Some("the Vulkan GPU backend failed: it crashed (segmentation fault) (ggml_vulkan: Found 1 Vulkan devices:)")
+    );
+    assert_eq!(
+        death_reason(
+            "ggml_cuda_init: found 1 ROCm devices (Total VRAM: 16368 MiB):\n",
+            code(1)
+        )
+        .as_deref(),
+        Some("the ROCm GPU backend failed: it exited with code 1 (ggml_cuda_init: found 1 ROCm devices (Total VRAM: 16368 MiB):)")
+    );
+    assert_eq!(
+        death_reason("ggml_cuda_init: found 1 CUDA devices:\n", None).as_deref(),
+        Some("the CUDA GPU backend failed (ggml_cuda_init: found 1 CUDA devices:)")
     );
     assert_eq!(
         death_reason("gguf_init_from_file: invalid magic characters 'xxxx'\n", code(1)).as_deref(),
@@ -2879,6 +2900,178 @@ fn forced_preferred_pick_never_falls_back_to_smaller_stand_in() {
     stop_global();
     clear_paths_cache();
     local_gov::reset_for_test();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A drafter only ever loads inside its model's own server: no file from the
+/// catalog's draft models can be picked as a chat model or a second server's.
+#[test]
+fn a_catalog_draft_model_is_never_a_server_of_its_own() {
+    let drafters: Vec<_> = nyx_core::local_setup::local_models()
+        .iter()
+        .filter_map(|m| ld::pair_for_file(m.file))
+        .map(|p| p.drafter)
+        .collect();
+    assert!(!drafters.is_empty());
+    for d in drafters {
+        assert!(!d.is_chat(), "{}", d.id);
+        assert!(helper_gguf(Path::new(d.file)), "{}", d.file);
+    }
+}
+
+/// A drafting server never answers a tool request: the same model starts
+/// again without its drafter, once. Background work gets no server until then.
+#[test]
+fn tool_use_restarts_a_drafting_server_without_its_drafter() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    local_gov::reset_for_test();
+    super::super::local_scale::clear_room();
+    let _on = crate::route::local::ForceOn::with(None);
+
+    let dir = crate::harness::test_dir("tools-drop-draft");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    let bin = dir.join("bin").join(llama_server_name());
+    std::fs::write(&bin, b"stub").unwrap();
+    let model = dir.join("models").join("gemma-4-26b-a4b.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": model.to_string_lossy(),
+            "ownFiles": [model.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    clear_refusals();
+    let profile = autoconfig::profile();
+    let tune_dir = autoconfig::tune_dir();
+    autoconfig::set_profile(
+        nyx_core::local_profile::LocalProfile {
+            os: "linux",
+            arch: "x86_64",
+            gpus: vec![],
+            cpu: nyx_core::local_profile::CpuInfo::new(
+                8,
+                4,
+                0,
+                nyx_core::local_picker::CpuSimd::Avx2,
+            ),
+            ram_mb: 32_768,
+            free_ram_mb: Some(24_000),
+            power: Default::default(),
+            thermal: nyx_core::local_profile::Thermal::Nominal,
+            free_disk_mb: 500_000,
+            disk_kind: nyx_core::local_profile::DiskKind::Unknown,
+            ram_speed_mhz: None,
+        },
+        dir.join("local"),
+    );
+
+    let drafting = |model: &Path| {
+        let mut side = idle_child_sidecar(600, unix_secs());
+        side.binary = bin.clone();
+        side.model = model.to_path_buf();
+        side.launch = Some(LaunchArgs {
+            draft: Some(Box::new(super::super::local_spec::DraftArgs {
+                kind: ld::DraftKind::Mtp,
+                model: Some(PathBuf::from("/home/user/models/drafters/heads.gguf")),
+                on_gpu: true,
+                flags: Default::default(),
+            })),
+            ..gpu_launch()
+        });
+        *global_slot().lock().unwrap() = Some(side);
+    };
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&starts);
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let mut s = idle_child_sidecar(600, unix_secs());
+        s.binary = paths.binary.clone();
+        s.model = paths.model.clone();
+        s.launch = Some(gpu_launch());
+        Ok(s)
+    }));
+    let drafts = || {
+        global_slot()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(Sidecar::drafting)
+    };
+
+    // Plain chat keeps the drafting server.
+    drafting(&model);
+    let drafted = |b: Busy| b.endpoint().expect("an endpoint").drafting;
+    assert!(drafted(acquire(&dir).expect("a server")));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+
+    // A tool request restarts it without the drafter, once.
+    super::super::local_spec::note_tools();
+    for _ in 0..2 {
+        assert!(!drafted(acquire(&dir).expect("a server")));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(drafts(), Some(false));
+
+    // Background work doesn't cut the reply still running on it.
+    drafting(&model);
+    let reply = busy();
+    {
+        let _bg =
+            super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Background);
+        assert_eq!(acquire(&dir).err().as_deref(), Some(DROPPING_DRAFT));
+    }
+    assert_eq!(drafts(), Some(true));
+    assert!(local_gov::restart_due());
+    // Nor does a chat's: it gives up, and the next one gets the restart.
+    local_gov::reset_for_test();
+    assert!(drafting_a_reply());
+    {
+        let _pin = crate::perm::ConfigGuard::set(&dir);
+        assert_eq!(
+            crate::route::local::no_runtime_msg(),
+            "The on-device model is still writing another reply. Try again in a moment."
+        );
+    }
+    // A restart that is due waits for the reply too, and stays due.
+    local_gov::request_restart();
+    tick_governor();
+    assert_eq!(drafts(), Some(true));
+    assert!(local_gov::restart_due());
+    local_gov::reset_for_test();
+    assert_eq!(acquire(&dir).err().as_deref(), Some(DROPPING_DRAFT));
+    assert_eq!(drafts(), Some(true));
+    assert!(local_gov::restart_due());
+    drop(reply);
+    assert!(!drafting_a_reply());
+    assert!(!drafted(acquire(&dir).expect("a server")));
+    assert_eq!(drafts(), Some(false));
+
+    // Only a background job on it: a chat doesn't give up for that.
+    local_gov::reset_for_test();
+    drafting(&model);
+    let job = {
+        let _bg =
+            super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Background);
+        busy()
+    };
+    assert!(!drafting_a_reply());
+    assert!(!drafted(acquire(&dir).expect("a server")));
+    drop(job);
+
+    stop_global();
+    clear_paths_cache();
+    local_gov::reset_for_test();
+    if let Some((p, d)) = profile.zip(tune_dir) {
+        autoconfig::set_profile(p, d);
+    } else {
+        autoconfig::forget_profile();
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

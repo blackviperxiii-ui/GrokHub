@@ -61,6 +61,7 @@ import {
   type ActivityItem,
 } from "./activity";
 import { ActivityDock } from "./ActivityDock";
+import { ProactiveConversationBanner } from "./features/proactive-conversations/ProactiveConversations";
 import { Automations, resultLine, type RunNotice } from "./Automations";
 import { NoticeBell } from "./NoticeBell";
 import { ToastStack } from "./features/toasts/ToastStack";
@@ -232,6 +233,7 @@ export function App() {
   const [printLabJump, setPrintLabJump] = useState<{
     tab: "viewport" | "printers";
     modelPath?: string;
+    libraryModel?: string;
     n: number;
   }>({ tab: "viewport", n: 0 });
   const openPrintLab = useCallback(
@@ -1053,6 +1055,14 @@ export function App() {
               onOpenInterests={() => run({ kind: "settings", section: "pulse" })}
               onOpenPersonal={() => setView("memory")}
               onOpenModel={caps.localAi ? openModel : undefined}
+              onOpenPrintLab={
+                caps.printLab && !caps.remote
+                  ? (libraryModel) => {
+                      setPrintLabJump((now) => ({ tab: "viewport", libraryModel, n: now.n + 1 }));
+                      setView("print-lab");
+                    }
+                  : undefined
+              }
               remote={Boolean(caps.remote)}
             />
           </Page>
@@ -1180,6 +1190,7 @@ export function App() {
               key={printLabJump.n}
               startTab={printLabJump.tab}
               importPath={printLabJump.modelPath}
+              initialModel={printLabJump.libraryModel}
               onOpenChat={openSaved}
             />
           </Page>
@@ -1438,6 +1449,9 @@ export function App() {
         />
       )}
       <CloseDirtyPrompt />
+      {!caps.remote && (
+        <ProactiveConversationBanner onOpen={openSaved} openedId={open?.id} suppressed={modalOpen} />
+      )}
       <ToastStack notices={notices} onAction={noticeAction} suppressed={modalOpen} />
     </div>
   );

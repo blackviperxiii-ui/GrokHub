@@ -246,6 +246,7 @@ impl RouterPreset {
             for (key, value) in [
                 ("threads", Some(l.threads.to_string())),
                 ("threads-batch", l.threads_batch.map(|v| v.to_string())),
+                ("batch-size", l.batch.map(|v| v.to_string())),
                 ("ubatch-size", l.run.ubatch.map(|v| v.to_string())),
                 ("poll", l.run.poll.map(|v| v.to_string())),
                 ("prio", l.run.prio.map(|v| v.to_string())),
@@ -576,6 +577,7 @@ mod tests {
             cpu_only: false,
             run: Default::default(),
             projector: None,
+            batch: None,
         };
 
         // A projector beside the model in the folder isn't loaded on its own:

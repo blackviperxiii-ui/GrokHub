@@ -1,6 +1,6 @@
 //! Heuristic name resolution: same file, then import, then unique workspace hit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::{params, Connection};
@@ -16,8 +16,185 @@ struct Sym {
 /// local name, original name, import path
 type ImportBind = (String, String, String);
 
+/// Files and symbol names affected by one sync.
+#[derive(Default)]
+pub struct Changes {
+    pub files: HashSet<i64>,
+    pub names: HashSet<String>,
+    pub added_or_removed: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Edge {
+    id: i64,
+    src_file: i64,
+    src_symbol: Option<i64>,
+    dst_name: String,
+    kind: String,
+    dst_symbol: Option<i64>,
+}
+
+const EDGE_SELECT: &str = "SELECT id, src_file, src_symbol, dst_name, kind, dst_symbol FROM edges";
+
+fn edge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Edge> {
+    Ok(Edge {
+        id: r.get(0)?,
+        src_file: r.get(1)?,
+        src_symbol: r.get(2)?,
+        dst_name: r.get(3)?,
+        kind: r.get(4)?,
+        dst_symbol: r.get(5)?,
+    })
+}
+
 pub fn resolve_all(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn.prepare(EDGE_SELECT).map_err(err)?;
+    let edges = stmt
+        .query_map([], edge_row)
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    drop(stmt);
+    let imports = load_imports(conn)?;
     let symbols = load_symbols(conn)?;
+    resolve_edges(conn, edges, symbols, &imports)
+}
+
+/// Re-resolve outgoing edges of changed files and incoming edges that may
+/// refer to symbols or paths that were added, changed, or removed.
+pub fn resolve_changed(conn: &Connection, changes: &Changes) -> Result<(), String> {
+    if changes.files.is_empty() && changes.names.is_empty() && changes.added_or_removed.is_empty() {
+        return Ok(());
+    }
+    let imports = load_imports(conn)?;
+    let mut edges: HashMap<i64, Edge> = HashMap::new();
+
+    {
+        let mut by_file = conn
+            .prepare(&format!("{EDGE_SELECT} WHERE src_file = ?1"))
+            .map_err(err)?;
+        for file in &changes.files {
+            for e in by_file.query_map([file], edge_row).map_err(err)? {
+                let e = e.map_err(err)?;
+                edges.insert(e.id, e);
+            }
+        }
+
+        let mut by_name = conn
+            .prepare(&format!(
+                "{EDGE_SELECT} WHERE dst_name = ?1 AND kind != 'contains'"
+            ))
+            .map_err(err)?;
+        for name in &changes.names {
+            for e in by_name.query_map([name], edge_row).map_err(err)? {
+                let e = e.map_err(err)?;
+                edges.insert(e.id, e);
+            }
+        }
+
+        let mut modules: HashSet<String> = HashSet::new();
+        let mut root_index = false;
+        for path in &changes.added_or_removed {
+            let p = Path::new(path);
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                modules.extend(tokens(stem));
+                if matches!(stem, "index" | "mod" | "__init__") {
+                    match p
+                        .parent()
+                        .and_then(|d| d.file_name())
+                        .and_then(|s| s.to_str())
+                    {
+                        Some(parent) => modules.extend(tokens(parent)),
+                        None => root_index = true,
+                    }
+                }
+            }
+        }
+
+        let mut by_file_name = conn
+            .prepare(&format!(
+                "{EDGE_SELECT} WHERE src_file = ?1 AND dst_name = ?2 AND kind != 'contains'"
+            ))
+            .map_err(err)?;
+        for (src_file, imps) in &imports {
+            if changes.files.contains(src_file) {
+                continue;
+            }
+            for (local, orig, path) in imps {
+                let path_changed = !changes.added_or_removed.is_empty()
+                    && (root_index || tokens(path).iter().any(|t| modules.contains(t)));
+                if changes.names.contains(orig) || path_changed {
+                    for e in by_file_name
+                        .query_map(params![src_file, local], edge_row)
+                        .map_err(err)?
+                    {
+                        let e = e.map_err(err)?;
+                        edges.insert(e.id, e);
+                    }
+                }
+            }
+        }
+    }
+
+    if edges.is_empty() {
+        return Ok(());
+    }
+    let edges: Vec<Edge> = edges.into_values().collect();
+
+    let mut needed: HashSet<&str> = HashSet::new();
+    for e in &edges {
+        if e.kind != "contains" {
+            needed.insert(e.dst_name.as_str());
+            if let Some(imps) = imports.get(&e.src_file) {
+                for (local, orig, _) in imps {
+                    if local == &e.dst_name {
+                        needed.insert(orig.as_str());
+                    }
+                }
+            }
+        }
+    }
+    // Load in row order so ties between duplicate symbols keep the same result.
+    let mut symbols: Vec<Sym> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, file_id, name, kind FROM symbols WHERE name = ?1")
+            .map_err(err)?;
+        for name in needed {
+            for s in stmt.query_map([name], sym_row).map_err(err)? {
+                symbols.push(s.map_err(err)?);
+            }
+        }
+        let mut stmt = conn
+            .prepare("SELECT id, file_id, name, kind FROM symbols WHERE file_id = ?1")
+            .map_err(err)?;
+        let mut seen: HashSet<i64> = symbols.iter().map(|s| s.id).collect();
+        for file in &changes.files {
+            for s in stmt.query_map([file], sym_row).map_err(err)? {
+                let s = s.map_err(err)?;
+                if seen.insert(s.id) {
+                    symbols.push(s);
+                }
+            }
+        }
+    }
+    symbols.sort_by_key(|s| s.id);
+    resolve_edges(conn, edges, symbols, &imports)
+}
+
+fn tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn resolve_edges(
+    conn: &Connection,
+    edges: Vec<Edge>,
+    symbols: Vec<Sym>,
+    imports: &HashMap<i64, Vec<ImportBind>>,
+) -> Result<(), String> {
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_file_name: HashMap<(i64, String), Vec<usize>> = HashMap::new();
     for (i, s) in symbols.iter().enumerate() {
@@ -27,63 +204,91 @@ pub fn resolve_all(conn: &Connection) -> Result<(), String> {
             .or_default()
             .push(i);
     }
-    let files = load_files(conn)?;
-    let imports = load_imports(conn)?;
+    let files = Files::new(load_files(conn)?);
+    let parents = if edges.iter().any(|e| e.kind == "contains") {
+        load_parents(conn)?
+    } else {
+        HashMap::new()
+    };
+    let mut update = conn
+        .prepare("UPDATE edges SET dst_symbol = ?1 WHERE id = ?2")
+        .map_err(err)?;
 
-    let mut stmt = conn
-        .prepare("SELECT id, src_file, dst_name, kind FROM edges WHERE kind != 'contains'")
-        .map_err(|e| e.to_string())?;
-    let rows: Vec<(i64, i64, String, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
-    drop(stmt);
-
-    for (edge_id, src_file, dst_name, kind) in rows {
+    for e in edges {
+        if e.kind == "contains" {
+            let child = by_file_name
+                .get(&(e.src_file, e.dst_name.clone()))
+                .and_then(|idxs| {
+                    idxs.iter()
+                        .map(|&i| &symbols[i])
+                        .find(|s| parents.get(&s.id).copied().flatten() == e.src_symbol)
+                });
+            if let Some(child) = child
+                && e.dst_symbol != Some(child.id)
+            {
+                update.execute(params![child.id, e.id]).map_err(err)?;
+            }
+            continue;
+        }
         let target = pick(
-            &dst_name,
-            &kind,
-            src_file,
+            &e.dst_name,
+            &e.kind,
+            e.src_file,
             &symbols,
             &by_name,
             &by_file_name,
             &files,
-            &imports,
+            imports,
         );
-        conn.execute(
-            "UPDATE edges SET dst_symbol = ?1 WHERE id = ?2",
-            params![target, edge_id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-
-    let mut cstmt = conn
-        .prepare("SELECT id, src_file, src_symbol, dst_name FROM edges WHERE kind = 'contains'")
-        .map_err(|e| e.to_string())?;
-    let crows: Vec<(i64, i64, Option<i64>, String)> = cstmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
-    drop(cstmt);
-
-    let parents = load_parents(conn)?;
-    for (edge_id, src_file, src_symbol, dst_name) in crows {
-        let child = symbols.iter().find(|s| {
-            s.file_id == src_file
-                && s.name == dst_name
-                && parents.get(&s.id).copied().flatten() == src_symbol
-        });
-        if let Some(child) = child {
-            conn.execute(
-                "UPDATE edges SET dst_symbol = ?1 WHERE id = ?2",
-                params![child.id, edge_id],
-            )
-            .map_err(|e| e.to_string())?;
+        if target != e.dst_symbol {
+            update.execute(params![target, e.id]).map_err(err)?;
         }
     }
     Ok(())
+}
+
+fn err(e: rusqlite::Error) -> String {
+    e.to_string()
+}
+
+/// File paths indexed by full path and by every path suffix.
+struct Files {
+    by_id: HashMap<i64, String>,
+    exact: HashMap<String, i64>,
+    suffixes: HashMap<String, i64>,
+}
+
+impl Files {
+    fn new(by_id: HashMap<i64, String>) -> Self {
+        let mut exact = HashMap::new();
+        let mut suffixes: HashMap<String, i64> = HashMap::new();
+        for (&id, path) in &by_id {
+            exact.insert(path.clone(), id);
+            for (idx, _) in path.match_indices('/') {
+                let suffix = &path[idx + 1..];
+                match suffixes.get(suffix) {
+                    Some(&other) => {
+                        let old = &by_id[&other];
+                        if (path.len(), path.as_str(), id) < (old.len(), old.as_str(), other) {
+                            suffixes.insert(suffix.to_string(), id);
+                        }
+                    }
+                    None => {
+                        suffixes.insert(suffix.to_string(), id);
+                    }
+                }
+            }
+        }
+        Self {
+            by_id,
+            exact,
+            suffixes,
+        }
+    }
+
+    fn get(&self, id: &i64) -> Option<&String> {
+        self.by_id.get(id)
+    }
 }
 
 fn pick(
@@ -93,7 +298,7 @@ fn pick(
     symbols: &[Sym],
     by_name: &HashMap<String, Vec<usize>>,
     by_file_name: &HashMap<(i64, String), Vec<usize>>,
-    files: &HashMap<i64, String>,
+    files: &Files,
     imports: &HashMap<i64, Vec<ImportBind>>,
 ) -> Option<i64> {
     if let Some(idxs) = by_file_name.get(&(src_file, dst_name.to_string()))
@@ -126,6 +331,11 @@ fn pick(
                 }
             }
         }
+    }
+    // Generic references need a local definition or an explicit import.
+    // Calls and type relationships may still use a unique workspace match.
+    if kind == "references" {
+        return None;
     }
     if let Some(idxs) = by_name.get(dst_name)
         && idxs.len() == 1
@@ -171,7 +381,7 @@ fn kind_fits(sym_kind: &str, edge_kind: &str) -> bool {
     }
 }
 
-fn map_import(src_file: i64, import_path: &str, files: &HashMap<i64, String>) -> Option<i64> {
+fn map_import(src_file: i64, import_path: &str, files: &Files) -> Option<i64> {
     let src = files.get(&src_file)?;
     let cleaned = import_path
         .trim()
@@ -256,7 +466,7 @@ fn normalize_rel(path: &str) -> String {
     parts.join("/")
 }
 
-fn find_path(norm: &str, files: &HashMap<i64, String>) -> Option<i64> {
+fn find_path(norm: &str, files: &Files) -> Option<i64> {
     let stem = norm.trim_end_matches('/').trim_start_matches("./");
     let candidates = [
         stem.to_string(),
@@ -273,30 +483,26 @@ fn find_path(norm: &str, files: &HashMap<i64, String>) -> Option<i64> {
         format!("src/{stem}.rs"),
         format!("src/{stem}/mod.rs"),
     ];
-    let mut exact: Vec<(i64, &str)> = files
+    let exact = candidates
         .iter()
-        .filter(|(_, path)| candidates.iter().any(|c| path.as_str() == c))
-        .map(|(id, path)| (*id, path.as_str()))
-        .collect();
-    if !exact.is_empty() {
-        exact.sort_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(&b.0)));
-        return Some(exact[0].0);
+        .filter_map(|c| files.exact.get(c).copied())
+        .min_by(|&a, &b| files.by_id[&a].cmp(&files.by_id[&b]).then(a.cmp(&b)));
+    if exact.is_some() {
+        return exact;
     }
-    let mut suffix: Vec<(i64, &str)> = files
+    candidates
         .iter()
-        .filter(|(_, path)| candidates.iter().any(|c| path.ends_with(&format!("/{c}"))))
-        .map(|(id, path)| (*id, path.as_str()))
-        .collect();
-    suffix.sort_by(|a, b| {
-        a.1.len()
-            .cmp(&b.1.len())
-            .then(a.1.cmp(b.1))
-            .then(a.0.cmp(&b.0))
-    });
-    suffix.first().map(|(id, _)| *id)
+        .filter_map(|c| files.suffixes.get(c).copied())
+        .min_by(|&a, &b| {
+            let (pa, pb) = (&files.by_id[&a], &files.by_id[&b]);
+            pa.len()
+                .cmp(&pb.len())
+                .then_with(|| pa.cmp(pb))
+                .then(a.cmp(&b))
+        })
 }
 
-fn find_mod(rest: &str, files: &HashMap<i64, String>) -> Option<i64> {
+fn find_mod(rest: &str, files: &Files) -> Option<i64> {
     let rest = rest.trim_matches('/');
     if rest.is_empty() {
         return None;
@@ -304,21 +510,21 @@ fn find_mod(rest: &str, files: &HashMap<i64, String>) -> Option<i64> {
     find_path(rest, files)
 }
 
+fn sym_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Sym> {
+    Ok(Sym {
+        id: r.get(0)?,
+        file_id: r.get(1)?,
+        name: r.get(2)?,
+        kind: r.get(3)?,
+    })
+}
+
 fn load_symbols(conn: &Connection) -> Result<Vec<Sym>, String> {
     let mut stmt = conn
         .prepare("SELECT id, file_id, name, kind FROM symbols")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok(Sym {
-                id: r.get(0)?,
-                file_id: r.get(1)?,
-                name: r.get(2)?,
-                kind: r.get(3)?,
-            })
-        })
-        .map_err(|e| e.to_string())?;
-    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+        .map_err(err)?;
+    let rows = stmt.query_map([], sym_row).map_err(err)?;
+    rows.collect::<Result<_, _>>().map_err(err)
 }
 
 fn load_files(conn: &Connection) -> Result<HashMap<i64, String>, String> {

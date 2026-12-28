@@ -51,6 +51,13 @@ pub struct Manual {
     pub ngl: Option<u32>,
     pub ctx: Option<u32>,
     pub threads: Option<u32>,
+    /// Prompt-processing threads; may use SMT threads. Unset keeps them at
+    /// the performance cores.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads_batch: Option<u32>,
+    /// MoE layers whose experts stay in RAM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n_cpu_moe: Option<u32>,
     /// `auto`, `q8` or `q4`.
     pub kv: String,
     /// Minutes without a request before the model unloads.
@@ -69,6 +76,8 @@ impl Default for Manual {
             ngl: None,
             ctx: None,
             threads: None,
+            threads_batch: None,
+            n_cpu_moe: None,
             kv: "auto".into(),
             idle_minutes: 10,
             never_unload: false,
@@ -153,6 +162,7 @@ impl LocalAiConfig {
         m.ngl = m.ngl.map(|n| n.min(NGL_MAX));
         m.ctx = m.ctx.map(|c| c.clamp(CTX_MIN, CTX_MAX));
         m.threads = m.threads.map(|t| t.clamp(1, max_threads.max(1)));
+        m.threads_batch = m.threads_batch.map(|t| t.clamp(1, max_threads.max(1)));
         m.idle_minutes = m.idle_minutes.clamp(1, IDLE_MAX_MIN);
         m.allow_apps = app_list(&m.allow_apps);
         m.deny_apps = app_list(&m.deny_apps);
@@ -190,6 +200,8 @@ impl LocalAiConfig {
             ngl: m.ngl,
             ctx: m.ctx,
             threads: m.threads,
+            threads_batch: m.threads_batch,
+            n_cpu_moe: m.n_cpu_moe,
             kv: match m.kv.as_str() {
                 "q8" => Some(local_autoconfig::KvType::Q8),
                 "q4" => Some(local_autoconfig::KvType::Q4),
@@ -960,11 +972,17 @@ pub struct LocalAiView {
     pub forced_label: Option<String>,
     /// Last failed preferred-model load; cleared on Auto or a good load.
     pub load_error: Option<String>,
+    /// One-click fixes for the last model that ran out of memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_fix: Option<nyx_agent::route::local_oom::Offer>,
     /// Preferred model is loading right now.
     pub loading_model: bool,
     /// Active unload/load step when a model transition is in progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loading_step: Option<local_sidecar::LoadStep>,
+    /// The GPU backend failed and the model runs on another backend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_notice: Option<local_sidecar::GpuNotice>,
     /// Quiet badge when this weak client borrows a paired host's GPU.
     #[cfg(desktop)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1096,6 +1114,29 @@ fn set_preferred_with(
         }
     }
     Ok(refresh(config_dir))
+}
+
+/// Save one of [`LocalAiView::memory_fix`]'s fixes and load the model again.
+pub fn apply_memory_fix(
+    config_dir: &Path,
+    fix: nyx_agent::route::local_oom::MemoryFix,
+) -> Result<LocalAiView, String> {
+    use nyx_agent::route::local_oom::{self, Next};
+    let pick = match local_oom::apply(config_dir, fix)? {
+        Next::Pick(id) => id.to_string(),
+        Next::Reload => load(config_dir).preferred_model.trim().to_string(),
+    };
+    local_sidecar::stop_global();
+    nyx_agent::route::local::clear_start_error();
+    if !pick.is_empty() {
+        return set_preferred(config_dir, &pick);
+    }
+    local_sidecar::clear_refusals();
+    match local_sidecar::ensure_global(config_dir) {
+        // Still too big: the page offers what is left.
+        Err(err) if local_oom::offer(config_dir).is_none() => Err(err),
+        _ => Ok(refreshed(config_dir)),
+    }
 }
 
 #[cfg(unix)]
@@ -1413,6 +1454,9 @@ fn view_with(
             }
         })
     };
+    let memory_fix = crate::local_use::is_on(config_dir)
+        .then(|| nyx_agent::route::local_oom::offer(config_dir))
+        .flatten();
     LocalAiView {
         limits: limits(machine, std::env::consts::OS, &env),
         engine,
@@ -1429,8 +1473,10 @@ fn view_with(
         model_choices,
         forced_label,
         load_error,
+        memory_fix,
         loading_model,
         loading_step,
+        gpu_notice: local_sidecar::gpu_notice(),
         #[cfg(desktop)]
         host_gpu: crate::hub_join::current_host_gpu_badge(),
     }
@@ -1531,6 +1577,8 @@ pub(crate) fn view_isolated(config_dir: &Path) -> LocalAiView {
         button: String::new(),
         progress: None,
         error: None,
+        needs_update: false,
+        outdated: false,
     };
     view_with(
         config_dir,

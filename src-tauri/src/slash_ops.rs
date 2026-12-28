@@ -179,20 +179,41 @@ pub fn run(op: Op, cx: &Ctx) -> Result<Applied, String> {
             let id = chat(cx)?;
             let _config = ConfigGuard::set(cx.config_dir);
             let steps = nyx_agent::list_steps(id);
-            let last = steps
-                .last()
-                .ok_or("No agent file checkpoints yet. Edit a file in this chat first.")?;
+            // Newer steps that saved nothing can't be undone; say so.
+            let kept = steps.iter().rposition(|s| !s.files.is_empty());
+            let newer = &steps[kept.map_or(0, |at| at + 1)..];
+            let lost = newer
+                .iter()
+                .filter_map(|s| {
+                    let gaps = s.partial.as_ref()?;
+                    Some(format!(" Step {} can't be undone: {gaps}.", s.step))
+                })
+                .collect::<String>();
+            let Some(last) = kept.map(|at| &steps[at]) else {
+                return Err(if lost.is_empty() {
+                    "No agent file checkpoints yet. Edit a file in this chat first.".into()
+                } else {
+                    lost.trim_start().to_string()
+                });
+            };
             if !yes {
+                let partial = last
+                    .partial
+                    .as_ref()
+                    .map(|gaps| {
+                        format!(" This checkpoint is partial, so changes to these stay: {gaps}.")
+                    })
+                    .unwrap_or_default();
                 return confirm(
                     format!(
-                        "Put back {} as they were before step {}? Today's versions are saved first, so /rewind step can undo it.",
+                        "Put back {} as they were before step {}? Today's versions are saved first, so /rewind step can undo it.{partial}{lost}",
                         last.files.join(", "),
                         last.step
                     ),
                     "/rewind files yes",
                 );
             }
-            notice(nyx_agent::restore_step(id, last.step)?)
+            notice(nyx_agent::restore_step(id, last.step)? + &lost)
         }
         Op::Recall(query) => {
             let _config = ConfigGuard::set(cx.config_dir);

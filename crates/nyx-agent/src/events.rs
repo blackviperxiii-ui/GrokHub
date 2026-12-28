@@ -682,6 +682,7 @@ impl NativeEngine {
                 &session, &cwd, &model, &fresh, &thoughts, &delta, meter, typed,
             );
         }
+        let _ = crate::session::note_failed_calls(&session, &shown.marks.failed);
         let stop = match out.stop {
             StopReason::EndTurn => "end_turn".to_string(),
             StopReason::Cancelled => "cancelled".to_string(),
@@ -789,6 +790,8 @@ impl NativeEngine {
         // Values held for the chat leave text, thoughts and tool cards here
         // too, and the thoughts are kept for the save, as in `prompt`.
         let mut shown = crate::held::Shown::new(&session);
+        let _ask =
+            crate::harness::provenance::with_ask(if open && seed.resume { &ep.goal } else { text });
         let out = crate::episode::run_episode(&k, ep, view, &mut |ev| {
             let ev = match ev {
                 LoopEvent::Usage(u) => {

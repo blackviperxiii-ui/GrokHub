@@ -102,18 +102,6 @@ export interface PreviewAsset {
   bytesBase64: string;
 }
 
-export interface FilamentSpool {
-  id: string;
-  material: string;
-  color: string;
-  grams: number;
-  printer: string;
-}
-
-export interface FilamentLedger {
-  spools: FilamentSpool[];
-}
-
 export function printLabFleet(): Promise<FleetView> {
   return call<FleetView>("print_lab_fleet");
 }
@@ -144,10 +132,6 @@ export function printLabPreview(name?: string): Promise<PreviewAsset> {
 
 export function printLabBlenderPreviews(name?: string): Promise<unknown> {
   return call<unknown>("print_lab_blender_previews", { name: name ?? null });
-}
-
-export function printLabFilament(): Promise<FilamentLedger> {
-  return call<FilamentLedger>("print_lab_filament");
 }
 
 export interface SplitPart {
@@ -339,7 +323,18 @@ export interface PrintLabContext {
     layers: number | null;
     issues: { islands: number | null; suction_cups: number | null };
   };
-  camera: { available: boolean; transport: string | null; snapshot_jpeg_attached: boolean };
+  camera: {
+    available: boolean;
+    transport: string | null;
+    snapshot_jpeg_attached: boolean;
+    snapshot?: {
+      mime_type: "image/jpeg";
+      width: number;
+      height: number;
+      bytes: number;
+      captured_at_ms: number;
+    };
+  };
   allowed_actions: {
     tier0: string[];
     tier1: string[];

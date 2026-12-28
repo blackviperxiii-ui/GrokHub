@@ -523,6 +523,10 @@ pub fn wipe(workspace: &Path) -> Result<Wiped, String> {
         }
     }
     let temporal_removed = nyx_agent::temporal_memory::wipe(&nyx_agent::perm::config_dir())?;
+    #[cfg(desktop)]
+    crate::proactive::conversations::clear_pending(&nyx_agent::perm::config_dir())?;
+    #[cfg(desktop)]
+    crate::creative_moments::clear(&nyx_agent::perm::config_dir())?;
     nyx_agent::drop_global_copies(&held)?;
     drop(held);
     drop_dream_cards(None)?;

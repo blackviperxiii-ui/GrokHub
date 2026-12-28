@@ -129,6 +129,7 @@ describe("argPreview", () => {
     expect(argPreview('{"depth":2,"topic":"fans"}')).toBe("fans");
     expect(argPreview("git log\n  -1")).toBe("git log -1");
     expect(argPreview('{"path":"src/ma')).toBe('{"path":"src/ma');
+    expect(argPreview('{"content":"a \\"b\\" c","target_file":"C:\\\\x\\\\a.rs","more":"cut…')).toBe("C:\\x\\a.rs");
     expect([argPreview("{}"), argPreview(undefined)]).toEqual(["", ""]);
     expect(argPreview("x".repeat(100))).toBe(`${"x".repeat(79)}…`);
   });
@@ -230,10 +231,13 @@ describe("saved lines", () => {
       savedTraceItems({
         role: "tools",
         text: "read_file, bash",
-        steps: [{ callId: "c1", name: "read_file", args: '{"path":"a"}', output: "hi" }, { name: "bash", status: "failed" }],
+        steps: [
+          { callId: "c1", name: "read_file", arguments: '{"path":"a"}', output: "hi", status: "completed" },
+          { callId: "", name: "bash", arguments: "", output: "", status: "failed" },
+        ],
       }),
     ).toEqual([
-      { kind: "tool", id: "c1", title: "read_file", status: "done", detail: "hi", args: '{"path":"a"}' },
+      { kind: "tool", id: "c1", title: "read_file", status: "completed", detail: "hi", args: '{"path":"a"}' },
       { kind: "tool", id: "saved-step-1-bash", title: "bash", status: "failed", detail: "" },
     ]);
   });

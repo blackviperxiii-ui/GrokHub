@@ -82,11 +82,11 @@ export function ChatTail({
     return items.filter((item, i) => !hidden.has(i) && (item.kind !== "thought" || showThinking));
   }
 
-  function tree(items: readonly TraceItem[], key: string, streaming: boolean) {
+  function tree(items: readonly TraceItem[], key: string, streaming: boolean, row: string) {
     const thinking = streaming && reply.thinking;
     if (items.length === 0 || (!thinking && traceLabel(items) === null)) return null;
     return (
-      <li key={key} className="work-chat-line trace-line">
+      <li key={row} className="work-chat-line trace-line">
         <TraceTree
           items={items}
           fold={folds[key] ?? (stayOpen && !thinking ? "expanded" : "minimized")}
@@ -97,7 +97,7 @@ export function ChatTail({
       </li>
     );
   }
-  const liveTree = tree(visible(reply.trace), LIVE, true);
+  const liveTree = tree(visible(reply.trace), LIVE, true, LIVE);
   const atEnd = useRef(true);
   useEffect(() => {
     if (follow && atEnd.current && list.current) list.current.scrollTop = list.current.scrollHeight;
@@ -124,7 +124,7 @@ export function ChatTail({
           {groupTraceRows(lines.map(({ role }) => ({ kind: role === "assistant" || role === "user" ? "line" : role }))).map((row) => {
             if (row.type === "trace") {
               const items = visible(lines.slice(row.start, row.end + 1).flatMap(savedTraceItems));
-              return tree(items, treeKey(items, lines[row.end + 1]?.text ?? ""), false);
+              return tree(items, treeKey(items, lines[row.end + 1]?.text ?? ""), false, `trace-${row.start}`);
             }
             const i = row.index;
             const line = lines[i];

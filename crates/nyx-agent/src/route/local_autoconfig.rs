@@ -124,6 +124,10 @@ pub struct Overrides {
     pub ctx: Option<u32>,
     pub threads: Option<u32>,
     pub kv: Option<KvType>,
+    /// Advanced: prompt-processing threads, up to every logical CPU (SMT).
+    pub threads_batch: Option<u32>,
+    /// Advanced: MoE layers whose experts stay in RAM.
+    pub n_cpu_moe: Option<u32>,
 }
 
 /// Where weights and experts sit at runtime.
@@ -162,6 +166,8 @@ pub struct LaunchArgs {
     /// does not: the CPU is the compute there, not the feeder.
     pub cpu_threads: u32,
     pub threads_batch: Option<u32>,
+    /// Logical prompt batch (`--batch-size`); `None` when the engine lacks it.
+    pub batch: Option<u32>,
     pub flash_attn: bool,
     pub mlock: bool,
     /// SSD table shard path (`--load-mode mmap --lazy-mode on --ple <path>`).
@@ -226,11 +232,24 @@ impl LaunchArgs {
             && self.n_cpu_moe.is_none()
     }
 
+    /// True when this launch runs on the CPU backend or fell back to it.
+    pub fn runs_on_cpu(&self) -> bool {
+        self.cpu_only || self.backend == Backend::Cpu
+    }
+
+    /// Placement precedence: `--fit on`, else explicit `-ngl`, then
+    /// `--n-cpu-moe` for the experts that stay in RAM.
     pub fn to_args(&self) -> Vec<String> {
-        let mut a = if self.fit && !self.cpu_only {
+        let cpu = self.runs_on_cpu();
+        let mut a = if self.fit && !cpu {
             vec!["--fit".to_string(), "on".into()]
         } else {
-            vec!["-ngl".to_string(), self.ngl.to_string()]
+            let ngl = if cpu {
+                0
+            } else {
+                self.ngl.min(self.all_layers)
+            };
+            vec!["-ngl".to_string(), ngl.to_string()]
         };
         a.extend([
             "-c".into(),
@@ -244,13 +263,16 @@ impl LaunchArgs {
             "--flash-attn".into(),
             if self.flash_attn { "on" } else { "off" }.into(),
         ]);
-        if !self.fit || self.cpu_only {
+        if !cpu && !self.fit && self.ngl > 0 {
             if let Some(n) = self.n_cpu_moe {
                 a.extend(["--n-cpu-moe".into(), n.to_string()]);
             }
         }
         if let Some(t) = self.threads_batch {
             a.extend(["--threads-batch".into(), t.to_string()]);
+        }
+        if let Some(b) = self.batch {
+            a.extend(["--batch-size".into(), b.to_string()]);
         }
         if let Some(ple) = &self.ple {
             // SSD table rows stream lazily via mmap + --ple; never combine with mlock.
@@ -266,13 +288,13 @@ impl LaunchArgs {
             // The pinned engine folds `--mlock` into the load mode.
             a.extend(["--load-mode".into(), "mmap+mlock".into()]);
         }
-        if self.rocm_table {
+        if self.rocm_table && !cpu {
             a.extend(["-ot".into(), "per_layer_token_embd=CPU".into()]);
         }
         if let Some(split) = self
             .tensor_split
             .as_ref()
-            .filter(|_| !self.cpu_only && (self.fit || self.ngl > 0))
+            .filter(|_| !cpu && (self.fit || self.ngl > 0))
         {
             let s: Vec<String> = split.iter().map(u64::to_string).collect();
             a.extend(["--split-mode".into(), "layer".into()]);
@@ -283,13 +305,14 @@ impl LaunchArgs {
             a.extend(d.to_args());
         }
         if let Some(v) = &self.projector {
-            let on_cpu = self.cpu_only || (!self.fit && self.ngl == 0);
+            let on_cpu = cpu || (!self.fit && self.ngl == 0);
             a.extend(v.to_args(on_cpu));
         }
-        if self.cpu_only {
+        if cpu {
             // `-ngl 0` alone still lets the GPU take big matmuls; this keeps
             // the engine off every GPU device.
             a.extend(["--device".into(), "none".into()]);
+            a = super::local_flags::cpu_args(&a);
         } else if let Some(dev) = &self.device {
             a.extend(["--device".into(), dev.clone()]);
         }
@@ -383,12 +406,14 @@ pub fn on_cpu(prev: &LaunchArgs) -> LaunchArgs {
         }),
         cpu_only: true,
         threads: prev.cpu_threads,
+        batch: prev.batch.map(|b| b.min(local_profile::BATCH_DEFAULT)),
         run: run_with_slots(1),
         ..prev.clone()
     }
 }
 
 /// Drop `--fit on` to the computed explicit `-ngl` / `--n-cpu-moe` fallback.
+/// The engine fits by default, so the explicit plan turns fitting off.
 pub fn fallback_from_fit(prev: &LaunchArgs) -> LaunchArgs {
     let (ngl, n_cpu_moe) = prev.fallback_offload.unwrap_or(if prev.cpu_only {
         (0, None)
@@ -403,12 +428,15 @@ pub fn fallback_from_fit(prev: &LaunchArgs) -> LaunchArgs {
     } else {
         Placement::Gpu
     };
+    let mut run = prev.run.clone();
+    run.fit_off = true;
     LaunchArgs {
         fit: false,
         placement,
         ngl,
-        n_cpu_moe,
+        n_cpu_moe: n_cpu_moe.filter(|_| ngl > 0),
         fallback_offload: None,
+        run,
         ..prev.clone()
     }
 }
@@ -421,7 +449,7 @@ pub fn set_gaming_test(on: bool) {
     GAMING_TEST.store(on, Ordering::SeqCst);
 }
 
-fn gaming_test() -> bool {
+pub(super) fn gaming_test() -> bool {
     GAMING_TEST.load(Ordering::SeqCst)
 }
 
@@ -450,9 +478,9 @@ pub fn gaming_launch_in(
         threads,
         threads_batch: prev.threads_batch.map(|t| {
             if state == GovState::Throttle {
-                t.max(threads)
+                t
             } else {
-                (t / 2).max(threads)
+                (t / 2).max(threads).min(t)
             }
         }),
         ..on_cpu(prev)
@@ -741,7 +769,13 @@ fn autoconfig_beside(
     beside: Beside<'_>,
 ) -> LaunchArgs {
     let reserve = beside.drafter;
-    let (gpu_mb, ram_mb) = budgets(p, backend, state);
+    let (mut gpu_mb, ram_mb) = budgets(p, backend, state);
+    if gpu_mb > 0 && (reserve.is_some() || beside.mtp) {
+        // A pair must leave this much over (see `local_spec::fits`).
+        gpu_mb = gpu_mb
+            .saturating_sub(nyx_core::local_draft::ROOM_MARGIN_MB)
+            .max(1);
+    }
     let steps: Vec<u32> = ctx_steps(meta, state, o.ctx, beside.coding).collect();
     let base_floor = Q8_FLOOR_CTX
         .min(meta.context_length.max(4_096))
@@ -789,10 +823,17 @@ fn autoconfig_beside(
     let (computed_ngl, computed_n_cpu_moe) = offload(meta, gpu_left, ctx, kv, seqs);
     // Windows driver-reported free VRAM may include shared memory. Use the
     // explicit offload calculated from the OS dedicated-memory budget instead.
+    // Precedence: automatic fit, then explicit layers, then expert placement.
+    // Either manual placement turns automatic fitting off.
     let windows_dedicated = p.os == "windows" && p.gpus.iter().any(|g| g.discrete());
+    let manual_moe = o
+        .n_cpu_moe
+        .filter(|_| meta.is_moe() && gpu_mb > 0)
+        .map(|n| n.min(meta.block_count));
     let fit = !windows_dedicated
         && gpu_mb > 0
         && o.ngl.is_none()
+        && manual_moe.is_none()
         && (beside.catalog.is_some_and(|m| m.fit) || (meta.is_moe() && meta.file_mb > gpu_mb));
     let (ngl, n_cpu_moe, fallback_offload, placement) = if fit {
         let p = if computed_n_cpu_moe.is_some() || computed_ngl < all_layers {
@@ -807,15 +848,25 @@ fn autoconfig_beside(
             p,
         )
     } else {
-        let ngl = o.ngl.map_or(computed_ngl, |n| n.min(all_layers));
+        let ngl = match (o.ngl, manual_moe) {
+            (Some(n), _) => n.min(all_layers),
+            // The user placed the experts; the remaining weights go to the GPU.
+            (None, Some(_)) => all_layers,
+            (None, None) => computed_ngl,
+        };
+        let moe = match manual_moe {
+            Some(_) if ngl == 0 => None,
+            Some(n) => Some(n),
+            None => computed_n_cpu_moe,
+        };
         let p = if ngl == 0 {
             Placement::Cpu
-        } else if ngl < all_layers || computed_n_cpu_moe.is_some() {
+        } else if ngl < all_layers || moe.is_some_and(|n| n > 0 || manual_moe.is_none()) {
             Placement::Split
         } else {
             Placement::Gpu
         };
-        (ngl, computed_n_cpu_moe, None, p)
+        (ngl, moe, None, p)
     };
     let ple = beside.ple.clone().or_else(|| {
         beside
@@ -838,6 +889,21 @@ fn autoconfig_beside(
     };
     let threads = pick(placement == Placement::Cpu);
     let cpu_threads = pick(true);
+    let batch_threads = p.cpu.batch_threads();
+    // The engine uses --threads for prompt batches when --threads-batch is
+    // unset, so a manual --threads above the core count needs a cap too.
+    let threads_batch = match o.threads_batch {
+        Some(t) => Some(t.clamp(1, p.cpu.logical.max(1))),
+        None if state == GovState::RampUp => Some(batch_threads),
+        None if threads > batch_threads || cpu_threads > batch_threads => Some(batch_threads),
+        None => None,
+    };
+    let batch = p.batch_size(backend);
+    let mut run = run_with_slots(seqs);
+    run.fit_off = manual_moe.is_some() && ngl > 0;
+    if batch < local_profile::BATCH_DEFAULT {
+        run.ubatch = Some(batch);
+    }
     LaunchArgs {
         backend,
         fit,
@@ -851,7 +917,8 @@ fn autoconfig_beside(
         kv,
         threads,
         cpu_threads,
-        threads_batch: (state == GovState::RampUp).then_some(p.cpu.logical.max(1)),
+        threads_batch,
+        batch: Some(batch),
         // llama.cpp refuses a quantized V cache without flash attention, and
         // the CPU backend runs it too.
         flash_attn: true,
@@ -872,7 +939,7 @@ fn autoconfig_beside(
         },
         draft: None,
         cpu_only: false,
-        run: run_with_slots(seqs),
+        run,
         projector: None,
     }
 }
@@ -926,6 +993,9 @@ pub fn oom_in_log(log: &str) -> bool {
         "cudamalloc failed",
         "hipmalloc failed",
         "erroroutofdevicememory",
+        "erroroutofhostmemory",
+        "bad_alloc",
+        "bad allocation",
         "insufficient memory",
     ]
     .iter()
@@ -948,6 +1018,19 @@ pub enum Retry {
 pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
     if attempt > MAX_OOM_RETRIES {
         return Retry::SmallerModel;
+    }
+    // A larger prompt batch is the cheapest thing to give back.
+    if prev.batch.is_some_and(|b| b > local_profile::BATCH_DEFAULT)
+        || prev
+            .run
+            .ubatch
+            .is_some_and(|u| u > local_profile::BATCH_DEFAULT)
+    {
+        let mut next = prev.clone();
+        next.batch = prev.batch.map(|b| b.min(local_profile::BATCH_DEFAULT));
+        next.run.ubatch = prev.run.ubatch.map(|u| u.min(local_profile::BATCH_DEFAULT));
+        next.run.tune = None;
+        return Retry::Again(Box::new(next));
     }
     if prev.draft.is_some() {
         return Retry::Again(Box::new(LaunchArgs {
@@ -1019,6 +1102,9 @@ pub struct Tuned {
     /// Clean starts at these caps since they were set or last grew.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub clean: u8,
+    /// Logical prompt batch of the launch that recovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<u32>,
 }
 
 fn is_zero(n: &u8) -> bool {
@@ -1045,6 +1131,7 @@ pub fn grow(t: &Tuned, all_layers: u32) -> Option<Tuned> {
         kv: t.kv,
         cpu_only: false,
         clean: 0,
+        batch: t.batch,
     };
     let free = next.ngl >= all_layers && next.n_cpu_moe.is_none() && next.ctx >= ctx_max;
     (!free).then_some(next)
@@ -1089,6 +1176,15 @@ pub fn device_label(p: &LocalProfile, backend: Backend) -> String {
 }
 
 pub fn tune_key(model: &Path, model_bytes: u64, p: &LocalProfile, backend: Backend) -> String {
+    format!(
+        "{}|b{}",
+        legacy_tune_key(model, model_bytes, p, backend),
+        p.base_batch(backend)
+    )
+}
+
+/// The key before batches were part of it.
+fn legacy_tune_key(model: &Path, model_bytes: u64, p: &LocalProfile, backend: Backend) -> String {
     let plan = p.device_plan();
     let device = device_label(p, backend);
     let driver = plan
@@ -1104,11 +1200,158 @@ pub fn tune_key(model: &Path, model_bytes: u64, p: &LocalProfile, backend: Backe
     format!("{file}:{model_bytes}|{device}|{}|{driver}", backend.label())
 }
 
+/// Carry an earlier memory cap over to the key that includes the batch, so
+/// an upgrade doesn't forget that this model ran out of memory.
+fn migrate_tuned(dir: &Path, legacy: &str, key: &str) {
+    let mut all = load_tuned(dir);
+    if let Some(old) = all.remove(legacy) {
+        all.entry(key.to_string()).or_insert(old);
+        if let Ok(json) = serde_json::to_string_pretty(&all) {
+            let _ = std::fs::write(dir.join(AUTOTUNE_FILE), json);
+        }
+    }
+}
+
+/// Rewrite a tuning key (or a performance key built on it) for the backend
+/// that actually loaded the model. Returns `None` for keys of another shape.
+pub(crate) fn key_for_backend(key: &str, backend: Backend) -> Option<String> {
+    let (prefix, rest) = match key.strip_prefix(super::local_tune::LOADED_KEY_PREFIX) {
+        Some(rest) => (super::local_tune::LOADED_KEY_PREFIX, rest),
+        None => ("", key),
+    };
+    let parts: Vec<&str> = rest.splitn(5, '|').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let known = [
+        Backend::Cuda,
+        Backend::Rocm,
+        Backend::Metal,
+        Backend::Vulkan,
+        Backend::Sycl,
+        Backend::Cpu,
+    ];
+    if !known.iter().any(|b| b.label() == parts[2]) {
+        return None;
+    }
+    let device = if backend == Backend::Cpu {
+        "cpu".to_string()
+    } else if parts[1] == "cpu" {
+        profile().map_or_else(|| parts[1].to_string(), |p| device_label(&p, backend))
+    } else {
+        parts[1].to_string()
+    };
+    let mut out = format!(
+        "{prefix}{}|{device}|{}|{}",
+        parts[0],
+        backend.label(),
+        parts[3]
+    );
+    if let Some(mode) = parts.get(4) {
+        out.push('|');
+        let (batch, rest) = match mode.split_once('|') {
+            Some((batch, rest)) => (batch, Some(rest)),
+            None => (*mode, None),
+        };
+        let target = if batch == "b256" || batch == "b512" {
+            if backend == Backend::Cpu {
+                Some(local_profile::BATCH_DEFAULT)
+            } else {
+                profile().map(|p| p.base_batch(backend))
+            }
+        } else {
+            None
+        };
+        match target {
+            Some(b) => out.push_str(&format!("b{b}")),
+            None => out.push_str(batch),
+        }
+        if let Some(rest) = rest {
+            out.push('|');
+            out.push_str(rest);
+        }
+    }
+    Some(out)
+}
+
+/// Whether a tuning key names `backend` on a GPU.
+pub(crate) fn key_is_gpu_backend(key: &str, backend: Backend) -> bool {
+    let rest = key
+        .strip_prefix(super::local_tune::LOADED_KEY_PREFIX)
+        .unwrap_or(key);
+    let parts: Vec<&str> = rest.splitn(5, '|').collect();
+    parts.len() >= 4 && backend != Backend::Cpu && parts[2] == backend.label()
+}
+
 pub fn load_tuned(dir: &Path) -> BTreeMap<String, Tuned> {
-    std::fs::read_to_string(dir.join(AUTOTUNE_FILE))
+    let all: BTreeMap<String, Tuned> = std::fs::read_to_string(dir.join(AUTOTUNE_FILE))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Older builds saved a CPU fallback under the GPU key it started from.
+    let mut out = BTreeMap::new();
+    let mut moved = Vec::new();
+    for (key, t) in all {
+        let gpu = [
+            Backend::Cuda,
+            Backend::Rocm,
+            Backend::Metal,
+            Backend::Vulkan,
+            Backend::Sycl,
+        ]
+        .into_iter()
+        .any(|b| key_is_gpu_backend(&key, b));
+        match key_for_backend(&key, Backend::Cpu).filter(|_| t.cpu_only && gpu) {
+            Some(cpu) => moved.push((cpu, t)),
+            None => {
+                out.insert(key, t);
+            }
+        }
+    }
+    for (key, t) in moved {
+        out.entry(key).or_insert(t);
+    }
+    out
+}
+
+/// The engine planned on `planned` but loaded the model on the CPU: move the
+/// records saved under `planned` to the CPU. `whole_backend` is true when the
+/// backend library itself didn't load, so every model ran on the CPU.
+pub(crate) fn relabel_cpu_tuning(dir: &Path, key: &str, planned: Backend, whole_backend: bool) {
+    if planned == Backend::Cpu {
+        return;
+    }
+    let model = key.split('|').next().unwrap_or(key);
+    let matches = |k: &str| {
+        let rest = k
+            .strip_prefix(super::local_tune::LOADED_KEY_PREFIX)
+            .unwrap_or(k);
+        key_is_gpu_backend(k, planned) && (whole_backend || rest.split('|').next() == Some(model))
+    };
+    let all = load_tuned(dir);
+    let mut out = BTreeMap::new();
+    let mut moved = Vec::new();
+    for (k, mut t) in all {
+        if matches(&k)
+            && let Some(cpu) = key_for_backend(&k, Backend::Cpu)
+        {
+            t.cpu_only = true;
+            t.ngl = 0;
+            t.n_cpu_moe = None;
+            moved.push((cpu, t));
+        } else {
+            out.insert(k, t);
+        }
+    }
+    if !moved.is_empty() {
+        for (k, t) in moved {
+            out.entry(k).or_insert(t);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&out) {
+            let _ = std::fs::write(dir.join(AUTOTUNE_FILE), json);
+        }
+    }
+    super::local_tune::relabel_cpu(dir, &matches);
 }
 
 pub fn save_tuned(dir: &Path, key: &str, t: &Tuned) -> Result<(), String> {
@@ -1120,14 +1363,20 @@ pub fn save_tuned(dir: &Path, key: &str, t: &Tuned) -> Result<(), String> {
 }
 
 /// A stored launch caps the fresh plan: never more layers or context than ran.
-pub fn apply_tuned(args: LaunchArgs, t: &Tuned) -> LaunchArgs {
+pub fn apply_tuned(mut args: LaunchArgs, t: &Tuned) -> LaunchArgs {
+    if let Some(b) = t.batch {
+        args.batch = args.batch.map(|a| a.min(b.max(1)));
+        if let Some(a) = args.batch {
+            args.run.ubatch = args.run.ubatch.map(|u| u.min(a));
+        }
+    }
     if t.cpu_only {
         return on_cpu(&LaunchArgs {
             ctx: args.ctx.min(t.ctx),
             ..args
         });
     }
-    let ngl = args.ngl.min(t.ngl);
+    let ngl = args.ngl.min(t.ngl).min(args.all_layers);
     let ctx = args.ctx.min(t.ctx);
     // A prior OOM tune caps quality: never climb above what ran.
     let kv = args.kv.worse(t.kv);
@@ -1146,6 +1395,9 @@ pub fn apply_tuned(args: LaunchArgs, t: &Tuned) -> LaunchArgs {
         Placement::Gpu
     };
     let fallback_offload = if fit { args.fallback_offload } else { None };
+    if args.fit && !fit {
+        args.run.fit_off = true;
+    }
     LaunchArgs {
         fit,
         placement,
@@ -1687,7 +1939,7 @@ pub fn note_started(l: &LaunchArgs) {
     }
 }
 
-/// Never score a launch on a different backend, or under an arm whose
+/// The tuning tag under the backend that loaded. Never score an arm whose
 /// flags no longer match after planning/recovery.
 pub(crate) fn observed_tune_tag(
     l: &LaunchArgs,
@@ -1700,12 +1952,18 @@ pub(crate) fn observed_tune_tag(
     } else {
         l.backend
     };
-    (backend == expected
-        && tag.routed == routed
+    if !(tag.routed == routed
         && tag.arm.slots == l.run.seqs()
         && tag.arm.draft == l.draft.is_some()
         && tag.arm.ubatch == l.run.ubatch.unwrap_or(super::local_tune::UBATCH_DEFAULT))
-    .then(|| tag.clone())
+    {
+        return None;
+    }
+    let mut tag = tag.clone();
+    if backend != expected {
+        tag.key = key_for_backend(&tag.key, backend)?;
+    }
+    Some(tag)
 }
 
 pub(crate) fn note_started_loaded(l: &LaunchArgs, backend: Backend) {
@@ -1762,6 +2020,63 @@ pub fn note_slow_gpu(model: &Path, decode_tok_s: f64) -> Option<String> {
     Some(why)
 }
 
+/// The Vulkan device to select when another GPU backend failed, so the
+/// engine doesn't pick the failed backend again.
+pub(crate) fn vulkan_device(binary: &Path) -> String {
+    let devices = super::local_flags::list_devices_text(binary);
+    let gpus = profile().map(|p| p.gpus).unwrap_or_default();
+    if let Some(d) = super::local_flags::vulkan_dgpu_device(&gpus, &devices) {
+        return d;
+    }
+    let parsed = super::local_flags::parse_vulkan_devices(&devices);
+    let hardware: Vec<_> = parsed
+        .iter()
+        .filter(|(_, desc)| {
+            let d = desc.to_ascii_lowercase();
+            !(d.contains("llvmpipe") || d.contains("lavapipe") || d.contains("swiftshader"))
+        })
+        .collect();
+    hardware
+        .iter()
+        .find(|(_, desc)| gpus.iter().any(|g| !g.integrated && desc.contains(&g.name)))
+        .or_else(|| hardware.first())
+        .map(|(id, _)| id.clone())
+        .unwrap_or_else(|| "Vulkan0".to_string())
+}
+
+/// Whether `binary` carries a Vulkan backend that hasn't failed recently.
+pub(crate) fn vulkan_available(binary: &Path) -> bool {
+    let files = engine_files(binary);
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    if !local_profile::engine_backends(&files).contains(&Backend::Vulkan) {
+        return false;
+    }
+    match (profile(), tune_dir()) {
+        (Some(p), Some(dir)) => {
+            let build = dir
+                .parent()
+                .and_then(nyx_core::runtime_download::installed_build);
+            !super::local_backend::failed(
+                &dir,
+                &super::local_backend::key(&p, build, Backend::Vulkan),
+                nyx_core::now_ms(),
+            )
+        }
+        _ => true,
+    }
+}
+
+/// `prev` on Vulkan, pinned to a Vulkan device.
+pub(crate) fn on_vulkan(prev: &LaunchArgs, binary: &Path) -> LaunchArgs {
+    let mut next = prev.clone();
+    next.backend = Backend::Vulkan;
+    next.rocm_table = false;
+    next.tensor_split = None;
+    next.device = Some(vulkan_device(binary));
+    next.run.tune = None;
+    next
+}
+
 /// Remember that `backend` failed on this machine and engine, so the next
 /// launch plans on the next backend. `Cpu` has no verdict. Best effort.
 pub fn note_backend_failed(p: &LocalProfile, backend: Backend, why: &str) {
@@ -1811,8 +2126,16 @@ fn planned_as(
     let backend = backend_for(&p, binary);
     let bytes = gguf::model_bytes(model);
     let key = tune_key(model, bytes, &p, backend);
+    migrate_tuned(&dir, &legacy_tune_key(model, bytes, &p, backend), &key);
+    if backend != Backend::Cpu {
+        // Earlier CPU fallbacks saved under a GPU key now load as CPU records.
+        migrate_tuned(
+            &dir,
+            &legacy_tune_key(model, bytes, &p, Backend::Cpu),
+            &tune_key(model, bytes, &p, Backend::Cpu),
+        );
+    }
     let flags = local_spec::help_flags(binary);
-    let device = device_label(&p, backend);
     let projector_mb = projector.map_or(0, |v| v.mb);
     let coding = is_coding_model(model);
     let catalog = catalog_model_for(model);
@@ -1858,7 +2181,8 @@ fn planned_as(
             Some(off) => local_spec::Pairing::Unpaired(off.clone()),
             None => local_spec::pairing(&flags, model, &meta, &dir, device),
         };
-        let pairing = pairing_on(&device);
+        // The verdict is kept under the launch's own tune key.
+        let pairing = pairing_on(&key);
         let beside = Beside {
             drafter: pairing.reserve(),
             mtp: pairing.is_mtp(),
@@ -1894,10 +2218,18 @@ fn planned_as(
         if args.backend == Backend::Vulkan && !args.cpu_only {
             let devices = super::local_flags::list_devices_text(binary);
             args.device = super::local_flags::vulkan_dgpu_device(&p.gpus, &devices);
+            let files = engine_files(binary);
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let other_gpu = local_profile::engine_backends(&files)
+                .into_iter()
+                .any(|b| !matches!(b, Backend::Cpu | Backend::Vulkan));
+            if args.device.is_none() && other_gpu {
+                args.device = Some(vulkan_device(binary));
+            }
         }
         // The drafter's room check counts the projector too.
         args.projector = projector.cloned().map(Box::new);
-        let mut plan = launch(&args, &device, pairing);
+        let mut plan = launch(&args, &key, pairing);
         args.draft = plan.draft.clone().map(Box::new);
         // Gaming mode: a game holds the GPU, so the model runs on the CPU
         // with half the threads and the game keeps its frame rate. Its
@@ -1954,6 +2286,10 @@ fn planned_as(
             ..plan
         };
         (args, plan) = size(Some(&off));
+    } else if matches!(plan.decision, Decision::NeedsTest | Decision::Held(_)) {
+        // Until the speed test measures the pair, the model has the room to
+        // itself.
+        (args, plan) = size(Some(&plan));
     }
     let options = super::local_flags::engine_options(binary);
     // A tuned or gaming launch may have cut the context or left the GPU:
@@ -1979,8 +2315,48 @@ fn planned_as(
     // launch. Do not let it undo the Windows dedicated-budget plan.
     args.run.fit_off = (mtp_fit_off || (p.os == "windows" && p.gpus.iter().any(|g| g.discrete())))
         && options.contains("--fit");
+    if !options.contains("--batch-size") {
+        args.batch = None;
+    }
+    let capped = load_tuned(&dir).contains_key(&key);
+    let (gpu_used, _) = launch_need_mb(&meta, &args);
+    let projector_used = args.projector.as_ref().map_or(0, |v| v.mb);
+    let draft_used = args.draft.as_ref().map_or(0, |d| {
+        d.model
+            .as_deref()
+            .map_or(0, |m| gguf::model_bytes(m).div_ceil(1024 * 1024))
+    });
+    let large = state == GovState::RampUp
+        && !capped
+        && args.whole_on_gpu()
+        && args
+            .batch
+            .is_some_and(|b| b >= local_profile::BATCH_DEFAULT)
+        && options.contains("--ubatch-size")
+        && p.large_batch_fits(args.backend, gpu_used + projector_used + draft_used);
     if !shared {
-        tune(&mut args, &options, &dir, &key, state, &p, (binary, model));
+        tune(
+            &mut args,
+            &options,
+            &dir,
+            &key,
+            state,
+            &p,
+            (binary, model),
+            large,
+        );
+    }
+    if let Some(b) = args.batch {
+        if args
+            .run
+            .ubatch
+            .is_some_and(|u| u > local_profile::BATCH_DEFAULT)
+            && large
+        {
+            args.batch = Some(local_profile::BATCH_LARGE);
+        } else if b < local_profile::BATCH_DEFAULT && options.contains("--ubatch-size") {
+            args.run.ubatch = Some(args.run.ubatch.map_or(b, |u| u.min(b)));
+        }
     }
     // With a projector, the whole launch must fit what the state allows. A
     // pair with a drafter file passed its own room check above, the
@@ -2007,6 +2383,7 @@ fn planned_as(
 
 /// Runs the auto-tune arm for this device × model × mode on `args` (see
 /// [`super::local_tune`]); Throttle launches are never tuned.
+#[allow(clippy::too_many_arguments)]
 fn tune(
     args: &mut LaunchArgs,
     options: &std::collections::BTreeSet<String>,
@@ -2015,15 +2392,27 @@ fn tune(
     state: GovState,
     p: &LocalProfile,
     (binary, model): (&Path, &Path),
+    large: bool,
 ) {
     use super::local_tune::{self as t, Arm};
     let ram_free_mb = p.free_ram_mb;
+    let limit = args.batch.unwrap_or(t::UBATCH_DEFAULT);
     let base = Arm {
         slots: args.run.seqs(),
         draft: args.draft.is_some(),
-        ubatch: args.run.ubatch.unwrap_or(t::UBATCH_DEFAULT),
+        ubatch: args.run.ubatch.unwrap_or(t::UBATCH_DEFAULT).min(limit),
     };
-    let cands = t::candidates(base, options.contains("--ubatch-size"));
+    let mut cands = t::candidates(base, options.contains("--ubatch-size"));
+    cands.retain(|c| c.ubatch <= limit);
+    // Only a dedicated GPU in Ramp-up with spare memory tries the larger
+    // batch; the tuner promotes it once it measures faster.
+    if large {
+        cands.push(Arm {
+            slots: base.slots,
+            draft: base.draft,
+            ubatch: local_profile::UBATCH_LARGE,
+        });
+    }
     let engine = dir
         .parent()
         .and_then(nyx_core::runtime_download::installed_build);

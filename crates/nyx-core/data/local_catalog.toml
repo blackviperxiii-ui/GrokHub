@@ -80,7 +80,7 @@
 # tier's reference GPU, where it fits), `gaming_safe` (light and capable
 # enough to run beside a game) and `estimate` (fields nobody has measured;
 # list one in `measured` once it is). CI fails when they are stale.
-version = 24
+version = 25
 
 [[model]]
 id = "qwen4-35b-a3b-uncensored-q4_k_m"
@@ -453,15 +453,15 @@ optional = true
 badges = ["tools", "moe"]
 tier = "T3"
 route = "local:small"
-ctx_default = 8192
+ctx_default = 16384
 params_b = 35
 active_b = 3
 ctx_max = 262144
-run_mb = 14580 # 13044 MiB weights + estimated 1536 MiB KV/state/compute
-mem_mb = 15567 # CAD image workflow, including projector
+run_mb = 14100 # 13044 MiB weights + ~170 MiB Q8_0 KV at 16k (10 full layers) + ~696 MiB RX 9070 XT Vulkan graph + margin
+mem_mb = 15086 # CAD image workflow, including projector (14100 + 986)
 needs_avx2 = true
 min_llama_build = 13695
-min_budget = { gpu = 16079, unified = 16591, cpu = 16591 }
+min_budget = { gpu = 16128, unified = 16384, cpu = 16384 }
 tok_s = { gpu = 30, unified = 20, cpu = 6 }
 projector = "qwen3.6-35b-a3b-cad-ud-iq3_s-mmproj"
 added_after = 23

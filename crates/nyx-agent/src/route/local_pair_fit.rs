@@ -123,6 +123,7 @@ pub fn orch_launch(meta: &GgufMeta, ctx: u32, kv: KvType, n_cpu_moe: Option<u32>
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     }
 }
 

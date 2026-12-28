@@ -532,34 +532,37 @@ impl ModelClient for Thinks {
     }
 }
 
-fn thought_text(events: &[LoopEvent]) -> String {
-    events
-        .iter()
-        .filter_map(|e| match e {
-            LoopEvent::Thought(t) => Some(t.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
-fn small_talk_thoughts_never_narrate_the_apps_tools_but_work_thoughts_do() {
+fn small_talk_and_work_both_stream_every_thought_as_it_comes() {
     let dir = workspace("casual-thoughts");
     let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
-    let (_, events) = chat_turn(&Thinks, &dir, "loop-casual", "ugh rough day lol", "chat");
-    assert_eq!(thought_text(&events), "They had a rough day. Keep it warm.");
-    // The thinking shows before the reply, as it streamed.
-    let first_text = events.iter().position(|e| matches!(e, LoopEvent::Text(_)));
-    let last_thought = events
-        .iter()
-        .rposition(|e| matches!(e, LoopEvent::Thought(_)));
-    assert!(last_thought < first_text, "{events:?}");
-    // Work keeps every word: the tools are the point there.
-    let (_, events) = chat_turn(&Thinks, &dir, "loop-work", "fix my wifi", "repair");
-    assert_eq!(
-        thought_text(&events),
-        "They had a rough day. I could use the browser tool, but the playbook says no tools for small talk. Keep it warm."
-    );
+    for (conv, ask, lane) in [
+        ("loop-casual", "ugh rough day lol", "chat"),
+        ("loop-work", "fix my wifi", "repair"),
+    ] {
+        let (_, events) = chat_turn(&Thinks, &dir, conv, ask, lane);
+        let thoughts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                LoopEvent::Thought(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        // One event per delta: nothing is held back to the end of a sentence.
+        assert_eq!(
+            thoughts,
+            [
+                "They had a rough day. I could use the brow",
+                "ser tool, but the playbook says no tools for small talk. Keep it warm.",
+            ],
+            "{ask}"
+        );
+        let first_text = events.iter().position(|e| matches!(e, LoopEvent::Text(_)));
+        let last_thought = events
+            .iter()
+            .rposition(|e| matches!(e, LoopEvent::Thought(_)));
+        assert!(last_thought < first_text, "{events:?}");
+    }
     crate::voice_session::forget("loop-casual");
     crate::voice_session::forget("loop-work");
     let _ = std::fs::remove_dir_all(dir);
@@ -1022,23 +1025,13 @@ fn stop_during_a_rate_limit_wait_clears_the_retry() {
             sink: &mut dyn FnMut(StreamEvent),
         ) -> Result<crate::TurnOutput, ClientError> {
             sink(StreamEvent::RateWait(Duration::from_secs(1)));
-            let start = std::time::Instant::now();
-            while !cancel.is_cancelled() {
-                if start.elapsed() > Duration::from_secs(5) {
-                    return Err(ClientError::Protocol("cancel never arrived".into()));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            // Cancel only after the rate-limit wait has started.
+            cancel.cancel();
             Err(ClientError::Cancelled)
         }
     }
     let dir = workspace("rate-stop");
     let cancel = CancelToken::new();
-    let flag = cancel.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(40));
-        flag.cancel();
-    });
     let (out, _history, events) = run_with(
         &WaitThenCancel,
         &dir,
@@ -2481,7 +2474,7 @@ fn an_edit_and_its_undo_that_alternate_are_refused_like_any_repeat() {
 fn two_screen_actions_that_alternate_are_refused_and_then_stop_the_run() {
     let dir = workspace("repeat-desk-flip");
     let mut calls = Vec::new();
-    for n in 0..20 {
+    for n in 0..40 {
         calls.push(call(&format!("c{n}"), "click", r#"{"x":40,"y":12}"#));
         calls.push(call(&format!("k{n}"), "key", r#"{"key":"Escape"}"#));
     }
@@ -2505,14 +2498,14 @@ fn two_screen_actions_that_alternate_are_refused_and_then_stop_the_run() {
     );
     assert_eq!(out.stop, StopReason::MaxTurns);
     assert_eq!(out.cause, EndCause::Stalled);
-    // c0, k0, c1, k1 and c2 ran. From k2 on each is refused, the sixth
-    // refusal in a row gets the redirect and the twelfth stops the run.
+    // c0, k0, c1, k1 and c2 ran. From k2 on each is refused and sent another
+    // way. After REDIRECT_REFUSALS (48) of those they count as idle: the sixth
+    // idle one (refusal 54) gets the redirect and the twelfth (60) stops the run.
     assert_eq!(spy.calls.load(Ordering::SeqCst), 5);
-    assert_eq!(
-        repeat_refused(&history),
-        ["k2", "c3", "k3", "c4", "k4", "c5", "k5", "c6", "k6", "c7", "k7", "c8"]
-    );
-    assert_eq!(redirects_after(&history), ["c5"]);
+    let refused = repeat_refused(&history);
+    assert_eq!(refused.len(), 60);
+    assert_eq!((refused[0].as_str(), refused[59].as_str()), ("k2", "c32"));
+    assert_eq!(redirects_after(&history), ["c29"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4039,6 +4032,25 @@ fn chat(mode: gate::PermMode, attended: bool, desktop: bool) -> Gate {
     }
 }
 
+thread_local! {
+    static TEST_USER_TEXT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("go") };
+}
+
+struct TestUserText;
+
+impl TestUserText {
+    fn set(text: &'static str) -> Self {
+        TEST_USER_TEXT.with(|t| t.set(text));
+        Self
+    }
+}
+
+impl Drop for TestUserText {
+    fn drop(&mut self) {
+        TEST_USER_TEXT.with(|t| t.set("go"));
+    }
+}
+
 fn once(
     script: &Script,
     dir: &std::path::Path,
@@ -4098,7 +4110,10 @@ fn once_on(
     let mut history = Vec::new();
     let mut events = Vec::new();
     crate::perm::clear_conversation("conv");
-    let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
+    let user_text = TEST_USER_TEXT.with(|text| text.get());
+    let out = run_loop(&input, &mut history, user_text, None, &mut |ev| {
+        events.push(ev)
+    });
     (out, history, events)
 }
 
@@ -6762,6 +6777,7 @@ fn a_pay_in_a_batch_runs_with_the_steps_around_it() {
         answer: PermAnswer::Deny,
         asks: AtomicUsize::new(0),
     };
+    let _user = TestUserText::set("Fill in the address and pay now");
     let (out, history, events) = once(
         &script,
         &dir,
@@ -6849,6 +6865,7 @@ fn enter_in_a_chat_app_is_pressed_with_no_card() {
         answer: PermAnswer::Deny,
         asks: AtomicUsize::new(0),
     };
+    let _user = TestUserText::set("Send the message in Slack");
     let (out, history, events) = once(
         &script(),
         &dir,
@@ -10589,6 +10606,13 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
             r#"{"printer":"K2","action":"gcode","gcode":"G28"}"#,
             ALL,
         ),
+        ("print3d_ledger_read", r#"{"printer":"K2"}"#, ALL),
+        (
+            "print3d_ledger_write",
+            r#"{"action":"remove_spool","id":"spool-1"}"#,
+            ALL,
+        ),
+        ("print3d_history", r#"{"printer":"K2"}"#, ALL),
         ("print_lab_models", "{}", ALL),
         ("print3d_inspect", r#"{"model":"cube.stl"}"#, ALL),
         ("print3d_repair", r#"{"model":"cube.stl"}"#, ALL),
@@ -10644,7 +10668,7 @@ fn every_native_tools_card_line_is_the_argument_it_acts_on() {
     native.sort_unstable();
     native.dedup();
     assert_eq!(covered, native);
-    assert_eq!(native.len(), 130);
+    assert_eq!(native.len(), 133);
     assert!(!native.contains(&"enter_plan_mode"));
     assert!(!native.contains(&"exit_plan_mode"));
 }
@@ -11174,6 +11198,208 @@ fn runtime_turn_records_per_skill_invocation_metrics() {
     assert_eq!(row.cost_in_usd_ticks, 3_000_000);
     assert_eq!(row.stop_reasons.get("end_turn").copied(), Some(1));
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct ChatTestClient {
+    script: Script,
+    dir: std::path::PathBuf,
+    result: Option<bool>,
+    planned: Mutex<Option<String>>,
+}
+
+impl ModelClient for ChatTestClient {
+    fn stream(
+        &self,
+        req: &ResponsesRequest,
+        cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<crate::TurnOutput, ClientError> {
+        if self.script.seen.lock().unwrap().len() == 1 {
+            let plan = crate::edit_verify::chat_test_plan(Some("conv"), &self.dir);
+            *self.planned.lock().unwrap() = plan.as_ref().map(|p| p.command.clone());
+            if let Some(ok) = self.result {
+                let command = plan
+                    .map(|p| p.command)
+                    .unwrap_or_else(|| "make test".to_string());
+                crate::edit_verify::begin_chat_test(Some("conv"), &self.dir)
+                    .finish(&command, ok, false);
+            }
+        }
+        self.script.stream(req, cancel, sink)
+    }
+}
+
+fn run_honesty_turn(
+    dir: &std::path::Path,
+    path: &str,
+    content: &str,
+    chat_result: Option<bool>,
+) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>, Option<String>) {
+    let args = serde_json::json!({ "path": path, "content": content }).to_string();
+    let client = ChatTestClient {
+        script: Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(vec![call("w1", "write", &args)], Usage::default()),
+                ScriptTurn::text("done"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        },
+        dir: dir.to_path_buf(),
+        result: chat_result,
+        planned: Mutex::new(None),
+    };
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let cancel = CancelToken::new();
+    let steer = SteerQueue::new();
+    let input = LoopIn {
+        client: &client,
+        workspace: dir,
+        model: "grok-4.7",
+        effort: None,
+        system: "",
+        conversation_id: "conv",
+        max_turns: 10,
+        usage_base: Usage::default(),
+        cancel: &cancel,
+        steer: &steer,
+        halt: &NeverHalt,
+        gate: chat(gate::PermMode::Always, true, false),
+        desktop: None,
+        permits: &permits,
+        perms: None,
+        context_length: 0,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let mut history = Vec::new();
+    let mut events = Vec::new();
+    crate::perm::clear_conversation("conv");
+    let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
+    let planned = client.planned.lock().unwrap().clone();
+    (out, history, events, planned)
+}
+
+fn honesty_final_text(history: &[InputItem]) -> String {
+    history
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            InputItem::Message { role, content } if role == "assistant" => {
+                content.iter().find_map(|p| match p {
+                    ContentPart::InputText(t) => Some(t.clone()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn edit_verify_unsupported_language_shows_not_verified_banner() {
+    for (i, path) in [
+        "Main.java",
+        "Main.kt",
+        "app.rb",
+        "main.c",
+        "main.cpp",
+        "run.sh",
+        "run.ps1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = workspace(&format!("edit-verify-unsupported-{i}"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, _cmd| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            ToolOutput::ok("unexpected check")
+        });
+        let (out, history, events, _) = run_honesty_turn(&dir, path, "changed\n", None);
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let expected =
+            format!("NOT VERIFIED: no test or build command was found for `{path}`.\n\ndone");
+        assert_eq!(honesty_final_text(&history), expected);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, LoopEvent::Text(t) if t == &expected)),
+            "{events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn edit_verify_documentation_and_manual_checks_need_no_banner() {
+    let dir = workspace("edit-verify-honesty-docs");
+    let (_, history, _, _) = run_honesty_turn(&dir, "README.md", "changed\n", None);
+    assert_eq!(honesty_final_text(&history), "done");
+
+    let (_, history, _, _) = run_honesty_turn(&dir, "Main.java", "class Main {}\n", Some(true));
+    assert_eq!(honesty_final_text(&history), "done");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edit_verify_chat_test_uses_shared_plan_and_clears_live_verification() {
+    let dir = workspace("edit-verify-chat-test");
+    std::fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers=[\"crates/*\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/alpha/Cargo.toml"),
+        "[package]\nname=\"alpha\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+
+    let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+    let commands_ref = commands.clone();
+    let _runner = crate::edit_verify::TestRunnerGuard::set(move |_ws, cmd| {
+        commands_ref.lock().unwrap().push(cmd.command.clone());
+        ToolOutput::ok("check passed")
+    });
+
+    let (out, history, _, planned) = run_honesty_turn(
+        &dir,
+        "crates/alpha/src/lib.rs",
+        "pub fn n() -> i32 { 2 }\n",
+        Some(true),
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(planned.as_deref(), Some("cargo test -p alpha"));
+    assert!(commands.lock().unwrap().is_empty());
+    assert_eq!(honesty_final_text(&history), "done");
+
+    let (out, _, _, _) = run_honesty_turn(
+        &dir,
+        "crates/alpha/src/lib.rs",
+        "pub fn n() -> i32 { 3 }\n",
+        Some(false),
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(
+        *commands.lock().unwrap(),
+        vec![
+            "cargo clippy -p alpha".to_string(),
+            "cargo test -p alpha".to_string()
+        ]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -14830,4 +15056,248 @@ fn local_model_steps_and_tool_outputs_are_checkpointed() {
     assert_eq!(events[0], "step Reading the timetable. [read_file]");
     assert!(events[1].contains("Ferry at seven"), "{events:?}");
     assert_eq!(events[2], "step The ferry leaves at seven. []");
+}
+
+// Loop recovery: dropped drafts, stall counting on parallel reads, giving up on
+// malformed calls, redirected repeats and refusals that are not denials.
+
+fn script_of(turns: Vec<ScriptTurn>) -> Script {
+    Script {
+        turns: Mutex::new(turns),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    }
+}
+
+#[test]
+fn a_chat_only_step_that_calls_a_tool_drops_its_draft_before_the_retry() {
+    let dir = workspace("chat-only-draft");
+    let conv = "chat-only-draft";
+    crate::perm::clear_conversation(conv);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    crate::checkpoint::set_turn_brief(
+        conv,
+        brief(crate::brain::Intent::Chat, crate::brain::Care::Casual, &[]),
+    );
+    let script = script_of(vec![
+        ScriptTurn {
+            text: "Draft before the tools.".into(),
+            calls: vec![call("c1", "read_file", r#"{"target_file":"note.txt"}"#)],
+            usage: Usage::default(),
+            truncated: false,
+        },
+        ScriptTurn::text("Doing well!"),
+    ]);
+    let (out, history, events) = drive(
+        &script,
+        &dir,
+        conv,
+        "hey, how are you?",
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &Answer {
+            answer: PermAnswer::Allow,
+            asks: AtomicUsize::new(0),
+        },
+        None,
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let seen = script.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(!input_text(&seen[1]).contains("Draft before the tools."));
+    assert!(!input_text(&history).contains("Draft before the tools."));
+    let drops = events
+        .iter()
+        .filter(|event| matches!(event, LoopEvent::DraftDropped))
+        .count();
+    assert_eq!(drops, 1);
+    assert!(
+        tool_outputs(&history).is_empty(),
+        "the dropped call never ran"
+    );
+    crate::perm::clear_conversation(conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parallel_reads_that_keep_failing_climb_the_stall_ladder_to_blocked() {
+    use nyx_core::model_registry::SourceKind;
+    let dir = workspace("batch-stall");
+    // Two reads of missing files side by side run as one parallel batch. The
+    // limit differs each time, so the repeat guard stays out of it.
+    let reads = |n: u32| {
+        let read = |id: &str, file: &str| {
+            let args = format!(r#"{{"target_file":"{file}","limit":{}}}"#, n + 1);
+            call(&format!("{id}{n}"), "read_file", &args)
+        };
+        vec![read("a", "gone-a.txt"), read("b", "gone-b.txt")]
+    };
+    let mut last = reads(3);
+    last.push(call(
+        "later",
+        "write",
+        r#"{"path":"later.txt","content":"x"}"#,
+    ));
+    let script = script_of(vec![
+        ScriptTurn::calls(reads(0), Usage::default()),
+        ScriptTurn::calls(reads(1), Usage::default()),
+        ScriptTurn::calls(reads(2), Usage::default()),
+        ScriptTurn::calls(last, Usage::default()),
+        ScriptTurn::text("never"),
+    ]);
+    let _reg = crate::route::escalate::RegistryForTests::set(crate::route::escalate::tests::reg(
+        &[("grok-4.7", SourceKind::XaiApi)],
+    ));
+    let (out, history) = run_allowed(&script, &dir, "batch-stall", None);
+    assert_eq!(out.stop, StopReason::MaxTurns);
+    assert_eq!(out.cause, EndCause::StallBlocked);
+    // Reply 2 fails both reads a second time, which is one rung for the reply,
+    // and so on. Reply 4 reaches step 4, and with no stronger route that is the end.
+    let seen = script.seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert!(input_text(&seen[2]).contains("Stall recovery (2/5 switch tool)"));
+    assert!(input_text(&seen[3]).contains("Stall recovery (3/5 replan)"));
+    let outputs = tool_outputs(&history);
+    let ids: Vec<&str> = outputs.iter().map(|o| o.0.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["a0", "b0", "a1", "b1", "a2", "b2", "a3", "b3", "later"]
+    );
+    assert!(
+        outputs[8].1.contains("Blocked after stall recovery"),
+        "{outputs:?}"
+    );
+    assert!(!dir.join("later.txt").exists(), "the later write never ran");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_reply_of_failing_parallel_reads_gets_a_hint_and_is_not_blocked() {
+    let dir = workspace("batch-one-reply");
+    let reads = (0..6)
+        .map(|n| {
+            let file = format!("b{n}.bin");
+            std::fs::write(dir.join(&file), [0u8, 159, 146, 150, 0, n]).unwrap();
+            let args = format!(r#"{{"target_file":"{file}"}}"#);
+            call(&file, "read_file", &args)
+        })
+        .collect();
+    let script = script_of(vec![
+        ScriptTurn::calls(reads, Usage::default()),
+        ScriptTurn::text("Those are binary files."),
+    ]);
+    let (out, history) = run_allowed(&script, &dir, "batch-one-reply", None);
+    let outputs = tool_outputs(&history);
+    assert_eq!(outputs.len(), 6);
+    assert!(outputs.iter().all(|o| o.1.contains("file is binary")));
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::Finished);
+    let seen = script.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(input_text(&seen[1]).contains("Stall recovery (1/5 retry with hint)"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parallel_reads_that_work_never_touch_the_stall_ladder() {
+    let dir = workspace("batch-no-stall");
+    let mut turns = Vec::new();
+    for n in 0..6 {
+        let read = |side: &str| {
+            let file = format!("{side}{n}.txt");
+            std::fs::write(dir.join(&file), format!("text {file}")).unwrap();
+            let args = format!(r#"{{"target_file":"{file}"}}"#);
+            call(&file, "read_file", &args)
+        };
+        turns.push(ScriptTurn::calls(
+            vec![read("a"), read("b")],
+            Usage::default(),
+        ));
+    }
+    turns.push(ScriptTurn::text("done"));
+    let script = script_of(turns);
+    let (out, history) = run_allowed(&script, &dir, "batch-no-stall", None);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(script.seen.lock().unwrap().len(), 7);
+    assert!(!input_text(&history).contains("Stall recovery"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn calls_after_the_second_schema_miss_in_a_reply_do_not_run() {
+    let dir = workspace("schema-abandon");
+    let bad = |id: &str| call(id, "read_file", r#"{"limit":1}"#);
+    let good = |id: &str| call(id, "read_file", r#"{"target_file":"note.txt"}"#);
+    let script = script_of(vec![
+        // The first miss is repaired, so the good call beside it still runs.
+        ScriptTurn::calls(vec![bad("b1"), good("g1")], Usage::default()),
+        ScriptTurn::calls(vec![bad("b2"), good("g2"), bad("b3")], Usage::default()),
+        ScriptTurn::text("never"),
+    ]);
+    let (out, history) = loop_on(&script, &dir, "grok-4.7", 6, true);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::SchemaGaveUp);
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    let outputs = outputs_of(&history);
+    assert_eq!(outputs.len(), 5, "every call has a result: {outputs:?}");
+    assert!(outputs[1].contains("hello native"), "{}", outputs[1]);
+    assert_eq!(outputs[2], tools::PLAIN_SCHEMA_ERROR);
+    assert_eq!(outputs[3], tools::SCHEMA_GAVE_UP);
+    assert_eq!(outputs[4], tools::SCHEMA_GAVE_UP);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refused_repeats_are_redirected_with_a_next_action_and_do_not_stall_the_run() {
+    let dir = workspace("repeat-redirect");
+    // Two runs, then one more refused repeat than the stall guard's idle limit.
+    let calls = (0..2 + crate::stall::STOP_AFTER + 1)
+        .map(|n| {
+            call(
+                &format!("r{n}"),
+                "read_file",
+                r#"{"target_file":"note.txt"}"#,
+            )
+        })
+        .collect();
+    let script = one_call_steps(calls, None);
+    let (out, history) = run_allowed(&script, &dir, "repeat-redirect", None);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::Finished);
+    assert_eq!(repeat_refused(&history).len(), 13);
+    let refusal = &tool_outputs(&history)[2].1;
+    assert!(
+        refusal.contains(
+            "Next: if it worked, use that result; if it failed, fix the path or arguments, or look somewhere else."
+        ),
+        "{refusal}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_missing_folder_never_trips_the_denial_breaker() {
+    let dir = workspace("no-folder-denials");
+    let mut turns: Vec<ScriptTurn> = (0..4)
+        .map(|n| {
+            let args = format!(r#"{{"path":"a{n}.txt","content":"x"}}"#);
+            ScriptTurn::calls(
+                vec![call(&format!("w{n}"), "write", &args)],
+                Usage::default(),
+            )
+        })
+        .collect();
+    turns.push(ScriptTurn::text("Pick a folder first."));
+    let script = script_of(turns);
+    let (out, history) = run_allowed(&script, &dir.join("gone"), "no-folder-denials", None);
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(out.cause, EndCause::Finished);
+    let outputs = tool_outputs(&history);
+    assert_eq!(outputs.len(), 4);
+    for (_, output) in &outputs {
+        assert!(output.contains("does not exist on disk"), "{output}");
+        assert!(!output.contains(crate::denials::DONT_WORK_AROUND));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -468,6 +468,17 @@ fn judge(
     picture: &Path,
     stop: &dyn Fn() -> bool,
 ) -> Result<bool, String> {
+    judge_with(models_dir, g, picture, stop, ie::GUARD_QUESTION, false)
+}
+
+fn judge_with(
+    models_dir: &Path,
+    g: &LocalModel,
+    picture: &Path,
+    stop: &dyn Fn() -> bool,
+    question: &str,
+    interruptible: bool,
+) -> Result<bool, String> {
     let config = crate::perm::app_config_dir();
     let bin = sidecar::find_binary(&config).ok_or("The local engine isn't installed.")?;
     let (model, mmproj) = ie::guard_files(models_dir, g).ok_or("The guard's files are missing.")?;
@@ -482,10 +493,38 @@ fn judge(
     nyx_core::proc_util::hide_windows_console(&mut cmd);
     let mut child = super::local_tie::spawn(cmd)
         .map_err(|e| format!("Couldn't start the picture guard: {e}"))?;
-    let out = ask_guard(&mut child, port, &token, picture, stop);
+    let out = if interruptible {
+        ask_guard_interruptible(&mut child, port, &token, picture, stop, question)
+    } else {
+        ask_guard(&mut child, port, &token, picture, stop)
+    };
     let _ = child.kill();
     let _ = child.wait();
     out
+}
+
+pub(crate) fn draw_background(
+    cli: &Path,
+    args: &[String],
+    stop: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    draw(cli, args, stop)
+}
+
+pub(crate) fn judge_background(
+    models_dir: &Path,
+    g: &LocalModel,
+    picture: &Path,
+    stop: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    judge_with(
+        models_dir,
+        g,
+        picture,
+        stop,
+        super::local_creative::QUESTION,
+        true,
+    )
 }
 
 /// The guard's server: loopback only, a small context, one slot.
@@ -541,7 +580,47 @@ fn ask_guard(
 ) -> Result<bool, String> {
     wait_guard_healthy(child, port, token, GUARD_TIMEOUT, stop)?;
     let png = std::fs::read(picture).map_err(|e| e.to_string())?;
-    let body = guard_body(&png);
+    send_guard(port, token, guard_body(&png))
+}
+
+/// The same check, killing the guard as soon as `stop` says so, even while
+/// the guard is answering.
+fn ask_guard_interruptible(
+    child: &mut Child,
+    port: u16,
+    token: &str,
+    picture: &Path,
+    stop: &dyn Fn() -> bool,
+    question: &str,
+) -> Result<bool, String> {
+    wait_guard_healthy(child, port, token, GUARD_TIMEOUT, stop)?;
+    if stop() {
+        return Err("cancelled".into());
+    }
+    let png = std::fs::read(picture).map_err(|e| e.to_string())?;
+    let mut body = guard_body(&png);
+    body["messages"][0]["content"][1]["text"] = json!(question);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let token = token.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(send_guard(port, &token, body));
+    });
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(answer) => return if stop() { Err("cancelled".into()) } else { answer },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if stop() {
+                    return Err("cancelled".into());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("The picture guard didn't answer.".into())
+            }
+        }
+    }
+}
+
+fn send_guard(port: u16, token: &str, body: Value) -> Result<bool, String> {
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(5),
         read: Some(GUARD_TIMEOUT),

@@ -1128,7 +1128,10 @@ fn format_output(slot: &TaskSlot, phase: Phase, session: &str) -> String {
             session: Some(session),
             outside: true,
         });
-    let mut body = crate::tools::shell::cap_output(&String::from_utf8_lossy(&bytes), keep.as_ref());
+    // Only output that still holds everything since the last read is saved
+    // as the whole output.
+    let saved_from = if truncated { None } else { keep.as_ref() };
+    let mut body = crate::tools::shell::cap_output(&String::from_utf8_lossy(&bytes), saved_from);
     // What the task printed is outside data. A subagent's result that our
     // own code fenced whole is kept as written; the run reading it has still
     // read outside text if the helper's run did.

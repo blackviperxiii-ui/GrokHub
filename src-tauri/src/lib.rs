@@ -106,6 +106,8 @@ pub mod hub_join;
 pub mod hub_send;
 #[cfg(desktop)]
 pub mod hub_share;
+#[cfg(desktop)]
+pub mod creative_moments;
 pub mod imagine;
 pub mod inbox;
 #[cfg(desktop)]
@@ -180,6 +182,7 @@ pub mod pulse_auto;
 pub mod pulse_digests;
 pub mod pulse_feed;
 pub mod pulse_live;
+pub(crate) mod pulse_prints;
 #[cfg(desktop)]
 pub(crate) mod pulse_models;
 pub mod personal_locations;
@@ -4872,6 +4875,13 @@ fn allow_microphone(window: &tauri::WebviewWindow) {
     use webkit2gtk::glib::prelude::{Cast, ObjectExt};
     use webkit2gtk::{PermissionRequestExt, UserMediaPermissionRequest, WebViewExt};
     let _ = window.with_webview(|webview| {
+        // WebKitGTK disables WebRTC by default. The Print Lab chamber camera
+        // receives video; local camera devices remain denied below.
+        if let Some(settings) = WebViewExt::settings(&webview.inner()) {
+            if settings.find_property("enable-webrtc").is_some() {
+                settings.set_property("enable-webrtc", true);
+            }
+        }
         webview.inner().connect_permission_request(|_, request| {
             let Some(media) = request.downcast_ref::<UserMediaPermissionRequest>() else {
                 return false;
@@ -5382,6 +5392,8 @@ pub fn run() {
                     move || background_busy(&watched),
                     move || chat_client(&proactive_dir).is_ok(),
                 );
+                proactive::conversations::start(app.handle().clone(), background_busy);
+                creative_moments::start(app.handle().clone(), background_busy);
             }
             // The local indexers read the scopes allowed in Permissions.
             #[cfg(desktop)]
@@ -5584,6 +5596,18 @@ pub fn run() {
             decision_inbox,
             bg_runs::durable::agent_inbox,
             bg_runs::durable::agent_inbox_action,
+            #[cfg(desktop)]
+            proactive::conversations::proactive_conversations,
+            #[cfg(desktop)]
+            proactive::conversations::proactive_conversations_dial,
+            #[cfg(desktop)]
+            proactive::conversations::proactive_conversations_action,
+            #[cfg(desktop)]
+            creative_moments::creative_moments,
+            #[cfg(desktop)]
+            creative_moments::creative_moments_action,
+            #[cfg(desktop)]
+            creative_moments::creative_moments_caps,
             answer_inbox,
             reply_pick,
             cancel_chat,
@@ -5917,6 +5941,7 @@ pub fn run() {
             commands::models::run_local_speed_test,
             commands::models::set_local_keep_loaded,
             commands::models::set_local_preferred,
+            commands::models::apply_memory_fix,
             commands::models::set_local_dynamic,
             commands::models::set_local_use,
             commands::models::set_prompt_tidy,
@@ -6266,6 +6291,12 @@ pub fn run() {
             print_lab::fleet::print_lab_discover_printers,
             print_lab::print_lab_telemetry,
             print_lab::print_lab_context,
+            print_lab::camera::print_lab_camera_offer,
+            print_lab::camera::print_lab_camera_snapshot,
+            print_lab::vision::print_lab_vision_start,
+            print_lab::vision::print_lab_vision_frame,
+            print_lab::vision::print_lab_vision_dismiss,
+            print_lab::vision::print_lab_vision_stop,
             print_lab::print_lab_models,
             print_lab::print_lab_preview,
             #[cfg(desktop)]
@@ -6276,7 +6307,15 @@ pub fn run() {
             pulse_models::pulse_models_render_failed,
             #[cfg(desktop)]
             pulse_models::pulse_models_tag,
-            print_lab::print_lab_filament,
+            print_lab::ledger::print_lab_filament,
+            print_lab::ledger::print_lab_save_spool,
+            print_lab::ledger::print_lab_remove_spool,
+            print_lab::ledger::print_lab_save_resin,
+            print_lab::ledger::print_lab_remove_resin,
+            print_lab::ledger::print_lab_print_history,
+            print_lab::ledger::print_lab_count_print,
+            print_lab::ledger::print_lab_clone_slice,
+            print_lab::ledger::print_lab_read_clone,
             print_lab::print_lab_ensure_mesh_worker,
             print_lab::print_lab_inspect_mesh,
             print_lab::print_lab_cancel_mesh_inspection,
@@ -6285,6 +6324,7 @@ pub fn run() {
             print_lab::print_lab_import,
             print_lab::print_lab_import_artifact,
             print_lab::library::print_lab_import_dropped,
+            pulse_prints::pulse_print3d_open,
             print_lab::library::print_lab_rename_model,
             print_lab::library::print_lab_delete_model,
             print_lab::trash::print_lab_trash,
@@ -6298,6 +6338,11 @@ pub fn run() {
             print_lab::slice::print_lab_slice_start,
             print_lab::slice::print_lab_slice_status,
             print_lab::slice::print_lab_slice_cancel,
+            print_lab::send::print_lab_send_inspect,
+            print_lab::send::print_lab_send_upload,
+            print_lab::send::print_lab_send_prepare_print,
+            print_lab::send::print_lab_send_approve_print,
+            print_lab::send::print_lab_send_discard_card,
             cfs_tray::cfs_tray_prepare,
             cfs_tray::cfs_tray_approve,
             cfs_tray::cfs_tray_discard,

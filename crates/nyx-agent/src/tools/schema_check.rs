@@ -7,14 +7,19 @@ use serde_json::Value;
 /// What the model and the chat see after the one repair has already been used.
 pub const PLAIN_SCHEMA_ERROR: &str = "not run: the tool arguments do not match the schema";
 
+/// How the first miss's message begins.
+pub const SCHEMA_MISS_START: &str = "not run: tool arguments do not match the schema";
+
+/// What the rest of a reply gets once a call misses its schema after the one repair.
+pub const SCHEMA_GAVE_UP: &str =
+    "not run: an earlier call in this reply did not match its schema again, so the turn ends here";
+
 /// `already_repaired` is true when this turn already sent one schema miss back.
 pub fn schema_message(already_repaired: bool, why: &str) -> String {
     if already_repaired {
         PLAIN_SCHEMA_ERROR.to_string()
     } else {
-        format!(
-            "not run: tool arguments do not match the schema ({why}). Send this call once more with arguments that match."
-        )
+        format!("{SCHEMA_MISS_START} ({why}). Send this call once more with arguments that match.")
     }
 }
 

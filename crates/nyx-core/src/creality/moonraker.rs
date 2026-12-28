@@ -1,5 +1,6 @@
 //! Moonraker (`:7125`): K2 Plus, rooted K1.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use serde_json::Value;
@@ -229,4 +230,60 @@ pub(super) fn gcode_root(ip: IpAddr, port: u16, key: Option<&str>) -> Option<Str
         .find(|r| r.get("name").and_then(Value::as_str) == Some("gcodes"))?;
     let path = root.get("path")?.as_str()?.trim_end_matches('/');
     path.starts_with('/').then(|| path.to_string())
+}
+
+/// The jobs Moonraker kept, newest first. `None` when it keeps none.
+pub(super) fn history(
+    ip: IpAddr,
+    port: u16,
+    key: Option<&str>,
+    limit: usize,
+) -> Option<Vec<Value>> {
+    get(
+        ip,
+        port,
+        &format!("/server/history/list?limit={limit}&order=desc"),
+        key,
+    )?
+    .pointer("/result/jobs")?
+    .as_array()
+    .cloned()
+}
+
+pub(super) fn past_job(ip: IpAddr, port: u16, key: Option<&str>, id: &str) -> Option<Value> {
+    let id = super::http::encode(id);
+    get(ip, port, &format!("/server/history/job?uid={id}"), key)?
+        .pointer("/result/job")
+        .cloned()
+}
+
+pub(super) fn totals(ip: IpAddr, port: u16, key: Option<&str>) -> Option<Value> {
+    get(ip, port, "/server/history/totals", key)?
+        .get("result")
+        .cloned()
+}
+
+/// Active CFS slot map from Moonraker `result.status.box.map`, when present.
+pub(super) fn box_map(
+    ip: IpAddr,
+    port: u16,
+    key: Option<&str>,
+) -> Option<BTreeMap<String, String>> {
+    let body = get(ip, port, "/printer/objects/query?box", key)?;
+    parse_box_map(&body)
+}
+
+pub(super) fn parse_box_map(body: &Value) -> Option<BTreeMap<String, String>> {
+    let map = body.pointer("/result/status/box/map")?.as_object()?;
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(val) = string_or_scalar(v) {
+            out.insert(key.to_string(), val);
+        }
+    }
+    Some(out)
 }

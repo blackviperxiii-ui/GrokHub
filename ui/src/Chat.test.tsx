@@ -220,7 +220,14 @@ import { PRODUCT_NAME } from "./brand";
 import { CODE_REVIEW_JSON_SCHEMA } from "./codeReview";
 import { NEEDS_YOU_ANNOUNCE_LABEL } from "./features/chat/NeedsYouLiveRegion";
 import { PRINT_LAB_BUSY, printLabChat } from "./features/print-lab/chatStore";
+import type { ChatProject } from "./features/projects/api";
 import { DISMISSED_KEY } from "./features/signed-out/SignedOutCard";
+
+const projectGet = vi.hoisted(() => vi.fn<(id: string) => Promise<ChatProject | null>>(() => Promise.resolve(null)));
+vi.mock("./features/projects/api", async (load) => ({
+  ...(await load<typeof import("./features/projects/api")>()),
+  chatProjectGet: projectGet,
+}));
 
 const SAVED: Transcript = {
   id: "shell-saved",
@@ -1480,6 +1487,81 @@ describe("Chat", () => {
     expect(screen.getByRole("button", { name: "Thought · 2 tools" })).toHaveAttribute("aria-expanded", "false");
     expect(document.querySelector(".trace-node")).toBeNull();
     expect(screen.getByText("Patched.")).toBeVisible();
+  });
+
+  it("a chat with a project shows thoughts even when Show thinking is off", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: false });
+    projectGet.mockResolvedValue({ path: "/home/user/my-app", name: "my-app", isRepo: false, dirty: 0, missing: false });
+    try {
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(screen.getAllByText("my-app").length).toBeGreaterThan(0));
+      const id = await startTurn("read it");
+      emit(id, { kind: "thought", text: "I will read the file." });
+      expect(screen.getByRole("button", { name: "Thinking…" })).toBeVisible();
+      expect(screen.getByText("I will read the file.")).toHaveClass("trace-preview");
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+    } finally {
+      projectGet.mockResolvedValue(null);
+    }
+  });
+
+  it("settings that never set Show thinking show thoughts", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: undefined });
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    const id = await startTurn("hi");
+    emit(id, { kind: "thought", text: "Say hi." });
+    expect(screen.getByRole("button", { name: "Thinking…" })).toBeVisible();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+  });
+
+  it("Copy takes the answer alone, and Copy with thoughts takes both", async () => {
+    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    api.getStartChat.mockResolvedValue({
+      ...SAVED,
+      lines: [SAVED.lines[0], { role: "thought", text: "Blue suits a small room." }, SAVED.lines[2]],
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    await screen.findByText("Thought");
+    fireEvent.click(await screen.findByRole("button", { name: "Copy reply" }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("Try **blue**."));
+    fireEvent.click(screen.getByRole("button", { name: "Copy with thoughts" }));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenLastCalledWith("Thinking:\n\nBlue suits a small room.\n\nAnswer:\n\nTry **blue**."),
+    );
+  });
+
+  it("a reopened chat keeps each step's arguments, output and status in the tree", async () => {
+    api.getStartChat.mockResolvedValue({
+      ...SAVED,
+      lines: [
+        SAVED.lines[0],
+        {
+          role: "tools",
+          text: "read_file, bash",
+          steps: [
+            { callId: "c1", name: "read_file", arguments: '{"target_file":"a.txt"}', output: "hi", status: "completed" },
+            { callId: "c2", name: "bash", arguments: '{"command":"ls"}', output: "no such folder", status: "failed" },
+            { callId: "c3", name: "grep", arguments: "", output: "", status: "unfinished" },
+          ],
+        },
+        SAVED.lines[2],
+      ],
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Used 3 tools" }));
+    expect(Array.from(document.querySelectorAll(".trace-node"), (el) => el.textContent)).toEqual([
+      "read_filea.txtDone",
+      "bashlsFailed",
+      "grepStopped",
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: /bash/ }));
+    expect(screen.getByText("no such folder")).toBeVisible();
   });
 
   it("Code keeps a streamed thought even when Show thinking is off", async () => {
@@ -3162,6 +3244,27 @@ describe("Chat history", () => {
     expect(screen.getAllByRole("list", { name: "Sources" })).toHaveLength(1);
     expect(screen.getByText("https://a.com")).toBeVisible();
     expect(document.querySelector('[data-role="user"]')).toHaveTextContent("https://mine.example/a");
+  });
+
+  it("shows a saved Creative Moments picture inline with its caption", async () => {
+    const picture = "/home/user/.config/my-app/sessions/shell-creative/media/creative-1.png";
+    api.chatPicture.mockResolvedValue("data:image/png;base64,iVBORw0KGgo=");
+    api.getStartChat.mockResolvedValue({
+      id: "shell-creative",
+      title: "Weekend",
+      lines: [
+        { role: "user", text: "I played chess today" },
+        { role: "assistant", text: "A little game world for you.", picture },
+      ],
+      earlier: 0,
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    expect(await screen.findByText("A little game world for you.")).toBeVisible();
+    expect(await screen.findByRole("img", { name: "The picture this made" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,iVBORw0KGgo=",
+    );
+    expect(api.chatPicture).toHaveBeenCalledWith(picture);
   });
 
   it("turns a saved chat's lines into bubbles and one muted tools line", () => {

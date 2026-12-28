@@ -152,6 +152,14 @@ impl JsonSocket {
     }
 }
 
+/// What [`Session::history`] heard.
+pub(super) struct Remembered {
+    pub jobs: Vec<Value>,
+    pub files: Vec<Value>,
+    /// The fields the running totals come in.
+    pub totals: Value,
+}
+
 /// One connection, with every field the printer has sent on it so far.
 pub(super) struct Session {
     socket: JsonSocket,
@@ -255,6 +263,42 @@ impl Session {
                     .is_some_and(|p| p.starts_with('/') && base_name(p).as_deref() == Some(name))
             })
             .cloned()
+    }
+
+    /// The prints it remembers, with the files it has now.
+    pub(super) fn history(&mut self) -> Option<Remembered> {
+        for key in ["historyList", "retGcodeFileInfo2"] {
+            self.forget(key);
+        }
+        // K1 firmware answers only when all of these are asked for at once.
+        self.socket
+            .send(&json!({"method": "get", "params": {
+                "reqGcodeFile": 1, "reqGcodeList": 1, "reqHistory": 1,
+                "reqElapseVideoList": 1, "reqPrintObjects": 1, "reqMaterialBoxsInfo": 1,
+            }}))
+            .ok()?;
+        self.pump(REPLY, |s| {
+            s.state.contains_key("historyList") && s.state.contains_key("retGcodeFileInfo2")
+        })
+        .ok()?;
+        for (list, ask) in [
+            ("historyList", "reqHistory"),
+            ("retGcodeFileInfo2", "reqGcodeFile"),
+        ] {
+            if self.field(list).is_none() {
+                self.get(ask).ok()?;
+                self.pump(REPLY, |s| s.state.contains_key(list)).ok()?;
+            }
+        }
+        let mut list = |key: &str| match self.state.remove(key) {
+            Some(Value::Array(all)) => Some(all),
+            _ => None,
+        };
+        Some(Remembered {
+            jobs: list("historyList")?,
+            files: list("retGcodeFileInfo2").unwrap_or_default(),
+            totals: Value::Object(std::mem::take(&mut self.state)),
+        })
     }
 
     pub(super) fn model(&self) -> Option<String> {

@@ -88,6 +88,12 @@ pub enum ContentPart {
 
 /// The `type` of a provider's reasoning item ([`InputItem::provider_reasoning`]).
 pub const PROVIDER_REASONING: &str = "reasoning_details";
+/// Type of the reasoning item that holds one Anthropic `thinking` or
+/// `redacted_thinking` block, exactly as it came, in `block`.
+pub const ANTHROPIC_THINKING: &str = "anthropic_thinking";
+/// Type of the reasoning item that holds the `thoughtSignature` Gemini put on
+/// a function call.
+pub const GEMINI_SIGNATURE: &str = "gemini_signature";
 
 /// Output items of xAI's hosted tools: `web_search_call`, `x_search_call`,
 /// `custom_tool_call`, and `image_generation_call`. They go back with the next
@@ -240,9 +246,10 @@ pub fn pair_orphan_calls(history: &mut Vec<InputItem>) -> usize {
 impl InputItem {
     /// A [`InputItem::Reasoning`] from one item's JSON text, or `None` when it is
     /// neither a JSON object of type `reasoning` with a non-empty
-    /// `encrypted_content` (xAI), a hosted search call ([`is_hosted_call`]), nor
-    /// one of type [`PROVIDER_REASONING`] with a non-empty `reasoning_details`
-    /// list (an OpenAI-compatible provider).
+    /// `encrypted_content` (xAI, OpenAI), a hosted search call
+    /// ([`is_hosted_call`]), nor something a provider must get back: a
+    /// [`PROVIDER_REASONING`] list, an [`ANTHROPIC_THINKING`] block or a
+    /// [`GEMINI_SIGNATURE`].
     pub fn reasoning(raw: &str, model: &str) -> Option<InputItem> {
         let value: Value = serde_json::from_str(raw).ok()?;
         let sealed = is_hosted_call(&value)
@@ -256,6 +263,18 @@ impl InputItem {
                     .get("reasoning_details")
                     .and_then(Value::as_array)
                     .is_some_and(|d| !d.is_empty()),
+                Some(ANTHROPIC_THINKING) => {
+                    let block = &value["block"];
+                    let seal = match block["type"].as_str() {
+                        Some("thinking") => &block["signature"],
+                        Some("redacted_thinking") => &block["data"],
+                        _ => &Value::Null,
+                    };
+                    seal.as_str().is_some_and(|s| !s.is_empty())
+                }
+                Some(GEMINI_SIGNATURE) => value["thoughtSignature"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
                 _ => false,
             };
         sealed.then(|| InputItem::Reasoning {
@@ -284,15 +303,20 @@ impl InputItem {
     /// The `reasoning_details` this item carries for `model`, when it is a
     /// provider's and that model wrote it.
     pub fn reasoning_details(&self, model: &str) -> Option<Value> {
-        let InputItem::Reasoning { raw, model: wrote } = self else {
+        let (mut v, wrote) = self.reasoning_of(PROVIDER_REASONING)?;
+        wrote
+            .eq_ignore_ascii_case(model.trim())
+            .then(|| v["reasoning_details"].take())
+    }
+
+    /// This item's JSON when it is a reasoning item of type `kind`, and the
+    /// model that wrote it.
+    pub fn reasoning_of(&self, kind: &str) -> Option<(Value, &str)> {
+        let InputItem::Reasoning { raw, model } = self else {
             return None;
         };
-        if !wrote.eq_ignore_ascii_case(model.trim()) {
-            return None;
-        }
-        let mut v: Value = serde_json::from_str(raw).ok()?;
-        (v.get("type").and_then(Value::as_str) == Some(PROVIDER_REASONING))
-            .then(|| v["reasoning_details"].take())
+        let v: Value = serde_json::from_str(raw).ok()?;
+        (v["type"] == kind).then_some((v, model.as_str()))
     }
 
     /// xAI-only opaque items: server compaction and encrypted reasoning.
@@ -427,6 +451,18 @@ pub struct CompactOutput {
     pub usage: Usage,
     /// Input messages the server folded into the compaction item.
     pub dropped_message_count: u64,
+}
+
+/// An id for a tool call that came without one: `prefix`, then a part no other
+/// call has, so a chat never holds two calls under one id.
+pub(crate) fn fresh_call_id(prefix: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}{now:x}-{next}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2102,7 +2138,7 @@ pub(crate) fn classify_transport(msg: String) -> ClientError {
 /// The text in `pending` that is whole UTF-8, leaving the start of a
 /// character a read cut in half for the next read. A byte that can never be
 /// UTF-8 decodes as U+FFFD right away.
-fn take_utf8(pending: &mut Vec<u8>) -> String {
+pub(crate) fn take_utf8(pending: &mut Vec<u8>) -> String {
     // The last character's lead byte sits at most 3 bytes from the end; keep
     // that character back when it is unfinished, whatever came before it.
     let lead = (pending.len().saturating_sub(4)..pending.len())

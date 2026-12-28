@@ -259,6 +259,8 @@ fn values_are_clamped_and_idle_unload_follows_never_unload() {
             never_unload: true,
             allow_apps: vec![" vlc.exe ".into(), "VLC.exe".into(), "".into()],
             deny_apps: vec!["blender".into()],
+            threads_batch: None,
+            n_cpu_moe: None,
         },
         ..LocalAiConfig::default()
     }
@@ -279,6 +281,8 @@ fn values_are_clamped_and_idle_unload_follows_never_unload() {
             ctx: Some(2_048),
             threads: Some(16),
             kv: Some(local_autoconfig::KvType::Q4),
+            threads_batch: None,
+            n_cpu_moe: None,
         }
     );
     assert_eq!(wild.own_files, ["/m/a.gguf"]);

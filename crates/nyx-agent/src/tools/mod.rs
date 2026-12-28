@@ -54,9 +54,9 @@ pub(crate) mod workspace_tools;
 mod write;
 
 pub use registry::Settings as DeferredToolsSettings;
-#[cfg(test)]
-pub(crate) use schema_check::PLAIN_SCHEMA_ERROR;
-pub(crate) use schema_check::{schema_message, schema_miss};
+pub(crate) use schema_check::{
+    schema_message, schema_miss, PLAIN_SCHEMA_ERROR, SCHEMA_GAVE_UP, SCHEMA_MISS_START,
+};
 pub use set::{chat_code_tool_refusal, is_code_only_tool};
 pub use set::{
     schemas_for_job, tool_set_for_kind, tool_set_refusal, ToolSet, CHAT_CODE_TOOL_REFUSED,
@@ -478,6 +478,7 @@ pub fn dispatch_for_job(
         print3d::prepare::REPAIR | print3d::prepare::SLICE => {
             print3d::prepare::run(ctx, name, &args)
         }
+        print3d::ledger::WRITE => print3d::ledger::run(ctx, name, &args),
         print3d::ADD | print3d::UPLOAD | print3d::START | print3d::CONTROL => {
             print3d::run(ctx, set, name, &args)
         }
@@ -632,6 +633,7 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         print3d::prepare::MODELS | print3d::prepare::INSPECT | print3d::prepare::PROFILES => {
             print3d::prepare::run(ctx, name, args)
         }
+        print3d::ledger::READ | print3d::ledger::HISTORY => print3d::ledger::run(ctx, name, args),
         print3d::PRINTERS | print3d::STATUS | print3d::PREFLIGHT => {
             print3d::run(ctx, None, name, args)
         }
@@ -823,7 +825,7 @@ pub fn full_path(raw: &str) -> Option<PathBuf> {
 /// are applied as the walk goes, every folder or file that exists is
 /// canonicalized, and a dangling symlink is followed to its target. What
 /// does not exist yet is kept as written.
-fn canonical_prefix(path: &Path) -> PathBuf {
+pub(crate) fn canonical_prefix(path: &Path) -> PathBuf {
     /// Symlinks followed before the rest is kept as written, as the OS caps
     /// a chain of links.
     const MAX_HOPS: usize = 40;
@@ -985,7 +987,7 @@ pub(crate) fn dry_imagine_body(args: &Value) -> Result<Value, String> {
     Ok(media::build_media_call("image_generate", args)?.body)
 }
 
-pub use media::{imagine_client, run_media_tool, ImagineApi, ImagineSource};
+pub use media::{creative_cloud_image, imagine_client, run_media_tool, ImagineApi, ImagineSource};
 pub use show_panel::SHOW_PANEL;
 
 /// `web_fetch` and `web_search` outside a turn that installed the network:

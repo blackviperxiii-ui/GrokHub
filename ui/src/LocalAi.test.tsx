@@ -82,6 +82,8 @@ function modelLoadEvent(event: LocalModelLoadEvent) {
 }
 
 vi.mock("./api", () => api);
+const applyMemoryFix = vi.hoisted(() => vi.fn<(fix: string) => Promise<LocalAiView>>());
+vi.mock("./features/memory-fix/memoryFixApi", () => ({ applyMemoryFix }));
 // Download models, voice routing and the wake word have their own tests.
 vi.mock("./ModelLibrary", () => ({ ModelLibrary: () => null }));
 vi.mock("./VoiceRouteSettings", () => ({ VoiceRouteSettings: () => null }));
@@ -909,6 +911,61 @@ describe("LocalAi", () => {
     expect(api.getLocalAi).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    {
+      name: "an outdated engine",
+      hint: "Engine outdated: b12977 is installed; update to b13695",
+      outdated: true,
+    },
+    {
+      name: "an engine whose ROCm libraries are missing",
+      hint: "llama-server is ready · its GPU backend can't load without hipblas.dll",
+      outdated: false,
+    },
+  ])("starts replacing $name once when Local AI opens", async ({ hint, outdated }) => {
+    const engine = {
+      ...READY,
+      hint,
+      button: "Update engine b13695 (28 MB)",
+      needsUpdate: true,
+      outdated,
+    };
+    api.getLocalAi.mockResolvedValue({ ...PROFILES["8 GB GPU"], engine });
+    api.startLocalEngineDownload.mockResolvedValue({
+      ...engine,
+      button: "",
+      progress: {
+        done: 0,
+        total: 32_000_000,
+        verifying: false,
+        line: "Downloading engine b13695: 0 of 32 MB",
+      },
+    });
+    render(<LocalAi />);
+    await waitFor(() => expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1));
+    const panel = await screen.findByLabelText("Local engine");
+    expect(within(panel).getByText(hint)).toBeInTheDocument();
+    expect(await screen.findByText(/Downloading engine b13695/)).toBeInTheDocument();
+
+    engineEvent({
+      state: "ready",
+      progress: null,
+      error: "download failed",
+      message: "download failed",
+    });
+    const update = await screen.findByRole("button", { name: "Update engine b13695 (28 MB)" });
+    expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(1);
+    await userEvent.click(update);
+    expect(api.startLocalEngineDownload).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves a current engine alone when Local AI opens", async () => {
+    api.getLocalAi.mockResolvedValue({ ...PROFILES["8 GB GPU"], engine: READY });
+    render(<LocalAi />);
+    expect(await screen.findByText(/llama-server is ready at/)).toBeInTheDocument();
+    expect(api.startLocalEngineDownload).not.toHaveBeenCalled();
+  });
+
   it("a failed engine download shows its error in the error colour and offers Get engine again", async () => {
     api.getLocalAi.mockResolvedValue(PROFILES["8 GB GPU"]);
     api.startLocalEngineDownload.mockResolvedValue({
@@ -1144,6 +1201,24 @@ describe("LocalAi", () => {
     await userEvent.click(screen.getByRole("button", { name: "Back to Auto" }));
     expect(api.setLocalPreferred).toHaveBeenCalledWith("");
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Local model" })).toHaveValue(""));
+  });
+
+  it("offers one-click fixes after a model runs out of memory and reports what's left", async () => {
+    const base = PROFILES["8 GB GPU"];
+    const shorter = { fix: "lowerContext" as const, label: "Shorten its memory of the chat to 4096 tokens" };
+    const smaller = { fix: "smallerModel" as const, label: "Use Gemma 4 E2B instead" };
+    const line = "Gemma 4 E4B ran out of memory. Pick a fix and it loads again.";
+    api.getLocalAi.mockResolvedValue({ ...base, memoryFix: { line, fixes: [shorter, smaller] } });
+    applyMemoryFix.mockResolvedValueOnce({ ...base, memoryFix: { line, fixes: [smaller] } });
+    applyMemoryFix.mockResolvedValueOnce(base);
+    render(<LocalAi />);
+    await userEvent.click(await screen.findByRole("button", { name: shorter.label }));
+    expect(applyMemoryFix).toHaveBeenLastCalledWith("lowerContext");
+    await waitFor(() => expect(screen.queryByRole("button", { name: shorter.label })).toBeNull());
+    await userEvent.click(screen.getByRole("button", { name: smaller.label }));
+    expect(applyMemoryFix).toHaveBeenLastCalledWith("smallerModel");
+    expect(await screen.findByText("Fixed: the model is loaded.")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Out of memory fixes" })).toBeNull();
   });
 
   it("renders immediately without loading spinner when reopened with cached hardware view and rescans on Rescan link click", async () => {

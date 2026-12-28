@@ -6960,7 +6960,8 @@ button.primary:not(.quick-chip) {
   margin-bottom: 0;
 }
 
-.trace-row {
+.trace-row,
+button.trace-row {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -6974,6 +6975,10 @@ button.primary:not(.quick-chip) {
   font-weight: 500;
   text-align: left;
   text-decoration: none;
+}
+
+button.trace-row:hover {
+  color: var(--text);
 }
 
 .trace-chevron {
@@ -13152,6 +13157,8 @@ fieldset.channel label {
 
   .msg-actions {
     position: static;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
     opacity: 1;
     visibility: visible;
     transform: none;
@@ -13186,6 +13193,10 @@ fieldset.channel label {
   border-radius: var(--radius-sm);
   font-size: var(--font-caption);
   line-height: var(--lh-caption);
+}
+
+.msg-action-btn {
+  white-space: nowrap;
 }
 
 .msg-action-btn:focus-visible,

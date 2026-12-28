@@ -50,6 +50,16 @@ pub struct GgufMeta {
     /// (e.g. `4` for Qwen3.5/Qwen3.6 where every 4th layer keeps full KV cache);
     /// `0` when all layers use standard attention or `swa_pattern`.
     pub full_attention_interval: u32,
+    /// Active routed experts per token (`{arch}.expert_used_count`); 0 for dense.
+    pub expert_used_count: u32,
+    /// Number of rotary-embedding dimensions per head (`{arch}.rope.dimension_count`).
+    pub rope_dimension_count: u32,
+    /// RoPE base frequency (`{arch}.rope.freq_base`), rounded to nearest integer.
+    pub rope_freq_base: Option<u32>,
+    /// RoPE scaling type (`{arch}.rope.scaling.type`), e.g. `"yarn"` or `"linear"`.
+    pub rope_scaling_type: Option<String>,
+    /// RoPE scaling factor (`{arch}.rope.scaling.factor`), scaled by 1000 to preserve `Eq`.
+    pub rope_scaling_factor_milli: Option<u32>,
 }
 
 impl GgufMeta {
@@ -87,51 +97,77 @@ impl GgufMeta {
         kv_heads * (k + v)
     }
 
-    /// Cached K + V values for `ctx` tokens: each layer's KV heads times its
-    /// key and value widths, a full layer at `ctx` and a sliding-window layer
-    /// at `swa_cells` (at most `ctx`). Hybrid linear/full architectures only
-    /// hold growing KV cache on full-attention layers.
-    pub fn kv_values(&self, ctx: u64, swa_cells: u64) -> u64 {
+    /// Separate `(k_values, v_values)` cached elements for `ctx` tokens so
+    /// planned `-ctk`/`-ctv` quants and asymmetric key/value widths size
+    /// independently. A full layer holds `ctx` tokens and a sliding-window
+    /// layer holds `swa_cells` (at most `ctx`); hybrid linear/full
+    /// architectures only hold growing KV cache on full-attention layers.
+    pub fn kv_values_split(&self, ctx: u64, swa_cells: u64) -> (u64, u64) {
         let max_heads = u64::from(if self.head_count_kv > 0 {
             self.head_count_kv
         } else {
             self.head_count
         });
-        let width = self.kv_width() / max_heads.max(1);
-        let swa_width = match (self.key_length_swa, self.value_length_swa) {
-            (0, 0) => width,
-            (k, v) => u64::from(if k > 0 { k } else { v }) + u64::from(if v > 0 { v } else { k }),
+        let k_dim = u64::from(if self.key_length > 0 {
+            self.key_length
+        } else {
+            self.head_dim()
+        });
+        let v_dim = u64::from(if self.value_length > 0 {
+            self.value_length
+        } else {
+            self.head_dim()
+        });
+        let (k_swa_dim, v_swa_dim) = match (self.key_length_swa, self.value_length_swa) {
+            (0, 0) => (k_dim, v_dim),
+            (k, v) => (
+                u64::from(if k > 0 { k } else { v }),
+                u64::from(if v > 0 { v } else { k }),
+            ),
         };
         let interval = usize::try_from(self.full_attention_interval).unwrap_or(usize::MAX);
         let per_layer_zero = self.kv_heads.contains(&0);
-        (0..self.block_count as usize)
-            .map(|il| {
-                let heads = if let Some(&h) = self.kv_heads.get(il) {
-                    if interval > 0 && !per_layer_zero && (il + 1) % interval != 0 {
-                        0
-                    } else {
-                        u64::from(h)
-                    }
-                } else if interval > 0 && (il + 1) % interval != 0 {
+        let mut k_total = 0u64;
+        let mut v_total = 0u64;
+        for il in 0..self.block_count as usize {
+            let heads = if let Some(&h) = self.kv_heads.get(il) {
+                if interval > 0 && !per_layer_zero && (il + 1) % interval != 0 {
                     0
                 } else {
-                    max_heads
-                };
-                let swa = self.sliding_window > 0 && self.swa_pattern.get(il) == Some(&true);
-                if swa {
-                    heads * swa_width * ctx.min(swa_cells)
-                } else {
-                    heads * width * ctx
+                    u64::from(h)
                 }
-            })
-            .sum()
+            } else if interval > 0 && (il + 1) % interval != 0 {
+                0
+            } else {
+                max_heads
+            };
+            let swa = self.sliding_window > 0 && self.swa_pattern.get(il) == Some(&true);
+            let cells = if swa { ctx.min(swa_cells) } else { ctx };
+            let (kd, vd) = if swa {
+                (k_swa_dim, v_swa_dim)
+            } else {
+                (k_dim, v_dim)
+            };
+            k_total = k_total.saturating_add(heads.saturating_mul(kd).saturating_mul(cells));
+            v_total = v_total.saturating_add(heads.saturating_mul(vd).saturating_mul(cells));
+        }
+        (k_total, v_total)
+    }
+
+    /// Cached K + V values for `ctx` tokens: each layer's KV heads times its
+    /// key and value widths, a full layer at `ctx` and a sliding-window layer
+    /// at `swa_cells` (at most `ctx`). Hybrid linear/full architectures only
+    /// hold growing KV cache on full-attention layers.
+    pub fn kv_values(&self, ctx: u64, swa_cells: u64) -> u64 {
+        let (k, v) = self.kv_values_split(ctx, swa_cells);
+        k.saturating_add(v)
     }
 }
 
 /// Default `full_attention_interval` for hybrid architectures when omitted.
 fn known_full_attention_interval(arch: &str) -> u32 {
     match arch {
-        "qwen35" | "qwen35moe" | "qwen3next" => 4,
+        "qwen35" | "qwen35moe" | "qwen3next" | "qwen4moe" => 4,
         _ => 0,
     }
 }
@@ -289,6 +325,7 @@ fn string(r: &mut impl Read) -> Result<String, String> {
 /// that was asked for.
 enum Value {
     Int(u64),
+    Float(f64),
     Ints(Vec<u64>),
     Text(String),
     Texts(Vec<String>),
@@ -312,6 +349,21 @@ fn int_of(t: u32, r: &mut impl Read) -> Result<Option<u64>, String> {
         .map_err(|e| e.to_string())?;
     let v = u64::from_le_bytes(b);
     Ok(matches!(t, 0..=5 | 10 | 11).then_some(v))
+}
+
+fn scalar_value(t: u32, r: &mut impl Read) -> Result<Value, String> {
+    let size = scalar_size(t).ok_or_else(|| format!("GGUF type {t}"))?;
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b[..size as usize])
+        .map_err(|e| e.to_string())?;
+    match t {
+        0..=5 | 10 | 11 => Ok(Value::Int(u64::from_le_bytes(b))),
+        6 => Ok(Value::Float(f64::from(f32::from_le_bytes([
+            b[0], b[1], b[2], b[3],
+        ])))),
+        12 => Ok(Value::Float(f64::from_le_bytes(b))),
+        _ => Ok(Value::Other),
+    }
 }
 
 /// An array item as a number, a bool as 0 or 1 (a sliding-window pattern
@@ -401,7 +453,7 @@ fn value(
             }
             Ok(best.map_or(Value::Other, Value::Int))
         }
-        _ => Ok(int_of(t, r)?.map_or(Value::Other, Value::Int)),
+        _ => scalar_value(t, r),
     }
 }
 
@@ -415,6 +467,8 @@ fn is_expert_tensor(name: &str) -> bool {
 struct ParsedKv {
     tensors: u64,
     ints: Vec<(String, u64)>,
+    floats: Vec<(String, f64)>,
+    rope_scaling_types: Vec<(String, String)>,
     pattern: Option<Vec<u64>>,
     heads: Vec<u64>,
     arch: String,
@@ -447,6 +501,8 @@ fn parse_kv_section(
         return Err(format!("GGUF header lists {kv} keys"));
     }
     let mut ints = Vec::new();
+    let mut floats = Vec::new();
+    let mut rope_scaling_types = Vec::new();
     let mut pattern: Option<Vec<u64>> = None;
     let mut heads: Vec<u64> = Vec::new();
     let mut arch = String::new();
@@ -459,14 +515,17 @@ fn parse_kv_section(
         let sink = (key == "tokenizer.ggml.tokens").then(|| vocab.insert(Sha256::new()));
         let is_pattern = key.ends_with(".attention.sliding_window_pattern");
         let is_heads = key.ends_with(".attention.head_count_kv");
+        let is_rope_scaling_type = key.ends_with(".rope.scaling.type");
         let is_chat_template =
             key == "tokenizer.chat_template" || key.starts_with("tokenizer.chat_template.");
         match value(t, r, sink, is_pattern || is_heads, is_chat_template)? {
             Value::Text(s) if key == "general.architecture" => arch = s,
             Value::Text(s) if key == "tokenizer.ggml.model" => vocab_model = s,
+            Value::Text(s) if is_rope_scaling_type => rope_scaling_types.push((key, s)),
             Value::Text(s) if is_chat_template => chat_templates.push(s),
             Value::Texts(all) if is_chat_template => chat_templates.extend(all),
             Value::Int(v) => ints.push((key, v)),
+            Value::Float(v) => floats.push((key, v)),
             Value::Ints(all) => {
                 ints.push((key, all.iter().copied().max().unwrap_or(0)));
                 if is_pattern {
@@ -493,6 +552,8 @@ fn parse_kv_section(
     Ok(ParsedKv {
         tensors,
         ints,
+        floats,
+        rope_scaling_types,
         pattern,
         heads,
         arch,
@@ -513,6 +574,8 @@ fn parse_inner(
     let parsed = parse_kv_section(&mut r, allow_split_continuation, expect)?;
     let tensors = parsed.tensors;
     let ints = parsed.ints;
+    let floats = parsed.floats;
+    let rope_scaling_types = parsed.rope_scaling_types;
     let pattern = parsed.pattern;
     let heads = parsed.heads;
     let arch = parsed.arch;
@@ -527,6 +590,39 @@ fn parse_inner(
             .find(|(k, _)| *k == key)
             .map_or(0, |(_, v)| u32::try_from(*v).unwrap_or(u32::MAX))
     };
+    let get_float_or_int = |suffix: &str| -> Option<f64> {
+        let key = format!("{arch}.{suffix}");
+        floats
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| *v)
+            .or_else(|| ints.iter().find(|(k, _)| *k == key).map(|(_, v)| *v as f64))
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let rope_freq_base = get_float_or_int("rope.freq_base").map(|v| {
+        let rounded = v.round();
+        if rounded >= f64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            rounded as u32
+        }
+    });
+    let rope_scaling_type = {
+        let key = format!("{arch}.rope.scaling.type");
+        rope_scaling_types
+            .into_iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, s)| s)
+            .filter(|s| !s.is_empty())
+    };
+    let rope_scaling_factor_milli = get_float_or_int("rope.scaling.factor").map(|v| {
+        let scaled = (v * 1_000.0).round();
+        if scaled >= f64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            scaled as u32
+        }
+    });
     let chat_templates = parsed.chat_templates;
     let alignment = ints
         .iter()
@@ -597,6 +693,8 @@ fn parse_inner(
         0 => known_full_attention_interval(&arch),
         n => n,
     };
+    let expert_used_count = get("expert_used_count");
+    let rope_dimension_count = get("rope.dimension_count");
     let meta = GgufMeta {
         block_count,
         context_length: get("context_length"),
@@ -620,6 +718,11 @@ fn parse_inner(
         arch,
         expert_bytes,
         full_attention_interval,
+        expert_used_count,
+        rope_dimension_count,
+        rope_freq_base,
+        rope_scaling_type,
+        rope_scaling_factor_milli,
     };
     Ok(GgufScanInfo {
         meta,
@@ -885,6 +988,11 @@ mod tests {
                 value_length_swa: 0,
                 expert_bytes: 0,
                 full_attention_interval: 0,
+                expert_used_count: 0,
+                rope_dimension_count: 0,
+                rope_freq_base: Some(1_000_000),
+                rope_scaling_type: None,
+                rope_scaling_factor_milli: None,
             }
         );
         assert_eq!(
@@ -894,6 +1002,45 @@ mod tests {
         );
         assert!(!meta.is_moe());
         assert_eq!(meta.kv_width(), 16 * 512);
+    }
+
+    #[test]
+    fn moe_rope_swa_and_asymmetric_kv_values_split_parse_accurately() {
+        let h = Header::new()
+            .text("general.architecture", "qwen4moe")
+            .u32("qwen4moe.block_count", 8)
+            .u32("qwen4moe.context_length", 131_072)
+            .u32("qwen4moe.embedding_length", 2_048)
+            .u32("qwen4moe.attention.head_count", 16)
+            .u32("qwen4moe.attention.head_count_kv", 2)
+            .u32("qwen4moe.attention.key_length", 256)
+            .u32("qwen4moe.attention.value_length", 128)
+            .u32("qwen4moe.attention.sliding_window", 1_024)
+            .bool_array(
+                "qwen4moe.attention.sliding_window_pattern",
+                &[true, true, true, false, true, true, true, false],
+            )
+            .u32("qwen4moe.expert_count", 128)
+            .u32("qwen4moe.expert_used_count", 8)
+            .u32("qwen4moe.rope.dimension_count", 64)
+            .f32("qwen4moe.rope.freq_base", 150_000.0)
+            .text("qwen4moe.rope.scaling.type", "yarn")
+            .f32("qwen4moe.rope.scaling.factor", 32.0);
+        let meta = parse_meta(&mut h.bytes().as_slice(), 14 * 1_024 * 1_024 * 1_024).unwrap();
+        assert_eq!(meta.full_attention_interval, 4);
+        assert_eq!(meta.expert_count, 128);
+        assert_eq!(meta.expert_used_count, 8);
+        assert_eq!(meta.rope_dimension_count, 64);
+        assert_eq!(meta.rope_freq_base, Some(150_000));
+        assert_eq!(meta.rope_scaling_type.as_deref(), Some("yarn"));
+        assert_eq!(meta.rope_scaling_factor_milli, Some(32_000));
+        assert!(meta.is_moe());
+
+        // Hybrid interval 4 => only layers 3 and 7 (full layers) hold KV cache.
+        let (k_vals, v_vals) = meta.kv_values_split(16_384, 1_536);
+        assert_eq!(k_vals, 2 * 2 * 256 * 16_384);
+        assert_eq!(v_vals, 2 * 2 * 128 * 16_384);
+        assert_eq!(k_vals + v_vals, meta.kv_values(16_384, 1_536));
     }
 
     #[test]

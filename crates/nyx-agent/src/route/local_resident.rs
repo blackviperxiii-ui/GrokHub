@@ -397,7 +397,14 @@ fn reserve_after(
     let until = Instant::now() + PICTURE_WAIT;
     loop {
         let idle_before = sidecar::in_flight() == 0;
-        match try_reserve(prev, kind, need, may_unload) {
+        // A foreground job takes the graphics card back from a background
+        // picture and keeps another one from starting until it is recorded.
+        let permit = nyx_core::local_governor::VRAM.enter_model(!stop());
+        let result = match permit {
+            Ok(_permit) => try_reserve(prev, kind, need, may_unload),
+            Err(_) => Err(need.total()),
+        };
+        match result {
             Ok(hold) => return Ok(hold),
             Err(need_mb)
                 if !picture
@@ -470,6 +477,73 @@ fn try_reserve(prev: Option<u64>, kind: Kind, need: Mem, may_unload: bool) -> Re
         },
         Admit::Decline { need_mb } => Err(need_mb),
     }
+}
+
+/// Exclusive memory for a background picture. Fields drop in order: the
+/// ledger entry ends before waiting local models are let through.
+pub struct BackgroundHold {
+    hold: Hold,
+    vram: nyx_core::local_governor::VramImage<'static>,
+}
+
+impl BackgroundHold {
+    pub fn preempted(&self) -> bool {
+        self.vram.preempted()
+    }
+
+    /// Move from drawing to checking after the drawing process has exited.
+    pub fn check_room(&self, kind: Kind, need: Mem, room: Option<Room>) -> Result<(), String> {
+        let _one = ADMIT.lock().unwrap_or_else(|e| e.into_inner());
+        fits_background(need, room)?;
+        let mut holds = holds();
+        if let Some(h) = holds.iter_mut().find(|h| h.id == self.hold.id) {
+            h.kind = kind;
+            h.mem = need;
+            h.since_ms = nyx_core::now_ms();
+        }
+        Ok(())
+    }
+}
+
+fn fits_background(need: Mem, room: Option<Room>) -> Result<(), String> {
+    let room = room.ok_or_else(|| "free memory could not be read".to_string())?;
+    let free = if room.unified {
+        Mem::ram(room.free_ram_mb * RAM_SHARE_PCT / 100)
+    } else {
+        Mem {
+            ram_mb: room.free_ram_mb * RAM_SHARE_PCT / 100,
+            vram_mb: room
+                .free_vram_mb
+                .ok_or_else(|| "free graphics memory could not be read".to_string())?,
+        }
+    };
+    let need = if room.unified { need.folded() } else { need };
+    if need.fits_in(free) {
+        Ok(())
+    } else {
+        Err("not enough free memory for a background picture".into())
+    }
+}
+
+/// Take exclusive memory for a background picture without waiting. `need`
+/// prices the job from the memory read after the idle chat model is gone.
+pub fn reserve_background(
+    kind: Kind,
+    read: &dyn Fn() -> Option<Room>,
+    need: &dyn Fn(Option<&Room>) -> Mem,
+) -> Result<BackgroundHold, String> {
+    let _one = ADMIT
+        .try_lock()
+        .map_err(|_| "another local job is starting".to_string())?;
+    if holds().iter().any(|h| h.ended_ms.is_none()) {
+        return Err("another local job is using memory".into());
+    }
+    let vram = sidecar::background_image_lock()?;
+    let room = read();
+    let need = need(room.as_ref());
+    fits_background(need, room)?;
+    let hold = hold_in(&mut holds(), kind, need, nyx_core::now_ms());
+    Ok(BackgroundHold { hold, vram })
 }
 
 /// The health log's reason for unloading the chat model.
@@ -704,6 +778,7 @@ mod tests {
             cpu_only: false,
             run: Default::default(),
             projector: None,
+            batch: None,
         };
         let vram = Mem {
             ram_mb: 0,
@@ -746,6 +821,7 @@ mod tests {
             cpu_only: false,
             run: Default::default(),
             projector: None,
+            batch: None,
         };
         // 10 of 40 layers stay off the GPU: a quarter of 8 GB.
         assert_eq!(ram_share(8_000, Some(&gpu), false, false), 2_000);

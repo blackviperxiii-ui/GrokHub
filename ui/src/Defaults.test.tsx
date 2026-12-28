@@ -146,7 +146,7 @@ describe("Defaults", () => {
     expect(screen.queryByText("Always collapse")).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();
     // Show thinking is this browser's own, so it is the one thing left to change.
-    expect(screen.getAllByRole("switch").map((el) => el.getAttribute("aria-label") ?? el.textContent)).toEqual(["Show thinking"]);
+    expect(screen.getAllByRole("switch")).toEqual([screen.getByRole("switch", { name: "Show thinking" })]);
     expect(screen.queryByRole("textbox")).toBeNull();
   });
 
