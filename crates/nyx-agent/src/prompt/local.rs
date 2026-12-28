@@ -862,7 +862,8 @@ pub(crate) fn prepare(
 
         if !tools.is_empty() && body["tool_choice"] != "none" {
             let compiled = compiled_tools(&tools);
-            if caps.native_tools == Some(false) {
+            let jinja_stripped = crate::route::local_worker::jinja_stripped();
+            if caps.native_tools == Some(false) || jinja_stripped {
                 mode = Mode::FallbackTools;
                 let required = body["tool_choice"] == "required";
                 let instruction = format!(
@@ -893,11 +894,25 @@ pub(crate) fn prepare(
                         add_system(messages, &instruction);
                     }
                 }
-                body["response_format"] = if required {
-                    compiled.required.clone()
+                let tool_names: Vec<&str> = compiled
+                    .tools
+                    .iter()
+                    .filter_map(|t| t.get("function").unwrap_or(t)["name"].as_str())
+                    .collect();
+                if jinja_stripped && crate::route::local_worker::accepts_gbnf() {
+                    crate::route::local_worker::apply_tool_call_gbnf(
+                        body,
+                        &tool_names,
+                        required,
+                        true,
+                    );
                 } else {
-                    compiled.optional.clone()
-                };
+                    body["response_format"] = if required {
+                        compiled.required.clone()
+                    } else {
+                        compiled.optional.clone()
+                    };
+                }
             } else {
                 body["tools"] = Value::Array(compiled.tools.clone());
             }
@@ -1005,17 +1020,28 @@ pub(crate) fn raw_completion(body: &Value, prepared: &mut Prepared) -> Result<Va
     }
     if prepared.mode == Mode::FallbackTools {
         let compiled = compiled_tools(&prepared.tools);
-        let schema = if body["tool_choice"] == "required"
+        let required = body["tool_choice"] == "required"
             || body
                 .pointer("/response_format/json_schema/name")
                 .and_then(Value::as_str)
-                == Some("tool_call")
+                == Some("tool_call");
+        if crate::route::local_worker::jinja_stripped()
+            && crate::route::local_worker::accepts_gbnf()
         {
-            &compiled.required
+            let tool_names: Vec<&str> = compiled
+                .tools
+                .iter()
+                .filter_map(|t| t.get("function").unwrap_or(t)["name"].as_str())
+                .collect();
+            crate::route::local_worker::apply_tool_call_gbnf(&mut out, &tool_names, required, true);
         } else {
-            &compiled.optional
-        };
-        out["json_schema"] = schema["json_schema"]["schema"].clone();
+            let schema = if required {
+                &compiled.required
+            } else {
+                &compiled.optional
+            };
+            out["json_schema"] = schema["json_schema"]["schema"].clone();
+        }
     } else if let Some(schema) = body.pointer("/response_format/json_schema/schema") {
         out["json_schema"] = schema.clone();
     }

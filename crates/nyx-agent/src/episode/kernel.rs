@@ -903,6 +903,7 @@ impl Run<'_, '_> {
     /// Run a desktop or read tool once (the gate already said yes) and
     /// observe after a desktop act.
     fn execute(&mut self, call: &FunctionCall) -> (ToolOutput, Option<bool>) {
+        let _budget = tools::output_budget::bind(tools::output_budget::MIN_CONTEXT_TOKENS);
         let stop = || self.k.halt.halted();
         let ctx = ToolCtx {
             workspace: self.k.workspace,

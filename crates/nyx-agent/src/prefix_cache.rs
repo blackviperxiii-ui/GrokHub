@@ -32,11 +32,20 @@ pub fn config_path(config_dir: &Path) -> std::path::PathBuf {
     config_dir.join(CONFIG_NAME)
 }
 
+/// Warning surfaced in Settings when `prefix_cache.toml` sets `old_notes = "every_turn"`.
+pub const EVERY_TURN_WARNING: &str = "Prompt prefix cache is set to every_turn in prefix_cache.toml. Rewriting earlier turns on every request reduces prompt-cache hits; remove old_notes = \"every_turn\" to keep the append-only at_compaction default.";
+
 /// When earlier turns lose their notes, from `prefix_cache.toml`.
 pub fn old_notes(config_dir: &Path) -> OldNotes {
     std::fs::read_to_string(config_path(config_dir))
         .map(|text| parse_old_notes(&text))
         .unwrap_or_default()
+}
+
+/// Non-empty warning for the Settings UI when `prefix_cache.toml` opts out of
+/// the append-only `at_compaction` default with `old_notes = "every_turn"`.
+pub fn config_warning(config_dir: &Path) -> Option<&'static str> {
+    (old_notes(config_dir) == OldNotes::EveryTurn).then_some(EVERY_TURN_WARNING)
 }
 
 fn parse_old_notes(text: &str) -> OldNotes {
@@ -398,6 +407,25 @@ mod tests {
             OldNotes::EveryTurn
         );
         assert_eq!(parse_old_notes("old_notes = soon"), OldNotes::AtCompaction);
+    }
+
+    #[test]
+    fn config_warning_only_fires_when_every_turn_is_set() {
+        let dir = crate::harness::test_dir("prefix-cache-warning");
+        let path = config_path(&dir);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(old_notes(&dir), OldNotes::AtCompaction);
+        assert_eq!(config_warning(&dir), None);
+
+        std::fs::write(&path, "old_notes = \"at_compaction\"\n").unwrap();
+        assert_eq!(config_warning(&dir), None);
+
+        std::fs::write(&path, "old_notes = \"every_turn\"\n").unwrap();
+        let warn = config_warning(&dir).expect("every_turn warning");
+        assert_eq!(warn, EVERY_TURN_WARNING);
+        assert!(warn.contains("every_turn"));
+        assert!(warn.contains("at_compaction"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

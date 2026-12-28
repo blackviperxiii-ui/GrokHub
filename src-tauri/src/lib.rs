@@ -345,6 +345,8 @@ pub struct SettingsView {
     pub billing_note: Option<String>,
     /// Settings → Account → Your plan: work your plan's models couldn't cover.
     pub plan_usage: Option<String>,
+    /// Settings → Defaults warning when `prefix_cache.toml` sets `old_notes = "every_turn"`.
+    pub prefix_cache_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -357,11 +359,10 @@ struct ChatEvent<'a> {
 fn view(settings: &ShellSettings) -> SettingsView {
     let signed_in = oauth::signed_in(&oauth::Keychain);
     let has_api_key = credential::has_key();
-    let billing_note = spend_cards::billing_note(
-        &nyx_agent::perm::app_config_dir(),
-        signed_in.is_some(),
-        has_api_key,
-    );
+    let app_dir = nyx_agent::perm::app_config_dir();
+    let billing_note = spend_cards::billing_note(&app_dir, signed_in.is_some(), has_api_key);
+    let prefix_cache_warning =
+        nyx_agent::prefix_cache::config_warning(&app_dir).map(str::to_string);
     SettingsView {
         close_to_tray: settings.close_to_tray,
         has_api_key,
@@ -389,6 +390,7 @@ fn view(settings: &ShellSettings) -> SettingsView {
         retry_refused_locally: settings.retry_refused_locally,
         billing_note,
         plan_usage: spend_cards::plan_usage(),
+        prefix_cache_warning,
     }
 }
 

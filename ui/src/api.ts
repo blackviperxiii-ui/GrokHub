@@ -74,6 +74,8 @@ export interface Settings {
   retryRefusedLocally?: boolean;
   /** Billing team / blocked status line from returned xAI metadata only. */
   billingNote?: string | null;
+  /** Settings → Defaults warning when prefix_cache.toml sets old_notes = "every_turn". */
+  prefixCacheWarning?: string | null;
 }
 
 /** One pane of the dock (src-tauri/src/settings.rs `DockPane`). */

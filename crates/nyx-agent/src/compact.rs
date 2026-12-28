@@ -156,7 +156,31 @@ pub fn set_tool_output_compact_for_tests(settings: Option<ToolOutputCompactSetti
         .unwrap_or_else(|e| e.into_inner()) = settings;
 }
 
+/// True when `conversation_id` is a coding session (project-bound Chat or active Code guard).
+pub fn is_coding_session(conversation_id: &str) -> bool {
+    !conversation_id.is_empty()
+        && (crate::code_guard::is_set(conversation_id)
+            || crate::code_guard::is_project_chat(conversation_id))
+}
+
+#[cfg(test)]
 pub fn tool_output_compact_settings(config_dir: &Path) -> ToolOutputCompactSettings {
+    tool_output_compact_settings_with_default(config_dir, ToolOutputCompactSettings::default().enabled)
+}
+
+/// Settings for `conversation_id`: coding sessions enable `tool_output_compact`
+/// by default unless `tool_output_compact.toml` explicitly sets `enabled = false`.
+pub fn tool_output_compact_settings_for_session(
+    config_dir: &Path,
+    conversation_id: &str,
+) -> ToolOutputCompactSettings {
+    tool_output_compact_settings_with_default(config_dir, is_coding_session(conversation_id))
+}
+
+fn tool_output_compact_settings_with_default(
+    config_dir: &Path,
+    default_enabled: bool,
+) -> ToolOutputCompactSettings {
     #[cfg(test)]
     if let Some(settings) = *TOOL_OUTPUT_COMPACT_TEST
         .lock()
@@ -166,17 +190,23 @@ pub fn tool_output_compact_settings(config_dir: &Path) -> ToolOutputCompactSetti
     }
     let path = config_dir.join(TOOL_OUTPUT_COMPACT_CONFIG);
     let Ok(text) = std::fs::read_to_string(path) else {
-        return ToolOutputCompactSettings::default();
+        return ToolOutputCompactSettings {
+            enabled: default_enabled,
+            min_bytes: TOOL_OUTPUT_COMPACT_MIN_BYTES,
+        };
     };
-    parse_tool_output_compact_file(&text)
+    parse_tool_output_compact_file_with_default(&text, default_enabled)
 }
 
-fn parse_tool_output_compact_file(text: &str) -> ToolOutputCompactSettings {
+fn parse_tool_output_compact_file_with_default(
+    text: &str,
+    default_enabled: bool,
+) -> ToolOutputCompactSettings {
     let file =
         crate::config_file::parse(TOOL_OUTPUT_COMPACT_CONFIG, text, &["enabled", "min_bytes"]);
     let defaults = ToolOutputCompactSettings::default();
     ToolOutputCompactSettings {
-        enabled: file.flag("enabled", defaults.enabled),
+        enabled: file.flag("enabled", default_enabled),
         min_bytes: file.count("min_bytes", 1, defaults.min_bytes),
     }
 }
@@ -202,7 +232,7 @@ pub fn maybe_compact_tool_output(
     tool_name: &str,
     output: &str,
 ) -> Result<ToolOutputCompactOutcome, CompactError> {
-    let settings = tool_output_compact_settings(config_dir);
+    let settings = tool_output_compact_settings_for_session(config_dir, conversation_id);
     if !settings.enabled || output.len() < settings.min_bytes {
         return Ok(ToolOutputCompactOutcome::Unchanged);
     }
@@ -436,7 +466,7 @@ fn extractive_tool_output_summary(output: &str) -> String {
 }
 
 /// Config file under [`crate::perm::config_dir`] for the history trim pass.
-/// With no file, repeated read-only outputs are dropped and nothing ages out.
+/// With no file, repeated read-only outputs are dropped and `age_out` is on by default.
 pub const HISTORY_TRIM_CONFIG: &str = "history_trim.toml";
 
 /// The trim pass acts once the history fills this percent of the context window, inclusive.
@@ -4051,6 +4081,30 @@ mod tests {
         let parsed = tool_output_compact_settings(&dir);
         assert!(parsed.enabled);
         assert_eq!(parsed.min_bytes, 999);
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coding_sessions_enable_tool_output_compact_and_age_out_by_default() {
+        let dir = workspace();
+        let _guard = crate::perm::ConfigGuard::set(&dir);
+        set_tool_output_compact_for_tests(None);
+
+        let coding_id = "coding-default-session-loop016";
+        let chat_id = "plain-chat-session-loop016";
+        crate::code_guard::set_project_chat(coding_id, true);
+        crate::code_guard::set_project_chat(chat_id, false);
+
+        assert!(history_trim_settings(&dir).age_out);
+        assert!(tool_output_compact_settings_for_session(&dir, coding_id).enabled);
+        assert!(!tool_output_compact_settings_for_session(&dir, chat_id).enabled);
+
+        // Explicit opt-out in tool_output_compact.toml still disables it for coding sessions.
+        std::fs::write(dir.join(TOOL_OUTPUT_COMPACT_CONFIG), "enabled = false\n").unwrap();
+        assert!(!tool_output_compact_settings_for_session(&dir, coding_id).enabled);
+
+        crate::code_guard::set_project_chat(coding_id, false);
         drop(_guard);
         let _ = std::fs::remove_dir_all(&dir);
     }

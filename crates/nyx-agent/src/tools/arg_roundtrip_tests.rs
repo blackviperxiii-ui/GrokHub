@@ -79,6 +79,7 @@ fn write_and_edit_keep_every_byte() {
 #[cfg(unix)]
 #[test]
 fn a_shell_command_carries_its_text_exactly() {
+    let _budget = super::output_budget::bind(131_072);
     let dir = scratch("sh");
     for (name, payload) in payloads() {
         let payload = payload.replace('\r', "");

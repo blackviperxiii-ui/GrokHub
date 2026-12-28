@@ -74,7 +74,7 @@ pub(super) fn execute_tool_batch(
         .map(|call| repair_shell_lookup(input, call))
         .collect();
     let mut call_i = 0usize;
-    let schema_forced = {
+    let schema_forced = crate::route::local_worker::force_schema_check() || {
         #[cfg(test)]
         {
             crate::route::live::schema_check_forced()
