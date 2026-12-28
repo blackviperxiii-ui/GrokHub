@@ -2164,6 +2164,26 @@ fn a_death_names_its_reason_from_the_log_and_the_exit() {
     );
 }
 
+#[test]
+fn compiling_kernels_detection_handles_tensile_hiprtc_vulkan_and_completion() {
+    assert!(log_says_compiling_kernels(
+        "rocBLAS: loading TensileLibrary_lazy_gfx1201.dat\n"
+    ));
+    assert!(log_says_compiling_kernels(
+        "hiprtc: compiling kernel gemm_f16\n"
+    ));
+    assert!(log_says_compiling_kernels(
+        "ggml_vulkan: compiling shaders for device 0\n"
+    ));
+    assert!(!log_says_compiling_kernels(
+        "error: failed to load TensileLibrary.dat\n"
+    ));
+    assert!(!log_says_compiling_kernels(
+        "rocBLAS: loading TensileLibrary_lazy_gfx1201.dat\nmain: server is listening on http://127.0.0.1:8080\n"
+    ));
+    assert!(!log_says_compiling_kernels(""));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_start_router_mode_stops_runs_the_model_alone_then_says_why() {

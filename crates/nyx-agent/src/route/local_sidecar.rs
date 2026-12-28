@@ -446,7 +446,16 @@ impl Sidecar {
     /// Block until healthy or its [`health_timeout`].
     pub fn wait_healthy(&self) -> Result<(), String> {
         let deadline = Instant::now() + self.health_timeout;
+        let mut compiling_emitted = false;
         while Instant::now() < deadline {
+            if !compiling_emitted && log_says_compiling_kernels(&self.log_text()) {
+                compiling_emitted = true;
+                emit_load_step(
+                    "compiling_kernels",
+                    &display_model_name(&self.model),
+                    "Compiling kernels…".into(),
+                );
+            }
             if let Some(m) = &self.managed {
                 match m.check_start() {
                     Ok(true) => return Ok(()),
@@ -1130,6 +1139,89 @@ pub fn unloaded_backends(log: &str) -> Vec<(Backend, String)> {
         }
     }
     out
+}
+
+/// True when the recent server log shows active Tensile/shader/kernel
+/// compilation during first load (and the server has not finished listening).
+pub fn log_says_compiling_kernels(log: &str) -> bool {
+    let lines: Vec<&str> = log
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("server is listening") || lower.contains("all slots are idle")
+    }) {
+        return false;
+    }
+    let start = lines.len().saturating_sub(40);
+    lines[start..].iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error:") || lower.contains("failed to load") {
+            return false;
+        }
+        let tensile_active = lower.contains("tensile")
+            && [
+                "compil",
+                "build",
+                "loading",
+                "generat",
+                "cache",
+                "init",
+                "tensilelibrary",
+            ]
+            .iter()
+            .any(|k| lower.contains(k));
+        let hiprtc_compile = lower.contains("hiprtc") && lower.contains("compil");
+        let generic_compile = [
+            "compiling kernels",
+            "compiling shaders",
+            "compiling shader",
+            "building shader",
+            "compiling vulkan",
+            "jit compiling",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
+        tensile_active || hiprtc_compile || generic_compile
+    })
+}
+
+/// Read the latest `llama-server.log` for the engine under `config_dir`, if present.
+pub fn latest_server_log(config_dir: &Path) -> String {
+    find_binary(config_dir)
+        .and_then(|b| std::fs::read_to_string(server_log_path(&b)).ok())
+        .unwrap_or_default()
+}
+
+/// Non-blocking `(planned_backend, loaded_backend)` snapshot for the active
+/// sidecar, or `(None, loaded_from_log)` when stopped.
+pub fn backend_status(config_dir: &Path) -> (Option<Backend>, Option<Backend>) {
+    if let Ok(slot) = global_slot().try_lock() {
+        if let Some(side) = slot.as_ref() {
+            let planned = side
+                .launch
+                .as_ref()
+                .map(|l| {
+                    if l.cpu_only || (!l.fit && l.ngl == 0) {
+                        Backend::Cpu
+                    } else {
+                        l.backend
+                    }
+                })
+                .or_else(|| side.bare_cpu.then_some(Backend::Cpu));
+            let loaded = side
+                .loaded_backend
+                .try_lock()
+                .ok()
+                .and_then(|b| *b)
+                .or_else(|| side.backend_from_log());
+            return (planned, loaded);
+        }
+    }
+    let log = latest_server_log(config_dir);
+    (None, loaded_backend(&log, false))
 }
 
 /// Infer the loaded backend from actual positive *model weight buffers*,

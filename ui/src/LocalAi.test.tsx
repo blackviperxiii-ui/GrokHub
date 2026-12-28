@@ -1723,4 +1723,48 @@ describe("LocalAi", () => {
     expect(added()).toEqual([]);
     expect(document.activeElement).toBe(addBtn);
   });
+
+  it("shows Compiling kernels… while compiling_kernels load step is active", async () => {
+    api.getLocalAi.mockResolvedValue(view([], {}));
+    api.onLocalModelLoad.mockImplementation(trackModelLoadListener);
+    render(<LocalAi />);
+    await waitFor(() => expect(modelLoadEvents.length).toBeGreaterThan(0));
+    modelLoadEvent({
+      phase: "compiling_kernels",
+      model: "Gemma 4 E4B",
+      label: "Compiling kernels…",
+    });
+    expect(await screen.findByText("Compiling kernels…")).toBeInTheDocument();
+  });
+
+  it("renders crash advice action buttons and invokes recovery actions", async () => {
+    const user = userEvent.setup();
+    const base = view([], {});
+    const withAdvice = {
+      ...base,
+      loadError: "GPU backend failed",
+      crashAdvice: {
+        kind: "backendLoadFailed" as const,
+        title: "GPU backend could not load",
+        detail: "Install vulkan-radeon and rescan.",
+        actions: [
+          { kind: "switchToVulkan" as const, label: "Get standard Vulkan engine" },
+          { kind: "rescanHardware" as const, label: "Rescan hardware" },
+          { kind: "runOnCpu" as const, label: "Run on CPU" },
+        ],
+      },
+    };
+    api.getLocalAi.mockResolvedValue(withAdvice);
+    api.saveLocalAi.mockResolvedValue({ ...base, crashAdvice: null, loadError: null });
+    render(<LocalAi />);
+    expect(await screen.findByRole("alert", { name: "GPU backend could not load" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Run on CPU" }));
+    await waitFor(() =>
+      expect(api.saveLocalAi).toHaveBeenCalledWith(
+        expect.objectContaining({
+          manual: expect.objectContaining({ ngl: 0 }),
+        }),
+      ),
+    );
+  });
 });

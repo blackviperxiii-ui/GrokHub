@@ -387,6 +387,19 @@ fn engine_info_for(
     };
 
     let note_suffix = note.map(|n| format!(" · {n}")).unwrap_or_default();
+    let vulkan_warning = if manifest.variant.is_none()
+        && matches!(
+            manifest.platform_key.as_str(),
+            "linux-x86_64" | "linux-aarch64" | "windows-x86_64" | "windows-aarch64"
+        ) {
+        let gpus = crate::local_ai::read_gpus().0;
+        let vk = rd::probe_vulkan(&gpus);
+        rd::vulkan_missing_message(&vk)
+            .map(|msg| format!(" · {msg}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     if downloading {
         return EngineInfo {
@@ -394,10 +407,11 @@ fn engine_info_for(
             version: manifest.version.clone(),
             size_label: ls::size_label(manifest.asset.size / MIB),
             hint: format!(
-                "llama.cpp {} · from {}{}",
+                "llama.cpp {} · from {}{}{}",
                 manifest.version,
                 manifest.asset.source_host().unwrap_or("github.com"),
-                note_suffix
+                note_suffix,
+                vulkan_warning
             ),
             button: "Cancel".into(),
             progress,
@@ -431,12 +445,13 @@ fn engine_info_for(
         version: manifest.version.clone(),
         size_label: ls::size_label(manifest.asset.size / MIB),
         hint: format!(
-            "{}llama.cpp {} · {} · from {}{}",
+            "{}llama.cpp {} · {} · from {}{}{}",
             if outdated { "Engine outdated · " } else { "" },
             manifest.version,
             ls::size_label(manifest.asset.size / MIB),
             manifest.asset.source_host().unwrap_or("github.com"),
-            note_suffix
+            note_suffix,
+            vulkan_warning
         ),
         button,
         progress: None,

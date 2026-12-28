@@ -983,10 +983,26 @@ pub struct LocalAiView {
     /// The GPU backend failed and the model runs on another backend.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_notice: Option<local_sidecar::GpuNotice>,
+    /// Actionable recovery buttons for the last load/crash error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crash_advice: Option<nyx_agent::route::local_crash::CrashAdvice>,
+    /// Structured Local Doctor report for Settings → Local AI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doctor: Option<DoctorSummary>,
     /// Quiet badge when this weak client borrows a paired host's GPU.
     #[cfg(desktop)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_gpu: Option<crate::hub_join::HostGpuBadge>,
+}
+
+/// Serializable summary of [`nyx_agent::route::local_doctor::Report`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorSummary {
+    pub verdict: String,
+    pub summary: String,
+    pub details: nyx_agent::route::local_doctor::DoctorDetails,
+    pub facts: Vec<String>,
 }
 
 /// The running-model rows and their two controls.
@@ -1457,6 +1473,37 @@ fn view_with(
     let memory_fix = crate::local_use::is_on(config_dir)
         .then(|| nyx_agent::route::local_oom::offer(config_dir))
         .flatten();
+    let doc_report = nyx_agent::route::local_doctor::diagnose(config_dir);
+    let vk_hint = doc_report
+        .details
+        .vulkan_missing_hint
+        .as_deref()
+        .map(|pkg| format!("Install {pkg} and rescan to run local models on your GPU."));
+    let is_moe = forced_catalog
+        .or(loaded_catalog)
+        .is_some_and(|m| m.badges.contains(&"moe"));
+    let crash_advice = load_error.as_deref().map(|err| {
+        let log = local_sidecar::latest_server_log(config_dir);
+        nyx_agent::route::local_crash::classify(err, &log, vk_hint.as_deref(), is_moe)
+    });
+    let doctor_verdict = match &doc_report.verdict {
+        nyx_agent::route::local_doctor::Verdict::Ready => "ready",
+        nyx_agent::route::local_doctor::Verdict::Loading => "loading",
+        nyx_agent::route::local_doctor::Verdict::Off => "off",
+        nyx_agent::route::local_doctor::Verdict::NoEngine => "noEngine",
+        nyx_agent::route::local_doctor::Verdict::NoModel => "noModel",
+        nyx_agent::route::local_doctor::Verdict::Paused(_) => "paused",
+        nyx_agent::route::local_doctor::Verdict::Breaker(_) => "breaker",
+        nyx_agent::route::local_doctor::Verdict::Degraded(_) => "degraded",
+        nyx_agent::route::local_doctor::Verdict::StartFailed(_) => "startFailed",
+    }
+    .to_string();
+    let doctor = Some(DoctorSummary {
+        verdict: doctor_verdict,
+        summary: doc_report.summary(),
+        details: doc_report.details,
+        facts: doc_report.facts,
+    });
     LocalAiView {
         limits: limits(machine, std::env::consts::OS, &env),
         engine,
@@ -1477,6 +1524,8 @@ fn view_with(
         loading_model,
         loading_step,
         gpu_notice: local_sidecar::gpu_notice(),
+        crash_advice,
+        doctor,
         #[cfg(desktop)]
         host_gpu: crate::hub_join::current_host_gpu_badge(),
     }
