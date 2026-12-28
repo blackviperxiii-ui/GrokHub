@@ -145,7 +145,7 @@ impl OsHostProvider {
     }
 
     fn host_tier() -> String {
-        super::local_autoconfig::profile()
+        super::local_autoconfig::launch_profile()
             .map(|p| {
                 let build = nyx_core::runtime_download::manifest_for_host()
                     .and_then(|m| nyx_core::local_picker::build_number(&m.version));
