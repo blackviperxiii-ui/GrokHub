@@ -116,8 +116,9 @@ describe("Print Lab recently deleted", () => {
     await user.click(await screen.findByRole("button", { name: /Recently deleted \(2\)/ }));
     await user.click(screen.getByRole("button", { name: `Delete ${PART} forever` }));
     expect(screen.getByRole("group", { name: `Confirm deleting ${PART} forever` })).toHaveTextContent(
-      "This can’t be undone.",
+      `Delete ${PART} forever? This can’t be undone.`,
     );
+    expect(screen.getByText("Split part of bar")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(api.printLabPurge).not.toHaveBeenCalled();
 

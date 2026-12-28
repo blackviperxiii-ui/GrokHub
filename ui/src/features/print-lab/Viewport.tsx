@@ -527,6 +527,8 @@ export function Viewport({
       );
     } catch (err) {
       setActionError(errorText(err));
+      // A locked file can be copied back and still not leave the trash.
+      await refreshModels();
     } finally {
       setMutating(false);
     }

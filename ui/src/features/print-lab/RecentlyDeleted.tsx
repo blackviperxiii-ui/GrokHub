@@ -71,6 +71,7 @@ export function RecentlyDeleted({ busy, revision, onRestore, onPurge }: Props) {
             <li key={item.id}>
               <span className="print-lab-library-info">
                 <strong title={item.name}>{baseName(item.name)}</strong>
+                {item.name.startsWith("splits/") && <span>Split part of {item.name.split("/")[1]}</span>}
                 <span>
                   {item.format.toUpperCase()} · {fileSize(item.size)} · Deleted{" "}
                   <time dateTime={when.toISOString()}>{when.toLocaleString()}</time>
@@ -78,7 +79,9 @@ export function RecentlyDeleted({ busy, revision, onRestore, onPurge }: Props) {
               </span>
               {confirming === item.id ? (
                 <div role="group" aria-label={`Confirm deleting ${item.name} forever`}>
-                  <span>Delete forever? This can’t be undone.</span>
+                  <span>
+                    Delete <strong>{item.name}</strong> forever? This can’t be undone.
+                  </span>
                   <button type="button" disabled={busy} onClick={() => void run(onPurge, item)}>
                     Confirm delete forever
                   </button>
