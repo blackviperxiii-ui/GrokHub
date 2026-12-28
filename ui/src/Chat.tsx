@@ -5250,14 +5250,7 @@ function ChatInner({
       {lane}
       {(nyx || cards || railTodos || railNeedsYou || railPrints) && (
         <RailProvider className="chat-side">
-          {!remote && needsYou.length > 0 && (
-            <NeedsYouCard
-              notices={needsYou}
-              onJump={(index) => {
-                virtualRevealRef.current.jumpToItem(index);
-              }}
-            />
-          )}
+          {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}
           {!remote && todoSummary.total > 0 && (
             <RailTodoPlan
               todos={activeTodos}
@@ -5275,10 +5268,17 @@ function ChatInner({
               onCommentPlan={() => commentInChat("About the completed plan: ")}
             />
           )}
+          {!remote && needsYou.length > 0 && (
+            <NeedsYouCard
+              notices={needsYou}
+              onJump={(index) => {
+                virtualRevealRef.current.jumpToItem(index);
+              }}
+            />
+          )}
           {railPrints && <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onRequest={(action, print) => {
             if (!busyRef.current) void deliver(printActionRequest(action, print), [], false);
           }} />}
-          {nyx && <NyxDock url={nyx.url} path={nyx.path} mood={nyx.mood} />}
           {cards && side}
         </RailProvider>
       )}

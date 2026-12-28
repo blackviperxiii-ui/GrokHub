@@ -231,7 +231,29 @@ pub(super) fn prepare_turn_context(
         .then(|| crate::checkpoint::turn_playbook(input.conversation_id))
         .flatten();
     let config_dir = crate::perm::config_dir();
+    let self_update = input.depth == 0
+        && crate::session_tools::self_update::begin_turn(input.conversation_id, user_text, history);
+    let playbook = if self_update {
+        let note = "Updating this app does not use a Plan. Do not call todo_write; perform the update and verify the new version.";
+        Some(match playbook {
+            Some(block) => format!("{block}\n{note}"),
+            None => note.to_string(),
+        })
+    } else {
+        playbook
+    };
+    if self_update && !input.conversation_id.is_empty() {
+        let rows = crate::session_tools::todos_for(input.conversation_id);
+        if crate::session_tools::self_update::saved_self_update(input.conversation_id, &rows) {
+            crate::session_tools::update_todos(input.conversation_id, |rows| {
+                rows.clear();
+                true
+            });
+            on_event(LoopEvent::Todos(Vec::new()));
+        }
+    }
     if first_turn
+        && !self_update
         && input.depth == 0
         && !input.conversation_id.is_empty()
         && crate::session_tools::todos_for(input.conversation_id).is_empty()

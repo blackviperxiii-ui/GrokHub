@@ -307,9 +307,19 @@ pub(super) fn handle_empty_reply(
     }
     let mut drive_blocked = false;
     if let Some(drive) = state.drive.as_mut() {
-        let todos = crate::session_tools::todos_for(input.conversation_id);
-        let gaps =
+        let self_update =
+            crate::session_tools::self_update::active(input.conversation_id) && input.depth == 0;
+        // A plan kept from an earlier task does not drive a self-update.
+        let todos = if self_update {
+            Vec::new()
+        } else {
+            crate::session_tools::todos_for(input.conversation_id)
+        };
+        let mut gaps =
             crate::checkpoint::Gaps::of(state.brief.as_ref(), &todos, state.evidence, &kept.fresh);
+        if self_update {
+            gaps.uncovered.clear();
+        }
         match drive.check_with(&todos, state.evidence, &gaps) {
             crate::drive::Verdict::Push(note) => {
                 // A push that only lists open todos is the checklist, not a
@@ -886,9 +896,10 @@ fn run_edit_verification(
 /// The announce verb is still unbacked, or the session todo list has open rows.
 fn announced_goal_unfinished(conversation_id: &str, verb_unbacked: bool) -> bool {
     verb_unbacked
-        || crate::session_tools::todos_for(conversation_id)
-            .iter()
-            .any(|t| matches!(t.status.as_str(), "pending" | "in_progress"))
+        || (!crate::session_tools::self_update::active(conversation_id)
+            && crate::session_tools::todos_for(conversation_id)
+                .iter()
+                .any(|t| matches!(t.status.as_str(), "pending" | "in_progress")))
 }
 
 /// LO-51: tool calls the model wrote into its reply as text. A findings card
