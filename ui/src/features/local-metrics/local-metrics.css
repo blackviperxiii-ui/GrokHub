@@ -1,0 +1,221 @@
+.local-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: var(--space-12);
+  border: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.local-metrics-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-8);
+  font-weight: 600;
+}
+
+.local-metrics-phase {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.local-metrics-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 7.5rem), 1fr));
+  gap: var(--space-8) var(--space-12);
+  margin: 0;
+  min-width: 0;
+}
+
+.local-metrics-stat {
+  min-width: 0;
+}
+
+.local-metrics-stat dt {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  color: var(--muted);
+}
+
+.local-metrics-stat dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.local-metrics-key::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.local-metrics-key--vram::before {
+  background: var(--signal);
+}
+
+.local-metrics-key--ram::before {
+  background: var(--amber);
+}
+
+.local-metrics-key--gpu::before {
+  background: var(--ok);
+}
+
+.local-metrics-chart {
+  display: block;
+  width: 100%;
+  height: 48px;
+  border-radius: var(--radius-sm);
+  background: var(--raised);
+}
+
+.local-metrics-line {
+  fill: none;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.local-metrics-line--vram {
+  stroke: var(--signal);
+}
+
+.local-metrics-line--ram {
+  stroke: var(--amber);
+}
+
+.local-metrics-line--gpu {
+  stroke: var(--ok);
+}
+
+.local-metrics--strip {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 0 0 var(--space-8);
+  padding: var(--space-4) var(--space-12);
+  background: transparent;
+}
+
+.local-metrics--strip .local-metrics-stats {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-12);
+}
+
+.local-metrics--strip .local-metrics-stat {
+  display: flex;
+  gap: var(--space-4);
+}
+
+.local-metrics-chart--compact {
+  flex: 0 1 96px;
+  width: 96px;
+  min-width: 64px;
+  height: 20px;
+}
+
+.local-history .note {
+  margin: 0;
+}
+
+.local-history-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: var(--space-8) var(--space-16);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.local-history-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-4) var(--space-8);
+  min-width: 0;
+}
+
+.local-history-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.local-history-spark {
+  width: min(8rem, 30vw);
+  height: 28px;
+  border-radius: var(--radius-sm);
+  background: var(--raised);
+}
+
+.local-history-value {
+  grid-column: 1 / -1;
+  font-variant-numeric: tabular-nums;
+}
+
+.local-history-ab {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  min-width: 0;
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--border);
+}
+
+.local-history-ab select {
+  flex: 0 1 14rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.local-history-delta {
+  font-weight: 600;
+}
+
+.local-history-better {
+  color: var(--ok);
+}
+
+.local-history-worse {
+  color: var(--danger-text);
+}
+
+.local-history-ab .local-metrics-head {
+  align-items: center;
+}
+
+.local-history button.quiet,
+.local-history select {
+  width: auto;
+  min-height: 32px;
+  padding: var(--space-4) var(--space-12);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  margin: 0;
+}
+
+.local-history .local-history-deltas {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+
+.local-history-saved {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  overflow-wrap: anywhere;
+}

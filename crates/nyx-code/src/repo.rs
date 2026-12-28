@@ -30,6 +30,9 @@ pub struct Changed {
     pub status: String,
     /// Staged for the next commit.
     pub staged: bool,
+    /// Latest `/rewind` step backing this file, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewind_step: Option<u64>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
@@ -175,6 +178,7 @@ pub fn parse_status(out: &str) -> Status {
             path: path.to_string(),
             status: status_word(x, y).into(),
             staged: x != ' ' && x != '?',
+            rewind_step: None,
         });
     }
     st

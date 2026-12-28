@@ -121,6 +121,14 @@ impl HttpLocalRuntime {
         self
     }
 
+    fn meter(&self) -> super::local_metrics::Request {
+        super::local_metrics::Request::begin(self.metered(), self.display_name.as_deref())
+    }
+
+    fn metered(&self) -> bool {
+        self.busy.as_ref().is_some_and(|b| !b.is_background()) || super::local_metrics::forced()
+    }
+
     /// A request guard for one call, unless this runtime already holds one
     /// for its whole life: each request counts once.
     fn call_busy(&self) -> Option<super::local_sidecar::Busy> {
@@ -247,6 +255,10 @@ impl HttpLocalRuntime {
             prompt_tokens,
             reply,
         );
+        if stream && self.metered() {
+            super::local_metrics::ask_live(&mut body);
+            super::local_metrics::sent();
+        }
         let sent = Self::agent()
             .post(&format!("{}/v1/chat/completions", self.base_url))
             .header("Authorization", &format!("Bearer {}", self.token))
@@ -589,6 +601,7 @@ impl HttpLocalRuntime {
             Some(raw) => ("completions", raw),
             None => ("chat/completions", body),
         };
+        super::local_metrics::sent();
         let sent = nyx_core::http::with_stop(stop, || {
             Self::agent()
                 .post(&format!("{}/v1/{endpoint}", self.base_url))
@@ -687,6 +700,7 @@ impl LocalRuntime for HttpLocalRuntime {
             &Value::Null,
         );
         let chat = super::local_kv::begin_chat(&self.token, &prefix, &|| false);
+        let _meter = self.meter();
         let resp = self.post_chat(messages, true, effort, chat.id(), None)?;
         if resp.status() >= 300 {
             let status = resp.status();
@@ -771,6 +785,9 @@ impl LocalRuntime for HttpLocalRuntime {
         }
         body["stream"] = json!(true);
         body["stream_options"] = json!({ "include_usage": true });
+        if self.metered() {
+            super::local_metrics::ask_live(&mut body);
+        }
         self.effort(req.effort.as_deref()).apply(&mut body);
         super::local_repeat::apply_sample(&mut body, &self.sample_key());
         // Ollama only: options.num_ctx from prompt + reply budget. Sidecar
@@ -929,6 +946,7 @@ impl HttpLocalRuntime {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, String> {
+        let _meter = self.meter();
         let mut sent = self.send_tools(body, stop, cancel)?;
         if let Err(status) = &sent
             && matches!(status.code, 400 | 422 | 500)
@@ -1493,10 +1511,11 @@ fn assemble_sse_deltas(
         if let Some(e) = v.get("error") {
             return Err(format!("local model error: {e}"));
         }
+        super::local_metrics::observe(&v);
         if !v["usage"].is_null() {
             usage = v["usage"].clone();
         }
-        if !v["timings"].is_null() {
+        if !v["timings"].is_null() && super::local_metrics::final_timings(&v) {
             timings = v["timings"].clone();
         }
         let choice = &v["choices"][0];
@@ -1672,7 +1691,8 @@ fn read_sse(
         if let Some(e) = v.get("error") {
             return Err(format!("local model error: {e}"));
         }
-        if v.get("timings").is_some() {
+        super::local_metrics::observe(&v);
+        if v.get("timings").is_some() && super::local_metrics::final_timings(&v) {
             timings = Some(v.clone());
         }
         if let Some(piece) = v

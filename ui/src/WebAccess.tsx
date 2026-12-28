@@ -13,7 +13,7 @@ export const WEB_NOTE =
 export const CERT_NOTE =
   `The browser warns that the connection isn't private the first time, because ${PRODUCT_NAME} made the certificate itself. Check that the security code in the browser matches this one, then continue:`;
 export const WEB_OFF_NOTE =
-  `Web access ends when you turn it off or quit ${PRODUCT_NAME}. After 30 minutes with no browser using it, the code changes and browsers pair again.`;
+  `Web access stops when you turn it off or quit ${PRODUCT_NAME}. After 30 minutes with no browser using it, the code changes and browsers pair again. Opening a link or QR code above remembers that browser, so it reconnects without pairing until you forget it on the Devices page.`;
 export const LAN_NOTE =
   "Localhost only by default so no firewall prompt appears on fresh install. Turn this on when you want phones or fleet computers on your local network to connect.";
 /** How often Settings re-reads the code, so a renewed one shows here. */

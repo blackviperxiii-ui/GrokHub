@@ -36,12 +36,21 @@ pub fn toolset_for(name: &str) -> Option<&'static str> {
         }
         "screenshot" | "screen_controls" | "click" | "set_control_text" | "move" | "drag"
         | "scroll" | "type" | "key" => Some("desktop"),
-        "print3d_printers" | "print3d_status" | "print3d_preflight" | "print3d_add"
-        | "print3d_upload" | "print3d_start" | "print3d_control" | "print_lab_models"
-        | "print3d_inspect" | "print3d_repair" | "print3d_profiles" | "print3d_slice"
-        | "print3d_ledger_read" | "print3d_ledger_write" | "print3d_history" => {
-            Some("print3d")
-        }
+        "print3d_printers"
+        | "print3d_status"
+        | "print3d_preflight"
+        | "print3d_add"
+        | "print3d_upload"
+        | "print3d_start"
+        | "print3d_control"
+        | "print_lab_models"
+        | "print3d_inspect"
+        | "print3d_repair"
+        | "print3d_profiles"
+        | "print3d_slice"
+        | "print3d_ledger_read"
+        | "print3d_ledger_write"
+        | "print3d_history" => Some("print3d"),
         "blender_inspect_scene"
         | "blender_run_script"
         | "blender_render_preview"
@@ -123,6 +132,47 @@ pub(crate) fn recent_tools(session: &str) -> Vec<String> {
     recent_by_session()
         .get(session)
         .cloned()
+        .unwrap_or_default()
+}
+
+/// Tools parked by the 40-tool ranker for each session: `(name, index_line)`.
+fn parked_by_session(
+) -> std::sync::MutexGuard<'static, crate::lru_map::LruMap<Vec<(String, String)>>> {
+    static MAP: Mutex<crate::lru_map::LruMap<Vec<(String, String)>>> =
+        Mutex::new(crate::lru_map::LruMap::new(256));
+    MAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Record tools parked by [`super::rank::rank_and_cap`] for `session` so
+/// `tool_search` can find them and `load_tool_schema` can promote them back.
+pub(crate) fn note_parked_tools(session: &str, entries: Vec<(String, String)>) {
+    if session.is_empty() {
+        return;
+    }
+    let mut map = parked_by_session();
+    if entries.is_empty() {
+        map.remove(session);
+    } else {
+        map.insert(session, entries);
+    }
+}
+
+pub(crate) fn is_parked(session: &str, name: &str) -> bool {
+    if session.is_empty() {
+        return false;
+    }
+    parked_by_session()
+        .get(session)
+        .is_some_and(|list| list.iter().any(|(n, _)| n == name))
+}
+
+fn current_parked_index_lines() -> Vec<String> {
+    let Some(session) = current_session().filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    parked_by_session()
+        .get(&session)
+        .map(|list| list.iter().map(|(_, line)| line.clone()).collect())
         .unwrap_or_default()
 }
 
@@ -573,7 +623,11 @@ fn legacy_schemas(gate: &Gate, chat_only: bool) -> Vec<Value> {
     tools.extend(
         crate::self_manage::native_schemas()
             .into_iter()
-            .filter(|t| !t["name"].as_str().is_some_and(crate::temporal_memory::is_tool)),
+            .filter(|t| {
+                !t["name"]
+                    .as_str()
+                    .is_some_and(crate::temporal_memory::is_tool)
+            }),
     );
     tools.extend(
         super::defs::workhorse_defs()
@@ -629,7 +683,11 @@ struct SelfRow {
 fn self_rows() -> Vec<SelfRow> {
     crate::self_manage::native_schemas()
         .into_iter()
-        .filter(|t| !t["name"].as_str().is_some_and(crate::temporal_memory::is_tool))
+        .filter(|t| {
+            !t["name"]
+                .as_str()
+                .is_some_and(crate::temporal_memory::is_tool)
+        })
         .map(|schema| {
             let name = schema["name"].as_str().unwrap_or("").to_string();
             let desc = schema["description"].as_str().unwrap_or("");
@@ -680,14 +738,15 @@ fn index_lines(
     lines.join("\n")
 }
 
-/// Merge live connected MCP tools with the current chat's non-MCP index lines
-/// so `connection_reload` makes newly connected MCP servers searchable mid-turn.
+/// Merge live connected MCP tools and any tools parked by the 40-tool ranker
+/// with the current chat's non-MCP index lines so `tool_search` can find them.
 fn live_merged_index(frozen: &str) -> String {
     let mut lines: Vec<String> = frozen
         .lines()
         .filter(|line| !line.is_empty() && !is_mcp_index_line(line))
         .map(str::to_string)
         .chain(crate::mcp::index_rows().iter().map(mcp_index_line))
+        .chain(current_parked_index_lines())
         .collect();
     lines.sort();
     lines.dedup();
@@ -897,7 +956,15 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
         ));
     }
     if crate::self_manage::self_tool(name).is_some() {
+        let session = current_session().unwrap_or_default();
         if crate::self_manage::is_read(name) {
+            if is_parked(&session, name) {
+                note_tool_used(&session, name);
+                return match self_rows().into_iter().find(|r| r.name == name) {
+                    Some(row) => finish_load(name, row.schema),
+                    None => ToolOutput::err(format!("unknown tool `{name}`")),
+                };
+            }
             return ToolOutput::err(format!(
                 "`{name}` is always available with its full schema; load_tool_schema is only for deferred tools"
             ));
@@ -934,6 +1001,11 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
         }
         // This workspace sent it to the index for the session: load it alone.
         if workspace_plan(&session).demotes(name) {
+            return finish_load(name, (def.schema)());
+        }
+        // Ranked past TOOL_CAP for this turn: promote it via recent_tools and load its schema.
+        if is_parked(&session, name) {
+            note_tool_used(&session, name);
             return finish_load(name, (def.schema)());
         }
         return ToolOutput::err(format!(
@@ -2366,5 +2438,38 @@ mod tests {
                 "{name} must stay Code-only"
             );
         }
+    }
+
+    #[test]
+    fn parked_tool_is_searchable_and_loadable_via_tool_search() {
+        let session = "test-loop-012-parked-tool";
+        crate::tools::begin_deferred_turn(session);
+        note_parked_tools(
+            session,
+            vec![(
+                "diagnose".to_string(),
+                "diagnose — Run workspace diagnostics [parked]".to_string(),
+            )],
+        );
+
+        let search = run_tool_search(&serde_json::json!({ "query": "diagnose" }));
+        assert!(
+            !search.failed && search.text.contains("diagnose") && search.text.contains("[parked]"),
+            "tool_search must surface parked tools: {:?}",
+            search
+        );
+
+        let loaded = run_load_tool_schema(&serde_json::json!({ "name": "diagnose" }));
+        assert!(
+            !loaded.failed && loaded.text.contains("\"diagnose\""),
+            "load_tool_schema must load a parked native tool: {:?}",
+            loaded
+        );
+        assert!(
+            recent_tools(session).iter().any(|name| name == "diagnose"),
+            "loading a parked tool must promote it into recent_tools"
+        );
+
+        note_parked_tools(session, Vec::new());
     }
 }

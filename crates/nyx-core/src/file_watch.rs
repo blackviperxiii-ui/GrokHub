@@ -15,6 +15,56 @@ pub const WATCH_MAX: usize = 16;
 pub const WATCH_ENTRIES_MAX: usize = 5_000;
 /// How many folder levels below the watched path are walked.
 pub const WATCH_DEPTH: usize = 4;
+/// Deeper limits for workspace code-graph watching (skipping build/VCS noise).
+pub const WORKSPACE_WATCH_ENTRIES_MAX: usize = 25_000;
+pub const WORKSPACE_WATCH_DEPTH: usize = 16;
+/// Maximum events returned from a single poll to prevent unbounded memory growth.
+pub const WATCH_EVENTS_MAX: usize = 2_000;
+
+/// Directory names skipped when `WatchLimits::skip_noise_dirs` is enabled.
+const NOISE_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".venv",
+    "__pycache__",
+];
+
+/// Bounds for a single file watch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchLimits {
+    pub max_entries: usize,
+    pub max_depth: usize,
+    pub max_events: usize,
+    pub skip_noise_dirs: bool,
+}
+
+impl Default for WatchLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: WATCH_ENTRIES_MAX,
+            max_depth: WATCH_DEPTH,
+            max_events: WATCH_EVENTS_MAX,
+            skip_noise_dirs: false,
+        }
+    }
+}
+
+impl WatchLimits {
+    /// Limits tuned for workspace source trees (deeper walk, skips `.git`,
+    /// `node_modules`, `target`, etc.).
+    pub fn workspace() -> Self {
+        Self {
+            max_entries: WORKSPACE_WATCH_ENTRIES_MAX,
+            max_depth: WORKSPACE_WATCH_DEPTH,
+            max_events: WATCH_EVENTS_MAX,
+            skip_noise_dirs: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileEventKind {
@@ -61,8 +111,15 @@ fn stamp(meta: &std::fs::Metadata) -> Stamp {
     Some((meta.len(), modified))
 }
 
-fn snapshot(root: &Path) -> Snapshot {
+fn is_noise_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| NOISE_DIRS.contains(&name))
+}
+
+fn snapshot(root: &Path, limits: WatchLimits) -> Snapshot {
     let mut snap = Snapshot::default();
+    let max_entries = limits.max_entries.max(1);
     let Ok(meta) = std::fs::symlink_metadata(root) else {
         return snap;
     };
@@ -78,7 +135,7 @@ fn snapshot(root: &Path) -> Snapshot {
         let mut children: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
         children.sort();
         for path in children {
-            if snap.entries.len() >= WATCH_ENTRIES_MAX {
+            if snap.entries.len() >= max_entries {
                 snap.truncated = true;
                 return snap;
             }
@@ -86,8 +143,13 @@ fn snapshot(root: &Path) -> Snapshot {
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.is_dir() && depth + 1 < WATCH_DEPTH {
-                stack.push((path.clone(), depth + 1));
+            if meta.is_dir() {
+                if limits.skip_noise_dirs && is_noise_dir(&path) {
+                    continue;
+                }
+                if depth + 1 < limits.max_depth {
+                    stack.push((path.clone(), depth + 1));
+                }
             }
             snap.entries.insert(path, stamp(&meta));
         }
@@ -95,9 +157,13 @@ fn snapshot(root: &Path) -> Snapshot {
     snap
 }
 
-fn diff(before: &Snapshot, after: &Snapshot) -> Vec<FileEvent> {
+fn diff(before: &Snapshot, after: &Snapshot, max_events: usize) -> Vec<FileEvent> {
+    let cap = max_events.max(1);
     let mut out = Vec::new();
     for (path, now) in &after.entries {
+        if out.len() >= cap {
+            return out;
+        }
         match before.entries.get(path) {
             None => out.push(FileEvent {
                 kind: FileEventKind::Created,
@@ -111,6 +177,9 @@ fn diff(before: &Snapshot, after: &Snapshot) -> Vec<FileEvent> {
         }
     }
     for path in before.entries.keys() {
+        if out.len() >= cap {
+            return out;
+        }
         if !after.entries.contains_key(path) {
             out.push(FileEvent {
                 kind: FileEventKind::Deleted,
@@ -128,7 +197,7 @@ pub struct Watching {
     pub path: PathBuf,
     /// Entries in the first snapshot, the path itself included.
     pub entries: usize,
-    /// More than [`WATCH_ENTRIES_MAX`]: the rest are not watched.
+    /// More than the watch's entry cap: the rest are not watched.
     pub truncated: bool,
 }
 
@@ -136,13 +205,22 @@ pub struct Watching {
 #[derive(Debug, Default)]
 pub struct FileWatches {
     next: u64,
-    watches: BTreeMap<String, (PathBuf, Snapshot)>,
+    watches: BTreeMap<String, (PathBuf, WatchLimits, Snapshot)>,
 }
 
 impl FileWatches {
     /// Start watching an absolute path that is there. Watching it again gives
     /// back the same id.
     pub fn watch(&mut self, path: &str) -> Result<Watching, String> {
+        self.watch_with_limits(path, WatchLimits::default())
+    }
+
+    /// Start watching an absolute path with explicit [`WatchLimits`].
+    pub fn watch_with_limits(
+        &mut self,
+        path: &str,
+        limits: WatchLimits,
+    ) -> Result<Watching, String> {
         let path = PathBuf::from(path.trim());
         if !path.is_absolute() {
             return Err(format!("\"{}\" is not a full path.", path.display()));
@@ -150,7 +228,7 @@ impl FileWatches {
         if std::fs::symlink_metadata(&path).is_err() {
             return Err(format!("{} is not there.", path.display()));
         }
-        if let Some((id, (_, snap))) = self.watches.iter().find(|(_, (p, _))| *p == path) {
+        if let Some((id, (_, _, snap))) = self.watches.iter().find(|(_, (p, _, _))| *p == path) {
             return Ok(Watching {
                 id: id.clone(),
                 path,
@@ -165,27 +243,46 @@ impl FileWatches {
         }
         self.next += 1;
         let id = format!("w{}", self.next);
-        let snap = snapshot(&path);
+        let snap = snapshot(&path, limits);
         let watching = Watching {
             id: id.clone(),
             path: path.clone(),
             entries: snap.entries.len(),
             truncated: snap.truncated,
         };
-        self.watches.insert(id, (path, snap));
+        self.watches.insert(id, (path, limits, snap));
         Ok(watching)
     }
 
     /// What was created, modified or deleted since the last look, oldest
-    /// snapshot first. Each call starts the next interval.
+    /// snapshot first. When more than `limits.max_events` paths changed, only
+    /// the returned batch is acknowledged in the snapshot so remaining changes
+    /// are delivered on subsequent calls instead of being dropped.
     pub fn events(&mut self, id: &str) -> Result<Vec<FileEvent>, String> {
-        let (path, snap) = self
+        let (path, limits, snap) = self
             .watches
             .get_mut(id.trim())
             .ok_or_else(|| format!("No watch \"{}\".", id.trim()))?;
-        let fresh = snapshot(path);
-        let events = diff(snap, &fresh);
-        *snap = fresh;
+        let fresh = snapshot(path, *limits);
+        let cap = limits.max_events.max(1);
+        let events = diff(snap, &fresh, cap);
+        if events.len() < cap {
+            *snap = fresh;
+        } else {
+            for ev in &events {
+                match ev.kind {
+                    FileEventKind::Created | FileEventKind::Modified => {
+                        if let Some(entry) = fresh.entries.get(&ev.path) {
+                            snap.entries.insert(ev.path.clone(), *entry);
+                        }
+                    }
+                    FileEventKind::Deleted => {
+                        snap.entries.remove(&ev.path);
+                    }
+                }
+            }
+            snap.truncated = fresh.truncated;
+        }
         Ok(events)
     }
 
@@ -193,7 +290,7 @@ impl FileWatches {
     pub fn unwatch(&mut self, id: &str) -> Result<PathBuf, String> {
         self.watches
             .remove(id.trim())
-            .map(|(p, _)| p)
+            .map(|(p, _, _)| p)
             .ok_or_else(|| format!("No watch \"{}\".", id.trim()))
     }
 
@@ -318,6 +415,57 @@ mod tests {
             "Already watching 16 paths. Stop one with unwatch_path first."
         );
         assert_eq!(w.len(), 16);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_limits_skip_noise_dirs_walk_deep_and_cap_events() {
+        let root = tmp("ws-limits");
+        let deep = root.join("a/b/c/d/e/f");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::write(deep.join("mod.rs"), "fn a() {}").unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), "x").unwrap();
+        std::fs::write(root.join("target/debug/out"), "y").unwrap();
+
+        let mut w = FileWatches::default();
+        let limits = WatchLimits {
+            max_events: 2,
+            ..WatchLimits::workspace()
+        };
+        let watching = w.watch_with_limits(root.to_str().unwrap(), limits).unwrap();
+        assert!(!watching.truncated);
+
+        // Changes inside noise dirs are ignored; deep source file changes are seen.
+        std::fs::write(root.join("node_modules/pkg/index.js"), "changed").unwrap();
+        std::fs::write(root.join("target/debug/out"), "changed").unwrap();
+        assert!(w.events(&watching.id).unwrap().is_empty());
+
+        std::fs::write(deep.join("mod.rs"), "fn a() { 1 }").unwrap();
+        let evs = w.events(&watching.id).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, FileEventKind::Modified);
+        assert_eq!(evs[0].path, deep.join("mod.rs"));
+
+        // Event cap bounds each poll batch without dropping overflow changes.
+        for i in 0..5 {
+            std::fs::write(root.join(format!("new_{i}.rs")), "x").unwrap();
+        }
+        let b1 = w.events(&watching.id).unwrap();
+        let b2 = w.events(&watching.id).unwrap();
+        let b3 = w.events(&watching.id).unwrap();
+        let b4 = w.events(&watching.id).unwrap();
+        assert_eq!(b1.len(), 2);
+        assert_eq!(b2.len(), 2);
+        assert_eq!(b3.len(), 1);
+        assert!(b4.is_empty());
+        let seen: std::collections::BTreeSet<PathBuf> =
+            b1.into_iter().chain(b2).chain(b3).map(|e| e.path).collect();
+        assert_eq!(seen.len(), 5);
+        for i in 0..5 {
+            assert!(seen.contains(&root.join(format!("new_{i}.rs"))));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

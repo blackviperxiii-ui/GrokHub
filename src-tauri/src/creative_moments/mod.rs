@@ -28,7 +28,7 @@ fn lock() -> MutexGuard<'static, ()> {
 }
 
 /// A missing file is the default (off). A damaged one stops the feature, so
-/// it never resets spending or turns the feature on.
+/// it never forgets the user's choices or turns the feature on.
 fn load(dir: &Path) -> Result<State, String> {
     match std::fs::read(dir.join(cm::FILE_NAME)) {
         Ok(raw) => serde_json::from_slice(&raw).map_err(|e| e.to_string()),
@@ -292,7 +292,7 @@ fn tick(cx: &Context<'_>) -> Result<Option<Delivered>, String> {
         return Ok(None);
     };
     let kit = local::local_kit(dir, models_dir);
-    if kit.is_none() && !state.cloud_allowed(&day) {
+    if kit.is_none() && !state.cloud {
         return Ok(None);
     }
     let (sources, muted) = collect(dir, now);
@@ -348,8 +348,8 @@ fn tick(cx: &Context<'_>) -> Result<Option<Delivered>, String> {
     let picture = match made {
         Ok(p) => p,
         Err(Failure::Unavailable(_)) if !stop() => {
-            let day = crate::nudges::local_day((cx.now)(), cx.offset);
-            if !load(dir)?.cloud_allowed(&day) {
+            // Any later change to the switch moves the revision, which `stop` sees.
+            if !state.cloud {
                 return Ok(None);
             }
             // Don't pay for a picture that can't be checked.
@@ -360,11 +360,9 @@ fn tick(cx: &Context<'_>) -> Result<Option<Delivered>, String> {
             if !client.ready() || client.signs().is_err() {
                 return Ok(None);
             }
-            if stop() || background_image_hold(&(cx.signals)()).is_some() {
+            if background_image_hold(&(cx.signals)()).is_some() || stop() {
                 return Ok(None);
             }
-            let day = crate::nudges::local_day((cx.now)(), cx.offset);
-            update(dir, |s| s.reserve_cloud(revision, &day))?;
             let cloud_dir = staging.dir.join("cloud");
             let p =
                 crate::imagine::creative_cloud(client.as_ref(), &idea.prompt, &stop, &cloud_dir)?;
@@ -523,7 +521,7 @@ pub(crate) fn chats_deleted(dir: &Path, ids: &[String]) {
 }
 
 /// Memory wipe stops a run in flight and forgets the shared picture's
-/// reference, keeping the user's choices and spending limits.
+/// reference, keeping the user's choices.
 pub(crate) fn clear(dir: &Path) -> Result<(), String> {
     let _lock = lock();
     EPOCH.fetch_add(1, Ordering::SeqCst);

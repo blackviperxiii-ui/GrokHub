@@ -39,6 +39,61 @@ struct DirtyState {
 
 static DIRTY: LazyLock<Mutex<DirtyState>> = LazyLock::new(|| Mutex::new(DirtyState::default()));
 
+#[derive(Default)]
+struct WorkspaceWatches {
+    watches: nyx_core::file_watch::FileWatches,
+    /// Canonical workspace root -> (watch id, access sequence).
+    ids: HashMap<PathBuf, (String, u64)>,
+    seq: u64,
+}
+
+static WORKSPACE_WATCHES: LazyLock<Mutex<WorkspaceWatches>> =
+    LazyLock::new(|| Mutex::new(WorkspaceWatches::default()));
+
+/// Poll [`nyx_core::file_watch::FileWatches`] for external changes under
+/// `workspace` and feed any changed paths into [`mark_dirty`]. First call
+/// establishes the baseline snapshot; subsequent calls detect external edits.
+pub fn poll_workspace_watch(workspace: &Path) -> usize {
+    let root = canonical_root(workspace);
+    let root_str = root.to_string_lossy().into_owned();
+    let events = {
+        let mut pool = WORKSPACE_WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        pool.seq = pool.seq.saturating_add(1);
+        let seq = pool.seq;
+        if let Some((id, last_used)) = pool.ids.get_mut(&root) {
+            *last_used = seq;
+            let id = id.clone();
+            pool.watches.events(&id).unwrap_or_default()
+        } else {
+            if pool.ids.len() >= nyx_core::file_watch::WATCH_MAX {
+                if let Some((oldest_root, (oldest_id, _))) = pool
+                    .ids
+                    .iter()
+                    .min_by_key(|(_, (_, used))| *used)
+                    .map(|(r, (id, u))| (r.clone(), (id.clone(), *u)))
+                {
+                    let _ = pool.watches.unwatch(&oldest_id);
+                    pool.ids.remove(&oldest_root);
+                }
+            }
+            if let Ok(watching) = pool
+                .watches
+                .watch_with_limits(&root_str, nyx_core::file_watch::WatchLimits::workspace())
+            {
+                pool.ids.insert(root.clone(), (watching.id, seq));
+            }
+            Vec::new()
+        }
+    };
+    if events.is_empty() {
+        return 0;
+    }
+    let paths: Vec<PathBuf> = events.into_iter().map(|e| e.path).collect();
+    let count = paths.len();
+    mark_dirty(workspace, &paths);
+    count
+}
+
 fn canonical_root(workspace: &Path) -> PathBuf {
     workspace
         .canonicalize()
@@ -99,6 +154,7 @@ pub fn sync_focused(
     focus: &[String],
     limit: usize,
 ) -> Result<(Connection, SyncStats), String> {
+    let _ = poll_workspace_watch(workspace);
     let root = canonical_root(workspace);
     let snapshot: Vec<(PathBuf, u64)> = {
         let dirty = DIRTY.lock().unwrap_or_else(|e| e.into_inner());

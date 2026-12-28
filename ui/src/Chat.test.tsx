@@ -4300,6 +4300,26 @@ describe("Chat steering", () => {
     expect(api.quickChips.mock.calls.every(([surface]) => surface === "composer")).toBe(true);
   });
 
+  it("project-attached Chat asks for the code chip surface", async () => {
+    projectGet.mockResolvedValue({
+      path: "/home/user/my-app",
+      name: "my-app",
+      isRepo: false,
+      dirty: 0,
+      missing: false,
+    });
+    api.quickChips.mockImplementation(async (surface: string) =>
+      surface === "code"
+        ? [chip("seed-code-tests", "Run the tests", "Run the tests and tell me what fails.")]
+        : [chip("seed-stutter", "Fix my stutter", "Fix my stutter")],
+    );
+    render(<Chat onOpenSettings={() => {}} />);
+    const group = await screen.findByRole("group", { name: "Suggestions" });
+    await waitFor(() => expect(within(group).getByRole("button", { name: "Run the tests" })).toBeInTheDocument());
+    expect(api.quickChips.mock.calls.some(([surface]) => surface === "code")).toBe(true);
+    projectGet.mockResolvedValue(null);
+  });
+
   it("in the agent window words the reply turned away are sent with no mode when it ends", async () => {
     const ends = turns();
     render(<Chat onOpenSettings={() => {}} embedded />);

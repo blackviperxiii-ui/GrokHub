@@ -1279,6 +1279,15 @@ describe("Home", () => {
     expect(screen.queryByRole("list", { name: "Loading tiles" })).toBeNull();
   });
 
+  it("keeps nothing in a paired browser, and removes a copy an older version left there", async () => {
+    localStorage.setItem("grokhub.home_page_snapshot.v1", JSON.stringify({ version: 1, scope: "remote:", page: PAGE }));
+    api.getHome.mockResolvedValue(PAGE);
+    const { unmount } = render(<Home {...routes()} remote />);
+    await waitFor(() => expect(tile("Objectives")).toHaveTextContent("Restart the service"));
+    unmount();
+    expect(Object.keys(localStorage)).toEqual([]);
+  });
+
   it("renders cached Home Command Center snapshot immediately without skeleton while layout loads", () => {
     writeCachedHomeCenter({
       version: 1,
