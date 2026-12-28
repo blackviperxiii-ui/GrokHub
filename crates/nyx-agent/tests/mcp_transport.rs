@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use nyx_agent::mcp::{self, ElicitNote};
 use nyx_agent::perm::ConfigGuard;
 use nyx_agent::{
-    run_loop, CancelToken, ClientError, ClosedPermits, ContentPart, FunctionCall, Gate, HaltCheck, InputItem,
-    LoopEvent, LoopIn, ModelClient, PermMode, SteerQueue, StreamEvent, TurnOutput, Usage,
+    run_loop, CancelToken, ClientError, ClosedPermits, ContentPart, FunctionCall, Gate, HaltCheck,
+    InputItem, LoopEvent, LoopIn, ModelClient, PermMode, SteerQueue, StreamEvent, TurnOutput,
+    Usage,
 };
 use serde_json::{json, Value};
 
@@ -1020,8 +1021,9 @@ fn only_the_cabin_cua_gate_is_told_what_the_person_asked() {
     let (dir, _clean, _guard) = scratch("cua-ask");
     let _reset = NoCabinCua;
     let log = dir.join("meta.log");
-    // nextest gives this test its own process.
-    std::env::set_var("FAKE_MCP_META_LOG", &log);
+    // SAFETY: nextest gives this test its own process, and `cargo test` runs
+    // one test at a time here.
+    unsafe { std::env::set_var("FAKE_MCP_META_LOG", &log) };
     import_bin(bin, &[]);
     mcp::set_cabin_cua(Some(PathBuf::from(bin)));
     mcp::doctor();
@@ -1041,9 +1043,19 @@ fn only_the_cabin_cua_gate_is_told_what_the_person_asked() {
         let _turn = nyx_agent::harness::provenance::begin(&history, &[], &dir, 0);
         calls();
     }
+    // A message too long for the gate's line is left out, not cut short.
+    {
+        let long = [InputItem::Message {
+            role: "user".into(),
+            content: vec![ContentPart::InputText("restart ".repeat(8193))],
+        }];
+        let _turn = nyx_agent::harness::provenance::begin(&long, &[], &dir, 0);
+        calls();
+    }
     // Outside a turn nobody asked for anything.
     calls();
-    std::env::remove_var("FAKE_MCP_META_LOG");
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("FAKE_MCP_META_LOG") };
     let asks: Vec<Value> = std::fs::read_to_string(&log)
         .unwrap()
         .lines()
@@ -1053,6 +1065,8 @@ fn only_the_cabin_cua_gate_is_told_what_the_person_asked() {
         asks,
         vec![
             json!("Restart the desktop session"),
+            Value::Null,
+            Value::Null,
             Value::Null,
             Value::Null,
             Value::Null
