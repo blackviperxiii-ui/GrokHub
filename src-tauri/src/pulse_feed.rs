@@ -743,7 +743,7 @@ fn recent_area_counts(cards: &[nyx_core::UpdateCard], now_ms: u64) -> String {
 
 /// The source lists and per-kind switches in `app.json` (`pulseSources`),
 /// or every source on when it has none. Only `pulse_auto` changes them.
-fn source_settings(config_dir: &Path) -> ps::SourceSettings {
+pub(crate) fn source_settings(config_dir: &Path) -> ps::SourceSettings {
     std::fs::read_to_string(config_dir.join("app.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -1178,6 +1178,8 @@ fn tick(
     let state = state(config_dir);
     let quiet = quiet_now(config_dir, &state, now);
     crate::pulse_weather::tick(config_dir, now, just_opened, quiet);
+    #[cfg(desktop)]
+    crate::pulse_models::discovery::tick(config_dir, now, quiet);
     if !pw::writer_due(&state, now, just_opened, quiet) {
         return;
     }
@@ -1346,6 +1348,11 @@ impl LiveNet {
         for hop in 0..=REDIRECTS_MAX {
             if !nyx_core::public_http_url(&url) {
                 return Err(FetchErr::Gone("not a public address".into()));
+            }
+            if nyx_core::pulse_print3d::outbound_only(&url) {
+                return Err(FetchErr::Gone(
+                    "this site is only available as an outbound search link".into(),
+                ));
             }
             hx::guard_quiet(
                 &nyx_agent::perm::config_dir(),
