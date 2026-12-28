@@ -218,6 +218,9 @@ fn models_tick(
     now: u64,
     slicer: Option<&Slicer>,
 ) -> usize {
+    if let Err(e) = nyx_core::pulse_models::ModelIndex::scan_configured_in(config_dir, Some(dir)) {
+        eprintln!("model index: {e}");
+    }
     let mut posted = 0;
     for file in md::scan_new(dir, seen, first) {
         let card = offer(file).card(slicer, now);

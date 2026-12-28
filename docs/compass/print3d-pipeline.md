@@ -34,3 +34,6 @@
 
 ## See also
 - [print3d](print3d.md), [creality](creality.md), [matter-sidecar](matter-sidecar.md), [nyx-core](nyx-core.md)
+
+## Pulse model index
+- `crates/nyx-core/src/pulse_models.rs`: persistent SQLite index keyed by BLAKE3 content hash, with 3MF metadata and geometry cues. `crates/nyx-core/src/model_drop.rs` discovers files in Downloads and the folders listed in `{config}/pulse-models.json` and groups multi-part folders into Model Packs. The opt-in model-drop helper runs the scan. `crates/nyx-core/src/print3d/threemf.rs` `profile_3mf` reads 3MF metadata, thumbnails and paint after checking archive paths.

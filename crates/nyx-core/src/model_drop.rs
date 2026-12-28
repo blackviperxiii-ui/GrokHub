@@ -3,8 +3,10 @@
 //! opened or read. For a new model it measures the size (STL, OBJ or 3MF),
 //! finds the installed slicers, and offers one-taps. Starting a print goes through the agent, on its rails.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::chips::{ChipKind, QuickChip};
 use crate::print3d::threemf::measure_3mf;
@@ -73,6 +75,153 @@ pub fn scan_new(dir: &Path, seen: &mut BTreeSet<String>, first: bool) -> Vec<Mod
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// A model file and the folder whose Model Pack it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannedModel {
+    pub file: ModelFile,
+    /// The first-level folder below the scan root. `None` for a loose file.
+    pub pack_dir: Option<PathBuf>,
+}
+
+/// A folder that could not be fully scanned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl std::fmt::Display for ScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.message)
+    }
+}
+
+/// Every model under Downloads and the configured folders, including files
+/// already seen. Symbolic links and hidden subfolders are not followed.
+pub fn scan_folders(
+    downloads: Option<&Path>,
+    configured: &[PathBuf],
+) -> (Vec<ScannedModel>, Vec<ScanError>) {
+    let mut files: BTreeMap<PathBuf, ScannedModel> = BTreeMap::new();
+    let mut errors: Vec<ScanError> = Vec::new();
+    let mut visited = BTreeSet::new();
+    let roots = downloads
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(configured.iter().cloned());
+    for root in roots {
+        let root = match root.canonicalize() {
+            Ok(root) => crate::paths::plain_path(&root),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    errors.push(ScanError {
+                        path: root.clone(),
+                        message: e.to_string(),
+                    });
+                }
+                continue;
+            }
+        };
+        let mut pending = vec![(root.clone(), None::<PathBuf>, 0usize)];
+        while let Some((dir, pack, depth)) = pending.pop() {
+            if !visited.insert(dir.clone()) {
+                continue;
+            }
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    errors.push(ScanError {
+                        path: dir.clone(),
+                        message: e.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries.into_iter().rev() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if kind.is_dir() {
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    if depth >= 16 {
+                        errors.push(ScanError {
+                            path: path.clone(),
+                            message: "folder nesting is too deep".into(),
+                        });
+                        continue;
+                    }
+                    let pack = pack.clone().unwrap_or_else(|| path.clone());
+                    pending.push((path, Some(pack), depth + 1));
+                } else if kind.is_file() && is_model(&name) {
+                    if let Ok(meta) = entry.metadata() {
+                        files.insert(
+                            path.clone(),
+                            ScannedModel {
+                                file: ModelFile {
+                                    path,
+                                    name,
+                                    bytes: meta.len(),
+                                },
+                                pack_dir: pack.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    (files.into_values().collect(), errors)
+}
+
+/// One entry in the model index: a single file or a multi-part folder.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ModelEntry {
+    Single {
+        model: crate::pulse_models::IndexedModel,
+    },
+    Pack {
+        name: String,
+        folder: PathBuf,
+        models: Vec<crate::pulse_models::IndexedModel>,
+    },
+}
+
+/// Group folders holding two or more model files into one Model Pack.
+pub fn group_models(models: Vec<crate::pulse_models::IndexedModel>) -> Vec<ModelEntry> {
+    let mut packs: BTreeMap<PathBuf, Vec<crate::pulse_models::IndexedModel>> = BTreeMap::new();
+    let mut out = Vec::new();
+    for model in models {
+        match model.pack_dir.clone() {
+            Some(dir) => packs.entry(dir).or_default().push(model),
+            None => out.push(ModelEntry::Single { model }),
+        }
+    }
+    for (folder, mut models) in packs {
+        models.sort_by(|a, b| a.path.cmp(&b.path));
+        if models.len() == 1 {
+            out.extend(models.pop().map(|model| ModelEntry::Single { model }));
+        } else {
+            let name = folder
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| folder.to_string_lossy().to_string());
+            out.push(ModelEntry::Pack {
+                name,
+                folder,
+                models,
+            });
+        }
+    }
     out
 }
 
