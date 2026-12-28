@@ -334,6 +334,8 @@ pub struct DialogueReflectOutput {
     pub open_loops: Vec<OpenLoopItem>,
     #[serde(default)]
     pub workflow_patterns: Vec<WorkflowPattern>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub temporal_memories: Vec<crate::temporal_memory::ReflectedMemory>,
 }
 
 /// Why a reflection pass was skipped without calling a model.
@@ -733,7 +735,15 @@ pub fn reflect_session(
     .in_session(&info.id);
     let routed = call_model(client, &call, cancel).map_err(|e| e.to_string())?;
     let raw_output = parse_output(&routed.out.text)?;
-    let output = sanitize_output(raw_output);
+    let mut output = sanitize_output(raw_output);
+    crate::temporal_memory::filter_forgotten(config_dir, &mut output);
+    if !cancel.is_cancelled() {
+        if let Err(e) =
+            crate::temporal_memory::reflect(config_dir, &info.id, &exchanges, &output, now_ms)
+        {
+            eprintln!("temporal memory: {e}");
+        }
+    }
     let sync = apply_candidates(config_dir, &info.id, &output.playbook_candidates, now_ms)?;
     let personal = crate::personal_evolve::apply_personal_updates(
         config_dir,
@@ -775,7 +785,11 @@ memory_cards ([{\"summary\",\"category\",\"why_saved\",\"replaces\"}]), \
 playbook_candidates ([{\"rule\",\"topic\",\"source_kind\":\"explicit_correction\"|\"observed_pattern\",\
 \"contradicts\",\"rationale\"}]), soul_drift_signals ([{\"dimension\",\"direction\",\"evidence\"}]), \
 open_loops ([{\"key\",\"summary\",\"status\"}]), \
-workflow_patterns ([{\"trigger\",\"next_step\",\"confidence\"}]). \
+workflow_patterns ([{\"trigger\",\"next_step\",\"confidence\"}]), \
+temporal_memories ([{\"content\",\"aspect_type\":\"fact\"|\"preference\"|\"event\"|\"goal\",\"topic\",\"source_turns\":[1],\"valid_from\",\"valid_to\"}]). \
+temporal_memories holds only information the user stated; source_turns lists the user turn numbers. \
+Use the same topic for statements that replace one another, such as user:job. \
+Mark temporary events as event and give valid_from and valid_to as RFC 3339 or null. \
 Rules must be concise style, formatting, or collaboration preferences only — never weaken safety, \
 approvals, honesty, privacy, or consent. Omit secrets and raw quotes. Return empty arrays when none apply.";
 
@@ -875,6 +889,18 @@ fn sanitize_output(out: DialogueReflectOutput) -> DialogueReflectOutput {
                     summary,
                     status: sanitize_meta_field(&l.status).unwrap_or_else(|| "open".into()),
                 })
+            })
+            .take(LIST_FIELD_CAP)
+            .collect(),
+        temporal_memories: out
+            .temporal_memories
+            .into_iter()
+            .filter_map(|mut m| {
+                m.content = nyx_core::temporal_memory::check_text(&m.content).ok()?;
+                if !m.topic.is_empty() {
+                    m.topic = nyx_core::temporal_memory::check_text(&m.topic).ok()?;
+                }
+                Some(m)
             })
             .take(LIST_FIELD_CAP)
             .collect(),
@@ -1589,6 +1615,16 @@ impl DialogueReflectScheduler {
                 }
             }
             let Some((client, model)) = client_factory(cfg) else {
+                let (exchanges, _) = extract_redacted_exchanges(&info);
+                if let Err(e) = crate::temporal_memory::reflect(
+                    cfg,
+                    session_id,
+                    &exchanges,
+                    &DialogueReflectOutput::default(),
+                    now_ms,
+                ) {
+                    eprintln!("temporal memory: {e}");
+                }
                 return;
             };
             let cancel = CancelToken::new();

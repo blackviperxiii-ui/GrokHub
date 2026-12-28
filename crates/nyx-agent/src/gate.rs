@@ -23,6 +23,8 @@ const READONLY: &[&str] = &[
     "repo_map",
     "code_explore",
     "board_cards",
+    "recall_memory",
+    "pulse_read",
     "get_command_or_subagent_output",
     "scheduler_list",
     "search_tool",

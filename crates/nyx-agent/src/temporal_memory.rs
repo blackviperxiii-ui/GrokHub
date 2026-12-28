@@ -1,0 +1,955 @@
+//! Chat tools and background learning for the durable bi-temporal memory.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use nyx_core::temporal_memory::{
+    check_text, format_time, normalize, parse_time, Aspect, Draft, FollowUp, Memory, Query, Store,
+};
+use nyx_core::update_feed::{UpdateCard, UpdateStatus};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::harness::LearnedVault;
+use crate::reflect_pass::Exchange;
+use crate::self_manage::SelfCtx;
+
+pub const NAMES: &[&str] = &[
+    "remember",
+    "forget",
+    "recall_memory",
+    "pulse_read",
+    "follow_up",
+];
+
+pub fn is_tool(name: &str) -> bool {
+    NAMES.contains(&name)
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        }
+    })
+}
+
+pub fn mcp_tools() -> Vec<Value> {
+    let time = |description: &str| json!({"type": "string", "description": description});
+    vec![
+        tool(
+            "remember",
+            "Save a fact, preference, goal, or temporary event to the user's memory when the user asks you to remember it. Use aspect_type event and time bounds for temporary information. Never save secrets.",
+            json!({
+                "content": {"type": "string", "description": "The information to remember."},
+                "topic": {"type": "string", "description": "Optional single-valued topic. A new value for the same topic supersedes the previous value while keeping history."},
+                "aspect_type": {"type": "string", "enum": ["fact", "preference", "event", "goal"]},
+                "valid_from": time("Start of validity: YYYY-MM-DD or RFC 3339. Defaults to now."),
+                "valid_to": time("Exclusive end of validity: YYYY-MM-DD or RFC 3339."),
+                "replaces": {"type": "string", "description": "Id of an earlier memory that this one corrects."}
+            }),
+            &["content"],
+        ),
+        tool(
+            "forget",
+            "Forget a saved memory and every claim derived from it when the user asks. Pass a memory id or the text of the fact.",
+            json!({
+                "memory": {"type": "string", "description": "Memory id from recall_memory, or the fact to forget."}
+            }),
+            &["memory"],
+        ),
+        tool(
+            "recall_memory",
+            "Read the user's saved memories, including their ids, time bounds, and source messages. Optionally read what was true or known at an earlier time.",
+            json!({
+                "query": {"type": "string", "description": "Words to search for. Omit to list recent memories."},
+                "valid_at": time("Read facts valid at this YYYY-MM-DD or RFC 3339 time."),
+                "known_at": time("Read what memory contained at this YYYY-MM-DD or RFC 3339 time."),
+                "include_history": {"type": "boolean", "description": "Include expired and superseded versions."}
+            }),
+            &[],
+        ),
+        tool(
+            "pulse_read",
+            "Read the user's Pulse items without changing their read status.",
+            json!({
+                "query": {"type": "string", "description": "Optional words to filter Pulse items."},
+                "unread_only": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30}
+            }),
+            &[],
+        ),
+        tool(
+            "follow_up",
+            "Set, list, complete, or cancel a lightweight local reminder or follow-up. Follow-ups appear in later chats and never send external messages.",
+            json!({
+                "action": {"type": "string", "enum": ["create", "list", "complete", "cancel"]},
+                "text": {"type": "string", "description": "What to follow up on, for create."},
+                "due_at": time("Optional due time: YYYY-MM-DD or RFC 3339."),
+                "in_minutes": {"type": "integer", "minimum": 1, "description": "Optional delay until the follow-up is due."},
+                "id": {"type": "string", "description": "Follow-up id, for complete or cancel."},
+                "memory_id": {"type": "string", "description": "Optional related memory id."}
+            }),
+            &["action"],
+        ),
+    ]
+}
+
+pub fn native_schema(name: &str) -> Value {
+    mcp_tools()
+        .into_iter()
+        .find(|t| t["name"] == name)
+        .map(|t| {
+            json!({
+                "type": "function",
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["inputSchema"]
+            })
+        })
+        .unwrap_or(Value::Null)
+}
+
+fn opt<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            Ok((!s.is_empty()).then_some(s))
+        }
+        Some(_) => Err(format!("`{key}` must be a string")),
+    }
+}
+
+fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    opt(args, key)?.ok_or_else(|| format!("`{key}` is required"))
+}
+
+fn time_arg(args: &Value, key: &str) -> Result<Option<i64>, String> {
+    opt(args, key)?.map(parse_time).transpose()
+}
+
+fn flag(args: &Value, key: &str) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("`{key}` must be a boolean")),
+    }
+}
+
+fn mask(text: &str) -> String {
+    nyx_core::redact_recall(text).0
+}
+
+fn memory_json(m: &Memory) -> Value {
+    json!({
+        "id": m.id,
+        "content": mask(&m.content),
+        "topic": mask(&m.topic),
+        "aspect_type": m.aspect_type,
+        "valid_from": format_time(m.valid_from),
+        "valid_to": m.valid_to.map(format_time),
+        "recorded_at": format_time(m.recorded_at),
+        "recorded_to": m.recorded_to.map(format_time),
+        "source_message_ids_json": m.source_message_ids_json,
+        "superseded_by": m.superseded_by,
+        "derived": m.derived
+    })
+}
+
+fn followup_json(f: &FollowUp, now: i64) -> Value {
+    json!({
+        "id": f.id,
+        "text": mask(&f.text),
+        "due_at": f.due_at.map(format_time),
+        "due": f.status == "pending" && f.due_at.is_none_or(|d| d <= now),
+        "status": f.status,
+        "source_message_ids_json": f.source_message_ids_json
+    })
+}
+
+fn render(v: Value) -> Result<String, String> {
+    serde_json::to_string(&v).map_err(|e| e.to_string())
+}
+
+struct Caller {
+    session: Option<String>,
+    sources: Vec<String>,
+    user_text: String,
+    proactive: bool,
+}
+
+fn caller(ctx: &SelfCtx<'_>) -> Caller {
+    let turn = crate::harness::read_turn_context(ctx.config_dir);
+    let session = ctx
+        .session
+        .map(str::to_string)
+        .or_else(|| (!turn.chat_id.is_empty()).then(|| turn.chat_id.clone()));
+    let same_turn = session.as_deref() == Some(turn.chat_id.as_str());
+    let mut sources = Vec::new();
+    let mut user_text = String::new();
+    if let Some(id) = session.as_deref() {
+        let loaded = crate::session::load_session(id).ok();
+        if let Some(last) = loaded.as_ref().and_then(|info| {
+            crate::reflect_pass::extract_redacted_exchanges(info)
+                .0
+                .pop()
+        }) {
+            sources.push(format!("chat:{id}#{}", last.turn));
+            user_text = last.user;
+        } else if same_turn && turn.turn > 0 {
+            sources.push(format!("chat:{id}#{}", turn.turn));
+        } else {
+            sources.push(format!("chat:{id}"));
+        }
+    } else {
+        sources.push("user".into());
+    }
+    let proactive = matches!(
+        ctx.origin,
+        crate::harness::Origin::Proactive | crate::harness::Origin::Automation
+    ) || (same_turn
+        && matches!(
+            turn.origin,
+            crate::harness::Origin::Proactive | crate::harness::Origin::Automation
+        ));
+    Caller {
+        session,
+        sources,
+        user_text,
+        proactive,
+    }
+}
+
+pub(crate) fn run(ctx: &SelfCtx<'_>, name: &str, args: &Value) -> Result<String, String> {
+    let caller = caller(ctx);
+    if caller
+        .session
+        .as_deref()
+        .is_some_and(crate::scratch::is_scratch)
+    {
+        return Err(crate::scratch::NO_WRITES.into());
+    }
+    let vault = LearnedVault::new(ctx.config_dir);
+    let store = Store::at(ctx.config_dir).with_sealer(&vault);
+    let now = ctx.now_ms as i64;
+    let read = matches!(name, "recall_memory" | "pulse_read")
+        || (name == "follow_up" && args.get("action").and_then(Value::as_str) == Some("list"));
+    if !read {
+        if caller.proactive {
+            return Err(
+                "Background preparation can only read or prepare local drafts; this change needs the user."
+                    .into(),
+            );
+        }
+        if name == "remember" && !crate::memory::memory_writes_at(ctx.config_dir) {
+            return Err("Memory writes are off. Nothing was saved.".into());
+        }
+    }
+    match name {
+        "remember" => {
+            if nyx_core::amr::skip_remember_line(&caller.user_text) {
+                return Err("Nothing was saved: the user asked not to remember this.".into());
+            }
+            let content = required(args, "content")?;
+            let mut draft = Draft::new(content, caller.sources);
+            draft.explicit = true;
+            draft.topic = opt(args, "topic")?.map(str::to_string);
+            draft.aspect = opt(args, "aspect_type")?.map(Aspect::parse).transpose()?;
+            draft.valid_from = time_arg(args, "valid_from")?;
+            draft.valid_to = time_arg(args, "valid_to")?;
+            draft.replaces = opt(args, "replaces")?.map(str::to_string);
+            let saved = store
+                .remember(draft, now)?
+                .ok_or_else(|| "Nothing was saved.".to_string())?;
+            render(json!({"saved": memory_json(&saved)}))
+        }
+        "forget" => forget(ctx.config_dir, &store, required(args, "memory")?),
+        "recall_memory" => {
+            let query = Query {
+                text: opt(args, "query")?.unwrap_or("").to_string(),
+                valid_at: time_arg(args, "valid_at")?,
+                known_at: time_arg(args, "known_at")?,
+                include_history: flag(args, "include_history")?,
+            };
+            let memories = store.query(&query, now)?;
+            let mut out: Vec<Value> = memories.iter().take(20).map(memory_json).collect();
+            let legacy = legacy_entries(ctx.config_dir);
+            let q = query.text.to_lowercase();
+            if query.valid_at.is_none() && query.known_at.is_none() {
+                for entry in legacy {
+                    if out.len() >= 20 {
+                        break;
+                    }
+                    if q.is_empty() || entry.text.to_lowercase().contains(&q) {
+                        out.push(json!({"id": entry.id, "content": mask(&entry.text)}));
+                    }
+                }
+            }
+            Ok(crate::tools::fence::fence(
+                "memory",
+                &render(json!({"memories": out}))?,
+            ))
+        }
+        "pulse_read" => {
+            let items = pulse(ctx.config_dir, args, ctx.now_ms)?;
+            Ok(crate::tools::fence::fence(
+                "pulse",
+                &render(json!({"items": items}))?,
+            ))
+        }
+        "follow_up" => match required(args, "action")? {
+            "create" => {
+                let text = required(args, "text")?;
+                let mut due = time_arg(args, "due_at")?;
+                if let Some(minutes) = args.get("in_minutes").filter(|v| !v.is_null()) {
+                    if due.is_some() {
+                        return Err("Use either due_at or in_minutes.".into());
+                    }
+                    let minutes = minutes
+                        .as_i64()
+                        .filter(|m| (1..=525_600).contains(m))
+                        .ok_or_else(|| "`in_minutes` must be between 1 and 525600".to_string())?;
+                    due = Some(now + minutes * 60_000);
+                }
+                let f =
+                    store.add_followup(text, due, &caller.sources, opt(args, "memory_id")?, now)?;
+                render(json!({"follow_up": followup_json(&f, now)}))
+            }
+            "list" => {
+                let followups = store.followups(false)?;
+                let drafts = store.local_drafts()?;
+                let body = render(json!({
+                    "follow_ups": followups.iter().map(|f| followup_json(f, now)).collect::<Vec<_>>(),
+                    "local_drafts": drafts.iter().map(|d| json!({
+                        "id": d.id,
+                        "content": mask(&d.content),
+                        "local_only": true
+                    })).collect::<Vec<_>>()
+                }))?;
+                Ok(crate::tools::fence::fence("memory", &body))
+            }
+            "complete" => {
+                let f = store.close_followup(required(args, "id")?, "done")?;
+                render(json!({"follow_up": followup_json(&f, now)}))
+            }
+            "cancel" => {
+                let f = store.close_followup(required(args, "id")?, "cancelled")?;
+                render(json!({"follow_up": followup_json(&f, now)}))
+            }
+            other => Err(format!("unknown follow-up action `{other}`")),
+        },
+        _ => Err(format!("unknown memory tool `{name}`")),
+    }
+}
+
+fn clip(text: &str, max: usize) -> String {
+    mask(text).chars().take(max).collect()
+}
+
+fn pulse(dir: &Path, args: &Value, now: u64) -> Result<Vec<Value>, String> {
+    let path = dir.join("updates.json");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Could not read Pulse: {e}")),
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cards: Vec<UpdateCard> =
+        serde_json::from_str(&raw).map_err(|e| format!("Could not read Pulse: {e}"))?;
+    let query = opt(args, "query")?.unwrap_or("").to_lowercase();
+    let unread = flag(args, "unread_only")?;
+    let limit = match args.get("limit").filter(|v| !v.is_null()) {
+        None => 10,
+        Some(v) => {
+            v.as_u64()
+                .filter(|n| (1..=30).contains(n))
+                .ok_or_else(|| "`limit` must be between 1 and 30".to_string())? as usize
+        }
+    };
+    cards.sort_by_key(|c| std::cmp::Reverse(c.created_at));
+    Ok(cards
+        .into_iter()
+        .filter(|c| {
+            nyx_core::pulse::pulse_visible(c, now) && c.expires_at.is_none_or(|end| end > now)
+        })
+        .filter(|c| !unread || c.status == UpdateStatus::Unread)
+        .filter(|c| {
+            query.is_empty()
+                || format!(
+                    "{} {} {}",
+                    c.title,
+                    c.body.as_deref().unwrap_or(""),
+                    c.details.as_deref().unwrap_or("")
+                )
+                .to_lowercase()
+                .contains(&query)
+        })
+        .take(limit)
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "kind": c.kind,
+                "title": clip(&c.title, 300),
+                "body": c.body.as_deref().map(|s| clip(s, 1000)),
+                "details": c.details.as_deref().map(|s| clip(s, 2000)),
+                "created_at": format_time(c.created_at as i64),
+                "status": c.status,
+                "citations": c.citations
+            })
+        })
+        .collect())
+}
+
+struct Legacy {
+    id: String,
+    text: String,
+}
+
+fn legacy_line(line: &str) -> String {
+    let line = line.trim();
+    let line = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .unwrap_or(line);
+    let bytes = line.as_bytes();
+    if bytes.len() > 12
+        && line.is_char_boundary(12)
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && &line[10..12] == ": "
+        && line[..4].bytes().all(|b| b.is_ascii_digit())
+    {
+        return line[12..].trim().to_string();
+    }
+    line.to_string()
+}
+
+fn legacy_files(dir: &Path) -> [std::path::PathBuf; 2] {
+    [
+        dir.join("memory").join("MEMORY.md"),
+        dir.join("memory").join("USER.md"),
+    ]
+}
+
+fn legacy_entries(dir: &Path) -> Vec<Legacy> {
+    let mut out = Vec::new();
+    if dir.join("amr").is_dir() {
+        let amr = crate::memory::amr_store_at(dir);
+        for node in amr.recallable().0 {
+            out.push(Legacy {
+                id: format!("amr:{}", node.id),
+                text: node.body,
+            });
+        }
+    }
+    for (i, path) in legacy_files(dir).iter().enumerate() {
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                for (n, line) in text.lines().enumerate() {
+                    let content = legacy_line(line);
+                    if !content.is_empty() && !content.starts_with('#') {
+                        out.push(Legacy {
+                            id: format!("legacy:{i}:{n}"),
+                            text: content,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn forget(dir: &Path, store: &Store<'_>, selector: &str) -> Result<String, String> {
+    let legacy = legacy_entries(dir);
+    let selected_legacy = legacy.iter().find(|e| e.id == selector);
+    let temporal_selector = selected_legacy.map_or(selector, |e| e.text.as_str());
+    let removed = store.forget(temporal_selector)?;
+    let mut targets: BTreeSet<String> = removed.contents.iter().map(|c| normalize(c)).collect();
+
+    if removed.removed.is_empty() {
+        if let Some(e) = selected_legacy {
+            targets.insert(normalize(&e.text));
+        } else {
+            let q = normalize(selector);
+            let exact: BTreeSet<String> = legacy
+                .iter()
+                .map(|e| normalize(&e.text))
+                .filter(|t| *t == q)
+                .collect();
+            if !exact.is_empty() {
+                targets = exact;
+            } else {
+                let partial: Vec<&Legacy> = legacy
+                    .iter()
+                    .filter(|e| normalize(&e.text).contains(&q))
+                    .collect();
+                let distinct: BTreeSet<String> =
+                    partial.iter().map(|e| normalize(&e.text)).collect();
+                if distinct.len() > 1 {
+                    let choices = partial
+                        .iter()
+                        .take(10)
+                        .map(|e| format!("{}: {}", e.id, mask(&e.text)))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return Err(format!("several memories match; choose an id. {choices}"));
+                }
+                targets = distinct;
+            }
+        }
+    }
+
+    let mut legacy_removed = 0;
+    if !targets.is_empty() {
+        if dir.join("amr").is_dir() {
+            let amr = crate::memory::amr_store_at(dir);
+            for node in amr.recallable().0 {
+                if targets.contains(&normalize(&node.body)) {
+                    amr.forget(&node.id).map_err(|e| e.to_string())?;
+                    legacy_removed += 1;
+                }
+            }
+        }
+        for path in legacy_files(dir) {
+            if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let mut kept = String::new();
+            let mut changed = false;
+            for line in text.split_inclusive('\n') {
+                if targets.contains(&normalize(&legacy_line(line))) {
+                    changed = true;
+                    legacy_removed += 1;
+                } else {
+                    kept.push_str(line);
+                }
+            }
+            if changed {
+                std::fs::write(&path, kept).map_err(|e| e.to_string())?;
+            }
+        }
+        store.record_forgotten(&targets.iter().cloned().collect::<Vec<_>>())?;
+    }
+    if removed.removed.is_empty() && legacy_removed == 0 {
+        return render(json!({"forgotten": 0, "message": "No matching memory was found."}));
+    }
+    render(json!({
+        "forgotten": removed.removed.len() + legacy_removed,
+        "memory_ids": removed.removed,
+        "legacy_entries": legacy_removed
+    }))
+}
+
+/// One memory extracted by the background reflection model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflectedMemory {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub aspect_type: String,
+    #[serde(default)]
+    pub topic: String,
+    #[serde(default)]
+    pub source_turns: Vec<u32>,
+    #[serde(default)]
+    pub valid_from: Option<String>,
+    #[serde(default)]
+    pub valid_to: Option<String>,
+    #[serde(default)]
+    pub derived_from: Vec<String>,
+}
+
+fn background_enabled(dir: &Path) -> bool {
+    crate::memory::memory_writes_at(dir)
+        && !nyx_core::learn::store::paused(dir)
+        && !nyx_core::learn::hub::paused()
+}
+
+fn tokens(text: &str) -> BTreeSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() > 3)
+        .map(str::to_string)
+        .collect()
+}
+
+fn best_source(text: &str, session: &str, exchanges: &[Exchange]) -> Option<String> {
+    let wanted = tokens(text);
+    exchanges
+        .iter()
+        .filter(|e| e.safe && !e.user.is_empty())
+        .filter_map(|e| {
+            let score = tokens(&e.user).intersection(&wanted).count();
+            (score > 0).then_some((score, e.turn))
+        })
+        .max()
+        .map(|(_, turn)| format!("chat:{session}#{turn}"))
+}
+
+fn local_fact(user: &str) -> Option<String> {
+    let text = user.trim();
+    let lower = text.to_lowercase();
+    if text.is_empty()
+        || text.ends_with('?')
+        || lower.starts_with("forget ")
+        || lower.starts_with("please forget ")
+        || lower.contains("don't remember")
+        || lower.contains("do not remember")
+    {
+        return None;
+    }
+    if let Some(note) = nyx_core::learn_notes::note_from_message(text) {
+        if note.file != nyx_core::learn_notes::NoteFile::Soul {
+            // Keep the user's wording when it carries a temporary time bound.
+            if has_time_bound(text) {
+                return Some(text.to_string());
+            }
+            return Some(note.text);
+        }
+        return None;
+    }
+    let first_person = [
+        "i ",
+        "i'm ",
+        "i've ",
+        "my ",
+        "we ",
+        "today ",
+        "tomorrow ",
+        "yesterday ",
+        "this week ",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p));
+    if first_person && text.chars().count() <= 200 && !text.contains('\n') {
+        let lasting = [
+            "i live in ",
+            "my favorite ",
+            "my favourite ",
+            "my timezone is ",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p));
+        if lasting || has_time_bound(text) {
+            return Some(text.to_string());
+        }
+    }
+    None
+}
+
+fn has_time_bound(text: &str) -> bool {
+    let lower = format!(
+        " {} ",
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    [
+        "today",
+        "tonight",
+        "tomorrow",
+        "yesterday",
+        "this morning",
+        "this afternoon",
+        "this evening",
+        "this week",
+        "this weekend",
+        "this month",
+        "right now",
+        "currently",
+        "temporarily",
+        "for now",
+        "at the moment",
+        "until",
+    ]
+    .iter()
+    .any(|p| lower.contains(&format!(" {p} ")))
+}
+
+/// Store new user statements and model reflections, then consolidate locally.
+pub(crate) fn reflect(
+    dir: &Path,
+    session: &str,
+    exchanges: &[Exchange],
+    output: &crate::dialogue_reflect::DialogueReflectOutput,
+    now: u64,
+) -> Result<(), String> {
+    if crate::scratch::is_scratch(session) || !background_enabled(dir) {
+        return Ok(());
+    }
+    let vault = LearnedVault::new(dir);
+    let store = Store::at(dir).with_sealer(&vault);
+    let now = now as i64;
+    let mut fresh = Vec::new();
+    for ex in exchanges {
+        if !ex.safe || ex.user.trim().is_empty() {
+            continue;
+        }
+        let source = format!("chat:{session}#{}", ex.turn);
+        if !store.is_processed(&source)?
+            && !store.is_forgotten("", std::slice::from_ref(&source))?
+        {
+            fresh.push((source, ex));
+        }
+    }
+    let history = store.query(
+        &Query {
+            include_history: true,
+            ..Query::default()
+        },
+        now,
+    )?;
+    let explicit_sources: BTreeSet<String> = history
+        .iter()
+        .filter(|m| m.explicit)
+        .flat_map(Memory::sources)
+        .collect();
+    let fresh_ids: BTreeSet<String> = fresh.iter().map(|(s, _)| s.clone()).collect();
+
+    let save = |draft: Draft| -> Result<(), String> {
+        match store.remember(draft, now) {
+            Ok(_) => Ok(()),
+            // Invalid or unsafe model output is dropped; storage errors stop the pass.
+            Err(e)
+                if e.starts_with("nothing was saved")
+                    || e.starts_with("memory text")
+                    || e.starts_with("valid_to")
+                    || e.starts_with("source memory")
+                    || e.starts_with("private memory") =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    let mut modeled: BTreeSet<String> = BTreeSet::new();
+    for item in output.temporal_memories.iter().take(12) {
+        let sources: Vec<String> = item
+            .source_turns
+            .iter()
+            .map(|turn| format!("chat:{session}#{turn}"))
+            .collect();
+        if sources.is_empty() || sources.iter().any(|s| !fresh_ids.contains(s)) {
+            continue;
+        }
+        if sources.iter().any(|s| explicit_sources.contains(s)) {
+            continue;
+        }
+        let parse = |v: &Option<String>| -> Result<Option<i64>, String> {
+            v.as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(parse_time)
+                .transpose()
+        };
+        let (Ok(valid_from), Ok(valid_to)) = (parse(&item.valid_from), parse(&item.valid_to))
+        else {
+            continue;
+        };
+        let Ok(content) = check_text(&item.content) else {
+            continue;
+        };
+        let mut draft = Draft::new(content, sources.clone());
+        draft.aspect = Aspect::parse(&item.aspect_type).ok();
+        draft.topic = (!item.topic.trim().is_empty()).then(|| item.topic.clone());
+        draft.valid_from = valid_from;
+        draft.valid_to = valid_to;
+        draft.derived_from = item.derived_from.clone();
+        // A temporary statement by the user stays temporary even if the model
+        // describes it as a permanent fact.
+        let source_text = fresh
+            .iter()
+            .find(|(s, _)| sources.contains(s))
+            .map(|(_, e)| e.user.as_str())
+            .unwrap_or("");
+        if draft.aspect != Some(Aspect::Event)
+            && draft.valid_to.is_none()
+            && has_time_bound(source_text)
+        {
+            draft.aspect = Some(Aspect::Event);
+            // Reuse the source wording's bounds without storing the raw message.
+            let (start, end) = nyx_core::temporal_memory::temporary_bounds(source_text, now)
+                .unwrap_or((now, now + nyx_core::temporal_memory::DAY_MS));
+            draft.valid_from = draft.valid_from.or(Some(start));
+            draft.valid_to = Some(end);
+        }
+        modeled.extend(sources);
+        save(draft)?;
+    }
+
+    for (source, ex) in &fresh {
+        if explicit_sources.contains(source) || modeled.contains(source) {
+            continue;
+        }
+        if let Some(content) = local_fact(&ex.user) {
+            let mut draft = Draft::new(content.clone(), vec![source.clone()]);
+            if content.starts_with("Prefers ")
+                || content.starts_with("Likes ")
+                || content.starts_with("Loves ")
+                || content.starts_with("Dislikes ")
+            {
+                draft.aspect = Some(Aspect::Preference);
+            }
+            save(draft)?;
+        }
+    }
+
+    let fresh_exchanges: Vec<&Exchange> = fresh.iter().map(|(_, e)| *e).collect();
+    let mut candidates: Vec<(String, Option<String>, Option<Aspect>)> = Vec::new();
+    for card in &output.memory_cards {
+        let aspect = match card.category.to_ascii_lowercase().as_str() {
+            "preference" | "preferences" => Some(Aspect::Preference),
+            "event" | "events" => Some(Aspect::Event),
+            "goal" | "goals" => Some(Aspect::Goal),
+            _ => None,
+        };
+        candidates.push((card.summary.clone(), None, aspect));
+    }
+    for update in &output.personal_updates {
+        if update.confidence + f32::EPSILON >= nyx_core::amr::REFLECT_MIN_CONFIDENCE {
+            let topic = (!update.slot_key.is_empty()).then(|| format!("user:{}", update.slot_key));
+            candidates.push((update.summary.clone(), topic, None));
+        }
+    }
+    for (content, topic, aspect) in candidates {
+        let Some(source) = best_source(&content, session, exchanges) else {
+            continue;
+        };
+        if !fresh_ids.contains(&source)
+            || explicit_sources.contains(&source)
+            || modeled.contains(&source)
+        {
+            continue;
+        }
+        let Some(ex) = fresh_exchanges
+            .iter()
+            .find(|e| format!("chat:{session}#{}", e.turn) == source)
+        else {
+            continue;
+        };
+        // The local rule already stored this turn's statement.
+        if local_fact(&ex.user).is_some() {
+            continue;
+        }
+        let mut draft = Draft::new(content, vec![source]);
+        draft.topic = topic;
+        draft.aspect = aspect;
+        if has_time_bound(&ex.user) && draft.aspect != Some(Aspect::Event) {
+            let (start, end) = nyx_core::temporal_memory::temporary_bounds(&ex.user, now)
+                .unwrap_or((now, now + nyx_core::temporal_memory::DAY_MS));
+            draft.aspect = Some(Aspect::Event);
+            draft.valid_from = Some(start);
+            draft.valid_to = Some(end);
+        }
+        save(draft)?;
+    }
+    store.mark_processed(&fresh.into_iter().map(|(s, _)| s).collect::<Vec<_>>())?;
+    maintain(dir, now as u64)
+}
+
+/// Consolidate memory and prepare private drafts. No external actions run here.
+pub fn maintain(dir: &Path, now: u64) -> Result<(), String> {
+    if !background_enabled(dir) {
+        return Ok(());
+    }
+    let vault = LearnedVault::new(dir);
+    let store = Store::at(dir).with_sealer(&vault);
+    if !store.exists() {
+        return Ok(());
+    }
+    store.consolidate(now as i64)?;
+    store.prepare_drafts(now as i64)?;
+    Ok(())
+}
+
+/// Remove forgotten content from a reflection before any legacy store sees it.
+pub(crate) fn filter_forgotten(
+    dir: &Path,
+    output: &mut crate::dialogue_reflect::DialogueReflectOutput,
+) {
+    let vault = LearnedVault::new(dir);
+    let store = Store::at(dir).with_sealer(&vault);
+    if !store.exists() {
+        return;
+    }
+    let forgotten = |text: &str| store.is_forgotten(text, &[]).unwrap_or(true);
+    output.personal_updates.retain(|u| !forgotten(&u.summary));
+    output.memory_cards.retain(|c| !forgotten(&c.summary));
+    output.open_loops.retain(|o| !forgotten(&o.summary));
+    output.temporal_memories.retain(|m| !forgotten(&m.content));
+}
+
+/// Current memories, due follow-ups, and local drafts for the chat prompt.
+pub(crate) fn injection(user_text: &str) -> Vec<String> {
+    let dir = crate::perm::config_dir();
+    let vault = LearnedVault::new(&dir);
+    let store = Store::at(&dir).with_sealer(&vault);
+    if !store.exists() {
+        return Vec::new();
+    }
+    let now = nyx_core::now_ms() as i64;
+    let mut out = Vec::new();
+    let mut bytes = 0;
+    let mut push = |line: String| {
+        let line = mask(&line);
+        if bytes + line.len() <= 1600 {
+            bytes += line.len();
+            out.push(line);
+        }
+    };
+    for f in store.followups(false).unwrap_or_default() {
+        if f.due_at.is_none_or(|d| d <= now) {
+            push(format!("Follow-up [{}]: {}", f.id, f.text));
+        }
+    }
+    let all = store.query(&Query::default(), now).unwrap_or_default();
+    let matching = store
+        .query(
+            &Query {
+                text: user_text.to_string(),
+                ..Query::default()
+            },
+            now,
+        )
+        .unwrap_or_default();
+    let mut chosen: Vec<&Memory> = matching.iter().filter(|m| !m.derived).collect();
+    for m in all.iter().filter(|m| !m.derived && m.explicit) {
+        if !chosen.iter().any(|c| c.id == m.id) {
+            chosen.push(m);
+        }
+    }
+    for m in chosen.into_iter().take(8) {
+        let bounds = match m.valid_to {
+            Some(end) => format!(
+                " (valid {} until {})",
+                format_time(m.valid_from),
+                format_time(end)
+            ),
+            None => String::new(),
+        };
+        push(format!("Memory [{}]{}: {}", m.id, bounds, m.content));
+    }
+    for d in store.local_drafts().unwrap_or_default().into_iter().take(2) {
+        push(format!(
+            "Local draft (not sent): {}",
+            d.content.replace('\n', " ")
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "temporal_memory_tests.rs"]
+mod tests;

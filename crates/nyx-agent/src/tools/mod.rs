@@ -435,6 +435,9 @@ pub fn dispatch_for_job(
     if name == show_panel::SHOW_PANEL {
         return show_panel::run(&args);
     }
+    if crate::temporal_memory::is_tool(name) {
+        return crate::self_manage::run_native(name, &args, ctx.session);
+    }
     if is_readonly(name) {
         return dispatch_readonly(ctx, name, &args);
     }
@@ -589,6 +592,9 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
     }
     if name == show_panel::SHOW_PANEL {
         return show_panel::run(args);
+    }
+    if matches!(name, "recall_memory" | "pulse_read") {
+        return crate::self_manage::run_native(name, &args, ctx.session);
     }
     match name {
         "read_file" => read_file::run(ctx.workspace, ctx.session, args),

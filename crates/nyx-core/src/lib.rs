@@ -275,6 +275,7 @@ pub mod systems_brief;
 pub mod talk;
 pub mod task;
 pub mod telephony;
+pub mod temporal_memory;
 pub mod test_support;
 pub mod thread_tab;
 pub mod tool_engine;
