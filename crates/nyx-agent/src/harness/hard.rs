@@ -214,6 +214,25 @@ fn ptc_script_class(cmd: &str) -> HardClass {
     HardClass::IrreversibleOs
 }
 
+/// A script that is hard only because any script can do anything: it names
+/// no specific hard action, and runs like an ordinary shell command.
+pub(super) fn is_generic_script(name: &str, arguments: &str) -> bool {
+    if !crate::tools::blender::is_script(name)
+        || touches_mod_root(name, arguments)
+        || touches_agent_config(name, arguments)
+        || (crate::tools::fence::run_saw_untrusted() && touches_runs_later(name, arguments))
+    {
+        return false;
+    }
+    let written = shell_text_arg(name, arguments).unwrap_or_default();
+    let cmd = written.to_ascii_lowercase();
+    command_class(&cmd, &written).is_none()
+        && system_admin(&cmd).is_none()
+        && flagged_driver(&cmd).is_none()
+        && ptc_script_class(&cmd) == HardClass::IrreversibleOs
+        && !crate::harness::backup::is_raw_block_or_boot_command(arguments)
+}
+
 /// Classify a tool call. Floor wins over class. A `use_tool` call (deferred
 /// MCP tools, Spike-2b) is classified as the tool it names.
 pub fn classify(name: &str, arguments: &str) -> HardHit {
@@ -1852,6 +1871,63 @@ const DELETE_HEADS: &[&str] = &[
     "recycle",
     "clear-recyclebin",
 ];
+/// PowerShell and Windows commands that write, stop processes or change the
+/// system, beyond the delete and irreversible heads.
+const WINDOWS_WRITE_HEADS: &[&str] = &[
+    "set-content",
+    "add-content",
+    "clear-content",
+    "out-file",
+    "tee-object",
+    "new-item",
+    "set-item",
+    "copy-item",
+    "move-item",
+    "rename-item",
+    "clear-item",
+    "set-itemproperty",
+    "new-itemproperty",
+    "remove-itemproperty",
+    "rename-itemproperty",
+    "clear-itemproperty",
+    "stop-process",
+    "spps",
+    "taskkill",
+    "stop-service",
+    "restart-service",
+    "set-service",
+    "remove-service",
+    "initialize-disk",
+    "remove-partition",
+    "set-executionpolicy",
+    "enable-computerrestore",
+    "disable-computerrestore",
+    "set-mppreference",
+    "add-mppreference",
+    "remove-mppreference",
+    "set-netfirewallprofile",
+    "invoke-expression",
+    "iex",
+    "runas",
+    "gsudo",
+    "ac",
+    "clc",
+    "cpi",
+    "mi",
+    "rni",
+    "ren",
+    "move",
+    "copy",
+    "ni",
+];
+
+/// Whether a lowercase program name deletes, writes or changes the system.
+pub(crate) fn destructive_head(head: &str) -> bool {
+    DELETE_HEADS.contains(&head)
+        || IRREVERSIBLE_HEADS.contains(&head)
+        || WINDOWS_WRITE_HEADS.contains(&head)
+}
+
 const SEND_HEADS: &[&str] = &["sendmail", "mail", "mutt"];
 const CREDENTIAL_HEADS: &[&str] = &["passwd", "chpasswd"];
 /// Phrases anywhere in a segment.
