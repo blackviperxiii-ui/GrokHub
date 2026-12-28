@@ -113,6 +113,9 @@ pub struct RenderGeometry {
     pub meshes: usize,
 }
 
+/// Ask a vision model to tag a contact sheet. Returns `None` when no model is available.
+pub type AskVision<'a> = dyn FnMut(&[u8], &str) -> Result<Option<VisualTags>, String> + 'a;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Visual {
     pub contact_sheet: Option<Vec<u8>>,
@@ -502,7 +505,7 @@ impl ModelIndex {
     pub fn tag_visual(
         &self,
         model: &IndexedModel,
-        ask: &mut dyn FnMut(&[u8], &str) -> Result<Option<VisualTags>, String>,
+        ask: &mut AskVision<'_>,
     ) -> Result<Option<VisualTags>, String> {
         static TAGGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = TAGGING.lock().unwrap_or_else(|e| e.into_inner());
@@ -537,6 +540,13 @@ pub struct CardVisual {
     pub thumbnail: Option<Vec<u8>>,
     pub tags: Option<VisualTags>,
     pub geometry: Option<RenderGeometry>,
+}
+
+#[derive(Default)]
+struct CardVisualRow {
+    thumbnail: Option<Vec<u8>>,
+    tags: Option<String>,
+    geometry: Option<String>,
 }
 
 impl ModelIndex {
@@ -608,16 +618,26 @@ impl ModelIndex {
     }
 
     pub fn card_visual(&self, hash: &str, format: &str) -> Result<CardVisual, String> {
-        let row: Option<(Option<Vec<u8>>, Option<String>, Option<String>)> = self
+        let row: Option<CardVisualRow> = self
             .conn
             .query_row(
                 "SELECT thumbnail, tags, geometry FROM pulse_model_visuals WHERE hash = ?1",
                 params![hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok(CardVisualRow {
+                        thumbnail: r.get(0)?,
+                        tags: r.get(1)?,
+                        geometry: r.get(2)?,
+                    })
+                },
             )
             .optional()
             .map_err(db)?;
-        let (mut thumbnail, tags, geometry) = row.unwrap_or_default();
+        let CardVisualRow {
+            mut thumbnail,
+            tags,
+            geometry,
+        } = row.unwrap_or_default();
         if thumbnail.is_none() && format == "3mf" {
             if let Ok(model) = self.indexed_model(hash, format) {
                 thumbnail = model
