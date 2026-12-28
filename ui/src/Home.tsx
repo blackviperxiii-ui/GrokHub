@@ -47,6 +47,7 @@ export const SETUP_COPIED = "Setup steps copied. Paste them in a terminal.";
 export const SETUP_NOT_COPIED = "Couldn't copy the setup steps. Try again.";
 
 const PRESETS: Record<string, string> = {
+  command_center: "Command Center",
   mission_control: "Mission Control",
   streamer: "Streamer/Social",
   performance: "Performance/Tuning",
@@ -789,7 +790,8 @@ export function Home({
 
   // Ask again at the fastest tile's cadence, re-arming only after a read
   // cycle completes so slow probes can never pile up.
-  const every = page ? pollSecs(page.slots) : null;
+  const tileEvery = page ? pollSecs(page.slots) : null;
+  const every = page?.dynamicTiles ? Math.min(tileEvery ?? MIN_POLL_SECS, MIN_POLL_SECS) : tileEvery;
   useEffect(() => {
     if (every === null) return;
     let active = true;

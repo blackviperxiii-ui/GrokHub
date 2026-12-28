@@ -3185,6 +3185,8 @@ export interface HomeSlot {
 }
 
 export interface HomePage {
+  /** Contextual tiles are checked every few seconds, even while none are shown. */
+  dynamicTiles?: boolean;
   /** Desktop-only summary; absent from older shells. */
   phone?: { app: string; lastDoneMs: number | null; problem: boolean } | null;
   preset: string;

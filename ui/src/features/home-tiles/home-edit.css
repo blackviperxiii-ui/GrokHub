@@ -1,0 +1,39 @@
+.home-edit .home-edit-slot {
+  grid-template-columns: auto minmax(110px, auto) 1fr;
+  padding: 4px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+}
+
+.home-edit .home-edit-slot small {
+  grid-column: 3;
+}
+
+.home-edit-drag {
+  cursor: grab;
+  min-width: 28px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  user-select: none;
+}
+
+.home-edit-drag:active {
+  cursor: grabbing;
+}
+
+.home-edit-drag:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.home-edit .home-edit-slot.dragging {
+  opacity: 0.5;
+}
+
+.home-edit .home-edit-slot.drop-target {
+  border-color: currentColor;
+  background: var(--tab-open-bg);
+}

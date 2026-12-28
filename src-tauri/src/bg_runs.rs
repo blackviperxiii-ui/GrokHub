@@ -74,6 +74,19 @@ pub fn active_runs() -> Vec<(u64, String)> {
         .collect()
 }
 
+/// Failed background runs that no later run with the same title replaced.
+pub fn failed_runs() -> Vec<String> {
+    let all = runs();
+    all.iter()
+        .enumerate()
+        .filter(|(i, r)| {
+            matches!(r.phase, Phase::Ended(BgEnd::Failed(_), _))
+                && !all[i + 1..].iter().any(|later| later.title == r.title)
+        })
+        .map(|(_, r)| r.title.clone())
+        .collect()
+}
+
 /// Starts `task` on its own thread, as `origin`'s run, and returns its
 /// title at once.
 pub fn start(
