@@ -23,7 +23,7 @@ fn moe() -> LaunchArgs {
         threads_batch: None,
         batch: None,
         flash_attn: true,
-        mlock: false,
+        load: Default::default(),
         ple: None,
         rocm_table: false,
         device: None,
@@ -278,6 +278,27 @@ fn allocation_errors_from_every_backend_count_as_out_of_memory() {
         assert!(autoconfig::oom_in_log(line), "{line}");
     }
     assert!(!autoconfig::oom_in_log("unknown model architecture: 'x'"));
+}
+
+#[test]
+fn a_refused_memory_lock_is_not_out_of_memory() {
+    let linux =
+        "W warning: failed to mlock 147456-byte buffer (after previously locking 0 bytes): \
+                 Cannot allocate memory\nTry increasing RLIMIT_MEMLOCK ('ulimit -l' as root).\n";
+    let windows = "warning: failed to VirtualLock 147456-byte buffer (after previously locking 0 \
+                   bytes): Not enough memory resources are available to process this command.\n";
+    for refused in [linux, windows] {
+        assert!(!autoconfig::oom_in_log(refused), "{refused}");
+        assert_eq!(
+            super::OomReport::parse(refused),
+            super::OomReport {
+                mb: None,
+                host: false
+            }
+        );
+        let died = format!("{refused}mmap failed: Cannot allocate memory\n");
+        assert!(autoconfig::oom_in_log(&died), "{died}");
+    }
 }
 
 #[test]

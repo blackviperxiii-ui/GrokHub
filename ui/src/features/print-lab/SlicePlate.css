@@ -1,0 +1,63 @@
+.slice-plate {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.slice-plate-view,
+.slice-plate-tools,
+.slice-plate-selected {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  align-content: start;
+}
+
+.print-lab-stage.slice-plate-stage {
+  height: clamp(320px, 52vh, 720px);
+  margin: 0;
+}
+
+.slice-plate-grow {
+  flex: 1 1 180px;
+}
+
+.slice-plate-warnings:empty {
+  display: none;
+}
+
+.slice-plate-warning {
+  margin: 0 0 4px;
+  padding: 6px 10px;
+  border: 1px solid #e5534b;
+  border-radius: 8px;
+  background: color-mix(in srgb, #e5534b 14%, transparent);
+}
+
+.slice-plate-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.slice-plate-list button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.slice-plate button[aria-pressed="true"],
+.slice-presets button[aria-pressed="true"] {
+  font-weight: 600;
+  outline: 2px solid #4c8dff;
+  outline-offset: -2px;
+}
+
+@container slice-form (min-width: 900px) {
+  .slice-plate {
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 36%);
+    align-items: start;
+  }
+}

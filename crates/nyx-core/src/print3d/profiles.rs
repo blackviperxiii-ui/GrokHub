@@ -13,7 +13,9 @@ use serde_json::{Map, Value};
 use super::slicer::{SliceRequest, ORCA_VERSION};
 use crate::creality::SelfTest;
 
+mod overrides;
 mod tuning;
+pub use overrides::{Overrides, SupportStyle};
 pub use tuning::{brim_by_default, FilamentChoice, Purpose, Tuning, WasteReduction};
 
 /// The printer Print Lab starts with.

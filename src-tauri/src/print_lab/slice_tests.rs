@@ -98,6 +98,7 @@ fn the_picker_lists_every_bundled_printer_and_starts_on_the_k2_plus() {
     let bare = options("Creality Ender-5 Max 0.8 nozzle").unwrap();
     assert!(bare.filaments.is_empty());
     assert_eq!(bare.filament, None);
+    assert_eq!(k2.volume.unwrap().size, [350.0; 3]);
     assert!(options("no such printer").is_err());
 }
 
@@ -134,6 +135,27 @@ fn a_slice_that_cannot_run_is_refused_before_it_starts() {
         },
         "Pressure advance",
     );
+    let at = json!([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    refuse(
+        &|r| r["layout"] = json!([{"model": "gone.stl", "matrix": at}]),
+        "isn't in the Print Lab",
+    );
+    refuse(
+        &|r| r["layout"] = json!([{"model": "part.stl", "matrix": at, "filament": 2}]),
+        "Pick a filament for part.stl.",
+    );
+    refuse(
+        &|r| r["layout"] = json!([{"model": "part.stl", "matrix": vec![0; 12]}]),
+        "transform",
+    );
+    refuse(&|r| r["slots"] = json!(["A1", "A2"]), "one short slot name");
+    refuse(
+        &|r| {
+            install(r);
+            r["overrides"] = json!({"infill": 150});
+        },
+        "Infill must be from 0 to 100.",
+    );
     assert!(status().is_none());
     assert_eq!(lab.files(), ["part.stl"]);
 }
@@ -148,6 +170,11 @@ import json, os, sys, time, zipfile
 args = sys.argv[1:]
 value = lambda flag: args[args.index(flag) + 1]
 here = os.path.dirname(os.path.abspath(__file__))
+if os.path.exists(os.path.join(here, "keep")):
+    with zipfile.ZipFile(args[-1]) as job:
+        for name in ("3D/3dmodel.model", "Metadata/model_settings.config", "Metadata/project_settings.config"):
+            with open(os.path.join(here, os.path.basename(name)), "wb") as kept:
+                kept.write(job.read(name))
 with open(value("--pipe"), "w") as pipe:
     pipe.write('{"message":"Generating walls","plate_percent":15,"total_percent":16}\n')
     pipe.flush()
@@ -322,4 +349,52 @@ fn stop_ends_the_slicer_and_saves_nothing_and_a_failure_says_why() {
         }
     );
     assert_eq!(lab.files(), ["part.stl"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_plate_layout_reaches_the_slicer_with_its_slots_and_overrides() {
+    let lab = Lab::new("layout");
+    fs::write(
+        lab.0.join("print-lab/part.stl"),
+        "solid part\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 0 10 10\nendloop\nendfacet\nendsolid part\n",
+    )
+    .unwrap();
+    let slicer_dir = install_fake_slicer(&lab);
+    fs::write(slicer_dir.join("keep"), "").unwrap();
+    fs::write(slicer_dir.join("go"), "").unwrap();
+    let mut asked = request();
+    asked["filaments"] = json!([
+        {"name": HYPER, "pressureAdvance": null},
+        {"name": HYPER, "pressureAdvance": null},
+    ]);
+    asked["layout"] = json!([
+        {"model": "part.stl", "matrix": [1, 0, 0, 0, 1, 0, 0, 0, 1, 50, 60, 0], "filament": 1},
+        {"model": "part.stl", "matrix": [2, 0, 0, 0, 2, 0, 0, 0, 2, 100, 60, 0], "filament": 2},
+    ]);
+    asked["overrides"] = json!({"walls": 4});
+    asked["slots"] = json!(["A3", "A1"]);
+    asked["keepSlots"] = json!(true);
+    asked["skipCalibration"] = json!(true);
+    begin(&lab, asked).unwrap();
+    let done = wait_for(|s| !matches!(s, SliceState::Running { .. }));
+    let SliceState::Done {
+        filaments,
+        calibration,
+        keep_slots,
+        ..
+    } = done.state
+    else {
+        panic!("{done:?}");
+    };
+    assert!(!calibration);
+    assert!(keep_slots);
+    let slots: Vec<_> = filaments.iter().map(|f| f.slot.as_deref()).collect();
+    assert_eq!(slots, [Some("A3"), Some("A1")]);
+    let kept = |name: &str| fs::read_to_string(slicer_dir.join(name)).unwrap();
+    let model = kept("3dmodel.model");
+    assert!(model.contains(r#"x="120""#), "{model}");
+    assert!(kept("model_settings.config").contains(r#"key="extruder" value="2""#));
+    let settings: Value = serde_json::from_str(&kept("project_settings.config")).unwrap();
+    assert_eq!(settings["wall_loops"], "4");
 }

@@ -1,5 +1,6 @@
 import { call, subscribe } from "../../transport";
 import type { WasteReduction } from "./sendApi";
+import type { BuildVolume } from "./volume";
 
 export interface SlicerCatalog {
   defaultMachine: string;
@@ -25,9 +26,29 @@ export interface SlicerOptions {
   filaments: FilamentOption[];
   process: string | null;
   filament: string | null;
+  volume?: BuildVolume | null;
 }
 
 export type Purpose = "standard" | "decorative" | "functional" | "articulated";
+
+export type SupportStyle = "normal" | "tree";
+
+/** Settings changed by hand. One left out keeps the process's own. */
+export interface SliceOverrides {
+  layerHeight?: number;
+  walls?: number;
+  infill?: number;
+  outerWallSpeed?: number;
+  supportStyle?: SupportStyle;
+}
+
+/** One model on the plate. `matrix` is a row-vector 3MF transform onto the bed. */
+export interface PlacedModel {
+  model: string;
+  matrix: number[];
+  /** From 1. Left out keeps what the file says. */
+  filament?: number;
+}
 
 export interface SliceRequest {
   model: string;
@@ -40,6 +61,12 @@ export interface SliceRequest {
   waste?: WasteReduction;
   /** Download the slicer first when it is missing. */
   install: boolean;
+  layout?: PlacedModel[];
+  overrides?: SliceOverrides;
+  /** The printer slot of each filament, in the same order. */
+  slots?: string[];
+  keepSlots?: boolean;
+  skipCalibration?: boolean;
 }
 
 export type SliceState =
@@ -64,8 +91,10 @@ export type SliceState =
         color: string | null;
         grams: number | null;
         lengthM: number | null;
+        slot?: string;
       }[];
       calibration: boolean;
+      keepSlots?: boolean;
     }
   | { state: "failed"; error: string }
   | { state: "stopped" };

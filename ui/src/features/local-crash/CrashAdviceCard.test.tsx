@@ -85,6 +85,7 @@ describe("DoctorPanel", () => {
         cpuOnGpuPlan: true,
         plannedBackend: "Vulkan",
         loadedBackend: "CPU",
+        hugePages: "always (defrag madvise)",
       },
       facts: [],
     };
@@ -96,5 +97,6 @@ describe("DoctorPanel", () => {
     expect(screen.getByText(/vulkan-radeon/)).toBeInTheDocument();
     expect(screen.getByText(/\/opt\/rocm · arch gfx1201 · fallback to Vulkan/)).toBeInTheDocument();
     expect(screen.getByText(/CPU loaded on a Vulkan plan/)).toBeInTheDocument();
+    expect(screen.getByText("Huge pages").nextElementSibling).toHaveTextContent("always (defrag madvise)");
   });
 });

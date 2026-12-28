@@ -115,7 +115,7 @@ pub fn orch_launch(meta: &GgufMeta, ctx: u32, kv: KvType, n_cpu_moe: Option<u32>
         cpu_threads: 8,
         threads_batch: None,
         flash_attn: true,
-        mlock: false,
+        load: Default::default(),
         ple: None,
         rocm_table: false,
         device: None,

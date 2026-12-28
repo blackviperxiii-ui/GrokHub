@@ -65,6 +65,7 @@ pub mod local_image;
 pub mod local_kv;
 pub mod local_ladder;
 pub mod local_live;
+pub mod local_load;
 pub mod local_metrics;
 mod local_moe;
 pub mod local_oom;
