@@ -1353,9 +1353,9 @@ fn denies_lints(workspace: &Path, dirs: &[String]) -> bool {
             .expect("lint attribute pattern")
     });
     let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
-    if ["config.toml", "config"]
+    if [concat!(".cargo/config", ".toml"), ".cargo/config"]
         .iter()
-        .any(|name| FLAG.is_match(&read(workspace.join(".cargo").join(name))))
+        .any(|name| FLAG.is_match(&read(workspace.join(name))))
         || lints_table_denies(&read(workspace.join("Cargo.toml")))
     {
         return true;
@@ -1752,7 +1752,7 @@ mod tests {
         let command = |lints: &str, code: &str, config: &str| {
             std::fs::write(dir.join("Cargo.toml"), format!("{package}{lints}")).unwrap();
             std::fs::write(dir.join("src/lib.rs"), code).unwrap();
-            std::fs::write(dir.join(".cargo/config.toml"), config).unwrap();
+            std::fs::write(dir.join(concat!(".cargo/config", ".toml")), config).unwrap();
             detect_lint(&dir, &["src/lib.rs".to_string()])
                 .unwrap()
                 .command

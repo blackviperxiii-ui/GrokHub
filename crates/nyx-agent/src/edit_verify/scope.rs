@@ -152,6 +152,8 @@ pub(crate) fn chose_nothing(cmd: &VerifyCommand, output: &str) -> bool {
     match cmd.kind {
         "npm-test" => {
             output.contains("No test files found")
+                // Vitest 5's words for the same.
+                || output.contains("No affected test files found")
                 || output.contains("No tests found")
                 || output.contains("CACError: Unknown option")
         }
@@ -881,6 +883,10 @@ mod tests {
         assert!(chose_nothing(
             &of("npm-test"),
             "exit 0\nNo test files found, exiting with code 0"
+        ));
+        assert!(chose_nothing(
+            &of("npm-test"),
+            "No affected test files found, exiting with code 0"
         ));
         assert!(chose_nothing(
             &of("pytest"),
