@@ -1194,6 +1194,8 @@ mod tests {
     /// (+93 bytes -> chat/agent 16_686, plan/ask 11_930; background stays under).
     /// `cad` adds its tag and four deferred index lines (+295 bytes -> chat/agent 16_981,
     /// +73 bytes -> plan/ask 12_003; background stays under).
+    /// Five eager memory, Pulse, and follow-up tools add +3_190 bytes
+    /// (-> chat/agent 20_171, plan/ask +1_164 -> 13_167; background stays under).
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1207,19 +1209,19 @@ mod tests {
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                16_981,
+                20_171,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                16_981,
+                20_171,
             ),
             (
                 "plan/ask",
                 profile(PermMode::Auto, true, true),
                 full,
-                12_003,
+                13_167,
             ),
             (
                 "background",
@@ -1962,10 +1964,10 @@ mod tests {
             assert!(offered.iter().any(|n| n == name), "{name}: {offered:?}");
         }
         let mcp: Vec<&String> = offered.iter().filter(|n| n.contains("__")).collect();
-        // Eager `connection_find` and core `code_explore` take preferred
-        // slots, so twenty MCP tools leave thirteen `__` names in the
-        // 42-tool payload.
-        assert_eq!(mcp.len(), 13, "{offered:?}");
+        // Eager `connection_find`, core `code_explore`, and the five memory,
+        // Pulse, and follow-up tools take preferred slots, so twenty MCP
+        // tools leave eight `__` names in the 42-tool payload.
+        assert_eq!(mcp.len(), 8, "{offered:?}");
         assert_eq!(&offered[40..], ["search_tool", "use_tool"], "{offered:?}");
         let _ = std::fs::remove_dir_all(dir);
     }

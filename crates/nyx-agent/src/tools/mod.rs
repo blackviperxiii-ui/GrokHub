@@ -594,7 +594,7 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         return show_panel::run(args);
     }
     if matches!(name, "recall_memory" | "pulse_read") {
-        return crate::self_manage::run_native(name, &args, ctx.session);
+        return crate::self_manage::run_native(name, args, ctx.session);
     }
     match name {
         "read_file" => read_file::run(ctx.workspace, ctx.session, args),

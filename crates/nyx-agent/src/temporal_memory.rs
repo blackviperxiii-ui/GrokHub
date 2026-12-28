@@ -44,13 +44,13 @@ pub fn mcp_tools() -> Vec<Value> {
     vec![
         tool(
             "remember",
-            "Save a fact, preference, goal, or temporary event to the user's memory when the user asks you to remember it. Use aspect_type event and time bounds for temporary information. Never save secrets.",
+            "Save a fact, preference, goal, or event when the user asks you to remember it. Use event for temporary information. Never save secrets.",
             json!({
                 "content": {"type": "string", "description": "The information to remember."},
-                "topic": {"type": "string", "description": "Optional single-valued topic. A new value for the same topic supersedes the previous value while keeping history."},
+                "topic": {"type": "string", "description": "Single-valued topic; a new value supersedes the old one."},
                 "aspect_type": {"type": "string", "enum": ["fact", "preference", "event", "goal"]},
-                "valid_from": time("Start of validity: YYYY-MM-DD or RFC 3339. Defaults to now."),
-                "valid_to": time("Exclusive end of validity: YYYY-MM-DD or RFC 3339."),
+                "valid_from": time("Start: YYYY-MM-DD or RFC 3339."),
+                "valid_to": time("Exclusive end: YYYY-MM-DD or RFC 3339."),
                 "replaces": {"type": "string", "description": "Id of an earlier memory that this one corrects."}
             }),
             &["content"],
@@ -65,11 +65,11 @@ pub fn mcp_tools() -> Vec<Value> {
         ),
         tool(
             "recall_memory",
-            "Read the user's saved memories, including their ids, time bounds, and source messages. Optionally read what was true or known at an earlier time.",
+            "Read saved memories with ids, time bounds, and sources, optionally at an earlier time.",
             json!({
                 "query": {"type": "string", "description": "Words to search for. Omit to list recent memories."},
-                "valid_at": time("Read facts valid at this YYYY-MM-DD or RFC 3339 time."),
-                "known_at": time("Read what memory contained at this YYYY-MM-DD or RFC 3339 time."),
+                "valid_at": time("Facts valid at this date or time."),
+                "known_at": time("Memory known at this date or time."),
                 "include_history": {"type": "boolean", "description": "Include expired and superseded versions."}
             }),
             &[],
@@ -86,7 +86,7 @@ pub fn mcp_tools() -> Vec<Value> {
         ),
         tool(
             "follow_up",
-            "Set, list, complete, or cancel a lightweight local reminder or follow-up. Follow-ups appear in later chats and never send external messages.",
+            "Create, list, complete, or cancel local follow-ups shown in later chats. Nothing is sent externally.",
             json!({
                 "action": {"type": "string", "enum": ["create", "list", "complete", "cancel"]},
                 "text": {"type": "string", "description": "What to follow up on, for create."},
