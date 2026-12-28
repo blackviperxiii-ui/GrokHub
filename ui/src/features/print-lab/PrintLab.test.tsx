@@ -116,13 +116,13 @@ describe("PrintLab", () => {
     expect(screen.queryByRole("button", { name: /buy|purchase/i })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: "Slicer" }));
-    expect(screen.getByText(/Slicing stays in a later phase/)).toBeVisible();
+    expect(screen.getByLabelText("Open sliced file")).toBeVisible();
 
     await user.click(screen.getByRole("tab", { name: "Printers & CFS" }));
     expect(await screen.findByRole("heading", { name: "K2 Plus" })).toBeVisible();
     expect(screen.queryByText("Webcam placeholder")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("K2 Plus webcam")).not.toBeInTheDocument();
-    expect(await screen.findByText(/Box 1 slot 1: PLA/)).toBeVisible();
+    expect(await screen.findByRole("listitem", { name: "A1 slot" })).toHaveTextContent("PLA");
 
     await user.click(screen.getByRole("tab", { name: "Filament Ledger" }));
     expect(await screen.findByText(/PLA #112233/)).toBeVisible();
