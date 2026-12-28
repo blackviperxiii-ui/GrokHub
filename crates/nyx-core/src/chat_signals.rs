@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::amr::detect_correction;
 use crate::learn::signal::{Kind, Signal, Subject};
-use crate::learn::{sources, hub};
+use crate::learn::{hub, sources};
 
 /// Near-duplicate re-ask: token Jaccard at or above this.
 pub const REASK_JACCARD: f64 = 0.55;
@@ -73,9 +73,7 @@ impl RegenDirection {
             "shorter" => Some(Self::Shorter),
             "more_direct" | "more-direct" | "more direct" => Some(Self::MoreDirect),
             "deeper" => Some(Self::Deeper),
-            "different_angle" | "different-angle" | "different angle" => {
-                Some(Self::DifferentAngle)
-            }
+            "different_angle" | "different-angle" | "different angle" => Some(Self::DifferentAngle),
             _ => None,
         }
     }
@@ -271,7 +269,10 @@ pub fn detect_correction_kind(text: &str) -> Option<CorrectionKind> {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if FALSE_CORRECTION.iter().any(|p| lower.starts_with(p) || lower == *p) {
+    if FALSE_CORRECTION
+        .iter()
+        .any(|p| lower.starts_with(p) || lower == *p)
+    {
         return None;
     }
     if has_phrase(&lower, STYLE_PHRASES) {
@@ -406,7 +407,13 @@ pub fn record_ui_action(
     };
     let kind = action.id();
     let dir_id = direction.map(|d| d.id().to_string());
-    if already_recorded(config_dir, conversation_id, turn_id, kind, dir_id.as_deref()) {
+    if already_recorded(
+        config_dir,
+        conversation_id,
+        turn_id,
+        kind,
+        dir_id.as_deref(),
+    ) {
         return false;
     }
     let signals = ui_signals(action, reply_tags, direction, at_ms);
@@ -574,10 +581,8 @@ mod tests {
     use crate::learn::hub;
 
     fn tmp(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "grokhub-chat-signals-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("grokhub-chat-signals-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -628,7 +633,9 @@ mod tests {
         assert!(is_accept("lgtm"));
         assert!(!is_accept("thanks for nothing"));
         assert!(!is_accept("not perfect"));
-        assert!(!is_accept("please rewrite the whole plan in detail with examples"));
+        assert!(!is_accept(
+            "please rewrite the whole plan in detail with examples"
+        ));
     }
 
     #[test]
@@ -639,12 +646,7 @@ mod tests {
         let t0 = 1_000_000u64;
         assert!(is_reask(prev, t0, near, t0 + 60_000));
         assert!(!is_reask(prev, t0, far, t0 + 60_000));
-        assert!(!is_reask(
-            prev,
-            t0,
-            near,
-            t0 + REASK_WINDOW_MS + 1
-        ));
+        assert!(!is_reask(prev, t0, near, t0 + REASK_WINDOW_MS + 1));
         // Exact duplicate.
         assert!(is_reask(prev, t0, prev, t0 + 1_000));
     }
@@ -743,10 +745,7 @@ mod tests {
         assert!(subjects.contains(&"tone:list"));
         assert!(subjects.contains(&"regen:more_direct"));
         assert!(subjects.contains(&"tone:direct"));
-        let disliked = sigs
-            .iter()
-            .filter(|s| s.kind == Kind::Disliked)
-            .count();
+        let disliked = sigs.iter().filter(|s| s.kind == Kind::Disliked).count();
         let liked = sigs.iter().filter(|s| s.kind == Kind::Liked).count();
         assert!(disliked >= 2, "negative on replaced reply tags");
         assert!(liked >= 2, "directional positive on chip");
@@ -794,13 +793,7 @@ mod tests {
         let dir = tmp("pause");
         hub::start(&dir);
         hub::set_paused(true).unwrap();
-        assert!(!record_cue(
-            &dir,
-            "shell-4",
-            "m-0",
-            ChatCue::Accept,
-            1
-        ));
+        assert!(!record_cue(&dir, "shell-4", "m-0", ChatCue::Accept, 1));
         assert!(read_signals(&dir).is_empty());
         hub::set_paused(false).unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -812,6 +805,9 @@ mod tests {
         assert_eq!(RegenDirection::MoreDirect.label(), "More direct");
         assert_eq!(RegenDirection::Deeper.label(), "Deeper");
         assert_eq!(RegenDirection::DifferentAngle.label(), "Different angle");
-        assert_eq!(RegenDirection::parse("more direct"), Some(RegenDirection::MoreDirect));
+        assert_eq!(
+            RegenDirection::parse("more direct"),
+            Some(RegenDirection::MoreDirect)
+        );
     }
 }

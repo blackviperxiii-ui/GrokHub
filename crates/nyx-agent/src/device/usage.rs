@@ -259,7 +259,7 @@ impl Sampler {
 }
 
 #[cfg(windows)]
-mod windows_engines {
+pub(crate) mod windows_engines {
     use windows_sys::Win32::System::Performance::{
         PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
         PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
@@ -268,7 +268,7 @@ mod windows_engines {
 
     /// `\GPU Engine(*)\Utilization Percentage`, kept open between samples
     /// because a rate counter compares against its previous collection.
-    pub(super) struct Engines {
+    pub(crate) struct Engines {
         query: PDH_HQUERY,
         counter: PDH_HCOUNTER,
     }
@@ -278,7 +278,7 @@ mod windows_engines {
     unsafe impl Send for Engines {}
 
     impl Engines {
-        pub(super) fn open() -> Option<Self> {
+        pub(crate) fn open() -> Option<Self> {
             let path: Vec<u16> = "\\GPU Engine(*)\\Utilization Percentage\0"
                 .encode_utf16()
                 .collect();
@@ -299,6 +299,11 @@ mod windows_engines {
         }
 
         pub(super) fn sample(&self) -> Option<u8> {
+            nyx_core::wind_down::external_gpu_from_pdh(&self.rows()?, None)
+        }
+
+        /// Every engine instance's utilization since the last collection.
+        pub(crate) fn rows(&self) -> Option<Vec<(String, f64)>> {
             // SAFETY: the first call sizes the buffer, the second fills it; every
             // item's name points into that buffer, which outlives the loop.
             unsafe {
@@ -346,7 +351,7 @@ mod windows_engines {
                         Some((name, it.FmtValue.Anonymous.doubleValue))
                     })
                     .collect();
-                nyx_core::wind_down::external_gpu_from_pdh(&rows, None)
+                Some(rows)
             }
         }
     }

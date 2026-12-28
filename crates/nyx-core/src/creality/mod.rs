@@ -49,16 +49,16 @@ pub use control::{
     SlotWatch, StartPermit, UserTap, TAP_TTL,
 };
 pub use discover::{discover, probe_leads, Discovered, Found, MAX_DISCOVERED, SCAN_WINDOW};
-pub use http::camera_offer;
 pub use fleet::{Fleet, FleetPrinter, FLEET_FILE};
 pub(crate) use history::past_job;
 pub use history::{
     copy_job_file, printer_log, GramsFrom, JobEnd, PastJob, PrinterLog, ToolUse, Totals,
 };
+pub use http::camera_offer;
 pub use job::{JobFacts, ToolNeed, MANUAL_PA_NOTE};
 pub use preflight::{
-    hides, preflight, suggest_cfs_mapping, Check, Feed, Preflight, PreflightAsk, Receipt,
-    SelfTest, SlotSuggestion, Verdict, RECEIPT_TTL,
+    hides, preflight, suggest_cfs_mapping, Check, Feed, Preflight, PreflightAsk, Receipt, SelfTest,
+    SlotSuggestion, Verdict, RECEIPT_TTL,
 };
 pub use preflight::{
     HalotAction, HalotConfirmation, HalotDraft, HalotFile, HalotOutcome, HALOT_OVERWRITE_WARNING,

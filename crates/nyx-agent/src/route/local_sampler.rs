@@ -183,7 +183,9 @@ impl Sampler {
         if let Some(room) = room {
             local_scale::set_room(room, now);
         }
-        self.tick_game_reload(config_dir, s, room, slow, now);
+        if !super::contention::holds_back() {
+            self.tick_game_reload(config_dir, s, room, slow, now);
+        }
         if slow {
             local_sidecar::set_quiet_hours(quiet_hours_now());
         }
@@ -289,7 +291,7 @@ impl Sampler {
 /// the governor wants nothing slowed.
 pub fn quiet(s: &Signals, calm: bool) -> nyx_core::local_draft::Quiet {
     nyx_core::local_draft::Quiet {
-        calm: calm && local_gov::level() == Level::Normal,
+        calm: calm && local_gov::level() == Level::Normal && !super::contention::holds_back(),
         on_battery: s.power.as_ref().is_some_and(|p| p.battery && !p.on_ac),
         game: s.game == Some(true) || s.fullscreen == Some(true),
         user_idle_secs: s.idle_secs,
@@ -354,15 +356,17 @@ pub fn start(config_dir: PathBuf, game: impl Fn() -> Option<bool> + Send + 'stat
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
+    super::contention::start(config_dir.clone());
     let spawned = std::thread::Builder::new()
         .name("local-governor".into())
         .spawn(move || {
             local_gov::set_log_dir(config_dir.join("local"));
             // Every launch plans against the memory free right now.
             local_autoconfig::set_free_probe(std::sync::Arc::new(|| local_autoconfig::FreeNow {
-                vram_free_mb: crate::device::free_vram_now(),
+                vram_free_mb: crate::device::free_vram_now(&local_autoconfig::launch_gpus_now()),
                 ram_free_mb: crate::device::free_ram_now(),
             }));
+            local_autoconfig::set_card_probe(std::sync::Arc::new(crate::device::free_vram_each));
             run(&config_dir, &game)
         });
     if spawned.is_err() {
@@ -370,11 +374,12 @@ pub fn start(config_dir: PathBuf, game: impl Fn() -> Option<bool> + Send + 'stat
     }
 }
 
-/// Free dedicated VRAM the Windows budget left on the profile, when it read
-/// any. It already counts what the loaded model holds.
+/// Free dedicated VRAM the Windows budget left on the cards a model runs on,
+/// when it read any. It already counts what the loaded model holds.
 fn os_room_mb(p: Option<&nyx_core::local_profile::LocalProfile>) -> Option<u64> {
     let p = p.filter(|p| p.os == "windows")?;
     let mb: u64 = p
+        .device_plan()
         .gpus
         .iter()
         .filter(|g| g.discrete())
@@ -422,17 +427,20 @@ fn run(config_dir: &Path, game: &dyn Fn() -> Option<bool>) {
     loop {
         if !(local::switched_on() && local_sidecar::assets_present(config_dir)) {
             sampler.idle();
+            super::contention::note_game(false);
             std::thread::sleep(Duration::from_secs(10));
             continue;
         }
         let room = sampler.slow().then(|| {
             slow = read_slow();
-            let profile = local_autoconfig::profile();
+            let profile = local_autoconfig::launch_profile();
             // Windows: the OS's dedicated budget for one process (DXGI),
             // which AMD cards there have in place of a driver reading.
             #[cfg(windows)]
             let profile = profile.map(crate::device::windows_vram::limit_profile);
-            let now = crate::device::free_vram_now().or_else(|| os_room_mb(profile.as_ref()));
+            let plan = profile.as_ref().map(|p| p.device_plan().gpus);
+            let now = crate::device::free_vram_now(&plan.unwrap_or_default())
+                .or_else(|| os_room_mb(profile.as_ref()));
             slow.free_ram_mb.map(|free_ram_mb| local_scale::Room {
                 free_vram_mb: room_vram_mb(profile, now, loaded_file_mb()),
                 free_ram_mb,
@@ -443,7 +451,9 @@ fn run(config_dir: &Path, game: &dyn Fn() -> Option<bool>) {
                     .is_some_and(|p| p.gpus.iter().any(|g| g.unified)),
             })
         });
-        let s = signals(game(), &slow, total_mb, local::needed());
+        let game_on = game();
+        super::contention::note_game(game_on == Some(true));
+        let s = signals(game_on, &slow, total_mb, local::needed());
         sampler.step(config_dir, &s, room.flatten());
         std::thread::sleep(Duration::from_millis(g::interval_ms(s.power.as_ref())));
     }

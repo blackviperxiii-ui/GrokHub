@@ -400,10 +400,7 @@ mod tests {
             assert_eq!(*store.0.lock().unwrap(), before);
             assert_eq!(get(&store, "account").unwrap(), Some(existing));
         }
-        assert_eq!(
-            store.get("account#n").unwrap().as_deref(),
-            Some("64")
-        );
+        assert_eq!(store.get("account#n").unwrap().as_deref(), Some("64"));
         delete(&store, "account").unwrap();
         assert!(store.0.lock().unwrap().is_empty());
         assert!(set(&store, "account", &too_large).is_err());

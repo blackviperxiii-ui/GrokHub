@@ -389,7 +389,10 @@ mod tests {
         let mixed = Paint::decode("0C80A1C1", Fixed).unwrap();
         assert_eq!(mixed.filament_slots(), vec![2, 3, 4]);
         // Whole triangle unpainted.
-        assert_eq!(Paint::solid(State::UNPAINTED).filament_slots(), Vec::<u16>::new());
+        assert_eq!(
+            Paint::solid(State::UNPAINTED).filament_slots(),
+            Vec::<u16>::new()
+        );
         // Duplicate slot leaves deduplicated.
         let dup = Paint::decode("44043", Fixed).unwrap();
         assert_eq!(dup.filament_slots(), vec![1]);

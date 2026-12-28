@@ -607,7 +607,13 @@ fn ask_guard_interruptible(
     });
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(answer) => return if stop() { Err("cancelled".into()) } else { answer },
+            Ok(answer) => {
+                return if stop() {
+                    Err("cancelled".into())
+                } else {
+                    answer
+                }
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if stop() {
                     return Err("cancelled".into());
