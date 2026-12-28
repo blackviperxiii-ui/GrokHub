@@ -2412,7 +2412,7 @@ mod tests {
                 fs::rename(from, to)
             });
             assert!(failed);
-            let err = result.err().expect("swap must fail");
+            let err = result.expect_err("swap must fail");
             assert!(err.message.contains("injected rename failure"));
             assert!(!err.keep_backup);
             assert_old_engine(&cfg);
