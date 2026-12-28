@@ -43,7 +43,7 @@ import { PageHead, StatusLine, useNote } from "./ui";
 export const REFRESH_MS = 15_000;
 
 export const DEVICES_NOTE =
-  "Browsers paired with Web access right now. The list lives in memory only: it empties when the pairing code changes, web access turns off or the app quits.";
+  "Browsers paired with Web access. Remembered phones can reconnect until you forget them. Any other browser has to pair again when the pairing code changes, web access turns off or the app quits.";
 export const OFF_NOTE = "Web access is off, so no browser can use this computer.";
 export const NONE_PAIRED = "No browser is paired right now.";
 export const SIGNED_OUT =

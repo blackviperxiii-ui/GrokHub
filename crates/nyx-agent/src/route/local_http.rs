@@ -121,6 +121,10 @@ impl HttpLocalRuntime {
         self
     }
 
+    fn meter(&self) -> super::local_metrics::Request {
+        super::local_metrics::Request::begin(self.metered(), self.display_name.as_deref())
+    }
+
     fn metered(&self) -> bool {
         self.busy.as_ref().is_some_and(|b| !b.is_background()) || super::local_metrics::forced()
     }
@@ -696,7 +700,7 @@ impl LocalRuntime for HttpLocalRuntime {
             &Value::Null,
         );
         let chat = super::local_kv::begin_chat(&self.token, &prefix, &|| false);
-        let _meter = super::local_metrics::Request::begin(self.metered());
+        let _meter = self.meter();
         let resp = self.post_chat(messages, true, effort, chat.id(), None)?;
         if resp.status() >= 300 {
             let status = resp.status();
@@ -942,7 +946,7 @@ impl HttpLocalRuntime {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, String> {
-        let _meter = super::local_metrics::Request::begin(self.metered());
+        let _meter = self.meter();
         let mut sent = self.send_tools(body, stop, cancel)?;
         if let Err(status) = &sent
             && matches!(status.code, 400 | 422 | 500)

@@ -1,0 +1,1 @@
+- Local AI: speed history per model, an A/B comparison helper, a redacted diagnostics zip, and a benchmark CSV export.
