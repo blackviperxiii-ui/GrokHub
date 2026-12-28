@@ -1,13 +1,6 @@
-import { useEffect, useRef, useState } from "react";
-import { errorText } from "../../errorText";
+import { useEffect, useState } from "react";
 import { printLabTelemetry, type TelemetryView } from "./api";
-import { PrinterControlApproval } from "./PrintApprovalPanel";
-import {
-  approvePrinterControl,
-  discardPrinterControl,
-  preparePrinterControl,
-  type PrinterControlCard,
-} from "./printerControlsApi";
+import { usePrinterControl } from "./usePrinterControl";
 import {
   dismissVisionAlert,
   startVisionMonitor,
@@ -228,12 +221,6 @@ export function VisionGuard({
   );
 }
 
-type PausePanel =
-  | { kind: "closed" }
-  | { kind: "preparing" }
-  | { kind: "approval"; card: PrinterControlCard }
-  | { kind: "sending"; card: PrinterControlCard };
-
 function VisionAlertPanel({
   printer,
   alert,
@@ -245,87 +232,16 @@ function VisionAlertPanel({
   disabled: boolean;
   onChanged: () => void;
 }) {
-  const [panel, setPanel] = useState<PausePanel>({ kind: "closed" });
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const busy = useRef(false);
-  const mounted = useRef(true);
-  const approval = useRef<string | null>(null);
+  const { error, notice, working, run } = usePrinterControl(printer, disabled, onChanged);
 
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      if (approval.current) {
-        void discardPrinterControl(approval.current).catch(() => undefined);
-        approval.current = null;
-      }
-    };
-  }, []);
-
-  async function review() {
-    if (busy.current || disabled || panel.kind !== "closed") return;
-    busy.current = true;
-    setError(null);
-    setNotice(null);
-    setPanel({ kind: "preparing" });
-    try {
+  function pause() {
+    void run({ kind: "pause" }, async () => {
       const telemetry = await printLabTelemetry(printer);
       if (!telemetry.reachable || telemetry.state !== "printing" || telemetry.file !== alert.file) {
         throw new Error("The printer is no longer running the print that triggered this alert.");
       }
-      const card = await preparePrinterControl(printer, telemetry, { kind: "pause" });
-      if (!mounted.current) {
-        void discardPrinterControl(card.id).catch(() => undefined);
-        return;
-      }
-      if (card.tier !== 2) {
-        void discardPrinterControl(card.id).catch(() => undefined);
-        throw new Error("The pause request didn't include the required confirmation.");
-      }
-      approval.current = card.id;
-      setPanel({ kind: "approval", card });
-    } catch (err) {
-      if (mounted.current) {
-        setError(errorText(err));
-        setPanel({ kind: "closed" });
-      }
-    } finally {
-      busy.current = false;
-    }
-  }
-
-  function decline() {
-    if (panel.kind !== "approval" || busy.current) return;
-    approval.current = null;
-    void discardPrinterControl(panel.card.id).catch(() => undefined);
-    setPanel({ kind: "closed" });
-  }
-
-  async function approve() {
-    if (panel.kind !== "approval" || busy.current || disabled) return;
-    const { card } = panel;
-    busy.current = true;
-    approval.current = null;
-    setPanel({ kind: "sending", card });
-    try {
-      const result = await approvePrinterControl(card.id);
-      if (mounted.current) {
-        setNotice(
-          result.confirmed
-            ? `${printer} confirmed: ${card.confirm}.`
-            : `${card.confirm} was sent, but ${printer} hasn't confirmed it. Check the printer before sending another control.`,
-        );
-      }
-    } catch (err) {
-      if (mounted.current) setError(errorText(err));
-    } finally {
-      busy.current = false;
-      if (mounted.current) {
-        setPanel({ kind: "closed" });
-        onChanged();
-      }
-    }
+      return telemetry;
+    });
   }
 
   return (
@@ -343,27 +259,15 @@ function VisionAlertPanel({
         )}
         {alert.vlmError && <p>Vision model unavailable: {alert.vlmError}</p>}
       </div>
-      {panel.kind === "closed" && (
-        <div className="print-lab-vision-actions">
-          <button type="button" disabled={disabled} onClick={() => void review()}>
-            Review pause
-          </button>
-          <button type="button" className="quiet" onClick={() => void dismissVisionAlert(printer)}>
-            Dismiss alert
-          </button>
-        </div>
-      )}
-      {panel.kind === "preparing" && <p role="status">Checking the printer…</p>}
-      {(panel.kind === "approval" || panel.kind === "sending") && (
-        <PrinterControlApproval
-          key={panel.card.id}
-          card={panel.card}
-          sending={panel.kind === "sending"}
-          disabled={disabled}
-          onApprove={() => void approve()}
-          onDecline={decline}
-        />
-      )}
+      <div className="print-lab-vision-actions">
+        <button type="button" disabled={disabled || working} onClick={pause}>
+          Pause print
+        </button>
+        <button type="button" className="quiet" onClick={() => void dismissVisionAlert(printer)}>
+          Dismiss alert
+        </button>
+      </div>
+      {working && <p role="status">Sending to the printer…</p>}
       {error && (
         <p className="print-lab-fault" role="alert">
           {error}

@@ -1,0 +1,2 @@
+- Print Lab: the light, pause, resume, temperatures, homing, spool edits and moving a model to Recently deleted now run on the click, with no approval card. Starting or canceling a print and excluding an object still ask first.
+- Print Lab: leaving the page while a printer control was being sent no longer leaves its card stuck on screen with every control locked, and an open card no longer locks the other controls.

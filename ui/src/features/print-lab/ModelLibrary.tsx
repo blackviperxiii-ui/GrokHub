@@ -20,8 +20,7 @@ function savedCollapsed(): boolean {
 
 type Editing =
   | { kind: "none" }
-  | { kind: "rename"; name: string; value: string }
-  | { kind: "delete"; name: string };
+  | { kind: "rename"; name: string; value: string };
 
 interface Props {
   models: ModelFile[];
@@ -352,41 +351,6 @@ export function ModelLibrary({
                             </button>
                           </div>
                         </form>
-                      ) : edit?.kind === "delete" ? (
-                        <div
-                          className="print-lab-library-edit"
-                          role="group"
-                          aria-label={`Confirm deletion of ${model.name}`}
-                        >
-                          <p>
-                            Delete <strong>{model.name}</strong>? It will move to Recently deleted, where you can
-                            restore it.
-                            {models.some((other) => other.splitOf === stem(model.name)) &&
-                              model.splitOf === undefined &&
-                              " Its split parts will stay in the library."}
-                          </p>
-                          <div>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => {
-                                void onDelete(model.name).then((ok) => {
-                                  if (ok) setEditing({ kind: "none" });
-                                });
-                              }}
-                            >
-                              Confirm delete
-                            </button>
-                            <button
-                              type="button"
-                              autoFocus
-                              disabled={busy}
-                              onClick={() => setEditing({ kind: "none" })}
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        </div>
                       ) : (
                         <div className="print-lab-library-actions">
                           <button
@@ -403,7 +367,8 @@ export function ModelLibrary({
                             type="button"
                             disabled={busy}
                             aria-label={`Delete ${model.name}`}
-                            onClick={() => setEditing({ kind: "delete", name: model.name })}
+                            title="Moves to Recently deleted, where you can restore it"
+                            onClick={() => void onDelete(model.name)}
                           >
                             Delete
                           </button>

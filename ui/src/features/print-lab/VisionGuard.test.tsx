@@ -32,7 +32,6 @@ const telemetry: TelemetryView = {
 
 let current: TelemetryView;
 let status: VisionStatus;
-let tier: number;
 
 function baseStatus(): VisionStatus {
   return {
@@ -80,7 +79,6 @@ beforeEach(() => {
   vi.resetAllMocks();
   current = { ...telemetry };
   status = baseStatus();
-  tier = 2;
   vi.mocked(captureVisionSnapshot).mockResolvedValue({
     dataUrl: "data:image/jpeg;base64,/9j/2Q==",
     width: 640,
@@ -103,7 +101,7 @@ beforeEach(() => {
       case "printer_control_prepare":
         return {
           id: "pause-1",
-          tier,
+          tier: 1,
           printer: "K2 Plus",
           address: "192.168.1.40",
           title: "Pause print",
@@ -155,7 +153,7 @@ describe("VisionGuard", () => {
     expect(screen.queryByText("Warming up: 1 of 30 frames")).not.toBeInTheDocument();
   });
 
-  it("keeps monitoring across unmounts and pauses only after approval", async () => {
+  it("keeps monitoring across unmounts and pauses on one click", async () => {
     status = alertStatus();
     const view = render(guard());
     await enable();
@@ -172,13 +170,9 @@ describe("VisionGuard", () => {
     banner.unmount();
 
     render(guard());
-    fireEvent.click(screen.getByRole("button", { name: "Review pause" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Not now" }));
-    expect(call).toHaveBeenCalledWith("printer_control_discard", { id: "pause-1" });
-    expect(commands()).not.toContain("printer_control_approve");
-
-    fireEvent.click(screen.getByRole("button", { name: "Review pause" }));
-    const approve = await screen.findByRole("button", { name: "Approve: Pause" });
+    expect(commands()).not.toContain("printer_control_prepare");
+    fireEvent.click(screen.getByRole("button", { name: "Pause print" }));
+    expect(await screen.findByText("K2 Plus confirmed: Pause.")).toBeInTheDocument();
     expect(call).toHaveBeenCalledWith("printer_control_prepare", {
       request: {
         printer: "K2 Plus",
@@ -187,32 +181,23 @@ describe("VisionGuard", () => {
         file: "plate.gcode",
       },
     });
-    expect(commands()).not.toContain("printer_control_approve");
-    fireEvent.click(approve);
-    expect(await screen.findByText("K2 Plus confirmed: Pause.")).toBeInTheDocument();
     expect(call).toHaveBeenCalledWith("printer_control_approve", { id: "pause-1" });
 
     fireEvent.click(screen.getByRole("button", { name: "Dismiss alert" }));
     await waitFor(() => expect(screen.queryByText("Possible print failure on K2 Plus")).not.toBeInTheDocument());
   });
 
-  it("refuses a pause for a different print or without Tier-2 confirmation", async () => {
+  it("refuses a pause for a different print", async () => {
     status = alertStatus();
     render(guard());
     await enable();
     await screen.findByText("Possible print failure on K2 Plus");
 
     current = { ...telemetry, file: "other.gcode" };
-    fireEvent.click(screen.getByRole("button", { name: "Review pause" }));
+    fireEvent.click(screen.getByRole("button", { name: "Pause print" }));
     expect(await screen.findByText(/no longer running the print/)).toBeInTheDocument();
     expect(commands()).not.toContain("printer_control_prepare");
-
-    current = { ...telemetry };
-    tier = 1;
-    fireEvent.click(screen.getByRole("button", { name: "Review pause" }));
-    expect(await screen.findByText(/required confirmation/)).toBeInTheDocument();
-    expect(call).toHaveBeenCalledWith("printer_control_discard", { id: "pause-1" });
-    expect(commands()).not.toContain("printer_control_approve");
+    expect(screen.getByRole("button", { name: "Pause print" })).toBeEnabled();
   });
 
   it("reports capture failures and skips capture when the printer is paused", async () => {

@@ -178,7 +178,10 @@ export function SendPanel({
   useEffect(() => {
     if (openCard === null) return;
     return () => {
-      if (!approvedRef.current) void sendDiscardCard(openCard).catch(() => undefined);
+      if (approvedRef.current) return;
+      void sendDiscardCard(openCard).catch(() => undefined);
+      // Hiding the page runs this too, and its state stays: take the card down with it.
+      setCard((now) => (now?.cardId === openCard ? null : now));
     };
   }, [openCard]);
 

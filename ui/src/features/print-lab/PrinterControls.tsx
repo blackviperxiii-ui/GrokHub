@@ -1,22 +1,9 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { errorText } from "../../errorText";
+import { useState, type FormEvent } from "react";
 import type { TelemetryView } from "./api";
 import { PrinterControlApproval } from "./PrintApprovalPanel";
-import {
-  approvePrinterControl,
-  discardPrinterControl,
-  preparePrinterControl,
-  type HomeAxes,
-  type PrinterControl,
-  type PrinterControlCard,
-} from "./printerControlsApi";
+import type { HomeAxes, PrinterControl } from "./printerControlsApi";
+import { usePrinterControl } from "./usePrinterControl";
 import "./PrinterControls.css";
-
-type Panel =
-  | { kind: "closed" }
-  | { kind: "preparing" }
-  | { kind: "approval"; card: PrinterControlCard; control: PrinterControl }
-  | { kind: "sending"; card: PrinterControlCard; control: PrinterControl };
 
 type Heater = "nozzle" | "bed" | "chamber";
 
@@ -51,96 +38,30 @@ export function PrinterControls(props: PrinterControlsProps) {
 }
 
 function Controls({ printer, telemetry, disabled, onChanged }: PrinterControlsProps) {
-  const [panel, setPanel] = useState<Panel>({ kind: "closed" });
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { phase, error, notice, working, run, confirm, decline, report } = usePrinterControl(
+    printer,
+    disabled,
+    onChanged,
+  );
   const [temps, setTemps] = useState<Record<Heater, string>>({ nozzle: "", bed: "", chamber: "" });
   const [axes, setAxes] = useState<HomeAxes>("all");
-  const busy = useRef(false);
-  const mounted = useRef(true);
-  const approvalId = useRef<string | null>(null);
-
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      if (approvalId.current) {
-        void discardPrinterControl(approvalId.current).catch(() => undefined);
-        approvalId.current = null;
-      }
-    };
-  }, []);
 
   const state = telemetry.state ?? "";
   const idle = state === "idle" || state === "finished" || state === "stopped";
   const printing = state === "printing";
   const paused = state === "paused";
   const resin = telemetry.bucket === "Halot";
-  const locked = disabled || panel.kind !== "closed";
+  const locked = disabled || working;
   const heaters = HEATERS.filter((heater) => telemetry[heater.key] !== null);
   const objects = telemetry.excludeObject ?? null;
   const excluded = new Set((objects?.excluded ?? []).map((name) => name.toUpperCase()));
   const remaining = (objects?.objects ?? []).filter((name) => !excluded.has(name.toUpperCase()));
 
-  async function review(control: PrinterControl) {
-    if (busy.current || locked) return;
-    busy.current = true;
-    setError(null);
-    setNotice(null);
-    setPanel({ kind: "preparing" });
-    try {
-      const card = await preparePrinterControl(printer, telemetry, control);
-      if (!mounted.current) {
-        void discardPrinterControl(card.id).catch(() => undefined);
-        return;
-      }
-      approvalId.current = card.id;
-      setPanel({ kind: "approval", card, control });
-    } catch (err) {
-      if (mounted.current) {
-        setError(errorText(err));
-        setPanel({ kind: "closed" });
-      }
-    } finally {
-      busy.current = false;
-    }
+  function send(control: PrinterControl) {
+    return run(control, () => telemetry);
   }
 
-  function decline() {
-    if (panel.kind !== "approval" || busy.current) return;
-    approvalId.current = null;
-    void discardPrinterControl(panel.card.id).catch(() => undefined);
-    setPanel({ kind: "closed" });
-  }
-
-  async function approve() {
-    if (panel.kind !== "approval" || busy.current || disabled) return;
-    const { card, control } = panel;
-    busy.current = true;
-    approvalId.current = null;
-    setPanel({ kind: "sending", card, control });
-    try {
-      const result = await approvePrinterControl(card.id);
-      if (mounted.current) {
-        setNotice(
-          result.confirmed
-            ? `${printer} confirmed: ${card.confirm}.`
-            : `${card.confirm} was sent, but ${printer} hasn't confirmed it. Check the printer before sending another control.`,
-        );
-        if (control.kind === "temps") setTemps({ nozzle: "", bed: "", chamber: "" });
-      }
-    } catch (err) {
-      if (mounted.current) setError(errorText(err));
-    } finally {
-      busy.current = false;
-      if (mounted.current) {
-        setPanel({ kind: "closed" });
-        onChanged();
-      }
-    }
-  }
-
-  function reviewTemps(event: FormEvent) {
+  async function sendTemps(event: FormEvent) {
     event.preventDefault();
     const values: Record<Heater, number | null> = { nozzle: null, bed: null, chamber: null };
     for (const heater of heaters) {
@@ -148,18 +69,16 @@ function Controls({ printer, telemetry, disabled, onChanged }: PrinterControlsPr
       if (!text) continue;
       const value = Number(text);
       if (!Number.isInteger(value) || value < 0 || value > heater.max) {
-        setNotice(null);
-        setError(`${heater.label} takes a whole number from 0 to ${heater.max} °C.`);
+        report(`${heater.label} takes a whole number from 0 to ${heater.max} °C.`);
         return;
       }
       values[heater.key] = value;
     }
     if (values.nozzle === null && values.bed === null && values.chamber === null) {
-      setNotice(null);
-      setError("Enter at least one target temperature.");
+      report("Enter at least one target temperature.");
       return;
     }
-    void review({ kind: "temps", ...values });
+    if (await send({ kind: "temps", ...values })) setTemps({ nozzle: "", bed: "", chamber: "" });
   }
 
   return (
@@ -167,14 +86,14 @@ function Controls({ printer, telemetry, disabled, onChanged }: PrinterControlsPr
       <h4>Printer controls</h4>
       <div className="printer-controls-row">
         {paused && !resin ? (
-          <button type="button" disabled={locked} onClick={() => void review({ kind: "resume" })}>
+          <button type="button" disabled={locked} onClick={() => void send({ kind: "resume" })}>
             Resume
           </button>
         ) : (
           <button
             type="button"
             disabled={locked || !(printing || (!resin && state === "getting ready"))}
-            onClick={() => void review({ kind: "pause" })}
+            onClick={() => void send({ kind: "pause" })}
           >
             Pause
           </button>
@@ -182,7 +101,7 @@ function Controls({ printer, telemetry, disabled, onChanged }: PrinterControlsPr
         <button
           type="button"
           disabled={locked || idle || state === ""}
-          onClick={() => void review({ kind: "cancel" })}
+          onClick={() => void send({ kind: "cancel" })}
         >
           Cancel print
         </button>
@@ -190,7 +109,7 @@ function Controls({ printer, telemetry, disabled, onChanged }: PrinterControlsPr
           <button
             type="button"
             disabled={locked}
-            onClick={() => void review({ kind: "light", on: telemetry.light !== true })}
+            onClick={() => void send({ kind: "light", on: telemetry.light !== true })}
           >
             {telemetry.light ? "Turn light off" : "Turn light on"}
           </button>
@@ -198,7 +117,7 @@ function Controls({ printer, telemetry, disabled, onChanged }: PrinterControlsPr
       </div>
 
       {!resin && heaters.length > 0 && (
-        <form className="printer-controls-temps" onSubmit={reviewTemps} noValidate>
+        <form className="printer-controls-temps" onSubmit={(event) => void sendTemps(event)} noValidate>
           <div className="printer-controls-fields">
             {heaters.map((heater) => (
               <label key={heater.key}>
@@ -245,10 +164,12 @@ function Controls({ printer, telemetry, disabled, onChanged }: PrinterControlsPr
               <option value="z">Z</option>
             </select>
           </label>
-          <button type="button" disabled={locked || !idle} onClick={() => void review({ kind: "home", axes })}>
+          <button type="button" disabled={locked || !idle} onClick={() => void send({ kind: "home", axes })}>
             Home
           </button>
-          {!idle && <span className="printer-controls-muted">Homing is available when the printer is idle.</span>}
+          <span className="printer-controls-muted">
+            {idle ? "Homing moves the printer. Clear the build plate first." : "Homing is available when the printer is idle."}
+          </span>
         </div>
       )}
 
@@ -278,7 +199,7 @@ function Controls({ printer, telemetry, disabled, onChanged }: PrinterControlsPr
                         !(printing || paused) ||
                         remaining.length <= 1
                       }
-                      onClick={() => void review({ kind: "exclude_object", name })}
+                      onClick={() => void send({ kind: "exclude_object", name })}
                     >
                       Exclude
                     </button>
@@ -290,14 +211,14 @@ function Controls({ printer, telemetry, disabled, onChanged }: PrinterControlsPr
         </div>
       )}
 
-      {panel.kind === "preparing" && <p role="status">Checking the printer…</p>}
-      {(panel.kind === "approval" || panel.kind === "sending") && (
+      {phase.kind === "working" && <p role="status">Sending to the printer…</p>}
+      {(phase.kind === "confirm" || phase.kind === "sending") && (
         <PrinterControlApproval
-          key={panel.card.id}
-          card={panel.card}
-          sending={panel.kind === "sending"}
+          key={phase.card.id}
+          card={phase.card}
+          sending={phase.kind === "sending"}
           disabled={disabled}
-          onApprove={() => void approve()}
+          onApprove={confirm}
           onDecline={decline}
         />
       )}

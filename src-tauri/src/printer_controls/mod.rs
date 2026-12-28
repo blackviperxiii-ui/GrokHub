@@ -1,5 +1,6 @@
-//! Tier-2 controls on the Printers tab. Preparing a card writes nothing; one
-//! approval consumes the card and sends its control once.
+//! Controls on the Printers tab. Preparing a card writes nothing; approving it
+//! consumes the card and sends its control once. The tab approves a tier 1 card
+//! with the click that asked for it, and shows a tier 2 card for a second tap.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -141,6 +142,20 @@ fn require() -> Result<(), String> {
     capabilities::needs(capabilities::current().print_lab, "Print Lab")
 }
 
+/// Tier 2 is for what can't be undone in a running print. Everything else is
+/// harmless enough for one click.
+fn tier(action: &Action) -> u8 {
+    match action {
+        Action::Pause
+        | Action::Resume
+        | Action::Temps { .. }
+        | Action::Light(_)
+        | Action::Home(_) => 1,
+        // ControlDraft::prepare refuses jogs and G-code here.
+        Action::Cancel | Action::ExcludeObject(_) | Action::Jog { .. } | Action::Gcode(_) => 2,
+    }
+}
+
 fn describe(draft: &ControlDraft) -> (String, Vec<String>, &'static str) {
     let t = &draft.seen().telemetry;
     let mut details = vec![format!("Printer state: {}", t.state.label())];
@@ -224,7 +239,7 @@ fn prepare(config_dir: &Path, request: PrepareRequest) -> Result<ApprovalCard, S
     );
     let card = ApprovalCard {
         id: id.clone(),
-        tier: 2,
+        tier: tier(draft.action()),
         printer: request.printer.clone(),
         address: address(draft.target()),
         title,
@@ -375,7 +390,12 @@ mod tests {
                         200,
                         json!({"result": {"status": {
                             "webhooks": {"state": "ready"},
-                            "print_stats": {"state": "printing", "filename": "two-parts.gcode"}
+                            "print_stats": {"state": "printing", "filename": "two-parts.gcode"},
+                            "extruder": {"temperature": 200.0, "target": 200.0},
+                            "exclude_object": {
+                                "objects": [{"name": "LEFT"}, {"name": "RIGHT"}],
+                                "excluded_objects": []
+                            }
                         }}}),
                     )
                 } else if line.starts_with("POST ") {
@@ -454,6 +474,26 @@ mod tests {
         let again = approve(&dir, &card.id, Pace::default()).unwrap_err();
         assert_eq!(again, "This approval card was already used or closed.");
         assert_eq!(writes.lock().unwrap().len(), 1);
+
+        for (control, tier) in [
+            (json!({"kind": "pause"}), 1),
+            (
+                json!({"kind": "temps", "nozzle": 210.0, "bed": null, "chamber": null}),
+                1,
+            ),
+            (json!({"kind": "exclude_object", "name": "LEFT"}), 2),
+        ] {
+            let card = prepare(&dir, request(control)).unwrap();
+            assert_eq!(card.tier, tier, "{}", card.confirm);
+            PENDING.lock().unwrap().remove(&card.id);
+        }
+        for action in [
+            Action::Resume,
+            Action::Light(false),
+            Action::Home(Axes::All),
+        ] {
+            assert_eq!(tier(&action), 1, "{action:?}");
+        }
 
         let card = prepare(&dir, request(json!({"kind": "pause"}))).unwrap();
         save(1);

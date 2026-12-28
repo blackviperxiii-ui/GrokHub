@@ -1,13 +1,7 @@
-import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
+import { useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { errorText } from "../../errorText";
 import type { CfsBoxView } from "./api";
-import {
-  approveCfsEdit,
-  discardCfsEdit,
-  prepareCfsEdit,
-  type CfsApprovalCard,
-  type CfsSlot,
-} from "./cfsTrayApi";
+import { editCfsSlot, type CfsSlot } from "./cfsTrayApi";
 import "./CfsTray.css";
 
 const MATERIALS = {
@@ -36,8 +30,7 @@ interface Draft {
 
 type Panel =
   | { kind: "closed" }
-  | { kind: "editing"; slot: CfsSlot; label: string; draft: Draft; preparing: boolean }
-  | { kind: "approval"; label: string; card: CfsApprovalCard; sending: boolean };
+  | { kind: "editing"; slot: CfsSlot; label: string; draft: Draft; saving: boolean };
 
 function safeColor(color: string | null | undefined): string | null {
   return color && /^#[0-9a-f]{6}$/i.test(color) ? color : null;
@@ -133,19 +126,6 @@ export function CfsTray({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const busy = useRef(false);
-  const mounted = useRef(true);
-  const approvalId = useRef<string | null>(null);
-
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      if (approvalId.current) {
-        void discardCfsEdit(approvalId.current).catch(() => undefined);
-        approvalId.current = null;
-      }
-    };
-  }, []);
 
   const unitIds = [
     ...new Set(
@@ -169,15 +149,11 @@ export function CfsTray({
   function openEditor(slot: CfsSlot, label: string) {
     setError(null);
     setNotice(null);
-    setPanel({ kind: "editing", slot, label, draft: initialDraft(slot), preparing: false });
+    setPanel({ kind: "editing", slot, label, draft: initialDraft(slot), saving: false });
   }
 
   function close() {
     if (busy.current) return;
-    if (panel.kind === "approval") {
-      approvalId.current = null;
-      void discardCfsEdit(panel.card.id).catch(() => undefined);
-    }
     setPanel({ kind: "closed" });
     setError(null);
   }
@@ -194,7 +170,7 @@ export function CfsTray({
     });
   }
 
-  async function review(event: FormEvent) {
+  async function save(event: FormEvent) {
     event.preventDefault();
     if (panel.kind !== "editing" || busy.current) return;
     const { slot, label, draft } = panel;
@@ -223,9 +199,10 @@ export function CfsTray({
     }
     busy.current = true;
     setError(null);
-    setPanel({ ...panel, preparing: true });
+    setNotice(null);
+    setPanel({ ...panel, saving: true });
     try {
-      const card = await prepareCfsEdit(printer, slot, {
+      const result = await editCfsSlot(printer, slot, {
         material: draft.material,
         vendor: draft.vendor.trim(),
         name: draft.name.trim(),
@@ -233,57 +210,33 @@ export function CfsTray({
         minTemp,
         maxTemp,
       });
-      if (!mounted.current) {
-        void discardCfsEdit(card.id).catch(() => undefined);
-        return;
-      }
-      approvalId.current = card.id;
-      setPanel({ kind: "approval", label, card, sending: false });
+      setNotice(
+        result.confirmed
+          ? `${label} was updated on ${printer}.`
+          : `The edit for ${label} was sent, but ${printer} hasn't confirmed it. Check the printer before editing again.`,
+      );
+      setPanel({ kind: "closed" });
     } catch (err) {
-      if (mounted.current) {
-        setError(errorText(err));
-        setPanel({ ...panel, preparing: false });
-      }
+      setError(errorText(err));
+      setPanel({ ...panel, saving: false });
     } finally {
       busy.current = false;
-    }
-  }
-
-  async function approve() {
-    if (panel.kind !== "approval" || busy.current) return;
-    const { card, label } = panel;
-    busy.current = true;
-    approvalId.current = null;
-    setError(null);
-    setPanel({ ...panel, sending: true });
-    try {
-      const result = await approveCfsEdit(card.id);
-      if (mounted.current) {
-        setNotice(
-          result.confirmed
-            ? `${label} was updated on ${printer}.`
-            : `The edit for ${label} was sent, but ${printer} hasn't confirmed it. Check the printer before editing again.`,
-        );
-      }
-    } catch (err) {
-      if (mounted.current) setError(errorText(err));
-    } finally {
-      busy.current = false;
-      if (mounted.current) {
-        setPanel({ kind: "closed" });
-        onChanged?.();
-      }
+      onChanged?.();
     }
   }
 
   const liveSlot =
     panel.kind === "closed"
       ? undefined
-      : slots.find((slot) => {
-          const place = panel.kind === "editing" ? panel.slot : panel.card;
-          return slot.boxId === place.boxId && slot.slotId === place.slotId;
-        });
-  const slotChanged = panel.kind !== "closed" && (!liveSlot || liveSlot.state !== "manual");
+      : slots.find((slot) => slot.boxId === panel.slot.boxId && slot.slotId === panel.slot.slotId);
+  // The write is refused unless the slot still matches what the form opened on.
+  const slotChanged =
+    panel.kind === "editing" &&
+    !panel.saving &&
+    (liveSlot?.state !== "manual" ||
+      liveSlot.material !== panel.slot.material ||
+      liveSlot.name !== panel.slot.name ||
+      liveSlot.color !== panel.slot.color);
 
   return (
     <section className="cfs-tray" aria-label={`${printer} CFS tray`}>
@@ -424,9 +377,9 @@ export function CfsTray({
       )}
 
       {panel.kind === "editing" && (
-        <form className="cfs-panel" aria-label={`Edit ${panel.label} filament`} onSubmit={(e) => void review(e)}>
+        <form className="cfs-panel" aria-label={`Edit ${panel.label} filament`} onSubmit={(e) => void save(e)}>
           <h4>Edit {panel.label}</h4>
-          <fieldset disabled={panel.preparing}>
+          <fieldset disabled={panel.saving}>
             <div className="cfs-fields">
               <label>
                 Material
@@ -500,55 +453,18 @@ export function CfsTray({
           </fieldset>
           {slotChanged && (
             <p className="print-lab-fault" role="alert">
-              This slot no longer holds a manual spool. Close the editor and check the tray.
+              This slot changed since you opened the editor. Close it, check the tray and edit again.
             </p>
           )}
           <div className="cfs-actions">
-            <button type="submit" disabled={panel.preparing || blocked || slotChanged}>
-              {panel.preparing ? "Checking printer…" : "Review change"}
+            <button type="submit" disabled={panel.saving || blocked || slotChanged}>
+              {panel.saving ? "Saving…" : "Save"}
             </button>
-            <button type="button" className="quiet" disabled={panel.preparing} onClick={close}>
+            <button type="button" className="quiet" disabled={panel.saving} onClick={close}>
               Cancel edit
             </button>
           </div>
         </form>
-      )}
-
-      {panel.kind === "approval" && (
-        <div className="cfs-panel cfs-approval" role="group" aria-label={`Approve ${panel.label} change`}>
-          <h4>Write to {panel.label} on {panel.card.printer}?</h4>
-          <p>
-            This changes the filament saved on {panel.card.printer} ({panel.card.address}).
-          </p>
-          <p>
-            Current: {panel.card.previousMaterial || "Unread filament"}
-            {panel.card.previousName && panel.card.previousName !== panel.card.previousMaterial
-              ? ` · ${panel.card.previousName}`
-              : ""}
-            {panel.card.previousColor ? ` · ${panel.card.previousColor}` : ""}
-          </p>
-          <p className="cfs-new">
-            <span
-              className="cfs-mini-swatch"
-              style={{ backgroundColor: safeColor(panel.card.edit.color) ?? "transparent" }}
-              aria-hidden="true"
-            />
-            New: {panel.card.edit.material} · {panel.card.edit.vendor} · {panel.card.edit.name} ·{" "}
-            {panel.card.edit.color} · {panel.card.edit.minTemp}–{panel.card.edit.maxTemp} °C
-          </p>
-          <div className="cfs-actions">
-            <button
-              type="button"
-              disabled={panel.sending || blocked || slotChanged}
-              onClick={() => void approve()}
-            >
-              {panel.sending ? "Writing…" : "Approve and write"}
-            </button>
-            <button type="button" className="quiet" disabled={panel.sending} onClick={close}>
-              Cancel
-            </button>
-          </div>
-        </div>
       )}
 
       {error && (

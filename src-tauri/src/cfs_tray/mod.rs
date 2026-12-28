@@ -1,11 +1,7 @@
-//! Tier-2 edits of non-RFID CFS spools. Preparing a card writes nothing; one
-//! approval consumes the card and sends the edit once.
+//! Edits of non-RFID CFS spools. Saving the form in the tray is the one tap:
+//! it checks the slot still matches what was shown, then sends the edit once.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use nyx_core::creality::{
     modify_material, Fleet, Link, MaterialDraft, MaterialEdit, Pace, SlotRef,
@@ -15,20 +11,9 @@ use tauri::State;
 
 use crate::{capabilities, ShellState};
 
-struct Pending {
-    printer: String,
-    config_dir: PathBuf,
-    draft: MaterialDraft,
-}
-
-static PENDING: LazyLock<Mutex<HashMap<String, Pending>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static NEXT: AtomicU64 = AtomicU64::new(1);
-const MAX_PENDING: usize = 32;
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PrepareRequest {
+pub struct EditRequest {
     printer: String,
     box_id: i64,
     slot_id: i64,
@@ -44,22 +29,6 @@ pub struct ExpectedSlot {
     material: String,
     name: String,
     color: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApprovalCard {
-    id: String,
-    tier: u8,
-    printer: String,
-    address: String,
-    box_id: i64,
-    slot_id: i64,
-    previous_material: String,
-    previous_name: String,
-    previous_color: Option<String>,
-    edit: MaterialEdit,
-    wire_color: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,17 +50,11 @@ fn target(config_dir: &Path, printer: &str) -> Result<nyx_core::creality::Target
     Ok(target)
 }
 
-fn pending() -> Result<std::sync::MutexGuard<'static, HashMap<String, Pending>>, String> {
-    PENDING
-        .lock()
-        .map_err(|_| "Couldn't read the spool approval cards.".to_string())
-}
-
 fn require() -> Result<(), String> {
     capabilities::needs(capabilities::current().print_lab, "Print Lab")
 }
 
-fn prepare(config_dir: &Path, request: PrepareRequest) -> Result<ApprovalCard, String> {
+fn edit(config_dir: &Path, request: EditRequest, pace: Pace) -> Result<EditResult, String> {
     let target = target(config_dir, &request.printer)?;
     let at = SlotRef {
         box_id: request.box_id,
@@ -109,102 +72,165 @@ fn prepare(config_dir: &Path, request: PrepareRequest) -> Result<ApprovalCard, S
             "The spool changed since the tray was shown. Check the tray and edit it again.".into(),
         );
     }
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let id = format!("cfs-{nonce:x}-{:x}", NEXT.fetch_add(1, Ordering::Relaxed));
-    let address = match &draft.target().link {
-        Link::Lan { ip, .. } => ip.to_string(),
-        Link::Usb { .. } => String::new(),
-    };
-    let card = ApprovalCard {
-        id: id.clone(),
-        tier: 2,
-        printer: request.printer.clone(),
-        address,
-        box_id: at.box_id,
-        slot_id: at.slot_id,
-        previous_material: before.material.clone(),
-        previous_name: before.name.clone(),
-        previous_color: before.color.clone(),
-        edit: draft.edit().clone(),
-        wire_color: draft.edit().wire_color(),
-    };
-    let mut cards = pending()?;
-    cards.retain(|_, p| !p.draft.expired());
-    if cards.len() >= MAX_PENDING {
-        return Err(
-            "Too many spool edits are waiting for approval. Close one and try again.".into(),
-        );
-    }
-    cards.insert(
-        id,
-        Pending {
-            printer: request.printer,
-            config_dir: config_dir.to_path_buf(),
-            draft,
-        },
-    );
-    Ok(card)
-}
-
-fn approve(config_dir: &Path, id: &str) -> Result<EditResult, String> {
-    // Take the card out before doing anything else: one card, one attempt.
-    let card = {
-        let mut cards = pending()?;
-        match cards.get(id) {
-            Some(card) if card.config_dir == config_dir => cards.remove(id),
-            _ => None,
-        }
-    }
-    .ok_or_else(|| "This approval card was already used or closed.".to_string())?;
-    let now = target(config_dir, &card.printer)?;
-    if &now != card.draft.target() {
-        return Err(
-            "The saved printer changed since the card was up. Edit the spool again.".into(),
-        );
-    }
-    let permit = card.draft.approve().map_err(|e| e.to_string())?;
-    let sent = modify_material(permit, Pace::default().confirm).map_err(|e| e.to_string())?;
+    let permit = draft.approve().map_err(|e| e.to_string())?;
+    let sent = modify_material(permit, pace.confirm).map_err(|e| e.to_string())?;
     Ok(EditResult {
         confirmed: sent.confirmed,
     })
 }
 
 #[tauri::command]
-pub(crate) async fn cfs_tray_prepare(
+pub(crate) async fn cfs_tray_edit(
     state: State<'_, ShellState>,
-    request: PrepareRequest,
-) -> Result<ApprovalCard, String> {
-    require()?;
-    let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || prepare(&dir, request))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub(crate) async fn cfs_tray_approve(
-    state: State<'_, ShellState>,
-    id: String,
+    request: EditRequest,
 ) -> Result<EditResult, String> {
     require()?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || approve(&dir, &id))
+    tauri::async_runtime::spawn_blocking(move || edit(&dir, request, Pace::default()))
         .await
         .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub(crate) fn cfs_tray_discard(state: State<'_, ShellState>, id: String) -> Result<(), String> {
-    require()?;
-    let mut cards = pending()?;
-    if cards
-        .get(&id)
-        .is_some_and(|card| card.config_dir == state.config_dir)
-    {
-        cards.remove(&id);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use nyx_core::creality::{FleetPrinter, Ports};
+    use serde_json::{json, Value};
+
+    /// A Creality status socket that applies spool edits to slot 1 of box 1.
+    fn stock(sets: Arc<Mutex<Vec<Value>>>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let slot = Arc::new(Mutex::new(json!({
+            "id": 1, "state": 1, "type": "PLA", "name": "Gray PLA", "vendor": "Generic",
+            "rfid": "00001", "color": "#0808080", "percent": 60, "editStatus": 0,
+            "minTemp": 190, "maxTemp": 240, "pressure": 0.03
+        })));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (sets, slot) = (Arc::clone(&sets), Arc::clone(&slot));
+                std::thread::spawn(move || {
+                    let Ok(mut ws) = tungstenite::accept(stream) else {
+                        return;
+                    };
+                    while let Ok(message) = ws.read() {
+                        let tungstenite::Message::Text(text) = message else {
+                            continue;
+                        };
+                        let ask: Value = serde_json::from_str(text.as_str()).unwrap();
+                        let mut reply = json!({
+                            "state": 0, "deviceState": 0, "feedState": 0,
+                            "nozzleTemp": 25, "targetNozzleTemp": 0,
+                            "bedTemp0": 25, "targetBedTemp0": 0, "maxNozzleTemp": 320,
+                            "printFileName": "", "printProgress": 0, "printLeftTime": 0,
+                        });
+                        if ask["method"] == "set" {
+                            let edit = ask["params"]["modifyMaterial"].clone();
+                            let mut slot = slot.lock().unwrap();
+                            for (key, value) in edit.as_object().unwrap() {
+                                if key != "boxId" && key != "id" {
+                                    slot[key] = value.clone();
+                                }
+                            }
+                            sets.lock().unwrap().push(edit);
+                            reply["modifyMaterial"] = json!(0);
+                        }
+                        reply["boxsInfo"] = json!({"materialBoxs": [
+                            {"id": 1, "type": 0, "materials": [*slot.lock().unwrap()]}
+                        ]});
+                        if ws
+                            .send(tungstenite::Message::text(reply.to_string()))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        port
     }
-    Ok(())
+
+    fn info() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let body = json!({"model": "F008", "mac": "AA:BB:CC:00:11:22", "version": "1"})
+                    .to_string();
+                let _ = write!(
+                    &stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn one_save_writes_once_and_a_changed_slot_writes_nothing() {
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let dir = std::env::temp_dir().join(format!("cfs-tray-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut fleet = Fleet::default();
+        fleet.put(FleetPrinter {
+            name: "my-printer".into(),
+            link: Link::Lan {
+                ip: "127.0.0.1".parse().unwrap(),
+                ports: Ports {
+                    web: info(),
+                    moonraker: 1,
+                    stock: stock(Arc::clone(&sets)),
+                    halot: 1,
+                    octoprint: 1,
+                },
+            },
+            key: None,
+        });
+        fleet.save(&dir).unwrap();
+        let pace = Pace {
+            confirm: Duration::from_secs(1),
+            ..Pace::default()
+        };
+        let request = || -> EditRequest {
+            serde_json::from_value(json!({
+                "printer": "my-printer",
+                "boxId": 1,
+                "slotId": 1,
+                "edit": {
+                    "material": "PETG", "vendor": "Generic", "name": "Black PETG",
+                    "color": "#000000", "minTemp": 220, "maxTemp": 250
+                },
+                "expected": {
+                    "state": "manual", "material": "PLA", "name": "Gray PLA", "color": "#808080"
+                }
+            }))
+            .unwrap()
+        };
+
+        assert!(edit(&dir, request(), pace).unwrap().confirmed);
+        {
+            let sets = sets.lock().unwrap();
+            assert_eq!(sets.len(), 1);
+            assert_eq!(sets[0]["type"], "PETG");
+            assert_eq!(sets[0]["color"], "#0000000");
+        }
+
+        // The tray still shows the gray PLA, so the same save again is refused.
+        let stale = edit(&dir, request(), pace).unwrap_err();
+        assert!(stale.contains("The spool changed"), "{stale}");
+        assert_eq!(sets.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
