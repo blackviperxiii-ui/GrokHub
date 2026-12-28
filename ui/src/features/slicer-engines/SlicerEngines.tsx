@@ -72,7 +72,8 @@ export function SlicerEngines() {
     setBusy(id);
     setError(null);
     try {
-      await show(job);
+      // A file window can stay open past later answers; then its list is old.
+      if (!(await show(job))) await show(listEngines);
       return true;
     } catch (err) {
       setError({ id, text: errorText(err) });

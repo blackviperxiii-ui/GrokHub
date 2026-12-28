@@ -123,6 +123,7 @@ pub fn install(
     on: &dyn Fn(Step),
 ) -> End {
     let engine = engine(id);
+    let custom = super::custom_path(config, id);
     let run = if host.os == Os::Linux && engine.linux_flatpak_only {
         install_flatpak(config, host, engine, ports, ctl, on)
     } else if let Some(key) = orca_key(id, host) {
@@ -131,11 +132,15 @@ pub fn install(
         install_release(config, host, engine, ports, ctl, on)
     };
     match run {
-        // The copy just installed is the one to use, not a path that didn't work.
-        Ok(()) => match super::set_custom_path(config, host, id, "") {
-            Ok(()) => End::Done,
-            Err(why) => End::Failed(why),
-        },
+        // The copy just installed is the one to use, not a path that didn't
+        // work. One chosen while it was installing stays.
+        Ok(()) if custom.is_some() && custom == super::custom_path(config, id) => {
+            match super::set_custom_path(config, host, id, "") {
+                Ok(()) => End::Done,
+                Err(why) => End::Failed(why),
+            }
+        }
+        Ok(()) => End::Done,
         Err(end) => end,
     }
 }
@@ -228,20 +233,24 @@ fn install_setup(
     part: &Path,
     on: &dyn Fn(Step),
 ) -> Result<(), End> {
-    let ours = managed(config, host, engine.id).is_some();
+    let ours = managed(config, host, engine.id).map(|m| m.program);
     let had = in_program_folders(engine, host).is_some();
     let setup = with_extension(part, "exe").map_err(End::Failed)?;
     let ran = run_setup(host, &setup, "/S", true);
     let _ = fs::remove_file(setup);
     ran.map_err(End::Failed)?;
-    let program = in_program_folders(engine, host).ok_or_else(|| {
-        End::Failed(format!(
-            "The {} setup finished, but the program isn't in the usual folders. \
+    // An update stays where it was, whatever else the user installed since.
+    let kept = ours.clone().filter(|p| p.is_file());
+    let program = kept
+        .or_else(|| in_program_folders(engine, host))
+        .ok_or_else(|| {
+            End::Failed(format!(
+                "The {} setup finished, but the program isn't in the usual folders. \
              Choose it under \"Use a copy you already have\".",
-            engine.name
-        ))
-    })?;
-    if ours || !had {
+                engine.name
+            ))
+        })?;
+    if ours.is_some() || !had {
         let current = Current {
             tag: Some(engine.tag.to_string()),
             place: Place::Setup {
@@ -535,7 +544,9 @@ fn copy_from_disk_image(
     image: &Path,
     into: &Path,
 ) -> Result<(), String> {
-    let mount = into.with_extension("mount");
+    // Inside this install's own folder, so one that was cut short leaves
+    // nothing the next one trips over.
+    let mount = into.join("mount");
     fs::create_dir_all(&mount).map_err(|e| e.to_string())?;
     let hdiutil = || command(host.tool("hdiutil"));
     let attach = |image: &Path| {
@@ -549,7 +560,7 @@ fn copy_from_disk_image(
     };
     // An image with a licence prompt waits for an answer; a plain copy of it
     // has no prompt.
-    let plain = into.with_extension("cdr");
+    let plain = into.join("plain.cdr");
     let copied = attach(image)
         .or_else(|_| {
             finish(

@@ -228,6 +228,7 @@ fn the_newest_folder_and_the_console_program_win() {
     assert_eq!(detect(engine(PrusaSlicer), &host), Some(console));
     let v = view(&t.config(), &host, CrealityPrint);
     assert_eq!(v.version.as_deref(), Some("7.0"));
+    t.file("apps/Ultimaker Cura 4.13.1/CuraEngine.exe");
     t.file("apps/UltiMaker Cura 5.9.0/CuraEngine.exe");
     let cura = t.file("apps/UltiMaker Cura 5.14.1/CuraEngine.exe");
     assert_eq!(detect(engine(CuraEngine), &host), Some(cura));
@@ -936,6 +937,25 @@ fn installing_replaces_a_custom_path_that_did_not_work() {
     assert!(mine.is_file());
 }
 
+#[test]
+fn a_path_chosen_while_an_install_runs_is_kept() {
+    let t = Tmp::new("custom-during");
+    let (config, host) = (t.config(), t.host(Os::Windows));
+    let mine = t.file("mine/CrealityPrint.exe");
+    let choose = |_: EngineId, _: &Path| {
+        set_custom_path(&config, &host, CrealityPrint, mine.to_str().unwrap()).unwrap();
+        healthy(CrealityPrint, &mine)
+    };
+    let mut again = Try::new("CrealityPrint_7.3.3.zip", windows_zip(b"new"));
+    again.check = &choose;
+    assert_eq!(again.run(&config, &host).0, End::Done);
+    let v = view(&config, &host, CrealityPrint);
+    assert_eq!(
+        (v.origin, v.custom_path),
+        (Some(Origin::Custom), Some(mine.clone()))
+    );
+}
+
 /// Write a script that stands in for a system tool. It runs in the test's own
 /// folder (`$T`) and only ever moves files named here.
 #[cfg(target_os = "linux")]
@@ -994,10 +1014,14 @@ fn a_windows_setup_program_installs_updates_and_uninstalls_in_its_own_folder() {
         Some(Origin::Managed)
     );
 
+    // The user's own newer copy beside it is never the one removed.
+    let own = t.file("apps/Creality/Creality Print 8.0/CrealityPrint.exe");
+    assert_eq!(run(), End::Done);
     install::remove(&config, &host, CrealityPrint).unwrap();
-    assert_eq!(view(&config, &host, CrealityPrint).origin, None);
+    let v = view(&config, &host, CrealityPrint);
+    assert_eq!((v.origin, v.path), (Some(Origin::Found), Some(own)));
     let calls = fs::read_to_string(t.0.join("calls")).unwrap();
-    assert_eq!(calls, format!("/S\n/S\n/S _?={}\n", home.display()));
+    assert_eq!(calls, format!("/S\n/S\n/S\n/S _?={}\n", home.display()));
 }
 
 #[cfg(target_os = "linux")]
@@ -1043,7 +1067,7 @@ case "$1" in
     case "$7" in *.cdr) ;; *) echo 'attach canceled' >&2; exit 1 ;; esac
     mkdir -p "$6/$app/Contents/Frameworks"
     echo engine > "$6/$app/Contents/Frameworks/CuraEngine" ;;
-  convert) cp "$6" "$5" ;;
+  convert) [ ! -e "$5" ]; cp "$6" "$5" ;;
   detach) mv "$3/$app" "$T/detached.app" ;;
 esac
 "#;

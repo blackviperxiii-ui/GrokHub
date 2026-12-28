@@ -179,7 +179,11 @@ fn newest_first(dir: &Path) -> Vec<PathBuf> {
 
 /// A name with each number padded to one width, so text order is number order.
 fn by_number(path: &Path) -> String {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
     let mut key = String::new();
     let mut digits = String::new();
     for c in name.chars().chain(['\0']) {

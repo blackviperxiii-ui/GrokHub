@@ -80,7 +80,11 @@ describe("SlicerEngines", () => {
       "href",
       "https://github.com/CrealityOfficial/CrealityPrint",
     );
-    expect(within(creality).queryByRole("button", { name: /Install|Update|as default/ })).toBeNull();
+    expect(
+      within(creality).queryByRole("button", {
+        name: /Install|Update|as default/,
+      }),
+    ).toBeNull();
 
     const other = await card("PrusaSlicer");
     expect(within(other).getByText("Not installed")).toBeInTheDocument();
@@ -103,10 +107,20 @@ describe("SlicerEngines", () => {
       slicer_engines_list: [
         [engine()],
         [engine({ job: job({ done: 52_428_800, total: 209_715_200 }) })],
-        [engine({ job: { state: "running", canCancel: false, step: "checking" } })],
+        [
+          engine({
+            job: { state: "running", canCancel: false, step: "checking" },
+          }),
+        ],
         [installed()],
       ],
-      slicer_engine_install: [[engine({ job: { state: "running", canCancel: true, step: "resolving" } })]],
+      slicer_engine_install: [
+        [
+          engine({
+            job: { state: "running", canCancel: true, step: "resolving" },
+          }),
+        ],
+      ],
     });
     render(<SlicerEngines />);
     await act(async () => {});
@@ -153,7 +167,11 @@ describe("SlicerEngines", () => {
 
   it("checks a found engine once and says why one didn't start", async () => {
     const found = { origin: "found", path: "/usr/bin/prusa-slicer" } as const;
-    const health = { ok: false, version: null, detail: "libGL.so.1 is missing" };
+    const health = {
+      ok: false,
+      version: null,
+      detail: "libGL.so.1 is missing",
+    };
     answer({
       slicer_engines_list: [[prusa(found)]],
       slicer_engines_redetect: [[prusa({ ...found, health })]],
@@ -195,9 +213,42 @@ describe("SlicerEngines", () => {
     ]);
   });
 
+  it("shows the path you chose when an install finishes behind the file window", async () => {
+    const job = {
+      state: "running",
+      step: "unpacking",
+      done: null,
+      total: null,
+    } as unknown as SlicerEngine["job"];
+    const mine = prusa({
+      origin: "custom",
+      path: "/mine/prusa",
+      customPath: "/mine/prusa",
+      health: { ok: true, version: "2.9.8", detail: null },
+    });
+    const lists = [[prusa({ job })], [prusa()], [mine]];
+    let choose = (_: SlicerEngine[]) => {};
+    vi.mocked(call).mockImplementation((command: string) => {
+      if (command === "slicer_engines_list") return Promise.resolve(lists.length > 1 ? lists.shift()! : lists[0]);
+      return new Promise((resolve) => (choose = resolve as typeof choose));
+    });
+    render(<SlicerEngines />);
+    const c = await card("PrusaSlicer");
+    await userEvent.click(within(c).getByText("Use a copy you already have"));
+    await userEvent.click(within(c).getByRole("button", { name: /Browse/ }));
+    await waitFor(() => expect(lists).toHaveLength(1), { timeout: 3000 });
+    await act(async () => choose([mine]));
+    expect(await within(c).findByText("The path you chose")).toBeInTheDocument();
+  });
+
   it("can update a Flathub copy, which has no fixed version to compare", async () => {
     const health = { ok: true, version: "2.9.8", detail: null };
-    const copy = prusa({ origin: "managed", path: "/x", health, offeredVersion: null });
+    const copy = prusa({
+      origin: "managed",
+      path: "/x",
+      health,
+      offeredVersion: null,
+    });
     answer({ slicer_engines_list: [[copy]], slicer_engine_install: [[copy]] });
     render(<SlicerEngines />);
     await userEvent.click(await screen.findByRole("button", { name: "Update PrusaSlicer" }));
@@ -205,23 +256,34 @@ describe("SlicerEngines", () => {
   });
 
   it("offers an update for its own older copy", async () => {
-    answer({ slicer_engines_list: [[installed({ version: "7.0.1", update: true })]], slicer_engine_install: [[installed()]] });
+    answer({
+      slicer_engines_list: [[installed({ version: "7.0.1", update: true })]],
+      slicer_engine_install: [[installed()]],
+    });
     render(<SlicerEngines />);
-    const button = await screen.findByRole("button", { name: "Update Creality Print" });
+    const button = await screen.findByRole("button", {
+      name: "Update Creality Print",
+    });
     expect(button).toHaveTextContent("Update to 7.3.3");
     await userEvent.click(button);
     expect(calls().at(-1)).toEqual(["slicer_engine_install", { id: "creality-print" }]);
   });
 
   it("saves and clears a custom path, and keeps the text when it is refused", async () => {
-    const custom = installed({ origin: "custom", path: "/opt/cp/run", customPath: "/opt/cp/run" });
+    const custom = installed({
+      origin: "custom",
+      path: "/opt/cp/run",
+      customPath: "/opt/cp/run",
+    });
     answer({
       slicer_engines_list: [[engine()]],
       slicer_engine_set_path: [[custom], [engine()]],
     });
     render(<SlicerEngines />);
     await userEvent.click(await screen.findByText("Use a copy you already have"));
-    const input = screen.getByRole("textbox", { name: "Path to Creality Print" });
+    const input = screen.getByRole("textbox", {
+      name: "Path to Creality Print",
+    });
     vi.mocked(call).mockRejectedValueOnce("There is no file at that path.");
     await userEvent.type(input, "/opt/nope");
     await userEvent.click(screen.getByRole("button", { name: "Save path" }));
@@ -240,7 +302,9 @@ describe("SlicerEngines", () => {
 
   it("shows a failed install with its reason and lets it be tried again", async () => {
     const message = "Creality Print didn't start: libGL.so.1 is missing";
-    answer({ slicer_engines_list: [[engine({ job: { state: "failed", message } })]] });
+    answer({
+      slicer_engines_list: [[engine({ job: { state: "failed", message } })]],
+    });
     render(<SlicerEngines />);
     expect(await screen.findByRole("alert")).toHaveTextContent(message);
     expect(screen.getByRole("button", { name: "Install Creality Print" })).toBeEnabled();

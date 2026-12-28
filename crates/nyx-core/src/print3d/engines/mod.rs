@@ -261,6 +261,10 @@ pub fn set_default(config: &Path, id: EngineId) -> Result<(), String> {
     edit_settings(config, |s| s.default = id)
 }
 
+fn custom_path(config: &Path, id: EngineId) -> Option<PathBuf> {
+    read_settings(config).custom.remove(&id)
+}
+
 /// Use the program at `path` for an engine, or go back to looking for it when
 /// `path` is empty. A folder or a Mac app is searched for the program.
 pub fn set_custom_path(config: &Path, host: &Host, id: EngineId, path: &str) -> Result<(), String> {
