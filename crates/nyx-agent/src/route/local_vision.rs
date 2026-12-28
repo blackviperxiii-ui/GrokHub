@@ -498,6 +498,13 @@ fn clip_description(text: &str) -> Option<String> {
 
 fn describe_local(url: &str) -> Option<String> {
     let rt = super::local::runtime()?;
+    describe_with_local(rt.as_ref(), describe_input(url))
+}
+
+fn describe_with_local(
+    rt: &dyn super::local::LocalRuntime,
+    input: Vec<InputItem>,
+) -> Option<String> {
     if !rt.sees_pictures() {
         return None;
     }
@@ -505,7 +512,7 @@ fn describe_local(url: &str) -> Option<String> {
     let req = ResponsesRequest {
         model: "local".into(),
         effort: Some("low".into()),
-        input: describe_input(url),
+        input,
         conversation_id: HELPER_CLASS.into(),
         tools: Vec::new(),
         hosted_search: false,
@@ -516,6 +523,10 @@ fn describe_local(url: &str) -> Option<String> {
 }
 
 fn describe_online(url: &str, adult: bool) -> Option<String> {
+    describe_online_input(describe_input(url), adult)
+}
+
+fn describe_online_input(input: Vec<InputItem>, adult: bool) -> Option<String> {
     if !online_describe_allowed(adult) {
         return None;
     }
@@ -529,7 +540,7 @@ fn describe_online(url: &str, adult: bool) -> Option<String> {
     let req = ResponsesRequest {
         model: DEFAULT_MODEL.into(),
         effort: Some("low".into()),
-        input: describe_input(url),
+        input,
         conversation_id: HELPER_CLASS.into(),
         tools: Vec::new(),
         hosted_search: false,
@@ -549,15 +560,108 @@ fn describe_online(url: &str, adult: bool) -> Option<String> {
 }
 
 fn describe_input(url: &str) -> Vec<InputItem> {
+    picture_input(
+        url,
+        "Describe this picture for a model that cannot see it. Name the visible controls, the text, and where they sit. Keep it short.",
+    )
+}
+
+fn picture_input(url: &str, prompt: &str) -> Vec<InputItem> {
     vec![InputItem::Message {
         role: "user".into(),
         content: vec![
-            ContentPart::InputText(
-                "Describe this picture for a model that cannot see it. Name the visible controls, the text, and where they sit. Keep it short.".into(),
-            ),
+            ContentPart::InputText(prompt.to_string()),
             ContentPart::InputImage(url.to_string()),
         ],
     }]
+}
+
+/// Whether an installed local model can read pictures. Does not start a model.
+fn local_model_vision_installed() -> bool {
+    if !super::local::available() {
+        return false;
+    }
+    if super::local_sidecar::loaded().is_some_and(|l| {
+        l.launch.as_ref().is_some_and(|a| a.projector.is_some())
+            || projector_file(&l.model).is_some()
+    }) {
+        return true;
+    }
+    let dir = crate::perm::app_config_dir();
+    let Some(paths) = super::local_sidecar::resolve_paths(&dir) else {
+        return false;
+    };
+    projector_file(&paths.model).is_some()
+        || super::local_sidecar::on_disk(&dir)
+            .iter()
+            .any(|(_, model)| projector_file(model).is_some())
+}
+
+/// Whether model tagging has a configured vision model. Does not start a model
+/// or contact an online service.
+pub fn model_vision_available(config_dir: &Path) -> bool {
+    local_model_vision_installed() || helper_enabled_in(config_dir)
+}
+
+/// Tag a rendered 3D model through `background:vision`: the local llama.cpp
+/// vision model first, then the online helper only when the user enabled it.
+/// `Ok(None)` means no vision model is available right now.
+pub fn tag_model(
+    config_dir: &Path,
+    png: &[u8],
+    prompt: &str,
+    online: &dyn Fn() -> Option<Box<dyn ModelClient>>,
+) -> Result<Option<nyx_core::pulse_models::visual::VisualTags>, String> {
+    let url = nyx_core::pulse_models::visual::data_url(png);
+    let local = || {
+        if !local_model_vision_installed() {
+            return None;
+        }
+        if super::local_sidecar::in_flight() > 0 || super::local_sidecar::code_holds_sidecar() {
+            return None;
+        }
+        let _picture = PictureGuard::set(true);
+        let rt = super::local::runtime()?;
+        describe_with_local(rt.as_ref(), picture_input(&url, prompt))
+    };
+    let remote = || {
+        if !helper_enabled_in(config_dir) || nyx_core::offline::enabled() {
+            return None;
+        }
+        // A busy local model should be retried later rather than sending the
+        // picture online.
+        if local_model_vision_installed()
+            && (super::local_sidecar::in_flight() > 0 || super::local_sidecar::code_holds_sidecar())
+        {
+            return None;
+        }
+        let client = online()?;
+        let cancel = CancelToken::default();
+        let _scope = HelperScope::bind(client.as_ref(), &cancel);
+        describe_online_input(picture_input(&url, prompt), false)
+    };
+    tag_with(local, remote)
+}
+
+fn tag_with(
+    local: impl FnOnce() -> Option<String>,
+    remote: impl FnOnce() -> Option<String>,
+) -> Result<Option<nyx_core::pulse_models::visual::VisualTags>, String> {
+    use nyx_core::pulse_models::visual::VisualTags;
+    let mut error = None;
+    if let Some(reply) = local() {
+        match VisualTags::parse(&reply) {
+            Ok(tags) => return Ok(Some(tags)),
+            Err(e) => error = Some(e),
+        }
+    }
+    if let Some(reply) = remote() {
+        return VisualTags::parse(&reply).map(Some);
+    }
+    match error {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
 }
 
 /// Same gates as [`reads_online`]: never an 18+ turn, Local only, sensitive
@@ -891,6 +995,41 @@ mod tests {
             input[0],
             user(vec![ContentPart::InputText(BLIND_NOTE.into())])
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_tagging_prefers_local_vision_and_uses_fallback_only_when_needed() {
+        let local = r#"{"subject":"dragon","style":"organic","purpose":"decorative","print_technology":"resin","tags":["miniature"]}"#;
+        let online = r#"{"subject":"hook","style":"simple","purpose":"functional","print_technology":"fdm","tags":["wall"]}"#;
+        let got = tag_with(
+            || Some(local.into()),
+            || panic!("local result needs no fallback"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.subject, "dragon");
+        let got = tag_with(|| None, || Some(online.into())).unwrap().unwrap();
+        assert_eq!(got.subject, "hook");
+        let got = tag_with(|| Some("unreadable".into()), || Some(online.into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.subject, "hook");
+        assert_eq!(tag_with(|| None, || None).unwrap(), None);
+        assert!(tag_with(|| Some("unreadable".into()), || None).is_err());
+    }
+
+    #[test]
+    fn model_tagging_without_a_vision_model_sends_nothing_online() {
+        let dir =
+            std::env::temp_dir().join(format!("grokhub-model-vision-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let result = tag_model(&dir, b"image", "identify", &|| {
+            panic!("online vision is disabled")
+        });
+        assert_eq!(result.unwrap(), None);
+        assert!(!model_vision_available(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

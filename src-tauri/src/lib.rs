@@ -6193,6 +6193,14 @@ pub fn run() {
             print_lab::print_lab_telemetry,
             print_lab::print_lab_models,
             print_lab::print_lab_preview,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_next,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_save_render,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_render_failed,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_tag,
             print_lab::print_lab_filament,
             print_lab::print_lab_ensure_mesh_worker,
             print_lab::print_lab_split,
