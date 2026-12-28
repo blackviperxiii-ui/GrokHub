@@ -44,6 +44,7 @@ import {
 } from "./WorkflowPicker";
 import { ago } from "./ago";
 import { startPoll } from "./features/poll/startPoll";
+import { usePoll } from "./features/poll/usePoll";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import {
   BoardCardPreview,
@@ -180,10 +181,7 @@ export function Workboard({
 
   // The clock for "5m ago": read when the board or a log loads, and each minute.
   const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
+  usePoll(() => setNow(Date.now()), { intervalMs: 60_000 });
 
   const mutationGenRef = useRef(0);
   const busyRef = useRef(false);

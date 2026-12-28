@@ -164,7 +164,7 @@ describe("ChatTabs", () => {
     const menu = await screen.findByRole("menu", { name: "Chat tab" });
     await userEvent.click(within(menu).getByRole("menuitem", { name: /Clear chat/i }));
     await userEvent.click(await screen.findByRole("button", { name: "Clear chat" }));
-    await waitFor(() => expect(onError).toHaveBeenCalledWith("Error: disk full"));
+    await waitFor(() => expect(onError).toHaveBeenCalledWith("disk full"));
   });
 
   it("restores an archived chat from tools", async () => {
@@ -262,6 +262,19 @@ describe("ChatTabs", () => {
     await new Promise((done) => setTimeout(done, 0));
     expect(api.chatTabArchive).not.toHaveBeenCalled();
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("Ctrl+Shift+A says why when it can't look the chat up", async () => {
+    const onError = vi.fn();
+    api.listChatTabs.mockResolvedValueOnce([tab("shell-b", "Beta chat")]);
+    render(
+      <ChatTabs activeId="shell-new" draftEmpty={false} onSwitch={() => {}} onNew={() => {}} onClear={async () => {}} onError={onError} />,
+    );
+    await screen.findByRole("tab", { name: /Beta chat/i });
+    api.listChatTabs.mockRejectedValueOnce(new Error("invoke failed: disk full"));
+    await userEvent.keyboard("{Control>}{Shift>}A{/Shift}{/Control}");
+    await waitFor(() => expect(onError.mock.calls).toEqual([["disk full"]]));
+    expect(api.chatTabArchive).not.toHaveBeenCalled();
   });
 
   it("Ctrl+Shift+A leaves Main, an unsaved chat, and a hidden Chat tab alone", async () => {

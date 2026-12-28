@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { errorText } from "../../errorText";
 import { call } from "../../transport";
+import { startPoll } from "../poll/startPoll";
 import { setPrintLabPrinter } from "./contextView";
 import "./CameraFeed.css";
 
@@ -28,7 +29,7 @@ function openCamera(printer: string, video: HTMLVideoElement, handlers: CameraHa
   let closed = false;
   let peer: RTCPeerConnection | null = null;
   let stream: MediaStream | null = null;
-  let frameTimer: ReturnType<typeof setInterval> | undefined;
+  let stopFrameChecks: (() => void) | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let finishIce: (() => void) | undefined;
   const events = ["loadeddata", "playing", "timeupdate"];
@@ -37,7 +38,7 @@ function openCamera(printer: string, video: HTMLVideoElement, handlers: CameraHa
     if (closed) return;
     closed = true;
     clearTimeout(timeout);
-    clearInterval(frameTimer);
+    stopFrameChecks?.();
     finishIce?.();
     for (const event of events) video.removeEventListener(event, checkFrame);
     if (peer) {
@@ -66,7 +67,7 @@ function openCamera(printer: string, video: HTMLVideoElement, handlers: CameraHa
     if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return;
     receivedFrame = true;
     clearTimeout(timeout);
-    clearInterval(frameTimer);
+    stopFrameChecks?.();
     for (const event of events) video.removeEventListener(event, checkFrame);
     handlers.onFrame();
   }
@@ -77,7 +78,12 @@ function openCamera(printer: string, video: HTMLVideoElement, handlers: CameraHa
     }
     const pc = new RTCPeerConnection({ iceServers: [] });
     peer = pc;
-    timeout = setTimeout(() => fail(new Error("The chamber camera didn't send a video frame.")), CAMERA_TIMEOUT_MS);
+    timeout = setTimeout(() => {
+      // Frame checks pause while the window is hidden, but the failure guard
+      // still takes snapshots then: look once more before giving up.
+      checkFrame();
+      if (!receivedFrame) fail(new Error("The chamber camera didn't send a video frame."));
+    }, CAMERA_TIMEOUT_MS);
     pc.ontrack = (event) => {
       if (closed) {
         event.track.stop();
@@ -104,7 +110,7 @@ function openCamera(printer: string, video: HTMLVideoElement, handlers: CameraHa
     pc.oniceconnectionstatechange = checkConnection;
 
     for (const event of events) video.addEventListener(event, checkFrame);
-    frameTimer = setInterval(checkFrame, FRAME_CHECK_MS);
+    stopFrameChecks = startPoll(checkFrame, { intervalMs: FRAME_CHECK_MS });
 
     const transceiver = pc.addTransceiver("video", { direction: "recvonly" });
     preferH264(transceiver);

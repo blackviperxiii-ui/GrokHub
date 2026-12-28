@@ -1,7 +1,8 @@
 import { ChevronRight } from "lucide-react";
-import { memo, useEffect, useState } from "react";
+import { memo, useState } from "react";
 import { Markdown } from "../../Markdown";
 import { displayText } from "../../md";
+import { usePoll } from "../poll/usePoll";
 import { formatToolDetail, previewToolDetail } from "./toolDetail";
 import {
   argPreview,
@@ -23,10 +24,7 @@ import {
  * render again. Hidden from screen readers, which would read every tick. */
 export function LiveTimer({ since }: { since: number }) {
   const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+  usePoll(() => setNow(Date.now()), { intervalMs: 1000 });
   const text = seconds(now - since);
   return text ? (
     <span className="trace-timer" aria-hidden="true">

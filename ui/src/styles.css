@@ -2738,8 +2738,8 @@ button.md-copy {
   letter-spacing: var(--tracking-section);
 }
 
-/* Settings: a Back button and the categories across the top, the open page
-   in the middle, that category's pages down the right. Only the page scrolls. */
+/* Settings: a Back button and the categories across the top, that category's
+   pages down the left, the open page beside them. Only the page scrolls. */
 .settings-page {
   display: flex;
   flex-direction: column;
@@ -2807,7 +2807,6 @@ button.md-copy {
   position: sticky;
   top: 0;
   z-index: 1;
-  max-width: 520px;
   margin-bottom: 12px;
   padding: 4px 0 8px;
   background: var(--bg);
@@ -2828,9 +2827,9 @@ button.md-copy {
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding-left: 16px;
+  padding-right: 16px;
   /* Same red rule as the page title, standing up beside the section nav. */
-  border-left: 1px solid color-mix(in srgb, var(--section-rule) 75%, transparent);
+  border-right: 1px solid color-mix(in srgb, var(--section-rule) 75%, transparent);
 }
 
 .settings-side h2 {
@@ -2915,10 +2914,9 @@ button.md-copy {
   }
 
   .settings-side {
-    order: -1;
     width: auto;
-    padding-left: 0;
-    border-left: none;
+    padding-right: 0;
+    border-right: none;
     position: sticky;
     top: 0;
     z-index: 2;
@@ -2947,7 +2945,6 @@ button.md-copy {
   flex-direction: column;
   gap: 16px;
   width: 100%;
-  max-width: 520px;
   min-width: 0;
 }
 
@@ -3961,8 +3958,6 @@ button.danger:not(:disabled)::before {
   flex-direction: column;
   gap: 8px;
   align-items: flex-start;
-  border-top: 1px solid var(--border);
-  padding-top: 16px;
 }
 
 .local-status-row {
@@ -10313,20 +10308,7 @@ fieldset.channel label {
   line-height: var(--lh-caption);
 }
 
-/* Settings → PC helpers, files and printers: each helper's extras sit under
-   its own note, and the next helper starts a step lower. */
-.pc-files > * + * {
-  margin-top: var(--space-8);
-}
-
-.pc-files > .toggle-row {
-  margin-top: var(--space-16);
-}
-
-.pc-files > .toggle-row:first-child {
-  margin-top: 0;
-}
-
+/* Settings → PC helpers, files and printers. */
 .pc-files .list {
   padding-left: var(--space-16);
 }
@@ -12458,11 +12440,10 @@ fieldset.channel label {
   }
 
   .settings-page.page-shell .settings-side {
-    order: -1;
     width: auto;
     padding-left: 0;
     padding-right: 0;
-    border-left: none;
+    border-right: none;
     overflow: visible;
     position: static;
     background: var(--bg);

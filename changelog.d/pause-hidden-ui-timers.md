@@ -1,0 +1,1 @@
+- The app's clocks and elapsed-time counters stop while the window is hidden and catch up when it returns, so a minimized window uses less CPU and battery.

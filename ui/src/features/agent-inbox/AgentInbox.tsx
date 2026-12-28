@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { startPoll } from "../poll/startPoll";
+import { errorText } from "../../errorText";
 import {
   AGENT_GROUPS,
   actOnAgentRun,
@@ -71,7 +72,7 @@ export function AgentInbox({ onOpenChat }: { onOpenChat: (chatId: string) => voi
     try {
       setRuns(await actOnAgentRun(run.id, action));
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     } finally {
       busyRef.current = false;
       setBusy(null);

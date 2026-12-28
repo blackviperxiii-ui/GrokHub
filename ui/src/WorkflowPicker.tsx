@@ -67,10 +67,11 @@ export function WorkflowPicker({
   const [error, setError] = useState<string | null>(null);
 
   async function open() {
+    setError(null);
     try {
       setTemplates(await workflowTemplates());
     } catch (err) {
-      setError(String(err));
+      setError(errorText(err));
     }
   }
 
@@ -80,7 +81,11 @@ export function WorkflowPicker({
         <button type="button" className="quiet" onClick={() => void open()}>
           Add a workflow
         </button>
-        {error && <span className="card-status">{error}</span>}
+        {error && (
+          <span className="card-status status--error" role="alert">
+            {error}
+          </span>
+        )}
       </span>
     );
   }
