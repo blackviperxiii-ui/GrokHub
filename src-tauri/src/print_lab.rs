@@ -16,6 +16,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{capabilities, ShellState};
 
+#[path = "print_lab/context.rs"]
+pub(crate) mod context;
 #[path = "print_lab/fleet.rs"]
 pub(crate) mod fleet;
 #[path = "print_lab/library.rs"]
@@ -590,6 +592,19 @@ pub(crate) async fn print_lab_telemetry(
     require_print_lab()?;
     let dir = state.config_dir.clone();
     tauri::async_runtime::spawn_blocking(move || telemetry_view(&dir, &name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// The current Print Lab state. Reads only; never opens a USB printer.
+#[tauri::command]
+pub(crate) async fn print_lab_context(
+    state: State<'_, ShellState>,
+    request: Option<context::ContextRequest>,
+) -> Result<context::ContextReply, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || context::read(&dir, &request.unwrap_or_default()))
         .await
         .map_err(|e| e.to_string())?
 }

@@ -76,6 +76,7 @@ mod post_check;
 mod prefix_cache;
 pub mod prefix_guard;
 mod print_lab_chat;
+pub use print_lab_chat::fence_context as fence_print_lab_context;
 mod prompt;
 pub mod providers;
 mod reflect_pass;

@@ -1,4 +1,5 @@
 import { call, subscribe } from "../../transport";
+import type { PrintLabContextRequest } from "./contextView";
 
 export interface FleetCard {
   name: string;
@@ -244,6 +245,86 @@ export function printLabRename(
 
 export function printLabDelete(name: string): Promise<void> {
   return call<void>("print_lab_delete_model", { name, confirmed: true });
+}
+
+type ContextHeat = { current: number; target: number };
+
+/** Schema v1 of `print_lab_context`. Null means the value isn't known. */
+export interface PrintLabContext {
+  schema_version: 1;
+  stage: "prepare" | "sliced" | "sending" | "printing" | "resin";
+  model: {
+    name: string;
+    format: string;
+    bbox_mm: { x: number; y: number; z: number } | null;
+    is_watertight: boolean | null;
+    non_manifold_edges: number | null;
+    units_detected: string | null;
+    fits_build_volume: boolean | null;
+    painted_filaments: number[];
+  } | null;
+  printer: {
+    name: string;
+    online: boolean;
+    state: string | null;
+    temps: {
+      nozzle: ContextHeat | null;
+      bed: ContextHeat | null;
+      chamber: (ContextHeat & { source?: string }) | null;
+    };
+    progress: {
+      file: string | null;
+      file_position_pct: number | null;
+      time_left_s: number | null;
+      layer: number | null;
+      total_layers: number | null;
+    } | null;
+    errors: string[];
+    excluded_objects: string[];
+  } | null;
+  cfs: {
+    connected: boolean;
+    units: {
+      box_id: number | null;
+      slots: {
+        slot: string;
+        material_id: number | null;
+        state: "empty" | "manual" | "rfid" | "unread" | "unknown";
+        needs_edit: boolean | null;
+        type: string | null;
+        name: string | null;
+        percent: number | null;
+      }[];
+    }[];
+  };
+  slice: {
+    slicer: string | null;
+    slicer_version: string | null;
+    printer_profile: string | null;
+    prediction_s: number | null;
+    weight_g: number | null;
+    flushed_g: number | null;
+    exclude_object: boolean;
+  } | null;
+  resin: {
+    file: string | null;
+    format: string | null;
+    layers: number | null;
+    issues: { islands: number | null; suction_cups: number | null };
+  };
+  camera: { available: boolean; transport: string | null; snapshot_jpeg_attached: boolean };
+  allowed_actions: {
+    tier0: string[];
+    tier1: string[];
+    tier2_requires_confirmation: string[];
+  };
+}
+
+/** Read the current Print Lab state without changing the model or the printer. */
+export function printLabContext(
+  request: PrintLabContextRequest = { model: null },
+): Promise<{ print_lab_context: PrintLabContext }> {
+  return call<{ print_lab_context: PrintLabContext }>("print_lab_context", { request });
 }
 
 export interface TrashedModel {
