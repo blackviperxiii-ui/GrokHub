@@ -2907,7 +2907,6 @@ button.md-copy {
   .settings-body {
     flex-direction: column;
     gap: 12px;
-    flex: none;
   }
 
   .settings-pane {

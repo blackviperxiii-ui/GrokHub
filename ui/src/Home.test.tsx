@@ -1393,11 +1393,14 @@ describe("Home", () => {
       const rowSizes = () =>
         within(grid).getAllByRole("row").map((r) => within(r).getAllByRole("gridcell").length);
       expect(rowSizes()).toEqual([2, 3]);
+      // Tile 2 moves up a row; focus must stay on it.
+      within(grid).getAllByRole("gridcell")[2]!.focus();
 
       grid.style.gridTemplateColumns = "300px 300px 300px 300px 300px 300px";
       act(() => resized.forEach((cb) => cb()));
       expect(rowSizes()).toEqual([3, 2]);
       const cells = within(grid).getAllByRole("gridcell");
+      expect(cells[2]).toHaveFocus();
       cells[1]!.focus();
       await userEvent.keyboard("{ArrowDown}");
       expect(cells[4]).toHaveFocus();
