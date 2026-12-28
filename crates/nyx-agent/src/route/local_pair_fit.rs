@@ -173,7 +173,9 @@ pub fn dense_spill(meta: &GgufMeta, launch: &LaunchArgs) -> bool {
 
 /// Total VRAM the pair needs: orch GPU + worker GPU + margin.
 pub fn pair_vram_mb(orch_gpu: u64, worker_gpu: u64) -> u64 {
-    orch_gpu.saturating_add(worker_gpu).saturating_add(MARGIN_MB)
+    orch_gpu
+        .saturating_add(worker_gpu)
+        .saturating_add(MARGIN_MB)
 }
 
 /// Try KV ladder q8 → q8k/q4v → q4 for the worker (and optionally orch).
@@ -244,7 +246,9 @@ pub fn plan(
     verdict_for: &dyn Fn(&str) -> Option<bool>,
 ) -> Result<PairPlan, Decision> {
     if vram_mb == 0 {
-        return Err(Decision::RoleSplit("no GPU memory to share between both models"));
+        return Err(Decision::RoleSplit(
+            "no GPU memory to share between both models",
+        ));
     }
     let mut ranked: Vec<&WorkerCand> = workers.iter().collect();
     ranked.sort_by_key(|a| std::cmp::Reverse(worker_rank(a)));
@@ -258,8 +262,7 @@ pub fn plan(
             continue;
         }
         for &worker_kv in &kv_ladder() {
-            let w_launch =
-                worker_launch(&w.meta, super::local_pair::WORKER_CTX as u32, worker_kv);
+            let w_launch = worker_launch(&w.meta, super::local_pair::WORKER_CTX as u32, worker_kv);
             let w_gpu = worker_gpu_mb(&w.meta, &w_launch);
             for &orch_kv in &kv_ladder() {
                 match moe_offload_for(orch, orch_ctx, orch_kv, w_gpu, vram_mb, ram_mb) {

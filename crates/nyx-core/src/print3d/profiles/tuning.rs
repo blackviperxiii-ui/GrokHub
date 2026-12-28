@@ -120,7 +120,8 @@ impl ResolvedProfiles {
         let slower = slower.filter(|(key, limit)| now(key).is_some_and(|v| v > *limit));
         let stronger = tuning.purpose.at_least().iter().copied();
         let stronger = stronger.filter(|(key, limit)| now(key).is_none_or(|v| v < *limit));
-        let lower_prime = tuning.waste.reduce_purge_volume && now("prime_volume").is_none_or(|v| v > 25.0);
+        let lower_prime =
+            tuning.waste.reduce_purge_volume && now("prime_volume").is_none_or(|v| v > 25.0);
         let changes: Vec<(&str, f64)> = slower.chain(stronger).collect();
         let mut set = |key: &str, value: Value| {
             self.process.insert(key.into(), value);

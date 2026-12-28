@@ -8,10 +8,10 @@ pub mod adult_guard;
 pub mod agent_tasks;
 pub mod agent_team;
 pub mod amr;
+pub mod anticipation;
 pub mod app_json;
 pub mod app_lock;
 pub mod at_context;
-pub mod anticipation;
 pub mod attach;
 pub mod audio_check;
 pub mod auto_fix;
@@ -111,13 +111,13 @@ pub mod gguf_scan;
 pub mod git_cmd;
 pub mod goal;
 pub mod governor;
+pub mod gpu_arch;
 pub mod greeting;
 pub mod grok_loop;
 pub mod hands;
 pub mod harness_view;
 pub mod health;
 pub mod heartbeat;
-pub mod gpu_arch;
 pub mod heartbeat_throttle;
 pub mod hf_gguf;
 pub mod history;
@@ -135,9 +135,9 @@ pub mod matter_sidecar;
 pub mod recap;
 pub mod thread_otbr;
 pub use nyx_proto::hub_sync;
+pub mod creative_moments;
 pub mod hygiene;
 pub mod ideas;
-pub mod creative_moments;
 pub mod image_engine;
 pub mod imagine;
 pub use nyx_proto::inhabit;
@@ -247,9 +247,9 @@ pub mod review;
 pub mod review_pass;
 pub mod rewind;
 pub mod rhythm;
+pub mod rocm_engine;
 pub mod routine;
 pub mod run_metrics;
-pub mod rocm_engine;
 pub mod runtime_download;
 pub mod scheduler_lease;
 pub mod screen_record;
@@ -336,8 +336,8 @@ pub use ask_offers::{
     WINDOW_MS as ASK_OFFER_WINDOW_MS,
 };
 pub use at_context::{
-    attach_at_context_with, find_at_refs, read_symbol_snippet, resolve_symbol_ctags, AtKind,
-    AtRef, Typed, ATTACHED_CONTEXT_HEADER, ATTACHED_TOTAL_CAP, FOLDER_ENTRY_CAP, GIT_COMMIT_CAP,
+    attach_at_context_with, find_at_refs, read_symbol_snippet, resolve_symbol_ctags, AtKind, AtRef,
+    Typed, ATTACHED_CONTEXT_HEADER, ATTACHED_TOTAL_CAP, FOLDER_ENTRY_CAP, GIT_COMMIT_CAP,
 };
 pub use attach::{
     append_composer, attach_chip_label, attach_kind, attach_name, attach_prompt_line,
@@ -596,14 +596,15 @@ pub use imagine::{
     parse_video_job_status, parse_video_request_id, parse_video_url, pick_fresh_seed,
     retired_imagine_model, try_imagine_video_body, validate_video_keyframes, video_bytes_data_uri,
     video_failure_detail, video_moderation_blocked, video_request_body, video_resolution_for,
-    wall_can_paint, wall_curate_seed, wall_due, wall_evict, wall_gif_from_generation, wall_mark_legacy_saved, ImageEditReq,
-    ImageGenerationReq, ImagineKind, ImagineMediaClick, ImagineSpec, ImagineToolboxDock,
-    ImagineVideoOp, ImagineWall, MediaSourceRef, ReferenceAudio, StorageOptions, VideoBodyReq,
-    VideoJobStatus, VideoKeyframe, WallGif, WallSeed, WallSlot, DEFAULT_IMAGINE_MODEL,
-    DEFAULT_VIDEO_MODEL, FALLBACK_IMAGINE_MODEL, FALLBACK_VIDEO_MODEL, IMAGINE_API_ASPECTS,
-    IMAGINE_ASPECTS, IMAGINE_IMAGE_MODELS, IMAGINE_QUALITIES, IMAGINE_STYLES, IMAGINE_TOOLBOX_PAD,
-    IMAGINE_VIDEO_DURS, IMAGINE_VIDEO_MODELS, IMAGINE_VIDEO_RES, IMAGINE_WALL_GAP,
-    MASK_PROMPT_NOTE, MAX_VIDEO_KEYFRAMES, WALL_GIF_EVERY_MS, WALL_GIF_MAX, WALL_SEEDS,
+    wall_can_paint, wall_curate_seed, wall_due, wall_evict, wall_gif_from_generation,
+    wall_mark_legacy_saved, ImageEditReq, ImageGenerationReq, ImagineKind, ImagineMediaClick,
+    ImagineSpec, ImagineToolboxDock, ImagineVideoOp, ImagineWall, MediaSourceRef, ReferenceAudio,
+    StorageOptions, VideoBodyReq, VideoJobStatus, VideoKeyframe, WallGif, WallSeed, WallSlot,
+    DEFAULT_IMAGINE_MODEL, DEFAULT_VIDEO_MODEL, FALLBACK_IMAGINE_MODEL, FALLBACK_VIDEO_MODEL,
+    IMAGINE_API_ASPECTS, IMAGINE_ASPECTS, IMAGINE_IMAGE_MODELS, IMAGINE_QUALITIES, IMAGINE_STYLES,
+    IMAGINE_TOOLBOX_PAD, IMAGINE_VIDEO_DURS, IMAGINE_VIDEO_MODELS, IMAGINE_VIDEO_RES,
+    IMAGINE_WALL_GAP, MASK_PROMPT_NOTE, MAX_VIDEO_KEYFRAMES, WALL_GIF_EVERY_MS, WALL_GIF_MAX,
+    WALL_SEEDS,
 };
 pub use inhabit::{can_inhabit, inhabit_bundle_usable, inhabit_ready, InhabitBundle};
 pub use journal::{

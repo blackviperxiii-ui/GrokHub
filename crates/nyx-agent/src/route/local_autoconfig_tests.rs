@@ -2924,7 +2924,14 @@ fn the_prompt_cache_takes_half_the_ram_the_launch_leaves_on_any_machine() {
         (240_000, GovState::RampUp, 90),
     ] {
         let p = cpu(262_144, Some(free));
-        let l = autoconfig(&p, &dense_4b(), Backend::Cpu, state, &Overrides::default(), None);
+        let l = autoconfig(
+            &p,
+            &dense_4b(),
+            Backend::Cpu,
+            state,
+            &Overrides::default(),
+            None,
+        );
         let need = launch_need_mb(&dense_4b(), &l).1;
         let cache = prompt_cache_mb(&p, &dense_4b(), &l, state, 0);
         assert_eq!(cache, (free * pct / 100 - need) / 2, "{free}");
@@ -2932,7 +2939,10 @@ fn the_prompt_cache_takes_half_the_ram_the_launch_leaves_on_any_machine() {
     // Free RAM unknown: installed RAM minus the OS reserve stands in.
     assert_eq!(
         on(&cpu(32_768, None), GovState::Normal),
-        on(&cpu(32_768, Some(32_768 - RAM_RESERVE_MB)), GovState::Normal)
+        on(
+            &cpu(32_768, Some(32_768 - RAM_RESERVE_MB)),
+            GovState::Normal
+        )
     );
 }
 

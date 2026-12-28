@@ -264,9 +264,7 @@ pub(super) fn run(
                     continue;
                 }
                 let card = p3::discovery_card(&item, now_ms);
-                if signals.allows_card(&card)
-                    && nyx_core::update_feed::post_update(cards, card)
-                {
+                if signals.allows_card(&card) && nyx_core::update_feed::post_update(cards, card) {
                     present.push(fp.clone());
                     added.push(fp);
                 }

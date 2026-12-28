@@ -302,7 +302,10 @@ mod tests {
         let d = HomeLayout::default();
         assert_eq!(d.version, 2);
         assert_eq!(d.large, "workboard");
-        assert_eq!(d.medium, vec!["decisions".to_string(), "pc_loadout".to_string()]);
+        assert_eq!(
+            d.medium,
+            vec!["decisions".to_string(), "pc_loadout".to_string()]
+        );
         assert_eq!(
             d.small,
             [
@@ -315,7 +318,10 @@ mod tests {
         assert!(d.xp_bar);
         assert_eq!(d.preset, "command_center");
         assert_eq!(HomePreset::CommandCenter.label(), "Command Center");
-        assert_eq!(HomePreset::parse("default"), Some(HomePreset::CommandCenter));
+        assert_eq!(
+            HomePreset::parse("default"),
+            Some(HomePreset::CommandCenter)
+        );
         assert_eq!(HomePreset::parse("streamer"), Some(HomePreset::Streamer));
     }
 

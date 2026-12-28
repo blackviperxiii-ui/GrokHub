@@ -303,9 +303,7 @@ pub fn note_reply_timings(timings: &serde_json::Value) {
     if timings.is_null() || !timings.is_object() {
         return;
     }
-    *LAST_REPLY_TIMINGS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(timings.clone());
+    *LAST_REPLY_TIMINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(timings.clone());
 }
 
 /// Take the pending reply timings, clearing them.

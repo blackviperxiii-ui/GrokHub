@@ -1252,10 +1252,7 @@ pub fn starter_card(file_mb: u64) -> ModelCard {
 /// Stable registry id from a file name and a short hash prefix.
 pub fn discovered_model_id(path: &std::path::Path, sha256: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
     let mut safe = String::with_capacity(stem.len());
     for c in stem.chars() {
         if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {

@@ -273,14 +273,18 @@ fn folder_facts(config_dir: &Path, facts: &mut Vec<String>) {
 /// Pure evaluation of engine variant/pin, GPU/driver, Vulkan loader/ICD,
 /// HIP/ROCm Tensile readiness, and CPU-loaded-on-a-GPU-plan degradation.
 /// Returns `(details, facts, degraded_reason)`.
-pub fn diagnose_environment(input: &EnvironmentInput) -> (DoctorDetails, Vec<String>, Option<String>) {
+pub fn diagnose_environment(
+    input: &EnvironmentInput,
+) -> (DoctorDetails, Vec<String>, Option<String>) {
     let mut facts = Vec::new();
     let primary_gpu = input
         .gpus
         .iter()
         .find(|g| g.discrete())
         .or_else(|| input.gpus.first());
-    let gpu_name = primary_gpu.map(|g| g.name.clone()).filter(|s| !s.is_empty());
+    let gpu_name = primary_gpu
+        .map(|g| g.name.clone())
+        .filter(|s| !s.is_empty());
     let driver = primary_gpu
         .map(|g| g.driver.clone())
         .filter(|s| !s.is_empty());
@@ -289,10 +293,7 @@ pub fn diagnose_environment(input: &EnvironmentInput) -> (DoctorDetails, Vec<Str
     if input.installed_variant.is_some() || input.selected_variant.is_some() {
         let inst = input.installed_variant.as_deref().unwrap_or("none");
         let sel = input.selected_variant.as_deref().unwrap_or("unknown");
-        if input.installed_variant.is_some()
-            && input.selected_variant.is_some()
-            && inst != sel
-        {
+        if input.installed_variant.is_some() && input.selected_variant.is_some() && inst != sel {
             facts.push(format!(
                 "Engine variant: installed {inst}, selected {sel} (mismatch)."
             ));
