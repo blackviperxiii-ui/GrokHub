@@ -4263,6 +4263,11 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
                 "get_home_layout" => out(block_on(home_read(home, home::layout_page))?),
                 "get_home_slot" => {
                     let module = module.unwrap_or_default();
+                    if module == "what_to_play"
+                        && args.get("reroll").and_then(serde_json::Value::as_bool) == Some(true)
+                    {
+                        home_tiles::reroll_what_to_play();
+                    }
                     out(block_on(home_read(home, move |src| {
                         home::slot_tile(&module, src)
                     }))?)
@@ -6146,6 +6151,7 @@ pub fn run() {
             home::get_home_slot,
             home_center::get_home_center,
             home_center::get_home_center_snapshot,
+            home_center::dismiss_home_open_loop,
             get_pc_snapshot,
             startup_timing::ui_ready,
             get_mission,

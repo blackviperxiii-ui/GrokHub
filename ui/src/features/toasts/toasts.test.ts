@@ -75,4 +75,19 @@ describe("toast model", () => {
     expect(toastDuration(undo)).toBe(TOAST_ACTION_MS);
     expect([TOAST_MS, TOAST_ACTION_MS]).toEqual([4000, 10000]);
   });
+
+  it("honors a custom durationMs and spends undoHomeTriage actions", () => {
+    let notices = pushNotice(
+      NO_NOTICES,
+      "info",
+      "Dismissed item",
+      0,
+      { kind: "undoHomeTriage", label: "Undo", id: "t1" },
+      "Home",
+      6000,
+    );
+    expect(toastDuration(notices.items[0])).toBe(6000);
+    notices = spendAction(notices, 1);
+    expect(notices.items[0].action).toBeUndefined();
+  });
 });

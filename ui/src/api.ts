@@ -3100,7 +3100,12 @@ export interface MissionPage {
 }
 
 export type HomeTile =
-  | { kind: "objectives"; mission: Mission | null; xp: Xp; followUp?: FollowUp }
+  | {
+      kind: "objectives";
+      today: { id: string; title: string; detail: string; done: boolean }[];
+      xp: Xp;
+      followUp?: FollowUp;
+    }
   | { kind: "streak"; xp: Xp }
   | {
       kind: "recentChats";
@@ -3117,7 +3122,7 @@ export type HomeTile =
       idea: { id: string; title: string; action: string; skill: boolean } | null;
     }
   | { kind: "personality"; name: string; picture: string | null }
-  | { kind: "upNext"; games: { appId: number; name: string }[] }
+  | { kind: "upNext"; games: { appId: number; name: string; detail?: string }[] }
   | { kind: "error"; message: string }
   /** Any other module, in the shared tile model. */
   | { kind: "view"; view: TileView };
@@ -3129,6 +3134,7 @@ export type TileState =
 /** What a tile, row or button does; Home maps it onto its routes. */
 export type TileAction =
   | { kind: "ask"; ask: string }
+  | { kind: "draftIdea"; id: string; text: string }
   | { kind: "openChat"; id: string }
   | { kind: "nav"; page: string; entityId?: string; anchorId?: string }
   | { kind: "settings"; section: string }
@@ -3205,8 +3211,13 @@ export function getHomeLayout(conversationId?: string): Promise<HomePage> {
   return invoke<HomePage>("get_home_layout", { clock: wallClock(), conversationId });
 }
 
-export function getHomeSlot(module: string, conversationId?: string): Promise<HomeTile> {
-  return invoke<HomeTile>("get_home_slot", { clock: wallClock(), module, conversationId });
+export function getHomeSlot(module: string, conversationId?: string, reroll?: boolean): Promise<HomeTile> {
+  return invoke<HomeTile>("get_home_slot", {
+    clock: wallClock(),
+    module,
+    conversationId,
+    ...(reroll ? { reroll: true } : {}),
+  });
 }
 
 export function uiReady(mark?: string, uiMs?: number): Promise<void> {
