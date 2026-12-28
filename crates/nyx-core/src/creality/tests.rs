@@ -527,6 +527,11 @@ fn a_file_sliced_with_a_measured_pressure_advance_skips_the_self_test() {
     assert_eq!(sent("\"manual pressure advance\";\"\""), json!(0));
     // Only the second filament was measured, and this file never uses it.
     assert_eq!(sent("\"\";\"manual pressure advance\""), json!(1));
+    // Bambu Studio writes them with commas and no quotes.
+    assert_eq!(sent("manual pressure advance,\\\"\\\""), json!(0));
+    assert_eq!(sent("\\\"\\\",manual pressure advance"), json!(1));
+    // Commas inside a note don't tell whose it is.
+    assert_eq!(sent("manual pressure advance,dry, 8 h"), json!(1));
     assert_eq!(sent("\"\";\"dry before use\""), json!(1));
 }
 
