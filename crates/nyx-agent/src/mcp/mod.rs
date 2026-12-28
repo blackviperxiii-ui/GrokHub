@@ -3794,7 +3794,7 @@ mod tests {
             decide_with(&desk_on, "use_tool", send, true, None, ws, None),
             Decision::Refuse(reason) if reason.contains("cannot be backed up")
         ));
-        let ask = crate::harness::provenance::ask_for_test("Send an email to a@example.com");
+        let _ask = crate::harness::provenance::ask_for_test("Send an email to a@example.com");
         assert_eq!(
             decide_with(&desk_on, "use_tool", send, true, None, ws, None),
             Decision::Run
