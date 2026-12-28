@@ -2190,7 +2190,7 @@ mod tests {
         }
     }
 
-    /// Every Code tab command runs code, pushes, deploys or reads the project
+    /// Every project chat command runs code, pushes, deploys or reads the project
     /// on the computer: none is a web command. The names are read from the
     /// window's own handler list, so a new one is covered the day it is added.
     #[test]

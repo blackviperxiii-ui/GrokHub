@@ -1,4 +1,4 @@
-//! Code tab diff ranges beyond "Uncommitted": what the last agent turn
+//! Project chat diff ranges beyond "Uncommitted": what the last agent turn
 //! changed, and what this branch changed against its base.
 //!
 //! Both compare git trees. The working files become a tree through a scratch
@@ -24,7 +24,7 @@ const MARKS_KEEP: usize = 64;
 /// Bases tried, in order, after `origin/HEAD`.
 const BASES: &[&str] = &["origin/main", "origin/master", "main", "master"];
 
-/// A diff range the Code tab offers next to "Uncommitted".
+/// A diff range project chat offers next to "Uncommitted".
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Range {

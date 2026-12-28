@@ -4,7 +4,7 @@ version.workspace = true
 rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The Code tab's logic, shared by the cabin and the Tauri shell."
+description = "Project chat's logic, shared by the cabin and the Tauri shell."
 publish = false
 
 [lints]

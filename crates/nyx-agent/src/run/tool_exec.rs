@@ -660,7 +660,7 @@ fn gate_tool_call(
         input.perms,
     );
     let base = refuse_without_workspace(&call.name, input.workspace, base);
-    // A Code tab session's own guard (its push guard) after the gate.
+    // A project chat's own guard (its push guard) after the gate.
     let base = crate::code_guard::apply(
         input.conversation_id,
         &call.name,
@@ -1059,7 +1059,7 @@ fn abandon_calls(
     }
 }
 
-/// Before a tool call executes in a Code tab session, back up whenever the call
+/// Before a tool call executes in a project chat, back up whenever the call
 /// is a risky-looking action. Nonstop sessions take their work-branch
 /// checkpoint instead, which is the same kind of saved backup.
 fn prepare_code_panel_backup(

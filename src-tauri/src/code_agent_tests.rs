@@ -10,7 +10,7 @@ fn the_skills_block_carries_every_bundled_skill_in_full() {
     let cfg = std::env::temp_dir().join(format!("code-agent-cfg-{}", std::process::id()));
     let _config = nyx_agent::perm::ConfigGuard::set(&cfg);
     let block = skills_block();
-    assert!(block.starts_with("## Coding skills (always on in the Code tab)\n\n"));
+    assert!(block.starts_with("## Coding skills (always on in a project chat)\n\n"));
     for name in [
         "qa-walkthrough",
         "av-qa-walkthrough",
@@ -174,7 +174,7 @@ fn a_code_session_prompt_drops_chat_personality() {
     assert!(coding.contains(SKILLS_HEAD));
     assert!(
         !coding.contains(voice),
-        "Code tab must not carry chat personality: {coding}"
+        "project chat must not carry chat personality: {coding}"
     );
     bind(&dir, "code-agent-no-voice", false);
     let plain = crate::agent::system_prompt_for(&dir, false, voice, "code-agent-no-voice", false);
@@ -182,7 +182,7 @@ fn a_code_session_prompt_drops_chat_personality() {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
-/// Order 0.109: Code tab knows it is Nyx; Assigned-to-Nyx cards are yours.
+/// Order 0.109: project chat knows it is Nyx; Assigned-to-Nyx cards are yours.
 #[test]
 fn a_code_session_prompt_names_nyx_as_identity() {
     let cfg = std::env::temp_dir().join(format!("code-agent-nyx-cfg-{}", std::process::id()));

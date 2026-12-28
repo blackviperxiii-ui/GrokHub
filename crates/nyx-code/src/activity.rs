@@ -1,4 +1,4 @@
-//! The Code tab's activity log: one JSON line per push, PR, new branch,
+//! Project chat's activity log: one JSON line per push, PR, new branch,
 //! blocked attempt, deploy, secret change, editor save, terminal session,
 //! commit or waived review finding, in `code-activity.jsonl` in the config
 //! folder. Commands and summaries pass through the secret redactor (and any
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub const FILE: &str = "code-activity.jsonl";
-/// The newest entries the Code tab shows.
+/// The newest entries project chat shows.
 pub const SHOW: usize = 50;
 /// Lines kept when the setting is unreadable.
 pub const KEEP_DEFAULT: usize = 2000;
@@ -43,7 +43,7 @@ pub struct Entry {
     /// `github` or `other`.
     pub host: String,
     pub branch: String,
-    /// The exact command, as the Code tab showed it.
+    /// The exact command, as project chat showed it.
     pub command: String,
     /// Empty. Lines written by older builds hold `ask` or `autoBeta`.
     pub mode: String,
@@ -126,7 +126,7 @@ pub fn list_for_key(config_dir: &Path, repo_key: &str, limit: usize) -> Vec<Entr
     newest(config_dir, limit, |e| e.repo_key == repo_key)
 }
 
-/// What the Code tab shows: the newest `limit` entries of the project in
+/// What project chat shows: the newest `limit` entries of the project in
 /// `workspace`, newest first.
 pub fn list_for(config_dir: &Path, workspace: &Path, limit: usize) -> Vec<Entry> {
     let key = crate::runs::repo_key(workspace, crate::repo::origin_url(workspace).as_deref());

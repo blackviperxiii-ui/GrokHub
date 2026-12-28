@@ -9426,7 +9426,7 @@ button.trace-row:hover {
   word-break: break-word;
 }
 
-/* Code tab: the project bar, its project list and the open project's sessions. */
+/* The project list and a project's sessions. */
 .code-projects,
 .code-sessions {
   display: flex;
@@ -9501,7 +9501,7 @@ button.trace-row:hover {
   scrollbar-width: thin;
 }
 
-/* Code tab: changed files on the left, the open diff on the right. */
+/* Changed files on the left, the open diff on the right. */
 .code-head {
   display: flex;
   flex-wrap: wrap;
@@ -9998,7 +9998,7 @@ fieldset.channel label {
   overflow-wrap: anywhere;
 }
 
-/* Code tab editor and terminal. */
+/* Editor and terminal panes. */
 .code-editor,
 .code-terminal {
   margin-top: 8px;
@@ -10109,39 +10109,6 @@ fieldset.channel label {
   overflow-wrap: anywhere;
 }
 
-.code-editor-host {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-}
-
-.code-editor-host .cm-editor {
-  height: 60vh;
-  font-size: var(--font-caption);
-  background: var(--panel);
-  color: var(--text);
-}
-
-.code-editor-host .cm-editor.cm-focused {
-  outline: none;
-}
-
-/* The ring goes on the frame: inside it, the frame's own clipping cuts it off. */
-.code-editor-host:focus-within {
-  box-shadow: var(--ring);
-}
-
-.code-editor-host .cm-gutters {
-  background: var(--bg);
-  color: var(--muted);
-  border-right: 1px solid var(--border);
-}
-
-.code-editor-host .cm-activeLine,
-.code-editor-host .cm-activeLineGutter {
-  background: color-mix(in srgb, var(--red) 6%, transparent);
-}
-
 .code-terminal-host {
   height: 40vh;
   padding: 8px;
@@ -10158,72 +10125,6 @@ fieldset.channel label {
 .code-projects-host[hidden],
 .code-helpers-host[hidden] {
   display: none;
-}
-
-.code-editor-host .cm-cursor {
-  border-left-color: var(--text);
-}
-
-.code-editor-host .cm-selectionBackground,
-.code-editor-host .cm-focused .cm-selectionBackground,
-.code-editor-host .cm-content ::selection {
-  background: color-mix(in srgb, var(--red) 28%, transparent);
-}
-
-.code-editor-host .cm-matchingBracket {
-  background: color-mix(in srgb, var(--red) 18%, transparent);
-  outline: 1px solid color-mix(in srgb, var(--red) 50%, transparent);
-}
-
-/* Find/replace panel and match marks: app theme tokens only. */
-.code-editor-host .cm-panels {
-  background: var(--bg);
-  color: var(--text);
-  border-color: var(--border);
-}
-
-.code-editor-host .cm-panel.cm-search {
-  background: var(--bg);
-  color: var(--text);
-  font-family: inherit;
-}
-
-.code-editor-host .cm-panel.cm-search input,
-.code-editor-host .cm-panel.cm-search .cm-textfield {
-  background: var(--panel);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  font: inherit;
-}
-
-.code-editor-host .cm-panel.cm-search .cm-button,
-.code-editor-host .cm-panel.cm-search button {
-  background: var(--panel);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  font: inherit;
-}
-
-.code-editor-host .cm-panel.cm-search label {
-  color: var(--muted);
-}
-
-.code-editor-host .cm-panel.cm-search [name="close"] {
-  color: var(--muted);
-}
-
-.code-editor-host .cm-searchMatch {
-  background: color-mix(in srgb, var(--steel) 35%, transparent);
-}
-
-.code-editor-host .cm-searchMatch-selected {
-  background: color-mix(in srgb, var(--accent) 40%, transparent);
-}
-
-.code-editor-host .cm-selectionMatch {
-  background: color-mix(in srgb, var(--steel) 22%, transparent);
 }
 
 .episode {
@@ -10441,12 +10342,7 @@ fieldset.channel label {
   margin-top: var(--space-4);
 }
 
-/* Code tab: agent LEFT (wide), editor/side tabs RIGHT (narrow), drag handle. */
-.code-tab {
-  gap: 0;
-  align-items: stretch;
-}
-
+/* An embedded project chat's own column. */
 .code-agent {
   flex: 1 1 var(--code-agent-pct, 62%);
   /* Give way before the side column does: it keeps its 300px, plus the
@@ -10722,17 +10618,6 @@ fieldset.channel label {
   outline-offset: 2px;
 }
 
-.code-tab > .code-side {
-  flex: 1 1 calc(100% - var(--code-agent-pct, 62%));
-  min-width: 300px;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-8);
-  padding-left: var(--space-8);
-  overflow: hidden;
-}
-
 .code-side-tabs {
   display: flex;
   flex: none;
@@ -10804,11 +10689,6 @@ fieldset.channel label {
 
 /* A narrow window stacks them: agent on top, side column under. */
 @media (max-width: 899px) {
-  .views > .code-tab:not([hidden]) {
-    flex-direction: column;
-    overflow-y: auto;
-  }
-
   .code-agent {
     flex: 0 0 auto;
     min-width: 0;
@@ -10824,16 +10704,6 @@ fieldset.channel label {
 
   .code-split-handle {
     display: none;
-  }
-
-  .code-tab > .code-side {
-    flex: 0 0 auto;
-    min-width: 0;
-    overflow-y: visible;
-    padding-left: 0;
-    border-left: none;
-    border-top: 1px solid var(--border);
-    padding-top: var(--space-8);
   }
 }
 
@@ -11325,7 +11195,7 @@ fieldset.channel label {
   animation: none;
 }
 
-/* vstack skill library: sync status on the Skills page and Code tab, and a scrolling filter list. */
+/* vstack skill library: sync status on the Skills page, and a scrolling filter list. */
 .vstack-sync {
   display: flex;
   flex-wrap: wrap;
@@ -11570,9 +11440,8 @@ fieldset.channel label {
   display: none;
 }
 
-/* Preserve flex-row split panes (`Chat`, `Code`) while filling full area. */
-.chat-frame.page-shell,
-.code-tab.page-shell {
+/* Preserve flex-row split panes (`Chat`) while filling full area. */
+.chat-frame.page-shell {
   flex-direction: row;
   height: 100%;
   min-height: 100%;
@@ -11682,53 +11551,6 @@ fieldset.channel label {
   .chat-frame.page-shell > .chat-left,
   .chat-frame.page-shell > .chat-snapshot {
     display: none;
-  }
-}
-
-/* Core -> Code: stack panes when the page container itself is narrow (not viewport). */
-.code-tab.page-shell > .code-side {
-  container: code-side / inline-size;
-}
-
-@container views (max-width: 780px) {
-  .views > .code-tab.page-shell:not([hidden]) {
-    flex-direction: column;
-    overflow-y: auto;
-  }
-
-  .code-tab.page-shell > .code-agent {
-    flex: 0 0 auto;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    min-height: 45vh;
-    padding-right: 0;
-  }
-
-  .code-tab.page-shell > .code-split-handle {
-    display: none;
-  }
-
-  .code-tab.page-shell > .code-side {
-    flex: 0 0 auto;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    overflow-y: visible;
-    padding-left: 0;
-    border-left: none;
-    border-top: 1px solid var(--border);
-    padding-top: var(--space-8);
-  }
-}
-
-@container code-side (max-width: 540px) {
-  .code-split {
-    grid-template-columns: 1fr;
-  }
-
-  .code > .code-split > .code-changed {
-    max-height: 35vh;
   }
 }
 
@@ -12646,57 +12468,6 @@ fieldset.channel label {
   border-color: var(--red-dim);
 }
 
-/* Code: replace loud 6px divider bar with centered 1px hairline; de-box inactive side tabs. */
-.code-tab.page-shell > .code-split-handle {
-  background: linear-gradient(
-    to right,
-    transparent 2px,
-    var(--border) 2px,
-    var(--border) 3px,
-    transparent 3px
-  );
-  transition: background var(--t-fast) var(--ease-out);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .code-tab.page-shell > .code-split-handle:hover {
-    background: linear-gradient(
-      to right,
-      transparent 2px,
-      var(--red) 2px,
-      var(--red) 3px,
-      transparent 3px
-    );
-  }
-}
-
-.code-tab.page-shell > .code-split-handle:focus-visible {
-  background: linear-gradient(
-    to right,
-    transparent 2px,
-    var(--red) 2px,
-    var(--red) 3px,
-    transparent 3px
-  );
-}
-
-.code-tab.page-shell .code-side-tabs [role="tab"]:not([aria-selected="true"]) {
-  border-color: transparent;
-  color: var(--muted);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .code-tab.page-shell .code-side-tabs [role="tab"]:not([aria-selected="true"]):hover {
-    color: var(--text);
-    background: var(--hover);
-  }
-}
-
-.code-tab.page-shell .code-side-tabs [role="tab"]:not([aria-selected="true"]):focus-visible {
-  color: var(--text);
-  background: var(--hover);
-}
-
 /* Library: covers dominate; calm filter bar, quiet detail shell, prominent Play action. */
 .library.page-shell .library-head .switch button:not([aria-pressed="true"]) {
   border-color: transparent;
@@ -12799,9 +12570,7 @@ fieldset.channel label {
   .home-row,
   .quick-chip-item,
   .chat-frame .composer,
-  .code-tab .composer,
   .chat-frame.page-shell .card,
-  .code-tab.page-shell > .code-split-handle,
   .library.page-shell .library-tile,
   .palette input,
   .memory.page-shell button.danger,
@@ -12819,9 +12588,7 @@ fieldset.channel label {
 :root[data-reduce-motion="true"] .home-row,
 :root[data-reduce-motion="true"] .quick-chip-item,
 :root[data-reduce-motion="true"] .chat-frame .composer,
-:root[data-reduce-motion="true"] .code-tab .composer,
 :root[data-reduce-motion="true"] .chat-frame.page-shell .card,
-:root[data-reduce-motion="true"] .code-tab.page-shell > .code-split-handle,
 :root[data-reduce-motion="true"] .library.page-shell .library-tile,
 :root[data-reduce-motion="true"] .palette input,
 :root[data-reduce-motion="true"] .memory.page-shell button.danger,
@@ -13803,8 +13570,7 @@ fieldset.channel label {
 }
 
 /* Composer & quick chips: unified two-tier composer dock, calm secondary controls, aligned Send CTA */
-.chat-frame .composer,
-.code-tab .composer {
+.chat-frame .composer {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -13819,53 +13585,44 @@ fieldset.channel label {
     box-shadow var(--t-base) var(--ease-out);
 }
 
-:root[data-theme="light"] .chat-frame .composer,
-:root[data-theme="light"] .code-tab .composer {
+:root[data-theme="light"] .chat-frame .composer {
   border-color: var(--field-border);
 }
 
 @media (prefers-color-scheme: light) {
-  :root:not([data-theme]) .chat-frame .composer,
-  :root:not([data-theme]) .code-tab .composer {
+  :root:not([data-theme]) .chat-frame .composer {
     border-color: var(--field-border);
   }
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .chat-frame .composer:hover,
-  .code-tab .composer:hover {
+  .chat-frame .composer:hover {
     border-color: var(--red);
   }
 }
 
-.chat-frame .composer:focus-within,
-.code-tab .composer:focus-within {
+.chat-frame .composer:focus-within {
   border-color: var(--red);
   box-shadow: var(--elev-2);
 }
 
-.chat-frame .composer:has(textarea:focus-visible),
-.code-tab .composer:has(textarea:focus-visible) {
+.chat-frame .composer:has(textarea:focus-visible) {
   outline: 2px solid var(--red);
   outline-offset: 2px;
 }
 
-.chat-frame .composer .composer-ghost-wrap,
-.code-tab .composer .composer-ghost-wrap {
+.chat-frame .composer .composer-ghost-wrap {
   order: -1;
   flex: 1 0 100%;
   width: auto;
 }
 
-.chat-frame .composer .composer-ghost-wrap + *,
-.code-tab .composer .composer-ghost-wrap + * {
+.chat-frame .composer .composer-ghost-wrap + * {
   margin-left: auto;
 }
 
 .chat-frame .composer textarea,
-.code-tab .composer textarea,
-.chat-frame .composer .composer-ghost,
-.code-tab .composer .composer-ghost {
+.chat-frame .composer .composer-ghost {
   min-height: 44px;
   padding: 4px;
   border: none;
@@ -13875,50 +13632,40 @@ fieldset.channel label {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .chat-frame .composer textarea:hover:not(:disabled):not(:focus),
-  .code-tab .composer textarea:hover:not(:disabled):not(:focus) {
+  .chat-frame .composer textarea:hover:not(:disabled):not(:focus) {
     border-color: transparent;
   }
 }
 
-.chat-frame .composer textarea:focus-visible,
-.code-tab .composer textarea:focus-visible {
+.chat-frame .composer textarea:focus-visible {
   border-color: transparent;
   outline: none;
   box-shadow: none;
 }
 
-.chat-frame .composer button.cta,
-.code-tab .composer button.cta {
+.chat-frame .composer button.cta {
   font-weight: 600;
 }
 
-.chat-frame .composer :is(.attach-plus, .mic, .voice-mode, button),
-.code-tab .composer :is(.attach-plus, .mic, .voice-mode, button) {
+.chat-frame .composer :is(.attach-plus, .mic, .voice-mode, button) {
   min-height: 36px;
   height: 36px;
   padding-block: 0;
 }
 
-.chat-frame .composer .attach-plus,
-.code-tab .composer .attach-plus {
+.chat-frame .composer .attach-plus {
   min-width: 36px;
   padding: 0 8px;
   font-size: var(--font-prose);
 }
 
-.chat-frame .composer :is(.mic:not(.recording), .voice-mode:not([aria-pressed="true"]), button.quiet),
-.code-tab .composer :is(.mic:not(.recording), .voice-mode:not([aria-pressed="true"]), button.quiet) {
+.chat-frame .composer :is(.mic:not(.recording), .voice-mode:not([aria-pressed="true"]), button.quiet) {
   border-color: color-mix(in srgb, var(--red-dim) 55%, transparent);
   color: var(--muted);
 }
 
 :root[data-theme="light"]
   .chat-frame
-  .composer
-  :is(.mic:not(.recording), .voice-mode:not([aria-pressed="true"]), button.quiet),
-:root[data-theme="light"]
-  .code-tab
   .composer
   :is(.mic:not(.recording), .voice-mode:not([aria-pressed="true"]), button.quiet) {
   border-color: var(--border);
@@ -13928,10 +13675,6 @@ fieldset.channel label {
   :root:not([data-theme])
     .chat-frame
     .composer
-    :is(.mic:not(.recording), .voice-mode:not([aria-pressed="true"]), button.quiet),
-  :root:not([data-theme])
-    .code-tab
-    .composer
     :is(.mic:not(.recording), .voice-mode:not([aria-pressed="true"]), button.quiet) {
     border-color: var(--border);
   }
@@ -13940,10 +13683,7 @@ fieldset.channel label {
 @media (hover: hover) and (pointer: fine) {
   .chat-frame .composer .mic:not(.recording):hover:not(:disabled),
   .chat-frame .composer .voice-mode:not([aria-pressed="true"]):hover:not(:disabled),
-  .chat-frame .composer button.quiet:hover:not(:disabled),
-  .code-tab .composer .mic:not(.recording):hover:not(:disabled),
-  .code-tab .composer .voice-mode:not([aria-pressed="true"]):hover:not(:disabled),
-  .code-tab .composer button.quiet:hover:not(:disabled) {
+  .chat-frame .composer button.quiet:hover:not(:disabled) {
     border-color: var(--red);
     color: var(--text);
   }
@@ -13951,10 +13691,7 @@ fieldset.channel label {
 
 .chat-frame .composer .mic:not(.recording):focus-visible,
 .chat-frame .composer .voice-mode:not([aria-pressed="true"]):focus-visible,
-.chat-frame .composer button.quiet:focus-visible,
-.code-tab .composer .mic:not(.recording):focus-visible,
-.code-tab .composer .voice-mode:not([aria-pressed="true"]):focus-visible,
-.code-tab .composer button.quiet:focus-visible {
+.chat-frame .composer button.quiet:focus-visible {
   border-color: var(--red);
   color: var(--text);
 }

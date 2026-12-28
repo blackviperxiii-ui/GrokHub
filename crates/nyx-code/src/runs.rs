@@ -1,4 +1,4 @@
-//! Code tab test runs and the deploy runner they share. Nothing asks: a run
+//! Project chat test runs and the deploy runner they share. Nothing asks: a run
 //! starts on the click. The last test command run in a project is kept, so
 //! the Tests box offers it again and the Tasks panel's checks name it.
 
@@ -36,7 +36,7 @@ impl Kind {
     }
 }
 
-/// What the Code tab shows before a test run: the command to use.
+/// What project chat shows before a test run: the command to use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {

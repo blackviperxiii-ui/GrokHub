@@ -13,7 +13,7 @@ The same tag always gives the same files. `check` needs no network: it fails
 when the bundle, CREDITS.md or builtin_skills.rs no longer match vstack.json.
 
 vstack.json is the one list. `skills` are bundled, `always_on` (a subset) ride
-in full in every Code tab session, and `exclude` names the skills left out with
+in full in every project chat, and `exclude` names the skills left out with
 the reason. A new upstream skill that is in neither list joins `skills`; a skill
 gone upstream leaves it.
 """
@@ -263,7 +263,7 @@ def emit_table(doc, files):
     lines += [
         "];",
         "",
-        "/// Bundled skills every Code tab session carries in full, in this order.",
+        "/// Bundled skills every project chat carries in full, in this order.",
         "pub const BUILTIN_ALWAYS_ON: &[&str] = &[",
     ]
     lines += [f"    {rust_str(name)}," for name in doc["always_on"]]
@@ -427,7 +427,7 @@ def sync(tag, src, summary):
     note = [
         f"Syncs the built-in vstack skills from `{doc['tag']}` to `{tag}` (commit `{commit[:12]}`).",
         "",
-        f"- Bundled: {len(nxt['skills'])} skills, {len(nxt['always_on'])} always on in the Code tab.",
+        f"- Bundled: {len(nxt['skills'])} skills, {len(nxt['always_on'])} always on in a project chat.",
         f"- New upstream, now bundled: {', '.join(added) or 'none'}.",
         f"- Gone upstream, removed: {', '.join(removed) or 'none'}.",
         f"- Left out (see `vstack.json`): {', '.join(nxt['exclude']) or 'none'}.",
