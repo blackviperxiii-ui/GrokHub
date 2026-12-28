@@ -526,7 +526,11 @@ fn card_haystack(card: &UpdateCard) -> String {
     }
     let mut out = parts.join(" ");
     for t in &card.pulse.traits {
-        if let Some(val) = trait_topic_value(t) {
+        let printing = t
+            .strip_prefix("print3d:")
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(_, v)| v);
+        if let Some(val) = trait_topic_value(t).or(printing) {
             out.push(' ');
             out.push_str(val);
         }
