@@ -137,6 +137,114 @@ pub fn steam_app_now() -> Option<u32> {
     }
 }
 
+/// The running game: its Steam app id when Steam reports one, else the
+/// process name of a non-Steam game. Both are `None` when the guard sees no
+/// game.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunningGame {
+    pub steam_app: Option<u32>,
+    pub process: Option<String>,
+}
+
+/// Reads the running game off the UI thread. Opens no handle to any process.
+pub fn running_game() -> Option<RunningGame> {
+    if let Some(id) = steam_app_now() {
+        return Some(RunningGame {
+            steam_app: Some(id),
+            process: None,
+        });
+    }
+    let g = current();
+    if !g.gaming {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    let process = processes().and_then(|p| linux_game_process(&p, &deny_list()));
+    #[cfg(windows)]
+    let process = windows_game_label().or_else(|| {
+        let names: Vec<String> = process_names()?.into_iter().map(|(_, n)| n).collect();
+        let deny = deny_list();
+        names
+            .into_iter()
+            .find(|n| deny.iter().any(|d| n.eq_ignore_ascii_case(d)))
+            .map(|n| nyx_core::game_guard::game_label(&n))
+    });
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let process = None;
+    Some(RunningGame {
+        steam_app: None,
+        process,
+    })
+}
+
+/// A non-Steam game's executable on Linux, preferring a listed game, then a
+/// Wine or Proton executable, then the wrapper that runs it.
+#[cfg(target_os = "linux")]
+fn linux_game_process(procs: &[(String, String)], deny: &[String]) -> Option<String> {
+    use nyx_core::game_guard::{file_name_lower, game_label};
+    let first = |cmdline: &str| {
+        cmdline
+            .split_whitespace()
+            .next()
+            .map(file_name_lower)
+            .unwrap_or_default()
+    };
+    for (comm, cmdline) in procs {
+        for name in [comm.to_ascii_lowercase(), first(cmdline)] {
+            if deny.iter().any(|d| name.eq_ignore_ascii_case(d)) {
+                return Some(game_label(&name));
+            }
+        }
+    }
+    let mut games: Vec<String> = procs
+        .iter()
+        .filter_map(|(comm, cmdline)| {
+            let exe = cmdline
+                .split_whitespace()
+                .map(file_name_lower)
+                .find(|n| n.ends_with(".exe"));
+            if let Some(exe) = exe {
+                return Some(game_label(&exe));
+            }
+            let c = comm.to_ascii_lowercase();
+            c.ends_with(".exe").then(|| game_label(&c))
+        })
+        .filter(|n| {
+            !matches!(
+                n.as_str(),
+                "services"
+                    | "explorer"
+                    | "winedevice"
+                    | "plugplay"
+                    | "svchost"
+                    | "rpcss"
+                    | "conhost"
+                    | "tabtip"
+                    | "steam"
+                    | "start"
+                    | "explorer.exe"
+            )
+        })
+        .collect();
+    games.sort();
+    if let Some(game) = games.into_iter().next() {
+        return Some(game);
+    }
+    // gamescope runs the game after `--`.
+    procs.iter().find_map(|(comm, cmdline)| {
+        if !matches!(
+            comm.to_ascii_lowercase().as_str(),
+            "gamescope" | "gamescope-wl"
+        ) {
+            return None;
+        }
+        let (_, game) = cmdline.split_once(" -- ")?;
+        let exe = game.split_whitespace().next()?;
+        let name = game_label(exe);
+        (!name.is_empty()).then_some(name)
+    })
+}
+
 /// The governor's deny list ("always counts as a game"), lowercase.
 #[cfg(any(target_os = "linux", windows))]
 fn deny_list() -> Vec<String> {
@@ -575,5 +683,27 @@ mod tests {
         assert!(listed(&["explorer.exe".into(), "Hades.exe".into()], &deny));
         assert!(!listed(&["explorer.exe".into()], &deny));
         assert!(!listed(&["hades.exe".into()], &[]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_names_the_non_steam_game_by_its_executable() {
+        let p = |c: &str, l: &str| (c.to_string(), l.to_string());
+        let wine = vec![
+            p("wineserver", "wineserver"),
+            p("services.exe", "C:\\windows\\system32\\services.exe"),
+            p("Celeste.exe", "wine Z:\\games\\Celeste.exe"),
+        ];
+        assert_eq!(linux_game_process(&wine, &[]).as_deref(), Some("celeste"));
+        let scope = vec![p("gamescope", "gamescope -f -- /opt/games/supertux")];
+        assert_eq!(linux_game_process(&scope, &[]).as_deref(), Some("supertux"));
+        assert_eq!(
+            linux_game_process(&[p("mygame", "/opt/mygame")], &["mygame".into()]).as_deref(),
+            Some("mygame")
+        );
+        assert_eq!(
+            linux_game_process(&[p("wineserver", "wineserver")], &[]),
+            None
+        );
     }
 }
