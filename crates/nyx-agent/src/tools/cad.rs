@@ -162,16 +162,19 @@ fn find_worker_launch(config_dir: &Path, workspace: &Path) -> Option<WorkerLaunc
     None
 }
 
+/// The mesh worker download behind the egress guard. It sends no user data.
+pub(crate) fn worker_fetch(config_dir: &Path) -> impl nyx_core::matter_sidecar::Fetch + '_ {
+    print3d::mesh_worker::HttpFetch(move |hop: &str| {
+        crate::harness::guard_quiet(config_dir, &crate::harness::EgressReq::new(hop, &[]))
+    })
+}
+
 fn spawn_worker(config_dir: &Path, workspace: &Path) -> Result<MeshWorkerClient, ToolOutput> {
     if find_worker_launch(config_dir, workspace).is_none()
         && print3d::mesh_worker::launch_without_download(config_dir).is_none()
     {
-        print3d::mesh_worker::ensure_installed(
-            config_dir,
-            &print3d::mesh_worker::HttpFetch,
-            &mut |_| {},
-        )
-        .map_err(|e| ToolOutput::err(format!("Nothing was made: {e}")))?;
+        print3d::mesh_worker::ensure_installed(config_dir, &worker_fetch(config_dir), &mut |_| {})
+            .map_err(|e| ToolOutput::err(format!("Nothing was made: {e}")))?;
     }
     let launch = find_worker_launch(config_dir, workspace)
         .or_else(|| print3d::mesh_worker::launch_without_download(config_dir))

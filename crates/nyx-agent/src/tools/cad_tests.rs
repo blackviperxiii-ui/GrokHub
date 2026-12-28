@@ -259,8 +259,10 @@ fn cad_tools_run_repair_export_and_gen3d_license_guard() {
         .to_string(),
         None,
     );
-    let _ = server.join();
+    // Only a run that worked sends every request the fake waits for, so a join
+    // before this check would hang on a failure instead of reporting it.
     assert!(!generated.failed, "{}", generated.text);
+    server.join().unwrap();
     assert!(dir.join("gen.3mf").is_file());
     assert!(
         generated.text.contains("trellis2-4b-amd"),

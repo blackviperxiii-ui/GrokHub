@@ -149,3 +149,5 @@ src-tauri/src/commands/fleet.rs:forget_device # todo(ci-drift): landed while CI 
 src-tauri/src/commands/fleet.rs:get_lan_listeners # todo(ci-drift): landed while CI was off
 src-tauri/src/commands/updates.rs:get_shell_update_phase # todo(ci-drift): landed while CI was off
 src-tauri/src/reply_notifications.rs:set_viewed_chat # in-memory: updates viewed chat id for reply notifications
+src-tauri/src/cfs_tray/mod.rs:cfs_tray_discard # in-memory: drops one pending approval card under a mutex
+src-tauri/src/printer_controls/mod.rs:printer_control_discard # in-memory: drops one pending approval card under a mutex
