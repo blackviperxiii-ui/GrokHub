@@ -1064,6 +1064,170 @@ pub fn uncovered(brief: Option<&Brief>, todos: &[TodoItem], evidence: usize) -> 
         .collect()
 }
 
+/// Words of a done item too common to tie a cancelled row to it.
+const LOOSE_SKIP: &[&str] = &[
+    "the",
+    "is",
+    "it",
+    "a",
+    "an",
+    "in",
+    "of",
+    "and",
+    "to",
+    "or",
+    "on",
+    "by",
+    "for",
+    "from",
+    "this",
+    "its",
+    "that",
+    "with",
+    "no",
+    "not",
+    "are",
+    "one",
+    "out",
+    "read",
+    "found",
+    "made",
+    "agreed",
+    "fit",
+    "fits",
+    "confirmed",
+    "verified",
+    "user",
+    "clear",
+    "named",
+    "asked",
+    "change",
+    "applied",
+    "done",
+    "result",
+    "checked",
+];
+
+/// Ways a model says a checklist item does not belong to this ask.
+const MISMATCH_PHRASES: &[&str] = &[
+    "n/a",
+    "not applicable",
+    "doesn't apply",
+    "does not apply",
+    "don't apply",
+    "do not apply",
+    "didn't apply",
+    "not relevant",
+    "irrelevant",
+    "unrelated",
+    "mismatch",
+    "mismatched",
+    "out of scope",
+    "not needed",
+    "isn't needed",
+    "aren't needed",
+    "unnecessary",
+    "doesn't fit",
+    "does not fit",
+    "don't fit",
+    "do not fit",
+    "wrong playbook",
+    "wrong checklist",
+    "off topic",
+    "off-topic",
+    "not what was asked",
+    "isn't what was asked",
+    "not part of",
+];
+
+/// What a reply calls the list it was handed.
+const RUBRIC_WORDS: &[&str] = &[
+    "checklist",
+    "playbook",
+    "rubric",
+    "done list",
+    "done-list",
+    "todo list",
+    "steps for this turn",
+    "cover list",
+];
+
+fn lowered(text: &str) -> String {
+    text.to_lowercase().replace('\u{2019}', "'")
+}
+
+fn says_mismatch(text: &str) -> bool {
+    let t = lowered(text);
+    MISMATCH_PHRASES.iter().any(|p| t.contains(p))
+}
+
+fn loose_keys(text: &str) -> Vec<String> {
+    lowered(text)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 2 && !LOOSE_SKIP.contains(w))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether a cancelled row names `item`, even loosely worded.
+fn cancels(row: &TodoItem, item: &str) -> bool {
+    let keys = loose_keys(item);
+    let said = loose_keys(&row.content);
+    let hits = keys.iter().filter(|k| said.contains(k)).count();
+    if keys.is_empty() {
+        return lowered(&row.content).contains(&lowered(item));
+    }
+    // One telling word ties it when the row also says why it was dropped,
+    // or when the item has only one or two.
+    hits >= 2 || (hits == 1 && (keys.len() <= 2 || says_mismatch(&row.content)))
+}
+
+/// The Brief's done items this run dropped by cancelling checklist rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Dropped {
+    /// Every item: the list as a whole does not fit the ask.
+    pub all: bool,
+    items: Vec<String>,
+}
+
+impl Dropped {
+    /// `cancelled` are the rows this run cancelled; `reminded` is whether a
+    /// reminder about the done list had already gone out before them.
+    pub fn of(brief: Option<&Brief>, cancelled: &[&TodoItem], reply: &str, reminded: bool) -> Self {
+        let Some(b) = brief.filter(|b| !b.done.is_empty()) else {
+            return Self::default();
+        };
+        let said = lowered(reply);
+        let about_rubric = RUBRIC_WORDS.iter().any(|w| said.contains(w));
+        let items: Vec<String> = b
+            .done
+            .iter()
+            .filter(|item| cancelled.iter().any(|row| cancels(row, item)))
+            .cloned()
+            .collect();
+        let row_says = cancelled.iter().any(|row| {
+            let text = lowered(&row.content);
+            let flagged =
+                says_mismatch(&row.content) || row.decisions.iter().any(|d| says_mismatch(d));
+            let names_rubric = RUBRIC_WORDS.iter().any(|w| text.contains(w));
+            names_rubric || (flagged && (!items.is_empty() || reminded))
+        });
+        let all = (about_rubric && says_mismatch(reply))
+            || row_says
+            || (!items.is_empty() && (says_mismatch(reply) || about_rubric || reminded))
+            || (reminded && !cancelled.is_empty() && says_mismatch(reply));
+        Self { all, items }
+    }
+
+    pub fn any(&self) -> bool {
+        self.all || !self.items.is_empty()
+    }
+
+    pub fn covers(&self, item: &str) -> bool {
+        self.all || self.items.iter().any(|i| i == item)
+    }
+}
+
 /// What the run still owes before it may end, beyond its checklist's open items.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Gaps {

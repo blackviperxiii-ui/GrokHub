@@ -106,7 +106,7 @@ impl Meter {
             || delta["tool_calls"]
                 .as_array()
                 .is_some_and(|c| !c.is_empty())
-            || !super::providers::openai_reasoning(delta).is_empty()
+            || !super::providers::openai_reasoning(delta).text.is_empty()
             || (self.first.is_none() && t["predicted_n"].as_u64().is_some_and(|n| n > 0));
         let mut ttft = None;
         if token {

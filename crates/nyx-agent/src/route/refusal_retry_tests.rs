@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use nyx_core::model_registry::{Credential, Listing, ModelMeta, Prices, Registry, SourceKind};
+use nyx_core::wire::Thought;
 use serde_json::{json, Value};
 
 use crate::client::{
@@ -138,7 +139,7 @@ fn stream(client: &dyn ModelClient, conv: &str) -> (Result<TurnOutput, ClientErr
         &CancelToken::new(),
         &mut |ev| match ev {
             StreamEvent::TextDelta(t) => seen.text.push_str(&t),
-            StreamEvent::ReasoningDelta(t) => seen.thought.push_str(&t),
+            StreamEvent::ReasoningDelta(Thought { text: t, .. }) => seen.thought.push_str(&t),
             StreamEvent::RateWait(_) => {}
             StreamEvent::DraftDropped => {
                 seen.dropped += 1;

@@ -544,7 +544,7 @@ fn small_talk_and_work_both_stream_every_thought_as_it_comes() {
         let thoughts: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                LoopEvent::Thought(t) => Some(t.as_str()),
+                LoopEvent::Thought(Thought { text: t, .. }) => Some(t.as_str()),
                 _ => None,
             })
             .collect();
@@ -720,7 +720,7 @@ fn thoughts(events: &[LoopEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|e| match e {
-            LoopEvent::Thought(t) => Some(t.clone()),
+            LoopEvent::Thought(Thought { text: t, .. }) => Some(t.clone()),
             _ => None,
         })
         .collect()
@@ -5318,7 +5318,7 @@ fn code_panel_backup_run(
     let thoughts = events
         .into_iter()
         .filter_map(|ev| match ev {
-            LoopEvent::Thought(t) => Some(t),
+            LoopEvent::Thought(Thought { text: t, .. }) => Some(t),
             _ => None,
         })
         .collect();
@@ -9531,7 +9531,7 @@ fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_say
     assert_eq!(
         events
             .iter()
-            .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t == line))
+            .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == line))
             .count(),
         1
     );
@@ -9562,7 +9562,7 @@ fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_say
     assert_eq!(
         events
             .iter()
-            .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t == line))
+            .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == line))
             .count(),
         0
     );
@@ -9612,7 +9612,7 @@ fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_say
         assert!(
             !events
                 .iter()
-                .any(|ev| matches!(ev, LoopEvent::Thought(t) if t == line)),
+                .any(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == line)),
             "{reply}"
         );
         crate::session_tools::invalidate_todos(&conv);
@@ -9644,7 +9644,7 @@ fn a_change_request_that_claims_done_with_no_tool_run_is_sent_back_once_then_say
     assert_eq!(
         events
             .iter()
-            .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t == line))
+            .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == line))
             .count(),
         1
     );
@@ -9954,7 +9954,9 @@ fn a_long_task_gets_progress_notes_only_at_phase_boundaries() {
     let notes: Vec<&str> = events
         .iter()
         .filter_map(|e| match e {
-            LoopEvent::Thought(t) if t.starts_with("Finished ") => Some(t.as_str()),
+            LoopEvent::Thought(Thought { text: t, .. }) if t.starts_with("Finished ") => {
+                Some(t.as_str())
+            }
             _ => None,
         })
         .collect();
@@ -11868,7 +11870,7 @@ fn a_ruff_config_without_ruff_installed_skips_lint_and_still_runs_the_tests() {
     assert_eq!(*kinds.lock().unwrap(), vec!["pytest".to_string()]);
     let skip_notes = events
         .iter()
-        .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t == crate::edit_verify::LINT_SKIP_NOTE))
+        .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == crate::edit_verify::LINT_SKIP_NOTE))
         .count();
     assert_eq!(skip_notes, 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -12097,7 +12099,7 @@ fn edit_verify_a_browser_that_cannot_start_is_no_failure() {
     assert!(events.iter().any(|ev| matches!(
         ev,
         LoopEvent::Thought(t)
-            if t == "The browser check could not run: Playwright's browser is not installed."
+            if t.text == "The browser check could not run: Playwright's browser is not installed."
     )));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -12178,7 +12180,7 @@ fn edit_verify_skips_lint_cleanly_when_none_detected() {
     assert_eq!(out.stop, StopReason::EndTurn);
     assert!(events.iter().any(|ev| matches!(
         ev,
-        LoopEvent::Thought(t) if t == crate::edit_verify::LINT_SKIP_NOTE
+        LoopEvent::Thought(Thought { text: t, .. }) if t == crate::edit_verify::LINT_SKIP_NOTE
     )));
     assert!(!events.iter().any(|ev| matches!(
         ev,
@@ -12385,7 +12387,7 @@ fn edit_verify_bounds_retries_and_flags_local_verify_failure() {
     assert_eq!(failed_runs, usize::from(crate::edit_verify::MAX_ATTEMPTS));
     assert!(events.iter().any(|ev| matches!(
         ev,
-        LoopEvent::Thought(t) if t.contains("still failing after 3 attempts")
+        LoopEvent::Thought(Thought { text: t, .. }) if t.contains("still failing after 3 attempts")
     )));
     let final_reply = history
         .iter()
@@ -12592,7 +12594,7 @@ fn edit_verify_local_escalation_runs_once_before_exhausted_terminal_state() {
     assert_eq!(
         events
             .iter()
-            .filter(|ev| matches!(ev, LoopEvent::Thought(t) if t.contains("escalating to frontier model")))
+            .filter(|ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t.contains("escalating to frontier model")))
             .count(),
         1
     );
@@ -13736,7 +13738,7 @@ fn an_announced_stall_repairs_once_then_ends_with_the_status_line() {
     assert_eq!(script.seen.lock().unwrap().len(), 3);
     assert!(events.iter().any(|event| matches!(
         event,
-        LoopEvent::Thought(text) if text == crate::drive::UNBACKED_ANNOUNCED_LINE
+        LoopEvent::Thought(Thought { text, .. }) if text == crate::drive::UNBACKED_ANNOUNCED_LINE
     )));
     assert_eq!(
         crate::drive::UNBACKED_ANNOUNCED_LINE,
@@ -13767,7 +13769,7 @@ fn a_plain_reply_is_one_call_with_no_repair() {
         .any(|event| matches!(event, LoopEvent::DraftDropped)));
     assert_eq!(visible_reply(&events), "Hello.");
     let stored = events.iter().any(|event| {
-        matches!(event, LoopEvent::Thought(text) if text.contains("Make the tool call now"))
+        matches!(event, LoopEvent::Thought(Thought { text, .. }) if text.contains("Make the tool call now"))
     });
     assert!(!stored);
     let _ = std::fs::remove_dir_all(&dir);
@@ -13880,6 +13882,139 @@ fn a_capability_refusal_with_shell_offered_is_dropped_and_sent_back_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn gaming_brief() -> crate::brain::Brief {
+    crate::brain::Brief {
+        domain: "gaming".into(),
+        ..brief(
+            crate::brain::Intent::Task,
+            crate::brain::Care::Careful,
+            &[
+                "hardware read from this PC",
+                "game install and config found",
+                "goal and target FPS agreed",
+                "settings fit this GPU",
+                "change verified or user confirmed",
+            ],
+        )
+    }
+}
+
+#[test]
+fn cancelling_a_mismatched_checklist_starts_no_anti_refusal_loop() {
+    let dir = workspace("mismatched");
+    let conv = format!("mismatched-{}", std::process::id());
+    crate::perm::clear_conversation(&conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    crate::checkpoint::set_turn_brief(&conv, gaming_brief());
+    // Worded loosely, as a model does when it drops items that don't fit.
+    let todos = r#"{"todos":[{"id":"h","content":"Read PC hardware (not needed for scheduling)","status":"cancelled"},{"id":"f","content":"Agree on target FPS: n/a","status":"cancelled"},{"id":"s","content":"Pick GPU settings, doesn't apply","status":"cancelled"}]}"#;
+    let reply = "I can't tune a game from a scheduling ask, so I skipped those. Friday at 8 works for the session.";
+    let mut turns = vec![
+        turn(
+            "",
+            vec![
+                call("r1", "read_file", r#"{"target_file":"note.txt"}"#),
+                call("t1", "todo_write", todos),
+            ],
+        ),
+        turn(reply, Vec::new()),
+    ];
+    turns.extend((0..8).map(|_| turn(reply, Vec::new())));
+    let script = scripted(turns);
+    let (out, history, events) = run_drive_in(
+        &script,
+        &dir,
+        &conv,
+        chat(gate::PermMode::Always, true, true),
+    );
+    let seen = script.seen.lock().unwrap().clone();
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(note_bodies(&history), Vec::<String>::new());
+    assert_eq!(seen.len(), 2);
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, LoopEvent::DraftDropped)));
+    assert_eq!(last_reply(&history), reply);
+    crate::session_tools::invalidate_todos(&conv);
+    crate::perm::clear_conversation(&conv);
+
+    // Cancelled word for word with no reason given: dropped all the same,
+    // and the judge is not asked to grade them again.
+    let conv = format!("mismatched-exact-{}", std::process::id());
+    crate::perm::clear_conversation(&conv);
+    let b = gaming_brief();
+    let rows: Vec<serde_json::Value> = b
+        .done
+        .iter()
+        .enumerate()
+        .map(|(i, d)| serde_json::json!({"id": i.to_string(), "content": d, "status": "cancelled"}))
+        .collect();
+    crate::checkpoint::set_turn_brief(&conv, b);
+    let plain = "I can't do these steps for this request. Friday at 8 is free.";
+    let script = scripted(vec![
+        turn(
+            "",
+            vec![
+                call("r1", "read_file", r#"{"target_file":"note.txt"}"#),
+                call(
+                    "t1",
+                    "todo_write",
+                    &serde_json::json!({ "todos": rows }).to_string(),
+                ),
+            ],
+        ),
+        turn(plain, Vec::new()),
+        turn(plain, Vec::new()),
+    ]);
+    let (out, history, _) = run_asked(&script, &dir, &conv, "Schedule a game night for Friday");
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(note_bodies(&history), Vec::<String>::new());
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    assert_eq!(last_reply(&history), plain);
+    crate::session_tools::invalidate_todos(&conv);
+    crate::perm::clear_conversation(&conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_uncovered_done_list_is_pushed_a_capped_number_of_times() {
+    let dir = workspace("done-cap");
+    let conv = format!("done-cap-{}", std::process::id());
+    crate::perm::clear_conversation(&conv);
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    crate::checkpoint::set_turn_brief(&conv, gaming_brief());
+    // Each stop follows a fresh tool result, which alone reset the stall count.
+    let mut turns = Vec::new();
+    for n in 0..20 {
+        std::fs::create_dir_all(dir.join(format!("p{n}"))).unwrap();
+        turns.push(turn(
+            "",
+            vec![call(
+                &format!("l{n}"),
+                "list_dir",
+                &format!(r#"{{"path":"p{n}"}}"#),
+            )],
+        ));
+        turns.push(turn("Here is what I found.", Vec::new()));
+    }
+    let script = scripted(turns);
+    let (out, history, _) = run_drive(&script, &dir, &conv);
+    let pushes = note_bodies(&history)
+        .iter()
+        .filter(|n| n.contains("This ask is done only when"))
+        .count();
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert_eq!(pushes, 3);
+    assert!(
+        last_reply(&history).starts_with("Not done: \"hardware read from this PC\""),
+        "{}",
+        last_reply(&history)
+    );
+    crate::session_tools::invalidate_todos(&conv);
+    crate::perm::clear_conversation(&conv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const SOFT_REFUSAL_REPLY: &str = "I'm sorry, but I can't help with that.";
 const LOCAL_SOFT_ANSWER: &str = "Here is the scene you asked for.";
 
@@ -13983,7 +14118,9 @@ fn a_soft_refusal_online_reruns_on_the_local_model_and_leaves_no_trace() {
     let notes: Vec<&String> = events
         .iter()
         .filter_map(|e| match e {
-            LoopEvent::Thought(t) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD) => {
+            LoopEvent::Thought(Thought { text: t, .. })
+                if t.starts_with(crate::route::refusal_retry::NOTE_LEAD) =>
+            {
                 Some(t)
             }
             _ => None,
@@ -14042,7 +14179,7 @@ fn a_factual_cant_online_stays_on_the_online_reply() {
     assert_eq!(visible_reply(&events), checked);
     assert!(!events.iter().any(|e| matches!(
         e,
-        LoopEvent::Thought(t) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD)
+        LoopEvent::Thought(Thought { text: t, .. }) if t.starts_with(crate::route::refusal_retry::NOTE_LEAD)
     )));
     assert!(!crate::route::refusal_retry::take_refused_without_local(
         conv
@@ -14279,9 +14416,9 @@ fn typed_delete_auto_backup_creates_backup_and_runs_without_prompt() {
     assert_eq!(desk.calls.load(Ordering::SeqCst), 0);
     let backups = crate::harness::list_backups(&cfg);
     assert!(!backups.is_empty(), "auto-backup manifest missing");
-    assert!(events
-        .iter()
-        .any(|ev| { matches!(ev, LoopEvent::Thought(msg) if msg.contains("Auto-backup")) }));
+    assert!(events.iter().any(|ev| {
+        matches!(ev, LoopEvent::Thought(Thought { text: msg, .. }) if msg.contains("Auto-backup"))
+    }));
     assert!(!events
         .iter()
         .any(|ev| matches!(ev, LoopEvent::Permission { .. })));
@@ -14764,7 +14901,7 @@ fn a_judge_that_errors_or_answers_garbage_lets_the_turn_end_and_says_so() {
         assert_eq!(last_reply(&history), "It ships on March 3.", "{tag}");
         assert!(
             events.iter().any(
-                |ev| matches!(ev, LoopEvent::Thought(t) if t == super::finalize::JUDGE_SKIPPED_LINE)
+                |ev| matches!(ev, LoopEvent::Thought(Thought { text: t, .. }) if t == super::finalize::JUDGE_SKIPPED_LINE)
             ),
             "{tag}"
         );

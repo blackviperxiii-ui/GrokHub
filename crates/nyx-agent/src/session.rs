@@ -14,6 +14,8 @@ use std::sync::{Mutex, OnceLock};
 
 use nyx_core::chat_meta::{ReactionEntry, ReactionRow, ReplyRef};
 use nyx_core::cli_history::GrokSession;
+use nyx_core::wire::{Thought, ThoughtSource};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{CancelToken, ContentPart, InputItem, Usage};
@@ -70,7 +72,7 @@ enum Record {
     /// before the item after it. The thoughts of a turn that compacted as it
     /// ran sit just before that compaction and show before the turn's own
     /// items.
-    Thought(String),
+    Thought(Thought),
     /// Emoji reaction event on a message (`removed = true` removes that emoji).
     Reaction {
         entry: ReactionEntry,
@@ -120,7 +122,7 @@ pub struct TurnOrigin {
 pub struct TurnThought {
     pub calls: usize,
     pub texts: usize,
-    pub text: String,
+    pub thought: Thought,
 }
 
 /// A turn's tool calls and runs of reply text counted as its events stream,
@@ -169,17 +171,21 @@ impl ThoughtMarks {
         fresh
     }
 
-    pub(crate) fn thought(&mut self, delta: &str) {
+    pub(crate) fn thought(&mut self, delta: &Thought) {
         self.in_text = false;
         let (calls, texts) = (self.calls.len(), self.texts);
         match self.thoughts.last_mut() {
-            Some(last) if !self.sealed && (last.calls, last.texts) == (calls, texts) => {
-                last.text.push_str(delta)
+            Some(last)
+                if !self.sealed
+                    && (last.calls, last.texts, last.thought.source)
+                        == (calls, texts, delta.source) =>
+            {
+                last.thought.text.push_str(&delta.text)
             }
             _ => self.thoughts.push(TurnThought {
                 calls,
                 texts,
-                text: delta.to_string(),
+                thought: delta.clone(),
             }),
         }
         self.sealed = false;
@@ -216,7 +222,7 @@ impl ThoughtMarks {
                 TurnThought {
                     calls: run.calls,
                     texts: run.texts,
-                    text: run.text,
+                    thought: run.text.into(),
                 },
             );
         }
@@ -286,7 +292,7 @@ pub(crate) fn thoughts_after(saved: &[InputItem], thoughts: &[TurnThought]) -> V
         .map(|t| TurnThought {
             calls: t.calls.saturating_sub(calls),
             texts: t.texts.saturating_sub(texts),
-            text: t.text.clone(),
+            thought: t.thought.clone(),
         })
         .collect()
 }
@@ -1068,7 +1074,7 @@ fn with_thoughts(id: &str, items: &[InputItem], thoughts: &[TurnThought]) -> Vec
         let (call, text) = counted(item);
         if call || text {
             while let Some(thought) = thoughts.next_if(|t| t.calls <= calls && t.texts <= texts) {
-                out.extend(thought_record(id, &thought.text));
+                out.extend(thought_record(id, &thought.thought));
             }
         }
         calls += usize::from(call);
@@ -1076,14 +1082,17 @@ fn with_thoughts(id: &str, items: &[InputItem], thoughts: &[TurnThought]) -> Vec
         out.push(Record::Item(redact_reply(id, item)));
     }
     for thought in thoughts {
-        out.extend(thought_record(id, &thought.text));
+        out.extend(thought_record(id, &thought.thought));
     }
     out
 }
 
-fn thought_record(id: &str, text: &str) -> Option<Record> {
-    let text = crate::held::redact(id, text);
-    (!text.trim().is_empty()).then_some(Record::Thought(text))
+fn thought_record(id: &str, thought: &Thought) -> Option<Record> {
+    let thought = Thought {
+        text: crate::held::redact(id, &thought.text),
+        source: thought.source,
+    };
+    (!thought.is_blank()).then_some(Record::Thought(thought))
 }
 
 /// An assistant message, a tool call's arguments and a tool's output with
@@ -1162,7 +1171,7 @@ pub fn record_compacted_turn(
     } else {
         thoughts
             .iter()
-            .filter_map(|t| thought_record(id, &t.text))
+            .filter_map(|t| thought_record(id, &t.thought))
             .collect()
     };
     write_compaction(
@@ -2245,7 +2254,9 @@ fn pairs_of(info: &SessionInfo, tools: bool, thoughts: bool) -> Vec<(String, Str
         .into_iter()
         .filter_map(|row| match row {
             ShownRow::Message { role, text } => Some((role.to_string(), text)),
-            ShownRow::Thought(text) => thoughts.then(|| ("thought".into(), text)),
+            ShownRow::Thought(thought) => {
+                (thoughts && !thought.is_redacted()).then(|| ("thought".into(), thought.text))
+            }
             ShownRow::Call {
                 name, arguments, ..
             } => tools.then(|| ("assistant".into(), format!("Tool {name}\n{arguments}"))),
@@ -2264,7 +2275,7 @@ pub enum ShownRow {
         role: &'static str,
         text: String,
     },
-    Thought(String),
+    Thought(Thought),
     Call {
         call_id: String,
         name: String,
@@ -2319,7 +2330,7 @@ pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
                     failed: false,
                 });
             }
-            Record::Thought(text) => rows.push(ShownRow::Thought(text.clone())),
+            Record::Thought(thought) => rows.push(ShownRow::Thought(thought.clone())),
             Record::FailedCalls(ids) => {
                 for id in ids {
                     // The newest result with this id: some models number
@@ -2729,7 +2740,13 @@ fn parse_record(value: &Value) -> Option<Record> {
             let folded = count("folded");
             Some(Record::Compaction { items, own, folded })
         }
-        THOUGHT_RECORD => Some(Record::Thought(string_field(value, "text"))),
+        THOUGHT_RECORD => Some(Record::Thought(Thought {
+            text: string_field(value, "text"),
+            // One this version doesn't know shows as plain thinking.
+            source: value
+                .get("source")
+                .and_then(|source| ThoughtSource::deserialize(source).ok()),
+        })),
         REACTION_RECORD => Some(Record::Reaction {
             entry: ReactionEntry {
                 message_id: string_field(value, "messageId"),
@@ -2870,7 +2887,13 @@ fn record_json(record: &Record) -> Value {
         Record::Item(item) => item_json(item),
         Record::Usage { usage, meter, at } => usage_json(usage, meter, *at),
         Record::Compaction { items, own, folded } => compaction_json(items, (*own, *folded)),
-        Record::Thought(text) => json!({"type": THOUGHT_RECORD, "text": text}),
+        Record::Thought(thought) => {
+            let mut v = json!({"type": THOUGHT_RECORD, "text": thought.text});
+            if let Some(source) = thought.source {
+                v["source"] = json!(source);
+            }
+            v
+        }
         Record::Reaction { entry, removed } => {
             let mut v = json!({
                 "type": REACTION_RECORD,
@@ -3500,7 +3523,7 @@ mod tests {
         TurnThought {
             calls,
             texts,
-            text: text.into(),
+            thought: text.into(),
         }
     }
 
@@ -3542,7 +3565,7 @@ mod tests {
         marks.text("with that.");
         marks.end_step();
         marks.draft_dropped();
-        marks.thought("Answer it here.");
+        marks.thought(&"Answer it here.".into());
         marks.text("Sure: 42.");
         // A failed draft leaves its stub in the history, which is no reply.
         marks.end_step();
@@ -3555,7 +3578,7 @@ mod tests {
             user("note: check it"),
             assistant("Checked: 42."),
         ];
-        marks.thought("Check it first.");
+        marks.thought(&"Check it first.".into());
         marks.text("Checked: 42.");
         record_turn_with(
             id,
@@ -3580,6 +3603,34 @@ mod tests {
                 ("thought", "Check it first."),
                 ("assistant", "Checked: 42."),
             ])
+        );
+    }
+
+    /// Lines from before sources were kept, and from a newer app with one this
+    /// version doesn't know, still show as plain thinking.
+    #[test]
+    fn a_saved_thought_line_reads_back_with_the_source_it_names() {
+        let read = |line: Value| match parse_record(&line) {
+            Some(Record::Thought(thought)) => thought,
+            other => panic!("{other:?}"),
+        };
+        for (line, thought) in [
+            (json!({"type": "thought", "text": "a"}), "a".into()),
+            (
+                json!({"type": "thought", "text": "a", "source": "summary"}),
+                Thought::summary("a"),
+            ),
+            (
+                json!({"type": "thought", "text": "", "source": "redacted"}),
+                Thought::redacted(),
+            ),
+        ] {
+            assert_eq!(read(line.clone()), thought);
+            assert_eq!(record_json(&Record::Thought(thought)), line);
+        }
+        assert_eq!(
+            read(json!({"type": "thought", "text": "a", "source": "later"})),
+            "a".into()
         );
     }
 

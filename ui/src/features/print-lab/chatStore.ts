@@ -123,7 +123,8 @@ export function createPrintLabChat() {
     if (event.kind === "elicit") {
       if (!helper && state.turn !== "here") return;
       if (state.asks.some(({ item }) => item.id === event.id)) return;
-      set({ asks: [...state.asks, { item: { ...event, answer: null, helper }, tries: 0 }] });
+      const reply = helper ? state.reply : foldReply(state.reply, event);
+      set({ reply, asks: [...state.asks, { item: { ...event, answer: null, helper }, tries: 0 }] });
       return;
     }
     if (helper) return;
@@ -262,10 +263,16 @@ export function createPrintLabChat() {
     async answer(item: ElicitItem, action: ElicitAction, value: string, field?: string) {
       const { chat } = state;
       if (!chat) return;
+      const chose = item.options?.some((option) => option.label === value) || item.chips?.some((chip) => chip.text === value);
       const mark = (answer: ElicitAction | null, retry: number) =>
         set({
           asks: state.asks.map((ask) =>
-            ask.item.id === item.id ? { item: { ...ask.item, answer }, tries: ask.tries + retry } : ask,
+            ask.item.id === item.id
+              ? {
+                  item: { ...ask.item, answer, ...(chose ? { chose: answer === "accept" ? value : undefined } : {}) },
+                  tries: ask.tries + retry,
+                }
+              : ask,
           ),
         });
       mark(action, 0);

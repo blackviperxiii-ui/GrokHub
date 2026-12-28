@@ -72,4 +72,24 @@ describe("foldReply", () => {
     expect(reply.text).toBe("Kept. ");
     expect(reply.trace).toHaveLength(1);
   });
+
+  it("joins the updates between tools with a break", () => {
+    const reply = fold([
+      [2_000, { kind: "text", text: "Before I " }],
+      [2_100, { kind: "text", text: "assign anything." }],
+      [3_000, { kind: "tool", id: "t1", title: "inspect", status: "completed", detail: "" }],
+      [4_000, { kind: "text", text: "the 3MF is one body." }],
+      [5_000, { kind: "text", text: "Next the slots." }],
+    ]);
+    expect(reply.text).toBe("Before I assign anything.\n\nthe 3MF is one body.\n\nNext the slots.");
+    expect(reply.cuts).toEqual([25, 47]);
+  });
+
+  it("keeps a repeated thought once", () => {
+    const reply = fold([
+      [2_000, { kind: "thought", text: "Look first." }],
+      [2_100, { kind: "thought", text: "Look first." }],
+    ]);
+    expect(reply.trace).toMatchObject([{ kind: "thought", text: "Look first." }]);
+  });
 });

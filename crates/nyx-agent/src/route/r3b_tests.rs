@@ -19,6 +19,7 @@ use nyx_core::model_registry::store::save_registry;
 use nyx_core::model_registry::{
     CatalogSource, Credential, Listing, ModelMeta, ModelState, Prices, Registry, SourceKind,
 };
+use nyx_core::wire::Thought;
 
 use super::learn::RegistryFilters;
 use super::log::{route_records, ROUTE_TAIL_LINES};
@@ -1015,7 +1016,7 @@ fn a_thinking_summary_that_arrives_whole_still_reaches_the_chat() {
         "conv-1:12",
         &CancelToken::new(),
         &mut |ev| {
-            if let StreamEvent::ReasoningDelta(t) = ev {
+            if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                 thought.push(t);
             }
         },
@@ -1384,7 +1385,7 @@ fn or_stream_call(
         &CancelToken::new(),
         &mut |ev| match ev {
             StreamEvent::TextDelta(t) => shown.push(t),
-            StreamEvent::ReasoningDelta(t) => thought.push(t),
+            StreamEvent::ReasoningDelta(Thought { text: t, .. }) => thought.push(t),
             _ => {}
         },
     )
@@ -2239,7 +2240,7 @@ fn two_back_to_back_turns_load_the_local_model_once_and_note_it_once() {
             &chat("keep-warm-1", &["hey"]),
             &CancelToken::new(),
             &mut |ev| {
-                if let StreamEvent::ReasoningDelta(t) = ev {
+                if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                     thought.push_str(&t);
                 }
             },
@@ -2371,7 +2372,7 @@ fn a_refused_grok_key_retries_the_turn_on_the_local_model() {
         &chat("auth-local-1", &["hey"]),
         &CancelToken::new(),
         &mut |ev| {
-            if let StreamEvent::ReasoningDelta(t) = ev {
+            if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                 thought.push_str(&t);
             }
         },
@@ -2430,7 +2431,7 @@ fn missing_grok_creds_route_chat_to_the_local_model() {
         &chat("no-keys-1", &["hey"]),
         &CancelToken::new(),
         &mut |ev| {
-            if let StreamEvent::ReasoningDelta(t) = ev {
+            if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                 thought.push_str(&t);
             }
         },
@@ -2481,7 +2482,7 @@ fn an_18_plus_chat_keeps_answering_after_its_local_model_is_unloaded() {
             &CancelToken::new(),
             &mut |ev| match ev {
                 StreamEvent::TextDelta(t) => shown.push_str(&t),
-                StreamEvent::ReasoningDelta(t) => thought.push_str(&t),
+                StreamEvent::ReasoningDelta(Thought { text: t, .. }) => thought.push_str(&t),
                 StreamEvent::RateWait(_) | StreamEvent::DraftDropped => {}
             },
             class,
@@ -3844,7 +3845,7 @@ fn the_switch_line_shows_on_work_turns_and_never_on_small_talk() {
             &CancelToken::new(),
             &mut |ev| match ev {
                 StreamEvent::TextDelta(t) => shown.push_str(&t),
-                StreamEvent::ReasoningDelta(t) => thought.push_str(&t),
+                StreamEvent::ReasoningDelta(Thought { text: t, .. }) => thought.push_str(&t),
                 StreamEvent::RateWait(_) | StreamEvent::DraftDropped => {}
             },
             "chat:default",
@@ -4491,7 +4492,7 @@ fn picture_turn(id: &str, xai: &dyn ModelClient) -> PictureTurn {
         &req,
         &CancelToken::new(),
         &mut |ev| {
-            if let StreamEvent::ReasoningDelta(t) = ev {
+            if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                 thought.push_str(&t);
             }
         },
