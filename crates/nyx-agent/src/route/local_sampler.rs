@@ -445,6 +445,7 @@ fn run(config_dir: &Path, game: &dyn Fn() -> Option<bool>) {
         });
         let s = signals(game(), &slow, total_mb, local::needed());
         sampler.step(config_dir, &s, room.flatten());
+        super::hardware_profiler::tick(config_dir, &quiet(&s, true));
         std::thread::sleep(Duration::from_millis(g::interval_ms(s.power.as_ref())));
     }
 }

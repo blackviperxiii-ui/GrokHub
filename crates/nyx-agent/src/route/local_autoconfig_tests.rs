@@ -3203,3 +3203,41 @@ fn a_projector_goes_on_the_gpu_only_where_gpu_memory_holds_it() {
     forget_draft_status();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn the_hardware_tiers_context_ceiling_bounds_the_launch() {
+    let mut big = machine(
+        vec![gpu(GpuVendor::Nvidia, "test GPU", 49_152, Some(48_000))],
+        131_072,
+        Some(100_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    big.os = "linux";
+    let launch = |tier_ctx, o: &Overrides| {
+        autoconfig_beside(
+            &big,
+            &dense_4b(),
+            Backend::Cuda,
+            GovState::Normal,
+            o,
+            Beside {
+                tier_ctx,
+                ..Default::default()
+            },
+        )
+    };
+    let plain = Overrides::default();
+    assert_eq!(launch(None, &plain).ctx, 32_768);
+    assert_eq!(launch(Some(131_072), &plain).ctx, 131_072);
+    assert_eq!(launch(Some(4_096), &plain).ctx, 4_096);
+    let args = launch(Some(65_536), &plain).to_args().join(" ");
+    assert!(
+        args.contains("--cache-type-k q8_0 --cache-type-v q8_0"),
+        "{args}"
+    );
+    let user = Overrides {
+        ctx: Some(16_384),
+        ..Overrides::default()
+    };
+    assert_eq!(launch(Some(8_192), &user).ctx, 16_384);
+}

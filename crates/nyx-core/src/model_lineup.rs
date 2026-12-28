@@ -145,6 +145,19 @@ pub fn recommend_skipping(
     free_disk_mb: Option<u64>,
     skipped: &[&str],
 ) -> Lineup {
+    let tier_model = crate::hardware_tier::live_model();
+    recommend_for_tier(rows, p, free_disk_mb, skipped, tier_model)
+}
+
+/// [`recommend_skipping`] with Performance held to the hardware tier's
+/// model (`crate::hardware_tier`).
+pub fn recommend_for_tier(
+    rows: &[Row],
+    p: &Profile,
+    free_disk_mb: Option<u64>,
+    skipped: &[&str],
+    tier_model: Option<&'static LocalModel>,
+) -> Lineup {
     let pickable_here =
         |r: &&Row, kind: ModelKind| pickable(r, kind) && !skipped.contains(&r.model.id);
     let chat = |r: &&Row| pickable_here(r, ModelKind::Chat);
@@ -178,6 +191,7 @@ pub fn recommend_skipping(
             .filter(chat)
             .filter(|r| r.fit != Fit::No && r.model.run_mb > home)
             .filter(|r| r.model.run_mb <= p.capacity())
+            .filter(|r| tier_model.is_none_or(|t| r.model.run_mb <= t.run_mb))
             .filter(|r| est_tok_s(p, r.model) >= PERFORMANCE_FLOOR_TOK_S)
             .max_by_key(|r| (ls::is_official_build(r.model), r.model.run_mb))
     });

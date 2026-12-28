@@ -1475,6 +1475,7 @@ fn decide_inspect_inner(
             && !gaming_guard
             && super::fleet_compute::client_should_use_fleet_gpu(),
         reasoning_where: None,
+        escalation_bar: super::hardware_profiler::escalation_bar(),
     };
     inspect(&input);
     let mut route = Router::choose(&input, &reg, &profiles, &table, now_ms);

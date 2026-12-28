@@ -673,6 +673,27 @@ fn measure_first_load_http_checked(
     prompt_cache: bool,
     after_warmup: impl FnOnce() -> Result<(), String>,
 ) -> Result<FirstLoadSpeed, String> {
+    measure_within(base_url, token, routed, prompt_cache, 180, after_warmup)
+}
+
+/// [`measure_uncached`] that gives up after `secs` per request.
+pub(super) fn measure_briefly(
+    base_url: &str,
+    token: &str,
+    routed: bool,
+    secs: u64,
+) -> Result<FirstLoadSpeed, String> {
+    measure_within(base_url, token, routed, false, secs, || Ok(()))
+}
+
+fn measure_within(
+    base_url: &str,
+    token: &str,
+    routed: bool,
+    prompt_cache: bool,
+    secs: u64,
+    after_warmup: impl FnOnce() -> Result<(), String>,
+) -> Result<FirstLoadSpeed, String> {
     let base = base_url.trim().trim_end_matches('/');
     if !loopback_base(base) {
         return Err("first-load bench URL must be loopback (127.0.0.1 / localhost / [::1])".into());
@@ -681,7 +702,7 @@ fn measure_first_load_http_checked(
     nyx_core::offline::check_url(&url).map_err(String::from)?;
     let agent = nyx_core::http::agent(nyx_core::http::Opts {
         connect: Duration::from_secs(5),
-        read: Some(Duration::from_secs(180)),
+        read: Some(Duration::from_secs(secs)),
         redirects: 0,
         resolve: Some(nyx_core::http::loopback_only_resolve),
         ..Default::default()
@@ -866,6 +887,9 @@ pub(crate) fn spawn_first_load_bench(
             if let Ok(Some(speed)) =
                 run_first_load_once(&config_dir, &machine, &model_id, engine_build, || Ok(speed))
             {
+                if let Some(bench) = super::hardware_profiler::bench_of(&model_id, speed) {
+                    super::hardware_profiler::record(&config_dir, bench);
+                }
                 super::local_sidecar::log_first_load_bench(
                     &config_dir,
                     &model_id,

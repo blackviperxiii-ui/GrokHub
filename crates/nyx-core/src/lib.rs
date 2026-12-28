@@ -114,6 +114,7 @@ pub mod governor;
 pub mod greeting;
 pub mod grok_loop;
 pub mod hands;
+pub mod hardware_tier;
 pub mod harness_view;
 pub mod health;
 pub mod heartbeat;

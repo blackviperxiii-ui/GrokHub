@@ -678,17 +678,23 @@ fn ctx_steps(
     state: GovState,
     want: Option<u32>,
     coding: bool,
+    tier: Option<u32>,
 ) -> impl Iterator<Item = u32> + use<> {
     let model_max = if meta.context_length > 0 {
         meta.context_length
     } else {
         PROMPT_FLOOR_CTX
     };
-    let cap = state
-        .ctx_cap_for(coding)
-        .min(model_max)
-        .min(want.unwrap_or(u32::MAX));
-    CTX_STEPS.into_iter().filter(move |c| *c <= cap.max(4_096))
+    let state_cap = match (tier, state) {
+        (Some(t), GovState::Throttle) => t.min(state.ctx_cap_for(coding)),
+        (Some(t), _) => t,
+        (None, _) => state.ctx_cap_for(coding),
+    };
+    let cap = state_cap.min(model_max).min(want.unwrap_or(u32::MAX));
+    let plus = tier.filter(|t| *t >= 262_144).map(|_| 262_144);
+    plus.into_iter()
+        .chain(CTX_STEPS)
+        .filter(move |c| *c <= cap.max(4_096))
 }
 
 /// What a launch loads beside the model: the drafter it must load with,
@@ -702,6 +708,8 @@ struct Beside<'a> {
     coding: bool,
     catalog: Option<&'a LocalModel>,
     ple: Option<PathBuf>,
+    /// The hardware tier's context ceiling ([`super::hardware_profiler`]).
+    tier_ctx: Option<u32>,
 }
 
 /// MB one model (or drafter) takes at `ctx`: its file, KV cache and buffers.
@@ -811,6 +819,7 @@ pub fn autoconfig(
             coding: false,
             catalog: None,
             ple: None,
+            tier_ctx: None,
         },
     )
 }
@@ -838,6 +847,7 @@ pub fn autoconfig_coding(
             coding: true,
             catalog: None,
             ple: None,
+            tier_ctx: None,
         },
     )
 }
@@ -860,10 +870,11 @@ fn autoconfig_beside(
             .saturating_sub(nyx_core::local_draft::ROOM_MARGIN_MB)
             .max(1);
     }
-    let steps: Vec<u32> = ctx_steps(meta, state, o.ctx, beside.coding).collect();
+    let tier = beside.tier_ctx.filter(|_| o.ctx.is_none());
+    let steps: Vec<u32> = ctx_steps(meta, state, o.ctx, beside.coding, tier).collect();
     let base_floor = Q8_FLOOR_CTX
         .min(meta.context_length.max(4_096))
-        .min(o.ctx.unwrap_or(u32::MAX).max(4_096));
+        .min(o.ctx.or(tier).unwrap_or(u32::MAX).max(4_096));
     let cap_top = steps.first().copied().unwrap_or(4_096);
     let floor = if beside.coding {
         CODING_CTX_TARGET.min(cap_top).max(4_096)
@@ -2448,6 +2459,7 @@ fn planned_as(
             coding,
             catalog,
             ple: ple.clone(),
+            tier_ctx: super::hardware_profiler::ctx_ceiling(),
         };
         let args = autoconfig_beside(&p, &meta, backend, state, &o, beside);
         let mut args = match load_tuned(&dir).get(&key) {
@@ -2516,6 +2528,7 @@ fn planned_as(
                     coding,
                     catalog,
                     ple: ple.clone(),
+                    tier_ctx: super::hardware_profiler::ctx_ceiling(),
                 };
                 let ram = autoconfig_beside(&p, &meta, Backend::Cpu, state, &capped, beside);
                 args.ctx = ram.ctx;

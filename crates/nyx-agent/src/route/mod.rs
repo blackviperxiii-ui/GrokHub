@@ -32,6 +32,7 @@ pub mod goal;
 pub mod grok_skip;
 pub mod guard;
 pub mod handoff;
+pub mod hardware_profiler;
 pub mod heal;
 pub mod host;
 pub mod hybrid;
@@ -791,6 +792,9 @@ pub struct RouteInput<'a> {
     /// Legacy Long reasoning preference. Saved values still deserialize, but
     /// [`Router::choose`] ignores this field so a hidden pref cannot steer.
     pub reasoning_where: Option<prefs::ReasoningWhere>,
+    /// The hardware tier's local-to-frontier bar (0–100): a user turn whose
+    /// difficulty reaches it skips the warm local default.
+    pub escalation_bar: Option<u8>,
 }
 
 /// The lowest rung an xAI reasoning model takes without a listing that says otherwise.
@@ -1978,8 +1982,13 @@ impl Router {
                 .as_ref()
                 .is_none_or(|p| p.moved != ladder::Move::Up);
         let online_ask = input.ask_kind.is_some_and(ask::AskKind::online_only);
+        let over_tier = !input.class.trim().starts_with("background:")
+            && input
+                .escalation_bar
+                .is_some_and(|bar| nyx_core::hardware_tier::escalates(bar, input.d));
         let warm_chat = input.local_warm
             && input.light_chat
+            && !over_tier
             && (!input.needs_image || input.local.sees_pictures)
             && input.episode_model.is_none()
             && calm
@@ -1988,6 +1997,7 @@ impl Router {
         let coding_first = !input.chat_online_first
             && !online_ask
             && input.local_coding_first
+            && !over_tier
             && !input.local.local_verify_failed
             && input.episode_model.is_none()
             && calm
@@ -2375,6 +2385,7 @@ impl Router {
         // fallback paths below own the pick (and its cabin note).
         let warm_local = if (!input.chat_online_first || input.light_chat)
             && !online_ask
+            && !over_tier
             && input.local_warm
             && input.episode_model.is_none()
             && calm

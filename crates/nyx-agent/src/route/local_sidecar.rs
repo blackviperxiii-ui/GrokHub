@@ -1816,6 +1816,16 @@ pub(super) fn start_engine(paths: &SidecarPaths) -> Result<Sidecar, String> {
     start_planned(paths, planned)
 }
 
+/// [`start_engine`] with the planned launch adjusted by `adjust`.
+pub(super) fn start_with(
+    paths: &SidecarPaths,
+    adjust: impl FnOnce(LaunchArgs) -> LaunchArgs,
+) -> Result<Sidecar, String> {
+    let planned = autoconfig::launch_for(&paths.binary, &paths.model)?
+        .map(|(args, key, dir)| (adjust(args), key, dir));
+    start_planned(paths, planned)
+}
+
 /// [`start`] with the model's vision projector beside it and its drafter.
 /// `Err` when the projector isn't on disk or the three don't fit (see
 /// [`autoconfig::vision_launch_with`]); a start the projector stops runs
@@ -4644,6 +4654,7 @@ fn swap_plan_for(
         start,
         secs_since_use: secs_since_reply(now_ms),
         load_ms_per_gb: super::switch_cost::local_load_rate(),
+        tier_model: super::hardware_profiler::model(),
     };
     if !unprompted(want) {
         let ask = super::local_swap::ask_outcome(&now)
@@ -4821,6 +4832,7 @@ fn best_model_for(config_dir: &Path, home: &Path, kind: TaskKind) -> Option<Path
         start: None,
         secs_since_use: u64::MAX,
         load_ms_per_gb: super::switch_cost::local_load_rate(),
+        tier_model: super::hardware_profiler::model(),
     }) {
         Plan::Load {
             model,

@@ -55,6 +55,7 @@ fn now<'a>(home: &'a Path, on_disk: &'a [(&'static LocalModel, PathBuf)]) -> Now
         start: None,
         secs_since_use: u64::MAX,
         load_ms_per_gb: None,
+        tier_model: None,
     }
 }
 
@@ -258,6 +259,25 @@ fn with_room(room: local_scale::Room) -> Scale {
         room: Some(room),
         ..Scale::default()
     }
+}
+
+#[test]
+fn a_hard_task_steps_up_no_further_than_the_hardware_tiers_model() {
+    let disk = disk();
+    let home = file(SMALL);
+    let hard = Now {
+        need: Need::Hard,
+        scale: with_room(free_room()),
+        tier_model: Some(m(MID)),
+        ..now(&home, &disk)
+    };
+    assert_eq!(
+        plan(hard),
+        Plan::Load {
+            model: file(MID),
+            stand_in: Some(StandIn::Performance)
+        }
+    );
 }
 
 #[test]
