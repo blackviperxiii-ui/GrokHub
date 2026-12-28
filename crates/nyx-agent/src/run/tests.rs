@@ -15478,6 +15478,53 @@ fn post_edit_lsp_diagnostics_note_attaches_after_write_batch() {
 }
 
 #[test]
+fn post_edit_lsp_diagnostics_cover_a_patched_file_and_not_a_deleted_one() {
+    let Some(stub) = crate::tools::lsp::tests::StubServer::new("run-post-patch", "ws") else {
+        return;
+    };
+    let _lsp = crate::tools::lsp::TestResolverGuard::set(stub.owned_resolver());
+    let conv = format!("run-post-patch-{}", std::process::id());
+    std::fs::create_dir_all(stub.workspace.join("src")).unwrap();
+    let good = "pub fn compute_magic() -> i32 {\n    42\n}\n";
+    std::fs::write(stub.workspace.join("src/lib.rs"), good).unwrap();
+    std::fs::write(stub.workspace.join("src/old.rs"), good).unwrap();
+    let patch = "*** Begin Patch\n*** Delete File: src/old.rs\n*** Update File: src/lib.rs\n-    42\n+    \"not_an_int\"\n*** End Patch";
+    let script = scripted(vec![
+        turn(
+            "",
+            vec![call(
+                "p",
+                "apply_patch",
+                &serde_json::json!({ "patch": patch }).to_string(),
+            )],
+        ),
+        turn("Done.", Vec::new()),
+        turn("Done.", Vec::new()),
+    ]);
+    let permits = Answer {
+        answer: PermAnswer::Allow,
+        asks: AtomicUsize::new(0),
+    };
+    let (_, history, _) = drive(
+        &script,
+        &stub.workspace,
+        &conv,
+        "patch src/lib.rs",
+        chat(gate::PermMode::Always, true, false),
+        None,
+        &permits,
+        None,
+    );
+    crate::tools::lsp::shutdown_session(&conv);
+    assert!(!stub.workspace.join("src/old.rs").exists());
+    assert_eq!(
+        notes_with(&history, "src/lib.rs:2:5 [error] mismatched types"),
+        1
+    );
+    assert_eq!(notes_with(&history, "src/old.rs:"), 0);
+}
+
+#[test]
 fn post_edit_lsp_diagnostics_skips_when_no_server_installed() {
     let dir = workspace("run-post-edit-no-server");
     std::fs::create_dir_all(dir.join("src")).unwrap();

@@ -115,23 +115,31 @@ pub(super) fn parse(patch: &str) -> Result<Vec<Section>, String> {
     Ok(sections)
 }
 
-/// Whether some removed and added lines differ in how they end, as in a diff
+/// Whether a file's removed and added lines end differently, as in a diff
 /// that turns CRLF into LF.
 fn mixes_endings(patch: &str) -> bool {
-    let ends = |sign: char, header: &str| {
-        let lines = patch
-            .split_inclusive('\n')
-            .filter(|line| line.ends_with('\n'));
-        let mut ends: Vec<bool> = lines
-            .filter(|line| line.starts_with(sign) && !line.starts_with(header))
-            .map(|line| line.ends_with("\r\n"))
-            .collect();
-        ends.sort_unstable();
-        ends.dedup();
-        ends
+    let (mut removed, mut added) = ([false; 2], [false; 2]);
+    let mixed = |removed: [bool; 2], added: [bool; 2]| {
+        removed != [false; 2] && (0..2).any(|end| added[end] && !removed[end])
     };
-    let (removed, added) = (ends('-', "--- "), ends('+', "+++ "));
-    !removed.is_empty() && added.iter().any(|end| !removed.contains(end))
+    for line in patch.split_inclusive('\n').filter(|l| l.ends_with('\n')) {
+        let end = usize::from(line.ends_with("\r\n"));
+        // Each file, in either format, starts with one of these.
+        if ["--- ", "*** ", "diff "]
+            .iter()
+            .any(|h| line.starts_with(h))
+        {
+            if mixed(removed, added) {
+                return true;
+            }
+            (removed, added) = ([false; 2], [false; 2]);
+        } else if line.starts_with('-') {
+            removed[end] = true;
+        } else if line.starts_with('+') && !line.starts_with("+++ ") {
+            added[end] = true;
+        }
+    }
+    mixed(removed, added)
 }
 
 fn parse_begin_patch(lines: &[&str]) -> Result<Vec<Section>, String> {
@@ -283,6 +291,15 @@ fn push_line(hunk: &mut Hunk, line: &str) -> Result<(), String> {
             ))
         }
     };
+    // After a "no newline" mark only the other side's last lines may follow.
+    let over = match hunk.newline_at_end {
+        None => false,
+        Some(false) => true,
+        Some(true) => op != Op::Add,
+    };
+    if over && !line.is_empty() {
+        return Err(format!("`{line}` comes after the end of the file"));
+    }
     hunk.lines.push((op, text.to_string()));
     Ok(())
 }
@@ -391,6 +408,9 @@ fn preamble(lines: &[&str]) -> Result<(bool, usize), String> {
         .iter()
         .position(|line| line.starts_with("diff --git "))
         .ok_or("the patch changes no file")?;
+    if (first..files).any(|at| file_header(&lines[at..])) {
+        return Err("there is a file's diff above the first `diff --git` line".into());
+    }
     Ok((mail, files))
 }
 
@@ -651,6 +671,9 @@ fn git_section(git: GitHeader, names: Option<Names>, hunks: Vec<Hunk>) -> Result
             }
         }
         _ => return Err("a rename needs both `rename from` and `rename to`".into()),
+    }
+    if git.deleted && matches!(names, Some((_, Some(_)))) {
+        return Err("the patch both deletes a file and gives its new text".into());
     }
     match (names, git.path) {
         (Some(names), _) => plain_section(names, hunks),
@@ -1368,6 +1391,20 @@ mod tests {
         assert_eq!(err, "the patch gives a second name for z");
         let err = parse("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\r\n+a\n").unwrap_err();
         assert!(err.contains("different line endings"), "{err}");
+        // Each file has its own endings.
+        let two =
+            "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n--- a/w\n+++ b/w\n@@ -1 +1,2 @@\n w\r\n+v\r\n";
+        assert_eq!(parse(two).unwrap().len(), 2);
+        let hidden =
+            "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n--- a/w\n+++ b/w\n@@ -1 +1 @@\n-w\r\n+w\n";
+        assert!(parse(hidden).is_err());
+        let both =
+            "diff --git a/x b/x\ndeleted file mode 100644\n--- a/x\n+++ b/x\n@@ -1 +0,0 @@\n-a\n";
+        assert!(parse(both).unwrap_err().contains("both deletes"));
+        let early = "--- a/x\n+++ b/x\n@@\n-k\n+K\n\\ No newline at end of file\n l\n";
+        assert!(parse(early)
+            .unwrap_err()
+            .contains("after the end of the file"));
         // A cut-off hunk is refused after a bare `@@` too.
         let cut = "--- a/x\n+++ b/x\n@@\n-a\n+b\n@@ -5,2 +5,2 @@\n-c\n+d\n";
         assert!(parse(cut).unwrap_err().contains("don't add up"));
