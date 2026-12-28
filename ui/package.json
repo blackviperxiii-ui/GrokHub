@@ -32,6 +32,7 @@
     "shot:card-0-164": "node e2e/card-0-164-error-card-shot.mjs",
     "marketplace-scroll": "node e2e/marketplace-scroll.mjs",
     "layout-sweep": "node e2e/layout-sweep.mjs",
+    "workspace-grids": "node e2e/workspace-grids.mjs",
     "colorshare": "node e2e/colorshare.mjs"
   },
   "dependencies": {
