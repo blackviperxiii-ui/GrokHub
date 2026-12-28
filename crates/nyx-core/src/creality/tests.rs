@@ -1906,3 +1906,156 @@ fn probe_leads_reports_model_and_bucket_for_reachable_printer() {
     assert_eq!(closed[0].model, None);
     assert_eq!(closed[0].bucket, None);
 }
+
+// --- Halot resin workspace ---
+
+fn halot_confirmed() -> HalotConfirmation {
+    HalotConfirmation {
+        vat_film_plate: true,
+        overwrite: true,
+    }
+}
+
+fn halot_file(name: &str, size: usize) -> std::sync::Arc<HalotFile> {
+    std::sync::Arc::new(HalotFile::new(name.into(), resin(size, [3, 0, 0, 0])).unwrap())
+}
+
+#[test]
+fn halot_workspace_uploads_each_resin_format_with_progress() {
+    for name in ["cube.cxdlp", "cube.cxdlpv4", "cube.CTB"] {
+        let fake = idle_halot();
+        let size = 1024 * 1024 + 16;
+        let draft = HalotDraft::prepare(
+            fake.target(),
+            HalotAction::Upload,
+            Some(halot_file(name, size)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fake.count("START_FILE"), 0);
+        let mut progress = Vec::new();
+        let outcome = draft.run(halot_confirmed(), &mut |sent, total| {
+            progress.push((sent, total))
+        });
+        assert!(outcome.uploaded, "{name}: {:?}", outcome.error);
+        assert_eq!(outcome.error, None);
+        assert_eq!(progress, vec![(0, size), (1024 * 1024, size), (size, size)]);
+        assert_eq!(fake.count("START_FILE"), 1);
+        assert_eq!(fake.count("START_PRINT"), 0);
+    }
+}
+
+#[test]
+fn halot_workspace_requires_safety_and_overwrite_confirmation() {
+    let fake = idle_halot();
+    for confirmation in [
+        HalotConfirmation::default(),
+        HalotConfirmation {
+            vat_film_plate: false,
+            overwrite: true,
+        },
+        HalotConfirmation {
+            vat_film_plate: true,
+            overwrite: false,
+        },
+    ] {
+        let draft = HalotDraft::prepare(
+            fake.target(),
+            HalotAction::UploadAndStart,
+            Some(halot_file("cube.cxdlp", 8)),
+            None,
+        )
+        .unwrap();
+        assert!(draft.checks().iter().any(|c| c.what == "Vat"
+            && c.detail
+                == "The vat has resin, the film is intact, and the last print is off the plate."));
+        let outcome = draft.run(confirmation, &mut |_, _| {});
+        assert!(matches!(outcome.error, Some(ControlError::Refused(_))));
+        assert!(!outcome.uploaded);
+    }
+    assert_eq!(fake.count("START_FILE"), 0);
+    assert_eq!(fake.count("START_PRINT"), 0);
+
+    let draft = HalotDraft::prepare(
+        fake.target(),
+        HalotAction::UploadAndStart,
+        Some(halot_file("cube.cxdlpv4", 8)),
+        None,
+    )
+    .unwrap();
+    let outcome = draft.run(halot_confirmed(), &mut |_, _| {});
+    assert!(outcome.uploaded);
+    assert_eq!(outcome.error, None);
+    assert_eq!(fake.count("START_FILE"), 1);
+    assert_eq!(fake.count("START_PRINT"), 1);
+}
+
+#[test]
+fn halot_workspace_never_starts_or_retries_after_a_failed_upload() {
+    let fake = idle_halot();
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("fail_chunk".into(), json!(true));
+    let draft = HalotDraft::prepare(
+        fake.target(),
+        HalotAction::UploadAndStart,
+        Some(halot_file("cube.ctb", 8)),
+        None,
+    )
+    .unwrap();
+    let outcome = draft.run(halot_confirmed(), &mut |_, _| {});
+    assert!(!outcome.uploaded);
+    assert!(matches!(outcome.error, Some(ControlError::Unknown(_))));
+    assert_eq!(fake.count("START_FILE"), 1);
+    assert_eq!(fake.count("chunk "), 1);
+    assert_eq!(fake.count("START_PRINT"), 0);
+}
+
+#[test]
+fn halot_workspace_refuses_changed_printer_state_and_invalid_files() {
+    for name in ["cube.gcode", "../cube.ctb", ".cube.cxdlp", "cube.cxdlp.txt"] {
+        assert!(
+            HalotFile::new(name.into(), vec![1, 2, 3, 4]).is_err(),
+            "{name}"
+        );
+    }
+    assert!(HalotFile::new("tiny.ctb".into(), vec![1, 2, 3]).is_err());
+
+    let fake = idle_halot();
+    let draft = HalotDraft::prepare(
+        fake.target(),
+        HalotAction::Upload,
+        Some(halot_file("cube.cxdlp", 8)),
+        None,
+    )
+    .unwrap();
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("printStatus".into(), json!("PRINT_PROCESSING"));
+    let outcome = draft.run(halot_confirmed(), &mut |_, _| {});
+    assert!(matches!(outcome.error, Some(ControlError::Refused(_))));
+    assert_eq!(fake.count("START_FILE"), 0);
+
+    let pause = HalotDraft::prepare(fake.target(), HalotAction::Pause, None, None).unwrap();
+    assert_eq!(
+        pause
+            .run(HalotConfirmation::default(), &mut |_, _| {})
+            .error,
+        None
+    );
+    assert_eq!(fake.count("PRINT_PAUSE"), 1);
+
+    fake.state
+        .lock()
+        .unwrap()
+        .insert("printStatus".into(), json!("PRINT_PAUSE"));
+    assert!(HalotDraft::prepare(fake.target(), HalotAction::Pause, None, None).is_err());
+    let stop = HalotDraft::prepare(fake.target(), HalotAction::Stop, None, None).unwrap();
+    assert_eq!(
+        stop.run(HalotConfirmation::default(), &mut |_, _| {}).error,
+        None
+    );
+    assert_eq!(fake.count("PRINT_STOP"), 1);
+}
