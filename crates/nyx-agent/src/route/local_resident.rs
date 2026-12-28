@@ -11,13 +11,19 @@
 //! may go is unloaded first. If a chat model is still answering, a picture
 //! waits for that run to finish and then unloads it. If it still doesn't
 //! fit, the job is declined instead of overloading the computer.
+//!
+//! An embeddings or reranker sidecar beside the chat model gets a [`Slice`]:
+//! [`fit_slices`] sizes it against what the chat model leaves, and
+//! [`hold_slice`] keeps it for as long as the server that loads the sidecar
+//! runs. The sidecar loads on its first request, so no reading shows it
+//! before then; the slice keeps everything else out of its room.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::local_autoconfig::LaunchArgs;
+use super::local_autoconfig::{FreeNow, LaunchArgs};
 use super::local_scale::{Room, RAM_SHARE_PCT};
 use super::local_sidecar as sidecar;
 
@@ -134,6 +140,9 @@ pub struct HoldRec {
     pub mem: Mem,
     pub since_ms: u64,
     pub ended_ms: Option<u64>,
+    /// Room kept for a sidecar that loads later ([`hold_slice`]), not a
+    /// running job: it is off the budget whatever the reading saw.
+    pub slice: bool,
 }
 
 impl HoldRec {
@@ -147,14 +156,16 @@ impl HoldRec {
 /// What a need may use now: 80% of free RAM and all free VRAM in the reading
 /// taken at `room_at_ms`. A running job that started too late to be in it is
 /// taken off; a job the reading counted that has since finished is given
-/// back, so the next piece of work isn't priced against memory now free.
+/// back, so the next piece of work isn't priced against memory now free. A
+/// sidecar's slice is always taken off: once the sidecar has loaded that
+/// counts it twice, which errs on the side of not running out.
 pub fn budget(room: &Room, room_at_ms: u64, holds: &[HoldRec]) -> Mem {
     let mut free = Mem {
         ram_mb: room.free_ram_mb * RAM_SHARE_PCT / 100,
         vram_mb: room.free_vram_mb.unwrap_or(0),
     };
     for h in holds {
-        let counted = h.in_reading(room_at_ms);
+        let counted = !h.slice && h.in_reading(room_at_ms);
         if h.ended_ms.is_none() && !counted {
             free.ram_mb = free.ram_mb.saturating_sub(h.mem.ram_mb);
             free.vram_mb = free.vram_mb.saturating_sub(h.mem.vram_mb);
@@ -307,7 +318,10 @@ fn chat_entry(r: &sidecar::ChatResident, unified: bool) -> Entry {
     let projector = r.launch.as_ref().and_then(|l| l.projector.as_deref());
     Entry {
         kind: Kind::Chat,
-        mem: mem.plus(projector_mem(projector, r.launch.as_ref(), unified)),
+        // Its sidecars stop with it, so unloading it gives their slices back.
+        mem: mem
+            .plus(projector_mem(projector, r.launch.as_ref(), unified))
+            .plus(slices_held(&holds())),
         last_used_secs: r.last_used_secs,
         pinned: r.pinned,
     }
@@ -375,18 +389,100 @@ fn hold_in(holds: &mut Vec<HoldRec>, kind: Kind, mem: Mem, now_ms: u64) -> Hold 
         mem,
         since_ms: now_ms,
         ended_ms: None,
+        slice: false,
     });
     Hold { id }
 }
 
+/// One sidecar's share of memory beside the chat model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slice {
+    pub kind: Kind,
+    pub mem: Mem,
+}
+
+/// What the chat model and its sidecars may use of `free_mb`: all of it but
+/// `keep_mb` for the rest of the machine, less a tenth for what the sizes
+/// don't count.
+fn shared_room(free_mb: Option<u64>, keep_mb: u64) -> Option<u64> {
+    Some(free_mb?.saturating_sub(keep_mb) * 10 / 11)
+}
+
+/// Fits `slices` into what a chat launch needing `chat` leaves of the memory
+/// free before it loads. `Ok` is the room left over after all of them;
+/// `Err` names the first sidecar that doesn't fit, and how far off it is. A
+/// pool nobody could read has no room. With shared memory (`unified`) the
+/// GPU's share comes out of RAM.
+pub fn fit_slices(
+    chat: Mem,
+    slices: &[Slice],
+    free: FreeNow,
+    unified: bool,
+) -> Result<Mem, String> {
+    let fold = |m: Mem| if unified { m.folded() } else { m };
+    let chat = fold(chat);
+    let room = |free, keep, chat: u64| shared_room(free, keep).map(|r| r.saturating_sub(chat));
+    let mut ram = room(
+        free.ram_free_mb,
+        super::local_autoconfig::BESIDE_RAM_RESERVE_MB,
+        chat.ram_mb,
+    );
+    let mut vram = room(free.vram_free_mb, PREFLIGHT_VRAM_RESERVE_MB, chat.vram_mb);
+    for s in slices {
+        let need = fold(s.mem);
+        for (left, need_mb, pool) in [
+            (&mut vram, need.vram_mb, "GPU memory"),
+            (&mut ram, need.ram_mb, "memory"),
+        ] {
+            if need_mb == 0 {
+                continue;
+            }
+            let name = s.kind.label();
+            let Some(have) = *left else {
+                return Err(format!(
+                    "the {name} can't load beside the chat model: free {pool} couldn't be read"
+                ));
+            };
+            if need_mb > have {
+                return Err(format!(
+                    "the {name} can't load beside the chat model: it needs {need_mb} MB of {pool} and the chat model leaves {have} MB"
+                ));
+            }
+            *left = Some(have - need_mb);
+        }
+    }
+    Ok(Mem {
+        ram_mb: ram.unwrap_or(0),
+        vram_mb: vram.unwrap_or(0),
+    })
+}
+
+/// Keeps `slice` off every later admission until the [`Hold`] drops.
+pub fn hold_slice(slice: Slice) -> Hold {
+    let mut holds = holds();
+    let hold = hold_in(&mut holds, slice.kind, slice.mem, nyx_core::now_ms());
+    if let Some(h) = holds.last_mut() {
+        h.slice = true;
+    }
+    hold
+}
+
+/// Memory the running slices keep.
+fn slices_held(holds: &[HoldRec]) -> Mem {
+    holds
+        .iter()
+        .filter(|h| h.slice && h.ended_ms.is_none())
+        .fold(Mem::default(), |sum, h| sum.plus(h.mem))
+}
+
 /// A job is running. Keep-warm and prewarm leave the chat model unloaded
 /// meanwhile, so it doesn't take back the room the job needs; a chat
-/// request still loads it. The worker model sits beside the chat model,
-/// so it is no such job.
+/// request still loads it. The worker model and a sidecar's slice sit
+/// beside the chat model, so they are no such job.
 pub fn held() -> bool {
     holds()
         .iter()
-        .any(|h| h.ended_ms.is_none() && h.kind != Kind::Worker)
+        .any(|h| h.ended_ms.is_none() && !h.slice && h.kind != Kind::Worker)
 }
 
 /// Room for a `kind` job that needs `need`, held until the [`Hold`] drops.
@@ -559,7 +655,7 @@ pub fn reserve_background(
     let _one = ADMIT
         .try_lock()
         .map_err(|_| "another local job is starting".to_string())?;
-    if holds().iter().any(|h| h.ended_ms.is_none()) {
+    if holds().iter().any(|h| h.ended_ms.is_none() && !h.slice) {
         return Err("another local job is using memory".into());
     }
     let vram = sidecar::background_image_lock()?;
@@ -1160,6 +1256,7 @@ mod tests {
             mem: Mem::ram(1_024),
             since_ms,
             ended_ms: None,
+            slice: false,
         };
         // The reading at 100 s: a job from 95 s may still be loading (in
         // 10 s of it), one from 80 s is in the reading already.
@@ -1189,6 +1286,7 @@ mod tests {
             mem: Mem::ram(8_000),
             since_ms,
             ended_ms,
+            slice: false,
         };
         // The reading at 100 s showed 3,000 MB free while the picture held
         // 8,000: once it ends, 80% of what it held is room again.
@@ -1774,6 +1872,124 @@ mod tests {
         assert_eq!(
             preflight_launch(model_gpu, None, None, false, true),
             PreflightDecision::Admit
+        );
+    }
+
+    #[test]
+    fn a_sidecar_loads_beside_the_chat_model_only_within_budget_on_every_tier() {
+        const EMBED: Slice = Slice {
+            kind: Kind::Embeddings,
+            mem: Mem {
+                ram_mb: 128,
+                vram_mb: 900,
+            },
+        };
+        const RERANK: Slice = Slice {
+            kind: Kind::Reranker,
+            mem: Mem {
+                ram_mb: 128,
+                vram_mb: 700,
+            },
+        };
+        let free = |vram: Option<u64>, ram: u64| FreeNow {
+            vram_free_mb: vram,
+            ram_free_mb: Some(ram),
+        };
+        let chat = |vram_mb: u64| Mem {
+            ram_mb: 512,
+            vram_mb,
+        };
+        // (free VRAM, a chat model that leaves room, the VRAM left over, one
+        // that leaves too little, what it leaves).
+        for (vram, small, left, large, short) in [
+            (4_096, 1_500, 158, 2_800, 458),
+            (8_192, 5_000, 381, 6_500, 481),
+            (12_288, 9_000, 105, 10_000, 705),
+            (16_384, 12_000, 829, 14_000, 429),
+            (24_576, 20_000, 276, 21_500, 376),
+        ] {
+            let now = free(Some(vram), 32_000);
+            let room = fit_slices(chat(small), &[EMBED, RERANK], now, false).unwrap();
+            assert_eq!(room.vram_mb, left, "{vram} MB card");
+            assert_eq!(
+                fit_slices(chat(large), &[EMBED, RERANK], now, false),
+                Err(format!(
+                    "the embeddings model can't load beside the chat model: it needs 900 MB of GPU memory and the chat model leaves {short} MB"
+                )),
+                "{vram} MB card"
+            );
+        }
+        // Each fits alone and the two don't: the second is refused.
+        assert_eq!(
+            fit_slices(chat(5_500), &[EMBED, RERANK], free(Some(8_192), 32_000), false),
+            Err("the reranker model can't load beside the chat model: it needs 700 MB of GPU memory and the chat model leaves 581 MB".into())
+        );
+        // Shared memory is one pool, whatever the GPU reports: 16 GB free
+        // holds what 8 GB free doesn't.
+        assert!(fit_slices(chat(8_000), &[EMBED], free(Some(99_999), 16_000), true).is_ok());
+        assert!(fit_slices(chat(8_000), &[EMBED], free(Some(99_999), 8_000), true).is_err());
+        // No GPU: all of it in RAM.
+        let cpu = Slice {
+            kind: Kind::Embeddings,
+            mem: Mem::ram(900),
+        };
+        assert!(fit_slices(Mem::ram(5_000), &[cpu], free(None, 9_000), false).is_ok());
+        assert!(fit_slices(Mem::ram(5_000), &[cpu], free(None, 8_000), false).is_err());
+        // A GPU nobody could read has no room.
+        assert_eq!(
+            fit_slices(chat(0), &[EMBED], free(None, 32_000), false),
+            Err("the embeddings model can't load beside the chat model: free GPU memory couldn't be read".into())
+        );
+    }
+
+    #[test]
+    fn a_held_slice_stays_off_the_budget_until_its_server_stops() {
+        let slice = Slice {
+            kind: Kind::Embeddings,
+            mem: Mem {
+                ram_mb: 128,
+                vram_mb: 900,
+            },
+        };
+        let hold = hold_slice(slice);
+        let mine = |id| {
+            holds()
+                .iter()
+                .filter(|h| h.id == id)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let seen = mine(hold.id);
+        assert_eq!(slices_held(&seen), slice.mem);
+        // Long after it was taken, a worker still can't use its room: the
+        // sidecar may not have loaded yet.
+        let late = seen[0].since_ms + 10 * SETTLE_MS;
+        let left = budget(&room(Some(4_000), 10_000), late, &seen);
+        assert_eq!(
+            left,
+            Mem {
+                ram_mb: 7_872,
+                vram_mb: 3_100
+            }
+        );
+        let worker = Mem {
+            ram_mb: 0,
+            vram_mb: 3_500,
+        };
+        assert_eq!(
+            admit(worker, left, &[], false),
+            Admit::Decline { need_mb: 3_500 }
+        );
+        let id = hold.id;
+        drop(hold);
+        let after = mine(id);
+        assert_eq!(slices_held(&after), Mem::default());
+        assert_eq!(
+            budget(&room(Some(4_000), 10_000), late, &after),
+            Mem {
+                ram_mb: 8_000,
+                vram_mb: 4_000
+            }
         );
     }
 }

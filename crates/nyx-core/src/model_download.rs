@@ -1404,6 +1404,7 @@ mod tests {
             remote_file: None,
             sha256: sha(BODY).leak(),
             download_mb: 1,
+            bytes: None,
             quant: "Q4_K_M",
             license: "Apache-2.0",
             license_url: None,

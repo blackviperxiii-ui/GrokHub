@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::local_moe::{self, ExpertPart};
 use super::local_oom::OomReport;
 use super::local_spec::{self, DraftArgs};
+use super::local_vision::ProjectorRefusal;
 
 /// What the governor allows right now. `Unload` never launches, so it isn't here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -218,6 +219,16 @@ impl ProjectorArgs {
     }
 }
 
+impl ProjectorArgs {
+    /// It loads on the GPU beside `launch`: with any layer there, and also
+    /// beside a CPU launch when the engine can't keep it off (see
+    /// [`Self::to_args`]).
+    fn loads_on_gpu(&self, launch: &LaunchArgs) -> bool {
+        let on_cpu = launch.cpu_only || (!launch.fit && launch.ngl == 0);
+        !(on_cpu && self.off_gpu_flag)
+    }
+}
+
 /// Share added on top of a projector's file for its compute buffer.
 pub const PROJECTOR_BUFFER_PCT: u64 = 15;
 
@@ -416,8 +427,9 @@ pub fn prompt_cache_mb(
     super::local_flags::cache_ram_mb(budgets(p, Backend::Cpu, state).1, need)
 }
 
-/// RAM a warm relaunch leaves to the OS on top of both servers.
-const BESIDE_RAM_RESERVE_MB: u64 = 2_048;
+/// RAM a warm relaunch, or a sidecar beside the chat model, leaves to the OS
+/// on top of both.
+pub const BESIDE_RAM_RESERVE_MB: u64 = 2_048;
 
 /// A launch needing `need` (GPU, RAM) MB fits in what is free `now`, with a
 /// 10% margin; an unknown reading never fits.
@@ -1889,6 +1901,15 @@ pub struct PairRefusal {
     pub on_gpu: bool,
 }
 
+/// Why [`vision_fit`] refused a vision launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisionRefusal {
+    /// No matching projector to load.
+    Projector(ProjectorRefusal),
+    /// The model and its projector don't fit together.
+    Room(PairRefusal),
+}
+
 /// The refusal of a vision launch planned as `a` on `p` (its free memory already
 /// `now`) in `state`.
 fn refusal_of(p: &LocalProfile, a: &LaunchArgs, state: GovState, now: FreeNow) -> PairRefusal {
@@ -1980,24 +2001,28 @@ fn planned(binary: &Path, model: &Path, free: Option<FreeNow>) -> Option<Plannin
     planned_as(binary, model, free, false, None)
 }
 
-/// Why a launch with a vision projector didn't plan; the caller loads the
-/// model without one, or a smaller model that has one.
-pub const NO_PROJECTOR: &str = "no vision projector for this model is on disk";
+/// The hardware or the model's header couldn't be read, so a vision launch
+/// has no plan; the caller loads the model without its projector.
+pub const VISION_UNPLANNED: &str = "the model couldn't be planned with its vision projector";
 /// A vision launch that doesn't fit: the walk tries a smaller model.
 pub const PROJECTOR_NO_ROOM: &str =
     "there isn't room for the model and its vision projector together";
 
-/// The vision projector a launch of `model` loads: the catalog's projector
-/// file beside the model, when this engine lists `--mmproj` and has never
-/// refused it with this model ([`super::local_vision::refused`]).
-pub fn projector_args(binary: &Path, model: &Path) -> Option<ProjectorArgs> {
-    let file = super::local_vision::projector_file(model)?;
+/// The vision projector a launch of `model` loads: the catalog's paired file
+/// beside the model ([`super::local_vision::projector_for`]), when this
+/// engine lists `--mmproj` and has never refused it with this model
+/// ([`super::local_vision::refused`]).
+pub fn projector_args(binary: &Path, model: &Path) -> Result<ProjectorArgs, ProjectorRefusal> {
+    let file = super::local_vision::projector_for(model)?;
     let options = super::local_flags::engine_options(binary);
-    if !options.contains("--mmproj") || super::local_vision::refused(binary, model) {
-        return None;
+    if !options.contains("--mmproj") {
+        return Err(ProjectorRefusal::EngineTooOld);
     }
-    let bytes = std::fs::metadata(&file).ok()?.len();
-    Some(ProjectorArgs {
+    if super::local_vision::refused(binary, model) {
+        return Err(ProjectorRefusal::EngineRefused);
+    }
+    let bytes = std::fs::metadata(&file).map_or(0, |m| m.len());
+    Ok(ProjectorArgs {
         file,
         mb: projector_mb(bytes),
         off_gpu_flag: options.contains("--no-mmproj-offload"),
@@ -2006,13 +2031,14 @@ pub fn projector_args(binary: &Path, model: &Path) -> Option<ProjectorArgs> {
 
 /// [`launch_with`] with `model`'s vision projector beside it and its
 /// drafter when it fits. A model that doesn't fit with the projector is
-/// refused ([`PROJECTOR_NO_ROOM`]): the walk tries a smaller model.
+/// refused ([`PROJECTOR_NO_ROOM`]): the walk tries a smaller model. So is a
+/// projector that isn't the pinned one ([`ProjectorRefusal`]).
 pub fn vision_launch_with(
     binary: &Path,
     model: &Path,
     free: Option<FreeNow>,
 ) -> Result<Option<Planned>, String> {
-    let projector = projector_args(binary, model).ok_or(NO_PROJECTOR)?;
+    let projector = projector_args(binary, model).map_err(|e| e.to_string())?;
     let Some(p) = planned_as(binary, model, free, false, Some(&projector)) else {
         return Ok(None);
     };
@@ -2022,6 +2048,7 @@ pub fn vision_launch_with(
     if !p.projector_fits {
         return Err(PROJECTOR_NO_ROOM.into());
     }
+    super::local_vision::verify_projector(model).map_err(|e| e.to_string())?;
     local_spec::launched(&p.plan, &p.dir);
     Ok(Some((p.args, p.key, p.dir)))
 }
@@ -2029,24 +2056,24 @@ pub fn vision_launch_with(
 /// Whether a vision launch of `model` fits as a fresh start would see
 /// memory (`free`), planned as [`vision_launch_with`] would but launching
 /// nothing. `Ok` also before the hardware read (the start decides then);
-/// `Err` says where it was sized, or `None` without a projector to load.
-pub fn vision_fit(
-    binary: &Path,
-    model: &Path,
-    free: Option<FreeNow>,
-) -> Result<(), Option<PairRefusal>> {
-    let projector = projector_args(binary, model).ok_or(None)?;
-    match planned_as(binary, model, free, false, Some(&projector)) {
-        Some(p) if !p.projector_fits => Err(p.projector_refusal),
-        _ => Ok(()),
+/// `Err` says where it was sized, or why there is no projector to load.
+pub fn vision_fit(binary: &Path, model: &Path, free: Option<FreeNow>) -> Result<(), VisionRefusal> {
+    let projector = projector_args(binary, model).map_err(VisionRefusal::Projector)?;
+    let room =
+        planned_as(binary, model, free, false, Some(&projector)).and_then(|p| p.projector_refusal);
+    if let Some(room) = room {
+        return Err(VisionRefusal::Room(room));
     }
+    super::local_vision::verify_projector(model)
+        .map(|_| ())
+        .map_err(VisionRefusal::Projector)
 }
 
 /// [`replan_for`] keeping the running launch's vision projector, so a
 /// governor restart with the same plan keeps it loaded. `None` when it no
 /// longer fits.
 pub fn replan_vision_for(binary: &Path, model: &Path) -> Option<Planned> {
-    let projector = projector_args(binary, model)?;
+    let projector = projector_args(binary, model).ok()?;
     planned_as(binary, model, Some(replan_free()), false, Some(&projector))
         .filter(|p| p.projector_fits)
         .map(|p| (p.args, p.key, p.dir))
@@ -2057,7 +2084,7 @@ pub fn replan_vision_for(binary: &Path, model: &Path) -> Option<Planned> {
 pub fn vision_view(binary: &Path, on_disk: &[(&'static LocalModel, PathBuf)]) -> Vec<&'static str> {
     on_disk
         .iter()
-        .filter(|(_, path)| projector_args(binary, path).is_some())
+        .filter(|(_, path)| projector_args(binary, path).is_ok())
         .map(|(m, _)| m.id)
         .collect()
 }
@@ -2569,13 +2596,19 @@ fn planned_as(
     // With a projector, the whole launch must fit what the state allows. A
     // pair with a drafter file passed its own room check above, the
     // projector counted; a model alone (or with its own heads) is checked
-    // here.
-    let projector_fits =
-        projector.is_none() || args.draft.as_ref().is_some_and(|d| d.model.is_some()) || {
+    // here. A projector that loads on the GPU must also fit in GPU memory
+    // by itself: spare RAM is no room for it there.
+    let projector_fits = projector.is_none_or(|v| {
+        let (gpu, _) = budgets(&p, backend, state);
+        if v.loads_on_gpu(&args) && gpu > 0 && v.mb > gpu {
+            return false;
+        }
+        args.draft.as_ref().is_some_and(|d| d.model.is_some()) || {
             let (gpu, ram) = budgets(&p, args.backend, state);
             let seqs = args.run.seqs();
             need_mb(&meta, args.ctx, args.kv, seqs) + projector_mb <= gpu + ram
-        };
+        }
+    });
     let projector_refusal = (!projector_fits).then(|| refusal_of(&p, &args, state, now));
     let too_big = too_big_for_machine(&p, &meta, ple.is_some());
     Some(Planning {
