@@ -177,7 +177,17 @@ pub fn arm_settings(technique: Technique, config_dir: &Path) -> Result<(), Strin
     let diet_body = format!("lean_prompt = {diet}\nsparse_line_numbers = {diet}\n");
     std::fs::write(config_dir.join(crate::diet::CONFIG_NAME), diet_body)
         .map_err(|err| err.to_string())?;
-    Ok(())
+    // Blender tools join the list where Blender is installed. Name a stand-in,
+    // so the measured bytes are the same on every computer.
+    let blender = std::path::absolute(config_dir.join("blender")).map_err(|err| err.to_string())?;
+    std::fs::write(&blender, "").map_err(|err| err.to_string())?;
+    // A JSON string is a TOML string too, so a Windows path needs no more care.
+    let program = serde_json::json!(blender.to_string_lossy());
+    std::fs::write(
+        config_dir.join(nyx_core::blender::detect::CONFIG_FILE),
+        format!("program = {program}\n"),
+    )
+    .map_err(|err| err.to_string())
 }
 
 fn write_enabled(config_dir: &Path, name: &str, on: bool) -> Result<(), String> {
