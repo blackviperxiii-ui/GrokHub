@@ -421,6 +421,9 @@ pub mod plugin {
             Err(e) => Err(e),
         };
         record_check(&result);
+        if let Ok(found) = &result {
+            crate::home_updates::note_app_update(found.as_ref().map(|u| u.version.clone()));
+        }
         result
     }
 

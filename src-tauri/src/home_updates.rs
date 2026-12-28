@@ -22,9 +22,59 @@ use nyx_core::home::updates::{
 /// Update entries waiting.
 static LAST: Mutex<Option<Sources>> = Mutex::new(None);
 
-/// What the last page read found, if the page was opened this run.
+/// The app's own newer version, as the latest successful updater check found it.
+static APP_NEWER: Mutex<Option<String>> = Mutex::new(None);
+static LAST_READ: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the last read found, if the page or the background warmer read it.
 pub fn last() -> Option<Sources> {
     LAST.lock().ok().and_then(|s| s.clone())
+}
+
+/// Keeps the tile in step with every successful check of the app's updater.
+pub fn note_app_update(newer: Option<String>) {
+    *APP_NEWER.lock().unwrap_or_else(|e| e.into_inner()) = newer.clone();
+    if let Ok(mut slot) = LAST.lock() {
+        if let Some(s) = slot.as_mut() {
+            s.loadout_newer = newer;
+        }
+    }
+}
+
+/// Reads the update lists in the background at startup and every ten
+/// minutes, so the tile has counts before the page is opened. Waits while a
+/// game runs.
+pub fn warm(config_dir: &Path) {
+    use std::sync::atomic::Ordering;
+    if cfg!(mobile) || gaming() {
+        return;
+    }
+    let due = LAST_READ
+        .lock()
+        .map(|t| t.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(600)))
+        .unwrap_or(false);
+    if !due || WARMING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let dir = config_dir.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("warm-updates".into())
+        .spawn(move || {
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    WARMING.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _done = Done;
+            let updatable = crate::shell_update::UpdateView::now(&dir).updatable;
+            let newer = APP_NEWER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            read(&dir, newer, updatable);
+        });
+    if spawned.is_err() {
+        WARMING.store(false, Ordering::Release);
+    }
 }
 
 /// Reads every source this PC has. `loadout_newer` comes from the app's own
@@ -68,6 +118,7 @@ pub fn read(config_dir: &Path, loadout_newer: Option<String>, updatable: bool) -
     if let Ok(mut slot) = LAST.lock() {
         *slot = Some(sources.clone());
     }
+    *LAST_READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     sources
 }
 

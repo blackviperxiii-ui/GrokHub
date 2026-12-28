@@ -1,5 +1,5 @@
 import { errorText } from "./errorText";
-import { Fragment, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import {
   getFeedPrompt,
   getPulse,
@@ -33,6 +33,7 @@ import { SavedPage } from "./SavedPage";
 import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
 import { startPoll } from "./features/poll/startPoll";
+import { clearPulsePost, pendingPulsePost, subscribePulsePost } from "./features/home-tiles/pulseLink";
 import { PageShell } from "./LayoutPrimitives";
 import { reducedMotion } from "./rubberBand";
 import { Shortcuts } from "./Shortcuts";
@@ -455,6 +456,67 @@ export function Pulse({
       el.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
     }
   }
+
+  // Home's Pulse tile opens one post: show the feed, open that post and focus it.
+  const requestedPost = useSyncExternalStore(subscribePulsePost, pendingPulsePost, pendingPulsePost);
+  const [focusPost, setFocusPost] = useState<{ id: string } | null>(null);
+  const showLinkedPost = useEffectEvent((id: string, current: PulsePage): boolean => {
+    const index = current.feed.findIndex((p) => p.id === id);
+    if (index < 0) return false;
+    setTab("feed");
+    setPaged((n) => Math.max(n, index + 1));
+    setSelected({ id, index });
+    setOpenById((prev) => ({ ...prev, [id]: true }));
+    setFocusPost({ id });
+    clearPulsePost(id);
+    return true;
+  });
+  const showCurrentLinkedPost = useEffectEvent((id: string): boolean | null =>
+    page ? showLinkedPost(id, page) : null,
+  );
+  const pulseLoaded = page !== null;
+  useEffect(() => {
+    if (!requestedPost || !pulseLoaded) return;
+    let live = true;
+    const id = requestedPost;
+    void Promise.resolve().then(async () => {
+      if (!live) return;
+      if (showCurrentLinkedPost(id) !== false) return;
+      // The post may be newer than the page Pulse last read.
+      try {
+        const next = await getPulse();
+        if (!live) return;
+        landed(next);
+        if (!showLinkedPost(id, next)) {
+          clearPulsePost(id);
+          fail(new Error("That post is no longer in Pulse."));
+        }
+      } catch (err) {
+        if (!live) return;
+        clearPulsePost(id);
+        fail(err);
+      }
+    });
+    return () => {
+      live = false;
+    };
+  }, [requestedPost, pulseLoaded, landed, fail]);
+
+  useEffect(() => {
+    if (!focusPost || tab !== "feed") return;
+    const list = feedList.current;
+    const el = list
+      ? Array.from(list.children).find(
+          (child): child is HTMLElement =>
+            child instanceof HTMLElement && child.dataset.cardId === focusPost.id,
+        )
+      : undefined;
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    if (typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
+    }
+  }, [focusPost, tab, shown]);
 
   function togglePostOpen(post: { id: string; review?: string }) {
     setOpenById((prev) => ({

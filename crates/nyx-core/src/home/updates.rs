@@ -303,17 +303,43 @@ pub fn page(s: &Sources) -> UpdatesPage {
 
 /// "N waiting", counting every item the Updates page lists, or "Up to date".
 /// Home's tile shows the same line.
-pub fn waiting_line(s: &Sources) -> String {
-    let waiting = usize::from(s.loadout_newer.is_some())
-        + s.steam.as_ref().map_or(0, Vec::len)
-        + [&s.system, &s.apps, &s.windows]
-            .iter()
-            .map(|f| f.as_ref().map_or(0, Found::count))
-            .sum::<usize>()
-        + match &s.drivers {
-            Some(Drivers::Ready { items, .. } | Drivers::Windows { items }) => items.len(),
-            _ => 0,
+/// Each source that has updates waiting, with how many and what to call
+/// them. The headline and the tile's caption both come from this list.
+pub fn waiting_parts(s: &Sources) -> Vec<(usize, String)> {
+    let mut parts = Vec::new();
+    if s.loadout_newer.is_some() {
+        parts.push((1, crate::brand::product_name().to_string()));
+    }
+    if let Some(steam) = s.steam.as_ref().filter(|g| !g.is_empty()) {
+        let label = if steam.len() == 1 {
+            steam[0].clone()
+        } else {
+            plural(steam.len(), "Steam game", "Steam games")
         };
+        parts.push((steam.len(), label));
+    }
+    for (found, one, many) in [
+        (&s.system, "system package", "system packages"),
+        (&s.apps, "app update", "app updates"),
+        (&s.windows, "Windows update", "Windows updates"),
+    ] {
+        let n = found.as_ref().map_or(0, Found::count);
+        if n > 0 {
+            parts.push((n, plural(n, one, many)));
+        }
+    }
+    let drivers = match &s.drivers {
+        Some(Drivers::Ready { items, .. } | Drivers::Windows { items }) => items.len(),
+        _ => 0,
+    };
+    if drivers > 0 {
+        parts.push((drivers, plural(drivers, "driver update", "driver updates")));
+    }
+    parts
+}
+
+pub fn waiting_line(s: &Sources) -> String {
+    let waiting: usize = waiting_parts(s).iter().map(|(n, _)| n).sum();
     if waiting == 0 {
         "Up to date".into()
     } else {

@@ -51,6 +51,7 @@ vi.mock("./external", async (importOriginal) => ({
 }));
 
 import { emojiImage, Snippet } from "./FeedCard";
+import { pendingPulsePost, requestPulsePost } from "./features/home-tiles/pulseLink";
 import { ASK_HELP } from "./PulseLive";
 import {
   ADD_INTERESTS,
@@ -209,6 +210,26 @@ describe("Pulse", () => {
     expect(idea).toHaveTextContent("Close the done cards");
     expect(screen.queryByRole("listitem", { name: TITLE })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit feed instructions" })).not.toBeInTheDocument();
+  });
+
+  it("opens and focuses the post Home links to, including one past the first page", async () => {
+    installMockIO();
+    const feed = Array.from({ length: 12 }, (_, i) =>
+      post({ id: `post-${i + 1}`, title: `Post number ${i + 1}`, more: `Full report ${i + 1}` }),
+    );
+    api.getPulse.mockResolvedValue({ ...PAGE, feed });
+    requestPulsePost("post-12");
+    const { container } = render(<Pulse onRun={() => {}} />);
+    const card = await screen.findByRole("listitem", { name: "Post number 12" });
+    await vi.waitFor(() => expect(document.activeElement).toBe(card));
+    expect(card).toHaveTextContent("Full report 12");
+    expect(pendingPulsePost()).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "For You" }));
+    expect(container.querySelector('[data-card-id="post-2"]')).toBeNull();
+    act(() => requestPulsePost("post-2"));
+    const second = await screen.findByRole("listitem", { name: "Post number 2" });
+    await vi.waitFor(() => expect(document.activeElement).toBe(second));
   });
 
   it("a card shows its 3D icon, title and cited snippet, and no old buttons", async () => {

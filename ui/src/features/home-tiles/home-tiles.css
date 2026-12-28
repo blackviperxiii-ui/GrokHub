@@ -1,0 +1,36 @@
+.home-rows > .home-up-next-game {
+  display: flex;
+  flex-direction: row;
+  text-align: start;
+  padding: 3px 0;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.home-up-next-cover {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 40px;
+  object-fit: cover;
+  border-radius: 4px;
+}
+
+.home-up-next-placeholder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  font-weight: 600;
+}
+
+.home-up-next-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.home .objective-tile .home-steps > span {
+  display: block;
+}

@@ -7,12 +7,13 @@ import type { HomePage, HomeSlot, HomeTile, PulseAct, PulsePage, QuickChip, Tile
 const api = vi.hoisted(() => ({
   getHome: vi.fn<(conversationId?: string) => Promise<HomePage>>(),
   getHomeLayout: vi.fn<(conversationId?: string) => Promise<HomePage>>(),
-  getHomeSlot: vi.fn<(module: string, conversationId?: string) => Promise<HomeTile>>(),
+  getHomeSlot: vi.fn<(module: string, conversationId?: string, reroll?: boolean) => Promise<HomeTile>>(),
   uiReady: vi.fn<(mark?: string, uiMs?: number) => Promise<void>>(),
   pulseAct: vi.fn<(id: string, act: PulseAct) => Promise<PulsePage>>(),
   quickChips: vi.fn<(surface: string) => Promise<QuickChip[]>>(),
   chipOutcome: vi.fn<(surface: string, id: string, picked: boolean) => Promise<boolean>>(),
   libraryPlay: vi.fn<(appId: number) => Promise<string>>(),
+  libraryCover: vi.fn<(appId: number, shape: string) => Promise<string | null>>(),
   homeOpenClip: vi.fn<(index: number) => Promise<void>>(),
   homePcDetails: vi.fn<() => Promise<TileRow[] | null>>(),
   libraryFriends: vi.fn<() => Promise<void>>(),
@@ -31,7 +32,8 @@ const api = vi.hoisted(() => ({
 vi.mock("./api", () => api);
 
 import { Home, SETUP_COPIED, pollSecs, runAction, staleLabel } from "./Home";
-import { NO_STEPS, grouped } from "./xp";
+import { grouped } from "./xp";
+import { clearPulsePost, pendingPulsePost } from "./features/home-tiles/pulseLink";
 
 const XP: Xp = {
   level: 3,
@@ -106,20 +108,10 @@ const PAGE: HomePage = {
       tile: {
         kind: "objectives",
         xp: XP,
-        mission: {
-          conversationId: "shell-m",
-          title: "Fix the server",
-          status: "active",
-          done: 1,
-          total: 2,
-          canAccept: false,
-          accepted: false,
-          steps: [
-            { id: "1", text: "Read the logs", status: "verified" },
-            { id: "2", text: "Skip it", status: "cancelled" },
-            { id: "3", text: "Restart the service", status: "attempted" },
-          ],
-        },
+        today: [
+          { id: "1", title: "Read the logs", detail: "Done", done: true },
+          { id: "3", title: "Restart the service", detail: "0 / 1", done: false },
+        ],
       },
     }),
     slot({
@@ -203,6 +195,7 @@ describe("Home", () => {
     api.quickChips.mockReset().mockResolvedValue([]);
     api.chipOutcome.mockReset().mockResolvedValue(true);
     api.libraryPlay.mockReset().mockResolvedValue("Starting");
+    api.libraryCover.mockReset().mockResolvedValue(null);
     api.homeOpenClip.mockReset().mockResolvedValue();
     api.libraryFriends.mockReset().mockResolvedValue();
     api.librarySteamSettings.mockReset().mockResolvedValue();
@@ -231,10 +224,10 @@ describe("Home", () => {
 
     const objectives = tile("Objectives");
     expect(objectives).toHaveTextContent("1 / 2");
-    expect(objectives).toHaveTextContent("Fix the server");
+    expect(objectives).toHaveTextContent("Today");
     expect(within(objectives).getByText("Read the logs")).toHaveClass("done");
     expect(within(objectives).getByText("Restart the service")).not.toHaveClass("done");
-    expect(within(objectives).queryByText("Skip it")).toBeNull();
+    expect(within(objectives).getByText("· 0 / 1")).toBeInTheDocument();
     expect(objectives).toHaveTextContent("Lvl 3 · Rookie");
     expect(objectives).toHaveTextContent("1,240 XP");
 
@@ -267,11 +260,10 @@ describe("Home", () => {
     expect(within(pc).getByText("Free for models value")).toHaveClass("tone-warn");
     await userEvent.click(within(pc).getByRole("button", { name: "Tune-up" }));
     expect(go.onAskNow).toHaveBeenLastCalledWith("Check this PC and suggest a tune-up.");
-    // A Small empty tile says what it will show and is one tap.
+    // A Small empty tile says what it will show and offers its primary action.
     const squad = tile("Squad");
     expect(squad).toHaveTextContent("Friends online show here");
-    expect(within(squad).queryByRole("button", { name: "Find a duo" })).toBeNull();
-    await userEvent.click(within(squad).getByRole("button"));
+    await userEvent.click(within(squad).getByRole("button", { name: "Find a duo" }));
     expect(go.onAskNow).toHaveBeenLastCalledWith("Find a duo tonight");
     expect(screen.queryByText(/cabin\b(?! to change)/)).toBeNull();
   });
@@ -760,11 +752,11 @@ describe("Home", () => {
       ...PAGE,
       slots: [
         slot({ slot: "large", size: "large", module: "pc_loadout", name: "PC Rig", tile: { kind: "view", view: PC } }),
-        slot({ slot: "small-1", module: "objectives", name: "Objectives", tile: { kind: "objectives", mission: null, xp: XP } }),
+        slot({ slot: "small-1", module: "objectives", name: "Objectives", tile: { kind: "objectives", today: [], xp: XP } }),
       ],
     });
     render(<Home {...routes()} remote={false} />);
-    expect(await screen.findByText(NO_STEPS)).toBeInTheDocument();
+    expect(await screen.findByText("No objectives for today. Add one on Objectives.")).toBeInTheDocument();
     expect(tile("PC Rig")).toHaveClass("large");
     expect(tile("PC Rig")).not.toHaveClass("objective-tile");
     expect(tile("Objectives")).toHaveClass("small", "objective-tile");
@@ -775,14 +767,14 @@ describe("Home", () => {
       ...PAGE,
       xpBar: false,
       slots: [
-        slot({ slot: "large", size: "large", module: "objectives", name: "Objectives", tile: { kind: "objectives", mission: null, xp: XP } }),
+        slot({ slot: "large", size: "large", module: "objectives", name: "Objectives", tile: { kind: "objectives", today: [], xp: XP } }),
         slot({ slot: "small-1", module: "streak", name: "Streak & XP", tile: { kind: "streak", xp: XP } }),
         slot({ slot: "small-2", module: "personality", name: "Personality", tile: { kind: "personality", name: "Viper", picture: null } }),
       ],
     });
     const go = routes();
     render(<Home {...go} remote={false} />);
-    expect(await screen.findByText(NO_STEPS)).toBeInTheDocument();
+    expect(await screen.findByText("No objectives for today. Add one on Objectives.")).toBeInTheDocument();
     expect(tile("Streak & XP")).toHaveTextContent("Weeks in a row5");
     expect(tile("Streak & XP")).toHaveTextContent("This week: 3 of 4 days");
     expect(tile("Streak & XP")).toHaveTextContent("Lvl 3 · Rookie");
@@ -804,7 +796,7 @@ describe("Home", () => {
     };
     api.getHome.mockResolvedValue({
       ...PAGE,
-      slots: [slot({ slot: "large", size: "large", module: "objectives", name: "Objectives", tile: { kind: "objectives", mission: null, xp: XP, followUp } })],
+      slots: [slot({ slot: "large", size: "large", module: "objectives", name: "Objectives", tile: { kind: "objectives", today: [], xp: XP, followUp } })],
     });
     const go = routes();
     render(<Home {...go} remote={false} />);
@@ -994,7 +986,7 @@ describe("Home", () => {
     render(<Home {...routes()} remote={false} />);
     const pcTile = await screen.findByRole("listitem", { name: "PC Rig" });
     expect(await within(pcTile).findByRole("button", { name: "Try again" })).toBeVisible();
-    expect(tile("Objectives")).toHaveTextContent("Fix the server");
+    expect(tile("Objectives")).toHaveTextContent("Restart the service");
     expect(tile("Up Next")).toHaveTextContent("Portal 2");
   });
 
@@ -1063,5 +1055,155 @@ describe("Home", () => {
     expect(screen.queryByRole("list", { name: "Loading tiles" })).toBeNull();
     expect(container.querySelectorAll(".home-tile.skeleton")).toHaveLength(0);
     expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+  });
+  it("drafts the Daily Drop idea and records that it was accepted", async () => {
+    api.getHome.mockResolvedValue({
+      ...PAGE,
+      slots: [
+        slot({
+          slot: "small-1",
+          module: "daily_drop",
+          name: "Daily Drop",
+          tile: {
+            kind: "view",
+            view: view({
+              text: { big: "Tidy downloads", caption: "Today's pick", detail: null, tone: "normal" },
+              buttons: [
+                {
+                  label: "Let's do it",
+                  action: { kind: "draftIdea", id: "i1", text: "tidy my downloads folder" },
+                  primary: true,
+                },
+              ],
+            }),
+          },
+        }),
+      ],
+    });
+    const go = routes();
+    render(<Home {...go} remote={false} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Let's do it" }));
+    expect(api.pulseAct).toHaveBeenCalledWith("i1", "accept");
+    expect(go.onAsk).toHaveBeenCalledWith("tidy my downloads folder");
+    expect(go.onAskNow).not.toHaveBeenCalled();
+  });
+
+  it("asks What To Play for another game", async () => {
+    const pick = (name: string): HomeTile => ({
+      kind: "view",
+      view: view({
+        text: { big: name, caption: "Never played · installed", detail: null, tone: "normal" },
+        buttons: [{ label: "Another", action: { kind: "reroll" }, primary: false }],
+      }),
+    });
+    api.getHome.mockResolvedValue({
+      ...PAGE,
+      slots: [slot({ slot: "medium-1", size: "medium", module: "what_to_play", name: "What To Play", tile: pick("Hades") })],
+    });
+    render(<Home {...routes()} conversationId="c1" remote={false} />);
+    await waitFor(() => expect(api.getHomeSlot).toHaveBeenCalledWith("what_to_play", "c1"));
+    api.getHomeSlot.mockImplementation(async (_module, _conv, reroll) => pick(reroll ? "Celeste" : "Hades"));
+    await userEvent.click(await screen.findByRole("button", { name: "Another" }));
+    expect(await screen.findByText("Celeste")).toBeInTheDocument();
+    expect(api.getHomeSlot).toHaveBeenLastCalledWith("what_to_play", "c1", true);
+  });
+
+  it("shows two rows in a small list tile and cover art with play details in Up Next", async () => {
+    api.libraryCover.mockResolvedValue("data:image/png;base64,AAAA");
+    api.getHome.mockResolvedValue({
+      ...PAGE,
+      slots: [
+        slot({
+          slot: "small-1",
+          module: "game_library",
+          name: "Game Library",
+          tile: {
+            kind: "view",
+            view: view({
+              text: { big: "3 games", caption: "3 installed · Steam", detail: null, tone: "normal" },
+              rows: ["Hades", "Celeste", "Portal 2"].map((label) => ({ label, value: "Installed", tone: "normal", tap: null })),
+              buttons: [{ label: "Open Library", action: { kind: "nav", page: "library" }, primary: false }],
+            }),
+          },
+        }),
+        slot({
+          slot: "small-2",
+          module: "up_next",
+          name: "Up Next",
+          tile: {
+            kind: "upNext",
+            games: [
+              { appId: 10, name: "Portal", detail: "2.0 h played · last played 3 days ago" },
+              { appId: 11, name: "Half-Life", detail: "Installed · never played" },
+              { appId: 12, name: "Team Fortress 2", detail: "Installed · never played" },
+            ],
+          },
+        }),
+      ],
+    });
+    render(<Home {...routes()} remote={false} />);
+    const lib = await screen.findByRole("listitem", { name: "Game Library" });
+    expect(within(lib).getByText("Hades")).toBeInTheDocument();
+    expect(within(lib).getByText("Celeste")).toBeInTheDocument();
+    expect(within(lib).queryByText("Portal 2")).toBeNull();
+    const next = tile("Up Next");
+    await waitFor(() => expect(next.querySelectorAll("img")).toHaveLength(2));
+    expect(api.libraryCover).toHaveBeenCalledWith(10, "tall");
+    expect(next).toHaveTextContent("2.0 h played · last played 3 days ago");
+    expect(next).not.toHaveTextContent("Team Fortress 2");
+  });
+
+  it("reads Frame Rate every two seconds without reloading Home", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const fps = (n: number): HomeTile => ({
+        kind: "view",
+        view: view({ text: { big: `${n} FPS`, caption: "Frame rate", detail: null, tone: "normal" }, updatedMs: null }),
+      });
+      api.getHome.mockResolvedValue({
+        ...PAGE,
+        slots: [slot({ slot: "small-1", module: "frame_rate", name: "Frame Rate", refreshSecs: 2, tile: fps(60) })],
+      });
+      let n = 60;
+      api.getHomeSlot.mockImplementation(async () => fps(n));
+      render(<Home {...routes()} remote={false} />);
+      expect(await screen.findByText("60 FPS")).toBeInTheDocument();
+      await waitFor(() => expect(api.getHomeSlot).toHaveBeenCalledTimes(1));
+      const layouts = api.getHomeLayout.mock.calls.length;
+      n = 90;
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(await screen.findByText("90 FPS")).toBeInTheDocument();
+      n = 120;
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(await screen.findByText("120 FPS")).toBeInTheDocument();
+      expect(api.getHomeLayout.mock.calls.length).toBe(layouts);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("opens the Pulse post shown on Home and shows level and XP beside the header bar", async () => {
+    api.getHome.mockResolvedValue({
+      ...PAGE,
+      xpBar: true,
+      slots: [
+        PAGE.slots.find((s) => s.module === "pulse")!,
+        slot({ slot: "small-3", module: "streak", name: "Streak & XP", tile: { kind: "streak", xp: XP } }),
+      ],
+    });
+    const go = routes();
+    render(<Home {...go} remote={false} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Open Pulse" }));
+    expect(go.onOpen).toHaveBeenCalledWith("pulse");
+    expect(pendingPulsePost()).toBe("p1");
+    clearPulsePost("p1");
+    expect(tile("Streak & XP")).toHaveTextContent("Lvl 3 · Rookie");
+    expect(tile("Streak & XP")).toHaveTextContent("1,240 XP");
+  });
+
+  it("opens PC helpers when the internet log can't be turned on here", () => {
+    const go = routes();
+    runAction({ kind: "turnOn", feature: "net_log" }, go, true, () => {});
+    expect(go.onSettings).toHaveBeenCalledWith("pcHelpers");
   });
 });

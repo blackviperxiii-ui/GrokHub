@@ -174,20 +174,11 @@ const HOME = {
       tile: {
         kind: "objectives",
         xp: XP,
-        mission: {
-          conversationId: "shot-chat",
-          title: "Diamond by Sunday",
-          status: "active",
-          done: 1,
-          total: 3,
-          canAccept: false,
-          accepted: false,
-          steps: [
-            { id: "1", text: "Aim routine 12/20", status: "verified" },
-            { id: "2", text: "Three ranked wins", status: "attempted" },
-            { id: "3", text: "Review one replay", status: "attempted" },
-          ],
-        },
+        today: [
+          { id: "1", title: "Aim routine 12/20", detail: "Done", done: true },
+          { id: "2", title: "Three ranked wins", detail: "0 / 3", done: false },
+          { id: "3", title: "Review one replay", detail: "0 / 1", done: false },
+        ],
       },
     },
     {

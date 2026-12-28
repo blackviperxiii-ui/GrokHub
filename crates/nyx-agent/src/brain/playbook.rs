@@ -141,22 +141,40 @@ pub fn load(config_dir: &Path) -> (Vec<Loaded>, Vec<String>) {
         })
         .collect();
     let mut problems = Vec::new();
-    let mut files: Vec<PathBuf> = std::fs::read_dir(playbooks_dir(config_dir))
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e == "toml"))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut files: Vec<PathBuf> = match std::fs::read_dir(playbooks_dir(config_dir)) {
+        Ok(rd) => {
+            let mut files = Vec::new();
+            for entry in rd {
+                match entry {
+                    Ok(e) => {
+                        let p = e.path();
+                        if p.extension().is_some_and(|e| e == "toml") {
+                            files.push(p);
+                        }
+                    }
+                    Err(e) => problems.push(format!("Couldn't list a playbook file: {e}")),
+                }
+            }
+            files
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            problems.push(format!("Couldn't read the playbooks folder: {e}"));
+            Vec::new()
+        }
+    };
     files.sort_by_key(|p| p.file_stem().map(|s| s.to_os_string()));
     for path in files {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                problems.push(format!("{name}: couldn't read the file: {e}"));
+                continue;
+            }
         };
         let p = match parse(&text) {
             Ok(p) => p,

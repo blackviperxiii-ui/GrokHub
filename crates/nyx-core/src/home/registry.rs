@@ -205,7 +205,7 @@ pub const REGISTRY: &[ModuleEntry] = &[
         "achievements",
         "Achievements",
         Gaming,
-        New,
+        Exists,
         "Progress, new unlocks",
         [Medium, Small]
     ),
@@ -229,7 +229,7 @@ pub const REGISTRY: &[ModuleEntry] = &[
         "deals",
         "Deals",
         Gaming,
-        New,
+        Exists,
         "Wishlist discounts",
         [Medium, Small]
     ),
@@ -303,7 +303,7 @@ pub const REGISTRY: &[ModuleEntry] = &[
         "squad",
         "Squad",
         SocialStreaming,
-        New,
+        Exists,
         "Friends online or in game, invite",
         [Medium, Small]
     ),
@@ -319,7 +319,7 @@ pub const REGISTRY: &[ModuleEntry] = &[
         "stream_check",
         "Stream Check",
         SocialStreaming,
-        New,
+        Exists,
         "Go-live readiness: mic, scene, upload",
         [Medium, Small]
     ),
@@ -360,7 +360,7 @@ pub const REGISTRY: &[ModuleEntry] = &[
         "tonight",
         "Tonight",
         ProductivityFun,
-        New,
+        Exists,
         "Upcoming sessions and events",
         [Medium, Small]
     ),
@@ -368,7 +368,7 @@ pub const REGISTRY: &[ModuleEntry] = &[
         "session_timer",
         "Session Timer",
         ProductivityFun,
-        New,
+        Exists,
         "Play-time timer and break nudge",
         [Medium, Small]
     ),
@@ -478,11 +478,21 @@ mod tests {
     }
 
     #[test]
-    fn coming_soon_modules_keep_a_purpose_line() {
+    fn implemented_modules_are_ready_and_keep_a_purpose_line() {
         let deals = lookup("deals").expect("deals");
-        assert_eq!(deals.data, DataStatus::New);
-        assert_eq!(deals.data.label(), "coming soon");
+        assert_eq!(deals.data, DataStatus::Exists);
+        assert_eq!(deals.data.label(), "ready");
         assert!(deals.purpose.contains("discounts"));
+        for id in [
+            "squad",
+            "stream_check",
+            "session_timer",
+            "tonight",
+            "achievements",
+            "deals",
+        ] {
+            assert_eq!(lookup(id).map(|m| m.data), Some(DataStatus::Exists), "{id}");
+        }
         // Speeds reads the internet log now; upload and game-server ping are still to come.
         assert_eq!(lookup("speeds").map(|m| m.data), Some(DataStatus::Partial));
         let fitting: Vec<_> = modules_fitting(ModuleSize::Large).map(|m| m.id).collect();
