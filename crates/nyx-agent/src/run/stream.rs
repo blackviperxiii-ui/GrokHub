@@ -148,23 +148,11 @@ fn record_turn_truncated(conversation_id: &str, reason: Option<&str>, streak: u3
     let _ = crate::harness::append_span(&crate::perm::config_dir(), &span);
 }
 
-/// A casual turn's held thinking, shown once its sentence is done.
-fn flush_thoughts(
-    thoughts: &mut Option<nyx_core::conversation::CasualThoughts>,
-    on_event: &mut dyn FnMut(LoopEvent),
-) {
-    let rest = thoughts.as_mut().map(|t| t.finish()).unwrap_or_default();
-    if !rest.is_empty() {
-        on_event(LoopEvent::Thought(rest));
-    }
-}
-
-/// Fold Hermes-style think tags out of a content delta into Thought vs Text.
+/// Fold inline thought tags out of a content delta into Thought vs Text.
 #[allow(clippy::too_many_arguments)]
 fn emit_content_delta(
     text: &str,
     think_tags: &mut nyx_core::ThinkTagFold,
-    thoughts: &mut Option<nyx_core::conversation::CasualThoughts>,
     tool_tags: &mut nyx_core::tool_tags::ToolTagFilter,
     shown: &mut String,
     held_text: &mut String,
@@ -173,7 +161,6 @@ fn emit_content_delta(
 ) {
     emit_think_tag_out(
         think_tags.push(text),
-        thoughts,
         tool_tags,
         shown,
         held_text,
@@ -184,7 +171,6 @@ fn emit_content_delta(
 
 fn emit_think_tag_out(
     out: nyx_core::ThinkTagOut,
-    thoughts: &mut Option<nyx_core::conversation::CasualThoughts>,
     tool_tags: &mut nyx_core::tool_tags::ToolTagFilter,
     shown: &mut String,
     held_text: &mut String,
@@ -192,20 +178,11 @@ fn emit_think_tag_out(
     on_event: &mut dyn FnMut(LoopEvent),
 ) {
     if !out.thought.is_empty() {
-        match thoughts.as_mut() {
-            Some(t) => {
-                let keep = t.push(&out.thought);
-                if !keep.is_empty() {
-                    on_event(LoopEvent::Thought(keep));
-                }
-            }
-            None => on_event(LoopEvent::Thought(out.thought)),
-        }
+        on_event(LoopEvent::Thought(out.thought));
     }
     if out.body.is_empty() {
         return;
     }
-    flush_thoughts(thoughts, on_event);
     let visible = tool_tags.feed(&out.body);
     if visible.is_empty() {
         return;
@@ -289,10 +266,7 @@ pub(super) fn stream_and_decode_step(
     let mut shown = String::new();
     let mut held_text = String::new();
     let mut tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
-    let mut thoughts = state
-        .casual
-        .then(|| nyx_core::conversation::CasualThoughts::new(user_text));
-    // Hermes 4 (and similar) put `<think>` in content; fold those into the
+    // Local and compatible models put their thinking in content; fold it into the
     // Thought panel even when the tags split across chunks or never close.
     let mut think_tags = nyx_core::ThinkTagFold::new();
     // The stream sink cannot borrow `state`: the call also reads
@@ -308,7 +282,6 @@ pub(super) fn stream_and_decode_step(
                 emit_content_delta(
                     &text,
                     &mut think_tags,
-                    &mut thoughts,
                     &mut tool_tags,
                     &mut shown,
                     &mut held_text,
@@ -316,15 +289,7 @@ pub(super) fn stream_and_decode_step(
                     &mut *on_event,
                 );
             }
-            StreamEvent::ReasoningDelta(text) => match thoughts.as_mut() {
-                Some(t) => {
-                    let keep = t.push(&text);
-                    if !keep.is_empty() {
-                        on_event(LoopEvent::Thought(keep));
-                    }
-                }
-                None => on_event(LoopEvent::Thought(text)),
-            },
+            StreamEvent::ReasoningDelta(text) => on_event(LoopEvent::Thought(text)),
             StreamEvent::RateWait(wait) => {
                 retry_attempt = retry_attempt.saturating_add(1);
                 retry_open = true;
@@ -357,7 +322,6 @@ pub(super) fn stream_and_decode_step(
     state.retry_open = retry_open;
     emit_think_tag_out(
         think_tags.finish(),
-        &mut thoughts,
         &mut tool_tags,
         &mut shown,
         &mut held_text,
@@ -373,7 +337,6 @@ pub(super) fn stream_and_decode_step(
             on_event(LoopEvent::Text(tag_tail));
         }
     }
-    flush_thoughts(&mut thoughts, &mut *on_event);
     if prepared.hold_stream && !held_text.is_empty() {
         on_event(LoopEvent::Text(std::mem::take(&mut held_text)));
     }

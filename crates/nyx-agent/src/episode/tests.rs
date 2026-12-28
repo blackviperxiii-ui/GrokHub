@@ -443,6 +443,8 @@ struct Rig {
     asks: Mutex<Vec<(String, String)>>,
     /// The panels the kernel handed the chat: call id and spec.
     panels: Mutex<Vec<(String, Value)>>,
+    /// The worker's thinking, as the run showed it.
+    thoughts: Mutex<Vec<String>>,
 }
 
 const T0: u64 = 1_800_000_000_000;
@@ -477,6 +479,7 @@ fn rig(label: &str, script: Script) -> Rig {
         mode: PermMode::Always,
         asks: Mutex::new(Vec::new()),
         panels: Mutex::new(Vec::new()),
+        thoughts: Mutex::new(Vec::new()),
     }
 }
 
@@ -517,6 +520,7 @@ impl Rig {
             crate::run::LoopEvent::Panel { id, spec } => {
                 self.panels.lock().unwrap().push((id, spec));
             }
+            crate::run::LoopEvent::Thought(t) => self.thoughts.lock().unwrap().push(t),
             _ => {}
         })
     }
@@ -577,6 +581,15 @@ fn a_panel_drawn_in_an_episode_reaches_the_chat() {
     assert_eq!(panels.len(), 1, "{panels:?}");
     assert_eq!(panels[0].1["title"], "Wi-Fi — on ✓");
     assert_eq!(panels[0].1["elements"][0]["text"], "Connected.");
+}
+
+/// The chat shows what the computer worker thought at each step.
+#[test]
+fn the_workers_thinking_is_shown_step_by_step() {
+    let r = rig("thoughts", clicks_then_done(1));
+    let mut ep = r.episode("Turn on Wi-Fi in Settings");
+    r.run(&mut ep, &mut EpisodeView::default());
+    assert_eq!(*r.thoughts.lock().unwrap(), [WORKER_THOUGHT, WORKER_THOUGHT]);
 }
 
 fn is_step(s: &crate::harness::Span) -> bool {

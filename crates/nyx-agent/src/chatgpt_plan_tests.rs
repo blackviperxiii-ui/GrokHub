@@ -230,6 +230,38 @@ fn stream_sends_a_sanitized_body_and_reads_the_reply() {
 }
 
 #[test]
+fn a_plan_reply_streams_its_thinking_and_keeps_the_sealed_reasoning() {
+    let sse = concat!(
+        r#"data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":"Say hi."}"#,
+        "\n\n",
+        r#"data: {"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"Say hi."}],"encrypted_content":"enc-1"}}"#,
+        "\n\n",
+        r#"data: {"type":"response.output_text.delta","delta":"Hi."}"#,
+        "\n\n",
+        r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":1},"output":[]}}"#,
+        "\n\n",
+    );
+    let mut seen = Vec::new();
+    let out = fold_sse(
+        Box::new(std::io::Cursor::new(sse)),
+        "gpt-plan",
+        &CancelToken::new(),
+        &mut |ev| match ev {
+            StreamEvent::ReasoningDelta(t) => seen.push(format!("thought:{t}")),
+            StreamEvent::TextDelta(t) => seen.push(format!("text:{t}")),
+            _ => {}
+        },
+    )
+    .unwrap();
+    assert_eq!(seen, ["thought:Say hi.", "text:Hi."]);
+    assert_eq!(out.reasoning, "Say hi.");
+    let (item, wrote) = out.reasoning_items[0].reasoning_of("reasoning").unwrap();
+    assert_eq!(out.reasoning_items.len(), 1);
+    assert_eq!(item["encrypted_content"], "enc-1");
+    assert_eq!(wrote, "gpt-plan");
+}
+
+#[test]
 fn stream_error_maps_a_plan_usage_code() {
     install_fakes(0);
     save_session(&Session {

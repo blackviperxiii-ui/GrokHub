@@ -142,6 +142,28 @@ pub const CLASS_TABLE: &[ClassRow] = &[
     ),
 ];
 
+static SHOW_THINKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Settings → Defaults → Show thinking, as the running app has it.
+pub fn set_show_thinking(on: bool) {
+    SHOW_THINKING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a step in `class` has thoughts the person sees.
+pub fn shows_thinking(class: &str) -> bool {
+    class.starts_with("chat:") && SHOW_THINKING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The rung a step in `class` is sent at. A chat whose thoughts are shown
+/// always reasons a little: `none` would leave the person nothing to read.
+pub fn shown_rung(class: &str, rung: usize) -> usize {
+    if shows_thinking(class) {
+        rung.max(super::LOW_RUNG)
+    } else {
+        rung
+    }
+}
+
 /// R3a: a class's band with its self-tuned start merged over the table row,
 /// clamped inside the floor and ceiling ([`super::ladder::Band::tuned`]).
 pub fn tuned_band(row: &ClassRow, bump: u8, tuning: &super::tune::Tuning) -> super::ladder::Band {

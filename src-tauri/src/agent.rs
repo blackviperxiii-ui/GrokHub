@@ -1612,10 +1612,12 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             &conversation_id,
             chips_on,
         );
-        // Show thinking is off until Settings turns it on. Code still streams
-        // thoughts. The index is this turn's own rules, so an echoed sentence
+        // Show thinking is on until Settings turns it off. Code always streams
+        // its thoughts. The router asks a model for its thinking to match.
+        // The index is this turn's own rules, so an echoed sentence
         // can be removed from the reply and from a thought.
         let show_thinking = crate::settings::load(&config_dir).show_thinking;
+        nyx_agent::route::policy::set_show_thinking(show_thinking);
         let echo = nyx_core::prompt_echo_index(&[system.as_str()]);
         let gate = shell_gate(route.mode, route.desktop, route.session);
         // A lead session's turn reads and works in one go; a side answer on
@@ -1654,6 +1656,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     halted: Arc::clone(&halted),
                 })
             });
+            plan.set_shows_thinking(nyx_agent::claude_plan::shows_thinking(&cli));
             plan.set_cli(cli);
             // Read-only for a side answer, as the native gate is. It shows
             // no card: each call Claude Code asks about is answered at once
@@ -2157,6 +2160,72 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// Thinks in two pieces, waits until both were shown, then answers.
+    struct ThinksFirst {
+        shown: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ModelClient for ThinksFirst {
+        fn stream(
+            &self,
+            _: &ResponsesRequest,
+            _: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            let shown = self.shown.lock().expect("shown");
+            for piece in ["Rain is ", "likely."] {
+                sink(StreamEvent::ReasoningDelta(piece.into()));
+                shown
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|_| ClientError::Protocol("the thought was held back".into()))?;
+            }
+            sink(StreamEvent::TextDelta("Take a coat.".into()));
+            Ok(TurnOutput {
+                text: "Take a coat.".into(),
+                reasoning: "Rain is likely.".into(),
+                ..TurnOutput::default()
+            })
+        }
+    }
+
+    #[test]
+    fn an_ordinary_chat_shows_thoughts_while_the_model_thinks_with_untouched_settings() {
+        let (workspace, config) = (temp_dir("thinks-ws"), temp_dir("thinks-cfg"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = Session::spawn_with("shell-thinks-test", config.clone(), fake_desktop);
+        let route = Route {
+            client: Arc::new(ThinksFirst {
+                shown: Mutex::new(rx),
+            }),
+            auth_kind: AuthKind::ApiKey,
+            workspace,
+            mode: PermMode::Auto,
+            desktop: false,
+            session: SessionMode::Chat,
+            voice: String::new(),
+            voice_session: None,
+            suggestions: true,
+            lead: false,
+        };
+        let seen = Arc::new(Mutex::new(String::new()));
+        let page = Arc::clone(&seen);
+        let result = session.prompt(
+            "do I need a coat?",
+            Vec::new(),
+            route,
+            Box::new(move |event| {
+                if let UiEvent::Thought { text } = event {
+                    page.lock().expect("page").push_str(&text);
+                    let _ = tx.send(());
+                }
+            }),
+        );
+        nyx_agent::route::policy::set_show_thinking(false);
+        assert_eq!(result, Ok("end_turn".to_string()));
+        assert_eq!(*seen.lock().expect("page"), "Rain is likely.");
+        let _ = std::fs::remove_dir_all(&config);
     }
 
     fn scripted_turn(

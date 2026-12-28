@@ -43,7 +43,7 @@ use nyx_core::model_registry::{
 
 use super::ladder::PREPARE_HARD;
 use super::policy::class_row;
-use crate::client::{CancelToken, ClientError, TurnOutput, Usage};
+use crate::client::{CancelToken, ClientError, StreamEvent, TurnOutput, Usage};
 
 pub const PROVIDER_LOCAL: &str = "local";
 pub const LOCAL_PREFIX: &str = "local:";
@@ -1491,12 +1491,13 @@ pub trait LocalRuntime: Send + Sync {
         })
     }
 
-    /// Stream deltas during [`chat_tools`] when the underlying runtime supports live streaming.
+    /// [`Self::chat_tools`] that hands over the words and the thinking as they
+    /// come, on a runtime that can. What it hands over is in the turn too.
     fn chat_tools_stream(
         &self,
         req: &crate::client::ResponsesRequest,
         cancel: &CancelToken,
-        _on_delta: &mut dyn FnMut(&str),
+        _on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, String> {
         self.chat_tools(req, cancel)
     }
@@ -1811,7 +1812,7 @@ pub fn serve_request(
 fn try_fleet_gpu_streaming(
     req: &crate::client::ResponsesRequest,
     cancel: &CancelToken,
-    on_delta: &mut dyn FnMut(&str),
+    on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<TurnOutput, ClientError> {
     let mut last_err = "no eligible paired Fleet GPU host".to_string();
     while let Some(peer) = super::fleet_compute::best_fleet_gpu_at(super::local_sidecar::unix_ms())
@@ -1821,11 +1822,9 @@ fn try_fleet_gpu_streaming(
         }
         let mut streamed_from_peer = false;
         let rt = super::local_http::FleetGpuRuntime::new(peer);
-        let res = rt.chat_tools_stream(req, cancel, &mut |delta| {
-            if !delta.is_empty() {
-                streamed_from_peer = true;
-                on_delta(delta);
-            }
+        let res = rt.chat_tools_stream(req, cancel, &mut |ev| {
+            streamed_from_peer |= matches!(ev, StreamEvent::TextDelta(_));
+            on_event(ev);
         });
         match res {
             Ok(turn) => return Ok(turn),
@@ -1905,12 +1904,13 @@ pub(super) fn serve_request_noting(
 }
 
 /// [`serve_request_noting`] that emits `None` when a local cold-start load begins
-/// and `Some(delta)` as remote Fleet GPU text chunks stream in.
+/// and `Some(event)` as the reply streams in: the thinking always, the words
+/// only from a remote Fleet GPU.
 pub(super) fn serve_request_streaming(
     class: &str,
     req: &crate::client::ResponsesRequest,
     cancel: &CancelToken,
-    on_event: &mut dyn FnMut(Option<&str>),
+    on_event: &mut dyn FnMut(Option<StreamEvent>),
 ) -> Result<TurnOutput, ClientError> {
     let (text, picture) = super::live::last_user_text(&req.input);
     let class_norm = class_row(class).map(|r| r.class).unwrap_or(class);
@@ -1988,7 +1988,7 @@ pub(super) fn serve_request_streaming(
     let _coding_only =
         super::local_swap::CodingOnlyGuard::arm(code_local_only && !local_only_reuse);
     if req.model.trim() == FLEET_GPU_ROUTE_ID {
-        let out = try_fleet_gpu_streaming(req, cancel, &mut |d| on_event(Some(d)));
+        let out = try_fleet_gpu_streaming(req, cancel, &mut |ev| on_event(Some(ev)));
         if !helper && out.is_ok() {
             super::local_live::note_reply(&req.conversation_id, None);
         }
