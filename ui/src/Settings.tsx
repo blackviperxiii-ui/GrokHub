@@ -989,8 +989,7 @@ const SETTING_ROW_SELECTORS = [
   "h2",
   "h3",
   "p",
-  // Whole cards last: a jump to a card's heading or note must not focus the
-  // card's first switch or button, where a second Enter would press it.
+  // Whole cards last, so a jump prefers the heading or note it names.
   ".settings-group",
   ".card",
 ] as const;
@@ -1008,16 +1007,20 @@ function findSettingRow(
   for (const selector of SETTING_ROW_SELECTORS) {
     const candidates = container.querySelectorAll<HTMLElement>(selector);
     for (const el of candidates) {
+      // A loading note goes away, and would take the highlight and focus with it.
+      if (el.matches(".settings-loading")) continue;
       const normalized = (el.textContent ?? "").replace(/\s+/g, " ").trim().toLowerCase();
       const aria = (el.getAttribute("aria-label") ?? "").replace(/\s+/g, " ").trim().toLowerCase();
       if (!normalized.includes(needle) && !aria.includes(needle)) continue;
 
       const highlight =
         selector === "label" ? (el.closest<HTMLElement>("form") ?? el) : el;
-      const focusTarget =
-        el.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ??
-        highlight.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ??
-        highlight;
+      // A card takes focus itself: on its first switch, a second Enter would flip it.
+      const focusTarget = el.matches(".settings-group, .card")
+        ? highlight
+        : (el.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ??
+          highlight.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ??
+          highlight);
       if (focusTarget === highlight && !focusTarget.hasAttribute("tabindex") && !focusTarget.matches(FOCUSABLE_SELECTOR)) {
         focusTarget.tabIndex = -1;
       }

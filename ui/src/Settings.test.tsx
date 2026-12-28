@@ -127,7 +127,11 @@ vi.mock("./Behavior", () => ({
         </button>
         {chatExtras}
         {notificationExtras}
-        {housekeepingExtras}
+        <section className="settings-group" aria-label="Housekeeping">
+          <button type="button">Tidy switch</button>
+          {housekeepingExtras}
+          <p className="note settings-loading">Loading self-improvement…</p>
+        </section>
       </>
     ),
 }));
@@ -1090,6 +1094,15 @@ describe("Settings", () => {
     await waitFor(() => expect(screen.getByText("Encrypted memory: on")).toHaveFocus());
     expect(screen.getByText("Encrypted memory: on")).toHaveClass("setting-search-hit");
     expect(screen.getByRole("button", { name: "Offline switch" })).not.toHaveFocus();
+  });
+
+  it("lands a search on the card, not on a loading note that will go away", async () => {
+    render(<Settings caps={DESKTOP} />);
+    const search = await screen.findByRole("combobox", { name: "Search settings" });
+    await userEvent.type(search, "Self-improvement{Enter}");
+    await waitFor(() => expect(screen.getByRole("region", { name: "Housekeeping" })).toHaveFocus());
+    expect(screen.getByRole("region", { name: "Housekeeping" })).toHaveClass("setting-search-hit");
+    expect(screen.getByText("Loading self-improvement…")).not.toHaveClass("setting-search-hit");
   });
 
   it("clears settings search on Escape without closing Settings and shows empty state when unmatched", async () => {

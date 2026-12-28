@@ -63,6 +63,18 @@ const REPLIES = {
     printCamera: true,
     printers: [],
   },
+  get_hub_mode: {
+    enabled: false,
+    notice: "",
+    defaultOffer: "primary",
+    fabrics: [],
+    commissionable: 0,
+    borderRouters: [],
+    homeAssistant: false,
+    rcpDongles: [],
+    serviceInstalled: false,
+    note: "",
+  },
   get_voice_route: { mode: "auto", redactPii: true },
   get_storage: {
     filesLine: `Your files are in ${LONG_FOLDER}`,
