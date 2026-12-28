@@ -3785,11 +3785,16 @@ mod tests {
         let ws = Path::new(".");
         let send = r#"{"name":"mail__send_message","arguments":{"to":"a@example.com"}}"#;
         // A hard tool behind use_tool is read as the tool it names: a send
-        // goes on the send rail and runs, attended or not.
+        // runs only when the user asked for it.
         assert_eq!(
             crate::harness::classify("use_tool", send),
             crate::harness::HardHit::Class(crate::harness::HardClass::Send)
         );
+        assert!(matches!(
+            decide_with(&desk_on, "use_tool", send, true, None, ws, None),
+            Decision::Refuse(reason) if reason.contains("cannot be backed up")
+        ));
+        let ask = crate::harness::provenance::ask_for_test("Send an email to a@example.com");
         assert_eq!(
             decide_with(&desk_on, "use_tool", send, true, None, ws, None),
             Decision::Run

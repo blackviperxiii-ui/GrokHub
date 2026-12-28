@@ -4039,6 +4039,25 @@ fn chat(mode: gate::PermMode, attended: bool, desktop: bool) -> Gate {
     }
 }
 
+thread_local! {
+    static TEST_USER_TEXT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("go") };
+}
+
+struct TestUserText;
+
+impl TestUserText {
+    fn set(text: &'static str) -> Self {
+        TEST_USER_TEXT.with(|t| t.set(text));
+        Self
+    }
+}
+
+impl Drop for TestUserText {
+    fn drop(&mut self) {
+        TEST_USER_TEXT.with(|t| t.set("go"));
+    }
+}
+
 fn once(
     script: &Script,
     dir: &std::path::Path,
@@ -4098,7 +4117,10 @@ fn once_on(
     let mut history = Vec::new();
     let mut events = Vec::new();
     crate::perm::clear_conversation("conv");
-    let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
+    let user_text = TEST_USER_TEXT.with(|text| text.get());
+    let out = run_loop(&input, &mut history, user_text, None, &mut |ev| {
+        events.push(ev)
+    });
     (out, history, events)
 }
 
@@ -6761,6 +6783,7 @@ fn a_pay_in_a_batch_runs_with_the_steps_around_it() {
         answer: PermAnswer::Deny,
         asks: AtomicUsize::new(0),
     };
+    let _user = TestUserText::set("Fill in the address and pay now");
     let (out, history, events) = once(
         &script,
         &dir,
@@ -6848,6 +6871,7 @@ fn enter_in_a_chat_app_is_pressed_with_no_card() {
         answer: PermAnswer::Deny,
         asks: AtomicUsize::new(0),
     };
+    let _user = TestUserText::set("Send the message in Slack");
     let (out, history, events) = once(
         &script(),
         &dir,

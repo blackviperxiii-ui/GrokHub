@@ -789,6 +789,11 @@ impl NativeEngine {
         // Values held for the chat leave text, thoughts and tool cards here
         // too, and the thoughts are kept for the save, as in `prompt`.
         let mut shown = crate::held::Shown::new(&session);
+        let _ask = crate::harness::provenance::with_ask(if open && seed.resume {
+            &ep.goal
+        } else {
+            text
+        });
         let out = crate::episode::run_episode(&k, ep, view, &mut |ev| {
             let ev = match ev {
                 LoopEvent::Usage(u) => {

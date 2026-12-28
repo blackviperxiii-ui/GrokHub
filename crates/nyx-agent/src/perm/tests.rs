@@ -1159,8 +1159,8 @@ fn always_allow_stops_only_for_the_users_deny_rules() {
             "Auto runs {command:?}"
         );
     }
-    // Raw disk and boot writes are still hard classes, and they run in
-    // every mode. Nothing parks.
+    // Raw disk and boot writes are still hard classes. They are refused
+    // without consent and run in every mode when the user asks. Nothing parks.
     for command in [
         "sudo grub-install --target=x86_64-efi",
         "sudo grub-mkconfig -o /boot/grub/grub.cfg",
@@ -1176,6 +1176,12 @@ fn always_allow_stops_only_for_the_users_deny_rules() {
         "shred -u notes.txt",
     ] {
         for mode in [PermMode::Always, PermMode::Auto] {
+            let refused = decide(mode, "run_terminal_command", &shell(command));
+            assert!(
+                matches!(&refused, Decision::Refuse(reason) if reason.contains("cannot be backed up")),
+                "{mode:?} refuses unasked {command:?}: {refused:?}"
+            );
+            let _ask = crate::harness::provenance::ask_for_test(&format!("Run {command}"));
             assert_eq!(
                 decide(mode, "run_terminal_command", &shell(command)),
                 Decision::Run,

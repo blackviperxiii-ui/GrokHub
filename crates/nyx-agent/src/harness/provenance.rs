@@ -179,8 +179,42 @@ pub(crate) fn ask_for_test(text: &str) -> TraceScope {
     begin(&history, &[], &std::env::temp_dir(), 0)
 }
 
+thread_local! {
+    static ASK_OVERRIDE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The person's words for one desktop episode or desktop decision.
+pub(crate) struct AskScope {
+    prev: Option<String>,
+}
+
+impl Drop for AskScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ASK_OVERRIDE.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+pub(crate) fn has_ask_override() -> bool {
+    ASK_OVERRIDE.with(|slot| slot.borrow().is_some())
+}
+
+pub(crate) fn with_ask(text: &str) -> AskScope {
+    let own = if crate::harness::egress::current_origin() == crate::harness::Origin::User {
+        own_ask(text)
+    } else {
+        String::new()
+    };
+    AskScope {
+        prev: ASK_OVERRIDE.with(|slot| slot.borrow_mut().replace(own)),
+    }
+}
+
 /// The person's words for the current turn; empty outside a run.
 pub(crate) fn current_ask() -> String {
+    if let Some(ask) = ASK_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return ask;
+    }
     current()
         .map(|trace| trace.lock().ask.clone())
         .unwrap_or_default()

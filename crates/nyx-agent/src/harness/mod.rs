@@ -88,6 +88,7 @@ mod trail;
 pub mod weekly_review;
 
 pub use access::{always_does_not_imply_full, AccessMode};
+pub(crate) use approval::is_missing_consent;
 pub use approval::{
     always_keeps_access, apply_access, decide, decide_harness, GateOutcome, Step, APPROVAL_TTL,
 };
@@ -170,6 +171,7 @@ pub use git_words::{
     command_may_push, git_call, git_compiled_in, git_may_push, git_path_changed, git_runs_own,
     is_git_name, plain_assignment, read_shell, GitCall, Run, ShellRead, HIDDEN,
 };
+pub(crate) use hard::{destructive_head, script_words};
 pub use hard::{
     classify, click_action, click_rule, click_target, click_target_class, click_target_in,
     creates_automation, credential_action, credential_field, credential_hint, delete_files_action,

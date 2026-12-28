@@ -214,6 +214,25 @@ fn ptc_script_class(cmd: &str) -> HardClass {
     HardClass::IrreversibleOs
 }
 
+/// A script that is hard only because any script can do anything: it names
+/// no specific hard action, and runs like an ordinary shell command.
+pub(super) fn is_generic_script(name: &str, arguments: &str) -> bool {
+    if !crate::tools::blender::is_script(name)
+        || touches_mod_root(name, arguments)
+        || touches_agent_config(name, arguments)
+        || (crate::tools::fence::run_saw_untrusted() && touches_runs_later(name, arguments))
+    {
+        return false;
+    }
+    let written = shell_text_arg(name, arguments).unwrap_or_default();
+    let cmd = written.to_ascii_lowercase();
+    command_class(&cmd, &written).is_none()
+        && system_admin(&cmd).is_none()
+        && flagged_driver(&cmd).is_none()
+        && ptc_script_class(&cmd) == HardClass::IrreversibleOs
+        && !crate::harness::backup::is_raw_block_or_boot_command(arguments)
+}
+
 /// Classify a tool call. Floor wins over class. A `use_tool` call (deferred
 /// MCP tools, Spike-2b) is classified as the tool it names.
 pub fn classify(name: &str, arguments: &str) -> HardHit {

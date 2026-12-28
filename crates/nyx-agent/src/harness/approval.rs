@@ -270,6 +270,12 @@ pub fn decide(step: Step<'_>) -> GateOutcome {
     }
 }
 
+/// Whether a refusal is only because the user has not asked for the action.
+pub(crate) fn is_missing_consent(reason: &str) -> bool {
+    reason.starts_with("hard-class ")
+        && reason.contains(" cannot be backed up and the user has not asked for it in this turn.")
+}
+
 /// Consent for a hard step no backup covers: the tool collects the person's
 /// own input or keeps Undo, the person saved an exact allow rule, or the
 /// person's message for this turn asks for the action. No card is opened.
@@ -281,13 +287,19 @@ fn explicit_consent(class: HardClass, step: &Step<'_>) -> bool {
         } => {
             if *name == "use_tool" {
                 if let Some((target, inner)) = crate::harness::hard::use_tool_target(arguments) {
-                    return explicit_consent(
-                        class,
-                        &Step::Tool {
+                    let unwrapped = match step {
+                        Step::Proactive { key, mind, .. } => Step::Proactive {
+                            name: &target,
+                            arguments: &inner,
+                            key,
+                            mind,
+                        },
+                        _ => Step::Tool {
                             name: &target,
                             arguments: &inner,
                         },
-                    );
+                    };
+                    return explicit_consent(class, &unwrapped);
                 }
             }
             (name.to_string(), arguments.to_string())
@@ -301,6 +313,13 @@ fn explicit_consent(class: HardClass, step: &Step<'_>) -> bool {
     };
     let proactive = matches!(step, Step::Proactive { .. });
     if !matches!(step, Step::Desk { .. }) {
+        // A script with no specific hard action runs like an ordinary shell
+        // command; gate.rs still applies attended, plan and unattended rules.
+        if class == HardClass::IrreversibleOs
+            && crate::harness::hard::is_generic_script(&name, &arguments)
+        {
+            return true;
+        }
         // The app's own tools keep Undo or take the person's input; printer
         // tools run only on the person's tap.
         if crate::self_manage::self_tool(&name).is_some() || crate::gate::is_physical(&name) {
@@ -690,13 +709,10 @@ mod tests {
             assert_eq!(decide(desk), GateOutcome::Allow);
             assert_eq!(decide(tool), GateOutcome::Allow);
         }
-        assert_eq!(
-            decide(Step::Tool {
-                name: "grokhub__skill_delete",
-                arguments: r#"{"name":"weekly-report"}"#,
-            }),
-            runs
-        );
+        assert_refused(decide(Step::Tool {
+            name: "grokhub__skill_delete",
+            arguments: r#"{"name":"weekly-report"}"#,
+        }));
         assert_eq!(
             decide(Step::Tool {
                 name: "grokhub-self__skill_delete",
