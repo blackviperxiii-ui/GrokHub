@@ -1481,18 +1481,22 @@ impl TaskHub {
 /// session is given, kills the task only if it resolves unambiguously to a
 /// single registered hub.
 pub fn kill_without_hub(session: Option<&str>, id: &str) -> Result<String, String> {
-    let hubs: Vec<Arc<TaskHub>> = {
-        let world = lock_world();
-        if let Some(session_id) = session.filter(|s| !s.is_empty()) {
-            let mut order = Vec::new();
+    let session = session.filter(|s| !s.is_empty());
+    if let Some(session_id) = session {
+        let (own_hub, child_hubs) = {
+            let world = lock_world();
+            let own = world.hubs.get(session_id).cloned();
+            let mut children = Vec::new();
             let mut visited = HashSet::new();
-            let mut stack = vec![session_id.to_string()];
+            visited.insert(session_id.to_string());
+            let mut stack: Vec<String> =
+                world.children.get(session_id).cloned().unwrap_or_default();
             while let Some(cur) = stack.pop() {
                 if !visited.insert(cur.clone()) {
                     continue;
                 }
                 if let Some(hub) = world.hubs.get(&cur) {
-                    order.push(Arc::clone(hub));
+                    children.push(Arc::clone(hub));
                 }
                 if let Some(kids) = world.children.get(&cur) {
                     for kid in kids {
@@ -1500,21 +1504,32 @@ pub fn kill_without_hub(session: Option<&str>, id: &str) -> Result<String, Strin
                     }
                 }
             }
-            order
-        } else {
-            world.hubs.values().cloned().collect()
-        }
-    };
+            (own, children)
+        };
 
-    if session.filter(|s| !s.is_empty()).is_some() {
-        for hub in hubs {
-            if hub.has_task_or_monitor(id) {
-                return hub.kill(id);
-            }
+        if let Some(hub) = own_hub
+            && hub.has_task_or_monitor(id)
+        {
+            return hub.kill(id);
         }
-        return Err(format!("{UNKNOWN_ID_OPENS} `{id}`"));
+
+        let mut matches: Vec<Arc<TaskHub>> = child_hubs
+            .into_iter()
+            .filter(|hub| hub.has_task_or_monitor(id))
+            .collect();
+        return match matches.len() {
+            0 => Err(format!("{UNKNOWN_ID_OPENS} `{id}`")),
+            1 => matches.pop().unwrap().kill(id),
+            _ => Err(format!(
+                "Task `{id}` matches multiple linked background sessions; specify a session or TaskHub"
+            )),
+        };
     }
 
+    let hubs: Vec<Arc<TaskHub>> = {
+        let world = lock_world();
+        world.hubs.values().cloned().collect()
+    };
     let mut matches: Vec<Arc<TaskHub>> = hubs
         .into_iter()
         .filter(|hub| hub.has_task_or_monitor(id))

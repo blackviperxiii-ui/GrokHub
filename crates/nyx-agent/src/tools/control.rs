@@ -1272,4 +1272,64 @@ mod tests {
         hub.halt_all();
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn background_kill_without_hub_rejects_ambiguous_linked_child_task_ids() {
+        let root = scratch("kill-ambig-children");
+        let parent = format!("kill-parent-{}", std::process::id());
+        let child_a = format!("kill-child-a-{}", std::process::id());
+        let child_b = format!("kill-child-b-{}", std::process::id());
+        crate::tasks::link_child(&parent, &child_a);
+        crate::tasks::link_child(&parent, &child_b);
+        let hub_a = crate::tasks::hub_for(&child_a);
+        let hub_b = crate::tasks::hub_for(&child_b);
+        let cmd = if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >nul"
+        } else {
+            "sleep 30"
+        };
+        let launch = crate::tools::shell::Launch::new(&root, cmd, &serde_json::json!({}));
+        let id_a = hub_a.spawn_for(&root, &launch, None).expect("spawn a");
+        let id_b = hub_b.spawn_for(&root, &launch, None).expect("spawn b");
+        assert_eq!(id_a, id_b, "both child hubs allocate local t1");
+
+        let stop = || false;
+        let ctx = ToolCtx {
+            workspace: &root,
+            desktop: None,
+            stop: &stop,
+            tasks: None,
+            owner: None,
+            session: Some(&parent),
+            live: None,
+        };
+        let res = crate::tools::dispatch(
+            &ctx,
+            "kill_command_or_subagent",
+            &serde_json::json!({ "task_id": id_a }).to_string(),
+        );
+        assert!(res.failed, "ambiguous child id must fail: {}", res.text);
+        assert!(
+            res.text
+                .contains("matches multiple linked background sessions"),
+            "expected ambiguity error, got: {}",
+            res.text
+        );
+
+        // Killing via the specific child session still works cleanly.
+        let child_ctx = ToolCtx {
+            session: Some(&child_a),
+            ..ctx
+        };
+        let ok = crate::tools::dispatch(
+            &child_ctx,
+            "kill_command_or_subagent",
+            &serde_json::json!({ "task_id": id_a }).to_string(),
+        );
+        assert!(!ok.failed, "specific child kill failed: {}", ok.text);
+
+        hub_a.halt_all();
+        hub_b.halt_all();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

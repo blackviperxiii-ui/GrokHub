@@ -93,14 +93,79 @@ pub fn run_in(workspace: &Path, args: &Value, skip_memory: bool) -> ToolOutput {
             .clamp(1, 8)
     };
     let skipped_big = std::sync::atomic::AtomicUsize::new(0);
-    // Each matching file's hits are bounded independently, then merged in sorted
-    // path order so parallel traversal keeps output bytes deterministic.
+    // Bounded sorted-path collector so parallel traversal keeps output
+    // deterministic while capping retained memory to the global hit/byte budget
+    // and skipping files strictly past the filled prefix.
     struct FileHits {
-        rel: String,
         tainted: bool,
         lines: Vec<String>,
+        bytes: usize,
     }
-    let collected: std::sync::Mutex<Vec<FileHits>> = std::sync::Mutex::new(Vec::new());
+    struct BoundedHits {
+        by_path: std::collections::BTreeMap<String, FileHits>,
+        total_lines: usize,
+        total_bytes: usize,
+        byte_budget: usize,
+        evicted: bool,
+    }
+    impl BoundedHits {
+        fn filled(&self) -> bool {
+            self.total_lines >= MAX_HITS || self.total_bytes >= self.byte_budget
+        }
+
+        fn should_skip(&self, rel: &str) -> bool {
+            self.filled()
+                && self
+                    .by_path
+                    .keys()
+                    .next_back()
+                    .is_some_and(|worst| rel > worst.as_str())
+        }
+
+        fn insert(&mut self, rel: String, tainted: bool, lines: Vec<String>) {
+            if self.should_skip(&rel) {
+                self.evicted = true;
+                return;
+            }
+            let line_count = lines.len();
+            let byte_count: usize = lines.iter().map(|l| l.len() + 1).sum();
+            if let Some(old) = self.by_path.insert(
+                rel,
+                FileHits {
+                    tainted,
+                    lines,
+                    bytes: byte_count,
+                },
+            ) {
+                self.total_lines = self.total_lines.saturating_sub(old.lines.len());
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
+            self.total_lines += line_count;
+            self.total_bytes += byte_count;
+            while self.by_path.len() > 1 {
+                let can_evict_last = self.by_path.values().next_back().is_some_and(|last| {
+                    let rem_lines = self.total_lines.saturating_sub(last.lines.len());
+                    let rem_bytes = self.total_bytes.saturating_sub(last.bytes);
+                    rem_lines >= MAX_HITS || rem_bytes >= self.byte_budget
+                });
+                if !can_evict_last {
+                    break;
+                }
+                if let Some((_, evicted)) = self.by_path.pop_last() {
+                    self.total_lines = self.total_lines.saturating_sub(evicted.lines.len());
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+                    self.evicted = true;
+                }
+            }
+        }
+    }
+    let collected = std::sync::Mutex::new(BoundedHits {
+        by_path: std::collections::BTreeMap::new(),
+        total_lines: 0,
+        total_bytes: 0,
+        byte_budget,
+        evicted: false,
+    });
     let mut builder = ignore::WalkBuilder::new(&root);
     builder
         .standard_filters(false)
@@ -128,11 +193,19 @@ pub fn run_in(workspace: &Path, args: &Value, skip_memory: bool) -> ToolOutput {
             if skip_memory && crate::memory::is_memory_file(path) {
                 return ignore::WalkState::Continue;
             }
-            if let Some(glob) = glob {
-                let rel = path.strip_prefix(workspace_c).unwrap_or(path);
-                if !glob.is_match(rel) {
-                    return ignore::WalkState::Continue;
-                }
+            let rel_path = path.strip_prefix(workspace_c).unwrap_or(path);
+            if let Some(glob) = glob
+                && !glob.is_match(rel_path)
+            {
+                return ignore::WalkState::Continue;
+            }
+            let rel = rel_path.display().to_string().replace('\\', "/");
+            if collected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .should_skip(&rel)
+            {
+                return ignore::WalkState::Continue;
             }
             if ent.metadata().is_ok_and(|meta| meta.len() > MAX_FILE_BYTES) {
                 skipped_big.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -145,12 +218,6 @@ pub fn run_in(workspace: &Path, args: &Value, skip_memory: bool) -> ToolOutput {
                 return ignore::WalkState::Continue;
             }
             let lines: Vec<&str> = text.lines().collect();
-            let rel = path
-                .strip_prefix(workspace_c)
-                .unwrap_or(path)
-                .display()
-                .to_string()
-                .replace('\\', "/");
             let mut file_lines = Vec::new();
             let mut tainted = false;
             match mode {
@@ -196,18 +263,13 @@ pub fn run_in(workspace: &Path, args: &Value, skip_memory: bool) -> ToolOutput {
                 collected
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push(FileHits {
-                        rel,
-                        tainted,
-                        lines: file_lines,
-                    });
+                    .insert(rel, tainted, file_lines);
             }
             ignore::WalkState::Continue
         })
     });
 
-    let mut per_file = collected.into_inner().unwrap_or_else(|e| e.into_inner());
-    per_file.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let bounded = collected.into_inner().unwrap_or_else(|e| e.into_inner());
     let skipped_big = skipped_big.load(std::sync::atomic::Ordering::Relaxed);
 
     let mut hits = Vec::new();
@@ -215,8 +277,8 @@ pub fn run_in(workspace: &Path, args: &Value, skip_memory: bool) -> ToolOutput {
     let mut stored = Vec::new();
     let mut shown = 0usize;
     let mut bytes = 0usize;
-    let mut room = true;
-    'merge: for file in per_file {
+    let mut room = !bounded.evicted;
+    'merge: for (_, file) in bounded.by_path {
         let sink = if file.tainted { &mut stored } else { &mut hits };
         for line in file.lines {
             bytes += line.len() + 1;
@@ -563,6 +625,48 @@ mod tests {
         let mut sorted = lines.clone();
         sorted.sort_unstable();
         assert_eq!(lines, sorted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_grep_bounds_retained_matches_and_keeps_earliest_paths_when_capped() {
+        let dir = std::env::temp_dir().join(format!("gh-grep-cap-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in 0..10 {
+            let sub = dir.join(format!("d{d:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..30 {
+                std::fs::write(
+                    sub.join(format!("f{f:02}.rs")),
+                    format!("let marker_{d}_{f} = 1;\n"),
+                )
+                .unwrap();
+            }
+        }
+        // 300 matching files exceed the line/byte budget. Must keep the
+        // lexicographically earliest sorted prefix deterministically and print
+        // the cap notice.
+        let first = execute(&dir, "shell-a-b", "grep", r#"{"pattern":"marker_"}"#);
+        let second = execute(&dir, "shell-a-b", "grep", r#"{"pattern":"marker_"}"#);
+        assert!(!first.failed, "{}", first.text);
+        assert_eq!(first.text, second.text);
+        assert!(first.text.contains("(stopped at "), "{}", first.text);
+        let hit_lines: Vec<&str> = first
+            .text
+            .lines()
+            .filter(|l| !l.starts_with("(stopped at"))
+            .collect();
+        assert!(
+            !hit_lines.is_empty() && hit_lines.len() <= super::MAX_HITS && hit_lines.len() < 300,
+            "expected bounded hits, got {}",
+            hit_lines.len()
+        );
+        for (idx, line) in hit_lines.iter().enumerate() {
+            let d = idx / 30;
+            let f = idx % 30;
+            let expected = format!("d{d:02}/f{f:02}.rs:1:let marker_{d}_{f} = 1;");
+            assert_eq!(*line, expected, "mismatch at index {idx}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

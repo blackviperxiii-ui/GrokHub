@@ -1639,12 +1639,21 @@ pub struct CheckpointChangedFile {
     pub step: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeptBaseline {
+    kind: EntryKind,
+    /// Content-addressed object name under `objects/` when `kind == EntryKind::Content`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TurnMark {
     since_step: u64,
     #[serde(default)]
-    kept: std::collections::HashMap<String, String>,
+    kept: std::collections::HashMap<String, KeptBaseline>,
 }
 
 fn turn_mark_path(conv: &str) -> PathBuf {
@@ -1687,15 +1696,9 @@ pub fn checkpoint_mark_turn(conversation_id: &str) -> Result<(), String> {
     )
 }
 
-fn disk_state_tag(path: &Path) -> String {
-    match fs::read(path) {
-        Ok(bytes) => sha_hex(&bytes),
-        Err(_) => "<missing>".to_string(),
-    }
-}
-
-/// Mark one file as kept at its current on-disk state so non-git Changes hides it
-/// until the file changes again.
+/// Mark one file as kept by saving its current on-disk contents (or absence)
+/// as the replacement baseline in `turn-mark.json`, so subsequent edits diff
+/// against the accepted state and Undo restores the accepted state.
 pub fn checkpoint_keep_file(
     conversation_id: &str,
     workspace: &Path,
@@ -1711,7 +1714,31 @@ pub fn checkpoint_keep_file(
     let ws = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
-    mark.kept.insert(key, disk_state_tag(&ws.join(&rel)));
+    check_no_symlinks_under(&ws, &rel, false)?;
+    let abs = ws.join(&rel);
+    let entry = match fs::read(&abs) {
+        Ok(bytes) => {
+            let object = sha_hex(&bytes);
+            let objects_dir = conv_dir(&conv).join("objects");
+            fs::create_dir_all(&objects_dir)
+                .map_err(|e| format!("could not create objects dir: {e}"))?;
+            let dest = objects_dir.join(&object);
+            if !holds(&dest, bytes.len() as u64) {
+                write_object(&dest, &bytes)
+                    .map_err(|e| format!("could not store kept copy of {key}: {e}"))?;
+            }
+            KeptBaseline {
+                kind: EntryKind::Content,
+                object: Some(object),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => KeptBaseline {
+            kind: EntryKind::Created,
+            object: None,
+        },
+        Err(e) => return Err(format!("could not read {key}: {e}")),
+    };
+    mark.kept.insert(key, entry);
     save_turn_mark(&conv, &mark)
 }
 
@@ -1720,7 +1747,7 @@ struct Baseline {
     kind: EntryKind,
     /// Pre-change bytes for `EntryKind::Content` (None for `Created`).
     bytes: Option<Vec<u8>>,
-    /// Optional SHA-256 hex (present for snapshot entries to avoid reading unchanged objects).
+    /// Optional SHA-256 hex (present for snapshot/kept entries to avoid reading unchanged objects).
     object_sha: Option<String>,
     /// Optional path to the saved object/blob on disk (for lazy read).
     store_path: Option<PathBuf>,
@@ -1749,88 +1776,202 @@ fn workspace_prefix(workspace: &Path) -> String {
 fn collect_baselines(
     conv: &str,
     workspace: &Path,
-    min_step: u64,
+    mark: &TurnMark,
 ) -> std::collections::BTreeMap<String, Baseline> {
+    let min_step = mark.since_step.max(1);
     let mut out = std::collections::BTreeMap::new();
     let root = conv_dir(conv);
-    let Ok(rd) = fs::read_dir(&root) else {
-        return out;
-    };
-    let mut steps: Vec<u64> = rd
-        .flatten()
-        .filter_map(|e| e.file_name().to_string_lossy().parse::<u64>().ok())
-        .filter(|&s| s >= min_step)
-        .collect();
-    steps.sort_unstable();
-    let ws_prefix = workspace_prefix(workspace);
+    let ws = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let ws_prefix = workspace_prefix(&ws);
     let objects_dir = root.join("objects");
 
-    for step in steps {
-        let dir = step_dir(conv, step);
-        let Some(manifest) = load_manifest(&dir) else {
-            continue;
-        };
-        for entry in &manifest.files {
-            let Some(rel) = rel_under_workspace(&entry.path, &ws_prefix) else {
+    if let Ok(rd) = fs::read_dir(&root) {
+        let mut steps: Vec<u64> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<u64>().ok())
+            .filter(|&s| s >= min_step)
+            .collect();
+        steps.sort_unstable();
+
+        let mut complete_snap: Option<(u64, Snapshot)> = None;
+        let mut snap_known: Option<(
+            u64,
+            std::collections::HashSet<String>,
+            std::collections::HashSet<String>,
+        )> = None;
+
+        for step in steps {
+            let dir = step_dir(conv, step);
+            let Some(manifest) = load_manifest(&dir) else {
                 continue;
             };
-            if out.contains_key(&rel) {
-                continue;
-            }
-            let store_path = match entry.kind {
-                EntryKind::Created => None,
-                EntryKind::Content => {
-                    let Some(blob) = entry.blob.as_deref() else {
-                        continue;
-                    };
-                    let Ok(blob_name) = safe_bare_name(blob, "checkpoint blob") else {
-                        continue;
-                    };
-                    let p = dir.join("blobs").join(blob_name);
-                    if check_regular_store_file(&p, "checkpoint blob").is_err() {
-                        continue;
-                    }
-                    Some(p)
+            for entry in &manifest.files {
+                let Some(rel) = rel_under_workspace(&entry.path, &ws_prefix) else {
+                    continue;
+                };
+                if out.contains_key(&rel) {
+                    continue;
                 }
-            };
-            out.insert(
-                rel,
-                Baseline {
-                    step,
-                    kind: entry.kind,
-                    bytes: None,
-                    object_sha: None,
-                    store_path,
-                },
-            );
-        }
-        if let Some(snap) = &manifest.snapshot {
-            let snap_prefix = workspace_prefix(&PathBuf::from(
-                snap.root.replace('/', std::path::MAIN_SEPARATOR_STR),
-            ));
-            if snap_prefix == ws_prefix {
-                for f in &snap.files {
-                    if out.contains_key(&f.path) {
-                        continue;
-                    }
-                    let Ok(obj_name) = safe_bare_name(&f.object, "snapshot object") else {
-                        continue;
-                    };
-                    let p = objects_dir.join(obj_name);
-                    if check_regular_store_file(&p, "snapshot object").is_err() {
-                        continue;
-                    }
+                if let Some((snap_step, ref snap_paths, ref left_out)) = snap_known
+                    && !snap_paths.contains(&rel)
+                    && !left_out.contains(&rel)
+                {
                     out.insert(
-                        f.path.clone(),
+                        rel,
                         Baseline {
-                            step,
-                            kind: EntryKind::Content,
+                            step: snap_step,
+                            kind: EntryKind::Created,
                             bytes: None,
-                            object_sha: Some(f.object.clone()),
-                            store_path: Some(p),
+                            object_sha: None,
+                            store_path: None,
                         },
                     );
+                    continue;
                 }
+                let store_path = match entry.kind {
+                    EntryKind::Created => None,
+                    EntryKind::Content => {
+                        let Some(blob) = entry.blob.as_deref() else {
+                            continue;
+                        };
+                        let Ok(blob_name) = safe_bare_name(blob, "checkpoint blob") else {
+                            continue;
+                        };
+                        let p = dir.join("blobs").join(blob_name);
+                        if check_regular_store_file(&p, "checkpoint blob").is_err() {
+                            continue;
+                        }
+                        Some(p)
+                    }
+                };
+                out.insert(
+                    rel,
+                    Baseline {
+                        step,
+                        kind: entry.kind,
+                        bytes: None,
+                        object_sha: None,
+                        store_path,
+                    },
+                );
+            }
+            if let Some(snap) = &manifest.snapshot {
+                let snap_prefix = workspace_prefix(&PathBuf::from(
+                    snap.root.replace('/', std::path::MAIN_SEPARATOR_STR),
+                ));
+                if snap_prefix == ws_prefix {
+                    for f in &snap.files {
+                        if out.contains_key(&f.path) {
+                            continue;
+                        }
+                        let Ok(obj_name) = safe_bare_name(&f.object, "snapshot object") else {
+                            continue;
+                        };
+                        let p = objects_dir.join(obj_name);
+                        if check_regular_store_file(&p, "snapshot object").is_err() {
+                            continue;
+                        }
+                        out.insert(
+                            f.path.clone(),
+                            Baseline {
+                                step,
+                                kind: EntryKind::Content,
+                                bytes: None,
+                                object_sha: Some(f.object.clone()),
+                                store_path: Some(p),
+                            },
+                        );
+                    }
+                    if snap.complete && complete_snap.is_none() {
+                        let paths: std::collections::HashSet<String> =
+                            snap.files.iter().map(|f| f.path.clone()).collect();
+                        let left_out: std::collections::HashSet<String> =
+                            snap.left_out.iter().cloned().collect();
+                        snap_known = Some((step, paths, left_out));
+                        complete_snap = Some((step, snap.clone()));
+                    }
+                }
+            }
+        }
+
+        // Files created solely by a shell command after a complete workspace
+        // snapshot are absent from both `manifest.files` and `snap.files`:
+        // walk the workspace with the same exclusions to mark them as `Created`.
+        if let Some((snap_step, snap)) = complete_snap {
+            let snap_paths: std::collections::HashSet<&str> =
+                snap.files.iter().map(|f| f.path.as_str()).collect();
+            let left_out: std::collections::HashSet<&str> =
+                snap.left_out.iter().map(String::as_str).collect();
+            let homes = home_keys();
+            let (walked, _) = walk_files(&ws, SNAPSHOT_MAX_FILES);
+            for (abs, rel) in walked {
+                if out.contains_key(&rel)
+                    || snap_paths.contains(rel.as_str())
+                    || left_out.contains(rel.as_str())
+                {
+                    continue;
+                }
+                let key = path_key(&abs);
+                if sensitive(&key, &homes) {
+                    continue;
+                }
+                if fs::metadata(&abs).is_ok_and(|m| m.len() > SNAPSHOT_MAX_FILE_BYTES) {
+                    continue;
+                }
+                out.insert(
+                    rel,
+                    Baseline {
+                        step: snap_step,
+                        kind: EntryKind::Created,
+                        bytes: None,
+                        object_sha: None,
+                        store_path: None,
+                    },
+                );
+            }
+        }
+    }
+
+    // Apply kept baselines on top so subsequent edits diff against and undo to
+    // the accepted contents (or accepted absence), never back to pre-Keep state.
+    for (rel, kept) in &mark.kept {
+        let step = out.get(rel).map(|b| b.step).unwrap_or(min_step);
+        match kept.kind {
+            EntryKind::Created => {
+                out.insert(
+                    rel.clone(),
+                    Baseline {
+                        step,
+                        kind: EntryKind::Created,
+                        bytes: None,
+                        object_sha: None,
+                        store_path: None,
+                    },
+                );
+            }
+            EntryKind::Content => {
+                let Some(object) = kept.object.as_deref() else {
+                    continue;
+                };
+                let Ok(obj_name) = safe_bare_name(object, "kept object") else {
+                    continue;
+                };
+                let p = objects_dir.join(obj_name);
+                if check_regular_store_file(&p, "kept object").is_err() {
+                    continue;
+                }
+                out.insert(
+                    rel.clone(),
+                    Baseline {
+                        step,
+                        kind: EntryKind::Content,
+                        bytes: None,
+                        object_sha: Some(object.to_string()),
+                        store_path: Some(p),
+                    },
+                );
             }
         }
     }
@@ -1890,7 +2031,7 @@ pub fn checkpoint_changes(conversation_id: &str, workspace: &Path) -> Vec<Checkp
         return Vec::new();
     }
     let mark = load_turn_mark(&conv);
-    let baselines = collect_baselines(&conv, workspace, mark.since_step.max(1));
+    let baselines = collect_baselines(&conv, workspace, &mark);
     let ws = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
@@ -1901,20 +2042,13 @@ pub fn checkpoint_changes(conversation_id: &str, workspace: &Path) -> Vec<Checkp
         };
         let abs = ws.join(&rel_path);
         let current = fs::read(&abs).ok();
-        let current_tag = match &current {
-            Some(bytes) => sha_hex(bytes),
-            None => "<missing>".to_string(),
-        };
-        if mark.kept.get(&rel) == Some(&current_tag) {
-            continue;
-        }
         let status = match (base.kind, current) {
             (EntryKind::Created, Some(_)) => Some("added"),
             (EntryKind::Created, None) => None,
             (EntryKind::Content, None) => Some("deleted"),
             (EntryKind::Content, Some(cur_bytes)) => {
                 if let Some(expected_sha) = &base.object_sha {
-                    if *expected_sha == current_tag {
+                    if *expected_sha == sha_hex(&cur_bytes) {
                         None
                     } else {
                         Some("modified")
@@ -1954,7 +2088,7 @@ pub fn checkpoint_diff(
     let rel = safe_rel_path(rel_path, "path")?;
     let rel_key = rel.to_string_lossy().replace('\\', "/");
     let mark = load_turn_mark(&conv);
-    let baselines = collect_baselines(&conv, workspace, mark.since_step.max(1));
+    let baselines = collect_baselines(&conv, workspace, &mark);
     let base = baselines
         .get(&rel_key)
         .ok_or_else(|| format!("No saved checkpoint baseline for {rel_key}"))?;
@@ -2092,7 +2226,7 @@ pub fn checkpoint_undo_file(
     let rel = safe_rel_path(rel_path, "path")?;
     let rel_key = rel.to_string_lossy().replace('\\', "/");
     let mark = load_turn_mark(&conv);
-    let baselines = collect_baselines(&conv, workspace, mark.since_step.max(1));
+    let baselines = collect_baselines(&conv, workspace, &mark);
     let base = baselines
         .get(&rel_key)
         .ok_or_else(|| format!("No saved checkpoint baseline for {rel_key}"))?;
@@ -2142,7 +2276,7 @@ pub fn checkpoint_undo_all(
         return Ok((Vec::new(), None));
     }
     let mark = load_turn_mark(&conv);
-    let baselines = collect_baselines(&conv, workspace, mark.since_step.max(1));
+    let baselines = collect_baselines(&conv, workspace, &mark);
     let ws = workspace
         .canonicalize()
         .map_err(|e| format!("workspace unavailable: {e}"))?;
@@ -3489,6 +3623,93 @@ mod tests {
         assert!(!extra.exists());
         assert!(checkpoint_changes(conv, &ws).is_empty());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkpoint_keep_saves_accepted_contents_as_new_baseline() {
+        let (base, ws, _guard) = scratch("nogit-keep-baseline");
+        let conv = "conv-keep-base";
+        let existing = ws.join("app.txt");
+        let created = ws.join("fresh.txt");
+        fs::write(&existing, "A\n").unwrap();
+
+        checkpoint_mark_turn(conv).unwrap();
+        let _step = begin_step(conv).unwrap();
+        before_write(&existing).unwrap();
+        fs::write(&existing, "B\n").unwrap();
+        before_write(&created).unwrap();
+        fs::write(&created, "created-v1\n").unwrap();
+        ACTIVE.with(|slot| *slot.borrow_mut() = None);
+
+        // Keep both B and the newly created file.
+        checkpoint_keep_file(conv, &ws, "app.txt").unwrap();
+        checkpoint_keep_file(conv, &ws, "fresh.txt").unwrap();
+        assert!(checkpoint_changes(conv, &ws).is_empty());
+
+        // Edit both further before another turn (B -> C and created-v1 -> created-v2).
+        fs::write(&existing, "C\n").unwrap();
+        fs::write(&created, "created-v2\n").unwrap();
+
+        let changes = checkpoint_changes(conv, &ws);
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        assert!(
+            changes.iter().all(|c| c.status == "modified"),
+            "{changes:?}"
+        );
+
+        // Diff for app.txt must be B -> C (not A -> C).
+        let (diff, _) = checkpoint_diff(conv, &ws, "app.txt").unwrap();
+        assert!(diff.contains("-B"), "{diff}");
+        assert!(diff.contains("+C"), "{diff}");
+        assert!(!diff.contains("-A"), "{diff}");
+
+        // Undo must restore B (not A) and restore created-v1 (not delete fresh.txt).
+        checkpoint_undo_file(conv, &ws, "app.txt").unwrap();
+        checkpoint_undo_file(conv, &ws, "fresh.txt").unwrap();
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "B\n");
+        assert_eq!(fs::read_to_string(&created).unwrap(), "created-v1\n");
+        assert!(checkpoint_changes(conv, &ws).is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn checkpoint_changes_detects_and_undoes_files_created_after_shell_snapshot() {
+        let (base, ws, _guard) = scratch("nogit-shell-created");
+        let conv = "conv-shell-created";
+        fs::write(ws.join("existing.txt"), "orig\n").unwrap();
+
+        checkpoint_mark_turn(conv).unwrap();
+        let step = begin_step(conv).unwrap();
+        let count = before_shell(&ws, "touch generated.txt");
+        assert_eq!(count, 1);
+        ACTIVE.with(|slot| *slot.borrow_mut() = None);
+
+        // Simulate shell command creating a new file without calling before_write.
+        let generated = ws.join("generated.txt");
+        fs::write(&generated, "made by shell\n").unwrap();
+
+        let changes = checkpoint_changes(conv, &ws);
+        assert_eq!(
+            changes,
+            vec![CheckpointChangedFile {
+                path: "generated.txt".into(),
+                status: "added".into(),
+                step,
+            }]
+        );
+        let (diff, _) = checkpoint_diff(conv, &ws, "generated.txt").unwrap();
+        assert!(diff.contains("--- /dev/null"), "{diff}");
+        assert!(diff.contains("+made by shell"), "{diff}");
+
+        let (left, undo) = checkpoint_undo_all(conv, &ws).unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(undo.is_some());
+        assert!(
+            !generated.exists(),
+            "undo_all must remove shell-created file"
+        );
+        assert!(checkpoint_changes(conv, &ws).is_empty());
         let _ = fs::remove_dir_all(&base);
     }
 }

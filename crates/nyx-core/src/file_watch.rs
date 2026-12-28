@@ -255,15 +255,34 @@ impl FileWatches {
     }
 
     /// What was created, modified or deleted since the last look, oldest
-    /// snapshot first. Each call starts the next interval.
+    /// snapshot first. When more than `limits.max_events` paths changed, only
+    /// the returned batch is acknowledged in the snapshot so remaining changes
+    /// are delivered on subsequent calls instead of being dropped.
     pub fn events(&mut self, id: &str) -> Result<Vec<FileEvent>, String> {
         let (path, limits, snap) = self
             .watches
             .get_mut(id.trim())
             .ok_or_else(|| format!("No watch \"{}\".", id.trim()))?;
         let fresh = snapshot(path, *limits);
-        let events = diff(snap, &fresh, limits.max_events);
-        *snap = fresh;
+        let cap = limits.max_events.max(1);
+        let events = diff(snap, &fresh, cap);
+        if events.len() < cap {
+            *snap = fresh;
+        } else {
+            for ev in &events {
+                match ev.kind {
+                    FileEventKind::Created | FileEventKind::Modified => {
+                        if let Some(entry) = fresh.entries.get(&ev.path) {
+                            snap.entries.insert(ev.path.clone(), *entry);
+                        }
+                    }
+                    FileEventKind::Deleted => {
+                        snap.entries.remove(&ev.path);
+                    }
+                }
+            }
+            snap.truncated = fresh.truncated;
+        }
         Ok(events)
     }
 
@@ -429,12 +448,24 @@ mod tests {
         assert_eq!(evs[0].kind, FileEventKind::Modified);
         assert_eq!(evs[0].path, deep.join("mod.rs"));
 
-        // Event cap bounds a burst of newly created files.
+        // Event cap bounds each poll batch without dropping overflow changes.
         for i in 0..5 {
             std::fs::write(root.join(format!("new_{i}.rs")), "x").unwrap();
         }
-        let burst = w.events(&watching.id).unwrap();
-        assert_eq!(burst.len(), 2);
+        let b1 = w.events(&watching.id).unwrap();
+        let b2 = w.events(&watching.id).unwrap();
+        let b3 = w.events(&watching.id).unwrap();
+        let b4 = w.events(&watching.id).unwrap();
+        assert_eq!(b1.len(), 2);
+        assert_eq!(b2.len(), 2);
+        assert_eq!(b3.len(), 1);
+        assert!(b4.is_empty());
+        let seen: std::collections::BTreeSet<PathBuf> =
+            b1.into_iter().chain(b2).chain(b3).map(|e| e.path).collect();
+        assert_eq!(seen.len(), 5);
+        for i in 0..5 {
+            assert!(seen.contains(&root.join(format!("new_{i}.rs"))));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
