@@ -3440,11 +3440,12 @@ mod tests {
         let mut streamed = Vec::new();
         let rt = FleetGpuRuntime::new(peer.clone());
         let out = rt
-            .chat_tools_stream(&req, &CancelToken::new(), &mut |d| {
-                streamed.push(d.to_string())
-            })
+            .chat_tools_stream(&req, &CancelToken::new(), &mut |ev| streamed.push(ev))
             .expect("pinned TLS SSE stream should succeed");
-        assert_eq!(streamed, vec!["hi ", "from gpu"]);
+        assert_eq!(
+            streamed,
+            ["hi ", "from gpu"].map(|t| nyx_agent::StreamEvent::TextDelta(t.into()))
+        );
         assert_eq!(out.text, "hi from gpu");
 
         // 2. Host disconnects mid-stream -> fails closed and cools host down for failover.

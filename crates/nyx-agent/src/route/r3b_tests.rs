@@ -41,6 +41,9 @@ use crate::harness::{
 };
 use crate::CancelToken;
 
+#[path = "thinking_tests.rs"]
+mod thinking_tests;
+
 /// An obvious fake, never a real key.
 const KEY: &str = "sk-abcdefghijklmnopqrstuv";
 const OR_URL: &str = "https://openrouter.ai/api/v1";
@@ -950,7 +953,8 @@ fn claude_5_6_never_turns_thinking_off_and_gets_no_strict_schema() {
         assert_eq!(body["output_config"], json!({"effort": "low"}), "{model}");
         assert_eq!(body["max_tokens"], json!(32_000), "{model}");
         let wire = body.to_string();
-        for banned in ["\"thinking\"", "\"strict\"", "output_format", "json_schema"] {
+        assert_eq!(body["thinking"]["type"], "adaptive", "{model}");
+        for banned in ["disabled", "\"strict\"", "output_format", "json_schema"] {
             assert!(!wire.contains(banned), "{model}: {banned} in {wire}");
         }
         // A normal effort passes through untouched.
@@ -1531,8 +1535,8 @@ fn a_streamed_openrouter_failure_follows_the_shown_rules() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Failover PR 10: an OpenAI-compatible host other than OpenRouter keeps
-/// the whole-reply call, its answer one delta, with no stream asked for.
+/// An OpenAI-compatible host that answers a stream request in one body: its
+/// answer still reaches the chat, as one delta.
 #[test]
 fn a_custom_openai_compatible_host_keeps_the_whole_reply() {
     let dir = test_dir("custom-host-whole");
@@ -1570,7 +1574,7 @@ fn a_custom_openai_compatible_host_keeps_the_whole_reply() {
     let body: serde_json::Value = serde_json::from_str(&wire.posts.lock().unwrap()[0]).unwrap();
     assert_eq!(
         (&body["stream"], body.get("stream_options")),
-        (&json!(false), None)
+        (&json!(true), Some(&json!({"include_usage": true})))
     );
     let _ = std::fs::remove_dir_all(dir);
 }
