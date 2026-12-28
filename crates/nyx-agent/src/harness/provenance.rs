@@ -275,7 +275,8 @@ fn add_print_lab(set: &mut HashSet<String>, text: &str) {
                     walk(set, item);
                 }
             }
-            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            }
         }
     }
     if let Some(at) = text.rfind(nyx_core::at_context::PRINT_LAB_LEAD) {
