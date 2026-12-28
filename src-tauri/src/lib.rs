@@ -166,6 +166,7 @@ pub mod permissions;
 pub mod personality;
 pub mod playbooks;
 pub mod plugins;
+pub mod cfs_tray;
 pub mod print_lab;
 pub mod privacy;
 pub mod proactive;
@@ -6200,6 +6201,9 @@ pub fn run() {
             print_lab::plate::print_lab_plate_setup,
             print_lab::plate::print_lab_plate_save,
             print_lab::plate::print_lab_plate_install_slicer,
+            cfs_tray::cfs_tray_prepare,
+            cfs_tray::cfs_tray_approve,
+            cfs_tray::cfs_tray_discard,
             print_lab::print_lab_open_folder,
             print_lab::print_lab_blender_previews,
             print_lab::blender_status,
