@@ -11,7 +11,7 @@ import {
   type JournalQuestion,
 } from "./api";
 import { newConversationId } from "./Chat";
-import { PageShell } from "./LayoutPrimitives";
+import { FluidGrid, PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useNote } from "./ui";
 
 export const JOURNAL_EMPTY =
@@ -171,9 +171,9 @@ export function Journal({
           </button>
         </div>
       )}
-      {page && page.active.length === 0 && <p className="empty">{JOURNAL_EMPTY}</p>}
-      {page && (
-        <ul className="rows">
+      {page?.active.length === 0 && <p className="empty">{JOURNAL_EMPTY}</p>}
+      {page && page.active.length > 0 && (
+        <FluidGrid as="ul" className="rows" minItemWidth="360px">
           {page.active.map((q) => (
             <li key={q.id} className="card question" aria-label={q.question}>
               <div className="card-status">
@@ -275,12 +275,12 @@ export function Journal({
               </div>
             </li>
           ))}
-        </ul>
+        </FluidGrid>
       )}
       {page && page.history.length > 0 && (
         <details className="journal-history">
           <summary>History ({page.history.length})</summary>
-          <ul className="rows">
+          <FluidGrid as="ul" className="rows" minItemWidth="360px">
             {page.history.map((q) => (
               <li key={q.id} className="card question done" aria-label={q.question}>
                 <div className="card-status">
@@ -307,7 +307,7 @@ export function Journal({
                 </div>
               </li>
             ))}
-          </ul>
+          </FluidGrid>
         </details>
       )}
     </PageShell>

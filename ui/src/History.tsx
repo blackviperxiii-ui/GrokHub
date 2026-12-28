@@ -31,7 +31,7 @@ import {
 } from "./api";
 import { SavedCard } from "./SavedCard";
 import { Menu, MenuItem } from "./Menu";
-import { PageShell } from "./LayoutPrimitives";
+import { FluidGrid, PageShell } from "./LayoutPrimitives";
 import { PageHead, StatusLine, useDismiss, useNote } from "./ui";
 import { groupOf, whenLabel, type Group } from "./when";
 
@@ -558,19 +558,19 @@ export function History({
       {pinned.length > 0 && (
         <section className="history-group" aria-label="Pinned">
           <h3>Pinned</h3>
-          <ul className="rows">{pinned.map(renderRow)}</ul>
+          <FluidGrid as="ul" className="rows" minItemWidth="340px">{pinned.map(renderRow)}</FluidGrid>
         </section>
       )}
       {grouped(rest).map(([group, list]) => (
         <section key={group} className="history-group" aria-label={group}>
           <h3>{group}</h3>
-          <ul className="rows">{list.map(renderRow)}</ul>
+          <FluidGrid as="ul" className="rows" minItemWidth="340px">{list.map(renderRow)}</FluidGrid>
         </section>
       ))}
       {steps.length > 0 && (
         <section className="history-group" aria-label="Tool steps">
           <h3>Tool steps</h3>
-          <ul className="rows">
+          <FluidGrid as="ul" className="rows" minItemWidth="340px">
             {steps.map((step, n) => (
               <li
                 // One turn can repeat a step's line word for word.
@@ -587,7 +587,7 @@ export function History({
                 </button>
               </li>
             ))}
-          </ul>
+          </FluidGrid>
         </section>
       )}
       {readOnly.length > 0 && (
@@ -596,9 +596,13 @@ export function History({
           <p className="empty">
             Read only: they open here to look at, and are never changed.
           </p>
-          <ul className="rows">
+          <FluidGrid as="ul" className="rows" minItemWidth="340px">
             {readOnly.map((r) => (
-              <li key={r.id} className="card chat-row" aria-label={r.title}>
+              <li
+                key={r.id}
+                className={viewing?.id === r.id ? "card chat-row viewing" : "card chat-row"}
+                aria-label={r.title}
+              >
                 <div className="chat-row-head">
                   <button
                     type="button"
@@ -648,7 +652,7 @@ export function History({
                 )}
               </li>
             ))}
-          </ul>
+          </FluidGrid>
         </section>
       )}
     </PageShell>
