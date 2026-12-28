@@ -117,6 +117,7 @@ pub struct SliceRequest {
     pub arrange: Option<bool>,
     pub orient: Option<bool>,
     pub allow_rotations: Option<bool>,
+    pub convert_unit: bool,
     pub datadir: Option<PathBuf>,
     pub timeout: Duration,
 }
@@ -134,6 +135,7 @@ impl Default for SliceRequest {
             arrange: None,
             orient: None,
             allow_rotations: None,
+            convert_unit: false,
             datadir: None,
             timeout: Duration::from_secs(300),
         }
@@ -230,6 +232,9 @@ pub fn build_cli_args(req: &SliceRequest) -> Result<Vec<OsString>, SliceError> {
     }
     if let Some(orient) = req.orient {
         args.push(OsString::from(format!("--orient={}", u8::from(orient))));
+    }
+    if req.convert_unit {
+        args.push(OsString::from("--convert-unit"));
     }
     if let Some(allow_rot) = req.allow_rotations {
         args.push(OsString::from(format!(
@@ -379,6 +384,103 @@ pub fn export_stls(
     Ok(parts)
 }
 
+/// A preparation action that exports a model without slicing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlateOperation {
+    Save,
+    Orient,
+    Arrange,
+    ConvertUnit,
+}
+
+fn preparation_request(req: &SliceRequest, operation: PlateOperation) -> SliceRequest {
+    SliceRequest {
+        arrange: Some(operation == PlateOperation::Arrange),
+        orient: Some(operation == PlateOperation::Orient),
+        convert_unit: operation == PlateOperation::ConvertUnit,
+        ..req.clone()
+    }
+}
+
+/// Arguments that orient, arrange or convert a model and export it as 3MF.
+pub fn build_prepare_args(
+    req: &SliceRequest,
+    operation: PlateOperation,
+) -> Result<Vec<OsString>, SliceError> {
+    if operation == PlateOperation::Save {
+        return Err(SliceError::InvalidRequest(
+            "saving a manual transform does not run OrcaSlicer".into(),
+        ));
+    }
+    let mut args = build_cli_args(&preparation_request(req, operation))?;
+    args.remove(0); // Export the prepared model without slicing it.
+    Ok(args)
+}
+
+/// Run OrcaSlicer on copies of the inputs and write a new, unsliced 3MF.
+pub fn prepare_copy(
+    binary: &Path,
+    req: &SliceRequest,
+    operation: PlateOperation,
+    cancelled: impl Fn() -> bool,
+) -> Result<SliceResult, SliceError> {
+    build_prepare_args(req, operation)?;
+    let out_dir = resolve_output_dir(req);
+    let output = match (&out_dir, req.output_3mf.is_relative()) {
+        (Some(dir), true) => dir.join(
+            req.output_3mf
+                .file_name()
+                .unwrap_or(req.output_3mf.as_os_str()),
+        ),
+        _ => req.output_3mf.clone(),
+    };
+    if fs::symlink_metadata(&output).is_ok() {
+        return Err(SliceError::InvalidRequest(
+            "the prepared copy needs a new output file".into(),
+        ));
+    }
+    let scratch = super::plate::Scratch::new().map_err(SliceError::InvalidRequest)?;
+    let mut prepared = preparation_request(req, operation);
+    prepared.inputs.clear();
+    for (i, input) in req.inputs.iter().enumerate() {
+        let ext = input
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "stl" | "3mf" | "obj") {
+            return Err(SliceError::InvalidRequest(format!(
+                "OrcaSlicer preparation does not read this file: {}",
+                input.display()
+            )));
+        }
+        let dir = scratch.0.join((i + 1).to_string());
+        fs::create_dir(&dir)
+            .map_err(|e| SliceError::InvalidRequest(format!("create input copy: {e}")))?;
+        let copy = dir.join(input.file_name().unwrap_or_default());
+        fs::copy(input, &copy)
+            .map_err(|e| SliceError::InvalidRequest(format!("copy input: {e}")))?;
+        prepared.inputs.push(copy);
+    }
+    let args = build_prepare_args(&prepared, operation)?;
+    let result = run_cli(binary, &prepared, args, cancelled)?;
+    if let Some(json) = &result.result_json {
+        if let Some(code) = json.get("return_code").and_then(serde_json::Value::as_i64) {
+            if code != 0 {
+                return Err(SliceError::Failed {
+                    detail: json
+                        .get("error_string")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("preparation failed")
+                        .to_string(),
+                });
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Run OrcaSlicer CLI strictly out-of-process with cooperative cancellation.
 pub fn slice_headless(
     binary: &Path,
@@ -386,6 +488,15 @@ pub fn slice_headless(
     cancelled: impl Fn() -> bool,
 ) -> Result<SliceResult, SliceError> {
     let args = build_cli_args(req)?;
+    run_cli(binary, req, args, cancelled)
+}
+
+fn run_cli(
+    binary: &Path,
+    req: &SliceRequest,
+    args: Vec<OsString>,
+    cancelled: impl Fn() -> bool,
+) -> Result<SliceResult, SliceError> {
     let out_dir = resolve_output_dir(req);
     if let Some(dir) = &out_dir {
         fs::create_dir_all(dir)

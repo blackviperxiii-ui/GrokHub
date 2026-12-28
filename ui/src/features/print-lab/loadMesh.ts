@@ -5,6 +5,7 @@ import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { unzipSync } from "three/examples/jsm/libs/fflate.module.js";
 import type { ModelFormat } from "./decode";
+import { plateInfo, type PlateInfo } from "./plateApi";
 
 function meshFromGeometry(geometry: THREE.BufferGeometry): THREE.Mesh {
   geometry.computeVertexNormals();
@@ -40,12 +41,53 @@ function threeMfUnitMm(bytes: ArrayBuffer): number {
   return mm;
 }
 
-function threeMfModel(root: THREE.Group, unitMm: number): THREE.Group {
+function threeMfModel(root: THREE.Group, unitMm: number, info: PlateInfo | null): THREE.Group {
   // A CAD export leaves its items at the origin. That is no choice of bed position.
   const loose = root.children.every((item) => item.position.x === 0 && item.position.y === 0);
-  const model = loose ? root : new BedLayout().add(...root.children);
+  const model = loose && !info ? root : new BedLayout().add(...root.children);
   model.scale.setScalar(unitMm);
+  if (info) model.userData.plate = info;
   return model;
+}
+
+function threeMfPlateInfo(bytes: ArrayBuffer): PlateInfo | null {
+  const entry = unzipSync(new Uint8Array(bytes), {
+    filter: ({ name, originalSize }) => name === "Metadata/grokhub-plate.json" && originalSize <= 64 * 1024,
+  })["Metadata/grokhub-plate.json"];
+  if (!entry) return null;
+  try {
+    return plateInfo(JSON.parse(new TextDecoder().decode(entry)));
+  } catch {
+    return null;
+  }
+}
+
+/** Three.js decomposes transforms into rotation and scale, which loses shear.
+ * A saved copy can contain shear after a rotation followed by a non-uniform
+ * scale, so restore its exact build-item matrices. */
+function restorePlateMatrices(root: THREE.Group, bytes: ArrayBuffer): void {
+  const main = Object.values(unzipSync(new Uint8Array(bytes), { filter: ({ name }) => /^3D\/[^/]*\.model$/.test(name) })).at(-1);
+  if (!main) return;
+  const doc = new DOMParser().parseFromString(new TextDecoder().decode(main), "application/xml");
+  const build = Array.from(doc.documentElement.children).find((child) => child.localName === "build");
+  if (!build) return;
+  const items = Array.from(build.children).filter((child) => child.localName === "item");
+  if (items.length !== root.children.length) return;
+  items.forEach((item, i) => {
+    const text = item.getAttribute("transform");
+    if (!text) return;
+    const t = text.trim().split(/\s+/).map(Number);
+    if (t.length !== 12 || !t.every(Number.isFinite)) return;
+    const child = root.children[i];
+    child.matrix.set(
+      t[0], t[3], t[6], t[9],
+      t[1], t[4], t[7], t[10],
+      t[2], t[5], t[8], t[11],
+      0, 0, 0, 1,
+    );
+    child.matrixAutoUpdate = false;
+    child.matrixWorldNeedsUpdate = true;
+  });
 }
 
 /** Inspect the directory without inflating any entry. The preview loader
@@ -103,7 +145,10 @@ async function parseMesh(format: ModelFormat, bytes: ArrayBuffer): Promise<THREE
     case "3mf": {
       check3mfArchive(bytes);
       const unitMm = threeMfUnitMm(bytes);
-      return threeMfModel(new ThreeMFLoader(manager).parse(bytes), unitMm);
+      const root = new ThreeMFLoader(manager).parse(bytes);
+      const info = threeMfPlateInfo(bytes);
+      if (info) restorePlateMatrices(root, bytes);
+      return threeMfModel(root, unitMm, info);
     }
     case "glb": {
       const gltf = await new GLTFLoader(manager).parseAsync(bytes, "");

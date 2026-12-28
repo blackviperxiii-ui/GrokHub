@@ -135,6 +135,7 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
         arrange: Some(true),
         orient: Some(false),
         allow_rotations: Some(false),
+        convert_unit: false,
         datadir: Some(PathBuf::from("/data")),
         timeout: Duration::from_secs(30),
     };

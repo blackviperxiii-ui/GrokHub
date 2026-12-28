@@ -1,0 +1,417 @@
+//! Save plate edits and OrcaSlicer preparation results as new library models.
+
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use base64::Engine;
+use nyx_core::print3d::plate::{self, PlateInfo, PlateMatrix, Scratch};
+use nyx_core::print3d::profiles::{BuildVolume, CrealityProfiles};
+use nyx_core::print3d::slicer::{self, PlateOperation, SliceRequest};
+use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use super::{
+    format_of, library, models_folder, read_model_bytes, require_print_lab, ModelFile,
+    PREVIEW_MAX_BYTES,
+};
+use crate::ShellState;
+
+const DEFAULT_PRINTER: &str = "Creality K2 Plus 0.4 nozzle";
+static SLICER_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlateRequest {
+    pub name: String,
+    pub matrix: PlateMatrix,
+    pub operation: PlateOperation,
+    pub printer: Option<String>,
+    /// Transformed geometry for OBJ and GLB, which the viewport already reads.
+    pub rendered_stl: Option<String>,
+    #[serde(default)]
+    pub additional: Vec<String>,
+    pub source_sha256: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlateSetup {
+    printers: Vec<BuildVolume>,
+    slicer_installed: bool,
+}
+
+fn decode(data: &str) -> Result<Vec<u8>, String> {
+    if data.len() as u64 > PREVIEW_MAX_BYTES.div_ceil(3) * 4 {
+        return Err("That model is over 32 MiB.".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| "Couldn't read the model geometry.".to_string())?;
+    if bytes.len() as u64 > PREVIEW_MAX_BYTES {
+        return Err("That model is over 32 MiB.".into());
+    }
+    Ok(bytes)
+}
+
+fn save_copy(
+    config: &Path,
+    req: &PlateRequest,
+    binary: Option<&Path>,
+) -> Result<ModelFile, String> {
+    plate::validate_matrix(&req.matrix)?;
+    let scratch = Scratch::new()?;
+    let printer = req.printer.as_deref().unwrap_or(DEFAULT_PRINTER);
+    let (source_name, original, mut inputs) = {
+        let _guard = library::LIBRARY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let source = library::library_path(config, &req.name)?;
+        let bytes = read_model_bytes(&source)?;
+        if let Some(expected) = &req.source_sha256 {
+            if &nyx_core::model_download::sha256_hex(&bytes) != expected {
+                return Err("The model changed on disk. Refresh the library and try again.".into());
+            }
+        }
+        let format = format_of(&source).ok_or("Print Lab opens STL, 3MF, OBJ and GLB files.")?;
+        let original = if format == "3mf" {
+            plate::read_info(&bytes)
+                .map(|info| info.original)
+                .unwrap_or_else(|| req.name.clone())
+        } else {
+            req.name.clone()
+        };
+        let input_dir = scratch.0.join("source");
+        fs::create_dir(&input_dir).map_err(|e| e.to_string())?;
+        let snapshot = input_dir.join(source.file_name().ok_or("That model has no name.")?);
+        fs::write(&snapshot, &bytes).map_err(|e| e.to_string())?;
+        let rendered = req.rendered_stl.as_deref().map(decode).transpose()?;
+        let transformed = plate::transformed_copy(&snapshot, &req.matrix, rendered.as_deref())?;
+        let input = scratch.0.join("prepared.3mf");
+        fs::write(&input, transformed).map_err(|e| e.to_string())?;
+
+        let mut inputs = vec![input];
+        if !req.additional.is_empty() && req.operation != PlateOperation::Arrange {
+            return Err("Additional models can only be added when arranging a plate.".into());
+        }
+        for (i, name) in req.additional.iter().enumerate() {
+            let path = library::library_path(config, name)?;
+            let format = format_of(&path).ok_or("That model format isn't supported.")?;
+            if !matches!(format, "stl" | "3mf") {
+                return Err(format!(
+                    "{name}: save a transformed copy first to arrange this model with others."
+                ));
+            }
+            let dir = scratch.0.join(format!("additional-{i}"));
+            fs::create_dir(&dir).map_err(|e| e.to_string())?;
+            let copy = dir.join(path.file_name().ok_or("That model has no name.")?);
+            fs::write(&copy, read_model_bytes(&path)?).map_err(|e| e.to_string())?;
+            inputs.push(copy);
+        }
+        (req.name.clone(), original, inputs)
+    };
+
+    let suffix = match req.operation {
+        PlateOperation::Save => "copy",
+        PlateOperation::Orient => "oriented",
+        PlateOperation::Arrange => "arranged",
+        PlateOperation::ConvertUnit => "converted",
+    };
+    let result = if req.operation == PlateOperation::Save {
+        fs::read(&inputs[0]).map_err(|e| e.to_string())?
+    } else {
+        let binary =
+            binary.ok_or("Download OrcaSlicer to use Auto-Orient, Arrange and Convert units.")?;
+        let _guard = SLICER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let out = scratch.0.join("output");
+        let mut slice = SliceRequest {
+            inputs: std::mem::take(&mut inputs),
+            output_3mf: out.join("result.3mf"),
+            output_dir: Some(out),
+            timeout: Duration::from_secs(120),
+            ..SliceRequest::default()
+        };
+        CrealityProfiles::bundled()?.prepare_plate(
+            printer,
+            &mut slice,
+            &scratch.0.join("profiles"),
+        )?;
+        let done = slicer::prepare_copy(binary, &slice, req.operation, || false)
+            .map_err(|e| e.to_string())?;
+        read_model_bytes(&done.output_3mf)?
+    };
+    let result = plate::mark_copy(
+        &result,
+        &PlateInfo {
+            original,
+            printer: printer.to_string(),
+        },
+    )?;
+    if result.len() as u64 > PREVIEW_MAX_BYTES {
+        return Err("The prepared copy is over 32 MiB.".into());
+    }
+
+    let _guard = library::LIBRARY_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = models_folder(config)?;
+    let file = source_name.rsplit('/').next().unwrap_or(&source_name);
+    let stem = Path::new(file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let mut end = stem.len().min(180);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let stem = &stem[..end];
+    for n in 1..=10_000 {
+        let name = if n == 1 {
+            format!("{stem}-{suffix}.3mf")
+        } else {
+            format!("{stem}-{suffix} ({n}).3mf")
+        };
+        let dest = dir.join(&name);
+        match OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(mut output) => {
+                if let Err(e) = output.write_all(&result).and_then(|()| output.sync_all()) {
+                    drop(output);
+                    let _ = fs::remove_file(&dest);
+                    return Err(format!("Couldn't save the copy: {e}"));
+                }
+                return Ok(library::model_file(name, "3mf", &dest, None));
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Couldn't save the copy: {e}")),
+        }
+    }
+    Err("Too many copies of this model. Rename or delete some copies and try again.".into())
+}
+
+#[tauri::command]
+pub(crate) async fn print_lab_plate_setup(
+    state: State<'_, ShellState>,
+) -> Result<PlateSetup, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(PlateSetup {
+            printers: CrealityProfiles::bundled()?.build_volumes(),
+            slicer_installed: slicer::installed(&dir),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn print_lab_plate_save(
+    state: State<'_, ShellState>,
+    request: PlateRequest,
+) -> Result<ModelFile, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let binary = slicer::installed(&dir).then(|| slicer::cli_path(&dir));
+        save_copy(&dir, &request, binary.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn print_lab_plate_install_slicer(
+    state: State<'_, ShellState>,
+) -> Result<(), String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = SLICER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        nyx_core::offline::refuse()?;
+        let key = nyx_core::runtime_download::platform_key()
+            .ok_or("OrcaSlicer has no build for this computer.")?;
+        use nyx_core::runtime_download::Outcome;
+        slicer::download(
+            &dir,
+            key,
+            &crate::local_engine::HttpEngineFetch,
+            &nyx_core::model_download::Control::default(),
+            &mut |_| {},
+        )
+        .map(|_| ())
+        .map_err(|e| match e {
+            Outcome::Failed(message) => message,
+            Outcome::BadChecksum => "The OrcaSlicer download failed its checksum check.".into(),
+            Outcome::Cancelled | Outcome::Paused { .. } => {
+                "The OrcaSlicer download stopped.".into()
+            }
+            Outcome::Done { .. } => "Couldn't install OrcaSlicer.".into(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_stl(x: f64, y: f64, z: f64) -> String {
+        let v = [
+            [0., 0., 0.],
+            [x, 0., 0.],
+            [x, y, 0.],
+            [0., y, 0.],
+            [0., 0., z],
+            [x, 0., z],
+            [x, y, z],
+            [0., y, z],
+        ];
+        let faces = [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        let mut out = String::from("solid box\n");
+        for f in faces {
+            out.push_str("facet normal 0 0 0\nouter loop\n");
+            for i in f {
+                out.push_str(&format!("vertex {} {} {}\n", v[i][0], v[i][1], v[i][2]));
+            }
+            out.push_str("endloop\nendfacet\n");
+        }
+        out.push_str("endsolid box\n");
+        out
+    }
+
+    fn request(name: &str, operation: PlateOperation) -> PlateRequest {
+        PlateRequest {
+            name: name.into(),
+            matrix: [1., 0., 0., 0., 1., 0., 0., 0., 1., 100., 120., 0.],
+            operation,
+            printer: None,
+            rendered_stl: None,
+            additional: vec![],
+            source_sha256: None,
+        }
+    }
+
+    #[test]
+    fn saves_distinct_copies_and_keeps_the_original() {
+        let config = Scratch::new().unwrap();
+        let dir = models_folder(&config.0).unwrap();
+        let original = box_stl(10., 20., 30.);
+        fs::write(dir.join("part.stl"), &original).unwrap();
+
+        let first = save_copy(&config.0, &request("part.stl", PlateOperation::Save), None).unwrap();
+        assert_eq!(first.name, "part-copy.3mf");
+        let first_bytes = fs::read(dir.join(&first.name)).unwrap();
+        let info = nyx_core::print3d::read_3mf_bytes(&first_bytes).unwrap();
+        let bounds = info.bounds_mm.unwrap();
+        assert_eq!(bounds.min, [100., 120., 0.]);
+        assert_eq!(bounds.max, [110., 140., 30.]);
+
+        let second =
+            save_copy(&config.0, &request("part.stl", PlateOperation::Save), None).unwrap();
+        assert_eq!(second.name, "part-copy (2).3mf");
+        let third =
+            save_copy(&config.0, &request(&first.name, PlateOperation::Save), None).unwrap();
+        assert_eq!(
+            plate::read_info(&fs::read(dir.join(third.name)).unwrap())
+                .unwrap()
+                .original,
+            "part.stl"
+        );
+        assert_eq!(fs::read(dir.join(&first.name)).unwrap(), first_bytes);
+        assert_eq!(fs::read_to_string(dir.join("part.stl")).unwrap(), original);
+
+        let mut stale = request("part.stl", PlateOperation::Save);
+        stale.source_sha256 = Some("0".repeat(64));
+        assert!(save_copy(&config.0, &stale, None)
+            .unwrap_err()
+            .contains("changed on disk"));
+        assert!(save_copy(
+            &config.0,
+            &request("../part.stl", PlateOperation::Save),
+            None
+        )
+        .is_err());
+        assert!(save_copy(
+            &config.0,
+            &request("part.stl", PlateOperation::Orient),
+            None
+        )
+        .is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+    }
+
+    // Runs the real pinned slicer when a developer supplies its executable.
+    #[test]
+    fn live_slicer_prepares_library_copies() {
+        let Some(binary) = std::env::var_os("GROKHUB_TEST_ORCA") else {
+            // The core tests cover the same command path with a fake executable.
+            return;
+        };
+        let binary = std::path::PathBuf::from(binary);
+        let config = Scratch::new().unwrap();
+        let dir = models_folder(&config.0).unwrap();
+        let tall = box_stl(10., 20., 100.);
+        let small = box_stl(1., 1.5, 2.);
+        fs::write(dir.join("tall.stl"), &tall).unwrap();
+        fs::write(dir.join("small.stl"), &small).unwrap();
+
+        let oriented = save_copy(
+            &config.0,
+            &request("tall.stl", PlateOperation::Orient),
+            Some(&binary),
+        )
+        .unwrap();
+        let oriented_info = nyx_core::print3d::read_3mf(&dir.join(&oriented.name)).unwrap();
+        let size = oriented_info.bounds_mm.unwrap().extents;
+        assert!(size[2] < 100., "oriented size: {size:?}");
+
+        let mut arrange = request("tall.stl", PlateOperation::Arrange);
+        arrange.additional = vec!["small.stl".into()];
+        let arranged = save_copy(&config.0, &arrange, Some(&binary)).unwrap();
+        let arranged_info = nyx_core::print3d::read_3mf(&dir.join(&arranged.name)).unwrap();
+        assert_eq!(arranged_info.build_item_count, 2);
+        let b = arranged_info.bounds_mm.unwrap();
+        assert!(
+            b.min[0] >= -0.01 && b.min[1] >= -0.01 && b.max[0] <= 350.01 && b.max[1] <= 350.01,
+            "{b:?}"
+        );
+
+        let converted = save_copy(
+            &config.0,
+            &request("small.stl", PlateOperation::ConvertUnit),
+            Some(&binary),
+        )
+        .unwrap();
+        let converted_bytes = fs::read(dir.join(&converted.name)).unwrap();
+        let size = nyx_core::print3d::read_3mf_bytes(&converted_bytes)
+            .unwrap()
+            .bounds_mm
+            .unwrap()
+            .extents;
+        for (actual, expected) in size.iter().zip([25.4, 38.1, 50.8]) {
+            assert!((actual - expected).abs() < 0.01, "converted size: {size:?}");
+        }
+        assert_eq!(
+            plate::read_info(&converted_bytes).unwrap().original,
+            "small.stl"
+        );
+        assert_eq!(fs::read_to_string(dir.join("tall.stl")).unwrap(), tall);
+        assert_eq!(fs::read_to_string(dir.join("small.stl")).unwrap(), small);
+    }
+}

@@ -13,7 +13,7 @@ use super::{
 };
 use crate::ShellState;
 
-static LIBRARY_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static LIBRARY_LOCK: Mutex<()> = Mutex::new(());
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 const TRASH_DIR: &str = "print-lab-trash";
 const BAD_PATH: &str = "That model path isn't allowed.";
@@ -76,7 +76,7 @@ pub(super) fn index_splits(root: &Path, files: &mut Vec<ModelFile>) -> Result<()
 }
 
 /// Resolve a library identifier without following links below the models folder.
-fn library_path(config_dir: &Path, name: &str) -> Result<PathBuf, String> {
+pub(super) fn library_path(config_dir: &Path, name: &str) -> Result<PathBuf, String> {
     let parts: Vec<&str> = name.split('/').collect();
     if name.trim() != name
         || name.contains(['\\', '\0'])

@@ -168,6 +168,58 @@ impl CrealityProfiles {
         })
     }
 
+    /// Write the selected printer's settings for an unsliced preparation job.
+    pub fn prepare_plate(&self, machine: &str, req: &mut SliceRequest, dir: &Path) -> Result<(), String> {
+        if let Ok(resolved) = self.resolve(machine, None, &[]) {
+            return resolved.prepare_slice(req, dir);
+        }
+        let m = self
+            .machines
+            .get(machine)
+            .filter(|p| instantiated(p))
+            .ok_or_else(|| format!("Unknown Creality printer/nozzle: {machine}"))?;
+        if !dir.is_absolute() || dir.to_str().is_none_or(|s| s.contains(';')) {
+            return Err("Select an absolute, UTF-8 job directory without semicolons".into());
+        }
+        fs::create_dir(dir).map_err(|e| e.to_string())?;
+        let path = dir.join("machine.json");
+        fs::write(&path, serde_json::to_vec(m).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let data = dir.join("orca-data");
+        fs::create_dir(&data).map_err(|e| e.to_string())?;
+        req.machine_profile = Some(path);
+        req.datadir = Some(data);
+        Ok(())
+    }
+
+    /// Build volumes of the bundled printers, one entry per printer model and
+    /// distinct volume. The machine name selects a matching nozzle profile.
+    pub fn build_volumes(&self) -> Vec<BuildVolume> {
+        let mut volumes: Vec<BuildVolume> = Vec::new();
+        for (name, machine) in self.machines.iter().filter(|(_, p)| instantiated(p)) {
+            let Some(volume) = build_volume(name, machine) else {
+                continue;
+            };
+            if let Some(existing) = volumes.iter_mut().find(|v| {
+                v.model == volume.model
+                    && v.min == volume.min
+                    && v.size == volume.size
+            }) {
+                if name == "Creality K2 Plus 0.4 nozzle" {
+                    *existing = volume;
+                }
+            } else {
+                volumes.push(volume);
+            }
+        }
+        volumes.sort_by(|a, b| {
+            (b.machine == "Creality K2 Plus 0.4 nozzle")
+                .cmp(&(a.machine == "Creality K2 Plus 0.4 nozzle"))
+                .then_with(|| a.model.cmp(&b.model))
+        });
+        volumes
+    }
+
     pub fn models(&self) -> impl Iterator<Item = &str> {
         self.models.keys().map(String::as_str)
     }
@@ -277,6 +329,52 @@ impl CrealityProfiles {
             self_test: SelfTest::for_job(&types, false),
         })
     }
+}
+
+/// Rectangular bounds of a printer's build volume, in millimetres.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct BuildVolume {
+    pub machine: String,
+    pub model: String,
+    pub min: [f64; 2],
+    pub size: [f64; 3],
+}
+
+fn build_volume(name: &str, machine: &Profile) -> Option<BuildVolume> {
+    let area = machine.get("printable_area")?;
+    let points: Vec<&str> = match area {
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        Value::String(s) => s.split(',').collect(),
+        _ => return None,
+    };
+    let mut min = [f64::INFINITY; 2];
+    let mut max = [f64::NEG_INFINITY; 2];
+    for point in points {
+        let (x, y) = point.trim().split_once('x')?;
+        let p = [x.trim().parse::<f64>().ok()?, y.trim().parse::<f64>().ok()?];
+        for i in 0..2 {
+            if !p[i].is_finite() {
+                return None;
+            }
+            min[i] = min[i].min(p[i]);
+            max[i] = max[i].max(p[i]);
+        }
+    }
+    let height = match machine.get("printable_height")? {
+        Value::String(s) => s.parse::<f64>().ok()?,
+        Value::Number(n) => n.as_f64()?,
+        _ => return None,
+    };
+    let size = [max[0] - min[0], max[1] - min[1], height];
+    if !size.iter().all(|v| v.is_finite() && *v > 0.0) {
+        return None;
+    }
+    Some(BuildVolume {
+        machine: name.to_string(),
+        model: string(machine, "printer_model").unwrap_or(name).to_string(),
+        min,
+        size,
+    })
 }
 
 /// A validated selection; material order is preserved for multi-material jobs.
