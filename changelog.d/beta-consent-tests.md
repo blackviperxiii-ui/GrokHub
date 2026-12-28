@@ -1,1 +1,1 @@
-- Tests for desktop control and the app now check that a hard action with no backup runs only when the person asked for it.
+- App tests now check that a hard desktop action with no backup runs only when the person asked for it.
