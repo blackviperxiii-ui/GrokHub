@@ -46,6 +46,7 @@ pub mod local;
 pub mod local_autoconfig;
 pub mod local_backend;
 pub mod local_bench;
+pub mod local_crash;
 pub mod local_doctor;
 pub mod local_effort;
 pub mod local_fit;
