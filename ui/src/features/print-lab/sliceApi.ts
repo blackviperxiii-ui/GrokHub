@@ -1,0 +1,79 @@
+import { call } from "../../transport";
+
+export interface SlicerCatalog {
+  defaultMachine: string;
+  slicerInstalled: boolean;
+  /** `machines` holds one exact preset name per nozzle. */
+  printers: { model: string; machines: string[] }[];
+}
+
+export interface FilamentOption {
+  name: string;
+  material: string;
+  /** Whether this material starts with a brim. */
+  brim: boolean;
+}
+
+/** What fits one printer and nozzle. `process` and `filament` are where the pickers start. */
+export interface SlicerOptions {
+  processes: string[];
+  filaments: FilamentOption[];
+  process: string | null;
+  filament: string | null;
+}
+
+export type Purpose = "standard" | "decorative" | "functional" | "articulated";
+
+export interface SliceRequest {
+  model: string;
+  machine: string;
+  process: string;
+  filaments: { name: string; pressureAdvance: number | null }[];
+  purpose: Purpose;
+  supports: boolean;
+  brim: boolean;
+  /** Download the pinned OrcaSlicer first when it is missing. */
+  install: boolean;
+}
+
+export type SliceState =
+  | { state: "running"; percent: number | null; message: string }
+  | {
+      state: "done";
+      saved: string;
+      predictionS: number | null;
+      totalGrams: number | null;
+      filaments: {
+        number: number;
+        name: string | null;
+        material: string | null;
+        color: string | null;
+        grams: number | null;
+      }[];
+      calibration: boolean;
+    }
+  | { state: "failed"; error: string }
+  | { state: "stopped" };
+
+export type SliceJob = { id: number; model: string } & SliceState;
+
+export function slicerCatalog(): Promise<SlicerCatalog> {
+  return call<SlicerCatalog>("print_lab_slicer_catalog");
+}
+
+export function slicerOptions(machine: string): Promise<SlicerOptions> {
+  return call<SlicerOptions>("print_lab_slicer_options", { machine });
+}
+
+export function sliceStart(request: SliceRequest): Promise<SliceJob> {
+  return call<SliceJob>("print_lab_slice_start", { request });
+}
+
+/** The newest slice since the app started, or null before the first one. */
+export function sliceStatus(): Promise<SliceJob | null> {
+  return call<SliceJob | null>("print_lab_slice_status");
+}
+
+export function sliceCancel(id: number): Promise<void> {
+  return call<void>("print_lab_slice_cancel", { id });
+}

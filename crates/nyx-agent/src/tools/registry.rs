@@ -450,9 +450,10 @@ fn offer(gate: &Gate, cfg: Settings) -> Offer {
     // this workspace's own changes, frozen for the session.
     let indexed = |def: &ToolDef| {
         !crate::temporal_memory::is_tool(def.name)
+            && !super::defs::offers_project_navigation(&session, def.name)
             && ((def.defer && !ws.promotes(def.name))
-            || (talk && talk::is_demoted(def.name))
-            || ws.demotes(def.name))
+                || (talk && talk::is_demoted(def.name))
+                || ws.demotes(def.name))
     };
     let rows = offered_defs(gate, chat_only);
     let mut stable: Vec<Value> = rows
@@ -809,9 +810,10 @@ pub fn run_tool_search(args: &Value) -> ToolOutput {
         let talk = talk_shaped(&session, cfg);
         let ws = workspace_plan(&session);
         let indexed = |def: &ToolDef| {
-            (def.defer && !ws.promotes(def.name))
-                || (talk && talk::is_demoted(def.name))
-                || ws.demotes(def.name)
+            !super::defs::offers_project_navigation(&session, def.name)
+                && ((def.defer && !ws.promotes(def.name))
+                    || (talk && talk::is_demoted(def.name))
+                    || ws.demotes(def.name))
         };
         let rows = offered_defs(&gate, chat_only);
         let selfs = self_rows();

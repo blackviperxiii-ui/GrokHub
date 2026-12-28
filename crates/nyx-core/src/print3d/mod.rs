@@ -20,6 +20,7 @@ pub mod paint;
 pub mod plate;
 pub mod painted;
 pub mod profiles;
+mod slice_progress;
 pub mod slicer;
 pub mod split;
 pub mod threemf;
@@ -54,9 +55,10 @@ pub use mesh_worker::{
     MeshRepair, MeshSplit, MeshWorkerClient, SplitRequest, WorkerError, WorkerLaunch,
 };
 pub use profiles::{CrealityProfiles, ResolvedProfiles};
+pub use slice_progress::SliceProgress;
 pub use slicer::{
-    build_cli_args, export_stls, export_stls_args, slice_headless, slice_repaired, SliceError,
-    SliceRequest, SliceResult, ORCA_SLICER, ORCA_VERSION,
+    build_cli_args, export_stls, export_stls_args, slice_headless, slice_repaired,
+    slice_with_progress, SliceError, SliceRequest, SliceResult, ORCA_SLICER, ORCA_VERSION,
 };
 pub use split::{
     split_on_host, split_oversized, HostDrivers, RouteSkip, SplitDrivers, SplitJob, SplitOutcome,
