@@ -1106,7 +1106,7 @@ fn read_tool_reply(
         if let StreamEvent::TextDelta(text) = &event {
             let thought = inline.push(text).thought;
             if !thought.is_empty() {
-                on_event(StreamEvent::ReasoningDelta(thought));
+                on_event(StreamEvent::ReasoningDelta(thought.into()));
             }
         }
         on_event(event);
