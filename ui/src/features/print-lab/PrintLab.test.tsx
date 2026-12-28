@@ -473,6 +473,17 @@ describe("PrintLab", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Open part.stl" })).toHaveAttribute("aria-pressed", "true"));
   });
 
+  it("selects a library model handed over from Pulse without importing it again", async () => {
+    vi.mocked(api.printLabModels).mockResolvedValue([
+      { name: "bracket.stl", format: "stl" },
+      { name: "dragon.stl", format: "stl" },
+    ]);
+    render(<PrintLab startTab="viewport" initialModel="dragon.stl" />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Open dragon.stl" })).toHaveAttribute("aria-pressed", "true"));
+    expect(screen.getByRole("button", { name: "Open bracket.stl" })).toHaveAttribute("aria-pressed", "false");
+    expect(api.printLabImportArtifact).not.toHaveBeenCalled();
+  });
+
   it("recovers the filament ledger with Retry and reads it again on Refresh", async () => {
     vi.mocked(api.printLabFilament).mockRejectedValueOnce(new Error("ledger is locked"));
     const user = await openTab("Filament Ledger");

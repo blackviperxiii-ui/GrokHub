@@ -392,6 +392,7 @@ fn discovery(title: &str, creator: &str, url: &str, dhash: Option<u64>) -> Disco
         dhash,
         subject: "dragon".into(),
         score: 0.0,
+        features: Vec::new(),
     }
 }
 

@@ -180,6 +180,7 @@ pub mod pulse_auto;
 pub mod pulse_digests;
 pub mod pulse_feed;
 pub mod pulse_live;
+pub(crate) mod pulse_prints;
 #[cfg(desktop)]
 pub(crate) mod pulse_models;
 pub mod personal_locations;
@@ -6285,6 +6286,7 @@ pub fn run() {
             print_lab::print_lab_import,
             print_lab::print_lab_import_artifact,
             print_lab::library::print_lab_import_dropped,
+            pulse_prints::pulse_print3d_open,
             print_lab::library::print_lab_rename_model,
             print_lab::library::print_lab_delete_model,
             print_lab::trash::print_lab_trash,
