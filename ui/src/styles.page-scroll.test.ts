@@ -26,7 +26,7 @@ afterEach(() => {
 describe("page scrolling", () => {
   // The window frame clips overflow, so a page that is not a scroll box
   // hides everything past the bottom edge.
-  it.each(["labs marketplace", "print-lab", "skills", "connectors", "memory", "devices fleet", "updates-page"])(
+  it.each(["labs marketplace", "print-lab", "skills", "connectors", "memory", "devices fleet", "updates-page", "objectives", "journal", "history"])(
     "scrolls the %s page",
     (classes) => {
       expect(getComputedStyle(mountShell(classes)).overflowY).toBe("auto");
