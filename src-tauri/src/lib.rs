@@ -86,6 +86,7 @@ pub mod game_companion;
 pub mod game_watch;
 pub mod games;
 pub mod goals;
+pub mod halot;
 #[cfg(desktop)]
 pub mod headless_service;
 mod held_followups;
@@ -179,6 +180,8 @@ pub mod pulse_auto;
 pub mod pulse_digests;
 pub mod pulse_feed;
 pub mod pulse_live;
+#[cfg(desktop)]
+pub(crate) mod pulse_models;
 pub mod personal_locations;
 pub mod pulse_weather;
 pub mod queue;
@@ -6265,6 +6268,14 @@ pub fn run() {
             print_lab::print_lab_context,
             print_lab::print_lab_models,
             print_lab::print_lab_preview,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_next,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_save_render,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_render_failed,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_tag,
             print_lab::print_lab_filament,
             print_lab::print_lab_ensure_mesh_worker,
             print_lab::print_lab_inspect_mesh,
@@ -6296,6 +6307,19 @@ pub fn run() {
             print_lab::print_lab_open_folder,
             print_lab::print_lab_blender_previews,
             print_lab::blender_status,
+            halot::halot_printers,
+            halot::halot_status,
+            halot::halot_pick,
+            halot::halot_select_data,
+            halot::halot_prepare,
+            halot::halot_approve,
+            halot::halot_discard,
+            halot::halot_credential,
+            print_lab::print_lab_uvtools_status,
+            print_lab::print_lab_resin_inspect,
+            print_lab::print_lab_resin_extract_layers,
+            print_lab::print_lab_resin_layer,
+            print_lab::print_lab_resin_convert,
             home_turn_on,
             home_setup,
             home_setup_steps,

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::chips::{ChipKind, QuickChip};
 use crate::print3d::threemf::measure_3mf;
 
-pub const EXTENSIONS: &[&str] = &["stl", "3mf", "obj", "step", "stp"];
+pub const EXTENSIONS: &[&str] = &["stl", "3mf", "obj", "glb", "step", "stp"];
 /// Larger models get no preview; the card still offers the one-taps.
 pub const PREVIEW_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Triangles drawn for a preview; bigger meshes are sampled.

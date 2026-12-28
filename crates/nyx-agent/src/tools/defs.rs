@@ -779,12 +779,55 @@ fn board_cards_def() -> &'static ToolDef {
     &DEF
 }
 
+/// Memory, Pulse, and follow-up tools are always sent with their full schemas.
+pub fn workhorse_defs() -> &'static [ToolDef] {
+    static DEFS: [ToolDef; 5] = [
+        ToolDef {
+            name: "remember",
+            blurb: "Remember a fact or temporary event",
+            defer: false,
+            schema: || crate::temporal_memory::native_schema("remember"),
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: "forget",
+            blurb: "Forget a saved memory and its derived claims",
+            defer: false,
+            schema: || crate::temporal_memory::native_schema("forget"),
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: "recall_memory",
+            blurb: "Read saved memories",
+            defer: false,
+            schema: || crate::temporal_memory::native_schema("recall_memory"),
+            visible: always,
+        },
+        ToolDef {
+            name: "pulse_read",
+            blurb: "Read Pulse items",
+            defer: false,
+            schema: || crate::temporal_memory::native_schema("pulse_read"),
+            visible: always,
+        },
+        ToolDef {
+            name: "follow_up",
+            blurb: "Set or list local reminders and follow-ups",
+            defer: false,
+            schema: || crate::temporal_memory::native_schema("follow_up"),
+            visible: not_readonly,
+        },
+    ];
+    &DEFS
+}
+
 pub fn all_defs() -> impl Iterator<Item = &'static ToolDef> {
     read_defs()
         .iter()
         .chain(action_defs())
         .chain(desktop_tail_defs())
         .chain(std::iter::once(board_cards_def()))
+        .chain(workhorse_defs())
 }
 
 pub fn find_def(name: &str) -> Option<ToolDef> {

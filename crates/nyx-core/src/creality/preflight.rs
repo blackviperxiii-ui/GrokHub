@@ -669,3 +669,334 @@ fn spool_holder(cfs: Option<&Cfs>, job: Option<&JobFacts>, checks: &mut Checks) 
         },
     );
 }
+
+/// A resin file selected in the Halot workspace. The bytes are the ones the
+/// user approved, even if the file on disk changes afterwards.
+#[derive(Debug)]
+pub struct HalotFile {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+impl HalotFile {
+    pub fn new(name: String, bytes: Vec<u8>) -> Result<Self, String> {
+        super::halot::validate_file(&name, &bytes).map_err(|e| e.to_string())?;
+        Ok(Self { name, bytes })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HalotAction {
+    Upload,
+    UploadAndStart,
+    Start,
+    Pause,
+    Stop,
+}
+
+impl HalotAction {
+    pub fn uploads(self) -> bool {
+        matches!(self, Self::Upload | Self::UploadAndStart)
+    }
+
+    pub fn starts(self) -> bool {
+        matches!(self, Self::UploadAndStart | Self::Start)
+    }
+}
+
+/// What the user ticked on the confirmation card.
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HalotConfirmation {
+    #[serde(default)]
+    pub vat_film_plate: bool,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug)]
+enum HalotPlan {
+    Upload {
+        file: std::sync::Arc<HalotFile>,
+        receipt: Receipt,
+    },
+    Start(Receipt),
+    Control(super::Action),
+}
+
+/// A checked Halot action waiting for one approval.
+#[derive(Debug)]
+pub struct HalotDraft {
+    target: Target,
+    seen: Snapshot,
+    action: HalotAction,
+    plan: HalotPlan,
+    shown: Instant,
+    checks: Vec<Check>,
+}
+
+#[derive(Debug)]
+pub struct HalotOutcome {
+    /// The printer confirmed the whole upload.
+    pub uploaded: bool,
+    pub error: Option<super::ControlError>,
+}
+
+pub const HALOT_OVERWRITE_WARNING: &str = "On CL-60 / Halot One, uploading deletes all existing .cxdlp, .cxline and .bak files in the transfer directory. Other Halot printers may replace a file with the same name. This printer does not list its files.";
+
+impl HalotDraft {
+    /// Check the printer and the file. Writes nothing to the printer.
+    pub fn prepare(
+        target: Target,
+        action: HalotAction,
+        file: Option<std::sync::Arc<HalotFile>>,
+        uploaded: Option<&str>,
+    ) -> Result<Self, String> {
+        if matches!(target.link, Link::Usb { .. }) {
+            return Err("Halot resin printers connect over the network.".into());
+        }
+        let seen = super::snapshot(&target)?;
+        if seen.fingerprint.bucket != Bucket::Halot {
+            return Err("That printer is not a Halot resin printer.".into());
+        }
+        let mut checks = Vec::new();
+        let plan = match action {
+            HalotAction::Upload | HalotAction::UploadAndStart | HalotAction::Start => {
+                let name = if action.uploads() {
+                    file.as_ref()
+                        .map(|f| f.name.clone())
+                        .ok_or_else(|| "Choose a resin file first.".to_string())?
+                } else {
+                    uploaded
+                        .map(str::to_string)
+                        .ok_or_else(|| "Upload a resin file to this printer first.".to_string())?
+                };
+                let checked = preflight(
+                    &target,
+                    PreflightAsk {
+                        file: name.clone(),
+                        ..PreflightAsk::default()
+                    },
+                )?;
+                checks = checked.checks;
+                let receipt = checked.receipt.ok_or_else(|| {
+                    let failed: Vec<String> = checks
+                        .iter()
+                        .filter(|c| c.verdict == Verdict::Fail)
+                        .map(|c| format!("{}: {}", c.what, c.detail))
+                        .collect();
+                    format!("The printer can't take this file now. {}", failed.join(" "))
+                })?;
+                if !seen.fingerprint.same_printer(receipt.printer().1) {
+                    return Err("The printer changed during the checks. Check it again.".into());
+                }
+                if action.uploads() {
+                    let file = file.ok_or_else(|| "Choose a resin file first.".to_string())?;
+                    for c in &mut checks {
+                        if c.what == "File" {
+                            c.verdict = Verdict::Pass;
+                            c.detail =
+                                format!("{name} ({} bytes) will be uploaded.", file.bytes.len());
+                        }
+                    }
+                    if name.to_ascii_lowercase().ends_with(".ctb") {
+                        checks.push(Check {
+                            what: "Format",
+                            verdict: Verdict::Confirm,
+                            detail: "This printer's firmware reads .ctb files.".into(),
+                        });
+                    }
+                    HalotPlan::Upload { file, receipt }
+                } else {
+                    HalotPlan::Start(receipt)
+                }
+            }
+            HalotAction::Pause | HalotAction::Stop => {
+                let command = if action == HalotAction::Pause {
+                    super::Action::Pause
+                } else {
+                    super::Action::Cancel
+                };
+                super::allowed(&command, &seen).map_err(|e| e.to_string())?;
+                checks.push(Check {
+                    what: "Printer",
+                    verdict: Verdict::Pass,
+                    detail: match &seen.telemetry.file {
+                        Some(file) => format!("It is {}: {file}.", seen.telemetry.state.label()),
+                        None => format!("It is {}.", seen.telemetry.state.label()),
+                    },
+                });
+                HalotPlan::Control(command)
+            }
+        };
+        Ok(Self {
+            target,
+            seen,
+            action,
+            plan,
+            shown: Instant::now(),
+            checks,
+        })
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    pub fn action(&self) -> HalotAction {
+        self.action
+    }
+
+    pub fn checks(&self) -> &[Check] {
+        &self.checks
+    }
+
+    pub fn file(&self) -> Option<&str> {
+        match &self.plan {
+            HalotPlan::Upload { receipt, .. } | HalotPlan::Start(receipt) => Some(receipt.file()),
+            HalotPlan::Control(_) => self.seen.telemetry.file.as_deref(),
+        }
+    }
+
+    pub fn expired(&self) -> bool {
+        self.shown.elapsed() > super::TAP_TTL
+    }
+
+    /// Run the approved action once. Nothing is retried.
+    pub fn run(
+        self,
+        confirmation: HalotConfirmation,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> HalotOutcome {
+        use super::{ActionPermit, ControlError, Pace, StartPermit, UserTap};
+
+        let failed = |error| HalotOutcome {
+            uploaded: false,
+            error: Some(error),
+        };
+        let done = |uploaded, result: Result<super::Sent, ControlError>| HalotOutcome {
+            uploaded,
+            error: result.err(),
+        };
+        if self.expired() {
+            return failed(ControlError::refused(
+                "the approval is too old. Ask again with the printer as it is now",
+            ));
+        }
+        if (self.action.uploads() || self.action.starts()) && !confirmation.vat_film_plate {
+            return failed(ControlError::refused(
+                "confirm that the vat has resin, the film is intact, and the last print is off the plate",
+            ));
+        }
+        if self.action.uploads() && !confirmation.overwrite {
+            return failed(ControlError::refused(
+                "confirm that existing files on the printer may be deleted or replaced",
+            ));
+        }
+        let shown = self.shown;
+        match self.plan {
+            HalotPlan::Upload { file, receipt } => {
+                let now = match super::snapshot(&self.target) {
+                    Ok(now) => now,
+                    Err(e) => return failed(ControlError::not_sent(e)),
+                };
+                if !receipt.printer().1.same_printer(&now.fingerprint) {
+                    return failed(ControlError::refused(
+                        "the printer that answered is not the one that was approved",
+                    ));
+                }
+                if !now.telemetry.state.ready() {
+                    return failed(ControlError::refused(format!(
+                        "the printer is {}",
+                        now.telemetry.state.label()
+                    )));
+                }
+                let Link::Lan { ip, ports } = &self.target.link else {
+                    return failed(ControlError::refused(
+                        "Halot resin printers connect over the network",
+                    ));
+                };
+                if let Err(e) = super::halot::upload_with_progress(
+                    *ip,
+                    ports.halot,
+                    self.target.key.as_deref(),
+                    &file.name,
+                    &file.bytes,
+                    progress,
+                ) {
+                    return failed(e);
+                }
+                if self.action == HalotAction::Upload {
+                    return HalotOutcome {
+                        uploaded: true,
+                        error: None,
+                    };
+                }
+                // The transfer may have taken longer than the first checks
+                // last. The user's approval covered this upload and this
+                // start; read the printer again before starting.
+                let fresh = preflight(
+                    &self.target,
+                    PreflightAsk {
+                        file: file.name.clone(),
+                        ..PreflightAsk::default()
+                    },
+                );
+                let fresh = match fresh {
+                    Ok(Preflight {
+                        receipt: Some(fresh),
+                        ..
+                    }) if receipt.printer().1.same_printer(fresh.printer().1) => fresh,
+                    Ok(Preflight {
+                        receipt: Some(_), ..
+                    }) => {
+                        return HalotOutcome {
+                            uploaded: true,
+                            error: Some(ControlError::refused(
+                                "the printer that answered is not the one that was approved",
+                            )),
+                        }
+                    }
+                    Ok(checked) => {
+                        let failed: Vec<String> = checked
+                            .checks
+                            .iter()
+                            .filter(|c| c.verdict == Verdict::Fail)
+                            .map(|c| format!("{}: {}", c.what, c.detail))
+                            .collect();
+                        return HalotOutcome {
+                            uploaded: true,
+                            error: Some(ControlError::refused(format!(
+                                "the printer can't start now. {}",
+                                failed.join(" ")
+                            ))),
+                        };
+                    }
+                    Err(e) => {
+                        return HalotOutcome {
+                            uploaded: true,
+                            error: Some(ControlError::not_sent(e)),
+                        }
+                    }
+                };
+                let tap = UserTap::on_card(Instant::now());
+                done(
+                    true,
+                    StartPermit::new(fresh, tap)
+                        .and_then(|permit| super::start(permit, Pace::default(), &|| false)),
+                )
+            }
+            HalotPlan::Start(receipt) => done(
+                false,
+                StartPermit::new(receipt, UserTap::on_card(shown))
+                    .and_then(|permit| super::start(permit, Pace::default(), &|| false)),
+            ),
+            HalotPlan::Control(command) => done(
+                false,
+                ActionPermit::new(self.target, self.seen, command, UserTap::on_card(shown))
+                    .and_then(|permit| super::act(permit, Pace::default(), &|| false)),
+            ),
+        }
+    }
+}

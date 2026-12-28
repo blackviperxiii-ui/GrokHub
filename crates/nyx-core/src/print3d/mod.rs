@@ -24,6 +24,7 @@ mod slice_progress;
 pub mod slicer;
 pub mod split;
 pub mod threemf;
+pub mod uvtools;
 
 #[cfg(test)]
 mod cad_tests;
@@ -33,6 +34,8 @@ mod split_tests;
 mod tests;
 #[cfg(test)]
 mod threemf_tests;
+#[cfg(test)]
+mod uvtools_tests;
 
 pub use cad::{
     build_openscad_args, compile_openscad, download_openscad, export_repaired_3mf, find_openscad,
@@ -63,4 +66,13 @@ pub use split::{
 };
 pub use threemf::{
     read_3mf, read_3mf_bytes, read_stl, stl_to_3mf, write_3mf, BoundsMm, MeshData, ThreeMfInfo,
+};
+pub use uvtools::{
+    build_convert_args, build_extract_layers_args, build_issues_args, build_properties_args,
+    collect_extracted_layers, download_uvtools, find_uvtools, inspect_resin_file,
+    parse_issues_output, parse_properties_output, run_convert, run_extract_layers,
+    run_print_issues, run_print_properties, uvtools_asset_for, uvtools_cli_path, uvtools_installed,
+    validate_uvtools_builds, ConvertResult, ExtractedLayers, IssueCheckOptions, ResinInspection,
+    ResinIssueItem, ResinIssueKind, ResinIssueReport, ResinProperties, UvtoolsBinary, UvtoolsError,
+    UVTOOLS, UVTOOLS_ENV, UVTOOLS_VERSION,
 };
