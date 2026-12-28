@@ -1798,7 +1798,7 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 
 .share-address {
   margin: 0;
-  font-family: var(--font-mono, ui-monospace, monospace);
+  font-family: ui-monospace, monospace;
   overflow-wrap: anywhere;
 }
 
@@ -1828,7 +1828,7 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
 
 .nearby-share-address {
   color: var(--muted);
-  font-size: var(--font-small, 0.85em);
+  font-size: var(--font-caption);
 }
 
 .nearby-empty {
@@ -1965,7 +1965,8 @@ label.switch input[type="checkbox"][role="switch"]:disabled {
     padding-left: 0;
     padding-right: 0;
     border-left: 0;
-    overflow-x: hidden;
+    overflow: visible;
+    position: static;
   }
 
   .settings-page.page-shell .settings-side h2 {

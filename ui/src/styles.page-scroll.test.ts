@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import stylesCss from "./styles.css?raw";
+import printLabCss from "./features/print-lab/PrintLab.css?raw";
 
 let sheet: HTMLStyleElement;
 
@@ -13,7 +14,7 @@ function mountShell(classes: string): HTMLElement {
 
 beforeEach(() => {
   sheet = document.createElement("style");
-  sheet.textContent = stylesCss;
+  sheet.textContent = `${stylesCss}\n${printLabCss}`;
   document.head.appendChild(sheet);
 });
 
@@ -31,6 +32,31 @@ describe("page scrolling", () => {
       expect(getComputedStyle(mountShell(classes)).overflowY).toBe("auto");
     },
   );
+
+  it("makes a new, unlisted PageShell a bounded scroll owner", () => {
+    const css = getComputedStyle(mountShell("future-page"));
+    expect(css.overflowY).toBe("auto");
+    expect(css.minHeight).toBe("0px");
+    expect(css.scrollbarGutter).toBe("stable");
+  });
+
+  it.each(["chat-frame", "settings-page", "library", "mods"])(
+    "leaves %s scrolling to its inner panes",
+    (classes) => {
+      const css = getComputedStyle(mountShell(classes));
+      expect(css.overflow).toBe("hidden");
+      expect(css.minHeight).toBe("0px");
+    },
+  );
+
+  it("gives Print Lab a bottom gutter and lets its content grow", () => {
+    const shell = mountShell("print-lab");
+    const body = document.createElement("div");
+    body.className = "print-lab-body";
+    shell.appendChild(body);
+    expect(getComputedStyle(shell).paddingBottom).toBe("24px");
+    expect(getComputedStyle(body).flexShrink).toBe("0");
+  });
 
   it.each(["skills", "connectors"])("leaves scrolling to the Marketplace when it holds the %s page", (classes) => {
     const market = mountShell("labs marketplace");
