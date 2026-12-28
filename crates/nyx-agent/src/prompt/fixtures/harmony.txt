@@ -1,0 +1,3 @@
+<|start|>system<|message|># Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|><|start|>developer<|message|># Instructions
+
+Be brief.<|end|><|start|>user<|message|>Read main.rs<|end|><|start|>assistant to=functions.read_file<|channel|>commentary json<|message|>{"path":"main.rs"}<|call|><|start|>functions.read_file to=assistant<|channel|>commentary<|message|>fn main() {}<|end|><|start|>assistant<|channel|>final<|message|>

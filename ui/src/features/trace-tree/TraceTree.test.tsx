@@ -30,6 +30,38 @@ describe("TraceTree", () => {
     ]);
   });
 
+  it("a tab per channel shows only that channel's steps, by click and by arrow key", async () => {
+    const items: TraceItem[] = [
+      { kind: "thought", text: "Look first." },
+      { kind: "thought", text: "I'll read it now.", draft: true },
+      { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "", args: '{"path":"a.rs"}' },
+    ];
+    const view = render(tree(items, { fold: "expanded", live: true, active: true }));
+    const steps = () => screen.getAllByRole("listitem").map((el) => el.textContent);
+    expect(screen.getAllByRole("tab").map((el) => el.textContent)).toEqual(["All", "Thinking", "Commentary", "Tools"]);
+    expect(screen.getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
+    expect(steps()).toHaveLength(3);
+
+    await userEvent.click(screen.getByRole("tab", { name: "Commentary" }));
+    expect(steps()).toEqual(["I'll read it now."]);
+    await userEvent.keyboard("{ArrowRight}");
+    expect(screen.getByRole("tab", { name: "Tools" })).toHaveFocus();
+    expect(screen.getByRole("tabpanel", { name: "Tools" })).toBeVisible();
+    expect(steps()).toEqual(["read_filea.rsDone"]);
+
+    // The chosen channel holds while the turn streams more into the others.
+    view.rerender(
+      tree([...items, { kind: "thought", text: "Now fix it." }], { fold: "expanded", live: true, active: true }),
+    );
+    expect(steps()).toEqual(["read_filea.rsDone"]);
+  });
+
+  it("one channel alone has no tabs", () => {
+    render(tree([{ kind: "thought", text: "Look first." }], { fold: "expanded" }));
+    expect(screen.queryByRole("tab")).toBeNull();
+    expect(screen.getByText("Look first.")).toBeVisible();
+  });
+
   it("ticks while live and shows a one-line preview", () => {
     vi.useFakeTimers();
     vi.setSystemTime(10_000);

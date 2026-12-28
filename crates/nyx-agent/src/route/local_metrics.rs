@@ -181,14 +181,18 @@ pub(super) fn forced() -> bool {
 /// timed by [`sent`].
 pub(super) struct Request {
     on: bool,
+    model: Option<String>,
 }
 
 impl Request {
-    pub(super) fn begin(on: bool) -> Self {
+    pub(super) fn begin(on: bool, model: Option<&str>) -> Self {
         if on {
             METER.with(|m| *m.borrow_mut() = Some(Meter::new(0, Instant::now())));
         }
-        Self { on }
+        Self {
+            on,
+            model: model.filter(|_| on).map(str::to_string),
+        }
     }
 }
 
@@ -202,6 +206,19 @@ impl Drop for Request {
             if l.active && l.speed.request == m.speed.request {
                 l.active = false;
                 l.speed.phase = Phase::Idle;
+            }
+            drop(l);
+            if let (Some(model), Some(decode)) = (&self.model, m.speed.decode_tps)
+                && !super::local_history::quiet()
+            {
+                let run =
+                    super::local_history::Run::chat(decode, m.speed.prefill_tps, m.speed.ttft_ms);
+                #[cfg(not(test))]
+                let _ = super::local_history::record(&crate::perm::app_config_dir(), model, run);
+                #[cfg(test)]
+                if let Some(dir) = LOG_DIR.with(|d| d.borrow().clone()) {
+                    let _ = super::local_history::record(&dir, model, run);
+                }
             }
         }
     }

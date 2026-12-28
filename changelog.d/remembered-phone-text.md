@@ -1,0 +1,1 @@
+- Settings → Web access and the Devices page now say that remembered phones reconnect without pairing until you forget them.
