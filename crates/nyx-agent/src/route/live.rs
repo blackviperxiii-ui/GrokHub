@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime};
 use nyx_core::model_registry::discover::split_provider_model;
 use nyx_core::model_registry::profile::{read_profiles, ModelProfile};
 use nyx_core::model_registry::store::{
-    append_observation, load_quota, load_registry, profiles_dir, registry_path,
+    append_observation, load_registry, profiles_dir, registry_path,
 };
 use nyx_core::model_registry::{classify_status, health, CallStatus, Observation, Registry};
 
@@ -319,8 +319,9 @@ pub fn snapshot(config_dir: &Path) -> (Arc<Registry>, Arc<BTreeMap<String, Model
 
 /// The registry the router picks from: a model cooling after a server failure
 /// reads as busy (degraded), so failover takes the next one. Internal request
-/// counters never mark a model busy.
+/// counters never mark a model busy. See [`free_only`] too.
 pub(super) fn paced(config_dir: &Path, reg: Arc<Registry>, now_ms: u64) -> Arc<Registry> {
+    let reg = free_only(config_dir, reg);
     let busy: Vec<String> = reg
         .models
         .iter()
@@ -345,6 +346,20 @@ pub(super) fn paced(config_dir: &Path, reg: Arc<Registry>, now_ms: u64) -> Arc<R
             r.reason = "It was too busy to answer a moment ago.".into();
         }
     }
+    Arc::new(view)
+}
+
+/// The registry without OpenRouter's paid models while "Free — automatic" is
+/// picked there, so no pick and no last resort can spend credit.
+fn free_only(config_dir: &Path, reg: Arc<Registry>) -> Arc<Registry> {
+    let paid = nyx_core::model_registry::Route::OpenRouterPaid;
+    if !super::providers::openrouter::free_only(config_dir)
+        || !reg.models.values().any(|r| r.route() == paid)
+    {
+        return reg;
+    }
+    let mut view = (*reg).clone();
+    view.models.retain(|_, r| r.route() != paid);
     Arc::new(view)
 }
 
@@ -1527,7 +1542,7 @@ fn decide_inspect_inner(
         // Failover PR 6: the scorer's hard filters read the quota ledger
         // (PR 3) and the turn's explicitness, decided by the call site.
         quota: {
-            let mut quota = load_quota(config_dir);
+            let mut quota = super::quota::standing(config_dir, now_ms);
             if reg.entitlement.credential == nyx_core::model_registry::Credential::Plan
                 && quota.xai.team_blocked == Some(true)
                 && crate::providers::grok_cli_proxy::should_try(
@@ -2336,6 +2351,7 @@ pub(crate) fn outage_stand_in(
         return None;
     }
     let (reg, profiles) = snapshot(config_dir);
+    let reg = free_only(config_dir, reg);
     let user_bench = super::user_bench::load(config_dir);
     let spend = Spend {
         providers,

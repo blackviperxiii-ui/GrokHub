@@ -649,6 +649,19 @@ const EMPTY_AI_MODELS = {
     searxngProblem: "",
     braveKeySet: false,
   },
+  openrouter: {
+    connection: "disconnected",
+    pause: null,
+    offline: false,
+    freeOnly: false,
+    freeLimit: null,
+    freeRemaining: null,
+    freeModels: 0,
+    stale: false,
+    dataPolicy: "",
+    keysPage: "https://openrouter.ai/settings/keys",
+    keychainHelp: "Nyx Agent can't reach this computer's keychain, where it keeps keys, so nothing was saved. Start or unlock your keyring (GNOME Keyring or KWallet), then try again.",
+  },
   status: "",
 };
 const EMPTY_LOCAL_AI = {
@@ -1090,8 +1103,23 @@ export function initScript(theme = "ops-dark") {
         case "get_learned":
         case "learned_act":
           return fix.learned;
-        case "openrouter_sign_in_status":
+        case "chatgpt_sign_in_status":
           return { waiting: null };
+        case "openrouter_sign_in_status":
+          return fix.openrouterSignIn ?? { waiting: null, code: null };
+        case "start_openrouter_sign_in":
+        case "start_openrouter_code_sign_in":
+          return { url: "https://openrouter.ai/auth?code_challenge=c&code_challenge_method=S256&key_label=Nyx%20Agent", opened: true, why: "" };
+        case "wait_openrouter_sign_in":
+          return new Promise(() => {});
+        case "stop_openrouter_sign_in":
+          return null;
+        case "finish_openrouter_code_sign_in":
+        case "connect_openrouter_key":
+        case "disconnect_openrouter":
+        case "check_openrouter":
+        case "set_openrouter_free_only":
+          return fix.aiModels;
         case "get_ai_models":
         case "add_ai_provider":
         case "allow_ai_provider":
