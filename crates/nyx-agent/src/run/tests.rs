@@ -9310,6 +9310,22 @@ fn written_todo_write_updates_the_list() {
 }
 
 #[test]
+fn a_written_call_runs_only_from_the_reply_itself() {
+    let offered = ["read_file".to_string()];
+    let call = "<read_file>{\"path\":\"a.rs\"}</read_file>";
+    for text in [
+        format!("<think>I could {call} but no.</think>Done."),
+        format!("~~~\n{call}\n~~~"),
+        format!("Write ``{call}`` to read."),
+    ] {
+        assert!(promote_written_calls(&text, &offered).is_empty(), "{text}");
+    }
+    let calls = promote_written_calls(&format!("<think>Read it.</think>{call}"), &offered);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments, "{\"path\":\"a.rs\"}");
+}
+
+#[test]
 fn qwen_function_tags_follow_the_offered_list() {
     let offered = [
         "read_file",

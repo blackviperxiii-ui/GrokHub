@@ -8,7 +8,9 @@
 
 use serde_json::{json, Value};
 
-use super::local_calls::{json_arguments, json_call, offered_name, quoted, Written, PAIRS};
+use nyx_core::reply_code::{after_code, starts_line, PAIRS};
+
+use super::local_calls::{json_arguments, json_call, offered_name, Written};
 use crate::prompt::local::CallSyntax;
 
 /// How deep a call's arguments may nest.
@@ -86,122 +88,6 @@ pub(super) fn spans(text: &str, syntaxes: &[CallSyntax], offered: &[&str]) -> Ve
         }
     }
     found
-}
-
-/// Where the code that opens at `at` ends, or just past the backticks when
-/// they open none.
-fn after_code(text: &str, at: usize) -> usize {
-    let ticks = marks_run(&text[at..]);
-    let inside = at + ticks;
-    let mark = &text[at..inside];
-    let line = text[inside..].split('\n').next().unwrap_or("");
-    if ticks >= 3 && !line.contains(mark) {
-        return after_fence(text, at, mark, inside + line.len());
-    }
-    // A backtick after a letter is an apostrophe.
-    if mark.starts_with('~') || text[..at].ends_with(char::is_alphanumeric) {
-        return inside;
-    }
-    match line.find(mark) {
-        Some(end) if !leaves_thinking(&line[..end]) => inside + end + ticks,
-        _ => inside,
-    }
-}
-
-/// Where the code block that `mark` opens at `at` ends. Its first line ends
-/// at `from`.
-fn after_fence(text: &str, at: usize, mark: &str, from: usize) -> usize {
-    // A block can hold blocks of its own. When they don't add up, the first
-    // closer ends it.
-    let mut first = None;
-    let mut last = None;
-    let mut depth = 1;
-    let mut line_at = from;
-    for line in text[from..].split_inclusive('\n') {
-        let words = line.trim_start_matches(|c: char| c == '>' || c.is_whitespace());
-        if words.starts_with(mark) {
-            let run = marks_run(words);
-            if names_language(&words[run..]) {
-                depth += 1;
-            } else {
-                depth -= 1;
-                let end = line_at + line.len() - words.len() + run;
-                first = first.or(Some(end));
-                if depth == 0 {
-                    last = Some(end);
-                    break;
-                }
-            }
-        }
-        line_at += line.len();
-    }
-    let close = last.or(first);
-    // A block left open in the thinking ends with the thinking.
-    let end = close.unwrap_or(text.len());
-    if thinking_open(&text[..at]) {
-        if let Some(left) = orphan_end(&text[from..end]) {
-            return from + left;
-        }
-    }
-    // After words, marks that nothing closes are only marks.
-    if close.is_none() && !starts_line(text, at) {
-        return at + mark.len();
-    }
-    end
-}
-
-/// What follows the marks of a code block names its language, so the block
-/// opens here. After a closer come nothing, a tag or a sentence.
-fn names_language(after: &str) -> bool {
-    let word = after.trim();
-    word.starts_with(char::is_alphanumeric)
-        && (!after.starts_with(' ') || !word.contains(char::is_whitespace))
-}
-
-/// How many of the same mark `text` starts with.
-fn marks_run(text: &str) -> usize {
-    let mark = text.chars().next().unwrap_or('`');
-    text.len() - text.trim_start_matches(mark).len()
-}
-
-/// Thinking can still be open after `before`. With no tag at all it can too:
-/// some templates open it in the prompt.
-fn thinking_open(before: &str) -> bool {
-    let last = |tags: fn(&(&'static str, &'static str)) -> &'static str| {
-        PAIRS
-            .iter()
-            .filter_map(|pair| before.rfind(tags(pair)))
-            .max()
-    };
-    last(|pair| pair.0) >= last(|pair| pair.1)
-}
-
-/// Where thinking closes in `code` without having opened there.
-fn orphan_end(code: &str) -> Option<usize> {
-    let ends = PAIRS.iter().filter_map(|(open, close)| {
-        let mut ends = code.match_indices(close).map(|(at, _)| at);
-        let end = ends.find(|&at| !quoted(code, at, close))?;
-        (!code[..end].contains(open)).then_some(end)
-    });
-    ends.min()
-}
-
-/// Thinking closes in `code` and did not open there. Code that only names the
-/// closer doesn't count.
-fn leaves_thinking(code: &str) -> bool {
-    PAIRS
-        .iter()
-        .any(|(open, close)| code.contains(close) && !code.contains(open) && code.trim() != *close)
-}
-
-/// Only blank space, or the edge of a thinking block, stands before `at` on
-/// its line.
-fn starts_line(text: &str, at: usize) -> bool {
-    let line = text[..at].rsplit('\n').next().unwrap_or("").trim_end();
-    line.is_empty()
-        || PAIRS
-            .iter()
-            .any(|(open, close)| line.ends_with(open) || line.ends_with(close))
 }
 
 fn thinking_end(text: &str) -> Option<usize> {

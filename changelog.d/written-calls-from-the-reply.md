@@ -1,0 +1,2 @@
+- A tool call written as text no longer runs when the model only thought about it or showed it in a code block, with any provider.
+- A real call after a stray backtick runs again.
