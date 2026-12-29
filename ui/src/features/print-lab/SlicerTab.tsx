@@ -67,7 +67,7 @@ function isModelFile(name: string): boolean {
 }
 
 export function SlicerTab({
-  sliced = null, clone = null, onCloseClone, picked = "", onPick, onSaved, modelsKey = 0, start = null, chat,
+  sliced = null, clone = null, onCloseClone, picked = "", onPick, onSaved, modelsKey = 0, start = null, onOpenPrinters, chat,
 }: {
   sliced?: PrintLabOutput | null;
   /** A cloned slice to open instead of the last sliced file. */
@@ -81,6 +81,8 @@ export function SlicerTab({
   onSaved?: () => void;
   modelsKey?: number;
   start?: PlateStart | null;
+  /** Opens the Printers & CFS tab for manual setup. */
+  onOpenPrinters?: () => void;
   chat?: RailChat;
 }) {
   const slicing = useSliceJob();
@@ -504,6 +506,7 @@ export function SlicerTab({
               planned={finished?.keepSlots && sendFile !== null ? slots : undefined}
               skipCalibration={finished !== null && sendFile !== null && !finished.calibration}
               footer={sendFoot}
+              onOpenPrinters={onOpenPrinters}
               auto={flow?.kind === "running" && flow.step === "check" && finished !== null ? {
                 id: flow.id,
                 onCard: () => setFlow((now) => (now?.kind === "running" && now.id === flow.id ? { kind: "ready", id: now.id } : now)),

@@ -65,7 +65,7 @@ export function sendBlock(state: SendState): SendBlock {
     return both(state.loading ? "Checking the file and the printer…" : "This file couldn't be checked. Press Refresh to try again.");
   }
   if (!inspect.isSliced) return both("This file has no G-code in it yet. Slice it first.");
-  if (!printer) return both("No printer is saved. Add one in Printers & CFS.");
+  if (!printer) return both("No printer is saved. Find one on your network above, or add one in Printers & CFS.");
   if (inspect.printerError) return both(`${printer} is offline or not answering. Check that it's on, then press Refresh.`);
   if (state.loading) return both("Checking the file and the printer…");
   if (state.asking) return { upload: null, print: "Answer the start card first." };

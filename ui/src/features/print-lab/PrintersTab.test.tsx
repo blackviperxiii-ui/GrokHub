@@ -331,4 +331,28 @@ describe("PrintersTab", () => {
     expect(confirmSpy).not.toHaveBeenCalled();
     expect(await screen.findByText("No printers saved yet.")).toBeVisible();
   });
+
+  it("recovers when hidden in Activity during an in-flight Find printers scan", async () => {
+    const user = userEvent.setup();
+    let resolveScan: (items: api.DiscoveredPrinter[]) => void = () => {};
+    vi.mocked(api.printLabFleet).mockResolvedValue({ printers: [] });
+    vi.mocked(api.printLabDiscoverPrinters).mockReturnValueOnce(
+      new Promise((resolve) => { resolveScan = resolve; }),
+    );
+
+    const page = (mode: "visible" | "hidden") => <Activity mode={mode}><PrintersTab /></Activity>;
+    const { rerender } = render(page("visible"));
+
+    await user.click(await screen.findByRole("button", { name: "Find printers" }));
+    expect(screen.getByRole("button", { name: "Scanning…" })).toBeDisabled();
+
+    rerender(page("hidden"));
+    rerender(page("visible"));
+
+    expect(await screen.findByRole("button", { name: "Find printers" })).toBeEnabled();
+    await act(async () => resolveScan([
+      { name: "Stale-K1", ip: "192.168.1.99", model: "K1 Max", bucket: "Moonraker", alreadySaved: false },
+    ]));
+    expect(screen.queryByText(/Stale-K1/)).toBeNull();
+  });
 });

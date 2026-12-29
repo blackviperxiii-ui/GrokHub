@@ -4,15 +4,14 @@ import { errorText } from "../../errorText";
 import { ErrorCard } from "../page-boundary/ErrorCard";
 import {
   printLabAddPrinter,
-  printLabDiscoverPrinters,
   printLabFleet,
   printLabRemovePrinter,
   printLabTelemetry,
-  type DiscoveredPrinter,
   type FleetCard,
   type FleetView,
   type TelemetryView,
 } from "./api";
+import { usePrinterDiscovery } from "./usePrinterDiscovery";
 import { PREPARING, PREPARING_NOTE } from "./printerState";
 import { CameraFeed } from "./CameraFeed";
 import { clearPrintLabPrinter } from "./contextView";
@@ -41,12 +40,6 @@ type FleetState =
   | { kind: "loading" }
   | { kind: "failed"; text: string }
   | { kind: "ready"; value: FleetView };
-
-type DiscoverState =
-  | { kind: "idle" }
-  | { kind: "scanning" }
-  | { kind: "failed"; text: string }
-  | { kind: "ready"; items: DiscoveredPrinter[] };
 
 function isDocumentHidden(): boolean {
   return typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden");
@@ -619,8 +612,12 @@ export function PrintersTab() {
   const [addIp, setAddIp] = useState("");
   const [savingAdd, setSavingAdd] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
-  const [discover, setDiscover] = useState<DiscoverState>({ kind: "idle" });
-  const [addingIp, setAddingIp] = useState<string | null>(null);
+  const { discover, addingIp, findPrinters, addDiscovered } = usePrinterDiscovery({
+    onAdded: (next) => {
+      setFleet({ kind: "ready", value: next });
+      setAddError(null);
+    },
+  });
   const reqRef = useRef(0);
 
   const loadFleet = useCallback(() => {
@@ -668,39 +665,6 @@ export function PrintersTab() {
       setAddError(errorText(err));
     } finally {
       setSavingAdd(false);
-    }
-  }
-
-  async function findPrinters() {
-    setDiscover({ kind: "scanning" });
-    try {
-      const items = await printLabDiscoverPrinters();
-      setDiscover({ kind: "ready", items });
-    } catch (err) {
-      setDiscover({ kind: "failed", text: errorText(err) });
-    }
-  }
-
-  async function addDiscovered(lead: DiscoveredPrinter) {
-    setAddingIp(lead.ip);
-    setAddError(null);
-    try {
-      const next = await printLabAddPrinter(lead.model?.trim() || lead.name, lead.ip);
-      setFleet({ kind: "ready", value: next });
-      setDiscover((prev) =>
-        prev.kind === "ready"
-          ? {
-              kind: "ready",
-              items: prev.items.map((item) =>
-                item.ip === lead.ip ? { ...item, alreadySaved: true } : item,
-              ),
-            }
-          : prev,
-      );
-    } catch (err) {
-      setDiscover({ kind: "failed", text: errorText(err) });
-    } finally {
-      setAddingIp(null);
     }
   }
 

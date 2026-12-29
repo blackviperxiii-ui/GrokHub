@@ -2,8 +2,18 @@ import { Activity, createRef, StrictMode } from "react";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as api from "./api";
 import * as sendApi from "./sendApi";
 import { SendPanel, type SendHandle } from "./SendPanel";
+
+vi.mock("./api", async () => {
+  const actual = await vi.importActual<typeof api>("./api");
+  return {
+    ...actual,
+    printLabDiscoverPrinters: vi.fn(),
+    printLabAddPrinter: vi.fn(),
+  };
+});
 
 vi.mock("./sendApi", async () => {
   const actual = await vi.importActual<typeof sendApi>("./sendApi");
@@ -499,5 +509,277 @@ describe("SendPanel", () => {
     render(<SendPanel file="a.gcode" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} auto={auto} />);
     await waitFor(() => expect(auto.onStop).toHaveBeenCalledWith("Couldn't load your printers. The saved printer list can't be read."));
     expect(sendApi.sendPreparePrint).not.toHaveBeenCalled();
+  });
+
+  it("offers Find printers when the list loaded empty, and calls onOpenPrinters for manual setup", async () => {
+    const user = userEvent.setup();
+    const onOpenPrinters = vi.fn();
+    vi.mocked(sendApi.sendFleet).mockResolvedValue({ printers: [] });
+    vi.mocked(sendApi.sendInspect).mockResolvedValue({ ...INSPECT, printer: null, hasCfs: false, slots: [], filaments: [] });
+
+    render(
+      <SendPanel
+        file="bird.gcode.3mf"
+        waste={sendApi.DEFAULT_WASTE_REDUCTION}
+        onWasteChange={vi.fn()}
+        onOpenPrinters={onOpenPrinters}
+      />,
+    );
+
+    const findBtn = await screen.findByRole("button", { name: "Find printers on my network" });
+    expect(findBtn).toBeVisible();
+    expect(screen.getByText(/Scan your local network to add one and print right from here/)).toBeVisible();
+    expect(screen.getByLabelText("Target printer")).toHaveTextContent("No saved printers");
+    expect(screen.getByRole("button", { name: "Upload only" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Upload & print" })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "Set up manually in Printers & CFS" }));
+    expect(onOpenPrinters).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows fallback manual setup guidance when onOpenPrinters is not passed", async () => {
+    vi.mocked(sendApi.sendFleet).mockResolvedValue({ printers: [] });
+    vi.mocked(sendApi.sendInspect).mockResolvedValue({ ...INSPECT, printer: null, hasCfs: false, slots: [], filaments: [] });
+
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+
+    expect(await screen.findByRole("button", { name: "Find printers on my network" })).toBeVisible();
+    expect(screen.getByText("Or set up manually in Printers & CFS.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Set up manually in Printers & CFS" })).toBeNull();
+  });
+
+  it("hides Find printers while loading the printer list or checking the file", async () => {
+    let answerFleet: (fleet: Awaited<ReturnType<typeof sendApi.sendFleet>>) => void = () => {};
+    let answerInspect: (data: sendApi.SendInspect) => void = () => {};
+    vi.mocked(sendApi.sendFleet).mockReturnValueOnce(new Promise((resolve) => { answerFleet = resolve; }));
+    vi.mocked(sendApi.sendInspect).mockReturnValueOnce(new Promise((resolve) => { answerInspect = resolve; }));
+
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+
+    expect(screen.queryByRole("region", { name: "Find printers on your network" })).toBeNull();
+    await act(async () => answerFleet({ printers: [] }));
+    expect(screen.queryByRole("region", { name: "Find printers on your network" })).toBeNull();
+    await act(async () => answerInspect({ ...INSPECT, printer: null, hasCfs: false, slots: [], filaments: [] }));
+    expect(screen.getByRole("button", { name: "Find printers on my network" })).toBeVisible();
+  });
+
+  it("hides Find printers when the printer list fails on load or on Refresh", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendApi.sendFleet).mockRejectedValueOnce(new Error("The saved printer list can't be read."));
+    const { unmount } = render(
+      <SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />,
+    );
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Find printers on your network" })).toBeNull();
+    unmount();
+
+    vi.mocked(sendApi.sendFleet)
+      .mockResolvedValueOnce({ printers: [] })
+      .mockRejectedValueOnce(new Error("Read failed."));
+    vi.mocked(sendApi.sendInspect).mockResolvedValue({ ...INSPECT, printer: null, hasCfs: false, slots: [], filaments: [] });
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    expect(await screen.findByRole("button", { name: "Find printers on my network" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load your printers.");
+    expect(screen.queryByRole("region", { name: "Find printers on your network" })).toBeNull();
+  });
+
+  it("shows scanning and plain nothing-found states with Retry", async () => {
+    const user = userEvent.setup();
+    let resolveScan: (items: api.DiscoveredPrinter[]) => void = () => {};
+    vi.mocked(sendApi.sendFleet).mockResolvedValue({ printers: [] });
+    vi.mocked(sendApi.sendInspect).mockResolvedValue({ ...INSPECT, printer: null, hasCfs: false, slots: [], filaments: [] });
+    vi.mocked(api.printLabDiscoverPrinters)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveScan = resolve; }))
+      .mockResolvedValueOnce([]);
+
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: "Find printers on my network" }));
+
+    const region = screen.getByRole("region", { name: "Find printers on your network" });
+    expect(region).toHaveFocus();
+    expect(within(region).getByRole("status")).toHaveTextContent("Looking for printers on your network…");
+    expect(within(region).getByRole("button", { name: "Scanning…" })).toBeDisabled();
+
+    await act(async () => resolveScan([]));
+    expect(within(region).getByRole("status")).toHaveTextContent("No printers answered on your network.");
+    await user.click(within(region).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(api.printLabDiscoverPrinters).toHaveBeenCalledTimes(2));
+  });
+
+  it("lists found printers without IP or protocol codes, and Add saves, selects, focuses, and refreshes CFS slots", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendApi.sendFleet).mockResolvedValue({ printers: [] });
+    vi.mocked(sendApi.sendInspect)
+      .mockResolvedValueOnce({ ...INSPECT, printer: null, hasCfs: false, slots: [], filaments: [] })
+      .mockResolvedValueOnce(INSPECT);
+    vi.mocked(api.printLabDiscoverPrinters).mockResolvedValue([
+      {
+        name: "Creality-K2",
+        ip: "192.168.1.50",
+        model: "K2 Plus",
+        bucket: "Moonraker",
+        alreadySaved: false,
+      },
+      {
+        name: "192.168.1.60",
+        ip: "192.168.1.60",
+        model: null,
+        bucket: "Creality OS",
+        alreadySaved: false,
+      },
+    ]);
+    vi.mocked(api.printLabAddPrinter).mockResolvedValueOnce({
+      printers: [{ name: "K2 Plus", link: "192.168.1.50", lan: true, k2Plus: true }],
+    });
+
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: "Find printers on my network" }));
+
+    const region = await screen.findByRole("region", { name: "Find printers on your network" });
+    expect(await within(region).findByText("K2 Plus")).toBeVisible();
+    expect(within(region).getByText("Network printer")).toBeVisible();
+    expect(region).not.toHaveTextContent(/192\.168|Moonraker|Creality OS/);
+
+    await user.click(within(region).getByRole("button", { name: "Add K2 Plus" }));
+    expect(api.printLabAddPrinter).toHaveBeenCalledWith("K2 Plus", "192.168.1.50");
+    expect(screen.queryByRole("group", { name: /Approve/ })).toBeNull();
+
+    expect(await screen.findByTestId("cfs-slot-A1")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Find printers on your network" })).toBeNull();
+    const targetSelect = screen.getByLabelText("Target printer");
+    expect(targetSelect).toHaveValue("K2 Plus");
+    expect(targetSelect).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Upload & print" })).toBeEnabled();
+    expect(sendApi.sendFleet).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(sendApi.sendInspect).mock.calls).toEqual([
+      ["bird.gcode.3mf", null],
+      ["bird.gcode.3mf", "K2 Plus"],
+    ]);
+  });
+
+  it("disambiguates duplicate discovered printer models without exposing IPs", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendApi.sendFleet).mockResolvedValue({ printers: [] });
+    vi.mocked(sendApi.sendInspect).mockResolvedValue({ ...INSPECT, printer: null, hasCfs: false, slots: [], filaments: [] });
+    vi.mocked(api.printLabDiscoverPrinters).mockResolvedValue([
+      { name: "Office-K2", ip: "192.168.1.50", model: "K2 Plus", bucket: "Moonraker", alreadySaved: false },
+      { name: "Garage-K2", ip: "192.168.1.51", model: "K2 Plus", bucket: "Moonraker", alreadySaved: false },
+    ]);
+
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: "Find printers on my network" }));
+
+    const region = screen.getByRole("region", { name: "Find printers on your network" });
+    expect(await within(region).findByRole("button", { name: "Add K2 Plus (Office-K2)" })).toBeVisible();
+    expect(within(region).getByRole("button", { name: "Add K2 Plus (Garage-K2)" })).toBeVisible();
+    expect(region).not.toHaveTextContent(/192\.168|Moonraker/);
+  });
+
+  it("shows plain-language discovery failure without raw error strings and retries", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendApi.sendFleet).mockResolvedValue({ printers: [] });
+    vi.mocked(sendApi.sendInspect).mockResolvedValue({ ...INSPECT, printer: null, hasCfs: false, slots: [], filaments: [] });
+    vi.mocked(api.printLabDiscoverPrinters)
+      .mockRejectedValueOnce(new Error("mdns_sd daemon bind failed: EACCES 0.0.0.0:5353"))
+      .mockResolvedValueOnce([
+        { name: "Creality-K2", ip: "192.168.1.50", model: "K2 Plus", bucket: "Moonraker", alreadySaved: false },
+      ]);
+
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: "Find printers on my network" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't scan your network for printers. Check your network connection and try again.");
+    expect(alert).not.toHaveTextContent(/mdns_sd|EACCES|5353/);
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("K2 Plus")).toBeVisible();
+  });
+
+  it("keeps found printers and shows a plain-language Retry when Add fails", async () => {
+    const user = userEvent.setup();
+    const lead: api.DiscoveredPrinter = {
+      name: "Creality-K2",
+      ip: "192.168.1.50",
+      model: "K2 Plus",
+      bucket: "Moonraker",
+      alreadySaved: false,
+    };
+    vi.mocked(sendApi.sendFleet).mockResolvedValue({ printers: [] });
+    vi.mocked(sendApi.sendInspect)
+      .mockResolvedValueOnce({ ...INSPECT, printer: null, hasCfs: false, slots: [], filaments: [] })
+      .mockResolvedValueOnce(INSPECT);
+    vi.mocked(api.printLabDiscoverPrinters).mockResolvedValue([lead]);
+    vi.mocked(api.printLabAddPrinter)
+      .mockRejectedValueOnce(new Error("failed writing 192.168.1.50: permission denied"))
+      .mockResolvedValueOnce({ printers: [{ name: "K2 Plus", link: "192.168.1.50", lan: true, k2Plus: true }] });
+
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: "Find printers on my network" }));
+    await user.click(await screen.findByRole("button", { name: "Add K2 Plus" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't add K2 Plus. Check that it's on this network and try again.");
+    expect(alert).not.toHaveTextContent(/192\.168|permission denied/);
+    expect(screen.getByRole("list", { name: "Printers found on your network" })).toBeVisible();
+
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByTestId("cfs-slot-A1")).toBeVisible();
+    expect(api.printLabAddPrinter).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers when the page is hidden in Activity during an in-flight printer scan", async () => {
+    const user = userEvent.setup();
+    let resolveScan1: (items: api.DiscoveredPrinter[]) => void = () => {};
+    let resolveScan2: (items: api.DiscoveredPrinter[]) => void = () => {};
+    vi.mocked(sendApi.sendFleet).mockResolvedValue({ printers: [] });
+    vi.mocked(sendApi.sendInspect).mockResolvedValue({ ...INSPECT, printer: null, hasCfs: false, slots: [], filaments: [] });
+    vi.mocked(api.printLabDiscoverPrinters)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveScan1 = resolve; }))
+      .mockReturnValueOnce(new Promise((resolve) => { resolveScan2 = resolve; }))
+      .mockResolvedValueOnce([
+        { name: "Creality-K2", ip: "192.168.1.50", model: "K2 Plus", bucket: "Moonraker", alreadySaved: false },
+      ]);
+
+    const page = (mode: "visible" | "hidden") => (
+      <Activity mode={mode}>
+        <SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />
+      </Activity>
+    );
+    const { rerender } = render(page("visible"));
+
+    // Start scan 1, hide, let scan 1 resolve while hidden, then return.
+    await user.click(await screen.findByRole("button", { name: "Find printers on my network" }));
+    expect(screen.getByRole("button", { name: "Scanning…" })).toBeDisabled();
+
+    rerender(page("hidden"));
+    await act(async () => resolveScan1([
+      { name: "Stale-K1", ip: "192.168.1.99", model: "K1 Max", bucket: "Moonraker", alreadySaved: false },
+    ]));
+    rerender(page("visible"));
+
+    const findAfterFirst = await screen.findByRole("button", { name: "Find printers on my network" });
+    expect(findAfterFirst).toBeEnabled();
+    expect(screen.queryByText("K1 Max")).toBeNull();
+
+    // Start scan 2, hide and return BEFORE scan 2 resolves, then ignore stale scan 2 and run scan 3.
+    await user.click(findAfterFirst);
+    expect(screen.getByRole("button", { name: "Scanning…" })).toBeDisabled();
+
+    rerender(page("hidden"));
+    rerender(page("visible"));
+
+    const findAfterSecond = await screen.findByRole("button", { name: "Find printers on my network" });
+    expect(findAfterSecond).toBeEnabled();
+
+    await act(async () => resolveScan2([
+      { name: "Stale-K1-2", ip: "192.168.1.98", model: "K1 Max", bucket: "Moonraker", alreadySaved: false },
+    ]));
+    expect(screen.queryByText("K1 Max")).toBeNull();
+
+    await user.click(findAfterSecond);
+    expect(await screen.findByText("K2 Plus")).toBeVisible();
+    expect(api.printLabDiscoverPrinters).toHaveBeenCalledTimes(3);
   });
 });

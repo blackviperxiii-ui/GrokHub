@@ -196,6 +196,7 @@ export function PrintLab({
                 onSaved={onSaved}
                 modelsKey={modelsKey}
                 start={start}
+                onOpenPrinters={() => open("printers")}
                 chat={chatInRail ? {
                   open: chat.open,
                   onOpen: printLabChat.setOpen,

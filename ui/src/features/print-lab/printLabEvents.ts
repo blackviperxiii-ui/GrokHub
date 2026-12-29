@@ -79,6 +79,11 @@ function watch(notify: () => void): () => void {
   };
 }
 
+/** Tell mounted Print Lab views that a local UI action changed `area`. */
+export function notifyPrintLabChange(area: PrintLabArea): void {
+  heardChange({ area });
+}
+
 /** A number that grows when an agent tool changes one of `areas`. */
 export function usePrintLabChanges(...areas: PrintLabArea[]): number {
   return useSyncExternalStore(watch, () => areas.reduce((sum, area) => sum + changes[area], 0));
