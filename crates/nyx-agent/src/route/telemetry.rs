@@ -235,19 +235,24 @@ fn runtime_reason(rec: &RouteRecord, local: bool) -> Option<&'static str> {
     None
 }
 
-fn verdict_from_record(rec: &RouteRecord, decision: &Decision) -> Verdict {
+fn verdict_from_record(rec: &RouteRecord, decision: &Decision) -> (Verdict, bool) {
     let local = on_device(rec, decision);
-    rec.rule_ids
+    let recognized = rec
+        .rule_ids
         .iter()
-        .find_map(|rule| verdict_from_rule(rule, local))
-        .unwrap_or(Verdict {
-            side: if local { Side::Local } else { Side::Frontier },
-            reason: if local {
-                Reason::Fits
-            } else {
-                Reason::Difficulty
-            },
-        })
+        .find_map(|rule| verdict_from_rule(rule, local));
+    let mut verdict = recognized.unwrap_or(Verdict {
+        side: if local { Side::Local } else { Side::Frontier },
+        reason: if local {
+            Reason::Fits
+        } else {
+            Reason::Difficulty
+        },
+    });
+    // Persist where the call actually ran. A frontier verdict can fall back
+    // to the device when no cloud route is available.
+    verdict.side = if local { Side::Local } else { Side::Frontier };
+    (verdict, recognized.is_some())
 }
 
 fn user_override_of(kind: TurnOverride) -> UserOverride {
@@ -360,9 +365,20 @@ pub fn record_turn(
             now_ms,
         );
     }
-    record_stage_turn(
+    let (verdict, recognized) = verdict_from_record(rec, decision);
+    enqueue_turn(
         config_dir,
-        verdict_from_record(rec, decision),
+        target_of(verdict.side),
+        stage_of(verdict.reason),
+        if recognized {
+            verdict.rule().to_string()
+        } else {
+            rec.rule_ids
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "default_route".to_string())
+        },
+        recognized && auto_escalated(verdict),
         &class,
         was_warm,
         done.usage.input_tokens,

@@ -108,11 +108,41 @@ fn record_turn_reads_the_stage_rule_from_the_route_record() {
         ..RouteRecord::default()
     };
     let cloud_dec = dummy_decision("xai", "grok-4");
-    let verdict = verdict_from_record(&rec, &cloud_dec);
+    let (verdict, recognized) = verdict_from_record(&rec, &cloud_dec);
+    assert!(recognized);
     assert_eq!(verdict.reason, Reason::StruckOut);
     assert_eq!(verdict.side, Side::Frontier);
     assert!(auto_escalated(verdict));
     assert_eq!(runtime_reason(&rec, false), Some("stage4:two_strikes"));
+}
+
+#[test]
+fn local_fallback_keeps_the_completed_route_target() {
+    let rec = RouteRecord {
+        class: "chat:default".to_string(),
+        rule_ids: vec!["stage2:difficulty".to_string()],
+        ..RouteRecord::default()
+    };
+    let local_dec = dummy_decision(crate::route::local::PROVIDER_LOCAL, "local:std");
+    let (verdict, recognized) = verdict_from_record(&rec, &local_dec);
+    assert!(recognized);
+    assert_eq!(verdict.reason, Reason::Difficulty);
+    assert_eq!(verdict.side, Side::Local);
+    assert!(!auto_escalated(verdict));
+}
+
+#[test]
+fn unmatched_cloud_calls_are_not_marked_auto_escalated() {
+    let rec = RouteRecord {
+        class: "chat:default".to_string(),
+        rule_ids: vec!["model:next".to_string()],
+        ..RouteRecord::default()
+    };
+    let cloud_dec = dummy_decision("xai", "grok-4");
+    let (verdict, recognized) = verdict_from_record(&rec, &cloud_dec);
+    assert!(!recognized);
+    assert_eq!(verdict.side, Side::Frontier);
+    assert!(!(recognized && auto_escalated(verdict)));
 }
 
 #[test]
