@@ -36,6 +36,7 @@ pub mod chat_trials;
 pub mod chat_zoom;
 pub mod chips;
 pub mod claude_chat;
+mod clipboard;
 mod code_agent;
 mod code_keep;
 mod code_sessions;
@@ -6357,6 +6358,8 @@ pub fn run() {
             print_lab::print_lab_context,
             print_lab::camera::print_lab_camera_offer,
             print_lab::camera::print_lab_camera_snapshot,
+            print_lab::camera::print_lab_camera_save_snapshot,
+            clipboard::copy_clipboard_image,
             print_lab::vision::print_lab_vision_start,
             print_lab::vision::print_lab_vision_frame,
             print_lab::vision::print_lab_vision_dismiss,
