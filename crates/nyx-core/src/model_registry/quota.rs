@@ -77,6 +77,18 @@ pub struct OpenRouterQuota {
     /// An error asked for a re-read at or after this time (0 = none).
     #[serde(default)]
     pub recheck_at_ms: u64,
+    /// OpenRouter refused the saved key (HTTP 401). Stands until a `/key`
+    /// read or a new key works; nothing routes there meanwhile.
+    #[serde(default)]
+    pub refused: bool,
+    /// OpenRouter asked for a pause (HTTP 429) until this time (0 = none).
+    /// The key is fine; Settings says so.
+    #[serde(default)]
+    pub limited_until_ms: u64,
+    /// You picked "Free — automatic": paid models are out, whatever the
+    /// account could pay for. Kept with the provider, never here on disk.
+    #[serde(skip)]
+    pub free_only: bool,
 }
 
 fn f64_at(v: &Value, key: &str) -> Option<f64> {
@@ -122,11 +134,20 @@ pub fn parse_openrouter_key(v: &Value, now_ms: u64) -> OpenRouterQuota {
         free_daily_limit: fmdr.and_then(|f| u64_at(f, "limit")),
         free_daily_remaining: fmdr.and_then(|f| u64_at(f, "remaining")),
         checked_at_ms: now_ms,
-        recheck_at_ms: 0,
+        ..OpenRouterQuota::default()
     }
 }
 
 impl OpenRouterQuota {
+    /// The free day resets at 00:00 UTC, so a count read on an earlier day
+    /// says nothing about today.
+    pub fn forget_past_day(&mut self, now_ms: u64) {
+        if self.checked_at_ms / DAY_MS != now_ms / DAY_MS {
+            self.free_daily_used = None;
+            self.free_daily_remaining = None;
+        }
+    }
+
     /// Whether a call may go out on this route under the account state
     /// last detected, given the model's own route class (`free` from
     /// [`super::discover::is_free_model`]): free models run in every
@@ -135,7 +156,11 @@ impl OpenRouterQuota {
     /// lasts; paid models need paid credit (`Paid`, or `PaidLow` within
     /// its remaining credit). `Unknown` permits both: detection simply
     /// hasn't run yet, and an unchecked account is not a closed one.
+    /// A refused key permits nothing, and "Free — automatic" no paid model.
     pub fn permits(&self, free: bool) -> bool {
+        if self.refused || (self.free_only && !free) {
+            return false;
+        }
         if free && self.free_daily_remaining.is_some_and(|r| r == 0) {
             return false;
         }
@@ -480,6 +505,11 @@ impl QuotaLedger {
         }
     }
 
+    /// OpenRouter answered 401: the saved key no longer works.
+    pub fn note_openrouter_refused(&mut self) {
+        self.openrouter.refused = true;
+    }
+
     /// An xAI 402, 403 or 429: re-read `/v1/api-key` at once.
     pub fn note_xai_error(&mut self, status: u16, now_ms: u64) {
         if matches!(status, 402 | 403 | 429) {
@@ -605,6 +635,56 @@ mod tests {
         assert_eq!(q.free_daily_remaining, Some(38));
         assert_eq!(q.usage_daily_usd, 0.5);
         assert_eq!(q.checked_at_ms, NOON);
+    }
+
+    #[test]
+    fn a_refused_key_permits_nothing_until_openrouter_is_read_again() {
+        let mut l = QuotaLedger {
+            openrouter: OpenRouterQuota {
+                state: OpenRouterState::Paid,
+                ..OpenRouterQuota::default()
+            },
+            ..QuotaLedger::default()
+        };
+        assert!(l.openrouter.permits(true) && l.openrouter.permits(false));
+        l.note_openrouter_refused();
+        assert!(!l.openrouter.permits(true));
+        assert!(!l.openrouter.permits(false));
+        let read = parse_openrouter_key(&json!({"data": {"is_free_tier": true}}), NOON);
+        assert!(read.permits(true));
+    }
+
+    #[test]
+    fn free_only_keeps_paid_models_out_of_a_paid_account_and_off_the_disk() {
+        let q = OpenRouterQuota {
+            state: OpenRouterState::Paid,
+            free_only: true,
+            ..OpenRouterQuota::default()
+        };
+        assert!(q.permits(true));
+        assert!(!q.permits(false));
+        assert!(serde_json::to_value(&q).unwrap().get("free_only").is_none());
+    }
+
+    #[test]
+    fn a_used_up_free_day_opens_again_at_midnight_utc() {
+        let mut q = OpenRouterQuota {
+            state: OpenRouterState::FreeOnly,
+            free_daily_limit: Some(50),
+            free_daily_used: Some(50),
+            free_daily_remaining: Some(0),
+            checked_at_ms: NOON,
+            ..OpenRouterQuota::default()
+        };
+        // 23:59:59 the same day, then 00:00 the next.
+        q.forget_past_day(NOON + DAY_MS / 2 - 1_000);
+        assert_eq!(q.free_daily_remaining, Some(0));
+        assert!(!q.permits(true));
+        q.forget_past_day(NOON + DAY_MS / 2);
+        assert_eq!(q.free_daily_remaining, None);
+        assert_eq!(q.free_daily_used, None);
+        assert_eq!(q.free_daily_limit, Some(50));
+        assert!(q.permits(true));
     }
 
     #[test]

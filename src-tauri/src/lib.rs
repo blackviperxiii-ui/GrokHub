@@ -165,6 +165,7 @@ pub mod hub_mode;
 pub mod learn_skill;
 pub mod onboard;
 pub mod opener;
+pub mod openrouter_account;
 pub mod openrouter_sign_in;
 #[cfg(desktop)]
 pub(crate) mod os_extras;
@@ -176,6 +177,7 @@ pub mod pc_helpers;
 pub mod permissions;
 pub mod personal_locations;
 pub mod personality;
+mod playbook_draft;
 pub mod playbooks;
 pub mod plugins;
 pub mod print_lab;
@@ -312,6 +314,8 @@ pub struct SettingsView {
     pub has_api_key: bool,
     /// Signed in with Grok: who, when xAI said.
     pub signed_in: Option<oauth::SignedIn>,
+    /// An added provider can answer chats, so no xAI sign-in is needed.
+    pub provider_ready: bool,
     /// The folder picked in Settings, empty for the default.
     pub workspace: String,
     /// The folder the agent actually works in.
@@ -374,6 +378,11 @@ fn view(settings: &ShellSettings) -> SettingsView {
             .as_ref()
             .and_then(|_| spend_cards::plan_note_now()),
         signed_in,
+        provider_ready: !nyx_agent::route::providers::usable(
+            &app_dir,
+            nyx_agent::route::providers::CALL_DATA,
+        )
+        .is_empty(),
         workspace: settings.workspace.clone(),
         workspace_path: agent::workspace_for(&settings.workspace)
             .display()
@@ -5819,6 +5828,8 @@ pub fn run() {
             commands::personalities::delete_personality,
             commands::skills::get_playbooks,
             commands::skills::save_playbook,
+            commands::skills::draft_playbook,
+            commands::skills::cancel_playbook_draft,
             commands::skills::duplicate_playbook,
             commands::skills::reset_playbook,
             commands::skills::get_plugins,
@@ -5944,6 +5955,12 @@ pub fn run() {
             commands::models::wait_openrouter_sign_in,
             commands::models::stop_openrouter_sign_in,
             commands::models::openrouter_sign_in_status,
+            commands::models::start_openrouter_code_sign_in,
+            commands::models::finish_openrouter_code_sign_in,
+            commands::models::connect_openrouter_key,
+            commands::models::disconnect_openrouter,
+            commands::models::check_openrouter,
+            commands::models::set_openrouter_free_only,
             commands::models::chatgpt_plan_status,
             commands::models::start_chatgpt_sign_in,
             commands::models::wait_chatgpt_sign_in,

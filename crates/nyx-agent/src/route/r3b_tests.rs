@@ -384,6 +384,7 @@ fn base_urls_are_https_hosts_and_xai_is_built_in() {
         kind: ProviderKind::Anthropic,
         base_url: "https://api.anthropic.com".into(),
         added_at: 0,
+        free_only: false,
     };
     assert_eq!(
         (a.models_url(), a.call_url()),
@@ -1755,7 +1756,7 @@ fn openrouter_sign_in_buys_a_key_with_pkce_and_saves_nothing_itself() {
     let wire = Arc::new(KeyWire::default());
     providers::use_transport_for(&dir, wire.clone());
     let seen = Arc::new(Mutex::new(String::new()));
-    let key = providers::openrouter_key(
+    let key = providers::openrouter::browser_key(
         &dir,
         &approving_browser("good-code", seen.clone()),
         std::time::Duration::from_secs(10),
@@ -1765,7 +1766,7 @@ fn openrouter_sign_in_buys_a_key_with_pkce_and_saves_nothing_itself() {
     assert_eq!(key.as_str(), KEY);
     let link = seen.lock().unwrap().clone();
     assert!(
-        link.starts_with("https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A"),
+        link.starts_with("https://openrouter.ai/auth?callback_url=http%3A%2F%2Flocalhost%3A"),
         "{link}"
     );
     assert!(
@@ -1806,7 +1807,7 @@ fn openrouter_sign_in_buys_a_key_with_pkce_and_saves_nothing_itself() {
     );
     assert!(!providers::has_key(&dir, "openrouter") && providers::load_providers(&dir).is_empty());
     // A code OpenRouter refuses buys nothing.
-    let err = providers::openrouter_key(
+    let err = providers::openrouter::browser_key(
         &dir,
         &approving_browser("bad-code", seen),
         std::time::Duration::from_secs(10),
@@ -1824,7 +1825,7 @@ fn offline_only_opens_no_openrouter_page() {
     providers::use_transport_for(&dir, wire.clone());
     let _on = nyx_core::offline::force_for_thread(true);
     let opened = Mutex::new(Vec::<String>::new());
-    let err = providers::openrouter_key(
+    let err = providers::openrouter::browser_key(
         &dir,
         &|link: &str| {
             opened.lock().unwrap().push(link.to_string());

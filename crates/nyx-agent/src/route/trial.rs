@@ -21,7 +21,6 @@ use std::path::Path;
 
 use nyx_core::model_registry::probation::{Quality, Stage};
 use nyx_core::model_registry::quota::utc_day_key;
-use nyx_core::model_registry::store::load_quota;
 use nyx_core::model_registry::{split_provider_model, Registry, RegistryEvent, Route};
 use nyx_core::outcome::read_outcomes;
 
@@ -132,8 +131,8 @@ pub fn judge(config_dir: &Path, reg: &mut Registry, now_ms: u64) -> Vec<Registry
 
 /// Free OpenRouter models on tryout that may take a probe now, fewest
 /// counted calls first.
-fn probe_queue(config_dir: &Path, reg: &Registry, today: &str) -> Vec<String> {
-    let quota = load_quota(config_dir);
+fn probe_queue(config_dir: &Path, reg: &Registry, today: &str, now_ms: u64) -> Vec<String> {
+    let quota = super::quota::standing(config_dir, now_ms);
     if !quota.openrouter.permits(true)
         || quota
             .openrouter_free_remaining()
@@ -177,7 +176,7 @@ fn not_the_models(err: &ClientError) -> bool {
 pub fn run_probes(config_dir: &Path, reg: &mut Registry, now_ms: u64) -> usize {
     let today = utc_day_key(now_ms);
     let mut sent = 0;
-    for id in probe_queue(config_dir, reg, &today) {
+    for id in probe_queue(config_dir, reg, &today, now_ms) {
         if sent >= PROBES_PER_RUN {
             break;
         }

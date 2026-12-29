@@ -1,0 +1,3 @@
+- **Connect OpenRouter** in Settings → AI models and first-run setup signs you in with a free OpenRouter account in your browser and turns its free models on, with no key to paste and no Allow step. "Free — automatic" is picked when no other online AI is set up, and Auto then never uses a paid OpenRouter model.
+- The OpenRouter section shows today's free requests, a short pause, a used-up day or a refused key, and has one-click Reconnect and Disconnect. A reconnect that fails or is cancelled keeps the key that worked. When the browser can't come back, use a code or an API key instead.
+- OpenRouter sign-in waits 10 minutes, and keeps waiting when you leave the page.

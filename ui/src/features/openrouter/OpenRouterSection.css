@@ -1,0 +1,94 @@
+/* The OpenRouter card, in Settings → AI models and on the first-run welcome. */
+
+.openrouter {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-12);
+  min-width: 0;
+}
+
+.openrouter p {
+  margin: 0;
+  line-height: var(--lh-prose);
+}
+
+.openrouter > button.primary,
+.openrouter > button {
+  align-self: flex-start;
+}
+
+.openrouter-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-height: 32px;
+}
+
+.openrouter .openrouter-head h3 {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-family: var(--font-family-display);
+  font-size: var(--font-prose);
+  line-height: var(--lh-prose);
+}
+
+.openrouter-head > .badge {
+  margin-left: auto;
+}
+
+.openrouter-menu {
+  position: relative;
+  display: flex;
+}
+
+.openrouter-menu > button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+}
+
+.openrouter-menu > .feed-menu {
+  top: 100%;
+  right: 0;
+  left: auto;
+}
+
+.openrouter .openrouter-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  min-width: 0;
+  width: 100%;
+}
+
+.openrouter-row input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.openrouter .openrouter-models {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--space-8);
+}
+
+.openrouter-models select {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.first-run .openrouter {
+  padding: var(--space-12);
+  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
+  background: color-mix(in srgb, var(--raised) 82%, transparent);
+}

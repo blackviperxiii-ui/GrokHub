@@ -3,7 +3,8 @@
 use tauri::State;
 
 use crate::{
-    capabilities, off_main, playbooks, plugins, skill_install, skills, workspace, ShellState,
+    capabilities, chat_client, off_main, playbook_draft, playbooks, plugins, skill_install, skills,
+    workspace, ShellState,
 };
 
 #[tauri::command]
@@ -20,6 +21,31 @@ pub(crate) fn save_playbook(
 ) -> Result<(String, playbooks::Page), String> {
     let name = playbooks::save(&state.config_dir, &text)?;
     Ok((name, playbooks::load(&state.config_dir)))
+}
+
+/// Writes a playbook from a plain description for the editor to open. Nothing
+/// is saved: Save still goes through [`save_playbook`]'s checks.
+#[tauri::command]
+pub(crate) async fn draft_playbook(
+    state: State<'_, ShellState>,
+    request_id: String,
+    description: String,
+) -> Result<playbook_draft::Draft, String> {
+    let job = playbook_draft::begin(&request_id);
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let _config = nyx_agent::perm::ConfigGuard::set(&dir);
+        nyx_agent::route::host::sync(&dir);
+        let (client, _) = chat_client(&dir)?;
+        playbook_draft::draft(&dir, &description, job.cancel(), &client)
+    })
+    .await?
+}
+
+/// Stops the draft `request_id` asked for; its reply is thrown away.
+#[tauri::command]
+pub(crate) async fn cancel_playbook_draft(request_id: String) {
+    playbook_draft::cancel(&request_id);
 }
 
 /// Returns the copy's id with the page, so the editor can open it.
