@@ -53,7 +53,7 @@ function sliceButton() {
 }
 
 beforeEach(() => {
-  vi.mocked(api.printLabPreview).mockReset().mockResolvedValue({ name: "part-sliced.gcode.3mf", format: "3mf", bytesBase64: "" });
+  vi.mocked(api.printLabPreview).mockReset().mockResolvedValue(new ArrayBuffer(0));
   vi.mocked(api.printLabModels).mockResolvedValue([
     { name: "part-sliced.gcode.3mf", format: "3mf" },
     { name: "statue.glb", format: "glb" },
@@ -91,7 +91,7 @@ describe("SlicerTab", () => {
   it("lays out models on the plate and slices them where they stand", async () => {
     const user = userEvent.setup();
     const stl = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 20 0 0\nvertex 0 10 10\nendloop\nendfacet\nendsolid t\n";
-    vi.mocked(api.printLabPreview).mockResolvedValue({ name: "part.stl", format: "stl", bytesBase64: btoa(stl) });
+    vi.mocked(api.printLabPreview).mockResolvedValue(new TextEncoder().encode(stl).buffer);
     vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
       processes: ["0.12mm Detail", STANDARD, "0.24mm Draft"],
       filaments: [{ name: ABS, material: "ABS", brim: true }, { name: HYPER, material: "PLA", brim: false }],
@@ -133,7 +133,7 @@ describe("SlicerTab", () => {
   it("slices the model that replaced the first one on the plate", async () => {
     const user = userEvent.setup();
     const stl = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 20 0 0\nvertex 0 10 10\nendloop\nendfacet\nendsolid t\n";
-    vi.mocked(api.printLabPreview).mockResolvedValue({ name: "part.stl", format: "stl", bytesBase64: btoa(stl) });
+    vi.mocked(api.printLabPreview).mockResolvedValue(new TextEncoder().encode(stl).buffer);
     const options = await sliceApi.slicerOptions(K2);
     vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
       ...options,
@@ -381,7 +381,7 @@ describe("SlicerTab", () => {
   it("adds a dropped sliced file to the library, and says when it can't", async () => {
     const user = userEvent.setup();
     vi.mocked(api.printLabImportDropped).mockResolvedValueOnce({ name: "bird (2).gcode.3mf", format: "3mf" })
-      .mockRejectedValueOnce(new Error("That model is over 32 MiB."));
+      .mockRejectedValueOnce(new Error("That model is over 128 MiB."));
     const onSaved = vi.fn();
     render(<SlicerTab onSaved={onSaved} />);
     const bird = new File(["PK"], "bird.gcode.3mf");
@@ -393,7 +393,7 @@ describe("SlicerTab", () => {
     expect(api.printLabPreview).not.toHaveBeenCalled();
 
     await user.upload(screen.getByLabelText("Open sliced file"), new File(["G28"], "huge.gcode"));
-    expect(await screen.findByText("Couldn't add huge.gcode to Print Lab, so it can't be sent: That model is over 32 MiB.")).toBeVisible();
+    expect(await screen.findByText("Couldn't add huge.gcode to Print Lab, so it can't be sent: That model is over 128 MiB.")).toBeVisible();
     expect(screen.getByLabelText("Ready to print")).toHaveValue("");
     expect(screen.getByRole("button", { name: "Upload only" })).toBeDisabled();
   });
@@ -430,7 +430,7 @@ describe("SlicerTab", () => {
   it("shows print time, grams per filament and calibration, and stays on the source model", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-    vi.mocked(api.printLabPreview).mockResolvedValue({ name: DONE.model, format: "3mf", bytesBase64: "" });
+    vi.mocked(api.printLabPreview).mockResolvedValue(new ArrayBuffer(0));
     const { rerender } = render(<SlicerTab picked="part.stl" />);
     await user.click(await sliceButton());
     vi.mocked(sliceApi.sliceStatus).mockResolvedValue(DONE);

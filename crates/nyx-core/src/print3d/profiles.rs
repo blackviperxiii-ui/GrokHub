@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use flate2::read::GzDecoder;
 use serde::Deserialize;
@@ -134,7 +135,13 @@ fn load_kind(
 }
 
 impl CrealityProfiles {
-    pub fn bundled() -> Result<Self, String> {
+    /// The bundled profiles, unpacked on the first call and shared after that.
+    pub fn bundled() -> Result<&'static Self, String> {
+        static CACHE: OnceLock<Result<CrealityProfiles, String>> = OnceLock::new();
+        CACHE.get_or_init(Self::load).as_ref().map_err(Clone::clone)
+    }
+
+    fn load() -> Result<Self, String> {
         let mut raw = Vec::new();
         GzDecoder::new(DATA)
             .take(MAX_JSON_BYTES + 1)
@@ -565,6 +572,19 @@ mod tests {
             ]
         );
         assert_eq!(c.machines().filter(|n| n.contains("_CFS-C")).count(), 4);
+    }
+
+    #[test]
+    fn the_bundle_is_unpacked_once_and_then_shared() {
+        let first = CrealityProfiles::bundled().unwrap();
+        let warm = std::time::Instant::now();
+        for _ in 0..1000 {
+            assert!(std::ptr::eq(first, CrealityProfiles::bundled().unwrap()));
+        }
+        // At most 0.01 ms each. Unpacking the bundle once would take longer
+        // than all of them together may.
+        let took = warm.elapsed();
+        assert!(took.as_millis() < 10, "1000 warm lookups took {took:?}");
     }
 
     #[test]

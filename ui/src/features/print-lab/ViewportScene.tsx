@@ -25,22 +25,33 @@ export function Controls({ scene, rigRef }: { scene: CameraScene; rigRef: RefObj
   const element = useThree((state) => state.gl.domElement);
   // The fiber canvas measures its box with a ResizeObserver.
   const { width, height } = useThree((state) => state.size);
+  // The canvas draws only when asked, so whatever changes the picture asks.
+  const invalidate = useThree((state) => state.invalidate);
   const { model, plate } = scene;
   useLayoutEffect(() => {
     if (!(camera instanceof THREE.PerspectiveCamera)) return;
-    const rig = new CameraRig(camera, element);
+    const redraw = () => invalidate();
+    // Each frame of an orbit moves the camera, which asks for the next, until
+    // the damping runs out.
+    const rig = new CameraRig(camera, element, redraw);
     rigRef.current = rig;
+    element.addEventListener("webglcontextrestored", redraw);
+    document.addEventListener("visibilitychange", redraw);
     return () => {
+      document.removeEventListener("visibilitychange", redraw);
+      element.removeEventListener("webglcontextrestored", redraw);
       rigRef.current = null;
       rig.dispose();
     };
-  }, [camera, element, rigRef]);
+  }, [camera, element, rigRef, invalidate]);
   useLayoutEffect(() => {
     rigRef.current?.setScene({ model, plate });
-  }, [camera, element, rigRef, model, plate]);
+    invalidate();
+  }, [camera, element, rigRef, invalidate, model, plate]);
   useLayoutEffect(() => {
     rigRef.current?.resize(width, height);
-  }, [camera, element, rigRef, width, height, plate]);
+    invalidate();
+  }, [camera, element, rigRef, invalidate, width, height, plate]);
   useFrame(() => {
     rigRef.current?.update();
   });
@@ -48,10 +59,15 @@ export function Controls({ scene, rigRef }: { scene: CameraScene; rigRef: RefObj
 }
 
 export function BuildVolume({ volume }: { volume: PrinterVolume }) {
-  const box = useMemo(() => new THREE.BoxGeometry(...volume.size), [volume]);
+  const edges = useMemo(() => {
+    const box = new THREE.BoxGeometry(...volume.size);
+    const made = new THREE.EdgesGeometry(box);
+    box.dispose();
+    return made;
+  }, [volume]);
+  useEffect(() => () => edges.dispose(), [edges]);
   return (
-    <lineSegments position={[0, 0, volume.size[2] / 2]}>
-      <edgesGeometry args={[box]} />
+    <lineSegments position={[0, 0, volume.size[2] / 2]} geometry={edges}>
       <lineBasicMaterial color="#4c8dff" transparent opacity={0.45} />
     </lineSegments>
   );
@@ -375,6 +391,7 @@ export function ViewportScene({ object, pose, artifact = false, volume = DEFAULT
     >
       <Canvas
         className="print-lab-stage-canvas"
+        frameloop="demand"
         camera={{ up: [0, 0, 1], fov: VIEW_FOV }}
         dpr={[1, 2]}
         style={{ cursor: onFace ? "crosshair" : undefined }}

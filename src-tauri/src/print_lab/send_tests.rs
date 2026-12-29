@@ -298,6 +298,34 @@ fn inspect_painted_and_sliced_3mf_auto_maps_cfs_slots() {
 }
 
 #[test]
+fn inspect_reads_a_file_once_until_it_changes_but_an_upload_always_reads_it() {
+    let dir = TempDir::new("cached");
+    let put = |bytes: &[u8], age: u64| {
+        dir.write_file("bird.gcode.3mf", bytes);
+        let path = dir.0.join("print-lab/bird.gcode.3mf");
+        let file = fs::File::options().write(true).open(path).unwrap();
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + age);
+        file.set_modified(modified).unwrap();
+    };
+    let sliced = |dir: &TempDir| inspect(&dir.0, "bird.gcode.3mf", None).map(|v| v.is_sliced);
+    let good = painted_3mf(Some(SAMPLE_GCODE));
+    put(&good, 0);
+    assert_eq!(sliced(&dir), Ok(true));
+
+    // The same path, time and length: only a kept answer can still say true.
+    let junk = vec![0; good.len()];
+    put(&junk, 0);
+    assert_eq!(sliced(&dir), Ok(true));
+    let loaded = load_library_file(&dir.0, "bird.gcode.3mf");
+    assert!(loaded.map_or(true, |file| file.gcode_bytes.is_none()));
+
+    put(&junk, 1);
+    assert_ne!(sliced(&dir), Ok(true));
+    put(&painted_3mf(None), 1);
+    assert_eq!(sliced(&dir), Ok(false));
+}
+
+#[test]
 fn upload_only_uploads_gcode_and_never_starts_or_matches() {
     let dir = TempDir::new("upload");
     let mock = MockK2::start(json!({"T0": "T1A", "T1": "T1B"}));

@@ -1,4 +1,4 @@
-import { Canvas, type ThreeEvent } from "@react-three/fiber";
+import { Canvas, useThree, type ThreeEvent } from "@react-three/fiber";
 import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import type { Vec3 } from "./plateApi";
@@ -25,12 +25,14 @@ function PlateModel({ item, volume, selected, onSelect, onFace, onGrab }: {
   onGrab?: (id: number, event: ThreeEvent<PointerEvent>) => void;
 }) {
   const { object, pose, color, outside, box } = item;
+  const invalidate = useThree((state) => state.invalidate);
   const material = useMemo(() => new THREE.MeshStandardMaterial({ metalness: 0.1, roughness: 0.6 }), []);
   useEffect(() => () => material.dispose(), [material]);
   useEffect(() => {
     material.color.set(outside ? "#e5534b" : color);
     material.emissive.set(selected ? "#1d2a44" : "#000000");
-  }, [material, color, outside, selected]);
+    invalidate();
+  }, [material, color, outside, selected, invalidate]);
   const placed = useMemo(() => {
     const group = placeModel(object, pose, false, volume);
     group.traverse((child) => {
@@ -138,6 +140,7 @@ export function PlateScene({ items, volume, selected, onSelect, onFace, onDrag }
     <div ref={stage} className="print-lab-stage slice-plate-stage">
       <Canvas
         className="print-lab-stage-canvas"
+        frameloop="demand"
         camera={{ up: [0, 0, 1], fov: VIEW_FOV }}
         dpr={[1, 2]}
         style={{ cursor: onFace ? "crosshair" : undefined }}

@@ -151,12 +151,7 @@ fn the_tab_reads_a_printer_counts_its_print_and_clones_the_slice() {
         Some("K2 Plus 0.4 nozzle")
     );
     let read = read_clone(&bench.dir, &cloned.name).unwrap();
-    assert_eq!(
-        base64::engine::general_purpose::STANDARD
-            .decode(read.bytes_base64)
-            .unwrap(),
-        SLICE.as_bytes()
-    );
+    assert_eq!(read, SLICE.as_bytes());
     let sent = super::super::send::load_library_file(&bench.dir, "known-good/bracket.gcode");
     let sent = sent.unwrap();
     assert_eq!(sent.upload_name, "bracket.gcode");

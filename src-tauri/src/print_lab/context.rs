@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime};
 
 use nyx_core::creality::{
@@ -13,7 +13,11 @@ use nyx_core::creality::{
 use nyx_core::print3d::{painted::Painted, threemf, MeshData};
 use serde::{Deserialize, Serialize};
 
-use super::{format_of, is_k2_plus, library, read_model_bytes, K2_PLUS_BUILD_MM};
+use super::file_cache::FileCache;
+use super::{
+    check_model_file, format_of, is_k2_plus, library, read_model_bytes, K2_PLUS_BUILD_MM,
+    PREVIEW_MAX_BYTES,
+};
 
 const PRINTER_WAIT: Duration = Duration::from_secs(4);
 const TEXT_MAX: usize = 300;
@@ -276,10 +280,10 @@ fn collect(
         .filter(|name| !name.trim().is_empty());
     let model_file = match model_name {
         Some(name) => {
-            let loaded = library::library_path(config_dir, name)
-                .and_then(|path| read_model_bytes(&path).map(|bytes| (path, bytes)));
-            match loaded {
-                Ok((path, bytes)) => Some((name, path, bytes)),
+            let checked = library::library_path(config_dir, name)
+                .and_then(|path| check_model_file(&path, PREVIEW_MAX_BYTES).map(|()| path));
+            match checked {
+                Ok(path) => Some((name, path)),
                 Err(e) if strict => return Err(e),
                 Err(_) => None,
             }
@@ -290,8 +294,16 @@ fn collect(
     let printer = std::thread::scope(|scope| {
         let pending =
             chosen.map(|(name, target)| scope.spawn(move || (name, printer_read(target))));
-        if let Some((name, path, bytes)) = model_file.as_ref() {
-            let (mut found, embedded) = read_model(name, path, bytes);
+        let measured = match model_file.as_ref() {
+            Some((name, path)) => match measure(name, path) {
+                Ok(measured) => Some((path, measured)),
+                Err(e) if strict => return Err(e),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        if let Some((path, measured)) = measured {
+            let (mut found, embedded) = (*measured).clone();
             let saved = found.bbox_mm;
             if let Some(view) = request.geometry.as_ref().filter(|g| {
                 [g.size.x, g.size.y, g.size.z]
@@ -319,7 +331,7 @@ fn collect(
                     _ => false,
                 };
             if !changed {
-                slice = embedded.clone().or_else(|| find_slice(path));
+                slice = embedded.or_else(|| find_slice(path));
             }
             resin = find_resin(config_dir, path).unwrap_or_default();
             model = Some(found);
@@ -338,12 +350,12 @@ fn collect(
                 resin = found;
             }
         }
-        chosen.zip(pending).map(|((name, _), handle)| {
+        Ok(chosen.zip(pending).map(|((name, _), handle)| {
             handle
                 .join()
                 .unwrap_or_else(|_| (name, Err("Couldn't read the printer.".into())))
-        })
-    });
+        }))
+    })?;
 
     let (printer, snapshot) = match printer {
         Some((name, snapshot)) => (Some(name.clone()), Some(snapshot)),
@@ -366,7 +378,18 @@ fn default_printer(fleet: &[(String, Target)]) -> Option<&(String, Target)> {
         .or_else(|| fleet.first())
 }
 
-fn read_model(name: &str, path: &Path, bytes: &[u8]) -> (ModelContext, Option<SliceContext>) {
+type Measured = (ModelContext, Option<SliceContext>);
+
+/// Measured models, by file. Every chat turn in Print Lab asks for one.
+static MODELS: FileCache<Measured> = FileCache::new(16);
+
+fn measure(name: &str, path: &Path) -> Result<Arc<Measured>, String> {
+    MODELS.get(path, || {
+        Ok(read_model(name, path, &read_model_bytes(path)?))
+    })
+}
+
+fn read_model(name: &str, path: &Path, bytes: &[u8]) -> Measured {
     let format = format_of(path).unwrap_or("").to_string();
     let mut model = ModelContext {
         name: clean(name),
@@ -567,39 +590,37 @@ fn siblings(model: &Path, suffixes: &[&str]) -> Vec<PathBuf> {
 
 const SLICE_MAX: u64 = 128 * 1024 * 1024;
 
+/// Slices found beside a model, by file. `None` is a 3MF with no slice in it.
+static SLICES: FileCache<Option<SliceContext>> = FileCache::new(16);
+
 fn find_slice(model: &Path) -> Option<SliceContext> {
-    for path in siblings(model, &["gcode.3mf", "gcode"]) {
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > SLICE_MAX {
-            continue;
-        }
-        let Ok(file) = fs::File::open(&path) else {
-            continue;
-        };
-        if !file.metadata().is_ok_and(|m| m.is_file()) {
-            continue;
-        }
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".3mf"))
-        {
-            let mut bytes = Vec::new();
-            if file.take(SLICE_MAX + 1).read_to_end(&mut bytes).is_err()
-                || bytes.len() as u64 > SLICE_MAX
-            {
-                continue;
-            }
-            if let Some(slice) = sliced_3mf(&bytes) {
-                return Some(slice);
-            }
-        } else {
-            return Some(parse_gcode(&mut BufReader::new(file)));
-        }
+    siblings(model, &["gcode.3mf", "gcode"])
+        .iter()
+        .find_map(|path| SLICES.get(path, || read_slice(path)).ok()?.as_ref().clone())
+}
+
+fn read_slice(path: &Path) -> Result<Option<SliceContext>, String> {
+    const UNREADABLE: &str = "Couldn't read the slice.";
+    let meta = fs::symlink_metadata(path).map_err(|_| UNREADABLE)?;
+    if !meta.is_file() || meta.len() > SLICE_MAX {
+        return Err(UNREADABLE.into());
     }
-    None
+    let file = fs::File::open(path).map_err(|_| UNREADABLE)?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(UNREADABLE.into());
+    }
+    let archive = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".3mf"));
+    if !archive {
+        return Ok(Some(parse_gcode(&mut BufReader::new(file))));
+    }
+    let mut bytes = Vec::new();
+    if file.take(SLICE_MAX + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > SLICE_MAX {
+        return Err(UNREADABLE.into());
+    }
+    Ok(sliced_3mf(&bytes))
 }
 
 fn sliced_3mf(bytes: &[u8]) -> Option<SliceContext> {

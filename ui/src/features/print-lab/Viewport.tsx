@@ -19,7 +19,7 @@ import {
   type TrashedModel,
 } from "./api";
 import { setPrintLabGeometry } from "./contextView";
-import { asModelFormat, decodeBase64, type ModelFormat } from "./decode";
+import { asModelFormat, modelFormatOf, type ModelFormat } from "./decode";
 import { plateInfo, plateSetup, type PlateSetup, type Vec3 } from "./plateApi";
 import { MeshHealthBadge } from "./MeshHealthBadge";
 import { PlateTools } from "./PlateTools";
@@ -140,13 +140,13 @@ function PickedModel({
   useEffect(() => {
     let live = true;
     let dispose: (() => void) | undefined;
-    Promise.all([import("./ViewportScene"), import("./loadMesh"), printLabPreview(model || undefined)])
-      .then(async ([scene, loader, asset]) => {
+    const closed = new AbortController();
+    Promise.all([import("./ViewportScene"), import("./loadMesh"), import("./openModel"), printLabPreview(model || undefined)])
+      .then(async ([scene, loader, opener, bytes]) => {
         if (!live) return;
-        const format = asModelFormat(asset.format);
+        const format = model ? modelFormatOf(model) : "stl";
         if (!format) throw new Error("Print Lab opens STL, 3MF, OBJ and GLB files.");
-        const source = decodeBase64(asset.bytesBase64);
-        const object = await loader.loadMesh(format, source);
+        const { object, source } = await opener.openModel(format, bytes, closed.signal);
         dispose = () => loader.disposeMesh(object);
         if (!live) {
           dispose();
@@ -161,6 +161,7 @@ function PickedModel({
       });
     return () => {
       live = false;
+      closed.abort();
       dispose?.();
     };
   }, [model]);

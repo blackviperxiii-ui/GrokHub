@@ -31,6 +31,7 @@ import {
   type ResinLayerImage,
   type ResinLayersView,
 } from "./halotApi";
+import { nextPollMs } from "./pollBackoff";
 import "./HalotTab.css";
 
 const POLL_MS = 5_000;
@@ -164,6 +165,9 @@ function HalotWorkspace({
     return () => setPrintLabResin(null);
   }, [file]);
 
+  /** Checks in a row that the printer didn't answer. */
+  const silent = useRef(0);
+  const pollNow = useRef<(() => void) | null>(null);
   const refresh = useCallback(async () => {
     const current = ++sequence.current;
     try {
@@ -172,8 +176,10 @@ function HalotWorkspace({
       setStatus(next);
       setStatusError(null);
       setProgress(next.upload);
+      silent.current = next.state === null ? silent.current + 1 : 0;
     } catch (err) {
       if (!mounted.current || current !== sequence.current) return;
+      silent.current += 1;
       setStatusError(errorText(err));
     }
   }, [printer.id]);
@@ -214,18 +220,22 @@ function HalotWorkspace({
       inFlight = true;
       await refresh();
       inFlight = false;
-      if (live && !hidden()) timer = setTimeout(() => void poll(), POLL_MS);
+      if (live && !hidden()) timer = setTimeout(() => void poll(), nextPollMs(POLL_MS, silent.current));
     }
 
     function visibility() {
       if (timer !== undefined) clearTimeout(timer);
+      silent.current = 0;
       if (!hidden()) void poll();
     }
 
+    silent.current = 0;
+    pollNow.current = visibility;
     void poll();
     document.addEventListener("visibilitychange", visibility);
     return () => {
       live = false;
+      pollNow.current = null;
       if (timer !== undefined) clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibility);
     };
@@ -386,6 +396,7 @@ function HalotWorkspace({
     setSecret("");
     void run(async () => {
       await setHalotCredential(printer.id, value);
+      silent.current = 0;
       await refresh();
     });
   }
@@ -405,7 +416,7 @@ function HalotWorkspace({
       <section className="halot-panel" aria-label={`${printer.name} status`}>
         <div className="halot-row halot-between halot-panel-head">
           <h3>{printer.name}</h3>
-          <button type="button" className="quiet" disabled={working} onClick={() => void refresh()}>
+          <button type="button" className="quiet" disabled={working} onClick={() => pollNow.current?.()}>
             Refresh status
           </button>
         </div>

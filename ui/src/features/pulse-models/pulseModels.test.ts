@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { call } from "../../transport";
-import { decodeBase64 } from "../print-lab/decode";
+import { decodeBase64 } from "./base64";
 import { loadPreview, PreviewUnavailable, UnreadableModel } from "./render";
 import { processNextModel } from "./worker";
 

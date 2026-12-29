@@ -59,6 +59,8 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 base64 = "0.23"
+# A dropped model's name travels percent-encoded in a header, beside its bytes.
+percent-encoding = "2"
 # Reply links open in the default browser (`open_url`, http(s) only).
 tauri-plugin-opener = "2"
 # Composer attachments read picture sizes from the header (the same build the

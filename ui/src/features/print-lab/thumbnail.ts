@@ -1,6 +1,6 @@
 import type * as THREE from "three";
 import { printLabPreview, type ModelFile } from "./api";
-import { asModelFormat, decodeBase64 } from "./decode";
+import { asModelFormat } from "./decode";
 
 const DATA_IMAGE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/]+=*$/;
 
@@ -42,9 +42,8 @@ export function modelThumbnail(model: ModelFile, cancelled: () => boolean): Prom
     try {
       gl = canvas.getContext("webgl2", { antialias: true, preserveDrawingBuffer: true });
       if (!gl) return null;
-      const [loader, THREE] = await Promise.all([import("./loadMesh"), import("three")]);
-      const asset = await printLabPreview(model.name);
-      const object = await loader.loadMesh(format, decodeBase64(asset.bytesBase64));
+      const [loader, opener, THREE] = await Promise.all([import("./loadMesh"), import("./openModel"), import("three")]);
+      const { object } = await opener.openModel(format, await printLabPreview(model.name));
       try {
         if (cancelled()) return null;
         renderer = new THREE.WebGLRenderer({ canvas, context: gl, antialias: true, preserveDrawingBuffer: true });

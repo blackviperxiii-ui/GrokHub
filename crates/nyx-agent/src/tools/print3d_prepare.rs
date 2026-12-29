@@ -653,7 +653,7 @@ fn inspect(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, Stri
     let build = if text(args, "machine")?.is_none() {
         K2_PLUS_BUILD_MM
     } else {
-        volume(&CrealityProfiles::bundled()?, args)?
+        volume(CrealityProfiles::bundled()?, args)?
     };
     inspect_library_model(config, name, build, overhang, ctx.stop)
 }
@@ -701,7 +701,7 @@ fn repair(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, Strin
     let build = if text(args, "machine")?.is_none() {
         K2_PLUS_BUILD_MM
     } else {
-        volume(&CrealityProfiles::bundled()?, args)?
+        volume(CrealityProfiles::bundled()?, args)?
     };
     let result = repair_library_model(config, name, build, format, ctx.stop, true, None)?;
     if let (Some(source), Some(saved)) = (result["source"].as_str(), result["saved"].as_str()) {
@@ -792,7 +792,7 @@ fn profiles(config: &Path, args: &Value) -> Result<Value, String> {
         let machines: Vec<&str> = catalog.machines().filter(matches).collect();
         return Ok(json!({ "machines": machines, "default_machine": DEFAULT_MACHINE }));
     }
-    let machine = machine_name(&catalog, args)?;
+    let machine = machine_name(catalog, args)?;
     let processes: Vec<&str> = catalog
         .compatible_processes(&machine)
         .filter(matches)
@@ -803,7 +803,7 @@ fn profiles(config: &Path, args: &Value) -> Result<Value, String> {
         .collect();
     let explicit = args.get("process").is_some_and(|v| !v.is_null())
         || args.get("filaments").is_some_and(|v| !v.is_null());
-    let selected = match select(&catalog, args) {
+    let selected = match select(catalog, args) {
         Ok(s) => s.resolved.summary(),
         Err(e) if explicit => return Err(e),
         Err(e) => json!({ "unavailable": e }),
@@ -1048,7 +1048,7 @@ fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String
     let arrange = flag(args, "arrange")?;
     let orient = flag(args, "orient")?.unwrap_or(false);
     let catalog = CrealityProfiles::bundled()?;
-    let selection = select(&catalog, args)?;
+    let selection = select(catalog, args)?;
     stopped(ctx)?;
     let host = Host::current().ok_or("Slicers run on a computer.")?;
     let (engine, program) = slicer_program(config, &host, ctx.stop)?;
