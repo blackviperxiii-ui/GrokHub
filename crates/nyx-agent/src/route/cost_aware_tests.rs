@@ -815,11 +815,9 @@ fn every_reason_says_what_the_chat_shows() {
             "Free cloud models are turned off.",
         ),
     ];
-    // The chat words the codes itself, in the same words.
-    let chat = include_str!("../../../../ui/src/features/route-mode/reasons.ts");
+    // `reasons.test.ts` holds the chat's own copy to the same words.
     for (reason, code, text) in all {
         assert_eq!(reason.code(), code);
         assert_eq!(reason.text(), text);
-        assert!(chat.contains(&format!("\"{code}\": \"{text}\"")), "{code}");
     }
 }
