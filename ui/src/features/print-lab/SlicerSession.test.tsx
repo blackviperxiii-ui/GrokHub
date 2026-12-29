@@ -155,6 +155,32 @@ describe("the setup shared with Print Lab Chat", () => {
     expect(onSlice.mock.calls[0][0]).toMatchObject({ slots: ["Side spool"], keepSlots: true });
   });
 
+  it("counts CFS slots from the CFS, not from the spool holder beside it", async () => {
+    const slot = { slotId: 0, state: "manual", name: "", color: null, percent: null, selected: false };
+    const box = { temp: null, humidity: null, error: null };
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({
+      model: "Acme Box",
+      slots: [{ ...slot, boxId: 0, material: "" }, { ...slot, boxId: 1, material: "PETG" }],
+      boxes: [{ ...box, id: 0, kind: "spool_holder" }, { ...box, id: 1, kind: "cfs" }],
+    } as unknown as api.TelemetryView);
+    const user = userEvent.setup();
+    await open();
+    await user.selectOptions(screen.getByLabelText("Slot"), "A1");
+    await waitFor(() => expect(vi.mocked(sessionApi.sessionSync).mock.lastCall?.[0].filaments[0]).toMatchObject({ slot: "A1", loaded: "PETG" }));
+  });
+
+  it("reads the spool holder of a printer without a CFS as the side spool", async () => {
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({
+      model: "Acme Box",
+      slots: [{ boxId: 0, slotId: 0, state: "manual", material: "ABS", name: "", color: null, percent: null, selected: false }],
+      boxes: [{ id: 0, kind: "spool_holder", temp: null, humidity: null, error: null }],
+    } as unknown as api.TelemetryView);
+    const user = userEvent.setup();
+    await open();
+    await user.selectOptions(screen.getByLabelText("Slot"), "Side spool");
+    await waitFor(() => expect(vi.mocked(sessionApi.sessionSync).mock.lastCall?.[0].filaments[0]).toMatchObject({ slot: "Side spool", loaded: "ABS" }));
+  });
+
   it("treats extruder numbers as CFS slots on a CFS printer", async () => {
     vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
       processes: ["0.20mm Standard"], process: "0.20mm Standard", filament: PLA, hasCfs: true,

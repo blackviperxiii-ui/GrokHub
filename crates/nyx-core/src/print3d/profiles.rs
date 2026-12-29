@@ -587,8 +587,8 @@ impl ProfileRegistry {
             process: p.clone(),
             filaments: resolved,
             self_test: SelfTest::for_job(&types, false),
-            adaptive_layers: false,
-            color_changes: Vec::new(),
+            adaptive_layers: None,
+            color_changes: None,
         })
     }
 }
@@ -652,10 +652,10 @@ pub struct ResolvedProfiles {
     pub(super) process: Profile,
     pub(super) filaments: Vec<Profile>,
     pub(super) self_test: SelfTest,
-    /// Thinner layers where the model slopes.
-    pub(super) adaptive_layers: bool,
-    /// From the lowest up.
-    pub(super) color_changes: Vec<ColorChange>,
+    /// Thinner layers where the model slopes. `None` keeps what a 3MF saved.
+    pub(super) adaptive_layers: Option<bool>,
+    /// From the lowest up. `None` keeps what a 3MF saved.
+    pub(super) color_changes: Option<Vec<ColorChange>>,
 }
 
 impl ResolvedProfiles {

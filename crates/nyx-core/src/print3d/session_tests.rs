@@ -497,3 +497,77 @@ fn an_untouched_session_follows_the_first_printer_the_person_saves() {
     with(&dir.0, pick).unwrap();
     assert_eq!(machine_in_use(&dir.0, &registry()), K2);
 }
+
+#[test]
+fn a_cold_bed_is_a_value_and_not_a_gap() {
+    let mut session = Session::new(&registry(), K2);
+    let reply = tune(
+        &mut session,
+        json!({"settings": [{"key": "bedTemp", "value": 0, "why": "This plate grips cold."}]}),
+    );
+    assert_eq!(reply.applied[0].to, Some(0.0.into()));
+    assert_eq!(
+        setting(&session, "bedTemp"),
+        json!([0.0, "ai", "This plate grips cold."])
+    );
+}
+
+#[test]
+fn another_slicer_drops_only_the_ai_values_it_cannot_take() {
+    let dir = Scratch::new().unwrap();
+    engines::set_default(&dir.0, EngineId::OrcaSlicer).unwrap();
+    let request = json!({"settings": [
+        {"key": "ironing", "value": "top", "why": "The lid shows."},
+        {"key": "infill", "value": 25, "why": "It carries a load."},
+    ]});
+    with(&dir.0, |s, r| {
+        s.tune(r, serde_json::from_value(request).unwrap())
+    })
+    .unwrap();
+    engines::set_default(&dir.0, EngineId::PrusaSlicer).unwrap();
+    let (profiles, state) = with(&dir.0, |s, r| s.ready(r)).unwrap();
+    let from_ai: Vec<String> = state
+        .settings
+        .iter()
+        .filter(|s| s.source == Source::Ai)
+        .map(|s| s.key.name())
+        .collect();
+    assert_eq!(from_ai, ["infill"]);
+    assert_eq!(profiles.setting(SettingKey::Infill), Some(25.0.into()));
+    assert_eq!(
+        profiles.setting(SettingKey::Ironing),
+        Some("none".into()),
+        "the preset's"
+    );
+}
+
+#[test]
+fn values_tuned_before_the_slicer_tab_opens_are_there_when_it_does() {
+    let dir = Scratch::new().unwrap();
+    let show = |model: &str| {
+        let model = model.to_string();
+        with(&dir.0, |s, r| s.show_model(r, model)).unwrap().1
+    };
+    assert_eq!(
+        show("part.stl").selection.model.as_deref(),
+        Some("part.stl")
+    );
+    let request = json!({"settings": [{"key": "walls", "value": 4, "why": "It carries a load."}]});
+    let (_, tuned) = with(&dir.0, |s, r| {
+        s.tune(r, serde_json::from_value(request).unwrap())
+    })
+    .unwrap();
+    let walls = |state: &SlicerSessionState| {
+        let walls = state.settings.iter().find(|s| s.key == SettingKey::Walls);
+        walls.unwrap().source
+    };
+
+    let opened = tuned.selection.clone();
+    let (_, state) = with(&dir.0, |s, r| s.select(r, opened)).unwrap();
+    assert_eq!(walls(&state), Source::Ai);
+    assert_eq!(walls(&show("part.stl")), Source::Ai);
+    // They were for that model.
+    let other = show("other.stl");
+    assert_eq!(other.selection.model.as_deref(), Some("other.stl"));
+    assert_eq!(walls(&other), Source::Preset);
+}

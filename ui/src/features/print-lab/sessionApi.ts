@@ -77,6 +77,11 @@ export function sessionTab(tab: string): Promise<void> {
   return call<void>("print_lab_session_tab", { tab });
 }
 
+/** Says which model is picked while the Slicer tab is closed, so the AI tunes that one. */
+export function sessionModel(model: string): Promise<void> {
+  return call<void>("print_lab_session_model", { model });
+}
+
 /** Undo some settings, or all of them, back to the AI's value or the preset's. */
 export function sessionRevert(keys: string[] | null, to: "ai" | "preset"): Promise<SessionReply> {
   return call<SessionReply>("print_lab_session_revert", { keys, to });

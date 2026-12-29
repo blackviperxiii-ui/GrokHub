@@ -6389,6 +6389,7 @@ pub fn run() {
             print_lab::state::print_lab_session_sync,
             print_lab::state::print_lab_session_edit,
             print_lab::state::print_lab_session_tab,
+            print_lab::state::print_lab_session_model,
             print_lab::state::print_lab_session_revert,
             print_lab::state::print_lab_session_fix,
             print_lab::send::print_lab_send_inspect,

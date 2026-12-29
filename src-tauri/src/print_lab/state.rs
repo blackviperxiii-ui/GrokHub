@@ -97,6 +97,23 @@ pub(crate) async fn print_lab_session_tab(
     .await?
 }
 
+/// The model picked while the Slicer tab is closed, so the chat tunes that one.
+#[tauri::command]
+pub(crate) async fn print_lab_session_model(
+    state: State<'_, ShellState>,
+    model: String,
+) -> Result<(), String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        session::with(&dir, |session, registry| {
+            session.show_model(registry, model)
+        })
+        .map(|_| ())
+    })
+    .await?
+}
+
 /// Undo one setting, several, or without `keys` all of them.
 #[tauri::command]
 pub(crate) async fn print_lab_session_revert(

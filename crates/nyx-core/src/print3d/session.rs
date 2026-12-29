@@ -362,6 +362,32 @@ impl Session {
             .map_or(Ok(()), |engine| engine_takes(engine, key, value))
     }
 
+    /// Tune for this slicer from now on. What the AI set and it can't take goes.
+    fn use_engine(&mut self, engine: EngineId) {
+        self.engine = Some(engine);
+        self.ai
+            .retain(|key, pick| engine_takes(engine, *key, &pick.value).is_ok());
+    }
+
+    /// The model picked in Print Lab while the Slicer tab is closed. The tab
+    /// starts a new plate with it when it opens, and so does this.
+    pub fn show_model(&mut self, registry: &ProfileRegistry, model: String) -> Result<(), String> {
+        let plate = self.selection.plate.first().map(|p| &p.model);
+        if plate.or(self.selection.model.as_ref()) == Some(&model) {
+            return Ok(());
+        }
+        let picked = self.picked;
+        let next = Selection {
+            model: Some(model),
+            plate: Vec::new(),
+            ..self.selection.clone()
+        };
+        self.select(registry, next)?;
+        self.picked = picked;
+        self.measured = None;
+        Ok(())
+    }
+
     pub fn show_tab(&mut self, tab: String) {
         self.active_tab = Some(tab);
     }
@@ -737,13 +763,17 @@ pub fn with<T>(
         Some(session) if !session.untouched() || session.selection.machine == machine => {
             session.clone()
         }
-        old => Session {
-            revision: old.map_or(0, |s| s.revision),
-            active_tab: old.and_then(|s| s.active_tab.clone()),
-            ..Session::new(&registry, machine)
-        },
+        old => {
+            let mut fresh = Session::new(&registry, machine);
+            if let Some(old) = old {
+                fresh.revision = old.revision;
+                fresh.active_tab.clone_from(&old.active_tab);
+                fresh.selection.model.clone_from(&old.selection.model);
+            }
+            fresh
+        }
     };
-    session.engine = Some(engine);
+    session.use_engine(engine);
     let done = change(&mut session, &registry)?;
     let mut state = session.state(&registry)?;
     let before = old.and_then(|old| old.state(&registry).ok());

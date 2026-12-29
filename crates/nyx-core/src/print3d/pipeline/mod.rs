@@ -48,6 +48,14 @@ pub struct JobModel {
     pub transform: Option<PlateMatrix>,
 }
 
+impl JobModel {
+    fn is_3mf(&self) -> bool {
+        self.path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("3mf"))
+    }
+}
+
 /// What to slice, for any engine.
 pub struct SliceJob<'a> {
     pub models: Vec<JobModel>,
@@ -70,13 +78,8 @@ impl SliceJob<'_> {
         if self.placed() {
             return false;
         }
-        let is_3mf = |m: &JobModel| {
-            m.path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("3mf"))
-        };
         self.arrange
-            .unwrap_or(!matches!(&self.models[..], [only] if is_3mf(only)))
+            .unwrap_or(!matches!(&self.models[..], [only] if only.is_3mf()))
     }
 }
 
@@ -148,7 +151,7 @@ fn simple_job(name: &str, job: &SliceJob<'_>) -> Result<(), SliceError> {
     if job.orient {
         return Err(invalid(format!("{name} {NO_ORIENT}")));
     }
-    if job.profiles.adaptive_layers {
+    if job.profiles.adaptive_layers == Some(true) {
         return Err(invalid(format!(
             "{name} can't vary the layer height from Print Lab. Turn that off, or choose OrcaSlicer in Settings"
         )));

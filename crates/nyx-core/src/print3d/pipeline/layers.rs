@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use super::super::layout::Layout;
 use super::super::plate::unit_mm;
-use super::super::profiles::{ResolvedProfiles, SettingKey};
+use super::super::profiles::{ColorChange, ResolvedProfiles, SettingKey};
 use super::job::MAX_INFLATED;
 
 const HEIGHTS: &str = "Metadata/layer_heights_profile.txt";
@@ -24,20 +24,28 @@ pub(super) fn files(
     package: &[u8],
 ) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
     let mut out = Vec::new();
-    if profiles.adaptive_layers {
+    if profiles.adaptive_layers == Some(true) {
         out.push((HEIGHTS, heights(profiles, package)?.into_bytes()));
     }
-    if !profiles.color_changes.is_empty() {
-        out.push((CHANGES, changes(profiles).into_bytes()));
+    if let Some(bands) = profiles.color_changes.as_ref().filter(|b| !b.is_empty()) {
+        out.push((CHANGES, changes(bands).into_bytes()));
     }
     Ok(out)
 }
 
-fn changes(profiles: &ResolvedProfiles) -> String {
+/// The files of a 3MF that would bring back what was turned off.
+pub(super) fn turned_off(profiles: &ResolvedProfiles) -> Vec<&'static str> {
+    let heights = (profiles.adaptive_layers == Some(false)).then_some(HEIGHTS);
+    let bands = profiles.color_changes.as_ref();
+    let changes = bands.is_some_and(Vec::is_empty).then_some(CHANGES);
+    heights.into_iter().chain(changes).collect()
+}
+
+fn changes(bands: &[ColorChange]) -> String {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<custom_gcodes_per_layer>\n<plate>\n<plate_info id=\"1\"/>\n",
     );
-    for change in &profiles.color_changes {
+    for change in bands {
         let _ = writeln!(
             xml,
             "<layer top_z=\"{}\" type=\"2\" extruder=\"{}\" color=\"\" extra=\"\" gcode=\"tool_change\"/>",

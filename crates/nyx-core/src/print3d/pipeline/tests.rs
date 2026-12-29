@@ -369,6 +369,35 @@ fn a_saved_project_keeps_its_paint_and_places_and_loses_its_old_slice() {
 }
 
 #[test]
+fn turning_a_setting_off_takes_what_the_project_saved_of_it() {
+    const HEIGHTS: &str = "Metadata/layer_heights_profile.txt";
+    const CHANGES: &str = "Metadata/custom_gcode_per_layer.xml";
+    let saved = saved_project(&[[40.0, 50.0]], "", None);
+    let saved = repack(&saved, HEIGHTS, "object_id=1|0;0.2;10;0.1");
+    let saved = repack(&saved, CHANGES, "<custom_gcodes_per_layer/>");
+    let kept = |settings: serde_json::Value| {
+        let mut bench = Bench::new(&[HYPER], &[]);
+        bench.add("saved.3MF", &saved);
+        let settings = serde_json::from_value(settings).unwrap();
+        bench.profiles.override_settings(&settings).unwrap();
+        let project = job::project(&bench.job(), "OrcaSlicer-2.5.4").unwrap();
+        let args = bench.args(EngineId::OrcaSlicer, &bench.job());
+        (
+            entry(&project.package, HEIGHTS).is_some(),
+            entry(&project.package, CHANGES).is_some(),
+            args.last().unwrap().clone(),
+        )
+    };
+    let model = "MODELS/saved.3MF".to_string();
+    let job = "DIR/job.3mf".to_string();
+    assert_eq!(kept(json!({})), (true, true, model));
+    let even = kept(json!({"adaptiveLayers": false}));
+    assert_eq!(even, (false, true, job.clone()));
+    let plain = kept(json!({"colorChanges": []}));
+    assert_eq!(plain, (true, false, job));
+}
+
+#[test]
 fn models_that_stand_off_the_bed_move_onto_it_together() {
     let mut bench = Bench::new(&[HYPER], &[]);
     bench.add(
@@ -1506,6 +1535,9 @@ fn live_settings_arrive(id: EngineId, program: &Path, machine: &str) {
     ] {
         assert!(gcode.contains(line), "{line}");
     }
+
+    let gcode = sliced(1, json!({"bedTemp": 0}));
+    assert!(gcode.contains("; hot_plate_temp = 0"), "no cold bed");
 
     let gcode = sliced(
         2,

@@ -200,7 +200,8 @@ pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, 
     let settings = serde_json::to_vec_pretty(&settings).map_err(|e| invalid(e.to_string()))?;
     let mut files = vec![(PARTS, parts.into_bytes()), (SETTINGS, settings)];
     files.extend(layers::files(job.profiles, &package).map_err(invalid)?);
-    let package = assemble(&package, application, &files).map_err(invalid)?;
+    let without = layers::turned_off(job.profiles);
+    let package = assemble(&package, application, &files, &without).map_err(invalid)?;
     Ok(Project {
         package,
         colors: colors(job.profiles, saved.as_ref()),
@@ -885,11 +886,13 @@ fn say_application(xml: &str, application: &str) -> Result<String, String> {
     ))
 }
 
-/// Copy a package with new settings and without anything from an old slice.
+/// Copy a package with new settings, and leave out `without` and anything from
+/// an old slice.
 fn assemble(
     package: &[u8],
     application: &str,
     files: &[(&str, Vec<u8>)],
+    without: &[&str],
 ) -> Result<Vec<u8>, String> {
     let main = main_entry(package)?;
     let mut archive = open(package)?;
@@ -920,7 +923,8 @@ fn assemble(
                 || lower.ends_with(".gcode.md5")
                 || lower == "metadata/slice_info.config");
         let ours = files.iter().any(|(ours, _)| *ours == name);
-        if from_a_slice || ours || [TYPES, &main].contains(&name.as_str()) {
+        let dropped = without.iter().any(|gone| gone.eq_ignore_ascii_case(&name));
+        if from_a_slice || dropped || ours || [TYPES, &main].contains(&name.as_str()) {
             continue;
         }
         out.raw_copy_file(file).map_err(broken)?;

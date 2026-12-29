@@ -8,12 +8,12 @@ import { setPrintLabModel } from "./contextView";
 import { FilamentTab } from "./FilamentTab";
 import { HalotTab } from "./HalotTab";
 import { HeadlessPreviews } from "./HeadlessPreviews";
-import { sessionTab } from "./sessionApi";
+import { sessionModel, sessionTab } from "./sessionApi";
 import { PrintersTab } from "./PrintersTab";
 import { PrintLabChat, PrintLabChatToggle } from "./PrintLabChat";
 import { followOutputs } from "./printLabEvents";
 import { isSendable } from "./sendable";
-import type { PlateStart } from "./SliceForm";
+import { sliceable, type PlateStart } from "./SliceForm";
 import { SlicerTab } from "./SlicerTab";
 import { Viewport } from "./Viewport";
 import { VisionAlertsBanner } from "./VisionGuard";
@@ -92,6 +92,16 @@ export function PrintLab({
       // The chat still works without knowing the tab.
     });
   }, [tab]);
+
+  // The Slicer tab shares its own plate while it is open.
+  const elsewhere = tab !== "slicer";
+  useEffect(() => {
+    const format = pickedModel.split(".").pop()?.toLowerCase() ?? "";
+    if (!elsewhere || !pickedModel || !sliceable({ name: pickedModel, format })) return;
+    sessionModel(pickedModel).catch(() => {
+      // The Slicer tab shares it when it opens.
+    });
+  }, [elsewhere, pickedModel]);
 
   useEffect(() => {
     if (!importPath) return;

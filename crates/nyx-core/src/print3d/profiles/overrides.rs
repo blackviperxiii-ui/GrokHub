@@ -225,10 +225,10 @@ impl ResolvedProfiles {
             }
             Target::Job => match (key, value) {
                 (SettingKey::AdaptiveLayers, SettingValue::Toggle(on)) => {
-                    self.adaptive_layers = *on;
+                    self.adaptive_layers = Some(*on);
                 }
                 (SettingKey::ColorChanges, SettingValue::Bands(bands)) => {
-                    self.color_changes.clone_from(bands);
+                    self.color_changes = Some(bands.clone());
                 }
                 (SettingKey::Calibration, SettingValue::Toggle(on)) => {
                     self.self_test = if *on { SelfTest::On } else { SelfTest::Off };
@@ -276,21 +276,23 @@ impl ResolvedProfiles {
             Target::Filament(name) => (self.filaments.get(filament)?, name),
             Target::Job => {
                 return match key {
-                    SettingKey::AdaptiveLayers => Some(self.adaptive_layers.into()),
+                    SettingKey::AdaptiveLayers => Some(self.adaptive_layers.unwrap_or(false).into()),
                     SettingKey::Calibration => Some((self.self_test == SelfTest::On).into()),
                     SettingKey::ColorChanges => {
-                        Some(SettingValue::Bands(self.color_changes.clone()))
+                        Some(SettingValue::Bands(
+                            self.color_changes.clone().unwrap_or_default(),
+                        ))
                     }
                     _ => None,
                 }
             }
         };
         if key == SettingKey::BedTemp {
-            // The plate the pipeline prints on.
-            return ["cool", "hot"]
-                .iter()
-                .filter_map(|plate| first_number(profile, &format!("{plate}_plate_temp")))
-                .find(|t| *t > 0.0)
+            // The plate the pipeline prints on. A bed left cold is 0 on both.
+            let of = |plate: &str| first_number(profile, &format!("{plate}_plate_temp"));
+            return of("cool")
+                .filter(|t| *t > 0.0)
+                .or_else(|| of("hot"))
                 .map(SettingValue::Number);
         }
         match spec.kind {
@@ -477,10 +479,10 @@ mod tests {
         }
         assert_eq!(
             resolved.color_changes,
-            [ColorChange {
+            Some(vec![ColorChange {
                 z: 3.0,
                 filament: 1
-            }]
+            }])
         );
     }
 

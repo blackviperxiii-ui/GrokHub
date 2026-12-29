@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PrintLab } from "./PrintLab";
 import * as api from "./api";
 import * as ledgerApi from "./ledgerApi";
+import { sessionModel } from "./sessionApi";
 import { listenToPrintLab } from "./printLabEvents";
 import { sendFleet, sendInspect } from "./sendApi";
 import { loadMesh } from "./loadMesh";
@@ -41,6 +42,11 @@ vi.mock("./sendApi", async (original) => ({
   ...(await original<typeof import("./sendApi")>()),
   sendFleet: vi.fn(() => Promise.resolve({ printers: [] })),
   sendInspect: vi.fn(() => Promise.reject(new Error("no printer"))),
+}));
+
+vi.mock("./sessionApi", async (original) => ({
+  ...(await original<typeof import("./sessionApi")>()),
+  sessionModel: vi.fn(() => Promise.resolve()),
 }));
 
 vi.mock("./ledgerApi", async (original) => ({
@@ -146,6 +152,17 @@ describe("PrintLab", () => {
       resins: [],
     });
     vi.mocked(ledgerApi.printHistory).mockResolvedValue({ jobs: [], totals: null, untracked: [], error: null });
+  });
+
+  it("shares the picked model with the chat before the Slicer tab opens, and no sliced file", async () => {
+    vi.mocked(sessionModel).mockClear();
+    const { unmount } = render(<PrintLab initialModel="bracket.stl" />);
+    await waitFor(() => expect(sessionModel).toHaveBeenCalledWith("bracket.stl"));
+    unmount();
+    vi.mocked(sessionModel).mockClear();
+    render(<PrintLab initialModel="bracket.gcode.3mf" />);
+    expect(await screen.findByRole("tab", { name: "Viewport" })).toBeVisible();
+    expect(sessionModel).not.toHaveBeenCalled();
   });
 
   it("renders the four tabs and opens each pane", async () => {
