@@ -1171,6 +1171,7 @@ mod tests {
         AuthKind, CancelToken, ClientError, ContentPart, DesktopOps, FunctionCall, InputItem,
         ModelClient, PermMode, ResponsesRequest, StreamEvent, ToolOutput, TurnOutput,
     };
+    use nyx_core::test_support::files_root::pin_home;
     use nyx_core::wire::Thought;
     use nyx_core::ProjectKind;
     use std::path::PathBuf;
@@ -1897,6 +1898,7 @@ mod tests {
         use crate::slash::Op;
         use crate::slash_ops::run;
         let (config, workspace) = (temp_dir("pin-cfg"), temp_dir("pin-ws"));
+        let _home = pin_home(&config.join("home"));
         let (older, newer) = ("shell-history-pin-a", "shell-history-pin-b");
         turn(
             older,
@@ -1952,6 +1954,7 @@ mod tests {
         use crate::slash::{Effect, Op};
         use crate::slash_ops::run;
         let (config, workspace) = (temp_dir("del-cfg"), temp_dir("del-ws"));
+        let _home = pin_home(&config.join("home"));
         let id = "shell-history-del";
         turn(id, &config, &workspace, Model::new("Ok.", false), "first");
         run(Op::Rename("Pier light".into()), &ctx(&config, id)).expect("rename");
@@ -1983,6 +1986,7 @@ mod tests {
         use crate::slash::Op;
         use crate::slash_ops::{run, Ctx};
         let (config, workspace) = (temp_dir("ctx-cfg"), temp_dir("ctx-ws"));
+        let _home = pin_home(&config.join("home"));
         let id = "shell-history-ctx";
         turn(
             id,
@@ -2070,6 +2074,7 @@ mod tests {
         use crate::slash::{Effect, Op};
         use crate::slash_ops::run;
         let config = temp_dir("rw-cfg");
+        let _home = pin_home(&config.join("home"));
         let work = temp_dir("rw-ws");
         let id = "shell-history-rewind";
         let file = work.join("notes.txt");
