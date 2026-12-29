@@ -306,6 +306,18 @@ fn offline_beats_every_cloud_pin() {
 }
 
 #[test]
+fn always_local_beats_retry_and_prefer_cloud() {
+    let cabin = Cabin::new("stages-always-local", true, plan(HardwareTier::Tier2));
+    let _on = warm_device();
+    super::route_mode::save(&cabin.dir, super::route_mode::RouteMode::AlwaysLocal).unwrap();
+    prefs::set_prefer_cloud(&cabin.dir, true).unwrap();
+    escalate::retry_on_frontier(&cabin.session);
+    let _turn = TurnScope::begin(&cabin.session);
+    on_device(&cabin.route(&cabin.call(1)), "stage0:local_only");
+    assert!(!live::frontier_ready(&cabin.dir, &cabin.session, &[]));
+}
+
+#[test]
 fn an_offline_step_does_not_keep_the_rest_of_a_cloud_turn_on_the_device() {
     let cabin = Cabin::new("stages-blip", true, plan(HardwareTier::Tier0));
     let _on = warm_device();

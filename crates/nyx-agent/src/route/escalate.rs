@@ -207,6 +207,8 @@ pub(super) fn local_only(config_dir: &std::path::Path, conversation_id: &str) ->
         || crate::code_panel::app_wide_local_only(config_dir)
         || super::local_sidecar::preferred_set(config_dir)
         || nyx_core::offline::enabled()
+        || super::route_mode::load(config_dir) == super::route_mode::RouteMode::AlwaysLocal
+        || super::route_mode::last_steer(conversation_id).force_local
 }
 
 /// Step 4 for this session: stays on device under `Local only` or offline.

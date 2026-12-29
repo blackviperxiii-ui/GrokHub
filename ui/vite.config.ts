@@ -115,6 +115,7 @@ export default defineConfig(({ command, mode }) => {
         /home-tiles-visuals\.css/,
         /PrintLab\.css/,
         /PrintersTab\.css/,
+        /route-mode\.css/,
       ],
     },
     // Workers stay up between files, so each loads vitest, jsdom and the

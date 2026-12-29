@@ -150,6 +150,7 @@ pub mod nyx;
 mod priority_tier;
 mod profile;
 mod prompt_tidy;
+mod route_mode;
 pub use nyx_agent::xai_keychain as oauth;
 pub mod cfs_tray;
 pub mod chatgpt_sign_in;
@@ -5980,6 +5981,9 @@ pub fn run() {
             commands::models::apply_memory_fix,
             commands::models::set_local_dynamic,
             commands::models::set_local_use,
+            commands::route_mode::get_route_mode,
+            commands::route_mode::set_route_mode,
+            commands::route_mode::note_route_override,
             commands::models::set_prompt_tidy,
             commands::models::unload_local_model,
             commands::models::get_model_library,

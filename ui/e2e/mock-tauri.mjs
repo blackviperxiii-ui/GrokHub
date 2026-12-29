@@ -892,8 +892,17 @@ export function initScript(theme = "ops-dark") {
     }
     function reply(cmd, args) {
       switch (cmd) {
-        case "plugin:event|listen":
+        case "plugin:event|listen": {
+          const event = args && args.event;
+          const handler = args && args.handler;
+          if (event && handler != null) {
+            if (!window.__GROKHUB_LISTENERS__) window.__GROKHUB_LISTENERS__ = {};
+            const list = window.__GROKHUB_LISTENERS__[event] || [];
+            list.push(handler);
+            window.__GROKHUB_LISTENERS__[event] = list;
+          }
           return 1;
+        }
         case "plugin:event|unlisten":
         case "plugin:event|emit":
         case "plugin:event|emit-to":
@@ -1096,6 +1105,62 @@ export function initScript(theme = "ops-dark") {
         case "save_web_search":
         case "save_brave_key":
           return fix.aiModels;
+        case "get_route_mode":
+        case "set_route_mode": {
+          const mode = (args && args.mode) || (window.__GROKHUB_ROUTE_MODE__ || "auto");
+          if (args && args.mode) window.__GROKHUB_ROUTE_MODE__ = args.mode;
+          return {
+            mode,
+            effective: mode,
+            forced: false,
+            forcedWhy: null,
+            cloudReady: true,
+            offline: false,
+            resourcesFree: true,
+          };
+        }
+        case "note_route_override": {
+          const mode = window.__GROKHUB_ROUTE_MODE__ || "auto";
+          return {
+            mode,
+            effective: mode,
+            forced: false,
+            forcedWhy: null,
+            cloudReady: true,
+            offline: false,
+            resourcesFree: true,
+          };
+        }
+        case "send_chat": {
+          const conversationId = (args && args.conversationId) || "shot-chat";
+          const text = (args && args.text) || "";
+          const emit = (event) => {
+            const list = (window.__GROKHUB_LISTENERS__ && window.__GROKHUB_LISTENERS__["chat://event"]) || [];
+            if (!window.__TAURI_INTERNALS__) return;
+            for (const handler of list) {
+              window.__TAURI_INTERNALS__.runCallback(handler, {
+                event: "chat://event",
+                id: handler,
+                payload: { conversationId, event },
+              });
+            }
+          };
+          return new Promise((resolve) => {
+            setTimeout(() => {
+              emit({ kind: "text", text: text ? ("Got it: " + text) : "Got it." });
+              emit({
+                kind: "modelLine",
+                text: "Gemma 4 E2B",
+                model: "Gemma 4 E2B",
+                place: "local",
+                reason: "local:default",
+                why: "Ran on this computer.",
+              });
+              emit({ kind: "done", stop: "end_turn" });
+              resolve("end_turn");
+            }, 40);
+          });
+        }
         case "get_local_ai":
         case "save_local_ai":
         case "reset_local_ai":

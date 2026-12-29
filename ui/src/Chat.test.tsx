@@ -225,6 +225,22 @@ vi.mock("./features/projects/api", async (load) => ({
   chatProjectGet: projectGet,
 }));
 
+const routeApi = vi.hoisted(() => ({
+  view: {
+    mode: "auto" as "auto" | "always_local" | "prefer_cloud",
+    effective: "auto" as "auto" | "always_local" | "prefer_cloud",
+    forced: false,
+    forcedWhy: null as string | null,
+    cloudReady: false,
+    offline: false,
+    resourcesFree: true,
+  },
+  getRouteMode: vi.fn(async () => routeApi.view),
+  setRouteMode: vi.fn(async () => routeApi.view),
+  noteRouteOverride: vi.fn(async () => routeApi.view),
+}));
+vi.mock("./features/route-mode/api", () => routeApi);
+
 const SAVED: Transcript = {
   id: "shell-saved",
   title: "paint colours",
@@ -331,6 +347,17 @@ describe("Chat", () => {
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
     api.getDeviceGlance.mockReset().mockResolvedValue(null);
     api.getLocalAi.mockReset().mockRejectedValue(new Error("no local AI here"));
+    routeApi.view = {
+      mode: "auto",
+      effective: "auto",
+      forced: false,
+      forcedWhy: null,
+      cloudReady: false,
+      offline: false,
+      resourcesFree: true,
+    };
+    routeApi.getRouteMode.mockClear();
+    routeApi.noteRouteOverride.mockClear();
     localStorage.removeItem(DISMISSED_KEY);
     for (const fn of [
       api.sendChat,
@@ -2740,42 +2767,173 @@ describe("Chat", () => {
       "reply:Reply 1.",
       "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
       "reply:Reply 2.",
+      "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
       "reply:Reply 3.",
       "badge:Grok 4.7",
       "reply:Reply 4.",
+      "badge:Grok 4.7",
       "reply:Reply 5.",
       "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
     ];
 
-    it("Hangout and Chat (not embedded) show the badge under replies 1, 3 and 5 only", async () => {
+    it("Hangout and Chat (not embedded) show a pill under every reply", async () => {
       render(<Chat onOpenSettings={() => {}} />);
       await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
       for (const [i, who] of FIVE.entries()) await answer("Message", `ask ${i + 1}`, i + 1, who);
       expect(onPage()).toEqual(FIVE_ON_PAGE);
       const badge = document.querySelector('[data-role="model-badge"]');
-      expect(badge?.tagName).toBe("SPAN");
+      expect(badge?.tagName).toBe("BUTTON");
       expect(badge).toHaveClass("badge", "model-badge");
       expect(badge?.closest(".model-badge-wrap")).not.toBeNull();
     });
 
-    it("Code (embedded) shows the badge under replies 1, 3 and 5 only", async () => {
+    it("Code (embedded) shows a pill under every reply", async () => {
       render(<Chat onOpenSettings={() => {}} embedded />);
       await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
       for (const [i, who] of FIVE.entries()) await answer(AGENT_PLACEHOLDER, `ask ${i + 1}`, i + 1, who);
       expect(onPage()).toEqual(FIVE_ON_PAGE);
     });
 
-    it("a new chat starts over: its first reply shows the badge again", async () => {
+    it("a new chat starts over: its first reply shows the pill again", async () => {
       render(<Chat onOpenSettings={() => {}} />);
       await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
       const first = await answer("Message", "one", 1, QWEN);
       await answer("Message", "two", 2, QWEN);
-      expect(onPage()).toEqual(["reply:Reply 1.", "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B", "reply:Reply 2."]);
+      expect(onPage()).toEqual([
+        "reply:Reply 1.",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
+        "reply:Reply 2.",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
+      ]);
       await waitFor(() => expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled());
       await userEvent.click(screen.getByRole("button", { name: "Start new chat" }));
       const next = await answer("Message", "three", 3, QWEN);
       expect(next).not.toBe(first);
       expect(onPage()).toEqual(["reply:Reply 3.", "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B"]);
+    });
+
+    it("Retry on Frontier notes the override and re-runs the turn", async () => {
+      routeApi.view = { ...routeApi.view, cloudReady: true, resourcesFree: true };
+      routeApi.noteRouteOverride.mockClear();
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, {
+        kind: "modelLine",
+        text: "Gemma 4 E2B",
+        model: "gemma",
+        place: "local",
+        reason: "local:default",
+      });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      await userEvent.click(await screen.findByRole("button", { name: "Retry on Frontier" }));
+      await waitFor(() => expect(routeApi.noteRouteOverride).toHaveBeenCalledWith(id, "retry_frontier"));
+      await waitFor(() => expect(api.sendChat.mock.calls.length).toBeGreaterThan(1));
+    });
+
+    it("Keep Local notes the override when the computer is free", async () => {
+      routeApi.view = { ...routeApi.view, cloudReady: true, resourcesFree: true };
+      routeApi.noteRouteOverride.mockClear();
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, {
+        kind: "modelLine",
+        text: "Grok 4.7",
+        model: "grok-4.7",
+        place: "cloud",
+        reason: "chat:online_first",
+      });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      await userEvent.click(await screen.findByRole("button", { name: "Keep Local" }));
+      await waitFor(() => expect(routeApi.noteRouteOverride).toHaveBeenCalledWith(id, "keep_local"));
+    });
+
+    it("hides Retry while Always Local is on", async () => {
+      routeApi.view = {
+        ...routeApi.view,
+        mode: "always_local",
+        effective: "always_local",
+        cloudReady: true,
+        resourcesFree: true,
+      };
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      await waitFor(() => expect(routeApi.getRouteMode).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, {
+        kind: "modelLine",
+        text: "Gemma 4 E2B",
+        model: "gemma",
+        place: "local",
+        reason: "mode:always_local",
+      });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
+      expect(screen.queryByText("Cloud isn't signed in")).toBeNull();
+    });
+
+    it("hides Retry while Private chat is in effect", async () => {
+      routeApi.view = {
+        ...routeApi.view,
+        mode: "auto",
+        effective: "always_local",
+        forced: true,
+        forcedWhy: "Private is on, so replies stay on this computer.",
+        cloudReady: false,
+        resourcesFree: true,
+      };
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      await waitFor(() => expect(routeApi.getRouteMode).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, {
+        kind: "modelLine",
+        text: "Gemma 4 E2B",
+        model: "gemma",
+        place: "local",
+        reason: "offline:local",
+      });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
+      expect(screen.queryByText("Cloud isn't signed in")).toBeNull();
+    });
+
+    it("hides Retry and says cloud is not signed in", async () => {
+      routeApi.view = { ...routeApi.view, cloudReady: false };
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, {
+        kind: "modelLine",
+        text: "Gemma 4 E2B",
+        model: "gemma",
+        place: "local",
+        reason: "local:no_keys",
+      });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
+      expect(await screen.findByText("Cloud isn't signed in")).toBeVisible();
     });
   });
 });
@@ -2904,7 +3062,7 @@ describe("applyEvent", () => {
     expect(items.find((i) => i.kind === "modelLine")?.text).not.toMatch(/Answered by/);
   });
 
-  describe("model badge: the first reply, then only a change of model", () => {
+  describe("model badge: every reply", () => {
     const QWEN = { model: "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m", text: "NVIDIA Nemotron-Labs Cascade-3 30B-A3B" };
     const GROK = { model: "grok-4.7", text: "Grok 4.7" };
 
@@ -2927,18 +3085,20 @@ describe("applyEvent", () => {
             : [],
       );
 
-    it("three replies on one on-device model: one badge, under the first", () => {
+    it("three replies on one on-device model: a badge under each", () => {
       let items: Item[] = [];
       for (const n of [1, 2, 3]) items = reply(items, n, QWEN);
       expect(sequence(items)).toEqual([
         "reply:Reply 1.",
         "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
         "reply:Reply 2.",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
         "reply:Reply 3.",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
       ]);
     });
 
-    it("A, A, B, B, A: badges under replies 1, 3 and 5 only", () => {
+    it("A, A, B, B, A: a badge under every reply", () => {
       let items: Item[] = [];
       [QWEN, QWEN, GROK, GROK, QWEN].forEach((who, i) => {
         items = reply(items, i + 1, who);
@@ -2947,22 +3107,26 @@ describe("applyEvent", () => {
         "reply:Reply 1.",
         "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
         "reply:Reply 2.",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
         "reply:Reply 3.",
         "badge:Grok 4.7",
         "reply:Reply 4.",
+        "badge:Grok 4.7",
         "reply:Reply 5.",
         "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
       ]);
     });
 
-    it("three replies on grok-4.7: one badge, under the first", () => {
+    it("three replies on grok-4.7: a badge under each", () => {
       let items: Item[] = [];
       for (const n of [1, 2, 3]) items = reply(items, n, GROK);
       expect(sequence(items)).toEqual([
         "reply:Reply 1.",
         "badge:Grok 4.7",
         "reply:Reply 2.",
+        "badge:Grok 4.7",
         "reply:Reply 3.",
+        "badge:Grok 4.7",
       ]);
     });
 
@@ -2970,11 +3134,11 @@ describe("applyEvent", () => {
       let before: Item[] = [];
       for (const n of [1, 2]) before = reply(before, n, QWEN);
       const fresh = reply([], 1, QWEN);
-      expect(sequence(before).filter((e) => e.startsWith("badge:"))).toHaveLength(1);
+      expect(sequence(before).filter((e) => e.startsWith("badge:"))).toHaveLength(2);
       expect(sequence(fresh)).toEqual(["reply:Reply 1.", "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B"]);
     });
 
-    it("a hidden repeat takes its under-bar marker and warning with it", () => {
+    it("a repeat keeps its own under-bar marker and warning", () => {
       let items = reply([], 1, QWEN);
       items = applyEvent(items, { kind: "text", text: "Reply 2." });
       const again = applyEvent(items, {
@@ -2984,16 +3148,15 @@ describe("applyEvent", () => {
         underBar: true,
         warning: "The picture wasn't read.",
       });
-      expect(again).toEqual(items);
-      const switched = applyEvent(items, {
-        kind: "modelLine",
-        text: GROK.text,
-        model: GROK.model,
-        underBar: true,
-      });
-      expect(switched.filter((item) => item.kind === "modelLine")).toEqual([
+      expect(again.filter((item) => item.kind === "modelLine")).toEqual([
         { kind: "modelLine", text: QWEN.text, model: QWEN.model },
-        { kind: "modelLine", text: GROK.text, model: GROK.model, underBar: true },
+        {
+          kind: "modelLine",
+          text: QWEN.text,
+          model: QWEN.model,
+          underBar: true,
+          warning: "The picture wasn't read.",
+        },
       ]);
     });
   });

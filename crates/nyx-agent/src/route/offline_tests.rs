@@ -397,6 +397,55 @@ fn preferred_model_offline_switch_never_picks_an_online_provider() {
     assert!(!r.rule_ids.iter().any(|x| x == "local:escalate_verify"));
 }
 
+/// Always Local (and Keep Local): live sets both `offline` and
+/// `offline_switch`, the same pair as a Settings preferred model. Chat stays
+/// on this computer, and a failed local check never escalates.
+#[test]
+fn always_local_switch_never_picks_an_online_provider() {
+    let reg = fleet();
+    let _rt = ForceOn::with(Some(Arc::new(FakeRt)));
+    let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
+    let table = RoutingTable::default();
+    let gate = LocalGate {
+        offline: true,
+        offline_switch: true,
+        ..LocalGate::now(false, false, false)
+    };
+    assert!(gate.enabled);
+
+    let chat = Router::choose(
+        &ask("chat:default", gate.clone()),
+        &reg,
+        &profiles,
+        &table,
+        10,
+    );
+    assert_eq!(
+        (chat.provider.as_str(), chat.no_route),
+        ("local", false),
+        "{chat:?}"
+    );
+    assert!(
+        chat.model.starts_with("local:"),
+        "Always Local must stay on this computer: {}",
+        chat.model
+    );
+
+    let failed = LocalGate {
+        local_verify_failed: true,
+        ..gate
+    };
+    assert!(!local::escalate_after_verify(&failed));
+    let r = Router::choose(&ask("chat:default", failed), &reg, &profiles, &table, 10);
+    assert_eq!((r.provider.as_str(), r.no_route), ("local", false), "{r:?}");
+    assert!(
+        r.model.starts_with("local:"),
+        "a failed local check must not send Always Local to the cloud: {}",
+        r.model
+    );
+    assert!(!r.rule_ids.iter().any(|x| x == "local:escalate_verify"));
+}
+
 /// Preferred model: a scheduled/routine job (memory upkeep, dream, automation
 /// origin) stays on local with zero online providers — same gate as chat.
 #[test]

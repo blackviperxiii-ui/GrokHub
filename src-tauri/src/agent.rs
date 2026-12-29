@@ -312,6 +312,15 @@ pub enum UiEvent {
         under_bar: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
+        /// `local` or `cloud` for the per-message pill.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<String>,
+        /// Route reason code for the pill tooltip.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Plain-English why, when the router already worded it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
     },
     /// A report something on this computer wrote into the chat after its
     /// reply ended, such as a screen recording's diagnosis. It is saved as
@@ -1430,6 +1439,9 @@ fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEve
     let model = nyx_agent::route::local_live::take_model(conversation_id);
     let under_bar = nyx_agent::route::local_live::take_under_bar(conversation_id);
     let warning = nyx_agent::route::local_live::take_warning(conversation_id);
+    let place = nyx_agent::route::local_live::take_place(conversation_id);
+    let reason = nyx_agent::route::local_live::take_reason_code(conversation_id);
+    let why = nyx_agent::route::local_live::take_why(conversation_id);
     // Empty badge text is only kept so a warning-only turn still emits.
     if text.is_empty() && warning.is_none() {
         return None;
@@ -1439,6 +1451,9 @@ fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEve
         model,
         under_bar,
         warning,
+        place,
+        reason,
+        why,
     })
 }
 
@@ -3329,6 +3344,9 @@ mod tests {
                 model: None,
                 under_bar: false,
                 warning: None,
+                place: None,
+                reason: None,
+                why: None,
             })
             .expect("json"),
             serde_json::json!({"kind": "modelLine", "text": "Gemma 4 E2B"})
@@ -3339,6 +3357,9 @@ mod tests {
                 model: Some("qwen3-coder-14b-heretic-q4_k_m".into()),
                 under_bar: true,
                 warning: None,
+                place: None,
+                reason: None,
+                why: None,
             })
             .expect("json"),
             serde_json::json!({
@@ -3363,6 +3384,9 @@ mod tests {
                 model: None,
                 under_bar: false,
                 warning: None,
+                place: None,
+                reason: None,
+                why: None,
             })
         );
         assert_eq!(model_line_event(SessionMode::Chat, id), None, "taken once");
@@ -3383,6 +3407,9 @@ mod tests {
                 model: Some("grok-4.7".into()),
                 under_bar: false,
                 warning: None,
+                place: Some("cloud".into()),
+                reason: None,
+                why: None,
             })
         );
         nyx_agent::route::local_live::keep_line(
@@ -3400,6 +3427,9 @@ mod tests {
                 model: Some("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m".into()),
                 under_bar: false,
                 warning: None,
+                place: None,
+                reason: None,
+                why: None,
             })
         );
         nyx_agent::route::local_live::note_cloud_reply(id, "grok-4.7");

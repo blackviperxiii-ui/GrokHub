@@ -578,6 +578,15 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     requires: (c) => c.localAi,
   },
   {
+    id: "local-ai-route-mode",
+    section: "localAi",
+    label: "Where replies run",
+    help: "Auto, Always Local, or Prefer Cloud.",
+    keywords: ["routing", "local first", "always local", "prefer cloud"],
+    targetText: "Where replies run",
+    requires: (c) => c.localAi,
+  },
+  {
     id: "local-ai-tidy-typos",
     section: "localAi",
     label: "Tidy typos on this computer (can change wording)",

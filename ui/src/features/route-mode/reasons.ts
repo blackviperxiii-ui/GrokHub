@@ -1,0 +1,63 @@
+/** Plain-English tooltip for every route reason code, plus a safe fallback. */
+export const ROUTE_WHY: Record<string, string> = {
+  "size:warm_local": "Ran on this computer because the local model was already ready.",
+  "route:light_chat_local": "Ran on this computer because this was a light chat.",
+  "local:cloud_benched": "Ran on this computer because cloud models are paused.",
+  "privacy:local_only": "Kept on this computer to protect sensitive content.",
+  "adult:local_only": "Kept on this computer because this chat stays private.",
+  "adult:voice_local": "Voice stays on this computer for this chat.",
+  "offline:local": "Ran on this computer because you are offline.",
+  "local:no_keys": "Ran on this computer because no cloud sign-in is set up.",
+  "voice:local_only": "Voice replies are set to stay on this computer.",
+  "code:local_only": "This project chat is set to local models only.",
+  "local:coding_first": "Tried the local coding model first.",
+  "local:cloud_down": "Ran on this computer because cloud models were unavailable.",
+  "handoff:limit": "Moved here because the cloud model hit its rate limit.",
+  "handoff:credit": "Moved here because the cloud account is out of credit.",
+  "handoff:auth": "Moved here because the cloud sign-in was refused.",
+  "handoff:free_cap": "Moved here because the cloud free tier hit its limit.",
+  "handoff:refused": "Moved here because the online model declined this task.",
+  "auto:contended_online": "Switched to cloud because this computer is busy with something else.",
+  "local:escalate_verify": "Escalated to cloud after the local reply did not check out.",
+  "local:escalate_hard": "Escalated to cloud because this ask needed a stronger model.",
+  "route:light_chat_online": "Used the cloud for this chat.",
+  "route:code_online": "Used the cloud for this coding ask.",
+  "chat:online_first": "Used the cloud first for this chat.",
+  "mode:always_local": "Always Local is on, so this stayed on this computer.",
+  "mode:prefer_cloud": "Prefer Cloud is on, so this used a cloud model.",
+  "mode:retry_frontier": "Retried on a cloud model.",
+  "mode:keep_local": "Kept on this computer because you asked.",
+  "stage0:local_only": "Kept on this computer because this chat stays on this device.",
+  "stage0:retry_frontier": "Retried on a cloud model.",
+  "stage0:prefer_cloud": "Prefer Cloud is on, so this used a cloud model.",
+  "stage1:contended": "Switched to cloud because this computer is busy with something else.",
+  "stage2:online_kind": "Used the cloud because this ask needed a stronger model.",
+  "stage2:context": "Used the cloud because this chat is too long for this computer.",
+  "stage2:prefill": "Used the cloud because reading this ask here would take too long.",
+  "stage2:images": "Used the cloud because this ask has pictures this computer should not take.",
+  "stage2:difficulty": "Used the cloud because this ask is harder than this computer's usual work.",
+  "stage3:loop_lock": "Stayed with the model that already started this turn.",
+  "stage3:cold": "Used the cloud because no local model was ready.",
+  "stage3:fits": "Ran on this computer because the local model was ready and up to it.",
+  "stage4:two_strikes": "Moved to cloud after this computer's model missed twice in a row.",
+  "local:default": "Ran on this computer.",
+  "cloud:default": "Ran on a cloud model.",
+};
+
+export const ROUTE_WHY_FALLBACK = "This reply used the model named on the badge.";
+
+export const ROUTE_REASON_CODES = Object.keys(ROUTE_WHY);
+
+export function routeWhy(code: string | undefined, why?: string | null): string {
+  if (code && ROUTE_WHY[code]) return ROUTE_WHY[code];
+  const trimmed = why?.trim();
+  if (trimmed) return trimmed;
+  return ROUTE_WHY_FALLBACK;
+}
+
+export function pillLabel(place: string | undefined, model: string): string {
+  const name = model.trim() || "model";
+  if (place === "cloud") return `Cloud · ${name}`;
+  if (place === "local") return `Local · ${name}`;
+  return name;
+}

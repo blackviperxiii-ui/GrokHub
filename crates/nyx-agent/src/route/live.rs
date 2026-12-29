@@ -1126,6 +1126,21 @@ fn decide_inspect_inner(
     if crate::code_panel::app_wide_local_only(config_dir) {
         local_gate.offline_switch = true;
     }
+    // Key by the chat session so the pill, the one-turn override, and later
+    // steps of this turn all look up the same conversation.
+    let steer_key = if call.session.trim().is_empty() {
+        call.episode
+    } else {
+        call.session
+    };
+    let route_steer = super::route_mode::steer(config_dir, steer_key);
+    // Always Local / Keep Local: same local-only gate as the Settings offline
+    // switch. `offline` opens the local pick; `offline_switch` then refuses
+    // any remaining cloud model so nothing is sent off this computer.
+    if route_steer.force_local {
+        local_gate.offline_switch = true;
+        local_gate.offline = true;
+    }
     // Settings preferred model: force every surface onto the local home (and
     // block online escape). Setting offline opens the offline:local pick so a
     // cold start still loads the pin instead of pausing with no_route.
@@ -1145,7 +1160,7 @@ fn decide_inspect_inner(
         code_local_only,
         voice_reply.clone(),
         super::voice_route::session_active(),
-    );
+    ) || (route_steer.prefer_cloud && !route_steer.force_local);
     let code_surface =
         !chat_online_first && (crate::code_guard::is_set(call.session) || code_local_only);
     let loaded_local_model_owned: Option<String> = super::local_sidecar::loaded().and_then(|l| {
@@ -1216,7 +1231,11 @@ fn decide_inspect_inner(
                 || chat_may_use_warm(takes, code_holds_local, loaded.as_ref().map(|l| l.stand_in)))
     };
     let sent_away = super::escalate::frontier_turn(call.session);
-    let prefer_cloud = super::prefs::read(config_dir).prefer_cloud;
+    // Prefer Cloud is the dial (and a one-turn Retry). Always Local / Keep
+    // Local / offline already set the local-only gate, so this pin stays off.
+    let prefer_cloud = (route_steer.prefer_cloud
+        || super::prefs::read(config_dir).prefer_cloud)
+        && !route_steer.force_local;
     let stage = (facing && !retry && call.provider != PROVIDER_GROK_BUILD)
         .then(|| {
             use super::escalate::Frontier;
@@ -1234,7 +1253,10 @@ fn decide_inspect_inner(
                     || call.adult
                     || voice_reply.is_some(),
                 struck_out: sent_away == Some(Frontier::StruckOut),
-                retry_frontier: sent_away == Some(Frontier::Retry),
+                retry_frontier: sent_away == Some(Frontier::Retry)
+                    || (route_steer.override_kind
+                        == Some(super::route_mode::TurnOverride::RetryFrontier)
+                        && !route_steer.force_local),
                 prefer_cloud,
                 contended: off_device,
                 // A stalled turn moves on to the stronger model it was given.
@@ -3242,6 +3264,15 @@ pub(crate) fn stream_routed_for_turn(
                 must_stay,
             );
             super::local_live::note_route_reason(&req.conversation_id, reason);
+            let mut codes = active_decision.route.rule_ids.clone();
+            codes.extend(super::route_mode::mode_rules(
+                super::route_mode::last_steer(&req.conversation_id),
+            ));
+            super::local_live::note_reason_code(
+                &req.conversation_id,
+                &super::route_mode::reason_code(&codes, true),
+            );
+            super::local_live::note_place(&req.conversation_id, "local");
             // Order 0.104: under-bar marker on the model badge, not a thread note.
             let under_bar = active_decision.route.rule_ids.iter().any(|r| {
                 r == "code:local_only:heavy_under_bar"
@@ -3816,6 +3847,15 @@ pub(crate) fn stream_routed_for_turn(
             super::local_live::forget_line(&req.conversation_id);
             if out.is_ok() && !in_helper() {
                 super::local_live::note_cloud_reply(&req.conversation_id, &active_model);
+                let mut codes = active_decision.route.rule_ids.clone();
+                codes.extend(super::route_mode::mode_rules(
+                    super::route_mode::last_steer(&req.conversation_id),
+                ));
+                super::local_live::note_reason_code(
+                    &req.conversation_id,
+                    &super::route_mode::reason_code(&codes, false),
+                );
+                super::local_live::note_place(&req.conversation_id, "cloud");
             }
         }
     }
