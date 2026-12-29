@@ -424,6 +424,8 @@ pub struct Local {
     pub model: LocalModel,
     /// The task is inside the hardware tier's ceiling and tuned bar.
     pub fits: bool,
+    /// Nothing is loaded, but the turn is worth starting a model for.
+    pub start: bool,
     /// A game, heat, the battery or another app has this computer.
     pub busy: bool,
 }
@@ -440,7 +442,8 @@ impl Local {
                 (true, false) => LocalModel::Cold,
                 (true, true) => LocalModel::Warm,
             },
-            fits: matches!(said, Some(Stage::Fits | Stage::Cold)),
+            fits: matches!(said, Some(Stage::Fits | Stage::Cold | Stage::ColdLoad)),
+            start: said == Some(Stage::ColdLoad),
             busy: busy || said == Some(Stage::Contended),
         }
     }
@@ -679,7 +682,11 @@ pub fn choose(i: &Input<'_>) -> Option<Choice> {
                 matches!(f.quota.band, QuotaBand::Limited | QuotaBand::Reserve)
                     && task.worth() < MID_WORTH_TOKENS
             });
-            if i.local.model == LocalModel::Warm || task.trivial || (i.free_on && low) {
+            if i.local.model == LocalModel::Warm
+                || i.local.start
+                || task.trivial
+                || (i.free_on && low)
+            {
                 go(Lane::Local, Some(Reason::LocalWarm))
             } else if free(true) {
                 go(Lane::FreeCloud, Some(Reason::FreeLocalCold))

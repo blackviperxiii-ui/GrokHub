@@ -84,6 +84,9 @@ pub struct RouteCall<'a> {
     /// Prompt tokens the device drops first when the chat is too long for it
     /// ([`super::local_fit::guidance_tokens`]).
     pub guidance_tokens: u64,
+    /// The request itself, where the call site has one: casual chat is judged
+    /// by what is left of it once it is trimmed for the device.
+    pub request: Option<&'a ResponsesRequest>,
     /// The step offers tools.
     pub needs_tools: bool,
     /// Who started the call. `None` reads this thread's `OriginScope`.
@@ -668,6 +671,29 @@ pub(super) fn keep_session_everyday(
     pin.light_route = route;
 }
 
+/// Forget the cloud model this chat was on, so nothing it did there pulls its
+/// next turn back. A model on this computer stays.
+pub(super) fn clear_cloud_affinity(key: &str) {
+    let here =
+        |id: &str| super::local::is_local(id) || nyx_core::local_setup::model_by_id(id).is_some();
+    if let Some(m) = SESSION_MODELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        && m.get(key).is_some_and(|p| {
+            !here(&p.model) || p.everyday_model.as_deref().is_some_and(|e| !here(e))
+        })
+    {
+        m.remove(key);
+    }
+    let prefix = format!("{key}\u{1f}");
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .episodes
+        .retain(|k, (_, model)| !k.starts_with(&prefix) || here(model));
+}
+
 fn episode_model(key: &str, turn: u64) -> Option<String> {
     let c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     c.episodes
@@ -946,6 +972,52 @@ pub(crate) fn is_chat_surface(
         && (episode.is_empty() || !crate::code_guard::is_set(episode))
         && voice_reply.is_none()
         && !voice_session_active
+}
+
+/// The newest ask fits a window of `n_ctx` once the older chat is trimmed the
+/// way the send path would. An ask about the whole chat has to fit untrimmed.
+fn fits_trimmed(call: &RouteCall<'_>, n_ctx: u64) -> bool {
+    let room = n_ctx.saturating_sub(super::local_fit::reply_reserve(n_ctx));
+    match call.request {
+        Some(req) if !super::ask::needs_whole_chat(call.text) => {
+            super::local_fit::would_fit(req, n_ctx)
+        }
+        _ => call.ctx_tokens.saturating_sub(call.guidance_tokens) <= room,
+    }
+}
+
+/// What kept a casual chat off this computer.
+struct WhyNot {
+    on: bool,
+    installed: bool,
+    start_failed: bool,
+    too_big: bool,
+    code_holds_local: bool,
+    paused: bool,
+    stage: Option<super::stages::Verdict>,
+    climbed: bool,
+}
+
+/// The rule that names why a casual chat left, where no other rule does.
+fn why_not_here(w: &WhyNot) -> Option<&'static str> {
+    if w.stage.is_some_and(super::stages::Verdict::takes_it_here) {
+        // The turn fits here, but a retry or a failed check asked for more.
+        w.climbed.then_some("local:step_up")
+    } else if !w.on {
+        Some("local:turned_off")
+    } else if !w.installed {
+        Some("local:none_installed")
+    } else if w.start_failed {
+        Some("local:start_failed")
+    } else if w.code_holds_local {
+        Some("local:busy_code")
+    } else if w.too_big {
+        Some("local:too_big")
+    } else if w.paused {
+        Some("local:resting")
+    } else {
+        None
+    }
 }
 
 pub fn decide(config_dir: &Path, call: &RouteCall<'_>, now_ms: u64) -> Decision {
@@ -1267,6 +1339,11 @@ fn decide_inspect_inner(
     let loaded_local_model_owned: Option<String> = super::local_sidecar::loaded().and_then(|l| {
         super::local_swap::catalog_for(&l.model)
             .map(|m| m.id.to_string())
+            // A file of your own is listed under an id made from its path.
+            .or_else(|| {
+                let id = super::local::discovered_model_id(&l.model, None);
+                reg.get(&id).is_some().then_some(id)
+            })
             .or_else(|| {
                 l.model
                     .file_name()
@@ -1331,6 +1408,73 @@ fn decide_inspect_inner(
             && (!chat_online_first
                 || chat_may_use_warm(takes, code_holds_local, loaded.as_ref().map(|l| l.stand_in)))
     };
+    // A model or effort the user's words asked for stays the router's call.
+    let judged = named_model.is_none()
+        && heavy_cloud_override.is_none()
+        && stall_model.is_none()
+        && steer != super::ladder::Steer::Harder;
+    let warm = may_use_warm(true);
+    let installed: Vec<&str> = reg
+        .models
+        .keys()
+        .map(String::as_str)
+        .filter(|id| super::local::is_local_model(&reg, id) && !user_bench.matches_model(id))
+        .collect();
+    // What casual chat would start on a computer with nothing loaded yet.
+    let to_start = super::local_ladder::pick_for_tier(
+        super::local_ladder::LocalSurface::Chat,
+        super::local_ladder::LocalTier::Light,
+        &installed
+            .iter()
+            .copied()
+            .filter(|id| !super::local::TIERS.contains(id))
+            .collect::<Vec<_>>(),
+    );
+    let could_start = judged
+        && !warm
+        && super::local::installed()
+        && !off_device
+        && !code_holds_local
+        && !installed.is_empty()
+        && local_gate.enabled
+        && !local_gate.hard_tool;
+    let cold = if could_start {
+        super::cold_start::window(config_dir, to_start)
+    } else {
+        super::cold_start::Window::Unknown
+    };
+    // The window the turn would run in. Another engine (Ollama) reports its own.
+    let window = match &loaded {
+        Some(l) if !could_start => l.launch.as_ref().map(|a| u64::from(a.ctx)),
+        None if warm_here => Some(super::local::ctx_cap()),
+        _ => cold.tokens(),
+    };
+    let limits = judged
+        .then(super::hardware_profiler::current)
+        .flatten()
+        .map(|plan| {
+            let mut limits = super::stages::Limits::of(&plan, window);
+            limits.bar = super::telemetry::effective_for_plan(
+                config_dir,
+                &plan,
+                row.map_or(call.class, |r| r.class),
+            );
+            limits
+        });
+    // Casual chat belongs here whenever a model is installed and free to run,
+    // loaded or not, wherever the chat's last turn went.
+    let casual = (judged
+        && light_chat
+        && chat_online_first
+        && (warm || (could_start && cold != super::cold_start::Window::TooBig)))
+        .then(|| super::stages::Casual {
+            fits_trimmed: fits_trimmed(
+                call,
+                window
+                    .or(limits.map(|l| l.ctx_ceiling))
+                    .unwrap_or_else(super::local::ctx_cap),
+            ),
+        });
     let sent_away = super::escalate::frontier_turn(call.session);
     // Prefer Cloud is the dial (and a one-turn Retry). Always Local / Keep
     // Local / offline already set the local-only gate, so this pin stays off.
@@ -1339,12 +1483,7 @@ fn decide_inspect_inner(
     let mut stage = (facing && !retry && call.provider != PROVIDER_GROK_BUILD)
         .then(|| {
             use super::escalate::Frontier;
-            use super::stages::{decide, Limits, Side, StageInput};
-            // A model or effort the user's words asked for stays the router's call.
-            let judged = named_model.is_none()
-                && heavy_cloud_override.is_none()
-                && stall_model.is_none()
-                && steer != super::ladder::Steer::Harder;
+            use super::stages::{decide, Side, StageInput};
             decide(&StageInput {
                 local_only: code_local_only
                     || local_gate.offline_switch
@@ -1370,7 +1509,7 @@ fn decide_inspect_inner(
                             Side::Frontier
                         }
                     }),
-                warm: may_use_warm(true),
+                warm,
                 online_kind: ask.as_ref().is_some_and(|a| a.kind.online_only()),
                 throttled: matches!(
                     local_gate.capacity.level,
@@ -1381,29 +1520,15 @@ fn decide_inspect_inner(
                 droppable: call.guidance_tokens,
                 images: call.images.max(u32::from(call.needs_image)),
                 score: (d * 100.0).round() as u8,
-                limits: judged
-                    .then(super::hardware_profiler::current)
-                    .flatten()
-                    .map(|plan| {
-                        // Another engine (Ollama) reports its own window.
-                        let window = match &loaded {
-                            Some(l) => l.launch.as_ref().map(|a| u64::from(a.ctx)),
-                            None => Some(super::local::ctx_cap()),
-                        };
-                        let mut limits = Limits::of(&plan, window);
-                        limits.bar = super::telemetry::effective_for_plan(
-                            config_dir,
-                            &plan,
-                            row.map_or(call.class, |r| r.class),
-                        );
-                        limits
-                    }),
+                limits,
+                casual,
             })
         })
         .flatten();
-    let stage_fits = stage.is_some_and(|v| v.reason == super::stages::Reason::Fits);
+    let stage_fits = stage.is_some_and(super::stages::Verdict::takes_it_here);
+    let starts_cold = stage.is_some_and(|v| v.reason == super::stages::Reason::ColdLoad);
     let to_frontier = stage.is_some_and(|v| v.side == super::stages::Side::Frontier);
-    let will_use_warm_local = may_use_warm(light_chat || stage_fits);
+    let will_use_warm_local = starts_cold || may_use_warm(light_chat || stage_fits);
     let base_table = table_snapshot(config_dir);
     let table: Arc<RoutingTable> = match (&st.canary_order, tuned.tuning.orders.is_empty()) {
         (None, true) => base_table,
@@ -1609,9 +1734,8 @@ fn decide_inspect_inner(
         named_effort: named_effort.as_deref(),
         model_tier: agent_tier.as_deref(),
         size: Some(size_est),
-        // Failover PR 5: whether a local model is already loaded, for the
-        // warm-local default. Never starts the sidecar to find out.
-        // Chat is online-first always and never uses warm-local.
+        // Failover PR 5: whether a local model is already loaded, or worth
+        // starting for a casual chat. Never starts the sidecar to find out.
         local_warm: will_use_warm_local,
         light_chat,
         light_provider: if light_chat && !call.adult {
@@ -1937,7 +2061,7 @@ fn decide_inspect_inner(
         let local = Local::read(
             stage,
             input.local.enabled,
-            may_use_warm(true),
+            warm,
             off_device || (code_holds_local && chat_online_first),
         );
         // The stages lock a loop to its side only where no pin or busy machine
@@ -2030,10 +2154,10 @@ fn decide_inspect_inner(
                 let mut here = (*reg).clone();
                 here.models
                     .retain(|_, r| r.route() == nyx_core::model_registry::Route::Local);
-                let fits = Verdict {
+                let fits = stage.filter(|v| v.takes_it_here()).unwrap_or(Verdict {
                     side: Side::Local,
                     reason: Stage::Fits,
-                };
+                });
                 let mut ask_here = input.clone();
                 ask_here.stage = Some(fits);
                 ask_here.episode_model = None;
@@ -2123,6 +2247,27 @@ fn decide_inspect_inner(
         });
     }
     let chosen = chosen;
+    if facing
+        && light_chat
+        && chat_online_first
+        && !route.no_route
+        && !super::local::is_local_model(&reg, &route.model)
+        && let Some(rule) = why_not_here(&WhyNot {
+            on: super::local::toggle_on(),
+            installed: !installed.is_empty() && super::local::installed(),
+            start_failed: super::local::start_failed_recently(),
+            too_big: cold == super::cold_start::Window::TooBig,
+            code_holds_local,
+            paused: input.local.capacity.paused(),
+            stage,
+            climbed: input
+                .pick
+                .as_ref()
+                .is_some_and(|p| p.moved == ladder::Move::Up),
+        })
+    {
+        route.rule_ids.push(rule.into());
+    }
     if let Some(placed) = &placed {
         super::cost_aware::place(steer_key, turn, placed);
     }
@@ -2199,7 +2344,7 @@ fn decide_inspect_inner(
             if !super::is_multi_agent(chosen_base) {
                 keep_session_model(key, turn, chosen_base);
                 if light_chat
-                    && !super::local::is_local(chosen_base)
+                    && !super::local::is_local_model(&reg, chosen_base)
                     && !super::is_heavy_tier(&reg, chosen_base)
                 {
                     keep_session_everyday(
@@ -3637,6 +3782,7 @@ pub(crate) fn stream_routed_for_turn(
         needs_image,
         images: last_user_images(&sent.input),
         guidance_tokens: super::local_fit::guidance_tokens(&req.input),
+        request: Some(req),
         needs_tools: !req.tools.is_empty() || req.hosted_search,
         providers: true,
         adult: turn_adult,

@@ -828,6 +828,77 @@ fn launch_for_reads_the_header_the_engine_and_the_stored_profile() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// The window a cold computer is judged by is the one its model then loads
+/// with, on every kind of machine.
+#[test]
+fn a_cold_window_is_the_one_the_launch_gets_on_every_machine() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("grokhub-cold-window-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let binary = root.join("bin").join("llama-server");
+    std::fs::write(&binary, b"").unwrap();
+    let model = root.join("tiny.gguf");
+    // The tiny model, trained for 32,768 tokens.
+    let mut gguf = tiny_gguf();
+    let key = b"llama.context_length";
+    let at = gguf.windows(key.len()).position(|w| w == key).unwrap() + key.len() + 4;
+    gguf[at..at + 4].copy_from_slice(&32_768u32.to_le_bytes());
+    std::fs::write(&model, gguf).unwrap();
+    assert_eq!(
+        planned_window(&binary, &model),
+        None,
+        "no hardware read yet"
+    );
+
+    let cpu = || CpuInfo::new(8, 4, 0, CpuSimd::Avx2);
+    let nvidia = |mb| vec![gpu(GpuVendor::Nvidia, "NVIDIA", mb, Some(mb - 500))];
+    let mac = vec![Gpu {
+        unified: true,
+        ..gpu(GpuVendor::Apple, "Apple M3 Pro", 22_937, None)
+    }];
+    for (name, engine, p) in [
+        (
+            "cpu only",
+            None,
+            machine(vec![], 16_384, Some(10_000), cpu()),
+        ),
+        (
+            "low vram",
+            Some("libggml-cuda.so"),
+            machine(nvidia(4_096), 16_384, Some(10_000), cpu()),
+        ),
+        (
+            "high vram",
+            Some("libggml-cuda.so"),
+            machine(nvidia(24_576), 65_536, Some(50_000), cpu()),
+        ),
+        (
+            "unified",
+            Some("libggml-metal.so"),
+            machine(mac, 32_768, Some(24_000), cpu()),
+        ),
+    ] {
+        let engine = engine.map(|f| root.join("bin").join(f));
+        if let Some(f) = &engine {
+            std::fs::write(f, b"").unwrap();
+        }
+        set_profile(p, root.join("local"));
+        let cold = planned_window(&binary, &model);
+        let (args, ..) = launch_for(&binary, &model).unwrap().expect("planned");
+        assert_eq!(cold, Some(Some(u64::from(args.ctx))), "{name}");
+        assert!(
+            args.ctx > 4_096 && args.ctx <= 32_768,
+            "{name}: {}",
+            args.ctx
+        );
+        if let Some(f) = &engine {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn an_igpu_only_machine_offloads_into_shared_ram_on_vulkan() {
     let igpu = Gpu {

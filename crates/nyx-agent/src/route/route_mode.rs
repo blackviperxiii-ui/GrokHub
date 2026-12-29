@@ -168,8 +168,15 @@ pub fn note_override(dir: &Path, conversation_id: &str, kind: TurnOverride) -> R
     if let Ok(mut pending) = PENDING.lock() {
         pending.insert(conversation_id.to_string(), kind);
     }
-    if kind == TurnOverride::RetryFrontier {
-        super::escalate::retry_on_frontier(conversation_id);
+    match kind {
+        TurnOverride::RetryFrontier => super::escalate::retry_on_frontier(conversation_id),
+        TurnOverride::KeepLocal => {
+            // The chat stays local-first after this turn too: nothing its
+            // cloud turns left behind pulls the next one back.
+            super::escalate::forget(conversation_id);
+            super::live::clear_cloud_affinity(conversation_id);
+            super::local::note_local_verify_failed(false);
+        }
     }
     write_override(dir, conversation_id, kind)?;
     let _ = super::telemetry::record_user_override(dir, conversation_id, kind, nyx_core::now_ms());
@@ -289,75 +296,109 @@ fn steer_now(dir: &Path, conversation_id: &str) -> Steer {
     }
 }
 
+/// Rule ids that explain a reply from this computer, the most telling first.
+const LOCAL: &[&str] = &[
+    "cost:escalate_free_rate_limit",
+    "cost:escalate_free_weak",
+    "cost:escalate_free_error",
+    "mode:keep_local",
+    "cost:privacy_local",
+    "mode:always_local",
+    "stage0:local_only",
+    "privacy:local_only",
+    "adult:local_only",
+    "adult:voice_local",
+    "offline:local",
+    "local:no_keys",
+    "voice:local_only",
+    "code:local_only",
+    "cost:strongest_local",
+    "cost:local_warm",
+    "stage3:cold_load",
+    "stage3:fits",
+    "stage3:loop_lock",
+    "local:fleet_gpu",
+    "local:reuse_loaded",
+    "size:warm_local",
+    "route:light_chat_local",
+    "local:coding_first",
+    "local:cloud_benched",
+    "local:cloud_down",
+    "handoff:limit",
+    "handoff:credit",
+    "handoff:auth",
+    "handoff:free_cap",
+    "handoff:refused",
+    "handoff:stall",
+    "handoff:dropped",
+    "handoff:outage",
+    "handoff:offline",
+    "handoff:error",
+];
+
+/// Rule ids that explain a reply from the cloud, the most telling first. The
+/// last three only say that it went there.
+const CLOUD: &[&str] = &[
+    "cost:escalate_free_rate_limit",
+    "cost:escalate_free_weak",
+    "cost:escalate_free_error",
+    "mode:retry_frontier",
+    "mode:prefer_cloud",
+    "stage0:retry_frontier",
+    "stage0:prefer_cloud",
+    "stage4:two_strikes",
+    "local:escalate_verify",
+    "handoff:limit",
+    "handoff:credit",
+    "handoff:auth",
+    "handoff:free_cap",
+    "handoff:refused",
+    "handoff:stall",
+    "handoff:dropped",
+    "handoff:outage",
+    "handoff:offline",
+    "handoff:error",
+    "cost:escalate_local_to_free",
+    "words:model",
+    "openrouter:pick",
+    "agent:tier",
+    "auto:gaming_online",
+    "local:none_installed",
+    "local:start_failed",
+    "local:busy_code",
+    "local:too_big",
+    "local:resting",
+    "local:step_up",
+    "code:connector_online",
+    "local:loaded_mismatch_online",
+    "stage1:contended",
+    "stage2:context",
+    "stage2:prefill",
+    "stage2:images",
+    "local:no_vision",
+    "route:research_online",
+    "cost:strongest_free",
+    "cost:free_local_busy",
+    "cost:free_local_limit",
+    "cost:free_local_cold",
+    "cost:frontier_hard",
+    "cost:frontier_free_quota",
+    "cost:free_disabled",
+    "local:turned_off",
+    "stage2:online_kind",
+    "stage2:difficulty",
+    "stage3:loop_lock",
+    "stage3:cold",
+    "auto:contended_online",
+    "local:escalate_hard",
+    "route:code_online",
+    "openrouter:free_chain",
+    "route:light_chat_online",
+    "chat:online_first",
+];
+
 /// First matching local or cloud rule id, for the pill tooltip.
 pub fn reason_code(rules: &[String], local: bool) -> String {
-    const LOCAL: &[&str] = &[
-        "cost:escalate_free_rate_limit",
-        "cost:escalate_free_weak",
-        "cost:escalate_free_error",
-        "mode:keep_local",
-        "cost:privacy_local",
-        "mode:always_local",
-        "stage0:local_only",
-        "privacy:local_only",
-        "adult:local_only",
-        "adult:voice_local",
-        "offline:local",
-        "local:no_keys",
-        "voice:local_only",
-        "code:local_only",
-        "cost:strongest_local",
-        "cost:local_warm",
-        "stage3:fits",
-        "stage3:loop_lock",
-        "size:warm_local",
-        "route:light_chat_local",
-        "local:coding_first",
-        "local:cloud_benched",
-        "local:cloud_down",
-        "handoff:limit",
-        "handoff:credit",
-        "handoff:auth",
-        "handoff:free_cap",
-        "handoff:refused",
-    ];
-    const CLOUD: &[&str] = &[
-        "cost:escalate_free_rate_limit",
-        "cost:escalate_free_weak",
-        "cost:escalate_free_error",
-        "mode:retry_frontier",
-        "mode:prefer_cloud",
-        "stage0:retry_frontier",
-        "stage0:prefer_cloud",
-        "cost:escalate_local_to_free",
-        "cost:strongest_free",
-        "cost:free_local_busy",
-        "cost:free_local_limit",
-        "cost:free_local_cold",
-        "cost:frontier_hard",
-        "cost:frontier_free_quota",
-        "cost:free_disabled",
-        "stage1:contended",
-        "stage2:online_kind",
-        "stage2:context",
-        "stage2:prefill",
-        "stage2:images",
-        "stage2:difficulty",
-        "stage3:loop_lock",
-        "stage3:cold",
-        "stage4:two_strikes",
-        "auto:contended_online",
-        "local:escalate_verify",
-        "local:escalate_hard",
-        "route:light_chat_online",
-        "route:code_online",
-        "chat:online_first",
-        "handoff:limit",
-        "handoff:credit",
-        "handoff:auth",
-        "handoff:free_cap",
-        "handoff:refused",
-    ];
     let order = if local { LOCAL } else { CLOUD };
     for id in order {
         if rules.iter().any(|r| r == id) {
@@ -402,6 +443,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("temp dir");
         d
+    }
+
+    /// A code with no line of its own would read as a bare "ran on a cloud
+    /// model" and hide why.
+    #[test]
+    fn every_reason_the_router_ranks_has_a_line_in_the_footer() {
+        let ui = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../ui/src/features/route-mode/reasons.ts"),
+        )
+        .expect("reasons.ts");
+        for code in LOCAL.iter().chain(CLOUD) {
+            assert!(ui.contains(&format!("\"{code}\": \"")), "{code}");
+        }
+    }
+
+    #[test]
+    fn the_cause_outranks_the_line_that_only_names_the_cloud() {
+        for cause in [
+            "local:loaded_mismatch_online",
+            "local:busy_code",
+            "local:none_installed",
+            "stage2:context",
+            "stage3:cold",
+        ] {
+            let rules = [
+                "chat:online_first".to_string(),
+                "route:light_chat_online".into(),
+                cause.into(),
+            ];
+            assert_eq!(reason_code(&rules, false), cause);
+        }
     }
 
     #[test]

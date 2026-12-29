@@ -47,6 +47,8 @@ pub enum Reason {
     LoopLock,
     /// No local model is loaded: a load costs more than the turn saves.
     Cold,
+    /// Casual chat starts the installed local model rather than leaving.
+    ColdLoad,
     /// Two strikes in a row on the device.
     StruckOut,
     /// The device is free, warm and up to it.
@@ -75,6 +77,11 @@ impl Verdict {
         })
     }
 
+    /// The device was free and up to the turn, loaded or about to be.
+    pub fn takes_it_here(self) -> bool {
+        matches!(self.reason, Reason::Fits | Reason::ColdLoad)
+    }
+
     /// The rule id the route log keeps.
     pub fn rule(self) -> &'static str {
         match self.reason {
@@ -89,6 +96,7 @@ impl Verdict {
             Reason::Difficulty => "stage2:difficulty",
             Reason::LoopLock => "stage3:loop_lock",
             Reason::Cold => "stage3:cold",
+            Reason::ColdLoad => "stage3:cold_load",
             Reason::Fits => "stage3:fits",
             Reason::StruckOut => "stage4:two_strikes",
         }
@@ -147,8 +155,18 @@ pub struct StageInput {
     /// Difficulty, 0 to 100.
     pub score: u8,
     /// `None` until the hardware is profiled: only the pins, the resource
-    /// gate and the loop lock decide then.
+    /// gate, the loop lock and [`Self::casual`] decide then.
     pub limits: Option<Limits>,
+    /// Set for casual chat a local model could answer, warm or not.
+    pub casual: Option<Casual>,
+}
+
+/// Casual chat stays on this computer unless the turn itself can't. The send
+/// path trims the older chat, so its length never counts here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Casual {
+    /// The ask still fits once the older chat is trimmed away.
+    pub fits_trimmed: bool,
 }
 
 /// The side this call runs on, or `None` to leave it to the router's own rules.
@@ -175,6 +193,9 @@ pub fn decide(input: &StageInput) -> Option<Verdict> {
         Some(Side::Frontier) => return Verdict::frontier(Reason::LoopLock),
         None => {}
     }
+    if let Some(casual) = input.casual {
+        return decide_casual(input, casual);
+    }
     let limits = input.limits?;
     if input.throttled {
         return Verdict::frontier(Reason::Contended);
@@ -196,8 +217,7 @@ pub fn decide(input: &StageInput) -> Option<Verdict> {
     {
         return Verdict::frontier(Reason::Prefill);
     }
-    let sees_one = limits.tier != HardwareTier::Tier0 && !input.blind;
-    if input.images >= MANY_IMAGES || (input.images > 0 && !sees_one) {
+    if too_many_images(input) {
         return Verdict::frontier(Reason::Images);
     }
     let bonus = if input.warm { WARM_BONUS } else { 0 };
@@ -208,6 +228,38 @@ pub fn decide(input: &StageInput) -> Option<Verdict> {
         return Verdict::frontier(Reason::Cold);
     }
     Verdict::local(Reason::Fits)
+}
+
+/// Casual chat: only a busy machine, pictures the device can't read, an ask
+/// that needs more than its window, or a hard one leaves. A cold model is
+/// started, and it gets the warm bonus because it will be warm.
+fn decide_casual(input: &StageInput, casual: Casual) -> Option<Verdict> {
+    if input.throttled {
+        return Verdict::frontier(Reason::Contended);
+    }
+    if too_many_images(input) {
+        return Verdict::frontier(Reason::Images);
+    }
+    if !casual.fits_trimmed {
+        return Verdict::frontier(Reason::Context);
+    }
+    if input
+        .limits
+        .is_some_and(|l| input.score.saturating_sub(WARM_BONUS) >= l.bar)
+    {
+        return Verdict::frontier(Reason::Difficulty);
+    }
+    Verdict::local(if input.warm {
+        Reason::Fits
+    } else {
+        Reason::ColdLoad
+    })
+}
+
+/// More pictures than the device should read, or one it can't.
+fn too_many_images(input: &StageInput) -> bool {
+    let sees_one = !input.blind && input.limits.is_none_or(|l| l.tier != HardwareTier::Tier0);
+    input.images >= MANY_IMAGES || (input.images > 0 && !sees_one)
 }
 
 #[cfg(test)]
@@ -241,6 +293,82 @@ mod tests {
     #[test]
     fn a_free_warm_machine_takes_the_turn() {
         assert_eq!(rule(warm(TIER2)), Some((Side::Local, "stage3:fits")));
+    }
+
+    fn casual(tier: HardwareTier) -> StageInput {
+        StageInput {
+            casual: Some(Casual { fits_trimmed: true }),
+            ..warm(tier)
+        }
+    }
+
+    #[test]
+    fn casual_chat_stays_here_cold_or_warm_and_however_long_the_chat_is() {
+        for tier in [HardwareTier::Tier0, HardwareTier::Tier1, TIER2] {
+            for (warm, want) in [(true, "stage3:fits"), (false, "stage3:cold_load")] {
+                for (tokens, limits) in [
+                    (900, Some(limits(tier))),
+                    (200_000, Some(limits(tier))),
+                    (200_000, None),
+                ] {
+                    let input = StageInput {
+                        warm,
+                        tokens,
+                        limits,
+                        score: 30,
+                        ..casual(tier)
+                    };
+                    assert_eq!(rule(input), Some((Side::Local, want)), "{tier:?} {tokens}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn casual_chat_leaves_only_for_what_this_turn_needs() {
+        let calm = casual(HardwareTier::Tier1);
+        for (input, want) in [
+            (
+                StageInput {
+                    casual: Some(Casual {
+                        fits_trimmed: false,
+                    }),
+                    ..calm
+                },
+                "stage2:context",
+            ),
+            (StageInput { images: 3, ..calm }, "stage2:images"),
+            (
+                StageInput {
+                    images: 1,
+                    blind: true,
+                    ..calm
+                },
+                "stage2:images",
+            ),
+            // Tier 1's bar is 55, plus the 12 a warm model takes off.
+            (StageInput { score: 67, ..calm }, "stage2:difficulty"),
+            (
+                StageInput {
+                    throttled: true,
+                    ..calm
+                },
+                "stage1:contended",
+            ),
+            (
+                StageInput {
+                    prefer_cloud: true,
+                    ..calm
+                },
+                "stage0:prefer_cloud",
+            ),
+        ] {
+            assert_eq!(rule(input), Some((Side::Frontier, want)));
+        }
+        assert_eq!(
+            rule(StageInput { score: 66, ..calm }),
+            Some((Side::Local, "stage3:fits"))
+        );
     }
 
     #[test]

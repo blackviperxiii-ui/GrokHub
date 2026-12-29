@@ -165,7 +165,9 @@ fn stage_of(reason: Reason) -> RouteStage {
         | Reason::Prefill
         | Reason::Images
         | Reason::Difficulty => RouteStage::Stage2ComplexityContext,
-        Reason::LoopLock | Reason::Cold | Reason::Fits => RouteStage::Stage3StickyWarm,
+        Reason::LoopLock | Reason::Cold | Reason::ColdLoad | Reason::Fits => {
+            RouteStage::Stage3StickyWarm
+        }
         Reason::StruckOut => RouteStage::Stage4RuntimeEscalation,
     }
 }
@@ -184,6 +186,7 @@ fn auto_escalated(verdict: Verdict) -> bool {
         | Reason::RetryFrontier
         | Reason::PreferCloud
         | Reason::LoopLock
+        | Reason::ColdLoad
         | Reason::Fits => false,
     }
 }
@@ -206,6 +209,7 @@ fn verdict_from_rule(rule: &str, local: bool) -> Option<Verdict> {
             Reason::LoopLock,
         ),
         "stage3:cold" => (Side::Frontier, Reason::Cold),
+        "stage3:cold_load" => (Side::Local, Reason::ColdLoad),
         "stage3:fits" => (Side::Local, Reason::Fits),
         "stage4:two_strikes" => (Side::Frontier, Reason::StruckOut),
         _ => return None,

@@ -182,8 +182,31 @@ pub fn fit_keeping(
     keep: &[&str],
 ) -> (ResponsesRequest, Fitted) {
     let key = req.conversation_id.as_str();
+    let (out, done, next) = fit_from(req, n_ctx, prior_cuts(req, n_ctx), keep);
+    if !key.is_empty() {
+        let mut m = sticky_map().lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|(k, _)| k != key);
+        if m.len() >= STICKY_CHATS {
+            m.pop_front();
+        }
+        m.push_back((key.to_string(), next));
+    }
+    (out, done)
+}
+
+/// Whether [`fit`] would get `req` into `n_ctx` with its newest message whole.
+/// It changes neither the request nor what the chat's later turns cut, so the
+/// router can ask it before it picks a side.
+pub fn would_fit(req: &ResponsesRequest, n_ctx: u64) -> bool {
+    let (out, done, _) = fit_from(req, n_ctx, prior_cuts(req, n_ctx), &[]);
+    !done.newest_clipped && request_tokens(&out) <= n_ctx.saturating_sub(reply_reserve(n_ctx))
+}
+
+/// What this chat's earlier turns cut for this window.
+fn prior_cuts(req: &ResponsesRequest, n_ctx: u64) -> Sticky {
+    let key = req.conversation_id.as_str();
     let start = chat_start(&req.input);
-    let prior = (!key.is_empty())
+    (!key.is_empty())
         .then(|| {
             let m = sticky_map().lock().unwrap_or_else(|e| e.into_inner());
             m.iter().find(|(k, _)| k == key).map(|(_, s)| s.clone())
@@ -194,17 +217,7 @@ pub fn fit_keeping(
             start,
             n_ctx,
             ..Default::default()
-        });
-    let (out, done, next) = fit_from(req, n_ctx, prior, keep);
-    if !key.is_empty() {
-        let mut m = sticky_map().lock().unwrap_or_else(|e| e.into_inner());
-        m.retain(|(k, _)| k != key);
-        if m.len() >= STICKY_CHATS {
-            m.pop_front();
-        }
-        m.push_back((key.to_string(), next));
-    }
-    (out, done)
+        })
 }
 
 fn fit_from(

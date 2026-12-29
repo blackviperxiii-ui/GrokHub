@@ -2021,6 +2021,13 @@ pub fn launch_with(
     Ok(Some((args, key, dir)))
 }
 
+/// The context window [`launch_for`] would give `model`, without starting it.
+/// `None` before the hardware is read or when the header can't be;
+/// `Some(None)` when the model can't fit this computer at all.
+pub(super) fn planned_window(binary: &Path, model: &Path) -> Option<Option<u64>> {
+    planned(binary, model, None).map(|p| p.too_big.is_none().then_some(u64::from(p.args.ctx)))
+}
+
 /// Where a vision launch that didn't fit was sized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pool {

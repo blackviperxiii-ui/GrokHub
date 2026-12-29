@@ -5397,13 +5397,14 @@ fn openrouter_free_policy_refused_escapes_to_another_cloud_or_local() {
     );
 
     // Other cloud is down: this computer's model takes the turn.
-    // Cold local so light chat still tries OpenRouter first.
+    // Prefer Cloud, so this light chat tries OpenRouter before its own model.
     let dir_local = test_dir("or-free-policy-local");
     providers::use_vault_for(&dir_local, Arc::new(MemoryVault::default()));
     let wire_local = Arc::new(FreeFailWire::policy());
     providers::use_transport_for(&dir_local, wire_local.clone());
     let _cfg_local = crate::perm::ConfigGuard::set(&dir_local);
     save_registry(&dir_local, &free_fleet(true)).unwrap();
+    super::route_mode::save(&dir_local, super::route_mode::RouteMode::PreferCloud).unwrap();
     grant_openrouter(&dir_local);
     let _on = super::local::ForceOn::with(Some(Arc::new(ColdLocalChat)));
     let local = live::stream_routed(
