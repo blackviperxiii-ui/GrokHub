@@ -1148,6 +1148,19 @@ span.profile-avatar {
   width: 100%;
 }
 
+/* Four cards: one, two or four across, so none is left alone on a row. */
+@container (min-width: 720px) {
+  .settings .ai-models > .settings-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 1880px) {
+  .settings .ai-models > .settings-cards {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
 .ai-models h3 {
   margin-top: var(--space-12);
   padding-top: var(--space-16);

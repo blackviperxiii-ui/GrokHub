@@ -607,11 +607,20 @@ const RAW_ENTRIES: readonly RawEntry[] = [
 
   // AI models
   {
+    id: "ai-models-openrouter",
+    section: "aiModels",
+    label: "Connect OpenRouter",
+    help: "Use free AI models with a free OpenRouter account. Connect, reconnect or disconnect, and see today's free requests.",
+    keywords: ["openrouter", "free models", "connect", "disconnect"],
+    targetText: "OpenRouter",
+    requires: (c) => c.localAi,
+  },
+  {
     id: "ai-models-providers",
     section: "aiModels",
-    label: "AI providers & OpenRouter",
+    label: "Other AI providers",
     help: "Add provider saves the key to your keyring. Manage providers, benched models, and routing.",
-    keywords: ["provider", "providers", "openrouter", "chatgpt", "benched", "routing"],
+    keywords: ["provider", "providers", "chatgpt", "benched", "routing"],
     targetText: "Providers",
     requires: (c) => c.localAi,
   },

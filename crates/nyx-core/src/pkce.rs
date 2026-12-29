@@ -181,6 +181,51 @@ pub fn loopback_hit(
     Ok((code, client))
 }
 
+/// What one request to a sign-in's callback port is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Callback {
+    /// This sign-in's answer: its `state` came back with one code.
+    Code(String),
+    /// The person said no, or the provider ended the sign-in.
+    Denied,
+    /// On the callback path, but not this sign-in's answer. The sign-in still waits.
+    NotThisSignIn,
+    /// A favicon, a prefetch or another path or method.
+    Stray,
+}
+
+/// Read a request to `GET {path}`. Unlike [`loopback_hit`] a request that
+/// doesn't belong to this sign-in is told apart from its answer, so the caller
+/// can keep waiting. A parameter sent twice is refused: which one counts is
+/// anyone's guess.
+pub fn read_callback(raw: &str, expected_state: &str, path_want: &str) -> Callback {
+    let mut parts = raw.lines().next().unwrap_or("").split_whitespace();
+    let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if method != "GET" || path != path_want {
+        return Callback::Stray;
+    }
+    let q = query_map(query);
+    let once = |key: &str| {
+        let mut all = q.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        match (all.next(), all.next()) {
+            (found, None) => Ok(found.filter(|v| !v.is_empty())),
+            _ => Err(()),
+        }
+    };
+    let (Ok(state), Ok(code), Ok(error)) = (once("state"), once("code"), once("error")) else {
+        return Callback::NotThisSignIn;
+    };
+    let ours = !expected_state.is_empty() && state.is_some_and(|s| ct_eq(s, expected_state));
+    match (error, code) {
+        // OpenRouter drops `state` on a deny. An error buys nothing, so a
+        // missing one still counts; a wrong one doesn't.
+        (Some(_), _) if ours || state.is_none() => Callback::Denied,
+        (None, Some(code)) if ours => Callback::Code(code.to_string()),
+        _ => Callback::NotThisSignIn,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +236,52 @@ mod tests {
         let hit = loopback_hit(raw, "st", "ChatGPT sign-in", "/auth/callback").unwrap();
         assert_eq!(hit, ("abc".into(), Some("issued".into())));
         assert!(loopback_code(raw, "st", "ChatGPT sign-in").is_err());
+    }
+
+    #[test]
+    fn a_callback_is_told_apart_from_strays_and_other_sign_ins() {
+        let read = |line: &str| read_callback(&format!("{line} HTTP/1.1\r\n"), "s1", "/callback");
+        assert_eq!(
+            read("GET /callback?code=c%2D1&state=s1"),
+            Callback::Code("c-1".into())
+        );
+        for stray in [
+            "GET /favicon.ico",
+            "GET /",
+            "GET /callbackx?code=c&state=s1",
+            "GET /callback/?code=c&state=s1",
+            "POST /callback?code=c&state=s1",
+            "HEAD /callback?code=c&state=s1",
+            "",
+        ] {
+            assert_eq!(read(stray), Callback::Stray, "{stray}");
+        }
+        for other in [
+            "GET /callback",
+            "GET /callback?state=s1",
+            "GET /callback?code=&state=s1",
+            "GET /callback?code=c",
+            "GET /callback?code=c&state=",
+            "GET /callback?code=c&state=s2",
+            "GET /callback?code=c&state=s1&state=s2",
+            "GET /callback?code=c&state=s1&state=s1",
+            "GET /callback?code=c&code=d&state=s1",
+            "GET /callback?error=access_denied&state=s2",
+        ] {
+            assert_eq!(read(other), Callback::NotThisSignIn, "{other}");
+        }
+        for denied in [
+            "GET /callback?error=access_denied&state=s1",
+            "GET /callback?error=access_denied",
+            "GET /callback?error=server_error&code=c&state=s1",
+        ] {
+            assert_eq!(read(denied), Callback::Denied, "{denied}");
+        }
+        // No state to compare with never lets a code through.
+        assert_eq!(
+            read_callback("GET /callback?code=c&state= HTTP/1.1", "", "/callback"),
+            Callback::NotThisSignIn
+        );
     }
 
     #[test]

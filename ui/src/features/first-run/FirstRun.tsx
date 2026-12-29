@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { TEXT_STEPS, type Act, type AutoReply } from "../../autoSetupApi";
 import { PRODUCT_NAME } from "../../brand";
 import { useModalFocus } from "../../ui";
+import { OpenRouterWelcome } from "../openrouter/OpenRouterSection";
 
 export const WELCOME = `${PRODUCT_NAME} can set itself up for this PC and for you. It changes nothing you can't undo.`;
 export const CHECKING = "Checking this PC…";
@@ -151,6 +152,7 @@ export function FirstRun({
           </button>
           <span className="note">Text size: {size}%</span>
         </div>
+        <OpenRouterWelcome />
         <div className="first-run-foot">
           <button type="button" className="chip" onClick={() => run({ act: "finish" })}>
             Not now

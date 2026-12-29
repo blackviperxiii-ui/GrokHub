@@ -52,6 +52,8 @@ use crate::harness::{
 };
 use crate::CancelToken;
 
+pub mod openrouter;
+
 /// `{config}/models/providers.json`: id, kind and base URL only. No key.
 pub const PROVIDERS_FILE: &str = "providers.json";
 /// Span and park-card tool name for a provider call.
@@ -274,6 +276,9 @@ pub struct Provider {
     pub base_url: String,
     #[serde(default)]
     pub added_at: u64,
+    /// OpenRouter's "Free — automatic": Auto picks only free models there.
+    #[serde(default)]
+    pub free_only: bool,
 }
 
 impl Provider {
@@ -559,6 +564,8 @@ pub fn add_provider_as(
         kind,
         base_url: url,
         added_at: now_ms,
+        // A new key for the same provider keeps what you picked.
+        free_only: all.iter().any(|x| x.id == id && x.free_only),
     };
     match all.iter_mut().find(|x| x.id == id) {
         Some(slot) => *slot = p.clone(),
@@ -593,8 +600,6 @@ pub fn remove_provider(config_dir: &Path, id: &str) -> Result<(), String> {
 // ---- Getting a key ------------------------------------------------------------
 
 pub const OPENROUTER_BASE: &str = "https://openrouter.ai/api/v1";
-const OPENROUTER_AUTH: &str = "https://openrouter.ai/auth";
-const OPENROUTER_KEYS: &str = "https://openrouter.ai/api/v1/auth/keys";
 
 fn host_is(host: &str, domain: &str) -> bool {
     host == domain
@@ -621,70 +626,6 @@ pub fn key_page(base_url: &str) -> Option<&'static str> {
     .iter()
     .find(|(domain, _)| host_is(&host, domain))
     .map(|(_, page)| *page)
-}
-
-/// The name the new key gets on OpenRouter's keys page.
-const OPENROUTER_KEY_LABEL: &str = "Nyx Agent";
-
-/// OpenRouter's browser sign-in page (its OAuth PKCE flow) with our loopback.
-/// OpenRouter hands `state` back unchanged on the callback.
-pub fn openrouter_auth_url(callback: &str, challenge: &str, state: &str) -> String {
-    let query = nyx_core::pkce::form(&[
-        ("callback_url", callback),
-        ("code_challenge", challenge),
-        ("code_challenge_method", "S256"),
-        ("state", state),
-        ("key_label", OPENROUTER_KEY_LABEL),
-    ]);
-    format!("{OPENROUTER_AUTH}?{query}")
-}
-
-/// Sign in to OpenRouter in the browser `open` launches and come back with a
-/// new key. Nothing is saved here: the cabin asks you on a credentials card
-/// first. The callback must carry this sign-in's `state`, and the code only
-/// buys a key together with this verifier (PKCE). The exchange carries no
-/// user data. The wait ends early, with nothing bought, once `stop` says so.
-pub fn openrouter_key(
-    config_dir: &Path,
-    open: &dyn Fn(&str) -> Result<(), String>,
-    wait: Duration,
-    stop: &dyn Fn() -> bool,
-) -> Result<Zeroizing<String>, String> {
-    // Offline only: no browser page and no port, not a refusal after signing in.
-    nyx_core::offline::check_url(OPENROUTER_KEYS).map_err(String::from)?;
-    let (listener, redirect) = crate::loopback::bind()?;
-    let verifier = nyx_core::pkce::pkce_verifier();
-    let state = nyx_core::pkce::oauth_nonce();
-    open(&openrouter_auth_url(
-        &redirect,
-        &nyx_core::pkce::pkce_challenge(&verifier),
-        &state,
-    ))?;
-    let code =
-        crate::loopback::wait_code_until(&listener, &state, "OpenRouter sign-in", wait, stop)?;
-    crate::harness::guard_quiet(config_dir, &EgressReq::new(OPENROUTER_KEYS, &[]))?;
-    let body = json!({"code": code, "code_verifier": verifier, "code_challenge_method": "S256"})
-        .to_string();
-    let headers = [
-        ("User-Agent".to_string(), USER_AGENT.to_string()),
-        ("Content-Type".into(), "application/json".into()),
-    ];
-    let r = transport_for(config_dir).post(OPENROUTER_KEYS, &headers, &body)?;
-    if !(200..300).contains(&r.status) {
-        return Err(format!(
-            "OpenRouter didn't hand over a key (HTTP {})",
-            r.status
-        ));
-    }
-    let v: Value =
-        serde_json::from_str(&r.body).map_err(|_| "OpenRouter's answer had no key".to_string())?;
-    let key = v
-        .get("key")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .ok_or("OpenRouter's answer had no key")?;
-    Ok(Zeroizing::new(key.to_string()))
 }
 
 // ---- The keyring -----------------------------------------------------------
@@ -1175,25 +1116,6 @@ fn transport_for(config_dir: &Path) -> Arc<dyn ProviderTransport> {
 pub struct ProviderSource {
     pub config_dir: PathBuf,
     pub provider: Provider,
-}
-
-/// The OpenRouter account behind this provider's key, from
-/// `GET /api/v1/key`: the account's own answer about free vs paid and
-/// what is left (parsed in `nyx_core::model_registry::quota`). Read
-/// only under the same grant as the model list; carries no user data.
-pub fn fetch_openrouter_key(config_dir: &Path, p: &Provider) -> Result<Value, String> {
-    let key = key(config_dir, &p.id).ok_or_else(|| format!("{}: no key", p.id))?;
-    let url = format!("{}/key", p.api_root());
-    if let GateOutcome::Park { reason, .. } | GateOutcome::Refuse { reason } =
-        guard_provider(config_dir, &EgressReq::new(&url, &[]))
-    {
-        return Err(format!("{}: {reason}", p.id));
-    }
-    let r = transport_for(config_dir).get(&url, &p.headers(&key))?;
-    if !(200..300).contains(&r.status) {
-        return Err(format!("{}: HTTP {}", p.id, r.status));
-    }
-    serde_json::from_str(&r.body).map_err(|e| e.to_string())
 }
 
 /// Anthropic's cache write, which [`Usage`] has no field for: the tokens
@@ -3708,6 +3630,30 @@ impl ReadyCall {
         self.p.headers_for(&self.key, self.search_route, &betas)
     }
 
+    /// An error reply is account news: the quota ledger stamps it, and a key
+    /// OpenRouter no longer takes reads "Reconnect needed" in Settings.
+    fn note_error(
+        &self,
+        config_dir: &Path,
+        model: &str,
+        status: u16,
+        body: &str,
+        headers: &[(String, String)],
+    ) {
+        if self.openrouter && status == 401 {
+            openrouter::note_refused_key(config_dir, &self.p, &self.key);
+        }
+        super::quota::note_provider_error(
+            config_dir,
+            &self.p,
+            model,
+            status,
+            body,
+            headers,
+            nyx_core::now_ms(),
+        );
+    }
+
     /// Whether a refused request is worth sending again: the reply's error
     /// names a field that only shows or keeps thinking, or that asks for a
     /// stream, and the body now goes without it. Every yes takes something
@@ -3869,6 +3815,14 @@ fn prepare_call(
     // Nyx stays the assistant persona; the provider model is identified
     // separately so it can be named truthfully when asked.
     super::identity::stamp(&mut req.to_mut().input, model, None, effort);
+    // A pick made before "Free — automatic" was (a model kept for the session,
+    // a helper's) must not spend either. The router then takes another route.
+    if p.free_only && openrouter && !is_free_model(model) {
+        return Err(ClientError::PaymentRequired {
+            status: 402,
+            message: openrouter::FREE_ONLY.into(),
+        });
+    }
     let key = key(config_dir, &p.id)
         .ok_or_else(|| ClientError::Protocol(format!("no key for {}: add it in Settings", p.id)))?;
     let url = p.call_url_for(search_route, wire_model, stream);
@@ -4083,15 +4037,7 @@ fn call_model_once(
         // A limit, an empty account or a refused key is account news, not
         // just a failed call: the quota ledger stamps it (an Anthropic
         // bench, an OpenRouter re-read) while the reply is in hand.
-        super::quota::note_provider_error(
-            config_dir,
-            &ready.p,
-            model,
-            r.status,
-            &r.body,
-            &r.headers,
-            nyx_core::now_ms(),
-        );
+        ready.note_error(config_dir, model, r.status, &r.body, &r.headers);
         return Err(error_of(r.status, &r.body, &r.headers, ready.openrouter));
     }
     let mut turn = parse_turn_for_route(route, ready.p.kind, &r.body)?;
@@ -4233,15 +4179,7 @@ fn stream_model_once(
             allow_again(config_dir, &ready, data, span_id)?;
             continue;
         }
-        super::quota::note_provider_error(
-            config_dir,
-            &ready.p,
-            model,
-            s.status,
-            &text,
-            &s.headers,
-            nyx_core::now_ms(),
-        );
+        ready.note_error(config_dir, model, s.status, &text, &s.headers);
         return Err(error_of(s.status, &text, &s.headers, ready.openrouter));
     };
     let headers = std::mem::take(&mut s.headers);
@@ -4250,15 +4188,7 @@ fn stream_model_once(
     // An error on the stream is account news like any failed call: the quota
     // ledger stamps it with the status it carried.
     if let Some((status, body)) = st.error_status() {
-        super::quota::note_provider_error(
-            config_dir,
-            &ready.p,
-            model,
-            status,
-            &body,
-            &headers,
-            nyx_core::now_ms(),
-        );
+        ready.note_error(config_dir, model, status, &body, &headers);
     }
     let Folded {
         mut turn,
@@ -4523,15 +4453,7 @@ pub fn probe_model(
         )
         .map_err(|e| ClientError::Transport(nyx_core::redact_secrets(&e)))?;
     if !(200..300).contains(&r.status) {
-        super::quota::note_provider_error(
-            config_dir,
-            &ready.p,
-            model,
-            r.status,
-            &r.body,
-            &r.headers,
-            nyx_core::now_ms(),
-        );
+        ready.note_error(config_dir, model, r.status, &r.body, &r.headers);
         return Err(error_of(r.status, &r.body, &r.headers, ready.openrouter));
     }
     let turn = match ready.p.kind {
@@ -4619,7 +4541,7 @@ fn call_backup(
         grok_build: false,
     };
     let bench = super::user_bench::load(config_dir);
-    let quota = nyx_core::model_registry::store::load_quota(config_dir);
+    let quota = super::quota::standing(config_dir, nyx_core::now_ms());
     openrouter_backup(
         reg,
         profiles,

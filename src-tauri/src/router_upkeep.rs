@@ -4,6 +4,7 @@
 //! plan lost models, new models joined) goes on Home as an update card.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use nyx_agent::route::heal::HealMsg;
@@ -16,6 +17,26 @@ use crate::{credential, oauth};
 /// only when one is due.
 const BEAT: Duration = Duration::from_secs(60);
 
+/// Set by [`nudge`], cleared by the look it asked for.
+static NUDGED: Mutex<bool> = Mutex::new(false);
+static WAKE: Condvar = Condvar::new();
+
+/// Look now instead of at the next beat: a provider was just connected or
+/// disconnected, and its models should show up (or go) at once.
+pub fn nudge() {
+    *NUDGED.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    WAKE.notify_all();
+}
+
+/// Wait out `beat`, or less when [`nudge`]d.
+fn rest(beat: Duration) {
+    let nudged = NUDGED.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut nudged, _) = WAKE
+        .wait_timeout_while(nudged, beat, |n| !*n)
+        .unwrap_or_else(|e| e.into_inner());
+    *nudged = false;
+}
+
 pub fn start(config_dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("router-upkeep".into())
@@ -24,7 +45,7 @@ pub fn start(config_dir: PathBuf) {
             loop {
                 let ran = upkeep.tick(&config_dir, nyx_core::now_ms(), &sign_in());
                 post(&config_dir, &ran.notices, nyx_core::now_ms());
-                std::thread::sleep(BEAT);
+                rest(BEAT);
             }
         });
     if let Err(err) = started {
@@ -65,6 +86,16 @@ fn post(config_dir: &Path, notices: &[HealMsg], now_ms: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nudge_ends_the_rest_early_even_when_it_came_first() {
+        let started = std::time::Instant::now();
+        nudge();
+        rest(Duration::from_secs(600));
+        assert!(started.elapsed() < Duration::from_secs(60));
+        // One nudge, one look.
+        assert!(!*NUDGED.lock().unwrap());
+    }
 
     #[test]
     fn a_notice_lands_on_home_as_one_card() {

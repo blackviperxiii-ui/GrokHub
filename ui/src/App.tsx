@@ -499,7 +499,7 @@ export function App() {
   // The palette's Sign in row follows the key and the Grok sign-in, which
   // Settings may have added.
   useEffect(() => {
-    if (palette === "all") getSettings().then((s) => setSignedOut(!s.hasApiKey && !s.signedIn), () => {});
+    if (palette === "all") getSettings().then((s) => setSignedOut(!s.hasApiKey && !s.signedIn && !s.providerReady), () => {});
   }, [palette]);
   // Print Lab hears nothing while its page is hidden, so its events are kept here.
   const printLabHere = inShell() && caps.printLab && !caps.remote;

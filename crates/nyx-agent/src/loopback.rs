@@ -1,5 +1,6 @@
-//! The `127.0.0.1` redirect a browser sign-in comes back to (MCP servers,
-//! OpenRouter, ChatGPT). It answers strays with 404 and reads the callback path.
+//! The `127.0.0.1` redirect a browser sign-in comes back to (MCP servers and
+//! ChatGPT; OpenRouter has [`crate::loopback_local`]). It answers strays with
+//! 404 and reads the callback path.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -33,7 +34,7 @@ fn close_page() -> Vec<u8> {
 
 /// The request up to the end of its first line. A client may send it in
 /// several writes, so one read can stop at `GET /`.
-fn request_line(stream: &mut impl Read) -> String {
+pub(crate) fn request_line(stream: &mut impl Read) -> String {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     while buf.len() < READ_CAP && !buf.windows(2).any(|w| w == b"\r\n") {
