@@ -1,0 +1,1 @@
+- A check run in the background no longer counts as a repeat failure when its errors changed between runs.

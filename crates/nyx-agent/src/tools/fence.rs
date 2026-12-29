@@ -24,10 +24,10 @@ thread_local! {
 
 static NONCE_FALLBACK: AtomicU64 = AtomicU64::new(1);
 
-const OPEN_PREFIX: &str = "<<<UNTRUSTED source=";
+pub(crate) const OPEN_PREFIX: &str = "<<<UNTRUSTED source=";
 const OPEN_MID: &str = " nonce=";
 const OPEN_SUFFIX: &str = ">>>";
-const CLOSE_PREFIX: &str = "<<<END_UNTRUSTED nonce=";
+pub(crate) const CLOSE_PREFIX: &str = "<<<END_UNTRUSTED nonce=";
 const CLOSE_SUFFIX: &str = ">>>";
 
 /// The trusted line ahead of a fenced MCP tool error, so the model knows the

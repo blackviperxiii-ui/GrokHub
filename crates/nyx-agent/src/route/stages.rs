@@ -186,7 +186,10 @@ pub fn decide(input: &StageInput) -> Option<Verdict> {
         return Verdict::frontier(Reason::Context);
     }
     // A prompt that fits is read whole; a longer one is cut down to fit.
-    let read = input.tokens.min(limits.ctx_ceiling);
+    let room = limits
+        .ctx_ceiling
+        .saturating_sub(super::local_fit::reply_reserve(limits.ctx_ceiling));
+    let read = input.tokens.min(room);
     if limits
         .prefill_tok_s
         .is_some_and(|rate| rate > 0.0 && read as f64 / rate > PREFILL_MAX_SECS)

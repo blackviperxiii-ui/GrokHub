@@ -180,11 +180,10 @@ impl Ran {
             .filter(|id| !id.is_empty() && !id.contains(char::is_whitespace))
     }
 
-    /// How background task `id` ended, by this read of it: `exit N` or
-    /// `killed`; `None` while it runs, or when this read is not of it.
-    fn task_ended(&self, id: &str) -> Option<String> {
+    /// The background tasks this call read; empty when it is no such read.
+    fn tasks_read(&self) -> Vec<String> {
         if self.name != BACKGROUND_READ || !self.ok {
-            return None;
+            return Vec::new();
         }
         let args: serde_json::Value = serde_json::from_str(&self.args).unwrap_or_default();
         // The ids as the read tool takes them: an empty one names no task.
@@ -196,12 +195,18 @@ impl Ran {
                 .map(|ids| ids.iter().filter_map(serde_json::Value::as_str).collect())
                 .unwrap_or_default(),
         };
-        let ids: Vec<&str> = ids
-            .into_iter()
+        ids.into_iter()
             .map(str::trim)
             .filter(|id| !id.is_empty())
-            .collect();
-        if !ids.contains(&id) {
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// How background task `id` ended, by this read of it: `exit N` or
+    /// `killed`; `None` while it runs, or when this read is not of it.
+    fn task_ended(&self, id: &str) -> Option<String> {
+        let ids = self.tasks_read();
+        if !ids.iter().any(|read| read == id) {
             return None;
         }
         // One task's read starts with its status; several are each under
@@ -259,17 +264,49 @@ pub(crate) fn finished_commands(ran: &[Ran], from: usize) -> Vec<Ran> {
                 .iter()
                 .any(|earlier| earlier.task_ended(id).is_some());
             if !told {
-                done.push(Ran::new(
+                // Each read holds only what came since the one before it.
+                let output: Vec<&str> = std::iter::once(command)
+                    .chain(
+                        ran[started + 1..=at]
+                            .iter()
+                            .filter(|read| read.tasks_read().iter().any(|t| t == id)),
+                    )
+                    .flat_map(|part| part.output.lines())
+                    .filter(|line| !is_task_line(line))
+                    .collect();
+                let mut whole = Ran::new(
                     &command.name,
                     &serde_json::json!({ "command": command.command }).to_string(),
                     ended == "exit 0",
-                    &format!("{ended}\n{}", r.output),
+                    "",
                     None,
-                ));
+                );
+                // Set whole: each part was capped when it was kept, and
+                // another cut could drop the lines that name the errors.
+                whole.output = format!("{ended}\n{}", output.join("\n"));
+                done.push(whole);
             }
         }
     }
     done
+}
+
+/// A line the task tools write around a command's own output. Its task id
+/// and the number of looks differ between runs that failed the same way.
+fn is_task_line(line: &str) -> bool {
+    [
+        "task id: ",
+        "still running after ",
+        "(task ",
+        "status: ",
+        "exit_code: ",
+        "(earlier output dropped)",
+        crate::tools::fence::OPEN_PREFIX,
+        crate::tools::fence::CLOSE_PREFIX,
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
+        || line == "output:"
 }
 
 /// How the subagent call at `ran[at]` ended: the `status:` its result
