@@ -80,7 +80,7 @@ pub struct RouteCall<'a> {
     pub needs_image: bool,
     /// Pictures in the newest ask. 0 with `needs_image` counts as one.
     pub images: u32,
-    /// Prompt tokens the device drops before it reads the chat
+    /// Prompt tokens the device drops first when the chat is too long for it
     /// ([`super::local_fit::guidance_tokens`]).
     pub guidance_tokens: u64,
     /// The step offers tools.
@@ -1255,7 +1255,8 @@ fn decide_inspect_inner(
                     nyx_core::local_governor::Level::Throttle
                 ),
                 blind: !local_gate.sees_pictures,
-                tokens: call.ctx_tokens.saturating_sub(call.guidance_tokens),
+                tokens: call.ctx_tokens,
+                droppable: call.guidance_tokens,
                 images: call.images.max(u32::from(call.needs_image)),
                 score: (d * 100.0).round() as u8,
                 limits: judged

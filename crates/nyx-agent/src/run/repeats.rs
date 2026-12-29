@@ -219,11 +219,12 @@ pub(super) fn after_tool_batch(
             .iter()
             .map(|r| (r, strikes::output_of(history, r)))
             .collect();
+        let finished = crate::post_check::finished_commands(&kept.ran, step_ran_start);
         let schema_miss =
             (batch_schema_repair || batch_schema_plain).then(|| strikes::last_schema_miss(history));
         state
             .strikes
-            .note_reply(&replies, schema_miss, denied_in_reply.is_some())
+            .note_reply(&replies, &finished, schema_miss, denied_in_reply.is_some())
             // A second miss that ends the turn is reason enough to hand it on.
             .or(batch_schema_plain.then_some(strikes::CALLS))
     } else {

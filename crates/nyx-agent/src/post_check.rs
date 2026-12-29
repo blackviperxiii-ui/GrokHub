@@ -241,6 +241,37 @@ pub(crate) fn outcome(ran: &[Ran], at: usize) -> String {
         .unwrap_or_else(|| format!("still running (task {id})"))
 }
 
+/// The commands that came to an end in `ran[from..]`, each with its own exit
+/// and output. One that went on in the background ends at the first read
+/// that says so, not where it was started.
+pub(crate) fn finished_commands(ran: &[Ran], from: usize) -> Vec<Ran> {
+    let mut done = Vec::new();
+    for (at, r) in ran.iter().enumerate().skip(from) {
+        if !r.command.is_empty() && r.task().is_none() {
+            done.push(r.clone());
+        }
+        for (started, command) in ran[..at].iter().enumerate() {
+            let Some(id) = command.task() else { continue };
+            let Some(ended) = r.task_ended(id) else {
+                continue;
+            };
+            let told = ran[started + 1..at]
+                .iter()
+                .any(|earlier| earlier.task_ended(id).is_some());
+            if !told {
+                done.push(Ran::new(
+                    &command.name,
+                    &serde_json::json!({ "command": command.command }).to_string(),
+                    ended == "exit 0",
+                    &format!("{ended}\n{}", r.output),
+                    None,
+                ));
+            }
+        }
+    }
+    done
+}
+
 /// How the subagent call at `ran[at]` ended: the `status:` its result
 /// closes with (`done`, `partial`, `stopped`, `failed`). One started in the
 /// background ends where a later read of its task says it did (`finished`,

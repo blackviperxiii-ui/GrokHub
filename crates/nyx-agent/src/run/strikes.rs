@@ -42,11 +42,13 @@ impl Strikes {
         };
     }
 
-    /// Counts one reply's calls. `ran` pairs each with what it returned.
+    /// Counts one reply's calls. `ran` pairs each with what it returned, and
+    /// `finished` holds the commands that ended in it.
     /// Returns what struck out, once something did.
     pub(super) fn note_reply(
         &mut self,
         ran: &[(&Ran, &str)],
+        finished: &[Ran],
         schema_miss: Option<&str>,
         denied: bool,
     ) -> Option<&'static str> {
@@ -68,7 +70,7 @@ impl Strikes {
         } else if edited {
             self.edits = 0;
         }
-        self.note_checks(ran.iter().map(|(r, _)| *r));
+        self.note_checks(finished);
 
         if self.calls >= LIMIT {
             Some(CALLS)
@@ -88,10 +90,13 @@ impl Strikes {
         self.edits >= LIMIT
     }
 
-    fn note_checks<'r>(&mut self, ran: impl Iterator<Item = &'r Ran>) {
+    fn note_checks(&mut self, finished: &[Ran]) {
         let mut passed = false;
         let mut errors = Vec::new();
-        for r in ran.filter(|r| is_verify_command(&r.command) || is_test_command(&r.command)) {
+        for r in finished
+            .iter()
+            .filter(|r| is_verify_command(&r.command) || is_test_command(&r.command))
+        {
             if r.ok {
                 passed = true;
             } else if failed_check_ran(r) {
@@ -314,7 +319,7 @@ mod tests {
     }
 
     fn note(strikes: &mut Strikes, r: &Ran) -> Option<&'static str> {
-        strikes.note_reply(&[(r, "boom")], None, false)
+        strikes.note_reply(&[(r, "boom")], std::slice::from_ref(r), None, false)
     }
 
     const CALLS: Option<&str> = Some(super::CALLS);
@@ -324,17 +329,26 @@ mod tests {
     #[test]
     fn two_bad_calls_in_a_row_strike_out_and_a_good_one_between_clears_them() {
         let mut s = Strikes::default();
-        assert_eq!(s.note_reply(&[], Some("missing target_file"), false), None);
+        assert_eq!(
+            s.note_reply(&[], &[], Some("missing target_file"), false),
+            None
+        );
         assert_eq!(note(&mut s, &read(true)), None);
         assert_eq!(note(&mut s, &read(false)), None);
-        assert_eq!(s.note_reply(&[], Some("missing target_file"), false), CALLS);
+        assert_eq!(
+            s.note_reply(&[], &[], Some("missing target_file"), false),
+            CALLS
+        );
     }
 
     #[test]
     fn several_bad_calls_in_one_reply_are_one_strike() {
         let mut s = Strikes::default();
         let bad = read(false);
-        assert_eq!(s.note_reply(&[(&bad, "a"), (&bad, "b")], None, false), None);
+        assert_eq!(
+            s.note_reply(&[(&bad, "a"), (&bad, "b")], &[], None, false),
+            None
+        );
         assert_eq!(note(&mut s, &bad), CALLS);
     }
 
@@ -359,7 +373,7 @@ mod tests {
             Some(ToolErrorKind::Timeout),
         );
         for _ in 0..3 {
-            assert_eq!(s.note_reply(&[(&missed, "no")], None, true), None);
+            assert_eq!(s.note_reply(&[(&missed, "no")], &[], None, true), None);
             assert_eq!(note(&mut s, &slow), None);
         }
     }
@@ -379,10 +393,44 @@ mod tests {
         let mut s = Strikes::default();
         let failed = check(false, "exit 101\nerror[E0308]: mismatched types");
         assert_eq!(
-            s.note_reply(&[(&failed, ""), (&failed, "")], None, false),
+            s.note_reply(&[], &[failed.clone(), failed.clone()], None, false),
             None
         );
         assert_eq!(note(&mut s, &failed), CHECKS);
+    }
+
+    #[test]
+    fn a_check_in_the_background_counts_once_when_it_ends_not_when_it_starts() {
+        let mut ran = Vec::new();
+        let mut s = Strikes::default();
+        let mut step = |r: Ran| {
+            ran.push(r);
+            let finished = crate::post_check::finished_commands(&ran, ran.len() - 1);
+            s.note_reply(&[], &finished, None, false)
+        };
+        let start = |id: &str| {
+            Ran::new(
+                "run_terminal_command",
+                r#"{"command":"cargo test -p app","is_background":true}"#,
+                true,
+                &format!("task id: {id}"),
+                None,
+            )
+        };
+        let read = |id: &str| {
+            Ran::new(
+                "get_command_or_subagent_output",
+                &serde_json::json!({ "task_id": id }).to_string(),
+                true,
+                "status: exited\nexit_code: 101\nerror[E0308]: mismatched types",
+                None,
+            )
+        };
+        assert_eq!(step(start("t1")), None);
+        assert_eq!(step(read("t1")), None);
+        assert_eq!(step(read("t1")), None);
+        assert_eq!(step(start("t2")), None);
+        assert_eq!(step(read("t2")), CHECKS);
     }
 
     #[test]

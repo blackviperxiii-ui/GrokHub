@@ -139,8 +139,10 @@ pub struct StageInput {
     pub throttled: bool,
     /// The loaded model can't see pictures.
     pub blind: bool,
-    /// Prompt tokens the device would read, after compaction.
+    /// Prompt tokens, after compaction.
     pub tokens: u64,
+    /// The part of `tokens` the device drops when the prompt is too long.
+    pub droppable: u64,
     pub images: u32,
     /// Difficulty, 0 to 100.
     pub score: u8,
@@ -180,12 +182,14 @@ pub fn decide(input: &StageInput) -> Option<Verdict> {
     if input.online_kind {
         return Verdict::frontier(Reason::OnlineKind);
     }
-    if input.tokens * 100 > limits.ctx_ceiling * CTX_PERCENT {
+    if input.tokens.saturating_sub(input.droppable) * 100 > limits.ctx_ceiling * CTX_PERCENT {
         return Verdict::frontier(Reason::Context);
     }
+    // A prompt that fits is read whole; a longer one is cut down to fit.
+    let read = input.tokens.min(limits.ctx_ceiling);
     if limits
         .prefill_tok_s
-        .is_some_and(|rate| rate > 0.0 && input.tokens as f64 / rate > PREFILL_MAX_SECS)
+        .is_some_and(|rate| rate > 0.0 && read as f64 / rate > PREFILL_MAX_SECS)
     {
         return Verdict::frontier(Reason::Prefill);
     }
@@ -341,6 +345,20 @@ mod tests {
         };
         assert_eq!(at(4_000), Some((Side::Local, "stage3:fits")));
         assert_eq!(at(4_001), Some((Side::Frontier, "stage2:prefill")));
+        // Guidance the device could drop is still read while the prompt fits.
+        let guided = warm(TIER2);
+        assert_eq!(
+            rule(StageInput {
+                tokens: 8_000,
+                droppable: 6_000,
+                limits: guided.limits.map(|l| Limits {
+                    prefill_tok_s: Some(400.0),
+                    ..l
+                }),
+                ..guided
+            }),
+            Some((Side::Frontier, "stage2:prefill"))
+        );
     }
 
     #[test]
