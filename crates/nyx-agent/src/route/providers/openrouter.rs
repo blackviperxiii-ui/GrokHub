@@ -35,12 +35,15 @@ const AUTH: &str = "https://openrouter.ai/auth";
 const EXCHANGE: &str = "https://openrouter.ai/api/v1/auth/keys";
 /// The name the new key gets on OpenRouter's keys page.
 const KEY_LABEL: &str = "Nyx Agent";
+/// How long the exchange and an account read may take. Both are small, and
+/// somebody is looking at "Waiting".
+const ANSWER_WAIT: Duration = Duration::from_secs(25);
 /// A 429 that doesn't say how long, and the longest pause taken at its word.
 const PAUSE_MS: u64 = 60_000;
 const LONGEST_PAUSE_MS: u64 = DAY_MS;
 
 /// One connect or disconnect at a time: each changes the key, the list and
-/// the grant together.
+/// the grant together. Never held over a request.
 static CHANGING: Mutex<()> = Mutex::new(());
 
 #[cfg(target_os = "windows")]
@@ -160,7 +163,7 @@ fn exchange(config_dir: &Path, code: &str, verifier: &str) -> Result<Zeroizing<S
         ("User-Agent".to_string(), USER_AGENT.to_string()),
         ("Content-Type".into(), "application/json".into()),
     ];
-    let r = transport_for(config_dir).post(EXCHANGE, &headers, &body)?;
+    let r = transport_for(config_dir).post_within(EXCHANGE, &headers, &body, Some(ANSWER_WAIT))?;
     if !(200..300).contains(&r.status) {
         return Err(format!(
             "OpenRouter didn't hand over a key (HTTP {})",
@@ -218,7 +221,11 @@ fn read_account(
     now_ms: u64,
 ) -> Result<OpenRouterQuota, AccountError> {
     let r = transport_for(config_dir)
-        .get(&format!("{}/key", p.api_root()), &p.headers(key))
+        .get_within(
+            &format!("{}/key", p.api_root()),
+            &p.headers(key),
+            ANSWER_WAIT,
+        )
         .map_err(AccountError::Failed)?;
     match r.status {
         200..=299 => serde_json::from_str::<Value>(&r.body)
@@ -293,7 +300,6 @@ pub fn connect(
     stop: &dyn Fn() -> bool,
     now_ms: u64,
 ) -> Result<(), String> {
-    let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     ready_to_connect(config_dir)?;
     let new_key = check_key(new_key)?;
     let (base_url, kind, id) = parse_base_url(OPENROUTER_BASE)?;
@@ -317,6 +323,7 @@ pub fn connect(
         Err(AccountError::Failed(_)) if from == KeyFrom::SignIn => OpenRouterQuota::default(),
         Err(AccountError::Failed(_)) => return Err(NOT_CHECKED.into()),
     };
+    let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     if stop() {
         return Err(STOPPED.into());
     }
@@ -343,6 +350,12 @@ pub fn connect(
         grant_destination(config_dir, &dest, CALL_DATA, UserClick::from_click())?;
     }
     Ok(())
+}
+
+/// Wait out a [`connect`] that is past its last look at `stop`. After this,
+/// one that was told to stop has either saved everything or saves nothing.
+pub fn settle() {
+    drop(CHANGING.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
 /// Remove the key from the keyring, take back every grant for openrouter.ai

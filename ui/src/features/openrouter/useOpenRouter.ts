@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
+  disconnectOpenRouter,
   openRouterSignInStatus,
   startOpenRouterCodeSignIn,
   startOpenRouterSignIn,
@@ -34,10 +35,11 @@ export function useOpenRouter({ onView, reload }: { onView: (next: AiModelsView)
   const [step, setStep] = useState<Step>(IDLE);
   const [busy, setBusy] = useState(false);
   const { note, ok, fail, clear } = useNote();
-  // Leaving the page or opening another way in moves this on, so a late answer is dropped.
+  // Another way in, Cancel or Disconnect moves this on, so a late answer is
+  // dropped. Hiding the page doesn't: what comes of it shows when it is back.
   const round = useRef(0);
 
-  /** Runs one step. True when it went through and this page still shows it. */
+  /** Runs one step. True when it went through and nothing took its place. */
   const run = useCallback(
     async (act: () => Promise<AiModelsView>): Promise<boolean> => {
       const me = round.current;
@@ -50,13 +52,17 @@ export function useOpenRouter({ onView, reload }: { onView: (next: AiModelsView)
         onView(next);
         return true;
       } catch (err) {
-        if (me === round.current) fail(err);
+        if (me === round.current) {
+          if (!QUIET.includes(errorText(err))) fail(err);
+          // It may have gone part of the way, so show where things stand.
+          reload();
+        }
         return false;
       } finally {
-        setBusy(false);
+        if (me === round.current) setBusy(false);
       }
     },
-    [clear, fail, onView],
+    [clear, fail, onView, reload],
   );
 
   /** Waits for a sign-in that reached the browser, then shows it connected. */
@@ -75,8 +81,7 @@ export function useOpenRouter({ onView, reload }: { onView: (next: AiModelsView)
         if (me !== round.current) return;
         const why = errorText(err);
         if (!QUIET.includes(why)) fail(err);
-        // Its answer went to an earlier page, so read what came of it.
-        if (why === NO_SIGN_IN) reload();
+        reload();
       }
       setStep(IDLE);
     },
@@ -90,14 +95,14 @@ export function useOpenRouter({ onView, reload }: { onView: (next: AiModelsView)
       clear();
       try {
         const link = await start();
-        if (me === round.current) then(link);
-      } catch (err) {
-        if (me === round.current) {
-          setStep(IDLE);
-          fail(err);
-        }
-      } finally {
+        if (me !== round.current) return;
         setBusy(false);
+        then(link);
+      } catch (err) {
+        if (me !== round.current) return;
+        setBusy(false);
+        setStep(IDLE);
+        fail(err);
       }
     },
     [clear, fail],
@@ -106,20 +111,34 @@ export function useOpenRouter({ onView, reload }: { onView: (next: AiModelsView)
   const pickUp = useEffectEvent((found: OpenRouterSignInStatus) => {
     if (found.waiting) void follow(found.waiting);
     else if (found.code) setStep({ at: "code", link: found.code });
+    else if (step.at === "code" && !busy) {
+      // The code was used or ran out while nobody looked.
+      setStep(IDLE);
+      reload();
+    }
   });
-  // Hiding Settings runs the cleanup and showing it reads again.
+  // Runs again each time Settings is shown.
   useEffect(() => {
-    const me = ++round.current;
+    let here = true;
+    const me = round.current;
     openRouterSignInStatus().then(
       (found) => {
-        if (me === round.current) pickUp(found);
+        if (here && me === round.current) pickUp(found);
       },
       () => undefined,
     );
     return () => {
-      round.current += 1;
+      here = false;
     };
   }, []);
+
+  /** Closes the way in that is open; its answer no longer counts. */
+  function close() {
+    round.current += 1;
+    setStep(IDLE);
+    setBusy(false);
+    clear();
+  }
 
   return {
     step,
@@ -139,11 +158,13 @@ export function useOpenRouter({ onView, reload }: { onView: (next: AiModelsView)
       if (await run(act)) setStep(IDLE);
     },
     cancel: () => {
-      round.current += 1;
-      setStep(IDLE);
-      setBusy(false);
-      clear();
-      if (step.at !== "key") stopOpenRouterSignIn().catch(fail);
+      close();
+      // It may have connected just before.
+      stopOpenRouterSignIn().then(reload, fail);
+    },
+    disconnect: () => {
+      close();
+      return run(disconnectOpenRouter);
     },
   };
 }

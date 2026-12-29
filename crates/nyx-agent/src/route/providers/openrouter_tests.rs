@@ -643,3 +643,13 @@ fn free_automatic_never_picks_a_paid_model_even_with_credit() {
     set_free_only(&dir, false).unwrap();
     assert_eq!(pick(vec![listed(PAID, 50)], hard), PAID);
 }
+
+#[test]
+fn a_first_key_that_cant_be_listed_doesnt_stay_in_the_keyring() {
+    let (dir, _wire, ring) = setup("no-list");
+    // A folder where the list goes: it can't be written.
+    let list = providers_path(&dir);
+    std::fs::create_dir_all(list.join("in-the-way")).unwrap();
+    assert!(sign_in(&dir, NEW).is_err());
+    assert_eq!(ring.keys.get(ID).unwrap().as_deref(), None);
+}

@@ -5,7 +5,8 @@
 //!
 //! - A refresh lists what each source offers (xAI for your sign-in, Local AI,
 //!   the providers you added) on [`RefreshClock`]'s schedule, and again when
-//!   the sign-in, Local AI or the added providers change. A plan sign-in then
+//!   the sign-in, Local AI or the added providers change. An added provider
+//!   that gave no list is asked again a minute later, then less often. A plan sign-in then
 //!   probes the models it hasn't met and rebuilds the routing table.
 //! - Passive health from real calls is folded in every [`FOLD_EVERY_MS`].
 //! - Every [`LEARN_EVERY_MS`] the accuracy guard reverts a class whose
@@ -21,7 +22,9 @@ use std::path::Path;
 
 use nyx_core::model_registry::profile::read_profiles;
 use nyx_core::model_registry::store::load_registry;
-use nyx_core::model_registry::{CatalogSource, Credential, RefreshClock, RegistryEvent};
+use nyx_core::model_registry::{
+    CatalogSource, Credential, RefreshClock, RefreshReason, RegistryEvent, SourceKind,
+};
 
 use super::heal::{heal_messages, joined_messages, HealMsg, HealNotes};
 use super::local::{self, LocalSource};
@@ -55,7 +58,17 @@ pub struct Upkeep {
     clock: RefreshClock,
     last_fold_ms: Option<u64>,
     last_learn_ms: Option<u64>,
+    /// A provider you added gave no list: when to ask again, and how many
+    /// times in a row it hasn't.
+    retry: Option<(u64, u32)>,
 }
+
+/// The sources that are providers you added.
+const ADDED: [SourceKind; 2] = [SourceKind::OpenAiCompatible, SourceKind::Anthropic];
+/// The first wait before asking a silent provider again. Each one after is
+/// twice as long, up to about an hour.
+const RETRY_MS: u64 = 60_000;
+const RETRY_DOUBLINGS: u32 = 6;
 
 impl Upkeep {
     pub fn new(now_ms: u64) -> Self {
@@ -63,6 +76,7 @@ impl Upkeep {
             clock: RefreshClock::new(now_ms),
             last_fold_ms: None,
             last_learn_ms: None,
+            retry: None,
         }
     }
 
@@ -81,10 +95,26 @@ impl Upkeep {
                 .extend(heal_after(config_dir, &events, &[], now_ms));
         }
         let stamp = stamp(config_dir, sign_in);
-        if self.clock.due(now_ms, true, None, &stamp).is_some() {
+        self.clock.demand |= self.retry.is_some_and(|(at, _)| now_ms >= at);
+        if let Some(reason) = self.clock.due(now_ms, true, None, &stamp) {
             self.clock.ran(now_ms, None, &stamp);
             let (done, joined) = refresh(config_dir, now_ms, sign_in);
             self.clock.signal |= done.signal;
+            let tries = match self.retry {
+                // A new key or provider starts over.
+                Some((_, tries)) if reason != RefreshReason::Auth => tries,
+                _ => 0,
+            };
+            self.retry = done
+                .failed
+                .iter()
+                .any(|kind| ADDED.contains(kind))
+                .then(|| {
+                    (
+                        now_ms + (RETRY_MS << tries),
+                        (tries + 1).min(RETRY_DOUBLINGS),
+                    )
+                });
             ran.notices
                 .extend(heal_after(config_dir, &done.events, &joined, now_ms));
             ran.refreshed = Some(done);
@@ -377,6 +407,71 @@ mod tests {
             ),
             "key;local=false;providers=0;chatgpt=0"
         );
+    }
+
+    /// OpenRouter was busy just after connecting: its models come a minute
+    /// later, not with the next refresh hours on.
+    #[test]
+    fn an_added_provider_that_gave_no_list_is_asked_again_soon() {
+        use crate::route::providers::{
+            use_transport_for, use_vault_for, HttpReply, MemoryVault, ProviderTransport,
+        };
+        use std::sync::atomic::{AtomicU16, Ordering};
+        struct Listing(AtomicU16);
+        impl ProviderTransport for Listing {
+            fn get(&self, url: &str, _: &[(String, String)]) -> Result<HttpReply, String> {
+                let body = if url.contains("/models") {
+                    r#"{"data":[{"id":"vendor/a:free"}]}"#
+                } else {
+                    "{}"
+                };
+                Ok(HttpReply {
+                    status: self.0.load(Ordering::SeqCst),
+                    body: body.into(),
+                    headers: Vec::new(),
+                })
+            }
+            fn post(&self, _: &str, _: &[(String, String)], _: &str) -> Result<HttpReply, String> {
+                Err("not asked here".into())
+            }
+        }
+        let dir = temp("retry");
+        crate::harness::use_key_store_for(&dir, Arc::new(crate::harness::MemoryKeyStore::new()));
+        use_vault_for(&dir, Arc::new(MemoryVault::default()));
+        let wire = Arc::new(Listing(AtomicU16::new(503)));
+        use_transport_for(&dir, wire.clone());
+        providers::add_provider(
+            &dir,
+            providers::OPENROUTER_BASE,
+            "sk-abcdefghijklmnopqrstuv",
+            1,
+        )
+        .unwrap();
+        crate::harness::grant_destination(
+            &dir,
+            "openrouter.ai",
+            providers::CALL_DATA,
+            crate::harness::UserClick::from_click(),
+        )
+        .unwrap();
+        let mut upkeep = Upkeep::new(0);
+        let mut ran = |at: u64| upkeep.tick(&dir, at, &None).refreshed;
+        let t = FIRST_REFRESH_MS;
+        assert_eq!(
+            ran(t).unwrap().failed.last(),
+            Some(&SourceKind::OpenAiCompatible)
+        );
+        assert!(ran(t + RETRY_MS - 1).is_none());
+        assert!(ran(t + RETRY_MS).is_some());
+        // Still nothing, so the next look is twice as far off.
+        assert!(ran(t + 3 * RETRY_MS - 1).is_none());
+        wire.0.store(200, Ordering::SeqCst);
+        assert!(ran(t + 3 * RETRY_MS).is_some());
+        assert!(load_registry(&dir)
+            .models
+            .contains_key("openrouter/vendor/a:free"));
+        // Listed: back to the usual schedule.
+        assert!(ran(t + 60 * RETRY_MS).is_none());
     }
 
     #[test]

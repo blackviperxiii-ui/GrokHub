@@ -5,9 +5,9 @@
 //! A browser may resolve `localhost` to IPv4 or IPv6, so both loopback
 //! addresses listen on one port. Nothing listens beyond this computer.
 
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nyx_core::pkce::Callback;
 use zeroize::Zeroizing;
@@ -15,8 +15,9 @@ use zeroize::Zeroizing;
 const PATH: &str = "/callback";
 /// Ports tried when something else has the same port on `[::1]`.
 const PORT_TRIES: usize = 16;
-/// How long a connection may take to say what it wants. A browser opens spare
-/// ones that stay silent, and they must not hold up the real callback.
+/// How long a connection may take, in all, to say what it wants. A browser
+/// opens spare ones that stay silent, and neither they nor one that trickles
+/// bytes may hold up the real callback.
 const READ_WAIT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(40);
 
@@ -123,12 +124,31 @@ fn listen(at: std::net::SocketAddr) -> std::io::Result<TcpListener> {
     Ok(listener)
 }
 
+/// A connection read until `until` and no longer.
+struct Until<'a> {
+    stream: &'a TcpStream,
+    until: Instant,
+}
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
 /// Read one request and answer it. `None`: the wait goes on.
 fn answer(stream: &mut TcpStream, state: &str) -> Option<Result<Zeroizing<String>, NoCode>> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(READ_WAIT));
     let _ = stream.set_write_timeout(Some(READ_WAIT));
-    let head = Zeroizing::new(crate::loopback::request_line(stream));
+    let head = Zeroizing::new(crate::loopback::request_line(&mut Until {
+        stream,
+        until: Instant::now() + READ_WAIT,
+    }));
     let (reply, ended) = match nyx_core::pkce::read_callback(&head, state, PATH) {
         Callback::Stray => (
             "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),

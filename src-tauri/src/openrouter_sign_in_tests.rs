@@ -31,11 +31,18 @@ impl Drop for Dir {
 
 /// OpenRouter, faked: a key for `good-code`, else a 403, and a free account.
 #[derive(Default)]
-struct KeyWire(Mutex<Vec<String>>);
+struct KeyWire(Mutex<Vec<String>>, Hook);
+
+/// Run once, while OpenRouter is being asked about an account.
+type Hook = Mutex<Option<Box<dyn Fn() + Send>>>;
 
 impl ProviderTransport for KeyWire {
     fn get(&self, url: &str, _: &[(String, String)]) -> Result<HttpReply, String> {
         self.0.lock().unwrap().push(url.to_string());
+        let meanwhile = self.1.lock().unwrap().take();
+        if let Some(act) = meanwhile {
+            act();
+        }
         Ok(HttpReply {
             status: 200,
             body: r#"{"data":{"is_free_tier":true}}"#.into(),
@@ -475,4 +482,53 @@ fn with_no_keychain_no_page_opens() {
     assert_eq!(start_code(&config, |_: &str| Ok(())).unwrap_err(), err);
     assert!(opened.lock().unwrap().is_empty());
     assert!(wire.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn cancelling_a_pasted_code_or_key_on_its_way_saves_nothing() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let (config, wire) = dir("cancel-paste");
+    start_code(&config, |_: &str| Ok(())).expect("code");
+    *wire.1.lock().unwrap() = Some(Box::new(stop));
+    assert_eq!(
+        finish_code(&config, "good-code", false).unwrap_err(),
+        STOPPED
+    );
+    assert_eq!(status().code, None);
+    *wire.1.lock().unwrap() = Some(Box::new(stop));
+    assert_eq!(paste_key(&config, KEY, false).unwrap_err(), STOPPED);
+    assert!(!providers::has_key(&config, "openrouter"));
+    // Left alone, the same key connects.
+    let v = paste_key(&config, KEY, false).expect("connected");
+    assert_eq!(v.openrouter.connection, Connection::Connected);
+}
+
+#[test]
+fn disconnecting_while_a_key_is_on_its_way_stays_disconnected() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let (config, wire) = dir("disconnect-paste");
+    let at = config.to_path_buf();
+    *wire.1.lock().unwrap() = Some(Box::new(move || {
+        crate::openrouter_account::disconnect(&at).expect("disconnected");
+    }));
+    assert_eq!(paste_key(&config, KEY, false).unwrap_err(), STOPPED);
+    assert!(!providers::has_key(&config, "openrouter"));
+}
+
+#[test]
+fn a_new_sign_in_doesnt_wait_for_a_stopped_one_still_in_a_request() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let (config, wire) = dir("stalled");
+    let (go, held) = mpsc::channel::<()>();
+    *wire.1.lock().unwrap() = Some(Box::new(move || {
+        let _ = held.recv_timeout(Duration::from_secs(20));
+    }));
+    start(&config, approving("good-code", Arc::default()), false).expect("started");
+    until(|| wire.0.lock().unwrap().len() == 2);
+    stop();
+    start(&config, silent(Arc::default()), false).expect("started again at once");
+    go.send(()).unwrap();
+    stop();
+    assert_eq!(wait().unwrap_err(), STOPPED);
+    assert!(!providers::has_key(&config, "openrouter"));
 }

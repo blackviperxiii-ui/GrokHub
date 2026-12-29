@@ -48,7 +48,10 @@ pub fn standing(config_dir: &Path, now_ms: u64) -> QuotaLedger {
 }
 
 /// Load, change and save the ledger as one step. Returns the saved ledger.
-pub(super) fn update(config_dir: &Path, change: impl FnOnce(&mut QuotaLedger) -> bool) -> QuotaLedger {
+pub(super) fn update(
+    config_dir: &Path,
+    change: impl FnOnce(&mut QuotaLedger) -> bool,
+) -> QuotaLedger {
     let _one = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let mut ledger = load_quota(config_dir);
     if change(&mut ledger) {
@@ -126,11 +129,7 @@ pub fn run_quota_checks(config_dir: &Path, xai_bearer: Option<&str>, now_ms: u64
 /// Read OpenRouter's account now, whether or not a check is due, and keep what
 /// it says. An error leaves the last known state, less what the error itself
 /// says (a refused key, a pause).
-pub fn check_openrouter(
-    config_dir: &Path,
-    p: &Provider,
-    now_ms: u64,
-) -> Result<(), AccountError> {
+pub fn check_openrouter(config_dir: &Path, p: &Provider, now_ms: u64) -> Result<(), AccountError> {
     let read = openrouter::saved_account(config_dir, p, now_ms)
         .inspect_err(|why| note_openrouter_check(config_dir, why, now_ms))?;
     update(config_dir, |ledger| {
@@ -371,7 +370,10 @@ mod tests {
         };
         // Seed a FreeOnly read, then a free model's 402 stands it Negative.
         let seed = QuotaLedger {
-            openrouter: nyx_core::model_registry::quota::parse_openrouter_key(&json!({"data": {"is_free_tier": true}}), NOON),
+            openrouter: nyx_core::model_registry::quota::parse_openrouter_key(
+                &json!({"data": {"is_free_tier": true}}),
+                NOON,
+            ),
             ..Default::default()
         };
         save_quota(&dir, &seed).unwrap();

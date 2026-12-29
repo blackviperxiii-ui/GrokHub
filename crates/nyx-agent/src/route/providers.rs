@@ -552,13 +552,12 @@ pub fn add_provider_as(
     let kind = kind.unwrap_or(detected);
     let key = check_key(key)?;
     // The keyring library's own message says nothing a person can act on.
-    vault_for(config_dir)
-        .ok_or_else(|| KEYRING_OFF.to_string())?
-        .set(&id, key)
-        .map_err(|_| KEYRING_OFF.to_string())?;
+    let vault = vault_for(config_dir).ok_or_else(|| KEYRING_OFF.to_string())?;
+    vault.set(&id, key).map_err(|_| KEYRING_OFF.to_string())?;
     forget_key_cache(config_dir, &id);
     forget_listing(config_dir, &id);
     let mut all = saved_rows(config_dir);
+    let first = !all.iter().any(|x| x.id == id);
     let p = Provider {
         id: id.clone(),
         kind,
@@ -571,7 +570,14 @@ pub fn add_provider_as(
         Some(slot) => *slot = p.clone(),
         None => all.push(p.clone()),
     }
-    save_providers(config_dir, &all)?;
+    if let Err(why) = save_providers(config_dir, &all) {
+        // No row would say this key is there, so nothing could remove it.
+        if first {
+            let _ = vault.delete(&id);
+            forget_key_cache(config_dir, &id);
+        }
+        return Err(why);
+    }
     Ok(p)
 }
 
@@ -920,6 +926,17 @@ pub struct HttpStream {
 /// How provider requests leave. Tests use a counting fake: zero network.
 pub trait ProviderTransport: Send + Sync {
     fn get(&self, url: &str, headers: &[(String, String)]) -> Result<HttpReply, String>;
+    /// `get` that gives up after `limit`. Fakes that never block can keep
+    /// this default.
+    fn get_within(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        limit: Duration,
+    ) -> Result<HttpReply, String> {
+        let _ = limit;
+        self.get(url, headers)
+    }
     fn post(
         &self,
         url: &str,
@@ -1016,6 +1033,19 @@ fn reply(r: Result<nyx_core::http::Response, nyx_core::http::Error>) -> Result<H
 impl ProviderTransport for UreqTransport {
     fn get(&self, url: &str, headers: &[(String, String)]) -> Result<HttpReply, String> {
         let mut req = agent().get(url).any_status();
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        reply(req.call())
+    }
+
+    fn get_within(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        limit: Duration,
+    ) -> Result<HttpReply, String> {
+        let mut req = agent().get(url).any_status().timeout(limit);
         for (k, v) in headers {
             req = req.header(k, v);
         }

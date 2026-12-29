@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { StrictMode, useState } from "react";
+import { Activity, StrictMode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AiModelsView, OpenRouterSignIn, OpenRouterSignInStatus, OpenRouterView } from "../../api";
 
@@ -154,6 +154,29 @@ describe("connecting", () => {
     expect(await screen.findByText(/21 free models are ready/)).toBeVisible();
   });
 
+  it.each(["connected", "cancelled"])("shows what came of it when Settings was hidden meanwhile: %s", async (end) => {
+    const wait = later<AiModelsView>();
+    api.startOpenRouterSignIn.mockResolvedValue(LINK);
+    api.waitOpenRouterSignIn.mockReturnValue(wait.promise);
+    const at = (mode: "visible" | "hidden") => (
+      <Activity mode={mode}>
+        <Page first={DISCONNECTED} />
+      </Activity>
+    );
+    const { rerender } = render(at("visible"));
+    await userEvent.click(button("Connect OpenRouter"));
+    await screen.findByText(/within 10 minutes/);
+    rerender(at("hidden"));
+    await act(async () => {
+      if (end === "connected") wait.settle(page(CONNECTED));
+      else wait.refuse("Connection cancelled");
+    });
+    rerender(at("visible"));
+    if (end === "connected") expect(await screen.findByText(/21 free models are ready/)).toBeVisible();
+    else expect(await screen.findByRole("alert")).toHaveTextContent("Connection cancelled");
+    expect(screen.queryByText("Waiting")).toBeNull();
+  });
+
   it("picks a waiting sign-in up once under StrictMode", async () => {
     api.openRouterSignInStatus.mockResolvedValue({ waiting: LINK, code: null });
     api.waitOpenRouterSignIn.mockReturnValue(new Promise(() => {}));
@@ -195,6 +218,20 @@ describe("other ways in", () => {
     expect(await screen.findByLabelText("Code from OpenRouter")).toBeVisible();
   });
 
+  it("cancels a key on its way and reads where that left things", async () => {
+    const sent = later<AiModelsView>();
+    api.connectOpenRouterKey.mockReturnValue(sent.promise);
+    show();
+    await userEvent.click(button("Use an API key"));
+    await userEvent.type(screen.getByLabelText("OpenRouter API key"), "sk-abcdefghijklmnopqrstuv{Enter}");
+    await userEvent.click(button("Cancel"));
+    expect(api.stopOpenRouterSignIn).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+    await act(async () => sent.refuse("OpenRouter sign-in stopped"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(button("Connect OpenRouter")).toBeEnabled();
+  });
+
   it("asks for the code again when the page comes back", async () => {
     api.openRouterSignInStatus.mockResolvedValue({ waiting: null, code: LINK });
     show();
@@ -229,6 +266,27 @@ describe("a saved connection", () => {
     );
     expect(button("Connect OpenRouter")).toBeEnabled();
     expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("disconnects with a code form open, and the form goes too", async () => {
+    api.startOpenRouterCodeSignIn.mockResolvedValue(LINK);
+    api.openRouterSignInStatus.mockResolvedValue({ waiting: null, code: LINK });
+    api.disconnectOpenRouter.mockResolvedValue(page(DISCONNECTED));
+    show(CONNECTED);
+    await screen.findByLabelText("Code from OpenRouter");
+    await userEvent.click(button("OpenRouter options"));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Disconnect" }));
+    expect(await screen.findByRole("link", { name: "Delete the key on OpenRouter too" })).toBeVisible();
+    expect(screen.queryByLabelText("Code from OpenRouter")).toBeNull();
+  });
+
+  it("reads the page again when a disconnect only got part of the way", async () => {
+    api.disconnectOpenRouter.mockRejectedValue("The keyring isn't available");
+    show(CONNECTED);
+    await userEvent.click(button("OpenRouter options"));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Disconnect" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The keyring isn't available");
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 
   it("reconnects from the menu", async () => {

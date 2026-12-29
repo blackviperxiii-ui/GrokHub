@@ -182,7 +182,7 @@ pub fn loopback_hit(
 }
 
 /// What one request to a sign-in's callback port is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Callback {
     /// This sign-in's answer: its `state` came back with one code.
     Code(String),
@@ -192,6 +192,18 @@ pub enum Callback {
     NotThisSignIn,
     /// A favicon, a prefetch or another path or method.
     Stray,
+}
+
+/// The code buys a key, so it never prints.
+impl std::fmt::Debug for Callback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Code(_) => "Code(..)",
+            Self::Denied => "Denied",
+            Self::NotThisSignIn => "NotThisSignIn",
+            Self::Stray => "Stray",
+        })
+    }
 }
 
 /// Read a request to `GET {path}`. Unlike [`loopback_hit`] a request that
@@ -236,6 +248,12 @@ mod tests {
         let hit = loopback_hit(raw, "st", "ChatGPT sign-in", "/auth/callback").unwrap();
         assert_eq!(hit, ("abc".into(), Some("issued".into())));
         assert!(loopback_code(raw, "st", "ChatGPT sign-in").is_err());
+    }
+
+    #[test]
+    fn a_printed_callback_hides_its_code() {
+        let code = Callback::Code("c-1".into());
+        assert_eq!(format!("{code:?}"), "Code(..)");
     }
 
     #[test]

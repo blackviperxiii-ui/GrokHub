@@ -183,3 +183,20 @@ fn mcp_and_chatgpt_sign_ins_keep_their_127_0_0_1_redirect() {
     let (_plan, redirect) = crate::loopback::bind_path("/auth/callback").unwrap();
     assert!(redirect.starts_with("http://127.0.0.1:") && redirect.ends_with("/auth/callback"));
 }
+
+#[test]
+fn a_connection_that_trickles_bytes_doesnt_hold_up_the_real_callback() {
+    let callback = LocalCallback::bind().unwrap();
+    let at: SocketAddr = (Ipv4Addr::LOCALHOST, callback.port).into();
+    let mut slow = TcpStream::connect(at).unwrap();
+    std::thread::spawn(move || {
+        // Never a line end, and never silent for as long as one read may wait.
+        while slow.write_all(b"x").is_ok() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+    let started = std::time::Instant::now();
+    let (code, _) = drive(callback, at, &["GET /callback?code=real&state=s1"]);
+    assert_eq!(code.as_deref(), Ok("real"));
+    assert!(started.elapsed() < Duration::from_secs(10));
+}

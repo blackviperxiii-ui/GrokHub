@@ -36,8 +36,6 @@ pub const WAITED_ELSEWHERE: &str = "This sign-in moved to a newer page.";
 pub const STOPPED: &str = openrouter::STOPPED;
 /// A code with no sign-in to go with it.
 pub const NO_CODE: &str = "That code's sign-in has ended. Start again for a new one.";
-/// A start while a stopped sign-in is still ending.
-const STILL_STOPPING: &str = "The last sign-in is still stopping. Try again in a moment.";
 /// The flow tried to open a page that isn't OpenRouter's sign-in page.
 const NOT_THE_PAGE: &str = "That page isn't OpenRouter's sign-in page, so it wasn't opened.";
 /// How long the start waits for the flow to reach the browser.
@@ -67,10 +65,14 @@ static SIGN_IN: Mutex<Option<Running>> = Mutex::new(None);
 static NEWEST_WAIT: AtomicU64 = AtomicU64::new(0);
 /// The sign-in a pasted code belongs to, until it is used, stopped or expired.
 static CODE: Mutex<Option<CodeWait>> = Mutex::new(None);
+/// Moves on when a code or a key being pasted should no longer connect.
+static PASTE: AtomicU64 = AtomicU64::new(0);
 
 struct CodeWait {
     sign_in: CodeSignIn,
     started: SignInStarted,
+    /// [`PASTE`] when it started.
+    round: u64,
 }
 
 /// What a page that just loaded picks up: a sign-in that waits for the
@@ -111,20 +113,18 @@ fn start_within(
 ) -> Result<SignInStarted, String> {
     openrouter::ready_to_connect(config_dir)?;
     // One way in at a time.
-    take_code();
+    end_paste();
     let mut slot = SIGN_IN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(running) = slot.as_ref() {
-        if !running.flow.is_finished() {
-            return if running.stop.load(Ordering::SeqCst) {
-                Err(STILL_STOPPING.into())
-            } else {
-                Ok(running.started.clone())
-            };
+        if !running.flow.is_finished() && !running.stop.load(Ordering::SeqCst) {
+            return Ok(running.started.clone());
         }
     }
-    // A sign-in that ended with nobody waiting: its key is already saved.
-    if let Some(ended) = slot.take() {
-        let _ = ended.flow.join();
+    // One that ended with nobody waiting has saved its key. One that was
+    // stopped may still be in a request, and saves nothing when that ends. A
+    // wait for either has nothing to do with the one that starts here.
+    if slot.take().is_some() {
+        NEWEST_WAIT.fetch_add(1, Ordering::SeqCst);
     }
     let (tell, told) = mpsc::channel::<(String, Result<(), String>)>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -245,6 +245,7 @@ pub fn start_code(
 ) -> Result<SignInStarted, String> {
     openrouter::ready_to_connect(config_dir)?;
     stop();
+    let round = PASTE.load(Ordering::SeqCst);
     let sign_in = CodeSignIn::start();
     let opened = if sign_in_page_ok(&sign_in.url) {
         open(&sign_in.url)
@@ -259,6 +260,7 @@ pub fn start_code(
     *codes() = Some(CodeWait {
         sign_in,
         started: started.clone(),
+        round,
     });
     Ok(started)
 }
@@ -269,23 +271,50 @@ pub fn finish_code(config_dir: &Path, code: &str, other_ai: bool) -> Result<AiMo
     let waiting = take_code()
         .filter(|c| !c.sign_in.expired())
         .ok_or(NO_CODE)?;
+    let round = waiting.round;
     let key = match waiting.sign_in.key(config_dir, code) {
         Ok(key) => key,
         Err(why) => {
-            codes().get_or_insert(waiting);
+            let mut slot = codes();
+            if !paste_ended(round) {
+                slot.get_or_insert(waiting);
+            }
             return Err(why);
         }
     };
-    openrouter_account::connect(config_dir, &key, KeyFrom::SignIn, other_ai, &|| false)
+    openrouter_account::connect(config_dir, &key, KeyFrom::SignIn, other_ai, &|| {
+        paste_ended(round)
+    })
 }
 
-/// Stop the sign-in that waits: its port closes and nothing is saved. The
-/// page's [`wait`] ends with [`STOPPED`]. Nothing to stop is fine.
-pub fn stop() {
+/// Connect with a key the person has, once OpenRouter knows it.
+pub fn paste_key(config_dir: &Path, key: &str, other_ai: bool) -> Result<AiModelsView, String> {
+    let round = PASTE.load(Ordering::SeqCst);
+    openrouter_account::connect(config_dir, key, KeyFrom::Pasted, other_ai, &|| {
+        paste_ended(round)
+    })
+}
+
+fn paste_ended(round: u64) -> bool {
+    PASTE.load(Ordering::SeqCst) != round
+}
+
+/// A pasted code or key that is on its way no longer connects, and a code
+/// asked for is forgotten.
+fn end_paste() {
+    PASTE.fetch_add(1, Ordering::SeqCst);
     take_code();
+}
+
+/// Stop whichever way in is open: the port closes, and once this returns
+/// nothing more is saved. The page's [`wait`] ends with [`STOPPED`]. Nothing
+/// to stop is fine.
+pub fn stop() {
+    end_paste();
     if let Some(running) = SIGN_IN.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         running.stop.store(true, Ordering::SeqCst);
     }
+    openrouter::settle();
 }
 
 /// The sign-in's flow has ended (tests wait on it instead of sleeping).

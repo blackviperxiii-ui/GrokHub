@@ -4,7 +4,6 @@ import {
   allowAiProvider,
   checkOpenRouter,
   connectOpenRouterKey,
-  disconnectOpenRouter,
   finishOpenRouterCodeSignIn,
   getAiModels,
   setOpenRouterFreeOnly,
@@ -87,7 +86,7 @@ export function OpenRouterSection({
 
   async function disconnect() {
     setLeft(false);
-    if (await or.run(disconnectOpenRouter)) setLeft(true);
+    if (await or.disconnect()) setLeft(true);
   }
 
   return (

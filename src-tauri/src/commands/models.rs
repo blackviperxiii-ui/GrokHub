@@ -8,7 +8,6 @@ use crate::{
     ai_models, capabilities, chatgpt_sign_in, local_ai, local_engine, local_use, model_library,
     off_main, opener, openrouter_account, openrouter_sign_in, prompt_tidy, ShellState,
 };
-use nyx_agent::route::providers::openrouter::KeyFrom;
 
 #[tauri::command]
 pub(crate) async fn get_ai_models(
@@ -133,16 +132,8 @@ pub(crate) async fn connect_openrouter_key(
 ) -> Result<ai_models::AiModelsView, String> {
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
     let dir = state.config_dir.clone();
-    off_main(move || {
-        openrouter_account::connect(
-            &dir,
-            &key,
-            KeyFrom::Pasted,
-            openrouter_account::other_ai(&dir),
-            &|| false,
-        )
-    })
-    .await?
+    off_main(move || openrouter_sign_in::paste_key(&dir, &key, openrouter_account::other_ai(&dir)))
+        .await?
 }
 
 /// Removes OpenRouter's key and grant and what was read about the account.
