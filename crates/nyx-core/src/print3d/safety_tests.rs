@@ -1,0 +1,327 @@
+use serde_json::json;
+
+use super::super::profiles::{Overrides, ProfileRegistry, Tuning};
+use super::*;
+
+const K2: &str = "Creality K2 Plus 0.4 nozzle";
+const PLA: &str = "Hyper PLA @K2 Plus-all";
+const PETG: &str = "Generic PETG @K2 Plus-all";
+const ABS: &str = "Hyper ABS @K2 Plus-all";
+const TPU: &str = "Generic TPU @K2 Plus-all";
+
+fn job(filaments: &[&str], chosen: serde_json::Value) -> ResolvedProfiles {
+    let registry = ProfileRegistry::bundled().unwrap();
+    let mut profiles = registry.resolve(K2, None, filaments).unwrap();
+    profiles.tune(Tuning::default(), &[]).unwrap();
+    correct_presets(&mut profiles);
+    let chosen: Overrides = serde_json::from_value(chosen).unwrap();
+    profiles.override_settings(&chosen).unwrap();
+    profiles
+}
+
+fn check(
+    profiles: &ResolvedProfiles,
+    filaments: &[FilamentFacts],
+    shape: Option<&ModelAnalysis>,
+) -> Vec<Finding> {
+    let capabilities = ProfileRegistry::bundled()
+        .unwrap()
+        .capabilities(K2)
+        .unwrap();
+    let summary = profiles.summary();
+    let names: Vec<&str> = summary["filaments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap())
+        .collect();
+    let preset = job(&names, json!({}));
+    Job {
+        preset: &preset,
+        profiles,
+        filaments,
+        capabilities: &capabilities,
+        analysis: shape,
+    }
+    .check()
+}
+
+/// A 40 mm cube that needs nothing.
+fn cube() -> ModelAnalysis {
+    use super::super::model_analysis::{Bridges, FlatUndersides, Joints, Overhangs, Stance, Thin};
+    ModelAnalysis {
+        size_mm: [40.0; 3],
+        fits_bed: Some(true),
+        triangles: 12,
+        bodies: 1,
+        filaments: 1,
+        overhangs: Overhangs::default(),
+        flat_undersides: FlatUndersides::default(),
+        bridges: Bridges::default(),
+        stance: Stance {
+            contact_area_mm2: 1600.0,
+            smallest_contact_mm2: 1600.0,
+            base_width_mm: 40.0,
+            height_mm: 40.0,
+            height_to_base: 1.0,
+            longest_side_mm: 56.57,
+        },
+        thin: Thin::default(),
+        joints: Joints::default(),
+        sloped_top_area_mm2: 0.0,
+    }
+}
+
+/// The only finding, as rule, severity, message and fix.
+fn only(found: Vec<Finding>) -> (Rule, Severity, String, Option<Fix>) {
+    assert_eq!(found.len(), 1, "{found:?}");
+    let f = found.into_iter().next().unwrap();
+    (f.rule, f.severity, f.message, f.fix)
+}
+
+fn settings(fix: Option<Fix>) -> serde_json::Value {
+    json!(fix.unwrap().settings)
+}
+
+#[test]
+fn tpu_never_feeds_from_the_cfs() {
+    let profiles = job(&[TPU], json!({}));
+    let in_slot = |slot: &str| FilamentFacts {
+        slot: Some(slot.into()),
+        ..FilamentFacts::default()
+    };
+    let (rule, severity, message, fix) = only(check(&profiles, &[in_slot("A2")], None));
+    assert_eq!((rule, severity), (Rule::TpuInCfs, Severity::Block));
+    assert_eq!(message, "TPU is mapped to CFS slot A2. It is too soft for the CFS and jams there, so it has to feed from the side spool.");
+    assert_eq!(fix.unwrap().side_spool, [0]);
+    assert_eq!(check(&profiles, &[in_slot(SIDE_SPOOL)], None), []);
+    assert_eq!(check(&profiles, &[in_slot("Extruder 1")], None), []);
+    assert_eq!(check(&job(&[PLA], json!({})), &[in_slot("A2")], None), []);
+}
+
+#[test]
+fn calibration_is_off_for_tpu_and_on_for_the_rest() {
+    let calibrates = |p: &ResolvedProfiles| p.setting(SettingKey::Calibration);
+    assert_eq!(calibrates(&job(&[PLA], json!({}))), Some(true.into()));
+    assert_eq!(calibrates(&job(&[TPU], json!({}))), Some(false.into()));
+    let (rule, severity, _, fix) =
+        only(check(&job(&[TPU], json!({"calibration": true})), &[], None));
+    assert_eq!((rule, severity), (Rule::TpuCalibration, Severity::Block));
+    assert_eq!(settings(fix), json!({"calibration": false}));
+}
+
+#[test]
+fn tpu_flow_stays_at_3() {
+    let registry = ProfileRegistry::bundled().unwrap();
+    let mut fastest: f64 = 0.0;
+    for machine in registry.machines() {
+        for name in registry.compatible_filaments(machine) {
+            if registry.material(name).is_some_and(is_soft) {
+                let process = registry.compatible_processes(machine).next();
+                let mut p = registry.resolve(machine, process, &[name]).unwrap();
+                correct_presets(&mut p);
+                fastest = fastest.max(p.setting(SettingKey::MaxFlow).unwrap().number().unwrap());
+            }
+        }
+    }
+    assert_eq!(fastest, 3.0);
+    let (rule, severity, message, fix) =
+        only(check(&job(&[TPU], json!({"maxFlow": 8})), &[], None));
+    assert_eq!((rule, severity), (Rule::TpuFlow, Severity::Block));
+    assert_eq!(
+        message,
+        "A flow of 8 mm³/s is too fast for TPU, which buckles in the extruder above 3 mm³/s."
+    );
+    assert_eq!(settings(fix), json!({"maxFlow": 3.0}));
+}
+
+#[test]
+fn pla_and_petg_keep_a_cool_chamber() {
+    for (filament, material) in [(PLA, "PLA"), (PETG, "PETG")] {
+        assert_eq!(
+            check(&job(&[filament], json!({"chamberTemp": 35})), &[], None),
+            []
+        );
+        let (rule, severity, message, fix) = only(check(
+            &job(&[filament], json!({"chamberTemp": 50})),
+            &[],
+            None,
+        ));
+        assert_eq!((rule, severity), (Rule::ChamberTemp, Severity::Block));
+        assert_eq!(message, format!("A 50 °C chamber is too warm for {material}. It goes soft in the extruder and clogs above 35 °C."));
+        assert_eq!(settings(fix), json!({"chamberTemp": 35.0}));
+    }
+    assert_eq!(
+        check(&job(&[ABS], json!({"chamberTemp": 50})), &[], None),
+        []
+    );
+}
+
+#[test]
+fn temperatures_fit_the_loaded_material() {
+    let (rule, severity, message, fix) =
+        only(check(&job(&[PLA], json!({"nozzleTemp": 280})), &[], None));
+    assert_eq!((rule, severity), (Rule::NozzleTemp, Severity::Block));
+    assert_eq!(
+        message,
+        "A 280 °C nozzle is too hot for PLA, which prints from 180 to 240 °C."
+    );
+    assert_eq!(settings(fix), json!({"nozzleTemp": null}));
+    let (rule, _, message, _) = only(check(&job(&[ABS], json!({"bedTemp": 40})), &[], None));
+    assert_eq!(rule, Rule::BedTemp);
+    assert_eq!(
+        message,
+        "A 40 °C bed is too cold for ABS, which prints from 70 to 120 °C."
+    );
+
+    let loaded = FilamentFacts {
+        slot: Some("A1".into()),
+        loaded: Some("PETG".into()),
+        color: None,
+    };
+    let found = check(&job(&[PLA], json!({"nozzleTemp": 200})), &[loaded], None);
+    let rules: Vec<Rule> = found.iter().map(|f| f.rule).collect();
+    assert_eq!(rules, [Rule::MaterialMismatch, Rule::NozzleTemp]);
+    assert_eq!(found[0].message, "Filament 1 is set up for PLA, and slot A1 holds PETG. Pick a PETG filament or another slot.");
+}
+
+#[test]
+fn a_filaments_own_temperature_is_never_too_hot() {
+    // This one asks for a hotter bed than PETG usually gets.
+    let own = "Generic PETG-GF @K2 Pro-all";
+    let registry = ProfileRegistry::bundled().unwrap();
+    let machine = "Creality K2 Pro 0.4 nozzle";
+    let capabilities = registry.capabilities(machine).unwrap();
+    let process = registry.starting_presets(machine).0;
+    let mut preset = registry.resolve(machine, process, &[own]).unwrap();
+    correct_presets(&mut preset);
+    let with = |bed: f64| {
+        let mut profiles = preset.clone();
+        let hot = [(SettingKey::BedTemp, SettingValue::from(bed))];
+        profiles
+            .override_settings(&hot.into_iter().collect())
+            .unwrap();
+        Job {
+            preset: &preset,
+            profiles: &profiles,
+            filaments: &[],
+            capabilities: &capabilities,
+            analysis: None,
+        }
+        .check()
+    };
+    assert_eq!(with(100.0), []);
+    let found = with(101.0);
+    assert_eq!(
+        found[0].message,
+        "A 101 °C bed is too hot for PETG-GF, which prints from 50 to 95 °C."
+    );
+    assert!(refuse(&with(100.0)).is_ok());
+    assert_eq!(refuse(&found), Err(found[0].message.clone()));
+}
+
+#[test]
+fn no_shipped_preset_breaks_a_rule() {
+    let registry = ProfileRegistry::bundled().unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for machine in registry.machines() {
+        let capabilities = registry.capabilities(machine).unwrap();
+        let process = registry.compatible_processes(machine).next();
+        for name in registry.compatible_filaments(machine) {
+            if !seen.insert(name) {
+                continue;
+            }
+            let mut profiles = registry.resolve(machine, process, &[name]).unwrap();
+            correct_presets(&mut profiles);
+            let found = Job {
+                preset: &profiles,
+                profiles: &profiles,
+                filaments: &[],
+                capabilities: &capabilities,
+                analysis: None,
+            }
+            .check();
+            assert_eq!(found, [], "{name}");
+        }
+    }
+    assert!(seen.len() > 500, "{}", seen.len());
+}
+
+#[test]
+fn dark_filament_does_not_bleed_into_light_infill() {
+    let flush = json!({"flushIntoInfill": true});
+    let two = job(&[PLA, PLA], flush.clone());
+    let color = |c: &str| FilamentFacts {
+        color: Some(c.into()),
+        ..FilamentFacts::default()
+    };
+    let (rule, severity, _, fix) = only(check(&two, &[color("#FFFFFF"), color("#101010")], None));
+    assert_eq!((rule, severity), (Rule::ColorBleed, Severity::Warn));
+    assert_eq!(settings(fix), json!({"flushIntoInfill": false}));
+    assert_eq!(check(&two, &[color("#202020"), color("#101010")], None), []);
+    let off = job(&[PLA, PLA], json!({"flushIntoInfill": false}));
+    assert_eq!(check(&off, &[color("#FFFFFF"), color("#101010")], None), []);
+}
+
+#[test]
+fn overhangs_ask_for_supports_that_peel_off() {
+    let plain = job(&[PLA], json!({}));
+    assert_eq!(check(&plain, &[], Some(&cube())), []);
+    let mut arm = cube();
+    arm.overhangs.steepest_deg = 90.0;
+    arm.overhangs.unsupported_area_mm2 = 200.0;
+    arm.flat_undersides.area_mm2 = 180.0;
+    let (rule, severity, message, fix) = only(check(&plain, &[], Some(&arm)));
+    assert_eq!((rule, severity), (Rule::Supports, Severity::Warn));
+    assert_eq!(
+        message,
+        "200 mm² of the model hangs in the air at up to 90°, with nothing under it."
+    );
+    assert_eq!(
+        settings(fix),
+        json!({"supports": true, "supportInterfaceLayers": 3.0, "supportInterfaceSpacing": 0.2})
+    );
+    let supported = job(&[PLA], json!({"supports": true}));
+    let (rule, _, _, fix) = only(check(&supported, &[], Some(&arm)));
+    assert_eq!(rule, Rule::SupportInterface);
+    assert_eq!(
+        settings(fix),
+        json!({"supportInterfaceLayers": 3.0, "supportInterfaceSpacing": 0.2})
+    );
+    // Supports inside a joint can't come out.
+    arm.joints.print_in_place = true;
+    let (rule, _, _, fix) = only(check(&plain, &[], Some(&arm)));
+    assert_eq!((rule, fix), (Rule::PrintInPlaceSupports, None));
+}
+
+#[test]
+fn parts_that_come_loose_get_a_brim() {
+    let mut tall = cube();
+    tall.stance.base_width_mm = 8.0;
+    tall.stance.height_to_base = 5.0;
+    let plain = job(&[PLA], json!({}));
+    let (rule, severity, _, fix) = only(check(&plain, &[], Some(&tall)));
+    assert_eq!((rule, severity), (Rule::BedGrip, Severity::Warn));
+    assert_eq!(settings(fix), json!({"brimType": "outer"}));
+    let mut small = cube();
+    small.stance.smallest_contact_mm2 = 60.0;
+    assert_eq!(only(check(&plain, &[], Some(&small))).0, Rule::BedGrip);
+    assert_eq!(
+        check(&job(&[PLA], json!({"brimType": "ears"})), &[], Some(&tall)),
+        []
+    );
+
+    let mut wide = cube();
+    wide.stance.longest_side_mm = 200.0;
+    assert_eq!(check(&plain, &[], Some(&wide)), []);
+    let (rule, _, _, fix) = only(check(&job(&[ABS], json!({})), &[], Some(&wide)));
+    assert_eq!(rule, Rule::WarpingCorners);
+    assert_eq!(settings(fix), json!({"brimType": "ears"}));
+
+    let mut huge = cube();
+    huge.size_mm = [400.0, 40.0, 40.0];
+    huge.fits_bed = Some(false);
+    let (rule, _, message, _) = only(check(&plain, &[], Some(&huge)));
+    assert_eq!(rule, Rule::TooBig);
+    assert_eq!(message, "The model is 400 × 40 × 40 mm and the printer builds 350 × 350 × 350 mm. Scale it down, turn it or split it.");
+}

@@ -20,6 +20,8 @@ describe("slot mapping", () => {
     expect(assignSlots("cfs", [null, "A1", "Z9"])).toEqual(["A2", "A1", "A3"]);
     expect(chooseSlot("cfs", ["A1", "A2"], 0, "A2")).toEqual(["A2", "A1"]);
     expect(chooseSlot("cfs", ["A1", "A2"], 1, "A4")).toEqual(["A1", "A4"]);
+    expect(assignSlots("cfs", [null, null, "A1"], [true, false, true])).toEqual(["Side spool", "A2", "A1"]);
+    expect(chooseSlot("cfs", ["Side spool", "A1"], 0, "A1")).toEqual(["A1", "A2"]);
   });
 
   it("finds the printer's slot for a planned one", () => {

@@ -26,9 +26,9 @@ use nyx_core::local_setup;
 use nyx_core::offline;
 use nyx_core::print3d::{
     self, export_repaired_3mf, find_openscad, generate_and_repair, probe_comfyui, run_cad_loop,
-    run_mandatory_repair, select_model, CadBackend, CadLoopConfig, CritiqueFn, CritiqueVerdict,
-    Gen3dLicenseKind, Gen3dLicensePolicy, HostCadDrivers, MeshInspect, MeshWorkerClient,
-    WorkerLaunch, DEFAULT_COMFYUI_URL, DEFAULT_GEN3D_MODEL_ID, GEN3D_MODELS, K2_PLUS_BUILD_MM,
+    run_mandatory_repair, select_model, session, CadBackend, CadLoopConfig, CritiqueFn,
+    CritiqueVerdict, Gen3dLicenseKind, Gen3dLicensePolicy, HostCadDrivers, MeshInspect,
+    MeshWorkerClient, WorkerLaunch, DEFAULT_COMFYUI_URL, DEFAULT_GEN3D_MODEL_ID, GEN3D_MODELS,
     OPENSCAD_VERSION,
 };
 use nyx_core::proc_util;
@@ -73,9 +73,10 @@ fn timeout_from(args: &Value) -> Duration {
     )
 }
 
-fn build_volume_from(args: &Value) -> Result<[f64; 3], ToolOutput> {
+/// The volume the caller gave, or the one of the printer in use.
+fn build_volume_from(config: &Path, args: &Value) -> Result<[f64; 3], ToolOutput> {
     let Some(raw) = args.get("build_volume_mm") else {
-        return Ok(K2_PLUS_BUILD_MM);
+        return session::build_volume(config).map_err(ToolOutput::err);
     };
     let Some(arr) = raw.as_array() else {
         return Err(ToolOutput::err(
@@ -550,7 +551,7 @@ fn compile(ctx: &ToolCtx<'_>, args: &Value) -> Done {
             Some(reach(ctx.workspace, &raw).map_err(ToolOutput::err)?)
         }
     };
-    let build_volume_mm = build_volume_from(args)?;
+    let build_volume_mm = build_volume_from(&crate::perm::app_config_dir(), args)?;
     let timeout = timeout_from(args);
     let max_iterations = args
         .get("max_iterations")
@@ -594,6 +595,7 @@ fn compile(ctx: &ToolCtx<'_>, args: &Value) -> Done {
     };
     let mut drivers = HostCadDrivers {
         config_dir: config.clone(),
+        build_volume_mm,
         openscad: find_openscad(&config),
         worker: &mut worker,
         blender: blender_found,
@@ -698,7 +700,7 @@ fn gen3d(ctx: &ToolCtx<'_>, args: &Value) -> Done {
             raw
         }
     };
-    let build_volume_mm = build_volume_from(args)?;
+    let build_volume_mm = build_volume_from(&crate::perm::app_config_dir(), args)?;
     let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(42);
     let timeout = timeout_from(args);
     let render_preview = args
@@ -779,7 +781,7 @@ fn repair_export(ctx: &ToolCtx<'_>, args: &Value) -> Done {
         )));
     }
     let output_3mf = reach(ctx.workspace, &out_raw).map_err(ToolOutput::err)?;
-    let build_volume_mm = build_volume_from(args)?;
+    let build_volume_mm = build_volume_from(&crate::perm::app_config_dir(), args)?;
     let timeout = timeout_from(args);
     let render_preview = args
         .get("render_preview")
@@ -872,7 +874,7 @@ pub fn compile_schema() -> Value {
             "backend": { "type": "string", "enum": ["openscad", "build123d"], "description": "Default openscad." },
             "output_3mf": { "type": "string", "description": "Workspace output path for the verified watertight .3mf." },
             "output_step": { "type": "string", "description": "Optional workspace output path for exact B-Rep .step (build123d only)." },
-            "build_volume_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Build volume [x, y, z] in mm (default K2 Plus [350, 350, 350])." },
+            "build_volume_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Build volume [x, y, z] in mm (default: the printer on the Slicer tab)." },
             "max_iterations": { "type": "integer", "description": "Max closed-loop iterations (1..=6, default 3)." },
             "render_preview": { "type": "boolean", "description": "Render Blender Workbench 4-view when installed." },
             "vlm_critique": { "type": "boolean", "description": "Run local VLM critique on the 4-view sheet." },

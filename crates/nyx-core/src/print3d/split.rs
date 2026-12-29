@@ -17,8 +17,6 @@ use super::mesh_worker::{MeshWorkerClient, WorkerLaunch};
 use super::slicer::{cli_path, export_stls, installed as orca_installed};
 use super::threemf::{read_3mf, read_stl, MeshData};
 
-/// K2 Plus build volume in millimetres.
-pub const K2_PLUS_BUILD_MM: [f64; 3] = [350.0, 350.0, 350.0];
 /// PLA pin/socket clearance on each side.
 pub const PLA_DOWEL_CLEARANCE_MM: f64 = 0.2;
 
@@ -97,11 +95,16 @@ pub struct SplitJob {
 }
 
 impl SplitJob {
-    pub fn k2_plus(input: PathBuf, output_dir: PathBuf, config_dir: PathBuf) -> Self {
+    pub fn new(
+        input: PathBuf,
+        output_dir: PathBuf,
+        config_dir: PathBuf,
+        build_volume_mm: [f64; 3],
+    ) -> Self {
         Self {
             input,
             output_dir,
-            build_volume_mm: K2_PLUS_BUILD_MM,
+            build_volume_mm,
             config_dir,
             mesh_launch: None,
             blender: None,
@@ -344,8 +347,7 @@ impl SplitDrivers for HostDrivers {
         fs::write(&script, EASY_SLICE_SCRIPT).map_err(|e| format!("write blender script: {e}"))?;
         let out = job.output_dir.join("easyslice");
         fs::create_dir_all(&out).map_err(|e| format!("create easyslice dir: {e}"))?;
-        let volume =
-            serde_json::to_string(&job.build_volume_mm).unwrap_or_else(|_| "[350,350,350]".into());
+        let volume = serde_json::to_string(&job.build_volume_mm).map_err(|e| e.to_string())?;
         let mut cmd = command(blender);
         cmd.args(["--background", "--python"]);
         cmd.arg(&script);

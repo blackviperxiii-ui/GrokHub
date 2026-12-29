@@ -11,7 +11,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::print3d::mesh_worker::dev_python;
-use crate::print3d::{WorkerLaunch, K2_PLUS_BUILD_MM};
+use crate::print3d::WorkerLaunch;
+use crate::test_support::TEST_BED_MM;
 
 const CHILD_ENV: &str = "NYX_FAKE_MESH_WORKER";
 
@@ -25,7 +26,7 @@ pub struct FakeWorker {
 impl FakeWorker {
     /// `child_test` is the full path of the test that calls [`serve_if_child`].
     pub fn launch(&self, child_test: &str) -> WorkerLaunch {
-        let fits = (0..3).all(|i| self.extents_mm[i] <= K2_PLUS_BUILD_MM[i]);
+        let fits = (0..3).all(|i| self.extents_mm[i] <= TEST_BED_MM[i]);
         let metrics = json!({
             "vertex_count": 8,
             "face_count": 12,
@@ -96,7 +97,7 @@ fn serve(metrics: &str) -> Result<(), Box<dyn std::error::Error>> {
                 for name in ["part_1.stl", "part_2.stl"] {
                     let part = dir.join(name);
                     std::fs::copy(path("input_path"), &part)?;
-                    let extents = [K2_PLUS_BUILD_MM[0] / 2.0, 40.0, 40.0];
+                    let extents = [TEST_BED_MM[0] / 2.0, 40.0, 40.0];
                     parts.push(json!({"path": part, "extents_mm": extents}));
                 }
                 result = json!({"parts": parts, "connectors": 2});

@@ -113,6 +113,8 @@ pub struct SliceRequest {
     pub machine_profile: Option<PathBuf>,
     pub process_profile: Option<PathBuf>,
     pub filament_profiles: Vec<PathBuf>,
+    /// Color changes at set heights, as `--load-custom-gcodes` JSON.
+    pub custom_gcodes: Option<PathBuf>,
     /// `0` slices all plates; `1..` slices a single plate.
     pub plate: u32,
     pub arrange: Option<bool>,
@@ -132,6 +134,7 @@ impl Default for SliceRequest {
             machine_profile: None,
             process_profile: None,
             filament_profiles: Vec::new(),
+            custom_gcodes: None,
             plate: 0,
             arrange: None,
             orient: None,
@@ -278,6 +281,10 @@ pub fn build_cli_args(req: &SliceRequest) -> Result<Vec<OsString>, SliceError> {
             &fil_refs,
             "--load-filaments",
         )?));
+    }
+    if let Some(path) = &req.custom_gcodes {
+        args.push(OsString::from("--load-custom-gcodes"));
+        args.push(path.as_os_str().to_os_string());
     }
     let out_dir = resolve_output_dir(req);
     if let Some(dir) = &out_dir {

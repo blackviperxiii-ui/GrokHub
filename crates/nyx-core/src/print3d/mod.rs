@@ -8,6 +8,10 @@
 //! - [`engines`] lists the slicers to choose from and installs them on request.
 //! - [`pipeline`] slices with the chosen engine and packs what it wrote.
 //! - [`estimates`] reads the time, weight, length and cost of a sliced file.
+//! - [`model_analysis`] measures what a model's shape asks of the slicer.
+//! - [`profiles`] holds the presets, every setting and each printer's abilities.
+//! - [`safety`] checks a job's settings before anything slices.
+//! - [`session`] is the live slicer setup the person and the AI both edit.
 //! - [`threemf`] provides native 3MF/STL I/O backed by `lib3mf` (MIT).
 //! - [`mesh_worker`] drives the sealed Python geometry sidecar (`manifold3d` + `trimesh`).
 //!
@@ -21,11 +25,15 @@ pub mod estimates;
 pub mod gen3d;
 mod layout;
 pub mod mesh_worker;
+pub mod model_analysis;
 pub mod paint;
 pub mod painted;
 pub mod pipeline;
 pub mod plate;
 pub mod profiles;
+pub mod recommend;
+pub mod safety;
+pub mod session;
 mod slice_progress;
 pub mod slicer;
 pub mod split;
@@ -61,7 +69,7 @@ pub use mesh_worker::{
     MeshRepair, MeshSplit, MeshWorkerClient, SplitRequest, WorkerError, WorkerLaunch,
 };
 pub use painted::{extract_plate_gcode, Painted, PaintedFilament, PaintedSummary, SlicedFilament};
-pub use profiles::{CrealityProfiles, ResolvedProfiles, WasteReduction};
+pub use profiles::{ProfileRegistry, ResolvedProfiles, WasteReduction};
 pub use slice_progress::SliceProgress;
 pub use slicer::{
     build_cli_args, export_stls, export_stls_args, slice_headless, slice_repaired, SliceError,
@@ -69,7 +77,7 @@ pub use slicer::{
 };
 pub use split::{
     split_on_host, split_oversized, HostDrivers, RouteSkip, SplitDrivers, SplitJob, SplitOutcome,
-    SplitPart, SplitRoute, FALLBACK_ORDER, K2_PLUS_BUILD_MM, PLA_DOWEL_CLEARANCE_MM,
+    SplitPart, SplitRoute, FALLBACK_ORDER, PLA_DOWEL_CLEARANCE_MM,
 };
 pub use threemf::{
     read_3mf, read_3mf_bytes, read_stl, stl_to_3mf, write_3mf, BoundsMm, MeshData, ThreeMfInfo,

@@ -10,7 +10,7 @@ use nyx_core::blender::view::{shots, status, Shots, Status};
 use nyx_core::creality::{
     BoxKind, BoxStatus, Cfs, ExcludeObject, Fleet, Link, Snapshot, Telemetry,
 };
-use nyx_core::print3d::{split_on_host, SplitJob, SplitOutcome, K2_PLUS_BUILD_MM};
+use nyx_core::print3d::{session, split_on_host, SplitJob, SplitOutcome};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -36,6 +36,8 @@ pub(crate) mod resin;
 pub(crate) mod send;
 #[path = "print_lab/slice.rs"]
 pub(crate) mod slice;
+#[path = "print_lab/state.rs"]
+pub(crate) mod state;
 #[path = "print_lab/trash.rs"]
 pub(crate) mod trash;
 #[path = "print_lab/vision.rs"]
@@ -702,6 +704,9 @@ pub const OUTPUT_EVENT: &str = "print-lab://output-written";
 /// Sent with the newest slice each time its progress or state changes.
 pub const SLICE_EVENT: &str = "print-lab://slice-progress";
 
+/// The live slicer setup, after every change by the person or the AI.
+pub const SESSION_EVENT: &str = "print-lab://slicer-session";
+
 /// Connect the agent's Print Lab tools to this window and to the slicer installer.
 pub(crate) fn register_agent_tools(app: &AppHandle) {
     let handle = app.clone();
@@ -709,6 +714,10 @@ pub(crate) fn register_agent_tools(app: &AppHandle) {
         let _ = handle.emit(OUTPUT_EVENT, output);
     }));
     let config = app.state::<ShellState>().config_dir.clone();
+    let handle = app.clone();
+    session::set_observer(move |state| {
+        let _ = handle.emit(SESSION_EVENT, state);
+    });
     nyx_agent::set_print_lab_slicer_installer(std::sync::Arc::new(move |dir, id, stop| {
         if dir != config {
             return Err("Slicers can only be installed in this app's settings folder.".into());
@@ -830,7 +839,7 @@ pub(crate) async fn print_lab_repair_mesh(
     .map_err(|e| e.to_string())?
 }
 
-/// Split a Print Lab model that exceeds the K2 Plus build volume.
+/// Split a Print Lab model that exceeds the build volume of the printer in use.
 #[tauri::command]
 pub(crate) async fn print_lab_split(
     app: AppHandle,
@@ -962,8 +971,8 @@ pub fn split_named_model(config_dir: &Path, name: &str) -> Result<SplitOutcome, 
         .and_then(|s| s.to_str())
         .unwrap_or("model");
     let output_dir = models_dir(config_dir).join("splits").join(stem);
-    let mut job = SplitJob::k2_plus(input, output_dir, config_dir.to_path_buf());
-    job.build_volume_mm = K2_PLUS_BUILD_MM;
+    let build = session::build_volume(config_dir)?;
+    let job = SplitJob::new(input, output_dir, config_dir.to_path_buf(), build);
     let outcome = split_on_host(&job)?;
     match outcome.not_split() {
         Some(why) => Err(why),

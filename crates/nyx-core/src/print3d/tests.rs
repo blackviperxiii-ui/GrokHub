@@ -136,6 +136,7 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
         orient: Some(false),
         allow_rotations: Some(false),
         convert_unit: false,
+        custom_gcodes: Some(PathBuf::from("/cfg/colors.json")),
         datadir: Some(PathBuf::from("/data")),
         timeout: Duration::from_secs(30),
     };
@@ -157,6 +158,8 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
             "/cfg/m.json;/cfg/p.json",
             "--load-filaments",
             "/cfg/f1.json;/cfg/f2.json",
+            "--load-custom-gcodes",
+            "/cfg/colors.json",
             "--outputdir",
             "/out",
             "--export-3mf",
@@ -585,8 +588,8 @@ fn live_mesh_worker_repair_and_split() {
 
 #[test]
 fn bundled_creality_profiles_prepare_isolated_cli_request() {
-    use super::profiles::CrealityProfiles;
-    let c = CrealityProfiles::bundled().unwrap();
+    use super::profiles::ProfileRegistry;
+    let c = ProfileRegistry::bundled().unwrap();
     let resolved = c.resolve("Creality K2 Plus 0.4 nozzle", None, &[]).unwrap();
     let tmp = Scratch::new("bundled-profiles");
     let dir = tmp.0.join("fresh");
@@ -618,12 +621,12 @@ fn bundled_creality_profiles_prepare_isolated_cli_request() {
 #[test]
 #[ignore = "requires pinned NYX_TEST_ORCA_BIN and NYX_TEST_SAMPLE_STL"]
 fn live_bundled_k2_plus_profile_slice() {
-    use super::profiles::CrealityProfiles;
+    use super::profiles::ProfileRegistry;
     use std::io::Read;
     let bin = PathBuf::from(std::env::var("NYX_TEST_ORCA_BIN").expect("NYX_TEST_ORCA_BIN"));
     let sample = PathBuf::from(std::env::var("NYX_TEST_SAMPLE_STL").expect("NYX_TEST_SAMPLE_STL"));
     let tmp = Scratch::new("bundled-live-orca");
-    let c = CrealityProfiles::bundled().unwrap();
+    let c = ProfileRegistry::bundled().unwrap();
     let resolved = c.resolve("Creality K2 Plus 0.4 nozzle", None, &[]).unwrap();
     let mut req = SliceRequest {
         inputs: vec![sample],

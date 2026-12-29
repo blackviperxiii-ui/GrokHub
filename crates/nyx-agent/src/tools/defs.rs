@@ -375,7 +375,7 @@ pub fn read_defs() -> &'static [ToolDef] {
 /// Mutating and gated tools. Edit and shell stay eager (the general coding set);
 /// scheduler, media, desktop, connection and the rest are deferred.
 pub fn action_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 55] = [
+    static DEFS: [ToolDef; 56] = [
         ToolDef {
             name: "send_subagent_message",
             blurb: "Send a message to a spawned subagent",
@@ -705,6 +705,13 @@ pub fn action_defs() -> &'static [ToolDef] {
             blurb: "Slice a Print Lab model",
             defer: true,
             schema: print3d::prepare::slice_schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: print3d::tune::TUNE,
+            blurb: "Read and tune the live Print Lab slicer settings",
+            defer: true,
+            schema: print3d::tune::tune_schema,
             visible: not_readonly,
         },
         ToolDef {

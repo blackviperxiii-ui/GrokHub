@@ -8,6 +8,7 @@ import { setPrintLabModel } from "./contextView";
 import { FilamentTab } from "./FilamentTab";
 import { HalotTab } from "./HalotTab";
 import { HeadlessPreviews } from "./HeadlessPreviews";
+import { sessionTab } from "./sessionApi";
 import { PrintersTab } from "./PrintersTab";
 import { PrintLabChat, PrintLabChatToggle } from "./PrintLabChat";
 import type { PlateStart } from "./SliceForm";
@@ -80,6 +81,12 @@ export function PrintLab({
   useLayoutEffect(() => {
     setPrintLabModel(pickedModel);
   }, [pickedModel]);
+
+  useEffect(() => {
+    sessionTab(tab).catch(() => {
+      // The chat still works without knowing the tab.
+    });
+  }, [tab]);
 
   useEffect(() => {
     if (!importPath) return;

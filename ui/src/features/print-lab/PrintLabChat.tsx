@@ -13,19 +13,19 @@ const CHIPS: Chip[] = [
     label: "Check this model",
     needsModel: true,
     ask: (model) =>
-      `Check ${model} for printing on the K2 Plus: size, watertight mesh, thin walls and overhangs. Tell me what to fix, and don't change the file.`,
+      `Check ${model} for printing on my printer: size, watertight mesh, thin walls and overhangs. Tell me what to fix, and don't change the file.`,
   },
   {
-    label: "Suggest settings",
+    label: "Tune settings",
     needsModel: true,
     ask: (model) =>
-      `Suggest print settings for ${model} on the K2 Plus: material, layer height, walls, infill, supports and orientation, each with its reason.`,
+      `Tune the Slicer tab's settings for ${model} on my printer, each with its reason. Keep what I set myself.`,
   },
   {
-    label: "Slice for K2 Plus",
+    label: "Slice it",
     needsModel: true,
     ask: (model) =>
-      `Slice ${model} for the K2 Plus and tell me the print time and filament it needs. Don't upload it or start a print.`,
+      `Slice ${model} with the Slicer tab's settings and tell me the print time and filament it needs. Don't upload it or start a print.`,
   },
   {
     label: "Which slot?",
@@ -38,7 +38,7 @@ const CHIPS: Chip[] = [
   {
     label: "Split it",
     needsModel: true,
-    ask: (model) => `Split ${model} into parts that fit the K2 Plus, with connectors, and keep the original file.`,
+    ask: (model) => `Split ${model} into parts that fit my printer, with connectors, and keep the original file.`,
   },
   {
     label: "How's the print?",

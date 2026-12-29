@@ -5,6 +5,7 @@
 //! - [`gcode`] fills in the presets' G-code for engines that don't know the
 //!   Bambu family's placeholders.
 //! - [`bambu_family`], [`prusa`] and [`cura`] know each engine's command line.
+//! - [`layers`] writes variable layer heights and color changes into a job.
 //! - [`run`] runs it, with progress, stopping and a stand-in screen.
 //! - [`pack`] turns bare G-code into the file Print Lab prints from.
 //!
@@ -15,6 +16,7 @@ mod bambu_family;
 mod cura;
 mod gcode;
 mod job;
+mod layers;
 mod pack;
 mod prusa;
 mod run;
@@ -117,6 +119,14 @@ fn adapter(id: EngineId) -> &'static dyn SliceEngine {
     }
 }
 
+/// The items of a 3MF that print, by their place in it.
+pub(super) fn printed_items(
+    layout: &super::layout::Layout,
+    settings: Option<&str>,
+) -> Result<Vec<usize>, String> {
+    job::printed_items(layout, settings).map_err(|e| e.to_string())
+}
+
 fn invalid(why: impl Into<String>) -> SliceError {
     SliceError::InvalidRequest(why.into())
 }
@@ -131,6 +141,11 @@ fn simple_job(name: &str, job: &SliceJob<'_>) -> Result<(), SliceError> {
     }
     if job.orient {
         return Err(invalid(format!("{name} {NO_ORIENT}")));
+    }
+    if job.profiles.adaptive_layers {
+        return Err(invalid(format!(
+            "{name} can't vary the layer height from Print Lab. Turn that off, or choose OrcaSlicer in Settings"
+        )));
     }
     Ok(())
 }

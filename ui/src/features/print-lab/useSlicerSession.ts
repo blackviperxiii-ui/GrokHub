@@ -1,0 +1,112 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { errorText } from "../../errorText";
+import {
+  onSessionChange, sessionEdit, sessionFix, sessionRevert, sessionSync,
+  type SessionReply, type SessionSelection, type SettingValue, type SlicerSession,
+} from "./sessionApi";
+
+/** Dragging a model on the plate changes the selection many times a second. */
+const SETTLE_MS = 200;
+
+/** The live setup the Slicer tab shares with Print Lab Chat. `session` stays
+ * null where the app can't share one, and the tab then works on its own.
+ * `onAdopt` gets each state that already knows what the tab shows. */
+export function useSlicerSession(selection: SessionSelection | null, onAdopt: (state: SlicerSession) => void) {
+  const [session, setSession] = useState<SlicerSession | null>(null);
+  const [notes, setNotes] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [synced, setSynced] = useState<string | null>(null);
+  const [saving, setSaving] = useState(0);
+  const wanted = selection === null ? null : JSON.stringify(selection);
+  const now = useRef({ revision: -1, saving: 0, synced: null as string | null, wanted, onAdopt });
+  useEffect(() => {
+    now.current.wanted = wanted;
+    now.current.onAdopt = onAdopt;
+  });
+
+  const take = useCallback((state: SlicerSession) => {
+    const at = now.current;
+    if (state.revision < at.revision) return;
+    at.revision = state.revision;
+    setSession(state);
+    // A state from before an edit or a new pick must not undo it on the page.
+    if (at.saving === 0 && at.synced === at.wanted) at.onAdopt(state);
+  }, []);
+
+  useEffect(() => {
+    let live = true;
+    let stop: (() => void) | undefined;
+    onSessionChange((state) => {
+      if (live) take(state);
+    }).then(
+      (unlisten) => {
+        if (live) stop = unlisten;
+        else unlisten();
+      },
+      () => {
+        // Each reply below carries the state too.
+      },
+    );
+    return () => {
+      live = false;
+      stop?.();
+    };
+  }, [take]);
+
+  useEffect(() => {
+    if (wanted === null) return;
+    let live = true;
+    const timer = setTimeout(() => {
+      sessionSync(JSON.parse(wanted) as SessionSelection).then(
+        (reply) => {
+          if (!live) return;
+          now.current.synced = wanted;
+          setSynced(wanted);
+          setNotes(reply.notes ?? []);
+          setError(null);
+          take(reply.state);
+        },
+        (err) => {
+          // Without a session yet, the tab slices from what it shows.
+          if (live && now.current.revision >= 0) setError(errorText(err));
+        },
+      );
+    }, SETTLE_MS);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [wanted, take]);
+
+  const send = useCallback((change: () => Promise<SessionReply>) => {
+    if (now.current.revision < 0) return;
+    const done = () => {
+      now.current.saving -= 1;
+      setSaving(now.current.saving);
+    };
+    now.current.saving += 1;
+    setSaving(now.current.saving);
+    change().then(
+      (reply) => {
+        done();
+        setError(null);
+        take(reply.state);
+      },
+      (err) => {
+        done();
+        setError(errorText(err));
+      },
+    );
+  }, [take]);
+
+  return {
+    session,
+    /** Whether `session` is about what the tab shows now. */
+    current: session !== null && saving === 0 && synced === wanted,
+    notes,
+    error,
+    edit: useCallback((edits: Record<string, SettingValue | null>) => send(() => sessionEdit(edits)), [send]),
+    revert: useCallback((keys: string[] | null, to: "ai" | "preset") => send(() => sessionRevert(keys, to)), [send]),
+    fix: useCallback((rule: string) => send(() => sessionFix(rule)), [send]),
+  };
+}

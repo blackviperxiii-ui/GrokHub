@@ -267,7 +267,7 @@ fn inspection_uses_the_k2_plus_build_volume_and_writes_nothing() {
         assert_eq!(call["params"]["overhang_deg"], 45.0);
     }
 
-    let catalog = CrealityProfiles::bundled().unwrap();
+    let catalog = ProfileRegistry::bundled().unwrap();
     let small = catalog
         .machines()
         .find(|m| catalog.build_volume(m).is_some_and(|v| v.size[0] < 300.0))
@@ -318,8 +318,7 @@ fn desktop_reuses_the_confined_worker_and_publishes_only_a_new_copy() {
 #[test]
 fn a_cancelled_inspection_never_launches_the_worker() {
     let lab = Lab::new("desktop-cancel");
-    let result =
-        inspect_library_model(lab.dir.path(), "part.stl", K2_PLUS_BUILD_MM, 45.0, &|| true);
+    let result = inspect_library_model(lab.dir.path(), "part.stl", [350.0; 3], 45.0, &|| true);
     assert!(result.unwrap_err().contains("Stopped"));
     lab.original_unchanged();
     assert!(!lab.dir.path().join("worker-log.jsonl").exists());
@@ -334,7 +333,7 @@ fn cancellation_stops_a_running_inspection_worker() {
     let started = std::time::Instant::now();
     // The child writes the request before it deliberately stalls, proving the
     // stop reaches the running worker rather than only a preflight check.
-    let result = inspect_library_model(lab.dir.path(), "part.stl", K2_PLUS_BUILD_MM, 45.0, &|| {
+    let result = inspect_library_model(lab.dir.path(), "part.stl", [350.0; 3], 45.0, &|| {
         log.exists()
     });
     assert!(result.unwrap_err().contains("cancelled"));
@@ -351,7 +350,7 @@ fn desktop_repair_rejects_an_oversized_output_before_publish() {
     let err = repair_library_model(
         dir,
         "part.stl",
-        K2_PLUS_BUILD_MM,
+        [350.0; 3],
         "stl",
         &|| false,
         false,
@@ -786,6 +785,12 @@ fn tiers_allow_preparation_and_keep_printer_actions_behind_a_tap() {
     };
     let reads = ["print_lab_models", "print3d_inspect", "print3d_profiles"];
     let writes = ["print3d_repair", "print3d_slice"];
+    assert_eq!(tier("print3d_tune"), Some(1));
+    assert!(!gate::is_readonly("print3d_tune"));
+    assert_eq!(
+        gate::decide(&gate, "print3d_tune", false, None),
+        Decision::Run
+    );
     for name in reads {
         assert_eq!(tier(name), Some(0));
         assert!(gate::is_readonly(name));

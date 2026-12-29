@@ -48,6 +48,7 @@ pub fn toolset_for(name: &str) -> Option<&'static str> {
         | "print3d_repair"
         | "print3d_profiles"
         | "print3d_slice"
+        | "print3d_tune"
         | "print3d_ledger_read"
         | "print3d_ledger_write"
         | "print3d_history" => Some("print3d"),

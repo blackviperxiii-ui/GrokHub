@@ -1,6 +1,8 @@
 use super::*;
 use crate::print3d::plate::Scratch;
-use crate::print3d::profiles::{CrealityProfiles, Purpose, Tuning, DEFAULT_MACHINE};
+use crate::print3d::profiles::{ProfileRegistry, Purpose, Tuning};
+
+const K2: &str = "Creality K2 Plus 0.4 nozzle";
 
 /// A box as an ASCII STL, one corner at the origin.
 fn cuboid(size: [f64; 3]) -> String {
@@ -41,10 +43,10 @@ fn cuboid(size: [f64; 3]) -> String {
 }
 
 fn profiles(machine: &str, filaments: usize) -> ResolvedProfiles {
-    starting(&CrealityProfiles::bundled().unwrap(), machine, filaments)
+    starting(&ProfileRegistry::bundled().unwrap(), machine, filaments)
 }
 
-fn starting(catalog: &CrealityProfiles, machine: &str, filaments: usize) -> ResolvedProfiles {
+fn starting(catalog: &ProfileRegistry, machine: &str, filaments: usize) -> ResolvedProfiles {
     let (process, filament) = catalog.starting_presets(machine);
     // Some printers name starting presets the catalog doesn't have.
     let process = process.or_else(|| {
@@ -72,13 +74,11 @@ struct Bench {
 
 impl Bench {
     fn new(filaments: &[&str], boxes: &[[f64; 3]]) -> Self {
-        let catalog = CrealityProfiles::bundled().unwrap();
-        let (process, _) = catalog.starting_presets(DEFAULT_MACHINE);
+        let catalog = ProfileRegistry::bundled().unwrap();
+        let (process, _) = catalog.starting_presets(K2);
         let mut bench = Self {
             scratch: Scratch::new().unwrap(),
-            profiles: catalog
-                .resolve(DEFAULT_MACHINE, process, filaments)
-                .unwrap(),
+            profiles: catalog.resolve(K2, process, filaments).unwrap(),
             models: Vec::new(),
         };
         for (n, size) in boxes.iter().enumerate() {
@@ -270,7 +270,7 @@ fn loose_models_become_a_plate_with_a_filament_for_each() {
     let settings = entry(&project.package, "Metadata/project_settings.config").unwrap();
     let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
     for (key, value) in [
-        ("printer_settings_id", serde_json::json!(DEFAULT_MACHINE)),
+        ("printer_settings_id", serde_json::json!(K2)),
         ("filament_settings_id", serde_json::json!([HYPER, GENERIC])),
         ("filament_density", serde_json::json!(["1.24", "1.25"])),
         ("filament_colour", serde_json::json!(["#F2754E", "#2F80ED"])),
@@ -470,7 +470,7 @@ fn a_prusaslicer_project_with_more_than_shapes_is_refused() {
 /// own G-code leaves the bed to the slicer.
 #[test]
 fn every_printer_heats_up_before_it_prints() {
-    let catalog = CrealityProfiles::bundled().unwrap();
+    let catalog = ProfileRegistry::bundled().unwrap();
     let part = gcode::Part {
         min: [0.0; 3],
         max: [20.0; 3],
@@ -867,7 +867,7 @@ fn curaengine_gets_every_value_twice() {
 
 #[test]
 fn a_prime_tower_stands_clear_of_the_models_on_every_printer() {
-    let catalog = CrealityProfiles::bundled().unwrap();
+    let catalog = ProfileRegistry::bundled().unwrap();
     let mut checked = 0;
     let mut bench = Bench::new(&[HYPER], &[[20.0; 3], [30.0, 10.0, 5.0]]);
     bench.models[1].filament = Some(2);
@@ -972,7 +972,7 @@ fn presets_past_an_engines_limits_are_put_in_its_terms() {
 
 #[test]
 fn presets_that_write_numbers_their_own_way_are_read() {
-    let mut percent = profiles(DEFAULT_MACHINE, 1);
+    let mut percent = profiles(K2, 1);
     for (written, speed) in [("35", 35.0), ("35%", 30.0)] {
         percent
             .process
@@ -1323,7 +1323,7 @@ fn middle_of_outer_walls(gcode: &str) -> (f64, f64) {
 #[ignore = "requires NYX_TEST_SLICERS"]
 fn live_engines_slice_two_models() {
     let programs = std::env::var("NYX_TEST_SLICERS").expect("NYX_TEST_SLICERS");
-    let machine = std::env::var("NYX_TEST_MACHINE").unwrap_or(DEFAULT_MACHINE.into());
+    let machine = std::env::var("NYX_TEST_MACHINE").unwrap_or(K2.into());
     for (id, program) in programs.split(';').map(|p| p.split_once('=').unwrap()) {
         let id: EngineId = serde_json::from_value(id.into()).unwrap();
         let single = matches!(id, EngineId::PrusaSlicer | EngineId::CuraEngine);
@@ -1386,11 +1386,8 @@ fn live_engines_slice_two_models() {
             .unwrap()
             .unwrap();
         let gcode = String::from_utf8(gcode).unwrap();
-        assert!(
-            gcode.contains("START_PRINT EXTRUDER_TEMP=220 BED_TEMP=50")
-                || machine != DEFAULT_MACHINE
-        );
-        assert!(gcode.contains("SET_PRESSURE_ADVANCE ADVANCE=0.036") || machine != DEFAULT_MACHINE);
+        assert!(gcode.contains("START_PRINT EXTRUDER_TEMP=220 BED_TEMP=50") || machine != K2);
+        assert!(gcode.contains("SET_PRESSURE_ADVANCE ADVANCE=0.036") || machine != K2);
         // Print Lab turns calibration off for a measured pressure advance.
         let facts = crate::creality::JobFacts::from_gcode(gcode.as_bytes());
         assert!(facts.unwrap().unwrap().manual_pa);
@@ -1419,7 +1416,116 @@ fn live_engines_slice_two_models() {
         };
         assert!(off.iter().all(|by| by.abs() < most), "{x}, {y}");
         assert!(!seen.is_empty() || !cfg!(target_os = "linux"));
+        if !single {
+            live_settings_arrive(id, Path::new(program), &machine);
+        }
     }
+}
+
+/// Slices a ramp twice and reads the settings back from the G-code.
+fn live_settings_arrive(id: EngineId, program: &Path, machine: &str) {
+    let sliced = |filaments: usize, settings: serde_json::Value| {
+        let mut profiles = profiles(machine, filaments);
+        profiles.tune(Tuning::default(), &[]).unwrap();
+        profiles
+            .override_settings(&serde_json::from_value(settings).unwrap())
+            .unwrap();
+        let scratch = Scratch::new().unwrap();
+        let path = scratch.0.join("ramp.stl");
+        fs::write(&path, ramp()).unwrap();
+        let job = SliceJob {
+            models: vec![JobModel {
+                path,
+                filament: None,
+                transform: None,
+            }],
+            profiles: &profiles,
+            plate: 0,
+            arrange: None,
+            orient: false,
+            timeout: Duration::from_secs(300),
+        };
+        let output = scratch.0.join("done.gcode.3mf");
+        let work = scratch.0.join("job");
+        slice(id, program, &job, &work, &output, &|| false, &mut |_| {})
+            .unwrap_or_else(|e| panic!("{}", e.from_engine(engine(id).name)));
+        let package = fs::read(&output).unwrap();
+        let (_, gcode) = crate::print3d::painted::extract_plate_gcode(&package)
+            .unwrap()
+            .unwrap();
+        String::from_utf8(gcode).unwrap()
+    };
+    let gcode = sliced(
+        1,
+        json!({
+            "adaptiveLayers": true, "supports": true, "supportStyle": "organic",
+            "supportInterfaceLayers": 3, "infill": 100, "infillPattern": "gyroid",
+            "elephantFoot": 0.15, "nozzleTemp": 215, "seam": "back",
+        }),
+    );
+    for line in [
+        "; support_type = tree(auto)",
+        "; support_style = tree_organic",
+        "; support_interface_top_layers = 3",
+        "; elefant_foot_compensation = 0.15",
+        "; nozzle_temperature = 215",
+        "; seam_position = back",
+    ] {
+        assert!(gcode.contains(line), "{line}");
+    }
+    let heights: std::collections::BTreeSet<&str> = gcode
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix(";HEIGHT:")
+                .or(l.strip_prefix("; LAYER_HEIGHT: "))
+        })
+        .collect();
+    assert!(heights.len() > 2, "{heights:?}");
+
+    let gcode = sliced(
+        2,
+        json!({"colorChanges": [{"z": 5, "filament": 2}], "infillPattern": "crosshatch", "ironing": "top"}),
+    );
+    assert!(gcode.contains("; sparse_infill_pattern = crosshatch"));
+    assert!(
+        gcode.lines().any(|l| l.trim() == "T1"),
+        "no change to filament 2"
+    );
+}
+
+/// A 20 mm block whose top slopes from 3 mm up to 12 mm.
+fn ramp() -> Vec<u8> {
+    let p = [
+        [0, 0, 0],
+        [20, 0, 0],
+        [20, 20, 0],
+        [0, 20, 0],
+        [0, 0, 3],
+        [20, 0, 12],
+        [20, 20, 12],
+        [0, 20, 3],
+    ];
+    let quads = [
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [1, 2, 6, 5],
+        [2, 3, 7, 6],
+        [3, 0, 4, 7],
+    ];
+    let mut text = String::from("solid ramp\n");
+    for [a, b, c, d] in quads {
+        for t in [[a, b, c], [a, c, d]] {
+            text.push_str("facet normal 0 0 0\nouter loop\n");
+            for n in t {
+                let [x, y, z] = p[n];
+                text.push_str(&format!("vertex {x} {y} {z}\n"));
+            }
+            text.push_str("endloop\nendfacet\n");
+        }
+    }
+    text.push_str("endsolid ramp\n");
+    text.into_bytes()
 }
 
 /// A project with two plates, one part and filament on each.

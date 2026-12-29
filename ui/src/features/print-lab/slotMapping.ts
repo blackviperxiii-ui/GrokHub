@@ -1,4 +1,5 @@
 import { FILAMENT_COLORS } from "./gcodeAnalysis";
+import { SIDE_SPOOL } from "./sessionApi";
 import type { FilamentOption, Purpose, SliceOverrides, SupportStyle } from "./sliceApi";
 
 export type SlotSystem = "cfs" | "extruders";
@@ -13,12 +14,18 @@ export function filamentColor(index: number): string {
   return FILAMENT_COLORS[index % FILAMENT_COLORS.length];
 }
 
+/** The name of a CFS slot, such as `A1`, from its box and place counted from 0. */
+export function slotLabel(unitIndex: number, slotId: number): string {
+  const letter = unitIndex < 26 ? String.fromCharCode(65 + unitIndex) : `Box ${unitIndex + 1} `;
+  return `${letter}${slotId + 1}`;
+}
+
 /** The slots a printer of this kind offers for `count` filaments. */
 export function slotNames(system: SlotSystem, count: number): string[] {
   switch (system) {
     case "cfs": {
       const boxes = Math.max(1, Math.ceil(count / 4));
-      return Array.from({ length: boxes * 4 }, (_, i) => `${String.fromCharCode(65 + Math.floor(i / 4))}${(i % 4) + 1}`);
+      return Array.from({ length: boxes * 4 }, (_, i) => slotLabel(Math.floor(i / 4), i % 4));
     }
     case "extruders":
       return Array.from({ length: Math.max(4, count) }, (_, i) => `Extruder ${i + 1}`);
@@ -29,11 +36,18 @@ export function slotNames(system: SlotSystem, count: number): string[] {
   }
 }
 
-/** Each filament's slot: the one chosen for it, or the next free one. */
-export function assignSlots(system: SlotSystem, chosen: (string | null)[]): string[] {
+/** Whether a material is too soft for a CFS. */
+export function isSoft(material: string): boolean {
+  return material.toUpperCase().includes("TPU");
+}
+
+/** Each filament's slot: the one chosen for it, or the next free one. A soft
+ * one goes to the side spool unless the person chose a slot for it. */
+export function assignSlots(system: SlotSystem, chosen: (string | null)[], soft: boolean[] = []): string[] {
   const names = slotNames(system, chosen.length);
   const taken = new Set<string>();
-  const kept = chosen.map((slot) => {
+  const kept = chosen.map((slot, i) => {
+    if (system === "cfs" && (slot === SIDE_SPOOL || (slot === null && soft[i]))) return SIDE_SPOOL;
     if (slot === null || !names.includes(slot) || taken.has(slot)) return null;
     taken.add(slot);
     return slot;
@@ -48,16 +62,16 @@ export function assignSlots(system: SlotSystem, chosen: (string | null)[]): stri
 
 /** Give one filament a slot, swapping with the filament that had it. */
 export function chooseSlot(system: SlotSystem, chosen: (string | null)[], index: number, slot: string): string[] {
-  const slots = assignSlots(system, chosen);
-  const other = slots.indexOf(slot);
-  if (other >= 0) slots[other] = slots[index];
+  const slots: (string | null)[] = assignSlots(system, chosen);
+  const other = slot === SIDE_SPOOL ? -1 : slots.indexOf(slot);
+  if (other >= 0) slots[other] = slots[index] === SIDE_SPOOL ? null : slots[index];
   slots[index] = slot;
-  return slots;
+  return assignSlots(system, slots);
 }
 
 /** Whether the printer calibrates before the print unless told otherwise. */
 export function calibratesByDefault(materials: string[], measured: boolean): boolean {
-  return !measured && !materials.some((m) => m.toUpperCase().includes("TPU"));
+  return !measured && !materials.some(isSoft);
 }
 
 /** Whether a slice has to turn calibration off. With several filaments the
@@ -129,7 +143,7 @@ export function applyPreset(id: PresetId, processes: string[], standard: string)
   }
 }
 
-export type OverrideKey = Exclude<keyof SliceOverrides, "supportStyle">;
+export type OverrideKey = "layerHeight" | "walls" | "infill" | "outerWallSpeed";
 
 export const OVERRIDE_FIELDS: { key: OverrideKey; label: string; min: number; max: number; whole?: boolean }[] = [
   { key: "layerHeight", label: "Layer height (mm)", min: 0.04, max: 1 },

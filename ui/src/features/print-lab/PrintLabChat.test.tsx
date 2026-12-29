@@ -267,7 +267,7 @@ describe("PrintLabChat", () => {
     const store = createPrintLabChat();
     store.setOpen(true);
     const page = show(store, "");
-    for (const name of ["Check this model", "Suggest settings", "Slice for K2 Plus", "Split it"]) {
+    for (const name of ["Check this model", "Tune settings", "Slice it", "Split it"]) {
       expect(screen.getByRole("button", { name })).toBeDisabled();
     }
     expect(screen.getByRole("button", { name: "Which slot?" })).toBeEnabled();
@@ -275,10 +275,10 @@ describe("PrintLabChat", () => {
 
     // A file name can hold an @, which must not read as a reference the person typed.
     show(store, "clip@v2.stl");
-    await user.click(screen.getByRole("button", { name: "Slice for K2 Plus" }));
+    await user.click(screen.getByRole("button", { name: "Slice it" }));
     await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
     const [, text, , , untyped] = vi.mocked(api.sendChat).mock.calls[0] ?? [];
-    expect(text).toMatch(/^Slice clip@v2\.stl for the K2 Plus/);
+    expect(text).toMatch(/^Slice clip@v2\.stl with the Slicer tab's settings/);
     expect(text).toContain("Don't upload it or start a print.");
     expect(untyped).toEqual(["clip@v2.stl"]);
   });

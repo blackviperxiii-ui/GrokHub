@@ -1,4 +1,4 @@
-//! The Slicer tab: pick a bundled Creality printer and presets, then slice a
+//! The Slicer tab: pick a printer and presets, then slice a
 //! library model as a background job with progress and Stop. The slice itself
 //! is the agent tool's ([`nyx_agent::slice_print_lab_models`]).
 
@@ -11,9 +11,11 @@ use nyx_core::creality::SelfTest;
 use nyx_core::print3d::engines::{self, detect::Host, jobs::Step, EngineId};
 use nyx_core::print3d::plate::{validate_matrix, PlateMatrix};
 use nyx_core::print3d::profiles::{
-    brim_by_default, BuildVolume, CrealityProfiles, FilamentChoice, Overrides, Purpose, Tuning,
-    DEFAULT_MACHINE,
+    brim_by_default, settings_catalog, BuildVolume, FilamentChoice, Overrides, ProfileRegistry,
+    Purpose, SettingKey, Tuning,
 };
+use nyx_core::print3d::safety::{self, FilamentFacts};
+use nyx_core::print3d::session;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
@@ -28,7 +30,11 @@ const MAX_MODELS: usize = 64;
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SlicerCatalog {
-    default_machine: &'static str,
+    default_machine: String,
+    /// Preset files of other vendors that couldn't be read, and why.
+    problems: Vec<String>,
+    /// Every setting, in its eight groups, with what each one takes.
+    settings: serde_json::Value,
     /// The slicer chosen in Settings.
     slicer: &'static str,
     slicer_installed: bool,
@@ -53,10 +59,12 @@ fn unavailable(config: &Path, id: EngineId) -> Option<String> {
 }
 
 fn catalog(config: &Path) -> Result<SlicerCatalog, String> {
-    let profiles = CrealityProfiles::bundled()?;
+    let profiles = ProfileRegistry::load(config)?;
     let engine = engines::default_engine(config);
     Ok(SlicerCatalog {
-        default_machine: DEFAULT_MACHINE,
+        default_machine: session::machine_in_use(config, &profiles),
+        problems: profiles.problems().to_vec(),
+        settings: settings_catalog(),
         slicer: engines::engine(engine).name,
         slicer_installed: installed(config, engine),
         slicer_problem: unavailable(config, engine),
@@ -89,10 +97,10 @@ pub struct SlicerOptions {
     volume: Option<BuildVolume>,
 }
 
-fn options(machine: &str) -> Result<SlicerOptions, String> {
-    let profiles = CrealityProfiles::bundled()?;
+fn options(config: &Path, machine: &str) -> Result<SlicerOptions, String> {
+    let profiles = ProfileRegistry::load(config)?;
     if !profiles.machines().any(|m| m == machine) {
-        return Err(format!("Unknown Creality printer or nozzle: {machine}"));
+        return Err(format!("Unknown printer or nozzle: {machine}"));
     }
     let (process, filament) = profiles.starting_presets(machine);
     Ok(SlicerOptions {
@@ -140,6 +148,9 @@ pub struct SliceStart {
     /// The printer slot each filament goes to, in the same order.
     #[serde(default)]
     slots: Vec<String>,
+    /// The material the printer reports in each of them, empty when unknown.
+    #[serde(default)]
+    loaded: Vec<String>,
     /// Whether the person picked those slots, so sending keeps them.
     #[serde(default)]
     keep_slots: bool,
@@ -196,7 +207,7 @@ pub enum SliceState {
         /// In the currency of the filament presets' prices.
         cost: Option<f64>,
         filaments: Vec<FilamentUse>,
-        /// Whether a K2 Plus levels and calibrates before this print.
+        /// Whether the printer levels and calibrates before this print.
         calibration: bool,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         keep_slots: bool,
@@ -280,9 +291,9 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         .iter()
         .map(|f| f.pressure_advance)
         .collect();
-    let mut profiles =
-        CrealityProfiles::bundled()?.resolve(&request.machine, Some(&request.process), &names)?;
-    profiles.tune(
+    let registry = ProfileRegistry::load(&config)?;
+    let mut preset = registry.resolve(&request.machine, Some(&request.process), &names)?;
+    preset.tune(
         Tuning {
             purpose: request.purpose,
             supports: request.supports,
@@ -291,7 +302,32 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         },
         &advance,
     )?;
-    profiles.override_settings(request.overrides)?;
+    safety::correct_presets(&mut preset);
+    let mut profiles = preset.clone();
+    session::apply(&mut profiles, &request.overrides)?;
+    for (key, value) in &request.overrides.0 {
+        session::engine_takes(engine, *key, value)?;
+    }
+    let known = |list: &[String], n: usize| {
+        list.get(n)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let filaments: Vec<FilamentFacts> = (0..request.filaments.len())
+        .map(|n| FilamentFacts {
+            slot: known(&request.slots, n),
+            loaded: known(&request.loaded, n),
+            color: None,
+        })
+        .collect();
+    let job = safety::Job {
+        preset: &preset,
+        profiles: &profiles,
+        filaments: &filaments,
+        capabilities: &registry.capabilities(&request.machine)?,
+        analysis: None,
+    };
+    safety::refuse(&job.check())?;
 
     let mut current = lock(&JOB);
     if current
@@ -401,8 +437,10 @@ fn slice(
         let picked = request.filaments.get(usize::from(f.need.tool));
         picked.is_some_and(|c| c.pressure_advance.is_some())
     });
-    let calibration =
-        !request.skip_calibration && SelfTest::for_job(&materials, measured) == SelfTest::On;
+    // Choosing it by hand counts more than a measured value, never more than TPU.
+    let chosen = request.overrides.0.get(&SettingKey::Calibration);
+    let opt_out = request.skip_calibration || chosen.map_or(measured, |v| !v.is_on());
+    let calibration = SelfTest::for_job(&materials, opt_out) == SelfTest::On;
     let filaments = done
         .filaments
         .into_iter()
@@ -461,9 +499,13 @@ pub(crate) async fn print_lab_slicer_catalog(
 }
 
 #[tauri::command]
-pub(crate) async fn print_lab_slicer_options(machine: String) -> Result<SlicerOptions, String> {
+pub(crate) async fn print_lab_slicer_options(
+    state: State<'_, ShellState>,
+    machine: String,
+) -> Result<SlicerOptions, String> {
     require_print_lab()?;
-    off_main(move || options(&machine)).await?
+    let dir = state.config_dir.clone();
+    off_main(move || options(&dir, &machine)).await?
 }
 
 #[tauri::command]

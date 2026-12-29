@@ -85,6 +85,8 @@ const EDIT: &[&str] = &[
     // Repair and slice Print Lab models; both save new copies.
     "print3d_repair",
     "print3d_slice",
+    // Changes the settings on the Slicer tab, where the person sees them.
+    "print3d_tune",
     // Change the filament ledger, or copy a finished print's file here.
     "print3d_ledger_write",
 ];

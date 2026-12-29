@@ -10,10 +10,11 @@ use std::time::{Duration, SystemTime};
 use nyx_core::creality::{
     BoxKind, Bucket, Cfs, Fleet, JobState, Link, SlotState, Snapshot, Target, Temp,
 };
+use nyx_core::print3d::session::{self, SettingState, SlicerSessionState, Source};
 use nyx_core::print3d::{painted::Painted, threemf, MeshData};
 use serde::{Deserialize, Serialize};
 
-use super::{format_of, is_k2_plus, library, read_model_bytes, K2_PLUS_BUILD_MM};
+use super::{format_of, is_k2_plus, library, read_model_bytes};
 
 const PRINTER_WAIT: Duration = Duration::from_secs(4);
 const TEXT_MAX: usize = 300;
@@ -62,9 +63,40 @@ pub struct PrintLabContext {
     pub printer: Option<PrinterContext>,
     pub cfs: CfsContext,
     pub slice: Option<SliceContext>,
+    pub slicer: Option<SlicerView>,
     pub resin: ResinContext,
     pub camera: CameraContext,
     pub allowed_actions: AllowedActions,
+}
+
+/// The live slicer setup, with the settings nobody changed as plain values so
+/// a message stays short.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlicerView {
+    /// Settings that come from the AI or the person.
+    pub changed_settings: Vec<SettingState>,
+    pub unchanged_settings: serde_json::Map<String, serde_json::Value>,
+    /// Everything else, with no settings left in it.
+    #[serde(flatten)]
+    pub session: SlicerSessionState,
+}
+
+impl From<SlicerSessionState> for SlicerView {
+    fn from(mut session: SlicerSessionState) -> Self {
+        let (preset, changed): (Vec<_>, Vec<_>) = std::mem::take(&mut session.settings)
+            .into_iter()
+            .partition(|s| s.source == Source::Preset);
+        let plain = |s: SettingState| {
+            let value = serde_json::to_value(s.value?).ok()?;
+            Some((s.key.name(), value))
+        };
+        Self {
+            changed_settings: changed,
+            unchanged_settings: preset.into_iter().filter_map(plain).collect(),
+            session,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -203,10 +235,10 @@ fn round(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-fn fits(size: Bbox) -> bool {
+fn fits(size: Bbox, build: [f64; 3]) -> bool {
     [size.x, size.y, size.z]
         .iter()
-        .zip(K2_PLUS_BUILD_MM)
+        .zip(build)
         .all(|(v, max)| *v <= max + 0.001)
 }
 
@@ -293,6 +325,9 @@ fn collect(
         if let Some((name, path, bytes)) = model_file.as_ref() {
             let (mut found, embedded) = read_model(name, path, bytes);
             let saved = found.bbox_mm;
+            found.fits_build_volume = saved
+                .zip(session::build_volume(config_dir).ok())
+                .map(|(size, build)| fits(size, build));
             if let Some(view) = request.geometry.as_ref().filter(|g| {
                 [g.size.x, g.size.y, g.size.z]
                     .iter()
@@ -351,6 +386,7 @@ fn collect(
     };
     let lan = chosen.is_some_and(|(_, target)| matches!(target.link, Link::Lan { .. }));
     let mut reply = assemble(model, printer, snapshot, slice, resin, lan);
+    reply.print_lab_context.slicer = session::live(config_dir).map(SlicerView::from);
     if let Some((name, target)) = chosen {
         reply.print_lab_context.camera.snapshot = super::camera::latest(config_dir, name, target);
     }
@@ -430,7 +466,6 @@ fn set_size(model: &mut ModelContext, size: [f64; 3]) {
             z: round(size[2]),
         };
         model.bbox_mm = Some(size);
-        model.fits_build_volume = Some(fits(size));
     }
 }
 
@@ -1096,6 +1131,7 @@ fn assemble(
             printer,
             cfs,
             slice,
+            slicer: None,
             resin,
             camera,
             allowed_actions: actions,

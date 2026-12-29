@@ -19,13 +19,13 @@ use super::super::plate::{apply, transform_items, unit_mm, PlateMatrix, Scratch}
 use super::super::profiles::{BuildVolume, ResolvedProfiles};
 use super::super::threemf::{read_obj, read_stl, write_3mf, MeshData};
 use super::settings::{plain, text};
-use super::{invalid, SliceError, SliceJob};
+use super::{invalid, layers, SliceError, SliceJob};
 
-const PARTS: &str = "Metadata/model_settings.config";
+pub(super) const PARTS: &str = "Metadata/model_settings.config";
 const SETTINGS: &str = "Metadata/project_settings.config";
 const TYPES: &str = "[Content_Types].xml";
 /// Inflated bytes read from one job file.
-const MAX_INFLATED: u64 = 1024 * 1024 * 1024;
+pub(super) const MAX_INFLATED: u64 = 1024 * 1024 * 1024;
 /// Space between models, and between models and the prime tower.
 const GAP: f64 = 6.0;
 /// The brim around the prime tower.
@@ -198,7 +198,9 @@ pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, 
         }
     };
     let settings = serde_json::to_vec_pretty(&settings).map_err(|e| invalid(e.to_string()))?;
-    let package = assemble(&package, application, parts.as_bytes(), &settings).map_err(invalid)?;
+    let mut files = vec![(PARTS, parts.into_bytes()), (SETTINGS, settings)];
+    files.extend(layers::files(job.profiles, &package).map_err(invalid)?);
+    let package = assemble(&package, application, &files).map_err(invalid)?;
     Ok(Project {
         package,
         colors: colors(job.profiles, saved.as_ref()),
@@ -419,7 +421,10 @@ fn check_prusa_project(package: &[u8]) -> Result<(), SliceError> {
 
 /// The build items that print: those the file doesn't switch off, and with a
 /// list of what is on the plate, only those on it.
-fn printed_items(layout: &Layout, parts: Option<&str>) -> Result<Vec<usize>, SliceError> {
+pub(super) fn printed_items(
+    layout: &Layout,
+    parts: Option<&str>,
+) -> Result<Vec<usize>, SliceError> {
     let listed = parts.map_or(Ok(HashSet::new()), on_plate);
     let listed = listed.map_err(invalid)?;
     let mut copies: HashMap<&str, usize> = HashMap::new();
@@ -844,8 +849,7 @@ fn say_application(xml: &str, application: &str) -> Result<String, String> {
 fn assemble(
     package: &[u8],
     application: &str,
-    parts: &[u8],
-    settings: &[u8],
+    files: &[(&str, Vec<u8>)],
 ) -> Result<Vec<u8>, String> {
     let main = main_entry(package)?;
     let mut archive = open(package)?;
@@ -875,13 +879,15 @@ fn assemble(
             && (lower.ends_with(".gcode")
                 || lower.ends_with(".gcode.md5")
                 || lower == "metadata/slice_info.config");
-        if from_a_slice || [TYPES, PARTS, SETTINGS, &main].contains(&name.as_str()) {
+        let ours = files.iter().any(|(ours, _)| *ours == name);
+        if from_a_slice || ours || [TYPES, &main].contains(&name.as_str()) {
             continue;
         }
         out.raw_copy_file(file).map_err(broken)?;
     }
     put(&mut out, &main, model.as_bytes())?;
-    put(&mut out, PARTS, parts)?;
-    put(&mut out, SETTINGS, settings)?;
+    for (name, bytes) in files {
+        put(&mut out, name, bytes)?;
+    }
     Ok(out.finish().map_err(broken)?.into_inner())
 }

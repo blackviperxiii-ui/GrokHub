@@ -1,0 +1,410 @@
+use serde_json::{json, Value};
+
+use super::*;
+use crate::print3d::plate::Scratch;
+
+const K2: &str = "Creality K2 Plus 0.4 nozzle";
+const PLA: &str = "Hyper PLA @K2 Plus-all";
+const TPU: &str = "Generic TPU @K2 Plus-all";
+const ENDER: &str = "Creality Ender-3 V2 0.4 nozzle";
+
+fn registry() -> std::sync::Arc<ProfileRegistry> {
+    ProfileRegistry::bundled().unwrap()
+}
+
+fn tune(session: &mut Session, request: Value) -> TuneReply {
+    session
+        .tune(&registry(), serde_json::from_value(request).unwrap())
+        .unwrap()
+}
+
+fn edit(session: &mut Session, edits: Value) -> Vec<Finding> {
+    session
+        .edit(&registry(), serde_json::from_value(edits).unwrap())
+        .unwrap()
+}
+
+/// A setting as value, source and reason.
+fn setting(session: &Session, key: &str) -> Value {
+    let state = session.state(&registry()).unwrap();
+    let found = state.settings.iter().find(|s| s.key.name() == key).unwrap();
+    json!([found.value, found.source, found.why])
+}
+
+/// Two steps up and an arm out, as an STL with 10 mm cubes.
+fn arm(dir: &Path, name: &str) -> PathBuf {
+    let cubes = [
+        [0, 0, 0],
+        [0, 0, 1],
+        [0, 0, 2],
+        [1, 0, 2],
+        [2, 0, 2],
+        [3, 0, 2],
+    ];
+    let mut text = String::from("solid arm\n");
+    for cell in cubes {
+        for axis in 0..3 {
+            for up in [0, 1] {
+                let mut next = cell;
+                next[axis] += 2 * up - 1;
+                if cubes.contains(&next) {
+                    continue;
+                }
+                let corner = |a: i32, b: i32| {
+                    let mut p = cell;
+                    p[axis] += up;
+                    p[(axis + 1) % 3] += a;
+                    p[(axis + 2) % 3] += b;
+                    p.map(|v| v * 10)
+                };
+                let quad = [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)];
+                for [a, b, c] in [[0, 1, 2], [0, 2, 3]] {
+                    let order = if up == 1 { [a, b, c] } else { [a, c, b] };
+                    text.push_str("facet normal 0 0 0\nouter loop\n");
+                    for n in order {
+                        let [x, y, z] = quad[n];
+                        text.push_str(&format!("vertex {x} {y} {z}\n"));
+                    }
+                    text.push_str("endloop\nendfacet\n");
+                }
+            }
+        }
+    }
+    text.push_str("endsolid arm\n");
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn the_ai_fills_preset_values_and_never_the_persons() {
+    let mut s = Session::new(&registry(), K2);
+    assert_eq!(setting(&s, "walls"), json!([2.0, "preset", null]));
+    assert_eq!(edit(&mut s, json!({"walls": 6})), []);
+
+    let reply = tune(
+        &mut s,
+        json!({"settings": [
+            {"key": "walls", "value": 3, "why": "Fewer walls print faster."},
+            {"key": "infill", "value": 10, "why": "Less infill prints faster."},
+        ]}),
+    );
+    assert_eq!(
+        json!(reply.applied),
+        json!([
+            {"key": "infill", "label": "Infill", "from": 15.0, "to": 10.0, "why": "Less infill prints faster."},
+        ])
+    );
+    assert_eq!(
+        json!(reply.kept_user),
+        json!([
+            {"key": "walls", "label": "Walls", "value": 6.0, "suggested": 3.0, "why": "Fewer walls print faster."},
+        ])
+    );
+    assert_eq!(setting(&s, "walls"), json!([6.0, "user", null]));
+    assert_eq!(
+        setting(&s, "infill"),
+        json!([10.0, "ai", "Less infill prints faster."])
+    );
+
+    // A second look changes the AI's own value.
+    tune(
+        &mut s,
+        json!({"settings": [{"key": "infill", "value": 20, "why": "The lid needs more under it."}]}),
+    );
+    assert_eq!(
+        setting(&s, "infill"),
+        json!([20.0, "ai", "The lid needs more under it."])
+    );
+
+    // Asked to, it changes the person's.
+    tune(
+        &mut s,
+        json!({
+            "settings": [{"key": "walls", "value": 4, "why": "You asked for fewer walls."}],
+            "changePinned": ["walls"],
+        }),
+    );
+    assert_eq!(
+        setting(&s, "walls"),
+        json!([4.0, "ai", "You asked for fewer walls."])
+    );
+}
+
+#[test]
+fn faster_with_my_six_walls_keeps_the_walls() {
+    let mut s = Session::new(&registry(), K2);
+    edit(&mut s, json!({"walls": 6, "infill": 40}));
+    let reply = tune(&mut s, json!({"goal": "speed"}));
+    assert_eq!(setting(&s, "layerHeight")[0], 0.24);
+    assert_eq!(setting(&s, "infill"), json!([40.0, "user", null]));
+    assert_eq!(setting(&s, "walls"), json!([6.0, "user", null]));
+    assert_eq!(reply.kept_user.len(), 1);
+    assert_eq!(reply.kept_user[0].suggested, 10.0.into());
+    assert!(reply
+        .applied
+        .iter()
+        .all(|c| c.why.ends_with('.') && c.why.len() > 20));
+}
+
+#[test]
+fn undo_uncovers_the_ai_and_then_the_preset() {
+    let mut s = Session::new(&registry(), K2);
+    tune(
+        &mut s,
+        json!({"settings": [
+            {"key": "walls", "value": 3, "why": "Enough for a box."},
+            {"key": "infill", "value": 20, "why": "Holds the lid up."},
+        ]}),
+    );
+    edit(&mut s, json!({"walls": 6, "infill": 40}));
+    s.revert(Some(&[SettingKey::Walls]), RevertTo::Ai);
+    assert_eq!(
+        setting(&s, "walls"),
+        json!([3.0, "ai", "Enough for a box."])
+    );
+    assert_eq!(setting(&s, "infill"), json!([40.0, "user", null]));
+    s.revert(Some(&[SettingKey::Walls]), RevertTo::Preset);
+    assert_eq!(setting(&s, "walls"), json!([2.0, "preset", null]));
+    s.revert(None, RevertTo::Ai);
+    assert_eq!(
+        setting(&s, "infill"),
+        json!([20.0, "ai", "Holds the lid up."])
+    );
+    s.revert(None, RevertTo::Preset);
+    let state = s.state(&registry()).unwrap();
+    assert!(state.settings.iter().all(|s| s.source == Source::Preset));
+}
+
+#[test]
+fn an_unsafe_edit_stays_and_comes_back_with_a_fix() {
+    let mut s = Session::new(&registry(), K2);
+    let found = edit(&mut s, json!({"chamberTemp": 50}));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rule, Rule::ChamberTemp);
+    assert_eq!(setting(&s, "chamberTemp"), json!([50.0, "user", null]));
+    // The AI leaves it too, and says the same.
+    let reply = tune(&mut s, json!({"goal": "balanced"}));
+    assert_eq!(reply.warnings, found);
+    assert_eq!(setting(&s, "chamberTemp")[0], 50.0);
+    s.fix(&registry(), Rule::ChamberTemp).unwrap();
+    assert_eq!(
+        setting(&s, "chamberTemp"),
+        json!([35.0, "ai", found[0].message])
+    );
+    assert_eq!(s.state(&registry()).unwrap().warnings, []);
+    // A second click finds nothing to do.
+    s.fix(&registry(), Rule::ChamberTemp).unwrap();
+    assert_eq!(setting(&s, "chamberTemp")[0], 35.0);
+}
+
+#[test]
+fn unsafe_ai_values_are_put_right_before_they_land() {
+    let mut s = Session::new(&registry(), K2);
+    let reply = tune(
+        &mut s,
+        json!({"settings": [
+            {"key": "nozzleTemp", "value": 300, "why": "Melts faster."},
+            {"key": "chamberTemp", "value": 60, "why": "Less warping."},
+            {"key": "infill", "value": 20, "why": "Stiffer."},
+        ]}),
+    );
+    assert_eq!(reply.adjusted, [
+        "A 300 °C nozzle is too hot for PLA, which prints from 180 to 240 °C.",
+        "A 60 °C chamber is too warm for PLA. It goes soft in the extruder and clogs above 35 °C.",
+    ].map(String::from).into_iter().rev().collect::<Vec<_>>());
+    assert_eq!(setting(&s, "nozzleTemp"), json!([220.0, "preset", null]));
+    assert_eq!(setting(&s, "chamberTemp")[0], 35.0);
+    assert_eq!(reply.warnings, []);
+}
+
+#[test]
+fn a_bad_request_changes_nothing() {
+    let mut s = Session::new(&registry(), K2);
+    let before = s.state(&registry()).unwrap();
+    for (request, why) in [
+        (
+            json!([{"key": "infill", "value": 20, "why": "Stiffer."}, {"key": "walls", "value": 99, "why": "Solid."}]),
+            "Walls must be from 1 to 20.",
+        ),
+        (
+            json!([{"key": "infill", "value": 20, "why": " "}]),
+            "Say why Infill should change.",
+        ),
+    ] {
+        let request = serde_json::from_value(json!({"settings": request})).unwrap();
+        assert_eq!(s.tune(&registry(), request).unwrap_err(), why);
+    }
+    let edits = BTreeMap::from([(SettingKey::Seam, Some("left".into()))]);
+    assert!(s.edit(&registry(), edits).is_err());
+    assert_eq!(s.state(&registry()).unwrap(), before);
+}
+
+#[test]
+fn tpu_moves_to_the_side_spool_and_skips_calibration() {
+    let mut s = Session::new(&registry(), K2);
+    let tpu = |keep_slots| {
+        let mut next = Session::new(&registry(), K2).selection;
+        next.filaments[0].name = TPU.into();
+        next.filaments[0].slot = Some("A1".into());
+        next.keep_slots = keep_slots;
+        next
+    };
+    s.select(&registry(), tpu(false)).unwrap();
+    assert_eq!(s.selection.filaments[0].slot.as_deref(), Some("Side spool"));
+    assert_eq!(setting(&s, "calibration")[0], false);
+    // The person's own slot stays and is a warning with a fix.
+    s.select(&registry(), tpu(true)).unwrap();
+    let rules = |s: &Session| -> Vec<Rule> {
+        s.state(&registry())
+            .unwrap()
+            .warnings
+            .iter()
+            .map(|w| w.rule)
+            .collect()
+    };
+    assert_eq!(rules(&s), [Rule::TpuInCfs]);
+    s.fix(&registry(), Rule::TpuInCfs).unwrap();
+    assert_eq!(s.selection.filaments[0].slot.as_deref(), Some("Side spool"));
+    assert_eq!(rules(&s), []);
+    // The flow meant for PLA never reaches the TPU beside it.
+    let mut both = tpu(false);
+    both.filaments.insert(
+        0,
+        SessionFilament {
+            name: PLA.into(),
+            ..SessionFilament::default()
+        },
+    );
+    s.select(&registry(), both).unwrap();
+    edit(&mut s, json!({"maxFlow": 18}));
+    let base = s.base(&registry()).unwrap();
+    let job = s.effective(&base).unwrap();
+    assert_eq!(
+        job.filament_setting(SettingKey::MaxFlow, 0),
+        Some(18.0.into())
+    );
+    assert_eq!(
+        job.filament_setting(SettingKey::MaxFlow, 1),
+        Some(3.0.into())
+    );
+}
+
+#[test]
+fn a_new_printer_keeps_the_persons_settings_it_can_take() {
+    let mut s = Session::new(&registry(), K2);
+    edit(&mut s, json!({"walls": 6, "chamberTemp": 30}));
+    tune(
+        &mut s,
+        json!({"settings": [{"key": "infill", "value": 20, "why": "Stiffer."}]}),
+    );
+    let mut same = s.selection.clone();
+    same.supports = true;
+    assert_eq!(s.select(&registry(), same).unwrap(), Vec::<String>::new());
+    assert_eq!(setting(&s, "infill")[1], "ai");
+    let ender = Session::new(&registry(), ENDER).selection;
+    assert_eq!(
+        s.select(&registry(), ender).unwrap(),
+        ["Chamber temperature went back to the preset. This printer doesn't control its chamber temperature."]
+    );
+    assert_eq!(setting(&s, "walls"), json!([6.0, "user", null]));
+    assert_eq!(setting(&s, "infill")[1], "preset");
+}
+
+#[test]
+fn a_printer_that_is_no_k2_works_from_the_model_to_the_slice() {
+    let dir = Scratch::new().unwrap();
+    let config = &dir.0;
+    let path = arm(config, "arm.stl");
+    let find = |_: &str| Ok(path.clone());
+    with(config, |session, registry| {
+        let mut next = Session::new(registry, ENDER).selection;
+        next.model = Some("arm.stl".into());
+        session.select(registry, next)
+    })
+    .unwrap();
+    let state = measure(config, &find).unwrap();
+    assert_eq!(state.capabilities.bed_size_mm, Some([220.0, 220.0, 250.0]));
+    assert!(!state.capabilities.has_cfs);
+    let shape = state.analysis.as_ref().unwrap();
+    assert_eq!(shape.size_mm, [40.0, 10.0, 30.0]);
+    assert_eq!(shape.overhangs.unsupported_area_mm2, 300.0);
+    assert_eq!(state.warnings[0].rule, Rule::Supports);
+
+    let (reply, state) = with(config, |session, registry| {
+        session.tune(
+            registry,
+            TuneRequest {
+                goal: Some(Goal::Strength),
+                ..TuneRequest::default()
+            },
+        )
+    })
+    .unwrap();
+    let applied: Vec<String> = reply.applied.iter().map(|c| c.key.name()).collect();
+    for key in [
+        "walls",
+        "infill",
+        "infillPattern",
+        "supports",
+        "supportInterfaceLayers",
+    ] {
+        assert!(applied.contains(&key.to_string()), "{key}: {applied:?}");
+    }
+    assert_eq!(reply.warnings, []);
+    let state_json = json!(state).to_string();
+    assert!(!state_json.contains("K2"), "{state_json}");
+
+    // What the page then slices with.
+    let mut profiles = registry()
+        .resolve(
+            ENDER,
+            Some(&state.selection.process),
+            &[&state.selection.filaments[0].name],
+        )
+        .unwrap();
+    profiles.tune(Tuning::default(), &[]).unwrap();
+    let changed: Overrides = state
+        .settings
+        .iter()
+        .filter(|s| s.source != Source::Preset)
+        .filter_map(|s| Some((s.key, s.value.clone()?)))
+        .collect();
+    apply(&mut profiles, &changed).unwrap();
+    assert_eq!(profiles.setting(SettingKey::Supports), Some(true.into()));
+    assert_eq!(profiles.setting(SettingKey::Walls), Some(5.0.into()));
+    assert_eq!(build_volume(config).unwrap(), [220.0, 220.0, 250.0]);
+    assert_eq!(printer_in_use(config).unwrap().name, "Ender-3 V2");
+}
+
+#[test]
+fn only_real_changes_move_the_revision() {
+    let dir = Scratch::new().unwrap();
+    let look = || with(&dir.0, |_, _| Ok(())).unwrap().1.revision;
+    assert_eq!((look(), look()), (1, 1));
+    let edits = || BTreeMap::from([(SettingKey::Walls, Some(4.0.into()))]);
+    let set = || with(&dir.0, |s, r| s.edit(r, edits())).unwrap().1.revision;
+    assert_eq!((set(), set()), (2, 2));
+    assert!(with(&dir.0, |_, _| Err::<(), _>("no".into())).is_err());
+    assert_eq!(look(), 2);
+}
+
+#[test]
+fn a_print_lab_preset_is_the_base_everything_else_goes_over() {
+    let mut s = Session::new(&registry(), K2);
+    let mut picked = s.selection().clone();
+    picked.preset = Some("speed".into());
+    picked.preset_settings = serde_json::from_value(json!({"walls": 3, "infill": 10})).unwrap();
+    s.select(&registry(), picked).unwrap();
+    assert_eq!(setting(&s, "walls"), json!([3.0, "preset", null]));
+    tune(
+        &mut s,
+        json!({"settings": [{"key": "walls", "value": 4, "why": "The clip needs more."}]}),
+    );
+    assert_eq!(
+        setting(&s, "walls"),
+        json!([4.0, "ai", "The clip needs more."])
+    );
+    s.revert(None, RevertTo::Preset);
+    assert_eq!(setting(&s, "walls"), json!([3.0, "preset", null]));
+}
