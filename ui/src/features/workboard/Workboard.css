@@ -1522,11 +1522,21 @@
 }
 
 .workflows .workflow-editor,
+.playbooks .playbook-new,
 .playbooks .playbook-editor {
   gap: var(--space-12);
   padding: var(--space-16);
   border-color: color-mix(in srgb, var(--red) 42%, var(--border));
   box-shadow: var(--elev-2);
+}
+
+.playbooks .playbooks-new-row {
+  display: flex;
+}
+
+.playbooks .playbook-new,
+.playbooks .playbook-editor {
+  height: auto;
 }
 
 .workflows .workflow-editor-title {

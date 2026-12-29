@@ -227,6 +227,20 @@ pub fn save(config_dir: &Path, text: &str) -> Result<Playbook, String> {
     Ok(p)
 }
 
+/// `base`, or `base-2`, `base-3`, … when a shipped playbook or a file of the
+/// user's already has it, so a new playbook never lands on top of another.
+pub fn free_id(config_dir: &Path, base: &str) -> Result<String, String> {
+    let (all, _) = load(config_dir);
+    let taken = |cand: &str| {
+        all.iter().any(|l| l.playbook.id == cand) || file_for(config_dir, cand).exists()
+    };
+    let base: String = base.chars().take(core_pb::ID_MAX - 3).collect();
+    std::iter::once(base.clone())
+        .chain((2..100).map(|n| format!("{base}-{n}")))
+        .find(|c| !taken(c))
+        .ok_or_else(|| "too many copies".to_string())
+}
+
 /// Copy a playbook to a new id of the user's ("<id>-copy", then "-copy-2", …).
 pub fn duplicate(config_dir: &Path, id: &str) -> Result<Playbook, String> {
     let (all, _) = load(config_dir);
@@ -234,17 +248,7 @@ pub fn duplicate(config_dir: &Path, id: &str) -> Result<Playbook, String> {
         .iter()
         .find(|l| l.playbook.id == id)
         .ok_or_else(|| format!("no playbook `{id}`"))?;
-    let taken = |cand: &str| {
-        all.iter().any(|l| l.playbook.id == cand) || file_for(config_dir, cand).exists()
-    };
-    let base: String = format!("{id}-copy")
-        .chars()
-        .take(core_pb::ID_MAX - 3)
-        .collect();
-    let new_id = std::iter::once(base.clone())
-        .chain((2..100).map(|n| format!("{base}-{n}")))
-        .find(|c| !taken(c))
-        .ok_or("too many copies")?;
+    let new_id = free_id(config_dir, &format!("{id}-copy"))?;
     let name: String = format!("{} (copy)", src.playbook.name)
         .chars()
         .take(core_pb::NAME_MAX)

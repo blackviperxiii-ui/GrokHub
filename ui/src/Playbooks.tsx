@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import {
+  cancelPlaybookDraft,
+  draftPlaybook,
   duplicatePlaybook,
   getPlaybooks,
   resetPlaybook,
@@ -9,6 +11,7 @@ import {
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { errorText } from "./errorText";
+import { NewPlaybookCard, type NewPlaybookStep } from "./features/playbooks/NewPlaybookCard";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 import "./features/workboard/Workboard.css";
 
@@ -17,9 +20,13 @@ export const PLAYBOOKS_NOTE =
 export const EDITOR_NOTE =
   `Saved in ${PRODUCT_NAME}'s playbooks settings. Steps go look-only, then safe, then risky. A step that deletes, sends, pays, touches sign-ins or can't be undone must be risky, and commands ${PRODUCT_NAME} never runs are refused.`;
 
-type Draft = { id: string; name: string; text: string; initialText: string };
+export const NEW_DRAFT_NOTE = "This is a draft and isn't saved yet. Read it through, change what you like, then Save.";
+
+/** `saved` is false for a playbook drafted from a description until Save works. */
+type Draft = { id: string; name: string; text: string; initialText: string; saved: boolean };
 type PendingDiscard =
   | { kind: "close" }
+  | { kind: "new" }
   | { kind: "open"; row: PlaybookRow }
   | { kind: "duplicate"; row: PlaybookRow };
 
@@ -49,6 +56,14 @@ export function Playbooks() {
   const editorRef = useRef<HTMLFormElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const discardRef = useRef<HTMLDivElement>(null);
+  const newButtonRef = useRef<HTMLButtonElement>(null);
+  /** The New playbook card, null while it is closed. */
+  const [creating, setCreating] = useState<NewPlaybookStep | null>(null);
+  /** Kept until a save, so a cancelled or closed draft can be asked for again. */
+  const [description, setDescription] = useState("");
+  /** The draft on its way; a reply for any other id is thrown away. */
+  const requestRef = useRef<string | null>(null);
+  const drafting = creating?.step === "drafting";
 
   const dirty = Boolean(draft && draft.text !== draft.initialText);
   const draftId = draft?.id ?? null;
@@ -74,10 +89,66 @@ export function Playbooks() {
     load();
   }, [load]);
 
+  // Leaving the page stops a draft nobody will see.
+  useEffect(() => stopDraft, []);
+
+  function stopDraft() {
+    const id = requestRef.current;
+    if (!id) return;
+    requestRef.current = null;
+    // The reply is dropped either way, so a Cancel that fails changes nothing here.
+    cancelPlaybookDraft(id).catch(() => {});
+  }
+
   function applyOpen(row: PlaybookRow) {
-    setDraft({ id: row.id, name: row.name, text: row.text, initialText: row.text });
+    setDraft({ id: row.id, name: row.name, text: row.text, initialText: row.text, saved: true });
+    setCreating(null);
     setError(null);
     setPendingDiscard(null);
+  }
+
+  function applyNew() {
+    clear();
+    setDraft(null);
+    setError(null);
+    setPendingDiscard(null);
+    setCreating({ step: "ask", error: null });
+  }
+
+  function openNew() {
+    if (dirty) {
+      setPendingDiscard({ kind: "new" });
+      return;
+    }
+    applyNew();
+  }
+
+  function closeNew() {
+    setCreating(null);
+    newButtonRef.current?.focus();
+  }
+
+  async function runDraft() {
+    const id = crypto.randomUUID();
+    requestRef.current = id;
+    setCreating({ step: "drafting" });
+    try {
+      const made = await draftPlaybook(id, description.trim());
+      if (requestRef.current !== id) return;
+      requestRef.current = null;
+      setCreating(null);
+      setDraft({ id, name: made.name, text: made.text, initialText: made.text, saved: false });
+      setError(made.problem && `This draft can't be saved yet: ${made.problem}`);
+    } catch (err) {
+      if (requestRef.current !== id) return;
+      requestRef.current = null;
+      setCreating({ step: "ask", error: errorText(err) });
+    }
+  }
+
+  function cancelDraft() {
+    stopDraft();
+    setCreating({ step: "ask", error: null });
   }
 
   function open(row: PlaybookRow) {
@@ -133,6 +204,8 @@ export function Playbooks() {
       setError(null);
     } else if (action.kind === "open") {
       applyOpen(action.row);
+    } else if (action.kind === "new") {
+      applyNew();
     } else {
       await runDuplicate(action.row);
     }
@@ -148,6 +221,7 @@ export function Playbooks() {
       setPage(next);
       setDraft(null);
       setPendingDiscard(null);
+      if (!draft.saved) setDescription("");
       ok(`Saved playbook ${name}.`);
     } catch (err) {
       // The editor stays open with the reason.
@@ -186,6 +260,8 @@ export function Playbooks() {
     }
   }
 
+  const editorTitle = draft && (draft.saved ? `Edit ${draft.name}` : `New playbook: ${draft.name}`);
+
   return (
     <div className="playbooks" role="group" aria-label="Playbooks">
       <p className="note">
@@ -199,16 +275,38 @@ export function Playbooks() {
           </>
         )}
       </p>
+      <div className="playbooks-new-row">
+        <button
+          ref={newButtonRef}
+          type="button"
+          className="wb-primary-btn"
+          disabled={busy || drafting}
+          onClick={openNew}
+        >
+          New playbook
+        </button>
+      </div>
       <StatusLine note={note} errorRole="alert" />
+      {creating && (
+        <NewPlaybookCard
+          state={creating}
+          description={description}
+          onDescription={setDescription}
+          onDraft={() => void runDraft()}
+          onCancelDraft={cancelDraft}
+          onClose={closeNew}
+        />
+      )}
       {draft && (
         <form
           ref={editorRef}
           className="card playbook-editor"
-          aria-label={`Edit ${draft.name}`}
+          aria-label={editorTitle ?? undefined}
           onKeyDown={onEditorKeyDown}
           onSubmit={(e) => void save(e)}
         >
-          <div className="card-title">Edit {draft.name}</div>
+          <div className="card-title">{editorTitle}</div>
+          {!draft.saved && <p className="note">{NEW_DRAFT_NOTE}</p>}
           <p className="note">{EDITOR_NOTE}</p>
           <textarea
             ref={textareaRef}
@@ -300,14 +398,14 @@ export function Playbooks() {
                   />
                 ) : (
                   <div className="card-buttons">
-                    <button type="button" className="quiet" disabled={busy} onClick={() => open(row)}>
+                    <button type="button" className="quiet" disabled={busy || drafting} onClick={() => open(row)}>
                       {row.source === "shipped" ? "View / Edit" : "Edit"}
                     </button>
-                    <button type="button" className="quiet" disabled={busy} onClick={() => void duplicate(row)}>
+                    <button type="button" className="quiet" disabled={busy || drafting} onClick={() => void duplicate(row)}>
                       Duplicate
                     </button>
                     {row.source !== "shipped" && (
-                      <button type="button" className="quiet" disabled={busy} onClick={() => setConfirmReset(row)}>
+                      <button type="button" className="quiet" disabled={busy || drafting} onClick={() => setConfirmReset(row)}>
                         {verb}
                       </button>
                     )}

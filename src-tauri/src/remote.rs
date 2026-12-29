@@ -2035,6 +2035,8 @@ mod tests {
             "delete_personality",
             "get_playbooks",
             "save_playbook",
+            "draft_playbook",
+            "cancel_playbook_draft",
             "duplicate_playbook",
             "reset_playbook",
             "workflow_save",

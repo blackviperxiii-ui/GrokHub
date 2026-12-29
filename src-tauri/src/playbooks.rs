@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use nyx_agent::brain::playbook::{self as pb, Loaded, Source};
+use nyx_core::playbook_draft::plain_reason;
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -86,7 +87,7 @@ pub fn load(config_dir: &Path) -> Page {
 pub fn save(config_dir: &Path, text: &str) -> Result<String, String> {
     pb::save(config_dir, text)
         .map(|p| p.name)
-        .map_err(|e| format!("Not saved: {e}"))
+        .map_err(|e| format!("Not saved: {}", plain_reason(text, &e)))
 }
 
 /// A copy of yours under a new id; returns that id.

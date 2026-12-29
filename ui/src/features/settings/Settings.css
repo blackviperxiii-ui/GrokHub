@@ -464,7 +464,8 @@
 }
 
 /* One or two cards stop at a readable width. Three or more fill the page. */
-.settings-cards:has(> :nth-child(3)) {
+.settings-cards:has(> :nth-child(3)),
+.settings-cards:has(> .playbooks) {
   max-width: none;
 }
 
