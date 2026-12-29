@@ -172,8 +172,7 @@ describe("SendPanel", () => {
     expect(screen.getByTestId("cfs-slot-A2")).toHaveTextContent("F2");
     expect(screen.getByTestId("cfs-slot-A3")).toHaveTextContent("ABS");
     expect(screen.getByTestId("cfs-slot-A4")).toHaveTextContent("Blue".length > 0 ? "PLA" : "");
-    expect(screen.getByText("12 tris")).toBeVisible();
-    expect(screen.getByText("8 tris")).toBeVisible();
+    expect(screen.getAllByText("Painted on the model")).toHaveLength(2);
   });
 
   it("supports manual slot override, mismatch warning, and Auto Mapping reset", async () => {
@@ -244,7 +243,7 @@ describe("SendPanel", () => {
     expect(sendApi.sendUpload).toHaveBeenCalledWith("bird.gcode.3mf", "K2 Plus");
     expect(sendApi.sendPreparePrint).not.toHaveBeenCalled();
     expect(sendApi.sendApprovePrint).not.toHaveBeenCalled();
-    expect(await screen.findByText(/Uploaded bird\.gcode \(4096 bytes\) to K2 Plus/)).toBeVisible();
+    expect(await screen.findByText(/Uploaded bird\.gcode \(4\.0 KB\) to K2 Plus/)).toBeVisible();
   });
 
   it("Upload & print opens a one-tap Tier-2 approval card and never auto-retries on error", async () => {
@@ -261,8 +260,8 @@ describe("SendPanel", () => {
     await user.click(btn);
 
     const group = await screen.findByRole("group", { name: "Approve print start" });
-    expect(within(group).getByText("T1A → A1 (T1A)")).toBeVisible();
-    expect(within(group).getByText("T1B → A2 (T1B)")).toBeVisible();
+    expect(within(group).getByText("Filament 1 → Slot A1")).toBeVisible();
+    expect(within(group).getByText("Filament 2 → Slot A2")).toBeVisible();
     expect(sendApi.sendApprovePrint).not.toHaveBeenCalled();
 
     vi.mocked(sendApi.sendApprovePrint).mockRejectedValueOnce(
@@ -406,5 +405,99 @@ describe("SendPanel", () => {
     const second = await screen.findByRole("group", { name: "Approve print start" });
     await user.click(within(second).getByRole("button", { name: "Not now" }));
     expect(sendApi.sendDiscardCard).toHaveBeenCalledWith(7);
+  });
+
+  it("gives focus back to Upload & print after Not now", async () => {
+    const user = userEvent.setup();
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    const print = await screen.findByRole("button", { name: "Upload & print" });
+    await waitFor(() => expect(print).toBeEnabled());
+    await user.click(print);
+    expect(await screen.findByRole("group", { name: "Approve print start" })).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "Not now" }));
+    expect(print).toBeEnabled();
+    expect(print).toHaveFocus();
+  });
+
+  it("keeps focus in the panel after Not now when Upload & print went off meanwhile", async () => {
+    const user = userEvent.setup();
+    const panel = (waiting: string | null) => (
+      <SendPanel file="a.gcode" waiting={waiting} waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />
+    );
+    const { rerender } = render(panel(null));
+    const print = await screen.findByRole("button", { name: "Upload & print" });
+    await waitFor(() => expect(print).toBeEnabled());
+    await user.click(print);
+    await screen.findByRole("group", { name: "Approve print start" });
+    rerender(panel("Adding b.gcode to Print Lab…"));
+    await user.click(screen.getByRole("button", { name: "Not now" }));
+    expect(print).toBeDisabled();
+    expect(screen.getByRole("region", { name: "Send and CFS slot mapping" })).toHaveFocus();
+  });
+
+  it("shows no addresses or printer codes", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendApi.sendFleet).mockResolvedValue({
+      printers: [
+        { name: "K2 Plus", link: "192.168.1.50", lan: true, k2Plus: true },
+        { name: "Ender", link: "/dev/ttyUSB0", lan: false, k2Plus: false },
+      ],
+    });
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    const print = await screen.findByRole("button", { name: "Upload & print" });
+    await waitFor(() => expect(print).toBeEnabled());
+    expect(within(screen.getByLabelText("Target printer")).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "K2 Plus (on your network)",
+      "Ender (USB cable)",
+    ]);
+    await user.click(print);
+    await screen.findByRole("group", { name: "Approve print start" });
+    expect(screen.getByRole("region", { name: "Send and CFS slot mapping" }))
+      .not.toHaveTextContent(/192\.168|ttyUSB|T1[A-D]|tris/);
+  });
+
+  it("says it is loading from the first request", async () => {
+    let answer: (fleet: Awaited<ReturnType<typeof sendApi.sendFleet>>) => void = () => {};
+    vi.mocked(sendApi.sendFleet).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    let inspected: (data: sendApi.SendInspect) => void = () => {};
+    vi.mocked(sendApi.sendInspect).mockReturnValueOnce(new Promise((resolve) => { inspected = resolve; }));
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading your printers…");
+    expect(screen.getByLabelText("Target printer")).toHaveTextContent("Loading printers…");
+    await act(async () => answer({ printers: [{ name: "K2 Plus", link: "192.168.1.50", lan: true, k2Plus: true }] }));
+    expect(screen.getByRole("status")).toHaveTextContent("Checking your file…");
+    await act(async () => inspected(INSPECT));
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByTestId("cfs-slot-A1")).toBeVisible();
+  });
+
+  it("says the printer list failed, and Retry loads it", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendApi.sendFleet).mockRejectedValueOnce(new Error("The saved printer list can't be read."));
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load your printers. The saved printer list can't be read.");
+    expect(screen.getByText("Your printers couldn't be loaded. Press Retry to try again.")).toBeVisible();
+    expect(screen.getByLabelText("Target printer")).toHaveTextContent("Printers not loaded");
+    expect(sendApi.sendInspect).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(screen.getByRole("region", { name: "Send and CFS slot mapping" })).toHaveFocus();
+    expect(await screen.findByTestId("cfs-slot-A1")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Upload & print" })).toBeEnabled();
+  });
+
+  it("names the file, not the printers, when only the file can't be checked", async () => {
+    vi.mocked(sendApi.sendInspect).mockRejectedValueOnce(new Error("The file is damaged."));
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't check bird.gcode.3mf: The file is damaged.");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("stops the one-click run with the printer list's failure", async () => {
+    vi.mocked(sendApi.sendFleet).mockRejectedValueOnce(new Error("The saved printer list can't be read."));
+    const auto = { id: 1, onCard: vi.fn(), onStop: vi.fn() };
+    render(<SendPanel file="a.gcode" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} auto={auto} />);
+    await waitFor(() => expect(auto.onStop).toHaveBeenCalledWith("Couldn't load your printers. The saved printer list can't be read."));
+    expect(sendApi.sendPreparePrint).not.toHaveBeenCalled();
   });
 });

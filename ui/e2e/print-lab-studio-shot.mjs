@@ -35,6 +35,8 @@ const HOOK = `(() => {
   window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
     args = args || {};
     const mode = window.__STUDIO__ || {};
+    if (cmd === "print_lab_fleet" && mode.fleet === "waits") return new Promise(() => {});
+    if (cmd === "print_lab_fleet" && mode.fleet === "fails" && !window.__FLEET_BACK__) throw "The saved printer list can't be read.";
     if (cmd === "print_lab_models" && mode.sliced) {
       return [...await orig(cmd, args), { name: "cube.gcode", format: "gcode", size: 9000, modified: 1750000009000 }];
     }
@@ -143,6 +145,23 @@ function audit(layout) {
   return issues;
 }
 
+/** Picks the sliced file, and waits for its preview, which moves what is below it. */
+async function openSliced(page) {
+  await field(page, "Model").locator("select").selectOption("cube.gcode");
+  await page.getByText(/Layers 1/).first().waitFor({ timeout: 10_000 });
+  await page.waitForTimeout(500);
+}
+/** Throws unless `want` has focus and is all in the window, with the pinned buttons off it. */
+async function focused(want) {
+  await want.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    if (document.activeElement !== el) throw new Error(`focus is on ${document.activeElement.outerHTML.slice(0, 80)}`);
+    const foot = document.querySelector(".studio-foot");
+    const end = foot.contains(el) ? innerHeight : Math.min(innerHeight, foot.getBoundingClientRect().top);
+    if (box.top < 0 || box.bottom > end) throw new Error(`the focused element is out of view at ${box.top}..${box.bottom}`);
+  });
+}
+
 const STATES = [
   { name: "tune", mode: {} },
   { name: "blocked-advanced", mode: { blocked: true }, async go(page) {
@@ -153,6 +172,34 @@ const STATES = [
     await field(page, "Model").locator("select").selectOption("cube.gcode");
     await page.getByText(/Layers 1/).first().waitFor({ timeout: 10_000 });
     await page.waitForFunction(() => [...document.querySelectorAll(".studio-foot .cta")].some((b) => b.checkVisibility() && b.textContent.includes("Upload & print") && !b.disabled), null, { timeout: 10_000 });
+  } },
+  { name: "send-loading", mode: { sliced: true, fleet: "waits" }, async go(page) {
+    await openSliced(page);
+    await page.getByText("Loading your printers…").scrollIntoViewIfNeeded();
+  } },
+  { name: "send-list-failed", mode: { sliced: true, fleet: "fails" }, async go(page) {
+    await openSliced(page);
+    await page.locator(".send-list-error").getByText(/^Couldn't load your printers/).scrollIntoViewIfNeeded();
+  } },
+  { name: "send-list-retried", mode: { sliced: true, fleet: "fails" }, async go(page) {
+    await openSliced(page);
+    await page.evaluate(() => { window.__FLEET_BACK__ = true; });
+    await page.locator(".send-list-error").getByRole("button", { name: "Retry" }).click();
+    await page.locator(".studio-foot .cta:enabled", { hasText: "Upload & print" }).waitFor();
+  } },
+  { name: "send-card", mode: { sliced: true }, async go(page) {
+    await openSliced(page);
+    await page.locator(".studio-foot .cta:enabled", { hasText: "Upload & print" }).click();
+    const card = page.getByRole("group", { name: "Approve print start" });
+    await card.waitFor();
+    await focused(card);
+  } },
+  { name: "send-not-now", mode: { sliced: true }, async go(page) {
+    await openSliced(page);
+    const print = page.locator(".studio-foot .cta", { hasText: "Upload & print" });
+    await page.locator(".studio-foot .cta:enabled", { hasText: "Upload & print" }).click();
+    await page.getByRole("button", { name: "Not now" }).press("Enter");
+    await focused(print);
   } },
   { name: "bands", mode: { bands: true }, async go(page) {
     await page.locator(".slice-plate-bands li").nth(3).waitFor();

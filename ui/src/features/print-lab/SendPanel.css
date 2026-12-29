@@ -12,6 +12,13 @@
   gap: 0.6rem;
 }
 
+.send-list-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
 .send-panel-title {
   display: flex;
   align-items: center;
@@ -178,6 +185,8 @@
   border: 1px solid #e7e9ea;
   border-radius: 8px;
   background: var(--bg, #0f1114);
+  /* Clears the button bar that stays at the bottom of a small window. */
+  scroll-margin-block: 130px;
 }
 
 .send-approval h4 {
