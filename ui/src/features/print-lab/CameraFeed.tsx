@@ -328,6 +328,8 @@ export function CameraFeed({
   const sharedCaptureRef = useRef(false);
   const liveReadyRef = useRef(false);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const snapshotVersionRef = useRef(0);
+  const mountedRef = useRef(true);
   const [feed, setFeed] = useState<FeedState>(() =>
     documentHidden() ? { kind: "paused" } : { kind: "connecting" },
   );
@@ -423,7 +425,9 @@ export function CameraFeed({
   }, [printer, enabled, attempt]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       snapshotRef.current?.abort();
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
     };
@@ -432,6 +436,10 @@ export function CameraFeed({
   useEffect(() => {
     if (!enabled) snapshotRef.current?.abort();
   }, [enabled]);
+
+  function isCurrentSnapshot(version: number): boolean {
+    return mountedRef.current && snapshotVersionRef.current === version;
+  }
 
   function clearCopiedTimer() {
     if (copiedTimerRef.current) {
@@ -468,8 +476,11 @@ export function CameraFeed({
       await call("print_lab_camera_snapshot", { name: printer, jpeg });
       setPrintLabPrinter(printer);
       if (!controller.signal.aborted) {
+        snapshotVersionRef.current += 1;
         clearCopiedTimer();
         setSavedFile(null);
+        setSaving(false);
+        setCopying(false);
         setCopied(false);
         setActionError(null);
         setSnapshot(captured);
@@ -486,6 +497,7 @@ export function CameraFeed({
 
   async function saveSnapshot() {
     if (!snapshot || saving) return;
+    const version = snapshotVersionRef.current;
     const jpeg = snapshot.dataUrl.startsWith(JPEG_DATA_URL_PREFIX)
       ? snapshot.dataUrl.slice(JPEG_DATA_URL_PREFIX.length)
       : snapshot.dataUrl;
@@ -497,32 +509,38 @@ export function CameraFeed({
         jpeg,
         clock: localClock(),
       });
+      if (!isCurrentSnapshot(version)) return;
       setSavedFile(saved);
     } catch (error) {
+      if (!isCurrentSnapshot(version)) return;
       setActionError(errorText(error));
     } finally {
-      setSaving(false);
+      if (isCurrentSnapshot(version)) setSaving(false);
     }
   }
 
   async function showSavedFolder() {
     if (!savedFile) return;
+    const version = snapshotVersionRef.current;
     setActionError(null);
     try {
       await call<void>("reveal_saved", { token: savedFile.token });
     } catch (error) {
+      if (!isCurrentSnapshot(version)) return;
       setActionError(errorText(error));
     }
   }
 
   async function copySnapshot() {
     if (!snapshot || copying) return;
+    const version = snapshotVersionRef.current;
     setCopying(true);
     setActionError(null);
     clearCopiedTimer();
     setCopied(false);
     try {
       const ok = await copyImage(snapshot.dataUrl);
+      if (!isCurrentSnapshot(version)) return;
       if (ok) {
         setCopied(true);
         copiedTimerRef.current = setTimeout(() => {
@@ -533,9 +551,10 @@ export function CameraFeed({
         setActionError("Couldn't copy the picture.");
       }
     } catch (error) {
+      if (!isCurrentSnapshot(version)) return;
       setActionError(errorText(error));
     } finally {
-      setCopying(false);
+      if (isCurrentSnapshot(version)) setCopying(false);
     }
   }
 

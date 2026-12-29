@@ -379,6 +379,156 @@ describe("CameraFeed", () => {
     fireEvent.click(showBtn);
     expect(await screen.findByRole("alert")).toHaveTextContent("File manager missing");
   });
+
+  it("ignores a stale save resolution after a newer snapshot is captured", async () => {
+    const JPEG_2 = "data:image/jpeg;base64,/9j/4AAQ";
+    let resolveFirstSave!: (value: {
+      token: string;
+      name: string;
+      folder: string;
+      path: string;
+      line: string;
+      revealLabel: string;
+    }) => void;
+    let resolveSecondSave!: (value: {
+      token: string;
+      name: string;
+      folder: string;
+      path: string;
+      line: string;
+      revealLabel: string;
+    }) => void;
+    let saveCalls = 0;
+
+    toDataURL.mockReturnValueOnce(JPEG).mockReturnValueOnce(JPEG_2);
+    vi.mocked(call).mockImplementation(async (command: string) => {
+      if (command === "print_lab_camera_offer") return "v=0\r\nanswer";
+      if (command === "print_lab_camera_snapshot") return {};
+      if (command === "print_lab_camera_save_snapshot") {
+        saveCalls += 1;
+        if (saveCalls === 1) {
+          return new Promise((resolve) => {
+            resolveFirstSave = resolve;
+          });
+        }
+        return new Promise((resolve) => {
+          resolveSecondSave = resolve;
+        });
+      }
+      if (command === "reveal_saved") return undefined;
+      throw new Error(`Unexpected command ${command}`);
+    });
+
+    render(<CameraFeed printer="K2 Plus" thumbnail={THUMB} />);
+    await waitFor(() => expect(peer(0).remoteDescription).not.toBeNull());
+    act(() => peer(0).frame());
+
+    // Capture snapshot #1 and start saving (kept pending).
+    fireEvent.click(screen.getByRole("button", { name: "Take snapshot from K2 Plus" }));
+    await waitFor(() => expect(peer(1).remoteDescription).not.toBeNull());
+    act(() => peer(1).frame());
+    expect(await screen.findByAltText("K2 Plus chamber camera snapshot")).toHaveAttribute("src", JPEG);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
+
+    // Capture snapshot #2 while snapshot #1's save is still pending.
+    await waitFor(() => expect(FakePeer.all).toHaveLength(3));
+    act(() => peer(2).frame());
+    fireEvent.click(screen.getByRole("button", { name: "Take snapshot from K2 Plus" }));
+    await waitFor(() => expect(peer(3).remoteDescription).not.toBeNull());
+    act(() => peer(3).frame());
+
+    await waitFor(() =>
+      expect(screen.getByAltText("K2 Plus chamber camera snapshot")).toHaveAttribute("src", JPEG_2),
+    );
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Show in folder" })).not.toBeInTheDocument();
+
+    // Start saving snapshot #2, then settle snapshot #1 first.
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
+
+    await act(async () => {
+      resolveFirstSave({
+        token: "saved-old",
+        name: "old.jpg",
+        folder: "print-lab",
+        path: "/home/user/.config/nyx-agent/print-lab/old.jpg",
+        line: "Saved old.jpg to print-lab",
+        revealLabel: "Show in folder",
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText("Saved old.jpg to print-lab")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Show in folder" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
+
+    // Settling snapshot #2 updates the UI with the new token.
+    await act(async () => {
+      resolveSecondSave({
+        token: "saved-new",
+        name: "new.jpg",
+        folder: "print-lab",
+        path: "/home/user/.config/nyx-agent/print-lab/new.jpg",
+        line: "Saved new.jpg to print-lab",
+        revealLabel: "Show in folder",
+      });
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText("Saved new.jpg to print-lab")).toHaveAttribute("role", "status");
+    fireEvent.click(screen.getByRole("button", { name: "Show in folder" }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith("reveal_saved", { token: "saved-new" }));
+    expect(call).not.toHaveBeenCalledWith("reveal_saved", { token: "saved-old" });
+  });
+
+  it("ignores a stale save rejection after a newer snapshot is captured", async () => {
+    const JPEG_2 = "data:image/jpeg;base64,/9j/4AAQ";
+    let rejectFirstSave!: (error: Error) => void;
+
+    toDataURL.mockReturnValueOnce(JPEG).mockReturnValueOnce(JPEG_2);
+    vi.mocked(call).mockImplementation(async (command: string) => {
+      if (command === "print_lab_camera_offer") return "v=0\r\nanswer";
+      if (command === "print_lab_camera_snapshot") return {};
+      if (command === "print_lab_camera_save_snapshot") {
+        return new Promise((_resolve, reject) => {
+          rejectFirstSave = reject;
+        });
+      }
+      throw new Error(`Unexpected command ${command}`);
+    });
+
+    render(<CameraFeed printer="K2 Plus" thumbnail={THUMB} />);
+    await waitFor(() => expect(peer(0).remoteDescription).not.toBeNull());
+    act(() => peer(0).frame());
+
+    fireEvent.click(screen.getByRole("button", { name: "Take snapshot from K2 Plus" }));
+    await waitFor(() => expect(peer(1).remoteDescription).not.toBeNull());
+    act(() => peer(1).frame());
+    expect(await screen.findByAltText("K2 Plus chamber camera snapshot")).toHaveAttribute("src", JPEG);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
+
+    await waitFor(() => expect(FakePeer.all).toHaveLength(3));
+    act(() => peer(2).frame());
+    fireEvent.click(screen.getByRole("button", { name: "Take snapshot from K2 Plus" }));
+    await waitFor(() => expect(peer(3).remoteDescription).not.toBeNull());
+    act(() => peer(3).frame());
+    await waitFor(() =>
+      expect(screen.getByAltText("K2 Plus chamber camera snapshot")).toHaveAttribute("src", JPEG_2),
+    );
+
+    await act(async () => {
+      rejectFirstSave(new Error("Disk full"));
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  });
 });
 
 describe("vision camera capture", () => {
