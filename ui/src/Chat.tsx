@@ -14,6 +14,7 @@ import {
 import { X } from "lucide-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  checkOpenRouter,
   addAutomation,
   answerElicit,
   codeSessionPlan,
@@ -210,6 +211,9 @@ import {
   type TraceItem,
 } from "./features/trace-tree/trace";
 import { PROVIDERS_CHANGED } from "./features/openrouter/providersChanged";
+import { FreeStopNotice } from "./features/openrouter-free/FreeStopNotice";
+import { RetryCountdown } from "./features/openrouter-free/RetryLine";
+import { freeStopOf } from "./features/openrouter-free/stop";
 import { LiveTimer, TraceTree } from "./features/trace-tree/TraceTree";
 import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
 function escapeMessageId(targetId: string): string {
@@ -303,7 +307,7 @@ export type Item =
   /** Which on-device model answered the reply above, and why. Never saved. */
   | Extract<ChatEvent, { kind: "modelLine" }>
   /** A rate-limit line on this turn. Never saved as reply text. */
-  | { kind: "retry"; state: "retrying" | "recovered"; text: string }
+  | { kind: "retry"; state: "retrying" | "recovered"; text: string; until?: number }
   | (Extract<ChatEvent, { kind: "heavySkillConfirm" }> & AskState)
   | (Extract<ChatEvent, { kind: "reasoningWhereConfirm" }> & AskState & { remember?: boolean })
   | ElicitItem;
@@ -703,6 +707,7 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
         kind: "retry",
         state: event.state,
         text: event.state === "recovered" ? RATE_RETRIED : RATE_RETRYING,
+        ...(event.state === "retrying" && event.waitMs ? { until: Date.now() + event.waitMs } : {}),
       };
       let at = -1;
       for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
@@ -1225,6 +1230,13 @@ function LogItem({
         </p>
       );
     case "retry":
+      if (item.until) {
+        return (
+          <p className="retry-line">
+            <RetryCountdown until={item.until} text={item.text} />
+          </p>
+        );
+      }
       return (
         <p className={item.state === "retrying" ? "retry-line" : "retry-line recovered"} role="status">
           {item.text}
@@ -1625,6 +1637,7 @@ function ChatInner({
   const [queued, setQueued] = useState<string[]>([]);
   const shellUpdate = useShellUpdate(!remote);
   const [error, setError] = useState<string | null>(null);
+  const freeStop = freeStopOf(error);
   const busyRef = useRef(false);
   /** Chats whose replies are still running, including ones not on screen. */
   const runningChats = useRef(new Set<string>());
@@ -1667,6 +1680,8 @@ function ChatInner({
   const untypedOf = useRef(new Map<string, string[]>());
   /** The last message an ask stopped, for an answer that comes before its card has it. */
   const askBack = useRef<AskResend | null>(null);
+  /** Each chat's last message as it went, for sending it again after OpenRouter's free models stopped. */
+  const lastSent = useRef(new Map<string, AskResend>());
   /** What of a line held for after the reply the person didn't give the
    * window (a resume block that came while a reply ran, a told side answer),
    * by line, for when Stop puts it back in the box. */
@@ -3286,6 +3301,7 @@ function ChatInner({
     if (from === openNow.current) setRunSeq((n) => n + 1);
     const runs = as ?? nextAs.current;
     nextAs.current = undefined;
+    lastSent.current.set(from, { text, files, as: runs, quote: activeReply });
     let stop = "";
     try {
       const paths = files.map((f) => f.path);
@@ -3508,6 +3524,14 @@ function ChatInner({
       return;
     }
     await regenerateReply("", "");
+  }
+
+  /** Sends the last message again as it went, with its files and quote. It is
+   * already on screen, so it adds no line. */
+  async function sendAgain() {
+    const last = lastSent.current.get(conversationId);
+    if (last) await deliver(last.text, last.files, false, last.as, true, undefined, last.quote);
+    else await regenerateReply("", "");
   }
 
   /** Sets fields on the ask `id`. */
@@ -4621,7 +4645,16 @@ function ChatInner({
           onClose={() => setAskDelete(null)}
         />
       )}
-      {error && (
+      {freeStop && !busyHere && (
+        <FreeStopNotice
+          key={`free-stop-${conversationId}`}
+          stop={freeStop}
+          onSend={() => void sendAgain()}
+          onCheck={remote ? undefined : () => checkOpenRouter().then(() => void sendAgain())}
+          onLocal={remote ? undefined : () => void noteRouteOverride(conversationId, "keep_local").then(sendAgain)}
+        />
+      )}
+      {error && !freeStop && (
         <div className="error" role="alert">
           <span>{error}</span>
           {needsSettings(error) && (
@@ -4802,7 +4835,7 @@ function ChatInner({
             onPaste={attach.onPaste}
           />
         </div>
-        {!remote && !embedded && <ModelPicker active={active} />}
+        {!remote && !embedded && <ModelPicker active={active} chat={conversationId} busy={busyHere} />}
         {!remote && !embedded && <ComposerRouteToggle />}
         <Mic
           onText={(words) => setDraft((now) => appendDraft(now, words))}

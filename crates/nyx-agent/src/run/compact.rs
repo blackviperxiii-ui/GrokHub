@@ -179,6 +179,7 @@ pub(super) fn run_compact_pass(
         server: None,
     });
     crate::hooks::on_compact(input.conversation_id, input.workspace, true);
+    let _urgent = crate::route::free_gate::UrgentSummary::enter();
     let key = crate::prefix_guard::run_key(input.conversation_id, input.depth, input.agent_id);
     // A compaction already made in the background is used first, waiting for
     // it if it is still running; it falls through when it failed or no

@@ -276,13 +276,13 @@ impl ResolvedProfiles {
             Target::Filament(name) => (self.filaments.get(filament)?, name),
             Target::Job => {
                 return match key {
-                    SettingKey::AdaptiveLayers => Some(self.adaptive_layers.unwrap_or(false).into()),
-                    SettingKey::Calibration => Some((self.self_test == SelfTest::On).into()),
-                    SettingKey::ColorChanges => {
-                        Some(SettingValue::Bands(
-                            self.color_changes.clone().unwrap_or_default(),
-                        ))
+                    SettingKey::AdaptiveLayers => {
+                        Some(self.adaptive_layers.unwrap_or(false).into())
                     }
+                    SettingKey::Calibration => Some((self.self_test == SelfTest::On).into()),
+                    SettingKey::ColorChanges => Some(SettingValue::Bands(
+                        self.color_changes.clone().unwrap_or_default(),
+                    )),
                     _ => None,
                 }
             }

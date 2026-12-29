@@ -370,6 +370,9 @@ pub enum UiEvent {
         helper: Option<String>,
         attempt: u32,
         state: String,
+        /// How long a known wait takes, for the countdown.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wait_ms: Option<u64>,
     },
     /// Session token totals. The chat footer shows them on a helper run.
     /// Not saved as reply text.
@@ -643,10 +646,12 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             helper,
             attempt,
             state,
+            wait_ms,
         } => UiEvent::Retry {
             helper,
             attempt,
             state,
+            wait_ms,
         },
         AcpEvent::Usage(usage) => UiEvent::Usage {
             input_tokens: usage.input_tokens,

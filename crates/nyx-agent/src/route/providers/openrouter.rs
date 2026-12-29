@@ -9,6 +9,7 @@
 
 use std::cell::Cell;
 
+use nyx_core::model_registry::free_budget;
 use nyx_core::model_registry::free_roster::is_free_wire;
 use nyx_core::model_registry::quota::{parse_openrouter_key, OpenRouterQuota};
 
@@ -351,6 +352,14 @@ pub fn connect(
             why
         }
     })?;
+    free_budget::change(config_dir, |b| {
+        b.new_account();
+        if let Some(day) = account.free_day()
+            && b.begin_sync(true, now_ms)
+        {
+            b.end_sync(Some(day), now_ms);
+        }
+    });
     crate::route::quota::update(config_dir, |ledger| {
         ledger.openrouter = account;
         true
@@ -400,6 +409,7 @@ pub fn disconnect(config_dir: &Path) -> Result<(), String> {
     match remove_provider(config_dir, ID) {
         Err(why) if why != NOT_ADDED => keep(Err(why)),
         _ => {
+            free_budget::change(config_dir, |b| b.new_account());
             crate::route::quota::update(config_dir, |ledger| {
                 ledger.openrouter = OpenRouterQuota::default();
                 true

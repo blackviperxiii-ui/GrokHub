@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use nyx_core::model_registry::discover::split_provider_model;
+use nyx_core::model_registry::free_budget::FreeStop;
 use nyx_core::model_registry::profile::{read_profiles, ModelProfile};
 use nyx_core::model_registry::store::{
     append_observation, load_registry, profiles_dir, registry_path,
@@ -446,8 +447,17 @@ pub(crate) fn cool_down(config_dir: &Path, model: &str, now_ms: u64) {
 /// provider's other paid models out with it (one account pays for them all);
 /// its free models (`:free`) still answer.
 pub(crate) fn cool_down_for(config_dir: &Path, model: &str, err: &ClientError, now_ms: u64) {
+    // The shared budget holds a pause of all of OpenRouter's free models.
+    if matches!(err, ClientError::FreePool(_)) {
+        return;
+    }
     let rule = super::handoff::stop_rule(err);
     let ms = match rule {
+        // Only this model's provider was busy, and it said for how long.
+        _ if matches!(err, ClientError::FreeModelBusy { .. }) => match err {
+            ClientError::FreeModelBusy { rest_ms } => *rest_ms,
+            _ => 0,
+        },
         "handoff:credit" | "handoff:auth" | "handoff:free_cap" => OUT_FOR_SESSION_MS,
         "handoff:limit" => err
             .retry_after_secs()
@@ -728,6 +738,16 @@ impl Decision {
     }
 
     /// What a paused call returns.
+    /// Why this call can't be sent. A stopped free pool says so itself.
+    pub(crate) fn pause_error(&self, config_dir: &Path, now_ms: u64) -> ClientError {
+        if self.pause_msg() == *NO_ROUTE_MSG
+            && let Some(stop) = super::free_gate::stopped(config_dir, now_ms)
+        {
+            return ClientError::FreePool(stop);
+        }
+        ClientError::Protocol(self.pause_text())
+    }
+
     pub fn pause_msg(&self) -> &'static str {
         if self.route.rule_ids.iter().any(|r| r == "local:paused") {
             super::local::LOCAL_PAUSED_MSG
@@ -2268,6 +2288,33 @@ fn note_failure(config_dir: &Path, call: &RouteCall<'_>, err: &ClientError, elap
     }
 }
 
+/// Whether a free OpenRouter model answered each chat last, for the composer's
+/// count. Gone when the app closes.
+static ANSWERED_FREE: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+
+/// `model` answered `conversation_id`, or was asked and can't.
+pub fn note_answered(conversation_id: &str, model: &str) {
+    ANSWERED_FREE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            conversation_id.to_string(),
+            super::free_gate::is_free_openrouter(model),
+        );
+}
+
+/// `None` before the chat's first reply.
+pub fn answers_free(conversation_id: &str) -> Option<bool> {
+    let chats = ANSWERED_FREE.lock().unwrap_or_else(|e| e.into_inner());
+    chats.get(conversation_id).copied()
+}
+
+/// Grok answers on the person's plan, not on a key that bills each request.
+pub(crate) fn on_xai_plan(config_dir: &Path) -> bool {
+    snapshot(config_dir).0.entitlement.credential
+        == nyx_core::model_registry::entitlement::Credential::Plan
+}
+
 /// xAI couldn't answer for a reason another model could get past: it is down,
 /// overloaded, rate limited or unreachable after the client's own retries. A
 /// refused key, a cancel, a prompt too long for any model, or this computer
@@ -2318,6 +2365,8 @@ pub(crate) fn provider_fallible(err: &ClientError) -> bool {
     matches!(
         err,
         ClientError::RateLimited { .. }
+            | ClientError::FreeModelBusy { .. }
+            | ClientError::FreePool(FreeStop::Busy { .. })
             | ClientError::PaymentRequired { .. }
             | ClientError::Server { .. }
             | ClientError::Auth { .. }
@@ -2365,8 +2414,13 @@ pub(crate) fn failover_pool(model: &str) -> String {
 /// train on prompts, or two hops already spent on `handoff:error` /
 /// `handoff:limit` / `handoff:free_cap` inside it.
 pub(crate) fn leave_failing_pool(err: &ClientError, model: &str, same_pool_tries: usize) -> bool {
-    if policy_refused(err) && may_train(model) {
+    if policy_refused(err) && may_train(model) || matches!(err, ClientError::FreePool(_)) {
         return true;
+    }
+    // Another free model's provider may be idle; the step's own retry count
+    // ends the search.
+    if matches!(err, ClientError::FreeModelBusy { .. }) {
+        return false;
     }
     matches!(
         super::handoff::stop_rule(err),
@@ -2418,6 +2472,16 @@ pub(crate) fn outage_stand_in(
     call: &RouteCall<'_>,
     now_ms: u64,
 ) -> Option<String> {
+    outage_stand_in_among(config_dir, call, now_ms, |_| true)
+}
+
+/// [`outage_stand_in`] among the models `may` lets through.
+pub(crate) fn outage_stand_in_among(
+    config_dir: &Path,
+    call: &RouteCall<'_>,
+    now_ms: u64,
+    may: impl Fn(&str) -> bool,
+) -> Option<String> {
     let providers =
         super::providers::usable(config_dir, super::providers::call_data(call.sensitive));
     let chatgpt_plan = call.providers
@@ -2449,6 +2513,7 @@ pub(crate) fn outage_stand_in(
         .iter()
         .filter(|(id, r)| {
             !super::is_multi_agent(id)
+                && may(id)
                 && r.meta
                     .card
                     .gone_since
@@ -3096,6 +3161,7 @@ pub(crate) fn stream_routed_for_turn(
     let user_bench = super::user_bench::load(&dir);
     // "It tries again on your next message": a person's turn is the retry.
     super::local::retry_for_turn(class);
+    super::free_gate::settle_day(&dir, cancel);
     let decision = decide(&dir, &call, now);
     if decision.paused() {
         route_log(&dir, &call, &decision, &RouteDone::unseen());
@@ -3112,7 +3178,7 @@ pub(crate) fn stream_routed_for_turn(
                 ..TurnOutput::default()
             });
         }
-        return Err(ClientError::Protocol(decision.pause_text()));
+        return Err(decision.pause_error(&dir, now));
     }
     let effort = decision.send_effort(req.effort.as_deref());
     let mut on_device = decision.on_device();
@@ -3355,6 +3421,8 @@ pub(crate) fn stream_routed_for_turn(
     // The refusal this call is answering again here.
     let mut refused: Option<Refused> = None;
     let mut out = Err(ClientError::Protocol("no route".into()));
+    let _step = super::free_gate::StepScope::enter();
+    let xai_plan = on_xai_plan(&dir);
     for attempt in 0..5 {
         if active_on_device {
             if let Some(original) = restore_hybrid.take() {
@@ -3658,6 +3726,10 @@ pub(crate) fn stream_routed_for_turn(
                     out = Err(err);
                     break;
                 }
+                if !streamed && attempt < 4 && super::free_gate::again(&err, cancel) {
+                    tried.pop();
+                    continue;
+                }
                 if !streamed && !short_retried {
                     if let Some(wait) = short_retry_after_wait(&err) {
                         if wait_short_retry(wait, cancel) {
@@ -3756,6 +3828,7 @@ pub(crate) fn stream_routed_for_turn(
                     out = Err(err);
                     break;
                 }
+                let may_follow = super::free_gate::follower(&active_model, xai_plan);
                 let next_dec = decide_retry(&dir, &call, retry_now);
                 let cand_model = next_dec.send_model(&req.model);
                 let cand_local = next_dec.on_device();
@@ -3776,7 +3849,7 @@ pub(crate) fn stream_routed_for_turn(
                     && cand_model != active_model
                     && (cand_local || !tried.contains(&cand_model))
                     && (cand_local || !super::adult::to_local(&sent.input, cand_dest))
-                    && (cand_local || !stays_in_pool(&cand_model));
+                    && (cand_local || (may_follow(&cand_model) && !stays_in_pool(&cand_model)));
                 let mut next = if dec_ok {
                     let cand_effort = next_dec.send_effort(req.effort.as_deref());
                     Some((
@@ -3806,7 +3879,7 @@ pub(crate) fn stream_routed_for_turn(
                         && off_model != active_model
                         && (off_local || !tried.contains(&off_model))
                         && (off_local || !super::adult::to_local(&sent.input, off_dest))
-                        && (off_local || !stays_in_pool(&off_model));
+                        && (off_local || (may_follow(&off_model) && !stays_in_pool(&off_model)));
                     if off_ok {
                         next = Some((
                             off_model,
@@ -3818,7 +3891,7 @@ pub(crate) fn stream_routed_for_turn(
                     }
                 }
                 if next.is_none() {
-                    next = outage_stand_in(&dir, &call, retry_now)
+                    next = outage_stand_in_among(&dir, &call, retry_now, &may_follow)
                         .filter(|m| {
                             !tried.contains(m)
                                 && !user_bench.matches_model(m)
@@ -3917,6 +3990,7 @@ pub(crate) fn stream_routed_for_turn(
             }
         }
     }
+    let out = out.map_err(super::free_gate::gave_up);
     // The held rest of the reply, or the line that replaced it; what the chat
     // showed is what the history keeps.
     let rest = reply.finish();
@@ -3945,6 +4019,9 @@ pub(crate) fn stream_routed_for_turn(
     note_here(class, &req.conversation_id, active_on_device, must_stay);
     if !class.trim().starts_with("background:") {
         STEP_ON_DEVICE.with(|s| s.set(active_on_device));
+        if !in_helper() && matches!(out, Ok(_) | Err(ClientError::FreePool(_))) {
+            note_answered(&req.conversation_id, &active_model);
+        }
         // The line under the reply names the model that answered the turn's
         // last step: an on-device one keeps its own line (kept by the local
         // route), a cloud one gets its line here. A helper's steps get none.

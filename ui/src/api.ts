@@ -1,5 +1,6 @@
 // Typed wrappers over the Tauri commands in src-tauri/src/lib.rs. In the web
 // app the same commands run on the paired desktop (./transport).
+import type { FreeRequests } from "./features/openrouter-free/api";
 import type { PulsePrint } from "./features/pulse-prints/api";
 import {
   call as invoke,
@@ -348,6 +349,8 @@ export type ChatEvent =
       helper?: string;
       attempt: number;
       state: "retrying" | "recovered" | "cleared";
+      /** How long the wait takes, when that is known. */
+      waitMs?: number;
     }
   /** Session token totals for the turn. Zero means the engine reported none. Never saved as reply text. */
   | {
@@ -6943,6 +6946,8 @@ export interface OpenRouterView {
   retain: boolean;
   freeLimit: number | null;
   freeRemaining: number | null;
+  /** How today's free requests stand. Null until OpenRouter is connected. */
+  today: FreeRequests | null;
   /** 0 just after connecting, while the list loads. */
   freeModels: number;
   /** The account was read long enough ago to read again. */

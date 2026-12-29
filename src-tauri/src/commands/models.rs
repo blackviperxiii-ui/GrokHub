@@ -155,6 +155,23 @@ pub(crate) async fn check_openrouter(
     off_main(move || openrouter_account::check(&dir)).await?
 }
 
+/// Today's free OpenRouter requests, for the composer of a chat one answers.
+#[tauri::command]
+pub(crate) async fn free_requests(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<Option<openrouter_account::FreeRequests>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::free_requests(&dir, &conversation_id, nyx_core::now_ms()))
+        .await
+}
+
+/// Whether this computer's own model could take a message now.
+#[tauri::command]
+pub(crate) async fn local_model_ready() -> Result<bool, String> {
+    off_main(nyx_agent::route::local::on_device_installed_ready).await
+}
+
 /// Picks Auto ("auto"), "Free — automatic" ("free") or one OpenRouter model.
 #[tauri::command]
 pub(crate) async fn pick_openrouter_model(

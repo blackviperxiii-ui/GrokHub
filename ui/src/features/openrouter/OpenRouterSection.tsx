@@ -16,6 +16,7 @@ import {
 import { Menu, MenuItem } from "../../Menu";
 import { ExternalLink, StatusLine, useDismiss } from "../../ui";
 import { copyText } from "../clipboard/copyText";
+import { FreeMeter } from "../openrouter-free/FreeMeter";
 import { startPoll } from "../poll/startPoll";
 import { FreeRoster } from "../openrouter-free/FreeRoster";
 import { choiceOf, pickedName } from "../openrouter-free/labels";
@@ -26,7 +27,7 @@ import { useOpenRouter } from "./useOpenRouter";
 /** How often the page looks for the free models of a new connection, and when it says they are late. */
 export const MODELS_POLL_MS = 3000;
 export const MODELS_LATE_MS = 60_000;
-/** How often the page looks whether a pause is over. */
+/** How often the page looks at today's count and whether a pause is over. */
 export const PAUSE_POLL_MS = 15_000;
 
 const BADGES: Record<OpenRouterView["connection"], string> = {
@@ -80,7 +81,7 @@ export function OpenRouterSection({
   // The models of a new connection load in the background, and a pause ends on
   // its own. Each look only reads what this computer knows.
   const live = connected && !view.offline;
-  const lookMs = live && view.freeModels === 0 ? MODELS_POLL_MS : live && view.pause ? PAUSE_POLL_MS : null;
+  const lookMs = live && view.freeModels === 0 ? MODELS_POLL_MS : live && (view.pause || view.today) ? PAUSE_POLL_MS : null;
   const again = useEffectEvent(reload);
   useEffect(() => {
     if (lookMs === null) return;
@@ -194,6 +195,7 @@ function State({
       return (
         <>
           <Account view={view} />
+          {view.today && !view.offline && view.pause !== "noCredit" && <FreeMeter today={view.today} />}
           {!welcome && (
             <>
               <Models view={view} busy={or.busy} onPick={(choice) => void or.run(() => pickOpenRouterModel(choice))} />
@@ -269,7 +271,7 @@ function Account({ view }: { view: OpenRouterView }) {
         </p>
       );
     case null:
-      return view.freeModels === 0 ? <ModelsLoading /> : <p>{copy.readyLine(view.freeModels, view.freeRemaining, view.freeLimit)}</p>;
+      return view.freeModels === 0 ? <ModelsLoading /> : <p>{copy.readyLine(view.freeModels, view.today ? null : view.freeRemaining, view.freeLimit)}</p>;
   }
 }
 

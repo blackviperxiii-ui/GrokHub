@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nyx_core::model_registry::free_budget::FreeStop;
 use nyx_core::model_registry::free_roster::{
     self as roster, chain, is_free_wire, Need, Privacy, Standing,
 };
@@ -30,8 +31,6 @@ const NONE_SEES: &str =
     "None of the free models that can read images is available right now. Try again in a few minutes, or pick another model.";
 const NONE_FITS: &str =
     "No free model is available right now. Try again in a few minutes, or pick another model.";
-const DAY_SPENT: &str =
-    "You've used today's free OpenRouter requests. They come back at midnight UTC.";
 /// The route rule of a turn the free order placed.
 pub const RULE: &str = "openrouter:free_chain";
 /// The route rule of a turn sent to the paid model the person picked.
@@ -130,12 +129,7 @@ pub(super) enum Skip {
 
 /// Whether the next free model may take a call that failed with `err`.
 /// `None`: the next would fail the same way (the account, the prompt, a stop).
-pub(super) fn skip(config_dir: &Path, err: &ClientError) -> Option<Skip> {
-    let account_ok = || {
-        let now = nyx_core::now_ms();
-        let account = super::quota::standing(config_dir, now).openrouter;
-        account.permits(true) && account.limited_until_ms <= now
-    };
+pub(super) fn skip(err: &ClientError) -> Option<Skip> {
     match err {
         _ if super::live::policy_refused(err) || super::live::no_endpoint(err) => Some(Skip::One),
         ClientError::Protocol(m)
@@ -147,9 +141,9 @@ pub(super) fn skip(config_dir: &Path, err: &ClientError) -> Option<Skip> {
         ClientError::Server {
             status: 500..=599, ..
         } => Some(Skip::All),
-        // The model's own provider is full. The account's limit is the same
-        // for every free model.
-        ClientError::RateLimited { .. } if account_ok() => Some(Skip::All),
+        // The model's own provider is full. A limit on every free model is
+        // `FreePool`, and the gate's to wait out.
+        ClientError::FreeModelBusy { .. } => Some(Skip::All),
         _ => None,
     }
 }
@@ -251,7 +245,8 @@ pub(super) fn pause_text(rule: &str) -> Option<&'static str> {
     match rule {
         NO_VISION_RULE => Some(NONE_SEES),
         NO_FIT_RULE => Some(NONE_FITS),
-        DAY_SPENT_RULE => Some(DAY_SPENT),
+        // The line the gate stops a turn with, which the chat knows.
+        DAY_SPENT_RULE => Some(FreeStop::DailyCap { until_ms: 0 }.message()),
         _ => None,
     }
 }

@@ -1872,6 +1872,7 @@ mod tests {
                 helper: Some("s1".into()),
                 attempt: 1,
                 state: crate::RetryPhase::Retrying,
+                wait_ms: None,
             },
         );
         assert_eq!(hub.retry("s1"), "retrying");
@@ -1881,6 +1882,7 @@ mod tests {
                 helper: Some("s1".into()),
                 attempt: 1,
                 state: crate::RetryPhase::Recovered,
+                wait_ms: None,
             },
         );
         assert_eq!(hub.retry("s1"), "recovered");
@@ -1890,6 +1892,7 @@ mod tests {
                 helper: Some("s1".into()),
                 attempt: 2,
                 state: crate::RetryPhase::Retrying,
+                wait_ms: None,
             },
         );
         hub.note_end("s1", &crate::Usage::default());

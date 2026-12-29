@@ -26,6 +26,7 @@ pub mod difficulty;
 pub mod escalate;
 pub mod feedback;
 pub mod fleet_compute;
+pub(crate) mod free_gate;
 pub mod free_roster;
 pub mod frontier_usage;
 pub mod gaming;
@@ -353,6 +354,7 @@ pub fn call_model(
     let now = nyx_core::now_ms();
     // "It tries again on your next message": a person's turn is the retry.
     local::retry_for_turn(&call.class);
+    free_gate::settle_day(&dir, cancel);
     let decision = live::decide(&dir, &rc, now);
     if decision.paused() {
         route_log(&dir, &rc, &decision, &RouteDone::unseen());
@@ -369,7 +371,7 @@ pub fn call_model(
             let tokens = CallTokens::of(&sent, &out.usage);
             return Ok(Routed { out, tokens });
         }
-        return Err(ClientError::Protocol(decision.pause_text()));
+        return Err(decision.pause_error(&dir, now));
     }
     sent.effort = decision.send_effort(call.effort.as_deref());
     sent.model = decision.send_model(&call.model);
@@ -433,6 +435,8 @@ pub fn call_model(
     let mut tried: Vec<String> = Vec::new();
     let mut short_retried = false;
     let mut out = Err(ClientError::Protocol("no route".into()));
+    let _step = free_gate::StepScope::enter();
+    let xai_plan = live::on_xai_plan(&dir);
     for attempt in 0..4 {
         tried.push(sent.model.clone());
         let step = if on_device {
@@ -481,6 +485,9 @@ pub fn call_model(
                 out = Ok(v);
                 break;
             }
+            Err(err) if attempt < 3 && free_gate::again(&err, cancel) => {
+                tried.pop();
+            }
             Err(err)
                 if !on_device
                     && !short_retried
@@ -508,6 +515,7 @@ pub fn call_model(
                 if sent.model != local::FLEET_GPU_ROUTE_ID {
                     live::cool_down_for(&dir, &sent.model, &err, retry_now);
                 }
+                let may_follow = free_gate::follower(&sent.model, xai_plan);
                 let next = if sent.model == local::FLEET_GPU_ROUTE_ID {
                     live::decide_retry(&dir, &rc, retry_now)
                 } else {
@@ -535,7 +543,8 @@ pub fn call_model(
                     && !bench.matches_model(&next_model)
                     && next_model != sent.model
                     && (next_local
-                        || (!tried.contains(&next_model)
+                        || (may_follow(&next_model)
+                            && !tried.contains(&next_model)
                             && !adult::to_local(&sent.input, next_dest)
                             && !stays_in_pool(&next_model)));
                 if next_ok {
@@ -565,7 +574,8 @@ pub fn call_model(
                         && !bench.matches_model(&off_model)
                         && off_model != sent.model
                         && (off_local
-                            || (!tried.contains(&off_model)
+                            || (may_follow(&off_model)
+                                && !tried.contains(&off_model)
                                 && !adult::to_local(&sent.input, off_dest)
                                 && !stays_in_pool(&off_model)));
                     if off_ok {
@@ -580,8 +590,10 @@ pub fn call_model(
                         continue;
                     }
                 }
-                if let Some(stand_in) = live::outage_stand_in(&dir, &rc, retry_now)
-                    .filter(|m| !tried.contains(m) && !bench.matches_model(m) && !stays_in_pool(m))
+                if let Some(stand_in) =
+                    live::outage_stand_in_among(&dir, &rc, retry_now, &may_follow).filter(|m| {
+                        !tried.contains(m) && !bench.matches_model(m) && !stays_in_pool(m)
+                    })
                 {
                     let stand_dest = providers::dest(&dir, &stand_in);
                     if !adult::to_local(&sent.input, stand_dest) {
@@ -660,6 +672,7 @@ pub fn call_model(
     }
     rc.effort = sent.effort.as_deref();
     rc.model = &sent.model;
+    let out = out.map_err(free_gate::gave_up);
     route_log(
         &dir,
         &rc,

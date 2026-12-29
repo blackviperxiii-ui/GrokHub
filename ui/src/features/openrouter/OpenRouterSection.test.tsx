@@ -392,6 +392,42 @@ describe("a pause", () => {
   });
 });
 
+describe("today's free requests", () => {
+  const TODAY = {
+    used: 13,
+    limit: 50,
+    known: true,
+    reserve: 10,
+    resetAt: Date.UTC(2026, 10, 8),
+    minuteUsed: 3,
+    perMinute: 20,
+    pausedUntil: 0,
+    pause: null,
+  };
+
+  it("shows the count once, and only while the connection works", () => {
+    const { unmount } = show({ ...CONNECTED, today: TODAY });
+    expect(screen.getByRole("meter", { name: "Free requests left today" })).toHaveAttribute("value", "37");
+    expect(screen.getByText("21 free models are ready.")).toBeVisible();
+    unmount();
+    const without: Partial<OpenRouterView>[] = [
+      {},
+      { ...CONNECTED, today: TODAY, offline: true },
+      { ...CONNECTED, today: TODAY, pause: "noCredit" },
+    ];
+    for (const over of without) {
+      const page = show(over);
+      expect(screen.queryByRole("meter")).toBeNull();
+      page.unmount();
+    }
+  });
+
+  it("stays on screen while the day is used up", () => {
+    show({ ...CONNECTED, today: { ...TODAY, used: 50, pause: "dailyCap" }, pause: "dailyCap" });
+    expect(screen.getByRole("meter", { name: "Free requests left today" })).toHaveAttribute("value", "0");
+  });
+});
+
 describe("the first-run welcome", () => {
   it("offers only Connect, with the same line under it", async () => {
     api.getAiModels.mockResolvedValue(page(DISCONNECTED));

@@ -329,6 +329,8 @@ pub enum LoopEvent {
         helper: Option<String>,
         attempt: u32,
         state: RetryPhase,
+        /// How long the wait takes, when that is known.
+        wait_ms: Option<u64>,
     },
 }
 

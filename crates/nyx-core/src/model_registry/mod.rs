@@ -8,6 +8,7 @@ pub mod card;
 pub mod cost_class;
 pub mod discover;
 pub mod entitlement;
+pub mod free_budget;
 pub mod free_roster;
 pub mod health;
 pub mod probation;

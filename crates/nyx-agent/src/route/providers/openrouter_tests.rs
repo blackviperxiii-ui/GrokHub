@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use nyx_core::model_registry::free_budget::{self, FreeBudget, FreeStop};
 use nyx_core::model_registry::quota::{OpenRouterState, QuotaLedger};
 use nyx_core::model_registry::store::{load_quota, save_quota, save_registry};
 
@@ -550,16 +551,28 @@ fn a_refused_key_in_use_asks_for_a_reconnect_and_nothing_routes_there() {
 #[test]
 fn a_limit_or_an_empty_balance_keeps_the_key_and_is_noted() {
     let (dir, wire, _) = setup("limits");
-    sign_in(&dir, NEW).unwrap();
+    wire.account(Ok(paid_account()));
+    connect(&dir, NEW, KeyFrom::SignIn, true, &never, NOON).unwrap();
     let mut slow = reply(429, r#"{"error":{"message":"Rate limit exceeded"}}"#);
     slow.headers = vec![("retry-after".into(), "120".into())];
     *wire.chat.lock().unwrap() = slow;
     let asked = nyx_core::now_ms();
-    assert!(matches!(ask(&dir, FREE), ClientError::RateLimited { .. }));
+    assert!(matches!(ask(&dir, PAID), ClientError::RateLimited { .. }));
     let q = load_quota(&dir).openrouter;
     assert!((asked + 120_000..=nyx_core::now_ms() + 120_000).contains(&q.limited_until_ms));
     assert!(q.recheck_at_ms > 0 && !q.refused);
+    // The same limit on a free model pauses the free models for everyone.
+    let ClientError::FreePool(FreeStop::Busy { until_ms }) = ask(&dir, FREE) else {
+        panic!("the free models should be busy");
+    };
+    assert!((asked + 120_000..=nyx_core::now_ms() + 120_000).contains(&until_ms));
+    let budget = free_budget::load(&dir);
+    assert_eq!(
+        budget.snapshot(nyx_core::now_ms()).paused_until_ms,
+        until_ms
+    );
 
+    free_budget::change(&dir, FreeBudget::new_account);
     *wire.chat.lock().unwrap() = reply(402, r#"{"error":{"message":"Insufficient credits"}}"#);
     ask(&dir, FREE);
     assert_eq!(load_quota(&dir).openrouter.state, OpenRouterState::Negative);

@@ -1258,10 +1258,12 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
             helper,
             attempt,
             state,
+            wait_ms,
         } => AcpEvent::Retry {
             helper,
             attempt,
             state: state.as_str().to_string(),
+            wait_ms,
         },
         LoopEvent::Elicit(view) => AcpEvent::Elicit(ElicitAsk {
             rpc_id: serde_json::Value::String(view.id.clone()),
