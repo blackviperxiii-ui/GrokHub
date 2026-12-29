@@ -1,0 +1,275 @@
+/* The Chat composer's button row: side buttons at the edges, quick chips in
+   the middle. ComposerChips.tsx measures the row and sets data-layout and
+   data-align. Nothing here clips: menus, tips and focus rings open past it. */
+.composer-with-chips {
+  --composer-control: 36px;
+  --composer-gap: 8px;
+}
+
+.composer-toolbar {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--composer-gap);
+  min-width: 0;
+}
+
+.composer-toolbar-left,
+.composer-toolbar-right {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--composer-gap);
+  max-width: 100%;
+}
+
+.composer-toolbar-right {
+  justify-content: flex-end;
+  margin-left: auto;
+}
+
+.composer-toolbar-center {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* Empty, it takes no gap of its own from the two sides. */
+.composer-toolbar-center:empty {
+  flex: 0 0 0;
+  margin-left: calc(-1 * var(--composer-gap));
+}
+
+/* No room between the sides: the chips get a line above them. */
+.composer-toolbar-center:has(> [data-layout="own-row"]) {
+  order: -1;
+  flex: 1 0 100%;
+}
+
+.composer.composer-with-chips .composer-toolbar :is(.attach-plus, .mic, .voice-mode, button) {
+  min-height: var(--composer-control);
+  height: var(--composer-control);
+  padding-block: 0;
+}
+
+.quick-chips.composer-chips {
+  gap: 6px;
+  min-height: var(--composer-control);
+  overflow: visible;
+  transition: none;
+}
+
+.composer-chips[data-align="start"] {
+  justify-content: flex-start;
+}
+
+.composer-chips[data-align="end"] {
+  justify-content: flex-end;
+}
+
+.composer-chips .quick-chips-items {
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 6px;
+  max-width: none;
+}
+
+.composer-chips .quick-chip-item,
+.composer.composer-with-chips .composer-chips .composer-chip-more {
+  box-sizing: border-box;
+  height: var(--composer-control);
+  border: 1px solid color-mix(in srgb, var(--red-dim) 55%, transparent);
+  border-radius: var(--radius-sm);
+  background: transparent;
+}
+
+.composer-chips .quick-chip-item[hidden] {
+  display: none;
+}
+
+:root[data-theme="light"] .composer-chips .quick-chip-item,
+:root[data-theme="light"] .composer.composer-with-chips .composer-chips .composer-chip-more {
+  border-color: var(--border);
+  background: transparent;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .composer-chips .quick-chip-item,
+  :root:not([data-theme]) .composer.composer-with-chips .composer-chips .composer-chip-more {
+    border-color: var(--border);
+    background: transparent;
+  }
+}
+
+:root .composer-chips .quick-chip-item:has(.quick-chip.primary) {
+  border-color: color-mix(in srgb, var(--red) 55%, var(--border));
+  background: var(--red-wash);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :root .composer.composer-with-chips .composer-chips :is(.quick-chip-item, .composer-chip-more):hover {
+    border-color: var(--red);
+    background: var(--red-wash);
+    box-shadow: none;
+  }
+}
+
+/* The chip's outline is the only border: its two buttons fill it, seamless. */
+.composer.composer-with-chips .composer-chips .quick-chip-item > button {
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.composer.composer-with-chips .composer-chips .quick-chip-item > .quick-chip {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  min-width: 0;
+  padding: 0 6px 0 10px;
+  font-size: 0.8125rem;
+}
+
+.composer.composer-with-chips .composer-chips .quick-chip-item > .quick-chip:only-child {
+  padding: 0 10px;
+}
+
+.composer-chips .quick-chip-label {
+  min-width: 0;
+  max-width: 16rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer.composer-with-chips .composer-chips .quick-chip-item > .quick-chip-hide {
+  min-width: 24px;
+  padding: 0 6px 0 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .composer.composer-with-chips .composer-chips .quick-chip-item > .quick-chip-hide:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+}
+
+.composer.composer-with-chips .composer-chips .quick-chip-item > button:focus-visible {
+  background: var(--selected);
+}
+
+/* +N, and the list it opens above the composer. */
+.composer-chip-overflow {
+  position: relative;
+  flex: none;
+}
+
+/* The width is the `more` that ComposerChips.tsx plans with. */
+.composer.composer-with-chips .composer-chips .composer-chip-more {
+  width: 2.75rem;
+  padding: 0;
+  color: var(--text);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.composer.composer-with-chips .composer-chips .composer-chip-more[aria-expanded="true"] {
+  border-color: var(--red);
+  background: var(--red-wash);
+}
+
+.composer-chip-list {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-sizing: border-box;
+  width: min(320px, calc(100vw - 24px));
+  max-height: min(320px, 50vh);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px;
+  border: 1px solid color-mix(in srgb, var(--red-dim) 45%, var(--border));
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  box-shadow: var(--elev-2);
+}
+
+.composer-chip-list[data-align="end"] {
+  right: 0;
+  left: auto;
+}
+
+.composer-chips .composer-chip-list .quick-chip-item {
+  flex: none;
+  height: auto;
+  min-height: var(--composer-control);
+}
+
+/* The list scrolls, so its ring goes inside the chip. */
+.composer-chip-list .quick-chip-item:has(:focus-visible) {
+  outline-offset: -2px;
+}
+
+.composer.composer-with-chips .composer-chips .composer-chip-list .quick-chip-item > button {
+  height: auto;
+  min-height: calc(var(--composer-control) - 2px);
+}
+
+.composer.composer-with-chips .composer-chips .composer-chip-list .quick-chip-item > .quick-chip {
+  flex: 1 1 auto;
+  padding-block: 6px;
+  text-align: left;
+}
+
+.composer-chip-list .quick-chip-label {
+  max-width: none;
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* One moment of natural widths, never painted (see `measure`). */
+.composer-toolbar[data-measuring] > :is(.composer-toolbar-left, .composer-toolbar-right) {
+  flex-wrap: nowrap;
+  width: max-content;
+  max-width: none;
+}
+
+.composer-toolbar[data-measuring] .quick-chips-items > .quick-chip-item {
+  display: inline-flex;
+  max-width: none !important; /* over the inline width */
+}
+
+/* A long project name gives way before the chips do. */
+@container chat-column (max-width: 800px) {
+  .composer-with-chips .chat-project-btn {
+    max-width: 10rem;
+  }
+}
+
+@container chat-column (max-width: 620px) {
+  .composer-with-chips .chat-project-btn {
+    max-width: 7rem;
+  }
+}
+
+@media (max-width: 600px) {
+  .composer-with-chips {
+    --composer-control: 44px;
+  }
+}
+
+@container views (max-height: 460px) {
+  .composer-with-chips {
+    --composer-control: 32px;
+    --composer-gap: 4px;
+  }
+}
