@@ -16,6 +16,7 @@ import {
 import { CameraFeed } from "./CameraFeed";
 import { clearPrintLabPrinter } from "./contextView";
 import { CfsTray } from "./CfsTray";
+import { nextPollMs } from "./pollBackoff";
 import { PrinterControls } from "./PrinterControls";
 import { usePrintLabChanges } from "./printLabEvents";
 import { safePrintThumbnail } from "./thumbnail";
@@ -240,6 +241,7 @@ function PrinterCard({
   const [pollError, setPollError] = useState<string | null>(null);
   const [samples, setSamples] = useState<ThermalSample[]>([]);
   const [hidden, setHidden] = useState(() => isDocumentHidden());
+  const [waitMs, setWaitMs] = useState(PRINTER_POLL_MS);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
@@ -251,6 +253,8 @@ function PrinterCard({
     let inFlight = false;
     let pausedByHide = false;
     let pendingResume = false;
+    /** Checks in a row that the printer didn't answer. */
+    let failures = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     function clearTimer() {
@@ -267,7 +271,9 @@ function PrinterCard({
         pausedByHide = true;
         return;
       }
-      timer = setTimeout(() => void readOnce(), PRINTER_POLL_MS);
+      const wait = nextPollMs(PRINTER_POLL_MS, failures);
+      setWaitMs(wait);
+      timer = setTimeout(() => void readOnce(), wait);
     }
 
     async function readOnce() {
@@ -286,6 +292,7 @@ function PrinterCard({
         if (!live) return;
         setLoaded(true);
         setTelemetry(next);
+        failures = next.reachable ? 0 : failures + 1;
         if (next.reachable) {
           setLastCameraJob(next.k2Plus ? { thumbnail: safePrintThumbnail(next.thumbnail) } : null);
         }
@@ -296,6 +303,7 @@ function PrinterCard({
         }
       } catch (err) {
         if (!live) return;
+        failures += 1;
         setLoaded(true);
         setPollError(errorText(err));
       } finally {
@@ -325,6 +333,7 @@ function PrinterCard({
       }
       if (pausedByHide) {
         pausedByHide = false;
+        failures = 0;
         if (inFlight) {
           pendingResume = true;
         } else {
@@ -337,6 +346,7 @@ function PrinterCard({
 
     pollNowRef.current = () => {
       if (!live) return;
+      failures = 0;
       if (inFlight) {
         pendingResume = true;
       } else {
@@ -404,7 +414,7 @@ function PrinterCard({
         <h3>{card.name}</h3>
         {card.lan && (
           <span className="print-lab-live">
-            {hidden ? "Paused (window hidden)" : `Live · ${PRINTER_POLL_MS / 1000}s`}
+            {hidden ? "Paused (window hidden)" : waitMs === PRINTER_POLL_MS ? `Live · ${PRINTER_POLL_MS / 1000}s` : `Not answering · checking every ${waitMs / 1000}s`}
           </span>
         )}
       </div>

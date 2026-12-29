@@ -41,7 +41,7 @@ fn cuboid(size: [f64; 3]) -> String {
 }
 
 fn profiles(machine: &str, filaments: usize) -> ResolvedProfiles {
-    starting(&CrealityProfiles::bundled().unwrap(), machine, filaments)
+    starting(CrealityProfiles::bundled().unwrap(), machine, filaments)
 }
 
 fn starting(catalog: &CrealityProfiles, machine: &str, filaments: usize) -> ResolvedProfiles {
@@ -899,7 +899,7 @@ fn a_prime_tower_stands_clear_of_the_models_on_every_printer() {
     let mut bench = Bench::new(&[HYPER], &[[20.0; 3], [30.0, 10.0, 5.0]]);
     bench.models[1].filament = Some(2);
     for machine in catalog.machines().filter(|m| m.contains("0.4 nozzle")) {
-        bench.profiles = starting(&catalog, machine, 2);
+        bench.profiles = starting(catalog, machine, 2);
         let job = bench.job();
         let bed = bench.profiles.build_volume().unwrap();
         let project = job::project(&job, "OrcaSlicer-2.5.4").unwrap();

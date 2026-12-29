@@ -1,4 +1,4 @@
-import { Activity, createRef } from "react";
+import { Activity, createRef, StrictMode } from "react";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -330,6 +330,15 @@ describe("SendPanel", () => {
     rerender(panel(2));
     expect(screen.queryByText(/Confirm print start/)).not.toBeInTheDocument();
     await waitFor(() => expect(sendApi.sendDiscardCard).toHaveBeenCalledWith(7));
+  });
+
+  it.each([["plain", false], ["strict", true]])("reads the printers once and the file once when it opens (%s)", async (_, reactStrictMode) => {
+    const panel = <SendPanel file="a.gcode" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />;
+    render(reactStrictMode ? <StrictMode>{panel}</StrictMode> : panel);
+    await screen.findByTestId("cfs-slot-A1");
+    await act(async () => {});
+    expect(sendApi.sendFleet).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(sendApi.sendInspect).mock.calls).toEqual([["a.gcode", "K2 Plus"]]);
   });
 
   it("checks the file and the printer once for each file", async () => {

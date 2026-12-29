@@ -77,7 +77,8 @@ export class CameraRig {
   private fittedRadius: number | null = null;
   private readonly camera: THREE.PerspectiveCamera;
 
-  constructor(camera: THREE.PerspectiveCamera, element: HTMLElement) {
+  /** `moved` runs each time the camera has moved. */
+  constructor(camera: THREE.PerspectiveCamera, element: HTMLElement, moved?: () => void) {
     this.camera = camera;
     camera.up.set(0, 0, 1);
     this.controls = new OrbitControls(camera, element);
@@ -88,6 +89,7 @@ export class CameraRig {
     this.controls.addEventListener("start", () => {
       this.view = null;
     });
+    if (moved) this.controls.addEventListener("change", moved);
   }
 
   /** Set how far the camera may go. The camera itself stays put, so an edit to

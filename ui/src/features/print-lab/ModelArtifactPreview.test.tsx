@@ -26,7 +26,7 @@ describe("ModelArtifactPreview", () => {
     canvas.hasWebGl = true;
     vi.mocked(loadMesh).mockReset();
     vi.mocked(loadMesh).mockResolvedValue(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1)));
-    vi.mocked(chatModelPreview).mockResolvedValue({ name: "a.stl", format: "stl", bytesBase64: "" });
+    vi.mocked(chatModelPreview).mockResolvedValue(new ArrayBuffer(0));
   });
   afterEach(() => vi.restoreAllMocks());
 

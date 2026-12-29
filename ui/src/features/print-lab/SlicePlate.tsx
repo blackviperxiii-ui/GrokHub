@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState, type Dispatch } from "react";
 import type { Object3D } from "three";
 import { errorText } from "../../errorText";
 import { printLabPreview, type ModelFile } from "./api";
-import { asModelFormat, decodeBase64 } from "./decode";
-import { disposeMesh, hasOwnFilaments, isPainted, loadMesh } from "./loadMesh";
+import { modelFormatOf } from "./decode";
+import { disposeMesh } from "./loadMesh";
+import { openModel } from "./openModel";
 import { arrange, beside, boundsWarning, checkBounds, footprint, layoutOf, overlaps, sizeOf, type Footprint } from "./plateLayout";
 import { PlateScene, type SceneItem } from "./PlateScene";
 import { MAX_PLATE_MODELS, moved, needsLayout, RESTING, scaled, turned, type PlateAction, type PlateItem, type PlateState } from "./plateState";
@@ -37,39 +38,40 @@ type Mesh = { kind: "ready"; object: Object3D; ownFilaments: boolean; painted: b
 /** Each model file on the plate, read once however many copies stand there. */
 function useMeshes(names: string[]): ReadonlyMap<string, Mesh> {
   const [meshes, setMeshes] = useState<ReadonlyMap<string, Mesh>>(new Map());
-  const asked = useRef(new Set<string>());
-  const owned = useRef<Object3D[]>([]);
-  const live = useRef(true);
+  /** The read of each file on the plate. Aborting it frees what it read. */
+  const asked = useRef(new Map<string, AbortController>());
   useEffect(() => {
-    live.current = true;
-    const mine = owned.current;
-    const seen = asked.current;
+    const reads = asked.current;
     return () => {
-      live.current = false;
-      for (const object of mine.splice(0)) disposeMesh(object);
-      seen.clear();
+      for (const read of reads.values()) read.abort();
+      reads.clear();
     };
   }, []);
   const key = names.join("\n");
   useEffect(() => {
-    for (const name of key ? key.split("\n") : []) {
+    const wanted = new Set(key ? key.split("\n") : []);
+    // The scene has already let go of a model that left the plate.
+    const gone = [...asked.current.keys()].filter((name) => !wanted.has(name));
+    for (const name of gone) {
+      asked.current.get(name)?.abort();
+      asked.current.delete(name);
+    }
+    if (gone.length > 0) setMeshes((all) => new Map([...all].filter(([name]) => wanted.has(name))));
+    for (const name of wanted) {
       if (asked.current.has(name)) continue;
-      asked.current.add(name);
-      printLabPreview(name).then(async (asset) => {
-        const format = asModelFormat(asset.format);
+      const { signal } = asked.current.set(name, new AbortController()).get(name)!;
+      printLabPreview(name).then(async (bytes) => {
+        const format = modelFormatOf(name);
         if (!format) throw new Error("This file can't be shown on the plate.");
-        const bytes = decodeBase64(asset.bytesBase64);
-        const object = await loadMesh(format, bytes);
-        const ownFilaments = format === "3mf" && hasOwnFilaments(bytes);
-        const painted = format === "3mf" && !ownFilaments && isPainted(bytes);
-        if (!live.current) {
+        const { object, ownFilaments, painted } = await openModel(format, bytes, signal);
+        if (signal.aborted) {
           disposeMesh(object);
           return;
         }
-        owned.current.push(object);
+        signal.addEventListener("abort", () => disposeMesh(object));
         setMeshes((all) => new Map(all).set(name, { kind: "ready", object, ownFilaments, painted }));
       }).catch((err) => {
-        if (live.current) setMeshes((all) => new Map(all).set(name, { kind: "failed", text: errorText(err) }));
+        if (!signal.aborted) setMeshes((all) => new Map(all).set(name, { kind: "failed", text: errorText(err) }));
       });
     }
   }, [key]);

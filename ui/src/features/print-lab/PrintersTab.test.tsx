@@ -1,4 +1,5 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { Activity } from "react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
@@ -148,6 +149,48 @@ describe("PrintersTab", () => {
     });
     expect(api.printLabTelemetry).toHaveBeenCalledTimes(2);
     expect(screen.getByText("Live · 5s")).toBeVisible();
+  });
+
+  it("checks a printer that doesn't answer less and less often, and at once on Retry", async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.printLabTelemetry).mockResolvedValue(baseTelemetry({ reachable: false, error: "No answer." }));
+    render(<PrintersTab />);
+    const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await wait(0);
+    expect(screen.getByText("Not answering · checking every 10s")).toBeVisible();
+    // Each wait ends one millisecond after the check above it.
+    for (const [ms, checks] of [[9_999, 1], [1, 2], [19_999, 2], [1, 3], [40_000, 4], [59_999, 4], [1, 5], [59_999, 5], [1, 6]]) {
+      await wait(ms);
+      expect(api.printLabTelemetry).toHaveBeenCalledTimes(checks);
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Retry K2 Plus" }));
+    await wait(0);
+    expect(api.printLabTelemetry).toHaveBeenCalledTimes(7);
+    expect(screen.getByText("Not answering · checking every 10s")).toBeVisible();
+
+    vi.mocked(api.printLabTelemetry).mockResolvedValue(baseTelemetry());
+    await wait(10_000);
+    expect(api.printLabTelemetry).toHaveBeenCalledTimes(8);
+    expect(screen.getByText("Live · 5s")).toBeVisible();
+    await wait(PRINTER_POLL_MS);
+    expect(api.printLabTelemetry).toHaveBeenCalledTimes(9);
+  });
+
+  it("stops checking while Print Lab is hidden, and checks at once when it is shown", async () => {
+    vi.useFakeTimers();
+    // App.tsx keeps Print Lab in an <Activity>.
+    const page = (mode: "visible" | "hidden") => <Activity mode={mode}><PrintersTab /></Activity>;
+    const { rerender } = render(page("visible"));
+    const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await wait(0);
+    await wait(PRINTER_POLL_MS);
+    expect(api.printLabTelemetry).toHaveBeenCalledTimes(2);
+    rerender(page("hidden"));
+    await wait(10 * 60_000);
+    expect(api.printLabTelemetry).toHaveBeenCalledTimes(2);
+    rerender(page("visible"));
+    await wait(0);
+    expect(api.printLabTelemetry).toHaveBeenCalledTimes(3);
   });
 
   it("never polls a saved USB printer on the live timer", async () => {

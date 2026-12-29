@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { call } from "../../transport";
+import { call, callBytes, sendBytes } from "../../transport";
 import {
   printLabAddPrinter,
   printLabDelete,
   printLabDiscoverPrinters,
   printLabImportDropped,
+  printLabPreview,
   printLabPurge,
   printLabInspectMesh,
   printLabCancelMeshInspection,
@@ -14,28 +15,40 @@ import {
   printLabTrash,
 } from "./api";
 
-vi.mock("../../transport", () => ({ call: vi.fn(), subscribe: vi.fn() }));
+vi.mock("../../transport", () => ({ call: vi.fn(), callBytes: vi.fn(), sendBytes: vi.fn(), subscribe: vi.fn() }));
 
 describe("Print Lab library API", () => {
   beforeEach(() => {
     vi.mocked(call).mockReset();
+    vi.mocked(callBytes).mockReset();
+    vi.mocked(sendBytes).mockReset();
     vi.mocked(call).mockResolvedValue(undefined);
   });
 
-  it("sends dropped file bytes as base64", async () => {
-    const file = new File([new Uint8Array([0, 1, 2, 255])], "part.stl");
+  it("sends a dropped file's own bytes, with its name in a header", async () => {
+    const file = new File([new Uint8Array([0, 1, 2, 255])], "grün part.stl");
     await printLabImportDropped(file);
-    expect(call).toHaveBeenCalledWith("print_lab_import_dropped", {
-      name: "part.stl",
-      bytesBase64: "AAEC/w==",
-    });
+    expect(sendBytes).toHaveBeenCalledTimes(1);
+    const [command, bytes, headers] = vi.mocked(sendBytes).mock.calls[0];
+    expect(command).toBe("print_lab_import_dropped");
+    expect([...new Uint8Array(bytes)]).toEqual([0, 1, 2, 255]);
+    expect(headers).toEqual({ "x-file-name": "gr%C3%BCn%20part.stl" });
+  });
+
+  it("asks for a preview as bytes, and for the sample without a name", async () => {
+    await printLabPreview("part.stl");
+    await printLabPreview();
+    expect(vi.mocked(callBytes).mock.calls).toEqual([
+      ["print_lab_preview", { name: "part.stl" }],
+      ["print_lab_preview", { name: null }],
+    ]);
   });
 
   it("rejects oversized dropped files before sending them", async () => {
     const file = new File(["x"], "huge.stl");
-    Object.defineProperty(file, "size", { value: 32 * 1024 * 1024 + 1 });
-    await expect(printLabImportDropped(file)).rejects.toThrow("That model is over 32 MiB.");
-    expect(call).not.toHaveBeenCalled();
+    Object.defineProperty(file, "size", { value: 128 * 1024 * 1024 + 1 });
+    await expect(printLabImportDropped(file)).rejects.toThrow("That model is over 128 MiB.");
+    expect(sendBytes).not.toHaveBeenCalled();
   });
 
   it("sends confirmation with a delete request", async () => {

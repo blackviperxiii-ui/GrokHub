@@ -9,17 +9,17 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use base64::Engine;
 use nyx_core::creality::{Fleet, JobEnd, Link, Target, Totals};
 use nyx_core::print_ledger::{
     self as ledger, Job, Resin, ResinEdit, SlicePresets, Spool, SpoolEdit, Tag, Untracked,
     KNOWN_GOOD_DIR,
 };
 use serde::Serialize;
+use tauri::ipc::Response;
 use tauri::State;
 
 use super::library::file_below;
-use super::{read_model_bytes, require_print_lab, PreviewAsset, MODELS_DIR, PREVIEW_MAX_BYTES};
+use super::{read_model_bytes, require_print_lab, MODELS_DIR, PREVIEW_MAX_BYTES};
 use crate::{off_main, ShellState};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -132,16 +132,12 @@ pub(super) fn clone_path(config: &Path, name: &str) -> Result<PathBuf, String> {
     )
 }
 
-fn read_clone(config: &Path, name: &str) -> Result<PreviewAsset, String> {
+fn read_clone(config: &Path, name: &str) -> Result<Vec<u8>, String> {
     let path = clone_path(config, name)?;
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > PREVIEW_MAX_BYTES) {
-        return Err("It is over 32 MiB, too large to preview. The file itself is saved.".into());
+        return Err("It is over 128 MiB, too large to preview. The file itself is saved.".into());
     }
-    Ok(PreviewAsset {
-        name: name.to_string(),
-        format: "gcode".into(),
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(read_model_bytes(&path)?),
-    })
+    read_model_bytes(&path)
 }
 
 // --- When a print starts or ends ---
@@ -307,10 +303,12 @@ pub(crate) async fn print_lab_clone_slice(
 pub(crate) async fn print_lab_read_clone(
     state: State<'_, ShellState>,
     name: String,
-) -> Result<PreviewAsset, String> {
+) -> Result<Response, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    off_main(move || read_clone(&dir, &name)).await?
+    off_main(move || read_clone(&dir, &name))
+        .await?
+        .map(Response::new)
 }
 
 #[cfg(test)]

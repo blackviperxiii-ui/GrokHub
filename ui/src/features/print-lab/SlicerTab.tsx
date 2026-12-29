@@ -1,7 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errorText } from "../../errorText";
 import { printLabImportDropped, printLabPreview, type ModelFile, type PrintLabOutput } from "./api";
-import { decodeBase64 } from "./decode";
 import { duration } from "./duration";
 import { readClone } from "./ledgerApi";
 import { PreviewBoundary } from "./PreviewBoundary";
@@ -170,7 +169,7 @@ export function SlicerTab({
     };
     const read = file
       ? Promise.resolve(file)
-      : (version === null ? readClone(name) : printLabPreview(name)).then((asset) => new File([decodeBase64(asset.bytesBase64)], name));
+      : (version === null ? readClone(name) : printLabPreview(name)).then((bytes) => new File([bytes], name));
     read.then(
       (next) => {
         if (request.current === mine) show(next);

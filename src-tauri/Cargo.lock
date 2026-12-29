@@ -3320,6 +3320,7 @@ dependencies = [
  "nyx-desktop",
  "nyx-fps-probe",
  "nyx-hub",
+ "percent-encoding",
  "rcgen",
  "rustls",
  "semver",
