@@ -39,6 +39,8 @@ pub enum Rule {
     Supports,
     SupportInterface,
     PrintInPlaceSupports,
+    /// Tree supports under layers of changing height, which slicers refuse.
+    TreesUnderVariedLayers,
     BedGrip,
     WarpingCorners,
     ColorBleed,
@@ -228,6 +230,7 @@ impl Job<'_> {
         }
         self.check_together(&presets, &mut found);
         self.check_calibration(&presets, &mut found);
+        self.check_layers(&mut found);
         if let Some(analysis) = self.analysis {
             self.check_shape(analysis, &presets, &mut found);
         }
@@ -511,6 +514,22 @@ impl Job<'_> {
                     &[(SettingKey::BrimType, Some("ears".into()))],
                 ),
             );
+        }
+    }
+
+    fn check_layers(&self, found: &mut Vec<Finding>) {
+        let on = |key| self.profiles.setting(key).is_some_and(|v| v.is_on());
+        if on(SettingKey::AdaptiveLayers) && on(SettingKey::Supports) && self.profiles.trees() {
+            found.push(Finding {
+                rule: Rule::TreesUnderVariedLayers,
+                severity: Severity::Block,
+                settings: vec![SettingKey::AdaptiveLayers, SettingKey::SupportStyle],
+                message: "Tree supports need layers of one height, so the slicer refuses them with variable layer height. Keep the layers even, or use normal supports.".into(),
+                fix: fix(
+                    "Keep the layers even",
+                    &[(SettingKey::AdaptiveLayers, Some(false.into()))],
+                ),
+            });
         }
     }
 

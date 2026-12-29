@@ -219,7 +219,18 @@ pub fn recommend(goal: Goal, job: &Job<'_>) -> Picks {
             );
         }
     }
-    if goal == Goal::Quality && materials.len() == 1 && a.sloped_top_area_mm2 > 100.0 {
+    // Slicers refuse layers of changing height with tree supports.
+    let supported = a.overhangs.unsupported_area_mm2 > 25.0 && !a.joints.print_in_place
+        || p.now(K::Supports).is_some_and(|v| v.is_on());
+    let trees = match p.picks.get(&K::SupportStyle) {
+        Some(pick) => pick.value.choice() != Some("normal"),
+        None => job.profiles.trees(),
+    };
+    if goal == Goal::Quality
+        && !(supported && trees)
+        && materials.len() == 1
+        && a.sloped_top_area_mm2 > 100.0
+    {
         p.set(
             K::AdaptiveLayers,
             true,

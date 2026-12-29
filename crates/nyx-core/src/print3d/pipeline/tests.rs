@@ -1455,7 +1455,7 @@ fn live_engines_slice_two_models() {
     }
 }
 
-/// Slices a ramp twice and reads the settings back from the G-code.
+/// Slices a ramp and reads the settings back from the G-code.
 fn live_settings_arrive(id: EngineId, program: &Path, machine: &str) {
     let sliced = |filaments: usize, settings: serde_json::Value| {
         let mut profiles = profiles(machine, filaments);
@@ -1491,14 +1491,14 @@ fn live_settings_arrive(id: EngineId, program: &Path, machine: &str) {
     let gcode = sliced(
         1,
         json!({
-            "adaptiveLayers": true, "supports": true, "supportStyle": "organic",
+            "supports": true, "supportStyle": "organic",
             "supportInterfaceLayers": 3, "infill": 100, "infillPattern": "gyroid",
             "elephantFoot": 0.15, "nozzleTemp": 215, "seam": "back",
         }),
     );
     for line in [
         "; support_type = tree(auto)",
-        "; support_style = tree_organic",
+        "; support_style = organic",
         "; support_interface_top_layers = 3",
         "; elefant_foot_compensation = 0.15",
         "; nozzle_temperature = 215",
@@ -1506,14 +1506,6 @@ fn live_settings_arrive(id: EngineId, program: &Path, machine: &str) {
     ] {
         assert!(gcode.contains(line), "{line}");
     }
-    let heights: std::collections::BTreeSet<&str> = gcode
-        .lines()
-        .filter_map(|l| {
-            l.strip_prefix(";HEIGHT:")
-                .or(l.strip_prefix("; LAYER_HEIGHT: "))
-        })
-        .collect();
-    assert!(heights.len() > 2, "{heights:?}");
 
     let gcode = sliced(
         2,
@@ -1524,6 +1516,19 @@ fn live_settings_arrive(id: EngineId, program: &Path, machine: &str) {
         gcode.lines().any(|l| l.trim() == "T1"),
         "no change to filament 2"
     );
+
+    let gcode = sliced(
+        1,
+        json!({"adaptiveLayers": true, "supports": true, "supportStyle": "normal"}),
+    );
+    let heights: std::collections::BTreeSet<&str> = gcode
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix(";HEIGHT:")
+                .or(l.strip_prefix("; LAYER_HEIGHT: "))
+        })
+        .collect();
+    assert!(heights.len() > 2, "{heights:?}");
 }
 
 /// A 20 mm block whose top slopes from 3 mm up to 12 mm.

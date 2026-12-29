@@ -372,3 +372,57 @@ fn one_problem_with_two_filaments_is_said_once() {
     let rules: Vec<Rule> = check(&hot, &[], None).iter().map(|f| f.rule).collect();
     assert_eq!(rules, [Rule::NozzleTemp, Rule::BedTemp]);
 }
+
+#[test]
+fn layers_of_changing_height_never_meet_tree_supports() {
+    let varied = |supports: bool, style: &str| {
+        job(
+            &[PLA],
+            json!({"adaptiveLayers": true, "supports": supports, "supportStyle": style}),
+        )
+    };
+    for style in ["tree", "organic"] {
+        let (rule, severity, _, fix) = only(check(&varied(true, style), &[], None));
+        assert_eq!(
+            (rule, severity),
+            (Rule::TreesUnderVariedLayers, Severity::Block)
+        );
+        assert_eq!(settings(fix), json!({"adaptiveLayers": false}));
+        assert_eq!(check(&varied(false, style), &[], None), []);
+    }
+    assert_eq!(check(&varied(true, "normal"), &[], None), []);
+}
+
+#[test]
+fn a_quality_plan_picks_even_layers_or_normal_supports() {
+    use super::super::recommend::{recommend, Goal};
+    let capabilities = ProfileRegistry::bundled()
+        .unwrap()
+        .capabilities(K2)
+        .unwrap();
+    let plan = |overhang: f64, flat: f64| {
+        let mut shape = cube();
+        shape.sloped_top_area_mm2 = 500.0;
+        shape.overhangs.unsupported_area_mm2 = overhang;
+        shape.flat_undersides.area_mm2 = flat;
+        let profiles = job(&[PLA], json!({"supports": false, "supportStyle": "normal"}));
+        let picks = recommend(
+            Goal::Quality,
+            &Job {
+                preset: &profiles,
+                profiles: &profiles,
+                filaments: &[],
+                capabilities: &capabilities,
+                analysis: Some(&shape),
+            },
+        );
+        let value = |key| picks.get(&key).map(|p| json!(p.value));
+        [
+            value(SettingKey::AdaptiveLayers),
+            value(SettingKey::SupportStyle),
+        ]
+    };
+    assert_eq!(plan(0.0, 0.0), [Some(json!(true)), None]);
+    assert_eq!(plan(400.0, 0.0), [None, Some(json!("organic"))]);
+    assert_eq!(plan(400.0, 390.0), [Some(json!(true)), None]);
+}

@@ -256,6 +256,12 @@ impl ResolvedProfiles {
         }
     }
 
+    /// Whether supports, if any, grow as trees.
+    pub fn trees(&self) -> bool {
+        self.setting(SettingKey::SupportStyle)
+            .is_some_and(|style| matches!(style.choice(), Some("tree" | "organic")))
+    }
+
     /// What the job says now. `None` when the presets leave it out. A filament
     /// setting reads from the first filament.
     pub fn setting(&self, key: SettingKey) -> Option<SettingValue> {
