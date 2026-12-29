@@ -155,7 +155,12 @@ import {
   THINKING_LABEL,
   type ActivityDensity,
 } from "./features/activity-density/density";
-import { FindingsCard, ModelLine, RecapCard } from "./TurnExtras";
+import { FindingsCard, RecapCard } from "./TurnExtras";
+import { ComposerRouteToggle } from "./features/route-mode/ComposerRouteToggle";
+import { RoutePill } from "./features/route-mode/RoutePill";
+import { getRouteMode, noteRouteOverride } from "./features/route-mode/api";
+import type { RouteModeView } from "./features/route-mode/types";
+import { DEFAULT_ROUTE_VIEW } from "./features/route-mode/types";
 import { Inbox } from "./Inbox";
 import { desktopNyxLook, desktopNyxTalk } from "./desktopNyxApi";
 import { inShell } from "./transport";
@@ -536,16 +541,8 @@ function sameTurnReply(items: Item[], text: string): boolean {
   return false;
 }
 
-/** Whether a reply answered by `model` shows the model badge: the first
- * reply of the chat, or one whose model differs from the previous reply's.
- * The previous reply's model is the newest badge's, since a reply that
- * would repeat it is never kept. A reply with no model id always shows. */
-export function modelBadgeShows(items: Item[], model: string | undefined): boolean {
-  if (model === undefined) return true;
-  for (let i = items.length - 1; i >= 0; i--) {
-    const item = items[i];
-    if (item.kind === "modelLine" && item.model !== undefined) return item.model !== model;
-  }
+/** Every reply shows its Local / Cloud pill. */
+export function modelBadgeShows(_items: Item[], _model: string | undefined): boolean {
   return true;
 }
 
@@ -629,10 +626,8 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       return [...items, { ...event }];
     case "findings":
       return [...items, { ...event }];
-    // The model line sits right under the reply it names, and only when it
-    // is news: the chat's first, or a different model than the reply before.
+    // The model line sits right under the reply it names.
     case "modelLine": {
-      if (!modelBadgeShows(items, event.model)) return items;
       let at = items.length;
       for (let i = items.length - 1; i >= 0 && items[i].kind !== "user"; i--) {
         if (items[i].kind === "assistant") {
@@ -986,6 +981,8 @@ function LogItem({
   onChipPick,
   onAnswerHeavySkill,
   nyxUrl,
+  routeView,
+  onRecoverTurn,
 }: {
   item: Item;
   msgId?: string;
@@ -1017,6 +1014,8 @@ function LogItem({
     item: Extract<Item, { kind: "heavySkillConfirm" }>,
     choice: HeavySkillConfirmChoice,
   ) => void;
+  routeView: RouteModeView;
+  onRecoverTurn: (action: "retry_frontier" | "keep_local") => void;
 }) {
   "use memo";
   switch (item.kind) {
@@ -1119,7 +1118,18 @@ function LogItem({
       return <RecapCard event={item} />;
     case "modelLine":
       return (
-        <ModelLine text={item.text} underBar={item.underBar} warning={item.warning} />
+        <RoutePill
+          text={item.text}
+          place={item.place}
+          reason={item.reason}
+          why={item.why}
+          underBar={item.underBar}
+          warning={item.warning}
+          cloudReady={routeView.cloudReady}
+          resourcesFree={routeView.resourcesFree}
+          onRetryFrontier={() => onRecoverTurn("retry_frontier")}
+          onKeepLocal={() => onRecoverTurn("keep_local")}
+        />
       );
     case "slash":
       return (
@@ -1350,6 +1360,7 @@ type VirtualRowHandlers = {
   copyReply: (msgId: string, text: string) => void;
   copyWithThoughts: (msgId: string, text: string) => void;
   regenerateReply: (msgId: string, text: string, direction?: RegenDirection) => void;
+  recoverTurn: (action: "retry_frontier" | "keep_local") => void;
   answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   settleConfirm: (item: Item, yes: boolean) => void;
   applyFix: (text: string) => void;
@@ -1432,6 +1443,7 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   canAct,
   nyxUrl,
   handlers,
+  routeView,
 }: {
   index: number;
   item: Item;
@@ -1443,6 +1455,7 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
   canAct: boolean;
   nyxUrl?: string;
   handlers: VirtualRowHandlers;
+  routeView: RouteModeView;
 }) {
   return (
     <>
@@ -1468,6 +1481,8 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         onPanelDismiss={() => handlers.dismissPanel(index)}
         onChipPick={handlers.chipPick}
         onAnswerHeavySkill={handlers.answerHeavySkill}
+        routeView={routeView}
+        onRecoverTurn={handlers.recoverTurn}
       />
     </>
   );
@@ -1688,6 +1703,7 @@ function ChatInner({
   /** The game goal the last reply noticed, asked about under it. */
   const [goalAsk, setGoalAsk] = useState<{ id: string; title: string } | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [routeView, setRouteView] = useState<RouteModeView>(DEFAULT_ROUTE_VIEW);
   /** Behavior → Sentence autocomplete; off until the page says otherwise. */
   const [autocomplete, setAutocomplete] = useState(false);
   // Settings → Behavior → Composer glow: light around the box while a reply runs here.
@@ -1832,6 +1848,11 @@ function ChatInner({
   useEffect(() => {
     if (active) getSettings().then(setSettings, () => {});
   }, [active, tuned]);
+
+  useEffect(() => {
+    if (!active) return;
+    void getRouteMode().then(setRouteView);
+  }, [active]);
 
   useEffect(() => {
     if (!active) return;
@@ -3464,6 +3485,13 @@ function ChatInner({
     );
   }
 
+  async function recoverTurn(action: "retry_frontier" | "keep_local") {
+    if (busyRef.current) return;
+    await noteRouteOverride(conversationId, action);
+    void getRouteMode().then(setRouteView);
+    await regenerateReply("", "");
+  }
+
   /** Sets fields on the ask `id`. */
   function markAsk(id: string, patch: AskState) {
     setItems((now) =>
@@ -4136,6 +4164,9 @@ function ChatInner({
     regenerateReply: (msgId, text, direction) => {
       void regenerateReply(msgId, text, direction);
     },
+    recoverTurn: (action) => {
+      void recoverTurn(action);
+    },
     answerCard,
     settleConfirm,
     applyFix,
@@ -4169,26 +4200,29 @@ function ChatInner({
       copyWithThoughts: (msgId, text) => {
         void copyWithThoughts(msgId, text);
       },
-      regenerateReply: (msgId, text, direction) => {
-        void regenerateReply(msgId, text, direction);
-      },
-      answerCard,
-      settleConfirm,
-      applyFix,
-      panelAction,
-      dismissPanel: dismissPanel,
-      chipPick: (key) => {
-        void Promise.resolve()
-          .then(() => replyPick(key))
-          .catch(() => {});
-      },
-      answerHeavySkill: (it, choice) => {
-        void answerHeavySkill(it, choice);
-      },
-      answerReasoningWhere: (it, choice) => {
-        void answerReasoningWhere(it, choice);
-      },
-      toggleReasoningRemember,
+    regenerateReply: (msgId, text, direction) => {
+      void regenerateReply(msgId, text, direction);
+    },
+    recoverTurn: (action) => {
+      void recoverTurn(action);
+    },
+    answerCard,
+    settleConfirm,
+    applyFix,
+    panelAction,
+    dismissPanel: dismissPanel,
+    chipPick: (key) => {
+      void Promise.resolve()
+        .then(() => replyPick(key))
+        .catch(() => {});
+    },
+    answerHeavySkill: (it, choice) => {
+      void answerHeavySkill(it, choice);
+    },
+    answerReasoningWhere: (it, choice) => {
+      void answerReasoningWhere(it, choice);
+    },
+    toggleReasoningRemember,
     };
   });
   const stableFoldTrace = useCallback((start: number, end: number, fold: Fold) => {
@@ -4218,6 +4252,9 @@ function ChatInner({
     },
     [],
   );
+  const stableRecoverTurn = useCallback((action: "retry_frontier" | "keep_local") => {
+    rawRowHandlersRef.current.recoverTurn(action);
+  }, []);
   const stableAnswerCard = useCallback(
     (item: ElicitItem, action: ElicitAction, value: string, field?: string) => {
       rawRowHandlersRef.current.answerCard(item, action, value, field);
@@ -4267,6 +4304,7 @@ function ChatInner({
       copyReply: stableCopyReply,
       copyWithThoughts: stableCopyWithThoughts,
       regenerateReply: stableRegenerateReply,
+      recoverTurn: stableRecoverTurn,
       answerCard: stableAnswerCard,
       settleConfirm: stableSettleConfirm,
       applyFix: stableApplyFix,
@@ -4286,6 +4324,7 @@ function ChatInner({
       stableCopyReply,
       stableCopyWithThoughts,
       stableRegenerateReply,
+      stableRecoverTurn,
       stableAnswerCard,
       stableSettleConfirm,
       stableApplyFix,
@@ -4520,6 +4559,7 @@ function ChatInner({
                       canAct={!remote}
                       nyxUrl={nyx?.url}
                       handlers={rowHandlers}
+                      routeView={routeView}
                     />
                   )}
                 </div>
@@ -4744,6 +4784,7 @@ function ChatInner({
             onPaste={attach.onPaste}
           />
         </div>
+        {!remote && !embedded && <ComposerRouteToggle />}
         <Mic
           onText={(words) => setDraft((now) => appendDraft(now, words))}
           onError={setError}

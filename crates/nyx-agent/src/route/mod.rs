@@ -104,6 +104,7 @@ pub mod quota;
 pub mod reactions;
 pub mod refresh;
 pub mod refusal_retry;
+pub mod route_mode;
 pub mod score;
 pub mod session_metrics;
 pub mod signals;

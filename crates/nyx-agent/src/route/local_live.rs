@@ -352,6 +352,12 @@ static ROUTE_REASON: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new(
 static UNDER_BAR: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
 /// Non-routing warning under the badge (e.g. picture wasn't read).
 static WARN_LINE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// `local` or `cloud` for the reply's pill.
+static LAST_PLACE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// Route reason code for the pill tooltip.
+static LAST_CODE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// Plain-English reason kept beside the code.
+static LAST_WHY: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 pub fn note_route_reason(conversation_id: &str, reason: &str) {
     if let Ok(mut map) = ROUTE_REASON.lock() {
@@ -361,6 +367,30 @@ pub fn note_route_reason(conversation_id: &str, reason: &str) {
 
 pub fn take_route_reason(conversation_id: &str) -> Option<String> {
     ROUTE_REASON.lock().ok()?.remove(conversation_id)
+}
+
+pub fn note_place(conversation_id: &str, place: &str) {
+    if let Ok(mut map) = LAST_PLACE.lock() {
+        map.insert(conversation_id.to_string(), place.to_string());
+    }
+}
+
+pub fn take_place(conversation_id: &str) -> Option<String> {
+    LAST_PLACE.lock().ok()?.remove(conversation_id)
+}
+
+pub fn note_reason_code(conversation_id: &str, code: &str) {
+    if let Ok(mut map) = LAST_CODE.lock() {
+        map.insert(conversation_id.to_string(), code.to_string());
+    }
+}
+
+pub fn take_reason_code(conversation_id: &str) -> Option<String> {
+    LAST_CODE.lock().ok()?.remove(conversation_id)
+}
+
+pub fn take_why(conversation_id: &str) -> Option<String> {
+    LAST_WHY.lock().ok()?.remove(conversation_id)
 }
 
 /// Mark that this chat's on-device reply ran a heavy skill under the 30B bar
@@ -461,7 +491,12 @@ pub fn take_warning(conversation_id: &str) -> Option<String> {
 /// (a later step of the same turn replaces it). With nothing loaded there
 /// is no on-device line; the caller keeps a cloud one with [`note_cloud_reply`].
 pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
-    let _reason = take_route_reason(conversation_id);
+    if let Some(reason) = take_route_reason(conversation_id) {
+        if let Ok(mut map) = LAST_WHY.lock() {
+            map.insert(conversation_id.to_string(), reason);
+        }
+    }
+    note_place(conversation_id, "local");
     let Some(l) = local_sidecar::loaded() else {
         forget_line(conversation_id);
         return;
@@ -529,6 +564,7 @@ pub fn note_cloud_reply(conversation_id: &str, model_id: &str) {
         .unwrap_or_else(|| model_id.to_string());
     keep_line(conversation_id, name);
     keep_model(conversation_id, model_id.to_string());
+    note_place(conversation_id, "cloud");
 }
 
 /// Keep the id of the model that answered `conversation_id`'s turn, until
@@ -590,11 +626,21 @@ pub fn forget_line(conversation_id: &str) {
     if let Ok(mut models) = LAST_MODEL.lock() {
         models.remove(conversation_id);
     }
+    if let Ok(mut places) = LAST_PLACE.lock() {
+        places.remove(conversation_id);
+    }
+    if let Ok(mut codes) = LAST_CODE.lock() {
+        codes.remove(conversation_id);
+    }
+    if let Ok(mut why) = LAST_WHY.lock() {
+        why.remove(conversation_id);
+    }
 }
 
 /// The line for `conversation_id`'s turn that just ended, once: it clears,
 /// so a later turn that ran elsewhere shows none.
 pub fn take_line(conversation_id: &str) -> Option<String> {
+    super::route_mode::end_turn(conversation_id);
     LAST_LINE.lock().ok()?.remove(conversation_id)
 }
 

@@ -299,7 +299,16 @@ export type ChatEvent =
    * under-bar marker, optional non-routing warning. `model` is the id that
    * answered; the chat shows the badge on the first reply and when it changes.
    * Before Done; never saved. */
-  | { kind: "modelLine"; text: string; model?: string; underBar?: boolean; warning?: string }
+  | {
+      kind: "modelLine";
+      text: string;
+      model?: string;
+      underBar?: boolean;
+      warning?: string;
+      place?: string;
+      reason?: string;
+      why?: string;
+    }
   /** Grounding check: cited repo paths that failed repo/line/read-ledger checks. */
   | {
       kind: "unverified";

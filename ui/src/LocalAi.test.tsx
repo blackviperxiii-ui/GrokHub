@@ -88,6 +88,7 @@ vi.mock("./features/memory-fix/memoryFixApi", () => ({ applyMemoryFix }));
 // Download models, voice routing and the wake word have their own tests.
 vi.mock("./ModelLibrary", () => ({ ModelLibrary: () => null }));
 vi.mock("./VoiceRouteSettings", () => ({ VoiceRouteSettings: () => null }));
+vi.mock("./features/route-mode/RouteModeDial", () => ({ RouteModeDial: () => null }));
 vi.mock("./WakeWordSettings", () => ({ WakeWordSettings: () => null }));
 
 import {

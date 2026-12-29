@@ -32,6 +32,7 @@ import {
   type LocalManual,
   type LocalModelLoadEvent,
 } from "./api";
+import { RouteModeDial } from "./features/route-mode/RouteModeDial";
 import { GpuFallbackNotice } from "./features/gpu-fallback/GpuFallback";
 import { LocalHistoryPanel } from "./features/local-metrics/LocalHistory";
 import { LocalMetricsPanel } from "./features/local-metrics/LocalMetrics";
@@ -962,6 +963,7 @@ export function LocalAi({
               </p>
             )}
           </div>
+          <RouteModeDial />
           <div className="local-preferred" role="group" aria-label="Local model">
             <label>
               Local model

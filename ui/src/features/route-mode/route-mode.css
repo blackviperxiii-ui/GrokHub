@@ -1,0 +1,71 @@
+.route-mode {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8, 8px);
+}
+
+.route-mode-dial {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-8, 8px);
+}
+
+.route-mode-dial button[aria-checked="true"] {
+  border-color: var(--red);
+  background: var(--tab-open-bg);
+  color: var(--tab-open-text);
+  box-shadow: inset 0 -2px 0 var(--amber);
+}
+
+.route-mode-select {
+  max-width: 16rem;
+}
+
+.route-mode-why {
+  margin: 0;
+}
+
+.composer-route-toggle {
+  flex: 0 0 auto;
+  max-width: 9.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.route-pill-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 8px;
+}
+
+.route-pill {
+  font-size: var(--font-badge);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  max-width: min(100%, 18rem);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: transparent;
+  cursor: pointer;
+}
+
+.route-pill-tip {
+  flex: 1 1 100%;
+  margin: 0;
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.route-pill-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.route-pill-actions button {
+  font-size: var(--font-caption);
+}
