@@ -1,6 +1,8 @@
-//! Live wiring for [`nyx_core::route_telemetry`], plus thin adapter seams
-//! for the 5-stage auto-router (Auto-Route 3) and UI route-pill overrides
-//! (Auto-Route 4).
+//! Live wiring for [`nyx_core::route_telemetry`].
+//!
+//! Stage, rule id and side come from [`super::stages::Verdict`]. Two-strike
+//! handoffs come from [`crate::run`] via `stage4:two_strikes`. One-click
+//! Retry on Frontier and Keep Local come from [`super::route_mode::TurnOverride`].
 //!
 //! All database writes are strictly asynchronous and non-blocking off the
 //! routing hot path. No telemetry ever leaves the device.
@@ -18,33 +20,11 @@ use nyx_core::route_telemetry::{
 use super::contention::{self, Reason as ContentionReason, State as LiveContentionState};
 use super::live::{Decision, RouteCall, RouteDone};
 use super::log::RouteRecord;
+use super::route_mode::TurnOverride;
+use super::stages::{Reason, Side, Verdict};
 
 static THRESHOLD_CACHE: Mutex<Option<(PathBuf, TunedThresholds)>> = Mutex::new(None);
 static WRITER: Mutex<Option<(PathBuf, AsyncTelemetryWriter)>> = Mutex::new(None);
-
-/// Thin Auto-Route 3 adapter describing the 5-stage router decision for one
-/// turn. Replace this struct's construction with the real 5-stage router type
-/// once Auto-Route 3 merges into `beta`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StageDecision {
-    pub target: RouteTarget,
-    pub stage: RouteStage,
-    pub reason_code: String,
-    pub auto_escalated: bool,
-    pub was_warm: bool,
-    pub task_class: String,
-}
-
-/// Thin Auto-Route 4 adapter describing a 1-click user override from the
-/// route pill (`Retry on Frontier` or `Keep Local`). Replace with the real
-/// Auto-Route 4 event type once it merges into `beta`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UserOverrideEvent {
-    pub override_kind: UserOverride,
-    pub task_class: String,
-    pub prompt_tokens: u64,
-    pub was_warm: bool,
-}
 
 /// Maps the live contention daemon state into the persisted telemetry label.
 pub fn current_contention_state() -> ContentionState {
@@ -150,189 +130,149 @@ pub fn flush() -> bool {
     }
 }
 
-/// Infers a [`StageDecision`] from the current router's [`RouteRecord`] and
-/// [`Decision`] until Auto-Route 3's 5-stage router types land in `beta`.
-pub fn infer_stage_decision(
-    rec: &RouteRecord,
-    decision: &Decision,
-    contended: bool,
-    was_warm: bool,
-) -> StageDecision {
-    let target = if decision.on_device() || super::local::is_local(&rec.used.model) {
-        RouteTarget::Local
-    } else {
-        RouteTarget::Frontier
-    };
-    let has = |needle: &str| rec.rule_ids.iter().any(|r| r == needle);
-    let has_prefix = |prefix: &str| rec.rule_ids.iter().any(|r| r.starts_with(prefix));
-
-    let (stage, reason_code, auto_escalated) = if let Some(code) = rec
-        .rule_ids
-        .iter()
-        .find(|r| {
-            r.starts_with("stage0:")
-                || r.starts_with("stage1:")
-                || r.starts_with("stage2:")
-                || r.starts_with("stage3:")
-                || r.starts_with("stage4:")
-        })
-        .cloned()
-    {
-        let stage = if code.starts_with("stage0:") {
-            RouteStage::Stage0PinPrivacy
-        } else if code.starts_with("stage1:") {
-            RouteStage::Stage1ResourceGate
-        } else if code.starts_with("stage2:") {
-            RouteStage::Stage2ComplexityContext
-        } else if code.starts_with("stage3:") {
-            RouteStage::Stage3StickyWarm
-        } else {
-            RouteStage::Stage4RuntimeEscalation
-        };
-        let auto_escalated = target == RouteTarget::Frontier
-            && matches!(
-                code.as_str(),
-                "stage1:contended"
-                    | "stage2:online_kind"
-                    | "stage2:context"
-                    | "stage2:prefill"
-                    | "stage2:images"
-                    | "stage2:difficulty"
-                    | "stage4:two_strikes"
-            );
-        (stage, code, auto_escalated)
-    } else if has("local:escalate_verify")
-        || has("E15:next_model")
-        || has_prefix("E2:")
-        || has_prefix("handoff:")
-        || !rec.handoffs.is_empty()
-    {
-        let code = rec
-            .rule_ids
-            .iter()
-            .find(|r| {
-                *r == "local:escalate_verify"
-                    || *r == "E15:next_model"
-                    || r.starts_with("E2:")
-                    || r.starts_with("handoff:")
-            })
-            .cloned()
-            .unwrap_or_else(|| "runtime_escalation".to_string());
-        (RouteStage::Stage4RuntimeEscalation, code, true)
-    } else if contended || has(contention::RULE) || has("auto:gaming_online") {
-        let code = if has(contention::RULE) {
-            contention::RULE.to_string()
-        } else if has("auto:gaming_online") {
-            "auto:gaming_online".to_string()
-        } else {
-            "contended_online".to_string()
-        };
-        (
-            RouteStage::Stage1ResourceGate,
-            code,
-            target == RouteTarget::Frontier,
-        )
-    } else if has("offline:switch")
-        || has("offline:local_unavailable")
-        || has("adult:local_only")
-        || has("code:no_local")
-        || has("privacy:local_only")
-        || has("voice:no_local")
-        || has("user_pin")
-    {
-        let code = rec
-            .rule_ids
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "pin_or_privacy".to_string());
-        (RouteStage::Stage0PinPrivacy, code, false)
-    } else if has("size:upgrade:long")
-        || has("size:long:no_free")
-        || has("auto:big_online")
-        || has("route:code_online")
-        || has("route:research_online")
-        || has("route:research_by_search")
-    {
-        let code = rec
-            .rule_ids
-            .iter()
-            .find(|r| {
-                matches!(
-                    r.as_str(),
-                    "size:upgrade:long"
-                        | "size:long:no_free"
-                        | "auto:big_online"
-                        | "route:code_online"
-                        | "route:research_online"
-                        | "route:research_by_search"
-                )
-            })
-            .cloned()
-            .unwrap_or_else(|| "complexity_gate".to_string());
-        (
-            RouteStage::Stage2ComplexityContext,
-            code,
-            target == RouteTarget::Frontier,
-        )
-    } else if has("size:warm_local")
-        || has("route:light_chat_local")
-        || has("pin:keep")
-        || has("pin:upgrade")
-        || has("pin:downgrade")
-        || was_warm
-    {
-        let code = rec
-            .rule_ids
-            .iter()
-            .find(|r| {
-                matches!(
-                    r.as_str(),
-                    "size:warm_local"
-                        | "route:light_chat_local"
-                        | "pin:keep"
-                        | "pin:upgrade"
-                        | "pin:downgrade"
-                )
-            })
-            .cloned()
-            .unwrap_or_else(|| {
-                if target == RouteTarget::Local {
-                    "warm_local".to_string()
-                } else {
-                    "sticky_frontier".to_string()
-                }
-            });
-        (RouteStage::Stage3StickyWarm, code, false)
-    } else {
-        let code = rec
-            .rule_ids
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "default_route".to_string());
-        (RouteStage::Stage2ComplexityContext, code, false)
-    };
-
-    let task_class = if rec.class.trim().is_empty() {
-        "general".to_string()
-    } else {
-        core::normalize_label(&rec.class, "general", 48).to_ascii_lowercase()
-    };
-
-    StageDecision {
-        target,
-        stage,
-        reason_code,
-        auto_escalated,
-        was_warm,
-        task_class,
+fn target_of(side: Side) -> RouteTarget {
+    match side {
+        Side::Local => RouteTarget::Local,
+        Side::Frontier => RouteTarget::Frontier,
     }
 }
 
-/// Direct seam for Auto-Route 3 to record a completed routed turn without
-/// blocking the routing path.
-pub fn record_stage_turn(
+fn stage_of(reason: Reason) -> RouteStage {
+    match reason {
+        Reason::LocalOnly | Reason::RetryFrontier | Reason::PreferCloud => {
+            RouteStage::Stage0PinPrivacy
+        }
+        Reason::Contended => RouteStage::Stage1ResourceGate,
+        Reason::OnlineKind
+        | Reason::Context
+        | Reason::Prefill
+        | Reason::Images
+        | Reason::Difficulty => RouteStage::Stage2ComplexityContext,
+        Reason::LoopLock | Reason::Cold | Reason::Fits => RouteStage::Stage3StickyWarm,
+        Reason::StruckOut => RouteStage::Stage4RuntimeEscalation,
+    }
+}
+
+fn auto_escalated(verdict: Verdict) -> bool {
+    match verdict.reason {
+        Reason::StruckOut => true,
+        Reason::Contended
+        | Reason::OnlineKind
+        | Reason::Context
+        | Reason::Prefill
+        | Reason::Images
+        | Reason::Difficulty
+        | Reason::Cold => verdict.side == Side::Frontier,
+        Reason::LocalOnly
+        | Reason::RetryFrontier
+        | Reason::PreferCloud
+        | Reason::LoopLock
+        | Reason::Fits => false,
+    }
+}
+
+fn verdict_from_rule(rule: &str, local: bool) -> Option<Verdict> {
+    let (side, reason) = match rule {
+        "stage0:local_only" | "mode:always_local" | "mode:keep_local" => {
+            (Side::Local, Reason::LocalOnly)
+        }
+        "stage0:retry_frontier" | "mode:retry_frontier" => (Side::Frontier, Reason::RetryFrontier),
+        "stage0:prefer_cloud" => (Side::Frontier, Reason::PreferCloud),
+        "stage1:contended" => (Side::Frontier, Reason::Contended),
+        "stage2:online_kind" => (Side::Frontier, Reason::OnlineKind),
+        "stage2:context" => (Side::Frontier, Reason::Context),
+        "stage2:prefill" => (Side::Frontier, Reason::Prefill),
+        "stage2:images" => (Side::Frontier, Reason::Images),
+        "stage2:difficulty" => (Side::Frontier, Reason::Difficulty),
+        "stage3:loop_lock" => (
+            if local { Side::Local } else { Side::Frontier },
+            Reason::LoopLock,
+        ),
+        "stage3:cold" => (Side::Frontier, Reason::Cold),
+        "stage3:fits" => (Side::Local, Reason::Fits),
+        "stage4:two_strikes" => (Side::Frontier, Reason::StruckOut),
+        _ => return None,
+    };
+    Some(Verdict { side, reason })
+}
+
+fn on_device(rec: &RouteRecord, decision: &Decision) -> bool {
+    decision.on_device() || super::local::is_local(&rec.used.model)
+}
+
+/// Runtime handoff after the preliminary stage verdict: two strikes, a
+/// verify escalate, or a recorded handoff. Only counts when the call
+/// actually left the device.
+fn runtime_reason(rec: &RouteRecord, local: bool) -> Option<&'static str> {
+    if local {
+        return None;
+    }
+    if rec.rule_ids.iter().any(|r| r == "stage4:two_strikes") {
+        return Some("stage4:two_strikes");
+    }
+    if rec.rule_ids.iter().any(|r| r == "local:escalate_verify") {
+        return Some("local:escalate_verify");
+    }
+    if rec
+        .rule_ids
+        .iter()
+        .any(|r| r.starts_with("E2:") || r.starts_with("handoff:"))
+        || !rec.handoffs.is_empty()
+    {
+        return rec
+            .rule_ids
+            .iter()
+            .find(|r| r.starts_with("E2:") || r.starts_with("handoff:"))
+            .map(|r| {
+                if r.starts_with("E2:") {
+                    "runtime:e2"
+                } else {
+                    "runtime:handoff"
+                }
+            })
+            .or(Some("runtime:handoff"));
+    }
+    None
+}
+
+fn verdict_from_record(rec: &RouteRecord, decision: &Decision) -> Verdict {
+    let local = on_device(rec, decision);
+    rec.rule_ids
+        .iter()
+        .find_map(|rule| verdict_from_rule(rule, local))
+        .unwrap_or(Verdict {
+            side: if local { Side::Local } else { Side::Frontier },
+            reason: if local {
+                Reason::Fits
+            } else {
+                Reason::Difficulty
+            },
+        })
+}
+
+fn user_override_of(kind: TurnOverride) -> UserOverride {
+    match kind {
+        TurnOverride::RetryFrontier => UserOverride::RetryFrontier,
+        TurnOverride::KeepLocal => UserOverride::KeepLocal,
+    }
+}
+
+fn task_class_of(rec: &RouteRecord) -> String {
+    if rec.class.trim().is_empty() {
+        "general".to_string()
+    } else {
+        core::normalize_label(&rec.class, "general", 48).to_ascii_lowercase()
+    }
+}
+
+fn enqueue_turn(
     config_dir: &Path,
-    stage: &StageDecision,
+    target: RouteTarget,
+    stage: RouteStage,
+    reason_code: String,
+    auto_escalated: bool,
+    task_class: &str,
+    was_warm: bool,
     prompt_tokens: u64,
     ttft_ms: Option<u64>,
     tg_tps: Option<f64>,
@@ -345,20 +285,48 @@ pub fn record_stage_turn(
         hardware_tier,
         hardware_fingerprint,
         os_backend: super::hardware_profiler::os_backend(),
-        task_class: stage.task_class.clone(),
-        route_target: stage.target,
-        route_stage: stage.stage,
-        route_reason_code: stage.reason_code.clone(),
-        was_warm: stage.was_warm,
+        task_class: core::normalize_label(task_class, "general", 48).to_ascii_lowercase(),
+        route_target: target,
+        route_stage: stage,
+        route_reason_code: reason_code,
+        was_warm,
         prompt_tokens,
         ttft_ms,
         tg_tps,
         tool_failures,
-        auto_escalated: stage.auto_escalated,
+        auto_escalated,
         user_override: None,
         contention_state: current_contention_state(),
     };
     ensure_writer(config_dir, |w| w.enqueue(event))
+}
+
+/// Records a completed routed turn from the stage verdict without blocking.
+pub fn record_stage_turn(
+    config_dir: &Path,
+    verdict: Verdict,
+    task_class: &str,
+    was_warm: bool,
+    prompt_tokens: u64,
+    ttft_ms: Option<u64>,
+    tg_tps: Option<f64>,
+    tool_failures: u32,
+    now_ms: u64,
+) -> bool {
+    enqueue_turn(
+        config_dir,
+        target_of(verdict.side),
+        stage_of(verdict.reason),
+        verdict.rule().to_string(),
+        auto_escalated(verdict),
+        task_class,
+        was_warm,
+        prompt_tokens,
+        ttft_ms,
+        tg_tps,
+        tool_failures,
+        now_ms,
+    )
 }
 
 /// Records a completed turn from `live::route_log` via the async writer.
@@ -373,13 +341,30 @@ pub fn record_turn(
     was_warm: bool,
     now_ms: u64,
 ) -> bool {
-    let contention_state = current_contention_state();
-    let stage = infer_stage_decision(rec, decision, !contention_state.is_idle(), was_warm);
     let tg_tps = rec.local.as_ref().and_then(|l| l.decode_tps);
     let tool_failures = call.failures.max(rec.signals.failures);
+    let class = task_class_of(rec);
+    if let Some(code) = runtime_reason(rec, on_device(rec, decision)) {
+        return enqueue_turn(
+            config_dir,
+            RouteTarget::Frontier,
+            RouteStage::Stage4RuntimeEscalation,
+            code.to_string(),
+            true,
+            &class,
+            was_warm,
+            done.usage.input_tokens,
+            ttft_ms,
+            tg_tps,
+            tool_failures,
+            now_ms,
+        );
+    }
     record_stage_turn(
         config_dir,
-        &stage,
+        verdict_from_record(rec, decision),
+        &class,
+        was_warm,
         done.usage.input_tokens,
         ttft_ms,
         tg_tps,
@@ -388,59 +373,33 @@ pub fn record_turn(
     )
 }
 
-/// Direct seam for Auto-Route 4 to record a 1-click user override
-/// (`Retry on Frontier` or `Keep Local`) asynchronously.
-pub fn record_user_override(config_dir: &Path, event: UserOverrideEvent, now_ms: u64) -> bool {
+/// Records a 1-click Retry on Frontier or Keep Local asynchronously.
+pub fn record_user_override(config_dir: &Path, kind: TurnOverride, now_ms: u64) -> bool {
     let (hardware_tier, hardware_fingerprint) = current_tier_and_fp();
-    let (target, reason_code) = match event.override_kind {
-        UserOverride::RetryFrontier => (RouteTarget::Frontier, "override:retry_frontier"),
-        UserOverride::KeepLocal => (RouteTarget::Local, "override:keep_local"),
+    let override_kind = user_override_of(kind);
+    let (target, reason_code) = match override_kind {
+        UserOverride::RetryFrontier => (RouteTarget::Frontier, "stage0:retry_frontier"),
+        UserOverride::KeepLocal => (RouteTarget::Local, "mode:keep_local"),
     };
     let row = TelemetryEvent {
         timestamp: i64::try_from(now_ms).unwrap_or(i64::MAX),
         hardware_tier,
         hardware_fingerprint,
         os_backend: super::hardware_profiler::os_backend(),
-        task_class: core::normalize_label(&event.task_class, "general", 48).to_ascii_lowercase(),
+        task_class: "general".to_string(),
         route_target: target,
         route_stage: RouteStage::Stage0PinPrivacy,
         route_reason_code: reason_code.to_string(),
-        was_warm: event.was_warm,
-        prompt_tokens: event.prompt_tokens,
+        was_warm: false,
+        prompt_tokens: 0,
         ttft_ms: None,
         tg_tps: None,
         tool_failures: 0,
         auto_escalated: false,
-        user_override: Some(event.override_kind),
+        user_override: Some(override_kind),
         contention_state: current_contention_state(),
     };
     ensure_writer(config_dir, |w| w.enqueue(row))
-}
-
-/// Records an Auto-Route 4 [`super::route_mode::TurnOverride`] directly into
-/// the local async telemetry queue.
-pub fn record_turn_override(
-    config_dir: &Path,
-    kind: super::route_mode::TurnOverride,
-    task_class: &str,
-    prompt_tokens: u64,
-    was_warm: bool,
-    now_ms: u64,
-) -> bool {
-    let override_kind = match kind {
-        super::route_mode::TurnOverride::RetryFrontier => UserOverride::RetryFrontier,
-        super::route_mode::TurnOverride::KeepLocal => UserOverride::KeepLocal,
-    };
-    record_user_override(
-        config_dir,
-        UserOverrideEvent {
-            override_kind,
-            task_class: task_class.to_string(),
-            prompt_tokens,
-            was_warm,
-        },
-        now_ms,
-    )
 }
 
 /// Evaluates the local auto-tuner when due (every 100 turns or weekly).

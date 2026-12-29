@@ -1,6 +1,8 @@
 use super::*;
 use crate::route::live::Decision;
 use crate::route::log::RouteRecord;
+use crate::route::route_mode::{self, RouteMode, TurnOverride};
+use crate::route::stages::{Reason, Side, Verdict};
 use crate::route::Route;
 use nyx_core::hardware_tier::{EngineSupport, KvQuant, Pool};
 
@@ -53,86 +55,91 @@ fn dummy_decision(provider: &str, model: &str) -> Decision {
 }
 
 #[test]
-fn infer_stage_decision_maps_rules_to_five_stages() {
-    let mut rec = RouteRecord {
-        class: "chat:default".to_string(),
-        rule_ids: vec!["size:warm_local".to_string()],
-        ..RouteRecord::default()
+fn stage_verdicts_map_to_rule_ids_and_auto_escalation() {
+    let fits = Verdict {
+        side: Side::Local,
+        reason: Reason::Fits,
     };
-    let local_dec = dummy_decision(crate::route::local::PROVIDER_LOCAL, "local:std");
-    let s3 = infer_stage_decision(&rec, &local_dec, false, true);
-    assert_eq!(s3.target, RouteTarget::Local);
-    assert_eq!(s3.stage, RouteStage::Stage3StickyWarm);
-    assert!(!s3.auto_escalated);
+    assert_eq!(fits.rule(), "stage3:fits");
+    assert_eq!(stage_of(fits.reason), RouteStage::Stage3StickyWarm);
+    assert!(!auto_escalated(fits));
 
-    let cloud_dec = dummy_decision("xai", "grok-4");
-    rec.rule_ids = vec![contention::RULE.to_string()];
-    let s1 = infer_stage_decision(&rec, &cloud_dec, true, false);
-    assert_eq!(s1.target, RouteTarget::Frontier);
-    assert_eq!(s1.stage, RouteStage::Stage1ResourceGate);
-    assert!(s1.auto_escalated);
+    let contended = Verdict {
+        side: Side::Frontier,
+        reason: Reason::Contended,
+    };
+    assert_eq!(contended.rule(), "stage1:contended");
+    assert_eq!(stage_of(contended.reason), RouteStage::Stage1ResourceGate);
+    assert!(auto_escalated(contended));
 
-    rec.rule_ids = vec!["local:escalate_verify".to_string()];
-    let s4 = infer_stage_decision(&rec, &cloud_dec, false, false);
-    assert_eq!(s4.stage, RouteStage::Stage4RuntimeEscalation);
-    assert!(s4.auto_escalated);
+    let struck = Verdict {
+        side: Side::Frontier,
+        reason: Reason::StruckOut,
+    };
+    assert_eq!(struck.rule(), "stage4:two_strikes");
+    assert_eq!(stage_of(struck.reason), RouteStage::Stage4RuntimeEscalation);
+    assert!(auto_escalated(struck));
 
-    rec.rule_ids = vec!["offline:switch".to_string()];
-    let s0 = infer_stage_decision(&rec, &local_dec, false, false);
-    assert_eq!(s0.stage, RouteStage::Stage0PinPrivacy);
-    assert!(!s0.auto_escalated);
+    let local_only = Verdict {
+        side: Side::Local,
+        reason: Reason::LocalOnly,
+    };
+    assert_eq!(local_only.rule(), "stage0:local_only");
+    assert_eq!(stage_of(local_only.reason), RouteStage::Stage0PinPrivacy);
+    assert!(!auto_escalated(local_only));
 
-    rec.rule_ids = vec!["auto:big_online".to_string()];
-    let s2 = infer_stage_decision(&rec, &cloud_dec, false, false);
-    assert_eq!(s2.stage, RouteStage::Stage2ComplexityContext);
-    assert!(s2.auto_escalated);
-
-    // Real Auto-Route 3 Verdict::rule() strings.
-    rec.rule_ids = vec!["stage0:local_only".to_string()];
-    let real0 = infer_stage_decision(&rec, &local_dec, false, false);
-    assert_eq!(real0.stage, RouteStage::Stage0PinPrivacy);
-    assert_eq!(real0.reason_code, "stage0:local_only");
-    assert!(!real0.auto_escalated);
-
-    rec.rule_ids = vec!["stage1:contended".to_string()];
-    let real1 = infer_stage_decision(&rec, &cloud_dec, false, false);
-    assert_eq!(real1.stage, RouteStage::Stage1ResourceGate);
-    assert_eq!(real1.reason_code, "stage1:contended");
-    assert!(real1.auto_escalated);
-
-    rec.rule_ids = vec!["stage2:difficulty".to_string()];
-    let real2 = infer_stage_decision(&rec, &cloud_dec, false, false);
-    assert_eq!(real2.stage, RouteStage::Stage2ComplexityContext);
-    assert_eq!(real2.reason_code, "stage2:difficulty");
-    assert!(real2.auto_escalated);
-
-    rec.rule_ids = vec!["stage3:fits".to_string()];
-    let real3 = infer_stage_decision(&rec, &local_dec, false, true);
-    assert_eq!(real3.stage, RouteStage::Stage3StickyWarm);
-    assert_eq!(real3.reason_code, "stage3:fits");
-    assert!(!real3.auto_escalated);
-
-    rec.rule_ids = vec!["stage4:two_strikes".to_string()];
-    let real4 = infer_stage_decision(&rec, &cloud_dec, false, false);
-    assert_eq!(real4.stage, RouteStage::Stage4RuntimeEscalation);
-    assert_eq!(real4.reason_code, "stage4:two_strikes");
-    assert!(real4.auto_escalated);
+    let difficulty = Verdict {
+        side: Side::Frontier,
+        reason: Reason::Difficulty,
+    };
+    assert_eq!(difficulty.rule(), "stage2:difficulty");
+    assert_eq!(
+        stage_of(difficulty.reason),
+        RouteStage::Stage2ComplexityContext
+    );
+    assert!(auto_escalated(difficulty));
 }
 
 #[test]
-fn adapters_record_stage_turns_and_user_overrides_asynchronously() {
-    let dir = crate::harness::test_dir("route-telemetry-adapters");
-    let stage = StageDecision {
-        target: RouteTarget::Local,
-        stage: RouteStage::Stage3StickyWarm,
-        reason_code: "size:warm_local".to_string(),
-        auto_escalated: false,
-        was_warm: true,
-        task_class: "chat:default".to_string(),
+fn record_turn_reads_the_stage_rule_from_the_route_record() {
+    let rec = RouteRecord {
+        class: "chat:default".to_string(),
+        rule_ids: vec!["stage4:two_strikes".to_string()],
+        ..RouteRecord::default()
     };
+    let cloud_dec = dummy_decision("xai", "grok-4");
+    let verdict = verdict_from_record(&rec, &cloud_dec);
+    assert_eq!(verdict.reason, Reason::StruckOut);
+    assert_eq!(verdict.side, Side::Frontier);
+    assert!(auto_escalated(verdict));
+    assert_eq!(runtime_reason(&rec, false), Some("stage4:two_strikes"));
+}
+
+#[test]
+fn verify_escalate_beats_the_preliminary_fits_verdict() {
+    let rec = RouteRecord {
+        class: "chat:default".to_string(),
+        rule_ids: vec![
+            "stage3:fits".to_string(),
+            "local:escalate_verify".to_string(),
+        ],
+        ..RouteRecord::default()
+    };
+    assert_eq!(runtime_reason(&rec, false), Some("local:escalate_verify"));
+    assert_eq!(runtime_reason(&rec, true), None);
+}
+
+#[test]
+fn stage_turns_and_user_overrides_record_asynchronously() {
+    let dir = crate::harness::test_dir("route-telemetry-verdicts");
     assert!(record_stage_turn(
         &dir,
-        &stage,
+        Verdict {
+            side: Side::Local,
+            reason: Reason::Fits,
+        },
+        "chat:default",
+        true,
         256,
         Some(120),
         Some(38.0),
@@ -141,22 +148,12 @@ fn adapters_record_stage_turns_and_user_overrides_asynchronously() {
     ));
     assert!(record_user_override(
         &dir,
-        UserOverrideEvent {
-            override_kind: UserOverride::RetryFrontier,
-            task_class: "chat:default".to_string(),
-            prompt_tokens: 256,
-            was_warm: true,
-        },
+        TurnOverride::RetryFrontier,
         1_000_500,
     ));
     assert!(record_user_override(
         &dir,
-        UserOverrideEvent {
-            override_kind: UserOverride::KeepLocal,
-            task_class: "chat:default".to_string(),
-            prompt_tokens: 128,
-            was_warm: false,
-        },
+        TurnOverride::KeepLocal,
         1_001_000,
     ));
     assert!(flush());
@@ -170,6 +167,34 @@ fn adapters_record_stage_turns_and_user_overrides_asynchronously() {
         Some(UserOverride::RetryFrontier)
     );
     assert_eq!(rows[2].event.tg_tps, Some(38.0));
+    assert_eq!(rows[2].event.route_reason_code, "stage3:fits");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn note_override_records_retry_and_keep_local_and_always_local_refuses_retry() {
+    let dir = crate::harness::test_dir("route-telemetry-overrides");
+    route_mode::save(&dir, RouteMode::Auto).unwrap();
+    route_mode::note_override(&dir, "chat-retry", TurnOverride::RetryFrontier).unwrap();
+    route_mode::note_override(&dir, "chat-keep", TurnOverride::KeepLocal).unwrap();
+    assert!(flush());
+    let store = TelemetryStore::open(&dir.join(core::DB_FILE)).unwrap();
+    let rows = store.recent(10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].event.user_override, Some(UserOverride::KeepLocal));
+    assert_eq!(
+        rows[1].event.user_override,
+        Some(UserOverride::RetryFrontier)
+    );
+    drop(store);
+
+    route_mode::save(&dir, RouteMode::AlwaysLocal).unwrap();
+    let err =
+        route_mode::note_override(&dir, "chat-local", TurnOverride::RetryFrontier).unwrap_err();
+    assert!(err.contains("Always Local"));
+    assert!(flush());
+    let store = TelemetryStore::open(&dir.join(core::DB_FILE)).unwrap();
+    assert_eq!(store.recent(10).unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -245,7 +270,7 @@ fn maybe_tune_updates_threshold_and_requests_reprobe_on_tps_drop() {
             task_class: "chat:default".to_string(),
             route_target: RouteTarget::Local,
             route_stage: RouteStage::Stage3StickyWarm,
-            route_reason_code: "size:warm_local".to_string(),
+            route_reason_code: "stage3:fits".to_string(),
             was_warm: true,
             prompt_tokens: 256,
             ttft_ms: Some(150),
