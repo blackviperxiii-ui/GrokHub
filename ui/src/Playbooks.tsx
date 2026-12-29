@@ -11,7 +11,7 @@ import {
 } from "./api";
 import { PRODUCT_NAME } from "./brand";
 import { errorText } from "./errorText";
-import { NewPlaybookCard, type NewPlaybookStep } from "./NewPlaybookCard";
+import { NewPlaybookCard, type NewPlaybookStep } from "./features/playbooks/NewPlaybookCard";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 import "./features/workboard/Workboard.css";
 

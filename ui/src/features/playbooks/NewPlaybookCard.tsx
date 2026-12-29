@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { PRODUCT_NAME } from "./brand";
+import { PRODUCT_NAME } from "../../brand";
+import "./NewPlaybookCard.css";
 
 export type NewPlaybookStep = { step: "ask"; error: string | null } | { step: "drafting" };
 
