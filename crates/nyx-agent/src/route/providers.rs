@@ -37,6 +37,7 @@ use sha2::{Digest, Sha256};
 use nyx_core::model_registry::discover::{
     parse_anthropic_catalog, parse_openai_compatible_catalog, split_provider_model,
 };
+use nyx_core::model_registry::free_budget::FreeStop;
 use nyx_core::model_registry::probe::DAY_MS;
 use nyx_core::model_registry::profile::ModelProfile;
 use nyx_core::model_registry::store::{models_dir, read_json, write_json};
@@ -51,6 +52,8 @@ use crate::harness::{
     egress_dest, guard_provider, is_model_host, ConsentLedger, DataClass, EgressReq, GateOutcome,
 };
 use crate::CancelToken;
+
+use super::free_gate;
 
 pub mod openrouter;
 
@@ -1367,7 +1370,10 @@ pub fn openrouter_backup(
                 && super::policy::is_new_provider(reg, id)
                 && !r.probation_failed()
                 && !bench.matches_model(id)
-                && or_quota.permits(nyx_core::model_registry::discover::is_free_model(id))
+                && or_quota.permits(is_free_model(id))
+                // OpenRouter bills the model that answers: a free pick's
+                // backup is free too.
+                && (is_free_model(id) || !is_free_model(primary))
                 && super::policy::fits_any_cost(reg, profiles, id, fit, now_ms)
                 && auto_pickable(id, &r.meta, need)
         })
@@ -2971,12 +2977,7 @@ impl OpenAiStream {
     /// An error chunk: OpenRouter's mid-stream `error` object, whose
     /// `code` is an HTTP status when it is a number.
     fn error(&mut self, e: &Value) -> ClientError {
-        let status = e["code"]
-            .as_u64()
-            .and_then(|c| u16::try_from(c).ok())
-            .filter(|c| (400..600).contains(c))
-            .unwrap_or(502);
-        let body = json!({ "error": e }).to_string();
+        let (status, body) = error_with_status(e);
         self.error_status = Some((status, body.clone()));
         error_of(status, &body, &[], self.openrouter)
     }
@@ -3039,9 +3040,12 @@ impl OpenAiStream {
         }
         if let Some(f) = choice["finish_reason"].as_str() {
             if f == "error" {
-                return Err(
+                let why = &choice["error"];
+                return Err(if why.is_object() {
+                    self.error(why)
+                } else {
                     self.error(&json!({"message": "the provider ended the stream with an error"}))
-                );
+                });
             }
             self.finish_reason = Some(f.to_string());
         }
@@ -3628,6 +3632,17 @@ fn error_of(
     )
 }
 
+/// OpenRouter's `error` object as an HTTP status and the body such an answer
+/// has. Its `code` is the status when it is one.
+fn error_with_status(e: &Value) -> (u16, String) {
+    let status = e["code"]
+        .as_u64()
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|c| (400..600).contains(c))
+        .unwrap_or(502);
+    (status, json!({ "error": e }).to_string())
+}
+
 // ---- The call ----------------------------------------------------------------
 
 /// A provider call with everything decided and allowed: the provider,
@@ -3658,6 +3673,60 @@ impl ReadyCall {
             betas.push(THINKING_BINDING_BETA);
         }
         self.p.headers_for(&self.key, self.search_route, &betas)
+    }
+
+    /// A free model on OpenRouter, which every request to must pass the gate for.
+    fn free(&self) -> bool {
+        self.openrouter && is_free_model(&self.wire_model)
+    }
+
+    /// OpenRouter answers HTTP 200 and then fails: the status and the error it
+    /// put in the body. (The 200's headers say nothing about the error; its
+    /// own are inside it.)
+    fn error_inside(&self, body: &str) -> Option<(u16, String)> {
+        if !self.openrouter {
+            return None;
+        }
+        let v: Value = serde_json::from_str(body).ok()?;
+        [&v["error"], &v["choices"][0]["error"]]
+            .into_iter()
+            .find(|e| e.is_object())
+            .map(error_with_status)
+    }
+
+    /// Wait for a free request's turn. Anything else goes at once.
+    fn admit(
+        &self,
+        config_dir: &Path,
+        class: &str,
+        cancel: &CancelToken,
+        sink: &mut dyn FnMut(StreamEvent),
+    ) -> Result<Option<free_gate::Sent>, ClientError> {
+        self.free()
+            .then(|| free_gate::admit(config_dir, &self.p, class, cancel, sink))
+            .transpose()
+    }
+
+    /// The error a failed reply is, with what it says about the account noted.
+    fn failed(
+        &self,
+        config_dir: &Path,
+        model: &str,
+        status: u16,
+        body: &str,
+        headers: &[(String, String)],
+        cancel: &CancelToken,
+    ) -> ClientError {
+        let limit = self
+            .free()
+            .then(|| free_gate::failed(config_dir, &self.p, status, body, headers, cancel))
+            .flatten();
+        // A limit on the free pool lives in its own budget. The ledger's pause
+        // and re-read are for the rest.
+        if limit.is_none() || limit == Some(ClientError::FreePool(FreeStop::NoCredit)) {
+            self.note_error(config_dir, model, status, body, headers);
+        }
+        limit.unwrap_or_else(|| error_of(status, body, headers, self.openrouter))
     }
 
     /// An error reply is account news: the quota ledger stamps it, and a key
@@ -3833,7 +3902,8 @@ fn prepare_call(
         chat_only: false,
         lean_coding: false,
         native_failed,
-        openrouter_opt_in: openrouter_opt_in(config_dir),
+        // OpenRouter's own web search costs credit on a free model too.
+        openrouter_opt_in: !is_free_model(wire_model) && openrouter_opt_in(config_dir),
         x_intent: is_x_query(&user_text),
     });
     let shown = super::policy::shows_thinking(class);
@@ -4049,7 +4119,8 @@ fn call_model_once(
         Prep::Ready(r) => r,
     };
     let route = ready.search_route;
-    let r = loop {
+    let (r, sent) = loop {
+        let sent = ready.admit(config_dir, class, cancel, &mut |_| {})?;
         let body = ready.body.to_string();
         let r = transport_for(config_dir)
             .post_within(&ready.url, &ready.headers(), &body, ready.call_timeout)
@@ -4059,7 +4130,7 @@ fn call_model_once(
             return Err(ClientError::Cancelled);
         }
         if !ready.drop_refused(r.status, &r.body) {
-            break r;
+            break (r, sent);
         }
         allow_again(config_dir, &ready, data, span_id)?;
     };
@@ -4067,10 +4138,15 @@ fn call_model_once(
         // A limit, an empty account or a refused key is account news, not
         // just a failed call: the quota ledger stamps it (an Anthropic
         // bench, an OpenRouter re-read) while the reply is in hand.
-        ready.note_error(config_dir, model, r.status, &r.body, &r.headers);
-        return Err(error_of(r.status, &r.body, &r.headers, ready.openrouter));
+        return Err(ready.failed(config_dir, model, r.status, &r.body, &r.headers, cancel));
+    }
+    if let Some((status, body)) = ready.error_inside(&r.body) {
+        return Err(ready.failed(config_dir, model, status, &body, &[], cancel));
     }
     let mut turn = parse_turn_for_route(route, ready.p.kind, &r.body)?;
+    if let Some(sent) = sent {
+        sent.answered();
+    }
     if ready.p.kind == ProviderKind::Anthropic {
         note_anthropic_turn(
             config_dir,
@@ -4179,7 +4255,8 @@ fn stream_model_once(
     // Stop hangs up the socket even before the first byte, so the provider
     // stops generating (and billing) a reply nobody will read.
     let stop = cancel.stop_switch();
-    let mut s = loop {
+    let (mut s, sent) = loop {
+        let sent = ready.admit(config_dir, class, cancel, sink)?;
         let body = ready.body.to_string();
         let opened = nyx_core::http::with_stop(&stop, || {
             transport_for(config_dir).post_streamed(
@@ -4195,7 +4272,7 @@ fn stream_model_once(
         }
         let mut s = opened.map_err(|e| ClientError::Transport(nyx_core::redact_secrets(&e)))?;
         if (200..300).contains(&s.status) {
-            break s;
+            break (s, sent);
         }
         // The stream never started: the body is the error, read whole,
         // and the quota ledger stamps it like any failed call.
@@ -4209,17 +4286,24 @@ fn stream_model_once(
             allow_again(config_dir, &ready, data, span_id)?;
             continue;
         }
-        ready.note_error(config_dir, model, s.status, &text, &s.headers);
-        return Err(error_of(s.status, &text, &s.headers, ready.openrouter));
+        return Err(ready.failed(config_dir, model, s.status, &text, &s.headers, cancel));
     };
     let headers = std::mem::take(&mut s.headers);
     let mut st = stream_fold(route, ready.p.kind, ready.openrouter);
     let read = read_stream(s.reader, cancel, sink, st.as_mut());
     // An error on the stream is account news like any failed call: the quota
     // ledger stamps it with the status it carried.
-    if let Some((status, body)) = st.error_status() {
-        ready.note_error(config_dir, model, status, &body, &headers);
-    }
+    let read = match st.error_status() {
+        Some((status, body)) if ready.free() => {
+            Err(ready.failed(config_dir, model, status, &body, &[], cancel))
+                .map_err(|e| cut_off_if_shown(st.shown(), e))
+        }
+        Some((status, body)) => {
+            ready.note_error(config_dir, model, status, &body, &headers);
+            read
+        }
+        None => read,
+    };
     let Folded {
         mut turn,
         model: answered,
@@ -4229,6 +4313,9 @@ fn stream_model_once(
         // alone is not JSON, and ends as a disconnect.)
         Some(v) => {
             let body = v.to_string();
+            if let Some((status, body)) = ready.error_inside(&body) {
+                return Err(ready.failed(config_dir, model, status, &body, &[], cancel));
+            }
             let turn = parse_turn_for_route(route, ready.p.kind, &body)?;
             show_whole(&turn, sink);
             Folded {
@@ -4242,6 +4329,9 @@ fn stream_model_once(
             st.end().map_err(|e| cut_off_if_shown(shown, e))?
         }
     };
+    if let Some(sent) = sent {
+        sent.answered();
+    }
     note_openrouter_source(route, &mut turn);
     if ready.p.kind == ProviderKind::Anthropic {
         note_anthropic_turn(config_dir, &ready, model, &mut turn, cache_write, &headers);
@@ -4474,6 +4564,7 @@ pub fn probe_model(
         };
         body.insert("max_tokens".into(), json!(room));
     }
+    let sent = ready.admit(config_dir, PROBE_CLASS, &cancel, &mut |_| {})?;
     let r = transport_for(config_dir)
         .post_within(
             &ready.url,
@@ -4483,8 +4574,13 @@ pub fn probe_model(
         )
         .map_err(|e| ClientError::Transport(nyx_core::redact_secrets(&e)))?;
     if !(200..300).contains(&r.status) {
-        ready.note_error(config_dir, model, r.status, &r.body, &r.headers);
-        return Err(error_of(r.status, &r.body, &r.headers, ready.openrouter));
+        return Err(ready.failed(config_dir, model, r.status, &r.body, &r.headers, &cancel));
+    }
+    if let Some((status, body)) = ready.error_inside(&r.body) {
+        return Err(ready.failed(config_dir, model, status, &body, &[], &cancel));
+    }
+    if let Some(sent) = sent {
+        sent.answered();
     }
     let turn = match ready.p.kind {
         ProviderKind::OpenAiCompatible => parse_openai_reply(&r.body),

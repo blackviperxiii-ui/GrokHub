@@ -5960,6 +5960,8 @@ pub fn run() {
             commands::models::connect_openrouter_key,
             commands::models::disconnect_openrouter,
             commands::models::check_openrouter,
+            commands::models::free_requests,
+            commands::models::local_model_ready,
             commands::models::set_openrouter_free_only,
             commands::models::chatgpt_plan_status,
             commands::models::start_chatgpt_sign_in,

@@ -874,6 +874,7 @@ fn retries(events: &[LoopEvent]) -> Vec<(Option<String>, u32, RetryPhase)> {
                 helper,
                 attempt,
                 state,
+                ..
             } => Some((helper.clone(), *attempt, *state)),
             _ => None,
         })

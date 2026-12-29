@@ -21,6 +21,7 @@ const api = vi.hoisted(() => ({
   ),
   gap: null as (() => void) | null,
   sendChat: vi.fn<(id: string, text: string, mode?: SessionMode) => Promise<string>>(),
+  checkOpenRouter: vi.fn(() => Promise.resolve({})),
   companionNote: vi.fn(() => Promise.resolve({ game: "Hades", note: "" })),
   companionSetNote: vi.fn<(appId: number, text: string) => Promise<string>>(),
   answerElicit:
@@ -122,6 +123,7 @@ vi.mock("./api", () => ({
   stopTask: () => Promise.resolve({ todos: [], tasks: [] }),
   getDeviceGlance: api.getDeviceGlance,
   sendChat: api.sendChat,
+  checkOpenRouter: api.checkOpenRouter,
   companionNote: api.companionNote,
   companionSetNote: api.companionSetNote,
   answerElicit: api.answerElicit,
@@ -2584,6 +2586,35 @@ describe("Chat", () => {
     expect(openSettings).toHaveBeenCalledTimes(1);
   });
 
+  it("a used-up free day keeps the message and sends it again only on Send now", async () => {
+    const stop = "Today's free OpenRouter requests are used up. Your message is kept.";
+    api.sendChat.mockReset().mockRejectedValueOnce(stop).mockResolvedValueOnce("end_turn");
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("Summarize inbox");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/are used up\. Your message is kept\. They come back at /);
+    act(() => wait.back?.());
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
+    await userEvent.click(screen.getByRole("button", { name: "Send now" }));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1].slice(0, 2)).toEqual([id, "Summarize inbox"]);
+    expect(screen.getAllByText("Summarize inbox")).toHaveLength(1);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("an account that owes credit is checked first, then the message goes again", async () => {
+    const stop =
+      "OpenRouter says this account owes credit, so its free models are paused too. Your message is kept.";
+    api.checkOpenRouter.mockClear();
+    api.sendChat.mockReset().mockRejectedValueOnce(stop).mockResolvedValueOnce("end_turn");
+    render(<Chat onOpenSettings={() => {}} />);
+    await startTurn("Summarize inbox");
+    await userEvent.click(await screen.findByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.checkOpenRouter).toHaveBeenCalledTimes(1);
+    expect(api.checkOpenRouter.mock.invocationCallOrder[0]).toBeLessThan(api.sendChat.mock.invocationCallOrder[1]);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
   it("a send that throws says why in plain words, and the next message goes", async () => {
     api.sendChat.mockRejectedValueOnce(new Error("invoke failed: disk full\n    at save (src/api.ts:42:9)")).mockResolvedValue("end_turn");
     render(<Chat onOpenSettings={() => {}} />);
@@ -2939,6 +2970,16 @@ describe("Chat", () => {
 });
 
 describe("applyEvent", () => {
+  it("a rate-limit wait of a known length carries when it ends", () => {
+    const at = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    let items: Item[] = [{ kind: "user", text: "go" }];
+    items = applyEvent(items, { kind: "retry", attempt: 1, state: "retrying", waitMs: 9_000 });
+    expect(items[1]).toEqual({ kind: "retry", state: "retrying", text: "Rate limited, retrying", until: 10_000 });
+    items = applyEvent(items, { kind: "retry", attempt: 1, state: "recovered" });
+    expect(items[1]).toEqual({ kind: "retry", state: "recovered", text: "Retried after rate limit" });
+    at.mockRestore();
+  });
+
   it("shows one rate-limit line, then the recovered line, and drops a retry that stops", () => {
     let retrying = { kind: "retry" as const, attempt: 1, state: "retrying" as const };
     let again = { kind: "retry" as const, attempt: 2, state: "retrying" as const };

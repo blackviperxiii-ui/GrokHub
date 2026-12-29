@@ -8,6 +8,7 @@ export const DISCONNECTED: OpenRouterView = {
   freeOnly: false,
   freeLimit: null,
   freeRemaining: null,
+  today: null,
   freeModels: 0,
   stale: false,
   dataPolicy: "",

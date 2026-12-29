@@ -30,7 +30,7 @@
   align-items: center;
   gap: 4px;
   flex: 0 0 auto;
-  max-width: 12.5rem;
+  max-width: 16rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

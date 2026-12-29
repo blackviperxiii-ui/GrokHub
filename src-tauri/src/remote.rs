@@ -2178,6 +2178,8 @@ mod tests {
             "connect_openrouter_key",
             "disconnect_openrouter",
             "check_openrouter",
+            "free_requests",
+            "local_model_ready",
             "set_openrouter_free_only",
             "chatgpt_plan_status",
             "start_chatgpt_sign_in",

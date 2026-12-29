@@ -18,13 +18,14 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use nyx_core::model_registry::free_budget;
 use nyx_core::model_registry::quota::{
-    anthropic_call_ticks, parse_xai_api_key, OpenRouterQuota, QuotaLedger,
+    anthropic_call_ticks, parse_xai_api_key, OpenRouterQuota, OpenRouterState, QuotaLedger,
 };
 use nyx_core::model_registry::store::{load_quota, save_quota};
 use nyx_core::model_registry::Prices;
 
-use crate::client::Usage;
+use crate::client::{CancelToken, Usage};
 
 use super::providers::openrouter::{self, AccountError};
 use super::providers::{self, Provider, ProviderKind};
@@ -43,6 +44,10 @@ static WRITER: Mutex<()> = Mutex::new(());
 pub fn standing(config_dir: &Path, now_ms: u64) -> QuotaLedger {
     let mut ledger = load_quota(config_dir);
     ledger.openrouter.forget_past_day(now_ms);
+    let budget = free_budget::load(config_dir);
+    ledger
+        .openrouter
+        .apply_budget(&budget.snapshot(now_ms), budget.credit_try());
     ledger.openrouter.free_only = openrouter::free_only(config_dir);
     ledger
 }
@@ -98,9 +103,10 @@ pub fn run_quota_checks(config_dir: &Path, xai_bearer: Option<&str>, now_ms: u64
             if !p.is_openrouter() || !providers::has_key(config_dir, &p.id) {
                 continue;
             }
-            match openrouter::saved_account(config_dir, &p, now_ms) {
-                Ok(read) => openrouter = Some(read),
-                Err(why) => note_openrouter_check(config_dir, &why, now_ms),
+            match read_openrouter(config_dir, &p, true, now_ms) {
+                Some(Ok(read)) => openrouter = Some(read),
+                Some(Err(why)) => note_openrouter_check(config_dir, &why, now_ms),
+                None => {}
             }
         }
     }
@@ -130,12 +136,76 @@ pub fn run_quota_checks(config_dir: &Path, xai_bearer: Option<&str>, now_ms: u64
 /// it says. An error leaves the last known state, less what the error itself
 /// says (a refused key, a pause).
 pub fn check_openrouter(config_dir: &Path, p: &Provider, now_ms: u64) -> Result<(), AccountError> {
-    let read = openrouter::saved_account(config_dir, p, now_ms)
-        .inspect_err(|why| note_openrouter_check(config_dir, why, now_ms))?;
+    // Another read is under way: what it finds is as fresh as this would be.
+    let Some(read) = read_openrouter(config_dir, p, true, now_ms) else {
+        return Ok(());
+    };
+    let read = read.inspect_err(|why| note_openrouter_check(config_dir, why, now_ms))?;
     update(config_dir, |ledger| {
         apply_checked_quota(ledger, Some(read), None, now_ms).0
     });
     Ok(())
+}
+
+/// `GET /key`, one at a time in all of the app, and the free day it reports
+/// into the shared budget. `None` when one is under way, or when `now` is
+/// false and the last is under a minute old. Nothing is held meanwhile.
+fn read_openrouter(
+    config_dir: &Path,
+    p: &Provider,
+    now: bool,
+    now_ms: u64,
+) -> Option<Result<OpenRouterQuota, AccountError>> {
+    if !free_budget::change(config_dir, |b| b.begin_sync(now, now_ms)) {
+        return None;
+    }
+    let read = openrouter::saved_account(config_dir, p, now_ms);
+    let day = read.as_ref().ok().and_then(OpenRouterQuota::free_day);
+    let back = super::free_gate::clock::now().max(now_ms);
+    free_budget::change(config_dir, |b| b.end_sync(day, back));
+    Some(read)
+}
+
+/// Bring the free day up to date for the gate: at once after an error, else at
+/// most once a minute. Stop hangs up on it.
+pub(super) fn sync_free_day(
+    config_dir: &Path,
+    p: &Provider,
+    after_error: bool,
+    now_ms: u64,
+    cancel: &CancelToken,
+) {
+    let read = nyx_core::http::with_stop(&cancel.stop_switch(), || {
+        read_openrouter(config_dir, p, after_error, now_ms)
+    });
+    match read {
+        Some(Ok(read)) => {
+            update(config_dir, |ledger| {
+                apply_checked_quota(ledger, Some(read), None, now_ms).0
+            });
+        }
+        Some(Err(why)) if !cancel.is_cancelled() => note_openrouter_check(config_dir, &why, now_ms),
+        _ => {}
+    }
+}
+
+/// "Check again" on an account that owed credit: read the account, and let the
+/// person's next message try it once.
+pub fn retry_credit(config_dir: &Path, p: &Provider, now_ms: u64) -> Result<(), AccountError> {
+    free_budget::change(config_dir, |b| b.allow_credit_try());
+    check_openrouter(config_dir, p, now_ms)
+}
+
+/// A free model answered an account that owed credit. Whether paid models work
+/// again is for the next account read to say.
+pub(super) fn note_credit_back(config_dir: &Path) {
+    update(config_dir, |ledger| {
+        let owed = ledger.openrouter.state == OpenRouterState::Negative;
+        if owed {
+            ledger.openrouter.state = OpenRouterState::FreeOnly;
+        }
+        owed
+    });
 }
 
 fn note_openrouter_check(config_dir: &Path, why: &AccountError, now_ms: u64) {

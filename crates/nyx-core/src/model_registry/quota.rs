@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::free_budget::{DayRead, Snapshot};
 use super::probe::DAY_MS;
 use super::record::Prices;
 
@@ -139,6 +140,44 @@ pub fn parse_openrouter_key(v: &Value, now_ms: u64) -> OpenRouterQuota {
 }
 
 impl OpenRouterQuota {
+    /// The free day, when the answer said all of it.
+    pub fn free_day(&self) -> Option<DayRead> {
+        let limit = self.free_daily_limit?;
+        let (used, remaining) = match (self.free_daily_used, self.free_daily_remaining) {
+            (Some(used), Some(left)) => (used, left),
+            (Some(used), None) => (used, limit.saturating_sub(used)),
+            (None, Some(left)) => (limit.saturating_sub(left), left),
+            (None, None) => return None,
+        };
+        Some(DayRead {
+            used,
+            limit,
+            remaining,
+        })
+    }
+
+    /// Bring the last account read up to date with what this app has sent and
+    /// heard since ([`super::free_budget`]).
+    pub fn apply_budget(&mut self, today: &Snapshot, credit_try: bool) {
+        if today.known {
+            self.free_daily_used = Some(today.used);
+            self.free_daily_limit = Some(today.limit);
+            let left = today.limit.saturating_sub(today.used);
+            self.free_daily_remaining =
+                Some(self.free_daily_remaining.map_or(left, |r| r.min(left)));
+        }
+        if today.daily_cap {
+            self.free_daily_remaining = Some(0);
+        }
+        if today.no_credit {
+            self.state = if credit_try {
+                OpenRouterState::FreeOnly
+            } else {
+                OpenRouterState::Negative
+            };
+        }
+    }
+
     /// The free day resets at 00:00 UTC, so a count read on an earlier day
     /// says nothing about today.
     pub fn forget_past_day(&mut self, now_ms: u64) {
@@ -500,7 +539,9 @@ impl QuotaLedger {
             return;
         }
         self.openrouter.recheck_at_ms = now_ms;
-        if status == 402 && free_model && self.openrouter.state == OpenRouterState::FreeOnly {
+        // A free model needs no credit, so its 402 means the balance is below
+        // zero, on a paid account too.
+        if status == 402 && free_model && self.openrouter.state != OpenRouterState::Unknown {
             self.openrouter.state = OpenRouterState::Negative;
         }
     }
@@ -720,6 +761,29 @@ mod tests {
         l.note_openrouter_error(true, 402, NOON + 1);
         assert_eq!(l.openrouter_state(), OpenRouterState::Negative);
         assert!(l.openrouter_due(NOON + 1));
+        // A paid account that owes credit loses its free models too.
+        let mut l = QuotaLedger {
+            openrouter: parse_openrouter_key(&json!({"data": {"is_free_tier": false}}), NOON),
+            ..Default::default()
+        };
+        l.note_openrouter_error(true, 402, NOON + 1);
+        assert_eq!(l.openrouter_state(), OpenRouterState::Negative);
+        assert!(!l.openrouter.permits(true) && !l.openrouter.permits(false));
+        // "Check again" lets a free model try, and no paid one.
+        let owes = Snapshot {
+            used: 5,
+            limit: 1_000,
+            known: true,
+            reserve: 200,
+            reset_at_ms: 0,
+            minute_used: 0,
+            paused_until_ms: 0,
+            daily_cap: false,
+            no_credit: true,
+        };
+        l.openrouter.apply_budget(&owes, true);
+        assert!(l.openrouter.permits(true) && !l.openrouter.permits(false));
+        assert_eq!(l.openrouter.free_daily_remaining, Some(995));
         // A paid-model 402 only asks for the re-read.
         let mut l = QuotaLedger {
             openrouter: parse_openrouter_key(&json!({"data": {"is_free_tier": false}}), NOON),

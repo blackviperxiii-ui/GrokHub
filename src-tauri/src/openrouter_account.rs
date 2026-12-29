@@ -5,7 +5,8 @@
 use std::path::Path;
 
 use nyx_agent::route::providers::openrouter::{self, KeyFrom, Link};
-use nyx_agent::route::{host, live, providers, quota};
+use nyx_agent::route::{host, live, local, providers, quota};
+use nyx_core::model_registry::free_budget;
 use nyx_core::model_registry::quota::OpenRouterState;
 use nyx_core::model_registry::Route;
 use serde::Serialize;
@@ -37,6 +38,26 @@ pub enum Pause {
     NoCredit,
 }
 
+/// The free requests of the day and the minute, as this app counts them for
+/// every window. Read-only: OpenRouter sets the limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeRequests {
+    pub used: u64,
+    pub limit: u64,
+    /// OpenRouter itself has said both numbers today.
+    pub known: bool,
+    /// Kept for the person's own messages.
+    pub reserve: u64,
+    /// Unix ms: 00:00 UTC, when the day starts over.
+    pub reset_at: u64,
+    pub minute_used: usize,
+    pub per_minute: usize,
+    /// Unix ms: OpenRouter asked everyone to wait until then (0 = no).
+    pub paused_until: u64,
+    pub pause: Option<Pause>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenRouterView {
@@ -48,6 +69,8 @@ pub struct OpenRouterView {
     pub free_only: bool,
     pub free_limit: Option<u64>,
     pub free_remaining: Option<u64>,
+    /// How today's free requests stand. `None` until OpenRouter is connected.
+    pub today: Option<FreeRequests>,
     /// Free models Auto knows of. 0 just after connecting, while the list loads.
     pub free_models: usize,
     /// The account was never read, or long enough ago to read again.
@@ -70,13 +93,14 @@ pub fn view(config_dir: &Path, now_ms: u64) -> OpenRouterView {
         Link::On => Connection::Connected,
     };
     let connected = connection == Connection::Connected;
+    let today = free_budget::load(config_dir).snapshot(now_ms);
     let pause = if !connected {
         None
     } else if account.state == OpenRouterState::Negative {
         Some(Pause::NoCredit)
     } else if account.free_daily_remaining == Some(0) {
         Some(Pause::DailyCap)
-    } else if account.limited_until_ms > now_ms {
+    } else if account.limited_until_ms > now_ms || today.paused_until_ms > 0 {
         Some(Pause::RateLimited)
     } else {
         None
@@ -98,12 +122,36 @@ pub fn view(config_dir: &Path, now_ms: u64) -> OpenRouterView {
         free_only: account.free_only,
         free_limit: account.free_daily_limit,
         free_remaining: account.free_daily_remaining,
+        today: connected.then_some(FreeRequests {
+            used: today.used,
+            limit: today.limit,
+            known: today.known,
+            reserve: today.reserve,
+            reset_at: today.reset_at_ms,
+            minute_used: today.minute_used,
+            per_minute: free_budget::PER_MINUTE,
+            paused_until: today.paused_until_ms,
+            pause,
+        }),
         free_models,
         stale: connected && now_ms.saturating_sub(account.checked_at_ms) >= STALE_MS,
         data_policy: host::read(config_dir).routing.data,
         keys_page: openrouter::KEYS_PAGE.into(),
         keychain_help: openrouter::KEYCHAIN_OFF.into(),
     }
+}
+
+/// Today's free requests for the composer, while a free OpenRouter model
+/// answers `chat`: its last reply came from one or waits for one, or it has no
+/// reply yet and nothing else is set up to give it.
+pub fn free_requests(config_dir: &Path, chat: &str, now_ms: u64) -> Option<FreeRequests> {
+    let v = view(config_dir, now_ms);
+    let today = v.today.filter(|_| !v.offline)?;
+    live::answers_free(chat)
+        .unwrap_or_else(|| {
+            v.free_only && !other_ai(config_dir) && !local::on_device_installed_ready()
+        })
+        .then_some(today)
 }
 
 /// Another cloud AI already answers, so connecting OpenRouter doesn't narrow
@@ -140,10 +188,11 @@ pub fn disconnect(config_dir: &Path) -> Result<AiModelsView, String> {
 }
 
 /// Ask OpenRouter how the account stands. An error it answers with is on the
-/// view (a refused key, a pause); no answer at all is returned.
+/// view (a refused key, a pause); no answer at all is returned. An account that
+/// owed credit gets one more try with the person's next message.
 pub fn check(config_dir: &Path) -> Result<AiModelsView, String> {
     if let Some(p) = providers::provider(config_dir, openrouter::ID) {
-        let read = quota::check_openrouter(config_dir, &p, nyx_core::now_ms());
+        let read = quota::retry_credit(config_dir, &p, nyx_core::now_ms());
         if let Err(openrouter::AccountError::Failed(why)) = read {
             return Err(why);
         }
@@ -167,6 +216,24 @@ mod tests {
 
     /// 2026-11-07 12:00 UTC.
     const NOON: u64 = 1_794_052_800_000;
+    const FREE: &str = "openrouter/vendor/alpha:free";
+
+    /// The page knows a stopped turn by its line, so both sides hold the same.
+    #[test]
+    fn the_page_knows_every_line_a_stopped_turn_ends_with() {
+        use nyx_core::model_registry::free_budget::FreeStop;
+        let page = include_str!("../../ui/src/features/openrouter-free/stop.ts");
+        for stop in [
+            FreeStop::DailyCap { until_ms: 0 },
+            FreeStop::NoCredit,
+            FreeStop::Busy { until_ms: 0 },
+        ] {
+            assert!(
+                page.contains(&format!("\"{}\"", stop.message())),
+                "{stop:?}"
+            );
+        }
+    }
 
     #[test]
     fn the_section_tells_every_state_apart() {
@@ -221,10 +288,49 @@ mod tests {
         a.refused = true;
         assert_eq!(now(a), (Connection::Reconnect, None));
 
+        // Today's requests show once connected, whoever counted them.
+        save_quota(dir, &QuotaLedger::default()).unwrap();
+        free_budget::change(dir, |b| {
+            assert!(b.begin_sync(true, NOON));
+            let day = free_budget::DayRead {
+                used: 36,
+                limit: 50,
+                remaining: 14,
+            };
+            b.end_sync(Some(day), NOON);
+            let lane = free_budget::Lane::Interactive;
+            assert_eq!(b.admit(1, lane, NOON), free_budget::Verdict::Go);
+        });
+        let today = FreeRequests {
+            used: 37,
+            limit: 50,
+            known: true,
+            reserve: 10,
+            reset_at: 1_794_096_000_000,
+            minute_used: 1,
+            per_minute: 20,
+            paused_until: 0,
+            pause: None,
+        };
+        assert_eq!(view(dir, NOON).today, Some(today.clone()));
+        live::note_answered("chat-free", FREE);
+        live::note_answered("chat-paid", "openrouter/vendor/reasoner");
+        assert_eq!(free_requests(dir, "chat-free", NOON), Some(today));
+        assert_eq!(free_requests(dir, "chat-paid", NOON), None);
+        let pause = free_budget::Fault::Platform {
+            reset_at_ms: Some(NOON + 9_000),
+            retry_after_ms: None,
+        };
+        free_budget::change(dir, |b| b.note(pause, NOON, 250));
+        let v = view(dir, NOON);
+        assert_eq!(v.pause, Some(Pause::RateLimited));
+        assert_eq!(v.today.unwrap().paused_until, NOON + 9_250);
+
         set_free_only(dir, true).unwrap();
         assert!(view(dir, NOON).free_only);
         let _offline = nyx_core::offline::force_for_thread(true);
         assert!(view(dir, NOON).offline);
+        assert_eq!(free_requests(dir, "chat-free", NOON), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

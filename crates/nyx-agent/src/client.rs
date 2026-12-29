@@ -662,6 +662,13 @@ pub enum ClientError {
         message: String,
     },
     Cancelled,
+    /// OpenRouter's free models can't take this call, and no paid one may
+    /// stand in. Never retried: the gate ([`crate::route`]'s `free_gate`) did.
+    FreePool(nyx_core::model_registry::free_budget::FreeStop),
+    /// The provider behind this one free model is busy. Another may answer.
+    FreeModelBusy {
+        rest_ms: u64,
+    },
     Protocol(String),
 }
 
@@ -699,6 +706,8 @@ impl std::fmt::Display for ClientError {
                 write!(f, "the model declined to answer: {message}")
             }
             ClientError::Cancelled => write!(f, "cancelled"),
+            ClientError::FreePool(stop) => write!(f, "{}", stop.message()),
+            ClientError::FreeModelBusy { .. } => write!(f, "this free model is busy"),
             ClientError::Protocol(msg) => write!(f, "{msg}"),
         }
     }
@@ -1937,6 +1946,8 @@ impl ModelClient for XaiClient {
                 | ClientError::RateLimited { .. }
                 | ClientError::PaymentRequired { .. }
                 | ClientError::Refused { .. }
+                | ClientError::FreePool(_)
+                | ClientError::FreeModelBusy { .. }
                 | ClientError::Protocol(_),
             ) => crate::circuit_breaker::global().record_success(&cb_key),
             Err(

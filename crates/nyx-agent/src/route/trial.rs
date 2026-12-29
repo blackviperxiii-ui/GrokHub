@@ -24,6 +24,7 @@ use nyx_core::model_registry::quota::utc_day_key;
 use nyx_core::model_registry::{split_provider_model, Registry, RegistryEvent, Route};
 use nyx_core::outcome::read_outcomes;
 
+use super::free_gate;
 use super::providers::{self, TrialProbe, PROBE_DATA};
 use super::tune::{Step, CANARY_MIN_N, CARD_MIN_N, DAY_MS};
 use crate::client::ClientError;
@@ -168,6 +169,8 @@ fn not_the_models(err: &ClientError) -> bool {
             | ClientError::Auth { .. }
             | ClientError::KeyOffer { .. }
             | ClientError::Cancelled
+            | ClientError::FreePool(_)
+            | ClientError::FreeModelBusy { .. }
             | ClientError::Protocol(_)
     )
 }
@@ -179,6 +182,9 @@ pub fn run_probes(config_dir: &Path, reg: &mut Registry, now_ms: u64) -> usize {
     for id in probe_queue(config_dir, reg, &today, now_ms) {
         if sent >= PROBES_PER_RUN {
             break;
+        }
+        if free_gate::is_free_openrouter(&id) && free_gate::holds_background(config_dir) {
+            continue;
         }
         let Some(rec) = reg.models.get(&id) else {
             continue;
@@ -201,6 +207,7 @@ pub fn run_probes(config_dir: &Path, reg: &mut Registry, now_ms: u64) -> usize {
                 if matches!(
                     e,
                     ClientError::RateLimited { .. }
+                        | ClientError::FreePool(_)
                         | ClientError::PaymentRequired { .. }
                         | ClientError::Auth { .. }
                         | ClientError::KeyOffer { .. }

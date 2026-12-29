@@ -328,11 +328,13 @@ pub enum AcpEvent {
         replaced_text: Option<String>,
     },
     /// A rate-limit wait on the lead turn (`helper` empty) or one helper.
-    /// `state` is `retrying`, `recovered`, or `cleared`.
+    /// `state` is `retrying`, `recovered`, or `cleared`. `wait_ms` is how long
+    /// a known wait takes.
     Retry {
         helper: Option<String>,
         attempt: u32,
         state: String,
+        wait_ms: Option<u64>,
     },
     Done {
         stop_reason: String,
