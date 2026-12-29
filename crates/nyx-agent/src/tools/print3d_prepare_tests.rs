@@ -800,6 +800,32 @@ fn a_filament_with_an_unknown_part_has_no_total() {
 }
 
 #[test]
+fn slicing_named_presets_refuses_filaments_that_cannot_share_a_job() {
+    let lab = Lab::new("unsafe-presets");
+    let k2 = "Creality K2 Plus 0.4 nozzle";
+    let process = "0.20mm Standard @Creality K2 Plus 0.4 nozzle";
+    let pla = "Hyper PLA @K2 Plus-all";
+    let abs = "Generic ABS @K2 Plus-all";
+    let petg = "Generic PETG @K2 Plus-all";
+    let bed = "PLA and ABS can't share a bed. ABS needs it at 70 °C or more and PLA takes 70 °C at most. Print them as separate jobs.";
+    for args in [
+        json!({"model": "part.stl", "machine": k2, "process": process, "filaments": [pla, abs]}),
+        json!({"model": "part.stl", "machine": k2, "process": process, "filaments": [abs, pla]}),
+        json!({"model": "part.stl", "filaments": [pla, abs]}),
+    ] {
+        let why = lab.fails(SLICE, args);
+        assert!(why.contains(bed), "{why}");
+    }
+    let why = lab.fails(
+        SLICE,
+        json!({"model": "part.stl", "machine": k2, "filaments": [petg, abs]}),
+    );
+    assert!(why.contains("ABS warms the chamber to"), "{why}");
+    assert_eq!(lab.files(), ["part.stl", "splits"]);
+    assert!(events().is_empty());
+}
+
+#[test]
 fn slicing_without_a_slicer_saves_nothing() {
     let lab = Lab::new("no-slicer");
     let host = Host {

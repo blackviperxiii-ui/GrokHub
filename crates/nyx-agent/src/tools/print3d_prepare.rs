@@ -1044,7 +1044,16 @@ fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String
         .iter()
         .any(|key| args.get(key).is_some_and(|v| !v.is_null()));
     let selection = if named {
-        select(config, &catalog, args)?
+        let selection = select(config, &catalog, args)?;
+        let job = safety::Job {
+            preset: &selection.resolved,
+            profiles: &selection.resolved,
+            filaments: &[],
+            capabilities: &catalog.capabilities(&selection.machine)?,
+            analysis: None,
+        };
+        safety::refuse(&job.check())?;
+        selection
     } else {
         let (resolved, state) = session::with(config, |session, registry| session.ready(registry))?;
         Selection {
