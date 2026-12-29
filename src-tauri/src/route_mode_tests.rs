@@ -35,3 +35,21 @@ fn retry_frontier_writes_the_override_event() {
     assert!(log.contains("\"action\":\"retry_frontier\""));
     assert!(log.contains("\"conversation\":\"chat-1\""));
 }
+
+#[test]
+fn retry_frontier_is_refused_in_always_local() {
+    let d = dir("retry-blocked");
+    set(&d, "always_local").unwrap();
+    let err = note_override(&d, "chat-1", "retry_frontier").unwrap_err();
+    assert_eq!(err, "Always Local keeps this chat on this computer.");
+    assert!(!d.join("local/user_override.jsonl").exists());
+}
+
+#[test]
+fn retry_frontier_is_refused_in_private() {
+    let d = dir("retry-private");
+    let _private = nyx_core::offline::force_for_thread(true);
+    let err = note_override(&d, "chat-1", "retry_frontier").unwrap_err();
+    assert_eq!(err, "Always Local keeps this chat on this computer.");
+    assert!(!d.join("local/user_override.jsonl").exists());
+}

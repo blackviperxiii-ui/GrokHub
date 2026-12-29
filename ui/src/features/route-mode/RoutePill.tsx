@@ -11,6 +11,7 @@ export function RoutePill({
   warning,
   cloudReady,
   resourcesFree,
+  allowRetry = true,
   onRetryFrontier,
   onKeepLocal,
 }: {
@@ -22,6 +23,7 @@ export function RoutePill({
   warning?: string;
   cloudReady: boolean;
   resourcesFree: boolean;
+  allowRetry?: boolean;
   onRetryFrontier?: () => void;
   onKeepLocal?: () => void;
 }) {
@@ -32,7 +34,12 @@ export function RoutePill({
   const tip = routeWhy(reason, why);
   const local = place === "local" || (!place && reason?.startsWith("local"));
   const cloud = place === "cloud";
-  const showRetry = local && Boolean(onRetryFrontier);
+  const privateStay =
+    reason === "adult:local_only" ||
+    reason === "adult:voice_local" ||
+    reason === "privacy:local_only" ||
+    reason === "mode:always_local";
+  const showRetry = local && allowRetry && !privateStay && Boolean(onRetryFrontier);
   const showKeep = cloud && resourcesFree && Boolean(onKeepLocal);
 
   return (

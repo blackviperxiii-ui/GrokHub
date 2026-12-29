@@ -2,8 +2,9 @@
 //!
 //! `app.json` `routeMode` is `auto` (default), `always_local`, or `prefer_cloud`.
 //! A one-turn override (`retry_frontier` / `keep_local`) is held in memory and
-//! written as a `user_override` line for Auto-Route 6. Offline only and Private
-//! still force local, the same as today.
+//! written as a `user_override` line for Auto-Route 6. Always Local, Offline
+//! only, and Private never send a turn to a cloud API, including Retry on
+//! Frontier.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -136,10 +137,20 @@ pub fn view(dir: &Path, cloud_ready: bool, offline: bool, resources_free: bool) 
     }
 }
 
+/// Always Local, Private, and offline never send a turn to a cloud API.
+pub fn cloud_retry_blocked(dir: &Path) -> bool {
+    load(dir) == RouteMode::AlwaysLocal
+        || nyx_core::offline::enabled()
+        || super::connectivity::state().prefer_local()
+}
+
 /// Hold a one-turn override for `conversation_id` and log it for Auto-Route 6.
 pub fn note_override(dir: &Path, conversation_id: &str, kind: TurnOverride) -> Result<(), String> {
     if conversation_id.trim().is_empty() {
         return Err("missing conversation".into());
+    }
+    if kind == TurnOverride::RetryFrontier && cloud_retry_blocked(dir) {
+        return Err("Always Local keeps this chat on this computer.".into());
     }
     if let Ok(mut pending) = PENDING.lock() {
         pending.insert(conversation_id.to_string(), kind);
@@ -233,6 +244,11 @@ fn steer_now(dir: &Path, conversation_id: &str) -> Steer {
             force_local: true,
             prefer_cloud: false,
             override_kind: Some(TurnOverride::KeepLocal),
+        },
+        Some(TurnOverride::RetryFrontier) if cloud_retry_blocked(dir) => Steer {
+            force_local: true,
+            prefer_cloud: false,
+            override_kind: None,
         },
         Some(TurnOverride::RetryFrontier) => Steer {
             force_local: false,
@@ -386,9 +402,34 @@ mod tests {
     }
 
     #[test]
-    fn retry_frontier_overrides_always_local_for_one_turn() {
-        let d = dir("retry");
+    fn retry_frontier_is_refused_while_always_local() {
+        let d = dir("retry-blocked");
         save(&d, RouteMode::AlwaysLocal).unwrap();
+        let err = note_override(&d, "chat-retry", TurnOverride::RetryFrontier).unwrap_err();
+        assert_eq!(err, "Always Local keeps this chat on this computer.");
+        let first = steer(&d, "chat-retry");
+        assert!(first.force_local);
+        assert!(!first.prefer_cloud);
+        assert!(!d.join(OVERRIDE_FILE).exists());
+    }
+
+    #[test]
+    fn retry_frontier_is_refused_while_private() {
+        let d = dir("retry-private");
+        save(&d, RouteMode::Auto).unwrap();
+        let _private = nyx_core::offline::force_for_thread(true);
+        let err = note_override(&d, "chat-private", TurnOverride::RetryFrontier).unwrap_err();
+        assert_eq!(err, "Always Local keeps this chat on this computer.");
+        let first = steer(&d, "chat-private");
+        assert!(first.force_local);
+        assert!(!first.prefer_cloud);
+        assert!(!d.join(OVERRIDE_FILE).exists());
+    }
+
+    #[test]
+    fn retry_frontier_overrides_auto_for_one_turn() {
+        let d = dir("retry");
+        save(&d, RouteMode::Auto).unwrap();
         note_override(&d, "chat-retry", TurnOverride::RetryFrontier).unwrap();
         let first = steer(&d, "chat-retry");
         assert!(first.prefer_cloud);
@@ -397,7 +438,7 @@ mod tests {
         assert!(held.prefer_cloud);
         end_turn("chat-retry");
         let second = steer(&d, "chat-retry");
-        assert!(second.force_local);
+        assert!(!second.prefer_cloud);
         let log = std::fs::read_to_string(d.join(OVERRIDE_FILE)).unwrap();
         assert!(log.contains("\"kind\":\"user_override\""));
         assert!(log.contains("\"user_override\":\"retry_frontier\""));

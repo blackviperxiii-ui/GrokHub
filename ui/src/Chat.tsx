@@ -1127,6 +1127,7 @@ function LogItem({
           warning={item.warning}
           cloudReady={routeView.cloudReady}
           resourcesFree={routeView.resourcesFree}
+          allowRetry={routeView.effective !== "always_local" && !routeView.forced}
           onRetryFrontier={() => onRecoverTurn("retry_frontier")}
           onKeepLocal={() => onRecoverTurn("keep_local")}
         />
@@ -3487,8 +3488,18 @@ function ChatInner({
 
   async function recoverTurn(action: "retry_frontier" | "keep_local") {
     if (busyRef.current) return;
+    if (
+      action === "retry_frontier" &&
+      (routeView.effective === "always_local" || routeView.forced)
+    ) {
+      return;
+    }
     await noteRouteOverride(conversationId, action);
-    void getRouteMode().then(setRouteView);
+    const next = await getRouteMode();
+    setRouteView(next);
+    if (action === "retry_frontier" && (next.effective === "always_local" || next.forced)) {
+      return;
+    }
     await regenerateReply("", "");
   }
 

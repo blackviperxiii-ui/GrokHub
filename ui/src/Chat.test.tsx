@@ -227,8 +227,8 @@ vi.mock("./features/projects/api", async (load) => ({
 
 const routeApi = vi.hoisted(() => ({
   view: {
-    mode: "auto" as const,
-    effective: "auto" as const,
+    mode: "auto" as "auto" | "always_local" | "prefer_cloud",
+    effective: "auto" as "auto" | "always_local" | "prefer_cloud",
     forced: false,
     forcedWhy: null as string | null,
     cloudReady: false,
@@ -2855,6 +2855,64 @@ describe("Chat", () => {
       await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
       await userEvent.click(await screen.findByRole("button", { name: "Keep Local" }));
       await waitFor(() => expect(routeApi.noteRouteOverride).toHaveBeenCalledWith(id, "keep_local"));
+    });
+
+    it("hides Retry while Always Local is on", async () => {
+      routeApi.view = {
+        ...routeApi.view,
+        mode: "always_local",
+        effective: "always_local",
+        cloudReady: true,
+        resourcesFree: true,
+      };
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      await waitFor(() => expect(routeApi.getRouteMode).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, {
+        kind: "modelLine",
+        text: "Gemma 4 E2B",
+        model: "gemma",
+        place: "local",
+        reason: "mode:always_local",
+      });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
+      expect(screen.queryByText("Cloud isn't signed in")).toBeNull();
+    });
+
+    it("hides Retry while Private chat is in effect", async () => {
+      routeApi.view = {
+        ...routeApi.view,
+        mode: "auto",
+        effective: "always_local",
+        forced: true,
+        forcedWhy: "Private is on, so replies stay on this computer.",
+        cloudReady: false,
+        resourcesFree: true,
+      };
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      await waitFor(() => expect(routeApi.getRouteMode).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, {
+        kind: "modelLine",
+        text: "Gemma 4 E2B",
+        model: "gemma",
+        place: "local",
+        reason: "offline:local",
+      });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
+      expect(screen.queryByText("Cloud isn't signed in")).toBeNull();
     });
 
     it("hides Retry and says cloud is not signed in", async () => {

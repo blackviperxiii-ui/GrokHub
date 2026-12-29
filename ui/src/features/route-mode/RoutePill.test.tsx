@@ -62,6 +62,33 @@ describe("RoutePill", () => {
     expect(onRetryFrontier).toHaveBeenCalledTimes(1);
   });
 
+  it("hides Retry while Always Local or a private chat is in effect", () => {
+    const { rerender } = render(
+      <RoutePill
+        text="Gemma 4 E2B"
+        place="local"
+        reason="mode:always_local"
+        cloudReady
+        resourcesFree
+        allowRetry={false}
+        onRetryFrontier={() => {}}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
+    expect(screen.queryByText("Cloud isn't signed in")).toBeNull();
+    rerender(
+      <RoutePill
+        text="Gemma 4 E2B"
+        place="local"
+        reason="adult:local_only"
+        cloudReady
+        resourcesFree
+        onRetryFrontier={() => {}}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
+  });
+
   it("hides Retry behind a one-line hint when cloud is not signed in", () => {
     render(
       <RoutePill
