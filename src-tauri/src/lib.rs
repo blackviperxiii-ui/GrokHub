@@ -5967,6 +5967,8 @@ pub fn run() {
             commands::models::pick_openrouter_model,
             commands::models::refresh_openrouter_models,
             commands::models::set_openrouter_retain,
+            commands::models::set_reuse_saved_answers,
+            commands::models::clear_saved_answers,
             commands::models::set_free_cloud,
             commands::models::ask_free_cloud,
             commands::models::chatgpt_plan_status,

@@ -158,6 +158,41 @@ pub(crate) fn note_parked_tools(session: &str, entries: Vec<(String, String)>) {
     }
 }
 
+/// A tool a request held back: its name, how `tool_search` lists it, and what
+/// `load_tool_schema` gives.
+pub(crate) struct Held {
+    pub name: String,
+    pub line: String,
+    pub schema: Value,
+}
+
+/// The tools held back from each session's newest request, by name.
+fn held_by_session(
+) -> std::sync::MutexGuard<'static, crate::lru_map::LruMap<BTreeMap<String, Value>>> {
+    static MAP: Mutex<crate::lru_map::LruMap<BTreeMap<String, Value>>> =
+        Mutex::new(crate::lru_map::LruMap::new(256));
+    MAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// List `held` with the tools the ranker parked for `session`, so a search
+/// finds them and they load.
+pub(crate) fn hold_back(session: &str, held: Vec<Held>) {
+    if held.is_empty() {
+        held_by_session().remove(session);
+        return;
+    }
+    let mut map = parked_by_session();
+    let list = map.get_or_insert_with(session, Vec::new);
+    let mut schemas = BTreeMap::new();
+    for tool in held {
+        if !list.iter().any(|(n, _)| *n == tool.name) {
+            list.push((tool.name.clone(), tool.line));
+        }
+        schemas.insert(tool.name, tool.schema);
+    }
+    held_by_session().insert(session, schemas);
+}
+
 pub(crate) fn is_parked(session: &str, name: &str) -> bool {
     if session.is_empty() {
         return false;
@@ -944,6 +979,15 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
         && super::set::is_code_only_tool(name)
     {
         return ToolOutput::err(super::set::chat_code_tool_refusal(name));
+    }
+    // The chat may use it, and only the last request went without it.
+    if let Some(session) = current_session() {
+        let held = held_by_session()
+            .get(&session)
+            .and_then(|h| h.get(name).cloned());
+        if let Some(schema) = held {
+            return finish_load(name, schema);
+        }
     }
     // A read-only chat (plan mode, an ask) is never handed a write schema:
     // the gate would refuse the call, so offering it only wastes a step.

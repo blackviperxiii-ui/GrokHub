@@ -625,6 +625,15 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     requires: (c) => c.localAi,
   },
   {
+    id: "ai-models-openrouter-efficiency",
+    section: "aiModels",
+    label: "Reuse saved answers for repeated tasks",
+    help: "Keep free models' answers to background tasks that repeat, see how many free requests that saved, or clear them.",
+    keywords: ["efficiency", "saved answers", "cache", "clear", "free requests"],
+    targetText: "OpenRouter",
+    requires: (c) => c.localAi,
+  },
+  {
     id: "ai-models-providers",
     section: "aiModels",
     label: "Other AI providers",

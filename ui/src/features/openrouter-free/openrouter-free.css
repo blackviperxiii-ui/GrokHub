@@ -206,6 +206,28 @@
   flex: 1 0 100%;
 }
 
+.free-efficiency {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.free-efficiency h4 {
+  margin: 0;
+  font-size: inherit;
+}
+
+.free-efficiency-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  min-height: 32px;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Today's free OpenRouter requests: Settings' meter and the composer's count. */
 
 .free-meter {

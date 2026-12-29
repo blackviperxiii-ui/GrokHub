@@ -91,7 +91,8 @@ fn a_plain_ask_goes_to_a_free_model_before_a_frontier_subscription() {
     assert_eq!(t.out.unwrap().text, "hello for free");
     assert_eq!(grok.calls(), 0);
     assert_eq!(wire.asked(), [GLM]);
-    assert_eq!(wire.sent()[0]["provider"]["require_parameters"], true);
+    // Nothing in it needs a certain field, so any free server may take it.
+    assert_eq!(wire.sent()[0]["provider"].get("require_parameters"), None);
     assert_eq!(
         crate::route::local_live::take_line("cost-plain").as_deref(),
         Some(GLM.trim_start_matches("z-ai/"))

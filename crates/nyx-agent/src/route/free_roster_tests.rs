@@ -19,6 +19,8 @@ use crate::CancelToken;
 
 #[path = "cost_aware_live_tests.rs"]
 mod cost_lane;
+#[path = "free_requests_tests.rs"]
+mod free_requests;
 
 const KEY: &str = "sk-abcdefghijklmnopqrstuv";
 const GLM: &str = "z-ai/glm-5.3:free";
@@ -114,7 +116,7 @@ impl ProviderTransport for Wire {
                     "id": id, "name": format!("Maker: {} (free)", &id[id.find('/').unwrap() + 1..]), "context_length": 262_144,
                     "architecture": {"input_modalities": input, "output_modalities": ["text"]},
                     "pricing": {"prompt": "0", "completion": "0"},
-                    "supported_parameters": ["tools", "structured_outputs"],
+                    "supported_parameters": ["tools", "structured_outputs", "max_tokens", "temperature", "reasoning"],
                 })
             };
             let mut rows: Vec<Value> = [GLM, FLINT, PARTICLE, INTELLECT, NEMOTRON]
@@ -143,7 +145,8 @@ impl ProviderTransport for Wire {
             return reply(200, raw.clone());
         }
         let (status, text) = (self.answer.lock().unwrap())(&body);
-        if status == 200 && body["stream"] == true {
+        let raw = text.starts_with("data:") || text.starts_with(r#"{"error""#);
+        if status == 200 && body["stream"] == true && !raw {
             let v: Value = serde_json::from_str(&text).unwrap();
             let chunk = json!({"model": v["model"], "choices": [{"delta": v["choices"][0]["message"], "finish_reason": v["choices"][0]["finish_reason"]}], "usage": v["usage"]});
             return reply(200, format!("data: {chunk}\n\ndata: [DONE]\n\n"));

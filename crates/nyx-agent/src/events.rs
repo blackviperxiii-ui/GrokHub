@@ -1178,6 +1178,7 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
     Some(match ev {
         LoopEvent::Text(text) => AcpEvent::Text(text),
         LoopEvent::DraftDropped => AcpEvent::DraftDropped,
+        LoopEvent::Interrupted { resuming } => AcpEvent::Interrupted { resuming },
         LoopEvent::Thought(text) => AcpEvent::Thought(text),
         LoopEvent::Tool {
             id,

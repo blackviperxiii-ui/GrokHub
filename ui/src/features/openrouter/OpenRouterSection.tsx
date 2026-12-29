@@ -3,6 +3,7 @@ import { useEffect, useEffectEvent, useId, useState, type ReactNode } from "reac
 import {
   allowAiProvider,
   checkOpenRouter,
+  clearSavedAnswers,
   connectOpenRouterKey,
   finishOpenRouterCodeSignIn,
   getAiModels,
@@ -10,6 +11,7 @@ import {
   refreshOpenRouterModels,
   setFreeCloud,
   setOpenRouterRetain,
+  setReuseSavedAnswers,
   type AiModelsView,
   type OpenRouterSignIn,
   type OpenRouterView,
@@ -17,6 +19,7 @@ import {
 import { Menu, MenuItem } from "../../Menu";
 import { ExternalLink, StatusLine, useDismiss } from "../../ui";
 import { copyText } from "../clipboard/copyText";
+import { Efficiency } from "../openrouter-free/Efficiency";
 import { FreeMeter } from "../openrouter-free/FreeMeter";
 import { startPoll } from "../poll/startPoll";
 import { FreeRoster } from "../openrouter-free/FreeRoster";
@@ -99,6 +102,25 @@ export function OpenRouterSection({
     if (await or.disconnect()) setLeft(true);
   }
 
+  const saves = (
+    <div className="openrouter-saves">
+      <label className="switch">
+        <span>{copy.FREE_CLOUD}</span>
+        <input
+          type="checkbox"
+          role="switch"
+          checked={view.freeCloud}
+          disabled={or.busy}
+          onChange={(e) => {
+            const on = e.target.checked;
+            void or.run(() => setFreeCloud(on));
+          }}
+        />
+      </label>
+      <p className="note">{connected ? copy.FREE_CLOUD_NOTE : `${copy.FREE_CLOUD_NOTE} ${copy.FREE_CLOUD_OFF_LINE}`}</p>
+    </div>
+  );
+
   return (
     <section className="openrouter" aria-labelledby={title}>
       <div className="openrouter-head">
@@ -167,26 +189,9 @@ export function OpenRouterSection({
           />
         </>
       ) : (
-        <State view={view} welcome={welcome} or={or} reload={reload} />
+        <State view={view} welcome={welcome} or={or} reload={reload} saves={saves} />
       )}
-      {!welcome && (
-        <div className="openrouter-saves">
-          <label className="switch">
-            <span>{copy.FREE_CLOUD}</span>
-            <input
-              type="checkbox"
-              role="switch"
-              checked={view.freeCloud}
-              disabled={or.busy}
-              onChange={(e) => {
-                const on = e.target.checked;
-                void or.run(() => setFreeCloud(on));
-              }}
-            />
-          </label>
-          <p className="note">{connected ? copy.FREE_CLOUD_NOTE : `${copy.FREE_CLOUD_NOTE} ${copy.FREE_CLOUD_OFF_LINE}`}</p>
-        </div>
-      )}
+      {!welcome && !connected && saves}
       <StatusLine note={or.note} errorRole="alert" />
       {left && connection === "disconnected" && or.step.at === "idle" && (
         <p className="note">
@@ -203,30 +208,46 @@ function State({
   welcome,
   or,
   reload,
+  saves,
 }: {
   view: OpenRouterView;
   welcome: boolean;
   or: ReturnType<typeof useOpenRouter>;
   reload: () => void;
+  /** The free cloud switch, which stands under the models here. */
+  saves: ReactNode;
 }) {
   switch (view.connection) {
     case "connected":
       return (
-        <>
-          <Account view={view} />
-          {view.today && !view.offline && view.pause !== "noCredit" && <FreeMeter today={view.today} />}
+        <div className="openrouter-columns">
+          <div>
+            <Account view={view} />
+            {view.today && !view.offline && view.pause !== "noCredit" && <FreeMeter today={view.today} />}
+            {!welcome && (
+              <>
+                <Models view={view} busy={or.busy} onPick={(choice) => void or.run(() => pickOpenRouterModel(choice))} />
+                {saves}
+              </>
+            )}
+          </div>
           {!welcome && (
             <>
-              <Models view={view} busy={or.busy} onPick={(choice) => void or.run(() => pickOpenRouterModel(choice))} />
               <FreeRoster
                 view={view}
                 busy={or.busy}
                 onRefresh={() => void or.run(() => refreshOpenRouterModels(false))}
                 onRetain={(on) => void or.run(() => setOpenRouterRetain(on))}
               />
+              <Efficiency
+                saved={view.savedAnswers}
+                busy={or.busy}
+                onReuse={(on) => void or.run(() => setReuseSavedAnswers(on))}
+                onClear={() => void or.run(clearSavedAnswers)}
+              />
             </>
           )}
-        </>
+        </div>
       );
     case "notAllowed":
       return (

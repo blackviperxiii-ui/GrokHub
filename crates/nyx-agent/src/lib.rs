@@ -41,6 +41,7 @@ mod eval;
 mod events;
 pub mod file_checkpoint;
 pub mod fleet_keys;
+pub mod free_response_cache;
 mod gate;
 pub mod grounding;
 pub mod growth;
@@ -250,7 +251,7 @@ pub use run::{
     bind_background_checkpoint, bind_job_tool_set, clear_job_tool_set, run_loop, run_loop_pictures,
     BackgroundCheckpoint, BackgroundCheckpointGuard, EndCause, HaltCheck, JobToolSetGuard,
     LoopEvent, LoopIn, LoopOut, RetryPhase, SteerQueue, StopReason, TurnKept, BUSY_GAVE_UP,
-    REPEAT_REPLAN, TRUNCATED_TOOL,
+    INTERRUPTED, REPEAT_REPLAN, TRUNCATED_TOOL,
 };
 pub use session::{
     active_reactions, append_reaction, append_reply_link, append_turn_route, attach_run,

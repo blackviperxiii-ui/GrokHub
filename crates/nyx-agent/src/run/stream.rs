@@ -12,7 +12,8 @@ use super::events::{
 use super::prepare::PreparedRequest;
 use super::{
     strikes, LoopEvent, LoopIn, RetryPhase, StopReason, TurnKept, BAD_ARGS_RETRIES, BAD_ARGS_STOP,
-    BAD_ARGS_TOOL, BUSY_GAVE_UP, TRUNCATED_STOP, TRUNCATED_STREAK_LIMIT, TRUNCATED_TOOL,
+    BAD_ARGS_TOOL, BUSY_GAVE_UP, INTERRUPTED, TRUNCATED_STOP, TRUNCATED_STREAK_LIMIT,
+    TRUNCATED_TOOL,
 };
 
 /// Times one turn picks itself back up after a busy or dropped model.
@@ -296,6 +297,7 @@ pub(super) fn stream_and_decode_step(
     // `state.router_turn_id`. Retry counts move back onto `state` after.
     let mut retry_attempt = state.retry_attempt;
     let mut retry_open = state.retry_open;
+    let _ = crate::route::free_gate::take_cut();
     let streamed = crate::route::live::stream_routed_for_turn(
         input.client,
         &prepared.req,
@@ -476,11 +478,21 @@ pub(super) fn stream_and_decode_step(
                     content: vec![ContentPart::InputText(nyx_core::strip_turn_labels(&shown))],
                 });
             }
+            // A free model that stopped partway: the next free one goes on
+            // from the words already shown, once a turn.
+            let cut = crate::route::free_gate::take_cut();
+            let partial = !shown.trim().is_empty();
+            let resume = state.resumes < MAX_RESUMES
+                && resumable(&err)
+                && !(cut && std::mem::replace(&mut state.free_cut, true));
+            if partial && (cut || matches!(err, ClientError::FreePool(_))) {
+                on_event(LoopEvent::Interrupted { resuming: resume });
+            }
             // A busy, stalled or dropped model doesn't end the turn: the
             // same step goes again on the next route (the failed model
             // cools down), with every tool result so far, and no "continue"
             // from them.
-            if state.resumes < MAX_RESUMES && resumable(&err) {
+            if resume {
                 state.resumes += 1;
                 // Failover PR 7: the hand-off packet goes in as one
                 // cabin note — who stopped and why, who already failed
@@ -524,7 +536,12 @@ pub(super) fn stream_and_decode_step(
                 return StepOutcome::RetryStep;
             }
             clear_rate_retry(input, state, &mut *on_event);
-            return StepOutcome::Stop(StopReason::Error(final_error(&err)));
+            let why = if cut && partial {
+                INTERRUPTED.into()
+            } else {
+                final_error(&err)
+            };
+            return StepOutcome::Stop(StopReason::Error(why));
         }
     };
 

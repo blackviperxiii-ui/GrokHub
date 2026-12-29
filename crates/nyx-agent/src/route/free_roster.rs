@@ -101,6 +101,23 @@ pub(super) fn next(
     order
 }
 
+/// The whole free order as your settings have it, whatever rests right now.
+pub(crate) fn standing_order(config_dir: &Path) -> Vec<String> {
+    chain(
+        &roster::load(config_dir),
+        &privacy(config_dir),
+        &Need::default(),
+        openrouter::pick(config_dir).as_deref(),
+    )
+}
+
+/// The window every model of the free order has: what a chat can count on
+/// whichever of them answers. `None` when none may.
+pub fn window(config_dir: &Path) -> Option<u64> {
+    let wires = standing_order(config_dir);
+    (!wires.is_empty()).then(|| roster::limits(&roster::load(config_dir), &wires).context)
+}
+
 /// The free models the router may give a step on its own, first to last.
 /// `account` and `providers` are what this decision already read. None until
 /// OpenRouter's own list was read: the bundled one may name models it dropped.
@@ -154,6 +171,8 @@ pub(super) fn collects(config_dir: &Path, sent: &[&str]) -> bool {
 pub(super) enum Skip {
     /// The model asked for is gone: OpenRouter tried no other.
     One,
+    /// The model that was answering failed, and no other was tried.
+    Answering,
     /// OpenRouter tried every model of the request.
     All,
 }
@@ -175,6 +194,11 @@ pub(super) fn skip(err: &ClientError) -> Option<Skip> {
         // The model's own provider is full. A limit on every free model is
         // `FreePool`, and the gate's to wait out.
         ClientError::FreeModelBusy { .. } => Some(Skip::All),
+        // It began to answer, and stopped before it was done.
+        ClientError::CutOff(_) | ClientError::Disconnect | ClientError::IdleTimeout => {
+            Some(Skip::Answering)
+        }
+        ClientError::Protocol(m) if m.starts_with("provider reply") => Some(Skip::Answering),
         _ => None,
     }
 }
@@ -222,16 +246,13 @@ pub(super) fn choose(config_dir: &Path, step: &Step, now_ms: u64) -> Option<Choi
         return (ready && !super::live::cooling(config_dir, &id, now_ms))
             .then_some(Choice::Model(id, PICK_RULE));
     }
+    // What is too long for a model is made to fit before it goes (`free_fit`).
+    let need = Need {
+        ctx_tokens: 0,
+        ..step.need
+    };
     let first = ready
-        .then(|| {
-            next(
-                config_dir,
-                &step.need,
-                pick.as_deref(),
-                step.private,
-                now_ms,
-            )
-        })
+        .then(|| next(config_dir, &need, pick.as_deref(), step.private, now_ms))
         .and_then(|order| order.into_iter().next());
     if first.is_none() && step.local {
         return None;
@@ -476,6 +497,7 @@ pub fn read_at(config_dir: &Path) -> u64 {
 /// Your privacy setting changed: what it refused before may go now.
 pub fn privacy_changed(config_dir: &Path) {
     super::live::clear_free_cool(config_dir);
+    let _ = crate::free_response_cache::clear(config_dir);
 }
 
 // ---- Reading the list ---------------------------------------------------------

@@ -62,7 +62,16 @@ pub(super) fn maybe_compact_before_step(
     let on_device = (input.depth == 0)
         .then(|| window::due(input.conversation_id, input.context_length, history))
         .flatten();
-    let over = on_device.is_some() || prompt_over_limit(input, trigger, projected);
+    let free = FreeChain::of(input, config_dir);
+    // What the background pass goes by: the paid model, or the free chain.
+    let (soft_model, soft_window) = free
+        .as_ref()
+        .map_or((input.model, input.context_length), |f| ("", f.window));
+    let trigger = match &free {
+        Some(_) => FreeChain::trigger(input, history, trigger),
+        None => trigger,
+    };
+    let over = on_device.is_some() || prompt_over_limit(input, free.as_ref(), trigger, projected);
     let rearmed = state.compacted_once.is_none() || state.turns_since_compact >= 1;
     let may_compact = over && rearmed;
     let _local = on_device.filter(|_| may_compact).map(window::OnDevice::set);
@@ -99,6 +108,7 @@ pub(super) fn maybe_compact_before_step(
                     let now = crate::compact::trigger_tokens(history, None);
                     let still = prompt_over_limit(
                         input,
+                        free.as_ref(),
                         now,
                         crate::compact::projected_prompt_tokens(history, None),
                     );
@@ -118,7 +128,8 @@ pub(super) fn maybe_compact_before_step(
             }
         }
     } else if rearmed
-        && crate::compact::bg::soft_due(input.model, input.context_length, trigger, projected)
+        && free.as_ref().is_none_or(|f| f.room_for_background)
+        && crate::compact::bg::soft_due(soft_model, soft_window, trigger, projected)
         && crate::compact::bg::enabled(config_dir)
         && !crate::route::local::is_local(input.model)
         && window::current(input.conversation_id, input.context_length).is_none()
@@ -148,10 +159,51 @@ pub(super) fn maybe_compact_before_step(
     None
 }
 
+/// The free models a chat runs on while only they may answer.
+struct FreeChain {
+    /// The smallest window among them: any may get the next step.
+    window: u64,
+    /// The day's free requests aren't down to what is kept for the person.
+    room_for_background: bool,
+}
+
+impl FreeChain {
+    fn of(input: &LoopIn<'_>, config_dir: &Path) -> Option<Self> {
+        use crate::route::cost_aware::{Quota, QuotaBand};
+        if crate::route::local::is_local(input.model) || !crate::route::free_roster::on(config_dir)
+        {
+            return None;
+        }
+        let window = crate::route::free_roster::window(config_dir)?;
+        let band = Quota::load(config_dir, nyx_core::now_ms()).band;
+        Some(Self {
+            window: window.min(input.context_length),
+            room_for_background: !matches!(band, QuotaBand::Reserve | QuotaBand::Spent),
+        })
+    }
+
+    /// What the next request would hold once it is shortened on this computer
+    /// (`free_fit`), which costs nothing. A summary costs a free request, so
+    /// only what that leaves counts.
+    fn trigger(input: &LoopIn<'_>, history: &[InputItem], trigger: u64) -> u64 {
+        let whole = crate::compact::estimate_input_tokens(history);
+        let left = crate::route::free_fit::tokens_after_trim(history, input.conversation_id);
+        trigger.saturating_sub(whole.saturating_sub(left))
+    }
+}
+
 // Use the same trigger before compaction and after adopting a background
 // result. A provider's model-specific threshold may be lower than the
-// context window or the fixed xAI price step.
-fn prompt_over_limit(input: &LoopIn<'_>, trigger: u64, projected: u64) -> bool {
+// context window or the fixed xAI price step. A free model has no price step.
+fn prompt_over_limit(
+    input: &LoopIn<'_>,
+    free: Option<&FreeChain>,
+    trigger: u64,
+    projected: u64,
+) -> bool {
+    if let Some(free) = free {
+        return crate::compact::needs_auto_compact_at(trigger, free.window);
+    }
     crate::compact::needs_auto_compact_at(trigger, input.context_length)
         || crate::route::live::crosses_long_context(
             &crate::perm::app_config_dir(),

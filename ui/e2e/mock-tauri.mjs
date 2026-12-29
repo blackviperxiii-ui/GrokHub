@@ -709,6 +709,8 @@ const EMPTY_AI_MODELS = {
     freeRemaining: null,
     today: null,
     freeModels: 0,
+    freeContext: null,
+    savedAnswers: { on: true, kept: 0, savedThisWeek: 0 },
     stale: false,
     dataPolicy: "",
     keysPage: "https://openrouter.ai/settings/keys",
@@ -1182,6 +1184,12 @@ export function initScript(theme = "ops-dark") {
           return fix.aiModels;
         case "set_free_cloud":
           fix.aiModels.openrouter.freeCloud = args.on;
+          return structuredClone(fix.aiModels);
+        case "set_reuse_saved_answers":
+          fix.aiModels.openrouter.savedAnswers.on = args.on;
+          return structuredClone(fix.aiModels);
+        case "clear_saved_answers":
+          fix.aiModels.openrouter.savedAnswers.kept = 0;
           return structuredClone(fix.aiModels);
         case "ask_free_cloud":
           return window.__GROKHUB_FREE_CLOUD_ASK__ || "never";

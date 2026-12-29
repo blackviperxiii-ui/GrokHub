@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use nyx_agent::free_response_cache::{self, SavedAnswers};
 use nyx_agent::route::cost_aware;
 use nyx_agent::route::free_roster::{self, Listed};
 use nyx_agent::route::providers::openrouter::{self, KeyFrom, Link, Selection};
@@ -91,6 +92,11 @@ pub struct OpenRouterView {
     /// Free models the automatic order holds. 0 just after connecting, while
     /// the list loads.
     pub free_models: usize,
+    /// The tokens every model of the automatic order can hold. `None` until
+    /// the list is read.
+    pub free_context: Option<u64>,
+    /// Answers kept for tasks that repeat.
+    pub saved_answers: SavedAnswers,
     /// The account was never read, or long enough ago to read again.
     pub stale: bool,
     /// Which of OpenRouter's providers may see chats: "", "zdr" or "allow".
@@ -204,6 +210,10 @@ pub fn view(config_dir: &Path, now_ms: u64) -> OpenRouterView {
             pause,
         }),
         free_models,
+        free_context: (free_models > 0)
+            .then(|| free_roster::window(config_dir))
+            .flatten(),
+        saved_answers: free_response_cache::view(config_dir),
         stale: connected && now_ms.saturating_sub(account.checked_at_ms) >= STALE_MS,
         data_policy: routing.data,
         keys_page: openrouter::KEYS_PAGE.into(),
@@ -318,6 +328,17 @@ fn save_retain(config_dir: &Path, on: bool) -> Result<(), String> {
 /// Whether Auto may answer with free cloud models to save cost.
 pub fn set_free_cloud(config_dir: &Path, on: bool) -> Result<AiModelsView, String> {
     cost_aware::set_enabled(config_dir, on)?;
+    Ok(ai_models::view(config_dir, ""))
+}
+
+/// "Reuse saved answers for repeated tasks".
+pub fn set_reuse_answers(config_dir: &Path, on: bool) -> Result<AiModelsView, String> {
+    free_response_cache::set_enabled(config_dir, on)?;
+    Ok(ai_models::view(config_dir, ""))
+}
+
+pub fn clear_saved_answers(config_dir: &Path) -> Result<AiModelsView, String> {
+    free_response_cache::clear(config_dir)?;
     Ok(ai_models::view(config_dir, ""))
 }
 

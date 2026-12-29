@@ -34,6 +34,44 @@
   line-height: var(--lh-prose);
 }
 
+/* Connected, the card holds two columns, so it takes the whole row. */
+.settings-cards > .openrouter:has(.free-roster) {
+  grid-column: 1 / -1;
+}
+
+/* On an ultrawide a full row would stretch its lines, so the other cards stand
+   beside it. */
+@container (min-width: 2600px) {
+  .settings-cards > .openrouter:has(.free-roster) {
+    grid-column: span 2;
+    grid-row: span 2;
+  }
+}
+
+/* The account and its day next to the free models, one above the other where
+   both don't fit. */
+.openrouter-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+  grid-template-rows: auto 1fr;
+  align-items: start;
+  gap: var(--space-16) var(--space-24);
+  min-width: 0;
+}
+
+/* What follows the list fills the room beside it. */
+.openrouter-columns > .free-roster {
+  grid-row: span 2;
+}
+
+.openrouter-columns > div {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-12);
+  min-width: 0;
+}
+
 .openrouter-saves {
   display: flex;
   flex-direction: column;

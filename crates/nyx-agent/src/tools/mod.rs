@@ -13,6 +13,7 @@ mod defs;
 mod desktop;
 pub(crate) mod fence;
 pub(crate) mod file_ops;
+pub(crate) mod free_modes;
 mod glob;
 mod grep;
 pub(crate) mod hangout;

@@ -299,6 +299,7 @@ fn an_openrouter_request_carries_only_fields_its_model_takes() {
             "provider",
             "session_id",
             "stream",
+            "stream_options",
             "tools"
         ]
     );

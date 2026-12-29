@@ -44,8 +44,9 @@ use compact::{own_start, settle};
 use events::user_message;
 #[cfg(test)]
 use job_tools::bound_job_tool_set;
+pub(crate) use prepare::holds_outside_text;
 #[cfg(test)]
-use prepare::{holds_outside_text, hosted_for_step, scrub_turn_labels};
+use prepare::{hosted_for_step, scrub_turn_labels};
 #[cfg(test)]
 use repeats::escalate_on_stall;
 #[cfg(test)]
@@ -250,6 +251,10 @@ limit before they finished. Say continue and I'll go on in smaller steps.";
 /// Shown when a busy model still couldn't answer after the turn's resumes.
 pub const BUSY_GAVE_UP: &str = "The model is too busy to answer right now, so I stopped after several tries. Send it again in a minute, or pick another model.";
 
+/// A turn that ended partway through an answer. The page shows it as a line
+/// under the words that arrived, with a way to go on.
+pub const INTERRUPTED: &str = "The response was interrupted.";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoopEvent {
     Text(String),
@@ -317,6 +322,11 @@ pub enum LoopEvent {
     /// its length before that attempt. Emitted before a repair continue whose
     /// attempt made no tool call.
     DraftDropped,
+    /// The reply stopped partway. What was shown of it stays. `resuming`: the
+    /// next free model goes on from there.
+    Interrupted {
+        resuming: bool,
+    },
     /// Grounding check on the final reply: cites repo paths that failed verification.
     /// When `replaced_text` is `Some`, a heavy skill reply was replaced with that message.
     Unverified {
@@ -523,6 +533,8 @@ struct TurnState {
     step_on_device: bool,
     /// It ran on a free cloud model the router picked.
     step_on_free: bool,
+    /// A free model stopped partway through an answer in this turn.
+    free_cut: bool,
     strikes: strikes::Strikes,
     nonstop_guard: Option<crate::code_panel::NonstopGuard>,
     edited_files_in_turn: HashSet<String>,
@@ -674,6 +686,7 @@ impl TurnState {
             step_model: None,
             step_on_device: false,
             step_on_free: false,
+            free_cut: false,
             strikes: strikes::Strikes::default(),
             nonstop_guard,
             edited_files_in_turn: HashSet::new(),

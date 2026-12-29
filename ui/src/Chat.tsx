@@ -287,6 +287,8 @@ export type Item =
   | ({ kind: "tools"; text: string; fold?: Fold } & TraceClock)
   /** Halt stopped this reply. */
   | { kind: "halted" }
+  /** The reply above stopped partway, and its words stay. Never saved. */
+  | { kind: "interrupted" }
   /** What a slash command did. It stays in the log and never reaches the model. */
   | { kind: "slash"; command: string; text: string }
   /** Changes, Review, Test or Ship in a chat with a project attached. */
@@ -338,6 +340,8 @@ function keepResend(items: Item[], resend: AskResend): Item[] {
   return items;
 }
 export const HALTED_LINE = "Halted. This reply stopped, and nothing more ran.";
+/** Under a reply that broke off, and the error the turn then ends with (`run::INTERRUPTED`). */
+export const INTERRUPTED_LINE = "The response was interrupted.";
 /** Shown on the turn while a rate-limit wait is still going. */
 export const RATE_RETRYING = "Rate limited, retrying";
 /** Shown on the turn once a rate-limit wait recovered. */
@@ -565,6 +569,9 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       if (sameTurnReply(items, event.text)) return items;
       return [...items, { kind: "assistant", text: event.text, streaming: true }];
     }
+    // The next words, if the reply goes on by itself, start their own bubble.
+    case "interrupted":
+      return [...items, { kind: "interrupted" }];
     // A repair retry drops the attempt that made no tool call. Its bubble
     // folds into a thought where it stood, so the reply never flashes and
     // vanishes; the turn's save keeps it there too. A tool card after that
@@ -1231,6 +1238,12 @@ function LogItem({
           {HALTED_LINE}
         </p>
       );
+    case "interrupted":
+      return (
+        <p className="interrupted-line" role="status">
+          {INTERRUPTED_LINE}
+        </p>
+      );
     case "retry":
       if (item.until) {
         return (
@@ -1364,7 +1377,7 @@ function estimateVirtualRowHeight(row: VirtualLogRow | undefined, stayOpen: bool
     const approxLines = 1 + lineBreaks + Math.floor((item.text?.length ?? 0) / 72);
     return Math.min(480, Math.max(54, approxLines * 22 + 34));
   }
-  if (item.kind === "halted" || item.kind === "retry" || item.kind === "modelLine" || item.kind === "slash") return 48;
+  if (item.kind === "halted" || item.kind === "interrupted" || item.kind === "retry" || item.kind === "modelLine" || item.kind === "slash") return 48;
   return 112;
 }
 
@@ -4656,7 +4669,14 @@ function ChatInner({
           onLocal={remote ? undefined : () => void noteRouteOverride(conversationId, "keep_local").then(sendAgain)}
         />
       )}
-      {error && !freeStop && (
+      {error === INTERRUPTED_LINE && !busyHere && (
+        <div className="interrupted-actions">
+          <button type="button" onClick={() => void deliver("Continue", [], false)}>
+            Continue
+          </button>
+        </div>
+      )}
+      {error && !freeStop && error !== INTERRUPTED_LINE && (
         <div className="error" role="alert">
           <span>{error}</span>
           {needsSettings(error) && (

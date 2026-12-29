@@ -217,6 +217,27 @@ pub(crate) async fn set_free_cloud(
     off_main(move || openrouter_account::set_free_cloud(&dir, on)).await?
 }
 
+/// Keep free models' answers to repeated tasks, or stop.
+#[tauri::command]
+pub(crate) async fn set_reuse_saved_answers(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::set_reuse_answers(&dir, on)).await?
+}
+
+/// Drop the answers kept for repeated tasks.
+#[tauri::command]
+pub(crate) async fn clear_saved_answers(
+    state: State<'_, ShellState>,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::clear_saved_answers(&dir)).await?
+}
+
 /// Whether to ask about free cloud models, which happens once per person.
 #[tauri::command]
 pub(crate) async fn ask_free_cloud(

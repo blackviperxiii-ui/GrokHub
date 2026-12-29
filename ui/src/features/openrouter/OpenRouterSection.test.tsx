@@ -7,6 +7,7 @@ import type { AiModelsView, OpenRouterSignIn, OpenRouterSignInStatus, OpenRouter
 const api = vi.hoisted(() => ({
   allowAiProvider: vi.fn<(id: string) => Promise<AiModelsView>>(),
   checkOpenRouter: vi.fn<() => Promise<AiModelsView>>(),
+  clearSavedAnswers: vi.fn<() => Promise<AiModelsView>>(),
   connectOpenRouterKey: vi.fn<(key: string) => Promise<AiModelsView>>(),
   disconnectOpenRouter: vi.fn<() => Promise<AiModelsView>>(),
   finishOpenRouterCodeSignIn: vi.fn<(code: string) => Promise<AiModelsView>>(),
@@ -16,6 +17,7 @@ const api = vi.hoisted(() => ({
   refreshOpenRouterModels: vi.fn<(due: boolean) => Promise<AiModelsView>>(),
   setFreeCloud: vi.fn<(on: boolean) => Promise<AiModelsView>>(),
   setOpenRouterRetain: vi.fn<(on: boolean) => Promise<AiModelsView>>(),
+  setReuseSavedAnswers: vi.fn<(on: boolean) => Promise<AiModelsView>>(),
   startOpenRouterCodeSignIn: vi.fn<() => Promise<OpenRouterSignIn>>(),
   startOpenRouterSignIn: vi.fn<() => Promise<OpenRouterSignIn>>(),
   stopOpenRouterSignIn: vi.fn<() => Promise<void>>(),
@@ -443,6 +445,52 @@ describe("free cloud models to save cost", () => {
     await userEvent.click(screen.getByRole("menuitem", { name: "Disconnect" }));
     await waitFor(() => expect(save()).not.toBeChecked());
     expect(screen.getByText(/Works once OpenRouter is connected\./)).toBeInTheDocument();
+  });
+});
+
+describe("Efficiency", () => {
+  const SAVED = { on: true, kept: 3, savedThisWeek: 12 };
+  const efficiency = () => screen.getByRole("group", { name: "Efficiency" });
+  const reuse = () => within(efficiency()).getByRole("switch", { name: "Reuse saved answers for repeated tasks" });
+
+  it("starts on with nothing saved, and no button to clear it", () => {
+    show(CONNECTED);
+    expect(reuse()).toHaveAttribute("aria-checked", "true");
+    expect(within(efficiency()).getByRole("status")).toHaveTextContent(/^No saved answers yet$/);
+    expect(within(efficiency()).queryByRole("button")).toBeNull();
+  });
+
+  it("clears in one click, by keyboard too, and keeps the week's count", async () => {
+    api.clearSavedAnswers.mockResolvedValue(page({ ...CONNECTED, savedAnswers: { ...SAVED, kept: 0 } }));
+    show({ ...CONNECTED, savedAnswers: SAVED });
+    expect(within(efficiency()).getByRole("status")).toHaveTextContent(/^Saved 12 free requests this week$/);
+    button("Clear saved answers").focus();
+    await userEvent.keyboard("{Enter}");
+    expect(api.clearSavedAnswers).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Clear saved answers" })).toBeNull();
+    expect(within(efficiency()).getByRole("status")).toHaveTextContent("Saved 12 free requests this week");
+  });
+
+  it("turns off with one click", async () => {
+    api.setReuseSavedAnswers.mockImplementation((on) =>
+      Promise.resolve(page({ ...CONNECTED, savedAnswers: { ...SAVED, on } })),
+    );
+    show({ ...CONNECTED, savedAnswers: { ...SAVED, savedThisWeek: 1 } });
+    expect(within(efficiency()).getByRole("status")).toHaveTextContent(/^Saved 1 free request this week$/);
+    await userEvent.click(reuse());
+    expect(api.setReuseSavedAnswers.mock.calls).toEqual([[false]]);
+    expect(reuse()).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("is there while free models are paused or offline, and not before connecting", () => {
+    for (const over of [{ pause: "dailyCap" as const }, { offline: true }]) {
+      const { unmount } = show({ ...CONNECTED, ...over, savedAnswers: SAVED });
+      expect(button("Clear saved answers")).toBeEnabled();
+      unmount();
+    }
+    show();
+    expect(screen.queryByRole("group", { name: "Efficiency" })).toBeNull();
   });
 });
 

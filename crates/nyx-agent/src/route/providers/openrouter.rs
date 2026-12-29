@@ -416,6 +416,7 @@ pub fn disconnect(config_dir: &Path) -> Result<(), String> {
             });
         }
     }
+    keep(crate::free_response_cache::clear(config_dir));
     failed.take().map_or(Ok(()), Err)
 }
 

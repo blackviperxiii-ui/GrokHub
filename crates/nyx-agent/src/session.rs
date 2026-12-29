@@ -1548,6 +1548,7 @@ pub fn delete_session(id: &str) -> Result<(), String> {
     crate::session_tools::forget_session(&id);
     crate::held::forget_session(&id);
     crate::lead::set_lead_session(&id, false);
+    crate::free_response_cache::forget_chat(&crate::perm::app_config_dir(), &id);
     bump_history();
     Ok(())
 }

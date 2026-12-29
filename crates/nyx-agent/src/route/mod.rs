@@ -27,6 +27,7 @@ pub mod difficulty;
 pub mod escalate;
 pub mod feedback;
 pub mod fleet_compute;
+pub(crate) mod free_fit;
 pub(crate) mod free_gate;
 pub mod free_roster;
 pub mod frontier_usage;
@@ -299,8 +300,25 @@ pub struct Routed {
 /// Send one call to its provider. An unknown provider is an error, never a
 /// silent fallback to another one. The router picks the model and effort for a
 /// listed class, and pauses when no healthy model can take it; the route record
-/// logs what was sent.
+/// logs what was sent. A task a free model already answered isn't sent again
+/// ([`crate::free_response_cache`]).
 pub fn call_model(
+    client: &dyn ModelClient,
+    call: &ModelCall,
+    cancel: &CancelToken,
+) -> Result<Routed, ClientError> {
+    let dir = crate::perm::app_config_dir();
+    let mut tokens = CallTokens::default();
+    let out =
+        crate::free_response_cache::reuse(&dir, &call.class, &call.request(), cancel, || {
+            let routed = send_call(client, call, cancel)?;
+            tokens = routed.tokens;
+            Ok(routed.out)
+        })?;
+    Ok(Routed { out, tokens })
+}
+
+fn send_call(
     client: &dyn ModelClient,
     call: &ModelCall,
     cancel: &CancelToken,

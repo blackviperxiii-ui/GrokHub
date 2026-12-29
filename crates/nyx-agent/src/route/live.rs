@@ -3571,7 +3571,16 @@ pub fn stream_routed(
     sink: &mut dyn FnMut(StreamEvent),
     class: &str,
 ) -> Result<TurnOutput, ClientError> {
-    stream_routed_for_turn(client, req, cancel, sink, class, None, None)
+    let dir = crate::perm::app_config_dir();
+    let mut asked = false;
+    let turn = crate::free_response_cache::reuse(&dir, class, req, cancel, || {
+        asked = true;
+        stream_routed_for_turn(client, req, cancel, sink, class, None, None)
+    })?;
+    if !asked {
+        sink(StreamEvent::TextDelta(turn.text.clone()));
+    }
+    Ok(turn)
 }
 
 /// The native turn loop keeps this identity across tool steps, input

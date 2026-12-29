@@ -22,6 +22,8 @@ use super::store::{models_dir, read_json, write_json};
 pub const ROSTER_FILE: &str = "openrouter_free_roster.json";
 /// A list older than this is read again.
 pub const ROSTER_MAX_AGE_MS: u64 = 4 * 60 * 60 * 1000;
+/// The window of OpenRouter's free router, for when its row gives none.
+pub const ROUTER_CONTEXT: u64 = 200_000;
 
 /// How a listed model stands with OpenRouter.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +53,15 @@ pub struct FreeModel {
     pub vision: bool,
     #[serde(default)]
     pub structured: bool,
+    /// The most tokens it writes in one answer. `None`: nobody says.
+    #[serde(default)]
+    pub max_output: Option<u64>,
+    /// The request fields it takes. Empty: nobody says.
+    #[serde(default)]
+    pub takes: Vec<String>,
+    /// It always reasons first, and refuses a request not to.
+    #[serde(default)]
+    pub must_reason: bool,
     #[serde(default)]
     pub standing: Standing,
 }
@@ -103,6 +114,9 @@ fn bundled() -> FreeRoster {
                 tools: p.tools == Some(true),
                 vision: p.input.is_some_and(|i| i.iter().any(|x| x == "image")),
                 structured: p.structured == Some(true),
+                max_output: p.max_output,
+                takes: Vec::new(),
+                must_reason: p.thinking_off == Some(false),
                 standing: Standing::Unchecked,
                 id,
             })
@@ -120,11 +134,12 @@ fn router() -> FreeModel {
     FreeModel {
         id: OPENROUTER_FREE_ROUTER.into(),
         name: "Free Models Router".into(),
-        context: None,
+        context: Some(ROUTER_CONTEXT),
         tools: true,
         vision: true,
         structured: true,
         standing: Standing::Ok,
+        ..FreeModel::default()
     }
 }
 
@@ -145,6 +160,11 @@ fn has(list: &Value, word: &str) -> bool {
         .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(word)))
 }
 
+/// A token count that says something: OpenRouter sends `null` for unknown.
+fn tokens(v: &Value) -> Option<u64> {
+    v.as_u64().filter(|n| *n > 0)
+}
+
 /// One `GET /models` row as a free chat model. `today` is `YYYY-MM-DD`.
 fn free_row(row: &Value, today: &str) -> Option<FreeModel> {
     let id = row["id"].as_str()?.trim();
@@ -162,10 +182,19 @@ fn free_row(row: &Value, today: &str) -> Option<FreeModel> {
     Some(FreeModel {
         id: id.to_string(),
         name: row["name"].as_str().unwrap_or(id).trim().to_string(),
-        context: row["context_length"].as_u64(),
+        context: tokens(&row["context_length"])
+            .or_else(|| (id == OPENROUTER_FREE_ROUTER).then_some(ROUTER_CONTEXT)),
         tools: has(takes, "tools"),
         vision: has(&arch["input_modalities"], "image"),
         structured: has(takes, "structured_outputs") || has(takes, "response_format"),
+        max_output: tokens(&row["top_provider"]["max_completion_tokens"]),
+        takes: takes
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect(),
+        must_reason: row["reasoning"]["mandatory"] == true,
         standing: if id.starts_with('~') {
             Standing::Alias
         } else {
@@ -194,9 +223,18 @@ fn down(endpoint: &Value) -> bool {
         == Some(0.0)
 }
 
+/// The free endpoints of a model, taken together. Any of them may get the
+/// request, so the smallest limits count.
+#[derive(Debug, PartialEq, Eq)]
+struct Endpoints {
+    standing: Standing,
+    context: Option<u64>,
+    max_output: Option<u64>,
+}
+
 /// What `GET /models/<id>/endpoints` says about `id`: `Ok(None)` when no
 /// endpoint can answer it for free, `Err` when the answer says nothing.
-fn standing_of(id: &str, status: u16, body: &str) -> Result<Option<Standing>, String> {
+fn endpoints_of(id: &str, status: u16, body: &str) -> Result<Option<Endpoints>, String> {
     if status == 404 {
         return Ok(None);
     }
@@ -212,16 +250,32 @@ fn standing_of(id: &str, status: u16, body: &str) -> Result<Option<Standing>, St
         .filter(|e| e["model_id"].as_str().is_none_or(|m| m == id))
         .filter(|e| free_price(&e["pricing"]) && !down(e))
         .collect();
-    Ok(if usable.is_empty() {
-        None
-    } else if usable
+    if usable.is_empty() {
+        return Ok(None);
+    }
+    let least = |fields: &[&str]| {
+        usable
+            .iter()
+            .flat_map(|e| fields.iter().filter_map(|f| tokens(&e[*f])))
+            .min()
+    };
+    let answers = usable
         .iter()
-        .any(|e| e["status"].as_i64().unwrap_or(0) >= 0)
-    {
-        Some(Standing::Ok)
-    } else {
-        Some(Standing::Degraded)
-    })
+        .any(|e| e["status"].as_i64().unwrap_or(0) >= 0);
+    Ok(Some(Endpoints {
+        standing: if answers {
+            Standing::Ok
+        } else {
+            Standing::Degraded
+        },
+        context: least(&["context_length", "max_prompt_tokens"]),
+        max_output: least(&["max_completion_tokens"]),
+    }))
+}
+
+/// The smaller of two limits; an unknown one doesn't count.
+fn tighter(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a.into_iter().chain(b).min()
 }
 
 /// Reads one address under OpenRouter's base: the status and the body.
@@ -252,11 +306,18 @@ pub fn read(get: Get<'_>, old: &FreeRoster, now_ms: u64) -> Result<(FreeRoster, 
         if m.id != OPENROUTER_FREE_ROUTER && m.standing != Standing::Alias {
             // The whole id, `:free` included: without it this is the paid model.
             let answer = get(&format!("/models/{}/endpoints", m.id));
-            match answer.and_then(|(status, body)| standing_of(&m.id, status, &body)) {
-                Ok(Some(standing)) => m.standing = standing,
+            match answer.and_then(|(status, body)| endpoints_of(&m.id, status, &body)) {
+                Ok(Some(e)) => {
+                    m.standing = e.standing;
+                    m.context = tighter(m.context, e.context);
+                    m.max_output = tighter(m.max_output, e.max_output);
+                }
                 Ok(None) => continue,
                 Err(_) => {
-                    m.standing = old.get(&m.id).map_or(Standing::Unchecked, |o| o.standing);
+                    let known = old.get(&m.id);
+                    m.standing = known.map_or(Standing::Unchecked, |o| o.standing);
+                    m.context = tighter(m.context, known.and_then(|o| o.context));
+                    m.max_output = tighter(m.max_output, known.and_then(|o| o.max_output));
                 }
             }
         }
@@ -382,6 +443,52 @@ pub fn chain(
         }
     }
     out
+}
+
+/// What every model of a chain can take. Any of them may answer a request, so
+/// it has to fit them all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The smallest window.
+    pub context: u64,
+    /// The smallest cap on an answer. `None`: no model states one.
+    pub max_output: Option<u64>,
+    /// At least one of them always reasons.
+    pub must_reason: bool,
+}
+
+/// The limits the models `ids` share. A model that states no limit doesn't
+/// lower it; when none states a window, the free router's stands in.
+pub fn limits(roster: &FreeRoster, ids: &[String]) -> Limits {
+    let models = || ids.iter().filter_map(|id| roster.get(id));
+    Limits {
+        context: models()
+            .filter_map(|m| {
+                m.context
+                    .or_else(|| (m.id == OPENROUTER_FREE_ROUTER).then_some(ROUTER_CONTEXT))
+            })
+            .min()
+            .unwrap_or(ROUTER_CONTEXT),
+        max_output: models().filter_map(|m| m.max_output).min(),
+        must_reason: models().any(|m| m.must_reason),
+    }
+}
+
+/// Whether every model of `ids` takes the request field `field`. `None` when
+/// none says no, but not all of them say.
+pub fn all_take(roster: &FreeRoster, ids: &[String], field: &str) -> Option<bool> {
+    let mut unknown = false;
+    for id in ids {
+        match roster.get(id) {
+            Some(m) if !m.takes.is_empty() => {
+                if !m.takes.iter().any(|t| t == field) {
+                    return Some(false);
+                }
+            }
+            _ => unknown = true,
+        }
+    }
+    (!unknown && !ids.is_empty()).then_some(true)
 }
 
 #[cfg(test)]

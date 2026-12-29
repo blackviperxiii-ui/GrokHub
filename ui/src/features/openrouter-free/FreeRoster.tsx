@@ -44,6 +44,7 @@ export function FreeRoster({
           ))}
         </ol>
       )}
+      {order.length > 0 && view.freeContext !== null && <p className="note">{labels.contextLine(view.freeContext)}</p>}
       {others.length > 0 && (
         <details>
           <summary>Other free models ({others.length})</summary>

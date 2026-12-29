@@ -751,7 +751,11 @@ pub fn forget(
         (false, Some(text)) => nyx_agent::Forget::Ask { text, later },
         (false, None) => return Err(NO_MESSAGE.into()),
     };
-    Ok(nyx_agent::forget_message(id, what)? == nyx_agent::Forgotten::Removed)
+    let gone = nyx_agent::forget_message(id, what)? == nyx_agent::Forgotten::Removed;
+    if gone {
+        nyx_agent::free_response_cache::forget_chat(config_dir, id);
+    }
+    Ok(gone)
 }
 
 /// Delete message… with no message named.
