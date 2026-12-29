@@ -7,6 +7,7 @@ mod brief;
 pub mod instant;
 mod local_sort;
 pub mod playbook;
+pub mod playbook_draft;
 mod policy;
 
 #[cfg(test)]

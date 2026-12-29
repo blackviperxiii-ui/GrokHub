@@ -57,6 +57,7 @@ mod lead;
 mod ledger;
 mod local_harness;
 mod loopback;
+mod loopback_local;
 mod lru_map;
 pub mod matter;
 pub mod mcp;

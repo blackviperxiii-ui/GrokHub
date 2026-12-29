@@ -6,7 +6,7 @@ use tauri::{AppHandle, State};
 use crate::claude_chat;
 use crate::{
     ai_models, capabilities, chatgpt_sign_in, local_ai, local_engine, local_use, model_library,
-    off_main, opener, openrouter_sign_in, prompt_tidy, ShellState,
+    off_main, opener, openrouter_account, openrouter_sign_in, prompt_tidy, ShellState,
 };
 
 #[tauri::command]
@@ -64,19 +64,21 @@ pub(crate) async fn add_ai_provider(
 }
 
 /// Opens OpenRouter's sign-in page in the browser, or hands back the link of
-/// the one that waits. The key it brings back is saved like a pasted one
-/// (`wait_openrouter_sign_in`).
+/// the one that waits. `wait_openrouter_sign_in` ends with it connected.
 #[tauri::command]
 pub(crate) async fn start_openrouter_sign_in(
     state: State<'_, ShellState>,
 ) -> Result<openrouter_sign_in::SignInStarted, String> {
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
     let dir = state.config_dir.clone();
-    off_main(move || openrouter_sign_in::start(&dir, opener::open)).await?
+    off_main(move || {
+        openrouter_sign_in::start(&dir, opener::open, openrouter_account::other_ai(&dir))
+    })
+    .await?
 }
 
-/// Waits for the browser sign-in to end: the page with the key saved, or why
-/// it wasn't.
+/// Waits for the browser sign-in to end: the page with OpenRouter connected,
+/// or why it isn't.
 #[tauri::command]
 pub(crate) async fn wait_openrouter_sign_in() -> Result<ai_models::AiModelsView, String> {
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
@@ -95,6 +97,73 @@ pub(crate) async fn openrouter_sign_in_status() -> Result<openrouter_sign_in::Si
 #[tauri::command]
 pub(crate) async fn stop_openrouter_sign_in() -> Result<(), String> {
     off_main(openrouter_sign_in::stop).await
+}
+
+/// Opens OpenRouter's page that shows a code to paste, for a browser that
+/// can't come back to this computer.
+#[tauri::command]
+pub(crate) async fn start_openrouter_code_sign_in(
+    state: State<'_, ShellState>,
+) -> Result<openrouter_sign_in::SignInStarted, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_sign_in::start_code(&dir, opener::open)).await?
+}
+
+/// Trades the pasted code in and connects OpenRouter.
+#[tauri::command]
+pub(crate) async fn finish_openrouter_code_sign_in(
+    state: State<'_, ShellState>,
+    code: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        openrouter_sign_in::finish_code(&dir, &code, openrouter_account::other_ai(&dir))
+    })
+    .await?
+}
+
+/// Connects OpenRouter with a key the person has, once OpenRouter knows it.
+#[tauri::command]
+pub(crate) async fn connect_openrouter_key(
+    state: State<'_, ShellState>,
+    key: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_sign_in::paste_key(&dir, &key, openrouter_account::other_ai(&dir)))
+        .await?
+}
+
+/// Removes OpenRouter's key and grant and what was read about the account.
+#[tauri::command]
+pub(crate) async fn disconnect_openrouter(
+    state: State<'_, ShellState>,
+) -> Result<ai_models::AiModelsView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::disconnect(&dir)).await?
+}
+
+/// Reads the OpenRouter account again. Asks nothing of a model.
+#[tauri::command]
+pub(crate) async fn check_openrouter(
+    state: State<'_, ShellState>,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::check(&dir)).await?
+}
+
+/// Picks "Free — automatic", or lets Auto use paid models too.
+#[tauri::command]
+pub(crate) async fn set_openrouter_free_only(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::set_free_only(&dir, on)).await?
 }
 
 /// ChatGPT plan status: signed in or not, whether OpenAI is allowed, models.

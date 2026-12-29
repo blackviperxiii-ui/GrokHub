@@ -30,6 +30,8 @@ export interface Settings {
   hasApiKey: boolean;
   /** Signed in with Grok: who, when xAI said. */
   signedIn?: SignedIn | null;
+  /** An added provider can answer chats, so no xAI sign-in is needed. */
+  providerReady?: boolean;
   /** The folder picked in Settings, empty for the default. */
   workspace: string;
   /** The folder the agent actually works in. */
@@ -4670,6 +4672,23 @@ export function savePlaybook(text: string): Promise<[string, PlaybookPage]> {
   return invoke<[string, PlaybookPage]>("save_playbook", { text });
 }
 
+/** A playbook written from a plain description. It is not saved. */
+export interface PlaybookDraft {
+  name: string;
+  text: string;
+  /** Why Save would refuse it as it stands. */
+  problem: string | null;
+}
+
+/** `requestId` is what `cancelPlaybookDraft` stops. */
+export function draftPlaybook(requestId: string, description: string): Promise<PlaybookDraft> {
+  return invoke<PlaybookDraft>("draft_playbook", { requestId, description });
+}
+
+export function cancelPlaybookDraft(requestId: string): Promise<void> {
+  return invoke("cancel_playbook_draft", { requestId });
+}
+
 /** The copy's id, then the page. */
 export function duplicatePlaybook(id: string): Promise<[string, PlaybookPage]> {
   return invoke<[string, PlaybookPage]>("duplicate_playbook", { id });
@@ -6878,7 +6897,29 @@ export interface AiModelsView {
   tableBuiltAt: number;
   locked: string;
   webSearch: AiWebSearch;
+  openrouter: OpenRouterView;
   status: string;
+}
+
+/** The OpenRouter section (src-tauri/src/openrouter_account.rs). Never a key or a code. */
+export interface OpenRouterView {
+  connection: "disconnected" | "notAllowed" | "connected" | "reconnect" | "keychainOff";
+  /** What stops free models right now on a connection that is fine. */
+  pause: "rateLimited" | "dailyCap" | "noCredit" | null;
+  offline: boolean;
+  /** Auto picks only free models there. */
+  freeOnly: boolean;
+  freeLimit: number | null;
+  freeRemaining: number | null;
+  /** 0 just after connecting, while the list loads. */
+  freeModels: number;
+  /** The account was read long enough ago to read again. */
+  stale: boolean;
+  /** "", "zdr" or "allow": which of OpenRouter's providers may see chats. */
+  dataPolicy: string;
+  keysPage: string;
+  /** Why nothing could be saved, in this computer's own words. */
+  keychainHelp: string;
 }
 
 export function getAiModels(): Promise<AiModelsView> {
@@ -6940,28 +6981,59 @@ export interface OpenRouterSignIn {
   why: string;
 }
 
-/** Opens OpenRouter's sign-in page, or hands back the one that waits. The key it brings back is saved like a pasted one. */
+/** Opens OpenRouter's sign-in page, or hands back the one that waits. */
 export function startOpenRouterSignIn(): Promise<OpenRouterSignIn> {
   return invoke<OpenRouterSignIn>("start_openrouter_sign_in");
 }
 
-/** Waits for the browser sign-in to end: the page with the key saved, or why it wasn't. */
+/** Waits for the browser sign-in to end: the page with OpenRouter connected, or why it isn't. */
 export function waitOpenRouterSignIn(): Promise<AiModelsView> {
   return invoke<AiModelsView>("wait_openrouter_sign_in");
 }
 
-/** What a page that just loaded picks up: a sign-in that waits. */
+/** What a page that just loaded picks up: a sign-in that waits for the browser, or for its code. */
 export interface OpenRouterSignInStatus {
   waiting: OpenRouterSignIn | null;
+  code: OpenRouterSignIn | null;
 }
 
 export function openRouterSignInStatus(): Promise<OpenRouterSignInStatus> {
   return invoke<OpenRouterSignInStatus>("openrouter_sign_in_status");
 }
 
-/** Stops a browser sign-in that waits; its wait ends with `OPENROUTER_STOPPED`. */
+/** Stops a sign-in that waits, for the browser or for its code. */
 export function stopOpenRouterSignIn(): Promise<void> {
   return invoke<void>("stop_openrouter_sign_in");
+}
+
+/** Opens OpenRouter's page that shows a code, for a browser that can't come back to this computer. */
+export function startOpenRouterCodeSignIn(): Promise<OpenRouterSignIn> {
+  return invoke<OpenRouterSignIn>("start_openrouter_code_sign_in");
+}
+
+/** Trades the pasted code in and connects OpenRouter. */
+export function finishOpenRouterCodeSignIn(code: string): Promise<AiModelsView> {
+  return invoke<AiModelsView>("finish_openrouter_code_sign_in", { code });
+}
+
+/** Connects OpenRouter with a key you have, once OpenRouter knows it. */
+export function connectOpenRouterKey(key: string): Promise<AiModelsView> {
+  return invoke<AiModelsView>("connect_openrouter_key", { key });
+}
+
+/** Removes OpenRouter's key and permission and what was read about the account. */
+export function disconnectOpenRouter(): Promise<AiModelsView> {
+  return invoke<AiModelsView>("disconnect_openrouter");
+}
+
+/** Reads the OpenRouter account again. Asks nothing of a model. */
+export function checkOpenRouter(): Promise<AiModelsView> {
+  return invoke<AiModelsView>("check_openrouter");
+}
+
+/** Auto uses only free OpenRouter models, or paid ones too. */
+export function setOpenRouterFreeOnly(on: boolean): Promise<AiModelsView> {
+  return invoke<AiModelsView>("set_openrouter_free_only", { on });
 }
 
 export interface ChatGptPlanModel {

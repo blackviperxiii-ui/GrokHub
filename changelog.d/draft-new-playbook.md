@@ -1,0 +1,1 @@
+- Settings → Playbooks: New playbook asks what the playbook should help with, and Nyx Agent writes a draft that opens in the editor. Nothing is saved until you click Save, and drafting can be cancelled.

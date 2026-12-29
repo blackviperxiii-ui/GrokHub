@@ -208,6 +208,7 @@ import {
   type TraceClock,
   type TraceItem,
 } from "./features/trace-tree/trace";
+import { PROVIDERS_CHANGED } from "./features/openrouter/providersChanged";
 import { LiveTimer, TraceTree } from "./features/trace-tree/TraceTree";
 import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
 function escapeMessageId(targetId: string): string {
@@ -1805,7 +1806,7 @@ function ChatInner({
     [shot.chips, row.chips],
   );
   const signedOutCard = useSignedOutCard({
-    active: items.length === 0 && !busy && !!settings && !settings.hasApiKey && !settings.signedIn,
+    active: items.length === 0 && !busy && !!settings && !settings.hasApiKey && !settings.signedIn && !settings.providerReady,
     remote,
     grok: grokSignIn,
     onSignIn,
@@ -1847,7 +1848,12 @@ function ChatInner({
   const activePrints = useActivePrints(!remote && !embedded && active && leftWide && inShell());
 
   useEffect(() => {
-    if (active) getSettings().then(setSettings, () => {});
+    if (!active) return;
+    const read = () => void getSettings().then(setSettings, () => {});
+    read();
+    // OpenRouter may connect while this chat waits for an AI.
+    window.addEventListener(PROVIDERS_CHANGED, read);
+    return () => window.removeEventListener(PROVIDERS_CHANGED, read);
   }, [active, tuned]);
 
   useEffect(() => {
