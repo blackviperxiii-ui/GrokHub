@@ -229,7 +229,7 @@ describe("AutoNote", () => {
 describe("Settings pages", () => {
   beforeEach(() => mock.autoSetup.mockReset());
 
-  it("lists what auto setup set, with Undo or Hand back", async () => {
+  it("lists what auto setup set, with Undo or Hand back and inline confirm for Forget", async () => {
     const reply: AutoReply = {
       ...BASE,
       firstRun: false,
@@ -242,13 +242,91 @@ describe("Settings pages", () => {
     render(<AutoSetupPage />);
     expect(await screen.findByText("150%. Windows shows text at 150%.")).toBeInTheDocument();
     expect(mock.autoSetup).toHaveBeenCalledWith({ act: "view" });
+
+    // Undo and Hand back remain one-click with no confirm row.
     await userEvent.click(screen.getByRole("button", { name: "Undo Text size" }));
     expect(mock.autoSetup).toHaveBeenLastCalledWith({ act: "undo", key: "textSize" });
+    expect(screen.queryByRole("group", { name: "Forget what auto setup learned?" })).toBeNull();
+
     await userEvent.click(screen.getByRole("button", { name: "Hand back Theme" }));
     expect(mock.autoSetup).toHaveBeenLastCalledWith({ act: "handBack", key: "theme" });
-    expect(await screen.findByText("Theme is Nyx Agent's to tune again.")).toBeInTheDocument();
+    const startOver = screen.getByRole("heading", { name: "Start over" }).closest<HTMLElement>(".settings-group")!;
+    expect(await within(startOver).findByRole("status")).toHaveTextContent("Theme is Nyx Agent's to tune again.");
+
+    // Forget what you learned opens inline ConfirmRow; Keep cancels without calling autoSetup.
+    mock.autoSetup.mockClear();
     await userEvent.click(screen.getByRole("button", { name: "Forget what you learned" }));
+    const confirm = screen.getByRole("group", { name: "Forget what auto setup learned?" });
+    expect(within(startOver).getByRole("group", { name: "Forget what auto setup learned?" })).toBeVisible();
+    expect(mock.autoSetup).not.toHaveBeenCalled();
+
+    await userEvent.click(within(confirm).getByRole("button", { name: "Keep" }));
+    expect(screen.queryByRole("group", { name: "Forget what auto setup learned?" })).toBeNull();
+    expect(mock.autoSetup).not.toHaveBeenCalled();
+
+    // Confirming Forget sends the request, closes the row, and shows status beside Start over.
+    await userEvent.click(screen.getByRole("button", { name: "Forget what you learned" }));
+    const confirmAgain = screen.getByRole("group", { name: "Forget what auto setup learned?" });
+    await userEvent.click(within(confirmAgain).getByRole("button", { name: "Forget" }));
+    expect(mock.autoSetup).toHaveBeenCalledTimes(1);
     expect(mock.autoSetup).toHaveBeenLastCalledWith({ act: "forget" });
+    expect(screen.queryByRole("group", { name: "Forget what auto setup learned?" })).toBeNull();
+    expect(await within(startOver).findByRole("status")).toHaveTextContent("Forgot what auto setup learned.");
+  });
+
+  it("disables AutoSetupPage buttons while a request runs and prevents duplicate sends", async () => {
+    const reply: AutoReply = {
+      ...BASE,
+      firstRun: false,
+      rows: [
+        { key: "textSize", label: "Text size", text: "150%.", undo: true },
+        { key: "theme", label: "Theme", text: "Dark.", undo: false },
+      ],
+    };
+    let finish!: (next: AutoReply) => void;
+    mock.autoSetup.mockResolvedValueOnce(reply).mockImplementationOnce(
+      () =>
+        new Promise<AutoReply>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(<AutoSetupPage />);
+    expect(await screen.findByRole("button", { name: "Undo Text size" })).toBeEnabled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Forget what you learned" }));
+    const confirm = screen.getByRole("group", { name: "Forget what auto setup learned?" });
+    const forgetBtn = within(confirm).getByRole("button", { name: "Forget" });
+    await userEvent.click(forgetBtn);
+
+    expect(screen.getByRole("button", { name: "Undo Text size" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Hand back Theme" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Hand everything back" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Forget what you learned" })).toBeDisabled();
+    expect(forgetBtn).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Undo Text size" }));
+    fireEvent.click(forgetBtn);
+    expect(mock.autoSetup).toHaveBeenCalledTimes(2);
+
+    flush(() => finish({ ...reply, rows: [] }));
+    expect(await screen.findByRole("button", { name: "Hand everything back" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Forget what you learned" })).toBeEnabled();
+    expect(screen.queryByRole("group", { name: "Forget what auto setup learned?" })).toBeNull();
+  });
+
+  it("shows action errors beside Start over with role=alert", async () => {
+    const reply: AutoReply = {
+      ...BASE,
+      firstRun: false,
+      rows: [{ key: "textSize", label: "Text size", text: "150%.", undo: true }],
+    };
+    mock.autoSetup.mockResolvedValueOnce(reply).mockRejectedValueOnce("could not save");
+    render(<AutoSetupPage />);
+    await userEvent.click(await screen.findByRole("button", { name: "Undo Text size" }));
+    const startOver = screen.getByRole("heading", { name: "Start over" }).closest<HTMLElement>(".settings-group")!;
+    const alert = await within(startOver).findByRole("alert");
+    expect(alert).toHaveTextContent("could not save");
+    expect(alert).toHaveClass("status--error");
   });
 
   it("Appearance picks a text size and reduce motion as the person's own", async () => {
@@ -294,7 +372,9 @@ describe("Settings pages", () => {
     mock.autoSetup.mockRejectedValueOnce("settings unavailable");
     mock.autoSetup.mockResolvedValueOnce(BASE);
     render(<AutoSetupPage />);
-    expect(await screen.findByText("settings unavailable")).toBeVisible();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("settings unavailable");
+    expect(alert).toHaveClass("status--error");
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("Nothing set yet.")).toBeVisible();
     expect(mock.autoSetup).toHaveBeenCalledTimes(2);
