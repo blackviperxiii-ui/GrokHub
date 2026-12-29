@@ -115,6 +115,7 @@ fn learn(config_dir: &Path, now_ms: u64) {
         &LedgerOutcomeSource::new(config_dir),
         now_ms,
     );
+    let _ = super::telemetry::maybe_tune(config_dir, now_ms);
 }
 
 /// The Home updates a batch of registry events and newly ranked models ask

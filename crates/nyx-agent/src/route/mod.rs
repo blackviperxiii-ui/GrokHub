@@ -116,6 +116,7 @@ pub mod stages;
 pub mod switch_cost;
 pub mod table;
 pub mod task_steer;
+pub mod telemetry;
 pub mod trial;
 pub mod trust;
 pub mod tune;

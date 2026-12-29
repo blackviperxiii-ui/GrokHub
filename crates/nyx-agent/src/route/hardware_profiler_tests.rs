@@ -133,3 +133,52 @@ fn timing_averages_runs_and_yields_to_a_reply() {
     assert_eq!(speed.prefill_tok_s, Some(90.0));
     assert!(time_for(Duration::from_secs(60), &|| true, &mut || Ok(speed)).is_err());
 }
+
+#[test]
+fn hardware_change_resets_persisted_tuned_thresholds() {
+    let dir = crate::harness::test_dir("hardware-profiler-thresholds");
+    let path = dir.join(tier::CACHE_FILE);
+    let thresholds_path = path.with_file_name("route_thresholds.json");
+    let p = pc("linux");
+    let engine = EngineSupport::default();
+    let first = load_or_build(&path, &p, &[Backend::Cuda, Backend::Cpu], engine);
+    let mut tuned = nyx_core::route_telemetry::TunedThresholds::for_plan(&first);
+    tuned.by_class.insert("chat:default".to_string(), 65);
+    nyx_core::route_telemetry::save_thresholds(&thresholds_path, &tuned).unwrap();
+
+    let mut moved_hw = p.clone();
+    moved_hw.gpus[0].vram_mb = 8_192;
+    let moved = load_or_build(&path, &moved_hw, &[Backend::Cuda, Backend::Cpu], engine);
+    let after = nyx_core::route_telemetry::load_thresholds(&thresholds_path, &moved);
+    assert!(after.by_class.is_empty());
+    assert_eq!(after.effective("chat:default"), moved.escalation);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn request_reprobe_allows_replacing_the_cached_micro_bench() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = crate::harness::test_dir("hardware-profiler-reprobe");
+    let p = pc("linux");
+    start(&dir, &p);
+    let initial = MicroBench {
+        model_id: E2B.into(),
+        prefill_tok_s: 2_000.0,
+        decode_tok_s: 60.0,
+    };
+    record(&dir, initial.clone());
+    assert_eq!(current().unwrap().bench, Some(initial.clone()));
+
+    let ignored = MicroBench {
+        model_id: E2B.into(),
+        prefill_tok_s: 500.0,
+        decode_tok_s: 20.0,
+    };
+    record(&dir, ignored.clone());
+    assert_eq!(current().unwrap().bench, Some(initial));
+
+    request_reprobe();
+    record(&dir, ignored.clone());
+    assert_eq!(current().unwrap().bench, Some(ignored));
+    let _ = std::fs::remove_dir_all(dir);
+}

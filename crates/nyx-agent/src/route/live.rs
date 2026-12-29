@@ -1290,7 +1290,13 @@ fn decide_inspect_inner(
                             Some(l) => l.launch.as_ref().map(|a| u64::from(a.ctx)),
                             None => Some(super::local::ctx_cap()),
                         };
-                        Limits::of(&plan, window)
+                        let mut limits = Limits::of(&plan, window);
+                        limits.bar = super::telemetry::effective_for_plan(
+                            config_dir,
+                            &plan,
+                            row.map_or(call.class, |r| r.class),
+                        );
+                        limits
                     }),
             })
         })
@@ -1571,7 +1577,10 @@ fn decide_inspect_inner(
             && !prefer_cloud
             && super::fleet_compute::client_should_use_fleet_gpu(),
         reasoning_where: None,
-        escalation_bar: super::hardware_profiler::escalation_bar(),
+        escalation_bar: super::telemetry::effective_escalation_bar(
+            config_dir,
+            row.map_or(call.class, |r| r.class),
+        ),
         stage,
     };
     inspect(&input);
@@ -2431,6 +2440,7 @@ pub fn route_log(
         let _ = super::log::take_reply_timings();
     }
     let key = episode_key(call);
+    let ttft_ms = super::local_metrics::take_last_ttft_ms();
     if !key.is_empty() {
         let class = class_row(call.class).map(|r| r.class).unwrap_or(call.class);
         ladder::finish(key, class, done.ok);
@@ -2483,6 +2493,11 @@ pub fn route_log(
         timing::time("route:log_frontier", || {
             super::frontier_usage::note(config_dir, &event)
         });
+        let was_warm =
+            (decision.on_device() || super::local::is_local(&rec.used.model)) && load_ms == 0;
+        let _ = super::telemetry::record_turn(
+            config_dir, call, &rec, decision, done, ttft_ms, was_warm, now,
+        );
         // Failover PR 5: what the call wrote and whether a free or on-device
         // model carried it, for the turn's mid-flight size upgrade.
         if done.ok {

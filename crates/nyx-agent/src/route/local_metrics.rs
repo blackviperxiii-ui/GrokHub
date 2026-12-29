@@ -164,6 +164,7 @@ fn live() -> std::sync::MutexGuard<'static, Live> {
 
 thread_local! {
     static METER: RefCell<Option<Meter>> = const { RefCell::new(None) };
+    static LAST_TTFT_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     #[cfg(test)]
     static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(test)]
@@ -208,6 +209,9 @@ impl Drop for Request {
                 l.speed.phase = Phase::Idle;
             }
             drop(l);
+            if m.speed.ttft_ms.is_some() {
+                LAST_TTFT_MS.with(|c| c.set(m.speed.ttft_ms));
+            }
             if let (Some(model), Some(decode)) = (&self.model, m.speed.decode_tps)
                 && !super::local_history::quiet()
             {
@@ -222,6 +226,11 @@ impl Drop for Request {
             }
         }
     }
+}
+
+/// Drains the last metered local request's TTFT (ms) on this thread.
+pub(super) fn take_last_ttft_ms() -> Option<u64> {
+    LAST_TTFT_MS.with(std::cell::Cell::take)
 }
 
 /// Start the clock as the metered request goes out.
