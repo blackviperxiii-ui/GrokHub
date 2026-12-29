@@ -2924,76 +2924,40 @@ describe("Chat", () => {
       await waitFor(() => expect(api.sendChat.mock.calls.length).toBeGreaterThan(1));
     });
 
-    it("Keep Local notes the override when the computer is free", async () => {
-      routeApi.view = { ...routeApi.view, cloudReady: true, frontierReady: true, resourcesFree: true };
-      routeApi.noteRouteOverride.mockClear();
-      const finish = holdTurn();
-      render(<Chat onOpenSettings={() => {}} />);
-      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
-      const id = await startTurn("hello");
-      emit(id, { kind: "text", text: "Hi." });
-      emit(id, {
-        kind: "modelLine",
-        text: "Grok 4.7",
-        model: "grok-4.7",
+    it.each([
+      {
         place: "cloud",
-        reason: "chat:online_first",
-      });
-      emit(id, { kind: "done", stop: "end_turn" });
-      finish();
-      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
-      await userEvent.click(await screen.findByRole("button", { name: "Keep Local" }));
-      await waitFor(() => expect(routeApi.noteRouteOverride).toHaveBeenCalledWith(id, "keep_local"));
-    });
-
-    it("Keep Local answers again here in one click", async () => {
-      routeApi.view = { ...routeApi.view, cloudReady: true, frontierReady: true, resourcesFree: true };
-      routeApi.noteRouteOverride.mockClear();
-      const finish = holdTurn();
-      render(<Chat onOpenSettings={() => {}} />);
-      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
-      const id = await startTurn("hello");
-      emit(id, { kind: "text", text: "Hi." });
-      emit(id, {
-        kind: "modelLine",
         text: "Grok 4.7",
-        model: "grok-4.7",
-        place: "cloud",
         reason: "local:busy_code",
-      });
+        badge: "Cloud · Grok 4.7. Used the cloud because a project chat is using the local model.",
+        footer: ["Cloud · Grok 4.7"],
+      },
+      {
+        place: "free",
+        text: "GLM 5.3",
+        reason: "cost:free_local_cold",
+        badge: "Free · GLM 5.3. Used a free cloud model — local model wasn't loaded.",
+        footer: ["Free · GLM 5.3", "Retry on Frontier"],
+      },
+    ])("a $place reply shows its badge and reason, with no Keep Local or Route button", async (at) => {
+      // The state that used to show both: an idle computer with a paid model set up.
+      routeApi.view = { ...routeApi.view, cloudReady: true, frontierReady: true, resourcesFree: true };
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      await waitFor(() => expect(routeApi.getRouteMode).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, { kind: "modelLine", text: at.text, model: "m", place: at.place, reason: at.reason });
       emit(id, { kind: "done", stop: "end_turn" });
       finish();
       await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
-      expect(
-        screen.getByRole("button", {
-          name: "Cloud · Grok 4.7. Used the cloud because a project chat is using the local model.",
-        }),
-      ).toBeInTheDocument();
-      const sent = api.sendChat.mock.calls.length;
-      const finishAgain = holdTurn();
-      await userEvent.click(screen.getByRole("button", { name: "Keep Local" }));
-      await waitFor(() => expect(api.sendChat.mock.calls.length).toBe(sent + 1));
-      expect(screen.queryByRole("dialog")).toBeNull();
-      // Noted before the resend, for this chat, and only once.
-      expect(routeApi.noteRouteOverride.mock.calls).toEqual([[id, "keep_local"]]);
-      expect(routeApi.noteRouteOverride.mock.invocationCallOrder[0]).toBeLessThan(
-        api.sendChat.mock.invocationCallOrder[sent],
-      );
-      emit(id, { kind: "text", text: "Hi again." });
-      emit(id, {
-        kind: "modelLine",
-        text: "Qwen2.5-Coder 7B Instruct",
-        model: "qwen2.5-coder-7b-instruct-q4_k_m",
-        place: "local",
-        reason: "mode:keep_local",
-      });
-      emit(id, { kind: "done", stop: "end_turn" });
-      finishAgain();
-      const badge = await screen.findByRole("button", {
-        name: "Local · Qwen2.5-Coder 7B Instruct. Kept on this computer because you asked.",
-      });
+      const badge = await screen.findByRole("button", { name: at.badge });
       const line = badge.closest<HTMLElement>('[data-role="model-line"]')!;
-      expect(within(line).queryByRole("button", { name: "Keep Local" })).toBeNull();
+      expect(within(line).getAllByRole("button").map((b) => b.textContent)).toEqual(at.footer);
+      expect(screen.queryByRole("button", { name: "Keep Local" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^Routing:/ })).toBeNull();
+      expect(screen.queryByText(/^Route ·/)).toBeNull();
     });
 
     it("hides Retry while Always Local is on", async () => {

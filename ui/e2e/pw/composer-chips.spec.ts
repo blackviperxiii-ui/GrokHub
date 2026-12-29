@@ -182,10 +182,6 @@ for (const [width, height] of SCREENS) {
     await page.addStyleTag({ content: ".chat-side { display: none !important; }" });
     await page.waitForTimeout(150);
     checkRow(await readRow(page));
-    // As it will be once the Route toggle leaves the composer.
-    await page.addStyleTag({ content: ".composer-route-toggle { display: none !important; }" });
-    await page.waitForTimeout(150);
-    checkRow(await readRow(page));
     expect(errors).toEqual([]);
   });
 
