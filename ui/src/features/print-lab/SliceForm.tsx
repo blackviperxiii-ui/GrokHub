@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useState, type Dispatch, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useImperativeHandle, useState, type Dispatch, type ReactNode, type Ref } from "react";
 import { COMPANION_NAME } from "../../brand";
 import { ErrorCard } from "../page-boundary/ErrorCard";
 import { printLabModels, type ModelFile } from "./api";
@@ -56,6 +56,8 @@ export interface SliceInputs {
   /** The model the picker shows. */
   model: string;
   key: string;
+  /** The waste settings it would use, with the advanced settings over them. */
+  waste: WasteReduction;
 }
 
 /** The plate as part of a key. A model file that was saved over counts as changed. */
@@ -125,6 +127,11 @@ export interface StudioPanes {
   footer: HTMLElement | null;
 }
 
+/** Changes a waste setting from outside the form. */
+export interface SliceFormHandle {
+  changeWaste: (next: WasteReduction) => void;
+}
+
 interface PlateProps {
   plate: PlateState;
   dispatch: Dispatch<PlateAction>;
@@ -153,10 +160,12 @@ interface RunProps {
   /** The model the picker shows. */
   source: string;
   onInputs?: (inputs: SliceInputs) => void;
+  onWaste?: (next: WasteReduction) => void;
+  handle?: Ref<SliceFormHandle>;
   onSlice: (job: Job) => void;
 }
 
-function Presets({ options, machine, printer, source, waste, board, blocked, blockedBy, label, setup, panes, catalog, next, onInputs, onSlice }: RunProps & {
+function Presets({ options, machine, printer, source, waste, board, blocked, blockedBy, label, setup, panes, catalog, next, onInputs, onWaste, handle, onSlice }: RunProps & {
   options: SlicerOptions;
   machine: string;
   printer: string;
@@ -254,7 +263,35 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
   const key = JSON.stringify([
     setup, process, filaments, system, routed ? slots : null, draft, everything, purpose, useSupports, useBrim, useCalibration,
   ]);
-  useEffect(() => onInputs?.({ model: source, key }), [source, key, onInputs]);
+  // An advanced setting goes over the waste setting of the same name.
+  const flushed = (name: "flushIntoInfill" | "flushIntoSupport") => {
+    const over = everything[name];
+    return typeof over === "boolean" ? over : waste[name];
+  };
+  const flushIntoInfill = flushed("flushIntoInfill");
+  const flushIntoSupport = flushed("flushIntoSupport");
+  const reducePurgeVolume = waste.reducePurgeVolume && everything.primeVolume === undefined;
+  useEffect(
+    () => onInputs?.({ model: source, key, waste: { flushIntoInfill, flushIntoSupport, reducePurgeVolume } }),
+    [source, key, flushIntoInfill, flushIntoSupport, reducePurgeVolume, onInputs],
+  );
+  useImperativeHandle(handle, () => ({
+    changeWaste: (to) => {
+      if (live.session === null) {
+        onWaste?.(to);
+        return;
+      }
+      const edits: Record<string, SettingValue | null> = {};
+      if (to.flushIntoInfill !== flushIntoInfill) edits.flushIntoInfill = to.flushIntoInfill;
+      if (to.flushIntoSupport !== flushIntoSupport) edits.flushIntoSupport = to.flushIntoSupport;
+      if (to.reducePurgeVolume !== reducePurgeVolume) {
+        // A prime volume of one's own would win over the reduced one.
+        if (to.reducePurgeVolume && everything.primeVolume !== undefined) edits.primeVolume = null;
+        onWaste?.({ ...waste, reducePurgeVolume: to.reducePurgeVolume });
+      }
+      if (Object.keys(edits).length > 0) live.edit(edits);
+    },
+  }));
 
   if (options.filaments.length === 0) {
     return <p role="alert">No bundled filament fits this printer and nozzle. Pick another nozzle.</p>;
@@ -385,7 +422,7 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
       </Place>
 
       <AutoTuneCard settings={settings} analysis={live.session?.analysis} tuned={live.tuned} tuning={live.tuning} goal={goal}
-        waiting={live.session === null ? "Getting the model and presets ready…" : null}
+        waiting={!live.synced ? "Getting the model and presets ready…" : null}
         onTune={live.tune}>
         {live.session && (
           <SessionNotes settings={settings} warnings={advanced ? warningsElsewhere(warnings, groups) : warnings}
@@ -568,7 +605,7 @@ function MachinePresets({ machine, ...rest }: RunProps & {
 
 /** Pick a saved model, a printer and presets, then slice. */
 export function SliceForm({
-  candidates, picked = "", onPick, onModels, onInputs, modelsKey, busy, ended = null, waste, start = null, panes, sliced, status, next, onSlice,
+  candidates, picked = "", onPick, onModels, onInputs, modelsKey, busy, ended = null, waste, onWaste, handle, start = null, panes, sliced, status, next, onSlice,
 }: {
   /** Models to start on, best first. Names that can't be sliced are passed over. */
   candidates: string[];
@@ -586,6 +623,8 @@ export function SliceForm({
   /** The id of the last slice that ended, however it ended. */
   ended?: number | null;
   waste?: WasteReduction;
+  onWaste?: (next: WasteReduction) => void;
+  handle?: Ref<SliceFormHandle>;
   /** Where the plate starts, when the viewport handed a model over. */
   start?: PlateStart | null;
   /** Where the studio wants each part. */
@@ -744,6 +783,8 @@ export function SliceForm({
         setup={JSON.stringify([plateKey(plate, models), current, waste])}
         source={source}
         onInputs={onInputs}
+        onWaste={onWaste}
+        handle={handle}
         label={offerDownload ? `Download ${engine} & slice` : "Slice"}
         onSlice={(job) => {
           if (offerDownload) setAskedInstall({ after: ended });

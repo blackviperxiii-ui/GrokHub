@@ -174,6 +174,9 @@ try {
     await new Promise((r) => setTimeout(r, 200));
   }
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
+  // Vite reloads every open page the first time it meets a dependency, which
+  // puts the app back on Home. One pass that opens the preview meets them all.
+  await run(browser, SIZES[0], STATES.find((state) => state.name === "send-ready"));
   const jobs = SIZES.flatMap((size) => STATES.map((state) => [size, state]));
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let job = jobs.shift(); job; job = jobs.shift()) {

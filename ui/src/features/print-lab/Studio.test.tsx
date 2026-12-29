@@ -24,7 +24,16 @@ vi.mock("./sessionApi", async (original) => ({
   ...(await original<typeof sessionApi>()),
   sessionSync: vi.fn(), sessionEdit: vi.fn(), sessionRevert: vi.fn(), sessionFix: vi.fn(), sessionTune: vi.fn(), onSessionChange: vi.fn(),
 }));
-vi.mock("@react-three/fiber", () => ({ Canvas: () => <div />, useFrame: vi.fn(), useThree: vi.fn() }));
+const gpu = vi.hoisted(() => ({ works: true }));
+vi.mock("@react-three/fiber", () => ({
+  Canvas: () => {
+    if (!gpu.works) throw new Error("Error creating WebGL context.");
+    return <div data-testid="plate-scene" />;
+  },
+  useFrame: vi.fn(), useThree: vi.fn(),
+}));
+
+const VOLUME = { machine: "Acme Box 0.4 nozzle", model: "Acme Box", min: [0, 0] as [number, number], size: [250, 250, 250] as [number, number, number] };
 
 const MACHINE = "Acme Box 0.4 nozzle";
 const DONE: sliceApi.SliceJob = {
@@ -66,6 +75,7 @@ function telemetry(more: Partial<api.TelemetryView>): api.TelemetryView {
 }
 
 beforeEach(() => {
+  gpu.works = true;
   live = {
     revision: 1, machine: MACHINE, filaments: [], settings: PRESET, warnings: [],
     capabilities: { hasCfs: true, hasCalibrationToggle: true, hasChamberTemp: true, hasAuxFan: true },
@@ -181,6 +191,47 @@ describe("Auto-Tune and the advanced settings", () => {
     expect(within(field).queryByText("Custom")).toBeNull();
   });
 
+  it("waits to tune until the app has the model that was just picked", async () => {
+    vi.mocked(api.printLabModels).mockResolvedValue([{ name: "part.stl", format: "stl" }, { name: "bird.stl", format: "stl" }]);
+    const { user } = await open();
+    const tune = screen.getByRole("button", { name: "Auto-Tune for Best Print" });
+    await user.selectOptions(screen.getByLabelText("Model"), "bird.stl");
+    expect(tune).toBeDisabled();
+    expect(vi.mocked(sessionApi.sessionSync).mock.lastCall?.[0].model).toBe("part.stl");
+    await waitFor(() => expect(tune).toBeEnabled());
+    expect(vi.mocked(sessionApi.sessionSync).mock.lastCall?.[0].model).toBe("bird.stl");
+  });
+
+  it("shows one value for a waste setting in both tabs, whichever changes it", async () => {
+    const flush = { key: "flushIntoInfill", label: "Flush into infill", group: "multicolor", value: false, source: "preset" as const };
+    live.settings = [...PRESET, flush];
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({
+      defaultMachine: MACHINE, slicer: "OrcaSlicer", slicerInstalled: true, slicerProblem: null,
+      printers: [{ model: "Acme Box", machines: [MACHINE] }],
+      settings: [{ group: "multicolor", label: "Multicolor & Waste", settings: [{ key: "flushIntoInfill", label: "Flush into infill", kind: { type: "toggle" } }] }],
+    });
+    const { user, button } = await open();
+    await user.click(screen.getByText("Advanced settings"));
+    await user.click(screen.getByText("Multicolor & Waste"));
+    const advanced = within(document.querySelector<HTMLElement>(".gcode-setup")!).getByLabelText(/Flush into infill/);
+    const sending = within(document.querySelector<HTMLElement>(".gcode-output")!).getByLabelText("Flush into infill");
+    expect(sending).not.toBeChecked();
+
+    await user.click(advanced);
+    await waitFor(() => expect(sending).toBeChecked());
+
+    await user.click(screen.getByRole("tab", { name: "Send to Printer" }));
+    await user.click(sending);
+    await waitFor(() => expect(sending).not.toBeChecked());
+    expect(sessionApi.sessionEdit).toHaveBeenLastCalledWith({ flushIntoInfill: false });
+    expect(advanced).not.toBeChecked();
+
+    await user.click(screen.getByRole("tab", { name: "Tune & Slice" }));
+    await waitFor(() => expect(button).toBeEnabled());
+    await user.click(button);
+    expect(vi.mocked(sliceApi.sliceStart).mock.lastCall?.[0].overrides).toMatchObject({ flushIntoInfill: false });
+  });
+
   it("blocks an unsafe setting beside its field, and one click on the fix lets it slice", async () => {
     const warning: sessionApi.SafetyFinding = {
       rule: "chamberTemp", severity: "block", settings: ["chamberTemp"],
@@ -294,6 +345,44 @@ describe("the studio", () => {
     fireEvent.drop(await screen.findByText("Drop a model or a sliced file here"), { dataTransfer: { files: [bird] } });
     await waitFor(() => expect(onPick).toHaveBeenCalledWith("bird.stl"));
     expect(api.printLabImportDropped).toHaveBeenCalledWith(bird);
+  });
+
+  it("takes a model dropped on the build plate itself, and not one dropped on the settings", async () => {
+    vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+      processes: ["0.20mm Standard"], process: "0.20mm Standard", filament: "Acme PLA", hasCfs: true,
+      filaments: [{ name: "Acme PLA", material: "PLA", brim: false }], volume: VOLUME,
+    });
+    vi.mocked(api.printLabImportDropped).mockResolvedValue({ name: "bird.stl", format: "stl" });
+    const onPick = vi.fn();
+    render(<SlicerTab picked="part.stl" onPick={onPick} />);
+    const scene = await screen.findByTestId("plate-scene");
+    const files = [new File(["solid"], "bird.stl")];
+    fireEvent.drop(screen.getByLabelText("Purpose"), { dataTransfer: { files } });
+    expect(api.printLabImportDropped).not.toHaveBeenCalled();
+    // False means the page took the drag, so the drop is allowed.
+    expect(fireEvent.dragOver(scene, { dataTransfer: { files } })).toBe(false);
+    fireEvent.drop(scene, { dataTransfer: { files } });
+    await waitFor(() => expect(onPick).toHaveBeenCalledWith("bird.stl"));
+    expect(api.printLabImportDropped).toHaveBeenCalledWith(files[0]);
+  });
+
+  it("keeps the plate tools when 3D can't start", async () => {
+    gpu.works = false;
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+      processes: ["0.20mm Standard"], process: "0.20mm Standard", filament: "Acme PLA", hasCfs: true,
+      filaments: [{ name: "Acme PLA", material: "PLA", brim: false }], volume: VOLUME,
+    });
+    const stl = "solid part\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 0 10 5\nendloop\nendfacet\nendsolid part";
+    vi.mocked(api.printLabPreview).mockResolvedValue(new TextEncoder().encode(stl).buffer);
+    const user = userEvent.setup();
+    render(<SlicerTab picked="part.stl" />);
+    expect(await screen.findByText(/3D rendering is unavailable on this device/)).toBeVisible();
+    await user.click(await screen.findByRole("button", { name: "Scale" }));
+    expect(await screen.findByLabelText("Scale (%)")).toHaveValue(100);
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(screen.getByText("The plate is empty.")).toBeVisible();
+    quiet.mockRestore();
   });
 
   it("holds the chat as a tab when it has no column of its own", async () => {

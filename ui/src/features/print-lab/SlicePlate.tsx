@@ -281,7 +281,7 @@ export function SlicePlate({ plate, dispatch, models, volume, filaments, onRepor
 
   return (
     <section className="slice-plate" aria-label="Build plate">
-      <PreviewBoundary hint="The plate list below still works.">
+      <PreviewBoundary hint="The plate tools and list still work." tools={toolbar}>
         <PlateScene
           items={sceneItems}
           volume={volume}

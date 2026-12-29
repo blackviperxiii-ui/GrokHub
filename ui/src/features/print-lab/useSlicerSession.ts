@@ -119,6 +119,8 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
     session,
     /** Whether `session` is about what the tab shows now. */
     current: session !== null && saving === 0 && synced === wanted,
+    /** Whether the app knows what is picked now, so a tune works on that. */
+    synced: session !== null && wanted !== null && synced === wanted,
     notes,
     error,
     /** What the last Auto-Tune did, until something else is picked. */

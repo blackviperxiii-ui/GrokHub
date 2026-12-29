@@ -7,7 +7,7 @@ import { PreviewBoundary } from "./PreviewBoundary";
 import { isSendable, readyToPrint } from "./sendable";
 import { SendPanel, type SendHandle } from "./SendPanel";
 import { DEFAULT_WASTE_REDUCTION, type WasteReduction } from "./sendApi";
-import { SliceForm, sliceable, type PlateStart, type SliceInputs } from "./SliceForm";
+import { SliceForm, sliceable, type PlateStart, type SliceFormHandle, type SliceInputs } from "./SliceForm";
 import { SliceJobCard } from "./SliceJobCard";
 import { FileStatusPill, fileStatusOf } from "./StudioHeader";
 import { useRovingTabs } from "../roving-tabs/useRovingTabs";
@@ -188,6 +188,9 @@ export function SlicerTab({
     return Object.keys(named).length > 0 ? named : undefined;
   }, [finished]);
   const send = useRef<SendHandle>(null);
+  const form = useRef<SliceFormHandle>(null);
+  const canvasBox = useRef<HTMLDivElement>(null);
+  const onCanvas = (at: EventTarget | null) => at instanceof Node && canvasBox.current?.contains(at) === true;
   const onModels = useCallback((files: ModelFile[]) => setReady(readyToPrint(files)), []);
   const showsJob = finished !== null && selected !== null && !selected.local && selected.version === current?.version;
 
@@ -299,28 +302,32 @@ export function SlicerTab({
   const railLabel: Record<RailTab, string> = { tune: "Tune & Slice", send: "Send to Printer", chat: "Chat" };
 
   return (
-    <section className="gcode-slicer studio" aria-label="Slicer">
+    <section
+      className="gcode-slicer studio"
+      aria-label="Slicer"
+      // The plate is a portal from the form, so its events reach this section
+      // and not the canvas around it.
+      onDragOver={(event) => {
+        if (!onCanvas(event.target)) return;
+        event.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={(event) => {
+        if (!onCanvas(event.relatedTarget)) setDragging(false);
+      }}
+      onDrop={(event) => {
+        if (!onCanvas(event.target)) return;
+        event.preventDefault();
+        setDragging(false);
+        void open(event.dataTransfer.files[0]);
+      }}
+    >
       <header className="studio-head">
         <div ref={keep(setHeader)} className="studio-files" />
         <div ref={keep(setLink)} className="studio-link" />
       </header>
 
-      <div
-        className="studio-canvas"
-        data-dragging={dragging}
-        onDragOver={(event) => {
-          event.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
-        }}
-        onDrop={(event) => {
-          event.preventDefault();
-          setDragging(false);
-          void open(event.dataTransfer.files[0]);
-        }}
-      >
+      <div ref={canvasBox} className="studio-canvas" data-dragging={dragging}>
         <div className="studio-canvas-bar">
           <div className="studio-switch" role="group" aria-label="Canvas view">
             <button type="button" aria-pressed={onPlate} onClick={() => setShowsPlate(true)}>Build plate</button>
@@ -420,6 +427,8 @@ export function SlicerTab({
               busy={slicing.starting || running}
               ended={job !== null && !running ? job.id : null}
               waste={waste}
+              onWaste={setWaste}
+              handle={form}
               start={start}
               panes={panes}
               sliced={{ files: ready, open: onPlate || selected?.local ? null : library, onOpen: choose }}
@@ -442,8 +451,8 @@ export function SlicerTab({
               waiting={adding ? `Adding ${adding} to Print Lab…` : null}
               stale={stale}
               onKeep={() => current && setRecords((now) => without(now, current.name))}
-              waste={waste}
-              onWasteChange={setWaste}
+              waste={inputs?.waste ?? waste}
+              onWasteChange={(to) => (form.current ? form.current.changeWaste(to) : setWaste(to))}
               handle={send}
               planned={finished?.keepSlots && sendFile !== null ? slots : undefined}
               skipCalibration={finished !== null && sendFile !== null && !finished.calibration}
