@@ -57,10 +57,6 @@
   left: auto;
 }
 
-.openrouter .openrouter-menu > .feed-menu button {
-  border-color: transparent;
-}
-
 .openrouter .openrouter-row {
   display: flex;
   flex-direction: row;
