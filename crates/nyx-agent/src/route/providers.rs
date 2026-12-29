@@ -3909,14 +3909,7 @@ fn prepare_call(
     }
     let mut sent = vec![wire_model.to_string()];
     if !free.is_empty() {
-        // Its thinking goes back to the model that wrote it, so a request
-        // that carries some names that model alone.
-        let thinking = body["messages"]
-            .as_array()
-            .is_some_and(|m| m.iter().any(|m| !m["reasoning_details"].is_null()));
-        if !thinking {
-            sent = free.to_vec();
-        }
+        sent = free.to_vec();
     } else if openrouter {
         sent.extend(
             call_backup(config_dir, &reg, &profiles, class, model, &body, &req)
@@ -4181,7 +4174,12 @@ fn in_free_order(
     let mut order = free_roster::next(config_dir, &need, Some(first), nyx_core::now_ms());
     let mut failed = None;
     while !order.is_empty() {
-        let free = free_roster::request_models(config_dir, &order);
+        let mut free = free_roster::request_models(config_dir, &order);
+        // Its thinking goes back to the model that wrote it, so a request
+        // that carries some names that model alone.
+        if req.input.iter().any(|i| i.reasoning_details(&order[0]).is_some()) {
+            free.truncate(1);
+        }
         let id = provider_model_id(openrouter::ID, &order[0]);
         // The effort was picked for `model` from its own list.
         let effort = effort.filter(|_| order[0] == first);

@@ -528,6 +528,17 @@ fn one_training_models_refusal_leaves_the_private_ones_in() {
     assert!(!live::cooling(&dir, &id(ROUTER), now));
 }
 
+/// The reasoning a request gives back, `null` when it carries none.
+fn thinking(body: &Value) -> Value {
+    let messages = body["messages"].as_array().unwrap();
+    messages
+        .iter()
+        .map(|m| &m["reasoning_details"])
+        .find(|d| !d.is_null())
+        .cloned()
+        .unwrap_or_default()
+}
+
 #[test]
 fn reasoning_goes_back_only_to_the_model_that_wrote_it() {
     let (dir, wire) = setup("reasoning", json!(true));
@@ -566,7 +577,46 @@ fn reasoning_goes_back_only_to_the_model_that_wrote_it() {
     ask(input);
     let second = &wire.sent()[1];
     assert_eq!(second["model"], GLM);
-    assert!(!second.to_string().contains("2+2\"}]"), "{second}");
+    assert_eq!(thinking(second), Value::Null);
+}
+
+#[test]
+fn a_request_that_carries_thinking_passes_over_only_the_model_it_named() {
+    for (status, body) in [(503, error(503).1), (429, FULL.to_string())] {
+        let (dir, wire) = setup(&format!("alone-{status}"), json!(true));
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _routing = Retain::on();
+        wire.answers(move |b| match b["model"].as_str().unwrap() {
+            GLM => (status, body.clone()),
+            next => ok(next),
+        });
+        let details = json!([{"type": "reasoning.text", "text": "2+2"}]);
+        let input = vec![
+            said("2+2?"),
+            InputItem::provider_reasoning(&details, GLM).unwrap(),
+            InputItem::Message {
+                role: "assistant".into(),
+                content: vec![ContentPart::InputText("four".into())],
+            },
+            said("sure?"),
+        ];
+        providers::call_model(
+            &dir,
+            "chat:default",
+            &format!("openrouter/{GLM}"),
+            None,
+            &request("alone", input),
+            providers::CALL_DATA,
+            "span",
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let sent = wire.sent();
+        assert_eq!(thinking(&sent[0]), details);
+        assert_eq!(sent[0]["models"], Value::Null);
+        // Flint was never asked, so it is next, and not GEMMA_26.
+        assert_eq!(wire.asked(), [GLM, FLINT], "{status}");
+    }
 }
 
 // ---- The last look ------------------------------------------------------------
