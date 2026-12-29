@@ -143,9 +143,9 @@ pub fn disconnect(config_dir: &Path) -> Result<AiModelsView, String> {
 /// view (a refused key, a pause); no answer at all is returned.
 pub fn check(config_dir: &Path) -> Result<AiModelsView, String> {
     if let Some(p) = providers::provider(config_dir, openrouter::ID) {
-        match quota::check_openrouter(config_dir, &p, nyx_core::now_ms()) {
-            Err(openrouter::AccountError::Failed(why)) => return Err(why),
-            Ok(()) | Err(_) => {}
+        let read = quota::check_openrouter(config_dir, &p, nyx_core::now_ms());
+        if let Err(openrouter::AccountError::Failed(why)) = read {
+            return Err(why);
         }
     }
     Ok(ai_models::view(config_dir, ""))

@@ -412,7 +412,7 @@ fn a_pasted_code_connects_and_the_page_never_gets_the_verifier() {
     })
     .expect("started");
     assert!(started.opened);
-    assert_eq!(*opened.lock().unwrap(), [started.url.clone()]);
+    assert_eq!(*opened.lock().unwrap(), vec![started.url.clone()]);
     assert_eq!(param(&started.url, "callback_url"), "");
     // A page that comes back is still asked for the code.
     assert_eq!(status().code, Some(started));
