@@ -368,6 +368,93 @@ fn a_casual_turn_after_a_cloud_turn_comes_back_at_any_length() {
     }
 }
 
+/// An everyday cloud model is pinned to a long chat where a flagship isn't.
+#[test]
+fn a_long_chat_leaves_the_everyday_cloud_model_it_was_on() {
+    for warm in [false, true] {
+        let chat = Chat::new(&format!("lf-pin-{warm}"), &[GENERAL]);
+        let sent = long_chat(&chat.session, 40, HOWS_YOUR_DAY);
+        live::keep_session_model(&chat.session, 1, "grok-4.3");
+        let _device = if warm { warm_device() } else { cold_device() };
+        let _loaded = warm.then(|| Loaded::set(GENERAL));
+        let call = RouteCall {
+            ctx_tokens: 40_000,
+            request: Some(&sent),
+            ..chat.say(2, HOWS_YOUR_DAY)
+        };
+        here(&chat.route(&call), GENERAL);
+    }
+}
+
+#[test]
+fn a_question_about_what_was_said_before_needs_the_untrimmed_chat() {
+    let chat = Chat::new("lf-look-back", &[GENERAL]);
+    let _cold = cold_device();
+    let ask = "what did I say at the start of this conversation?";
+    let route = |turns, turn| {
+        let sent = long_chat(&chat.session, turns, ask);
+        chat.route(&RouteCall {
+            ctx_tokens: crate::compact::estimate_input_tokens(&sent.input),
+            request: Some(&sent),
+            ..chat.say(turn, ask)
+        })
+    };
+    here(&route(2, 1), GENERAL);
+    away(&route(60, 2), "stage2:context");
+}
+
+#[test]
+fn small_talk_never_asks_for_the_whole_chat() {
+    for text in [
+        POKING,
+        HOWS_YOUR_DAY,
+        "earlier today I went for a run",
+        "tell me a joke",
+    ] {
+        assert!(!super::ask::needs_whole_chat(text), "{text}");
+    }
+    for text in [
+        "What did I say at the start of this conversation?",
+        "what did we decide about the name",
+        "recap our chat",
+    ] {
+        assert!(super::ask::needs_whole_chat(text), "{text}");
+    }
+}
+
+#[test]
+fn a_coder_pinned_in_settings_may_chat() {
+    let dir = crate::harness::test_dir("lf-pinned-coder");
+    let requested = GENERAL;
+    assert!(super::local_swap::chat_avoids_coders(&dir, requested));
+    std::fs::write(
+        dir.join("local_ai.json"),
+        json!({ "preferredModel": CODER }).to_string(),
+    )
+    .unwrap();
+    assert!(!super::local_swap::chat_avoids_coders(&dir, requested));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_pinned_model_is_the_one_planned() {
+    let dir = std::env::temp_dir().join(format!("grokhub-lf-forced-{}", std::process::id()));
+    let forced = dir.join("mine.gguf");
+    let listed = dir.join("listed.gguf");
+    assert_eq!(
+        super::cold_start::file_to_start(true, forced.clone(), Some(listed.clone())),
+        forced
+    );
+    assert_eq!(
+        super::cold_start::file_to_start(false, forced.clone(), Some(listed.clone())),
+        listed
+    );
+    assert_eq!(
+        super::cold_start::file_to_start(false, forced.clone(), None),
+        forced
+    );
+}
+
 #[test]
 fn earlier_pictures_and_tool_output_do_not_send_a_text_turn_away() {
     let chat = Chat::new("lf-old-media", &[GENERAL]);
