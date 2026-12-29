@@ -247,6 +247,20 @@ describe("the one-click run", () => {
     expect(sendApi.sendPreparePrint).not.toHaveBeenCalled();
   });
 
+  it("canceled before the slice has begun, it stops that slice as soon as it starts", async () => {
+    let begun: () => void = () => undefined;
+    vi.mocked(sliceApi.sliceStart).mockImplementation(() => new Promise((done) => { begun = () => done(RUNNING); }));
+    const { user, go } = await open();
+    await user.click(go);
+    await waitFor(() => expect(sliceApi.sliceStart).toHaveBeenCalledTimes(1));
+    await user.click(stage().getByRole("button", { name: "Cancel" }));
+    expect(sliceApi.sliceCancel).not.toHaveBeenCalled();
+    await act(async () => begun());
+    expect(sliceApi.sliceCancel).toHaveBeenCalledTimes(1);
+    expect(sliceApi.sliceCancel).toHaveBeenCalledWith(4);
+    expect(sendApi.sendPreparePrint).not.toHaveBeenCalled();
+  });
+
   it("canceled while the printer is checked, it throws the card away", async () => {
     let prepared: () => void = () => undefined;
     vi.mocked(sendApi.sendPreparePrint).mockImplementation(() => new Promise((done) => { prepared = () => done(CARD); }));
@@ -291,6 +305,19 @@ describe("colors by height", () => {
     expect(sent.overrides?.colorChanges).toEqual(bands);
     expect(sent.slots).toEqual(["A1", "A2", "A3", "A4"]);
     expect(sent.keepSlots).toBe(true);
+  });
+
+  it("uses matching spools in a second CFS box, even for two filaments", async () => {
+    const materials = ["PETG", "PETG", "PETG", "PETG", "PLA", "PLA"];
+    vi.mocked(api.printLabTelemetry).mockResolvedValue({
+      name: "Box", reachable: true, model: "Acme Box", state: "idle", progressPct: null, boxes: [{ id: 1, kind: "cfs" }, { id: 2, kind: "cfs" }],
+      slots: materials.map((material, i) => ({ boxId: 1 + Math.floor(i / 4), slotId: i % 4, material, color: i === 4 ? "#111111" : i === 5 ? "#eeeeee" : "#d23b3b" })),
+    } as unknown as api.TelemetryView);
+    await open();
+    const two = Array.from({ length: 2 }, () => ({ name: PLA, pressureAdvance: null, slot: null, loaded: null, color: null }));
+    act(() => tellSession(next({ filaments: two, settings: withSetting("colorChanges", { value: [{ z: 5, filament: 2 }], source: "ai", why: "Two." }) })));
+    await waitFor(() => expect(painted()).toEqual([{ from: 0, color: "#111111" }, { from: 5, color: "#eeeeee" }]));
+    await waitFor(() => expect(wanted.filaments.map((f) => [f.slot, f.loaded])).toEqual([["B1", "PLA"], ["B2", "PLA"]]));
   });
 
   it("follows bands made by hand as they change", async () => {

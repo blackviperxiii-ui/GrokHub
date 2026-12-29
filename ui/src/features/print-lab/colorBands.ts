@@ -45,11 +45,21 @@ function plain(material: string): string {
   return material.toUpperCase().replace(/[\s+]+/g, "");
 }
 
+const CFS_SLOT = /^[A-Z][1-4]$/;
+
+/** How many slots to count with: one for each filament, and up to the last
+ * CFS slot with something in it. */
+export function slotCount(filaments: number, loaded: Readonly<Record<string, string>>): number {
+  const places = Object.keys(loaded).filter((name) => CFS_SLOT.test(name))
+    .map((name) => (name.charCodeAt(0) - 65) * 4 + Number(name[1]));
+  return Math.max(filaments, ...places);
+}
+
 /** A slot for each filament of a banded print whose slots nobody chose: loaded
  * ones of its material first, each used once, so no two bands share a color by
  * accident. Null leaves the filament to the next free slot. */
 export function bandSlots(materials: string[], loaded: Readonly<Record<string, string>>): (string | null)[] {
-  const free = Object.keys(loaded).filter((name) => /^[A-Z][1-4]$/.test(name)).sort();
+  const free = Object.keys(loaded).filter((name) => CFS_SLOT.test(name)).sort();
   return materials.map((material) => {
     if (isSoft(material)) return null;
     const at = free.findIndex((name) => plain(loaded[name]) === plain(material));

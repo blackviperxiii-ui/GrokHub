@@ -6,7 +6,7 @@ import { needsLayout, plateReducer, RESTING, startPlate, type PlateAction, type 
 import { slicerCatalog, slicerOptions, type Purpose, type SliceRequest, type SliceOverrides, type SlicerOptions } from "./sliceApi";
 import { AdvancedSettingsDrawer, SettingSource, visibleGroups, warningsElsewhere, type TypedFields } from "./AdvancedSettingsDrawer";
 import { AutoTuneCard } from "./AutoTuneCard";
-import { bandSlots, bandsOf } from "./colorBands";
+import { bandSlots, bandsOf, slotCount } from "./colorBands";
 import { Place } from "./Place";
 import { SessionNotes } from "./SessionNotes";
 import { SIDE_SPOOL, type SettingGroup, type SettingState, type SettingValue, type SlicerSession, type TuneGoal } from "./sessionApi";
@@ -231,7 +231,10 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
   // By color alone, bands of one material could all end up in one slot.
   const spread = cfs && !mapped && banded;
   const routed = mapped || spread || soft.includes(true);
-  const slots = assignSlots(system, spread ? bandSlots(materials, held?.loaded ?? {}) : filaments.map((f) => f.slot), soft);
+  // Every box with something in it counts, however few filaments the job has.
+  const names = slotNames(system, slotCount(filaments.length, cfs ? held?.loaded ?? {} : {}));
+  const matched = spread ? bandSlots(materials, held?.loaded ?? {}).map((slot) => names.find((name) => cfsSlot(name) === slot) ?? null) : null;
+  const slots = assignSlots(system, matched ?? filaments.map((f) => f.slot), soft, names);
   const inks = filaments.map((_, i) => (routed && cfs ? held?.colors[cfsSlot(slots[i])] : undefined));
   const inSlots = slots.map((slot) => (routed ? loaded[cfs ? cfsSlot(slot) : slot] ?? "" : ""));
   const measured = chosen.some((f) => typeof f.pressureAdvance === "number");
@@ -554,11 +557,11 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
                   <span>Slot{which}</span>
                   <select value={mapped ? slots[index] : ""} title="Auto matches the slot when you send." onChange={(event) => {
                     const value = event.target.value;
-                    const next = value === "" ? null : chooseSlot(system, slots, index, value);
+                    const next = value === "" ? null : chooseSlot(system, slots, index, value, names);
                     setFilaments((all) => all.map((f, i) => ({ ...f, slot: next?.[i] ?? null })));
                   }}>
                     <option value="">{spread ? `Auto (${slots[index]})` : "Auto"}</option>
-                    {slotNames(system, filaments.length).map((name) => <option key={name}>{name}</option>)}
+                    {names.map((name) => <option key={name}>{name}</option>)}
                     {cfs && <option>{SIDE_SPOOL}</option>}
                   </select>
                 </label>

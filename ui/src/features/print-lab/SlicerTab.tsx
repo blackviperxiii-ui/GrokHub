@@ -105,6 +105,8 @@ export function SlicerTab({
   const [opened, setOpened] = useState<{ id: number | null; clone: string | null }>({ id: null, clone });
   const [flow, setFlow] = useState<Flow | null>(null);
   const runs = useRef(0);
+  // The run that was canceled while its slice was still starting.
+  const canceled = useRef<number | null>(null);
   // The panes the form and the send panel fill.
   const [header, setHeader] = useState<HTMLElement | null>(null);
   const [link, setLink] = useState<HTMLElement | null>(null);
@@ -272,7 +274,11 @@ export function SlicerTab({
   };
 
   function cancelRun() {
-    if (flow?.kind === "running" && flow.step === "slice" && job?.state === "running" && job.id > flow.after) void slicing.stop(job.id);
+    if (flow?.kind === "running" && flow.step === "slice") {
+      if (job && job.id > flow.after) {
+        if (job.state === "running") void slicing.stop(job.id);
+      } else canceled.current = flow.id;
+    }
     setFlow(null);
   }
 
@@ -475,8 +481,10 @@ export function SlicerTab({
                 const id = flow?.kind === "running" ? flow.id : null;
                 setStarted({ after, model: request.model, key });
                 if (id !== null) setFlow((now) => step(now, id, { step: "slice", after }));
-                void slicing.start(request).then((failed) => {
-                  if (id !== null && failed !== null) run.onStop(id, failed);
+                void slicing.start(request).then((outcome) => {
+                  if (id === null) return;
+                  if (typeof outcome === "string") run.onStop(id, outcome);
+                  else if (canceled.current === id) void slicing.stop(outcome.id);
                 });
               }}
             />

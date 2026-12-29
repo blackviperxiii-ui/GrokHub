@@ -64,18 +64,6 @@ pub struct Rated {
     pub filaments: Vec<RatedFilament>,
 }
 
-fn rated(job: &Job) -> Option<Rated> {
-    let filaments = job.spent.iter().map(|used| RatedFilament {
-        spool: used.taken.as_ref().map(|t| t.spool.clone()),
-        material: used.need.material.clone().unwrap_or_default(),
-        color: used.need.color.clone().unwrap_or_default(),
-    });
-    Some(Rated {
-        rating: job.rating?,
-        filaments: filaments.collect(),
-    })
-}
-
 /// A filament about to print, as far as anything knows it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Wanted<'a> {
@@ -129,9 +117,32 @@ pub fn rate(
 }
 
 impl Ledger {
+    /// A job's rating with its filaments. A printer that didn't say the
+    /// material leaves it to the spool the print came off.
+    fn rated(&self, job: &Job) -> Option<Rated> {
+        let filaments = job.spent.iter().map(|used| {
+            let spool = used.taken.as_ref().map(|t| t.spool.clone());
+            let said = used.need.material.clone();
+            let material = said.filter(|m| !m.trim().is_empty()).or_else(|| {
+                let of = self.spools.iter().find(|s| Some(&s.id) == spool.as_ref());
+                of.map(|s| s.material.clone())
+            });
+            RatedFilament {
+                material: material.unwrap_or_default(),
+                color: used.need.color.clone().unwrap_or_default(),
+                spool,
+            }
+        });
+        Some(Rated {
+            rating: job.rating?,
+            filaments: filaments.collect(),
+        })
+    }
+
     /// Keep the ratings of jobs about to be let go.
     pub(super) fn keep_ratings(&mut self, gone: &[Job]) {
-        self.rated.extend(gone.iter().filter_map(rated));
+        let kept: Vec<Rated> = gone.iter().filter_map(|j| self.rated(j)).collect();
+        self.rated.extend(kept);
         self.rated.sort_by_key(|r| r.rating.at_ms);
         let extra = self.rated.len().saturating_sub(RATED_KEPT);
         self.rated.drain(..extra);
@@ -186,7 +197,7 @@ impl Ledger {
             let clash = color.is_some_and(|c| !f.color.is_empty() && !same(c, &f.color));
             of_material(f) && !clash
         };
-        let mut all: Vec<Rated> = self.jobs.iter().filter_map(rated).collect();
+        let mut all: Vec<Rated> = self.jobs.iter().filter_map(|j| self.rated(j)).collect();
         all.extend(self.rated.iter().cloned());
         all.sort_by_key(|r| std::cmp::Reverse(r.rating.at_ms));
         let newest = |fits: &dyn Fn(&RatedFilament) -> bool| -> Vec<Outcome> {

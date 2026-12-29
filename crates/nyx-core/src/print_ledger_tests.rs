@@ -637,3 +637,36 @@ fn a_rating_outlives_its_job_and_fades_behind_ten_newer_ones() {
     rate(&lab.0, "Shop", &one(110).key, Some(Outcome::Great), 110).unwrap();
     assert_eq!(strings(), 0);
 }
+
+#[test]
+fn a_print_with_no_material_takes_it_from_the_spool_the_person_gave_it() {
+    let lab = Lab::new("unsaid");
+    let abs = lab.spool("ABS", "#ff0000");
+    let nameless = |hour| {
+        let mut print = job(hour, &[("ABS", "", 20.0)]);
+        print.uses[0].material = None;
+        print
+    };
+    lab.count(vec![nameless(1)]);
+    lab.assign(&nameless(1), 0, Some(&abs)).unwrap();
+    rate(
+        &lab.0,
+        "Shop",
+        &nameless(1).key,
+        Some(Outcome::Warping),
+        NOW,
+    )
+    .unwrap();
+    let warped = || {
+        let ledger = load(&lab.0).unwrap();
+        ledger.past_of(&ledger.spools[0]).times(Outcome::Warping)
+    };
+    assert_eq!(warped(), 1);
+
+    // It still counts once the job is no longer listed.
+    lab.count((2..=202).rev().map(nameless).collect());
+    let kept = load(&lab.0).unwrap().rated;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].filaments[0].material, "ABS");
+    assert_eq!(warped(), 1);
+}
