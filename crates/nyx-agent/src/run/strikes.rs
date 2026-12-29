@@ -26,8 +26,9 @@ const CHECKS: &str = "the same check failing with the same errors, twice in a ro
 pub(super) struct Strikes {
     calls: u8,
     edits: u8,
-    /// The last failed check's errors, and how often in a row they came back.
-    check: Option<(String, u8)>,
+    /// The errors of the last reply's failed checks, and how many replies in a
+    /// row came back with them.
+    check: Option<(Vec<String>, u8)>,
     errors: Vec<String>,
     /// This turn already went to a frontier model.
     spent: bool,
@@ -67,9 +68,7 @@ impl Strikes {
         } else if edited {
             self.edits = 0;
         }
-        for (r, _) in ran {
-            self.note_check(r);
-        }
+        self.note_checks(ran.iter().map(|(r, _)| *r));
 
         if self.calls >= LIMIT {
             Some(CALLS)
@@ -89,20 +88,25 @@ impl Strikes {
         self.edits >= LIMIT
     }
 
-    fn note_check(&mut self, r: &Ran) {
-        if !(is_verify_command(&r.command) || is_test_command(&r.command)) {
-            return;
+    fn note_checks<'r>(&mut self, ran: impl Iterator<Item = &'r Ran>) {
+        let mut passed = false;
+        let mut errors = Vec::new();
+        for r in ran.filter(|r| is_verify_command(&r.command) || is_test_command(&r.command)) {
+            if r.ok {
+                passed = true;
+            } else if failed_check_ran(r) {
+                errors.push(error_lines(&r.output));
+                self.keep(&r.output);
+            }
         }
-        if r.ok {
-            self.check = None;
-        } else if failed_check_ran(r) {
-            let errors = error_lines(&r.output);
+        if !errors.is_empty() {
             let seen = match self.check.take() {
-                Some((last, n)) if last == errors => n + 1,
+                Some((last, n)) if errors.iter().any(|e| last.contains(e)) => n + 1,
                 _ => 1,
             };
             self.check = Some((errors, seen));
-            self.keep(&r.output);
+        } else if passed {
+            self.check = None;
         }
     }
 
@@ -229,6 +233,7 @@ pub(super) fn hand_off(
         || !crate::route::live::frontier_ready(
             &crate::perm::app_config_dir(),
             input.conversation_id,
+            history,
         )
     {
         return false;
@@ -367,6 +372,17 @@ mod tests {
         assert_eq!(note(&mut s, &check(false, first)), None);
         assert_eq!(note(&mut s, &edit(true)), None);
         assert_eq!(note(&mut s, &check(false, again)), CHECKS);
+    }
+
+    #[test]
+    fn two_checks_failing_alike_in_one_reply_are_one_strike() {
+        let mut s = Strikes::default();
+        let failed = check(false, "exit 101\nerror[E0308]: mismatched types");
+        assert_eq!(
+            s.note_reply(&[(&failed, ""), (&failed, "")], None, false),
+            None
+        );
+        assert_eq!(note(&mut s, &failed), CHECKS);
     }
 
     #[test]

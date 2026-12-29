@@ -302,7 +302,38 @@ fn offline_beats_every_cloud_pin() {
     escalate::retry_on_frontier(&cabin.session);
     let _turn = TurnScope::begin(&cabin.session);
     on_device(&cabin.route(&cabin.call(1)), "stage0:local_only");
-    assert!(!live::frontier_ready(&cabin.dir, &cabin.session));
+    assert!(!live::frontier_ready(&cabin.dir, &cabin.session, &[]));
+}
+
+#[test]
+fn an_offline_step_does_not_keep_the_rest_of_a_cloud_turn_on_the_device() {
+    let cabin = Cabin::new("stages-blip", true, plan(HardwareTier::Tier0));
+    let _on = warm_device();
+    let big = RouteCall {
+        ctx_tokens: 50_000,
+        ..cabin.call(1)
+    };
+    let first = cabin.route(&big);
+    on_frontier(&first, "stage2:context");
+    {
+        let _offline = ForceOffline::on();
+        cabin.route(&cabin.call(1));
+    }
+    let back = cabin.route(&big);
+    on_frontier(&back, "stage3:loop_lock");
+    assert_eq!(back.model, first.model);
+}
+
+#[test]
+fn a_turn_the_cloud_already_refused_is_not_handed_to_it() {
+    let cabin = Cabin::new("stages-refused", true, plan(HardwareTier::Tier2));
+    let _on = warm_device();
+    let ready = || live::frontier_ready(&cabin.dir, &cabin.session, &[]);
+    assert!(ready());
+    super::refusal_retry::hold(&cabin.session);
+    assert!(!ready());
+    super::refusal_retry::release(&cabin.session);
+    assert!(ready());
 }
 
 #[test]

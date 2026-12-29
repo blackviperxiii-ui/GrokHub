@@ -1237,13 +1237,17 @@ fn decide_inspect_inner(
                 retry_frontier: sent_away == Some(Frontier::Retry),
                 prefer_cloud,
                 contended: off_device,
-                loop_side: same_turn_sticky.as_deref().map(|m| {
-                    if super::local::is_local_model(&reg, m) {
-                        Side::Local
-                    } else {
-                        Side::Frontier
-                    }
-                }),
+                // A stalled turn moves on to the stronger model it was given.
+                loop_side: same_turn_sticky
+                    .as_deref()
+                    .filter(|_| stall_model.is_none() && heavy_cloud_override.is_none())
+                    .map(|m| {
+                        if super::local::is_local_model(&reg, m) {
+                            Side::Local
+                        } else {
+                            Side::Frontier
+                        }
+                    }),
                 warm: may_use_warm(true),
                 online_kind: ask.as_ref().is_some_and(|a| a.kind.online_only()),
                 throttled: matches!(
@@ -1728,7 +1732,15 @@ fn decide_inspect_inner(
             route.rule_ids.push(super::boundary::HELD_RULE.into());
         }
     }
-    if live && !route.no_route && !key.is_empty() && !call.step_up {
+    // A step the device only stood in for (offline, or no cloud model answered)
+    // doesn't lock the turn's later steps to it.
+    let stood_in = super::local::is_local_model(&reg, &route.model)
+        && (retry
+            || stage.is_some_and(|v| {
+                v.side == super::stages::Side::Frontier
+                    || v.reason == super::stages::Reason::LocalOnly
+            }));
+    if live && !route.no_route && !key.is_empty() && !call.step_up && !stood_in {
         // A stepped-up call keeps the episode's own model, so the next call drops back.
         // The plain model: a Fast swap is decided again on every call.
         keep_episode_model(
@@ -2784,14 +2796,20 @@ fn last_user_images(input: &[InputItem]) -> u32 {
 
 /// A frontier model is signed in and reachable for `session`'s turn, which
 /// nothing keeps on this computer.
-pub(crate) fn frontier_ready(config_dir: &Path, session: &str) -> bool {
+pub(crate) fn frontier_ready(config_dir: &Path, session: &str, history: &[InputItem]) -> bool {
     if super::escalate::local_only(config_dir, session)
+        || super::refusal_retry::held(session)
+        || super::adult::ask_explicit(history)
+        || super::adult::ask_refusal_prone(history)
+        || super::adult::voice_on(history)
         || super::connectivity::state().prefer_local()
         || super::voice_route::active_reply_pref(config_dir).is_some()
     {
         return false;
     }
+    let now_ms = nyx_core::now_ms();
     let (reg, profiles) = snapshot(config_dir);
+    let reg = paced(config_dir, reg, now_ms);
     let user_bench = super::user_bench::load(config_dir);
     let cloud_ids: Vec<&str> = reg
         .models
@@ -2805,14 +2823,7 @@ pub(crate) fn frontier_ready(config_dir: &Path, session: &str) -> bool {
         chatgpt_plan: crate::chatgpt_plan::usable(config_dir, data),
         ..Spend::default()
     };
-    super::cloud_reachable(
-        &reg,
-        &profiles,
-        false,
-        &spend,
-        &cloud_ids,
-        nyx_core::now_ms(),
-    )
+    super::cloud_reachable(&reg, &profiles, false, &spend, &cloud_ids, now_ms)
 }
 
 /// A user-role message the app wrote, not the person.
