@@ -46,8 +46,27 @@ function keepWorker(worker: Worker): void {
   idle = { worker, timer };
 }
 
+/** Wait for a worker to finish. An aborted wait ends at once, so a model nobody
+ * wants any more doesn't keep its bytes in the queue. */
+function workerFreed(signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const freed = () => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    };
+    const abort = () => {
+      const at = waiting.indexOf(freed);
+      if (at >= 0) waiting.splice(at, 1);
+      reject(signal?.reason as Error);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    waiting.push(freed);
+  });
+}
+
 async function inWorker(job: MeshJob, signal?: AbortSignal): Promise<MeshReply> {
-  while (running >= MAX_WORKERS) await new Promise<void>((resolve) => waiting.push(resolve));
+  signal?.throwIfAborted();
+  while (running >= MAX_WORKERS) await workerFreed(signal);
   running += 1;
   try {
     signal?.throwIfAborted();
