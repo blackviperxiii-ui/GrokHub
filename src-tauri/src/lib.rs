@@ -6378,6 +6378,7 @@ pub fn run() {
             print_lab::ledger::print_lab_remove_resin,
             print_lab::ledger::print_lab_print_history,
             print_lab::ledger::print_lab_count_print,
+            print_lab::ledger::print_lab_rate_print,
             print_lab::ledger::print_lab_clone_slice,
             print_lab::ledger::print_lab_read_clone,
             print_lab::print_lab_ensure_mesh_worker,

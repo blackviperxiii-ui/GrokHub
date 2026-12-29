@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use nyx_core::creality::{Fleet, JobEnd, Link, Target, Totals};
 use nyx_core::print_ledger::{
-    self as ledger, Job, Resin, ResinEdit, SlicePresets, Spool, SpoolEdit, Tag, Untracked,
-    KNOWN_GOOD_DIR,
+    self as ledger, Job, Outcome, PastPrints, Resin, ResinEdit, SlicePresets, Spool, SpoolEdit,
+    Tag, Untracked, KNOWN_GOOD_DIR,
 };
 use serde::Serialize;
 use tauri::ipc::Response;
@@ -28,6 +28,21 @@ pub struct SpoolView {
     #[serde(flatten)]
     spool: Spool,
     tag: Tag,
+    /// How often its recent prints ended up each way.
+    went: Vec<Went>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Went {
+    outcome: Outcome,
+    times: usize,
+}
+
+fn went(past: PastPrints) -> Vec<Went> {
+    let seen = past.seen.into_iter();
+    seen.map(|(outcome, times)| Went { outcome, times })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -38,16 +53,18 @@ pub struct LedgerView {
 }
 
 fn view(config: &Path) -> Result<LedgerView, String> {
-    let ledger::Ledger { spools, resins, .. } = ledger::load(config)?;
+    let saved = ledger::load(config)?;
     Ok(LedgerView {
-        spools: spools
-            .into_iter()
+        spools: saved
+            .spools
+            .iter()
             .map(|spool| SpoolView {
-                tag: ledger::tag(&spool),
-                spool,
+                tag: ledger::tag(spool),
+                went: went(saved.past_of(spool)),
+                spool: spool.clone(),
             })
             .collect(),
-        resins,
+        resins: saved.resins,
     })
 }
 
@@ -284,6 +301,30 @@ pub(crate) async fn print_lab_count_print(
         Ok(ledger::jobs_of(&ledger::load(&dir)?, &printer))
     })
     .await?
+}
+
+fn rate(
+    config: &Path,
+    printer: &str,
+    job: &str,
+    outcome: Option<Outcome>,
+) -> Result<Vec<Job>, String> {
+    ledger::rate(config, printer, job, outcome, nyx_core::now_ms())?;
+    Ok(ledger::jobs_of(&ledger::load(config)?, printer))
+}
+
+/// Save how a print turned out, or with `null` take that back. Returns the
+/// printer's saved prints.
+#[tauri::command]
+pub(crate) async fn print_lab_rate_print(
+    state: State<'_, ShellState>,
+    printer: String,
+    job: String,
+    outcome: Option<Outcome>,
+) -> Result<Vec<Job>, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    off_main(move || rate(&dir, &printer, &job, outcome)).await?
 }
 
 /// Copy the exact sliced file a finished print ran from the printer.

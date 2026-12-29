@@ -66,14 +66,13 @@ fn edit(
 
 /// Measure what is on the plate and put the AI's settings for `goal` in. What
 /// the person set stays.
-fn tune(config: &Path, goal: Goal) -> Result<SessionReply, String> {
+pub(super) fn tune(config: &Path, goal: Goal) -> Result<SessionReply, String> {
     session::measure(config, &|name| library::library_path(config, name))?;
     let request = TuneRequest {
         goal: Some(goal),
         ..TuneRequest::default()
     };
-    let (tuned, state) =
-        session::with(config, |session, registry| session.tune(registry, request))?;
+    let (tuned, state) = session::tune(config, request)?;
     Ok(SessionReply {
         tuned: Some(tuned),
         ..reply(state)

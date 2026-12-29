@@ -39,6 +39,42 @@ const HOOK = `(() => {
       return [...await orig(cmd, args), { name: "cube.gcode", format: "gcode", size: 9000, modified: 1750000009000 }];
     }
     if (cmd === "print_lab_preview" && args.name && args.name.endsWith(".gcode")) return new TextEncoder().encode(gcode).buffer;
+    if (cmd === "print_lab_send_prepare_print") {
+      window.__PREPARED__ = (window.__PREPARED__ || 0) + 1;
+      return {
+        cardId: 7, printer: "K2 Plus", address: "192.168.1.50", file: "cube.gcode", canStart: true, wasteNotes: [],
+        mappings: [{ tool: 0, toolId: "T1A", slotLabel: "A1", tCode: "T1A" }],
+        checks: [{ what: "Material", verdict: "pass", detail: "Filament 1 (PLA) prints from A1." }, { what: "Build plate", verdict: "confirm", detail: "The plate is on, clean and empty." }],
+      };
+    }
+    if (cmd === "print_lab_send_approve_print") window.__APPROVED__ = true;
+    if (cmd === "print_lab_slice_start" && mode.prepare) {
+      window.__SLICED__ = true;
+      return { id: 9, model: args.request.model, state: "running", percent: 42, message: "Slicing" };
+    }
+    if (cmd === "print_lab_slice_status" && window.__SLICED__) {
+      return {
+        id: 9, model: "cube.stl", state: "done", slicer: "OrcaSlicer", saved: "cube.gcode", path: "/home/user/cube.gcode",
+        predictionS: 3600, layers: [100], totalGrams: 31, cost: null, filaments: [], calibration: true,
+      };
+    }
+    if (cmd === "print_lab_session_sync" && mode.bands) {
+      const { state } = await orig(cmd, args);
+      const [only] = args.selection.filaments;
+      const value = [{ z: 10, filament: 2 }, { z: 20, filament: 3 }, { z: 30, filament: 4 }];
+      return { state: {
+        ...state, warnings: [],
+        filaments: [...args.selection.filaments, ...Array.from({ length: 4 - args.selection.filaments.length }, () => ({ ...only, slot: null, loaded: null }))],
+        settings: [...state.settings.filter((s) => s.key !== "chamberTemp" && s.key !== "colorChanges"), { key: "colorChanges", label: "Color changes", group: "multicolor", value, source: "ai", why: "Four stripes." }],
+      } };
+    }
+    if (cmd === "print_lab_session_tune") {
+      const reply = await orig(cmd, args);
+      return {
+        state: { ...reply.state, warnings: [], settings: reply.state.settings.filter((s) => s.key !== "chamberTemp") },
+        tuned: { applied: [], keptUser: [], adjusted: [], learned: ["Stardust PLA had stringing on 2 recent prints, so this tune allows for it."] },
+      };
+    }
     if (cmd === "print_lab_session_sync" || cmd === "print_lab_session_edit") {
       const reply = await orig(cmd, args);
       return mode.blocked ? reply : { ...reply, state: { ...reply.state, warnings: [], settings: reply.state.settings.filter((s) => s.key !== "chamberTemp") } };
@@ -46,7 +82,7 @@ const HOOK = `(() => {
     if (cmd === "print_lab_telemetry") {
       const seen = await orig(cmd, args);
       const plain = mode.noCfs ? { slots: [], boxes: [], boxStatus: null } : {};
-      return { ...seen, state: mode.preparing ? "getting ready" : "idle", progressPct: null, ...plain };
+      return { ...seen, state: mode.preparing ? "getting ready" : "idle", progressPct: null, ...plain, ...(mode.bands ? { slots: seen.slots.map((s, i) => ({ ...s, material: "PLA", color: ["#ff3030", "#3060ff", "#30c050", "#ffd020"][i % 4] })) } : {}) };
     }
     if (cmd === "print_lab_slicer_options" && mode.noCfs) return { ...await orig(cmd, args), hasCfs: false };
     if (cmd === "print_lab_send_inspect") {
@@ -117,6 +153,35 @@ const STATES = [
     await field(page, "Model").locator("select").selectOption("cube.gcode");
     await page.getByText(/Layers 1/).first().waitFor({ timeout: 10_000 });
     await page.waitForFunction(() => [...document.querySelectorAll(".studio-foot .cta")].some((b) => b.checkVisibility() && b.textContent.includes("Upload & print") && !b.disabled), null, { timeout: 10_000 });
+  } },
+  { name: "bands", mode: { bands: true }, async go(page) {
+    await page.locator(".slice-plate-bands li").nth(3).waitFor();
+    await page.waitForTimeout(500);
+    // Every band has to be drawn, which only the real shader can show.
+    const shot = await page.locator(".slice-plate-stage canvas").screenshot();
+    const seen = await page.evaluate(async (data) => {
+      const image = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());
+      const flat = new OffscreenCanvas(image.width, image.height).getContext("2d");
+      flat.drawImage(image, 0, 0);
+      const { data: px } = flat.getImageData(0, 0, image.width, image.height);
+      const found = { red: 0, blue: 0, green: 0, yellow: 0 };
+      for (let i = 0; i < px.length; i += 4) {
+        const [r, g, b] = px.slice(i, i + 3);
+        if (r > 70 && r > 2 * g && r > 2 * b) found.red += 1;
+        else if (b > 70 && b > 1.6 * r && b > 1.4 * g) found.blue += 1;
+        else if (g > 60 && g > 1.7 * r && g > 1.5 * b) found.green += 1;
+        else if (r > 90 && g > 70 && r > 2.5 * b && g > 2 * b) found.yellow += 1;
+      }
+      return found;
+    }, shot.toString("base64"));
+    for (const [color, pixels] of Object.entries(seen)) if (pixels < 100) throw new Error(`the ${color} band isn't drawn: ${JSON.stringify(seen)}`);
+  } },
+  { name: "prepared", mode: { prepare: true, sliced: true }, async go(page) {
+    await page.getByRole("button", { name: "Auto-Tune, Slice & Prepare to Print" }).click();
+    await page.getByRole("group", { name: "Approve print start" }).waitFor({ timeout: 15_000 });
+    await page.waitForTimeout(500);
+    const { prepared, approved } = await page.evaluate(() => ({ prepared: window.__PREPARED__, approved: window.__APPROVED__ === true }));
+    if (prepared !== 1 || approved) throw new Error(`prepared ${prepared} times, approved: ${approved}`);
   } },
   { name: "chat", mode: { preparing: true }, async go(page) {
     const tab = page.locator(".studio-tabs").getByRole("tab", { name: "Chat" });

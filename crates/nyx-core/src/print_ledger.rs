@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::creality::{self, JobEnd, PastJob, PrinterLog, Slot, SlotState, Target, Totals};
 use crate::work_file::{lock_board, write_private_atomic};
 
+mod ratings;
+pub use ratings::{rate, Outcome, PastPrints, Rated, Rating, Wanted};
+
 pub const LEDGER_FILE: &str = "print-lab-filament.json";
 /// Jobs kept per printer. Each read of a printer asks for fewer than this.
 const JOBS_KEPT: usize = 200;
@@ -122,6 +125,9 @@ pub struct Job {
     pub ran_ms: Option<u64>,
     #[serde(default)]
     pub over_ms: Option<u64>,
+    /// How it turned out, once the person said.
+    #[serde(default)]
+    pub rating: Option<Rating>,
 }
 
 impl Job {
@@ -144,6 +150,8 @@ pub struct Ledger {
     pub spools: Vec<Spool>,
     pub resins: Vec<Resin>,
     pub jobs: Vec<Job>,
+    /// Ratings of jobs that are no longer listed.
+    pub rated: Vec<Rated>,
 }
 
 /// The saved ledger. A missing file is an empty one; a damaged file is an
@@ -546,6 +554,7 @@ impl Ledger {
                 },
                 ran_ms: None,
                 over_ms: None,
+                rating: None,
             });
             return self.jobs.len() - 1;
         };
@@ -638,8 +647,11 @@ impl Ledger {
         }
         starts.sort_unstable_by(|a, b| b.cmp(a));
         let oldest = starts[JOBS_KEPT - 1];
-        self.jobs
-            .retain(|j| !same(&j.printer, printer) || j.job.started >= oldest);
+        let (kept, gone) = std::mem::take(&mut self.jobs)
+            .into_iter()
+            .partition(|j| !same(&j.printer, printer) || j.job.started >= oldest);
+        self.jobs = kept;
+        self.keep_ratings(&gone);
     }
 }
 

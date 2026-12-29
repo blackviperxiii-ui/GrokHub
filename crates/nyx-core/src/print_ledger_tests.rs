@@ -560,3 +560,113 @@ fn a_sliced_file_names_the_presets_it_was_made_with() {
         SlicePresets::default()
     );
 }
+
+#[test]
+fn what_the_person_said_about_a_print_stays_with_its_filament() {
+    let lab = Lab::new("rated");
+    let stardust = lab.spool("PLA", "#112233");
+    let plain = lab.spool("PLA", "#ffffff");
+    let name = |id: &str, name: &str| {
+        let change = SpoolEdit {
+            id: Some(id.into()),
+            name: Some(name.into()),
+            ..SpoolEdit::default()
+        };
+        save_spool(&lab.0, change, T0 * 1000).unwrap();
+    };
+    name(&stardust, "Stardust PLA");
+    name(&plain, "Plain PLA");
+    let stringy = job(1, &[("PLA", "#112233", 30.0)]);
+    let bent = job(2, &[("PLA", "#ffffff", 30.0)]);
+    let mut running = job(3, &[("PLA", "#112233", 30.0)]);
+    running.end = JobEnd::Running;
+    let list = vec![running.clone(), bent.clone(), stringy.clone()];
+    lab.count(list.clone());
+    let say = |job: &PastJob, outcome| rate(&lab.0, "shop", &job.key, outcome, NOW);
+    say(&stringy, Some(Outcome::Stringing)).unwrap();
+    say(&bent, Some(Outcome::Warping)).unwrap();
+    assert_eq!(
+        say(&running, Some(Outcome::Great)).unwrap_err(),
+        "That print is still running. Say how it went once it ends."
+    );
+
+    // Reading the printer again keeps it, also when its other list names it.
+    let mut twin = stringy.clone();
+    twin.key = "creality:9:9".into();
+    lab.count(vec![running, bent, twin.clone()]);
+    let ledger = load(&lab.0).unwrap();
+    let past = |id: &str| ledger.past_of(ledger.spools.iter().find(|s| s.id == id).unwrap());
+    assert_eq!(past(&stardust).filament, "Stardust PLA");
+    assert_eq!(
+        Vec::from_iter(past(&stardust).seen),
+        [(Outcome::Stringing, 1), (Outcome::Warping, 1)]
+    );
+    // Strings are about that one filament, and warping about all PLA.
+    assert_eq!(Vec::from_iter(past(&plain).seen), [(Outcome::Warping, 1)]);
+    let unknown = ledger.past_prints(&Wanted {
+        material: "PETG",
+        ..Wanted::default()
+    });
+    assert_eq!((unknown.filament.as_str(), unknown.seen.len()), ("PETG", 0));
+
+    // Another answer replaces it, and none takes it back.
+    say(&twin, Some(Outcome::Great)).unwrap();
+    let great = load(&lab.0).unwrap();
+    assert_eq!(great.past_of(&great.spools[0]).times(Outcome::Stringing), 0);
+    assert_eq!(great.past_of(&great.spools[0]).times(Outcome::Great), 1);
+    say(&twin, None).unwrap();
+    assert_eq!(load(&lab.0).unwrap().jobs[0].rating, None);
+}
+
+#[test]
+fn a_rating_outlives_its_job_and_fades_behind_ten_newer_ones() {
+    let lab = Lab::new("fades");
+    lab.spool("PLA", "#ff0000");
+    let one = |hour| job(hour, &[("PLA", "#ff0000", 1.0)]);
+    lab.count(vec![one(1)]);
+    rate(&lab.0, "Shop", &one(1).key, Some(Outcome::Stringing), 1).unwrap();
+    lab.count((2..=202).rev().map(one).collect());
+    let now = || load(&lab.0).unwrap();
+    assert!(!now().jobs.iter().any(|j| j.job.key == one(1).key));
+    let strings = || now().past_of(&now().spools[0]).times(Outcome::Stringing);
+    assert_eq!(strings(), 1);
+    for hour in 101..=109 {
+        rate(&lab.0, "Shop", &one(hour).key, Some(Outcome::Great), hour).unwrap();
+    }
+    assert_eq!(strings(), 1);
+    rate(&lab.0, "Shop", &one(110).key, Some(Outcome::Great), 110).unwrap();
+    assert_eq!(strings(), 0);
+}
+
+#[test]
+fn a_print_with_no_material_takes_it_from_the_spool_the_person_gave_it() {
+    let lab = Lab::new("unsaid");
+    let abs = lab.spool("ABS", "#ff0000");
+    let nameless = |hour| {
+        let mut print = job(hour, &[("ABS", "", 20.0)]);
+        print.uses[0].material = None;
+        print
+    };
+    lab.count(vec![nameless(1)]);
+    lab.assign(&nameless(1), 0, Some(&abs)).unwrap();
+    rate(
+        &lab.0,
+        "Shop",
+        &nameless(1).key,
+        Some(Outcome::Warping),
+        NOW,
+    )
+    .unwrap();
+    let warped = || {
+        let ledger = load(&lab.0).unwrap();
+        ledger.past_of(&ledger.spools[0]).times(Outcome::Warping)
+    };
+    assert_eq!(warped(), 1);
+
+    // It still counts once the job is no longer listed.
+    lab.count((2..=202).rev().map(nameless).collect());
+    let kept = load(&lab.0).unwrap().rated;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].filaments[0].material, "ABS");
+    assert_eq!(warped(), 1);
+}

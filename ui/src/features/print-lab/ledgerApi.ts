@@ -15,6 +15,16 @@ export type SpoolTag =
   | { kind: "percent"; percent: number }
   | { kind: "grams"; percent: number; grams: number; off: boolean };
 
+export type Outcome = "great" | "stringing" | "adhesion" | "supportMarks" | "warping";
+
+export const OUTCOMES: { id: Outcome; label: string }[] = [
+  { id: "great", label: "Great" },
+  { id: "stringing", label: "Stringing" },
+  { id: "adhesion", label: "Adhesion issue" },
+  { id: "supportMarks", label: "Support marks" },
+  { id: "warping", label: "Warping" },
+];
+
 export interface Spool {
   id: string;
   name: string;
@@ -30,6 +40,8 @@ export interface Spool {
   printer: string;
   slot: SlotAt | null;
   tag: SpoolTag;
+  /** How often its recent prints ended up each way. */
+  went?: { outcome: Outcome; times: number }[];
 }
 
 export interface Resin {
@@ -49,7 +61,7 @@ export interface FilamentLedger {
 }
 
 /** A field left out keeps its saved value. No `id` adds a spool. */
-export type SpoolEdit = Partial<Omit<Spool, "capacity" | "tag">> & { capacity?: number };
+export type SpoolEdit = Partial<Omit<Spool, "capacity" | "tag" | "went">> & { capacity?: number };
 export type ResinEdit = Partial<Omit<Resin, "capacity">> & { capacity?: number };
 
 export type JobEnd = "running" | "finished" | "stopped" | "failed" | "unfinished";
@@ -79,6 +91,8 @@ export interface PastPrint {
   spent: FilamentUse[];
   /** The exact sliced file can still be copied from the printer. */
   fileKept: boolean;
+  /** How the person said it turned out. */
+  rating?: { outcome: Outcome; atMs: number } | null;
 }
 
 export interface UntrackedSlot {
@@ -138,6 +152,11 @@ export function printHistory(printer: string): Promise<PrintHistoryView> {
 /** Says which spool a print's filament came off, or with `null` that none counts. */
 export function countPrint(printer: string, job: string, tool: number, spool: string | null): Promise<PastPrint[]> {
   return call<PastPrint[]>("print_lab_count_print", { printer, job, tool, spool });
+}
+
+/** Saves how a print turned out, or with `null` takes that back. */
+export function ratePrint(printer: string, job: string, outcome: Outcome | null): Promise<PastPrint[]> {
+  return call<PastPrint[]>("print_lab_rate_print", { printer, job, outcome });
 }
 
 export function cloneSlice(printer: string, job: string): Promise<ClonedSlice> {

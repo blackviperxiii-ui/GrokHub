@@ -78,8 +78,7 @@ fn answer(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value, String> {
                 settings,
                 change_pinned,
             };
-            let (reply, state) =
-                session::with(&config, |session, registry| session.tune(registry, request))?;
+            let (reply, state) = session::tune(&config, request)?;
             let mut out = serde_json::to_value(reply).map_err(|e| e.to_string())?;
             out["revision"] = json!(state.revision);
             Ok(out)
@@ -132,7 +131,7 @@ pub fn tune_schema() -> Value {
             "goal": {"type": "string", "enum": ["balanced", "quality", "speed", "strength"], "description": "apply: work out a whole profile for this from the model's shape, filaments and printer. It replaces your earlier values; settings listed below go on top."},
             "settings": {"type": "array", "items": {"type": "object", "properties": {
                 "key": {"type": "string"},
-                "value": {"description": "A number, true or false, or an option's id."},
+                "value": {"description": "A number, true or false, or an option's id. colorChanges takes a list of heights from the bed up, such as [{\"z\": 5, \"filament\": 2}, {\"z\": 10, \"filament\": 3}]: filament 1 prints below the first height, and four color bands are three changes. A filament number the job doesn't have yet is added on the Slicer tab as another roll of the last one, and matched to a loaded slot. Read again afterwards to see each filament's slot and color."},
                 "why": {"type": "string", "description": "One plain sentence for the person: what it does for this print."}
             }, "required": ["key", "value", "why"]}, "description": "apply: single settings, such as walls or infill."},
             "change_pinned": {"type": "array", "items": {"type": "string"}, "description": "Settings the person set and has now asked you to change or undo."},

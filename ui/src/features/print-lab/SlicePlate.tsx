@@ -12,6 +12,7 @@ import { MAX_PLATE_MODELS, moved, needsLayout, RESTING, scaled, turned, type Pla
 import { NumberField } from "./PlateTools";
 import { PreviewBoundary } from "./PreviewBoundary";
 import type { PlacedModel } from "./sliceApi";
+import { zonesOf, type ColorBand } from "./colorBands";
 import { filamentColor } from "./slotMapping";
 import { faceDirections, layOnFace, posedFaceNormal, type ModelPose } from "./ViewportScene";
 import { formatSize, type BuildVolume } from "./volume";
@@ -90,13 +91,22 @@ function plateSize(box: Parameters<typeof sizeOf>[0]): string {
   return formatSize({ x, y, z });
 }
 
-export function SlicePlate({ plate, dispatch, models, volume, filaments, onReport, onReset }: {
+/** A height without a rounding tail. */
+function mm(height: number): string {
+  return String(Math.round(height * 100) / 100);
+}
+
+export function SlicePlate({ plate, dispatch, models, volume, filaments, colors, bands, onReport, onReset }: {
   plate: PlateState;
   dispatch: Dispatch<PlateAction>;
   models: ModelFile[];
   volume: BuildVolume;
   /** One label per job filament. */
   filaments: string[];
+  /** The color each of them prints in. */
+  colors: string[];
+  /** Where the print changes filament on the way up. */
+  bands: ColorBand[];
   onReport: (report: PlateReport) => void;
   /** Puts the plate back as the file has it. Left out when it already is. */
   onReset?: () => void;
@@ -119,15 +129,28 @@ export function SlicePlate({ plate, dispatch, models, volume, filaments, onRepor
     return [{ item, object, box, verdict: checkBounds(box, volume) }];
   }), [plate.items, objects, volume]);
 
-  const colors = filaments.length;
+  const many = filaments.length > 1;
+  const brings = placed.some(({ item }) => {
+    const mesh = meshes.get(item.model);
+    return placed.length === 1 && mesh?.kind === "ready" && (mesh.ownFilaments || (mesh.painted && item.filament === null));
+  });
+  const base = placed[0]?.item.filament ?? 1;
+  // The slicer changes color by height only on a plate that starts as one filament.
+  const mixed = brings || placed.some(({ item }) => (item.filament ?? 1) !== base);
+  const top = Math.max(0, ...placed.map(({ box }) => box.max[2]));
+  const zones = useMemo(
+    () => (many && bands.length > 0 && !mixed && top > 0 ? zonesOf(bands, top, base) : []),
+    [many, bands, mixed, top, base],
+  );
   const sceneItems = useMemo<SceneItem[]>(() => placed.map(({ item, object, box, verdict }) => {
     const mesh = meshes.get(item.model);
     const own = placed.length === 1 && mesh?.kind === "ready" && (mesh.ownFilaments || (mesh.painted && item.filament === null));
     return {
       id: item.id, object, pose: item.pose, box, outside: verdict !== "fits",
-      color: colors > 1 && !own ? filamentColor((item.filament ?? 1) - 1) : "#c8ccd0",
+      color: many && !own ? colors[(item.filament ?? 1) - 1] ?? filamentColor((item.filament ?? 1) - 1) : "#c8ccd0",
+      zones: zones.map((zone) => ({ from: zone.from, color: colors[zone.filament - 1] ?? filamentColor(zone.filament - 1) })),
     };
-  }), [placed, colors, meshes]);
+  }), [placed, colors, many, meshes, zones]);
 
   const failed = names.flatMap((name) => {
     const mesh = meshes.get(name);
@@ -298,6 +321,24 @@ export function SlicePlate({ plate, dispatch, models, volume, filaments, onRepor
       </PreviewBoundary>
       {loading && <p role="status" className="slice-note">Loading models onto the plate…</p>}
       {failed.map(({ name, text }) => <p key={name} role="alert">Couldn't show {name}: {text}</p>)}
+      {zones.length > 1 && (
+        <div className="slice-plate-bands">
+          <span>Colors by height</span>
+          <ol aria-label="Colors by height">
+            {zones.map((zone) => (
+              <li key={zone.from}>
+                <span className="gcode-swatch" style={{ background: colors[zone.filament - 1] }} />
+                {mm(zone.from)}–{mm(zone.to ?? top)} mm: {filaments[zone.filament - 1]}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+      {many && bands.length > 0 && mixed && (
+        <p className="slice-note">
+          Color changes by height need a plate that starts with one filament. This one uses more, so the slicer may skip them.
+        </p>
+      )}
       <div className="slice-plate-warnings" aria-live="polite">
         {warnings.map((text) => <p key={text} className="slice-plate-warning">{text}</p>)}
         {!custom && warnings.length > 0 && (
@@ -311,7 +352,7 @@ export function SlicePlate({ plate, dispatch, models, volume, filaments, onRepor
             {plate.items.map((item) => (
               <li key={item.id}>
                 <button type="button" aria-pressed={item.id === plate.selected} onClick={() => dispatch({ type: "select", id: item.id })}>
-                  {filaments.length > 1 && <span className="gcode-swatch" style={{ background: filamentColor((item.filament ?? 1) - 1) }} />}
+                  {filaments.length > 1 && <span className="gcode-swatch" style={{ background: colors[(item.filament ?? 1) - 1] }} />}
                   {label(plate.items, item)}
                 </button>
               </li>

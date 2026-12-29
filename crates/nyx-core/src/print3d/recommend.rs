@@ -30,21 +30,32 @@ pub struct Pick {
 pub type Picks = BTreeMap<SettingKey, Pick>;
 
 /// Picks that differ from what the presets already say.
-struct Picker<'a> {
-    job: &'a Job<'a>,
+pub(super) struct Picker<'a> {
+    pub(super) job: &'a Job<'a>,
     picks: Picks,
 }
 
 impl Picker<'_> {
-    fn now(&self, key: SettingKey) -> Option<SettingValue> {
+    pub(super) fn now(&self, key: SettingKey) -> Option<SettingValue> {
         self.job.profiles.setting(key)
     }
 
-    fn number(&self, key: SettingKey) -> Option<f64> {
+    pub(super) fn number(&self, key: SettingKey) -> Option<f64> {
         self.now(key)?.number()
     }
 
-    fn set(&mut self, key: SettingKey, value: impl Into<SettingValue>, why: impl Into<String>) {
+    /// The value with what was already picked over the preset.
+    pub(super) fn picked_number(&self, key: SettingKey) -> Option<f64> {
+        let picked = self.picks.get(&key).and_then(|p| p.value.number());
+        picked.or_else(|| self.number(key))
+    }
+
+    pub(super) fn set(
+        &mut self,
+        key: SettingKey,
+        value: impl Into<SettingValue>,
+        why: impl Into<String>,
+    ) {
         let value = value.into();
         let fits = self.job.profiles.check_setting(key, &value).is_ok();
         if fits && self.now(key).as_ref() != Some(&value) {
@@ -53,7 +64,7 @@ impl Picker<'_> {
         }
     }
 
-    fn at_least(&mut self, key: SettingKey, least: f64, why: &str) {
+    pub(super) fn at_least(&mut self, key: SettingKey, least: f64, why: &str) {
         if self.number(key).is_none_or(|now| now < least) {
             self.set(key, least, why);
         }
@@ -71,17 +82,25 @@ fn of_nozzle(nozzle: f64, share: f64) -> f64 {
     (nozzle * share * 100.0).round() / 100.0
 }
 
-/// The settings for a goal. What a safety check would add, such as supports
-/// and a brim, comes from [`Job::check`] and not from here.
+/// The settings for a goal, with what past prints taught. What a safety check
+/// would add, such as supports and a brim, comes from [`Job::check`] and not
+/// from here.
 pub fn recommend(goal: Goal, job: &Job<'_>) -> Picks {
-    use SettingKey as K;
-    let nozzle = job.profiles.nozzle();
-    let materials = job.profiles.materials();
-    let soft = materials.iter().any(|m| is_soft(m));
     let mut p = Picker {
         job,
         picks: Picks::new(),
     };
+    pick_for(goal, &mut p);
+    p.learn();
+    p.picks
+}
+
+fn pick_for(goal: Goal, p: &mut Picker<'_>) {
+    use SettingKey as K;
+    let job = p.job;
+    let nozzle = job.profiles.nozzle();
+    let materials = job.profiles.materials();
+    let soft = materials.iter().any(|m| is_soft(m));
     match goal {
         Goal::Balanced => {
             p.set(
@@ -191,7 +210,7 @@ pub fn recommend(goal: Goal, job: &Job<'_>) -> Picks {
         );
     }
     let Some(a) = job.analysis else {
-        return p.picks;
+        return;
     };
     if a.overhangs.area_mm2 > 0.0 {
         p.set(
@@ -264,5 +283,4 @@ pub fn recommend(goal: Goal, job: &Job<'_>) -> Picks {
             "ABS and ASA split between layers when they cool too fast.",
         );
     }
-    p.picks
 }

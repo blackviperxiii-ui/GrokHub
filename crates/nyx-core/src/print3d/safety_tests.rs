@@ -176,7 +176,7 @@ fn temperatures_fit_the_loaded_material() {
     let loaded = FilamentFacts {
         slot: Some("A1".into()),
         loaded: Some("PETG".into()),
-        color: None,
+        ..FilamentFacts::default()
     };
     let found = check(&job(&[PLA], json!({"nozzleTemp": 200})), &[loaded], None);
     let rules: Vec<Rule> = found.iter().map(|f| f.rule).collect();

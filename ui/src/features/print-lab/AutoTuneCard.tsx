@@ -38,11 +38,13 @@ export function pickedWords(settings: SettingState[], tuned: TuneReport | null, 
 }
 
 /** One click for a good setup, and what the AI looked at and chose. */
-export function AutoTuneCard({ settings, analysis, tuned, tuning, goal, waiting, onTune, children }: {
+export function AutoTuneCard({ settings, analysis, tuned, tuning, running = false, goal, waiting, onTune, children }: {
   settings: SettingState[];
   analysis?: ModelAnalysis;
   tuned: TuneReport | null;
   tuning: boolean;
+  /** The one-click run is on, and tunes by itself. */
+  running?: boolean;
   goal: TuneGoal;
   /** Why it can't tune yet. */
   waiting: string | null;
@@ -53,7 +55,7 @@ export function AutoTuneCard({ settings, analysis, tuned, tuning, goal, waiting,
   const id = useId();
   return (
     <section className="auto-tune" aria-label="AI Auto-Tune">
-      <button type="button" className="auto-tune-go" disabled={tuning || waiting !== null}
+      <button type="button" className="auto-tune-go" disabled={tuning || running || waiting !== null}
         aria-describedby={`${id}-summary`} onClick={() => onTune(goal)}>
         <Sparkles size={16} aria-hidden="true" />
         {tuning ? "Measuring your model…" : "Auto-Tune for Best Print"}
@@ -61,6 +63,7 @@ export function AutoTuneCard({ settings, analysis, tuned, tuning, goal, waiting,
       <div id={`${id}-summary`} className="auto-tune-summary" aria-live="polite">
         {analysis && <p>{measuredWords(analysis)}</p>}
         <p>{waiting ?? pickedWords(settings, tuned, goal)}</p>
+        {tuned?.learned?.map((text) => <p key={text} className="auto-tune-learned">{text}</p>)}
         {tuned?.adjusted.map((text) => <p key={text}>{text}</p>)}
       </div>
       {children}

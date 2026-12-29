@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use super::model_analysis::ModelAnalysis;
 use super::profiles::{Capabilities, ResolvedProfiles, SettingKey, SettingValue};
+use crate::print_ledger::PastPrints;
 
 /// Where a filament goes when it can't take the CFS.
 pub const SIDE_SPOOL: &str = "Side spool";
@@ -88,6 +89,8 @@ pub struct FilamentFacts {
     pub loaded: Option<String>,
     /// `#RRGGBB`.
     pub color: Option<String>,
+    /// How prints with it turned out.
+    pub past: PastPrints,
 }
 
 /// Everything the checks look at.

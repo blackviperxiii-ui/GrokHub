@@ -12,6 +12,8 @@ export interface SessionSelection {
   model: string | null;
   plate: PlacedModel[];
   machine: string;
+  /** The saved printer that matches, so its spools can be looked up. */
+  printer: string | null;
   process: string;
   preset: string | null;
   /** What that Print Lab preset sets on top of the process. */
@@ -20,7 +22,7 @@ export interface SessionSelection {
   supports: boolean;
   brim: boolean;
   waste: WasteReduction;
-  filaments: { name: string; pressureAdvance: number | null; slot: string | null; loaded: string | null }[];
+  filaments: { name: string; pressureAdvance: number | null; slot: string | null; loaded: string | null; color: string | null }[];
   /** Whether the person picked the slots. */
   keepSlots: boolean;
 }
@@ -85,6 +87,8 @@ export interface TuneReport {
   /** Settings left as the person set them. */
   keptUser: { key: string; label: string }[];
   adjusted: string[];
+  /** What past prints with these filaments taught. */
+  learned?: string[];
 }
 
 export interface SlicerSession {

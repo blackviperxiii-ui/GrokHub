@@ -22,6 +22,14 @@ import { sameMaterial, sendBlock, SPOOL_HOLDER, UNMAPPED } from "./sendBlock";
 import { slotNames } from "./slotMapping";
 import "./SendPanel.css";
 
+/** The one-click run, once its slice is chosen here. */
+export interface SendRun {
+  id: number;
+  /** The card that asks before the print starts is open. */
+  onCard: () => void;
+  onStop: (reason: string) => void;
+}
+
 /** Lets a button beside the preview start the same send as this panel. */
 export interface SendHandle {
   print: () => void;
@@ -149,6 +157,7 @@ export function SendPanel({
   skipCalibration = false,
   handle,
   footer,
+  auto = null,
 }: {
   /** The sliced file to send, or null when none is chosen. */
   file: string | null;
@@ -171,6 +180,8 @@ export function SendPanel({
   handle?: Ref<SendHandle>;
   /** The pinned pane for the buttons. Left out, they sit in the panel. */
   footer?: Spot;
+  /** Opens the card by itself, once. The person still has to approve it. */
+  auto?: SendRun | null;
 }) {
   const [printers, setPrinters] = useState<FleetCard[]>([]);
   // The printer the person picked, and the one in use.
@@ -321,6 +332,11 @@ export function SendPanel({
     latest.current = subject;
   });
 
+  const autoNow = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    autoNow.current = auto?.id ?? null;
+  });
+
   function handleAutoMap() {
     setOverrides({});
     setUsePlanned(false);
@@ -349,8 +365,10 @@ export function SendPanel({
     }
   }
 
-  async function handleUploadAndPrint() {
-    if (!file || why.print !== null) return;
+  /** Resolves with why there is no card, or null once it is open. `run` is the
+   * one-click run that asked, and one that was canceled gets no card. */
+  async function handleUploadAndPrint(run: number | null = null): Promise<string | null> {
+    if (!file || why.print !== null) return why.print;
     setBusy(true);
     setError(null);
     setStatus(null);
@@ -370,14 +388,32 @@ export function SendPanel({
         skipSelfTest: skipCalibration,
         waste,
       });
-      if (latest.current === subject) setCard(prepared);
-      else if (prepared.cardId !== null) void sendDiscardCard(prepared.cardId).catch(() => undefined);
+      if (latest.current === subject && (run === null || autoNow.current === run)) {
+        setCard(prepared);
+        return null;
+      }
+      if (prepared.cardId !== null) void sendDiscardCard(prepared.cardId).catch(() => undefined);
+      return "The file or the printer changed while it was checked. Press Upload & print to check again.";
     } catch (err) {
-      setError(`Couldn't prepare print: ${errorText(err)}`);
+      const reason = `Couldn't prepare print: ${errorText(err)}`;
+      setError(reason);
+      return reason;
     } finally {
       setBusy(false);
     }
   }
+
+  const autoAsked = useRef<number | null>(null);
+  useEffect(() => {
+    if (!auto || file === null || loading || autoAsked.current === auto.id) return;
+    // Once for each run, whatever comes of it.
+    autoAsked.current = auto.id;
+    if (error !== null) {
+      auto.onStop(error);
+      return;
+    }
+    void Promise.resolve().then(() => handleUploadAndPrint(auto.id)).then((failed) => (failed === null ? auto.onCard() : auto.onStop(failed)));
+  });
 
   async function handleApprove() {
     if (!card || card.cardId === null || !card.canStart || approvedRef.current || approving) return;
