@@ -2,11 +2,15 @@
 
 Nov 5, 2026. Replaces `docs/superpowers/specs/2026-08-14-quick-chips-design.md`.
 
-Quick chips are the few next steps Loadout offers under the chat box, on Home and in the empty command palette. One engine in `nyx-core` feeds every surface in both apps: the egui cabin and the desktop and web shell. No setting tunes it, no model is picked for it, and it never makes a model call of its own.
+Quick chips are the few next steps Loadout offers in the chat box, on Home and in the empty command palette. One engine in `nyx-core` feeds every surface in both apps: the egui cabin and the desktop and web shell. No setting tunes it, no model is picked for it, and it never makes a model call of its own.
 
 ## What a person sees
 
 - At most three chips in a row, in one look everywhere: 48 px tall, 16 px text, 8 px apart, one primary chip.
+- In the shell's Chat they sit in the composer's own button row, between **+** / **Project** and the mic, **Voice mode** and **Send**, at those buttons' height and corners:
+  - They center on the composer. Where one side's buttons are too wide for that, they rest against that side's buttons.
+  - Chips with no room move under **+N**, which opens them in a list above the composer. Alt+1 to Alt+3 still reach the first three.
+  - Where the side buttons leave no room for even one chip, the chips take their own line inside the composer.
 - Each chip has a ×, a tip that says why it is there, and Alt+1 to Alt+3. Left and Right move along the row.
 - A tap follows the chip's kind:
   - **Ask**: the words go to the chat. With text in the box, they are added to it, never put in its place.

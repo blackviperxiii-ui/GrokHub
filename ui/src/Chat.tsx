@@ -726,7 +726,7 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       if (at >= 0) return items.map((item, i) => (i === at ? line : item));
       return withNotice(items, line);
     }
-    // A reply's follow-ups join the QuickChips strip under the header (`useChipRow`).
+    // A reply's follow-ups join the quick chips in the composer (`useChipRow`).
     default:
       return items;
   }
@@ -1830,7 +1830,7 @@ function ChatInner({
       }
     },
   });
-  // Engine + screenshot offer share the header strip. Elicit ReplyChips stay on
+  // Engine + screenshot offer share the composer's quick chips. Elicit ReplyChips stay on
   // the card (still via QuickChips) so Prefill fills that card's box.
   const stripChips: StripChip[] = useMemo(
     () => [...shot.chips, ...engineStripChips(row.chips)],
@@ -4447,24 +4447,6 @@ function ChatInner({
           onRun={(action) => runChatAction(action, actionsIn)}
         />
       )}
-      <QuickChips
-        chips={stripChips}
-        busy={busy || shot.busy}
-        keys={active}
-        reserve
-        onTap={(item) => {
-          if (item.id.startsWith("shot:")) {
-            shot.onTap(item.id);
-            return;
-          }
-          const chip = row.chips.find((c) => c.id === item.id);
-          if (chip) tapChip(chip);
-        }}
-        onHide={(item) => {
-          const chip = row.chips.find((c) => c.id === item.id);
-          if (chip) row.hide(chip);
-        }}
-      />
       {shot.note && (
         <p className="note warn" role="status">
           {shot.note}
@@ -4778,7 +4760,10 @@ function ChatInner({
           </button>
         </div>
       )}
-      <form className={glow && busyHere ? "composer slash-wrap glowing" : "composer slash-wrap"} onSubmit={send}>
+      <form
+        className={`composer slash-wrap composer-with-chips${glow && busyHere ? " glowing" : ""}`}
+        onSubmit={send}
+      >
         {slashOpen && (
           <SlashMenu
             hits={slashRows}
@@ -4806,17 +4791,6 @@ function ChatInner({
               </li>
             ))}
           </ul>
-        )}
-        {!remote && (
-          <AttachButton onPick={() => void attach.pick()} busy={busy} full={attach.files.length >= ATTACH_MAX} />
-        )}
-        {!remote && !embedded && <ProjectChip state={project} busy={busy} />}
-        {hasProject && (
-          <ProjectFilePicker
-            conversationId={conversationId}
-            busy={busy}
-            onPick={(relPath) => insertPickedFile(relPath)}
-          />
         )}
         <div className="composer-ghost-wrap">
           {ghost ? (
@@ -4857,47 +4831,85 @@ function ChatInner({
             onPaste={attach.onPaste}
           />
         </div>
-        {!remote && !embedded && <ModelPicker active={active} chat={conversationId} busy={busyHere} />}
-        {!remote && !embedded && <ComposerRouteToggle />}
-        <Mic
-          onText={(words) => setDraft((now) => appendDraft(now, words))}
-          onError={setError}
-          onHint={setMicLine}
-          conversationId={conversationId}
-          active={active}
-          maxMs={remote ? REMOTE_MAX_MS : MAX_MS}
-        />
-        {!remote && <VoiceButton state={voice.state} session={voice.session} />}
-        {busyHere ? (
-          <>
-            <BusyModeToggle mode={busyMode} onMode={chooseBusyMode} />
-            {draft.trim() && !isSlashCommand(draft.trim(), remote) && (
-              <button
-                type="submit"
-                className="quiet"
-                title={
-                  busyMode === "queue"
-                    ? "Queue this message for after the reply"
-                    : "Send this message into the active turn without stopping it"
+        <div className="composer-toolbar">
+          <div className="composer-toolbar-left">
+            {!remote && (
+              <AttachButton onPick={() => void attach.pick()} busy={busy} full={attach.files.length >= ATTACH_MAX} />
+            )}
+            {!remote && !embedded && <ProjectChip state={project} busy={busy} />}
+            {hasProject && (
+              <ProjectFilePicker
+                conversationId={conversationId}
+                busy={busy}
+                onPick={(relPath) => insertPickedFile(relPath)}
+              />
+            )}
+          </div>
+          <div className="composer-toolbar-center">
+            <QuickChips
+              key={conversationId}
+              variant="composer"
+              chips={stripChips}
+              busy={busy || shot.busy}
+              keys={active}
+              onTap={(item) => {
+                if (item.id.startsWith("shot:")) {
+                  shot.onTap(item.id);
+                  return;
                 }
-              >
+                const chip = row.chips.find((c) => c.id === item.id);
+                if (chip) tapChip(chip);
+              }}
+              onHide={(item) => {
+                const chip = row.chips.find((c) => c.id === item.id);
+                if (chip) row.hide(chip);
+              }}
+            />
+          </div>
+          <div className="composer-toolbar-right">
+            {!remote && !embedded && <ModelPicker active={active} chat={conversationId} busy={busyHere} />}
+            {!remote && !embedded && <ComposerRouteToggle />}
+            <Mic
+              onText={(words) => setDraft((now) => appendDraft(now, words))}
+              onError={setError}
+              onHint={setMicLine}
+              conversationId={conversationId}
+              active={active}
+              maxMs={remote ? REMOTE_MAX_MS : MAX_MS}
+            />
+            {!remote && <VoiceButton state={voice.state} session={voice.session} />}
+            {busyHere ? (
+              <>
+                <BusyModeToggle mode={busyMode} onMode={chooseBusyMode} />
+                {draft.trim() && !isSlashCommand(draft.trim(), remote) && (
+                  <button
+                    type="submit"
+                    className="quiet"
+                    title={
+                      busyMode === "queue"
+                        ? "Queue this message for after the reply"
+                        : "Send this message into the active turn without stopping it"
+                    }
+                  >
+                    Send
+                  </button>
+                )}
+                <button type="button" onClick={stopReply}>
+                  Stop
+                </button>
+              </>
+            ) : (
+              <button type="submit" className="cta" disabled={!draft.trim() && (busy || attach.files.length === 0)}>
                 Send
               </button>
             )}
-            <button type="button" onClick={stopReply}>
-              Stop
-            </button>
-          </>
-        ) : (
-          <button type="submit" className="cta" disabled={!draft.trim() && (busy || attach.files.length === 0)}>
-            Send
-          </button>
-        )}
-        {(embedded || remote) && (
-          <button type="button" className="quiet" onClick={() => startOver()}>
-            {embedded ? "New session" : "New chat"}
-          </button>
-        )}
+            {(embedded || remote) && (
+              <button type="button" className="quiet" onClick={() => startOver()}>
+                {embedded ? "New session" : "New chat"}
+              </button>
+            )}
+          </div>
+        </div>
       </form>
       {goalAsk && !busy ? (
         <GoalAsk key={goalAsk.id} id={goalAsk.id} title={goalAsk.title} onDone={() => setGoalAsk(null)} onOpenObjectives={onOpenView ? () => onOpenView("objectives") : undefined} />

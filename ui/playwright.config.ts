@@ -1,6 +1,8 @@
 import { defineConfig, devices } from "@playwright/test";
 
-/** Local-only WebKit smoke, axe, and screenshot baselines (Order 0.171). */
+/** Local-only WebKit smoke, axe, and screenshot baselines (Order 0.171), and
+ * the composer's layout in both engines. CHROMIUM_PATH names a browser other
+ * than the one Playwright installs. */
 export default defineConfig({
   testDir: "./e2e/pw",
   fullyParallel: false,
@@ -25,6 +27,14 @@ export default defineConfig({
     {
       name: "webkit",
       use: { ...devices["Desktop Safari"] },
+    },
+    {
+      name: "chromium",
+      testMatch: "composer-chips.spec.ts",
+      use: {
+        ...devices["Desktop Chrome"],
+        launchOptions: { executablePath: process.env.CHROMIUM_PATH || undefined },
+      },
     },
   ],
   webServer: {

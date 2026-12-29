@@ -1851,7 +1851,7 @@ describe("Chat", () => {
     expect(onOpenView).toHaveBeenCalledWith("objectives");
   });
 
-  it("a reply's follow-ups join the QuickChips strip, and a tap sends one in its reply's mode", async () => {
+  it("a reply's follow-ups join the composer's chips, and a tap sends one in its reply's mode", async () => {
     let finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("the build failed");
@@ -1957,6 +1957,60 @@ describe("Chat", () => {
     fireEvent.keyDown(window, { key: "™", code: "Digit2", altKey: true });
     expect(onOpenView).toHaveBeenCalledWith("automations");
     expect(api.chipOutcome).toHaveBeenCalledWith("composer", "nav-1", true);
+  });
+
+  it("the chips sit in the composer between its side buttons, once, with no strip left on top", async () => {
+    api.quickChips.mockResolvedValue([chip("pred-1", "Explain it", "Explain the error.")]);
+    const { container } = render(<Chat onOpenSettings={() => {}} />);
+    const row = await screen.findByRole("group", { name: "Suggestions" });
+    expect(container.querySelectorAll(".quick-chips")).toHaveLength(1);
+    expect(container.querySelector(".chat > .quick-chips")).toBeNull();
+    expect(row.closest("form.composer")).not.toBeNull();
+    const box = screen.getByLabelText("Message");
+    const order = [
+      box,
+      screen.getByRole("button", { name: "Attach files" }),
+      screen.getByRole("button", { name: "Project" }),
+      within(row).getByRole("button", { name: "Explain it" }),
+      screen.getByRole("button", { name: "Hide Explain it" }),
+      screen.getByRole("button", { name: "Send" }),
+    ];
+    for (const [i, el] of order.slice(1).entries()) {
+      expect(order[i].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+  });
+
+  it("a chip sends once, and × sends nothing and leaves the draft and Send alone", async () => {
+    api.sendChat.mockResolvedValue("end_turn");
+    api.quickChips.mockResolvedValue([
+      chip("pred-1", "Explain it", "Explain the error."),
+      chip("pred-2", "Add a test", "Add a test."),
+    ]);
+    render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "my draft");
+    api.quickChips.mockResolvedValue([]);
+    await userEvent.click(await screen.findByRole("button", { name: "Hide Explain it" }));
+    expect(api.chipOutcome.mock.calls).toEqual([["composer", "pred-1", false]]);
+    await userEvent.click(await screen.findByRole("button", { name: "Hide Add a test" }));
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull());
+    expect(api.sendChat).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Message")).toHaveValue("my draft");
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+  });
+
+  it("while a reply streams the chips stay, turned off, and Stop still works", async () => {
+    api.quickChips.mockResolvedValue([chip("pred-1", "Explain it", "Explain the error.")]);
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    await screen.findByRole("group", { name: "Suggestions" });
+    await startTurn("the build failed");
+    expect(await screen.findByRole("button", { name: "Explain it" })).toBeDisabled();
+    fireEvent.keyDown(window, { code: "Digit1", altKey: true });
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
+    const stop = within(document.querySelector<HTMLElement>("form.composer")!).getByRole("button", { name: "Stop" });
+    await userEvent.click(stop);
+    expect(api.cancelChat).toHaveBeenCalledTimes(1);
+    finish();
   });
 
   it("a reply without follow-ups and an empty row show no chips", async () => {
