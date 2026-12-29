@@ -495,7 +495,7 @@ fn feed(
 fn best_slot<'a>(cfs: &'a Cfs, need: &ToolNeed) -> Option<&'a Slot> {
     let want = need.material.as_deref()?;
     cfs.feed_slots()
-        .filter(|s| same_material(&s.material, want))
+        .filter(|s| !s.unread() && same_material(&s.material, want))
         .min_by_key(|s| color_gap(s.color.as_deref(), need.color.as_deref()))
 }
 
@@ -512,11 +512,17 @@ pub struct SlotSuggestion {
 }
 
 /// Suggest the best loaded CFS slot (A1–A4, etc.) for each filament in `tools`.
+/// A slot the printer can't read (`?`) is never suggested.
 /// Prefers matching material and nearest color, spreading ties across unused slots.
 /// When no matching material is loaded, falls back to the nearest loaded color with
 /// `material_match: false` and a warning.
 pub fn suggest_cfs_mapping(cfs: &Cfs, tools: &[ToolNeed]) -> Vec<SlotSuggestion> {
-    let loaded: Vec<&Slot> = cfs.feed_slots().collect();
+    let loaded: Vec<&Slot> = cfs.feed_slots().filter(|s| !s.unread()).collect();
+    let none_loaded = if cfs.feed_slots().next().is_some() {
+        "The loaded CFS slots show ?, so the printer can't say what is in them."
+    } else {
+        "No loaded CFS slots available."
+    };
     let mut used: Vec<SlotRef> = Vec::new();
     let mut suggestions = Vec::with_capacity(tools.len());
 
@@ -528,7 +534,7 @@ pub fn suggest_cfs_mapping(cfs: &Cfs, tools: &[ToolNeed]) -> Vec<SlotSuggestion>
                 slot_label: None,
                 material_match: false,
                 color_distance: None,
-                warning: Some("No loaded CFS slots available.".into()),
+                warning: Some(none_loaded.into()),
             });
             continue;
         };
@@ -623,6 +629,18 @@ fn describe(need: &ToolNeed) -> String {
 }
 
 fn slot_checks(need: &ToolNeed, slot: &Slot, checks: &mut Checks) {
+    if slot.unread() {
+        checks.add(
+            "Material",
+            Verdict::Fail,
+            format!(
+                "{} ({}) shows ?, so the printer can't read its spool. What it lists may be left over from the spool before. Set the filament on the printer or in Printers, then check again.",
+                slot.at.label(),
+                slot.at
+            ),
+        );
+        return;
+    }
     let color = slot.color.as_deref().unwrap_or("no color");
     let pair = format!(
         "{} from {}: {} {color}",
@@ -740,7 +758,7 @@ fn spool_holder(cfs: Option<&Cfs>, job: Option<&JobFacts>, checks: &mut Checks) 
     let need = &job.tools[0];
     let holder = cfs
         .and_then(Cfs::spool_holder)
-        .filter(|s| !s.material.is_empty());
+        .filter(|s| !s.material.is_empty() && !s.unread());
     match holder {
         Some(slot) => slot_checks(need, slot, checks),
         None => checks.add(

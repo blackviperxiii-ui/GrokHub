@@ -13,8 +13,8 @@ use super::mesh_worker::{
     MeshWorkerClient, WorkerLaunch, ENTRY_NAME,
 };
 use super::slicer::{
-    build_cli_args, export_stls_args, slice_headless, validate_builds, SliceError, SliceRequest,
-    ORCA_SLICER,
+    self, build_cli_args, export_stls_args, slice_headless, validate_builds, SliceError,
+    SliceRequest, ORCA_SLICER,
 };
 use super::threemf::{read_3mf, stl_to_3mf, write_3mf, MeshData};
 
@@ -137,6 +137,7 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
         allow_rotations: Some(false),
         convert_unit: false,
         custom_gcodes: Some(PathBuf::from("/cfg/colors.json")),
+        strict: true,
         datadir: Some(PathBuf::from("/data")),
         timeout: Duration::from_secs(30),
     };
@@ -151,6 +152,7 @@ fn cli_args_use_equals_flags_semicolon_profiles_and_double_dash() {
             "--slice=0",
             "--arrange=1",
             "--orient=0",
+            "--strict",
             "--allow-rotations=0",
             "--datadir",
             "/data",
@@ -428,6 +430,66 @@ fn fake_slicer_runs_and_cancels_cleanly() {
     stopper.join().unwrap();
     assert_eq!(err, SliceError::Cancelled);
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn orca_exit_codes_keep_their_sign_on_every_system() {
+    // As written, unsigned from Windows, and cut to 8 bits by Linux and macOS.
+    for code in [-50, 4_294_967_246, 206] {
+        assert_eq!(slicer::signed_exit(code), -50);
+        assert_eq!(
+            slicer::exit_text(code),
+            "no model is fully inside the print volume (code -50)"
+        );
+    }
+    assert_eq!(slicer::signed_exit(4_294_967_295), -1);
+    assert_eq!(slicer::signed_exit(4_294_967_194), -102);
+    assert_eq!(slicer::signed_exit(154), -102);
+    assert_eq!(slicer::signed_exit(0), 0);
+    assert_eq!(slicer::signed_exit(1), 1);
+    // A program ended by a signal, as a shell reports it.
+    assert_eq!(slicer::exit_text(139), "it ended with code 139");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slice_needs_a_zero_result_and_its_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = Scratch::new("orca-gate");
+    let input = tmp.0.join("part.stl");
+    fs::write(&input, unit_tetrahedron_stl()).unwrap();
+    let run = |body: &str| {
+        let script = tmp.0.join("orca");
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = tmp.0.join("out");
+        let req = SliceRequest {
+            inputs: vec![input.clone()],
+            output_3mf: out.join("sliced.3mf"),
+            output_dir: Some(out),
+            timeout: Duration::from_secs(10),
+            ..SliceRequest::default()
+        };
+        slice_headless(&script, &req, || false).unwrap_err()
+    };
+    assert_eq!(
+        run("exit 156"),
+        SliceError::Failed {
+            detail: "slicing failed (code -100)".into()
+        }
+    );
+    assert_eq!(
+        run("exit 0"),
+        SliceError::MissingOutput(tmp.0.join("out/sliced.3mf"))
+    );
+    // It ends well, and only the result file tells of the error.
+    assert_eq!(
+        run("while [ \"$1\" != --outputdir ]; do shift; done; echo '{\"return_code\":-51}' > \"$2/result.json\""),
+        SliceError::Failed {
+            detail: "the settings don't work for these models (code -51)".into()
+        }
+    );
 }
 
 #[cfg(unix)]

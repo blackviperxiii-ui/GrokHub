@@ -225,6 +225,18 @@ pub(super) fn version_in_path(path: &Path) -> Option<String> {
     install::parse_version(&name(path.parent()?)?)
 }
 
+/// The version of the program at `path` without starting it, from the mark
+/// beside an installed copy or from its name.
+pub(in crate::print3d) fn version_on_disk(path: &Path) -> Option<(u32, u32)> {
+    let mark = path
+        .parent()
+        .and_then(|dir| std::fs::read_to_string(dir.join("version.txt")).ok())
+        .and_then(|text| install::parse_version(&text));
+    let version = mark.or_else(|| version_in_path(path))?;
+    let mut numbers = version.split('.').map(|n| n.parse().ok());
+    Some((numbers.next()??, numbers.next()??))
+}
+
 /// What an engine's files take up is measured from here; `None` when the
 /// program sits in a folder it shares with others (`/usr/bin`).
 pub(super) fn install_root(program: &Path, os: Os) -> Option<PathBuf> {

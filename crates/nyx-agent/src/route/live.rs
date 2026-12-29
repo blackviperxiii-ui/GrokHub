@@ -1233,8 +1233,7 @@ fn decide_inspect_inner(
     let sent_away = super::escalate::frontier_turn(call.session);
     // Prefer Cloud is the dial (and a one-turn Retry). Always Local / Keep
     // Local / offline already set the local-only gate, so this pin stays off.
-    let prefer_cloud = (route_steer.prefer_cloud
-        || super::prefs::read(config_dir).prefer_cloud)
+    let prefer_cloud = (route_steer.prefer_cloud || super::prefs::read(config_dir).prefer_cloud)
         && !route_steer.force_local;
     let stage = (facing && !retry && call.provider != PROVIDER_GROK_BUILD)
         .then(|| {

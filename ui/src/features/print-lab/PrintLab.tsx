@@ -1,9 +1,9 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { Activity, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { errorText } from "../../errorText";
 import { PageShell } from "../../LayoutPrimitives";
 import { PageHead } from "../../ui";
 import { useRovingTabs } from "../../features/roving-tabs/useRovingTabs";
-import { onPrintLabOutput, printLabImportArtifact, type PrintLabOutput } from "./api";
+import { printLabImportArtifact, type PrintLabOutput } from "./api";
 import { setPrintLabModel } from "./contextView";
 import { FilamentTab } from "./FilamentTab";
 import { HalotTab } from "./HalotTab";
@@ -11,6 +11,8 @@ import { HeadlessPreviews } from "./HeadlessPreviews";
 import { sessionTab } from "./sessionApi";
 import { PrintersTab } from "./PrintersTab";
 import { PrintLabChat, PrintLabChatToggle } from "./PrintLabChat";
+import { followOutputs } from "./printLabEvents";
+import { isSendable } from "./sendable";
 import type { PlateStart } from "./SliceForm";
 import { SlicerTab } from "./SlicerTab";
 import { Viewport } from "./Viewport";
@@ -50,33 +52,36 @@ export function PrintLab({
   const [clone, setClone] = useState<string | null>(null);
   const [start, setStart] = useState<PlateStart | null>(null);
 
+  const [slicerOpened, setSlicerOpened] = useState(tab === "slicer");
+  if (tab === "slicer" && !slicerOpened) setSlicerOpened(true);
+  // A page opened on a model keeps it over files written before that.
+  const asked = useRef(Boolean(initialModel || importPath));
+
+  // Outputs written while the page was hidden arrive here when it is shown.
   useEffect(() => {
-    let live = true;
-    let stop: (() => void) | undefined;
-    onPrintLabOutput((output) => {
-      if (!live || !output || typeof output.name !== "string" || !output.name) return;
-      setPickedModel(output.name);
+    const unfollow = followOutputs((output, missed) => {
+      const ready = isSendable(output.name);
+      // The viewport can't show plain G-code, so its model stays.
+      const shows = !output.name.toLowerCase().endsWith(".gcode");
+      if (shows && !(missed && asked.current)) setPickedModel(output.name);
       setModelsKey((n) => n + 1);
       setPreviewReload((n) => n + 1);
-      if (output.tool === "print3d_slice") {
+      if (ready) {
         setSliced(output);
         setClone(null);
       }
       setStart(null);
-    }).then(
-      (unlisten) => {
-        if (live) stop = unlisten;
-        else unlisten();
-      },
-      () => {
-        // Without the desktop event bridge, reopening Print Lab still loads the saved models.
-      },
-    );
-    return () => {
-      live = false;
-      stop?.();
-    };
+    });
+    asked.current = false;
+    return unfollow;
   }, []);
+
+  // A sliced file picked after the last slice arrived is the one to send.
+  const pick = useCallback((name: string) => {
+    setPickedModel(name);
+    if (isSendable(name)) setSliced((last) => (last?.name === name ? last : null));
+  }, []);
+  const onSaved = useCallback(() => setModelsKey((n) => n + 1), []);
 
   useLayoutEffect(() => {
     setPrintLabModel(pickedModel);
@@ -149,7 +154,7 @@ export function PrintLab({
             <>
               <Viewport
                 picked={pickedModel}
-                onPickedChange={setPickedModel}
+                onPickedChange={pick}
                 onSplitDone={() => setPreviewReload((n) => n + 1)}
                 modelsKey={modelsKey}
                 onSlice={(next) => {
@@ -160,7 +165,21 @@ export function PrintLab({
               <HeadlessPreviews model={pickedModel || undefined} reloadKey={previewReload} />
             </>
           )}
-          {tab === "slicer" && <SlicerTab sliced={sliced} clone={clone} onCloseClone={() => setClone(null)} picked={pickedModel} modelsKey={modelsKey} start={start} />}
+          {(slicerOpened || tab === "slicer") && (
+            // Kept while another tab is open, so the plate, the settings and what was sliced from them stay.
+            <Activity mode={tab === "slicer" ? "visible" : "hidden"}>
+              <SlicerTab
+                sliced={sliced}
+                clone={clone}
+                onCloseClone={() => setClone(null)}
+                picked={pickedModel}
+                onPick={setPickedModel}
+                onSaved={onSaved}
+                modelsKey={modelsKey}
+                start={start}
+              />
+            </Activity>
+          )}
           {tab === "printers" && <PrintersTab />}
           {tab === "filament" && (
             <FilamentTab

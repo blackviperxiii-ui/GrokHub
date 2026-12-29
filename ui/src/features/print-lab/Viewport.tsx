@@ -330,7 +330,9 @@ export function Viewport({
   /** Takes the open model and its pose to the slicer's plate. */
   onSlice?: (start: PlateStart) => void;
 } = {}) {
-  const [models, setModels] = useState<ModelFile[]>([]);
+  const [files, setModels] = useState<ModelFile[]>([]);
+  // G-code has no shape to show here. The Slicer tab opens it.
+  const models = useMemo(() => files.filter((file) => file.format !== "gcode"), [files]);
   const [localPicked, setLocalPicked] = useState<string>("");
   const picked = controlledPicked ?? localPicked;
   const currentPicked = useRef(picked);

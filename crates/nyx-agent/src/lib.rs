@@ -318,6 +318,7 @@ pub use tools::print3d::prepare::{
     slice_library_models as slice_print_lab_models, LibrarySlice as PrintLabSlice,
     SliceReport as PrintLabSliceReport,
 };
+pub use tools::print3d::set_change_observer as set_print_lab_change_observer;
 pub use tools::shell::command_with_dir;
 pub use tools::{
     brave_key_present, confine as confine_workspace, creative_cloud_image, deferred_tools_enabled,

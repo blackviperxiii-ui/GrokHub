@@ -82,12 +82,17 @@ struct MockK2 {
 
 impl MockK2 {
     fn start(box_map: Value) -> Self {
+        Self::with_slot(box_map, 2)
+    }
+
+    /// `first` is the state the printer gives slot A1.
+    fn with_slot(box_map: Value, first: i64) -> Self {
         let heard = Arc::new(Mutex::new(Vec::new()));
         let uploads = Arc::new(Mutex::new(Vec::new()));
 
         let boxs = json!({"materialBoxs": [
             {"id": 1, "type": 0, "state": 1, "materials": [
-                {"id": 0, "vendor": "Generic", "type": "PLA", "name": "PLA", "color": "#0ff0000", "state": 2, "percent": 90, "selected": 0, "minTemp": 190, "maxTemp": 240},
+                {"id": 0, "vendor": "Generic", "type": "PLA", "name": "PLA", "color": "#0ff0000", "state": first, "percent": 90, "selected": 0, "minTemp": 190, "maxTemp": 240},
                 {"id": 1, "vendor": "Generic", "type": "PETG", "name": "PETG", "color": "#000ff00", "state": 2, "percent": 90, "selected": 0, "minTemp": 220, "maxTemp": 260},
                 {"id": 2, "type": "", "state": 0},
                 {"id": 3, "vendor": "Generic", "type": "PLA", "name": "PLA", "color": "#00000ff", "state": 2, "percent": 90, "selected": 0, "minTemp": 190, "maxTemp": 240},
@@ -284,7 +289,12 @@ fn inspect_painted_and_sliced_3mf_auto_maps_cfs_slots() {
     let sliced_view = inspect(&dir.0, "bird.gcode.3mf", Some("K2 Plus")).unwrap();
     assert!(sliced_view.is_sliced);
     assert_eq!(sliced_view.upload_name, "bird.gcode");
-    assert_eq!(sliced_view.slots.len(), 3);
+    let marks: Vec<(&str, &str)> = sliced_view
+        .slots
+        .iter()
+        .map(|s| (s.label.as_str(), s.mark.as_str()))
+        .collect();
+    assert_eq!(marks, [("A1", ""), ("A2", ""), ("A3", "/"), ("A4", "")]);
 }
 
 #[test]
@@ -352,6 +362,10 @@ fn prepare_and_approve_verifies_box_map_and_consumes_card_once() {
     assert_eq!(mock.count("colorMatch"), 1);
     assert_eq!(mock.count("multiColorPrint"), 1);
 
+    // The panel says why another print can't start now.
+    let view = inspect(&dir.0, "bird.gcode.3mf", Some("K2 Plus")).unwrap();
+    assert_eq!(view.printer_busy.as_deref(), Some("printing"));
+
     // Second approve on same card must be rejected (one-shot Tier-2).
     let replay = approve_print_with_pace(card_id, pace);
     assert!(replay.is_err());
@@ -401,4 +415,54 @@ fn prepare_and_approve_refuses_when_box_map_mismatches() {
     assert!(err.contains("box.map"), "{err}");
     assert_eq!(mock.count("colorMatch"), 1);
     assert_eq!(mock.count("multiColorPrint"), 0);
+}
+
+#[test]
+fn a_print_without_a_readable_slot_for_every_filament_sends_nothing() {
+    let slot = |slot_id| Some(SlotRefDto { box_id: 1, slot_id });
+    let refused = |first_state, slots: [Option<SlotRefDto>; 2]| {
+        let dir = TempDir::new("blocked");
+        let mock = MockK2::with_slot(json!({"T0": "T1A", "T1": "T1B"}), first_state);
+        mock.save_in_fleet(&dir.0);
+        dir.write_file("bird.gcode.3mf", &painted_3mf(Some(SAMPLE_GCODE)));
+        let mappings = slots
+            .into_iter()
+            .zip(0..)
+            .map(|(slot, tool)| SlotMappingInput { tool, slot })
+            .collect();
+        let why = prepare_print_with_pace(
+            &dir.0,
+            SendPrepareRequest {
+                file: "bird.gcode.3mf".into(),
+                printer: "K2 Plus".into(),
+                mappings,
+                use_spool_holder: false,
+                skip_self_test: false,
+                waste: WasteReduction::default(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(mock.uploads.lock().unwrap().len(), 0);
+        assert_eq!(mock.count("set "), 0);
+        why
+    };
+    assert_eq!(
+        refused(2, [slot(0), None]),
+        "Filament 2 has no CFS slot (--). Choose one, then print."
+    );
+    assert_eq!(
+        refused(2, [None, None]),
+        "Filament 1 has no CFS slot (--). Choose one, then print."
+    );
+    assert_eq!(
+        refused(2, [slot(0), slot(2)]),
+        "Slot A3 is empty (/). Load it or choose another."
+    );
+    // State 9 is one the printer never explained. The slot still lists PLA.
+    let unread = refused(9, [slot(0), slot(1)]);
+    assert!(unread.starts_with("Slot A1 shows ?"), "{unread}");
+    assert!(
+        unread.contains("left over from the spool before"),
+        "{unread}"
+    );
 }

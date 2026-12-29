@@ -24,6 +24,22 @@ const PACE: Pace = Pace {
     quiet: Duration::from_millis(300),
 };
 
+thread_local! {
+    static CHANGES: RefCell<Vec<PrintLabChange>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn record(change: &PrintLabChange) {
+    CHANGES.with(|changes| changes.borrow_mut().push(change.clone()));
+}
+
+/// What the desktop was told to read again, by tool, since the last look.
+pub(super) fn changes() -> Vec<(String, Area)> {
+    CHANGES.with(|changes| {
+        let seen = changes.borrow_mut().drain(..).collect::<Vec<_>>();
+        seen.into_iter().map(|c| (c.tool, c.area)).collect()
+    })
+}
+
 type State = Arc<Mutex<Map<String, Value>>>;
 
 /// A saved printer called K2, on a loopback port, with a chat to use it from.
@@ -232,6 +248,7 @@ fn a_print_starts_only_after_its_checks_and_a_tap_on_its_card() {
 
     let out = bed.call(&person, START, json!({}));
     assert_eq!(out.text, "K2 started cube.gcode.");
+    assert_eq!(changes().last(), Some(&(START.to_string(), Area::Prints)));
     assert_eq!(bed.told(), ["colorMatch", "multiColorPrint"]);
     assert_eq!(bed.start()["enableSelfTest"], json!(1));
     let card = &person.asked()[0];
@@ -291,12 +308,15 @@ fn a_failed_or_unclear_start_is_never_sent_again() {
     let bed = Bed::new("replay", "PLA", false);
     let person = Person::presses("Start print");
     assert!(!bed.check().failed);
+    changes();
     let out = bed.call(&person, START, json!({}));
     assert!(
         out.text.contains("Never start it again to find out"),
         "{}",
         out.text
     );
+    // It may have gone through, so the desktop looks at the printer again.
+    assert_eq!(changes(), [(START.to_string(), Area::Prints)]);
     // The same call again finds its checks spent.
     let again = bed.call(&person, START, json!({}));
     assert!(again.failed && again.text.contains("no fresh checks"));
@@ -632,6 +652,7 @@ fn a_saved_name_moves_to_another_address_only_on_a_tap() {
         no.asked(),
         ["Point k2 at another printer?\n\n• Now: 127.0.0.1\n• New: 127.0.0.2"]
     );
+    assert_eq!(changes(), []);
     let saved = Fleet::load(&bed.dir).unwrap();
     assert_eq!(saved.printers[0].name, "K2");
 }

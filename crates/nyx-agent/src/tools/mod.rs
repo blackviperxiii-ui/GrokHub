@@ -456,32 +456,44 @@ pub fn dispatch_for_job(
     if is_readonly(name) {
         return dispatch_readonly(ctx, name, &args);
     }
+    let sliced = print3d::prepare::SlicedFiles::before(name);
+    let output = dispatch_writing(ctx, set, name, &args);
+    sliced.announce(name);
+    output
+}
+
+fn dispatch_writing(
+    ctx: &ToolCtx<'_>,
+    set: Option<&ToolSet>,
+    name: &str,
+    args: &Value,
+) -> ToolOutput {
     if crate::self_manage::self_tool(name).is_some() {
         // Path E: the loop already asked `harness::decide` (via `decide_with`).
-        return crate::self_manage::run_native(name, &args, ctx.session);
+        return crate::self_manage::run_native(name, args, ctx.session);
     }
-    if let Some(output) = crate::mcp::try_dispatch(name, &args, ctx.stop) {
+    if let Some(output) = crate::mcp::try_dispatch(name, args, ctx.stop) {
         return output;
     }
     match name {
-        file_ops::APPLY_PATCH => apply_patch::run(ctx.workspace, ctx.session, &args),
-        file_ops::DELETE_FILE => file_ops::run_delete(ctx.workspace, ctx.session, &args),
-        file_ops::MULTI_EDIT => multi_edit::run(ctx.workspace, ctx.session, &args),
-        file_ops::RENAME_PATH => file_ops::run_rename(ctx.workspace, ctx.session, &args),
-        "write" => write::run(ctx.workspace, ctx.session, &args),
-        "search_replace" => search_replace::run(ctx.workspace, ctx.session, &args),
-        "run_terminal_command" => run_shell_in(ctx, &args),
-        "kill_command_or_subagent" => control::kill_in(ctx, &args),
-        control::MERGE_WORK => control::merge(ctx, &args),
-        "monitor" => control::monitor(ctx, &args),
-        "scheduler_create" => control::scheduler_create(&args, ctx.session),
-        "scheduler_delete" => control::scheduler_delete(&args),
-        ptc::NAME => ptc::run(ctx, &args),
-        run_routine::NAME => run_routine::run(ctx, &args),
-        save_routine::NAME => save_routine::run(ctx, &args),
-        "connection_delete" => connections::delete(&args),
-        local_ai::SELFTEST => local_ai::selftest(&args),
-        mods::PREPARE => mods::run(name, &args),
+        file_ops::APPLY_PATCH => apply_patch::run(ctx.workspace, ctx.session, args),
+        file_ops::DELETE_FILE => file_ops::run_delete(ctx.workspace, ctx.session, args),
+        file_ops::MULTI_EDIT => multi_edit::run(ctx.workspace, ctx.session, args),
+        file_ops::RENAME_PATH => file_ops::run_rename(ctx.workspace, ctx.session, args),
+        "write" => write::run(ctx.workspace, ctx.session, args),
+        "search_replace" => search_replace::run(ctx.workspace, ctx.session, args),
+        "run_terminal_command" => run_shell_in(ctx, args),
+        "kill_command_or_subagent" => control::kill_in(ctx, args),
+        control::MERGE_WORK => control::merge(ctx, args),
+        "monitor" => control::monitor(ctx, args),
+        "scheduler_create" => control::scheduler_create(args, ctx.session),
+        "scheduler_delete" => control::scheduler_delete(args),
+        ptc::NAME => ptc::run(ctx, args),
+        run_routine::NAME => run_routine::run(ctx, args),
+        save_routine::NAME => save_routine::run(ctx, args),
+        "connection_delete" => connections::delete(args),
+        local_ai::SELFTEST => local_ai::selftest(args),
+        mods::PREPARE => mods::run(name, args),
         home_assistant::CALL_SERVICE
         | home_assistant::SET_POWER
         | home_assistant::SET_LEVEL
@@ -493,33 +505,33 @@ pub fn dispatch_for_job(
         | home_assistant::CLOSE_COVER
         | home_assistant::ARM
         | home_assistant::DISARM
-        | home_assistant::RUN_SCENE => home_assistant::run(name, &args),
+        | home_assistant::RUN_SCENE => home_assistant::run(name, args),
         print3d::prepare::REPAIR | print3d::prepare::SLICE => {
-            print3d::prepare::run(ctx, name, &args)
+            print3d::prepare::run(ctx, name, args)
         }
-        print3d::tune::TUNE => print3d::tune::run(ctx, &args),
-        print3d::ledger::WRITE => print3d::ledger::run(ctx, name, &args),
+        print3d::tune::TUNE => print3d::tune::run(ctx, args),
+        print3d::ledger::WRITE => print3d::ledger::run(ctx, name, args),
         print3d::ADD | print3d::UPLOAD | print3d::START | print3d::CONTROL => {
-            print3d::run(ctx, set, name, &args)
+            print3d::run(ctx, set, name, args)
         }
         blender::RUN_SCRIPT | blender::PREVIEW | blender::INSTALL_BRIDGE => {
-            blender::run(ctx, name, &args)
+            blender::run(ctx, name, args)
         }
-        cad::COMPILE | cad::GEN3D | cad::REPAIR_EXPORT => cad::run(ctx, name, &args),
-        crate::repair::APPLY_TOOL => crate::repair::apply_tool_run(&args),
-        crate::repair::UNDO_TOOL => crate::repair::undo_tool_run(&args),
-        "web_fetch" => web_fetch::run_with_ports(&args, ctx.workspace),
-        "web_search" => web_search::run_with_ports(&args, ctx.stop),
+        cad::COMPILE | cad::GEN3D | cad::REPAIR_EXPORT => cad::run(ctx, name, args),
+        crate::repair::APPLY_TOOL => crate::repair::apply_tool_run(args),
+        crate::repair::UNDO_TOOL => crate::repair::undo_tool_run(args),
+        "web_fetch" => web_fetch::run_with_ports(args, ctx.workspace),
+        "web_search" => web_search::run_with_ports(args, ctx.stop),
         "image_generate" | "image_edit" | "video_generate" | "video_edit" | "video_extend" => {
-            media::run_with_ports(name, &args, ctx.stop)
+            media::run_with_ports(name, args, ctx.stop)
         }
         LOOK_AT_SCREEN => match run_desktop(ctx) {
-            Some(desktop) => fence_desktop("screenshot", desktop.look(&args)),
+            Some(desktop) => fence_desktop("screenshot", desktop.look(args)),
             None => ToolOutput::err("There is no screen to look at here."),
         },
         "screenshot" | "screen_controls" | "click" | "set_control_text" | "move" | "drag"
         | "scroll" | "type" | "key" => match run_desktop(ctx) {
-            Some(desktop) => fence_desktop(name, desktop.call(name, &args)),
+            Some(desktop) => fence_desktop(name, desktop.call(name, args)),
             None => ToolOutput::err(*nyx_core::desktop_mcp::OFF_MSG),
         },
         other => {

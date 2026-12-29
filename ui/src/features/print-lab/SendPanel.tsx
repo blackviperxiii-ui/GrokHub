@@ -1,4 +1,4 @@
-import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { AlertTriangle, Play, RefreshCw, Sparkles, Upload } from "lucide-react";
 import { errorText } from "../../errorText";
 import type { FleetCard } from "./api";
@@ -15,11 +15,11 @@ import {
   type SlotRefDto,
   type WasteReduction,
 } from "./sendApi";
+import { usePrintLabChanges } from "./printLabEvents";
 import { SIDE_SPOOL } from "./sessionApi";
+import { sameMaterial, sendBlock, SPOOL_HOLDER, UNMAPPED } from "./sendBlock";
 import { slotNames } from "./slotMapping";
 import "./SendPanel.css";
-
-const SPOOL_HOLDER = "spool";
 
 /** Lets a button beside the preview start the same send as this panel. */
 export interface SendHandle {
@@ -30,9 +30,9 @@ export interface SendHandle {
 export function plannedSlot(slots: SendSlot[], name: string | undefined): SendSlot | undefined {
   if (!name) return undefined;
   const extruder = /^Extruder (\d+)$/.exec(name);
-  // The list skips empty slots, so an extruder keeps its numbered place.
+  // An extruder keeps its numbered place, so slots 1 to 4 are A1 to A4.
   const wanted = extruder ? slotNames("cfs", Number(extruder[1]))[Number(extruder[1]) - 1] : name;
-  return slots.find((s) => s.label.toUpperCase() === wanted?.toUpperCase());
+  return slots.find((s) => s.mark !== "/" && s.label.toUpperCase() === wanted?.toUpperCase());
 }
 
 function slotKey(slot: SlotRefDto): string {
@@ -48,12 +48,6 @@ function parseSlotKey(value: string): SlotRefDto | null {
   return { boxId, slotId };
 }
 
-function sameMaterial(a: string | null, b: string | null): boolean {
-  if (!a || !b) return true;
-  const norm = (s: string) => s.toUpperCase().replace(/[\s+]+/g, "");
-  return norm(a) === norm(b);
-}
-
 function swatchStyle(color: string | null): string {
   if (!color) return "#555";
   const cleaned = color.trim();
@@ -63,6 +57,18 @@ function swatchStyle(color: string | null): string {
   return "#555";
 }
 
+function slotBadge(slot: SendSlot): string {
+  if (slot.mark === "/") return "/ Empty";
+  if (slot.mark === "?") return "? Unread";
+  return slot.state === "rfid" ? "RFID" : "Manual";
+}
+
+function slotOption(slot: SendSlot): string {
+  if (slot.mark === "/") return `${slot.label} — Empty (/)`;
+  const loaded = `${slot.label} — ${slot.material || "Unknown"} ${slot.color ?? ""}`;
+  return slot.mark === "?" ? `${loaded} (? unread)` : loaded;
+}
+
 function displaySlotCard(slot: SendSlot, mappedTools: number[]) {
   const mapped = mappedTools.length > 0;
   return (
@@ -70,12 +76,13 @@ function displaySlotCard(slot: SendSlot, mappedTools: number[]) {
       <div className="send-slot-top">
         <span className="send-swatch" style={{ backgroundColor: swatchStyle(slot.color) }} aria-hidden="true" />
         <strong>{slot.label}</strong>
-        <span className="send-badge">{slot.state === "rfid" ? "RFID" : "Manual"}</span>
+        <span className={slot.mark === "?" ? "send-badge send-badge-warn" : "send-badge"}>{slotBadge(slot)}</span>
       </div>
       <div>
-        {slot.material || "Unknown"}
-        {slot.percent !== null ? ` · ${Math.round(slot.percent)}%` : ""}
+        {slot.mark === "/" ? "Nothing loaded" : slot.material || "Unknown"}
+        {slot.percent !== null && slot.mark === "" ? ` · ${Math.round(slot.percent)}%` : ""}
       </div>
+      {slot.mark === "?" && <div className="send-filament-meta">May be left over from the last spool</div>}
       {mapped && (
         <div className="send-slot-badges">
           {mappedTools.map((tool) => (
@@ -129,15 +136,31 @@ function WasteToggles({
 
 export function SendPanel({
   file,
-  modelsKey = 0,
+  revision = 0,
+  files = [],
+  onFile,
+  waiting = null,
+  stale = false,
+  onKeep,
   waste,
   onWasteChange,
   planned,
   skipCalibration = false,
   handle,
 }: {
+  /** The sliced file to send, or null when none is chosen. */
   file: string | null;
-  modelsKey?: number;
+  /** Grows when the file was written again under the same name. */
+  revision?: number;
+  /** The sliced files in the library. */
+  files?: string[];
+  onFile?: (name: string) => void;
+  /** A step that has to end before there is a file to send. */
+  waiting?: string | null;
+  /** The plate or settings changed since the file was sliced. */
+  stale?: boolean;
+  /** Send the file as it is, whatever changed since. */
+  onKeep?: () => void;
   waste: WasteReduction;
   onWasteChange: (next: WasteReduction) => void;
   /** Slots picked before slicing, by tool. */
@@ -146,9 +169,10 @@ export function SendPanel({
   handle?: Ref<SendHandle>;
 }) {
   const [printers, setPrinters] = useState<FleetCard[]>([]);
-  const [printer, setPrinter] = useState<string>("");
+  // The printer the person picked, and the one in use.
+  const [wanted, setWanted] = useState("");
+  const [printer, setPrinter] = useState("");
   const [inspectData, setInspectData] = useState<SendInspect | null>(null);
-  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [overrides, setOverrides] = useState<Record<number, string>>({});
@@ -159,44 +183,70 @@ export function SendPanel({
   const [usePlanned, setUsePlanned] = useState(true);
   const panel = useRef<HTMLElement>(null);
 
+  const [shownFile, setShownFile] = useState(file);
+  const [shownRevision, setShownRevision] = useState(revision);
+  // The chat sent a file, changed a print or saved a printer.
+  const changes = usePrintLabChanges("printers", "prints");
+  const whyId = useId();
+
+  // Another file starts over. An open card for the last one is discarded below.
+  if (file !== shownFile) {
+    setShownFile(file);
+    setInspectData(null);
+    setOverrides({});
+    setUsePlanned(true);
+    setCard(null);
+    setStatus(null);
+    setError(null);
+  } else if ((stale || revision !== shownRevision) && card && !approving) {
+    // The card is for the version that was uploaded.
+    setCard(null);
+  }
+  if (revision !== shownRevision) setShownRevision(revision);
+
+  // What the shown check answers. Anything new is checked again.
+  const asking = JSON.stringify([file, revision, wanted, changes, reloadTick]);
+  const [checked, setChecked] = useState("");
+  const loading = file !== null && checked !== asking;
+
   const reqSeq = useRef(0);
   const approvedRef = useRef(false);
 
   useEffect(() => {
     if (!file) return;
     const seq = ++reqSeq.current;
-    let alive = true;
+    const late = () => reqSeq.current !== seq;
     sendFleet()
       .then((fleet) => {
-        if (!alive || reqSeq.current !== seq) return;
-        setPrinters(fleet.printers);
-        const preferred =
-          printer && fleet.printers.some((p) => p.name === printer)
-            ? printer
-            : (fleet.printers.find((p) => p.k2Plus && p.lan)?.name ??
-              fleet.printers.find((p) => p.lan)?.name ??
-              fleet.printers[0]?.name ??
-              "");
-        if (preferred !== printer) {
-          setPrinter(preferred);
-        }
-        setLoading(true);
-        setError(null);
-        return sendInspect(file, preferred || null).then((data) => {
-          if (!alive || reqSeq.current !== seq) return;
-          setInspectData(data);
-          setLoading(false);
-        });
+        if (late()) return;
+        const list = fleet.printers;
+        const target =
+          list.find((p) => p.name === wanted) ??
+          list.find((p) => p.k2Plus && p.lan) ??
+          list.find((p) => p.lan) ??
+          list[0];
+        setPrinters(list);
+        setPrinter(target?.name ?? "");
+        return sendInspect(file, target?.name ?? null);
       })
-      .catch((err) => {
-        if (!alive || reqSeq.current !== seq) return;
-        setLoading(false);
-        setError(`Couldn't inspect ${file}: ${errorText(err)}`);
-      });
+      .then(
+        (data) => {
+          if (late() || !data) return;
+          setInspectData(data);
+          setError(null);
+          setChecked(asking);
+        },
+        (err) => {
+          if (late()) return;
+          setInspectData(null);
+          setChecked(asking);
+          setError(`Couldn't inspect ${file}: ${errorText(err)}`);
+        },
+      );
     return () => {
-      alive = false;
+      reqSeq.current += 1;
     };
-  }, [file, printer, modelsKey, reloadTick]);
+  }, [file, wanted, asking]);
 
   // A card left behind when the file changes could start the wrong print.
   const openCard = card?.cardId ?? null;
@@ -244,10 +294,20 @@ export function SendPanel({
     }
   }
 
-  const allMapped =
-    !inspectData?.hasCfs ||
-    useSpoolHolder ||
-    filaments.every((f) => selectedValue(f.tool) !== "");
+  const why = sendBlock({
+    file, waiting, stale, loading, busy, asking: card !== null, printer, inspect: inspectData,
+    picks: filaments.map((f) => {
+      const value = selectedValue(f.tool);
+      return { index: f.index, material: f.material, value, slot: slots.find((s) => slotKey(s) === value) };
+    }),
+  });
+
+  // What the panel shows now, for an answer that comes back after it moved on.
+  const subject = JSON.stringify([file, revision, printer, stale]);
+  const latest = useRef(subject);
+  useLayoutEffect(() => {
+    latest.current = subject;
+  });
 
   function handleAutoMap() {
     setOverrides({});
@@ -263,7 +323,7 @@ export function SendPanel({
   }
 
   async function handleUploadOnly() {
-    if (!file || !printer || busy) return;
+    if (!file || why.upload !== null) return;
     setBusy(true);
     setError(null);
     setStatus(null);
@@ -278,7 +338,7 @@ export function SendPanel({
   }
 
   async function handleUploadAndPrint() {
-    if (!file || !printer || busy) return;
+    if (!file || why.print !== null) return;
     setBusy(true);
     setError(null);
     setStatus(null);
@@ -298,7 +358,8 @@ export function SendPanel({
         skipSelfTest: skipCalibration,
         waste,
       });
-      setCard(prepared);
+      if (latest.current === subject) setCard(prepared);
+      else if (prepared.cardId !== null) void sendDiscardCard(prepared.cardId).catch(() => undefined);
     } catch (err) {
       setError(`Couldn't prepare print: ${errorText(err)}`);
     } finally {
@@ -334,60 +395,65 @@ export function SendPanel({
     setCard(null);
   }
 
-  const canPrint = Boolean(inspectData?.isSliced && printer && allMapped && !busy);
   useImperativeHandle(handle, () => ({
     print: () => {
       panel.current?.scrollIntoView?.({ block: "nearest" });
-      if (canPrint) void handleUploadAndPrint();
-      else if (!busy) setStatus("Pick a printer and map every filament here to send this print.");
+      void handleUploadAndPrint();
     },
   }));
 
-  if (!file) {
-    return (
-      <section className="send-panel" aria-label="Send and CFS slot mapping">
-        <div className="send-panel-head">
-          <h3 className="send-panel-title">Send &amp; CFS Slot Mapper</h3>
-        </div>
-        <p className="send-muted">Slice a model or open a .3mf / .gcode file to map colors to CFS slots A1–A4.</p>
-        <WasteToggles waste={waste} onWasteChange={onWasteChange} />
-      </section>
-    );
-  }
+  const listed = file !== null && !files.includes(file) ? [file, ...files] : files;
+  const whyBoth = why.upload !== null && why.upload === why.print;
 
   return (
     <section ref={panel} className="send-panel" aria-label="Send and CFS slot mapping">
       <div className="send-panel-head">
         <h3 className="send-panel-title">Send &amp; CFS Slot Mapper</h3>
         <div className="send-panel-controls">
-          <label>
-            <span>Printer</span>
+          <label className="send-file">
+            <span>Ready to print</span>
             <select
-              aria-label="Target printer"
-              value={printer}
+              value={file ?? ""}
+              disabled={listed.length === 0}
               onChange={(event) => {
-                setPrinter(event.target.value);
-                setOverrides({});
-                setCard(null);
-                setStatus(null);
+                if (event.target.value) onFile?.(event.target.value);
               }}
             >
-              {printers.length === 0 && <option value="">No saved printers</option>}
-              {printers.map((p) => (
-                <option key={p.name} value={p.name}>
-                  {p.name} ({p.link})
-                </option>
-              ))}
+              {file === null && <option value="">{listed.length === 0 ? "No sliced files yet" : "Choose a sliced file…"}</option>}
+              {listed.map((name) => <option key={name} value={name}>{name.replace(/^known-good\//, "")}</option>)}
             </select>
           </label>
-          <button type="button" onClick={handleRefresh} disabled={loading || busy}>
+          {file !== null && (
+            <label>
+              <span>Printer</span>
+              <select
+                aria-label="Target printer"
+                value={printer}
+                onChange={(event) => {
+                  setWanted(event.target.value);
+                  setPrinter(event.target.value);
+                  setOverrides({});
+                  setCard(null);
+                  setStatus(null);
+                }}
+              >
+                {printers.length === 0 && <option value="">No saved printers</option>}
+                {printers.map((p) => (
+                  <option key={p.name} value={p.name}>
+                    {p.name} ({p.link})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <button type="button" onClick={handleRefresh} disabled={!file || loading || busy}>
             <RefreshCw size={14} aria-hidden="true" />
             Refresh
           </button>
           <button
             type="button"
             onClick={handleAutoMap}
-            disabled={!hasManualOverrides && filaments.length === 0}
+            disabled={busy || (!hasManualOverrides && filaments.length === 0)}
           >
             <Sparkles size={14} aria-hidden="true" />
             Auto Mapping
@@ -395,16 +461,9 @@ export function SendPanel({
         </div>
       </div>
 
-      {loading && <p role="status" className="send-muted">Checking {file} and CFS slots…</p>}
       {inspectData?.printerError && <p role="alert">{inspectData.printerError}</p>}
       {error && <p role="alert">{error}</p>}
       {status && <p role="status">{status}</p>}
-
-      {inspectData && !inspectData.isSliced && (
-        <p className="send-muted">
-          {inspectData.file} is not sliced yet. Preview and map filaments below, then slice before uploading.
-        </p>
-      )}
 
       {slots.length > 0 && (
         <div className="send-cfs-grid" aria-label="CFS slots">
@@ -419,7 +478,7 @@ export function SendPanel({
             const plan = planOf(fil.tool);
             const chosenSlot = slots.find((s) => slotKey(s) === val);
             const matMismatch =
-              chosenSlot !== undefined && !sameMaterial(fil.material, chosenSlot.material);
+              chosenSlot !== undefined && chosenSlot.mark === "" && !sameMaterial(fil.material, chosenSlot.material);
             return (
               <div key={fil.tool} className="send-filament-row">
                 <div className="send-filament-info">
@@ -449,17 +508,16 @@ export function SendPanel({
                   <select
                     aria-label={`Slot for Filament ${fil.index}`}
                     value={val}
+                    disabled={busy}
                     onChange={(event) => {
                       const nextVal = event.target.value;
                       setOverrides((prev) => ({ ...prev, [fil.tool]: nextVal }));
                       setCard(null);
                     }}
                   >
-                    <option value="">Unmapped</option>
+                    <option value="">{UNMAPPED} Unmapped</option>
                     {slots.map((s) => (
-                      <option key={slotKey(s)} value={slotKey(s)}>
-                        {s.label} — {s.material || "Unknown"} {s.color ?? ""}
-                      </option>
+                      <option key={slotKey(s)} value={slotKey(s)} disabled={s.mark !== ""}>{slotOption(s)}</option>
                     ))}
                     <option value={SPOOL_HOLDER}>Spool holder</option>
                   </select>
@@ -486,7 +544,8 @@ export function SendPanel({
         <button
           type="button"
           onClick={() => void handleUploadOnly()}
-          disabled={!inspectData?.isSliced || !printer || busy}
+          disabled={why.upload !== null}
+          aria-describedby={why.upload !== null ? `${whyId}-${whyBoth ? "print" : "upload"}` : undefined}
         >
           <Upload size={14} aria-hidden="true" />
           Upload only
@@ -494,11 +553,17 @@ export function SendPanel({
         <button
           type="button"
           onClick={() => void handleUploadAndPrint()}
-          disabled={!inspectData?.isSliced || !printer || !allMapped || busy}
+          disabled={why.print !== null}
+          aria-describedby={why.print !== null ? `${whyId}-print` : undefined}
         >
           <Play size={14} aria-hidden="true" />
           Upload &amp; print
         </button>
+        {why.upload !== null && !whyBoth && <p id={`${whyId}-upload`} className="send-why">{why.upload}</p>}
+        {why.print !== null && <p id={`${whyId}-print`} className="send-why">{why.print}</p>}
+        {stale && file !== null && onKeep && (
+          <button type="button" className="quiet" onClick={onKeep}>Send the older version instead</button>
+        )}
       </div>
 
       {card && (

@@ -170,6 +170,15 @@ describe("the setup shared with Print Lab Chat", () => {
     await waitFor(() => expect(vi.mocked(sessionApi.sessionSync).mock.lastCall?.[0].filaments[0]).toMatchObject({ slot: "Side spool" }));
   });
 
+  it("counts an AI change as a change to what was sliced", async () => {
+    const onInputs = vi.fn();
+    render(<SliceForm candidates={["part.stl"]} modelsKey={0} busy={false} onInputs={onInputs} onSlice={vi.fn()} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Slice" })).toBeEnabled());
+    const before = onInputs.mock.lastCall?.[0].key;
+    act(() => announce(next({ settings: [setting("walls", "Walls", 2), AI_INFILL] })));
+    await waitFor(() => expect(onInputs.mock.lastCall?.[0].key).not.toBe(before));
+  });
+
   it("keeps an edit made before the first reply", async () => {
     let reply = () => {};
     vi.mocked(sessionApi.sessionSync).mockImplementation((selection) => new Promise((resolve) => {

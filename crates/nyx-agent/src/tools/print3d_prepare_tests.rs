@@ -430,6 +430,55 @@ fn repair_saves_new_copies_and_announces_each_one() {
 }
 
 #[test]
+fn a_sliced_file_from_any_tool_is_announced_once() {
+    let lab = Lab::new("any-tool");
+    fs::write(lab.lib("old.gcode.3mf"), "old").unwrap();
+    let ctx = ToolCtx {
+        workspace: &lab.dir.path().join("print-lab"),
+        desktop: None,
+        stop: &|| false,
+        tasks: None,
+        owner: None,
+        session: Some(&lab.session),
+        live: None,
+    };
+    let write = |path: &str| {
+        let args =
+            json!({"path": path, "file_path": path, "content": "G28\n", "contents": "G28\n"});
+        let out = crate::tools::dispatch(&ctx, "write", &args.to_string());
+        assert!(!out.failed, "{}", out.text);
+    };
+    write("notes.txt");
+    let slower = SlicedFiles::before("shell");
+    write("fresh.gcode");
+    write("notes.txt");
+    // A slower tool that ran at the same time doesn't tell of it again.
+    slower.announce("shell");
+    let told: Vec<(String, String)> = events().into_iter().map(|e| (e.tool, e.name)).collect();
+    assert_eq!(told, [("write".to_string(), "fresh.gcode".to_string())]);
+}
+
+#[test]
+fn a_sliced_file_from_a_background_command_is_announced_when_it_ends() {
+    let lab = Lab::new("background");
+    let (send, heard) = std::sync::mpsc::channel();
+    let send = Mutex::new(send);
+    set_output_observer(Arc::new(move |event| {
+        let _ = send.lock().unwrap().send(event.name.clone());
+    }));
+    let hub = crate::tasks::TaskHub::new("background");
+    let command = if cfg!(windows) {
+        "Start-Sleep -Seconds 1; Set-Content late.gcode G28"
+    } else {
+        "sleep 1; echo G28 > late.gcode"
+    };
+    hub.spawn(&lab.dir.path().join("print-lab"), command)
+        .unwrap();
+    let told = heard.recv_timeout(std::time::Duration::from_secs(60));
+    assert_eq!(told.as_deref(), Ok("late.gcode"));
+}
+
+#[test]
 fn failed_or_stopped_repairs_save_nothing() {
     let lab = Lab::new("repair-fail");
     fs::write(lab.lib("bad.stl"), "unrepairable").unwrap();

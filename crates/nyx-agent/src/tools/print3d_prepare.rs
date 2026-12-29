@@ -2,12 +2,13 @@
 //! Nothing here talks to a printer. Physical actions are tier 2 and stay in
 //! the parent module behind the person's tap.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use nyx_core::creality::ToolNeed;
 use nyx_core::print3d::engines::{self, detect::Host, EngineId};
@@ -60,12 +61,80 @@ pub fn set_slicer_installer(installer: SlicerInstaller) {
     *INSTALLER.lock().unwrap_or_else(|e| e.into_inner()) = Some(installer);
 }
 
+type Stamp = (u64, Option<SystemTime>);
+
+/// The version of each file the desktop was last told of, so two tools that
+/// run at once don't both announce it.
+static TOLD: Mutex<BTreeMap<PathBuf, Stamp>> = Mutex::new(BTreeMap::new());
+
+/// The library the desktop shows, also inside a helper's turn.
+fn shown_library() -> PathBuf {
+    library(&crate::perm::app_config_dir())
+}
+
+fn stamp(meta: &fs::Metadata) -> Stamp {
+    (meta.len(), meta.modified().ok())
+}
+
 fn notify(event: &OutputWritten) {
+    let path = shown_library().join(&event.name);
+    if let Ok(meta) = fs::metadata(&path) {
+        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        told.insert(path, stamp(&meta));
+    }
     #[cfg(test)]
     tests::record(event);
     let observer = OBSERVER.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(observer) = observer {
         observer(event);
+    }
+}
+
+/// The sliced files in the library before a tool or a background task runs, to
+/// tell the desktop about one it writes there: a script, a slicer, a download.
+/// It keeps its folder, because a task ends on another thread.
+pub(crate) struct SlicedFiles(Option<(PathBuf, BTreeMap<String, Stamp>)>);
+
+impl SlicedFiles {
+    pub(crate) fn before(tool: &str) -> Self {
+        // These say what they saved themselves.
+        Self((!matches!(tool, REPAIR | SLICE)).then(|| {
+            let root = shown_library();
+            let files = Self::list(&root);
+            (root, files)
+        }))
+    }
+
+    fn list(root: &Path) -> BTreeMap<String, Stamp> {
+        let entries = fs::read_dir(root).into_iter().flatten().flatten();
+        entries
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let lower = name.to_ascii_lowercase();
+                if !lower.ends_with(".gcode") && !lower.ends_with(".gcode.3mf") {
+                    return None;
+                }
+                let meta = entry.metadata().ok().filter(fs::Metadata::is_file)?;
+                Some((name, stamp(&meta)))
+            })
+            .collect()
+    }
+
+    pub(crate) fn announce(self, tool: &str) {
+        let Some((root, before)) = self.0 else { return };
+        for (name, seen) in Self::list(&root) {
+            let told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+            let known = told.get(&root.join(&name)) == Some(&seen);
+            drop(told);
+            if !known && before.get(&name) != Some(&seen) {
+                notify(&OutputWritten {
+                    tool: tool.into(),
+                    source: name.clone(),
+                    name,
+                    prediction_s: None,
+                });
+            }
+        }
     }
 }
 
