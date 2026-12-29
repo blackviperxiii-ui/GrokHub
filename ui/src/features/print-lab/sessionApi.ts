@@ -45,6 +45,48 @@ export interface SafetyFinding {
   fix?: { label: string; settings: Record<string, SettingValue | null>; sideSpool?: number[] };
 }
 
+/** What the app measured on the plate. */
+export interface ModelAnalysis {
+  sizeMm: [number, number, number];
+  fitsBed: boolean | null;
+  bodies: number;
+  overhangs: { steepestDeg: number; unsupportedAreaMm2: number };
+  stance: { heightToBase: number };
+  thin: { thinnestWallMm: number | null };
+  joints: { printInPlace: boolean };
+}
+
+/** What the printer and nozzle can do. */
+export interface PrinterCapabilities {
+  hasCfs: boolean;
+  hasCalibrationToggle: boolean;
+  hasChamberTemp: boolean;
+  hasAuxFan: boolean;
+}
+
+/** What a setting takes. */
+export type SettingKind =
+  | { type: "number"; min: number; max: number; whole: boolean; unit: string }
+  | { type: "toggle" }
+  | { type: "choice"; choices: { value: string; label: string }[] }
+  | { type: "bands" };
+
+export interface SettingGroup {
+  group: string;
+  label: string;
+  settings: { key: string; label: string; kind: SettingKind }[];
+}
+
+export type TuneGoal = "balanced" | "quality" | "speed" | "strength";
+
+/** What one Auto-Tune did. */
+export interface TuneReport {
+  applied: { key: string; label: string; why: string }[];
+  /** Settings left as the person set them. */
+  keptUser: { key: string; label: string }[];
+  adjusted: string[];
+}
+
 export interface SlicerSession {
   /** Goes up with every change. */
   revision: number;
@@ -52,6 +94,8 @@ export interface SlicerSession {
   filaments: SessionSelection["filaments"];
   settings: SettingState[];
   warnings: SafetyFinding[];
+  capabilities?: PrinterCapabilities;
+  analysis?: ModelAnalysis;
   analysisError?: string;
 }
 
@@ -61,6 +105,7 @@ export interface SessionReply {
   notes?: string[];
   /** What an edit made unsafe. */
   warnings?: SafetyFinding[];
+  tuned?: TuneReport;
 }
 
 export function sessionSync(selection: SessionSelection): Promise<SessionReply> {
@@ -70,6 +115,11 @@ export function sessionSync(selection: SessionSelection): Promise<SessionReply> 
 /** `null` lets go of a setting. */
 export function sessionEdit(edits: Record<string, SettingValue | null>): Promise<SessionReply> {
   return call<SessionReply>("print_lab_session_edit", { edits });
+}
+
+/** Measure the plate and put the AI's settings in. What the person set stays. */
+export function sessionTune(goal: TuneGoal): Promise<SessionReply> {
+  return call<SessionReply>("print_lab_session_tune", { goal });
 }
 
 /** Says which tab is open, so the AI knows what the person looks at. */

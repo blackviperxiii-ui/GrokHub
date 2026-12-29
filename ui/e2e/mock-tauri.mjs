@@ -273,6 +273,23 @@ const HOME_CENTER = {
 
 /** One busy K2 Plus with four CFS slots, a Halot, a small ledger and a few
  * models, so layout checks measure Print Lab with its panels filled. */
+const num = (min, max, unit = "", whole = false) => ({ type: "number", min, max, whole, unit });
+const pick = (...values) => ({ type: "choice", choices: values.map((value) => ({ value, label: value })) });
+const PRINT_LAB_SETTINGS = [
+  ["quality", "Quality & Layers", [["layerHeight", "Layer height", num(0.05, 0.6, "mm")], ["ironing", "Ironing", pick("none", "top")]]],
+  ["strength", "Strength & Infill", [["walls", "Walls", num(1, 20, "", true)], ["infill", "Infill", num(0, 100, "%")], ["infillPattern", "Infill pattern", pick("gyroid", "grid", "cubic")]]],
+  ["supports", "Supports & Bed Adhesion", [["supports", "Supports", { type: "toggle" }], ["supportStyle", "Support style", pick("normal", "tree", "organic")], ["brimType", "Brim", pick("none", "outer", "ears")]]],
+  ["surface", "Surface & Seams", [["seam", "Seam position", pick("aligned", "back", "random")]]],
+  ["speed", "Speed & Anti-Stringing", [["outerWallSpeed", "Outer wall speed", num(5, 1000, "mm/s")], ["retraction", "Retraction", num(0, 10, "mm")]]],
+  ["temperature", "Temperatures & Cooling", [["nozzleTemp", "Nozzle temperature", num(150, 350, "°C", true)], ["bedTemp", "Bed temperature", num(0, 120, "°C", true)], ["chamberTemp", "Chamber temperature", num(0, 60, "°C", true)]]],
+  ["fit", "Dimensional Fit", [["holeGrowth", "Hole growth", num(-1, 1, "mm")]]],
+  ["multicolor", "Multicolor & Waste", [["primeTower", "Prime tower", { type: "toggle" }]]],
+].map(([group, label, settings]) => ({ group, label, settings: settings.map(([key, name, kind]) => ({ key, label: name, kind })) }));
+
+// The desktop lists every setting. One nothing changed has no value of its own.
+const allSettings = (changed) => PRINT_LAB_SETTINGS.flatMap(({ group, settings }) => settings.map(({ key, label }) =>
+  changed.find((s) => s.key === key) ?? { key, label, group, value: null, source: "preset" }));
+
 const PRINT_LAB = {
   fleet: { printers: [{ name: "K2 Plus", link: "192.168.1.40", lan: true, k2Plus: true }] },
   telemetry: {
@@ -334,8 +351,10 @@ const PRINT_LAB = {
     slicer: "OrcaSlicer",
     slicerInstalled: true, slicerProblem: null,
     printers: [{ model: "K2 Plus", machines: ["K2 Plus 0.4 nozzle"] }],
+    settings: PRINT_LAB_SETTINGS,
   },
   options: {
+    hasCfs: true,
     processes: ["0.20mm Standard"],
     volume: { machine: "K2 Plus 0.4 nozzle", model: "K2 Plus", min: [0, 0], size: [350, 350, 350] },
     filaments: [{ name: "Hyper PLA", material: "PLA", brim: false }],
@@ -346,19 +365,25 @@ const PRINT_LAB = {
   session: {
     state: {
       revision: 1, machine: "K2 Plus 0.4 nozzle", filaments: [{ name: "Hyper PLA", pressureAdvance: null, slot: null, loaded: null }],
-      settings: [
+      settings: allSettings([
         { key: "layerHeight", label: "Layer height", group: "quality", value: 0.24, source: "ai", preset: 0.2, why: "Thicker layers finish sooner." },
         { key: "walls", label: "Walls", group: "strength", value: 6, source: "user", preset: 2, recommended: { value: 2, why: "Two walls print faster." } },
         { key: "infill", label: "Infill", group: "strength", value: 10, source: "ai", preset: 15, why: "Light infill is enough for a part nobody loads." },
         { key: "supports", label: "Supports", group: "supports", value: true, source: "preset" },
         { key: "brimType", label: "Brim", group: "supports", value: "ears", source: "ai", preset: "none", why: "The part is 9 times taller than its base, so mouse ears hold it down." },
         { key: "chamberTemp", label: "Chamber temperature", group: "temperature", value: 50, source: "user", preset: 0 },
-      ],
+      ]),
       warnings: [{
         rule: "chamberTemp", severity: "block", settings: ["chamberTemp"],
         message: "A 50 °C chamber is too warm for PLA. It softens in the hotend and jams.",
         fix: { label: "Set the chamber to 35 °C", settings: { chamberTemp: 35 } },
       }],
+      capabilities: { hasCfs: true, hasCalibrationToggle: true, hasChamberTemp: true, hasAuxFan: true },
+      analysis: {
+        sizeMm: [40, 40, 40], fitsBed: true, bodies: 1,
+        overhangs: { steepestDeg: 62, unsupportedAreaMm2: 84 },
+        stance: { heightToBase: 1 }, thin: { thinnestWallMm: 1.6 }, joints: { printInPlace: false },
+      },
     },
   },
   halotPrinters: {
@@ -1522,6 +1547,7 @@ export function initScript(theme = "ops-dark") {
         case "print_lab_session_sync":
         case "print_lab_session_edit":
         case "print_lab_session_revert":
+        case "print_lab_session_tune":
         case "print_lab_session_fix":
           return fix.printLab.session;
         case "print_lab_filament":

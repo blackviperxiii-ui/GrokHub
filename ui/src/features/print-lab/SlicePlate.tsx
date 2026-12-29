@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type Dispatch } from "react";
+import { Copy, LayoutGrid, RotateCcw, Trash2 } from "lucide-react";
 import type { Object3D } from "three";
 import { errorText } from "../../errorText";
 import { printLabPreview, type ModelFile } from "./api";
@@ -84,7 +85,12 @@ function label(items: PlateItem[], item: PlateItem): string {
 }
 
 /** The slicer's plate: lay out models, give each a filament, and see what fits. */
-export function SlicePlate({ plate, dispatch, models, volume, filaments, onReport }: {
+function plateSize(box: Parameters<typeof sizeOf>[0]): string {
+  const [x, y, z] = sizeOf(box);
+  return formatSize({ x, y, z });
+}
+
+export function SlicePlate({ plate, dispatch, models, volume, filaments, onReport, onReset }: {
   plate: PlateState;
   dispatch: Dispatch<PlateAction>;
   models: ModelFile[];
@@ -92,6 +98,8 @@ export function SlicePlate({ plate, dispatch, models, volume, filaments, onRepor
   /** One label per job filament. */
   filaments: string[];
   onReport: (report: PlateReport) => void;
+  /** Puts the plate back as the file has it. Left out when it already is. */
+  onReset?: () => void;
 }) {
   const [tool, setTool] = useState<Tool>("move");
   const [adding, setAdding] = useState("");
@@ -199,47 +207,105 @@ export function SlicePlate({ plate, dispatch, models, volume, filaments, onRepor
   const selectedMesh = selected ? meshes.get(selected.model) : undefined;
   const fixed = plate.items.length === 1 && selectedMesh?.kind === "ready" && selectedMesh.ownFilaments;
 
+  const toolbar = (
+    <div className="slice-plate-float" role="toolbar" aria-label="Plate tools">
+      <div className="float-group" role="group" aria-label="Plate transform">
+        {TOOLS.map(({ id, label: text }) => (
+          <button key={id} type="button" aria-pressed={tool === id} disabled={!selected} onClick={() => setTool(id)}>{text}</button>
+        ))}
+      </div>
+      <div className="float-group" role="group" aria-label="Plate layout">
+        <button type="button" aria-label="Auto-arrange" title="Auto-arrange" disabled={placed.length === 0 || loading} onClick={arrangeAll}>
+          <LayoutGrid size={15} aria-hidden="true" />
+        </button>
+        {selected && (
+          <>
+            <button type="button" aria-label="Duplicate" title="Duplicate" disabled={!current || full} onClick={duplicate}><Copy size={15} aria-hidden="true" /></button>
+            <button type="button" aria-label="Reset model" title="Reset model" onClick={() => {
+              setPose(selected.id, RESTING);
+              setRevision((n) => n + 1);
+            }}><RotateCcw size={15} aria-hidden="true" /></button>
+            <button type="button" aria-label="Delete" title="Take off the plate" onClick={() => dispatch({ type: "remove", id: selected.id })}><Trash2 size={15} aria-hidden="true" /></button>
+          </>
+        )}
+      </div>
+      {selected && current && (
+        <div className="float-group float-fields" key={`${selected.id}:${tool}:${revision}`}>
+          {tool === "move" && AXES.slice(0, 2).map((axis, i) => {
+            const center = (current.box.min[i] + current.box.max[i]) / 2;
+            return (
+              <NumberField key={axis} label={`Position ${axis} (mm)`} value={center + volume.size[i] / 2}
+                onChange={(value) => {
+                  const by = value - volume.size[i] / 2 - center;
+                  setPose(selected.id, i === 0 ? moved(selected.pose, by, 0) : moved(selected.pose, 0, by));
+                }} />
+            );
+          })}
+          {tool === "rotate" && ROTATIONS.map((axis, i) => (
+            <NumberField key={axis} label={`Rotate ${AXES[i]} (°)`} value={(selected.pose[axis] * 180) / Math.PI}
+              onChange={(value) => setPose(selected.id, turned(selected.pose, axis, value))} />
+          ))}
+          {tool === "rotate" && (
+            <button type="button" onClick={() => {
+              setPose(selected.id, { ...selected.pose, rz: selected.pose.rz + Math.PI / 2 });
+              setRevision((n) => n + 1);
+            }}>Turn 90°</button>
+          )}
+          {tool === "scale" && (
+            <NumberField label="Scale (%)" min={1} value={(selected.pose.scale?.[0] ?? 1) * 100}
+              onChange={(value) => setPose(selected.id, scaled(selected.pose, Math.min(value, 100_000) / 100))} />
+          )}
+          {tool === "face" && (
+            <label className="print-lab-plate-field">
+              <span>Face to lay down</span>
+              <select value="" onChange={(event) => {
+                const face = faces[Number(event.target.value)];
+                if (event.target.value !== "" && face) {
+                  setPose(selected.id, layOnFace(selected.pose, posedFaceNormal(current.object, selected.pose, face.normal)));
+                }
+              }}>
+                <option value="">Click a face or choose one…</option>
+                {faces.map((face, i) => (
+                  <option key={i} value={i}>
+                    Face {i + 1}: {face.normal.map((v) => Math.round(v * 100) / 100).join(", ")} ({Math.round(face.area)} mm²)
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <span className="float-note">Size {plateSize(current.box)}</span>
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <section className="slice-plate" aria-label="Build plate">
-      <div className="slice-plate-view">
-        <PreviewBoundary hint="The plate controls below still work.">
-          <PlateScene
-            items={sceneItems}
-            volume={volume}
-            selected={plate.selected}
-            onSelect={(id) => dispatch({ type: "select", id })}
-            onDrag={tool === "move" ? drag : undefined}
-            onFace={tool === "face" ? (id, normal) => {
-              const item = plate.items.find((i) => i.id === id);
-              if (item) setPose(id, layOnFace(item.pose, normal));
-            } : undefined}
-          />
-        </PreviewBoundary>
-        {loading && <p role="status" className="slice-note">Loading models onto the plate…</p>}
-        {failed.map(({ name, text }) => <p key={name} role="alert">Couldn't show {name}: {text}</p>)}
-        <div className="slice-plate-warnings" aria-live="polite">
-          {warnings.map((text) => <p key={text} className="slice-plate-warning">{text}</p>)}
-          {!custom && warnings.length > 0 && (
-            <p className="slice-note">Left as it is, the slicer places this model itself.</p>
-          )}
-        </div>
+      <PreviewBoundary hint="The plate tools and list still work." tools={toolbar}>
+        <PlateScene
+          items={sceneItems}
+          volume={volume}
+          selected={plate.selected}
+          onSelect={(id) => dispatch({ type: "select", id })}
+          onDrag={tool === "move" ? drag : undefined}
+          onFace={tool === "face" ? (id, normal) => {
+            const item = plate.items.find((i) => i.id === id);
+            if (item) setPose(id, layOnFace(item.pose, normal));
+          } : undefined}
+        >
+          {toolbar}
+        </PlateScene>
+      </PreviewBoundary>
+      {loading && <p role="status" className="slice-note">Loading models onto the plate…</p>}
+      {failed.map(({ name, text }) => <p key={name} role="alert">Couldn't show {name}: {text}</p>)}
+      <div className="slice-plate-warnings" aria-live="polite">
+        {warnings.map((text) => <p key={text} className="slice-plate-warning">{text}</p>)}
+        {!custom && warnings.length > 0 && (
+          <p className="slice-note">Left as it is, the slicer places this model itself.</p>
+        )}
       </div>
 
-      <div className="slice-plate-tools">
-        <div className="print-lab-plate-row">
-          <label className="print-lab-plate-field slice-plate-grow">
-            <span>Add to plate</span>
-            <select value={toAdd} onChange={(event) => setAdding(event.target.value)}>
-              {models.map((m) => <option key={m.name}>{m.name}</option>)}
-            </select>
-          </label>
-          <button type="button" disabled={!toAdd || full} onClick={() => {
-            fresh.current.add(plate.nextId);
-            dispatch({ type: "add", model: toAdd });
-          }}>Add model</button>
-          <button type="button" disabled={placed.length === 0 || loading} onClick={arrangeAll}>Auto-arrange</button>
-        </div>
-
+      <div className="slice-plate-bar">
         {plate.items.length === 0 ? <p className="slice-note">The plate is empty.</p> : (
           <ul className="slice-plate-list" aria-label="Models on the plate">
             {plate.items.map((item) => (
@@ -252,87 +318,32 @@ export function SlicePlate({ plate, dispatch, models, volume, filaments, onRepor
             ))}
           </ul>
         )}
-
-        {selected && (
-          <div className="slice-plate-selected">
-            <div className="print-lab-plate-row" role="group" aria-label="Plate transform">
-              {TOOLS.map(({ id, label: text }) => (
-                <button key={id} type="button" aria-pressed={tool === id} onClick={() => setTool(id)}>{text}</button>
-              ))}
-            </div>
-            {current && (
-              <div className="print-lab-plate-row" key={`${selected.id}:${tool}:${revision}`}>
-                {tool === "move" && AXES.slice(0, 2).map((axis, i) => {
-                  const center = (current.box.min[i] + current.box.max[i]) / 2;
-                  return (
-                    <NumberField key={axis} label={`Position ${axis} (mm)`} value={center + volume.size[i] / 2}
-                      onChange={(value) => {
-                        const by = value - volume.size[i] / 2 - center;
-                        setPose(selected.id, i === 0 ? moved(selected.pose, by, 0) : moved(selected.pose, 0, by));
-                      }} />
-                  );
-                })}
-                {tool === "rotate" && ROTATIONS.map((axis, i) => (
-                  <NumberField key={axis} label={`Rotate ${AXES[i]} (°)`} value={(selected.pose[axis] * 180) / Math.PI}
-                    onChange={(value) => setPose(selected.id, turned(selected.pose, axis, value))} />
-                ))}
-                {tool === "rotate" && (
-                  <button type="button" onClick={() => {
-                    setPose(selected.id, { ...selected.pose, rz: selected.pose.rz + Math.PI / 2 });
-                    setRevision((n) => n + 1);
-                  }}>Turn 90°</button>
-                )}
-                {tool === "scale" && (
-                  <NumberField label="Scale (%)" min={1} value={(selected.pose.scale?.[0] ?? 1) * 100}
-                    onChange={(value) => setPose(selected.id, scaled(selected.pose, Math.min(value, 100_000) / 100))} />
-                )}
-                {tool === "face" && (
-                  <label className="print-lab-plate-field slice-plate-grow">
-                    <span>Face to lay down</span>
-                    <select value="" onChange={(event) => {
-                      const face = faces[Number(event.target.value)];
-                      if (event.target.value !== "" && face) {
-                        setPose(selected.id, layOnFace(selected.pose, posedFaceNormal(current.object, selected.pose, face.normal)));
-                      }
-                    }}>
-                      <option value="">Click a face or choose one…</option>
-                      {faces.map((face, i) => (
-                        <option key={i} value={i}>
-                          Face {i + 1}: {face.normal.map((v) => Math.round(v * 100) / 100).join(", ")} ({Math.round(face.area)} mm²)
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-              </div>
-            )}
-            {current && (
-              <p className="slice-note">Size {formatSize({ x: sizeOf(current.box)[0], y: sizeOf(current.box)[1], z: sizeOf(current.box)[2] })}</p>
-            )}
-            {filaments.length > 1 && fixed && (
-              <p className="slice-note">This 3MF sets its own filaments. Add them below in the file's order.</p>
-            )}
-            {filaments.length > 1 && !fixed && (
-              <label className="print-lab-plate-field">
-                <span>Filament for {label(plate.items, selected)}</span>
-                <select value={selected.filament ?? ""} onChange={(event) => dispatch({
-                  type: "filament", id: selected.id, filament: event.target.value === "" ? null : Number(event.target.value),
-                })}>
-                  <option value="">{plate.items.length === 1 && selectedMesh?.kind === "ready" && selectedMesh.painted ? "As painted" : `Default (${filaments[0]})`}</option>
-                  {filaments.map((name, i) => <option key={i} value={i + 1}>{name}</option>)}
-                </select>
-              </label>
-            )}
-            <div className="print-lab-plate-row">
-              <button type="button" disabled={!current || full} onClick={duplicate}>Duplicate</button>
-              <button type="button" onClick={() => dispatch({ type: "remove", id: selected.id })}>Delete</button>
-              <button type="button" onClick={() => {
-                setPose(selected.id, RESTING);
-                setRevision((n) => n + 1);
-              }}>Reset model</button>
-            </div>
-          </div>
-        )}
+        {selected && filaments.length > 1 && (fixed ? (
+          <p className="slice-note">This 3MF sets its own filaments. Add them in the file's order.</p>
+        ) : (
+          <label className="print-lab-plate-field">
+            <span>Filament for {label(plate.items, selected)}</span>
+            <select value={selected.filament ?? ""} onChange={(event) => dispatch({
+              type: "filament", id: selected.id, filament: event.target.value === "" ? null : Number(event.target.value),
+            })}>
+              <option value="">{plate.items.length === 1 && selectedMesh?.kind === "ready" && selectedMesh.painted ? "As painted" : `Default (${filaments[0]})`}</option>
+              {filaments.map((name, i) => <option key={i} value={i + 1}>{name}</option>)}
+            </select>
+          </label>
+        ))}
+        <div className="slice-plate-add">
+          <label className="print-lab-plate-field">
+            <span>Add to plate</span>
+            <select value={toAdd} onChange={(event) => setAdding(event.target.value)}>
+              {models.map((m) => <option key={m.name}>{m.name}</option>)}
+            </select>
+          </label>
+          <button type="button" disabled={!toAdd || full} onClick={() => {
+            fresh.current.add(plate.nextId);
+            dispatch({ type: "add", model: toAdd });
+          }}>Add model</button>
+          {onReset && <button type="button" className="quiet" onClick={onReset}>Reset plate</button>}
+        </div>
       </div>
     </section>
   );

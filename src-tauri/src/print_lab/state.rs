@@ -6,8 +6,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nyx_core::print3d::profiles::{SettingKey, SettingValue};
+use nyx_core::print3d::recommend::Goal;
 use nyx_core::print3d::safety::{Finding, Rule};
-use nyx_core::print3d::session::{self, RevertTo, Selection, SlicerSessionState};
+use nyx_core::print3d::session::{
+    self, RevertTo, Selection, SlicerSessionState, TuneReply, TuneRequest,
+};
 use serde::Serialize;
 use tauri::State;
 
@@ -24,6 +27,9 @@ pub struct SessionReply {
     /// What an edit made unsafe, each with its fix.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<Finding>,
+    /// What Auto-Tune changed, and what it left as the person set it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tuned: Option<TuneReply>,
 }
 
 fn reply(state: SlicerSessionState) -> SessionReply {
@@ -31,6 +37,7 @@ fn reply(state: SlicerSessionState) -> SessionReply {
         state,
         notes: Vec::new(),
         warnings: Vec::new(),
+        tuned: None,
     }
 }
 
@@ -57,6 +64,22 @@ fn edit(
     })
 }
 
+/// Measure what is on the plate and put the AI's settings for `goal` in. What
+/// the person set stays.
+fn tune(config: &Path, goal: Goal) -> Result<SessionReply, String> {
+    session::measure(config, &|name| library::library_path(config, name))?;
+    let request = TuneRequest {
+        goal: Some(goal),
+        ..TuneRequest::default()
+    };
+    let (tuned, state) =
+        session::with(config, |session, registry| session.tune(registry, request))?;
+    Ok(SessionReply {
+        tuned: Some(tuned),
+        ..reply(state)
+    })
+}
+
 /// What is picked on the Slicer tab: model, plate, printer, presets and slots.
 #[tauri::command]
 pub(crate) async fn print_lab_session_sync(
@@ -77,6 +100,17 @@ pub(crate) async fn print_lab_session_edit(
     require_print_lab()?;
     let dir = state.config_dir.clone();
     off_main(move || edit(&dir, edits)).await?
+}
+
+/// Auto-Tune: the AI's whole profile for one goal.
+#[tauri::command]
+pub(crate) async fn print_lab_session_tune(
+    state: State<'_, ShellState>,
+    goal: Goal,
+) -> Result<SessionReply, String> {
+    require_print_lab()?;
+    let dir = state.config_dir.clone();
+    off_main(move || tune(&dir, goal)).await?
 }
 
 /// The Print Lab tab the person looks at.

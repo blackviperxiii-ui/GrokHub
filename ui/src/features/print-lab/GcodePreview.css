@@ -1,4 +1,3 @@
-.gcode-slicer,
 .gcode-setup,
 .gcode-output,
 .gcode-preview {
@@ -13,32 +12,6 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 12px;
-}
-
-@container print-panel (min-width: 1100px) {
-  .gcode-slicer {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    align-items: start;
-  }
-
-  .gcode-slicer:has(.gcode-preview) {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
-  }
-}
-
-.gcode-drop {
-  padding: 12px;
-  border: 1px dashed color-mix(in srgb, currentColor 30%, transparent);
-  border-radius: 10px;
-}
-
-.gcode-drop[data-dragging="true"] {
-  border-color: #4c8dff;
-  background: color-mix(in srgb, #4c8dff 12%, transparent);
-}
-
-.gcode-drop input {
-  max-width: 100%;
 }
 
 .gcode-stage {
@@ -206,17 +179,4 @@
 .gcode-live dd {
   margin: 2px 0 0;
   font-variant-numeric: tabular-nums;
-}
-
-/* The build plate wants the full width; the preview follows below it. */
-@container print-panel (min-width: 1100px) {
-  .gcode-slicer:has(.slice-plate) {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .gcode-slicer:has(.slice-plate) .gcode-output {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .gcode-slicer:has(.slice-plate) .gcode-output > .send-panel {
-    order: 1;
-  }
 }

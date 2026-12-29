@@ -2,10 +2,6 @@
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
-  padding: 0.9rem;
-  border: 1px solid var(--border, #2f3336);
-  border-radius: 10px;
-  background: var(--surface, #16181c);
 }
 
 .send-panel-head {
@@ -29,8 +25,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
-  flex: 1 1 32rem;
-  justify-content: flex-end;
+  flex: 1 1 100%;
 }
 
 .send-panel-controls label {
@@ -164,16 +159,8 @@
   gap: 0.5rem;
 }
 
-.send-why {
-  flex: 1 1 16rem;
-  min-width: 0;
-  margin: 0;
-  color: var(--muted, #8b98a5);
-  font-size: 0.82rem;
-}
-
-.send-file {
-  flex: 0 1 26rem;
+.send-panel-controls label.send-file {
+  flex: 1 1 100%;
   min-width: 0;
 }
 

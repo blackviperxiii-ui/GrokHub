@@ -1,3 +1,4 @@
+import { PREPARING } from "./printerState";
 import type { SendInspect, SendSlot } from "./sendApi";
 
 /** The mark for a filament no slot was matched to. */
@@ -64,9 +65,9 @@ export function sendBlock(state: SendState): SendBlock {
   if (!printer) return both("No printer is saved. Add one in Printers & CFS.");
   if (inspect.printerError) return both(`${printer} is offline or not answering. Check that it's on, then press Refresh.`);
   if (state.loading) return both("Checking the file and the printer…");
-  if (state.asking) return { upload: null, print: "Answer the start card below first." };
+  if (state.asking) return { upload: null, print: "Answer the start card first." };
   if (inspect.printerBusy) {
-    return { upload: null, print: `${printer} is ${inspect.printerBusy}. Wait for that print to end before starting another.` };
+    return { upload: null, print: `${printer} is ${inspect.printerBusy === PREPARING ? "preparing a print" : inspect.printerBusy}. Wait for that print to end before starting another.` };
   }
   return { upload: null, print: inspect.hasCfs ? mappingBlock(state.picks, inspect.slots) : null };
 }

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { errorText } from "../../errorText";
 import { printLabImportDropped, printLabPreview, type ModelFile, type PrintLabOutput } from "./api";
 import { duration } from "./duration";
@@ -7,10 +7,13 @@ import { PreviewBoundary } from "./PreviewBoundary";
 import { isSendable, readyToPrint } from "./sendable";
 import { SendPanel, type SendHandle } from "./SendPanel";
 import { DEFAULT_WASTE_REDUCTION, type WasteReduction } from "./sendApi";
-import { SliceForm, type PlateStart, type SliceInputs } from "./SliceForm";
+import { SliceForm, sliceable, type PlateStart, type SliceFormHandle, type SliceInputs } from "./SliceForm";
 import { SliceJobCard } from "./SliceJobCard";
+import { FileStatusPill, fileStatusOf } from "./StudioHeader";
+import { useRovingTabs } from "../roving-tabs/useRovingTabs";
 import { useSliceJob } from "./useSliceJob";
 import "./GcodePreview.css";
+import "./Studio.css";
 
 const GcodePreview = lazy(() => import("./GcodePreview").then((m) => ({ default: m.GcodePreview })));
 
@@ -39,8 +42,30 @@ function without(records: Records, name: string): Records {
   return Object.fromEntries(Object.entries(records).filter(([key]) => key !== name));
 }
 
+type RailTab = "tune" | "send" | "chat";
+
+/** A chat that has no room of its own, so it is a tab of the inspector. */
+export interface RailChat {
+  open: boolean;
+  onOpen: (open: boolean) => void;
+  /** A question waits for an answer. */
+  waiting: boolean;
+  panel: ReactNode;
+}
+
+/** Hiding the page lets go of refs, and the panes stay where they are. */
+function keep(set: (element: HTMLElement) => void) {
+  return (element: HTMLElement | null) => {
+    if (element) set(element);
+  };
+}
+
+function isModelFile(name: string): boolean {
+  return /\.(stl|3mf|obj)$/i.test(name) && sliceable({ name, format: name.split(".").pop()!.toLowerCase() });
+}
+
 export function SlicerTab({
-  sliced = null, clone = null, onCloseClone, picked = "", onPick, onSaved, modelsKey = 0, start = null,
+  sliced = null, clone = null, onCloseClone, picked = "", onPick, onSaved, modelsKey = 0, start = null, chat,
 }: {
   sliced?: PrintLabOutput | null;
   /** A cloned slice to open instead of the last sliced file. */
@@ -54,6 +79,7 @@ export function SlicerTab({
   onSaved?: () => void;
   modelsKey?: number;
   start?: PlateStart | null;
+  chat?: RailChat;
 }) {
   const slicing = useSliceJob();
   const { job } = slicing;
@@ -72,6 +98,17 @@ export function SlicerTab({
   // The file whose event was left to its job, so the next event is a new copy.
   const [heard, setHeard] = useState<string | null>(null);
   const [settled, setSettled] = useState<{ id: number; fresh: boolean } | null>(null);
+  const [pane, setPane] = useState<"tune" | "send">(clone !== null ? "send" : "tune");
+  const [showsPlate, setShowsPlate] = useState(true);
+  const [opened, setOpened] = useState<{ id: number | null; clone: string | null }>({ id: null, clone });
+  // The panes the form and the send panel fill.
+  const [header, setHeader] = useState<HTMLElement | null>(null);
+  const [link, setLink] = useState<HTMLElement | null>(null);
+  const [canvas, setCanvas] = useState<HTMLElement | null>(null);
+  const [tuneFoot, setTuneFoot] = useState<HTMLElement | null>(null);
+  const [sendFoot, setSendFoot] = useState<HTMLElement | null>(null);
+  const panes = useMemo(() => ({ header, link, canvas, footer: tuneFoot }), [header, link, canvas, tuneFoot]);
+  const railId = useId();
   const request = useRef(0);
   const shown = useRef("");
   const added = useRef(0);
@@ -102,6 +139,7 @@ export function SlicerTab({
       }
     } else if (picked !== seen.picked && isSendable(picked) && picked !== choice?.name) {
       setChoice((now) => ({ name: picked, via: "person", version: (now?.version ?? 0) + 1 }));
+      setPane("send");
     }
   }
   const done = job?.state === "done" ? job : null;
@@ -121,6 +159,13 @@ export function SlicerTab({
     setRecords((now) => (mine ? { ...now, [choice.name]: inputs.key } : without(now, choice.name)));
   }
 
+  // A file that was just opened or sliced is what the person wants to see.
+  if ((selected?.id ?? null) !== opened.id || clone !== opened.clone) {
+    if (selected && selected.id !== opened.id) setShowsPlate(false);
+    if (clone !== null && clone !== opened.clone) setPane("send");
+    setOpened({ id: selected?.id ?? null, clone });
+  }
+
   const current = clone === null ? choice : null;
   const library = clone !== null ? `known-good/${clone}` : (choice?.name ?? null);
   // What is sent has to be what the preview shows, so a file from this
@@ -131,12 +176,21 @@ export function SlicerTab({
   const leftOut = done !== null && settled?.id === done.id && !settled.fresh && choice?.name !== done.saved;
 
   const finished = done !== null && done.saved === current?.name ? done : null;
+  const slicedFrom = finished?.model ?? (sliced !== null && sliced.name === current?.name ? sliced.source : null);
+  const onPlate = selected === null || showsPlate;
+  const isReady = sendFile !== null && !stale;
+  const status = fileStatusOf({ showsSliced: !onPlate, sliced: sendFile !== null, slicedFrom, model: inputs?.model ?? null, stale });
+  const rail: RailTab = chat?.open ? "chat" : pane;
+  const tabs: RailTab[] = chat ? ["tune", "send", "chat"] : ["tune", "send"];
   const slots = useMemo(() => {
     const named: Record<number, string> = {};
     for (const f of finished?.filaments ?? []) if (f.slot) named[f.number - 1] = f.slot;
     return Object.keys(named).length > 0 ? named : undefined;
   }, [finished]);
   const send = useRef<SendHandle>(null);
+  const form = useRef<SliceFormHandle>(null);
+  const canvasBox = useRef<HTMLDivElement>(null);
+  const onCanvas = (at: EventTarget | null) => at instanceof Node && canvasBox.current?.contains(at) === true;
   const onModels = useCallback((files: ModelFile[]) => setReady(readyToPrint(files)), []);
   const showsJob = finished !== null && selected !== null && !selected.local && selected.version === current?.version;
 
@@ -183,19 +237,47 @@ export function SlicerTab({
     };
   }, [name, version, file]);
 
+  const running = job?.state === "running";
+  // Slice is pinned below, so its progress may be scrolled out of view.
+  const progress = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (running) progress.current?.scrollIntoView?.({ block: "nearest" });
+  }, [running]);
+
+  function show(next: RailTab) {
+    if (next !== "chat") setPane(next);
+    if (chat && chat.open !== (next === "chat")) chat.onOpen(next === "chat");
+  }
+  const { onKeyDown } = useRovingTabs({ onMove: (index) => show(tabs[index] ?? "tune") });
+
   function choose(next: string, copy?: File) {
     onCloseClone?.();
+    show("send");
     setChoice((now) => ({ name: next, via: "person", version: (now?.version ?? 0) + 1, file: copy }));
   }
 
   async function open(opened: File | undefined) {
     if (!opened) return;
-    if (!isSendable(opened.name)) {
+    const model = isModelFile(opened.name);
+    if (!model && !isSendable(opened.name)) {
       setError("Choose a sliced .gcode or .gcode.3mf file.");
       return;
     }
     if (opened.size === 0) {
-      setError("This file is empty. Choose a sliced .gcode or .gcode.3mf file.");
+      setError(model ? "This file is empty. Choose another model." : "This file is empty. Choose a sliced .gcode or .gcode.3mf file.");
+      return;
+    }
+    if (model) {
+      setError(null);
+      try {
+        const saved = await printLabImportDropped(opened);
+        onSaved?.();
+        onPick?.(saved.name);
+        setShowsPlate(true);
+        show("tune");
+      } catch (err) {
+        setError(`Couldn't add ${opened.name} to Print Lab: ${errorText(err)}`);
+      }
       return;
     }
     request.current += 1;
@@ -217,108 +299,176 @@ export function SlicerTab({
     }
   }
 
+  const railLabel: Record<RailTab, string> = { tune: "Tune & Slice", send: "Send to Printer", chat: "Chat" };
+
   return (
-    <section className="gcode-slicer" aria-label="Slicer">
-      <div className="gcode-setup">
-        <SliceForm
-          candidates={[picked, sliced?.source ?? "", job?.model ?? ""]}
-          picked={picked}
-          onPick={onPick}
-          onModels={onModels}
-          onInputs={setInputs}
-          modelsKey={modelsKey}
-          busy={slicing.starting || job?.state === "running"}
-          ended={job !== null && job.state !== "running" ? job.id : null}
-          waste={waste}
-          start={start}
-          onSlice={(request) => {
-            setStarted({ after: job?.id ?? -1, model: request.model, key: inputs?.key ?? null });
-            void slicing.start(request);
-          }}
-        />
-        {slicing.error && <p role="alert">{slicing.error}</p>}
-        {job && <SliceJobCard job={job} stopping={slicing.stopping} onStop={(id) => void slicing.stop(id)} />}
-        {leftOut && (
-          <p role="status">
-            {done.saved} was saved, but the plate or settings changed while it was slicing. Slice again, or choose it under Ready to print.
-          </p>
-        )}
-        {sliced && sliced.name === current?.name && finished === null && (
-          <p>
-            Saved sliced file {sliced.name}.
-            {sliced.predictionS !== null && ` Estimated print time: ${duration(sliced.predictionS)}.`}
-          </p>
-        )}
-      </div>
-      <div className="gcode-output">
-        <SendPanel
-          file={sendFile}
-          revision={current?.version ?? 0}
-          files={ready}
-          onFile={choose}
-          waiting={adding ? `Adding ${adding} to Print Lab…` : null}
-          stale={stale}
-          onKeep={() => current && setRecords((now) => without(now, current.name))}
-          waste={waste}
-          onWasteChange={setWaste}
-          handle={send}
-          planned={finished?.keepSlots && sendFile !== null ? slots : undefined}
-          skipCalibration={finished !== null && sendFile !== null && !finished.calibration}
-        />
-        <div
-          className="gcode-drop"
-          data-dragging={dragging}
-          onDragOver={(event) => {
-            event.preventDefault();
-            setDragging(true);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={(event) => {
-            event.preventDefault();
-            setDragging(false);
-            void open(event.dataTransfer.files[0]);
-          }}
-        >
-          <label>
-            Open sliced file{" "}
-            <input
-              type="file"
-              accept=".gcode,.gcode.3mf"
-              onChange={(event) => {
-                void open(event.target.files?.[0]);
-                event.target.value = "";
-              }}
-            />
-          </label>
-          <span>{selected ? selected.file.name : "Or drop a .gcode or .gcode.3mf file here."}</span>
-          {selected && (
-            <button
-              type="button"
-              onClick={() => {
-                request.current += 1;
-                setSelected(null);
-                setError(null);
-                onCloseClone?.();
-              }}
-            >
-              Close preview
-            </button>
-          )}
+    <section
+      className="gcode-slicer studio"
+      aria-label="Slicer"
+      // The plate is a portal from the form, so its events reach this section
+      // and not the canvas around it.
+      onDragOver={(event) => {
+        if (!onCanvas(event.target)) return;
+        event.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={(event) => {
+        if (!onCanvas(event.relatedTarget)) setDragging(false);
+      }}
+      onDrop={(event) => {
+        if (!onCanvas(event.target)) return;
+        event.preventDefault();
+        setDragging(false);
+        void open(event.dataTransfer.files[0]);
+      }}
+    >
+      <header className="studio-head">
+        <div ref={keep(setHeader)} className="studio-files" />
+        <div ref={keep(setLink)} className="studio-link" />
+      </header>
+
+      <div ref={canvasBox} className="studio-canvas" data-dragging={dragging}>
+        <div className="studio-canvas-bar">
+          <div className="studio-switch" role="group" aria-label="Canvas view">
+            <button type="button" aria-pressed={onPlate} onClick={() => setShowsPlate(true)}>Build plate</button>
+            <button type="button" aria-pressed={!onPlate} disabled={selected === null} onClick={() => setShowsPlate(false)}>Layer preview</button>
+          </div>
+          <div className="gcode-drop">
+            <span>{selected ? selected.file.name : "Drop a model or a sliced file here"}</span>
+            {selected && (
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => {
+                  request.current += 1;
+                  setSelected(null);
+                  setError(null);
+                  onCloseClone?.();
+                }}
+              >
+                Close preview
+              </button>
+            )}
+            <label className="studio-open">
+              Open sliced file{" "}
+              <input
+                type="file"
+                accept=".gcode,.gcode.3mf"
+                onChange={(event) => {
+                  void open(event.target.files?.[0]);
+                  event.target.value = "";
+                }}
+              />
+            </label>
+          </div>
         </div>
         {error && <p role="alert">{error}</p>}
+        <div ref={keep(setCanvas)} className="studio-plate" hidden={!onPlate} />
         {selected && (
-          <PreviewBoundary key={selected.id} hint="Close the preview and open the file again.">
-            <Suspense fallback={<p role="status">Loading preview…</p>}>
-              {showsJob && (
-                <div className="slice-row">
-                  <button type="button" className="slice-go" onClick={() => send.current?.print()}>Send to printer</button>
-                  <span className="slice-note">You confirm before the printer starts.</span>
-                </div>
-              )}
-              <GcodePreview file={selected.file} slots={showsJob ? slots : undefined} />
-            </Suspense>
-          </PreviewBoundary>
+          <div className="studio-layers" hidden={onPlate}>
+            <PreviewBoundary key={selected.id} hint="Close the preview and open the file again.">
+              <Suspense fallback={<p role="status">Loading preview…</p>}>
+                {showsJob && (
+                  <div className="slice-row">
+                    <button type="button" className="slice-go" onClick={() => {
+                      show("send");
+                      send.current?.print();
+                    }}>Send to printer</button>
+                    <span className="slice-note">You confirm before the printer starts.</span>
+                  </div>
+                )}
+                <GcodePreview file={selected.file} slots={showsJob ? slots : undefined} />
+              </Suspense>
+            </PreviewBoundary>
+          </div>
         )}
+      </div>
+
+      <div className="studio-inspector">
+        <div role="tablist" aria-label="Slicer steps" className="studio-tabs" onKeyDown={onKeyDown}>
+          {tabs.map((id) => (
+            <button key={id} type="button" role="tab" id={`${railId}-${id}`} aria-selected={rail === id}
+              aria-controls={`${railId}-${id}-panel`} tabIndex={rail === id ? 0 : -1} onClick={() => show(id)}>
+              {railLabel[id]}
+              {id === "send" && isReady && <> <span className="studio-badge">Ready</span></>}
+              {id === "chat" && chat?.waiting && !chat.open && <> <span className="studio-badge">Needs you</span></>}
+            </button>
+          ))}
+        </div>
+        <div className="studio-scroll" hidden={rail === "chat"}>
+          <div role="tabpanel" id={`${railId}-tune-panel`} aria-labelledby={`${railId}-tune`} hidden={rail !== "tune"} className="gcode-setup">
+            {slicing.error && <p role="alert">{slicing.error}</p>}
+            {job && (
+              <div ref={progress} className="studio-job">
+                <SliceJobCard job={job} stopping={slicing.stopping} onStop={(id) => void slicing.stop(id)} />
+              </div>
+            )}
+            {leftOut && (
+              <p role="status">
+                {done.saved} was saved, but the plate or settings changed while it was slicing. Slice again, or choose it under Ready to print.
+              </p>
+            )}
+            {sliced && sliced.name === current?.name && finished === null && (
+              <p>
+                Saved sliced file {sliced.name}.
+                {sliced.predictionS !== null && ` Estimated print time: ${duration(sliced.predictionS)}.`}
+              </p>
+            )}
+            <SliceForm
+              candidates={[picked, sliced?.source ?? "", job?.model ?? ""]}
+              picked={picked}
+              onPick={(name) => {
+                setShowsPlate(true);
+                onPick?.(name);
+              }}
+              onModels={onModels}
+              onInputs={setInputs}
+              modelsKey={modelsKey}
+              busy={slicing.starting || running}
+              ended={job !== null && !running ? job.id : null}
+              waste={waste}
+              onWaste={setWaste}
+              handle={form}
+              start={start}
+              panes={panes}
+              sliced={{ files: ready, open: onPlate || selected?.local ? null : library, onOpen: choose }}
+              status={<FileStatusPill status={status} />}
+              next={isReady && slicedFrom !== null && slicedFrom === inputs?.model && (
+                <button type="button" className="studio-next" onClick={() => show("send")}>Sliced. Go to Send</button>
+              )}
+              onSlice={(request) => {
+                setStarted({ after: job?.id ?? -1, model: request.model, key: inputs?.key ?? null });
+                void slicing.start(request);
+              }}
+            />
+          </div>
+          <div role="tabpanel" id={`${railId}-send-panel`} aria-labelledby={`${railId}-send`} hidden={rail !== "send"} className="gcode-output">
+            <SendPanel
+              file={sendFile}
+              revision={current?.version ?? 0}
+              files={ready}
+              onFile={choose}
+              waiting={adding ? `Adding ${adding} to Print Lab…` : null}
+              stale={stale}
+              onKeep={() => current && setRecords((now) => without(now, current.name))}
+              waste={inputs?.waste ?? waste}
+              onWasteChange={(to) => (form.current ? form.current.changeWaste(to) : setWaste(to))}
+              handle={send}
+              planned={finished?.keepSlots && sendFile !== null ? slots : undefined}
+              skipCalibration={finished !== null && sendFile !== null && !finished.calibration}
+              footer={sendFoot}
+            />
+          </div>
+        </div>
+        {chat && (
+          <div role="tabpanel" id={`${railId}-chat-panel`} aria-labelledby={`${railId}-chat`} hidden={rail !== "chat"} className="studio-chat">
+            {chat.panel}
+          </div>
+        )}
+        <div className="studio-foot" hidden={rail === "chat"}>
+          <div ref={keep(setTuneFoot)} hidden={rail !== "tune"} />
+          <div ref={keep(setSendFoot)} hidden={rail !== "send"} />
+        </div>
       </div>
     </section>
   );

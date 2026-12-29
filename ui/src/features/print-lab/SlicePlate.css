@@ -1,25 +1,122 @@
 .slice-plate {
-  display: grid;
-  gap: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
   min-width: 0;
-}
-
-.slice-plate-view,
-.slice-plate-tools,
-.slice-plate-selected {
-  display: grid;
-  gap: 8px;
-  min-width: 0;
-  align-content: start;
+  min-height: 0;
 }
 
 .print-lab-stage.slice-plate-stage {
-  height: clamp(320px, 52vh, 720px);
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 300px;
+  max-height: none;
   margin: 0;
+  container: plate-stage / inline-size;
 }
 
-.slice-plate-grow {
-  flex: 1 1 180px;
+/* The tools float over the plate. Only they take the pointer. */
+.slice-plate-tools {
+  position: absolute;
+  inset: 10px 10px auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.slice-plate-float {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.float-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid #3a414c;
+  border-radius: 8px;
+  background: rgb(18 20 23 / 88%);
+  color: #d7dbe0;
+  pointer-events: auto;
+}
+
+/* The stage is dark in every theme, so its controls are too. */
+.float-group button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+  color: inherit;
+  font-size: var(--font-caption);
+}
+
+.float-group button:hover:not(:disabled) {
+  background: rgb(255 255 255 / 10%);
+}
+
+.float-group button[aria-pressed="true"] {
+  background: #e7e9ea;
+  color: #121417;
+  font-weight: 600;
+}
+
+.float-group button:focus-visible {
+  outline: 2px solid #e7e9ea;
+  outline-offset: 1px;
+}
+
+.float-fields {
+  flex-basis: 100%;
+  width: fit-content;
+  max-width: max-content;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 5px 8px;
+}
+
+.float-fields .print-lab-plate-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-caption);
+}
+
+.float-fields input {
+  width: 76px;
+  padding: 3px 6px;
+}
+
+.float-fields select {
+  width: auto;
+  max-width: 240px;
+  padding: 3px 6px;
+}
+
+.float-fields :is(input, select) {
+  border: 1px solid #4a525e;
+  border-radius: 5px;
+  background: #1b1f24;
+  color: #e7e9ea;
+}
+
+.float-note {
+  color: #aab2bd;
+  font-size: var(--font-caption);
 }
 
 .slice-plate-warnings:empty {
@@ -34,6 +131,31 @@
   background: color-mix(in srgb, #e5534b 14%, transparent);
 }
 
+.slice-plate-bar,
+.slice-plate-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.slice-plate-bar {
+  justify-content: space-between;
+}
+
+.slice-plate-bar .print-lab-plate-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--font-caption);
+}
+
+.slice-plate-bar .print-lab-plate-field select {
+  width: auto;
+  max-width: 220px;
+}
+
 .slice-plate-list {
   display: flex;
   flex-wrap: wrap;
@@ -41,6 +163,7 @@
   margin: 0;
   padding: 0;
   list-style: none;
+  min-width: 0;
 }
 
 .slice-plate-list button {
@@ -48,16 +171,8 @@
   overflow-wrap: anywhere;
 }
 
-.slice-plate button[aria-pressed="true"],
+.slice-plate-list button[aria-pressed="true"],
 .slice-presets button[aria-pressed="true"] {
+  border-color: var(--text);
   font-weight: 600;
-  outline: 2px solid #4c8dff;
-  outline-offset: -2px;
-}
-
-@container slice-form (min-width: 900px) {
-  .slice-plate {
-    grid-template-columns: minmax(0, 1fr) minmax(300px, 36%);
-    align-items: start;
-  }
 }

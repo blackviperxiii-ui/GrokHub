@@ -165,7 +165,7 @@ describe("SlicerTab", () => {
     expect(calibrate).toBeChecked();
     await user.selectOptions(screen.getByLabelText("Filament"), "TPU");
     expect(calibrate).not.toBeChecked();
-    await user.click(screen.getByText("Overrides"));
+    await user.click(screen.getByText("Advanced settings"));
     await user.type(screen.getByLabelText("Infill (%)"), "150");
     expect(button).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "Clear overrides" }));
@@ -179,7 +179,9 @@ describe("SlicerTab", () => {
     render(<SlicerTab picked="part.stl" />);
     const button = await sliceButton();
     expect(screen.getByLabelText("Model")).toHaveValue("part.stl");
-    expect(within(screen.getByLabelText("Model")).getAllByRole("option").map((o) => o.textContent)).toEqual(["bracket.stl", "part.stl"]);
+    expect(within(screen.getByLabelText("Model")).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "bracket.stl", "part.stl", "part-sliced.gcode.3mf",
+    ]);
     expect(screen.getByLabelText("Printer")).toHaveValue("Creality K2 Plus");
     expect(screen.getByLabelText("Nozzle")).toHaveDisplayValue("0.4 nozzle");
     await user.click(button);
@@ -329,10 +331,13 @@ describe("SlicerTab", () => {
     expect(screen.queryByText(OUT_OF_DATE)).not.toBeInTheDocument();
 
     await user.selectOptions(screen.getByLabelText("Purpose"), "Functional");
+    await user.click(screen.getByRole("tab", { name: "Send to Printer" }));
     expect(screen.getByText(OUT_OF_DATE)).toBeVisible();
     expect(screen.getByRole("button", { name: "Upload only" })).toBeDisabled();
+    await user.click(screen.getByRole("tab", { name: "Tune & Slice" }));
     await user.selectOptions(screen.getByLabelText("Purpose"), "Standard");
     expect(screen.queryByText(OUT_OF_DATE)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Send to Printer Ready" }));
     await user.click(screen.getByLabelText("Flush into infill"));
     expect(screen.getByText(OUT_OF_DATE)).toBeVisible();
     await user.click(screen.getByLabelText("Flush into infill"));
@@ -367,6 +372,7 @@ describe("SlicerTab", () => {
     ]);
     render(<SlicerTab picked="plate.3mf" />);
     expect(await screen.findByLabelText("Model")).toHaveValue("plate.3mf");
+    await user.click(screen.getByRole("tab", { name: "Send to Printer" }));
     const ready = screen.getByLabelText("Ready to print");
     expect(ready).toHaveValue("");
     expect(within(ready).getAllByRole("option").map((o) => o.textContent)).toEqual([
@@ -451,7 +457,11 @@ describe("SlicerTab", () => {
     const sliced = { tool: "print3d_slice", source: "part.stl", name: "part-sliced.gcode.3mf", predictionS: 2036 };
     rerender(<SlicerTab picked="part-sliced.gcode.3mf" sliced={sliced} modelsKey={1} />);
     await waitFor(() => expect(vi.mocked(api.printLabModels).mock.calls.length).toBe(reads + 1));
+    // The switcher names what is on the canvas; the form stays on its model.
+    expect(screen.getByLabelText("Model")).toHaveValue("part-sliced.gcode.3mf");
+    await user.click(screen.getByRole("button", { name: "Build plate" }));
     expect(screen.getByLabelText("Model")).toHaveValue("part.stl");
+    await user.click(screen.getByRole("button", { name: "Layer preview" }));
     expect(screen.queryByText(/Saved sliced file/)).not.toBeInTheDocument();
 
     const polls = vi.mocked(sliceApi.sliceStatus).mock.calls.length;

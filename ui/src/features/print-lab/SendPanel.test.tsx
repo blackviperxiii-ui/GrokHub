@@ -125,6 +125,32 @@ describe("SendPanel", () => {
     expect(sendApi.sendApprovePrint).not.toHaveBeenCalled();
   });
 
+  it("shows no CFS controls for a printer without one, and still sends to it", async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendApi.sendInspect).mockResolvedValue({
+      ...INSPECT, hasCfs: false, slots: [],
+      filaments: [{ ...INSPECT.filaments[0], suggestedSlot: null, suggestedLabel: null }],
+    });
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    const print = await screen.findByRole("button", { name: "Upload & print" });
+    await waitFor(() => expect(print).toBeEnabled());
+    expect(screen.getByRole("region", { name: "Send to printer" })).not.toHaveTextContent("CFS");
+    expect(screen.queryByLabelText("Slot for Filament 1")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Auto Mapping" })).toBeNull();
+    expect(screen.queryByLabelText("Flush into infill")).toBeNull();
+    await user.click(print);
+    expect(await screen.findByRole("group", { name: "Approve print start" })).toHaveFocus();
+    expect(sendApi.sendApprovePrint).not.toHaveBeenCalled();
+  });
+
+  it("keeps the CFS controls while a printer is off, since it can't say what it has", async () => {
+    vi.mocked(sendApi.sendInspect).mockResolvedValue({ ...INSPECT, hasCfs: false, slots: [], printerError: "No answer." });
+    render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    expect(await screen.findByText("No answer.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Auto Mapping" })).toBeVisible();
+    expect(screen.getByLabelText("Flush into infill")).toBeVisible();
+  });
+
   it("leaves a filament unmapped when its planned slot isn't loaded", async () => {
     const user = userEvent.setup();
     render(<SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} planned={{ 0: "B1" }} />);
