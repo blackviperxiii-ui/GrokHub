@@ -1522,11 +1522,76 @@
 }
 
 .workflows .workflow-editor,
+.playbooks .playbook-new,
 .playbooks .playbook-editor {
   gap: var(--space-12);
   padding: var(--space-16);
   border-color: color-mix(in srgb, var(--red) 42%, var(--border));
   box-shadow: var(--elev-2);
+}
+
+.playbooks .playbooks-new-row {
+  display: flex;
+}
+
+.playbooks .playbook-new,
+.playbooks .playbook-editor {
+  height: auto;
+}
+
+.playbooks .playbook-new textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+}
+
+.playbooks .playbook-new textarea:read-only {
+  color: var(--muted);
+}
+
+.playbook-drafting {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.playbook-drafting-bar {
+  display: block;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border) 60%, transparent);
+}
+
+.playbook-drafting-bar::after {
+  content: "";
+  display: block;
+  width: 30%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--red);
+  animation: playbook-drafting 1.6s var(--ease-out) infinite alternate;
+}
+
+@keyframes playbook-drafting {
+  to {
+    transform: translateX(234%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .playbook-drafting-bar::after {
+    width: 100%;
+    animation: none;
+    opacity: 0.6;
+  }
+}
+
+:root[data-reduce-motion="true"] .playbook-drafting-bar::after {
+  width: 100%;
+  animation: none;
+  opacity: 0.6;
 }
 
 .workflows .workflow-editor-title {

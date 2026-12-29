@@ -339,7 +339,7 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     section: "playbooks",
     label: "Playbooks",
     help: "How the agent works through a task: look first, then safe steps, then risky ones, with a backup and check.",
-    keywords: ["playbooks", "steps", "toml"],
+    keywords: ["playbooks", "steps", "toml", "new playbook", "draft"],
     targetText: "Playbooks",
   },
   {

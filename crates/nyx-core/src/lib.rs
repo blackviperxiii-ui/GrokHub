@@ -217,6 +217,7 @@ pub mod personality;
 pub mod pii;
 pub mod pkce;
 pub mod playbook;
+pub mod playbook_draft;
 pub mod print3d;
 pub mod print_alerts;
 pub mod print_ledger;

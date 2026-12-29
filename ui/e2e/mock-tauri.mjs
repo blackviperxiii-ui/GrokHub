@@ -987,6 +987,8 @@ export function initScript(theme = "ops-dark") {
         case "reset_playbook":
         case "delete_playbook":
           return fix.playbooks;
+        case "cancel_playbook_draft":
+          return null;
         case "workflow_library":
         case "workflow_save":
         case "workflow_reset":

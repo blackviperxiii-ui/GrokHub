@@ -176,6 +176,7 @@ pub mod pc_helpers;
 pub mod permissions;
 pub mod personal_locations;
 pub mod personality;
+mod playbook_draft;
 pub mod playbooks;
 pub mod plugins;
 pub mod print_lab;
@@ -5819,6 +5820,8 @@ pub fn run() {
             commands::personalities::delete_personality,
             commands::skills::get_playbooks,
             commands::skills::save_playbook,
+            commands::skills::draft_playbook,
+            commands::skills::cancel_playbook_draft,
             commands::skills::duplicate_playbook,
             commands::skills::reset_playbook,
             commands::skills::get_plugins,

@@ -4670,6 +4670,23 @@ export function savePlaybook(text: string): Promise<[string, PlaybookPage]> {
   return invoke<[string, PlaybookPage]>("save_playbook", { text });
 }
 
+/** A playbook written from a plain description. It is not saved. */
+export interface PlaybookDraft {
+  name: string;
+  text: string;
+  /** Why Save would refuse it as it stands. */
+  problem: string | null;
+}
+
+/** `requestId` is what `cancelPlaybookDraft` stops. */
+export function draftPlaybook(requestId: string, description: string): Promise<PlaybookDraft> {
+  return invoke<PlaybookDraft>("draft_playbook", { requestId, description });
+}
+
+export function cancelPlaybookDraft(requestId: string): Promise<void> {
+  return invoke("cancel_playbook_draft", { requestId });
+}
+
 /** The copy's id, then the page. */
 export function duplicatePlaybook(id: string): Promise<[string, PlaybookPage]> {
   return invoke<[string, PlaybookPage]>("duplicate_playbook", { id });
