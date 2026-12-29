@@ -27,10 +27,8 @@ export function RoutePill({
   savedTokens,
   cloudReady,
   frontierReady,
-  resourcesFree,
   allowRetry = true,
   onRetryFrontier,
-  onKeepLocal,
 }: {
   text: string;
   place?: string;
@@ -41,10 +39,8 @@ export function RoutePill({
   savedTokens?: number;
   cloudReady: boolean;
   frontierReady: boolean;
-  resourcesFree: boolean;
   allowRetry?: boolean;
   onRetryFrontier?: () => void;
-  onKeepLocal?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [pinned, setPinned] = useState(false);
@@ -55,7 +51,6 @@ export function RoutePill({
   const tip = saved ? `${because} ${saved}.` : because;
   const free = place === "free";
   const local = place === "local" || (!place && reason?.startsWith("local"));
-  const cloud = place === "cloud";
   const privateStay =
     reason === "adult:local_only" ||
     reason === "adult:voice_local" ||
@@ -63,7 +58,6 @@ export function RoutePill({
     reason === "mode:always_local" ||
     reason === "stage0:local_only";
   const mayRetry = (local || free) && allowRetry && !privateStay && Boolean(onRetryFrontier);
-  const showKeep = (cloud || free) && resourcesFree && Boolean(onKeepLocal);
 
   const tipBox = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
@@ -114,11 +108,6 @@ export function RoutePill({
         <span className="note" title="Sign in to the cloud to retry this reply there.">
           Cloud isn't signed in
         </span>
-      )}
-      {showKeep && (
-        <button type="button" className="route-pill-recover" onClick={onKeepLocal}>
-          Keep Local
-        </button>
       )}
       {warning ? (
         <p className="note warn model-warning" data-role="model-warning">

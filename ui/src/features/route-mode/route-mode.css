@@ -25,17 +25,6 @@
   margin: 0;
 }
 
-.composer-route-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: 0 0 auto;
-  max-width: 12.5rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .route-pill-wrap {
   display: flex;
   flex-wrap: wrap;

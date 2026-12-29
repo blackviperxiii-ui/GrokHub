@@ -158,7 +158,6 @@ import {
 } from "./features/activity-density/density";
 import { FindingsCard, RecapCard } from "./TurnExtras";
 import { ModelPicker } from "./features/openrouter-free/ModelPicker";
-import { ComposerRouteToggle } from "./features/route-mode/ComposerRouteToggle";
 import { RoutePill } from "./features/route-mode/RoutePill";
 import { getRouteMode, noteRouteOverride } from "./features/route-mode/api";
 import type { RouteModeView } from "./features/route-mode/types";
@@ -996,7 +995,7 @@ function LogItem({
   onAnswerHeavySkill,
   nyxUrl,
   routeView,
-  onRecoverTurn,
+  onRetryFrontier,
 }: {
   item: Item;
   msgId?: string;
@@ -1029,7 +1028,7 @@ function LogItem({
     choice: HeavySkillConfirmChoice,
   ) => void;
   routeView: RouteModeView;
-  onRecoverTurn: (action: "retry_frontier" | "keep_local") => void;
+  onRetryFrontier: () => void;
 }) {
   "use memo";
   switch (item.kind) {
@@ -1142,10 +1141,8 @@ function LogItem({
           savedTokens={item.savedTokens}
           cloudReady={routeView.cloudReady}
           frontierReady={routeView.frontierReady}
-          resourcesFree={routeView.resourcesFree}
           allowRetry={routeView.effective !== "always_local" && !routeView.forced}
-          onRetryFrontier={() => onRecoverTurn("retry_frontier")}
-          onKeepLocal={() => onRecoverTurn("keep_local")}
+          onRetryFrontier={onRetryFrontier}
         />
       );
     case "slash":
@@ -1390,7 +1387,7 @@ type VirtualRowHandlers = {
   copyReply: (msgId: string, text: string) => void;
   copyWithThoughts: (msgId: string, text: string) => void;
   regenerateReply: (msgId: string, text: string, direction?: RegenDirection) => void;
-  recoverTurn: (action: "retry_frontier" | "keep_local") => void;
+  retryFrontier: () => void;
   answerCard: (item: ElicitItem, action: ElicitAction, value: string, field?: string) => void;
   settleConfirm: (item: Item, yes: boolean) => void;
   applyFix: (text: string) => void;
@@ -1512,7 +1509,7 @@ const MemoLogItemRow = memo(function MemoLogItemRow({
         onChipPick={handlers.chipPick}
         onAnswerHeavySkill={handlers.answerHeavySkill}
         routeView={routeView}
-        onRecoverTurn={handlers.recoverTurn}
+        onRetryFrontier={handlers.retryFrontier}
       />
     </>
   );
@@ -3524,20 +3521,13 @@ function ChatInner({
     );
   }
 
-  async function recoverTurn(action: "retry_frontier" | "keep_local") {
+  async function retryFrontier() {
     if (busyRef.current) return;
-    if (
-      action === "retry_frontier" &&
-      (routeView.effective === "always_local" || routeView.forced)
-    ) {
-      return;
-    }
-    await noteRouteOverride(conversationId, action);
+    if (routeView.effective === "always_local" || routeView.forced) return;
+    await noteRouteOverride(conversationId, "retry_frontier");
     const next = await getRouteMode();
     setRouteView(next);
-    if (action === "retry_frontier" && (next.effective === "always_local" || next.forced)) {
-      return;
-    }
+    if (next.effective === "always_local" || next.forced) return;
     await regenerateReply("", "");
   }
 
@@ -4221,8 +4211,8 @@ function ChatInner({
     regenerateReply: (msgId, text, direction) => {
       void regenerateReply(msgId, text, direction);
     },
-    recoverTurn: (action) => {
-      void recoverTurn(action);
+    retryFrontier: () => {
+      void retryFrontier();
     },
     answerCard,
     settleConfirm,
@@ -4260,8 +4250,8 @@ function ChatInner({
     regenerateReply: (msgId, text, direction) => {
       void regenerateReply(msgId, text, direction);
     },
-    recoverTurn: (action) => {
-      void recoverTurn(action);
+    retryFrontier: () => {
+      void retryFrontier();
     },
     answerCard,
     settleConfirm,
@@ -4309,8 +4299,8 @@ function ChatInner({
     },
     [],
   );
-  const stableRecoverTurn = useCallback((action: "retry_frontier" | "keep_local") => {
-    rawRowHandlersRef.current.recoverTurn(action);
+  const stableRetryFrontier = useCallback(() => {
+    rawRowHandlersRef.current.retryFrontier();
   }, []);
   const stableAnswerCard = useCallback(
     (item: ElicitItem, action: ElicitAction, value: string, field?: string) => {
@@ -4361,7 +4351,7 @@ function ChatInner({
       copyReply: stableCopyReply,
       copyWithThoughts: stableCopyWithThoughts,
       regenerateReply: stableRegenerateReply,
-      recoverTurn: stableRecoverTurn,
+      retryFrontier: stableRetryFrontier,
       answerCard: stableAnswerCard,
       settleConfirm: stableSettleConfirm,
       applyFix: stableApplyFix,
@@ -4381,7 +4371,7 @@ function ChatInner({
       stableCopyReply,
       stableCopyWithThoughts,
       stableRegenerateReply,
-      stableRecoverTurn,
+      stableRetryFrontier,
       stableAnswerCard,
       stableSettleConfirm,
       stableApplyFix,
@@ -4858,7 +4848,6 @@ function ChatInner({
           />
         </div>
         {!remote && !embedded && <ModelPicker active={active} chat={conversationId} busy={busyHere} />}
-        {!remote && !embedded && <ComposerRouteToggle />}
         <Mic
           onText={(words) => setDraft((now) => appendDraft(now, words))}
           onError={setError}
