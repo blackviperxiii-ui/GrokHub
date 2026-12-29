@@ -357,23 +357,10 @@ fn resolve_file(config_dir: &Path, path: &str) -> Result<(PathBuf, Option<String
 
 /// Return only a model belonging to a chat artifact folder. The preview
 /// endpoint does not resolve a link or accept an arbitrary local path.
-pub(crate) fn model_preview(
-    config_dir: &Path,
-    path: &str,
-) -> Result<crate::print_lab::PreviewAsset, String> {
-    use base64::Engine;
+pub(crate) fn model_preview(config_dir: &Path, path: &str) -> Result<Vec<u8>, String> {
     let (file, _) = resolve_file(config_dir, path)?;
-    let format = crate::print_lab::mesh_format(&file).ok_or("Not a supported 3D model.")?;
-    let bytes = crate::print_lab::read_model_bytes(&file)?;
-    Ok(crate::print_lab::PreviewAsset {
-        name: file
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("model")
-            .to_owned(),
-        format: format.to_owned(),
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-    })
+    crate::print_lab::mesh_format(&file).ok_or("Not a supported 3D model.")?;
+    crate::print_lab::read_capped(&file, nyx_core::attach::MODEL_FILE_CAP)
 }
 
 #[cfg(test)]
@@ -433,7 +420,6 @@ mod tests {
 
     #[test]
     fn models_are_chat_artifacts_and_preview_is_scoped_to_the_chat() {
-        use base64::Engine;
         let d = dirs("model3d");
         let id = "shell-model-chat";
         write_session(&d.config, id, "3D design", "Created a fixture model.");
@@ -450,13 +436,7 @@ mod tests {
         let items = list(&d.config);
         assert_eq!(items.iter().filter(|r| r.kind == Kind::Model3d).count(), 2);
         let preview = model_preview(&d.config, &model.to_string_lossy()).unwrap();
-        assert_eq!(preview.format, "stl");
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(preview.bytes_base64)
-                .unwrap(),
-            bytes
-        );
+        assert_eq!(preview, bytes);
         assert!(model_preview(&d.config, &external.to_string_lossy()).is_err());
         let huge = attach.join("too-large.stl");
         std::fs::File::create(&huge)

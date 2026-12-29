@@ -108,10 +108,13 @@ function restorePlateMatrices(root: THREE.Group, bytes: ArrayBuffer): void {
   });
 }
 
+/** How much a 3MF may unpack to on the page itself. */
+const ARCHIVE_MAX = 128 * 1024 * 1024;
+
 /** Inspect the directory without inflating any entry. The preview loader
  * inflates ZIP contents in memory, so the compressed file cap alone is
  * insufficient for an untrusted 3MF attachment. */
-export function check3mfArchive(bytes: ArrayBuffer) {
+export function check3mfArchive(bytes: ArrayBuffer, max = ARCHIVE_MAX) {
   if (bytes.byteLength < 22) throw new Error("Invalid 3MF archive.");
   let entries = 0;
   let expanded = 0;
@@ -119,7 +122,7 @@ export function check3mfArchive(bytes: ArrayBuffer) {
     filter: (entry) => {
       entries += 1;
       expanded += entry.originalSize;
-      if (entries > 2048 || expanded > 128 * 1024 * 1024) {
+      if (entries > 2048 || expanded > max) {
         throw new Error("3MF archive is too large to preview safely.");
       }
       if (entry.name.startsWith("/") || entry.name.includes("\\") ||
@@ -132,9 +135,10 @@ export function check3mfArchive(bytes: ArrayBuffer) {
 }
 
 /** Parse every part of a model into an object with a real, finite size. The
- * caller owns it and hands it to `disposeMesh`. */
-export async function loadMesh(format: ModelFormat, bytes: ArrayBuffer): Promise<THREE.Object3D> {
-  const object = await parseMesh(format, bytes);
+ * caller owns it and hands it to `disposeMesh`. `archiveMax` is how much a 3MF
+ * may unpack to. */
+export async function loadMesh(format: ModelFormat, bytes: ArrayBuffer, archiveMax = ARCHIVE_MAX): Promise<THREE.Object3D> {
+  const object = await parseMesh(format, bytes, archiveMax);
   const { x, y, z } = meshSizeMm(object);
   if (![x, y, z].every(Number.isFinite) || Math.max(x, y, z) <= 0) {
     disposeMesh(object);
@@ -143,7 +147,7 @@ export async function loadMesh(format: ModelFormat, bytes: ArrayBuffer): Promise
   return object;
 }
 
-async function parseMesh(format: ModelFormat, bytes: ArrayBuffer): Promise<THREE.Object3D> {
+async function parseMesh(format: ModelFormat, bytes: ArrayBuffer, archiveMax: number): Promise<THREE.Object3D> {
   // A chat model is untrusted data. GLB may refer to external buffers or textures.
   // Only self-contained model bytes, embedded data and loader-owned blobs are allowed.
   const manager = new THREE.LoadingManager();
@@ -151,6 +155,13 @@ async function parseMesh(format: ModelFormat, bytes: ArrayBuffer): Promise<THREE
     if (/^(blob:|data:)/i.test(url)) return url;
     throw new Error("External model resources are not allowed in previews.");
   });
+  // A 3MF's pictures arrive after its shapes. The scene draws once, so wait.
+  let pictures: Promise<void> | undefined;
+  manager.onStart = () => {
+    pictures ??= new Promise((resolve) => {
+      manager.onLoad = resolve;
+    });
+  };
   switch (format) {
     case "stl": {
       const geometry = new STLLoader().parse(bytes);
@@ -161,9 +172,10 @@ async function parseMesh(format: ModelFormat, bytes: ArrayBuffer): Promise<THREE
       return new OBJLoader(manager).parse(text);
     }
     case "3mf": {
-      check3mfArchive(bytes);
+      check3mfArchive(bytes, archiveMax);
       const unitMm = threeMfUnitMm(bytes);
       const root = new ThreeMFLoader(manager).parse(bytes);
+      await pictures;
       const info = threeMfPlateInfo(bytes);
       if (info) restorePlateMatrices(root, bytes);
       return threeMfModel(root, unitMm, info);
@@ -179,10 +191,54 @@ async function parseMesh(format: ModelFormat, bytes: ArrayBuffer): Promise<THREE
   }
 }
 
+/** Grow `box` by every point, turned and moved by `matrix`. */
+function expandByPoints(box: THREE.Box3, points: ArrayLike<number>, { elements: m }: THREE.Matrix4): void {
+  let { x: x0, y: y0, z: z0 } = box.min;
+  let { x: x1, y: y1, z: z1 } = box.max;
+  for (let i = 0; i + 2 < points.length; i += 3) {
+    const px = points[i];
+    const py = points[i + 1];
+    const pz = points[i + 2];
+    const x = m[0] * px + m[4] * py + m[8] * pz + m[12];
+    const y = m[1] * px + m[5] * py + m[9] * pz + m[13];
+    const z = m[2] * px + m[6] * py + m[10] * pz + m[14];
+    // Math.min keeps a broken coordinate as NaN, so the model is refused.
+    x0 = Math.min(x0, x);
+    y0 = Math.min(y0, y);
+    z0 = Math.min(z0, z);
+    x1 = Math.max(x1, x);
+    y1 = Math.max(y1, y);
+    z1 = Math.max(z1, z);
+  }
+  box.min.set(x0, y0, z0);
+  box.max.set(x1, y1, z1);
+}
+
 /** Bounds from the points themselves. By default Three.js turns each part's own
- * box, which makes a part saved at an angle look bigger than it is. */
+ * box, which makes a part saved at an angle look bigger than it is.
+ *
+ * Every turn and move measures the model again, so plain meshes skip the vector
+ * Three.js makes of each point. */
 export function boundsMm(object: THREE.Object3D): THREE.Box3 {
-  return new THREE.Box3().setFromObject(object, true);
+  const box = new THREE.Box3();
+  const measure = (child: THREE.Object3D) => {
+    const position = child instanceof THREE.Mesh ? (child.geometry as THREE.BufferGeometry).getAttribute("position") : undefined;
+    const simple = position instanceof THREE.BufferAttribute && position.itemSize === 3 && !position.normalized &&
+      !(child instanceof THREE.InstancedMesh || child instanceof THREE.SkinnedMesh) &&
+      Object.keys((child as THREE.Mesh).geometry.morphAttributes).length === 0;
+    child.updateWorldMatrix(false, false);
+    if (simple) {
+      expandByPoints(box, position.array, child.matrixWorld);
+    } else {
+      const { children } = child;
+      child.children = [];
+      box.expandByObject(child, true);
+      child.children = children;
+    }
+    child.children.forEach(measure);
+  };
+  measure(object);
+  return box;
 }
 
 export function meshSizeMm(object: THREE.Object3D): { x: number; y: number; z: number } {
@@ -201,5 +257,6 @@ export function disposeMesh(root: THREE.Object3D) {
       for (const value of Object.values(material)) if (value instanceof THREE.Texture) value.dispose();
       material.dispose();
     }
+    if (child instanceof THREE.InstancedMesh) child.dispose();
   });
 }

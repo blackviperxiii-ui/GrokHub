@@ -174,9 +174,9 @@ describe("plate tools", () => {
     vi.mocked(api.printLabPreview).mockImplementation(async (name) => {
       if (name === "bracket-copy.3mf") {
         const bytes = new Uint8Array(markedTriangle("1 0 0 0 1 0 0 0 1 0 0 0"));
-        return { name, format: "3mf", bytesBase64: btoa(String.fromCharCode(...bytes)) };
+        return bytes.buffer as ArrayBuffer;
       }
-      return { name: name ?? "sample", format: "obj", bytesBase64: btoa(OBJ) };
+      return new TextEncoder().encode(OBJ).buffer;
     });
     vi.mocked(plate.plateSetup).mockResolvedValue({ printers: [DEFAULT_BUILD_VOLUME, SMALL], slicerInstalled: true });
     vi.mocked(plate.plateSave).mockImplementation(async (request) => {

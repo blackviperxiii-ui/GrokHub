@@ -1,0 +1,4 @@
+- Print Lab: the 3D views draw only while something changes, so an open or hidden Print Lab no longer keeps the graphics card busy.
+- Print Lab: big models are read in the background, so opening a 50 MB or larger `.stl`, `.3mf` or `.gcode.3mf` no longer freezes the window. A file can be up to 128 MiB, up from 32 MiB.
+- Print Lab: files reach the preview as raw bytes, and what the Send panel and the chat work out about a file is kept until the file changes.
+- Print Lab: a printer that doesn't answer is checked less and less often, up to once a minute. Retry and Refresh check it at once.

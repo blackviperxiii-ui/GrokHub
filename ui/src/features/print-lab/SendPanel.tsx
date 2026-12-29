@@ -216,9 +216,12 @@ export function SendPanel({
     if (!file) return;
     const seq = ++reqSeq.current;
     const late = () => reqSeq.current !== seq;
-    sendFleet()
+    // Asked once this render settles, so one that React runs twice, or that the
+    // next one replaces, never reaches the printer.
+    Promise.resolve()
+      .then(() => (late() ? null : sendFleet()))
       .then((fleet) => {
-        if (late()) return;
+        if (!fleet || late()) return;
         const list = fleet.printers;
         const target =
           list.find((p) => p.name === wanted) ??

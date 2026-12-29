@@ -1,5 +1,6 @@
 import { call, currentWindow, inShell } from "../../transport";
-import { asModelFormat, decodeBase64 } from "../print-lab/decode";
+import { asModelFormat } from "../print-lab/decode";
+import { decodeBase64 } from "./base64";
 import type { RenderedModel } from "./render";
 
 interface Job {

@@ -151,7 +151,7 @@ pub(crate) enum Prepared {
 }
 
 fn read_local(path: &Path) -> Result<Vec<u8>, String> {
-    crate::print_lab::read_model_bytes(path)
+    crate::print_lab::read_capped(path, nyx_core::attach::MODEL_FILE_CAP)
 }
 
 fn save(config: &Path, name: &str, bytes: &[u8]) -> Result<String, String> {

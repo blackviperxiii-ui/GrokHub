@@ -29,6 +29,8 @@ vi.mock("./api", () => ({
 vi.mock("./loadMesh", async (original) => ({
   ...(await original<typeof import("./loadMesh")>()),
   loadMesh: vi.fn(),
+  hasOwnFilaments: () => false,
+  isPainted: () => false,
 }));
 vi.mock("@react-three/fiber", () => ({
   Canvas: () => <div data-testid="scene" />,
@@ -57,11 +59,7 @@ describe("Print Lab model library", () => {
       { name: "splits/orphan/piece.glb", format: "glb", size: 100, splitOf: "orphan" },
     ];
     vi.mocked(api.printLabModels).mockImplementation(async () => [...files]);
-    vi.mocked(api.printLabPreview).mockImplementation(async (name) => ({
-      name: name ?? "sample",
-      format: files.find((file) => file.name === name)?.format ?? "stl",
-      bytesBase64: "",
-    }));
+    vi.mocked(api.printLabPreview).mockResolvedValue(new ArrayBuffer(0));
     vi.mocked(loadMesh).mockImplementation(async () => {
       const size = vi.mocked(api.printLabPreview).mock.calls.at(-1)?.[0] === PART ? 40 : 20;
       return new THREE.Mesh(new THREE.BoxGeometry(size, size, size), new THREE.MeshStandardMaterial());

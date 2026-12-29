@@ -1,4 +1,4 @@
-import { call, subscribe } from "../../transport";
+import { call, callBytes, sendBytes, subscribe } from "../../transport";
 import type { PrintLabContextRequest } from "./contextView";
 
 export interface FleetCard {
@@ -96,12 +96,6 @@ export interface ModelFile {
   splitOf?: string;
 }
 
-export interface PreviewAsset {
-  name: string;
-  format: string;
-  bytesBase64: string;
-}
-
 export function printLabFleet(): Promise<FleetView> {
   return call<FleetView>("print_lab_fleet");
 }
@@ -126,8 +120,12 @@ export function printLabModels(): Promise<ModelFile[]> {
   return call<ModelFile[]>("print_lab_models");
 }
 
-export function printLabPreview(name?: string): Promise<PreviewAsset> {
-  return call<PreviewAsset>("print_lab_preview", { name: name ?? null });
+/** The largest model or slice Print Lab opens. */
+export const MODEL_MAX_BYTES = 128 * 1024 * 1024;
+
+/** A saved model's bytes, or the sample cube's (an STL) without a name. */
+export function printLabPreview(name?: string): Promise<ArrayBuffer> {
+  return callBytes("print_lab_preview", { name: name ?? null });
 }
 
 export function printLabBlenderPreviews(name?: string): Promise<unknown> {
@@ -222,26 +220,17 @@ export function printLabImportArtifact(path: string): Promise<ModelFile> {
   return call<ModelFile>("print_lab_import_artifact", { path });
 }
 
-export function chatModelPreview(path: string): Promise<PreviewAsset> {
-  return call<PreviewAsset>("chat_model_preview", { path });
+export function chatModelPreview(path: string): Promise<ArrayBuffer> {
+  return callBytes("chat_model_preview", { path });
 }
 
 export async function printLabImportDropped(file: File): Promise<ModelFile> {
-  if (file.size > 32 * 1024 * 1024) throw new Error("That model is over 32 MiB.");
-  const bytesBase64 = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Couldn't read the dropped model."));
-    reader.onload = () => {
-      const result = reader.result;
-      if (typeof result !== "string") {
-        reject(new Error("Couldn't read the dropped model."));
-        return;
-      }
-      resolve(result.slice(result.indexOf(",") + 1));
-    };
-    reader.readAsDataURL(file);
+  if (file.size > MODEL_MAX_BYTES) throw new Error("That model is over 128 MiB.");
+  const bytes = await file.arrayBuffer().catch(() => {
+    throw new Error("Couldn't read the dropped model.");
   });
-  return call<ModelFile>("print_lab_import_dropped", { name: file.name, bytesBase64 });
+  // A header holds plain ASCII only, and a file name may not be.
+  return sendBytes<ModelFile>("print_lab_import_dropped", bytes, { "x-file-name": encodeURIComponent(file.name) });
 }
 
 export function printLabRename(

@@ -128,8 +128,8 @@ describe("PrintLab", () => {
       calibrationDefault: true,
     });
     vi.mocked(api.printLabModels).mockResolvedValue([{ name: "bracket.stl", format: "stl" }]);
-    vi.mocked(api.printLabPreview).mockImplementation((name) =>
-      Promise.resolve({ name: name ?? "sample", format: "stl", bytesBase64: "" }),
+    vi.mocked(api.printLabPreview).mockImplementation(() =>
+      Promise.resolve(new ArrayBuffer(0)),
     );
     vi.mocked(loadMesh).mockImplementation(async () => boxMesh(20, 20, 20));
     vi.mocked(api.printLabSplit).mockReset();
@@ -532,9 +532,7 @@ describe("PrintLab", () => {
       name: "bracket.gcode", path: "/data/print-lab/known-good/bracket.gcode",
       presets: { printer: "K2 Plus 0.4 nozzle", process: "0.20mm Standard", filaments: ["Hyper PLA"], layerHeight: "0.2" },
     });
-    vi.mocked(ledgerApi.readClone).mockResolvedValue({
-      name: "bracket.gcode", format: "gcode", bytesBase64: btoa("G1 X0 Y0 Z0.2\nG1 X10 E1\n"),
-    });
+    vi.mocked(ledgerApi.readClone).mockResolvedValue(new TextEncoder().encode("G1 X0 Y0 Z0.2\nG1 X10 E1\n").buffer);
     const user = await openTab("Filament Ledger");
     await user.click(await screen.findByRole("button", { name: "Clone the slice of bracket" }));
     expect(ledgerApi.cloneSlice).toHaveBeenCalledWith("K2 Plus", "moonraker:7:1");

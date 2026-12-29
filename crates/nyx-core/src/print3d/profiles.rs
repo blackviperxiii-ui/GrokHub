@@ -792,6 +792,19 @@ mod tests {
     }
 
     #[test]
+    fn the_bundle_is_unpacked_once_and_then_shared() {
+        let first = ProfileRegistry::bundled().unwrap();
+        let warm = std::time::Instant::now();
+        for _ in 0..1000 {
+            assert!(Arc::ptr_eq(&first, &ProfileRegistry::bundled().unwrap()));
+        }
+        // At most 0.01 ms each. Unpacking the bundle once would take longer
+        // than all of them together may.
+        let took = warm.elapsed();
+        assert!(took.as_millis() < 10, "1000 warm lookups took {took:?}");
+    }
+
+    #[test]
     fn k2_defaults_and_tpu_calibration_match_preflight() {
         let c = ProfileRegistry::bundled().unwrap();
         let pla = c.resolve(K2, None, &[]).unwrap();

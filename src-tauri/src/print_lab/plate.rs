@@ -48,13 +48,13 @@ pub struct PlateSetup {
 
 fn decode(data: &str) -> Result<Vec<u8>, String> {
     if data.len() as u64 > PREVIEW_MAX_BYTES.div_ceil(3) * 4 {
-        return Err("That model is over 32 MiB.".into());
+        return Err("That model is over 128 MiB.".into());
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|_| "Couldn't read the model geometry.".to_string())?;
     if bytes.len() as u64 > PREVIEW_MAX_BYTES {
-        return Err("That model is over 32 MiB.".into());
+        return Err("That model is over 128 MiB.".into());
     }
     Ok(bytes)
 }
@@ -163,7 +163,7 @@ fn save_copy(
         },
     )?;
     if result.len() as u64 > PREVIEW_MAX_BYTES {
-        return Err("The prepared copy is over 32 MiB.".into());
+        return Err("The prepared copy is over 128 MiB.".into());
     }
 
     let _guard = library::LIBRARY_LOCK
