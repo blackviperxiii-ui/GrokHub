@@ -32,9 +32,12 @@ struct Live {
     since: Instant,
     tries: u8,
     running: bool,
+    reprobe_due: bool,
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+#[cfg(test)]
+pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
 /// The micro-benchmark is running.
 static BENCHING: AtomicBool = AtomicBool::new(false);
 
@@ -130,6 +133,8 @@ pub fn load_or_build(
     };
     let plan = tier::plan(profile, backends, local_models(), engine, bench, headroom);
     let _ = tier::save_cached(path, &plan);
+    let thresholds_path = path.with_file_name("route_thresholds.json");
+    let _ = nyx_core::route_telemetry::sync_thresholds_for_hardware(&thresholds_path, &plan);
     plan
 }
 
@@ -149,6 +154,7 @@ pub fn start(config_dir: &Path, profile: &LocalProfile) {
     };
     let path = config_dir.join(tier::CACHE_FILE);
     let plan = load_or_build(&path, profile, &backends, engine);
+    super::telemetry::refresh_thresholds_cache(config_dir, &plan);
     tier::set_live_model(plan.model_id.as_deref().and_then(model_by_id));
     log(config_dir, &plan);
     *live() = Some(Live {
@@ -159,6 +165,7 @@ pub fn start(config_dir: &Path, profile: &LocalProfile) {
         since: Instant::now(),
         tries: 0,
         running: false,
+        reprobe_due: false,
     });
 }
 
@@ -220,15 +227,36 @@ pub fn escalation_bar() -> Option<u8> {
     current().map(|p| p.escalation)
 }
 
+/// Normalized `<os>/<backend>` string for routing telemetry.
+pub fn os_backend() -> String {
+    match live().as_ref() {
+        Some(l) => nyx_core::route_telemetry::format_os_backend(l.profile.os, &l.plan.backend),
+        None => nyx_core::route_telemetry::format_os_backend(std::env::consts::OS, "cpu"),
+    }
+}
+
+/// Requests a silent micro-benchmark re-probe on the next quiet tick and
+/// refreshes the tier plan once measured.
+pub fn request_reprobe() {
+    if let Some(l) = live().as_mut() {
+        l.reprobe_due = true;
+        l.tries = 0;
+        l.since = Instant::now().checked_sub(SETTLE).unwrap_or(l.since);
+    }
+}
+
 /// The catalog model for this machine's tier.
 pub fn model() -> Option<&'static LocalModel> {
     tier::live_model()
 }
 
-/// Keeps the first micro-benchmark result for this hardware.
+/// Keeps the first micro-benchmark result for this hardware, or replaces it
+/// when a silent re-probe was requested.
 pub(super) fn record(config_dir: &Path, bench: MicroBench) {
     if model_by_id(&bench.model_id).is_none()
-        || !live().as_ref().is_some_and(|l| l.plan.bench.is_none())
+        || !live()
+            .as_ref()
+            .is_some_and(|l| l.plan.bench.is_none() || l.reprobe_due)
     {
         return;
     }
@@ -241,7 +269,10 @@ pub(super) fn record(config_dir: &Path, bench: MicroBench) {
     });
     let plan = {
         let mut guard = live();
-        let Some(l) = guard.as_mut().filter(|l| l.plan.bench.is_none()) else {
+        let Some(l) = guard
+            .as_mut()
+            .filter(|l| l.plan.bench.is_none() || l.reprobe_due)
+        else {
             return;
         };
         let mut engine = l.plan.engine;
@@ -259,6 +290,7 @@ pub(super) fn record(config_dir: &Path, bench: MicroBench) {
             Some(bench),
             headroom,
         );
+        l.reprobe_due = false;
         let _ = tier::save_cached(&l.path, &l.plan);
         l.plan.clone()
     };
@@ -279,7 +311,7 @@ fn quiet_enough(q: &Quiet) -> bool {
 }
 
 /// Starts the micro-benchmark in the background when this hardware has
-/// none yet and the machine is idle.
+/// none yet (or a re-probe was requested) and the machine is idle.
 pub fn tick(config_dir: &Path, q: &Quiet) {
     if !quiet_enough(q) || super::contention::holds_back() {
         return;
@@ -287,7 +319,10 @@ pub fn tick(config_dir: &Path, q: &Quiet) {
     {
         let mut guard = live();
         let Some(l) = guard.as_mut() else { return };
-        if l.plan.bench.is_some() || l.running || l.tries >= MAX_TRIES || l.since.elapsed() < SETTLE
+        if (l.plan.bench.is_some() && !l.reprobe_due)
+            || l.running
+            || l.tries >= MAX_TRIES
+            || l.since.elapsed() < SETTLE
         {
             return;
         }

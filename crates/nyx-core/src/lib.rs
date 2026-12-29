@@ -251,6 +251,7 @@ pub mod review_pass;
 pub mod rewind;
 pub mod rhythm;
 pub mod rocm_engine;
+pub mod route_telemetry;
 pub mod routine;
 pub mod run_metrics;
 pub mod runtime_download;

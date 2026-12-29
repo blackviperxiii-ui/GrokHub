@@ -1,0 +1,1 @@
+- Auto-Route: added private, local-only SQLite routing telemetry (async off-hot-path writes, 90-day / 50k-row retention pruning) and a local threshold auto-tuner with hard per-tier anti-collapse clamps, hardware-change reset, and >30% throughput-drop micro-bench re-probing.
