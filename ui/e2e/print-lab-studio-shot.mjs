@@ -37,6 +37,19 @@ const HOOK = `(() => {
     const mode = window.__STUDIO__ || {};
     if (cmd === "print_lab_fleet" && mode.fleet === "waits") return new Promise(() => {});
     if (cmd === "print_lab_fleet" && mode.fleet === "fails" && !window.__FLEET_BACK__) throw "The saved printer list can't be read.";
+    if (cmd === "print_lab_fleet" && mode.fleet === "empty") return { printers: window.__ADDED_FLEET__ || [] };
+    if (cmd === "print_lab_discover_printers") {
+      if (mode.discover === "fails") throw "mdns_sd daemon bind failed: EACCES 0.0.0.0:5353";
+      if (mode.discover === "none") return [];
+      return [
+        { name: "Creality-K2", ip: "192.168.1.50", model: "K2 Plus", bucket: "Moonraker", alreadySaved: false },
+        { name: "Workshop-K1", ip: "192.168.1.51", model: "K1 Max", bucket: "Creality OS", alreadySaved: false },
+      ];
+    }
+    if (cmd === "print_lab_add_printer") {
+      window.__ADDED_FLEET__ = [{ name: args.name, link: args.address, lan: true, k2Plus: args.name.includes("K2") }];
+      return { printers: window.__ADDED_FLEET__ };
+    }
     if (cmd === "print_lab_models" && mode.sliced) {
       return [...await orig(cmd, args), { name: "cube.gcode", format: "gcode", size: 9000, modified: 1750000009000 }];
     }
@@ -88,6 +101,13 @@ const HOOK = `(() => {
     }
     if (cmd === "print_lab_slicer_options" && mode.noCfs) return { ...await orig(cmd, args), hasCfs: false };
     if (cmd === "print_lab_send_inspect") {
+      if (!args.printer) {
+        return {
+          file: args.file, uploadName: args.file, isSliced: true, hasPaintColor: false, hasSliceInfo: true,
+          predictionS: 1200, printer: null, hasCfs: false, printerError: null, printerBusy: null,
+          filaments: [], slots: [],
+        };
+      }
       const seen = await orig("print_lab_telemetry", {});
       const slots = mode.noCfs ? [] : seen.slots.map((s, i) => ({ ...s, label: "A" + (i + 1), tCode: "T1" + "ABCD"[i], state: "rfid", mark: "" }));
       return {
@@ -186,6 +206,45 @@ const STATES = [
     await page.evaluate(() => { window.__FLEET_BACK__ = true; });
     await page.locator(".send-list-error").getByRole("button", { name: "Retry" }).click();
     await page.locator(".studio-foot .cta:enabled", { hasText: "Upload & print" }).waitFor();
+  } },
+  { name: "send-empty", mode: { sliced: true, fleet: "empty" }, async go(page) {
+    await openSliced(page);
+    await page.locator(".send-find").getByRole("button", { name: "Find printers on my network" }).scrollIntoViewIfNeeded();
+  } },
+  { name: "send-find-found", mode: { sliced: true, fleet: "empty", discover: "found" }, async go(page) {
+    await openSliced(page);
+    await page.locator(".send-find").getByRole("button", { name: "Find printers on my network" }).click();
+    await page.locator(".send-find").getByText("K2 Plus").waitFor();
+    const text = await page.locator(".send-panel").textContent();
+    if (/192\.168|Moonraker|Creality OS/.test(text || "")) {
+      throw new Error(`found list leaked address or protocol: ${text}`);
+    }
+    await page.locator(".send-find").scrollIntoViewIfNeeded();
+  } },
+  { name: "send-find-added", mode: { sliced: true, fleet: "empty", discover: "found" }, async go(page) {
+    await openSliced(page);
+    await page.locator(".send-find").getByRole("button", { name: "Find printers on my network" }).click();
+    await page.locator(".send-find").getByRole("button", { name: "Add K2 Plus" }).click();
+    await page.locator('[data-testid="cfs-slot-A1"]').waitFor();
+    await page.locator(".studio-foot .cta:enabled", { hasText: "Upload & print" }).waitFor();
+    await page.locator(".studio-pill", { hasText: "No printer saved" }).waitFor({ state: "detached" });
+    await page.locator('[data-testid="cfs-slot-A1"]').scrollIntoViewIfNeeded();
+  } },
+  { name: "send-find-empty", mode: { sliced: true, fleet: "empty", discover: "none" }, async go(page) {
+    await openSliced(page);
+    await page.locator(".send-find").getByRole("button", { name: "Find printers on my network" }).click();
+    await page.locator(".send-find").getByText(/No printers answered on your network/).waitFor();
+    await page.locator(".send-find").scrollIntoViewIfNeeded();
+  } },
+  { name: "send-find-failed", mode: { sliced: true, fleet: "empty", discover: "fails" }, async go(page) {
+    await openSliced(page);
+    await page.locator(".send-find").getByRole("button", { name: "Find printers on my network" }).click();
+    await page.locator(".send-find").getByText(/Couldn't scan your network for printers/).waitFor();
+    const text = await page.locator(".send-panel").textContent();
+    if (/mdns_sd|EACCES|5353/.test(text || "")) {
+      throw new Error(`discovery failure leaked raw error: ${text}`);
+    }
+    await page.locator(".send-find").scrollIntoViewIfNeeded();
   } },
   { name: "send-card", mode: { sliced: true }, async go(page) {
     await openSliced(page);

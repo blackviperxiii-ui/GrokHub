@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
-import { AlertTriangle, Play, RefreshCw, Sparkles, Upload } from "lucide-react";
+import { AlertTriangle, Play, RefreshCw, Search, Sparkles, Upload } from "lucide-react";
 import { errorText } from "../../errorText";
 import type { FleetCard } from "./api";
 import {
@@ -17,10 +17,11 @@ import {
 } from "./sendApi";
 import { fileSize } from "./modelText";
 import { Place, type Spot } from "./Place";
-import { usePrintLabChanges } from "./printLabEvents";
+import { notifyPrintLabChange, usePrintLabChanges } from "./printLabEvents";
 import { SIDE_SPOOL } from "./sessionApi";
 import { sameMaterial, sendBlock, SPOOL_HOLDER, UNMAPPED } from "./sendBlock";
 import { slotNames } from "./slotMapping";
+import { discoveredPrinterLabel, looksLikeIp, usePrinterDiscovery } from "./usePrinterDiscovery";
 import "./SendPanel.css";
 
 /** The one-click run, once its slice is chosen here. */
@@ -158,6 +159,7 @@ export function SendPanel({
   skipCalibration = false,
   handle,
   footer,
+  onOpenPrinters,
   auto = null,
 }: {
   /** The sliced file to send, or null when none is chosen. */
@@ -181,6 +183,8 @@ export function SendPanel({
   handle?: Ref<SendHandle>;
   /** The pinned pane for the buttons. Left out, they sit in the panel. */
   footer?: Spot;
+  /** Opens the Printers & CFS tab for manual setup. */
+  onOpenPrinters?: () => void;
   /** Opens the card by itself, once. The person still has to approve it. */
   auto?: SendRun | null;
 }) {
@@ -201,6 +205,52 @@ export function SendPanel({
   const [usePlanned, setUsePlanned] = useState(true);
   const panel = useRef<HTMLElement>(null);
   const printButton = useRef<HTMLButtonElement>(null);
+  const printerSelect = useRef<HTMLSelectElement>(null);
+  const findBox = useRef<HTMLElement>(null);
+  const prefetchedFleetRef = useRef<FleetCard[] | null>(null);
+  const focusPrinterRef = useRef(false);
+  const resetDiscoveryRef = useRef<() => void>(() => {});
+
+  const {
+    discover,
+    addingIp,
+    addError,
+    findPrinters,
+    addDiscovered,
+    reset: resetDiscovery,
+  } = usePrinterDiscovery({
+    keepResultsOnAddError: true,
+    onAdded: (next, savedName, lead) => {
+      const added =
+        next.printers.find((p) => p.link === lead.ip) ??
+        next.printers.find((p) => p.name.toLowerCase() === savedName.toLowerCase()) ??
+        next.printers[0];
+      const chosen = added?.name ?? savedName;
+      prefetchedFleetRef.current = next.printers;
+      focusPrinterRef.current = true;
+      resetDiscoveryRef.current();
+      setPrinters(next.printers);
+      setListError(null);
+      setWanted(chosen);
+      setPrinter(chosen);
+      setOverrides({});
+      setCard(null);
+      setError(null);
+      setStatus(null);
+      notifyPrintLabChange("printers");
+    },
+  });
+
+  useLayoutEffect(() => {
+    resetDiscoveryRef.current = resetDiscovery;
+  });
+
+  useLayoutEffect(() => {
+    if (!focusPrinterRef.current || !printers || printers.length === 0) return;
+    focusPrinterRef.current = false;
+    if (printerSelect.current) printerSelect.current.focus({ preventScroll: true });
+    else panel.current?.focus({ preventScroll: true });
+  }, [printers]);
 
   const [shownFile, setShownFile] = useState(file);
   const [shownRevision, setShownRevision] = useState(revision);
@@ -244,7 +294,15 @@ export function SendPanel({
     // Asked once this render settles, so one that React runs twice, or that the
     // next one replaces, never reaches the printer.
     Promise.resolve()
-      .then(() => (late() ? null : sendFleet()))
+      .then(() => {
+        if (late()) return null;
+        const prefetched = prefetchedFleetRef.current;
+        if (prefetched !== null) {
+          prefetchedFleetRef.current = null;
+          return { printers: prefetched };
+        }
+        return sendFleet();
+      })
       .then(
         (fleet) => fleet?.printers,
         (err) => {
@@ -477,6 +535,12 @@ export function SendPanel({
     handleRefresh();
   }
 
+  function handleFindPrinters() {
+    // Keep keyboard focus inside the discovery region while the button switches state.
+    findBox.current?.focus({ preventScroll: true });
+    void findPrinters();
+  }
+
   useImperativeHandle(handle, () => ({
     print: () => {
       panel.current?.scrollIntoView?.({ block: "nearest" });
@@ -488,6 +552,23 @@ export function SendPanel({
   // Only a printer that answers can say it has no CFS.
   const cfs = inspectData === null || inspectData.hasCfs || inspectData.printerError !== null;
   const whyBoth = why.upload !== null && why.upload === why.print;
+  const showFindPrinters =
+    file !== null && printers !== null && printers.length === 0 && listError === null && !loading;
+  const foundLabels =
+    discover.kind === "ready"
+      ? discover.items.map((lead) => ({ lead, label: discoveredPrinterLabel(lead) }))
+      : [];
+  const titleCounts = new Map<string, number>();
+  for (const { label } of foundLabels) {
+    titleCounts.set(label.title, (titleCounts.get(label.title) ?? 0) + 1);
+  }
+  const manualSetup = onOpenPrinters ? (
+    <button type="button" className="link" onClick={onOpenPrinters}>
+      Set up manually in Printers &amp; CFS
+    </button>
+  ) : (
+    <span className="send-muted">Or set up manually in Printers &amp; CFS.</span>
+  );
 
   return (
     <section ref={panel} tabIndex={-1} className="send-panel" aria-label={cfs ? "Send and CFS slot mapping" : "Send to printer"}>
@@ -511,6 +592,7 @@ export function SendPanel({
             <label>
               <span>Printer</span>
               <select
+                ref={printerSelect}
                 aria-label="Target printer"
                 value={printer}
                 onChange={(event) => {
@@ -563,6 +645,119 @@ export function SendPanel({
         <p role="status" className="send-muted">{printers ? "Checking your file…" : "Loading your printers…"}</p>
       )}
       {status && <p role="status">{status}</p>}
+
+      {showFindPrinters && (
+        <section ref={findBox} tabIndex={-1} className="send-find" aria-label="Find printers on your network">
+          {discover.kind === "idle" && (
+            <>
+              <p className="send-find-copy">
+                No printers are saved yet. Scan your local network to add one and print right from here.
+              </p>
+              <div className="send-find-actions">
+                <button type="button" onClick={handleFindPrinters}>
+                  <Search size={14} aria-hidden="true" />
+                  Find printers on my network
+                </button>
+                {manualSetup}
+              </div>
+            </>
+          )}
+          {discover.kind === "scanning" && (
+            <>
+              <p role="status" className="send-find-copy">Looking for printers on your network…</p>
+              <div className="send-find-actions">
+                <button type="button" disabled>
+                  Scanning…
+                </button>
+                {manualSetup}
+              </div>
+            </>
+          )}
+          {discover.kind === "ready" && discover.items.length === 0 && (
+            <>
+              <p role="status" className="send-find-copy">
+                No printers answered on your network. Check that your printer is on and connected to the same network, then try again.
+              </p>
+              <div className="send-find-actions">
+                <button type="button" onClick={handleFindPrinters}>Retry</button>
+                {manualSetup}
+              </div>
+            </>
+          )}
+          {discover.kind === "failed" && (
+            <>
+              <p role="alert" className="send-find-error">
+                Couldn&apos;t scan your network for printers. Check your network connection and try again.
+              </p>
+              <div className="send-find-actions">
+                <button type="button" onClick={handleFindPrinters}>Retry</button>
+                {manualSetup}
+              </div>
+            </>
+          )}
+          {discover.kind === "ready" && discover.items.length > 0 && (
+            <>
+              <h4 className="send-find-title">Found on your network</h4>
+              <ul className="send-find-list" aria-label="Printers found on your network">
+                {foundLabels.map(({ lead, label }) => {
+                  const rawName = lead.name.trim();
+                  const safeName = rawName && !looksLikeIp(rawName) ? rawName : "";
+                  const duplicate = (titleCounts.get(label.title) ?? 0) > 1;
+                  const addAriaLabel =
+                    duplicate && safeName && safeName.toLowerCase() !== label.title.toLowerCase()
+                      ? `Add ${label.title} (${safeName})`
+                      : `Add ${label.title}`;
+                  return (
+                    <li key={lead.ip} className="send-find-item">
+                      <div className="send-find-printer">
+                        <strong>{label.title}</strong>
+                        <span className="send-filament-meta">{label.detail}</span>
+                      </div>
+                      {lead.alreadySaved ? (
+                        <span className="send-badge">Saved</span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={addingIp !== null}
+                          aria-label={addAriaLabel}
+                          onClick={() => void addDiscovered(lead)}
+                        >
+                          {addingIp === lead.ip ? "Adding…" : "Add"}
+                        </button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+              {addError !== null && (
+                <div role="alert" className="send-find-error">
+                  <span>
+                    Couldn&apos;t add {discoveredPrinterLabel(addError.lead).title}. Check that it&apos;s on this network and try again.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={addingIp !== null}
+                    onClick={() => void addDiscovered(addError.lead)}
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+              <div className="send-find-actions">
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={addingIp !== null}
+                  onClick={handleFindPrinters}
+                >
+                  Scan again
+                </button>
+                {manualSetup}
+              </div>
+            </>
+          )}
+        </section>
+      )}
 
       {cfs && slots.length > 0 && (
         <div className="send-cfs-grid" aria-label="CFS slots">

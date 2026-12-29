@@ -19,6 +19,84 @@
   gap: 0.5rem 0.75rem;
 }
 
+.send-find {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-width: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--border, #2f3336);
+  border-radius: 8px;
+  background: var(--surface, var(--bg, #0f1114));
+}
+
+.send-find-title {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.send-find-copy {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--muted, #8b98a5);
+  overflow-wrap: anywhere;
+}
+
+.send-find-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.send-find-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.send-find-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.send-find-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  min-width: 0;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border, #2f3336);
+  border-radius: 8px;
+  background: var(--bg, #0f1114);
+}
+
+.send-find-printer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+  flex: 1 1 160px;
+  overflow-wrap: anywhere;
+}
+
+.send-find-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--danger-text, #f87171);
+  overflow-wrap: anywhere;
+}
+
 .send-panel-title {
   display: flex;
   align-items: center;

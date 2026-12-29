@@ -698,6 +698,35 @@ describe("PrintLab", () => {
     expect(await screen.findByLabelText("Ready to print")).toHaveValue("b.gcode.3mf");
   });
 
+  it("opens the Printers & CFS tab from the Send panel's manual setup link", async () => {
+    vi.mocked(api.printLabModels).mockResolvedValue([
+      { name: "clip.gcode.3mf", format: "3mf" },
+    ]);
+    vi.mocked(sendFleet).mockResolvedValue({ printers: [] });
+    vi.mocked(sendInspect).mockResolvedValue({
+      file: "clip.gcode.3mf",
+      uploadName: "clip.gcode",
+      isSliced: true,
+      hasPaintColor: false,
+      hasSliceInfo: true,
+      predictionS: 60,
+      printer: null,
+      hasCfs: false,
+      printerError: null,
+      printerBusy: null,
+      filaments: [],
+      slots: [],
+    });
+    vi.mocked(api.printLabFleet).mockResolvedValue({ printers: [] });
+    const user = userEvent.setup();
+    render(<PrintLab startTab="slicer" initialModel="clip.gcode.3mf" />);
+    const manual = await screen.findByRole("button", { name: "Set up manually in Printers & CFS" });
+    await user.click(manual);
+    expect(screen.getByRole("tab", { name: "Printers & CFS" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByText("No printers saved yet.")).toBeVisible();
+    vi.mocked(sendInspect).mockRejectedValue(new Error("no printer"));
+  });
+
   it("unsubscribes when Print Lab closes before the output listener is ready", async () => {
     let resolve: (stop: () => void) => void = () => {};
     const unlisten = vi.fn();
