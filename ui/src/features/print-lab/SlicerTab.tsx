@@ -11,7 +11,7 @@ import { SliceForm, sliceable, type PlateStart, type SliceFormHandle, type Slice
 import { SliceJobCard } from "./SliceJobCard";
 import { FileStatusPill, fileStatusOf } from "./StudioHeader";
 import { StudioFlow } from "./StudioFlow";
-import { step, stop, type Flow } from "./studioFlow";
+import { step, stop, type Flow } from "./flowSteps";
 import { useRovingTabs } from "../roving-tabs/useRovingTabs";
 import { useSliceJob } from "./useSliceJob";
 import "./GcodePreview.css";

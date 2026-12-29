@@ -18,7 +18,7 @@ import {
 import type { ModelPose } from "./ViewportScene";
 import { isSendable } from "./sendable";
 import { DEFAULT_WASTE_REDUCTION, type WasteReduction } from "./sendApi";
-import type { Flow, FlowStep } from "./studioFlow";
+import type { Flow, FlowStep } from "./flowSteps";
 import { useLoad } from "./useLoad";
 import { hasCfsBox, loadedSlots, slotColors, usePrinterLink } from "./usePrinterLink";
 import { PrinterLinkPills } from "./StudioHeader";

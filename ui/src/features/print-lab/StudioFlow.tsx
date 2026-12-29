@@ -1,4 +1,4 @@
-import { FLOW_STEPS, type Flow } from "./studioFlow";
+import { FLOW_STEPS, type Flow } from "./flowSteps";
 
 /** Where the one-click run is, whichever pane is open. */
 export function StudioFlow({ flow, percent, onCancel, onReview, onDismiss }: {
