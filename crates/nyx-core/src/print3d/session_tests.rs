@@ -571,3 +571,154 @@ fn values_tuned_before_the_slicer_tab_opens_are_there_when_it_does() {
     assert_eq!(other.selection.model.as_deref(), Some("other.stl"));
     assert_eq!(walls(&other), Source::Preset);
 }
+
+/// A folder whose ledger has one spool in A1 of the printer Shop, with a print
+/// off it that turned out like each of `outcomes`.
+fn rated(material: &str, outcomes: &[&str]) -> Scratch {
+    let dir = Scratch::new().unwrap();
+    let jobs: Vec<Value> = (0..outcomes.len())
+        .map(|n| {
+            json!({
+                "printer": "Shop", "key": format!("moonraker:{n}:{n}"), "file": "a.gcode",
+                "name": "a.gcode", "end": "finished", "cause": null, "started": n, "ended": n + 9,
+                "printSecs": 9, "uses": [], "fileKept": false, "bytes": null,
+                "spent": [{"tool": 0, "material": material, "color": "#112233", "grams": 9.0,
+                    "from": "slicer", "taken": {"spool": "s", "grams": 9.0, "atMs": 1}}],
+            })
+        })
+        .collect();
+    let ledger = json!({
+        "spools": [{"id": "s", "name": "Stardust", "material": material, "color": "#112233",
+            "grams": 500.0, "printer": "Shop", "slot": {"boxId": 1, "slotId": 0}}],
+        "jobs": jobs,
+    });
+    std::fs::write(dir.0.join(print_ledger::LEDGER_FILE), ledger.to_string()).unwrap();
+    for (n, outcome) in outcomes.iter().enumerate() {
+        let outcome = serde_json::from_value(json!(outcome)).unwrap();
+        let key = format!("moonraker:{n}:{n}");
+        print_ledger::rate(&dir.0, "Shop", &key, Some(outcome), n as u64 + 1).unwrap();
+    }
+    dir
+}
+
+fn balanced(dir: &Path, filament: &str) -> (TuneReply, SlicerSessionState) {
+    with(dir, |s, r| {
+        let mut next = s.selection().clone();
+        next.machine = K2.into();
+        next.process = "0.20mm Standard @Creality K2 Plus 0.4 nozzle".into();
+        next.printer = Some("Shop".into());
+        next.filaments = vec![SessionFilament {
+            name: filament.into(),
+            slot: Some("A1".into()),
+            ..SessionFilament::default()
+        }];
+        s.select(r, next)
+    })
+    .unwrap();
+    let request = json!({"goal": "balanced"});
+    super::tune(dir, serde_json::from_value(request).unwrap()).unwrap()
+}
+
+fn of(state: &SlicerSessionState, key: SettingKey) -> (Option<f64>, Source, Option<String>) {
+    let s = state.settings.iter().find(|s| s.key == key).unwrap();
+    let number = s.value.as_ref().and_then(SettingValue::number);
+    (number, s.source, s.why.clone())
+}
+
+#[test]
+fn a_stringy_spool_pulls_back_further_the_next_time_it_is_tuned() {
+    let (clean, before) = balanced(&rated("PLA", &["great"]).0, PLA);
+    assert_eq!(clean.learned, Vec::<String>::new());
+    assert_eq!(
+        of(&before, SettingKey::Retraction),
+        (None, Source::Preset, None)
+    );
+
+    let stringy = rated("PLA", &["stringing", "stringing"]);
+    let (reply, after) = balanced(&stringy.0, PLA);
+    assert_eq!(
+        reply.learned,
+        ["Stardust had stringing on 2 recent prints, so this tune allows for it."]
+    );
+    let why = "Stardust had stringing on 2 recent prints. Pulling back further before a move leaves less to ooze.";
+    assert_eq!(
+        of(&after, SettingKey::Retraction),
+        (Some(1.1), Source::Ai, Some(why.into()))
+    );
+
+    // Set by hand, it stays, and the lesson waits below it.
+    let pin = [(SettingKey::Retraction, Some(0.5.into()))];
+    with(&stringy.0, |s, r| s.edit(r, pin.into_iter().collect())).unwrap();
+    let (reply, pinned) = balanced(&stringy.0, PLA);
+    assert_eq!(of(&pinned, SettingKey::Retraction).0, Some(0.5));
+    assert_eq!(of(&pinned, SettingKey::Retraction).1, Source::User);
+    let kept: Vec<_> = reply
+        .kept_user
+        .iter()
+        .map(|k| (k.key, &k.suggested))
+        .collect();
+    assert_eq!(kept, [(SettingKey::Retraction, &SettingValue::Number(1.1))]);
+}
+
+#[test]
+fn a_material_that_warped_keeps_a_brim_and_a_bed_within_what_it_takes() {
+    let (_, state) = balanced(&rated("PLA", &["warping"]).0, PLA);
+    assert_eq!(of(&state, SettingKey::BrimWidth).0, Some(8.0));
+    let brim = state
+        .settings
+        .iter()
+        .find(|s| s.key == SettingKey::BrimType);
+    assert_eq!(brim.unwrap().value, Some("outer".into()));
+
+    // Three poor starts ask for ten degrees more, and the checks still hold.
+    let (reply, state) = balanced(&rated("PLA", &["adhesion"; 3]).0, PLA);
+    let bed = of(&state, SettingKey::BedTemp).0.unwrap();
+    assert!((50.0..=70.0).contains(&bed), "{bed}");
+    assert!(!reply.warnings.iter().any(|w| w.severity == Severity::Block));
+}
+
+#[test]
+fn a_ledger_that_cannot_be_read_does_not_stop_a_tune() {
+    let dir = Scratch::new().unwrap();
+    std::fs::write(dir.0.join(print_ledger::LEDGER_FILE), "not json").unwrap();
+    let (reply, _) = balanced(&dir.0, PLA);
+    assert_eq!(
+        reply.adjusted,
+        ["The filament ledger can't be read. Past prints weren't considered."]
+    );
+}
+
+#[test]
+fn four_color_bands_from_the_ai_bring_their_filaments_and_survive_a_goal() {
+    let mut s = Session::new(&registry(), K2);
+    let bands =
+        json!([{"z": 5.0, "filament": 2}, {"z": 10.0, "filament": 3}, {"z": 15.0, "filament": 4}]);
+    tune(
+        &mut s,
+        json!({"settings": [{"key": "colorChanges", "value": bands, "why": "Four stripes."}]}),
+    );
+    let names: Vec<&str> = s
+        .selection()
+        .filaments
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(names, [s.selection().filaments[0].name.as_str(); 4]);
+
+    // The Slicer tab opens with one filament and finds all four.
+    let mut opened = s.selection().clone();
+    opened.filaments.truncate(1);
+    s.select(&registry(), opened).unwrap();
+    assert_eq!(s.selection().filaments.len(), 4);
+    tune(&mut s, json!({"goal": "balanced"}));
+    assert_eq!(
+        setting(&s, "colorChanges"),
+        json!([bands, "ai", "Four stripes."])
+    );
+
+    // Taking a filament away takes the bands that need it.
+    let mut fewer = s.selection().clone();
+    fewer.filaments.truncate(3);
+    s.select(&registry(), fewer).unwrap();
+    assert_eq!(setting(&s, "colorChanges"), json!([[], "preset", null]));
+}

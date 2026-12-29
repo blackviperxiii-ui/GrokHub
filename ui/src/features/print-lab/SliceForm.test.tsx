@@ -41,7 +41,7 @@ describe("SliceForm", () => {
     const download = await screen.findByRole("button", { name: "Download OrcaSlicer engine & slice" });
     expect(screen.getByText(`One-time download. The OrcaSlicer engine runs silently inside ${COMPANION_NAME}. Pick another under Slicer engines in Settings.`)).toBeVisible();
     await user.click(download);
-    expect(onSlice).toHaveBeenLastCalledWith(expect.objectContaining({ install: true }));
+    expect(onSlice).toHaveBeenLastCalledWith(expect.objectContaining({ install: true }), expect.any(String));
 
     vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, slicerInstalled: true });
     rerender(form(1, onSlice));
@@ -50,7 +50,7 @@ describe("SliceForm", () => {
     expect(screen.getByText("Slices with OrcaSlicer. Pick another under Slicer engines in Settings.")).toBeVisible();
     await waitFor(() => expect(slice).toBeEnabled());
     await user.click(slice);
-    expect(onSlice).toHaveBeenLastCalledWith(expect.objectContaining({ install: false }));
+    expect(onSlice).toHaveBeenLastCalledWith(expect.objectContaining({ install: false }), expect.any(String));
   });
 
   it("says which added printer presets couldn't be read", async () => {

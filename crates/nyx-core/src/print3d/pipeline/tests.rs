@@ -1638,3 +1638,36 @@ fn live_engines_keep_a_projects_plates() {
         }
     }
 }
+
+/// Bands the AI set in the shared session, all the way to OrcaSlicer's
+/// command line.
+#[test]
+fn a_four_color_banded_job_hands_orcaslicer_its_heights() {
+    use crate::print3d::session::Session;
+    let registry = ProfileRegistry::bundled().unwrap();
+    let mut session = Session::new(&registry, K2);
+    let request = json!({"settings": [{"key": "colorChanges", "why": "Four stripes.", "value": [
+        {"z": 5.0, "filament": 2}, {"z": 10.4, "filament": 3}, {"z": 15.0, "filament": 4},
+    ]}]});
+    session
+        .tune(&registry, serde_json::from_value(request).unwrap())
+        .unwrap();
+    let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
+    bench.profiles = session.ready(&registry).unwrap();
+    let args = bench.args(EngineId::OrcaSlicer, &bench.job());
+    let at = args
+        .iter()
+        .position(|a| a == "--load-custom-gcodes")
+        .unwrap();
+    assert_eq!(args[at + 1], "DIR/color-changes.json");
+    let sent = fs::read(bench.scratch.0.join("job/color-changes.json")).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+    assert_eq!(
+        sent,
+        json!({"mode": "MultiAsSingle", "gcodes": [
+            {"print_z": 5.0, "type": "ToolChange", "extruder": 2, "color": "", "extra": ""},
+            {"print_z": 10.4, "type": "ToolChange", "extruder": 3, "color": "", "extra": ""},
+            {"print_z": 15.0, "type": "ToolChange", "extruder": 4, "color": "", "extra": ""},
+        ]})
+    );
+}

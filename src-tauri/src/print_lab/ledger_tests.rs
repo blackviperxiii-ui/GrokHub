@@ -242,3 +242,62 @@ fn a_print_that_just_ended_is_counted_without_opening_the_ledger() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[test]
+fn a_rated_print_is_saved_and_changes_the_next_tune_of_that_spool() {
+    use crate::print_lab::state;
+    use nyx_core::print3d::session::{self, Selection, SessionFilament};
+
+    let bench = Bench::new("rated");
+    bench.spool();
+    let shown = history(&bench.dir, "Shop").unwrap();
+    assert_eq!(shown.jobs[0].rating, None);
+    let saved = rate(&bench.dir, "Shop", &bench.job, Some(Outcome::Stringing)).unwrap();
+    assert_eq!(saved[0].rating.unwrap().outcome, Outcome::Stringing);
+    let ledger = serde_json::to_value(view(&bench.dir).unwrap()).unwrap();
+    assert_eq!(
+        ledger["spools"][0]["went"],
+        json!([{"outcome": "stringing", "times": 1}])
+    );
+    // Reading the printer again keeps it.
+    let again = history(&bench.dir, "Shop").unwrap();
+    assert_eq!(again.jobs[0].rating.unwrap().outcome, Outcome::Stringing);
+
+    let tuned = || {
+        let selection = Selection {
+            machine: "Creality K2 Plus 0.4 nozzle".into(),
+            process: "0.20mm Standard @Creality K2 Plus 0.4 nozzle".into(),
+            printer: Some("Shop".into()),
+            filaments: vec![SessionFilament {
+                name: "Generic PLA @K2 Plus-all".into(),
+                ..SessionFilament::default()
+            }],
+            ..Selection::default()
+        };
+        session::with(&bench.dir, |s, r| s.select(r, selection)).unwrap();
+        serde_json::to_value(
+            state::tune(
+                &bench.dir,
+                serde_json::from_value(json!("balanced")).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let wipe = |reply: &Value| {
+        let settings = reply["state"]["settings"].as_array().unwrap();
+        let wipe = settings.iter().find(|s| s["key"] == "wipe").unwrap();
+        (wipe["value"].clone(), wipe["source"].clone())
+    };
+    let reply = tuned();
+    assert_eq!(
+        reply["tuned"]["learned"],
+        json!(["PLA had stringing on a recent print, so this tune allows for it."])
+    );
+    assert_eq!(wipe(&reply), (json!(true), json!("ai")));
+
+    rate(&bench.dir, "Shop", &bench.job, None).unwrap();
+    let reply = tuned();
+    assert_eq!(reply["tuned"].get("learned"), None);
+    assert_eq!(wipe(&reply).1, json!("preset"));
+}

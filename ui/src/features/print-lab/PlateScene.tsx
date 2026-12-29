@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import * as THREE from "three";
 import type { Vec3 } from "./plateApi";
 import type { Footprint } from "./plateLayout";
+import { BandMaterial, type PaintedZone } from "./bandMaterial";
 import { CameraRig, VIEW_FOV, type CameraScene, type ViewName } from "./viewportCamera";
 import { BuildVolume, clickedFaceNormal, Controls, placeModel, PRESETS, type ModelPose } from "./ViewportScene";
 import { K2_PLUS_VOLUME_MM, type BuildVolume as PrinterVolume } from "./volume";
@@ -14,6 +15,8 @@ export interface SceneItem {
   box: Footprint;
   color: string;
   outside: boolean;
+  /** Colors by height over `color`, from the bed up. */
+  zones?: PaintedZone[];
 }
 
 function PlateModel({ item, volume, selected, onSelect, onFace, onGrab }: {
@@ -24,15 +27,17 @@ function PlateModel({ item, volume, selected, onSelect, onFace, onGrab }: {
   onFace?: (id: number, normal: Vec3) => void;
   onGrab?: (id: number, event: ThreeEvent<PointerEvent>) => void;
 }) {
-  const { object, pose, color, outside, box } = item;
+  const { object, pose, color, outside, box, zones } = item;
   const invalidate = useThree((state) => state.invalidate);
-  const material = useMemo(() => new THREE.MeshStandardMaterial({ metalness: 0.1, roughness: 0.6 }), []);
+  const material = useMemo(() => new BandMaterial(), []);
   useEffect(() => () => material.dispose(), [material]);
   useEffect(() => {
     material.color.set(outside ? "#e5534b" : color);
-    material.emissive.set(selected ? "#1d2a44" : "#000000");
+    material.paint(outside ? [] : zones ?? []);
+    // The glow would tint the filament colors. The outline shows the selection too.
+    material.emissive.set(selected && !zones?.length ? "#1d2a44" : "#000000");
     invalidate();
-  }, [material, color, outside, selected, invalidate]);
+  }, [material, color, outside, zones, selected, invalidate]);
   const placed = useMemo(() => {
     const group = placeModel(object, pose, false, volume);
     group.traverse((child) => {

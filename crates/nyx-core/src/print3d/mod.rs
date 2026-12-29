@@ -24,6 +24,7 @@ pub mod engines;
 pub mod estimates;
 pub mod gen3d;
 mod layout;
+mod learned;
 pub mod mesh_worker;
 pub mod model_analysis;
 pub mod paint;

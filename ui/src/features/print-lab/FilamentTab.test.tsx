@@ -7,7 +7,9 @@ import * as ledgerApi from "./ledgerApi";
 import type { PastPrint, PrintHistoryView, Resin, Spool } from "./ledgerApi";
 
 vi.mock("./api", () => ({ printLabFleet: vi.fn() }));
-vi.mock("./ledgerApi", () => ({
+vi.mock("./ledgerApi", async (original) => ({
+  ...(await original<typeof ledgerApi>()),
+  ratePrint: vi.fn(),
   printLabFilament: vi.fn(),
   saveSpool: vi.fn(() => Promise.resolve()),
   removeSpool: vi.fn(() => Promise.resolve()),
@@ -186,5 +188,33 @@ describe("FilamentTab", () => {
     const reads = vi.mocked(ledgerApi.printHistory).mock.calls.length;
     await user.click(history.getByRole("button", { name: "Try again" }));
     expect(vi.mocked(ledgerApi.printHistory).mock.calls.slice(reads)).toEqual([["Shop"]]);
+  });
+
+  it("asks inline how an ended print turned out, saves one press, and takes it back with the next", async () => {
+    const running: PastPrint = { ...CUBE, key: "creality:6:6", name: "vase", end: "running", ended: null };
+    vi.mocked(ledgerApi.printHistory).mockResolvedValue({ ...HISTORY, jobs: [running, CUBE] });
+    vi.mocked(ledgerApi.ratePrint).mockImplementation((_printer, _job, outcome) => (
+      Promise.resolve([running, { ...CUBE, rating: outcome && { outcome, atMs: 9 } }])
+    ));
+    const user = await open();
+    const asked = await screen.findByRole("group", { name: "How did cube turn out?" });
+    expect(screen.queryByRole("group", { name: "How did vase turn out?" })).not.toBeInTheDocument();
+    expect(within(asked).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "Great", "Stringing", "Adhesion issue", "Support marks", "Warping",
+    ]);
+
+    vi.mocked(ledgerApi.printLabFilament).mockResolvedValue({
+      spools: [{ ...RED, went: [{ outcome: "great", times: 1 }, { outcome: "stringing", times: 2 }] }, SHELF], resins: [],
+    });
+    await user.click(within(asked).getByRole("button", { name: "Stringing" }));
+    expect(ledgerApi.ratePrint).toHaveBeenLastCalledWith("K2", "creality:5:5", "stringing");
+    await waitFor(() => expect(within(asked).getByRole("button", { name: "Stringing" })).toHaveAttribute("aria-pressed", "true"));
+    expect(asked).toHaveTextContent("The next Auto-Tune for this filament allows for it.");
+    expect(await screen.findByText("Recent prints: Great, Stringing ×2")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    await user.click(within(asked).getByRole("button", { name: "Stringing" }));
+    expect(ledgerApi.ratePrint).toHaveBeenLastCalledWith("K2", "creality:5:5", null);
+    await waitFor(() => expect(within(asked).getByRole("button", { name: "Stringing" })).toHaveAttribute("aria-pressed", "false"));
   });
 });

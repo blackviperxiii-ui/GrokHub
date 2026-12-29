@@ -176,3 +176,34 @@
   border-color: var(--text);
   font-weight: 600;
 }
+
+/* What prints at each height, from the bed up. */
+.slice-plate-bands,
+.slice-plate-bands ol,
+.slice-plate-bands li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px var(--space-12);
+  min-width: 0;
+}
+
+.slice-plate-bands {
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.slice-plate-bands > span {
+  color: var(--muted);
+}
+
+.slice-plate-bands ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.slice-plate-bands li {
+  gap: 6px;
+  overflow-wrap: anywhere;
+}

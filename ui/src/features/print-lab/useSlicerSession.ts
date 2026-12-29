@@ -87,32 +87,35 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
     };
   }, [wanted, take]);
 
-  const start = useCallback((change: () => Promise<SessionReply>) => {
+  /** Resolves with why it failed, or null once the reply is taken in. */
+  const start = useCallback((change: () => Promise<SessionReply>): Promise<string | null> => {
     const done = () => {
       now.current.saving -= 1;
       setSaving(now.current.saving);
     };
     now.current.saving += 1;
     setSaving(now.current.saving);
-    change().then(
+    return change().then(
       (reply) => {
         done();
         setError(null);
         take(reply.state);
+        return null;
       },
       (err) => {
         done();
         setError(errorText(err));
+        return errorText(err);
       },
     );
   }, [take]);
 
   const send = useCallback((change: () => Promise<SessionReply>) => {
     if (now.current.latest === null) {
-      now.current.early.push(() => start(change));
+      now.current.early.push(() => void start(change));
       return;
     }
-    start(change);
+    void start(change);
   }, [start]);
 
   return {
@@ -129,7 +132,7 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
     tune: useCallback((goal: TuneGoal) => {
       const about = now.current.wanted;
       setTuning(true);
-      start(() => sessionTune(goal).then((reply) => {
+      return start(() => sessionTune(goal).then((reply) => {
         if (reply.tuned) setTuned({ report: reply.tuned, about });
         return reply;
       }).finally(() => setTuning(false)));

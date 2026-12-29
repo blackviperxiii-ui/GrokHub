@@ -67,14 +67,17 @@ export function useSliceJob() {
     };
   }, [running]);
 
-  async function start(request: SliceRequest) {
+  /** Resolves with why it couldn't start, or null. */
+  async function start(request: SliceRequest): Promise<string | null> {
     setError(null);
     setStarting(true);
     try {
       const next = await sliceStart(request);
       setJob((current) => newer(current, next));
+      return null;
     } catch (err) {
       setError(errorText(err));
+      return errorText(err);
     } finally {
       setStarting(false);
     }

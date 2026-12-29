@@ -91,6 +91,14 @@ fn a_spool_is_added_counted_and_corrected_from_the_chat() {
     bed.ok(WRITE, json!({"action": "count_job", "job": job, "id": id}));
     assert!(bed.ok(READ, json!({})).contains("788 g left"));
 
+    // What the person said about the print shows on its spool and its job.
+    let said = Some(nyx_core::print_ledger::Outcome::Stringing);
+    nyx_core::print_ledger::rate(&bed.dir, "K2", &job, said, 1).unwrap();
+    let read = bed.ok(READ, json!({}));
+    assert!(read.contains("recent prints: stringing 1×"), "{read}");
+    let history = bed.ok(HISTORY, json!({}));
+    assert!(history.contains("The person said: stringing"), "{history}");
+
     // Stock firmware can't send the file, and says so.
     let clone = bed.ledger(WRITE, json!({"action": "clone_slice", "job": job}));
     assert!(clone.failed);

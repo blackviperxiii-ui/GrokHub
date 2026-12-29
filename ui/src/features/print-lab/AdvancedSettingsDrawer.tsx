@@ -1,5 +1,6 @@
 import { useId, useState, type ReactNode } from "react";
 import { RotateCcw } from "lucide-react";
+import { nextBand } from "./colorBands";
 import { SafetyWarning } from "./SessionNotes";
 import type { PrinterCapabilities, SafetyFinding, SettingGroup, SettingKind, SettingState, SettingValue } from "./sessionApi";
 import type { OverrideKey } from "./slotMapping";
@@ -131,7 +132,7 @@ function ColorBands({ value, filaments, onEdit }: {
         </div>
       ))}
       <button type="button" disabled={filaments < 2} title={filaments < 2 ? "Add a second filament first." : undefined}
-        onClick={() => set([...bands, { z: (bands[bands.length - 1]?.z ?? 0) + 5, filament: 2 }])}>
+        onClick={() => set([...bands, nextBand(bands, filaments)])}>
         Add color change
       </button>
     </div>

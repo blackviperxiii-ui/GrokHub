@@ -5,9 +5,12 @@ import { duration } from "./duration";
 import {
   cloneSlice,
   countPrint,
+  OUTCOMES,
+  ratePrint,
   type ClonedSlice,
   type FilamentUse,
   type JobEnd,
+  type Outcome,
   type PastPrint,
   type PrintHistoryView,
   type Spool,
@@ -86,12 +89,35 @@ function UseRow({ job, use, spools, busy, onCount }: {
   );
 }
 
-function PrintRow({ job, spools, busy, onCount, onClone }: {
+/** Asks once a print ended. The answer stays where it was asked, and a second
+ * press takes it back. */
+function Rating({ job, busy, onRate }: { job: PastPrint; busy: boolean; onRate: (outcome: Outcome | null) => void }) {
+  const said = job.rating?.outcome ?? null;
+  return (
+    <div className="ledger-rating" role="group" aria-label={`How did ${job.name} turn out?`}>
+      <span className="ledger-muted">How did this print turn out?</span>
+      <div className="ledger-chips">
+        {OUTCOMES.map(({ id, label }) => (
+          <button key={id} type="button" className="quiet" aria-pressed={said === id} disabled={busy}
+            onClick={() => onRate(said === id ? null : id)}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {said !== null && said !== "great" && job.spent.length > 0 && (
+        <span className="ledger-muted">The next Auto-Tune for this filament allows for it.</span>
+      )}
+    </div>
+  );
+}
+
+function PrintRow({ job, spools, busy, onCount, onRate, onClone }: {
   job: PastPrint;
   /** This printer's spools first. */
   spools: Spool[];
   busy: boolean;
   onCount: (tool: number, spool: string | null) => void;
+  onRate: (outcome: Outcome | null) => void;
   onClone: () => void;
 }) {
   const when = new Date(job.started * 1000);
@@ -117,6 +143,7 @@ function PrintRow({ job, spools, busy, onCount, onClone }: {
           ))}
         </ul>
       )}
+      {job.end !== "running" && <Rating job={job} busy={busy} onRate={onRate} />}
       {job.end === "finished" && job.fileKept && (
         <div>
           <button type="button" className="quiet" disabled={busy} aria-label={`Clone the slice of ${job.name}`} onClick={onClone}>
@@ -229,6 +256,7 @@ export function PrintHistory({ printer, printers, state, spools, onPrinter, onRe
                   spools={ordered}
                   busy={busy}
                   onCount={(tool, spool) => void run(async () => onJobs(await countPrint(printer, job.key, tool, spool)))}
+                  onRate={(outcome) => void run(async () => onJobs(await ratePrint(printer, job.key, outcome)))}
                   onClone={() => void run(async () => setCloned(await cloneSlice(printer, job.key)))}
                 />
               ))}

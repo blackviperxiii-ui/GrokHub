@@ -276,13 +276,13 @@ impl ResolvedProfiles {
             Target::Filament(name) => (self.filaments.get(filament)?, name),
             Target::Job => {
                 return match key {
-                    SettingKey::AdaptiveLayers => Some(self.adaptive_layers.unwrap_or(false).into()),
-                    SettingKey::Calibration => Some((self.self_test == SelfTest::On).into()),
-                    SettingKey::ColorChanges => {
-                        Some(SettingValue::Bands(
-                            self.color_changes.clone().unwrap_or_default(),
-                        ))
+                    SettingKey::AdaptiveLayers => {
+                        Some(self.adaptive_layers.unwrap_or(false).into())
                     }
+                    SettingKey::Calibration => Some((self.self_test == SelfTest::On).into()),
+                    SettingKey::ColorChanges => Some(SettingValue::Bands(
+                        self.color_changes.clone().unwrap_or_default(),
+                    )),
                     _ => None,
                 }
             }
@@ -328,6 +328,11 @@ impl ResolvedProfiles {
             .iter()
             .map(|f| first(f, "filament_type").unwrap_or_default().to_string())
             .collect()
+    }
+
+    /// How far the printer pulls filament back when its preset doesn't say.
+    pub(crate) fn printer_retraction(&self) -> Option<f64> {
+        first_number(&self.machine, "retraction_length")
     }
 
     /// The nozzle temperatures one filament's preset allows.

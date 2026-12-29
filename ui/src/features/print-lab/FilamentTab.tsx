@@ -4,6 +4,7 @@ import { ErrorCard } from "../page-boundary/ErrorCard";
 import { printLabFleet } from "./api";
 import { ResinForm, slotText, SpoolForm, spoolFromSlot } from "./LedgerForms";
 import {
+  OUTCOMES,
   printHistory,
   printLabFilament,
   removeResin,
@@ -195,6 +196,13 @@ function LedgerView({ ledger, printers, reloadLedger, onOpenClone }: {
                   {spool.material} {spool.color} · {spool.printer || "On the shelf"}
                   {spool.slot && ` · ${slotText(spool.slot)}`}
                 </p>
+                {spool.went && spool.went.length > 0 && (
+                  <p className="ledger-muted">
+                    Recent prints: {spool.went.map(({ outcome, times }) => (
+                      `${OUTCOMES.find((o) => o.id === outcome)?.label ?? outcome}${times > 1 ? ` ×${times}` : ""}`
+                    )).join(", ")}
+                  </p>
+                )}
                 <TagLine spool={spool} busy={busy}
                   onUse={(grams) => void press(() => saveSpool({ id: spool.id, grams }), false)} />
                 <div className="ledger-row">
