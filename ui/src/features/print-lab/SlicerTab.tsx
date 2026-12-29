@@ -70,6 +70,8 @@ export function SlicerTab({
   // The slice last started here, and what it was started from.
   const [started, setStarted] = useState<{ after: number; model: string; key: string | null } | null>(null);
   const [seen, setSeen] = useState<{ picked: string; sliced: PrintLabOutput | null }>({ picked: "", sliced: null });
+  // The file whose event was left to its job, so the next event is a new copy.
+  const [heard, setHeard] = useState<string | null>(null);
   const [settled, setSettled] = useState<{ id: number; fresh: boolean } | null>(null);
   const request = useRef(0);
   const shown = useRef("");
@@ -82,13 +84,20 @@ export function SlicerTab({
     && (job.state === "running" || (job.state === "done" && job.id !== settled?.id));
   const jobDecides = started !== null && sliced?.source === started.model && (slicing.starting || ending);
 
+  let toldOf = heard;
+
   // The newest sliced file is chosen as it arrives, whoever made it.
   if (picked !== seen.picked || sliced !== seen.sliced) {
     setSeen({ picked, sliced });
     if (sliced && sliced !== seen.sliced) {
-      if (!jobDecides) {
+      if (jobDecides) {
+        toldOf = sliced.name;
+        setHeard(toldOf);
+      } else {
         setChoice((now) => arrived(now, sliced.name, "event"));
-        const known = job?.state === "done" && job.saved === sliced.name;
+        // The job's own event, coming after it ended.
+        const known = job?.state === "done" && job.saved === sliced.name && heard !== sliced.name
+          && !(choice?.name === sliced.name && choice.via !== "job");
         // A slice of the model on the plate is out of date once the plate changes.
         if (!known) setRecords((now) => ({ ...without(now, sliced.name), ...(sliced.source !== sliced.name ? { [sliced.name]: null } : {}) }));
       }
@@ -103,7 +112,10 @@ export function SlicerTab({
     setSettled({ id: done.id, fresh });
     if (mine) setRecords((now) => ({ ...now, [done.saved]: started.key }));
     // One that ended before this page opened doesn't replace a newer choice.
-    if (fresh && (mine || choice === null || choice.name === done.saved)) setChoice((now) => arrived(now, done.saved, "job"));
+    if (fresh && (mine || choice === null || choice.name === done.saved)) {
+      const both = mine && toldOf === done.saved;
+      setChoice((now) => ({ ...arrived(now, done.saved, "job"), ...(both ? { via: "both" } : {}) }));
+    }
   }
   if (choice && inputs && records[choice.name] === null) {
     const mine = sliced?.name !== choice.name || sliced.source === inputs.model;

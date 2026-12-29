@@ -411,6 +411,22 @@ describe("SlicerTab", () => {
     await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledTimes(2));
   });
 
+  it("reads a file sliced here again when a tool writes over it", async () => {
+    const user = userEvent.setup();
+    const event = { tool: "print3d_slice", source: "part.stl", name: "part-sliced.gcode.3mf", predictionS: 2036 };
+    const { rerender } = render(<SlicerTab picked="part.stl" />);
+    await user.click(await sliceButton());
+    act(() => progress(RUNNING));
+    rerender(<SlicerTab picked="part.stl" sliced={event} />);
+    act(() => progress(DONE));
+    await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledTimes(1));
+    rerender(<SlicerTab picked="part.stl" sliced={{ ...event, tool: "run_terminal_command", source: event.name }} />);
+    await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledTimes(2));
+    // The new contents weren't made from this form, so changing it says nothing about them.
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Functional");
+    expect(screen.queryByText(OUT_OF_DATE)).not.toBeInTheDocument();
+  });
+
   it("shows print time, grams per filament and calibration, and stays on the source model", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
