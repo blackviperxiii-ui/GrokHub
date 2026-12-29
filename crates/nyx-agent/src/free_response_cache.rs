@@ -10,22 +10,23 @@
 //!   privacy setting and the connection. The key itself is never part of it.
 //! - The same task asked twice at the same time is sent once.
 //! - Entries live in the app's folder on this computer, sealed with the key
-//!   the private memories use when the keyring has one. A week, or 100 MB, is
-//!   the most that stays. A file that can't be read is dropped.
+//!   the private memories use. They are open only where there never was a key.
+//!   A week, or 100 MB, is the most that stays. A file that can't be read is
+//!   dropped.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use nyx_core::amr::Sealer;
 use nyx_core::model_registry::store::{read_json, write_json};
 
 use crate::client::{CancelToken, ClientError, ResponsesRequest, TurnOutput};
-use crate::harness::at_rest::{self, LearnedVault};
+use crate::harness::at_rest::{self, Locked};
 use crate::route::providers::{self, openrouter};
 use crate::route::{cost_aware, free_roster};
 
@@ -88,6 +89,7 @@ pub fn set_enabled(config_dir: &Path, on: bool) -> Result<(), String> {
 /// Drop every saved answer.
 pub fn clear(config_dir: &Path) -> Result<(), String> {
     let _one = lock();
+    DROPS.fetch_add(1, Ordering::SeqCst);
     match std::fs::remove_dir_all(folder(config_dir)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(()),
@@ -98,6 +100,7 @@ pub fn clear(config_dir: &Path) -> Result<(), String> {
 pub fn forget_chat(config_dir: &Path, id: &str) {
     let tag = tag(id);
     let _one = lock();
+    DROPS.fetch_add(1, Ordering::SeqCst);
     for file in files(config_dir) {
         let keep = read_json::<Entry>(&file.path).is_some_and(|e| !e.chats.contains(&tag));
         if !keep {
@@ -107,6 +110,10 @@ pub fn forget_chat(config_dir: &Path, id: &str) {
 }
 
 // ---- On disk ------------------------------------------------------------------
+
+/// Goes up each time saved answers are dropped, so an answer asked for before
+/// that isn't saved after it. Changed only under `lock`.
+static DROPS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -204,15 +211,27 @@ fn read(config_dir: &Path, key: &str, chat: &str, now: u64) -> Option<String> {
     Some(answer)
 }
 
-fn save(config_dir: &Path, key: &str, chat: &str, answer: &str, now: u64) {
-    let sealed = LearnedVault::new(config_dir).seal(&aad(key), answer);
+/// Keep `answer`, unless saved answers were dropped since `drops` was read.
+fn save(config_dir: &Path, key: &str, chat: &str, answer: &str, now: u64, drops: u64) {
+    let answer = match at_rest::write_key(config_dir) {
+        Ok(k) => match at_rest::seal_with(&k, &aad(key), answer.as_bytes()) {
+            Ok(sealed) => sealed,
+            Err(_) => return,
+        },
+        // Without a keyring it is kept like the chats themselves are.
+        Err(Locked::Unavailable) if !at_rest::had_key(config_dir) => answer.to_string(),
+        // There is a key, only not now: rather no saved answer than an open one.
+        Err(_) => return,
+    };
     let entry = Entry {
         saved_ms: now,
         chats: vec![tag(chat)],
-        // Without a keyring it is kept like the chats themselves are.
-        answer: sealed.unwrap_or_else(|_| answer.to_string()),
+        answer,
     };
     let _one = lock();
+    if DROPS.load(Ordering::SeqCst) != drops {
+        return;
+    }
     let _ = write_json(&folder(config_dir).join(format!("{key}.json")), &entry);
     sweep(config_dir, MOST_BYTES);
 }
@@ -336,12 +355,21 @@ pub(crate) fn reuse(
         return Ok(answered(answer));
     }
     FREE_ANSWER.set(None);
+    let drops = DROPS.load(Ordering::SeqCst);
     let turn = ask()?;
     let from_free = FREE_ANSWER.take().is_some_and(|text| text == turn.text);
     let whole = !turn.truncated && turn.calls.is_empty() && !turn.text.trim().is_empty();
-    // Switched off, cleared or disconnected meanwhile: then it isn't kept.
+    // Switched off or disconnected meanwhile: then it isn't kept. `save` looks
+    // whether saved answers were dropped.
     if from_free && whole && key_of(config_dir, class, req).as_deref() == Some(key.as_str()) {
-        save(config_dir, &key, chat, &turn.text, nyx_core::now_ms());
+        save(
+            config_dir,
+            &key,
+            chat,
+            &turn.text,
+            nyx_core::now_ms(),
+            drops,
+        );
         leader.answer = Some(turn.text.clone());
     }
     Ok(turn)

@@ -9,6 +9,10 @@ fn key(n: u32) -> String {
     hash(&n.to_string())
 }
 
+fn keep(dir: &Path, key: &str, chat: &str, answer: &str, now: u64) {
+    save(dir, key, chat, answer, now, DROPS.load(Ordering::SeqCst));
+}
+
 fn on_disk(dir: &Path, key: &str) -> String {
     std::fs::read_to_string(folder(dir).join(format!("{key}.json"))).unwrap()
 }
@@ -16,7 +20,7 @@ fn on_disk(dir: &Path, key: &str) -> String {
 #[test]
 fn an_answer_lasts_seven_days() {
     let dir = test_dir("answers-week");
-    save(&dir, &key(1), "chat", "short", NOW);
+    keep(&dir, &key(1), "chat", "short", NOW);
     let week = 7 * 24 * 60 * 60 * 1000;
     assert_eq!(
         read(&dir, &key(1), "chat", NOW + week).as_deref(),
@@ -30,7 +34,7 @@ fn an_answer_lasts_seven_days() {
 fn an_answer_is_sealed_and_opens_only_under_its_own_name() {
     let dir = test_dir("answers-sealed");
     use_key_store_for(&dir, Arc::new(MemoryKeyStore::new()));
-    save(&dir, &key(1), "my-chat", "the private words", NOW);
+    keep(&dir, &key(1), "my-chat", "the private words", NOW);
     let raw = on_disk(&dir, &key(1));
     assert!(raw.contains("gh-sealed:v1:"), "{raw}");
     assert!(
@@ -47,13 +51,38 @@ fn an_answer_is_sealed_and_opens_only_under_its_own_name() {
 }
 
 #[test]
+fn nothing_is_saved_in_the_clear_once_there_is_a_key() {
+    let dir = test_dir("answers-locked");
+    let keyring = Arc::new(MemoryKeyStore::new());
+    use_key_store_for(&dir, keyring.clone());
+    keep(&dir, &key(1), "chat", "the private words", NOW);
+    keyring.set_available(false);
+    crate::harness::at_rest::recheck_keyring(&dir);
+    keep(&dir, &key(2), "chat", "the private words", NOW);
+    assert_eq!(files(&dir).len(), 1, "locked: only the first was kept");
+    keyring.set_available(true);
+    keyring.forget();
+    crate::harness::at_rest::recheck_keyring(&dir);
+    keep(&dir, &key(3), "chat", "the private words", NOW);
+    assert_eq!(files(&dir).len(), 1, "the key is gone: nor is this one");
+}
+
+#[test]
+fn a_computer_without_a_keyring_still_saves() {
+    let dir = test_dir("answers-no-keyring");
+    use_key_store_for(&dir, Arc::new(MemoryKeyStore::unavailable()));
+    keep(&dir, &key(1), "chat", "plain", NOW);
+    assert_eq!(read(&dir, &key(1), "chat", NOW).as_deref(), Some("plain"));
+}
+
+#[test]
 fn a_damaged_file_is_dropped_and_written_again() {
     let dir = test_dir("answers-damaged");
-    save(&dir, &key(1), "chat", "fine", NOW);
+    keep(&dir, &key(1), "chat", "fine", NOW);
     std::fs::write(folder(&dir).join(format!("{}.json", key(1))), "{\"sav").unwrap();
     assert_eq!(read(&dir, &key(1), "chat", NOW), None);
     assert_eq!(files(&dir).len(), 0);
-    save(&dir, &key(1), "chat", "fine", NOW);
+    keep(&dir, &key(1), "chat", "fine", NOW);
     assert_eq!(read(&dir, &key(1), "chat", NOW).as_deref(), Some("fine"));
 }
 
@@ -61,7 +90,7 @@ fn a_damaged_file_is_dropped_and_written_again() {
 fn the_least_recently_used_goes_first_when_room_runs_out() {
     let dir = test_dir("answers-room");
     for n in 1..=3 {
-        save(&dir, &key(n), "chat", &"x".repeat(1_000), NOW);
+        keep(&dir, &key(n), "chat", &"x".repeat(1_000), NOW);
         let file = std::fs::File::options()
             .write(true)
             .open(folder(&dir).join(format!("{}.json", key(n))))

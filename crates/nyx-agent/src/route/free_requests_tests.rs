@@ -338,6 +338,34 @@ fn the_same_task_twice_costs_one_request() {
 }
 
 #[test]
+fn an_answer_on_its_way_is_not_saved_after_a_clear_or_a_deleted_chat() {
+    let drops: [fn(&std::path::Path); 2] = [
+        |dir| answers::clear(dir).unwrap(),
+        |dir| answers::forget_chat(dir, "gone"),
+    ];
+    for (n, drop_saved) in drops.into_iter().enumerate() {
+        let (dir, wire) = setup(&format!("req-cleared-{n}"), json!(true));
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let _routing = Retain::on();
+        let at = dir.clone();
+        wire.answers(move |b| {
+            drop_saved(&at);
+            ok(b["model"].as_str().unwrap())
+        });
+        let grok = Grok::default();
+        assert_eq!(
+            sum_up(&grok, "gone", "one two").unwrap().text,
+            "hello for free"
+        );
+        assert_eq!(answers::view(&dir).kept, 0, "{n}");
+        // The next one, with nothing dropped meanwhile, is saved again.
+        wire.answers(|b| ok(b["model"].as_str().unwrap()));
+        sum_up(&grok, "gone", "one two").unwrap();
+        assert_eq!(answers::view(&dir).kept, 1, "{n}");
+    }
+}
+
+#[test]
 fn chat_and_tools_are_never_saved() {
     let (dir, wire) = setup("req-no-reuse", json!(true));
     let _cfg = crate::perm::ConfigGuard::set(&dir);
