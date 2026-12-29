@@ -868,11 +868,9 @@ fn end_orphan(dir: &Path, r: &Record) -> bool {
     signal(r.pid, group, false);
     let remaining = || {
         reap(r.pid);
-        let mut alive = same_process(r);
+        let alive = same_process(r);
         #[cfg(target_os = "linux")]
-        {
-            alive |= !leftover_members(dir, r).is_empty();
-        }
+        let alive = alive || !leftover_members(dir, r).is_empty();
         #[cfg(not(target_os = "linux"))]
         let _ = dir;
         alive

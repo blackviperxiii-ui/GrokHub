@@ -1,7 +1,10 @@
 use super::*;
-use crate::route::local_autoconfig::{self as autoconfig, KvType, Placement};
+#[cfg(unix)]
+use crate::route::local_autoconfig as autoconfig;
+use crate::route::local_autoconfig::{KvType, Placement};
 use crate::route::local_spec::DraftArgs;
 use nyx_core::local_draft::{DraftFlags, DraftKind};
+#[cfg(unix)]
 use nyx_core::local_profile::{CpuInfo, LocalProfile, PowerInfo, Thermal};
 
 const HIP: &str = "Available devices:
@@ -39,6 +42,7 @@ fn hybrid_gpus() -> Vec<Gpu> {
     ]
 }
 
+#[cfg(unix)]
 fn profile() -> LocalProfile {
     LocalProfile {
         os: "linux",

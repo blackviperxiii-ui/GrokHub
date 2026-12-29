@@ -2,6 +2,7 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
 use nyx_core::print3d::slicer;
 use serde_json::{json, Value};
 

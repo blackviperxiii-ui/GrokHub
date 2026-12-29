@@ -211,7 +211,7 @@ fn keep_checked(path: &Path, (len, modified): (u64, Option<std::time::SystemTime
 }
 
 /// Tests: count a stand-in projector file as the pinned one.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn trust_projector(path: &Path) {
     keep_checked(path, stamp(path).expect("projector file"), true);
 }

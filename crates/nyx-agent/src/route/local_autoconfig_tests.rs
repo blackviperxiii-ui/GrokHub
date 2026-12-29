@@ -3130,6 +3130,7 @@ fn a_dense_split_under_five_tok_s_is_logged_and_a_fast_or_full_gpu_run_is_not() 
 #[path = "local_launch_golden_tests.rs"]
 mod launch_golden_tests;
 
+#[cfg(unix)]
 pub(crate) fn rx_9070_xt_for_sidecar() -> LocalProfile {
     machine(
         vec![gpu(

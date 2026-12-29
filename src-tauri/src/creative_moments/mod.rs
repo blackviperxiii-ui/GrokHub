@@ -168,7 +168,7 @@ fn power() -> Option<nyx_core::local_profile::PowerInfo> {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn macos_gpu_pct(text: &str) -> Option<u8> {
     text.split("\"Device Utilization %\"=")
         .skip(1)
@@ -218,7 +218,7 @@ fn signals() -> Signals {
 /// While a picture runs, the GPU is busy with that picture, so only the
 /// other conditions are read again.
 fn running_hold() -> bool {
-    let mut s = Signals {
+    let s = Signals {
         idle_secs: nyx_desktop::signals::idle_secs(),
         power: power(),
         external_gpu_pct: Some(0),
@@ -227,9 +227,10 @@ fn running_hold() -> bool {
         ..Default::default()
     };
     #[cfg(target_os = "linux")]
-    {
-        s.thermal = nyx_agent::device::thermal_now();
-    }
+    let s = Signals {
+        thermal: nyx_agent::device::thermal_now(),
+        ..s
+    };
     background_image_hold(&s).is_some()
 }
 
