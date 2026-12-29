@@ -223,6 +223,7 @@ fn today() -> FreeRoster {
         vision,
         structured,
         standing,
+        ..FreeModel::default()
     };
     FreeRoster {
         fetched_ms: NOW,
@@ -429,4 +430,152 @@ fn a_saved_list_reads_back_and_the_bundled_one_stands_in_until_then() {
     std::fs::write(roster_path(&dir), "{broken").unwrap();
     assert_eq!(load(&dir).fetched_ms, 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- What a chain can take ----------------------------------------------------
+
+/// The parts of OpenRouter's rows of 2026-12-29 that say what a request may hold.
+fn live_row(id: &str, context: u64, output: Value, must_reason: bool, takes: &[&str]) -> Value {
+    let mut r = row(id, TEXT, takes);
+    r["context_length"] = json!(context);
+    r["top_provider"] = json!({"context_length": context, "max_completion_tokens": output});
+    r["reasoning"] = json!({ "mandatory": must_reason });
+    r
+}
+
+/// [`read`] over those rows, each with one endpoint that adds what `says`
+/// gives for it.
+fn live(says: impl Fn(&str) -> Value) -> FreeRoster {
+    const GLM: &[&str] = &["max_tokens", "reasoning", "tools", "tool_choice", "seed"];
+    let list = json!({"data": [
+        live_row("z-ai/glm-5.3:free", 1_048_576, json!(943_718), true, GLM),
+        live_row("recursive/flint-v1.1:free", 262_144, json!(235_929), true,
+            &["max_tokens", "reasoning", "tools", "seed"]),
+        live_row("google/gemma-4-31b-it:free", 262_144, json!(32_768), false, GLM),
+        live_row("google/gemma-4-26b-a4b-it:free", 262_144, json!(32_768), false, GLM),
+        live_row("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", 256_000, json!(65_536), false, GLM),
+        live_row("openrouter/free", 200_000, Value::Null, false,
+            &["max_tokens", "reasoning", "tools", "tool_choice", "seed", "parallel_tool_calls"]),
+    ]})
+    .to_string();
+    let get = |path: &str| {
+        let Some(id) = path
+            .strip_prefix("/models/")
+            .and_then(|p| p.strip_suffix("/endpoints"))
+        else {
+            return Ok((200, list.clone()));
+        };
+        let mut e = endpoint(id, 0, Some(99.0));
+        for (k, v) in says(id).as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        Ok((200, json!({"data": {"endpoints": [e]}}).to_string()))
+    };
+    read(&get, &FreeRoster::default(), NOW).unwrap().0
+}
+
+fn named(ids: &[&str]) -> Vec<String> {
+    ids.iter().map(|id| id.to_string()).collect()
+}
+
+const GLM: &str = "z-ai/glm-5.3:free";
+const FLINT: &str = "recursive/flint-v1.1:free";
+const GEMMA_31: &str = "google/gemma-4-31b-it:free";
+const GEMMA_26: &str = "google/gemma-4-26b-a4b-it:free";
+const OMNI: &str = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free";
+const ROUTER: &str = "openrouter/free";
+
+#[test]
+fn a_chain_is_as_wide_as_its_smallest_model() {
+    let r = live(|_| json!({}));
+    let context = |ids: &[&str]| limits(&r, &named(ids)).context;
+    assert_eq!(context(&[GLM, FLINT, GEMMA_31, GEMMA_26, ROUTER]), 200_000);
+    assert_eq!(context(&[GLM, FLINT, GEMMA_31, GEMMA_26]), 262_144);
+    assert_eq!(context(&[GLM, FLINT, OMNI]), 256_000);
+    assert_eq!(context(&[GLM]), 1_048_576);
+    // The list that ships with the app says the same before the first read.
+    let shipped = bundled();
+    assert_eq!(limits(&shipped, &builtin::free_chain()).context, 200_000);
+    assert_eq!(limits(&shipped, &named(&[GLM])).context, 1_048_576);
+}
+
+#[test]
+fn an_answer_is_capped_by_the_smallest_stated_output_limit() {
+    let r = live(|_| json!({}));
+    let output = |ids: &[&str]| limits(&r, &named(ids)).max_output;
+    assert_eq!(output(&[GLM, FLINT, GEMMA_26, ROUTER]), Some(32_768));
+    assert_eq!(output(&[GLM, ROUTER]), Some(943_718), "a null is no limit");
+    assert_eq!(output(&[ROUTER]), None);
+    assert!(limits(&r, &named(&[GEMMA_31, FLINT])).must_reason);
+    assert!(!limits(&r, &named(&[GEMMA_31, GEMMA_26])).must_reason);
+}
+
+#[test]
+fn a_tighter_endpoint_narrows_its_model_and_a_wider_or_silent_one_does_not() {
+    let r = live(|id| match id {
+        GLM => json!({"context_length": 131_072, "max_completion_tokens": 16_384}),
+        FLINT => json!({"context_length": 1_000_000, "max_completion_tokens": null}),
+        GEMMA_31 => json!({"context_length": 262_144, "max_prompt_tokens": 100_000}),
+        _ => json!({"context_length": null}),
+    });
+    let of = |id: &str| {
+        let m = r.get(id).unwrap();
+        (m.context, m.max_output)
+    };
+    assert_eq!(of(GLM), (Some(131_072), Some(16_384)));
+    assert_eq!(of(FLINT), (Some(262_144), Some(235_929)));
+    assert_eq!(of(GEMMA_31), (Some(100_000), Some(32_768)));
+    assert_eq!(of(GEMMA_26), (Some(262_144), Some(32_768)));
+}
+
+#[test]
+fn a_window_nobody_states_is_the_routers_and_a_model_without_one_is_passed_over() {
+    let mut r = live(|_| json!({}));
+    for m in &mut r.models {
+        if m.id == GLM || m.id == ROUTER {
+            m.context = None;
+        }
+    }
+    let context = |ids: &[&str]| limits(&r, &named(ids)).context;
+    assert_eq!(context(&[GLM]), 200_000);
+    assert_eq!(context(&[GLM, FLINT]), 262_144);
+    assert_eq!(context(&[GLM, FLINT, ROUTER]), 200_000);
+    assert_eq!(context(&["v/unlisted:free"]), 200_000);
+    assert_eq!(context(&[]), 200_000);
+}
+
+#[test]
+fn a_field_goes_out_only_when_every_model_of_the_chain_takes_it() {
+    let mut r = live(|_| json!({}));
+    let default = named(&[GLM, FLINT, GEMMA_31, GEMMA_26, ROUTER]);
+    let takes = |r: &FreeRoster, ids: &[String], f: &str| all_take(r, ids, f);
+    assert_eq!(takes(&r, &default, "tools"), Some(true));
+    assert_eq!(takes(&r, &default, "tool_choice"), Some(false), "not Flint");
+    assert_eq!(takes(&r, &default, "parallel_tool_calls"), Some(false));
+    assert_eq!(
+        takes(&r, &named(&[ROUTER]), "parallel_tool_calls"),
+        Some(true)
+    );
+    r.models[0].takes.clear();
+    assert_eq!(takes(&r, &named(&[GLM]), "tools"), None);
+    assert_eq!(takes(&r, &default, "tools"), None);
+    assert_eq!(takes(&r, &default, "tool_choice"), Some(false));
+    assert_eq!(takes(&r, &[], "tools"), None);
+}
+
+/// A list an older version saved has none of the new fields.
+#[test]
+fn a_list_saved_before_these_limits_still_loads() {
+    let old = r#"{"fetched_ms": 5, "models": [{"id": "z-ai/glm-5.3:free", "name": "GLM", "context": 1048576, "tools": true, "standing": "ok"}, {"id": "openrouter/free", "name": "Router"}]}"#;
+    let r: FreeRoster = serde_json::from_str(old).unwrap();
+    let both = named(&[GLM, ROUTER]);
+    assert_eq!(
+        limits(&r, &both),
+        Limits {
+            context: 200_000,
+            max_output: None,
+            must_reason: false
+        }
+    );
+    assert_eq!(all_take(&r, &both, "tools"), None);
 }

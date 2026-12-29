@@ -139,7 +139,7 @@ pub(super) fn scrub_turn_labels(history: &mut [InputItem]) {
 /// Whether the history already holds fenced outside text: a tool result, or
 /// a user item the app passed along. The result of a helper whose run read
 /// no outside text is not one.
-pub(super) fn holds_outside_text(history: &[InputItem]) -> bool {
+pub(crate) fn holds_outside_text(history: &[InputItem]) -> bool {
     history.iter().any(|item| match item {
         InputItem::FunctionCallOutput { output, .. } => tools::fence::holds_outside(output),
         InputItem::Message { role, content } if role == "user" => content.iter().any(

@@ -39,6 +39,7 @@ use nyx_core::model_registry::discover::{
     split_provider_model,
 };
 use nyx_core::model_registry::free_budget::FreeStop;
+use nyx_core::model_registry::free_roster::{self as free_list, Need};
 use nyx_core::model_registry::probe::DAY_MS;
 use nyx_core::model_registry::profile::ModelProfile;
 use nyx_core::model_registry::store::{models_dir, read_json, write_json};
@@ -3122,6 +3123,9 @@ impl StreamFold for OpenAiStream {
     fn error_status(&mut self) -> Option<(u16, String)> {
         self.error_status.take()
     }
+    fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
     fn end(self: Box<Self>) -> Result<Folded, ClientError> {
         let (turn, model) = self.finish()?;
         Ok(Folded {
@@ -3292,6 +3296,10 @@ trait StreamFold {
     /// The HTTP status an error on the stream carried, with its body, for the
     /// quota ledger.
     fn error_status(&mut self) -> Option<(u16, String)> {
+        None
+    }
+    /// The model the stream says is answering, when it says.
+    fn model(&self) -> Option<&str> {
         None
     }
     /// The finished turn. A stream that ended early is a disconnect.
@@ -3472,6 +3480,44 @@ pub fn fit_openrouter_body(body: &mut Value, meta: &ModelMeta) {
             fields.remove(field);
         }
     }
+}
+
+/// Whether an OpenRouter `body` asks for something a server that doesn't know
+/// it would quietly leave out.
+fn needs_exact_fields(body: &Value) -> bool {
+    [
+        "tools",
+        "tool_choice",
+        "response_format",
+        "structured_outputs",
+        "reasoning",
+    ]
+    .iter()
+    .any(|f| !body[*f].is_null())
+}
+
+/// Fit an OpenRouter `body` to every free model that may answer it: the
+/// length they all allow, and no field one of them doesn't take.
+fn fit_free_body(config_dir: &Path, body: &mut Value, free: &FreeAsk, class: &str) {
+    let roster = free_list::load(config_dir);
+    let takes = |field: &str| free_list::all_take(&roster, &free.models, field);
+    if takes("max_tokens") != Some(false) {
+        body["max_tokens"] = json!(free.max_tokens);
+    }
+    // The same question gets the same answer, which can then be saved.
+    if crate::free_response_cache::is_repeatable(class) && takes("temperature") == Some(true) {
+        body["temperature"] = json!(0);
+    }
+    let Some(fields) = body.as_object_mut() else {
+        return;
+    };
+    // How a model is told to think differs from one to the next. Without a
+    // word each thinks its own way, and those that must, do.
+    if free.models.len() > 1 {
+        fields.remove("reasoning");
+    }
+    let optional = ["reasoning", "tool_choice", "parallel_tool_calls"];
+    fields.retain(|name, _| !optional.contains(&name.as_str()) || takes(name) != Some(false));
 }
 
 /// OpenRouter's own free router, a model id like any other.
@@ -3898,8 +3944,8 @@ enum Prep {
 /// grant (one egress line, `span_id` on it; with no grant the send rail
 /// refuses and nothing is sent) and the body.
 /// `stream` asks the provider for its event stream. `free` names the free
-/// models of the request, `model` first ([`in_free_order`]); empty for any
-/// other call.
+/// models of the request, `model` first ([`in_free_order`]); it names none for
+/// any other call.
 #[allow(clippy::too_many_arguments)]
 fn prepare_call(
     config_dir: &Path,
@@ -3912,7 +3958,7 @@ fn prepare_call(
     cancel: &CancelToken,
     stream: bool,
     native_failed: bool,
-    free: &[String],
+    free: &FreeAsk,
 ) -> Result<Prep, ClientError> {
     use crate::tools::search_route::{
         classify_provider, is_x_query, latest_user_text, openrouter_opt_in, resolve, RouteCtx,
@@ -4001,8 +4047,9 @@ fn prepare_call(
         fit_openrouter_body(&mut body, meta);
     }
     let mut sent = vec![wire_model.to_string()];
-    if !free.is_empty() {
-        sent = free.to_vec();
+    if !free.models.is_empty() {
+        sent = free.models.clone();
+        fit_free_body(config_dir, &mut body, free, class);
     } else if openrouter {
         sent.extend(
             call_backup(config_dir, &reg, &profiles, class, model, &body, &req)
@@ -4018,6 +4065,13 @@ fn prepare_call(
             routing.data = "allow".into();
         }
         apply_openrouter_routing(&mut body, &routing);
+        if is_free_model(wire_model) && !needs_exact_fields(&body) {
+            // Nothing in it that a server could quietly ignore: any free
+            // server of the model may take it.
+            if let Some(provider) = body["provider"].as_object_mut() {
+                provider.remove("require_parameters");
+            }
+        }
         apply_openrouter_picks(&mut body, &sent, &req.conversation_id);
     }
     // The same for a Claude model, which thinks only when asked to.
@@ -4154,7 +4208,7 @@ fn call_model_once(
     span_id: &str,
     cancel: &CancelToken,
     native_failed: bool,
-    free: &[String],
+    free: &FreeAsk,
 ) -> Result<(TurnOutput, crate::tools::search_route::SearchRoute), ClientError> {
     let mut ready = match prepare_call(
         config_dir,
@@ -4238,32 +4292,78 @@ pub fn call_model(
 ) -> Result<TurnOutput, ClientError> {
     in_free_order(
         config_dir,
+        class,
         model,
         effort,
         req,
-        &mut |model, effort, free| {
-            let sent = call_model_direct(
-                config_dir, class, model, effort, req, data, span_id, cancel, free,
-            );
+        cancel,
+        &mut |model, effort, req, free| {
+            // A free answer is streamed for a helper too: a slow model that
+            // is still writing then doesn't look like one that hangs.
+            let sent = if super::free_roster::free_wire(model).is_some() {
+                let sink = &mut |_| {};
+                stream_model_direct(
+                    config_dir, class, model, effort, req, data, span_id, cancel, sink, free,
+                )
+            } else {
+                call_model_direct(
+                    config_dir, class, model, effort, req, data, span_id, cancel, free,
+                )
+            };
             (sent, false)
         },
     )
 }
 
+/// The free models one request may name, and the length they all allow. Any
+/// other call names none.
+#[derive(Default)]
+struct FreeAsk {
+    models: Vec<String>,
+    max_tokens: u64,
+    /// Which of them the reply says is answering.
+    answering: std::cell::RefCell<Option<String>>,
+}
+
+impl FreeAsk {
+    fn note_answering(&self, model: Option<&str>) {
+        if let Some(m) = model {
+            *self.answering.borrow_mut() = Some(m.to_string());
+        }
+    }
+
+    /// Where in the request's list the model that answered is; the first,
+    /// which OpenRouter asks first, when the reply didn't say.
+    fn place(&self) -> usize {
+        let said = self.answering.borrow();
+        said.as_deref()
+            .and_then(|m| self.models.iter().position(|w| w == m))
+            .unwrap_or(0)
+    }
+}
+
 /// Sends one call: its outcome, and whether any of the reply already showed.
-type SendFn<'a> =
-    &'a mut dyn FnMut(&str, Option<&str>, &[String]) -> (Result<TurnOutput, ClientError>, bool);
+type SendFn<'a> = &'a mut dyn FnMut(
+    &str,
+    Option<&str>,
+    &ResponsesRequest,
+    &FreeAsk,
+) -> (Result<TurnOutput, ClientError>, bool);
 
 /// Send a call to `model`, and while only free models may answer, on to the
-/// next free model when one is gone or down. `send` gets the model, its
-/// effort and the free models its request may name, and says whether any of
-/// the answer already showed: then the call ends there. Every model is asked
-/// at most once.
+/// next free model when one is gone, down, or gave no real answer. The request
+/// is first made to fit every model that may get it ([`super::free_fit`]).
+/// `send` gets the model, its effort, the request and the free models it may
+/// name, and says whether any of the answer already showed: then the call ends
+/// there. Every model is asked at most once.
+#[allow(clippy::too_many_arguments)]
 fn in_free_order(
     config_dir: &Path,
+    class: &str,
     model: &str,
     effort: Option<&str>,
     req: &ResponsesRequest,
+    cancel: &CancelToken,
     send: SendFn<'_>,
 ) -> Result<TurnOutput, ClientError> {
     use super::free_roster::{self, Skip};
@@ -4271,30 +4371,44 @@ fn in_free_order(
     let Some(first) =
         free_roster::free_wire(model).filter(|_| routed.is_some() || free_roster::on(config_dir))
     else {
-        return send(model, effort, &[]).0;
+        return send(model, effort, req, &FreeAsk::default()).0;
     };
     let _step = free_gate::StepScope::enter_if_none();
-    let mut need = free_roster::need_of(req);
-    if routed.is_some() {
-        need = super::cost_aware::with_room(need);
-    }
+    let mut req = req.clone();
+    super::free_fit::slim_tools(&mut req, class);
     let private = super::private_text::found(&req.input);
+    let mut need = free_roster::need_of(&req);
+    // What is too long is made to fit below, so length rules nobody out here.
+    let any_length = Need {
+        ctx_tokens: 0,
+        ..need
+    };
     let now = nyx_core::now_ms();
-    let mut order = free_roster::next(config_dir, &need, Some(first), private, now);
+    let mut order = free_roster::next(config_dir, &any_length, Some(first), private, now);
     if let Some(r) = &routed {
-        order.retain(|wire| {
-            super::cost_aware::may_send(wire, &need, r.private || private)
-                // With somebody better to ask, a free model too weak for the
-                // step is no backup.
-                && (!r.escape || wire == first || r.able.contains(wire))
-        });
+        // With somebody better to ask, a free model too weak for the step is
+        // no backup.
+        order.retain(|wire| !r.escape || wire == first || r.able.contains(wire));
+    }
+    let roster = free_list::load(config_dir);
+    if !order.is_empty() {
+        super::free_fit::fit(&roster, &mut order, &mut req, class)?;
+        need = free_roster::need_of(&req);
+    }
+    if let Some(r) = &routed {
+        need = super::cost_aware::with_room(need);
+        order.retain(|wire| super::cost_aware::may_send(wire, &need, r.private || private));
     }
     // One more free model at most when a paid or local one could answer.
     let mut second = routed.as_ref().is_none_or(|r| !r.escape) || order.len() > 1;
     let bounded = routed.is_some_and(|r| r.escape);
+    let mut asked_again = false;
     let mut failed = None;
     while !order.is_empty() {
-        let mut free = free_roster::request_models(config_dir, &order);
+        let mut free = FreeAsk {
+            models: free_roster::request_models(config_dir, &order),
+            ..FreeAsk::default()
+        };
         // Its thinking goes back to the model that wrote it, so a request
         // that carries some names that model alone.
         if req
@@ -4302,28 +4416,53 @@ fn in_free_order(
             .iter()
             .any(|i| i.reasoning_details(&order[0]).is_some())
         {
-            free.truncate(1);
+            free.models.truncate(1);
         }
+        free.max_tokens = super::free_fit::room(&roster, &free.models, class).output;
         let id = provider_model_id(openrouter::ID, &order[0]);
         // The effort was picked for `model` from its own list.
         let effort = effort.filter(|_| order[0] == first);
-        let (sent, showed) = send(&id, effort, &free);
+        let (sent, showed) = send(&id, effort, &req, &free);
         let err = match sent {
-            Err(err) if !showed => err,
-            done => return done,
+            Ok(mut turn) => {
+                let whole = repair_calls(&mut turn) && says_something(&turn);
+                if whole {
+                    crate::free_response_cache::note_free_answer(&turn);
+                }
+                // Someone better takes a step over itself (`cost_aware::exit`).
+                if whole
+                    || showed
+                    || bounded
+                    || order.len() < 2
+                    || asked_again
+                    || cancel.is_cancelled()
+                    || !free_gate::take_retry()
+                {
+                    return Ok(turn);
+                }
+                asked_again = true;
+                order.remove(free.place());
+                continue;
+            }
+            Err(err) if showed => {
+                return Err(free_cut(config_dir, &order[free.place()], err));
+            }
+            Err(err) => err,
         };
         let Some(skip) = free_roster::skip(&err) else {
             return Err(err);
         };
-        let gone = match skip {
-            Skip::One => 1,
-            Skip::All => free.len(),
+        let gone: Vec<String> = match skip {
+            Skip::One => order.drain(..1).collect(),
+            Skip::Answering => vec![order.remove(free.place())],
+            Skip::All => order.drain(..free.models.len()).collect(),
         };
-        for wire in order.drain(..gone) {
+        for wire in gone {
             let id = provider_model_id(openrouter::ID, &wire);
             super::live::cool_down_for(config_dir, &id, &err, nyx_core::now_ms());
         }
-        if matches!(err, ClientError::FreeModelBusy { .. }) && !free_gate::take_retry() {
+        let costs = skip == Skip::Answering || matches!(err, ClientError::FreeModelBusy { .. });
+        if costs && !free_gate::take_retry() {
             return Err(err);
         }
         if bounded && !std::mem::take(&mut second) {
@@ -4332,6 +4471,60 @@ fn in_free_order(
         failed = Some(err);
     }
     Err(failed.unwrap_or_else(|| ClientError::Protocol(free_roster::none_left(&need).into())))
+}
+
+/// A free model stopped after part of its answer showed. It rests, so the step
+/// goes on with the next one ([`free_gate::take_cut`]).
+fn free_cut(config_dir: &Path, wire: &str, err: ClientError) -> ClientError {
+    // A stop, a refusal and a limit on every free model end the answer there.
+    if matches!(
+        err,
+        ClientError::Cancelled | ClientError::Refused { .. } | ClientError::FreePool(_)
+    ) {
+        return err;
+    }
+    let id = provider_model_id(openrouter::ID, wire);
+    super::live::cool_down_for(config_dir, &id, &err, nyx_core::now_ms());
+    free_gate::note_cut();
+    match err {
+        ClientError::CutOff(_) => err,
+        other => ClientError::CutOff(other.to_string()),
+    }
+}
+
+/// Whether a finished turn has words, a call, or was cut at its length: the
+/// run loop knows how to go on from that.
+fn says_something(turn: &TurnOutput) -> bool {
+    turn.truncated || !turn.calls.is_empty() || !turn.text.trim().is_empty()
+}
+
+/// Mend the arguments of `turn`'s calls where only one reading is possible.
+/// `false` when some still can't be read.
+pub(super) fn repair_calls(turn: &mut TurnOutput) -> bool {
+    if turn.truncated {
+        return true;
+    }
+    let mut whole = true;
+    for call in &mut turn.calls {
+        if crate::tools::args_parse(&call.arguments) {
+            continue;
+        }
+        match only_object(&call.arguments) {
+            Some(args) => call.arguments = args,
+            None => whole = false,
+        }
+    }
+    whole
+}
+
+/// The one JSON object in `text`, when nothing around it could be another.
+fn only_object(text: &str) -> Option<String> {
+    const BRACKETS: [char; 4] = ['{', '}', '[', ']'];
+    let start = text.find(BRACKETS)?;
+    let mut read = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+    let object = read.next()?.ok().filter(Value::is_object)?;
+    let after = &text[start + read.byte_offset()..];
+    (!after.contains(BRACKETS)).then(|| object.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4344,7 +4537,7 @@ fn call_model_direct(
     data: &[DataClass],
     span_id: &str,
     cancel: &CancelToken,
-    free: &[String],
+    free: &FreeAsk,
 ) -> Result<TurnOutput, ClientError> {
     match call_model_once(
         config_dir, class, model, effort, req, data, span_id, cancel, false, free,
@@ -4397,7 +4590,7 @@ fn stream_model_once(
     cancel: &CancelToken,
     sink: &mut dyn FnMut(StreamEvent),
     native_failed: bool,
-    free: &[String],
+    free: &FreeAsk,
 ) -> Result<(TurnOutput, crate::tools::search_route::SearchRoute), ClientError> {
     let mut ready = match prepare_call(
         config_dir,
@@ -4459,6 +4652,7 @@ fn stream_model_once(
     let headers = std::mem::take(&mut s.headers);
     let mut st = stream_fold(route, ready.p.kind, ready.openrouter);
     let read = read_stream(s.reader, cancel, sink, st.as_mut());
+    free.note_answering(st.model());
     // An error on the stream is account news like any failed call: the quota
     // ledger stamps it with the status it carried.
     let read = match st.error_status() {
@@ -4486,6 +4680,7 @@ fn stream_model_once(
             }
             let turn = parse_turn_for_route(route, ready.p.kind, &body)?;
             show_whole(&turn, sink);
+            free.note_answering(v["model"].as_str());
             Folded {
                 turn,
                 model: v["model"].as_str().map(str::to_string),
@@ -4549,10 +4744,12 @@ pub fn stream_model(
 ) -> Result<TurnOutput, ClientError> {
     in_free_order(
         config_dir,
+        class,
         model,
         effort,
         req,
-        &mut |model, effort, free| {
+        cancel,
+        &mut |model, effort, req, free| {
             let mut showed = false;
             let sent = stream_model_direct(
                 config_dir,
@@ -4585,7 +4782,7 @@ fn stream_model_direct(
     span_id: &str,
     cancel: &CancelToken,
     sink: &mut dyn FnMut(StreamEvent),
-    free: &[String],
+    free: &FreeAsk,
 ) -> Result<TurnOutput, ClientError> {
     let mut streamed_any = false;
     let first = stream_model_once(
@@ -4726,7 +4923,7 @@ pub fn probe_model(config_dir: &Path, model: &str, span_id: &str) -> Result<bool
         &cancel,
         false,
         false,
-        &[],
+        &FreeAsk::default(),
     )? {
         // Held back before the wire (a cancel, a spend hold): that says
         // nothing about the model.
@@ -4742,6 +4939,11 @@ pub fn probe_model(config_dir: &Path, model: &str, span_id: &str) -> Result<bool
             PROBE_MAX_TOKENS
         };
         body.insert("max_tokens".into(), json!(room));
+    }
+    let streams = ready.free();
+    if streams {
+        ready.body["stream"] = json!(true);
+        ready.body["stream_options"] = json!({"include_usage": true});
     }
     let sent = ready.admit(config_dir, PROBE_CLASS, &cancel, &mut |_| {})?;
     super::free_roster::check_send(config_dir, &ready.url, &ready.body)?;
@@ -4759,13 +4961,24 @@ pub fn probe_model(config_dir: &Path, model: &str, span_id: &str) -> Result<bool
     if let Some((status, body)) = ready.error_inside(&r.body) {
         return Err(ready.failed(config_dir, model, status, &body, &[], &cancel));
     }
+    let turn = if streams && !r.body.trim_start().starts_with('{') {
+        let mut st = stream_fold(ready.search_route, ready.p.kind, true);
+        let reader = std::io::Cursor::new(r.body.into_bytes());
+        let read = read_stream(reader, &cancel, &mut |_| {}, st.as_mut());
+        if let Some((status, body)) = st.error_status() {
+            return Err(ready.failed(config_dir, model, status, &body, &[], &cancel));
+        }
+        read?;
+        st.end()?.turn
+    } else {
+        match ready.p.kind {
+            ProviderKind::OpenAiCompatible => parse_openai_reply(&r.body),
+            ProviderKind::Anthropic => parse_anthropic_reply(&r.body),
+        }?
+    };
     if let Some(sent) = sent {
         sent.answered();
     }
-    let turn = match ready.p.kind {
-        ProviderKind::OpenAiCompatible => parse_openai_reply(&r.body),
-        ProviderKind::Anthropic => parse_anthropic_reply(&r.body),
-    }?;
     Ok(turn.text.to_ascii_lowercase().contains("ready"))
 }
 
@@ -4956,6 +5169,44 @@ mod tests {
         let whole =
             r#"{"choices":[{"message":{"content":"Partly"},"finish_reason":"content_filter"}]}"#;
         assert_eq!(parse_openai_reply(whole).unwrap().text, "Partly");
+    }
+
+    /// Hands over one byte a read, so every character and event is split.
+    struct ByteByByte(Cursor<Vec<u8>>);
+
+    impl Read for ByteByByte {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(1);
+            self.0.read(&mut buf[..n])
+        }
+    }
+
+    #[test]
+    fn a_free_answer_split_inside_a_character_arrives_whole() {
+        let raw = ": OPENROUTER PROCESSING\n\n\
+            data: {\"choices\":[{\"delta\":{\"content\":\"Caf\u{e9} \u{1f30a}\"}}]}\n\n\
+            : OPENROUTER PROCESSING\n\n\
+            data: {\"choices\":[{\"delta\":{\"content\":\" ok\"},\"finish_reason\":\"stop\"}]}\n\n\
+            data: [DONE]\n\n";
+        let mut st = stream_fold(
+            crate::tools::search_route::SearchRoute::Disabled,
+            ProviderKind::OpenAiCompatible,
+            true,
+        );
+        let mut shown = Vec::new();
+        let read = read_stream(
+            ByteByByte(Cursor::new(raw.as_bytes().to_vec())),
+            &CancelToken::new(),
+            &mut |ev| {
+                if let StreamEvent::TextDelta(t) = ev {
+                    shown.push(t);
+                }
+            },
+            st.as_mut(),
+        );
+        assert!(read.unwrap().is_none());
+        assert_eq!(shown, ["Caf\u{e9} \u{1f30a}", " ok"]);
+        assert_eq!(st.end().unwrap().turn.text, "Caf\u{e9} \u{1f30a} ok");
     }
 
     #[test]

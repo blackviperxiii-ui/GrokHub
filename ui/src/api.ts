@@ -207,6 +207,8 @@ export type ChatEvent =
   /** The current attempt's text is dropped. The streaming bubble keeps only
    * text from before that attempt. */
   | { kind: "draftDropped" }
+  /** The reply stopped partway. `resuming`: the next free model goes on by itself. */
+  | { kind: "interrupted"; resuming: boolean }
   /** The model's thinking as it streams; never part of the reply. */
   | { kind: "thought"; text: string; source?: ThoughtSource }
   | {
@@ -6928,6 +6930,15 @@ export interface OpenRouterPaidModel {
   priceOut: number;
 }
 
+/** Free models' answers kept on this computer for tasks that repeat (crates/nyx-agent/src/free_response_cache.rs). */
+export interface SavedAnswers {
+  on: boolean;
+  /** How many are kept now. */
+  kept: number;
+  /** Free requests they saved in the last seven days. */
+  savedThisWeek: number;
+}
+
 /** The OpenRouter section (src-tauri/src/openrouter_account.rs). Never a key or a code. */
 export interface OpenRouterView {
   connection: "disconnected" | "notAllowed" | "connected" | "reconnect" | "keychainOff";
@@ -6955,6 +6966,9 @@ export interface OpenRouterView {
   today: FreeRequests | null;
   /** 0 just after connecting, while the list loads. */
   freeModels: number;
+  /** Tokens every model of the automatic order can hold; null until the list is read. */
+  freeContext: number | null;
+  savedAnswers: SavedAnswers;
   /** The account was read long enough ago to read again. */
   stale: boolean;
   /** "", "zdr" or "allow": which of OpenRouter's providers may see chats. */
@@ -7085,6 +7099,16 @@ export function refreshOpenRouterModels(due: boolean): Promise<AiModelsView> {
 
 export function setOpenRouterRetain(on: boolean): Promise<AiModelsView> {
   return invoke<AiModelsView>("set_openrouter_retain", { on });
+}
+
+/** Keep free models' answers to tasks that repeat, or stop. */
+export function setReuseSavedAnswers(on: boolean): Promise<AiModelsView> {
+  return invoke<AiModelsView>("set_reuse_saved_answers", { on });
+}
+
+/** Drops the answers kept for tasks that repeat. */
+export function clearSavedAnswers(): Promise<AiModelsView> {
+  return invoke<AiModelsView>("clear_saved_answers");
 }
 
 /** Whether Auto may answer with free cloud models to save cost. */

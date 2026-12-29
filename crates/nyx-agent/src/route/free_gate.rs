@@ -63,6 +63,7 @@ pub(crate) struct Routed {
 thread_local! {
     static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
     static URGENT: Cell<bool> = const { Cell::new(false) };
+    static CUT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// One step's retries, shared by the calls under it on this thread.
@@ -146,6 +147,16 @@ pub(crate) fn take_retry() -> bool {
         }
         _ => false,
     })
+}
+
+/// A free model stopped partway through an answer the chat already shows.
+pub(super) fn note_cut() {
+    CUT.with(|c| c.set(true));
+}
+
+/// Whether that is how the last call on this thread ended. Told once.
+pub(crate) fn take_cut() -> bool {
+    CUT.with(|c| c.replace(false))
 }
 
 /// The step's one wait for the whole pool.

@@ -234,7 +234,7 @@ fn fit_from(
         });
         done.tools_cut = out.tools.len() < before;
         for t in out.tools.iter_mut() {
-            names_only_index(t);
+            names_only_index(t, &[]);
             if extra(t) || t["name"].as_str().is_some_and(|name| keep.contains(&name)) {
                 required_only(t);
             }
@@ -318,7 +318,7 @@ const INDEX_AT: &str = "Full deferred index:\n";
 
 /// `tool_search` with its index cut to the tool names: a small window still
 /// reaches every deferred tool for a fraction of the tokens.
-fn names_only_index(tool: &mut serde_json::Value) {
+pub(crate) fn names_only_index(tool: &mut serde_json::Value, also: &[&str]) {
     if tool["name"].as_str() != Some(crate::tools::registry::TOOL_SEARCH) {
         return;
     }
@@ -333,6 +333,7 @@ fn names_only_index(tool: &mut serde_json::Value) {
         .filter_map(|l| l.split(" — ").next())
         .map(str::trim)
         .filter(|n| !n.is_empty())
+        .chain(also.iter().copied())
         .collect();
     tool["description"] = format!(
         "Search deferred tools by name or toolset, then load_tool_schema. Deferred tools: {}",
@@ -543,7 +544,7 @@ fn strip_system_section(input: &mut [InputItem], tag: &str) -> bool {
 }
 
 /// Older user turns drop their `<cabin-volatile>` notes; the newest keeps its own.
-fn strip_older_notes(input: &mut [InputItem]) -> bool {
+pub(super) fn strip_older_notes(input: &mut [InputItem]) -> bool {
     let Some(last) = input
         .iter()
         .rposition(|item| matches!(item, InputItem::Message { role, .. } if role == "user"))
@@ -572,7 +573,7 @@ fn strip_older_notes(input: &mut [InputItem]) -> bool {
 }
 
 /// The typed words of a stored user turn, without its `<cabin-volatile>` block.
-fn without_notes(text: &str) -> &str {
+pub(super) fn without_notes(text: &str) -> &str {
     use crate::prefix_cache::{WRAPPER_END, WRAPPER_START};
     text.strip_prefix(WRAPPER_START)
         .and_then(|rest| rest.split_once(WRAPPER_END))
@@ -648,7 +649,7 @@ pub(crate) fn chat_recap(history: &[InputItem]) -> String {
     )
 }
 
-fn build_recap(
+pub(super) fn build_recap(
     dropped_slice: &[InputItem],
     first_user_pin: Option<&str>,
     max_tokens: u64,
@@ -828,7 +829,7 @@ fn keep_recent_turns(req: &mut ResponsesRequest, budget: u64, prior: usize) -> u
     dropped
 }
 
-fn note_trimmed(head: &mut Vec<InputItem>) {
+pub(super) fn note_trimmed(head: &mut Vec<InputItem>) {
     if let Some(InputItem::Message { content, .. }) = head.last_mut() {
         if let Some(ContentPart::InputText(text)) = content.first_mut() {
             text.push_str("\n\n");

@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { OpenRouterView } from "../../api";
@@ -23,6 +23,17 @@ describe("the free models in Settings", () => {
       "4Gemma 4 26BToolsVisionKeeps prompts, no training",
       "5Free Models RouterToolsVision",
     ]);
+  });
+
+  it("says how much every model of the order can hold, once that is known", () => {
+    show({ freeContext: 200_000 });
+    expect(screen.getByText("Context available across the free chain: 200,000 tokens")).toBeInTheDocument();
+    cleanup();
+    show({ freeContext: null });
+    expect(screen.queryByText(/Context available/)).toBeNull();
+    cleanup();
+    show({ freeContext: 200_000, roster: [] });
+    expect(screen.queryByText(/Context available/)).toBeNull();
   });
 
   it("refreshes in one click, and says when it is at it", async () => {

@@ -176,6 +176,11 @@ pub enum UiEvent {
     /// The current attempt's text is dropped. The page cuts the streaming
     /// bubble back to the text from before that attempt.
     DraftDropped,
+    /// The reply stopped partway. The page keeps the words and says so under
+    /// them. `resuming`: it goes on by itself.
+    Interrupted {
+        resuming: bool,
+    },
     /// The model's thinking as it streams: shown above the reply, open or
     /// folded, and never part of the reply. The chat saves it for the chat
     /// view only (`history::Role::Thought`).
@@ -587,6 +592,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
     Some(match event {
         AcpEvent::Text(text) => UiEvent::Text { text },
         AcpEvent::DraftDropped => UiEvent::DraftDropped,
+        AcpEvent::Interrupted { resuming } => UiEvent::Interrupted { resuming },
         AcpEvent::Thought(Thought { text, source }) => UiEvent::Thought { text, source },
         AcpEvent::Tool(card) => UiEvent::Tool {
             picture: made_picture(&card.kind, &card.status, &card.detail),

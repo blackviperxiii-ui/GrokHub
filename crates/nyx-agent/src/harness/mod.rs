@@ -52,7 +52,7 @@
 
 mod access;
 mod approval;
-mod at_rest;
+pub(crate) mod at_rest;
 mod audit;
 mod backend;
 pub(crate) mod backup;

@@ -206,6 +206,7 @@ import {
   EARLIER_STEP,
   EVENTS_LOST,
   HALTED_LINE,
+  INTERRUPTED_LINE,
   NO_PLAN,
   isScratchChat,
   itemsFrom,
@@ -3834,6 +3835,33 @@ describe("Chat history", () => {
     await act(async () => finish());
     expect(screen.queryByText("Test back at ya. What's good?")).toBeNull();
     expect(id).not.toBe("shell-saved");
+  });
+
+  it("a reply that breaks off keeps its words, says so once, and Continue goes on", async () => {
+    let fail: (why: string) => void = () => {};
+    api.sendChat.mockImplementation(() => new Promise<string>((_, reject) => (fail = reject)));
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("tell me a story");
+    emit(id, { kind: "text", text: "Once upon" });
+    emit(id, { kind: "interrupted", resuming: true });
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+    emit(id, { kind: "text", text: "a time" });
+    emit(id, { kind: "interrupted", resuming: false });
+    emit(id, { kind: "error", message: INTERRUPTED_LINE });
+    emit(id, { kind: "done", stop: "error" });
+    await act(async () => fail(INTERRUPTED_LINE));
+    expect(screen.getAllByText("The response was interrupted.").map((el) => el.getAttribute("role"))).toEqual([
+      "status",
+      "status",
+    ]);
+    expect(screen.getByText("Once upon")).toBeVisible();
+    expect(screen.getByText("a time")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    api.sendChat.mockClear();
+    await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    expect(api.sendChat.mock.calls[0]!.slice(0, 2)).toEqual([id, "Continue"]);
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
   });
 
   it("a failed reply's error stays with its chat when another chat is opened", async () => {

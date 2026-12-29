@@ -1047,7 +1047,7 @@ pub const KEY: &str = "freeCloudSaves";
 /// The one question about it was shown.
 pub const ASKED_KEY: &str = "freeCloudAsked";
 
-fn flag(config_dir: &Path, key: &str) -> Option<bool> {
+pub(crate) fn flag(config_dir: &Path, key: &str) -> Option<bool> {
     // An agent's own folder follows the app's setting.
     let app = nyx_core::agent_team::whose_home(config_dir).map(|(root, _)| root);
     let path = app.as_deref().unwrap_or(config_dir).join("app.json");

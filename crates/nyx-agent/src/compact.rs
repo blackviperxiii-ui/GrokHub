@@ -393,7 +393,7 @@ fn format_tool_output_compact_message(
 
 /// A summary of fenced output is outside text too. It goes back inside
 /// markers, so a line lifted from a page never reads as the app's own.
-fn keep_fenced(output: &str, tool_name: &str, summary: String) -> String {
+pub(crate) fn keep_fenced(output: &str, tool_name: &str, summary: String) -> String {
     use crate::tools::fence;
     if fence::holds_outside(output) {
         fence::fence(tool_name, &summary)
@@ -405,7 +405,7 @@ fn keep_fenced(output: &str, tool_name: &str, summary: String) -> String {
     }
 }
 
-fn extractive_tool_output_summary(output: &str) -> String {
+pub(crate) fn extractive_tool_output_summary(output: &str) -> String {
     // Read without its fence markers; the caller puts the summary back in them.
     let output = &*crate::tools::fence::display_text(output);
     let lines: Vec<&str> = output.lines().collect();
@@ -650,7 +650,7 @@ pub fn trim_history(
     drop_repeats(history, due, succeeded)
 }
 
-fn drop_repeats(
+pub(crate) fn drop_repeats(
     history: &mut [InputItem],
     due: bool,
     succeeded: &std::collections::HashSet<String>,

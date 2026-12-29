@@ -17,6 +17,8 @@ export const DISCONNECTED: OpenRouterView = {
   freeRemaining: null,
   today: null,
   freeModels: 0,
+  freeContext: null,
+  savedAnswers: { on: true, kept: 0, savedThisWeek: 0 },
   stale: false,
   dataPolicy: "",
   keysPage: "https://openrouter.ai/settings/keys",

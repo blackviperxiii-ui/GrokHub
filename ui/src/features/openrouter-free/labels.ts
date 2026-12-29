@@ -1,4 +1,4 @@
-import type { OpenRouterFreeModel, OpenRouterPaidModel, OpenRouterView } from "../../api";
+import type { OpenRouterFreeModel, OpenRouterPaidModel, OpenRouterView, SavedAnswers } from "../../api";
 
 export const AUTO = "Auto";
 export const FREE_AUTO = "Free — automatic";
@@ -9,6 +9,20 @@ export const AUTO_HINT = "Picks from everything you connected.";
 export const NEEDS_CREDIT = "Paid models need credit in your OpenRouter account.";
 export const RETAIN = "Allow free models that retain but don't train on prompts";
 export const NONE = "None of the free models fits your privacy setting right now.";
+
+export const REUSE = "Reuse saved answers for repeated tasks";
+export const REUSE_NOTE =
+  "Sorting or summing up the same thing twice then costs one free request. Answers stay on this computer for up to 7 days. Chats always get a new reply.";
+export const CLEAR = "Clear saved answers";
+
+export function savedLine({ kept, savedThisWeek: n }: SavedAnswers): string {
+  if (n > 0) return `Saved ${n.toLocaleString()} free ${n === 1 ? "request" : "requests"} this week`;
+  return kept === 0 ? "No saved answers yet" : "Saved 0 free requests this week";
+}
+
+export function contextLine(tokens: number): string {
+  return `Context available across the free chain: ${tokens.toLocaleString()} tokens`;
+}
 
 const NOTES: Record<NonNullable<OpenRouterFreeModel["note"]>, string> = {
   accountPrivacy: "Blocked by your OpenRouter privacy setting",
