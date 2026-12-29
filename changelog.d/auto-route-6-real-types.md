@@ -1,0 +1,1 @@
+- Auto-Route: routing telemetry now records Auto-Route 3 stage verdicts and two-strike handoffs, plus Auto-Route 4 Retry on Frontier and Keep Local overrides, with no remaining adapter seams.

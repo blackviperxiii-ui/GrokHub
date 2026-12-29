@@ -162,8 +162,9 @@ pub fn note_override(dir: &Path, conversation_id: &str, kind: TurnOverride) -> R
     if kind == TurnOverride::RetryFrontier {
         super::escalate::retry_on_frontier(conversation_id);
     }
-    super::telemetry::record_turn_override(dir, kind, "general", 0, false, nyx_core::now_ms());
-    write_override(dir, conversation_id, kind)
+    write_override(dir, conversation_id, kind)?;
+    let _ = super::telemetry::record_user_override(dir, kind, nyx_core::now_ms());
+    Ok(())
 }
 
 fn write_override(dir: &Path, conversation_id: &str, kind: TurnOverride) -> Result<(), String> {
