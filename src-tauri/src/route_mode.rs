@@ -3,23 +3,26 @@
 
 use std::path::Path;
 
+use nyx_agent::route::live;
 use nyx_agent::route::route_mode::{self, RouteMode, RouteModeView, TurnOverride};
 
-fn cloud_ready(config_dir: &Path) -> bool {
+/// Whether any cloud model can answer, and whether a paid one can.
+fn cloud_and_frontier(config_dir: &Path) -> (bool, bool) {
     if nyx_core::offline::enabled() {
-        return false;
+        return (false, false);
     }
-    crate::credential::has_key()
+    let data = nyx_agent::route::providers::call_data(false);
+    let providers = nyx_agent::route::providers::usable(config_dir, data);
+    let signed_in = crate::credential::has_key()
         || crate::oauth::signed_in(&crate::oauth::Keychain).is_some()
-        || !nyx_agent::route::providers::usable(
-            config_dir,
-            nyx_agent::route::providers::call_data(false),
-        )
-        .is_empty()
-        || nyx_agent::chatgpt_plan::usable(
-            config_dir,
-            nyx_agent::route::providers::call_data(false),
-        )
+        || nyx_agent::chatgpt_plan::usable(config_dir, data);
+    // While only free models may answer, a retry has no paid model to go to.
+    let frontier = !nyx_agent::route::free_roster::on(config_dir)
+        && (signed_in
+            || providers
+                .iter()
+                .any(|id| id != "openrouter" || live::openrouter_takes_paid(config_dir)));
+    (signed_in || !providers.is_empty(), frontier)
 }
 
 fn offline_now() -> bool {
@@ -31,12 +34,8 @@ fn resources_free() -> bool {
 }
 
 pub fn view(config_dir: &Path) -> RouteModeView {
-    route_mode::view(
-        config_dir,
-        cloud_ready(config_dir),
-        offline_now(),
-        resources_free(),
-    )
+    let (cloud, frontier) = cloud_and_frontier(config_dir);
+    route_mode::view(config_dir, cloud, frontier, offline_now(), resources_free())
 }
 
 pub fn set(config_dir: &Path, mode: &str) -> Result<RouteModeView, String> {

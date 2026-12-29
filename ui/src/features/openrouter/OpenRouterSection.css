@@ -34,6 +34,24 @@
   line-height: var(--lh-prose);
 }
 
+.openrouter-saves {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.openrouter .openrouter-saves label.switch {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  text-align: left;
+}
+
+.openrouter-saves input {
+  flex: none;
+}
+
 .openrouter-head > .badge {
   margin-left: auto;
 }

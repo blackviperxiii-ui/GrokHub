@@ -59,7 +59,7 @@ describe("the composer's model selector", () => {
     await userEvent.click(others);
     const barred = within(panel).getByRole("button", { name: /Particle 1/ });
     expect(barred).toBeDisabled();
-    expect(barred).toHaveTextContent("Trains on prompts · Blocked by your OpenRouter privacy setting");
+    expect(barred).toHaveTextContent("Provider may train on prompts · Blocked by your OpenRouter privacy setting");
     expect(within(panel).getByRole("button", { name: /LFM 3/ })).toBeEnabled();
   });
 

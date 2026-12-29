@@ -13,11 +13,13 @@ use std::sync::{Arc, Mutex};
 
 use nyx_core::hardware_tier::{HardwarePlan, HardwareTier};
 use nyx_core::route_telemetry::{
-    self as core, AsyncTelemetryWriter, ContentionState, RouteStage, RouteTarget, TelemetryEvent,
-    TelemetryStore, TuneOutcome, TunedThresholds, TunerConfig, UserOverride,
+    self as core, AsyncTelemetryWriter, ContentionState, QuotaBand, RouteLane, RouteStage,
+    RouteTarget, TelemetryEvent, TelemetryStore, TuneOutcome, TunedThresholds, TunerConfig,
+    UserOverride,
 };
 
 use super::contention::{self, Reason as ContentionReason, State as LiveContentionState};
+use super::cost_aware::Reason as Reasons;
 use super::live::{Decision, RouteCall, RouteDone};
 use super::log::RouteRecord;
 use super::route_mode::TurnOverride;
@@ -71,6 +73,21 @@ pub(super) fn effective_for_plan(config_dir: &Path, plan: &HardwarePlan, task_cl
         .as_ref()
         .map(|(_, t)| t.effective(task_class))
         .unwrap_or_else(|| core::clamp_threshold(plan.tier, plan.escalation))
+}
+
+/// How far tuning moved the free models' bar, by kind of task. Empty until a
+/// hardware plan exists, which is when tuning starts.
+pub(super) fn free_shifts(config_dir: &Path) -> std::collections::BTreeMap<String, i16> {
+    let Some(plan) = super::hardware_profiler::current() else {
+        return Default::default();
+    };
+    // Fills the cache for this folder and hardware.
+    effective_for_plan(config_dir, &plan, "");
+    let cache = THRESHOLD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .as_ref()
+        .map(|(_, t)| t.free_shift.clone())
+        .unwrap_or_default()
 }
 
 /// Reloads the in-memory threshold cache from disk for `plan` (called after
@@ -275,38 +292,61 @@ fn task_class_of(rec: &RouteRecord) -> String {
     }
 }
 
-fn enqueue_turn(
-    config_dir: &Path,
+/// What one finished call tells the log.
+struct Call<'a> {
     target: RouteTarget,
     stage: RouteStage,
     reason_code: String,
     auto_escalated: bool,
-    task_class: &str,
+    task_class: &'a str,
     was_warm: bool,
     prompt_tokens: u64,
     ttft_ms: Option<u64>,
     tg_tps: Option<f64>,
     tool_failures: u32,
-    now_ms: u64,
-) -> bool {
+    lanes: Lanes,
+}
+
+/// The cost side of a call: the lane it ran in and what it saved.
+#[derive(Debug, Clone, Default)]
+struct Lanes {
+    route: Option<RouteLane>,
+    origin: Option<RouteLane>,
+    task_kind: String,
+    model_id: String,
+    saved: super::cost_aware::Saved,
+    band: Option<QuotaBand>,
+}
+
+fn enqueue_turn(config_dir: &Path, call: Call<'_>, now_ms: u64) -> bool {
     let (hardware_tier, hardware_fingerprint) = current_tier_and_fp();
     let event = TelemetryEvent {
         timestamp: i64::try_from(now_ms).unwrap_or(i64::MAX),
         hardware_tier,
         hardware_fingerprint,
         os_backend: super::hardware_profiler::os_backend(),
-        task_class: core::normalize_label(task_class, "general", 48).to_ascii_lowercase(),
-        route_target: target,
-        route_stage: stage,
-        route_reason_code: reason_code,
-        was_warm,
-        prompt_tokens,
-        ttft_ms,
-        tg_tps,
-        tool_failures,
-        auto_escalated,
+        task_class: core::normalize_label(call.task_class, "general", 48).to_ascii_lowercase(),
+        route_target: call.target,
+        route_stage: call.stage,
+        route_reason_code: call.reason_code,
+        was_warm: call.was_warm,
+        prompt_tokens: call.prompt_tokens,
+        ttft_ms: call.ttft_ms,
+        tg_tps: call.tg_tps,
+        tool_failures: call.tool_failures,
+        auto_escalated: call.auto_escalated,
         user_override: None,
         contention_state: current_contention_state(),
+        route_lane: call.lanes.route.unwrap_or(match call.target {
+            RouteTarget::Local => RouteLane::Local,
+            RouteTarget::Frontier => RouteLane::Frontier,
+        }),
+        origin_lane: call.lanes.origin,
+        task_kind: call.lanes.task_kind,
+        model_id: call.lanes.model_id,
+        estimated_frontier_tokens_saved: call.lanes.saved.tokens,
+        estimated_cost_saved_usd: call.lanes.saved.usd,
+        free_quota_band: call.lanes.band,
     };
     ensure_writer(config_dir, |w| w.enqueue(event))
 }
@@ -323,20 +363,20 @@ pub fn record_stage_turn(
     tool_failures: u32,
     now_ms: u64,
 ) -> bool {
-    enqueue_turn(
-        config_dir,
-        target_of(verdict.side),
-        stage_of(verdict.reason),
-        verdict.rule().to_string(),
-        auto_escalated(verdict),
+    let call = Call {
+        target: target_of(verdict.side),
+        stage: stage_of(verdict.reason),
+        reason_code: verdict.rule().to_string(),
+        auto_escalated: auto_escalated(verdict),
         task_class,
         was_warm,
         prompt_tokens,
         ttft_ms,
         tg_tps,
         tool_failures,
-        now_ms,
-    )
+        lanes: Lanes::default(),
+    };
+    enqueue_turn(config_dir, call, now_ms)
 }
 
 /// Records a completed turn from `live::route_log` via the async writer.
@@ -353,49 +393,107 @@ pub fn record_turn(
 ) -> bool {
     let tg_tps = rec.local.as_ref().and_then(|l| l.decode_tps);
     let tool_failures = call.failures.max(rec.signals.failures);
+    let lanes = lanes_of(call, rec, decision, done, |id| {
+        super::live::snapshot(config_dir)
+            .0
+            .get(id)
+            .map(|r| r.meta.prices.clone())
+    });
     let class = task_class_of(rec);
-    if let Some(code) = runtime_reason(rec, on_device(rec, decision)) {
-        return enqueue_turn(
-            config_dir,
-            RouteTarget::Frontier,
-            RouteStage::Stage4RuntimeEscalation,
-            code.to_string(),
-            true,
-            &class,
-            was_warm,
-            done.usage.input_tokens,
-            ttft_ms,
-            tg_tps,
-            tool_failures,
-            now_ms,
-        );
-    }
-    let (verdict, recognized) = verdict_from_record(rec, decision);
-    enqueue_turn(
-        config_dir,
-        target_of(verdict.side),
-        stage_of(verdict.reason),
-        if recognized {
-            verdict.rule().to_string()
-        } else {
-            rec.rule_ids
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "default_route".to_string())
-        },
-        recorded_auto_escalated(rec, decision),
-        &class,
+    let placed = decision.placed.as_ref();
+    let code = placed.and_then(|p| p.reason).map(Reasons::code);
+    let row = |target, stage, reason_code, auto_escalated| Call {
+        target,
+        stage,
+        reason_code,
+        auto_escalated,
+        task_class: &class,
         was_warm,
-        done.usage.input_tokens,
+        prompt_tokens: done.usage.input_tokens,
         ttft_ms,
         tg_tps,
         tool_failures,
-        now_ms,
-    )
+        lanes: lanes.clone(),
+    };
+    if lanes.origin == Some(RouteLane::FreeCloud) {
+        // Only an answer that wasn't good enough counts against the free
+        // models. A limit or an outage says nothing about what they can do.
+        let weak = placed.and_then(|p| p.reason) == Some(Reasons::EscalateFreeWeak);
+        let code = code.unwrap_or("runtime:handoff").to_string();
+        let target = target_of(verdict_from_record(rec, decision).0.side);
+        let call = row(target, RouteStage::Stage4RuntimeEscalation, code, weak);
+        return enqueue_turn(config_dir, call, now_ms);
+    }
+    if let Some(runtime) = runtime_reason(rec, on_device(rec, decision)) {
+        let call = row(
+            RouteTarget::Frontier,
+            RouteStage::Stage4RuntimeEscalation,
+            code.unwrap_or(runtime).to_string(),
+            true,
+        );
+        return enqueue_turn(config_dir, call, now_ms);
+    }
+    let (verdict, recognized) = verdict_from_record(rec, decision);
+    let reason_code = match code {
+        Some(code) => code.to_string(),
+        None if recognized => verdict.rule().to_string(),
+        None => rec
+            .rule_ids
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "default_route".to_string()),
+    };
+    let call = row(
+        target_of(verdict.side),
+        stage_of(verdict.reason),
+        reason_code,
+        recorded_auto_escalated(rec, decision),
+    );
+    enqueue_turn(config_dir, call, now_ms)
 }
 
-/// Records a 1-click Retry on Frontier or Keep Local asynchronously.
-pub fn record_user_override(config_dir: &Path, kind: TurnOverride, now_ms: u64) -> bool {
+/// Settles what the turn saved with this call and names its lanes.
+fn lanes_of(
+    call: &RouteCall<'_>,
+    rec: &RouteRecord,
+    decision: &Decision,
+    done: &RouteDone,
+    prices: impl Fn(&str) -> Option<nyx_core::model_registry::Prices>,
+) -> Lanes {
+    let route = super::cost_aware::lane_of(&rec.used.provider, &rec.used.model);
+    let placed = decision.placed.as_ref();
+    let paid = placed.and_then(|p| p.instead_of.as_deref());
+    let billed = match route {
+        RouteLane::Frontier => Some(rec.used.model.as_str()),
+        _ => paid,
+    };
+    let (origin, saved) = super::cost_aware::settle(
+        super::live::chat_key(call),
+        super::live::call_turn(call),
+        route,
+        done.ok,
+        (done.usage.input_tokens, done.usage.output_tokens),
+        billed.and_then(prices).as_ref(),
+    );
+    Lanes {
+        route: Some(route),
+        origin,
+        task_kind: placed.map_or(String::new(), |p| p.kind.as_str().into()),
+        model_id: rec.used.model.clone(),
+        saved,
+        band: placed.and_then(|p| p.band),
+    }
+}
+
+/// Records a 1-click Retry on Frontier or Keep Local asynchronously, with the
+/// lane that gave the reply it is about.
+pub fn record_user_override(
+    config_dir: &Path,
+    conversation_id: &str,
+    kind: TurnOverride,
+    now_ms: u64,
+) -> bool {
+    let about = super::cost_aware::last(conversation_id);
     let (hardware_tier, hardware_fingerprint) = current_tier_and_fp();
     let override_kind = user_override_of(kind);
     let (target, reason_code) = match override_kind {
@@ -419,6 +517,16 @@ pub fn record_user_override(config_dir: &Path, kind: TurnOverride, now_ms: u64) 
         auto_escalated: false,
         user_override: Some(override_kind),
         contention_state: current_contention_state(),
+        route_lane: match target {
+            RouteTarget::Local => RouteLane::Local,
+            RouteTarget::Frontier => RouteLane::Frontier,
+        },
+        origin_lane: about.as_ref().map(|p| p.lane),
+        task_kind: about.map_or(String::new(), |p| p.kind.as_str().into()),
+        model_id: String::new(),
+        estimated_frontier_tokens_saved: 0,
+        estimated_cost_saved_usd: 0.0,
+        free_quota_band: None,
     };
     ensure_writer(config_dir, |w| w.enqueue(row))
 }

@@ -22,6 +22,7 @@ pub mod cleanup;
 pub mod coaching;
 pub mod connectivity;
 pub mod contention;
+pub mod cost_aware;
 pub mod difficulty;
 pub mod escalate;
 pub mod feedback;
@@ -101,6 +102,7 @@ pub mod match_ask;
 pub mod orchestration;
 pub mod policy;
 pub mod prefs;
+mod private_text;
 pub mod providers;
 pub mod quota;
 pub mod reactions;
@@ -343,6 +345,7 @@ pub fn call_model(
         ..RouteCall::default()
     };
     rc.providers = true;
+    rc.private_text = private_text::found(&sent.input);
     let ask_adult = adult::ask_explicit(&sent.input) || adult::ask_refusal_prone(&sent.input);
     let must_stay = adult::voice_on(&sent.input);
     let background = call.class.trim().starts_with("background:");
@@ -434,8 +437,12 @@ pub fn call_model(
     }
     let mut tried: Vec<String> = Vec::new();
     let mut short_retried = false;
+    // The best free answer that was passed over, for when nobody gives a better one.
+    let mut spare: Option<(TurnOutput, String, Option<String>, live::Decision)> = None;
     let mut out = Err(ClientError::Protocol("no route".into()));
     let _step = free_gate::StepScope::enter();
+    free_gate::note_placed(active_decision.placed.as_ref());
+    let harmless = cost_aware::harmless(&text);
     let xai_plan = live::on_xai_plan(&dir);
     for attempt in 0..4 {
         tried.push(sent.model.clone());
@@ -480,16 +487,28 @@ pub fn call_model(
         } else {
             client.stream(&sent.request(), cancel, &mut |_| {})
         };
+        let left = (attempt < 3 && allow_failover && !cancel.is_cancelled())
+            .then(|| cost_aware::exit(&step, &sent.model, harmless))
+            .flatten();
+        let mut weak_answer = None;
+        let step = match step {
+            Ok(turn) if left.is_some() => {
+                weak_answer = Some(turn);
+                Err(cost_aware::dropped())
+            }
+            other => other,
+        };
         match step {
             Ok(v) => {
                 out = Ok(v);
                 break;
             }
-            Err(err) if attempt < 3 && free_gate::again(&err, cancel) => {
+            Err(err) if left.is_none() && attempt < 3 && free_gate::again(&err, cancel) => {
                 tried.pop();
             }
             Err(err)
                 if !on_device
+                    && left.is_none()
                     && !short_retried
                     && attempt < 3
                     && live::short_retry_after_wait(&err).is_some() =>
@@ -508,12 +527,28 @@ pub fn call_model(
                     && allow_failover
                     && attempt < 3
                     && (sent.model == local::FLEET_GPU_ROUTE_ID
+                        || left.is_some()
                         || (on_provider && live::provider_fallible(&err))
                         || (!on_provider && live::xai_cant_answer(&err))) =>
             {
                 let retry_now = nyx_core::now_ms();
-                if sent.model != local::FLEET_GPU_ROUTE_ID {
+                if sent.model != local::FLEET_GPU_ROUTE_ID
+                    && weak_answer.is_none()
+                    && (left.is_none() || live::provider_fallible(&err))
+                {
                     live::cool_down_for(&dir, &sent.model, &err, retry_now);
+                }
+                if let Some(turn) = weak_answer.as_ref().filter(|t| cost_aware::usable(t)) {
+                    spare = Some((
+                        turn.clone(),
+                        sent.model.clone(),
+                        sent.effort.clone(),
+                        active_decision.clone(),
+                    ));
+                }
+                if let Some(reason) = left {
+                    free_gate::leave_lane(reason);
+                    cost_aware::leave_free(live::chat_key(&rc), reason);
                 }
                 let may_follow = free_gate::follower(&sent.model, xai_plan);
                 let next = if sent.model == local::FLEET_GPU_ROUTE_ID {
@@ -531,11 +566,12 @@ pub fn call_model(
                 } else {
                     nyx_core::adult_guard::Dest::Xai
                 };
-                let leave_pool = live::leave_failing_pool(
-                    &err,
-                    &sent.model,
-                    live::same_pool_tries(&tried, &sent.model),
-                );
+                let leave_pool = left.is_none()
+                    && live::leave_failing_pool(
+                        &err,
+                        &sent.model,
+                        live::same_pool_tries(&tried, &sent.model),
+                    );
                 let stays_in_pool = |m: &str| {
                     leave_pool && live::failover_pool(m) == live::failover_pool(&sent.model)
                 };
@@ -613,6 +649,9 @@ pub fn call_model(
                         on_device = false;
                         on_provider = true;
                         short_retried = false;
+                        if let Some(reason) = left {
+                            active_decision.left_free(reason, false);
+                        }
                         continue;
                     }
                 }
@@ -651,9 +690,12 @@ pub fn call_model(
                     on_provider = false;
                     active_provider = local::PROVIDER_LOCAL.to_string();
                     short_retried = false;
+                    if let Some(reason) = left {
+                        active_decision.left_free(reason, true);
+                    }
                     continue;
                 }
-                out = Err(err);
+                out = weak_answer.ok_or(err);
                 break;
             }
             Err(err) => {
@@ -664,6 +706,18 @@ pub fn call_model(
                 break;
             }
         }
+    }
+    if out.is_err()
+        && !cancel.is_cancelled()
+        && let Some((turn, model, effort, decision)) = spare
+    {
+        active_provider.clone_from(&decision.route.provider);
+        active_decision = decision;
+        sent.model = model;
+        sent.effort = effort;
+        on_device = false;
+        on_provider = true;
+        out = Ok(turn);
     }
     if on_device {
         rc.provider = local::PROVIDER_LOCAL;

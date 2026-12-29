@@ -521,6 +521,8 @@ struct TurnState {
     step_model: Option<String>,
     /// This step's reply came from this computer's model.
     step_on_device: bool,
+    /// It ran on a free cloud model the router picked.
+    step_on_free: bool,
     strikes: strikes::Strikes,
     nonstop_guard: Option<crate::code_panel::NonstopGuard>,
     edited_files_in_turn: HashSet<String>,
@@ -671,6 +673,7 @@ impl TurnState {
             stall_tracker: crate::stall::StallTracker::default(),
             step_model: None,
             step_on_device: false,
+            step_on_free: false,
             strikes: strikes::Strikes::default(),
             nonstop_guard,
             edited_files_in_turn: HashSet::new(),

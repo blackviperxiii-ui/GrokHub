@@ -25,6 +25,10 @@ export const DISCONNECTED = "OpenRouter is disconnected and its key is gone from
 export const KEYS_LINK = "Delete the key on OpenRouter too";
 export const CREDITS_PAGE = "https://openrouter.ai/settings/credits";
 
+export const FREE_CLOUD = "Use free cloud models to save cost";
+export const FREE_CLOUD_NOTE = "Auto tries this computer first, then a free model that can do the task, then a paid one.";
+export const FREE_CLOUD_OFF_LINE = "Works once OpenRouter is connected.";
+
 /** Which of OpenRouter's providers may see chats, by the saved data policy. */
 export function policyLine({ dataPolicy: policy, retain, roster }: OpenRouterView): string {
   if (policy === "zdr") return "Chats go only to providers that keep nothing.";
@@ -32,7 +36,7 @@ export function policyLine({ dataPolicy: policy, retain, roster }: OpenRouterVie
   if (!retain) return "Chats go only to providers that don't keep them for training.";
   // The switch opens the door to these only when the OpenRouter account does too.
   return roster.some((m) => m.place !== null && m.trains)
-    ? "Free models may keep chats. The ones marked Trains on prompts may learn from them, because your OpenRouter account allows it."
+    ? "Free models may keep chats. The ones marked Provider may train on prompts may learn from them, because your OpenRouter account allows it."
     : "Free models may keep chats, but don't train on them.";
 }
 

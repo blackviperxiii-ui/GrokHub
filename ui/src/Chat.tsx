@@ -1132,7 +1132,9 @@ function LogItem({
           why={item.why}
           underBar={item.underBar}
           warning={item.warning}
+          savedTokens={item.savedTokens}
           cloudReady={routeView.cloudReady}
+          frontierReady={routeView.frontierReady}
           resourcesFree={routeView.resourcesFree}
           allowRetry={routeView.effective !== "always_local" && !routeView.forced}
           onRetryFrontier={() => onRecoverTurn("retry_frontier")}

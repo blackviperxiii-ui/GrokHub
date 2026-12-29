@@ -704,6 +704,7 @@ const EMPTY_AI_MODELS = {
     paid: [],
     paidReady: false,
     retain: false,
+    freeCloud: true,
     freeLimit: null,
     freeRemaining: null,
     today: null,
@@ -1179,6 +1180,11 @@ export function initScript(theme = "ops-dark") {
         case "refresh_openrouter_models":
         case "set_openrouter_retain":
           return fix.aiModels;
+        case "set_free_cloud":
+          fix.aiModels.openrouter.freeCloud = args.on;
+          return structuredClone(fix.aiModels);
+        case "ask_free_cloud":
+          return window.__GROKHUB_FREE_CLOUD_ASK__ || "never";
         case "get_ai_models":
         case "add_ai_provider":
         case "allow_ai_provider":
@@ -1196,6 +1202,7 @@ export function initScript(theme = "ops-dark") {
             forced: false,
             forcedWhy: null,
             cloudReady: true,
+            frontierReady: true,
             offline: false,
             resourcesFree: true,
           };
@@ -1208,6 +1215,7 @@ export function initScript(theme = "ops-dark") {
             forced: false,
             forcedWhy: null,
             cloudReady: true,
+            frontierReady: true,
             offline: false,
             resourcesFree: true,
           };
@@ -1229,14 +1237,16 @@ export function initScript(theme = "ops-dark") {
           return new Promise((resolve) => {
             setTimeout(() => {
               emit({ kind: "text", text: text ? ("Got it: " + text) : "Got it." });
-              emit({
-                kind: "modelLine",
-                text: "Gemma 4 E2B",
-                model: "Gemma 4 E2B",
-                place: "local",
-                reason: "local:default",
-                why: "Ran on this computer.",
-              });
+              emit(
+                window.__GROKHUB_MODEL_LINE__ || {
+                  kind: "modelLine",
+                  text: "Gemma 4 E2B",
+                  model: "Gemma 4 E2B",
+                  place: "local",
+                  reason: "local:default",
+                  why: "Ran on this computer.",
+                },
+              );
               emit({ kind: "done", stop: "end_turn" });
               resolve("end_turn");
             }, 40);

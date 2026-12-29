@@ -17,10 +17,12 @@ use nyx_core::model_registry::free_budget::FreeStop;
 use nyx_core::model_registry::free_roster::{
     self as roster, chain, is_free_wire, Need, Privacy, Standing,
 };
+use nyx_core::model_registry::quota::OpenRouterQuota;
 use nyx_core::model_registry::{provider_model_id, split_provider_model, Registry};
 use serde::Serialize;
 use serde_json::Value;
 
+use super::cost_aware;
 use super::providers::{self, openrouter};
 use crate::client::{ClientError, ContentPart, InputItem, ResponsesRequest};
 use crate::harness::{egress_dest, guard_provider, EgressReq, GateOutcome};
@@ -31,6 +33,7 @@ const NONE_SEES: &str =
     "None of the free models that can read images is available right now. Try again in a few minutes, or pick another model.";
 const NONE_FITS: &str =
     "No free model is available right now. Try again in a few minutes, or pick another model.";
+const OFF_ALONE: &str = "Free cloud models are turned off. Turn them on in Settings → AI models, or pick another model.";
 /// The route rule of a turn the free order placed.
 pub const RULE: &str = "openrouter:free_chain";
 /// The route rule of a turn sent to the paid model the person picked.
@@ -78,19 +81,47 @@ pub(super) fn need_of(req: &ResponsesRequest) -> Need {
 }
 
 /// The free models that may take a step now, first to last: `first` leads
-/// when it can take it. One that just failed waits its turn out.
+/// when it can take it. One that just failed waits its turn out. Behind
+/// `first`, `private` text goes only where nobody trains on it.
 pub(super) fn next(
     config_dir: &Path,
     need: &Need,
     first: Option<&str>,
+    private: bool,
     now_ms: u64,
 ) -> Vec<String> {
     let mut order = chain(&roster::load(config_dir), &privacy(config_dir), need, first);
     let benched = super::user_bench::load(config_dir);
     order.retain(|wire| {
         let id = provider_model_id(openrouter::ID, wire);
-        !benched.matches_model(&id) && !super::live::cooling(config_dir, &id, now_ms)
+        !benched.matches_model(&id)
+            && !super::live::cooling(config_dir, &id, now_ms)
+            && (!private || Some(wire.as_str()) == first || cost_aware::keeps_quiet(wire))
     });
+    order
+}
+
+/// The free models the router may give a step on its own, first to last.
+/// `account` and `providers` are what this decision already read. None until
+/// OpenRouter's own list was read: the bundled one may name models it dropped.
+pub(super) fn lane_models(
+    config_dir: &Path,
+    need: &Need,
+    private: bool,
+    account: &OpenRouterQuota,
+    providers: &[String],
+    now_ms: u64,
+) -> Vec<String> {
+    let ready = providers.iter().any(|id| id == openrouter::ID)
+        && account.permits(true)
+        && account.limited_until_ms <= now_ms
+        && read_at(config_dir) > 0;
+    if !ready {
+        return Vec::new();
+    }
+    let need = cost_aware::with_room(*need);
+    let mut order = next(config_dir, &need, None, private, now_ms);
+    order.retain(|wire| cost_aware::may_send(wire, &need, private));
     order
 }
 
@@ -164,6 +195,8 @@ pub(super) enum Choice {
 pub(super) struct Step {
     pub need: Need,
     pub sensitive: bool,
+    /// Its text holds something private.
+    pub private: bool,
     /// A person waits for the answer (a paid pick answers only those).
     pub facing: bool,
     /// The router already gave the step to this computer's own model.
@@ -190,7 +223,15 @@ pub(super) fn choose(config_dir: &Path, step: &Step, now_ms: u64) -> Option<Choi
             .then_some(Choice::Model(id, PICK_RULE));
     }
     let first = ready
-        .then(|| next(config_dir, &step.need, pick.as_deref(), now_ms))
+        .then(|| {
+            next(
+                config_dir,
+                &step.need,
+                pick.as_deref(),
+                step.private,
+                now_ms,
+            )
+        })
         .and_then(|order| order.into_iter().next());
     if first.is_none() && step.local {
         return None;
@@ -214,6 +255,8 @@ pub(super) fn apply(choice: &Choice, route: &mut super::Route, reg: &Registry) {
             let name = reg.get(id).map_or(id.as_str(), |r| r.meta.id.as_str());
             route.reason = if *rule == PICK_RULE {
                 format!("You picked {name}.")
+            } else if *rule != RULE {
+                format!("{name} is the cheapest model that can take this.")
             } else {
                 format!("Free models only is on, and {name} is the first one that can take this.")
             };
@@ -245,6 +288,7 @@ pub(super) fn pause_text(rule: &str) -> Option<&'static str> {
     match rule {
         NO_VISION_RULE => Some(NONE_SEES),
         NO_FIT_RULE => Some(NONE_FITS),
+        cost_aware::OFF_RULE => Some(OFF_ALONE),
         // The line the gate stops a turn with, which the chat knows.
         DAY_SPENT_RULE => Some(FreeStop::DailyCap { until_ms: 0 }.message()),
         _ => None,
@@ -270,7 +314,11 @@ pub(crate) fn check_paid_service(config_dir: &Path, url: &str) -> Result<(), Cli
 /// free models may answer, it must name free models and nothing that is
 /// billed apart from the model.
 pub(super) fn check_send(config_dir: &Path, url: &str, body: &Value) -> Result<(), ClientError> {
-    if !on(config_dir) || crate::client::loopback_http(url) || costs_nothing(url, body) {
+    // A free model the router picked is held to the same: its request never
+    // names a paid model, so a paid answer is always a decision of its own.
+    let free = body["model"].as_str().is_some_and(providers::is_free_model);
+    let strict = on(config_dir) || (free && super::free_gate::routed().is_some());
+    if !strict || crate::client::loopback_http(url) || costs_nothing(url, body) {
         return Ok(());
     }
     Err(stopped())
@@ -515,6 +563,36 @@ pub(super) fn free_wire(model: &str) -> Option<&str> {
     split_provider_model(model)
         .filter(|(provider, wire)| *provider == openrouter::ID && is_free_wire(wire))
         .map(|(_, wire)| wire)
+}
+
+thread_local! {
+    static SERVED: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
+/// The model a reply on this thread says wrote it, for [`shown_name`].
+pub(super) fn note_served(model: &str) {
+    SERVED.with(|s| s.set(Some(model.to_string())));
+}
+
+/// What the chat calls the free model that answered: the one OpenRouter says it
+/// used, when a request named several, else `model`. Without the maker and the
+/// "(free)" OpenRouter puts around it.
+pub(super) fn shown_name(config_dir: &Path, model: &str) -> Option<String> {
+    let asked = free_wire(model)?;
+    let served = SERVED.with(|s| s.take());
+    let models = roster::load(config_dir).models;
+    let named = |id: &str| {
+        models
+            .iter()
+            .find(|m| m.id == id || m.id.strip_suffix(":free") == Some(id))
+    };
+    let name = &served
+        .as_deref()
+        .and_then(named)
+        .or_else(|| named(asked))?
+        .name;
+    let name = name.trim().trim_end_matches("(free)").trim_end();
+    Some(name.split_once(": ").map_or(name, |(_, n)| n).to_string())
 }
 
 #[cfg(test)]

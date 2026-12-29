@@ -206,6 +206,26 @@ pub(crate) async fn set_openrouter_retain(
     off_main(move || openrouter_account::set_retain(&dir, on)).await?
 }
 
+/// Whether Auto may answer with free cloud models to save cost.
+#[tauri::command]
+pub(crate) async fn set_free_cloud(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::set_free_cloud(&dir, on)).await?
+}
+
+/// Whether to ask about free cloud models, which happens once per person.
+#[tauri::command]
+pub(crate) async fn ask_free_cloud(
+    state: State<'_, ShellState>,
+) -> Result<openrouter_account::FreeCloudAsk, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::ask_free_cloud(&dir)).await?
+}
+
 /// ChatGPT plan status: signed in or not, whether OpenAI is allowed, models.
 #[tauri::command]
 pub(crate) async fn chatgpt_plan_status(

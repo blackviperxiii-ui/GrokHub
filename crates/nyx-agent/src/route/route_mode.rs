@@ -89,6 +89,8 @@ pub struct RouteModeView {
     pub forced: bool,
     pub forced_why: Option<String>,
     pub cloud_ready: bool,
+    /// A paid model can take a retry: more than free cloud models is set up.
+    pub frontier_ready: bool,
     pub offline: bool,
     pub resources_free: bool,
 }
@@ -118,7 +120,13 @@ pub fn save(dir: &Path, mode: RouteMode) -> Result<RouteMode, String> {
     Ok(mode)
 }
 
-pub fn view(dir: &Path, cloud_ready: bool, offline: bool, resources_free: bool) -> RouteModeView {
+pub fn view(
+    dir: &Path,
+    cloud_ready: bool,
+    frontier_ready: bool,
+    offline: bool,
+    resources_free: bool,
+) -> RouteModeView {
     let mode = load(dir);
     let private = nyx_core::offline::enabled();
     let forced = offline || private;
@@ -136,6 +144,7 @@ pub fn view(dir: &Path, cloud_ready: bool, offline: bool, resources_free: bool) 
         forced,
         forced_why,
         cloud_ready: cloud_ready && !forced,
+        frontier_ready: frontier_ready && !forced,
         offline,
         resources_free: resources_free && !offline,
     }
@@ -163,7 +172,7 @@ pub fn note_override(dir: &Path, conversation_id: &str, kind: TurnOverride) -> R
         super::escalate::retry_on_frontier(conversation_id);
     }
     write_override(dir, conversation_id, kind)?;
-    let _ = super::telemetry::record_user_override(dir, kind, nyx_core::now_ms());
+    let _ = super::telemetry::record_user_override(dir, conversation_id, kind, nyx_core::now_ms());
     Ok(())
 }
 
@@ -283,7 +292,11 @@ fn steer_now(dir: &Path, conversation_id: &str) -> Steer {
 /// First matching local or cloud rule id, for the pill tooltip.
 pub fn reason_code(rules: &[String], local: bool) -> String {
     const LOCAL: &[&str] = &[
+        "cost:escalate_free_rate_limit",
+        "cost:escalate_free_weak",
+        "cost:escalate_free_error",
         "mode:keep_local",
+        "cost:privacy_local",
         "mode:always_local",
         "stage0:local_only",
         "privacy:local_only",
@@ -293,6 +306,8 @@ pub fn reason_code(rules: &[String], local: bool) -> String {
         "local:no_keys",
         "voice:local_only",
         "code:local_only",
+        "cost:strongest_local",
+        "cost:local_warm",
         "stage3:fits",
         "stage3:loop_lock",
         "size:warm_local",
@@ -307,10 +322,21 @@ pub fn reason_code(rules: &[String], local: bool) -> String {
         "handoff:refused",
     ];
     const CLOUD: &[&str] = &[
+        "cost:escalate_free_rate_limit",
+        "cost:escalate_free_weak",
+        "cost:escalate_free_error",
         "mode:retry_frontier",
         "mode:prefer_cloud",
         "stage0:retry_frontier",
         "stage0:prefer_cloud",
+        "cost:escalate_local_to_free",
+        "cost:strongest_free",
+        "cost:free_local_busy",
+        "cost:free_local_limit",
+        "cost:free_local_cold",
+        "cost:frontier_hard",
+        "cost:frontier_free_quota",
+        "cost:free_disabled",
         "stage1:contended",
         "stage2:online_kind",
         "stage2:context",
@@ -524,7 +550,8 @@ mod tests {
     fn view_forces_always_local_when_offline() {
         let d = dir("view");
         save(&d, RouteMode::PreferCloud).unwrap();
-        let v = view(&d, true, true, true);
+        let v = view(&d, true, true, true, true);
+        assert!(!v.frontier_ready);
         assert_eq!(v.mode, RouteMode::PreferCloud);
         assert_eq!(v.effective, RouteMode::AlwaysLocal);
         assert!(v.forced);

@@ -40,6 +40,20 @@ export const ROUTE_WHY: Record<string, string> = {
   "stage3:cold": "Used the cloud because no local model was ready.",
   "stage3:fits": "Ran on this computer because the local model was ready and up to it.",
   "stage4:two_strikes": "Moved to cloud after this computer's model missed twice in a row.",
+  "cost:local_warm": "Ran locally — this computer could handle it.",
+  "cost:free_local_cold": "Used a free cloud model — local model wasn't loaded.",
+  "cost:free_local_limit": "Used a free cloud model — task exceeded the local limit.",
+  "cost:free_local_busy": "Used a free cloud model — this computer was busy.",
+  "cost:frontier_hard": "Used frontier — this task needs a stronger model.",
+  "cost:frontier_free_quota": "Used frontier — free requests are used up or saved for larger tasks.",
+  "cost:escalate_free_rate_limit": "Switched — the free model hit a rate limit.",
+  "cost:escalate_free_weak": "Switched — the free model's answer needed a stronger model.",
+  "cost:escalate_free_error": "Switched — the free model failed.",
+  "cost:escalate_local_to_free": "Switched to a free cloud model — local attempts didn't complete.",
+  "cost:privacy_local": "Ran locally — private chat or sensitive content.",
+  "cost:free_disabled": "Free cloud models are turned off.",
+  "cost:strongest_local": "Ran locally — the strongest model available right now.",
+  "cost:strongest_free": "Used a free cloud model — the strongest model available right now.",
   "local:default": "Ran on this computer.",
   "cloud:default": "Ran on a cloud model.",
 };
@@ -55,9 +69,15 @@ export function routeWhy(code: string | undefined, why?: string | null): string 
   return ROUTE_WHY_FALLBACK;
 }
 
+/** The quiet line under the reason when a turn left a paid model alone. */
+export function savedLine(tokens: number | undefined): string | null {
+  return tokens && tokens > 0 ? `Estimated ${tokens.toLocaleString("en-US")} frontier tokens saved` : null;
+}
+
 export function pillLabel(place: string | undefined, model: string): string {
   const name = model.trim() || "model";
   if (place === "cloud") return `Cloud · ${name}`;
+  if (place === "free") return `Free · ${name}`;
   if (place === "local") return `Local · ${name}`;
   return name;
 }
