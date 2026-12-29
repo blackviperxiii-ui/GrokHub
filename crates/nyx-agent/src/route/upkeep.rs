@@ -61,6 +61,8 @@ pub struct Upkeep {
     /// A provider you added gave no list: when to ask again, and how many
     /// times in a row it hasn't.
     retry: Option<(u64, u32)>,
+    /// The last look found no internet.
+    offline: bool,
 }
 
 /// The sources that are providers you added.
@@ -77,12 +79,18 @@ impl Upkeep {
             last_fold_ms: None,
             last_learn_ms: None,
             retry: None,
+            offline: false,
         }
     }
 
     /// Fold health when a minute has passed, and refresh when one is due.
     pub fn tick(&mut self, config_dir: &Path, now_ms: u64, sign_in: &SignIn) -> Ran {
         let mut ran = Ran::default();
+        let offline = super::connectivity::state() == super::connectivity::NetState::Offline;
+        let back = std::mem::replace(&mut self.offline, offline) && !offline;
+        if !offline {
+            super::free_roster::refresh_if_due(config_dir, back, now_ms);
+        }
         if self
             .last_fold_ms
             .is_none_or(|t| now_ms.saturating_sub(t) >= FOLD_EVERY_MS)
@@ -257,9 +265,11 @@ fn refresh(config_dir: &Path, now_ms: u64, sign_in: &SignIn) -> (RefreshDone, Ve
         now_ms,
         xai_bearer: bearer.clone(),
     });
-    // Probes and evals run only on a plan sign-in (included routes); a key
-    // rebuilds the table from metadata.
-    let plan = bearer.as_deref().filter(|_| credential == Credential::Plan);
+    // Probes and evals run only on a plan sign-in (included routes), and not
+    // while only free models may answer; a key rebuilds the table from metadata.
+    let plan = bearer
+        .as_deref()
+        .filter(|_| credential == Credential::Plan && !super::free_roster::on(config_dir));
     if let Some(b) = plan {
         while probe_next(config_dir, credential, nyx_core::now_ms(), &mut |m, c| {
             probe_model(config_dir, b, m, c)

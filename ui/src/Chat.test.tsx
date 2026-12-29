@@ -116,6 +116,7 @@ vi.mock("./autoSetupApi", () => auto);
 vi.mock("./api", () => ({
   // The helper strip above the composer: no helper runs in these tests.
   getQueue: () => Promise.resolve({ todos: [], tasks: [] }),
+  getAiModels: () => Promise.reject(new Error("no providers")),
   onTasksChanged: () => Promise.resolve(() => {}),
   workboardAddFromSession: () => Promise.resolve({ columns: [], archived: [], stamp: 1, swept: null, queueNote: null }),
   steerTask: () => Promise.resolve({ todos: [], tasks: [] }),

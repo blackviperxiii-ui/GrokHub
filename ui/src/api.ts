@@ -6901,14 +6901,46 @@ export interface AiModelsView {
   status: string;
 }
 
+/** One free OpenRouter model (`Listed` in crates/nyx-agent/src/route/free_roster.rs). */
+export interface OpenRouterFreeModel {
+  id: string;
+  name: string;
+  tools: boolean;
+  vision: boolean;
+  /** null: nobody says. */
+  trains: boolean | null;
+  retains: boolean | null;
+  /** Its place in the automatic order, from 1; null when it isn't in it. */
+  place: number | null;
+  note: "accountPrivacy" | "appPrivacy" | "resting" | "degraded" | "alias" | null;
+}
+
+export interface OpenRouterPaidModel {
+  id: string;
+  /** USD per million tokens. */
+  priceIn: number;
+  priceOut: number;
+}
+
 /** The OpenRouter section (src-tauri/src/openrouter_account.rs). Never a key or a code. */
 export interface OpenRouterView {
   connection: "disconnected" | "notAllowed" | "connected" | "reconnect" | "keychainOff";
   /** What stops free models right now on a connection that is fine. */
   pause: "rateLimited" | "dailyCap" | "noCredit" | null;
   offline: boolean;
-  /** Auto picks only free models there. */
+  /** Only free models may answer, anywhere in the app. */
   freeOnly: boolean;
+  /** The model picked, by OpenRouter's own id. */
+  pick: string | null;
+  /** The free models, the automatic order first. */
+  roster: OpenRouterFreeModel[];
+  /** When OpenRouter's list of free models was last read; 0 is never. */
+  rosterReadMs: number;
+  paid: OpenRouterPaidModel[];
+  /** The account has credit a paid model can use. */
+  paidReady: boolean;
+  /** Free models that keep prompts, but don't train on them, may answer. */
+  retain: boolean;
   freeLimit: number | null;
   freeRemaining: number | null;
   /** 0 just after connecting, while the list loads. */
@@ -7031,9 +7063,18 @@ export function checkOpenRouter(): Promise<AiModelsView> {
   return invoke<AiModelsView>("check_openrouter");
 }
 
-/** Auto uses only free OpenRouter models, or paid ones too. */
-export function setOpenRouterFreeOnly(on: boolean): Promise<AiModelsView> {
-  return invoke<AiModelsView>("set_openrouter_free_only", { on });
+/** Who answers: "auto", "free" (Free — automatic) or an OpenRouter model id. */
+export function pickOpenRouterModel(choice: string): Promise<AiModelsView> {
+  return invoke<AiModelsView>("pick_openrouter_model", { choice });
+}
+
+/** Reads OpenRouter's list of free models, with `due` only when it is four hours old. */
+export function refreshOpenRouterModels(due: boolean): Promise<AiModelsView> {
+  return invoke<AiModelsView>("refresh_openrouter_models", { due });
+}
+
+export function setOpenRouterRetain(on: boolean): Promise<AiModelsView> {
+  return invoke<AiModelsView>("set_openrouter_retain", { on });
 }
 
 export interface ChatGptPlanModel {

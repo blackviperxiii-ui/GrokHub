@@ -673,6 +673,12 @@ const EMPTY_AI_MODELS = {
     pause: null,
     offline: false,
     freeOnly: false,
+    pick: null,
+    roster: [],
+    rosterReadMs: 0,
+    paid: [],
+    paidReady: false,
+    retain: false,
     freeLimit: null,
     freeRemaining: null,
     freeModels: 0,
@@ -1139,7 +1145,9 @@ export function initScript(theme = "ops-dark") {
         case "connect_openrouter_key":
         case "disconnect_openrouter":
         case "check_openrouter":
-        case "set_openrouter_free_only":
+        case "pick_openrouter_model":
+        case "refresh_openrouter_models":
+        case "set_openrouter_retain":
           return fix.aiModels;
         case "get_ai_models":
         case "add_ai_provider":

@@ -137,17 +137,24 @@ struct Doc {
     _updated: Option<String>,
     #[serde(default)]
     retired: Vec<String>,
+    /// OpenRouter's free models in the order "Free — automatic" tries them.
+    #[serde(default)]
+    free_chain: Vec<String>,
     #[serde(default)]
     model: Vec<Profile>,
 }
 
 /// Parse a profiles document (the bundled file or a user's overrides).
 pub fn parse(text: &str) -> Result<Vec<Profile>, String> {
+    parse_doc(text).map(|doc| doc.model)
+}
+
+fn parse_doc(text: &str) -> Result<Doc, String> {
     let doc: Doc = toml::from_str(text).map_err(|e| e.to_string())?;
     if doc.schema != SCHEMA {
         return Err(format!("schema {} (this build reads {SCHEMA})", doc.schema));
     }
-    Ok(doc.model)
+    Ok(doc)
 }
 
 fn bundled_doc() -> &'static Doc {
@@ -190,6 +197,8 @@ pub fn apply_overrides(base: &[Profile], overrides: &[Profile]) -> Vec<Profile> 
 
 struct Installed {
     rows: Arc<[Profile]>,
+    /// The user's own order. Empty: the bundled one stands.
+    free_chain: Vec<String>,
     error: Option<String>,
 }
 
@@ -207,19 +216,25 @@ pub fn override_path(config_dir: &Path) -> PathBuf {
 /// and its error kept for [`override_error`]; the bundled rows stand.
 pub fn install_overrides(config_dir: &Path) {
     let path = override_path(config_dir);
-    let (rows, error) = match std::fs::read_to_string(&path) {
-        Ok(text) => match parse(&text) {
-            Ok(over) => (apply_overrides(bundled_rows(), &over), None),
+    let (rows, free_chain, error) = match std::fs::read_to_string(&path) {
+        Ok(text) => match parse_doc(&text) {
+            Ok(over) => (
+                apply_overrides(bundled_rows(), &over.model),
+                over.free_chain,
+                None,
+            ),
             Err(e) => (
                 bundled_rows().to_vec(),
+                Vec::new(),
                 Some(format!("{}: {e}", path.display())),
             ),
         },
-        Err(_) => (bundled_rows().to_vec(), None),
+        Err(_) => (bundled_rows().to_vec(), Vec::new(), None),
     };
     if let Ok(mut cell) = installed().write() {
         *cell = Some(Installed {
             rows: rows.into(),
+            free_chain,
             error,
         });
     }
@@ -423,6 +438,23 @@ pub fn get(id: &str) -> Option<Profile> {
         return None;
     }
     find_in(&current(), id).cloned()
+}
+
+/// The row whose key is exactly `key`, `:free` included: a free variant never
+/// reads the paid model's row.
+pub(super) fn exact(key: &str) -> Option<Profile> {
+    current().iter().find(|p| p.key == key).cloned()
+}
+
+/// The order "Free — automatic" tries free models in: the user's own, else
+/// the bundled one.
+pub fn free_chain() -> Vec<String> {
+    installed()
+        .read()
+        .ok()
+        .and_then(|cell| cell.as_ref().map(|i| i.free_chain.clone()))
+        .filter(|own| !own.is_empty())
+        .unwrap_or_else(|| bundled_doc().free_chain.clone())
 }
 
 /// The Grok lane seed for an id: its own row's, or a family row's when

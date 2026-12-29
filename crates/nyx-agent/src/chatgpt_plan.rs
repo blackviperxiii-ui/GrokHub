@@ -434,6 +434,7 @@ pub fn stream_model(
             "Allow OpenAI in Settings before chats use your ChatGPT plan.".into(),
         ));
     }
+    crate::route::free_roster::check_paid_service(config_dir, RESPONSES_URL)?;
     let token = access_token(config_dir).map_err(ClientError::Protocol)?;
     guard_plan(config_dir, RESPONSES_URL, data).map_err(ClientError::Protocol)?;
     let draft =

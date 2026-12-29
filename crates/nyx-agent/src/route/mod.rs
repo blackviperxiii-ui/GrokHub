@@ -26,6 +26,7 @@ pub mod difficulty;
 pub mod escalate;
 pub mod feedback;
 pub mod fleet_compute;
+pub mod free_roster;
 pub mod frontier_usage;
 pub mod gaming;
 pub mod goal;

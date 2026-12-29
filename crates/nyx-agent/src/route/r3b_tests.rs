@@ -385,6 +385,7 @@ fn base_urls_are_https_hosts_and_xai_is_built_in() {
         base_url: "https://api.anthropic.com".into(),
         added_at: 0,
         free_only: false,
+        pick: None,
     };
     assert_eq!(
         (a.models_url(), a.call_url()),
@@ -2784,6 +2785,7 @@ fn set_routing_with_zdr_sends_provider_zdr_and_never_a_sort_or_a_models_list() {
         &mut b,
         &Routing {
             data: "allow".into(),
+            ..Routing::default()
         },
     );
     assert_eq!(
@@ -2793,7 +2795,13 @@ fn set_routing_with_zdr_sends_provider_zdr_and_never_a_sort_or_a_models_list() {
     // An old saved setting with a sort and a fallback keeps only its data part.
     let old: Routing =
         serde_json::from_value(json!({"sort": "price", "fallback": true, "data": "zdr"})).unwrap();
-    assert_eq!(old, Routing { data: "zdr".into() });
+    assert_eq!(
+        old,
+        Routing {
+            data: "zdr".into(),
+            ..Routing::default()
+        }
+    );
     // Set as the cabin sets it, a real call to openrouter.ai carries zdr and
     // nothing else of OpenRouter's routing.
     let (dir, wire) = setup("r3b-routing-zdr");
@@ -3533,7 +3541,7 @@ fn a_chats_session_id_is_a_hash_of_its_id_never_its_text() {
     assert!(providers::openrouter_session_id("  ").is_none());
     // With no backup and no conversation, only the provider field is added.
     let mut b = json!({"model": "vendor/a"});
-    providers::apply_openrouter_picks(&mut b, None, "");
+    providers::apply_openrouter_picks(&mut b, &[], "");
     assert_eq!(b, json!({"model": "vendor/a"}));
 }
 
@@ -3976,73 +3984,18 @@ fn probe_setup(label: &str, status: u16, body: &str) -> (PathBuf, Arc<ProbeWire>
     (dir, wire, reg)
 }
 
-fn tally(reg: &Registry) -> (u32, u32, u32) {
-    let p = reg.get(TRIAL_MODEL).unwrap().probation.clone().unwrap();
-    (p.calls, p.ok, p.probes)
-}
-
 #[test]
-fn a_tryout_probe_counts_a_tool_call_that_answers_and_one_that_does_not() {
-    let call = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"record_number","arguments":"{\"n\":7}"}}]}}]}"#;
-    let (dir, wire, mut reg) = probe_setup("trial-probe-pass", 200, call);
-    assert_eq!(super::trial::run_probes(&dir, &mut reg, NOW), 1);
-    assert_eq!(tally(&reg), (1, 1, 1));
-    // The probe goes as the model's own answer: no backup, a small cap, the tool.
-    let sent: serde_json::Value = serde_json::from_str(&wire.sent.lock().unwrap()[0]).unwrap();
-    assert!(sent.get("models").is_none(), "{sent}");
-    assert_eq!(sent["max_tokens"], json!(512));
-    assert!(sent.to_string().contains("record_number"));
-    // The second of the day is the text probe; a third waits for tomorrow.
-    super::trial::run_probes(&dir, &mut reg, NOW + 1);
-    assert_eq!(tally(&reg), (2, 1, 2));
-    assert_eq!(super::trial::run_probes(&dir, &mut reg, NOW + 2), 0);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn a_limit_on_a_probe_counts_against_the_account_not_the_model() {
-    let (dir, wire, mut reg) = probe_setup(
-        "trial-probe-limit",
-        429,
-        r#"{"error":{"code":429,"message":"Rate limit exceeded: free-models-per-day"}}"#,
-    );
-    assert_eq!(super::trial::run_probes(&dir, &mut reg, NOW), 1);
-    assert_eq!(tally(&reg), (0, 0, 0));
-    assert_eq!(wire.sent.lock().unwrap().len(), 1);
-    // A server error is the model's.
-    let (dir2, _wire, mut reg2) = probe_setup("trial-probe-502", 502, r#"{"error":{"code":502}}"#);
-    super::trial::run_probes(&dir2, &mut reg2, NOW);
-    assert_eq!(tally(&reg2), (1, 0, 1));
-    for d in [dir, dir2] {
-        let _ = std::fs::remove_dir_all(d);
-    }
-}
-
-#[test]
-fn no_grant_means_no_probe() {
-    let dir = test_dir("trial-probe-nogrant");
-    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
-    let wire = Arc::new(ProbeWire {
-        status: 200,
-        body: OR_REPLY.into(),
-        sent: Mutex::new(Vec::new()),
+fn a_refresh_asks_a_free_model_on_tryout_for_nothing() {
+    let (dir, wire, _) = probe_setup("trial-no-probe", 200, OR_REPLY);
+    super::refresh::run_refresh(&super::refresh::RefreshJob {
+        config_dir: dir.clone(),
+        sources: Vec::new(),
+        credential: Default::default(),
+        named: Vec::new(),
+        default_model: String::new(),
+        now_ms: NOW + 7 * 60 * 60 * 1000,
+        xai_bearer: None,
     });
-    providers::use_transport_for(&dir, wire.clone());
-    add_provider(&dir, OR_URL, KEY, NOW).unwrap();
-    let or = |ids: &[&str]| {
-        Listing::new(
-            SourceKind::OpenAiCompatible,
-            ids.iter().map(|id| ModelMeta::bare(id)).collect(),
-        )
-    };
-    let mut reg = Registry::default();
-    reg.apply_refresh(&[or(&["openrouter/vendor/old:free"])], &[], NOW);
-    reg.apply_refresh(
-        &[or(&["openrouter/vendor/old:free", TRIAL_MODEL])],
-        &[],
-        NOW,
-    );
-    assert_eq!(super::trial::run_probes(&dir, &mut reg, NOW), 0);
     assert!(wire.sent.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }

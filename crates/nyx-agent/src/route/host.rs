@@ -44,12 +44,10 @@ impl Default for HostRouting {
     }
 }
 
-/// The router's settings in `config_dir`'s `app.json`. A missing, oversized or
-/// unreadable file, or a value this build can't read, gives that default.
-/// Legacy cap/ceiling keys are ignored.
-pub fn read(config_dir: &Path) -> HostRouting {
+/// `app.json` as it stands; null when it is missing, oversized or unreadable.
+fn saved(config_dir: &Path) -> Value {
     let path = config_dir.join(APP_JSON);
-    let raw = std::fs::metadata(&path)
+    std::fs::metadata(&path)
         .ok()
         .filter(|m| m.len() <= APP_JSON_CAP)
         .and_then(|_| std::fs::read_to_string(&path).ok())
@@ -57,7 +55,14 @@ pub fn read(config_dir: &Path) -> HostRouting {
             // A file saved with a byte-order mark still reads.
             serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
         })
-        .unwrap_or(Value::Null);
+        .unwrap_or(Value::Null)
+}
+
+/// The router's settings in `config_dir`'s `app.json`. A missing, oversized or
+/// unreadable file, or a value this build can't read, gives that default.
+/// Legacy cap/ceiling keys are ignored.
+pub fn read(config_dir: &Path) -> HostRouting {
+    let raw = saved(config_dir);
     let flag = |key: &str| raw.get(key).and_then(Value::as_bool);
     let local_model = flag("localModel").unwrap_or(true);
     HostRouting {
@@ -68,6 +73,11 @@ pub fn read(config_dir: &Path) -> HostRouting {
             .and_then(|v| serde_json::from_value::<Routing>(v.clone()).ok())
             .unwrap_or_default(),
     }
+}
+
+/// Whether `app.json` holds an OpenRouter data policy already.
+pub fn routing_saved(config_dir: &Path) -> bool {
+    saved(config_dir).get("providerRouting").is_some()
 }
 
 /// Hands `s` to the router.
@@ -126,7 +136,8 @@ mod tests {
                 local_model: true,
                 prompt_cleanup: false,
                 routing: Routing {
-                    data: String::new()
+                    data: String::new(),
+                    retain: false,
                 },
             }
         );
@@ -148,7 +159,10 @@ mod tests {
             HostRouting {
                 local_model: true,
                 prompt_cleanup: true,
-                routing: Routing { data: "zdr".into() },
+                routing: Routing {
+                    data: "zdr".into(),
+                    ..Routing::default()
+                },
             }
         );
     }
@@ -171,7 +185,8 @@ mod tests {
                 local_model: true,
                 prompt_cleanup: false,
                 routing: Routing {
-                    data: String::new()
+                    data: String::new(),
+                    retain: false,
                 },
             }
         );

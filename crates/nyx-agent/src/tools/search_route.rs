@@ -312,9 +312,11 @@ pub fn apply_xai_search_tools(tools: &mut Vec<Value>, prefer_x_search: bool) {
     }
 }
 
-/// OpenRouter user opt-in status from config (`false` by default).
+/// OpenRouter user opt-in status from config (`false` by default). Its web
+/// search is billed whatever the model, so it is off while only free models
+/// may answer.
 pub fn openrouter_opt_in(config_dir: &std::path::Path) -> bool {
-    Settings::load(config_dir).openrouter_web_search
+    !crate::route::free_roster::on(config_dir) && Settings::load(config_dir).openrouter_web_search
 }
 
 /// Heuristic check for whether a provider HTTP/API error came from a native search tool

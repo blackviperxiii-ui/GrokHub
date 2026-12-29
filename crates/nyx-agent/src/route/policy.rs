@@ -436,28 +436,7 @@ pub fn approved(reg: &Registry, id: &str, grok_build: bool, spend: &Spend) -> bo
     }
 }
 
-/// A model that answers something other than a chat (a safety classifier,
-/// an embedding or rerank model): Auto never adds it to its pool. Matched on
-/// whole words of the id (`llama-guard-4`, `text-embedding-3`), so
-/// `vanguard-70b` stays a chat model; the router also leaves out a model
-/// whose listing says it answers in something other than text.
-pub fn utility_model(id: &str) -> bool {
-    const WORDS: [&str; 10] = [
-        "safety",
-        "guard",
-        "moderation",
-        "embed",
-        "embedding",
-        "embeddings",
-        "rerank",
-        "reranker",
-        "shield",
-        "shieldgemma",
-    ];
-    id.to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|w| WORDS.contains(&w))
-}
+pub use nyx_core::model_registry::discover::utility_model;
 
 /// A model on a provider you added (R3b), not xAI: only its own sources list it.
 pub fn is_new_provider(reg: &Registry, id: &str) -> bool {

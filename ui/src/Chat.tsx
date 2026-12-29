@@ -156,6 +156,7 @@ import {
   type ActivityDensity,
 } from "./features/activity-density/density";
 import { FindingsCard, RecapCard } from "./TurnExtras";
+import { ModelPicker } from "./features/openrouter-free/ModelPicker";
 import { ComposerRouteToggle } from "./features/route-mode/ComposerRouteToggle";
 import { RoutePill } from "./features/route-mode/RoutePill";
 import { getRouteMode, noteRouteOverride } from "./features/route-mode/api";
@@ -4801,6 +4802,7 @@ function ChatInner({
             onPaste={attach.onPaste}
           />
         </div>
+        {!remote && !embedded && <ModelPicker active={active} />}
         {!remote && !embedded && <ComposerRouteToggle />}
         <Mic
           onText={(words) => setDraft((now) => appendDraft(now, words))}
