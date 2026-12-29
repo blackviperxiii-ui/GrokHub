@@ -924,7 +924,7 @@ mod tests {
             format!("<function=write_file>{{\"content\":\"l1\nl2 </think> {CALL}\"}}</function>"),
             format!("<write_file>{{\"content\":\"l1 </think> {CALL} b"),
             format!("<function=write_file><parameter=text>l1 </think> {CALL} b"),
-            format!("<tool_call>\n<function=write_file>\n<parameter=text>\n<parameter=x>\n1\n</parameter>\n</think>\n<tool_call>\n<function=run_command>{{}}</function>\n</tool_call>\n</parameter>\n</function>\n</tool_call>"),
+            "<tool_call>\n<function=write_file>\n<parameter=text>\n<parameter=x>\n1\n</parameter>\n</think>\n<tool_call>\n<function=run_command>{}</function>\n</tool_call>\n</parameter>\n</function>\n</tool_call>".to_string(),
         ] {
             for before in [
                 "<think>Write.\n",
