@@ -1,0 +1,89 @@
+import { useEffect, useState } from "react";
+import { printLabFleet, printLabTelemetry, type TelemetryView } from "./api";
+import { nextPollMs } from "./pollBackoff";
+import { usePrintLabChanges } from "./printLabEvents";
+import { SIDE_SPOOL } from "./sessionApi";
+import { slotLabel } from "./slotMapping";
+
+export const LINK_POLL_MS = 5_000;
+
+/** The saved printer that matches the model picked in the Slicer. */
+export type PrinterLink =
+  | { kind: "checking" | "none" | "unmatched" | "several" }
+  | { kind: "offline"; name: string }
+  | { kind: "online"; name: string; telemetry: TelemetryView };
+
+const CHECKING: PrinterLink = { kind: "checking" };
+const NOTHING: Record<string, string> = {};
+
+function answers(name: string): Promise<TelemetryView | null> {
+  return printLabTelemetry(name).catch(() => null);
+}
+
+function linkTo(name: string, telemetry: TelemetryView | null): PrinterLink {
+  return telemetry && telemetry.reachable !== false ? { kind: "online", name, telemetry } : { kind: "offline", name };
+}
+
+async function findPrinter(model: string): Promise<PrinterLink> {
+  const { printers } = await printLabFleet();
+  if (printers.length === 0) return { kind: "none" };
+  const seen = await Promise.all(printers.map(async ({ name }) => ({ name, telemetry: await answers(name) })));
+  const ours = seen.filter(({ telemetry: t }) => t?.model && model.toLowerCase().includes(t.model.toLowerCase()));
+  // With two alike, nothing says which one will print.
+  if (ours.length > 1) return { kind: "several" };
+  if (ours.length === 1) return linkTo(ours[0].name, ours[0].telemetry);
+  // A printer that is off can't say which model it is.
+  const only = seen.length === 1 ? seen[0] : null;
+  return only && !only.telemetry?.model ? linkTo(only.name, null) : { kind: "unmatched" };
+}
+
+/** Follows the printer that matches `model` while the page is shown. One that
+ * doesn't answer is asked less and less often. */
+export function usePrinterLink(model: string): PrinterLink {
+  const [link, setLink] = useState<{ model: string; link: PrinterLink } | null>(null);
+  const changes = usePrintLabChanges("printers", "prints");
+  useEffect(() => {
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let known: string | null = null;
+    let failures = 0;
+    const poll = async () => {
+      if (!document.hidden) {
+        const next = await (known === null ? findPrinter(model) : answers(known).then((t) => linkTo(known!, t)))
+          .catch((): PrinterLink => ({ kind: "unmatched" }));
+        if (!live) return;
+        failures = next.kind === "online" ? 0 : failures + 1;
+        // One that was off may come back as another model, so look at all again.
+        known = next.kind === "online" ? next.name : null;
+        setLink({ model, link: next });
+      }
+      timer = setTimeout(() => void poll(), nextPollMs(LINK_POLL_MS, failures));
+    };
+    void poll();
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [model, changes]);
+  return link?.model === model ? link.link : CHECKING;
+}
+
+/** The material in each slot, by slot name. */
+export function loadedSlots(link: PrinterLink): Record<string, string> {
+  if (link.kind !== "online") return NOTHING;
+  const { slots: all, boxes } = link.telemetry;
+  const slots = all.filter((s) => s.material.trim() !== "");
+  // Only CFS units count towards A1, B1 and on. The spool holder is listed beside them.
+  const other = new Map((boxes ?? []).filter((b) => b.kind !== "cfs").map((b) => [b.id, b.kind]));
+  const units = [...new Set(all.map((s) => s.boxId))].filter((id) => !other.has(id)).sort((a, b) => a - b);
+  return Object.fromEntries(slots.flatMap((s) => {
+    const kind = other.get(s.boxId);
+    if (kind === "spool_holder") return [[SIDE_SPOOL, s.material]];
+    return kind === undefined ? [[slotLabel(units.indexOf(s.boxId), s.slotId), s.material]] : [];
+  }));
+}
+
+/** Whether a CFS is connected, whatever the printer's preset says. */
+export function hasCfsBox(link: PrinterLink): boolean {
+  return link.kind === "online" && (link.telemetry.boxes ?? []).some((box) => box.kind === "cfs");
+}

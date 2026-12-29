@@ -1,0 +1,31 @@
+import { useLayoutEffect, useState, type RefObject } from "react";
+
+/** How the Slicer lays out in the room it has. "wide": canvas, inspector and
+ * the chat beside them. "rail": canvas and inspector, with the chat as one of
+ * the inspector's tabs. "stacked": one column that scrolls. */
+export type StudioLayout = "wide" | "rail" | "stacked";
+
+const WIDE = 1900;
+const RAIL = 1240;
+
+export function studioLayout(width: number): StudioLayout {
+  // Not laid out yet.
+  if (width === 0 || width >= WIDE) return "wide";
+  return width >= RAIL ? "rail" : "stacked";
+}
+
+/** Follows the width of the Print Lab page around `inside`. */
+export function useStudioLayout(inside: RefObject<HTMLElement | null>): StudioLayout {
+  const [layout, setLayout] = useState<StudioLayout>("wide");
+  useLayoutEffect(() => {
+    const page = inside.current?.closest<HTMLElement>(".page-shell");
+    if (!page) return;
+    const measure = () => setLayout(studioLayout(page.clientWidth));
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const watch = new ResizeObserver(measure);
+    watch.observe(page);
+    return () => watch.disconnect();
+  }, [inside]);
+  return layout;
+}

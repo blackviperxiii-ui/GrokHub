@@ -47,7 +47,7 @@ const CHIPS: Chip[] = [
   },
 ];
 
-function waitingAsks(asks: ReturnType<PrintLabChatStore["get"]>["asks"]): number {
+export function waitingAsks(asks: ReturnType<PrintLabChatStore["get"]>["asks"]): number {
   return asks.filter(({ item }) => !item.answer).length;
 }
 
@@ -73,13 +73,13 @@ const PANEL_MIN = 480;
 
 /** Beside the tabs, the panel takes the page's height from its top down, so
  * its composer is in view and only its conversation scrolls. */
-function usePanelHeight(open: boolean) {
+function usePanelHeight(fits: boolean) {
   const panel = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     const el = panel.current;
     const page = el?.closest<HTMLElement>(".page-shell");
     const body = el?.parentElement;
-    if (!el || !page || !body) return;
+    if (!fits || !el || !page || !body) return;
     const fit = () => {
       const top = body.getBoundingClientRect().top - page.getBoundingClientRect().top + page.scrollTop;
       const gutter = Number.parseFloat(getComputedStyle(page).paddingBottom) || 0;
@@ -92,7 +92,7 @@ function usePanelHeight(open: boolean) {
     watch.observe(page);
     for (const above of page.children) if (above !== body) watch.observe(above);
     return () => watch.disconnect();
-  }, [open]);
+  }, [fits]);
   return panel;
 }
 
@@ -102,11 +102,14 @@ export function PrintLabChat({
   model,
   onOpenChat,
   store = printLabChat,
+  inRail = false,
 }: {
   /** The model picked on Viewport; empty for the sample cube. */
   model: string;
   onOpenChat?: (chat: string) => void;
   store?: PrintLabChatStore;
+  /** Fills a tab of the Slicer's inspector instead of standing beside the tabs. */
+  inRail?: boolean;
 }) {
   const { open, chat, lines, said, reply, turn, asks, draft, error } = useSyncExternalStore(
     store.subscribe,
@@ -114,10 +117,10 @@ export function PrintLabChat({
   );
   const running = turn !== "none";
   const waiting = waitingAsks(asks) > 0;
-  const panel = usePanelHeight(open);
+  const panel = usePanelHeight(open && !inRail);
   if (!open) return null;
   return (
-    <aside ref={panel} id={PRINT_LAB_CHAT_ID} className="print-lab-chat" aria-label="Print Lab chat">
+    <aside ref={panel} id={PRINT_LAB_CHAT_ID} className="print-lab-chat" data-rail={inRail || undefined} aria-label="Print Lab chat">
       <div className="print-lab-chat-head">
         <h2>{PRODUCT_NAME}</h2>
         {onOpenChat && chat && (

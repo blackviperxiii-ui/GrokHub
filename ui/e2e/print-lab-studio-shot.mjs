@@ -1,0 +1,193 @@
+#!/usr/bin/env node
+// Print Lab's Slicer at laptop, 1080p, 1440p and ultrawide sizes. Checks the
+// layout of each state and saves a picture of it. Exits 1 on a layout problem.
+//
+//   SHOTS_OUT=/tmp/studio node e2e/print-lab-studio-shot.mjs
+
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import { mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { navButton } from "./layout-sweep.mjs";
+import { initScript } from "./mock-tauri.mjs";
+
+const { chromium } = createRequire(import.meta.url)("playwright");
+
+const ROOT = resolve(import.meta.dirname, "..");
+const OUT = resolve(process.env.SHOTS_OUT || "studio-shots");
+const PORT = Number(process.env.SHOTS_PORT || 5197);
+const ORIGIN = `http://127.0.0.1:${PORT}`;
+const SCALE = Number(process.env.SHOTS_SCALE || 1);
+// SHOTS_WIDTH picks one size.
+const SIZES = [[1280, 720], [1920, 1080], [2560, 1440], [3440, 1440]]
+  .filter(([width]) => !process.env.SHOTS_WIDTH || width === Number(process.env.SHOTS_WIDTH));
+/** The control under a visible label. */
+const field = (page, name) => page.locator(".studio label", { has: page.locator("span", { hasText: new RegExp(`^\\s*${name}\\s*$`) }) });
+
+// A finished slice, a send check that passes, and a printer without a CFS.
+const HOOK = `(() => {
+  const orig = window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
+  const SLICED = "cube-sliced.gcode.3mf";
+  const gcode = Array.from({ length: 12 }, (_, i) => {
+    const z = (0.2 * (i + 1)).toFixed(1);
+    return ";LAYER_CHANGE\\n;Z:" + z + "\\nG1 Z" + z + " F600\\n;TYPE:Outer wall\\nG1 X150 Y150\\nG1 X190 Y150 E1\\nG1 X190 Y190 E1\\nG1 X150 Y190 E1\\nG1 X150 Y150 E1";
+  }).join("\\n").replace(/^/, "M83\\n");
+  window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+    args = args || {};
+    const mode = window.__STUDIO__ || {};
+    if (cmd === "print_lab_models" && mode.sliced) {
+      return [...await orig(cmd, args), { name: "cube.gcode", format: "gcode", size: 9000, modified: 1750000009000 }];
+    }
+    if (cmd === "print_lab_preview" && args.name && args.name.endsWith(".gcode")) return new TextEncoder().encode(gcode).buffer;
+    if (cmd === "print_lab_session_sync" || cmd === "print_lab_session_edit") {
+      const reply = await orig(cmd, args);
+      return mode.blocked ? reply : { ...reply, state: { ...reply.state, warnings: [], settings: reply.state.settings.filter((s) => s.key !== "chamberTemp") } };
+    }
+    if (cmd === "print_lab_telemetry") {
+      const seen = await orig(cmd, args);
+      const plain = mode.noCfs ? { slots: [], boxes: [], boxStatus: null } : {};
+      return { ...seen, state: mode.preparing ? "getting ready" : "idle", progressPct: null, ...plain };
+    }
+    if (cmd === "print_lab_slicer_options" && mode.noCfs) return { ...await orig(cmd, args), hasCfs: false };
+    if (cmd === "print_lab_send_inspect") {
+      const seen = await orig("print_lab_telemetry", {});
+      const slots = mode.noCfs ? [] : seen.slots.map((s, i) => ({ ...s, label: "A" + (i + 1), tCode: "T1" + "ABCD"[i], state: "rfid", mark: "" }));
+      return {
+        file: args.file, uploadName: args.file, isSliced: true, isK2Plus: !mode.noCfs, hasCfs: !mode.noCfs,
+        printerReachable: true, printerBusy: null, printerError: null, slots, needsChoice: false, error: null, canPrint: true,
+        filaments: [{ index: 1, tool: 0, toolId: "T0", color: "#d23b3b", material: "PLA", grams: 31, meters: 10.4, paintedTriangles: 0, fromPaint: false, fromSliceInfo: true, suggestedSlot: mode.noCfs ? null : { boxId: 1, slotId: 0 }, suggestedLabel: mode.noCfs ? null : "A1", materialMatch: true, warning: null }],
+        warnings: [],
+      };
+    }
+    return orig(cmd, args);
+  };
+})();`;
+
+/** Everything wrong with the layout on screen. Runs in the page. */
+function audit(layout) {
+  const issues = [];
+  const shown = (el) => el.checkVisibility() && el.getBoundingClientRect().width > 0;
+  const page = document.querySelector(".page-shell.print-lab");
+  if (page.dataset.studio !== layout) issues.push(`layout is ${page.dataset.studio}, not ${layout}`);
+  for (const el of [document.documentElement, page, ...document.querySelectorAll(".studio, .studio *")]) {
+    if (!shown(el) || el.closest("table, .gcode-table-wrap, svg, canvas")) continue;
+    if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== "visible" && !el.matches("input, select")) {
+      issues.push(`${el.tagName}.${el.className} scrolls sideways: ${el.scrollWidth} > ${el.clientWidth}`);
+    }
+  }
+  for (const select of document.querySelectorAll(".studio select")) {
+    if (shown(select) && select.getBoundingClientRect().width > 540) issues.push(`a select is ${select.getBoundingClientRect().width}px wide`);
+  }
+  const head = document.querySelector(".studio-head").getBoundingClientRect().height;
+  if (head > 90 && !document.querySelector(".studio-preparing")) issues.push(`the header takes ${head}px`);
+  // The main button is in the window, and nothing covers it.
+  const go = [...document.querySelectorAll(".studio-foot .cta")].find(shown);
+  if (!document.querySelector(".studio-chat:not([hidden])")) {
+    if (!go) issues.push("no main button");
+    else {
+      const box = go.getBoundingClientRect();
+      const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      if (box.bottom > innerHeight || !go.contains(top)) issues.push(`the main button is out of view at ${box.top}..${box.bottom}`);
+      if (go.disabled && !go.closest(".studio-actions").querySelector(".studio-why")?.textContent.trim()) issues.push("disabled without a reason");
+    }
+  }
+  const panes = [".studio-canvas", ".studio-inspector", ".print-lab-chat:not([data-rail])"]
+    .map((q) => document.querySelector(q)).filter((el) => el && shown(el)).map((el) => [el.className, el.getBoundingClientRect()]);
+  panes.forEach(([a, x], i) => panes.slice(i + 1).forEach(([b, y]) => {
+    if (Math.min(x.right, y.right) - Math.max(x.left, y.left) > 1 && Math.min(x.bottom, y.bottom) - Math.max(x.top, y.top) > 1) issues.push(`${a} overlaps ${b}`);
+  }));
+  const floats = [...document.querySelectorAll(".float-group")].filter(shown).map((el) => el.getBoundingClientRect());
+  floats.forEach((x, i) => floats.slice(i + 1).forEach((y) => {
+    if (Math.min(x.right, y.right) - Math.max(x.left, y.left) > 1 && Math.min(x.bottom, y.bottom) - Math.max(x.top, y.top) > 1) issues.push("plate tools overlap");
+  }));
+  // One scroll area holds the settings: the page, or the inspector.
+  const pageScrolls = page.scrollHeight > page.clientHeight + 1;
+  if (layout !== "stacked" && pageScrolls) issues.push(`the page scrolls behind the panes: ${page.scrollHeight} > ${page.clientHeight}`);
+  if (layout === "stacked" && getComputedStyle(document.querySelector(".studio-scroll")).overflowY !== "visible") issues.push("a scroll area inside the scrolling page");
+  return issues;
+}
+
+const STATES = [
+  { name: "tune", mode: {} },
+  { name: "blocked-advanced", mode: { blocked: true }, async go(page) {
+    await page.locator(".advanced > summary").click();
+    await page.locator(".advanced-group > summary", { hasText: "Temperatures" }).scrollIntoViewIfNeeded();
+  } },
+  { name: "send-ready", mode: { sliced: true }, async go(page) {
+    await field(page, "Model").locator("select").selectOption("cube.gcode");
+    await page.getByText(/Layers 1/).first().waitFor({ timeout: 10_000 });
+    await page.waitForFunction(() => [...document.querySelectorAll(".studio-foot .cta")].some((b) => b.checkVisibility() && b.textContent.includes("Upload & print") && !b.disabled), null, { timeout: 10_000 });
+  } },
+  { name: "chat", mode: { preparing: true }, async go(page) {
+    const tab = page.locator(".studio-tabs").getByRole("tab", { name: "Chat" });
+    if (await tab.count()) await tab.click();
+    else await page.locator(".print-lab-chat-toggle").click();
+  } },
+  { name: "no-cfs", mode: { noCfs: true }, async go(page) {
+    await page.locator(".advanced > summary").click();
+    if (!(await field(page, "Filament").count())) throw new Error("the filament field is missing");
+    for (const name of ["Slot", "Filament system"]) {
+      if (await field(page, name).count()) throw new Error(`${name} shows without a CFS`);
+    }
+    if (await page.locator(".studio-pill", { hasText: "CFS" }).count()) throw new Error("a CFS pill without a CFS");
+  } },
+];
+
+async function run(browser, [width, height], state) {
+  const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: SCALE });
+  page.setDefaultTimeout(10_000);
+  const problems = [];
+  page.on("pageerror", (err) => problems.push(`page error: ${err.message}`));
+  try {
+    await page.addInitScript(initScript("ops-dark"));
+    await page.addInitScript(HOOK);
+    await page.addInitScript((mode) => { window.__STUDIO__ = mode; }, state.mode);
+    await page.goto(ORIGIN, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    await page.waitForLoadState("networkidle");
+    await (await navButton(page, "Print Lab")).click();
+    await page.getByRole("tab", { name: "Slicer", exact: true }).click();
+    await page.locator(".studio-foot .cta").first().waitFor({ timeout: 20_000 });
+    await page.locator(".slice-plate-stage canvas").waitFor({ timeout: 20_000 });
+    await page.waitForTimeout(700);
+    await state.go?.(page);
+    await page.waitForTimeout(400);
+    const layout = await page.locator(".print-lab").getAttribute("data-studio");
+    problems.push(...await page.evaluate(audit, width >= 2560 ? "wide" : width >= 1900 ? "rail" : "stacked"));
+    await page.screenshot({ path: join(OUT, `${state.name}-${width}x${height}.png`) });
+    return { at: `${state.name} ${width}x${height} (${layout})`, problems };
+  } catch (err) {
+    await page.screenshot({ path: join(OUT, `${state.name}-${width}x${height}-failed.png`) }).catch(() => {});
+    return { at: `${state.name} ${width}x${height}`, problems: [...problems, err.message.split("\n")[0]] };
+  } finally {
+    await page.close();
+  }
+}
+
+mkdirSync(OUT, { recursive: true });
+const vite = spawn(process.execPath, [join(ROOT, "node_modules/vite/bin/vite.js"), "--host", "127.0.0.1", "--port", String(PORT), "--strictPort"], {
+  cwd: ROOT, stdio: "ignore", env: { ...process.env, BROWSER: "none" },
+});
+let failed = 0;
+try {
+  for (let i = 0; !(await fetch(ORIGIN).then((r) => r.ok, () => false)); i += 1) {
+    if (i > 100 || vite.exitCode !== null) throw new Error("vite did not start");
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
+  // Vite reloads every open page the first time it meets a dependency, which
+  // puts the app back on Home. One pass that opens the preview meets them all.
+  await run(browser, SIZES[0], STATES.find((state) => state.name === "send-ready"));
+  const jobs = SIZES.flatMap((size) => STATES.map((state) => [size, state]));
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    for (let job = jobs.shift(); job; job = jobs.shift()) {
+      const { at, problems } = await run(browser, ...job);
+      console.log(`${problems.length ? "FAIL" : "ok  "} ${at}`);
+      for (const text of new Set(problems)) console.log(`     ${text}`);
+      failed += problems.length;
+    }
+  }));
+  await browser.close();
+} finally {
+  vite.kill();
+}
+process.exitCode = failed ? 1 : 0;

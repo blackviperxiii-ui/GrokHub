@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useRailSlot } from "../rail/RailContext";
 import { printLabFleet, printLabTelemetry, type TelemetryView } from "./api";
+import { PREPARING } from "./printerState";
 import { nextPollMs } from "./pollBackoff";
 import "./ActivePrintCard.css";
 
@@ -139,7 +140,7 @@ export function useActivePrints(enabled: boolean): TelemetryView[] {
 }
 
 export function isActivePrint(view: TelemetryView): boolean {
-  return view.reachable && (view.state === "printing" || view.state === "getting ready" || view.state === "paused");
+  return view.reachable && (view.state === "printing" || view.state === PREPARING || view.state === "paused");
 }
 
 export type PrintAction = "pause" | "cancel";
@@ -183,7 +184,7 @@ export function ActivePrintCard({ prints, onRequest, onOpenPrintLab, disabled = 
     {active.map((print) => {
       const progress = print.progressPct === null || !Number.isFinite(print.progressPct) ? null : Math.min(100, Math.max(0, print.progressPct));
       return <article key={print.name} className="active-print-detail">
-        <p className="side-strong">{print.name} · {print.state}</p>
+        <p className="side-strong">{print.name} · {print.state === PREPARING ? "preparing" : print.state}</p>
         <p className="active-print-file">{print.file ?? "File unknown"}</p>
         {progress !== null && <progress aria-label={`${print.name} progress`} value={progress} max={100} />}
         <p>{progress === null ? "Progress unknown" : `${Math.round(progress)}%`} · {print.layer != null ? `Layer ${print.layer}${print.layers != null ? `/${print.layers}` : ""}` : "Layer unknown"} · {eta(print.etaSecs)}</p>

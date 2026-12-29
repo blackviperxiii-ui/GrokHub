@@ -330,7 +330,15 @@ function measureInPage() {
           detail: `box (${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.right)},${Math.round(r.bottom)}) outside (${window.innerWidth}x${window.innerHeight})`,
         });
       }
-      controls.push({ el, r });
+      // Only the part its scroll area shows can cover another control.
+      const seenRect = scrollAnc && scrollAnc !== document.body
+        ? {
+            left: Math.max(r.left, scrollRect.left), top: Math.max(r.top, scrollRect.top),
+            right: Math.min(r.right, scrollRect.right), bottom: Math.min(r.bottom, scrollRect.bottom),
+          }
+        : r;
+      // Print Lab's header and main buttons are pinned, and the page scrolls under them.
+      controls.push({ el, r: seenRect, pinned: el.closest(".studio-head, .studio-foot") !== null });
     }
   }
 
@@ -339,6 +347,7 @@ function measureInPage() {
       const a = controls[i];
       const b = controls[j];
       if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+      if (a.pinned !== b.pinned) continue;
       const ox = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
       const oy = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
       if (ox > 2 && oy > 2) {

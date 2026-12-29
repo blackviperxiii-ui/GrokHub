@@ -50,8 +50,9 @@
 }
 
 .slice-note {
-  font-size: 13px;
-  opacity: 0.8;
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
 }
 
 .slice-job progress {
@@ -62,21 +63,43 @@
   overflow-wrap: anywhere;
 }
 
-.slice-form {
-  container: slice-form / inline-size;
-}
-
 .slice-slot {
-  flex: 0 1 130px;
+  flex: 0 1 120px;
 }
 
-.slice-overrides summary {
-  cursor: pointer;
-  padding: 4px 0;
+.slice-between {
+  align-items: center;
+  justify-content: space-between;
 }
 
-.slice-overrides .slice-row {
-  margin-top: 8px;
+.slice-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.slice-presets button {
+  flex: 1 1 auto;
+  padding-inline: 8px;
+}
+
+.simple-field,
+.simple-checks {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.simple-check {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 0 6px;
+}
+
+.simple-check .slice-note {
+  grid-column: 1 / -1;
+  padding-left: 24px;
 }
 
 .slice-go {

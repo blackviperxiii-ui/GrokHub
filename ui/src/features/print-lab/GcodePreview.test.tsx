@@ -259,7 +259,7 @@ describe("G-code preview", () => {
   it("opens a dropped .gcode.3mf and switches plates", async () => {
     const user = userEvent.setup();
     render(<SlicerTab />);
-    fireEvent.drop(screen.getByText(/Or drop a/), {
+    fireEvent.drop(screen.getByText(/Drop a model/), {
       dataTransfer: { files: [file(new Uint8Array(archive), "two-color.gcode.3mf")] },
     });
     expect(await screen.findByText(/Layers 1–6 of 6/, {}, { timeout: 5000 })).toBeVisible();
@@ -270,8 +270,8 @@ describe("G-code preview", () => {
 
   it("reports unsupported, empty, and unreadable files", async () => {
     render(<SlicerTab />);
-    const drop = screen.getByText(/Or drop a/);
-    fireEvent.drop(drop, { dataTransfer: { files: [file("solid", "model.stl")] } });
+    const drop = screen.getByText(/Drop a model/);
+    fireEvent.drop(drop, { dataTransfer: { files: [file("hello", "notes.txt")] } });
     expect(screen.getByRole("alert")).toHaveTextContent("Choose a sliced .gcode or .gcode.3mf file.");
 
     fireEvent.drop(drop, { dataTransfer: { files: [file("", "empty.gcode")] } });

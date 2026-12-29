@@ -6410,6 +6410,7 @@ pub fn run() {
             print_lab::slice::print_lab_slice_cancel,
             print_lab::state::print_lab_session_sync,
             print_lab::state::print_lab_session_edit,
+            print_lab::state::print_lab_session_tune,
             print_lab::state::print_lab_session_tab,
             print_lab::state::print_lab_session_model,
             print_lab::state::print_lab_session_revert,

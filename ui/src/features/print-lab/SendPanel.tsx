@@ -1,4 +1,4 @@
-import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { AlertTriangle, Play, RefreshCw, Sparkles, Upload } from "lucide-react";
 import { errorText } from "../../errorText";
 import type { FleetCard } from "./api";
@@ -15,6 +15,7 @@ import {
   type SlotRefDto,
   type WasteReduction,
 } from "./sendApi";
+import { Place, type Spot } from "./Place";
 import { usePrintLabChanges } from "./printLabEvents";
 import { SIDE_SPOOL } from "./sessionApi";
 import { sameMaterial, sendBlock, SPOOL_HOLDER, UNMAPPED } from "./sendBlock";
@@ -147,6 +148,7 @@ export function SendPanel({
   planned,
   skipCalibration = false,
   handle,
+  footer,
 }: {
   /** The sliced file to send, or null when none is chosen. */
   file: string | null;
@@ -167,6 +169,8 @@ export function SendPanel({
   planned?: Readonly<Record<number, string>>;
   skipCalibration?: boolean;
   handle?: Ref<SendHandle>;
+  /** The pinned pane for the buttons. Left out, they sit in the panel. */
+  footer?: Spot;
 }) {
   const [printers, setPrinters] = useState<FleetCard[]>([]);
   // The printer the person picked, and the one in use.
@@ -188,6 +192,11 @@ export function SendPanel({
   // The chat sent a file, changed a print or saved a printer.
   const changes = usePrintLabChanges("printers", "prints");
   const whyId = useId();
+  // The question has to be seen, wherever the panel was scrolled to.
+  const ask = useCallback((node: HTMLDivElement | null) => {
+    node?.scrollIntoView?.({ block: "nearest" });
+    node?.focus({ preventScroll: true });
+  }, []);
 
   // Another file starts over. An open card for the last one is discarded below.
   if (file !== shownFile) {
@@ -406,12 +415,14 @@ export function SendPanel({
   }));
 
   const listed = file !== null && !files.includes(file) ? [file, ...files] : files;
+  // Only a printer that answers can say it has no CFS.
+  const cfs = inspectData === null || inspectData.hasCfs || inspectData.printerError !== null;
   const whyBoth = why.upload !== null && why.upload === why.print;
 
   return (
-    <section ref={panel} className="send-panel" aria-label="Send and CFS slot mapping">
+    <section ref={panel} className="send-panel" aria-label={cfs ? "Send and CFS slot mapping" : "Send to printer"}>
       <div className="send-panel-head">
-        <h3 className="send-panel-title">Send &amp; CFS Slot Mapper</h3>
+        <h3 className="send-panel-title">{cfs ? "Send & CFS Slot Mapper" : "Send to your printer"}</h3>
         <div className="send-panel-controls">
           <label className="send-file">
             <span>Ready to print</span>
@@ -453,14 +464,16 @@ export function SendPanel({
             <RefreshCw size={14} aria-hidden="true" />
             Refresh
           </button>
-          <button
-            type="button"
-            onClick={handleAutoMap}
-            disabled={busy || (!hasManualOverrides && filaments.length === 0)}
-          >
-            <Sparkles size={14} aria-hidden="true" />
-            Auto Mapping
-          </button>
+          {cfs && (
+            <button
+              type="button"
+              onClick={handleAutoMap}
+              disabled={busy || (!hasManualOverrides && filaments.length === 0)}
+            >
+              <Sparkles size={14} aria-hidden="true" />
+              Auto Mapping
+            </button>
+          )}
         </div>
       </div>
 
@@ -468,7 +481,7 @@ export function SendPanel({
       {error && <p role="alert">{error}</p>}
       {status && <p role="status">{status}</p>}
 
-      {slots.length > 0 && (
+      {cfs && slots.length > 0 && (
         <div className="send-cfs-grid" aria-label="CFS slots">
           {slots.map((slot) => displaySlotCard(slot, mappedBySlot.get(slotKey(slot)) ?? []))}
         </div>
@@ -506,7 +519,7 @@ export function SendPanel({
                   )}
                   {plan && <span className="send-badge" title="Picked before slicing">{plan}</span>}
                 </div>
-                <label>
+                {cfs && <label>
                   <span className="send-filament-meta">Slot </span>
                   <select
                     aria-label={`Slot for Filament ${fil.index}`}
@@ -524,8 +537,8 @@ export function SendPanel({
                     ))}
                     <option value={SPOOL_HOLDER}>Spool holder</option>
                   </select>
-                </label>
-                {(matMismatch || (plan !== undefined && !val) || (overrides[fil.tool] === undefined && !plan && fil.warning)) && (
+                </label>}
+                {cfs && (matMismatch || (plan !== undefined && !val) || (overrides[fil.tool] === undefined && !plan && fil.warning)) && (
                   <p className="send-filament-warn">
                     <AlertTriangle size={13} aria-hidden="true" />{" "}
                     {matMismatch
@@ -541,9 +554,10 @@ export function SendPanel({
         </div>
       )}
 
-      <WasteToggles waste={waste} onWasteChange={onWasteChange} />
+      {cfs && <WasteToggles waste={waste} onWasteChange={onWasteChange} />}
 
-      <div className="send-actions">
+      <Place to={footer}>
+      <div className="studio-actions">
         <button
           type="button"
           onClick={() => void handleUploadOnly()}
@@ -555,6 +569,7 @@ export function SendPanel({
         </button>
         <button
           type="button"
+          className="cta"
           onClick={() => void handleUploadAndPrint()}
           disabled={why.print !== null}
           aria-describedby={why.print !== null ? `${whyId}-print` : undefined}
@@ -562,15 +577,18 @@ export function SendPanel({
           <Play size={14} aria-hidden="true" />
           Upload &amp; print
         </button>
-        {why.upload !== null && !whyBoth && <p id={`${whyId}-upload`} className="send-why">{why.upload}</p>}
-        {why.print !== null && <p id={`${whyId}-print`} className="send-why">{why.print}</p>}
+        {why.upload !== null && !whyBoth && <p id={`${whyId}-upload`} className="studio-why">{why.upload}</p>}
+        {why.print !== null && <p id={`${whyId}-print`} className="studio-why">{why.print}</p>}
         {stale && file !== null && onKeep && (
           <button type="button" className="quiet" onClick={onKeep}>Send the older version instead</button>
         )}
       </div>
+      </Place>
 
       {card && (
         <div
+          ref={ask}
+          tabIndex={-1}
           className="send-approval"
           role="group"
           aria-label="Approve print start"
