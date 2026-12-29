@@ -8,6 +8,7 @@ pub mod card;
 pub mod cost_class;
 pub mod discover;
 pub mod entitlement;
+pub mod free_roster;
 pub mod health;
 pub mod probation;
 pub mod probe;
@@ -1252,7 +1253,7 @@ mod tests {
     #[test]
     fn a_model_the_card_table_marks_starts_on_a_tryout() {
         let mut reg = Registry::default();
-        let id = "openrouter/nvidia/nemotron-3-super-120b-a12b:free";
+        let id = "openrouter/liquid/lfm-3-1.7b:free";
         reg.apply_refresh(&[or(&[id])], &[], 1);
         assert_eq!(tryout(&reg, id), Some(probation::Stage::Trial));
         // xAI's own listing is not a provider tryout.

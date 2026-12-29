@@ -211,6 +211,29 @@ pub fn is_free_model(id: &str) -> bool {
     id.ends_with(":free") || id == OPENROUTER_FREE_ROUTER || id.ends_with("/openrouter/free")
 }
 
+/// A model that answers something other than a chat (a safety classifier,
+/// an embedding or rerank model): Auto never adds it to its pool. Matched on
+/// whole words of the id (`llama-guard-4`, `text-embedding-3`), so
+/// `vanguard-70b` stays a chat model; the router also leaves out a model
+/// whose listing says it answers in something other than text.
+pub fn utility_model(id: &str) -> bool {
+    const WORDS: [&str; 10] = [
+        "safety",
+        "guard",
+        "moderation",
+        "embed",
+        "embedding",
+        "embeddings",
+        "rerank",
+        "reranker",
+        "shield",
+        "shieldgemma",
+    ];
+    id.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| WORDS.contains(&w))
+}
+
 /// The registry id of a model on a provider you added: `<provider>/<model>`.
 /// xAI ids never have a `/`, so the two can't collide.
 pub fn provider_model_id(provider: &str, model: &str) -> String {

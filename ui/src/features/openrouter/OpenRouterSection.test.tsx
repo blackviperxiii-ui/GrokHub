@@ -12,7 +12,9 @@ const api = vi.hoisted(() => ({
   finishOpenRouterCodeSignIn: vi.fn<(code: string) => Promise<AiModelsView>>(),
   getAiModels: vi.fn<() => Promise<AiModelsView>>(),
   openRouterSignInStatus: vi.fn<() => Promise<OpenRouterSignInStatus>>(),
-  setOpenRouterFreeOnly: vi.fn<(on: boolean) => Promise<AiModelsView>>(),
+  pickOpenRouterModel: vi.fn<(choice: string) => Promise<AiModelsView>>(),
+  refreshOpenRouterModels: vi.fn<(due: boolean) => Promise<AiModelsView>>(),
+  setOpenRouterRetain: vi.fn<(on: boolean) => Promise<AiModelsView>>(),
   startOpenRouterCodeSignIn: vi.fn<() => Promise<OpenRouterSignIn>>(),
   startOpenRouterSignIn: vi.fn<() => Promise<OpenRouterSignIn>>(),
   stopOpenRouterSignIn: vi.fn<() => Promise<void>>(),
@@ -301,10 +303,10 @@ describe("a saved connection", () => {
   });
 
   it("lets paid models in and says what that uses", async () => {
-    api.setOpenRouterFreeOnly.mockResolvedValue(page({ ...CONNECTED, freeOnly: false }));
+    api.pickOpenRouterModel.mockResolvedValue(page({ ...CONNECTED, freeOnly: false }));
     show(CONNECTED);
     await userEvent.selectOptions(screen.getByRole("combobox", { name: "Models" }), "Free and paid — automatic");
-    expect(api.setOpenRouterFreeOnly).toHaveBeenCalledWith(false);
+    expect(api.pickOpenRouterModel).toHaveBeenCalledWith("auto");
     expect(await screen.findByText(/Paid models use the credit/)).toBeVisible();
   });
 

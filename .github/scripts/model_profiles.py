@@ -91,6 +91,8 @@ def emit(doc):
     ]
     if doc.get("retired"):
         out.append(f"retired = {_value(doc['retired'])}")
+    if doc.get("free_chain"):
+        out.append(f"free_chain = {_value(doc['free_chain'])}")
     for row in doc["model"]:
         extra = sorted(set(row) - set(FIELDS))
         if extra:
