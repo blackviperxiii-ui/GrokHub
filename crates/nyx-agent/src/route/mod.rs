@@ -354,6 +354,7 @@ pub fn call_model(
     let now = nyx_core::now_ms();
     // "It tries again on your next message": a person's turn is the retry.
     local::retry_for_turn(&call.class);
+    free_gate::settle_day(&dir, cancel);
     let decision = live::decide(&dir, &rc, now);
     if decision.paused() {
         route_log(&dir, &rc, &decision, &RouteDone::unseen());

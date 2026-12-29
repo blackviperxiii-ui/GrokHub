@@ -3682,6 +3682,8 @@ struct ReadyCall {
     anthropic_web_fetch: bool,
     /// The models the request names, the pick first.
     sent: Vec<String>,
+    /// What the request carries, which the grant has to cover.
+    data: Vec<DataClass>,
     reg: Arc<Registry>,
     body: Value,
     call_timeout: Option<Duration>,
@@ -3718,7 +3720,19 @@ impl ReadyCall {
             .map(error_with_status)
     }
 
-    /// Wait for a free request's turn. Anything else goes at once.
+    /// The provider, its key and your grant are still what this was built on.
+    fn still_allowed(&self, config_dir: &Path) -> bool {
+        let ledger = ConsentLedger::load(config_dir);
+        provider(config_dir, &self.p.id).is_some_and(|p| p.base_url == self.p.base_url)
+            && key(config_dir, &self.p.id).is_some_and(|k| *k == *self.key)
+            && ledger.locked().is_none()
+            && ledger
+                .destination_grant(&self.p.dest(), &self.data)
+                .is_some()
+    }
+
+    /// Wait for a free request's turn. Anything else goes at once. After a
+    /// wait, a request OpenRouter may no longer have is not sent.
     fn admit(
         &self,
         config_dir: &Path,
@@ -3726,9 +3740,17 @@ impl ReadyCall {
         cancel: &CancelToken,
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<Option<free_gate::Sent>, ClientError> {
-        self.free()
-            .then(|| free_gate::admit(config_dir, &self.p, class, cancel, sink))
-            .transpose()
+        if !self.free() {
+            return Ok(None);
+        }
+        let sent = free_gate::admit(config_dir, &self.p, class, cancel, sink)?;
+        if sent.waited && !self.still_allowed(config_dir) {
+            sent.take_back();
+            return Err(ClientError::Protocol(
+                "OpenRouter's connection changed while this waited, so it was not sent.".into(),
+            ));
+        }
+        Ok(Some(sent))
     }
 
     /// The error a failed reply is, with what it says about the account noted.
@@ -4026,6 +4048,7 @@ fn prepare_call(
         search_route,
         anthropic_web_fetch,
         sent,
+        data: data.to_vec(),
         reg,
         body,
         call_timeout: req.call_timeout,

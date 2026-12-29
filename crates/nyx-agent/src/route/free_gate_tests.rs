@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::client::{ContentPart, InputItem, ResponsesRequest, TurnOutput};
 use crate::harness::{grant_destination, test_dir, OriginScope, UserClick};
 use crate::route::providers::{
-    self, use_transport_for, use_vault_for, HttpReply, MemoryVault, ProviderTransport,
+    self, use_transport_for, use_vault_for, HttpReply, KeyVault, MemoryVault, ProviderTransport,
 };
 use crate::route::{live, CLASS_COMPACT};
 
@@ -499,4 +499,58 @@ fn a_free_step_only_moves_to_what_costs_nothing() {
     assert!(!goes(PAID, true));
     assert!(!goes("anthropic/claude-sonnet", true));
     assert!(may_follow(PAID, "anthropic/claude-sonnet", false));
+}
+
+#[test]
+fn a_message_waiting_when_openrouter_is_disconnected_is_not_sent() {
+    for change in ["disconnected", "another key", "not allowed"] {
+        let s = setup(&format!("gone-{}", change.replace(' ', "-")));
+        s.known(4, 50);
+        free_budget::change(&s.dir, |b| {
+            let fault = Fault::Platform {
+                reset_at_ms: Some(s.start + 30_000),
+                retry_after_ms: None,
+            };
+            b.note(fault, s.start, 250);
+        });
+        let dir = s.dir.clone();
+        s.clock.then_at(s.start + 5_000, move || match change {
+            "disconnected" => providers::openrouter::disconnect(&dir).unwrap(),
+            "another key" => {
+                let vault = MemoryVault::default();
+                vault.set("openrouter", "sk-zyxwvutsrqponmlkjihgf").unwrap();
+                use_vault_for(&dir, Arc::new(vault));
+            }
+            _ => {
+                let ledger = crate::harness::ConsentLedger::load(&dir);
+                let id = ledger.active().next().unwrap().id.clone();
+                crate::harness::revoke_grant(&dir, &id).unwrap();
+            }
+        });
+        let out = s.send(FREE_A, CHAT).unwrap_err();
+        assert_eq!(
+            out,
+            ClientError::Protocol(
+                "OpenRouter's connection changed while this waited, so it was not sent.".into()
+            ),
+            "{change}"
+        );
+        assert_eq!(s.wire.models(), Vec::<String>::new(), "{change}");
+        assert_eq!(s.today().minute_used, 0, "{change}: nothing was counted");
+    }
+}
+
+#[test]
+fn a_day_only_this_app_thinks_is_used_up_is_read_again_before_routing() {
+    let s = setup("estimate");
+    s.known(49, 50);
+    assert_eq!(s.chat().0.unwrap().text, "hello");
+    assert!(s.today().daily_cap, "the last one, by this app's count");
+    // OpenRouter counted fewer, and the last read is over a minute old.
+    s.wire.day(40, 50);
+    clock::sleep(61_000, &CancelToken::new());
+    assert_eq!(s.chat().0.unwrap().text, "hello");
+    assert_eq!(s.wire.models().len(), 2);
+    assert!(free(&s.wire.models()), "{:?}", s.wire.models());
+    assert_eq!(s.today().used, 41);
 }

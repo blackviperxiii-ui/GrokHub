@@ -148,9 +148,16 @@ fn lane(class: &str) -> Lane {
 pub(crate) struct Sent {
     config_dir: PathBuf,
     id: u64,
+    /// It didn't go at once, so what was checked before may have changed.
+    pub(crate) waited: bool,
 }
 
 impl Sent {
+    /// It won't be sent after all, so it costs nothing.
+    pub(crate) fn take_back(self) {
+        free_budget::change(&self.config_dir, |b| b.take_back(self.id));
+    }
+
     /// The free model answered.
     pub(crate) fn answered(self) {
         let owed = free_budget::change(&self.config_dir, |b| {
@@ -184,6 +191,7 @@ pub(crate) fn admit(
     let since = clock::now();
     let mut told_until = 0;
     let mut read_again = false;
+    let mut waited = false;
     let quit = |why: ClientError| {
         free_budget::change(config_dir, |b| b.leave(id));
         Err(why)
@@ -199,11 +207,13 @@ pub(crate) fn admit(
                 return Ok(Sent {
                     config_dir: config_dir.to_path_buf(),
                     id,
+                    waited,
                 });
             }
             // The count is partly this app's own. Ask before ending a turn on it.
             Verdict::Stop(FreeStop::DailyCap { .. }) if !read_again => {
                 read_again = true;
+                waited = true;
                 quota::sync_free_day(config_dir, p, false, now, cancel);
             }
             Verdict::Stop(stop) => return quit(ClientError::FreePool(stop)),
@@ -216,6 +226,7 @@ pub(crate) fn admit(
                     told_until = until_ms;
                     sink(StreamEvent::RateWait(Duration::from_millis(ms)));
                 }
+                waited = true;
                 if !clock::sleep(ms.min(LOOK_MS), cancel) {
                     return quit(ClientError::Cancelled);
                 }
@@ -318,6 +329,24 @@ pub(crate) fn stopped(config_dir: &Path, now_ms: u64) -> Option<FreeStop> {
     }
 }
 
+/// Before the router looks: a day that is used up only by this app's count is
+/// read again, or the router would pass over free models that still have room.
+/// At most once a minute, and never again today once OpenRouter agrees.
+pub(super) fn settle_day(config_dir: &Path, cancel: &CancelToken) {
+    let now = clock::now();
+    let budget = free_budget::load(config_dir);
+    if !budget.cap_is_a_guess(now)
+        || !budget.sync_due(now)
+        || crate::code_panel::app_wide_local_only(config_dir)
+        || openrouter::link(config_dir) != openrouter::Link::On
+    {
+        return;
+    }
+    if let Some(p) = super::providers::provider(config_dir, openrouter::ID) {
+        quota::sync_free_day(config_dir, &p, false, now, cancel);
+    }
+}
+
 /// Read the day in the background when the last read is a minute old. The
 /// request at the gate doesn't wait for it.
 fn read_the_day_soon(config_dir: &Path, p: &Provider) {
@@ -347,11 +376,14 @@ pub(crate) mod clock {
     use super::CancelToken;
     use std::time::Duration;
 
+    /// What happens once the clock gets to a time.
+    #[cfg(test)]
+    type Later = (u64, Box<dyn FnOnce()>);
+
     #[cfg(test)]
     thread_local! {
         static FAKE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-        static STOP_AT: std::cell::RefCell<Option<(u64, CancelToken)>> =
-            const { std::cell::RefCell::new(None) };
+        static LATER: std::cell::RefCell<Option<Later>> = const { std::cell::RefCell::new(None) };
     }
 
     pub(crate) fn now() -> u64 {
@@ -367,13 +399,10 @@ pub(crate) mod clock {
         #[cfg(test)]
         if let Some(at) = FAKE.with(std::cell::Cell::get) {
             FAKE.with(|f| f.set(Some(at + ms)));
-            STOP_AT.with(|s| {
-                if let Some((stop, token)) = &*s.borrow()
-                    && at + ms >= *stop
-                {
-                    token.cancel();
-                }
-            });
+            let due = LATER.with(|l| l.borrow_mut().take_if(|(when, _)| at + ms >= *when));
+            if let Some((_, happens)) = due {
+                happens();
+            }
             return !cancel.is_cancelled();
         }
         crate::route::live::wait_short_retry(Duration::from_millis(ms), cancel)
@@ -399,7 +428,13 @@ pub(crate) mod clock {
 
         /// The person presses Stop once the clock gets to `at_ms`.
         pub(crate) fn stop_at(&self, at_ms: u64, token: &CancelToken) {
-            STOP_AT.with(|s| *s.borrow_mut() = Some((at_ms, token.clone())));
+            let token = token.clone();
+            self.then_at(at_ms, move || token.cancel());
+        }
+
+        /// `happens` once the clock gets to `at_ms`.
+        pub(crate) fn then_at(&self, at_ms: u64, happens: impl FnOnce() + 'static) {
+            LATER.with(|l| *l.borrow_mut() = Some((at_ms, Box::new(happens))));
         }
     }
 
@@ -407,7 +442,7 @@ pub(crate) mod clock {
     impl Drop for FakeClock {
         fn drop(&mut self) {
             FAKE.with(|f| f.set(None));
-            STOP_AT.with(|s| *s.borrow_mut() = None);
+            LATER.with(|l| *l.borrow_mut() = None);
         }
     }
 }

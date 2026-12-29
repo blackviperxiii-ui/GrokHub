@@ -531,3 +531,17 @@ fn the_file_holds_counts_and_times_only() {
         ]
     );
 }
+
+#[test]
+fn a_request_let_go_but_never_sent_costs_nothing() {
+    let mut b = synced(49, 50, NOON);
+    assert_eq!(b.admit(7, Interactive, NOON), Verdict::Go);
+    assert!(b.cap_is_a_guess(NOON), "OpenRouter only said 49");
+    b.take_back(7);
+    b.take_back(7);
+    let today = b.snapshot(NOON);
+    assert_eq!((today.used, today.minute_used), (49, 0));
+    assert!(!today.daily_cap && !b.cap_is_a_guess(NOON));
+    let said = synced(50, 50, NOON);
+    assert!(said.snapshot(NOON).daily_cap && !said.cap_is_a_guess(NOON));
+}

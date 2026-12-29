@@ -3161,6 +3161,7 @@ pub(crate) fn stream_routed_for_turn(
     let user_bench = super::user_bench::load(&dir);
     // "It tries again on your next message": a person's turn is the retry.
     super::local::retry_for_turn(class);
+    super::free_gate::settle_day(&dir, cancel);
     let decision = decide(&dir, &call, now);
     if decision.paused() {
         route_log(&dir, &call, &decision, &RouteDone::unseen());
@@ -3725,7 +3726,7 @@ pub(crate) fn stream_routed_for_turn(
                     out = Err(err);
                     break;
                 }
-                if !streamed && super::free_gate::again(&err, cancel) {
+                if !streamed && attempt < 4 && super::free_gate::again(&err, cancel) {
                     tried.pop();
                     continue;
                 }

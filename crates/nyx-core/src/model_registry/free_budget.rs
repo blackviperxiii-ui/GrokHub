@@ -398,6 +398,14 @@ impl FreeBudget {
         self.waiting.retain(|w| w.id != id);
     }
 
+    /// Request `id` was let go but never sent.
+    pub fn take_back(&mut self, id: u64) {
+        if let Some(at) = self.calls.iter().position(|c| c.id == id) {
+            self.calls.remove(at);
+            self.used = self.used.saturating_sub(1);
+        }
+    }
+
     /// Request `id` came back, whatever it said.
     pub fn finish(&mut self, id: u64) {
         if let Some(c) = self.calls.iter_mut().find(|c| c.id == id) {
@@ -460,6 +468,14 @@ impl FreeBudget {
     /// When OpenRouter's pause ends, if it is on one.
     pub fn paused_until(&self, now_ms: u64) -> Option<u64> {
         (self.paused_until_ms > now_ms).then_some(self.paused_until_ms)
+    }
+
+    /// The day is used up by this app's own count alone. OpenRouter hasn't
+    /// said so, and its next answer may be lower.
+    pub fn cap_is_a_guess(&self, now_ms: u64) -> bool {
+        let mut b = self.clone();
+        b.roll(now_ms);
+        b.capped_until_ms <= now_ms && b.used >= b.limit()
     }
 
     /// Nobody has asked how the day stands for a minute.
