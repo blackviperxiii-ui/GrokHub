@@ -205,6 +205,17 @@ pub fn clear(config_dir: &Path) -> Result<Page, String> {
     })
 }
 
+/// Startup cleanup: drops the fake reports older test runs left behind. The
+/// store is only written when it held one.
+pub fn drop_test_fixtures(config_dir: &Path) {
+    with_store(config_dir, |store| {
+        if store.drop_test_fixtures() {
+            // Best effort: the next start tries again.
+            let _ = persist(config_dir, store);
+        }
+    });
+}
+
 fn parse_category(raw: &str) -> Result<ErrorCategory, String> {
     Ok(match raw {
         "panic" => ErrorCategory::Panic,
@@ -246,11 +257,17 @@ pub fn outcome_label(o: HealOutcome) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nyx_core::test_support::files_root::pin_files_root;
 
     #[test]
     fn report_redacts_and_stores_locally() {
-        let dir = std::env::temp_dir().join(format!("gh-err-{}", nyx_core::now_ms()));
+        let dir = std::env::temp_dir().join(format!(
+            "gh-err-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
+        let _files = pin_files_root(&dir.join("files"));
         let row = report(
             &dir,
             "ui",
@@ -265,9 +282,16 @@ mod tests {
         assert_eq!(page.reports.len(), 1);
         assert!(page.note.contains("never include chat"));
         let ex = export(&dir, true).unwrap();
-        assert!(ex.path.is_some());
+        let zip = PathBuf::from(ex.path.expect("saved zip"));
+        assert!(zip.is_file());
+        assert_eq!(
+            zip.parent(),
+            Some(dir.join("files").join("Diagnostics").as_path())
+        );
         assert!(ex.markdown.contains("Local only"));
         assert!(!ex.json.contains("sk-abcdefghijklmnopqrstuv"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!zip.exists());
     }
 
     #[test]
@@ -350,6 +374,7 @@ mod tests {
             nyx_core::now_ms()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        let _files = pin_files_root(&dir.join("files"));
         let _ = report(&dir, "tauri", "command failed", "at src/lib.rs").unwrap();
         let saves = crate::export::Saves::default();
 
@@ -365,7 +390,92 @@ mod tests {
         assert!(!token.is_empty());
         assert_eq!(saves.path(token).unwrap(), PathBuf::from(path));
         assert!(PathBuf::from(path).is_file());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(Path::new(path).starts_with(&dir), "{path}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!Path::new(path).exists());
+    }
+
+    #[test]
+    fn startup_drops_only_the_exact_reports_old_test_runs_left() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh-err-fixtures-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The reports the two export tests make, as a store on disk holds them.
+        let mut store = ReportStore::default();
+        for (category, message, stack) in [
+            (
+                ErrorCategory::Ui,
+                "boom at /home/user/secret sk-abcdefghijklmnopqrstuv user@example.com",
+                "stack /home/user/app.rs",
+            ),
+            (ErrorCategory::Tauri, "command failed", "at src/lib.rs"),
+        ] {
+            ingest(
+                IngestInput {
+                    category,
+                    message: message.into(),
+                    stack: stack.into(),
+                    occurred_at_ms: 1,
+                    app_version: "1".into(),
+                    commit: "c".into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    hardware: "n/a".into(),
+                    home: None,
+                },
+                &mut store,
+                &mut ShellHealer {
+                    config_dir: dir.clone(),
+                    last: Vec::new(),
+                },
+            );
+        }
+        let prints: Vec<&str> = store
+            .reports
+            .iter()
+            .map(|r| r.fingerprint.as_str())
+            .collect();
+        assert_eq!(prints, ["eacbaae75651e99c", "ed204666e9291338"]);
+        // Real errors: one shares the message and fingerprint, one the text.
+        let mut same_print = store.reports[1].clone();
+        same_print.id = "real-same-print".into();
+        same_print.stack = "at src/commands/chat.rs".into();
+        let mut same_text = store.reports[1].clone();
+        same_text.id = "real-same-text".into();
+        same_text.fingerprint = "0123456789abcdef".into();
+        store.reports.extend([same_print, same_text]);
+        store.save(&dir).unwrap();
+
+        drop_test_fixtures(&dir);
+
+        let left: Vec<String> = ReportStore::load(&dir)
+            .reports
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(left, ["real-same-print", "real-same-text"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn startup_leaves_a_store_without_fixtures_as_it_was() {
+        let dir = std::env::temp_dir().join(format!(
+            "gh-err-untouched-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        drop_test_fixtures(&dir);
+        let store = ReportStore::path(&dir);
+        assert!(!store.exists(), "no store is made for nothing");
+        STORES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        std::fs::write(&store, "{ not json").unwrap();
+        drop_test_fixtures(&dir);
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), "{ not json");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

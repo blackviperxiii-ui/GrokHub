@@ -1,0 +1,1 @@
+- Tests no longer save fake error reports in your Documents folder, and a test that would write to your real files now fails. Fake reports that older test runs left in Settings → Error reports are removed at startup.

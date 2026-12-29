@@ -190,6 +190,7 @@ pub(crate) fn open_folder(dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nyx_core::test_support::files_root::pin_files_root;
 
     /// 2026-10-28 at 05:00 UTC.
     const NOW: u64 = 20_754 * DAY_MS + 5 * 3_600_000;
@@ -226,6 +227,7 @@ mod tests {
     #[test]
     fn offline_only_writes_offline_toml_and_refuses_a_guarded_call_after() {
         let dir = temp_dir("offline");
+        let _files = pin_files_root(&dir.join("files"));
         let _off = OffAfter(dir.clone());
         assert_eq!(offline::check_url("https://api.x.ai/v1/responses"), Ok(()));
 
@@ -257,6 +259,7 @@ mod tests {
     #[test]
     fn the_page_follows_a_flip_the_cabin_wrote() {
         let dir = temp_dir("cabin-flip");
+        let _files = pin_files_root(&dir.join("files"));
         let _off = OffAfter(dir.clone());
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(dir.join("offline.toml"), "offline_only = true\n").expect("write");
@@ -268,6 +271,7 @@ mod tests {
     #[test]
     fn a_new_install_has_sent_nothing() {
         let dir = temp_dir("empty");
+        let _files = pin_files_root(&dir.join("files"));
         let got = page(&dir, Some(None), NOW);
         assert_eq!(
             (got.sent.as_str(), got.sent_calls, got.hosts, got.encrypted),

@@ -53,9 +53,10 @@ pub fn find(downloads: &Path, file_name: &str, size: u64, since: SystemTime) -> 
 
 /// The user's Downloads folder, when this PC has one.
 pub fn downloads_folder() -> Option<PathBuf> {
-    dirs::download_dir()
-        .or_else(|| crate::user_home().map(|h| h.join("Downloads")))
-        .filter(|d| d.is_dir())
+    let dir = dirs::download_dir().or_else(|| crate::user_home().map(|h| h.join("Downloads")));
+    #[cfg(any(test, feature = "test-support"))]
+    let dir = dir.map(crate::test_support::files_root::refuse_real);
+    dir.filter(|d| d.is_dir())
 }
 
 #[cfg(test)]

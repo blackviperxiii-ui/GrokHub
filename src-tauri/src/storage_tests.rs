@@ -1,17 +1,22 @@
 use super::*;
+use nyx_core::test_support::files_root::{pin_files_root, Pin};
 
-struct Dir(PathBuf);
+/// A test's own folder, with the default files root pinned inside it.
+struct Dir {
+    root: PathBuf,
+    _files: Pin,
+}
 
 impl std::ops::Deref for Dir {
     type Target = Path;
     fn deref(&self) -> &Path {
-        &self.0
+        &self.root
     }
 }
 
 impl Drop for Dir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -24,7 +29,8 @@ fn dir(label: &str) -> Dir {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("config")).expect("config");
     std::fs::create_dir_all(root.join("home")).expect("home");
-    Dir(root)
+    let pin = pin_files_root(&root.join("default-files"));
+    Dir { root, _files: pin }
 }
 
 #[test]
@@ -107,7 +113,7 @@ fn reset_goes_back_to_the_default() {
     let d = dir("reset");
     let config = d.join("config");
     change(&config, &d.join("files"));
-    let default = user_files::default_files_root(&config);
+    let default = d.join("default-files");
     assert_eq!(
         reset(&config),
         format!("New files go to {} again.", default.display())
@@ -182,7 +188,8 @@ fn open_knows_each_folder_and_refuses_others() {
 fn apply_change_updates_root_handles_cancel_and_rejects_invalid_path() {
     let d = dir("apply-change");
     let config = d.join("config");
-    let before = user_files::files_root(&config);
+    let before = d.join("default-files");
+    assert_eq!(user_files::files_root(&config), before);
 
     let cancelled = apply_change(&config, None);
     assert_eq!(cancelled.status, "");

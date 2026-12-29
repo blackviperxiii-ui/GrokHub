@@ -424,6 +424,10 @@ pub fn ensure_chat_workspace(
         } else {
             resolved == default_root
         };
+    #[cfg(any(test, feature = "test-support"))]
+    if is_default && !path.as_os_str().is_empty() {
+        crate::test_support::files_root::refuse_real(path.clone());
+    }
     if is_default && !path.as_os_str().is_empty() && !path.is_dir() {
         let _ = std::fs::create_dir_all(&path);
     }

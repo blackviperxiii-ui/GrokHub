@@ -5141,6 +5141,7 @@ pub fn run() {
             let t_tidy = std::time::Instant::now();
             catalog_refresh::tidy(&config_dir);
             startup_timing::mark_step_if_slow("catalog_refresh_tidy", t_tidy);
+            error_reports::drop_test_fixtures(&config_dir);
             let t_settings = std::time::Instant::now();
             let loaded = settings::load(&config_dir);
             nyx_agent::providers::grok_cli_proxy::set_enabled(loaded.grok_cli_proxy);
