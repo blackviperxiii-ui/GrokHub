@@ -4281,11 +4281,16 @@ fn in_free_order(
     let private = super::private_text::found(&req.input);
     let now = nyx_core::now_ms();
     let mut order = free_roster::next(config_dir, &need, Some(first), private, now);
-    if let Some(r) = routed {
-        order.retain(|wire| super::cost_aware::may_send(wire, &need, r.private || private));
+    if let Some(r) = &routed {
+        order.retain(|wire| {
+            super::cost_aware::may_send(wire, &need, r.private || private)
+                // With somebody better to ask, a free model too weak for the
+                // step is no backup.
+                && (!r.escape || wire == first || r.able.contains(wire))
+        });
     }
     // One more free model at most when a paid or local one could answer.
-    let mut second = routed.is_none_or(|r| !r.escape) || order.len() > 1;
+    let mut second = routed.as_ref().is_none_or(|r| !r.escape) || order.len() > 1;
     let bounded = routed.is_some_and(|r| r.escape);
     let mut failed = None;
     while !order.is_empty() {

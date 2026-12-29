@@ -1,4 +1,5 @@
 import { renderHook } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FreeCloudAsk } from "./api";
 
@@ -40,6 +41,22 @@ describe("useFreeCloudNotice", () => {
     await vi.advanceTimersByTimeAsync(60 * 60_000);
     expect(api.askFreeCloud).toHaveBeenCalledTimes(1);
     expect(onAsk).not.toHaveBeenCalled();
+  });
+
+  it("still asks once when React runs the effect twice", async () => {
+    const onAsk = vi.fn();
+    // The shell says "now" a single time, whoever hears it.
+    api.askFreeCloud.mockResolvedValueOnce("now").mockResolvedValue("never");
+    const { rerender } = renderHook(({ ask }) => useFreeCloudNotice(true, ask), {
+      wrapper: StrictMode,
+      initialProps: { ask: onAsk },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onAsk).toHaveBeenCalledTimes(1);
+    const later = vi.fn();
+    rerender({ ask: later });
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(later).not.toHaveBeenCalled();
   });
 
   it("asks in the agreed words", () => {

@@ -889,3 +889,86 @@ fn a_loop_keeps_its_free_model_on_prefer_cloud_and_moves_on_after_twelve() {
         "{models:?}"
     );
 }
+
+#[test]
+fn a_free_request_names_only_models_that_can_take_the_task() {
+    let (dir, wire) = auto("backups");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _routing = Retain::on();
+    let named = |n: usize| -> Vec<String> {
+        let sent = wire.sent();
+        let models = sent[n]["models"].as_array().cloned();
+        models.map_or(vec![sent[n]["model"].as_str().unwrap().into()], |m| {
+            m.iter().map(|v| v.as_str().unwrap().into()).collect()
+        })
+    };
+    // Any of them can answer a plain question.
+    turn(&Paid::default(), "cost-backups-easy", ASK)
+        .out
+        .unwrap();
+    assert_eq!(named(0), [GLM, FLINT, GEMMA_31]);
+    // Only the strongest is trusted with this one.
+    let ask = "fix the bug in src/queue.rs";
+    turn(&Paid::default(), "cost-backups-code", ask)
+        .out
+        .unwrap();
+    assert_eq!(named(1), [GLM]);
+    // And when it is down, the paid model is next, not a weaker free one.
+    wire.answers(|_| error(503));
+    let grok = Paid::default();
+    let t = turn(&grok, "cost-backups-down", ask);
+    assert_eq!(t.out.unwrap().text, "paid");
+    assert_eq!(named(2), [GLM]);
+    assert_eq!(wire.sent().len(), 3);
+}
+
+#[test]
+fn off_holds_for_a_person_who_has_nothing_but_free_models() {
+    let (dir, wire) = auto("off-alone");
+    let mut reg = Registry::default();
+    let rows = [GLM, FLINT]
+        .iter()
+        .map(|id| meta(&format!("openrouter/{id}"), 0));
+    reg.apply_refresh(
+        &[Listing::new(SourceKind::OpenAiCompatible, rows.collect())],
+        &[],
+        1,
+    );
+    save_registry(&dir, &reg).unwrap();
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _routing = Retain::on();
+    cost_aware::set_enabled(&dir, false).unwrap();
+    let nobody = Paid::default();
+    let err = turn(&nobody, "cost-off-alone", ASK).out.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Free cloud models are turned off."),
+        "{err}"
+    );
+    // Nor does the last model the chat used get in that way.
+    let last = format!("openrouter/{GLM}");
+    let call = live::RouteCall {
+        provider: "xai",
+        class: "chat:default",
+        model: &last,
+        episode: "cost-off-last",
+        session: "cost-off-last",
+        turn_id: Some(1),
+        text: ASK,
+        ctx_tokens: 3_000,
+        providers: true,
+        ..live::RouteCall::default()
+    };
+    assert!(live::decide(&dir, &call, nyx_core::now_ms()).route.no_route);
+    assert_eq!(wire.asked().len(), 0);
+    // Picking one is a person's own choice.
+    select(&dir, Selection::Model(GLM.into())).unwrap();
+    let t = turn(&nobody, "cost-off-picked", ASK);
+    assert_eq!(t.out.unwrap().text, "hello for free");
+    // So is turning the switch back on.
+    select(&dir, Selection::Auto).unwrap();
+    cost_aware::set_enabled(&dir, true).unwrap();
+    let t = turn(&nobody, "cost-on-alone", ASK);
+    assert_eq!(t.out.unwrap().text, "hello for free");
+    assert_eq!(nobody.calls(), 0);
+}

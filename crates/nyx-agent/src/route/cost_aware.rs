@@ -567,7 +567,7 @@ impl Reason {
             Self::EscalateLocalToFree => "cost:escalate_local_to_free",
             Self::FrontierHard => "cost:frontier_hard",
             Self::FrontierFreeQuota => "cost:frontier_free_quota",
-            Self::FreeDisabled => "cost:free_disabled",
+            Self::FreeDisabled => OFF_RULE,
             Self::EscalateFreeRateLimit => "cost:escalate_free_rate_limit",
             Self::EscalateFreeWeak => "cost:escalate_free_weak",
             Self::EscalateFreeError => "cost:escalate_free_error",
@@ -838,6 +838,9 @@ fn refuses(text: &str) -> bool {
 /// The route rule of a step the router gave a free model for no other reason
 /// than that it is cheaper (Prefer Cloud).
 pub(super) const FREE_RULE: &str = "cost:free";
+/// The route rule of a step nobody took because only free models could and the
+/// switch is off.
+pub(super) const OFF_RULE: &str = "cost:free_disabled";
 
 /// The free models that can take `task`, best use of the chain first: the one
 /// to ask and the hardest score any of them is trusted with.
@@ -868,6 +871,8 @@ pub struct Placed {
     pub band: Option<QuotaBand>,
     /// Its text holds something private.
     pub private: bool,
+    /// The free models that are up to the step, for backups.
+    pub able: Vec<String>,
     /// Someone else can take the step when a free model can't.
     pub escape: bool,
     /// The paid model the step would have gone to.

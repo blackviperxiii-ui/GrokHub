@@ -33,6 +33,7 @@ const NONE_SEES: &str =
     "None of the free models that can read images is available right now. Try again in a few minutes, or pick another model.";
 const NONE_FITS: &str =
     "No free model is available right now. Try again in a few minutes, or pick another model.";
+const OFF_ALONE: &str = "Free cloud models are turned off. Turn them on in Settings → AI models, or pick another model.";
 /// The route rule of a turn the free order placed.
 pub const RULE: &str = "openrouter:free_chain";
 /// The route rule of a turn sent to the paid model the person picked.
@@ -287,6 +288,7 @@ pub(super) fn pause_text(rule: &str) -> Option<&'static str> {
     match rule {
         NO_VISION_RULE => Some(NONE_SEES),
         NO_FIT_RULE => Some(NONE_FITS),
+        cost_aware::OFF_RULE => Some(OFF_ALONE),
         // The line the gate stops a turn with, which the chat knows.
         DAY_SPENT_RULE => Some(FreeStop::DailyCap { until_ms: 0 }.message()),
         _ => None,

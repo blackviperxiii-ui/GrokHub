@@ -840,7 +840,7 @@ impl Decision {
 
 /// Why a turn has no route when that isn't for want of a model: a setting or
 /// something running here holds it.
-const HELD_RULES: [&str; 8] = [
+const HELD_RULES: [&str; 9] = [
     "local:paused",
     "offline:switch",
     "voice:no_local",
@@ -849,6 +849,7 @@ const HELD_RULES: [&str; 8] = [
     "auto:offline_gaming_hold",
     "bench:all_benched",
     "chat:code_holds_local",
+    super::cost_aware::OFF_RULE,
 ];
 
 /// The id the ladder and the holdout key on: the episode, else the chat session.
@@ -1815,10 +1816,31 @@ fn decide_inspect_inner(
         && super::providers::is_free_model(&route.model)
         && super::cost_aware::enabled(config_dir)
         && super::free_roster::read_at(config_dir) == 0;
-    if list_unread && call.private() && input.named_model.is_none() && trains_on_it(&route.model) {
-        let mut quiet = (*reg).clone();
-        quiet.models.retain(|id, _| !trains_on_it(id));
-        route = Router::choose(&input, &quiet, &profiles, &table, now_ms);
+    // The registry's own pick knows neither the switch nor what trains.
+    let unasked = chosen.is_none()
+        && input.named_model.is_none()
+        && agent_tier.is_none()
+        && !route.no_route
+        && super::providers::is_free_model(&route.model);
+    let off = unasked && !free_may_answer(config_dir);
+    let trains = unasked && call.private() && trains_on_it(&route.model);
+    if off || trains {
+        let mut view = (*reg).clone();
+        view.models.retain(|id, _| {
+            !(off && super::providers::is_free_model(id)) && !(trains && trains_on_it(id))
+        });
+        route = Router::choose(&input, &view, &profiles, &table, now_ms);
+        // An empty list falls back to the name the chat holds, which may be a
+        // free model or one nobody is signed in for.
+        let signed_in = view.entitlement.credential != nyx_core::model_registry::Credential::None;
+        if off
+            && (route.no_route
+                || super::providers::is_free_model(&route.model)
+                || (view.models.is_empty() && !signed_in))
+        {
+            route.no_route = true;
+            route.rule_ids.push(super::cost_aware::OFF_RULE.into());
+        }
     }
     let nobody_picked = chosen.is_none()
         && !list_unread
@@ -1905,9 +1927,13 @@ fn decide_inspect_inner(
             now_ms,
         );
         let shifts = super::telemetry::free_shifts(config_dir);
-        let best = cost::best_of(&task, &models, |c| {
-            shifts.get(c.as_str()).copied().unwrap_or(0)
-        });
+        let shift = |c: cost::TaskClass| shifts.get(c.as_str()).copied().unwrap_or(0);
+        let best = cost::best_of(&task, &models, shift);
+        let able: Vec<String> = models
+            .iter()
+            .filter(|m| task.bar(m, shift) >= task.score)
+            .cloned()
+            .collect();
         let local = Local::read(
             stage,
             input.local.enabled,
@@ -2056,6 +2082,7 @@ fn decide_inspect_inner(
             kind: task.kind(),
             band: (!models.is_empty() || before.is_some()).then_some(quota.band),
             private: call.private(),
+            able,
             escape: paid
                 || (local.model != LocalModel::Unavailable
                     && !local.busy
@@ -2090,6 +2117,7 @@ fn decide_inspect_inner(
             kind: before.map_or(TaskClass::Chat, |p| p.kind),
             band: None,
             private: call.private(),
+            able: Vec::new(),
             escape: false,
             instead_of: None,
         });
@@ -2875,6 +2903,11 @@ pub(crate) fn outage_stand_in(
     outage_stand_in_among(config_dir, call, now_ms, |_| true)
 }
 
+/// Whether a free cloud model may answer without the person picking one.
+fn free_may_answer(config_dir: &Path) -> bool {
+    super::cost_aware::enabled(config_dir) || super::free_roster::on(config_dir)
+}
+
 /// A free model that may train on what it is sent.
 fn trains_on_it(id: &str) -> bool {
     super::free_roster::free_wire(id).is_some_and(|w| !super::cost_aware::keeps_quiet(w))
@@ -2900,6 +2933,7 @@ pub(crate) fn outage_stand_in_among(
     let openrouter_pays = super::quota::standing(config_dir, now_ms)
         .openrouter
         .permits(false);
+    let free_ok = free_may_answer(config_dir);
     let unpaid = |id: &str| {
         split_provider_model(id).is_some_and(|(p, m)| {
             p == super::providers::openrouter::ID && !super::providers::is_free_model(m)
@@ -2930,6 +2964,7 @@ pub(crate) fn outage_stand_in_among(
                 && may(id)
                 && (openrouter_pays || !unpaid(id))
                 && !(call.private() && trains_on_it(id))
+                && (free_ok || !super::providers::is_free_model(id))
                 && r.meta
                     .card
                     .gone_since

@@ -11,7 +11,7 @@
 //! [`STEP_RETRIES`], and nothing outside retries on top. Neither ever ends on
 //! a paid model.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -40,7 +40,7 @@ const SHORT_QUEUE_MS: u64 = 3_000;
 const TELL_FROM_MS: u64 = 3_000;
 
 /// What a step has left.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Step {
     retries: u8,
     /// It has waited a pause of the whole pool out, which it does once.
@@ -51,15 +51,17 @@ struct Step {
 }
 
 /// The router, not the person, gave the step to a free model.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Routed {
     /// Someone else can take the step, so it never waits for this one.
     pub(crate) escape: bool,
     pub(crate) private: bool,
+    /// The free models that are up to the step.
+    pub(crate) able: Vec<String>,
 }
 
 thread_local! {
-    static STEP: Cell<Option<Step>> = const { Cell::new(None) };
+    static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
     static URGENT: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -71,7 +73,7 @@ pub(crate) struct StepScope {
 impl StepScope {
     /// The step already under way on this thread, or one for this call alone.
     pub(crate) fn enter_if_none() -> Option<Self> {
-        STEP.with(Cell::get).is_none().then(Self::enter)
+        STEP.with_borrow(Option::is_none).then(Self::enter)
     }
 
     pub(crate) fn enter() -> Self {
@@ -90,7 +92,7 @@ impl StepScope {
 
 impl Drop for StepScope {
     fn drop(&mut self) {
-        STEP.with(|s| s.set(self.outer));
+        STEP.set(self.outer.take());
     }
 }
 
@@ -99,29 +101,33 @@ pub(crate) fn note_placed(placed: Option<&cost_aware::Placed>) {
     let routed = placed.filter(|p| p.on_free_lane()).map(|p| Routed {
         escape: p.escape,
         private: p.private,
+        able: p.able.clone(),
     });
-    STEP.with(|s| s.set(s.get().map(|step| Step { routed, ..step })));
+    STEP.with_borrow_mut(|s| {
+        if let Some(step) = s {
+            step.routed = routed;
+        }
+    });
 }
 
 /// Set while the step under way is with a free model the router picked.
 pub(crate) fn routed() -> Option<Routed> {
-    STEP.with(Cell::get).and_then(|step| step.routed)
+    STEP.with_borrow(|s| s.as_ref().and_then(|step| step.routed.clone()))
 }
 
 /// The free lane failed this step, so the router looks past it.
 pub(crate) fn leave_lane(reason: cost_aware::Reason) {
-    STEP.with(|s| {
-        s.set(s.get().map(|step| Step {
-            routed: None,
-            left: Some(reason),
-            ..step
-        }))
+    STEP.with_borrow_mut(|s| {
+        if let Some(step) = s {
+            step.routed = None;
+            step.left = Some(reason);
+        }
     });
 }
 
 /// Why this step left the free lane, once it did.
 pub(crate) fn left_lane() -> Option<cost_aware::Reason> {
-    STEP.with(Cell::get).and_then(|step| step.left)
+    STEP.with_borrow(|s| s.as_ref().and_then(|step| step.left))
 }
 
 /// Whether a step the router put on a free model goes on elsewhere after
@@ -133,12 +139,9 @@ pub(crate) fn lane_moves_on(err: &ClientError) -> bool {
 
 /// Spend one of the step's retries. A call outside any step has none.
 pub(crate) fn take_retry() -> bool {
-    STEP.with(|s| match s.get() {
+    STEP.with_borrow_mut(|s| match s {
         Some(step) if step.retries > 0 => {
-            s.set(Some(Step {
-                retries: step.retries - 1,
-                ..step
-            }));
+            step.retries -= 1;
             true
         }
         _ => false,
@@ -147,15 +150,14 @@ pub(crate) fn take_retry() -> bool {
 
 /// The step's one wait for the whole pool.
 fn take_wait() -> bool {
-    let waited = STEP.with(|s| s.get().is_none_or(|step| step.waited));
+    let waited = STEP.with_borrow(|s| s.as_ref().is_none_or(|step| step.waited));
     if waited || !take_retry() {
         return false;
     }
-    STEP.with(|s| {
-        s.set(s.get().map(|step| Step {
-            waited: true,
-            ..step
-        }))
+    STEP.with_borrow_mut(|s| {
+        if let Some(step) = s {
+            step.waited = true;
+        }
     });
     true
 }

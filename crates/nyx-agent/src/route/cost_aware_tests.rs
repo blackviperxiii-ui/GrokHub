@@ -688,6 +688,7 @@ fn on(lane: Lane, reason: Option<Reason>) -> Placed {
         kind: TaskClass::Chat,
         band: Some(QuotaBand::Plenty),
         private: false,
+        able: Vec::new(),
         escape: true,
         instead_of: Some("grok-4.7".into()),
     }
