@@ -17,6 +17,8 @@ export interface SendState {
   waiting: string | null;
   stale: boolean;
   loading: boolean;
+  /** The saved printers couldn't be read. */
+  listFailed: boolean;
   /** Something is on its way to the printer now. */
   busy: boolean;
   /** The start card is up. */
@@ -58,6 +60,7 @@ export function sendBlock(state: SendState): SendBlock {
   if (!file) return both("Nothing is sliced yet. Slice a model, or choose a file under Ready to print.");
   if (state.stale) return both("The plate or settings changed after this file was sliced. Slice again to send the new version.");
   if (state.busy) return both("Sending to the printer. Wait for it to finish.");
+  if (state.listFailed) return both("Your printers couldn't be loaded. Press Retry to try again.");
   if (!inspect) {
     return both(state.loading ? "Checking the file and the printer…" : "This file couldn't be checked. Press Refresh to try again.");
   }

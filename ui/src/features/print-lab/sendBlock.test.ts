@@ -19,7 +19,7 @@ function inspect(over: Partial<SendInspect> = {}): SendInspect {
 
 function block(over: Partial<SendState> = {}) {
   return sendBlock({
-    file: "bird.gcode.3mf", waiting: null, stale: false, loading: false, busy: false, asking: false,
+    file: "bird.gcode.3mf", waiting: null, stale: false, loading: false, listFailed: false, busy: false, asking: false,
     printer: "K2 Plus", inspect: inspect(), picks: [{ index: 1, material: "PLA", value: "1:0", slot: slot({}) }], ...over,
   });
 }
@@ -56,6 +56,7 @@ describe("sendBlock", () => {
       [{ busy: true }, /^Sending to the printer/],
       [{ inspect: null, loading: true }, /^Checking the file/],
       [{ inspect: null }, /couldn't be checked/],
+      [{ inspect: null, listFailed: true }, /^Your printers couldn't be loaded\. Press Retry/],
       [{ inspect: inspect({ isSliced: false }) }, /has no G-code in it yet/],
       [{ printer: "" }, /^No printer is saved/],
       [{ inspect: inspect({ printerError: "timed out" }) }, /^K2 Plus is offline or not answering/],

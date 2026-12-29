@@ -15,6 +15,7 @@ import {
   type SlotRefDto,
   type WasteReduction,
 } from "./sendApi";
+import { fileSize } from "./modelText";
 import { Place, type Spot } from "./Place";
 import { usePrintLabChanges } from "./printLabEvents";
 import { SIDE_SPOOL } from "./sessionApi";
@@ -183,7 +184,9 @@ export function SendPanel({
   /** Opens the card by itself, once. The person still has to approve it. */
   auto?: SendRun | null;
 }) {
-  const [printers, setPrinters] = useState<FleetCard[]>([]);
+  // Null until the list has loaded once.
+  const [printers, setPrinters] = useState<FleetCard[] | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
   // The printer the person picked, and the one in use.
   const [wanted, setWanted] = useState("");
   const [printer, setPrinter] = useState("");
@@ -197,6 +200,7 @@ export function SendPanel({
   const [reloadTick, setReloadTick] = useState(0);
   const [usePlanned, setUsePlanned] = useState(true);
   const panel = useRef<HTMLElement>(null);
+  const printButton = useRef<HTMLButtonElement>(null);
 
   const [shownFile, setShownFile] = useState(file);
   const [shownRevision, setShownRevision] = useState(revision);
@@ -218,6 +222,7 @@ export function SendPanel({
     setCard(null);
     setStatus(null);
     setError(null);
+    setListError(null);
   } else if ((stale || revision !== shownRevision) && card && !approving) {
     // The card is for the version that was uploaded.
     setCard(null);
@@ -240,15 +245,25 @@ export function SendPanel({
     // next one replaces, never reaches the printer.
     Promise.resolve()
       .then(() => (late() ? null : sendFleet()))
-      .then((fleet) => {
-        if (!fleet || late()) return;
-        const list = fleet.printers;
+      .then(
+        (fleet) => fleet?.printers,
+        (err) => {
+          if (late()) return;
+          setInspectData(null);
+          setError(null);
+          setListError(`Couldn't load your printers. ${errorText(err)}`);
+          setChecked(asking);
+        },
+      )
+      .then((list) => {
+        if (!list || late()) return;
         const target =
           list.find((p) => p.name === wanted) ??
           list.find((p) => p.k2Plus && p.lan) ??
           list.find((p) => p.lan) ??
           list[0];
         setPrinters(list);
+        setListError(null);
         setPrinter(target?.name ?? "");
         return sendInspect(file, target?.name ?? null);
       })
@@ -263,7 +278,7 @@ export function SendPanel({
           if (late()) return;
           setInspectData(null);
           setChecked(asking);
-          setError(`Couldn't inspect ${file}: ${errorText(err)}`);
+          setError(`Couldn't check ${file}: ${errorText(err)}`);
         },
       );
     return () => {
@@ -318,7 +333,7 @@ export function SendPanel({
   }
 
   const why = sendBlock({
-    file, waiting, stale, loading, busy, asking: card !== null, printer, inspect: inspectData,
+    file, waiting, stale, loading, listFailed: listError !== null, busy, asking: card !== null, printer, inspect: inspectData,
     picks: filaments.map((f) => {
       const value = selectedValue(f.tool);
       return { index: f.index, material: f.material, value, slot: slots.find((s) => slotKey(s) === value) };
@@ -347,6 +362,7 @@ export function SendPanel({
   function handleRefresh() {
     setStatus(null);
     setError(null);
+    setListError(null);
     setReloadTick((n) => n + 1);
   }
 
@@ -357,7 +373,7 @@ export function SendPanel({
     setStatus(null);
     try {
       const result = await sendUpload(file, printer);
-      setStatus(`Uploaded ${result.uploadedName} (${result.bytes} bytes) to ${result.printer}.`);
+      setStatus(`Uploaded ${result.uploadedName} (${fileSize(result.bytes)}) to ${result.printer}.`);
     } catch (err) {
       setError(`Upload failed: ${errorText(err)}`);
     } finally {
@@ -408,8 +424,9 @@ export function SendPanel({
     if (!auto || file === null || loading || autoAsked.current === auto.id) return;
     // Once for each run, whatever comes of it.
     autoAsked.current = auto.id;
-    if (error !== null) {
-      auto.onStop(error);
+    const failed = listError ?? error;
+    if (failed !== null) {
+      auto.onStop(failed);
       return;
     }
     void Promise.resolve().then(() => handleUploadAndPrint(auto.id)).then((failed) => (failed === null ? auto.onCard() : auto.onStop(failed)));
@@ -438,9 +455,26 @@ export function SendPanel({
     }
   }
 
+  // The button is off until the card is gone, so focus goes back after that.
+  const refocus = useRef(false);
+  useLayoutEffect(() => {
+    if (card !== null || !refocus.current) return;
+    refocus.current = false;
+    const button = printButton.current;
+    if (button && !button.disabled) button.focus();
+    else panel.current?.focus({ preventScroll: true });
+  }, [card]);
+
   function handleDiscard() {
     approvedRef.current = false;
+    refocus.current = true;
     setCard(null);
+  }
+
+  function handleRetry() {
+    // Retry goes away with its message, so focus stays in the panel.
+    panel.current?.focus({ preventScroll: true });
+    handleRefresh();
   }
 
   useImperativeHandle(handle, () => ({
@@ -456,7 +490,7 @@ export function SendPanel({
   const whyBoth = why.upload !== null && why.upload === why.print;
 
   return (
-    <section ref={panel} className="send-panel" aria-label={cfs ? "Send and CFS slot mapping" : "Send to printer"}>
+    <section ref={panel} tabIndex={-1} className="send-panel" aria-label={cfs ? "Send and CFS slot mapping" : "Send to printer"}>
       <div className="send-panel-head">
         <h3 className="send-panel-title">{cfs ? "Send & CFS Slot Mapper" : "Send to your printer"}</h3>
         <div className="send-panel-controls">
@@ -487,10 +521,14 @@ export function SendPanel({
                   setStatus(null);
                 }}
               >
-                {printers.length === 0 && <option value="">No saved printers</option>}
-                {printers.map((p) => (
+                {!printers?.length && (
+                  <option value="">
+                    {printers ? "No saved printers" : listError !== null ? "Printers not loaded" : "Loading printers…"}
+                  </option>
+                )}
+                {printers?.map((p) => (
                   <option key={p.name} value={p.name}>
-                    {p.name} ({p.link})
+                    {p.name} ({p.lan ? "on your network" : "USB cable"})
                   </option>
                 ))}
               </select>
@@ -514,7 +552,16 @@ export function SendPanel({
       </div>
 
       {inspectData?.printerError && <p role="alert">{inspectData.printerError}</p>}
+      {listError !== null && (
+        <div role="alert" className="send-list-error">
+          <span>{listError}</span>
+          <button type="button" onClick={handleRetry}>Retry</button>
+        </div>
+      )}
       {error && <p role="alert">{error}</p>}
+      {loading && !inspectData && listError === null && error === null && (
+        <p role="status" className="send-muted">{printers ? "Checking your file…" : "Loading your printers…"}</p>
+      )}
       {status && <p role="status">{status}</p>}
 
       {cfs && slots.length > 0 && (
@@ -539,16 +586,14 @@ export function SendPanel({
                     style={{ backgroundColor: swatchStyle(fil.color) }}
                     aria-hidden="true"
                   />
-                  <strong>
-                    Filament {fil.index} ({fil.toolId})
-                  </strong>
+                  <strong>Filament {fil.index}</strong>
                   <span>{fil.material ?? "Unknown"}</span>
                   {fil.color && <span className="send-filament-meta">{fil.color}</span>}
                   {fil.grams !== null && (
                     <span className="send-filament-meta">{fil.grams.toFixed(1)} g</span>
                   )}
                   {fil.paintedTriangles > 0 && (
-                    <span className="send-filament-meta">{fil.paintedTriangles} tris</span>
+                    <span className="send-filament-meta">Painted on the model</span>
                   )}
                   {overrides[fil.tool] !== undefined && (
                     <span className="send-badge">Manual</span>
@@ -604,6 +649,7 @@ export function SendPanel({
           Upload only
         </button>
         <button
+          ref={printButton}
           type="button"
           className="cta"
           onClick={() => void handleUploadAndPrint()}
@@ -630,14 +676,12 @@ export function SendPanel({
           aria-label="Approve print start"
         >
           <h4>Confirm print start: {card.file}</h4>
-          <p className="send-muted">
-            {card.printer} ({card.address})
-          </p>
+          <p className="send-muted">{card.printer}</p>
           {card.mappings.length > 0 && (
             <ul>
               {card.mappings.map((m) => (
                 <li key={m.tool}>
-                  {m.toolId} → {m.slotLabel} ({m.tCode})
+                  Filament {filaments.find((f) => f.tool === m.tool)?.index ?? m.tool + 1} → Slot {m.slotLabel}
                 </li>
               ))}
             </ul>
