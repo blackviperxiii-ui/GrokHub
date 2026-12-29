@@ -43,7 +43,7 @@ pub fn after_code(text: &str, at: usize) -> usize {
         let whole = end <= line.len()
             || (code.trim_start().starts_with('<') && code.trim_end().ends_with('>'));
         if run == ticks && whole {
-            return if leaves_thinking(code) {
+            return if thinking_open(&text[..at]) == Some(true) && leaves_thinking(code) {
                 inside
             } else {
                 inside + from
@@ -92,9 +92,10 @@ fn after_fence(text: &str, at: usize, mark: &str, from: usize) -> usize {
         line_at += line.len();
     }
     let close = last.or(first).or(maybe);
-    // A block left open in the thinking ends with the thinking.
+    // A block left open in the thinking ends with the thinking. When no tag
+    // says it is open, a block whose own marks add up is an example.
     let end = close.unwrap_or(text.len());
-    if thinking_open(&text[..at]) {
+    if thinking_open(&text[..at]).unwrap_or(last.is_none()) {
         if let Some(left) = orphan_end(&text[from..end]) {
             return from + left;
         }
@@ -130,16 +131,17 @@ fn marks_run(text: &str) -> usize {
     text.len() - text.trim_start_matches(mark).len()
 }
 
-/// Thinking can still be open after `before`. With no tag at all it can too:
-/// some templates open it in the prompt.
-fn thinking_open(before: &str) -> bool {
+/// Whether thinking is still open after `before`. With no tag there, nothing
+/// says: some templates open it in the prompt.
+fn thinking_open(before: &str) -> Option<bool> {
     let last = |tags: fn(&(&'static str, &'static str)) -> &'static str| {
         PAIRS
             .iter()
             .filter_map(|pair| before.rfind(tags(pair)))
             .max()
     };
-    last(|pair| pair.0) >= last(|pair| pair.1)
+    let (open, close) = (last(|pair| pair.0), last(|pair| pair.1));
+    (open.is_some() || close.is_some()).then_some(open > close)
 }
 
 /// Where thinking closes in `code` without having opened there.

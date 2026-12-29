@@ -873,6 +873,9 @@ mod tests {
         for text in [
             format!("<think>Not <read_file/>.</think>{CALL}"),
             format!("Not <read_file/>.</think>{CALL}"),
+            // A block the thinking left open ends with it.
+            format!("Draft:\n```xml\n<read_file/>\n</think>\n{CALL}"),
+            format!("Draft:\n```xml\n<read_file/>\n</think>\n{CALL}\n```sh\nls\n```"),
             format!("<think>Not <read_file/>. I will act.\n{CALL}\n"),
             format!("{CALL}\n<think>Done?</think>"),
             format!("<think>a</think>{CALL}</think>"),
@@ -985,6 +988,10 @@ mod tests {
         for text in [
             format!("~~~\n{CALL}\n~~~"),
             format!("````md\n```xml\n{CALL}\n```\n{CALL}\n````"),
+            format!("```xml\n</think>\n{CALL}\n```"),
+            format!("~~~\n</think>\n{CALL}\n~~~"),
+            format!("Models write `</think> {CALL}` here."),
+            format!("<think>a</think>```xml\n</think>\n{CALL}\n```"),
             format!("```markdown\n```Python\n{CALL}\n```\n```"),
             format!("```markdown\n```python main.py\n{CALL}\n```\n```"),
             format!("1. ```xml\n   {CALL}\n   ```"),
