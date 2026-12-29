@@ -129,6 +129,7 @@ fn local_fallback_keeps_the_completed_route_target() {
     assert_eq!(verdict.reason, Reason::Difficulty);
     assert_eq!(verdict.side, Side::Local);
     assert!(!auto_escalated(verdict));
+    assert!(!recorded_auto_escalated(&rec, &local_dec));
 }
 
 #[test]
@@ -142,7 +143,7 @@ fn unmatched_cloud_calls_are_not_marked_auto_escalated() {
     let (verdict, recognized) = verdict_from_record(&rec, &cloud_dec);
     assert!(!recognized);
     assert_eq!(verdict.side, Side::Frontier);
-    assert!(!(recognized && auto_escalated(verdict)));
+    assert!(!recorded_auto_escalated(&rec, &cloud_dec));
 }
 
 #[test]

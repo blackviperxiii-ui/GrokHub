@@ -235,6 +235,11 @@ fn runtime_reason(rec: &RouteRecord, local: bool) -> Option<&'static str> {
     None
 }
 
+fn recorded_auto_escalated(rec: &RouteRecord, decision: &Decision) -> bool {
+    let (verdict, recognized) = verdict_from_record(rec, decision);
+    recognized && auto_escalated(verdict)
+}
+
 fn verdict_from_record(rec: &RouteRecord, decision: &Decision) -> (Verdict, bool) {
     let local = on_device(rec, decision);
     let recognized = rec
@@ -378,7 +383,7 @@ pub fn record_turn(
                 .cloned()
                 .unwrap_or_else(|| "default_route".to_string())
         },
-        recognized && auto_escalated(verdict),
+        recorded_auto_escalated(rec, decision),
         &class,
         was_warm,
         done.usage.input_tokens,
