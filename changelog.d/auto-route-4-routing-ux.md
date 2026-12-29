@@ -1,1 +1,1 @@
-- Chat: 3-mode routing dial (Auto, Always Local, Prefer Cloud), per-message Local/Cloud pill with a plain-English why, and 1-click Retry on Frontier / Keep Local.
+- Chat: 3-mode routing dial (Auto, Always Local, Prefer Cloud), per-message Local/Cloud pill with an overlay why, subtle Retry on Frontier / Keep Local beside the pill, and a Route composer toggle.

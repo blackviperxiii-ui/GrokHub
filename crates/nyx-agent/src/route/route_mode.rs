@@ -152,10 +152,16 @@ fn write_override(dir: &Path, conversation_id: &str, kind: TurnOverride) -> Resu
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    // Auto-Route 6 (#3520) stores `user_override` as `retry_frontier` or
+    // `keep_local`. `action` stays for the same values so older readers still work.
     let line = json!({
         "kind": "user_override",
+        "user_override": kind.as_str(),
         "action": kind.as_str(),
         "conversation": conversation_id,
+        "task_class": "general",
+        "prompt_tokens": 0,
+        "was_warm": false,
     });
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -394,8 +400,10 @@ mod tests {
         assert!(second.force_local);
         let log = std::fs::read_to_string(d.join(OVERRIDE_FILE)).unwrap();
         assert!(log.contains("\"kind\":\"user_override\""));
+        assert!(log.contains("\"user_override\":\"retry_frontier\""));
         assert!(log.contains("\"action\":\"retry_frontier\""));
         assert!(log.contains("\"conversation\":\"chat-retry\""));
+        assert!(log.contains("\"task_class\":\"general\""));
     }
 
     #[test]
@@ -409,6 +417,7 @@ mod tests {
         let second = steer(&d, "chat-keep");
         assert!(second.prefer_cloud);
         let log = std::fs::read_to_string(d.join(OVERRIDE_FILE)).unwrap();
+        assert!(log.contains("\"user_override\":\"keep_local\""));
         assert!(log.contains("\"action\":\"keep_local\""));
     }
 

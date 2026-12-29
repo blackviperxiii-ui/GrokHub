@@ -1123,9 +1123,18 @@ fn decide_inspect_inner(
     }
     // Key by the chat session so the pill, the one-turn override, and later
     // steps of this turn all look up the same conversation.
-    let route_steer = super::route_mode::steer(config_dir, call.session);
+    let steer_key = if call.session.trim().is_empty() {
+        call.episode
+    } else {
+        call.session
+    };
+    let route_steer = super::route_mode::steer(config_dir, steer_key);
+    // Always Local / Keep Local: same local-only gate as the Settings offline
+    // switch. `offline` opens the local pick; `offline_switch` then refuses
+    // any remaining cloud model so nothing is sent off this computer.
     if route_steer.force_local {
         local_gate.offline_switch = true;
+        local_gate.offline = true;
     }
     // Settings preferred model: force every surface onto the local home (and
     // block online escape). Setting offline opens the offline:local pick so a

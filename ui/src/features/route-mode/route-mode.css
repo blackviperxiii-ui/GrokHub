@@ -26,8 +26,11 @@
 }
 
 .composer-route-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   flex: 0 0 auto;
-  max-width: 9.5rem;
+  max-width: 12.5rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -39,6 +42,12 @@
   align-items: center;
   gap: 8px;
   margin: 2px 0 8px;
+}
+
+.route-pill-anchor {
+  position: relative;
+  display: inline-flex;
+  max-width: 100%;
 }
 
 .route-pill {
@@ -54,18 +63,38 @@
 }
 
 .route-pill-tip {
-  flex: 1 1 100%;
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 16px));
   margin: 0;
+  padding: 6px 10px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--elev-2);
+  font-size: var(--font-caption);
+  line-height: 1.35;
+  white-space: normal;
+  pointer-events: none;
+}
+
+.route-pill-recover {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
   font-size: var(--font-caption);
   color: var(--muted);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
 }
 
-.route-pill-actions {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.route-pill-actions button {
-  font-size: var(--font-caption);
+.route-pill-recover:hover,
+.route-pill-recover:focus-visible {
+  color: var(--text);
 }

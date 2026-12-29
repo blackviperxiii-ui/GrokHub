@@ -43,8 +43,11 @@ describe("ComposerRouteToggle", () => {
   it("cycles Auto to Always Local in one click", async () => {
     render(<ComposerRouteToggle />);
     const btn = await screen.findByRole("button", { name: "Routing: Auto" });
+    expect(btn).toHaveTextContent("Route · Auto");
     await userEvent.click(btn);
     await waitFor(() => expect(api.setRouteMode).toHaveBeenCalledWith("always_local"));
-    expect(screen.getByRole("button", { name: "Routing: Always Local" })).toBeVisible();
+    const next = screen.getByRole("button", { name: "Routing: Always Local" });
+    expect(next).toBeVisible();
+    expect(next).toHaveTextContent("Route · Always Local");
   });
 });

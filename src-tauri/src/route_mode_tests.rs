@@ -31,6 +31,7 @@ fn retry_frontier_writes_the_override_event() {
     let d = dir("override");
     note_override(&d, "chat-1", "retry_frontier").unwrap();
     let log = std::fs::read_to_string(d.join("local/user_override.jsonl")).unwrap();
+    assert!(log.contains("\"user_override\":\"retry_frontier\""));
     assert!(log.contains("\"action\":\"retry_frontier\""));
     assert!(log.contains("\"conversation\":\"chat-1\""));
 }

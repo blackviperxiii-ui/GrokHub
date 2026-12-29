@@ -18,7 +18,30 @@ describe("RoutePill", () => {
     const pill = screen.getByRole("button", { name: /Local · Gemma 4 E2B/ });
     expect(pill).toHaveAttribute("title", ROUTE_WHY["offline:local"]);
     await userEvent.click(pill);
-    expect(screen.getByRole("tooltip")).toHaveTextContent(ROUTE_WHY["offline:local"]);
+    const tip = screen.getByRole("tooltip");
+    expect(tip).toHaveTextContent(ROUTE_WHY["offline:local"]);
+    expect(tip).toHaveClass("route-pill-tip");
+    expect(getComputedStyle(tip).position).toBe("absolute");
+  });
+
+  it("shows the reason on hover without moving Retry", async () => {
+    const { container } = render(
+      <RoutePill
+        text="Gemma 4 E2B"
+        place="local"
+        reason="local:default"
+        cloudReady
+        resourcesFree
+        onRetryFrontier={() => {}}
+      />,
+    );
+    const wrap = container.querySelector(".route-pill-wrap") as HTMLElement;
+    const retry = screen.getByRole("button", { name: "Retry on Frontier" });
+    const before = wrap.getBoundingClientRect().height;
+    await userEvent.hover(screen.getByRole("button", { name: /Local · Gemma 4 E2B/ }));
+    expect(screen.getByRole("tooltip")).toHaveTextContent(ROUTE_WHY["local:default"]);
+    expect(wrap.getBoundingClientRect().height).toBe(before);
+    expect(retry).toBeVisible();
   });
 
   it("retries on frontier from a local reply", async () => {
@@ -33,7 +56,9 @@ describe("RoutePill", () => {
         onRetryFrontier={onRetryFrontier}
       />,
     );
-    await userEvent.click(screen.getByRole("button", { name: "Retry on Frontier" }));
+    const retry = screen.getByRole("button", { name: "Retry on Frontier" });
+    expect(retry).toHaveClass("route-pill-recover");
+    await userEvent.click(retry);
     expect(onRetryFrontier).toHaveBeenCalledTimes(1);
   });
 
@@ -64,7 +89,9 @@ describe("RoutePill", () => {
         onKeepLocal={onKeepLocal}
       />,
     );
-    await userEvent.click(screen.getByRole("button", { name: "Keep Local" }));
+    const keep = screen.getByRole("button", { name: "Keep Local" });
+    expect(keep).toHaveClass("route-pill-recover");
+    await userEvent.click(keep);
     expect(onKeepLocal).toHaveBeenCalledTimes(1);
   });
 

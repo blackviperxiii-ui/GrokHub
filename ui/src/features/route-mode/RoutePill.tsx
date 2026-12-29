@@ -26,6 +26,8 @@ export function RoutePill({
   onKeepLocal?: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const shown = open || pinned;
   const label = pillLabel(place, text);
   const tip = routeWhy(reason, why);
   const local = place === "local" || (!place && reason?.startsWith("local"));
@@ -36,35 +38,41 @@ export function RoutePill({
   return (
     <div className="route-pill-wrap model-badge-wrap" data-role="model-line">
       {text.trim() !== "" && (
-        <button
-          type="button"
-          className={underBar ? "badge model-badge route-pill under-bar" : "badge model-badge route-pill"}
-          data-role="model-badge"
-          data-under-bar={underBar ? "true" : undefined}
-          title={tip}
-          aria-label={`${label}. ${tip}`}
-          aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
+        <span
+          className="route-pill-anchor"
+          onMouseEnter={() => setOpen(true)}
+          onMouseLeave={() => setOpen(false)}
         >
-          {label}
-          {underBar && (
-            <span className="model-under-bar-mark" aria-hidden="true">
-              ·
+          <button
+            type="button"
+            className={underBar ? "badge model-badge route-pill under-bar" : "badge model-badge route-pill"}
+            data-role="model-badge"
+            data-under-bar={underBar ? "true" : undefined}
+            title={tip}
+            aria-label={`${label}. ${tip}`}
+            aria-expanded={shown}
+            onClick={() => setPinned((v) => !v)}
+            onFocus={() => setOpen(true)}
+            onBlur={() => setOpen(false)}
+          >
+            {label}
+            {underBar && (
+              <span className="model-under-bar-mark" aria-hidden="true">
+                ·
+              </span>
+            )}
+          </button>
+          {shown && (
+            <span className="route-pill-tip" role="tooltip">
+              {tip}
             </span>
           )}
-        </button>
-      )}
-      {open && (
-        <p className="route-pill-tip" role="tooltip">
-          {tip}
-        </p>
+        </span>
       )}
       {showRetry && cloudReady && (
-        <span className="route-pill-actions">
-          <button type="button" className="quiet" onClick={onRetryFrontier}>
-            Retry on Frontier
-          </button>
-        </span>
+        <button type="button" className="route-pill-recover" onClick={onRetryFrontier}>
+          Retry on Frontier
+        </button>
       )}
       {showRetry && !cloudReady && (
         <span className="note" title="Sign in to the cloud to retry this reply there.">
@@ -72,11 +80,9 @@ export function RoutePill({
         </span>
       )}
       {showKeep && (
-        <span className="route-pill-actions">
-          <button type="button" className="quiet" onClick={onKeepLocal}>
-            Keep Local
-          </button>
-        </span>
+        <button type="button" className="route-pill-recover" onClick={onKeepLocal}>
+          Keep Local
+        </button>
       )}
       {warning ? (
         <p className="note warn model-warning" data-role="model-warning">
