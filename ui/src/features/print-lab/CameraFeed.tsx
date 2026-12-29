@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { errorText } from "../../errorText";
 import { call } from "../../transport";
+import { copyImage } from "../clipboard/copyImage";
 import { startPoll } from "../poll/startPoll";
 import { setPrintLabPrinter } from "./contextView";
 import "./CameraFeed.css";
@@ -8,6 +9,8 @@ import "./CameraFeed.css";
 const CAMERA_TIMEOUT_MS = 15_000;
 const ICE_WAIT_MS = 2_000;
 const FRAME_CHECK_MS = 100;
+const COPIED_RESET_MS = 2_000;
+const JPEG_DATA_URL_PREFIX = "data:image/jpeg;base64,";
 
 export interface CameraSnapshot {
   dataUrl: string;
@@ -15,9 +18,26 @@ export interface CameraSnapshot {
   height: number;
 }
 
+interface SavedSnapshot {
+  token: string;
+  name: string;
+  folder: string;
+  path: string;
+  line: string;
+  revealLabel: string;
+}
+
 interface CameraHandlers {
   onFrame: () => void;
   onError: (error: Error) => void;
+}
+
+function localClock(now: Date = new Date()) {
+  return {
+    weekday: now.getDay(),
+    hour: now.getHours(),
+    minute: now.getMinutes(),
+  };
 }
 
 function asError(error: unknown): Error {
@@ -307,6 +327,7 @@ export function CameraFeed({
   const snapshotRef = useRef<AbortController | null>(null);
   const sharedCaptureRef = useRef(false);
   const liveReadyRef = useRef(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [feed, setFeed] = useState<FeedState>(() =>
     documentHidden() ? { kind: "paused" } : { kind: "connecting" },
   );
@@ -314,6 +335,11 @@ export function CameraFeed({
   const [capturing, setCapturing] = useState(false);
   const [snapshot, setSnapshot] = useState<CameraSnapshot | null>(null);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const [savedFile, setSavedFile] = useState<SavedSnapshot | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [copying, setCopying] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [brokenThumbnail, setBrokenThumbnail] = useState<string | null>(null);
   const [connection, setConnection] = useState({ printer, enabled, attempt });
   if (connection.printer !== printer || connection.enabled !== enabled || connection.attempt !== attempt) {
@@ -399,12 +425,20 @@ export function CameraFeed({
   useEffect(() => {
     return () => {
       snapshotRef.current?.abort();
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
     };
   }, []);
 
   useEffect(() => {
     if (!enabled) snapshotRef.current?.abort();
   }, [enabled]);
+
+  function clearCopiedTimer() {
+    if (copiedTimerRef.current) {
+      clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+  }
 
   function reconnect() {
     setFeed({ kind: "connecting" });
@@ -422,6 +456,7 @@ export function CameraFeed({
     liveReadyRef.current = false;
     setCapturing(true);
     setSnapshotError(null);
+    setActionError(null);
     setFeed({ kind: "connecting" });
     try {
       const pending = suspendedCameras.has(printer) ? sharedCaptures.get(printer) : undefined;
@@ -429,10 +464,16 @@ export function CameraFeed({
       if (controller.signal.aborted) return;
       const captured = await captureCameraSnapshot(printer, controller.signal);
       if (controller.signal.aborted) return;
-      const jpeg = captured.dataUrl.slice("data:image/jpeg;base64,".length);
+      const jpeg = captured.dataUrl.slice(JPEG_DATA_URL_PREFIX.length);
       await call("print_lab_camera_snapshot", { name: printer, jpeg });
       setPrintLabPrinter(printer);
-      if (!controller.signal.aborted) setSnapshot(captured);
+      if (!controller.signal.aborted) {
+        clearCopiedTimer();
+        setSavedFile(null);
+        setCopied(false);
+        setActionError(null);
+        setSnapshot(captured);
+      }
     } catch (error) {
       if (!controller.signal.aborted) setSnapshotError(errorText(error));
     } finally {
@@ -440,6 +481,61 @@ export function CameraFeed({
       setCapturing(false);
       setFeed(documentHidden() ? { kind: "paused" } : { kind: "connecting" });
       setAttempt((n) => n + 1);
+    }
+  }
+
+  async function saveSnapshot() {
+    if (!snapshot || saving) return;
+    const jpeg = snapshot.dataUrl.startsWith(JPEG_DATA_URL_PREFIX)
+      ? snapshot.dataUrl.slice(JPEG_DATA_URL_PREFIX.length)
+      : snapshot.dataUrl;
+    setSaving(true);
+    setActionError(null);
+    try {
+      const saved = await call<SavedSnapshot>("print_lab_camera_save_snapshot", {
+        name: printer,
+        jpeg,
+        clock: localClock(),
+      });
+      setSavedFile(saved);
+    } catch (error) {
+      setActionError(errorText(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function showSavedFolder() {
+    if (!savedFile) return;
+    setActionError(null);
+    try {
+      await call<void>("reveal_saved", { token: savedFile.token });
+    } catch (error) {
+      setActionError(errorText(error));
+    }
+  }
+
+  async function copySnapshot() {
+    if (!snapshot || copying) return;
+    setCopying(true);
+    setActionError(null);
+    clearCopiedTimer();
+    setCopied(false);
+    try {
+      const ok = await copyImage(snapshot.dataUrl);
+      if (ok) {
+        setCopied(true);
+        copiedTimerRef.current = setTimeout(() => {
+          setCopied(false);
+          copiedTimerRef.current = null;
+        }, COPIED_RESET_MS);
+      } else {
+        setActionError("Couldn't copy the picture.");
+      }
+    } catch (error) {
+      setActionError(errorText(error));
+    } finally {
+      setCopying(false);
     }
   }
 
@@ -508,13 +604,40 @@ export function CameraFeed({
           </button>
         )}
       </div>
-      {snapshotError && <p className="print-lab-fault">Couldn't take a snapshot: {snapshotError}</p>}
+      {snapshotError && (
+        <p className="print-lab-fault" role="alert">
+          Couldn't take a snapshot: {snapshotError}
+        </p>
+      )}
       {snapshot && (
         <figure className="print-lab-camera-snapshot">
           <img src={snapshot.dataUrl} alt={`${printer} chamber camera snapshot`} />
           <figcaption>
             Snapshot {snapshot.width} × {snapshot.height}. Its details are included in Print Lab chat context.
           </figcaption>
+          <div className="print-lab-camera-snapshot-actions">
+            <button type="button" onClick={() => void saveSnapshot()} disabled={saving}>
+              {saving ? "Saving…" : "Save"}
+            </button>
+            {savedFile && (
+              <button type="button" className="quiet" onClick={() => void showSavedFolder()}>
+                {savedFile.revealLabel || "Show in folder"}
+              </button>
+            )}
+            <button type="button" className="quiet" onClick={() => void copySnapshot()} disabled={copying}>
+              {copying ? "Copying…" : copied ? "Copied" : "Copy picture"}
+            </button>
+          </div>
+          {savedFile && (
+            <p className="print-lab-camera-saved-note" role="status" title={savedFile.path}>
+              {savedFile.line}
+            </p>
+          )}
+          {actionError && (
+            <p className="print-lab-fault" role="alert">
+              {actionError}
+            </p>
+          )}
         </figure>
       )}
     </section>

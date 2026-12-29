@@ -1,10 +1,12 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { call } from "../../transport";
+import { copyImage } from "../clipboard/copyImage";
 import { CameraFeed, captureCameraSnapshot, captureVisionSnapshot } from "./CameraFeed";
 import { printLabViewFor, setPrintLabModel } from "./contextView";
 
 vi.mock("../../transport", () => ({ call: vi.fn() }));
+vi.mock("../clipboard/copyImage", () => ({ copyImage: vi.fn() }));
 
 const THUMB = "data:image/png;base64,iVBORw0KGgo=";
 const JPEG = "data:image/jpeg;base64,/9j/2Q==";
@@ -95,9 +97,21 @@ beforeEach(() => {
   FakePeer.all = [];
   vi.resetAllMocks();
   vi.stubGlobal("RTCPeerConnection", FakePeer);
+  vi.mocked(copyImage).mockResolvedValue(true);
   vi.mocked(call).mockImplementation(async (command: string) => {
     if (command === "print_lab_camera_offer") return "v=0\r\nanswer";
     if (command === "print_lab_camera_snapshot") return {};
+    if (command === "print_lab_camera_save_snapshot") {
+      return {
+        token: "saved-1",
+        name: "K2 Plus-20261229-141530.jpg",
+        folder: "print-lab",
+        path: "/home/user/.config/nyx-agent/print-lab/K2 Plus-20261229-141530.jpg",
+        line: "Saved K2 Plus-20261229-141530.jpg to print-lab",
+        revealLabel: "Show in folder",
+      };
+    }
+    if (command === "reveal_saved") return undefined;
     throw new Error(`Unexpected command ${command}`);
   });
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
@@ -253,6 +267,117 @@ describe("CameraFeed", () => {
     await Promise.resolve();
     expect(peer(0).close).toHaveBeenCalledTimes(1);
     expect(peer(0).remoteDescription).toBeNull();
+  });
+
+  it("announces snapshot capture errors with role='alert'", async () => {
+    vi.mocked(call).mockImplementation(async (command: string) => {
+      if (command === "print_lab_camera_offer") return "v=0\r\nanswer";
+      if (command === "print_lab_camera_snapshot") throw new Error("Printer rejected snapshot");
+      throw new Error(`Unexpected command ${command}`);
+    });
+    render(<CameraFeed printer="K2 Plus" thumbnail={THUMB} />);
+    await waitFor(() => expect(peer(0).remoteDescription).not.toBeNull());
+    act(() => peer(0).frame());
+
+    fireEvent.click(screen.getByRole("button", { name: "Take snapshot from K2 Plus" }));
+    await waitFor(() => expect(peer(1).remoteDescription).not.toBeNull());
+    act(() => peer(1).frame());
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't take a snapshot: Printer rejected snapshot");
+  });
+
+  it("saves a snapshot, offers Show in folder, copies it without dialogs, and clears saved state on next snapshot", async () => {
+    render(<CameraFeed printer="K2 Plus" thumbnail={THUMB} />);
+    await waitFor(() => expect(peer(0).remoteDescription).not.toBeNull());
+    act(() => peer(0).frame());
+
+    fireEvent.click(screen.getByRole("button", { name: "Take snapshot from K2 Plus" }));
+    await waitFor(() => expect(peer(1).remoteDescription).not.toBeNull());
+    act(() => peer(1).frame());
+
+    expect(await screen.findByAltText("K2 Plus chamber camera snapshot")).toHaveAttribute("src", JPEG);
+    expect(screen.getByRole("button", { name: "Save" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy picture" })).toBeVisible();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Show in folder" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(call).toHaveBeenCalledWith("print_lab_camera_save_snapshot", {
+      name: "K2 Plus",
+      jpeg: "/9j/2Q==",
+      clock: expect.objectContaining({
+        weekday: expect.any(Number),
+        hour: expect.any(Number),
+        minute: expect.any(Number),
+      }),
+    });
+    const savedNote = await screen.findByText("Saved K2 Plus-20261229-141530.jpg to print-lab");
+    expect(savedNote).toHaveAttribute("role", "status");
+    const showBtn = screen.getByRole("button", { name: "Show in folder" });
+    fireEvent.click(showBtn);
+    await waitFor(() => expect(call).toHaveBeenCalledWith("reveal_saved", { token: "saved-1" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy picture" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(copyImage).toHaveBeenCalledWith(JPEG);
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeVisible();
+
+    await waitFor(() => expect(FakePeer.all).toHaveLength(3));
+    act(() => peer(2).frame());
+    fireEvent.click(screen.getByRole("button", { name: "Take snapshot from K2 Plus" }));
+    await waitFor(() => expect(peer(3).remoteDescription).not.toBeNull());
+    act(() => peer(3).frame());
+
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Show in folder" })).not.toBeInTheDocument());
+  });
+
+  it("announces Save, Show in folder, and Copy picture errors with role='alert'", async () => {
+    vi.mocked(copyImage).mockResolvedValueOnce(false);
+    vi.mocked(call).mockImplementation(async (command: string) => {
+      if (command === "print_lab_camera_offer") return "v=0\r\nanswer";
+      if (command === "print_lab_camera_snapshot") return {};
+      if (command === "print_lab_camera_save_snapshot") throw new Error("Disk full");
+      if (command === "reveal_saved") throw new Error("File manager missing");
+      throw new Error(`Unexpected command ${command}`);
+    });
+    render(<CameraFeed printer="K2 Plus" thumbnail={THUMB} />);
+    await waitFor(() => expect(peer(0).remoteDescription).not.toBeNull());
+    act(() => peer(0).frame());
+
+    fireEvent.click(screen.getByRole("button", { name: "Take snapshot from K2 Plus" }));
+    await waitFor(() => expect(peer(1).remoteDescription).not.toBeNull());
+    act(() => peer(1).frame());
+
+    await screen.findByRole("button", { name: "Save" });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Disk full");
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy picture" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't copy the picture.");
+
+    vi.mocked(call).mockImplementation(async (command: string) => {
+      if (command === "print_lab_camera_offer") return "v=0\r\nanswer";
+      if (command === "print_lab_camera_snapshot") return {};
+      if (command === "print_lab_camera_save_snapshot") {
+        return {
+          token: "saved-2",
+          name: "K2 Plus-20261229-141531.jpg",
+          folder: "print-lab",
+          path: "/home/user/.config/nyx-agent/print-lab/K2 Plus-20261229-141531.jpg",
+          line: "Saved K2 Plus-20261229-141531.jpg to print-lab",
+          revealLabel: "Show in folder",
+        };
+      }
+      if (command === "reveal_saved") throw new Error("File manager missing");
+      throw new Error(`Unexpected command ${command}`);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    const showBtn = await screen.findByRole("button", { name: "Show in folder" });
+    fireEvent.click(showBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent("File manager missing");
   });
 });
 

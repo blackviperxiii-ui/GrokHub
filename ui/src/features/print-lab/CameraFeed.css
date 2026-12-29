@@ -59,14 +59,33 @@
 }
 
 .print-lab-camera-snapshot {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
   margin: 0;
 }
 
 .print-lab-camera-snapshot img {
   display: block;
   max-width: 100%;
-  width: 240px;
+  width: min(100%, 320px);
+  height: auto;
+  border: 1px solid var(--border);
   border-radius: 6px;
+}
+
+.print-lab-camera-snapshot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.print-lab-camera-saved-note {
+  margin: 0;
+  font-size: var(--font-caption);
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .print-lab-camera-capture {
