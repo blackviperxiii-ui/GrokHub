@@ -251,7 +251,7 @@ pub(super) fn install_root(program: &Path, os: Os) -> Option<PathBuf> {
 }
 
 /// `bin/slicers/<engine>/<build>` or `bin/orcaslicer` around a managed program.
-fn managed_root(program: &Path) -> Option<PathBuf> {
+pub(super) fn managed_root(program: &Path) -> Option<PathBuf> {
     let named = |p: &Path, name: &str| p.file_name().is_some_and(|n| n == name);
     program
         .ancestors()

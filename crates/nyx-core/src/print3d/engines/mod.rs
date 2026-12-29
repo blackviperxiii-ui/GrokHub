@@ -8,8 +8,10 @@
 //! - [`release`] picks the maker's file for this computer.
 //! - [`install`] unpacks, checks and removes the app's own copy.
 //! - [`launch`] starts an engine the way its package needs.
+//! - [`build`] reads a program's files before it is started.
 //! - [`jobs`] tracks one install or remove per engine.
 
+pub(in crate::print3d) mod build;
 pub mod detect;
 pub mod install;
 pub mod jobs;
@@ -396,16 +398,21 @@ fn resolve_with(config: &Path, host: &Host, id: EngineId, set: &Settings) -> Opt
         .or_else(|| detect::detect(engine(id), host).map(at(Origin::Found)))
 }
 
-/// Why an engine that isn't here can't be downloaded either, and what to slice
-/// with instead. `None` when it is here, or has a build for this computer.
+/// Why an engine can't slice here, and what to slice with instead. `None` when
+/// a usable copy is here, or it can be downloaded for this computer.
 pub fn unavailable(config: &Path, host: &Host, id: EngineId) -> Option<String> {
     let missing = engine(id);
-    if missing.has_build(host.os, host.arm) || resolve(config, host, id).is_some() {
+    if let Some(found) = resolve(config, host, id) {
+        return build::refusal(id, &found.path);
+    }
+    if missing.has_build(host.os, host.arm) {
         return None;
     }
     let other = ENGINES
         .iter()
-        .find(|e| resolve(config, host, e.id).is_some())
+        .find(|e| {
+            resolve(config, host, e.id).is_some_and(|f| build::refusal(e.id, &f.path).is_none())
+        })
         .or_else(|| ENGINES.iter().find(|e| e.has_build(host.os, host.arm)))?;
     Some(format!(
         "{} has no download for this computer. Choose {} under Slicer engines in Settings.",
@@ -431,6 +438,8 @@ pub struct EngineView {
     pub size: Option<u64>,
     /// `None` until the program has been started once to check it.
     pub health: Option<Health>,
+    /// Why this copy is never started.
+    pub refusal: Option<String>,
     /// The app's own copy is an older release than the one offered.
     pub update: bool,
     pub custom_path: Option<PathBuf>,
@@ -452,8 +461,14 @@ pub fn list(config: &Path, host: &Host) -> Vec<EngineView> {
                 .as_ref()
                 .and_then(|f| current_check(&set, e.id, &f.path));
             let tag = managed.as_ref().and_then(|m| m.tag.as_deref());
+            let refusal = found.as_ref().and_then(|f| build::refusal(e.id, &f.path));
+            let inside = found
+                .as_ref()
+                .filter(|f| headless_switch(e.id, &f.path).is_some())
+                .and_then(|f| build::creality_version(&f.path));
             let version = checked
                 .and_then(|c| c.health.version.clone())
+                .or(inside)
                 .or_else(|| tag.and_then(install::parse_version))
                 .or_else(|| {
                     found
@@ -474,6 +489,7 @@ pub fn list(config: &Path, host: &Host) -> Vec<EngineView> {
                 version,
                 size: checked.and_then(|c| c.size),
                 health: checked.map(|c| c.health.clone()),
+                refusal,
                 update: tag.is_some_and(|t| t != e.tag),
                 custom_missing: custom_path.as_ref().is_some_and(|p| !p.is_file()),
                 custom_path,

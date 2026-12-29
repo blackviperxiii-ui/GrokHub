@@ -25,7 +25,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::engines::{engine, launch::Screen, EngineId};
+use super::engines::{build, engine, launch::Screen, EngineId};
 use super::estimates::{read_estimates, PlateEstimate};
 use super::plate::{validate_matrix, PlateMatrix};
 use super::profiles::ResolvedProfiles;
@@ -174,6 +174,9 @@ fn slice_on(
     cancelled: &dyn Fn() -> bool,
     on: &mut dyn FnMut(SliceProgress),
 ) -> Result<Vec<PlateEstimate>, SliceError> {
+    if let Some(why) = build::refusal(id, program) {
+        return Err(SliceError::Refused(why));
+    }
     if job.models.is_empty() {
         return Err(invalid("pick a model to slice"));
     }

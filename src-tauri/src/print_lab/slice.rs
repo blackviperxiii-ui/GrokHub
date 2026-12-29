@@ -32,7 +32,7 @@ pub struct SlicerCatalog {
     /// The slicer chosen in Settings.
     slicer: &'static str,
     slicer_installed: bool,
-    /// Why this computer can't get that slicer, and which one to pick.
+    /// Why that slicer can't be used here, and what to do instead.
     slicer_problem: Option<String>,
     printers: Vec<PrinterModel>,
 }

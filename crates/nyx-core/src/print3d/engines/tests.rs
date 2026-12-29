@@ -304,6 +304,7 @@ fn an_engine_without_a_build_here_points_to_one_that_works() {
         Some("Creality Print has no download for this computer. Choose OrcaSlicer under Slicer engines in Settings.")
     );
     let own = t.file("built/CrealityPrint");
+    fs::write(&own, b"\0Creality_Print V7.3.3.6465\0").unwrap();
     set_custom_path(
         &t.config(),
         &host,
@@ -719,6 +720,158 @@ fn an_appimage_is_started_for_real_before_it_counts() {
         detail: None,
     };
     assert_eq!((v.health, v.size), (Some(health), Some(size)));
+}
+
+const OLD_CREALITY: &str = "Creality Print 7.2.1.5476 can't slice in the background, and Print Lab won't open its window. It needs 7.3.0 or newer. Install Creality Print 7.3.3 or choose OrcaSlicer under Slicer engines in Settings.";
+
+#[test]
+fn creality_print_is_judged_by_its_files() {
+    let t = Tmp::new("creality-files");
+    let (config, host) = (t.config(), t.host(Os::Windows));
+    let exe = t.file("apps/Creality/Creality Print 7.3/CrealityPrint.exe");
+    let library = exe.with_file_name("CrealityPrint_Slicer.dll");
+    let why = || unavailable(&config, &host, CrealityPrint);
+
+    // The files win over the folder's name.
+    fs::write(&library, b"\0Creality_Print V7.2.1.5476\0").unwrap();
+    assert_eq!(why().as_deref(), Some(OLD_CREALITY));
+    let v = view(&config, &host, CrealityPrint);
+    assert_eq!(v.refusal.as_deref(), Some(OLD_CREALITY));
+    assert_eq!(v.version.as_deref(), Some("7.2.1.5476"));
+
+    // A build from source keeps an old number but has the switch.
+    fs::write(
+        &library,
+        b"\0No CLI command was specified\0Creality_Print V7.0.0.0\0",
+    )
+    .unwrap();
+    assert_eq!(why(), None);
+    assert_eq!(view(&config, &host, CrealityPrint).refusal, None);
+
+    // Without either, the folder's name says.
+    fs::remove_file(&library).unwrap();
+    assert_eq!(why(), None);
+
+    let lone = t.file("mine/slicer");
+    set_custom_path(&config, &host, CrealityPrint, lone.to_str().unwrap()).unwrap();
+    assert_eq!(
+        why().as_deref(),
+        Some("This copy of Creality Print couldn't be confirmed as 7.3.0 or newer, so Print Lab won't start it. Install Creality Print 7.3.3 or choose OrcaSlicer under Slicer engines in Settings.")
+    );
+
+    // A version across two pieces of the file is read whole.
+    let mut big = vec![0u8; 4 * 1024 * 1024 - 8];
+    big.extend_from_slice(b"\0Creality_Print V7.2.1.5476\0");
+    big.resize(big.len() + 4096, 0);
+    fs::write(&lone, big).unwrap();
+    assert_eq!(why().as_deref(), Some(OLD_CREALITY));
+}
+
+#[test]
+fn creality_print_packages_are_judged_by_what_they_hold() {
+    let t = Tmp::new("creality-packages");
+    let why = |path: &Path| build::refusal(CrealityPrint, path);
+
+    let root = t.0.join("unpacked");
+    let run = t.file("unpacked/AppRun");
+    fs::write(&run, "#!/bin/sh\n").unwrap();
+    let inner = t.file("unpacked/bin/CrealityPrint");
+    fs::write(&inner, b"\0Creality_Print V7.2.1.5476\0").unwrap();
+    assert_eq!(why(&run).as_deref(), Some(OLD_CREALITY));
+
+    let image = t.0.join("CrealityPrint.AppImage");
+    fs::write(&image, b"\x7fELF\0\0\0\0AI\x02").unwrap();
+    fs::rename(&root, t.0.join("squashfs-root")).unwrap();
+    assert_eq!(why(&image).as_deref(), Some(OLD_CREALITY));
+
+    let appimage = |rel: &str| {
+        let p = t.file(rel);
+        fs::write(&p, b"\x7fELF\0\0\0\0AI\x02").unwrap();
+        p
+    };
+    let old = appimage("downloads/CrealityPrint-V7.2.1.5476-x86_64-Release.AppImage");
+    assert_eq!(why(&old).as_deref(), Some(OLD_CREALITY));
+    let ours = appimage("config/bin/slicers/crealityprint/7.3.3-1/CrealityPrint.AppImage");
+    assert_eq!(why(&ours), None);
+
+    let launcher = t.file("flatpak/exports/bin/com.creality.CrealityPrint");
+    let files =
+        t.file("flatpak/app/com.creality.CrealityPrint/current/active/files/bin/CrealityPrint");
+    fs::write(&files, b"\0Creality_Print V7.3.0.6149\0").unwrap();
+    assert_eq!(why(&launcher), None);
+}
+
+/// On Windows the start check asks for something other than help, which would
+/// open a console window.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_windows_start_check_never_asks_for_help() {
+    let t = Tmp::new("windows-check");
+    let check = |id, path: &Path| install::check_on(Os::Windows, id, path);
+    let ok = |version: Option<&str>| Health {
+        ok: true,
+        version: version.map(String::from),
+        detail: None,
+    };
+
+    let orca = script(
+        &t,
+        "orca/orca-slicer.exe",
+        "echo \"$*\" > \"$T/args\"\n[ \"$1\" = --info ] && [ \"$2\" = --datadir ] && [ \"$(pwd -P)\" = \"$(cd \"$3\" && pwd -P)\" ] || exit 9\n",
+    );
+    fs::write(
+        orca.with_file_name("OrcaSlicer.dll"),
+        b"\0OrcaSlicer G-code Viewer 2.3.0 old\0OrcaSlicer G-code Viewer 2.5.4\0",
+    )
+    .unwrap();
+    assert_eq!(check(OrcaSlicer, &orca), ok(Some("2.5.4")));
+    let args = fs::read_to_string(t.0.join("args")).unwrap();
+    assert!(args.starts_with("--info --datadir "), "{args}");
+
+    let broken = script(
+        &t,
+        "broken/orca-slicer.exe",
+        "echo 'bad library' >&2\nexit 3\n",
+    );
+    let health = check(OrcaSlicer, &broken);
+    assert_eq!(health.detail.as_deref(), Some("bad library"));
+    assert!(!health.ok);
+
+    let creality = script(
+        &t,
+        "creality/CrealityPrint.exe",
+        "# Creality_Print V7.3.3.6461\n[ \"$1\" = --cli ] && [ \"$2\" = --datadir ] && [ $# -eq 3 ] || exit 9\necho 'error: No CLI command was specified' >&2\nexit 254\n",
+    );
+    assert_eq!(check(CrealityPrint, &creality), ok(Some("7.3.3.6461")));
+    assert_eq!(check(OrcaSlicer, &creality), ok(Some("7.3.3.6461")));
+
+    let silent = script(
+        &t,
+        "silent/CrealityPrint.exe",
+        "# Creality_Print V7.3.3.6461\nexit 0\n",
+    );
+    assert!(!check(CrealityPrint, &silent).ok);
+
+    let old = script(
+        &t,
+        "old/CrealityPrint.exe",
+        "# Creality_Print V7.2.1.5476\ntouch \"$T/started\"\n",
+    );
+    for os in [Os::Windows, Os::Linux, Os::Macos] {
+        let health = install::check_on(os, CrealityPrint, &old);
+        assert_eq!(
+            (health.ok, health.detail.as_deref()),
+            (false, Some(OLD_CREALITY))
+        );
+    }
+    assert!(!t.0.join("started").exists());
+
+    let prusa = script(
+        &t,
+        "prusa/prusa-slicer-console.exe",
+        "[ \"$*\" = --help ] || exit 9\necho PrusaSlicer-2.9.8\n",
+    );
+    assert_eq!(check(PrusaSlicer, &prusa), ok(Some("2.9.8")));
 }
 
 /// CuraEngine is one file inside Cura's AppImage.

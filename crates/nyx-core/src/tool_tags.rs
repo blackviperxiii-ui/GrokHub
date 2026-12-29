@@ -47,11 +47,14 @@ pub struct ToolTagFilter {
     /// Backticks seen at the start of the current line; `None` once the line
     /// has other text.
     ticks: Option<u8>,
-    /// The last character shown.
+    /// The last character shown that is not a backtick.
     last: char,
-    /// Between backticks on this line.
-    code: bool,
-    /// Inside backticks that opened right before a tag: an example call.
+    /// Backticks in a row just before this point.
+    run: usize,
+    /// How many backticks opened the inline code around this point, or 0. Only
+    /// the same number closes it.
+    code: usize,
+    /// Inside matching backticks: a tag here is an example, not a call.
     quoted: bool,
 }
 
@@ -126,10 +129,15 @@ impl ToolTagFilter {
         match &mut self.state {
             State::Text => {
                 let fence = self.fence;
+                if c != '`' {
+                    self.end_run();
+                }
                 if self.quoted {
                     self.quoted = !matches!(c, '`' | '\n');
                 } else {
-                    self.quoted = c == '<' && !fence && self.code && self.last == '`';
+                    // Any tag inside the open span is an example, not only one
+                    // that starts right after the opening ticks.
+                    self.quoted = c == '<' && !fence && self.code > 0;
                 }
                 if c == '<' && !fence && !self.quoted {
                     self.held.push(c);
@@ -138,15 +146,17 @@ impl ToolTagFilter {
                     out.push(c);
                 }
                 self.track_fence(c);
-                self.code = match c {
-                    '\n' => false,
-                    _ if self.fence != fence => false,
-                    // A backtick after a letter is an apostrophe.
-                    '`' => !self.code && !self.last.is_alphanumeric(),
-                    _ => self.code,
-                };
-                // The end of a code block opens no quote.
-                self.last = if self.fence == fence { c } else { '\0' };
+                if self.fence != fence {
+                    // The end of a code block opens no quote.
+                    (self.last, self.run, self.code) = ('\0', 0, 0);
+                } else if c == '`' {
+                    self.run += 1;
+                } else {
+                    self.last = c;
+                    if c == '\n' {
+                        self.code = 0;
+                    }
+                }
             }
             State::Open => {
                 self.held.push(c);
@@ -280,6 +290,17 @@ impl ToolTagFilter {
         out.push_str("<function=");
         out.push_str(&std::mem::take(&mut self.held));
         self.state = State::Text;
+    }
+
+    /// Lets the backticks just read open or close inline code.
+    fn end_run(&mut self) {
+        let run = std::mem::take(&mut self.run);
+        if run == self.code {
+            self.code = 0;
+        } else if self.code == 0 && (run > 1 || !self.last.is_alphanumeric()) {
+            // One backtick after a letter is an apostrophe.
+            self.code = run;
+        }
     }
 
     fn track_fence(&mut self, c: char) {
@@ -528,7 +549,56 @@ mod tests {
         ] {
             assert_eq!(one(text).name, "load_tool_schema");
         }
-        assert_eq!(written_calls("`a.rs` or `<load_tool_schema/>`"), []);
+        for example in [
+            "`a.rs` or `<load_tool_schema/>`",
+            "``<load_tool_schema/>``",
+            "`a` or ``<load_tool_schema/>``",
+            "`see <load_tool_schema/>`",
+            "``see <load_tool_schema/>``",
+            "Type ```<load_tool_schema/>``` here",
+            "``a`<load_tool_schema/>``",
+        ] {
+            assert_eq!(written_calls(example), [], "{example}");
+        }
+        assert_eq!(one("``a`b``<load_tool_schema/>").name, "load_tool_schema");
+    }
+
+    #[test]
+    fn a_call_inside_matching_backticks_does_not_run_when_streamed() {
+        fn streamed(text: &str, n: usize) -> Vec<WrittenCall> {
+            let mut filter = ToolTagFilter::new();
+            for piece in text.as_bytes().chunks(n) {
+                filter.feed(std::str::from_utf8(piece).unwrap());
+            }
+            filter.finish();
+            filter.take_calls()
+        }
+        for example in [
+            "`<load_tool_schema/>`",
+            "``<load_tool_schema/>``",
+            "see ``<load_tool_schema/>`` now",
+            "`see <load_tool_schema/>`",
+            "``see <load_tool_schema/>``",
+            "Type ```<load_tool_schema/>``` here",
+            "``a`<load_tool_schema/>``",
+        ] {
+            assert_eq!(written_calls(example), [], "{example}");
+            for n in [1, 2, 3] {
+                assert_eq!(streamed(example, n), [], "{example} chunks of {n}");
+            }
+        }
+        for call in [
+            "<load_tool_schema/>",
+            "`a.rs`<load_tool_schema/>",
+            "``a`b``<load_tool_schema/>",
+        ] {
+            assert_eq!(one(call).name, "load_tool_schema", "{call}");
+            for n in [1, 2, 3] {
+                let got = streamed(call, n);
+                assert_eq!(got.len(), 1, "{call} chunks of {n}: {got:?}");
+                assert_eq!(got[0].name, "load_tool_schema");
+            }
+        }
     }
 
     #[test]
