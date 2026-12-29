@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
-use base64::Engine;
+use percent_encoding::percent_decode;
+use serde::Deserialize;
+use tauri::http::HeaderMap;
+use tauri::ipc::{InvokeBody, Request};
 use tauri::State;
 
 use super::{
@@ -19,6 +22,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 /// path it had in the library, so it can go back where it came from.
 pub(super) const TRASH_DIR: &str = "print-lab-trash";
 pub(super) const BAD_PATH: &str = "That model path isn't allowed.";
+/// Carries a dropped file's name, percent-encoded, while its bytes are the body.
+const NAME_HEADER: &str = "x-file-name";
 const UNSUPPORTED: &str = "Print Lab opens STL, 3MF, OBJ, GLB and G-code files.";
 
 pub(super) fn model_file(
@@ -440,21 +445,28 @@ pub fn delete_model(config_dir: &Path, name: &str, confirmed: bool) -> Result<()
         })
 }
 
+/// The dropped file's bytes and its percent-encoded name header. The bytes are a
+/// JSON list only when the webview couldn't use Tauri's own protocol.
+fn dropped_file(body: &InvokeBody, headers: &HeaderMap) -> Result<(String, Vec<u8>), String> {
+    let name = headers
+        .get(NAME_HEADER)
+        .and_then(|value| percent_decode(value.as_bytes()).decode_utf8().ok())
+        .ok_or("That dropped file has no name.")?
+        .into_owned();
+    let bytes = match body {
+        InvokeBody::Raw(bytes) => bytes.clone(),
+        InvokeBody::Json(list) => {
+            Vec::<u8>::deserialize(list).map_err(|_| "Couldn't read the dropped model.")?
+        }
+    };
+    Ok((name, bytes))
+}
+
 /// Save a dropped file as a new top-level model, numbering it if the name is taken.
-pub fn import_dropped(
-    config_dir: &Path,
-    name: &str,
-    bytes_base64: &str,
-) -> Result<ModelFile, String> {
+pub fn import_dropped(config_dir: &Path, name: &str, bytes: &[u8]) -> Result<ModelFile, String> {
     validate_filename(name)?;
-    if bytes_base64.len() as u64 > PREVIEW_MAX_BYTES.div_ceil(3) * 4 {
-        return Err("That model is over 32 MiB.".into());
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(bytes_base64)
-        .map_err(|_| "Couldn't read the dropped model.".to_string())?;
     if bytes.len() as u64 > PREVIEW_MAX_BYTES {
-        return Err("That model is over 32 MiB.".into());
+        return Err("That model is over 128 MiB.".into());
     }
     let _guard = LIBRARY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = models_folder(config_dir)?;
@@ -469,7 +481,7 @@ pub fn import_dropped(
         let dest = dir.join(&candidate);
         match OpenOptions::new().write(true).create_new(true).open(&dest) {
             Ok(mut file) => {
-                if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
                     drop(file);
                     let _ = fs::remove_file(&dest);
                     return Err(format!("Couldn't save the model: {e}"));
@@ -492,7 +504,7 @@ pub(crate) fn import_reusing(
 ) -> Result<ModelFile, String> {
     validate_filename(name)?;
     if bytes.len() as u64 > PREVIEW_MAX_BYTES {
-        return Err("That model is over 32 MiB.".into());
+        return Err("That model is over 128 MiB.".into());
     }
     let _guard = LIBRARY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = models_folder(config_dir)?;
@@ -530,12 +542,12 @@ pub(crate) fn import_reusing(
 #[tauri::command]
 pub(crate) async fn print_lab_import_dropped(
     state: State<'_, ShellState>,
-    name: String,
-    bytes_base64: String,
+    request: Request<'_>,
 ) -> Result<ModelFile, String> {
     require_print_lab()?;
+    let (name, bytes) = dropped_file(request.body(), request.headers())?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || import_dropped(&dir, &name, &bytes_base64))
+    tauri::async_runtime::spawn_blocking(move || import_dropped(&dir, &name, &bytes))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -569,7 +581,7 @@ pub(crate) async fn print_lab_delete_model(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::print_lab::{list_models, preview_asset};
+    use crate::print_lab::{list_models, preview_bytes};
 
     pub(in crate::print_lab) struct Temp(pub PathBuf);
     impl Temp {
@@ -636,14 +648,8 @@ pub(super) mod tests {
             ]
         );
         assert!(listed.iter().all(|m| m.modified.is_some_and(|v| v > 0)));
-        let preview = preview_asset(&t.0, Some("splits/bar/manifold/deep/bar_2.obj")).unwrap();
-        assert_eq!(preview.format, "obj");
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(preview.bytes_base64)
-                .unwrap(),
-            b"second"
-        );
+        let preview = preview_bytes(&t.0, Some("splits/bar/manifold/deep/bar_2.obj")).unwrap();
+        assert_eq!(preview, b"second");
     }
 
     #[test]
@@ -684,10 +690,7 @@ pub(super) mod tests {
     #[test]
     fn a_sliced_file_stays_one_when_dropped_twice_or_renamed() {
         let t = Temp::new();
-        let drop = |name: &str, bytes: &[u8]| {
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            import_dropped(&t.0, name, &data).unwrap()
-        };
+        let drop = |name: &str, bytes: &[u8]| import_dropped(&t.0, name, bytes).unwrap();
         let first = drop("bird.gcode.3mf", b"one");
         let second = drop("bird.gcode.3mf", b"two");
         assert_eq!(
@@ -817,8 +820,7 @@ pub(super) mod tests {
     fn dropped_imports_keep_existing_files_and_validate_input() {
         let t = Temp::new();
         t.put("part.stl", b"original");
-        let encode = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
-        let first = import_dropped(&t.0, "part.stl", &encode(b"new")).unwrap();
+        let first = import_dropped(&t.0, "part.stl", b"new").unwrap();
         assert_eq!(first.name, "part (2).stl");
         assert_eq!(first.size, Some(3));
         assert_eq!(
@@ -829,11 +831,25 @@ pub(super) mod tests {
             fs::read(t.0.join("print-lab/part (2).stl")).unwrap(),
             b"new"
         );
-        assert!(import_dropped(&t.0, "../escape.stl", &encode(b"x")).is_err());
-        assert!(import_dropped(&t.0, "notes.txt", &encode(b"x")).is_err());
-        assert!(import_dropped(&t.0, "bad.stl", "%%%").is_err());
+        assert!(import_dropped(&t.0, "../escape.stl", b"x").is_err());
+        assert!(import_dropped(&t.0, "notes.txt", b"x").is_err());
         assert!(!t.0.join("escape.stl").exists());
         assert_eq!(list_models(&t.0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_dropped_file_arrives_as_raw_bytes_with_its_name_in_a_header() {
+        let mut headers = HeaderMap::new();
+        let raw = InvokeBody::Raw(vec![0, 1, 2, 255]);
+        assert!(dropped_file(&raw, &headers).is_err());
+        headers.insert(NAME_HEADER, "gr%C3%BCn%20%26%20part.stl".parse().unwrap());
+        let expected = ("grün & part.stl".to_string(), vec![0, 1, 2, 255]);
+        assert_eq!(dropped_file(&raw, &headers).unwrap(), expected);
+        // What a webview without Tauri's own protocol sends.
+        let list = InvokeBody::Json(serde_json::json!([0, 1, 2, 255]));
+        assert_eq!(dropped_file(&list, &headers).unwrap(), expected);
+        let bad = InvokeBody::Json(serde_json::json!("AAEC"));
+        assert!(dropped_file(&bad, &headers).is_err());
     }
 
     #[cfg(unix)]

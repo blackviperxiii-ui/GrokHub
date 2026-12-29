@@ -48,11 +48,7 @@ describe("Print Lab recently deleted", () => {
     trash = [];
     vi.mocked(api.printLabModels).mockImplementation(async () => [...files]);
     vi.mocked(api.printLabTrash).mockImplementation(async () => [...trash]);
-    vi.mocked(api.printLabPreview).mockImplementation(async (name) => ({
-      name: name ?? "sample",
-      format: "stl",
-      bytesBase64: "",
-    }));
+    vi.mocked(api.printLabPreview).mockResolvedValue(new ArrayBuffer(0));
     vi.mocked(loadMesh).mockImplementation(
       async () => new THREE.Mesh(new THREE.BoxGeometry(20, 20, 20), new THREE.MeshStandardMaterial()),
     );

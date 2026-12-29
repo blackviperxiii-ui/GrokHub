@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useRailSlot } from "../rail/RailContext";
 import { printLabFleet, printLabTelemetry, type TelemetryView } from "./api";
+import { nextPollMs } from "./pollBackoff";
 import "./ActivePrintCard.css";
 
 const POLL_MS = 15_000;
@@ -18,6 +19,8 @@ export function useActivePrints(enabled: boolean): TelemetryView[] {
     let inFlight = false;
     let pausedByHide = false;
     let pendingResume = false;
+    /** Printers that didn't answer, and how many rounds each sits out. */
+    const silent = new Map<string, { failures: number; skip: number }>();
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     function clearTimer() {
@@ -51,14 +54,28 @@ export function useActivePrints(enabled: boolean): TelemetryView[] {
       try {
         const fleet = await printLabFleet();
         if (!live) return;
-        const lan = fleet.printers.filter((card) => card.lan === true);
+        const lan = fleet.printers.filter((card) => {
+          if (card.lan !== true) return false;
+          const waits = silent.get(card.name);
+          if (!waits || waits.skip === 0) return true;
+          waits.skip -= 1;
+          return false;
+        });
         const next: TelemetryView[] = [];
         // Bounded fan-out; schedule the next read only after this one completes.
         for (let i = 0; i < lan.length && live; i += 4) {
-          const group = await Promise.allSettled(lan.slice(i, i + 4).map((card) => printLabTelemetry(card.name)));
-          for (const item of group) {
-            if (item.status === "fulfilled" && isActivePrint(item.value)) next.push(item.value);
-          }
+          const cards = lan.slice(i, i + 4);
+          const group = await Promise.allSettled(cards.map((card) => printLabTelemetry(card.name)));
+          group.forEach((item, at) => {
+            const { name } = cards[at];
+            if (item.status === "fulfilled" && item.value.reachable) {
+              silent.delete(name);
+              if (isActivePrint(item.value)) next.push(item.value);
+              return;
+            }
+            const failures = (silent.get(name)?.failures ?? 0) + 1;
+            silent.set(name, { failures, skip: nextPollMs(POLL_MS, failures) / POLL_MS - 1 });
+          });
         }
         if (live) setPrints(next);
       } catch {
@@ -89,6 +106,7 @@ export function useActivePrints(enabled: boolean): TelemetryView[] {
       }
       if (pausedByHide) {
         pausedByHide = false;
+        silent.clear();
         if (inFlight) {
           pendingResume = true;
         } else {

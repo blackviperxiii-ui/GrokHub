@@ -5,13 +5,13 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use base64::Engine;
 use nyx_core::blender::view::{shots, status, Shots, Status};
 use nyx_core::creality::{
     BoxKind, BoxStatus, Cfs, ExcludeObject, Fleet, Link, Snapshot, Telemetry,
 };
 use nyx_core::print3d::{split_on_host, SplitJob, SplitOutcome, K2_PLUS_BUILD_MM};
 use serde::Serialize;
+use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{capabilities, ShellState};
@@ -20,6 +20,8 @@ use crate::{capabilities, ShellState};
 pub(crate) mod camera;
 #[path = "print_lab/context.rs"]
 pub(crate) mod context;
+#[path = "print_lab/file_cache.rs"]
+mod file_cache;
 #[path = "print_lab/fleet.rs"]
 pub(crate) mod fleet;
 #[path = "print_lab/ledger.rs"]
@@ -42,7 +44,9 @@ pub(crate) mod trash;
 pub(crate) mod vision;
 
 pub const MODELS_DIR: &str = "print-lab";
-const PREVIEW_MAX_BYTES: u64 = nyx_core::attach::MODEL_FILE_CAP;
+/// The largest model or slice Print Lab opens. Chat attachments keep their own,
+/// smaller cap.
+const PREVIEW_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MODEL_EXTS: &[&str] = &["stl", "3mf", "obj", "glb"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -153,14 +157,6 @@ pub struct ModelFile {
     /// The `splits/<stem>` folder this part belongs to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_of: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PreviewAsset {
-    pub name: String,
-    pub format: String,
-    pub bytes_base64: String,
 }
 
 pub(crate) fn require_print_lab() -> Result<(), String> {
@@ -479,13 +475,27 @@ fn cube_stl() -> Vec<u8> {
     out
 }
 
+/// Check that a model is a regular file Print Lab may open.
+fn check_model_file(path: &Path, cap: u64) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "Couldn't read the model.")?;
+    if !meta.is_file() || meta.len() > cap {
+        return Err(format!(
+            "That model is not a regular file under {} MiB.",
+            cap / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
 /// Read a regular model with a hard cap even if it grows during the read.
 pub(crate) fn read_model_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    read_capped(path, PREVIEW_MAX_BYTES)
+}
+
+/// [`read_model_bytes`] with the caller's own cap.
+pub(crate) fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let meta = std::fs::symlink_metadata(path).map_err(|_| "Couldn't read the model.")?;
-    if !meta.is_file() || meta.len() > PREVIEW_MAX_BYTES {
-        return Err("That model is not a regular file under 32 MiB.".into());
-    }
+    check_model_file(path, cap)?;
     let file = std::fs::File::open(path).map_err(|_| "Couldn't open the model.")?;
     if !file
         .metadata()
@@ -495,35 +505,27 @@ pub(crate) fn read_model_bytes(path: &Path) -> Result<Vec<u8>, String> {
         return Err("That model is not a regular file.".into());
     }
     let mut bytes = Vec::new();
-    file.take(PREVIEW_MAX_BYTES + 1)
+    file.take(cap + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "Couldn't read the model.")?;
-    if bytes.len() as u64 > PREVIEW_MAX_BYTES {
+    if bytes.len() as u64 > cap {
         return Err("That model is too large to preview.".into());
     }
     Ok(bytes)
 }
 
-pub fn preview_asset(config_dir: &Path, name: Option<&str>) -> Result<PreviewAsset, String> {
-    let (file_name, format, bytes) = match name.map(str::trim).filter(|n| !n.is_empty()) {
-        None => ("cube.stl".to_string(), "stl".to_string(), cube_stl()),
-        Some(name) => {
-            let path = safe_model_path(config_dir, name)?;
-            let format = format_of(&path)
-                .ok_or_else(|| "Print Lab opens STL, 3MF, OBJ, GLB and G-code files.".to_string())?
-                .to_string();
-            let bytes = read_model_bytes(&path)?;
-            (name.to_string(), format, bytes)
-        }
+/// The bytes of a saved model, or of the sample cube. The window knows the name
+/// it asked for, so nothing else travels with them.
+pub fn preview_bytes(config_dir: &Path, name: Option<&str>) -> Result<Vec<u8>, String> {
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+        return Ok(cube_stl());
     };
-    Ok(PreviewAsset {
-        name: file_name,
-        format,
-        bytes_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-    })
+    let path = safe_model_path(config_dir, name)?;
+    format_of(&path).ok_or("Print Lab opens STL, 3MF, OBJ, GLB and G-code files.")?;
+    read_model_bytes(&path)
 }
 
-/// Copy a regular STL/3MF/OBJ/GLB/G-code file under 32 MiB into the Print Lab folder.
+/// Copy a regular STL/3MF/OBJ/GLB/G-code file under 128 MiB into the Print Lab folder.
 pub fn import_model(config_dir: &Path, src: &Path) -> Result<ModelFile, String> {
     let Some(format) = format_of(src) else {
         return Err("Print Lab opens STL, 3MF, OBJ, GLB and G-code files.".into());
@@ -553,7 +555,7 @@ fn read_import_bytes(path: &Path) -> Result<Vec<u8>, String> {
         return Err("That model is not a regular file.".into());
     }
     if meta.len() > PREVIEW_MAX_BYTES {
-        return Err("That model is over 32 MiB.".into());
+        return Err("That model is over 128 MiB.".into());
     }
     let file = std::fs::File::open(path).map_err(|_| "Couldn't open the model.")?;
     if !file
@@ -568,7 +570,7 @@ fn read_import_bytes(path: &Path) -> Result<Vec<u8>, String> {
         .read_to_end(&mut bytes)
         .map_err(|_| "Couldn't read the model.")?;
     if bytes.len() as u64 > PREVIEW_MAX_BYTES {
-        return Err("That model is over 32 MiB.".into());
+        return Err("That model is over 128 MiB.".into());
     }
     Ok(bytes)
 }
@@ -697,12 +699,13 @@ pub(crate) async fn print_lab_models(
 pub(crate) async fn print_lab_preview(
     state: State<'_, ShellState>,
     name: Option<String>,
-) -> Result<PreviewAsset, String> {
+) -> Result<Response, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || preview_asset(&dir, name.as_deref()))
+    tauri::async_runtime::spawn_blocking(move || preview_bytes(&dir, name.as_deref()))
         .await
         .map_err(|e| e.to_string())?
+        .map(Response::new)
 }
 
 pub const MESH_WORKER_EVENT: &str = "print-lab://mesh-worker";
@@ -993,6 +996,7 @@ pub fn split_named_model(config_dir: &Path, name: &str) -> Result<SplitOutcome, 
 mod tests {
     use super::*;
     use nyx_core::creality::{FleetPrinter, Ports};
+    use tauri::ipc::{InvokeResponseBody, IpcResponse};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1127,14 +1131,10 @@ mod tests {
     #[test]
     fn preview_rejects_parent_paths_and_serves_the_cube() {
         let dir = temp_dir("preview");
-        assert!(preview_asset(&dir, Some("../secret.stl")).is_err());
-        let cube = preview_asset(&dir, None).unwrap();
-        assert_eq!(cube.name, "cube.stl");
-        assert_eq!(cube.format, "stl");
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(cube.bytes_base64)
-            .unwrap();
-        assert_eq!(&bytes[80..84], &12u32.to_le_bytes());
+        assert!(preview_bytes(&dir, Some("../secret.stl")).is_err());
+        let cube = preview_bytes(&dir, None).unwrap();
+        assert_eq!(cube.len(), 684);
+        assert_eq!(&cube[80..84], &12u32.to_le_bytes());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1162,8 +1162,12 @@ mod tests {
                 split_of: None,
             }]
         );
-        let preview = preview_asset(&dir, Some("part.stl")).unwrap();
-        assert_eq!(preview.name, "part.stl");
+        // The reply is the file itself, not a JSON string of it.
+        let reply = Response::new(preview_bytes(&dir, Some("part.stl")).unwrap());
+        let InvokeResponseBody::Raw(sent) = reply.body().unwrap() else {
+            panic!("the preview was sent as JSON");
+        };
+        assert_eq!(sent, cube_stl());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1307,7 +1311,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             import_model(&dir, &huge).unwrap_err(),
-            "That model is over 32 MiB."
+            "That model is over 128 MiB."
         );
         assert!(!dir.join(MODELS_DIR).join("huge.stl").exists());
         assert!(!dir.join(MODELS_DIR).join("notes.txt").exists());

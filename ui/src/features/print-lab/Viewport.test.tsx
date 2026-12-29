@@ -55,8 +55,8 @@ describe("Viewport", () => {
       { name: "bracket.stl", format: "stl" },
       { name: "broken.stl", format: "stl" },
     ]);
-    vi.mocked(api.printLabPreview).mockImplementation((name) =>
-      Promise.resolve({ name: name ?? "sample", format: "stl", bytesBase64: "" }),
+    vi.mocked(api.printLabPreview).mockImplementation(() =>
+      Promise.resolve(new ArrayBuffer(0)),
     );
   });
   afterEach(() => vi.restoreAllMocks());

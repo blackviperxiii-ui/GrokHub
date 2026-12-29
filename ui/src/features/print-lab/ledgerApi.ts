@@ -1,5 +1,4 @@
-import { call } from "../../transport";
-import type { PreviewAsset } from "./api";
+import { call, callBytes } from "../../transport";
 
 /** A CFS box and slot, by the printer's own numbers. `slotId` counts from 0. */
 export interface SlotAt {
@@ -145,6 +144,6 @@ export function cloneSlice(printer: string, job: string): Promise<ClonedSlice> {
   return call<ClonedSlice>("print_lab_clone_slice", { printer, job });
 }
 
-export function readClone(name: string): Promise<PreviewAsset> {
-  return call<PreviewAsset>("print_lab_read_clone", { name });
+export function readClone(name: string): Promise<ArrayBuffer> {
+  return callBytes("print_lab_read_clone", { name });
 }

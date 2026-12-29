@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { errorText } from "../../errorText";
 import { chatModelPreview } from "./api";
-import { asModelFormat, decodeBase64 } from "./decode";
+import { modelFormatOf } from "./decode";
 import { PreviewBoundary } from "./PreviewBoundary";
 import "./ActivePrintCard.css";
 import type { Object3D } from "three";
@@ -23,18 +23,19 @@ function ArtifactPreview({ path }: { path: string }) {
   useEffect(() => {
     let live = true;
     let dispose: (() => void) | undefined;
-    Promise.all([chatModelPreview(path), import("./loadMesh"), import("./ViewportScene")])
-      .then(async ([asset, loader, scene]) => {
+    const closed = new AbortController();
+    Promise.all([chatModelPreview(path), import("./loadMesh"), import("./openModel"), import("./ViewportScene")])
+      .then(async ([bytes, loader, opener, scene]) => {
         if (!live) return;
-        const format = asModelFormat(asset.format);
+        const format = modelFormatOf(path);
         if (!format) throw new Error("Unsupported 3D model format.");
-        const object = await loader.loadMesh(format, decodeBase64(asset.bytesBase64));
+        const { object } = await opener.openModel(format, bytes, closed.signal);
         dispose = () => loader.disposeMesh(object);
         if (!live) { dispose(); return; }
         setPreview({ scene: scene.ViewportScene, object, pose: format === "glb" ? Y_UP : Z_UP });
       })
       .catch((err) => { if (live) setError(errorText(err)); });
-    return () => { live = false; dispose?.(); };
+    return () => { live = false; closed.abort(); dispose?.(); };
   }, [path]);
   if (error !== null) return <p role="alert">{error}</p>;
   if (!preview) return <p role="status">Loading 3D preview…</p>;

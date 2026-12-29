@@ -315,26 +315,20 @@ const PRINT_LAB = {
     size: 120_000,
     modified: 1_750_000_000_000,
   })),
-  // A 40 mm tetrahedron.
-  preview: {
-    name: "sample.stl",
-    format: "stl",
-    bytesBase64: Buffer.from(
-      [
-        "solid s",
-        ...[
-          [[0, 0, 0], [0, 40, 0], [40, 0, 0]],
-          [[0, 0, 0], [40, 0, 0], [0, 0, 40]],
-          [[0, 0, 0], [0, 0, 40], [0, 40, 0]],
-          [[40, 0, 0], [0, 40, 0], [0, 0, 40]],
-        ].map(
-          (points) =>
-            `facet normal 0 0 0\nouter loop\n${points.map((v) => `vertex ${v.join(" ")}`).join("\n")}\nendloop\nendfacet`,
-        ),
-        "endsolid s",
-      ].join("\n"),
-    ).toString("base64"),
-  },
+  // A 40 mm tetrahedron, as an STL.
+  preview: [
+    "solid s",
+    ...[
+      [[0, 0, 0], [0, 40, 0], [40, 0, 0]],
+      [[0, 0, 0], [40, 0, 0], [0, 0, 40]],
+      [[0, 0, 0], [0, 0, 40], [0, 40, 0]],
+      [[40, 0, 0], [0, 40, 0], [0, 0, 40]],
+    ].map(
+      (points) =>
+        `facet normal 0 0 0\nouter loop\n${points.map((v) => `vertex ${v.join(" ")}`).join("\n")}\nendloop\nendfacet`,
+    ),
+    "endsolid s",
+  ].join("\n"),
   catalog: {
     defaultMachine: "K2 Plus 0.4 nozzle",
     slicer: "OrcaSlicer",
@@ -1461,7 +1455,7 @@ export function initScript(theme = "ops-dark") {
         case "print_lab_models":
           return fix.printLab.models;
         case "print_lab_preview":
-          return fix.printLab.preview;
+          return new TextEncoder().encode(fix.printLab.preview).buffer;
         case "print_lab_slicer_catalog":
           return fix.printLab.catalog;
         case "print_lab_slicer_options":

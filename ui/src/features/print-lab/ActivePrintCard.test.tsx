@@ -124,6 +124,20 @@ describe("Active Print rail", () => {
 
     hook.unmount();
   });
+  it("checks only the printer that doesn't answer less often", async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.printLabFleet).mockResolvedValue({ printers: [
+      { name: "K2 Plus", link: "127.0.0.1", lan: true, k2Plus: true },
+      { name: "Off", link: "127.0.0.2", lan: true, k2Plus: false },
+    ] });
+    vi.mocked(api.printLabTelemetry).mockImplementation(async (name) => ({ ...job, name, reachable: name !== "Off" }));
+    renderHook(() => useActivePrints(true));
+    const checks = (name: string) => vi.mocked(api.printLabTelemetry).mock.calls.filter(([asked]) => asked === name).length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(150_000); });
+    // Every 15 s, against 0, 30, 90 and 150 s.
+    expect([checks("K2 Plus"), checks("Off")]).toEqual([11, 4]);
+  });
+
   it("does not poll when mounted while hidden until the window becomes visible", async () => {
     vi.useFakeTimers();
     vi.mocked(api.printLabFleet).mockResolvedValue({

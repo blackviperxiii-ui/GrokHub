@@ -7,9 +7,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
 use nyx_core::creality::{
@@ -22,6 +22,7 @@ use nyx_core::print_ledger::KNOWN_GOOD_DIR;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use super::file_cache::FileCache;
 use super::{ledger, library, require_print_lab};
 use crate::{off_main, ShellState};
 
@@ -93,18 +94,52 @@ pub(super) struct LoadedFile {
     prediction_s: Option<f64>,
 }
 
+/// What the Send panel shows about a file. The G-code itself isn't kept, so an
+/// upload always reads the file as it is then.
+struct FileFacts {
+    upload_name: String,
+    summary: Option<PaintedSummary>,
+    job: Option<JobFacts>,
+    is_sliced: bool,
+    has_paint_color: bool,
+    has_slice_info: bool,
+    prediction_s: Option<f64>,
+}
+
+static FACTS: FileCache<FileFacts> = FileCache::new(16);
+
+fn file_facts(config: &Path, file: &str) -> Result<Arc<FileFacts>, String> {
+    FACTS.get(&sendable_path(config, file)?, || {
+        let loaded = load_library_file(config, file)?;
+        Ok(FileFacts {
+            job: build_job_facts(&loaded),
+            is_sliced: loaded.gcode_bytes.is_some(),
+            upload_name: loaded.upload_name,
+            summary: loaded.summary,
+            has_paint_color: loaded.has_paint_color,
+            has_slice_info: loaded.has_slice_info,
+            prediction_s: loaded.prediction_s,
+        })
+    })
+}
+
+/// The name of a copy of a print that went well, kept beside the models.
+fn clone_name(file: &str) -> Option<&str> {
+    file.strip_prefix(KNOWN_GOOD_DIR)?.strip_prefix('/')
+}
+
+fn sendable_path(config: &Path, file: &str) -> Result<PathBuf, String> {
+    match clone_name(file) {
+        Some(name) => ledger::clone_path(config, name),
+        None => library::library_path(config, file),
+    }
+}
+
 pub(super) fn load_library_file(config: &Path, file: &str) -> Result<LoadedFile, String> {
-    // A copy of a print that went well is kept beside the models.
-    let clone = file
-        .strip_prefix(KNOWN_GOOD_DIR)
-        .and_then(|rest| rest.strip_prefix('/'));
-    let path = match clone {
-        Some(name) => ledger::clone_path(config, name)?,
-        None => library::library_path(config, file)?,
-    };
+    let path = sendable_path(config, file)?;
     let raw = fs::read(&path).map_err(|e| format!("Couldn't read {file}: {e}"))?;
     let lower = file.to_ascii_lowercase();
-    let upload_name = gcode_name_for(clone.unwrap_or(file));
+    let upload_name = gcode_name_for(clone_name(file).unwrap_or(file));
     if lower.ends_with(".gcode") {
         return Ok(LoadedFile {
             upload_name,
@@ -324,8 +359,8 @@ pub struct SendStartResult {
 }
 
 fn inspect(config: &Path, file: &str, printer: Option<&str>) -> Result<SendInspectView, String> {
-    let loaded = load_library_file(config, file)?;
-    let job = build_job_facts(&loaded);
+    let facts = file_facts(config, file)?;
+    let job = facts.job.as_ref();
 
     let mut slots = Vec::new();
     let mut has_cfs = false;
@@ -355,8 +390,7 @@ fn inspect(config: &Path, file: &str, printer: Option<&str>) -> Result<SendInspe
                             selected: slot.selected,
                         });
                     }
-                    let needs: Vec<ToolNeed> =
-                        job.as_ref().map(|j| j.tools.clone()).unwrap_or_default();
+                    let needs: Vec<ToolNeed> = job.map(|j| j.tools.clone()).unwrap_or_default();
                     suggestions = suggest_cfs_mapping(cfs, &needs);
                 }
             }
@@ -367,12 +401,10 @@ fn inspect(config: &Path, file: &str, printer: Option<&str>) -> Result<SendInspe
     }
 
     let mut filaments = Vec::new();
-    if let Some(summary) = loaded.summary.as_ref() {
+    if let Some(summary) = facts.summary.as_ref() {
         for f in &summary.filaments {
             let suggestion = suggestions.iter().find(|s| s.tool == f.tool);
-            let job_tool = job
-                .as_ref()
-                .and_then(|j| j.tools.iter().find(|t| t.tool == f.tool));
+            let job_tool = job.and_then(|j| j.tools.iter().find(|t| t.tool == f.tool));
             filaments.push(SendFilamentView {
                 index: f.index,
                 tool: f.tool,
@@ -396,7 +428,7 @@ fn inspect(config: &Path, file: &str, printer: Option<&str>) -> Result<SendInspe
                 warning: suggestion.and_then(|s| s.warning.clone()),
             });
         }
-    } else if let Some(job) = job.as_ref() {
+    } else if let Some(job) = job {
         for t in &job.tools {
             let suggestion = suggestions.iter().find(|s| s.tool == t.tool);
             filaments.push(SendFilamentView {
@@ -420,11 +452,11 @@ fn inspect(config: &Path, file: &str, printer: Option<&str>) -> Result<SendInspe
 
     Ok(SendInspectView {
         file: file.to_string(),
-        upload_name: loaded.upload_name,
-        is_sliced: loaded.gcode_bytes.is_some(),
-        has_paint_color: loaded.has_paint_color,
-        has_slice_info: loaded.has_slice_info,
-        prediction_s: loaded.prediction_s,
+        upload_name: facts.upload_name.clone(),
+        is_sliced: facts.is_sliced,
+        has_paint_color: facts.has_paint_color,
+        has_slice_info: facts.has_slice_info,
+        prediction_s: facts.prediction_s,
         printer: printer.map(str::to_string),
         has_cfs,
         printer_error,

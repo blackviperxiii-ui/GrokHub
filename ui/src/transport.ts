@@ -336,6 +336,24 @@ export async function call<T>(command: string, args?: Record<string, unknown>): 
   return reply.value;
 }
 
+/**
+ * Runs a command that answers with a file's raw bytes. Tauri hands them over as
+ * an ArrayBuffer, or as a list of numbers when the webview refuses its protocol.
+ */
+export async function callBytes(command: string, args?: Record<string, unknown>): Promise<ArrayBuffer> {
+  const reply = await call<unknown>(command, args);
+  if (reply instanceof ArrayBuffer) return reply;
+  if (Array.isArray(reply)) return Uint8Array.from(reply as number[]).buffer;
+  throw new Error("The app sent that file in a form this page can't read.");
+}
+
+/** Runs a shell command whose whole input is a file's raw bytes, with anything
+ * else about it in `headers`. */
+export async function sendBytes<T>(command: string, bytes: ArrayBuffer, headers: Record<string, string>): Promise<T> {
+  if (!inShell()) throw new Error(`Open ${PRODUCT_NAME} on your computer to do that.`);
+  return invoke<T>(command, bytes, { headers });
+}
+
 /** Listens for a GrokHub event, in the shell or from the paired desktop. */
 export function subscribe<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {
   if (inShell()) return listen<T>(event, (e) => handler(e.payload));

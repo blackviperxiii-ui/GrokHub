@@ -691,3 +691,36 @@ fn camera_snapshot_info_belongs_only_to_its_printer_and_reaches_chat() {
     );
     assert_eq!(context("K2 Plus")["camera"].get("snapshot"), None);
 }
+
+#[test]
+fn a_model_and_its_slice_are_measured_once_until_the_file_changes() {
+    let t = TestDir::new();
+    let put = |name: &str, bytes: &[u8], age: u64| {
+        let path = t.file(name, bytes);
+        let file = fs::File::options().write(true).open(path).unwrap();
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + age);
+        file.set_modified(modified).unwrap();
+    };
+    let look = || {
+        let reply = collect(&t.0, &pick("cube.stl"), true, |_| Err("No printer.".into()));
+        let v = value(&reply.unwrap());
+        (
+            v["model"]["bbox_mm"]["x"].clone(),
+            v["slice"]["weight_g"].clone(),
+        )
+    };
+    let cube = cube_stl();
+    let gcode: &[u8] = GCODE.as_ref();
+    put("cube.stl", &cube, 0);
+    put("cube.gcode", gcode, 1);
+    assert_eq!(look(), (json!(20.0), json!(64.2)));
+
+    // The same time and length: only kept answers can still be right.
+    put("cube.stl", &vec![0; cube.len()], 0);
+    put("cube.gcode", &vec![b' '; gcode.len()], 1);
+    assert_eq!(look(), (json!(20.0), json!(64.2)));
+
+    put("cube.stl", &vec![0; cube.len()], 2);
+    put("cube.gcode", &vec![b' '; gcode.len()], 3);
+    assert_eq!(look(), (Value::Null, Value::Null));
+}

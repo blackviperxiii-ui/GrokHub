@@ -318,6 +318,34 @@ describe("HalotTab", () => {
     expect(screen.queryByText("Working…")).not.toBeInTheDocument();
   });
 
+  it("checks a silent printer less often, at once on Refresh, and never while hidden", async () => {
+    vi.useFakeTimers();
+    try {
+      status = { ...idle(), state: null, stateLabel: "offline", error: "No answer." };
+      const page = (mode: "visible" | "hidden") => <Activity mode={mode}><HalotTab /></Activity>;
+      const { rerender } = render(page("visible"));
+      const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await wait(0);
+      expect(calls("halot_status")).toHaveLength(1);
+      await wait(9_999);
+      expect(calls("halot_status")).toHaveLength(1);
+      await wait(1);
+      expect(calls("halot_status")).toHaveLength(2);
+      await wait(19_999);
+      expect(calls("halot_status")).toHaveLength(2);
+      fireEvent.click(screen.getByRole("button", { name: "Refresh status" }));
+      await wait(0);
+      expect(calls("halot_status")).toHaveLength(3);
+      await wait(10_000);
+      expect(calls("halot_status")).toHaveLength(4);
+      rerender(page("hidden"));
+      await wait(10 * 60_000);
+      expect(calls("halot_status")).toHaveLength(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("explains how to add a printer when none is found", async () => {
     vi.mocked(call).mockResolvedValue({ printers: [], unreachable: 0 });
     render(<HalotTab />);
