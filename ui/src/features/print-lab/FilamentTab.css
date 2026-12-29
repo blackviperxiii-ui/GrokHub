@@ -248,3 +248,31 @@
   }
 }
 
+
+.ledger-rating {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.ledger-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.ledger-chips button {
+  padding: 3px 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.ledger-chips button[aria-pressed="true"] {
+  border-color: var(--text);
+  background: var(--panel);
+  color: var(--text);
+  font-weight: 600;
+}

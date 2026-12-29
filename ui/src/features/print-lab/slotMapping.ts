@@ -50,9 +50,8 @@ export function isSoft(material: string): boolean {
 
 /** Each filament's slot: the one chosen for it, or the next free one. A soft
  * one goes to the side spool unless the person chose a slot for it. Leave
- * `soft` out for a printer without a CFS. */
-export function assignSlots(system: SlotSystem, chosen: (string | null)[], soft: boolean[] = []): string[] {
-  const names = slotNames(system, chosen.length);
+ * `soft` out for a printer without a CFS. `names` are the slots there are. */
+export function assignSlots(system: SlotSystem, chosen: (string | null)[], soft: boolean[] = [], names = slotNames(system, chosen.length)): string[] {
   const taken = new Set<string>();
   const kept = chosen.map((slot, i) => {
     if (slot === SIDE_SPOOL || (slot === null && soft[i])) return SIDE_SPOOL;
@@ -69,12 +68,12 @@ export function assignSlots(system: SlotSystem, chosen: (string | null)[], soft:
 }
 
 /** Give one filament a slot, swapping with the filament that had it. */
-export function chooseSlot(system: SlotSystem, chosen: (string | null)[], index: number, slot: string): string[] {
-  const slots: (string | null)[] = assignSlots(system, chosen);
+export function chooseSlot(system: SlotSystem, chosen: (string | null)[], index: number, slot: string, names = slotNames(system, chosen.length)): string[] {
+  const slots: (string | null)[] = assignSlots(system, chosen, [], names);
   const other = slot === SIDE_SPOOL ? -1 : slots.indexOf(slot);
   if (other >= 0) slots[other] = slots[index] === SIDE_SPOOL ? null : slots[index];
   slots[index] = slot;
-  return assignSlots(system, slots);
+  return assignSlots(system, slots, [], names);
 }
 
 /** Whether the printer calibrates before the print unless told otherwise. */

@@ -330,6 +330,11 @@ impl ResolvedProfiles {
             .collect()
     }
 
+    /// How far the printer pulls filament back when its preset doesn't say.
+    pub(crate) fn printer_retraction(&self) -> Option<f64> {
+        first_number(&self.machine, "retraction_length")
+    }
+
     /// The nozzle temperatures one filament's preset allows.
     pub(crate) fn nozzle_range(&self, filament: usize) -> Option<(f64, f64)> {
         let filament = self.filaments.get(filament)?;

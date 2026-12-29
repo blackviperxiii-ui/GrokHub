@@ -698,3 +698,78 @@ button.setting-revert {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
 }
+
+/* The one-click run, pinned with the buttons so it is in view from anywhere. */
+
+.studio-flow {
+  display: grid;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--raised);
+}
+
+.studio-flow[data-kind="stopped"] {
+  border-color: var(--amber);
+}
+
+.studio-flow ol {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.studio-flow li {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border);
+}
+
+.studio-flow li[data-state="done"] {
+  background: #3fb950;
+}
+
+.studio-flow li[data-state="now"] {
+  background: #d9a441;
+}
+
+.studio-flow-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4) var(--space-12);
+}
+
+.studio-flow-row p {
+  flex: 1 1 200px;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.studio-flow-percent {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.studio-foot > .studio-flow:has(~ div:not([hidden])) {
+  margin-bottom: var(--space-8);
+}
+
+/* One row where there is room, and the main button on its own in the inspector. */
+.studio-foot .studio-prepare {
+  flex: 1 1 340px;
+}
+
+.studio-actions > .studio-promise {
+  flex-basis: 240px;
+}
+
+/* The strip above says what happens now. */
+.studio-foot > [data-running] .studio-promise {
+  display: none;
+}

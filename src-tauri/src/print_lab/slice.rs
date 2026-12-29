@@ -320,7 +320,7 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         .map(|n| FilamentFacts {
             slot: known(&request.slots, n),
             loaded: known(&request.loaded, n),
-            color: None,
+            ..FilamentFacts::default()
         })
         .collect();
     let job = safety::Job {

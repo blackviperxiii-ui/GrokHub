@@ -98,7 +98,11 @@ fn read(args: &Value) -> Result<String, String> {
     }
     // Names and materials can come off a printer's tag.
     if !now.spools.is_empty() {
-        let spools: Vec<String> = now.spools.iter().map(spool_line).collect();
+        let spools: Vec<String> = now
+            .spools
+            .iter()
+            .map(|s| format!("{}{}", spool_line(s), went(&now, s)))
+            .collect();
         out.push(fence("network", &spools.join("\n")));
     }
     out.extend(now.resins.iter().map(|r| {
@@ -113,6 +117,20 @@ fn read(args: &Value) -> Result<String, String> {
         out.push(fence("network", &loaded.join("\n")));
     }
     Ok(out.join("\n"))
+}
+
+/// How prints off a spool turned out, as the person said.
+fn went(now: &Ledger, s: &Spool) -> String {
+    let past = now.past_of(s);
+    if past.seen.is_empty() {
+        return String::new();
+    }
+    let seen: Vec<String> = past
+        .seen
+        .iter()
+        .map(|(outcome, times)| format!("{} {times}×", outcome.words()))
+        .collect();
+    format!("; recent prints: {}", seen.join(", "))
 }
 
 fn spool_line(s: &Spool) -> String {
@@ -196,13 +214,16 @@ fn job_line(now: &Ledger, j: &Job) -> String {
         JobEnd::Failed => "failed",
         JobEnd::Unfinished => "didn't finish, and the printer doesn't say why",
     };
+    let went = j.rating.map_or(String::new(), |r| {
+        format!(". The person said: {}", r.outcome.words())
+    });
     let cause = j
         .job
         .cause
         .as_deref()
         .map_or(String::new(), |c| format!(". {}", one_line(c, 300)));
     let mut out = format!(
-        "Job {}: {}: {end}{cause}",
+        "Job {}: {}: {end}{cause}{went}",
         line(&j.job.key),
         line(&j.job.name)
     );

@@ -11,6 +11,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use super::engines::{self, EngineId};
+use super::learned;
 use super::model_analysis::{analyze, AnalysisSource, ModelAnalysis};
 use super::plate::PlateMatrix;
 use super::profiles::{
@@ -20,6 +21,7 @@ use super::profiles::{
 pub use super::recommend::Goal;
 use super::recommend::{recommend, Pick, Picks};
 use super::safety::{self, FilamentFacts, Finding, Fix, Job, Rule, Severity, SIDE_SPOOL};
+use crate::print_ledger::{self, Ledger, PastPrints, SlotAt, Wanted};
 
 /// A model where the person put it on the plate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,6 +55,8 @@ pub struct Selection {
     pub model: Option<String>,
     pub plate: Vec<PlacedModel>,
     pub machine: String,
+    /// The saved printer that will print it, when one matches.
+    pub printer: Option<String>,
     pub process: String,
     /// The Print Lab preset, such as `strong`.
     pub preset: Option<String>,
@@ -159,6 +163,9 @@ pub struct Kept {
 pub struct TuneReply {
     pub applied: Vec<Change>,
     pub kept_user: Vec<Kept>,
+    /// What past prints with these filaments taught, one line each.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub learned: Vec<String>,
     /// What was asked for and could not be used as it was.
     pub adjusted: Vec<String>,
     pub warnings: Vec<Finding>,
@@ -192,7 +199,12 @@ pub struct Session {
     measured: Option<(MeasureKey, Result<ModelAnalysis, String>)>,
     /// Whether the page has picked a printer yet.
     picked: bool,
+    /// How prints with each filament turned out, as of the last tune.
+    past: Vec<PastPrints>,
 }
+
+/// The most filaments one job takes.
+const MAX_FILAMENTS: usize = 16;
 
 impl Session {
     /// A session on one printer with its starting presets.
@@ -267,12 +279,49 @@ impl Session {
     }
 
     fn facts(&self) -> Vec<FilamentFacts> {
-        let fact = |f: &SessionFilament| FilamentFacts {
+        let fact = |(n, f): (usize, &SessionFilament)| FilamentFacts {
             slot: f.slot.clone(),
             loaded: f.loaded.clone().filter(|m| !m.trim().is_empty()),
             color: f.color.clone(),
+            past: self.past.get(n).cloned().unwrap_or_default(),
         };
-        self.selection.filaments.iter().map(fact).collect()
+        let filaments = self.selection.filaments.iter().enumerate();
+        filaments.map(fact).collect()
+    }
+
+    /// Look up how prints with these filaments turned out, for the next tune.
+    pub fn remember(&mut self, registry: &ProfileRegistry, ledger: &Ledger) {
+        let s = &self.selection;
+        let past = |f: &SessionFilament| {
+            let slot = f.slot.as_deref().and_then(|s| safety::cfs_slot(s, true));
+            let loaded = f.loaded.as_deref().filter(|m| !m.trim().is_empty());
+            ledger.past_prints(&Wanted {
+                printer: s.printer.as_deref(),
+                slot: slot.as_deref().and_then(slot_at),
+                material: loaded.or(registry.material(&f.name)).unwrap_or_default(),
+                color: f.color.as_deref(),
+            })
+        };
+        self.past = s.filaments.iter().map(past).collect();
+    }
+
+    /// Color bands that name a filament the job doesn't have yet add it, as
+    /// another roll of the last one.
+    fn make_room(&mut self, value: &SettingValue) {
+        let SettingValue::Bands(bands) = value else {
+            return;
+        };
+        let wanted = bands.iter().map(|b| b.filament).max().unwrap_or(0);
+        let Some(last) = self.selection.filaments.last().cloned() else {
+            return;
+        };
+        while self.selection.filaments.len() < wanted.min(MAX_FILAMENTS) {
+            self.selection.filaments.push(SessionFilament {
+                name: last.name.clone(),
+                pressure_advance: last.pressure_advance,
+                ..SessionFilament::default()
+            });
+        }
     }
 
     fn check(
@@ -296,8 +345,16 @@ impl Session {
     pub fn select(
         &mut self,
         registry: &ProfileRegistry,
-        next: Selection,
+        mut next: Selection,
     ) -> Result<Vec<String>, String> {
+        // The page opens with one filament. Bands the AI set before keep theirs.
+        let had = &self.selection.filaments;
+        if let ([only], false) = (&next.filaments[..], self.picked) {
+            if had.len() > 1 && had.iter().all(|f| f.name == only.name) {
+                let more = had[1..].to_vec();
+                next.filaments.extend(more);
+            }
+        }
         let materials = |s: &Selection| -> Vec<Option<String>> {
             s.filaments
                 .iter()
@@ -399,21 +456,28 @@ impl Session {
         registry: &ProfileRegistry,
         edits: BTreeMap<SettingKey, Option<SettingValue>>,
     ) -> Result<Vec<Finding>, String> {
-        let base = self.base(registry)?;
+        let mut next = self.clone();
+        for value in edits.values().flatten() {
+            next.make_room(value);
+        }
+        let base = next.base(registry)?;
         for (key, value) in edits.iter().filter_map(|(k, v)| Some((k, v.as_ref()?))) {
             base.check_setting(*key, value)?;
-            self.check_engine(*key, value)?;
+            next.check_engine(*key, value)?;
         }
-        let before = self.check(registry, &base)?;
+        next.ai
+            .retain(|key, pick| base.check_setting(*key, &pick.value).is_ok());
+        let before = next.check(registry, &base)?;
         let touched: Vec<SettingKey> = edits.keys().copied().collect();
         for (key, value) in edits {
             match value {
-                Some(value) => self.user.insert(key, value),
-                None => self.user.remove(&key),
+                Some(value) => next.user.insert(key, value),
+                None => next.user.remove(&key),
             };
         }
-        let mut found = self.check(registry, &base)?;
+        let mut found = next.check(registry, &base)?;
         found.retain(|f| !before.contains(f) || f.settings.iter().any(|k| touched.contains(k)));
+        *self = next;
         Ok(found)
     }
 
@@ -425,19 +489,28 @@ impl Session {
         registry: &ProfileRegistry,
         request: TuneRequest,
     ) -> Result<TuneReply, String> {
-        let base = self.base(registry)?;
-        let before = self.effective(&base)?;
+        let before = self.effective(&self.base(registry)?)?;
         let mut next = self.clone();
+        for setting in &request.settings {
+            next.make_room(&setting.value);
+        }
+        let base = next.base(registry)?;
+        next.ai
+            .retain(|key, pick| base.check_setting(*key, &pick.value).is_ok());
         let mut reply = TuneReply::default();
         if request.goal.is_some() || request.settings.is_empty() {
             let job = Job {
                 preset: &base,
                 profiles: &base,
-                filaments: &self.facts(),
+                filaments: &next.facts(),
                 capabilities: &registry.capabilities(&self.selection.machine)?,
                 analysis: self.analysis(),
             };
+            reply.learned = learned::notes(next.past.iter());
+            // Where the colors go is the design, which no goal changes.
+            let bands = next.ai.remove_entry(&SettingKey::ColorChanges);
             next.ai = recommend(request.goal.unwrap_or_default(), &job);
+            next.ai.extend(bands);
             next.ai
                 .retain(|key, pick| self.check_engine(*key, &pick.value).is_ok());
         }
@@ -706,6 +779,17 @@ pub fn engine_takes(id: EngineId, key: SettingKey, value: &SettingValue) -> Resu
     Ok(())
 }
 
+/// The box and slot a label like `A1` stands for.
+fn slot_at(label: &str) -> Option<SlotAt> {
+    let &[unit, slot] = label.as_bytes() else {
+        return None;
+    };
+    Some(SlotAt {
+        box_id: i64::from(unit.checked_sub(b'A')?) + 1,
+        slot_id: i64::from(slot.checked_sub(b'1')?),
+    })
+}
+
 /// Apply chosen settings, holding soft filaments of a mixed job to their own
 /// flow: the number was meant for the others.
 pub fn apply(profiles: &mut ResolvedProfiles, chosen: &Overrides) -> Result<(), String> {
@@ -790,6 +874,25 @@ pub fn with<T>(
         }
     }
     Ok((done, state))
+}
+
+/// [`Session::tune`] on the live session, with what past prints taught. A
+/// ledger that can't be read is named, and the tune goes on without it.
+pub fn tune(
+    config_dir: &Path,
+    request: TuneRequest,
+) -> Result<(TuneReply, SlicerSessionState), String> {
+    let ledger = print_ledger::load(config_dir);
+    with(config_dir, |session, registry| {
+        session.remember(registry, ledger.as_ref().unwrap_or(&Ledger::default()));
+        let mut reply = session.tune(registry, request)?;
+        if let Err(why) = &ledger {
+            reply
+                .adjusted
+                .push(format!("{why} Past prints weren't considered."));
+        }
+        Ok(reply)
+    })
 }
 
 /// Measure the session's models when they, their place or the printer changed.

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { printLabFleet, printLabTelemetry, type TelemetryView } from "./api";
+import { printLabFleet, printLabTelemetry, type SlotView, type TelemetryView } from "./api";
 import { nextPollMs } from "./pollBackoff";
 import { usePrintLabChanges } from "./printLabEvents";
 import { SIDE_SPOOL } from "./sessionApi";
@@ -70,6 +70,18 @@ export function usePrinterLink(model: string): PrinterLink {
 
 /** The material in each slot, by slot name. */
 export function loadedSlots(link: PrinterLink): Record<string, string> {
+  return bySlot(link, (s) => s.material);
+}
+
+/** The color in each slot that says one, by slot name. */
+export function slotColors(link: PrinterLink): Record<string, string> {
+  const colors = Object.entries(bySlot(link, (s) => s.color ?? ""));
+  return Object.fromEntries(colors.flatMap(([name, color]) => (
+    /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(color.trim()) ? [[name, color.trim().slice(0, 7).toLowerCase()]] : []
+  )));
+}
+
+function bySlot(link: PrinterLink, read: (slot: SlotView) => string): Record<string, string> {
   if (link.kind !== "online") return NOTHING;
   const { slots: all, boxes } = link.telemetry;
   const slots = all.filter((s) => s.material.trim() !== "");
@@ -78,8 +90,8 @@ export function loadedSlots(link: PrinterLink): Record<string, string> {
   const units = [...new Set(all.map((s) => s.boxId))].filter((id) => !other.has(id)).sort((a, b) => a - b);
   return Object.fromEntries(slots.flatMap((s) => {
     const kind = other.get(s.boxId);
-    if (kind === "spool_holder") return [[SIDE_SPOOL, s.material]];
-    return kind === undefined ? [[slotLabel(units.indexOf(s.boxId), s.slotId), s.material]] : [];
+    if (kind === "spool_holder") return [[SIDE_SPOOL, read(s)]];
+    return kind === undefined ? [[slotLabel(units.indexOf(s.boxId), s.slotId), read(s)]] : [];
   }));
 }
 
