@@ -728,4 +728,58 @@ describe("SendPanel", () => {
     expect(await screen.findByTestId("cfs-slot-A1")).toBeVisible();
     expect(api.printLabAddPrinter).toHaveBeenCalledTimes(2);
   });
+
+  it("recovers when the page is hidden in Activity during an in-flight printer scan", async () => {
+    const user = userEvent.setup();
+    let resolveScan1: (items: api.DiscoveredPrinter[]) => void = () => {};
+    let resolveScan2: (items: api.DiscoveredPrinter[]) => void = () => {};
+    vi.mocked(sendApi.sendFleet).mockResolvedValue({ printers: [] });
+    vi.mocked(sendApi.sendInspect).mockResolvedValue({ ...INSPECT, printer: null, hasCfs: false, slots: [], filaments: [] });
+    vi.mocked(api.printLabDiscoverPrinters)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveScan1 = resolve; }))
+      .mockReturnValueOnce(new Promise((resolve) => { resolveScan2 = resolve; }))
+      .mockResolvedValueOnce([
+        { name: "Creality-K2", ip: "192.168.1.50", model: "K2 Plus", bucket: "Moonraker", alreadySaved: false },
+      ]);
+
+    const page = (mode: "visible" | "hidden") => (
+      <Activity mode={mode}>
+        <SendPanel file="bird.gcode.3mf" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />
+      </Activity>
+    );
+    const { rerender } = render(page("visible"));
+
+    // Start scan 1, hide, let scan 1 resolve while hidden, then return.
+    await user.click(await screen.findByRole("button", { name: "Find printers on my network" }));
+    expect(screen.getByRole("button", { name: "Scanning…" })).toBeDisabled();
+
+    rerender(page("hidden"));
+    await act(async () => resolveScan1([
+      { name: "Stale-K1", ip: "192.168.1.99", model: "K1 Max", bucket: "Moonraker", alreadySaved: false },
+    ]));
+    rerender(page("visible"));
+
+    const findAfterFirst = await screen.findByRole("button", { name: "Find printers on my network" });
+    expect(findAfterFirst).toBeEnabled();
+    expect(screen.queryByText("K1 Max")).toBeNull();
+
+    // Start scan 2, hide and return BEFORE scan 2 resolves, then ignore stale scan 2 and run scan 3.
+    await user.click(findAfterFirst);
+    expect(screen.getByRole("button", { name: "Scanning…" })).toBeDisabled();
+
+    rerender(page("hidden"));
+    rerender(page("visible"));
+
+    const findAfterSecond = await screen.findByRole("button", { name: "Find printers on my network" });
+    expect(findAfterSecond).toBeEnabled();
+
+    await act(async () => resolveScan2([
+      { name: "Stale-K1-2", ip: "192.168.1.98", model: "K1 Max", bucket: "Moonraker", alreadySaved: false },
+    ]));
+    expect(screen.queryByText("K1 Max")).toBeNull();
+
+    await user.click(findAfterSecond);
+    expect(await screen.findByText("K2 Plus")).toBeVisible();
+    expect(api.printLabDiscoverPrinters).toHaveBeenCalledTimes(3);
+  });
 });

@@ -74,6 +74,8 @@ export function usePrinterDiscovery({
     return () => {
       mounted.current = false;
       seqRef.current += 1;
+      // Hiding in an <Activity> runs cleanup while keeping state; clear an aborted scan so returning isn't stuck on "Scanning…".
+      setDiscover((prev) => (prev.kind === "scanning" ? { kind: "idle" } : prev));
     };
   }, []);
 
@@ -122,7 +124,7 @@ export function usePrinterDiscovery({
         }
       } finally {
         addingRef.current = false;
-        if (mounted.current) setAddingIp(null);
+        setAddingIp(null);
       }
     },
     [keepResultsOnAddError],
