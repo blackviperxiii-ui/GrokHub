@@ -13,7 +13,6 @@ describe("RoutePill", () => {
         reason="offline:local"
         cloudReady
         frontierReady
-        resourcesFree
       />,
     );
     const pill = screen.getByRole("button", { name: /Local · Gemma 4 E2B/ });
@@ -33,7 +32,6 @@ describe("RoutePill", () => {
         reason="local:default"
         cloudReady
         frontierReady
-        resourcesFree
         onRetryFrontier={() => {}}
       />,
     );
@@ -55,7 +53,6 @@ describe("RoutePill", () => {
         reason="local:default"
         cloudReady
         frontierReady
-        resourcesFree
         onRetryFrontier={onRetryFrontier}
       />,
     );
@@ -73,7 +70,6 @@ describe("RoutePill", () => {
         reason="mode:always_local"
         cloudReady
         frontierReady
-        resourcesFree
         allowRetry={false}
         onRetryFrontier={() => {}}
       />,
@@ -87,7 +83,6 @@ describe("RoutePill", () => {
         reason="adult:local_only"
         cloudReady
         frontierReady
-        resourcesFree
         onRetryFrontier={() => {}}
       />,
     );
@@ -99,7 +94,6 @@ describe("RoutePill", () => {
         reason="stage0:local_only"
         cloudReady
         frontierReady
-        resourcesFree
         onRetryFrontier={() => {}}
       />,
     );
@@ -114,46 +108,11 @@ describe("RoutePill", () => {
         reason="local:no_keys"
         cloudReady={false}
         frontierReady={false}
-        resourcesFree
         onRetryFrontier={() => {}}
       />,
     );
     expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
     expect(screen.getByText("Cloud isn't signed in")).toBeVisible();
-  });
-
-  it("keeps a cloud reply local when resources are free", async () => {
-    const onKeepLocal = vi.fn();
-    render(
-      <RoutePill
-        text="Grok 4.7"
-        place="cloud"
-        reason="chat:online_first"
-        cloudReady
-        frontierReady
-        resourcesFree
-        onKeepLocal={onKeepLocal}
-      />,
-    );
-    const keep = screen.getByRole("button", { name: "Keep Local" });
-    expect(keep).toHaveClass("route-pill-recover");
-    await userEvent.click(keep);
-    expect(onKeepLocal).toHaveBeenCalledTimes(1);
-  });
-
-  it("hides Keep Local when the computer is busy", () => {
-    render(
-      <RoutePill
-        text="Grok 4.7"
-        place="cloud"
-        reason="auto:contended_online"
-        cloudReady
-        frontierReady
-        resourcesFree={false}
-        onKeepLocal={() => {}}
-      />,
-    );
-    expect(screen.queryByRole("button", { name: "Keep Local" })).toBeNull();
   });
 
   it("falls back to a generic why for an unknown reason code", async () => {
@@ -164,7 +123,6 @@ describe("RoutePill", () => {
         reason="not:a:real:code"
         cloudReady
         frontierReady
-        resourcesFree={false}
       />,
     );
     await userEvent.click(screen.getByRole("button", { name: /Cloud · Grok 4.7/ }));
@@ -182,7 +140,6 @@ describe("RoutePill", () => {
         savedTokens={2400}
         cloudReady
         frontierReady
-        resourcesFree
       />,
     );
     const pill = screen.getByRole("button", {
@@ -202,22 +159,19 @@ describe("RoutePill", () => {
   });
 
   it.each([
-    { place: "free", frontierReady: true, resourcesFree: true, buttons: ["Retry on Frontier", "Keep Local"] },
-    { place: "free", frontierReady: true, resourcesFree: false, buttons: ["Retry on Frontier"] },
-    { place: "free", frontierReady: false, resourcesFree: true, buttons: ["Keep Local"] },
-    { place: "local", frontierReady: true, resourcesFree: true, buttons: ["Retry on Frontier"] },
-    { place: "local", frontierReady: false, resourcesFree: true, buttons: [] },
-    { place: "cloud", frontierReady: true, resourcesFree: true, buttons: ["Keep Local"] },
-  ])("offers $buttons on a $place reply (frontier $frontierReady, idle $resourcesFree)", (at) => {
+    { place: "free", frontierReady: true, buttons: ["Retry on Frontier"] },
+    { place: "free", frontierReady: false, buttons: [] },
+    { place: "local", frontierReady: true, buttons: ["Retry on Frontier"] },
+    { place: "local", frontierReady: false, buttons: [] },
+    { place: "cloud", frontierReady: true, buttons: [] },
+  ])("offers $buttons on a $place reply (frontier $frontierReady)", (at) => {
     render(
       <RoutePill
         text="Model"
         place={at.place}
         cloudReady
         frontierReady={at.frontierReady}
-        resourcesFree={at.resourcesFree}
         onRetryFrontier={() => {}}
-        onKeepLocal={() => {}}
       />,
     );
     const [, ...rest] = screen.getAllByRole("button").map((b) => b.textContent);
@@ -233,7 +187,7 @@ describe("RoutePill", () => {
           : { left: 0, right: 1024, top: 0, bottom: 700 }
       ) as DOMRect;
     });
-    render(<RoutePill text="GLM 5.3" place="free" cloudReady frontierReady resourcesFree />);
+    render(<RoutePill text="GLM 5.3" place="free" cloudReady frontierReady />);
     await userEvent.tab();
     const tip = screen.getByRole("tooltip");
     // jsdom's window is 1024 wide: 1024 - 8 - 1180.
