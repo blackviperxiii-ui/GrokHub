@@ -434,6 +434,45 @@ mod tests {
     }
 
     #[test]
+    fn a_background_checks_errors_are_read_from_every_look_at_it() {
+        let run = |id: &str, error: &str| {
+            let read = |output: String| {
+                Ran::new(
+                    "get_command_or_subagent_output",
+                    &serde_json::json!({ "task_id": id }).to_string(),
+                    true,
+                    &output,
+                    None,
+                )
+            };
+            vec![
+                Ran::new(
+                    "run_terminal_command",
+                    r#"{"command":"cargo test -p app","is_background":true}"#,
+                    true,
+                    &format!("task id: {id}"),
+                    None,
+                ),
+                read(format!("status: running\noutput:\n{error}")),
+                read("status: exited\nexit_code: 101\noutput:\nerror: test failed".into()),
+            ]
+        };
+        let strikes = |first: &str, second: &str| {
+            let ran = [run("t1", first), run("t2", second)].concat();
+            let mut s = Strikes::default();
+            (0..ran.len())
+                .map(|at| {
+                    let finished = crate::post_check::finished_commands(&ran[..=at], at);
+                    s.note_reply(&[], &finished, None, false)
+                })
+                .last()
+                .flatten()
+        };
+        assert_eq!(strikes("error: a.rs broke", "error: b.rs broke"), None);
+        assert_eq!(strikes("error: a.rs broke", "error: a.rs broke"), CHECKS);
+    }
+
+    #[test]
     fn fewer_failures_or_a_pass_is_progress() {
         let mut s = Strikes::default();
         let failed = |n| format!("exit 101\ntest result: FAILED. {n} failed");
