@@ -87,6 +87,17 @@ describe("RoutePill", () => {
       />,
     );
     expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
+    rerender(
+      <RoutePill
+        text="Gemma 4 E2B"
+        place="local"
+        reason="stage0:local_only"
+        cloudReady
+        resourcesFree
+        onRetryFrontier={() => {}}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
   });
 
   it("hides Retry behind a one-line hint when cloud is not signed in", () => {

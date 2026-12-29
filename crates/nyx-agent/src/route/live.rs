@@ -78,6 +78,11 @@ pub struct RouteCall<'a> {
     pub planned_tools: u32,
     pub plan_mode: bool,
     pub needs_image: bool,
+    /// Pictures in the newest ask. 0 with `needs_image` counts as one.
+    pub images: u32,
+    /// Prompt tokens the device drops first when the chat is too long for it
+    /// ([`super::local_fit::guidance_tokens`]).
+    pub guidance_tokens: u64,
     /// The step offers tools.
     pub needs_tools: bool,
     /// Who started the call. `None` reads this thread's `OriginScope`.
@@ -1218,15 +1223,81 @@ fn decide_inspect_inner(
         || local_gate.offline_switch
         || local_gate.offline
         || attn.kind.breaks_episode_sticky();
-    let will_use_warm_local = (!chat_online_first
-        || chat_may_use_warm(
-            light_chat,
-            code_holds_local,
-            super::local_sidecar::loaded().map(|l| l.stand_in),
-        ))
-        && !off_device
-        && !route_steer.prefer_cloud
-        && super::local::warm_runtime().is_some();
+    let loaded = super::local_sidecar::loaded();
+    let warm_here = !off_device && super::local::warm_runtime().is_some();
+    let may_use_warm = |takes: bool| {
+        warm_here
+            && (!chat_online_first
+                || chat_may_use_warm(takes, code_holds_local, loaded.as_ref().map(|l| l.stand_in)))
+    };
+    let sent_away = super::escalate::frontier_turn(call.session);
+    // Prefer Cloud is the dial (and a one-turn Retry). Always Local / Keep
+    // Local / offline already set the local-only gate, so this pin stays off.
+    let prefer_cloud = (route_steer.prefer_cloud
+        || super::prefs::read(config_dir).prefer_cloud)
+        && !route_steer.force_local;
+    let stage = (facing && !retry && call.provider != PROVIDER_GROK_BUILD)
+        .then(|| {
+            use super::escalate::Frontier;
+            use super::stages::{decide, Limits, Side, StageInput};
+            // A model or effort the user's words asked for stays the router's call.
+            let judged = named_model.is_none()
+                && heavy_cloud_override.is_none()
+                && stall_model.is_none()
+                && steer != super::ladder::Steer::Harder;
+            decide(&StageInput {
+                local_only: code_local_only
+                    || local_gate.offline_switch
+                    || local_gate.offline
+                    || (local_gate.sensitive && !local_gate.cloud_grant)
+                    || call.adult
+                    || voice_reply.is_some(),
+                struck_out: sent_away == Some(Frontier::StruckOut),
+                retry_frontier: sent_away == Some(Frontier::Retry)
+                    || (route_steer.override_kind
+                        == Some(super::route_mode::TurnOverride::RetryFrontier)
+                        && !route_steer.force_local),
+                prefer_cloud,
+                contended: off_device,
+                // A stalled turn moves on to the stronger model it was given.
+                loop_side: same_turn_sticky
+                    .as_deref()
+                    .filter(|_| stall_model.is_none() && heavy_cloud_override.is_none())
+                    .map(|m| {
+                        if super::local::is_local_model(&reg, m) {
+                            Side::Local
+                        } else {
+                            Side::Frontier
+                        }
+                    }),
+                warm: may_use_warm(true),
+                online_kind: ask.as_ref().is_some_and(|a| a.kind.online_only()),
+                throttled: matches!(
+                    local_gate.capacity.level,
+                    nyx_core::local_governor::Level::Throttle
+                ),
+                blind: !local_gate.sees_pictures,
+                tokens: call.ctx_tokens,
+                droppable: call.guidance_tokens,
+                images: call.images.max(u32::from(call.needs_image)),
+                score: (d * 100.0).round() as u8,
+                limits: judged
+                    .then(super::hardware_profiler::current)
+                    .flatten()
+                    .map(|plan| {
+                        // Another engine (Ollama) reports its own window.
+                        let window = match &loaded {
+                            Some(l) => l.launch.as_ref().map(|a| u64::from(a.ctx)),
+                            None => Some(super::local::ctx_cap()),
+                        };
+                        Limits::of(&plan, window)
+                    }),
+            })
+        })
+        .flatten();
+    let stage_fits = stage.is_some_and(|v| v.reason == super::stages::Reason::Fits);
+    let to_frontier = stage.is_some_and(|v| v.side == super::stages::Side::Frontier);
+    let will_use_warm_local = may_use_warm(light_chat || stage_fits);
     let base_table = table_snapshot(config_dir);
     let table: Arc<RoutingTable> = match (&st.canary_order, tuned.tuning.orders.is_empty()) {
         (None, true) => base_table,
@@ -1310,7 +1381,7 @@ fn decide_inspect_inner(
         .filter(|m| !user_bench.matches_model(m))
         .filter(|m| !cooling(config_dir, m, now_ms))
         .filter(|m| !code_local_only || super::local::is_local(m))
-        .filter(|m| !contended || !super::local::is_local_model(&reg, m))
+        .filter(|m| !(contended || to_frontier) || !super::local::is_local_model(&reg, m))
         .filter(|m| match &voice_reply {
             None => true,
             Some(super::voice_route::ReplyPref::LocalOnly) => super::local::is_local(m),
@@ -1400,7 +1471,7 @@ fn decide_inspect_inner(
         );
     }
     // Saved Long reasoning prefs stay on disk for old files; they no longer steer.
-    let input = RouteInput {
+    let mut input = RouteInput {
         provider: call.provider,
         class: call.class,
         current_model: call.model,
@@ -1496,12 +1567,27 @@ fn decide_inspect_inner(
             && !code_local_only
             && !call.adult
             && !gaming_guard
+            && sent_away.is_none()
+            && !prefer_cloud
             && super::fleet_compute::client_should_use_fleet_gpu(),
         reasoning_where: None,
         escalation_bar: super::hardware_profiler::escalation_bar(),
+        stage,
     };
     inspect(&input);
+    // The device is free again and the chat fits it: a new turn leaves the
+    // cloud model an earlier one kept, unless the pick is a cloud model
+    // anyway; then the kept one still has the warm prompt cache.
+    if stage_fits {
+        input.episode_model = None;
+        input.pin_turns = None;
+    }
     let mut route = Router::choose(&input, &reg, &profiles, &table, now_ms);
+    if stage_fits && sticky.is_some() && !super::local::is_local_model(&reg, &route.model) {
+        input.episode_model = sticky.as_deref();
+        input.pin_turns = pin_turns;
+        route = Router::choose(&input, &reg, &profiles, &table, now_ms);
+    }
     if call.adult || super::adult::refusal_prone(call.text) {
         if !route.rule_ids.iter().any(|r| r == "auto:uncensored") {
             route.rule_ids.push("auto:uncensored".into());
@@ -1669,7 +1755,15 @@ fn decide_inspect_inner(
             route.rule_ids.push(super::boundary::HELD_RULE.into());
         }
     }
-    if live && !route.no_route && !key.is_empty() && !call.step_up {
+    // A step the device only stood in for (offline, or no cloud model answered)
+    // doesn't lock the turn's later steps to it.
+    let stood_in = super::local::is_local_model(&reg, &route.model)
+        && (retry
+            || stage.is_some_and(|v| {
+                v.side == super::stages::Side::Frontier
+                    || v.reason == super::stages::Reason::LocalOnly
+            }));
+    if live && !route.no_route && !key.is_empty() && !call.step_up && !stood_in {
         // A stepped-up call keeps the episode's own model, so the next call drops back.
         // The plain model: a Fast swap is decided again on every call.
         keep_episode_model(
@@ -2703,6 +2797,58 @@ pub(crate) fn last_user_text(input: &[InputItem]) -> (String, bool) {
     (String::new(), false)
 }
 
+/// Pictures in the newest ask, the message [`last_user_text`] reads.
+fn last_user_images(input: &[InputItem]) -> u32 {
+    input
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            InputItem::Message { role, content }
+                if role == "user"
+                    && last_user_text(std::slice::from_ref(item)) != (String::new(), false) =>
+            {
+                let pictures = content
+                    .iter()
+                    .filter(|part| matches!(part, ContentPart::InputImage(_)));
+                Some(pictures.count() as u32)
+            }
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+/// A frontier model is signed in and reachable for `session`'s turn, which
+/// nothing keeps on this computer.
+pub(crate) fn frontier_ready(config_dir: &Path, session: &str, history: &[InputItem]) -> bool {
+    if super::escalate::local_only(config_dir, session)
+        || super::refusal_retry::held(session)
+        || super::adult::ask_explicit(history)
+        || super::adult::ask_refusal_prone(history)
+        || super::adult::voice_on(history)
+        || super::connectivity::state().prefer_local()
+        || super::voice_route::active_reply_pref(config_dir).is_some()
+    {
+        return false;
+    }
+    let now_ms = nyx_core::now_ms();
+    let (reg, profiles) = snapshot(config_dir);
+    let reg = paced(config_dir, reg, now_ms);
+    let user_bench = super::user_bench::load(config_dir);
+    let cloud_ids: Vec<&str> = reg
+        .models
+        .keys()
+        .map(String::as_str)
+        .filter(|id| !super::local::is_local_model(&reg, id) && !user_bench.matches_model(id))
+        .collect();
+    let data = super::providers::call_data(false);
+    let spend = Spend {
+        providers: super::providers::usable(config_dir, data),
+        chatgpt_plan: crate::chatgpt_plan::usable(config_dir, data),
+        ..Spend::default()
+    };
+    super::cloud_reachable(&reg, &profiles, false, &spend, &cloud_ids, now_ms)
+}
+
 /// A user-role message the app wrote, not the person.
 fn app_written(text: &str) -> bool {
     const TAGS: [&str; 6] = [
@@ -2833,6 +2979,8 @@ pub(crate) fn stream_routed_for_turn(
         ctx_tokens: crate::compact::estimate_input_tokens(&req.input),
         text: &text,
         needs_image,
+        images: last_user_images(&sent.input),
+        guidance_tokens: super::local_fit::guidance_tokens(&req.input),
         needs_tools: !req.tools.is_empty() || req.hosted_search,
         providers: true,
         adult: turn_adult,

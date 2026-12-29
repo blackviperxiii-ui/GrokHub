@@ -1,5 +1,5 @@
 //! Settings and composer 3-mode dial: Auto, Always Local, Prefer Cloud.
-//! Thin adapter over `nyx_agent::route::route_mode` until Auto-Route 3 lands.
+//! Settings and composer dial over Auto-Route 3 stages and Auto-Route 4 modes.
 
 use std::path::Path;
 

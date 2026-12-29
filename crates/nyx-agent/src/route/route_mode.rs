@@ -1,10 +1,12 @@
-//! Auto-Route 4 thin adapter: the 3-mode dial until Auto-Route 3's types land.
+//! Auto-Route 4 dial over Auto-Route 3's stages.
 //!
 //! `app.json` `routeMode` is `auto` (default), `always_local`, or `prefer_cloud`.
-//! A one-turn override (`retry_frontier` / `keep_local`) is held in memory and
-//! written as a `user_override` line for Auto-Route 6. Always Local, Offline
-//! only, and Private never send a turn to a cloud API, including Retry on
-//! Frontier.
+//! Prefer Cloud writes Auto-Route 3's `route_prefs.json` pin. Retry on Frontier
+//! calls `escalate::retry_on_frontier` for the next turn. A one-turn override
+//! is also written as a `user_override` line for Auto-Route 6. Always Local,
+//! Offline only, and Private never send a turn to a cloud API, including Retry
+//! on Frontier. The live path still runs `route/stages.rs`; two local failures
+//! hand off through `run/strikes.rs`.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -108,9 +110,11 @@ pub fn load(dir: &Path) -> RouteMode {
         .unwrap_or(RouteMode::Auto)
 }
 
-/// Persist the dial. Other `app.json` keys stay.
+/// Persist the dial. Other `app.json` keys stay. Prefer Cloud also sets
+/// Auto-Route 3's pin; Auto and Always Local clear it.
 pub fn save(dir: &Path, mode: RouteMode) -> Result<RouteMode, String> {
     nyx_core::app_json::patch(dir, &[(KEY, json!(mode.as_str()))])?;
+    super::prefs::set_prefer_cloud(dir, mode == RouteMode::PreferCloud)?;
     Ok(mode)
 }
 
@@ -154,6 +158,9 @@ pub fn note_override(dir: &Path, conversation_id: &str, kind: TurnOverride) -> R
     }
     if let Ok(mut pending) = PENDING.lock() {
         pending.insert(conversation_id.to_string(), kind);
+    }
+    if kind == TurnOverride::RetryFrontier {
+        super::escalate::retry_on_frontier(conversation_id);
     }
     write_override(dir, conversation_id, kind)
 }
@@ -276,6 +283,7 @@ pub fn reason_code(rules: &[String], local: bool) -> String {
     const LOCAL: &[&str] = &[
         "mode:keep_local",
         "mode:always_local",
+        "stage0:local_only",
         "privacy:local_only",
         "adult:local_only",
         "adult:voice_local",
@@ -283,6 +291,8 @@ pub fn reason_code(rules: &[String], local: bool) -> String {
         "local:no_keys",
         "voice:local_only",
         "code:local_only",
+        "stage3:fits",
+        "stage3:loop_lock",
         "size:warm_local",
         "route:light_chat_local",
         "local:coding_first",
@@ -297,6 +307,17 @@ pub fn reason_code(rules: &[String], local: bool) -> String {
     const CLOUD: &[&str] = &[
         "mode:retry_frontier",
         "mode:prefer_cloud",
+        "stage0:retry_frontier",
+        "stage0:prefer_cloud",
+        "stage1:contended",
+        "stage2:online_kind",
+        "stage2:context",
+        "stage2:prefill",
+        "stage2:images",
+        "stage2:difficulty",
+        "stage3:loop_lock",
+        "stage3:cold",
+        "stage4:two_strikes",
         "auto:contended_online",
         "local:escalate_verify",
         "local:escalate_hard",
@@ -379,8 +400,10 @@ mod tests {
         assert_eq!(saved["theme"], "dark");
         save(&d, RouteMode::PreferCloud).unwrap();
         assert_eq!(load(&d), RouteMode::PreferCloud);
+        assert!(crate::route::prefs::read(&d).prefer_cloud);
         save(&d, RouteMode::Auto).unwrap();
         assert_eq!(load(&d), RouteMode::Auto);
+        assert!(!crate::route::prefs::read(&d).prefer_cloud);
     }
 
     #[test]
@@ -407,6 +430,8 @@ mod tests {
         save(&d, RouteMode::AlwaysLocal).unwrap();
         let err = note_override(&d, "chat-retry", TurnOverride::RetryFrontier).unwrap_err();
         assert_eq!(err, "Always Local keeps this chat on this computer.");
+        let _turn = crate::route::escalate::TurnScope::begin("chat-retry");
+        assert_eq!(crate::route::escalate::frontier_turn("chat-retry"), None);
         let first = steer(&d, "chat-retry");
         assert!(first.force_local);
         assert!(!first.prefer_cloud);
@@ -431,6 +456,11 @@ mod tests {
         let d = dir("retry");
         save(&d, RouteMode::Auto).unwrap();
         note_override(&d, "chat-retry", TurnOverride::RetryFrontier).unwrap();
+        let _turn = crate::route::escalate::TurnScope::begin("chat-retry");
+        assert_eq!(
+            crate::route::escalate::frontier_turn("chat-retry"),
+            Some(crate::route::escalate::Frontier::Retry)
+        );
         let first = steer(&d, "chat-retry");
         assert!(first.prefer_cloud);
         assert!(!first.force_local);
@@ -467,6 +497,18 @@ mod tests {
         assert_eq!(
             reason_code(&["offline:local".into(), "chat:online_first".into()], true),
             "offline:local"
+        );
+        assert_eq!(
+            reason_code(&["stage3:fits".into(), "size:warm_local".into()], true),
+            "stage3:fits"
+        );
+        assert_eq!(
+            reason_code(&["stage0:retry_frontier".into()], false),
+            "stage0:retry_frontier"
+        );
+        assert_eq!(
+            reason_code(&["stage4:two_strikes".into()], false),
+            "stage4:two_strikes"
         );
         assert_eq!(
             reason_code(&["auto:contended_online".into()], false),

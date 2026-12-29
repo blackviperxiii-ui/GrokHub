@@ -175,7 +175,36 @@ fn log(config_dir: &Path, plan: &HardwarePlan) {
     local_health::log_to(config_dir, "hardware_tier", Some(&detail), None);
 }
 
+#[cfg(test)]
+thread_local! {
+    static PLAN_FOR_TESTS: std::cell::RefCell<Option<HardwarePlan>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test hook: [`current`] and [`escalation_bar`] read this plan.
+#[cfg(test)]
+pub(crate) struct PlanForTests;
+
+#[cfg(test)]
+impl PlanForTests {
+    pub(crate) fn set(plan: HardwarePlan) -> Self {
+        PLAN_FOR_TESTS.with(|p| *p.borrow_mut() = Some(plan));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for PlanForTests {
+    fn drop(&mut self) {
+        PLAN_FOR_TESTS.with(|p| *p.borrow_mut() = None);
+    }
+}
+
 pub fn current() -> Option<HardwarePlan> {
+    #[cfg(test)]
+    if let Some(plan) = PLAN_FOR_TESTS.with(|p| p.borrow().clone()) {
+        return Some(plan);
+    }
     live().as_ref().map(|l| l.plan.clone())
 }
 
@@ -188,7 +217,7 @@ pub fn ctx_ceiling() -> Option<u32> {
 }
 
 pub fn escalation_bar() -> Option<u8> {
-    live().as_ref().map(|l| l.plan.escalation)
+    current().map(|p| p.escalation)
 }
 
 /// The catalog model for this machine's tier.

@@ -54,6 +54,9 @@ pub struct RoutePrefs {
     /// Unix ms when `reasoning_where` was saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_at: Option<u64>,
+    /// Prefer Cloud: turns go to a frontier model while one can answer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_cloud: bool,
 }
 
 /// One-run answer from the confirm card (this turn only, or until saved).
@@ -132,6 +135,15 @@ pub fn read(dir: &Path) -> RoutePrefs {
 /// The saved online/offline choice, when present.
 pub fn reasoning_where(dir: &Path) -> Option<ReasoningWhere> {
     read(dir).reasoning_where
+}
+
+/// Turn Prefer Cloud on or off.
+pub fn set_prefer_cloud(dir: &Path, on: bool) -> Result<RoutePrefs, String> {
+    let _held = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut prefs = load(dir)?;
+    prefs.prefer_cloud = on;
+    write(dir, &prefs)?;
+    Ok(prefs)
 }
 
 /// Save the online/offline choice with the current time.

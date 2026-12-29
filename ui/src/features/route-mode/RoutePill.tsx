@@ -38,7 +38,8 @@ export function RoutePill({
     reason === "adult:local_only" ||
     reason === "adult:voice_local" ||
     reason === "privacy:local_only" ||
-    reason === "mode:always_local";
+    reason === "mode:always_local" ||
+    reason === "stage0:local_only";
   const showRetry = local && allowRetry && !privateStay && Boolean(onRetryFrontier);
   const showKeep = cloud && resourcesFree && Boolean(onKeepLocal);
 
