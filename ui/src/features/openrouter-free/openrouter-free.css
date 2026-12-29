@@ -107,7 +107,7 @@
 
   .composer .model-trigger:has(.free-count) {
     max-width: 10rem;
-    padding-inline: 8px;
+    padding-inline: 4px;
   }
 
   .model-trigger:has(.free-count) > svg {
@@ -118,7 +118,9 @@
 /* Shorter still: the count alone says a free model is picked. */
 @container chat-column (max-width: 700px) {
   .composer .model-trigger:has(.free-count) {
-    padding-inline: 4px;
+    gap: 0;
+    padding-inline: 2px;
+    letter-spacing: -0.02em;
   }
 
   .model-trigger:has(.free-count) > span:first-child {

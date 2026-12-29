@@ -18,6 +18,12 @@ export interface FreeRequests {
   pause: "rateLimited" | "dailyCap" | "noCredit" | null;
 }
 
+/** Requests still to be had today. Never below zero, should OpenRouter count
+ * more than its own limit. */
+export function freeLeft({ used, limit }: Pick<FreeRequests, "used" | "limit">): number {
+  return Math.max(limit - used, 0);
+}
+
 /** Null unless a free OpenRouter model answers this chat. */
 export async function freeRequests(conversationId: string): Promise<FreeRequests | null> {
   const today = await call<FreeRequests | null>("free_requests", { conversationId });

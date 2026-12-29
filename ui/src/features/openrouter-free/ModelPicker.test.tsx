@@ -107,12 +107,12 @@ describe("the composer's model selector", () => {
   });
 
   it("counts today's free requests inside the button, and drops them on a paid pick", async () => {
-    const today = { used: 37, limit: 50, reserve: 10, resetAt: Date.UTC(2026, 11, 30) };
+    const today = { used: 13, limit: 50, reserve: 10, resetAt: Date.UTC(2026, 11, 30) };
     transport.call.mockResolvedValue(today);
     const panel = await open(FREE_VIEW);
     const button = screen.getByRole("button", { name: "Model: Free — automatic" });
     expect(await within(button).findByText("37/50")).toBeVisible();
-    expect(within(button).getByRole("img", { name: "37 of 50 free requests used today" })).toBeVisible();
+    expect(within(button).getByRole("img", { name: "37 of 50 free requests left today" })).toBeVisible();
     expect(transport.call).toHaveBeenCalledWith("free_requests", { conversationId: "chat-1" });
 
     transport.call.mockResolvedValue(null);

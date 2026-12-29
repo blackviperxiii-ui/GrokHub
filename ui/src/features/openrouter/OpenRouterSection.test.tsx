@@ -394,7 +394,7 @@ describe("a pause", () => {
 
 describe("today's free requests", () => {
   const TODAY = {
-    used: 37,
+    used: 13,
     limit: 50,
     known: true,
     reserve: 10,
@@ -407,7 +407,7 @@ describe("today's free requests", () => {
 
   it("shows the count once, and only while the connection works", () => {
     const { unmount } = show({ ...CONNECTED, today: TODAY });
-    expect(screen.getByRole("meter", { name: "Free requests today" })).toHaveAttribute("value", "37");
+    expect(screen.getByRole("meter", { name: "Free requests left today" })).toHaveAttribute("value", "37");
     expect(screen.getByText("21 free models are ready.")).toBeVisible();
     unmount();
     const without: Partial<OpenRouterView>[] = [
@@ -424,7 +424,7 @@ describe("today's free requests", () => {
 
   it("stays on screen while the day is used up", () => {
     show({ ...CONNECTED, today: { ...TODAY, used: 50, pause: "dailyCap" }, pause: "dailyCap" });
-    expect(screen.getByRole("meter", { name: "Free requests today" })).toHaveAttribute("value", "50");
+    expect(screen.getByRole("meter", { name: "Free requests left today" })).toHaveAttribute("value", "0");
   });
 });
 

@@ -15,7 +15,7 @@ import { clockTime, nextUtcMidnight } from "./time";
 import { FREE_POLL_MS } from "./useFreeRequests";
 
 const TODAY: FreeRequests = {
-  used: 37,
+  used: 13,
   limit: 50,
   known: true,
   reserve: 10,
@@ -39,8 +39,8 @@ afterEach(() => vi.useRealTimers());
 describe("today's free requests in Settings", () => {
   it("shows the count, the reserve, the reset and the minute, with nothing to change", () => {
     const { container } = render(<FreeMeter today={TODAY} />);
-    expect(container.querySelector("p")).toHaveTextContent("Free requests today: 37 / 50");
-    const meter = screen.getByRole("meter", { name: "Free requests today" });
+    expect(container.querySelector("p")).toHaveTextContent("Free requests today: 37 / 50 left");
+    const meter = screen.getByRole("meter", { name: "Free requests left today" });
     expect(meter).toHaveAttribute("value", "37");
     expect(meter).toHaveAttribute("max", "50");
     expect(screen.getByText("Saved for your own messages: 10")).toBeVisible();
@@ -48,6 +48,24 @@ describe("today's free requests in Settings", () => {
     expect(screen.getByText(`Starts over at ${clockTime(TODAY.resetAt)}`)).toBeVisible();
     expect(container.querySelectorAll("input, button, select")).toHaveLength(0);
     expect(screen.queryByText(/Background work waits/)).toBeNull();
+  });
+
+  it.each([
+    [0, 50, "50"],
+    [50, 50, "0"],
+    [53, 50, "0"],
+    [200, 1000, "800"],
+  ])("shows what is left after %i of %i", (used, limit, left) => {
+    const { container } = render(<FreeMeter today={{ ...TODAY, used, limit }} />);
+    expect(container.querySelector("p")).toHaveTextContent(`Free requests today: ${left} / ${limit} left`);
+    expect(screen.getByRole("meter", { name: "Free requests left today" })).toHaveAttribute("value", left);
+  });
+
+  it("turns the bar amber with the reserve", () => {
+    render(<FreeMeter today={{ ...TODAY, used: 40 }} />);
+    const meter = screen.getByRole("meter", { name: "Free requests left today" });
+    expect(meter).toHaveAttribute("value", "10");
+    expect(meter).toHaveAttribute("low", "11");
   });
 
   it("says when only the person's messages use the rest", () => {
@@ -61,9 +79,11 @@ describe("today's free requests in Settings", () => {
 });
 
 describe("the composer's count", () => {
-  it("shows used and limit for a chat a free model answers, and nothing otherwise", async () => {
+  it("shows what is left for a chat a free model answers, and nothing otherwise", async () => {
     const { rerender } = render(<FreeCount chat="a" busy={false} />);
-    expect(await screen.findByText("37/50")).toBeVisible();
+    const count = await screen.findByRole("img", { name: "37 of 50 free requests left today" });
+    expect(count).toHaveTextContent("37/50");
+    expect(count).toHaveAttribute("title", `Free requests today: 37 / 50 left. Starts over at ${clockTime(TODAY.resetAt)}.`);
     expect(transport.call).toHaveBeenCalledWith("free_requests", { conversationId: "a" });
     answers.free_requests = null;
     rerender(<FreeCount chat="b" busy={false} />);
@@ -71,20 +91,30 @@ describe("the composer's count", () => {
     expect(screen.queryByText("37/50")).toBeNull();
   });
 
+  it.each([
+    [0, "50"],
+    [50, "0"],
+  ])("shows what is left after %i of 50", async (used, left) => {
+    answers.free_requests = { ...TODAY, used };
+    render(<FreeCount chat="a" busy={false} />);
+    const count = await screen.findByRole("img", { name: `${left} of 50 free requests left today` });
+    expect(count).toHaveTextContent(`${left}/50`);
+  });
+
   it("reads again when a reply ends and every 15 seconds, and keeps the last count over a failed read", async () => {
     vi.useFakeTimers();
     const { rerender } = render(<FreeCount chat="a" busy />);
     await act(async () => {});
-    answers.free_requests = { ...TODAY, used: 38 };
+    answers.free_requests = { ...TODAY, used: 14 };
     rerender(<FreeCount chat="a" busy={false} />);
     await act(async () => {});
-    expect(screen.getByText("38/50")).toBeVisible();
+    expect(screen.getByText("36/50")).toBeVisible();
     answers.free_requests = new Error("offline");
     await act(async () => vi.advanceTimersByTimeAsync(FREE_POLL_MS));
-    expect(screen.getByText("38/50")).toBeVisible();
+    expect(screen.getByText("36/50")).toBeVisible();
     answers.free_requests = { ...TODAY, used: 41 };
     await act(async () => vi.advanceTimersByTimeAsync(FREE_POLL_MS));
-    expect(screen.getByText("41/50")).toHaveAttribute("data-low", "true");
+    expect(screen.getByText("9/50")).toHaveAttribute("data-low", "true");
   });
 });
 
