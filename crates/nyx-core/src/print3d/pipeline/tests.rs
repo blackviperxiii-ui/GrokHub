@@ -622,6 +622,33 @@ fn creality_print_is_told_to_keep_its_gcode() {
 }
 
 #[test]
+fn orca_is_strict_only_where_it_can_be() {
+    let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
+    let mut strict = |folder: &str, mark: Option<&str>, supports: &str| {
+        let process = &mut bench.profiles.process;
+        process.insert("enable_support".into(), serde_json::json!(supports));
+        let at = bench.scratch.0.join(folder);
+        fs::create_dir_all(&at).unwrap();
+        if let Some(mark) = mark {
+            fs::write(at.join("version.txt"), mark).unwrap();
+        }
+        let dir = at.join(format!("job-{supports}"));
+        fs::create_dir_all(&dir).unwrap();
+        let plan = adapter(EngineId::OrcaSlicer)
+            .plan(&bench.job(), &at.join("orca-slicer"), &dir)
+            .unwrap();
+        plan.args.iter().any(|a| a == "--strict")
+    };
+    assert!(strict("pinned", Some("v2.5.4\n"), "1"));
+    assert!(strict("OrcaSlicer-2.6.0", None, "1"));
+    // Older versions stop at a flag they don't know.
+    assert!(!strict("OrcaSlicer-2.4.2", None, "1"));
+    assert!(!strict("somewhere", None, "1"));
+    // Printing without supports was the person's choice.
+    assert!(!strict("pinned", Some("v2.5.4\n"), "0"));
+}
+
+#[test]
 fn orca_takes_the_models_as_they_are_unless_filaments_are_assigned() {
     let mut bench = Bench::new(&[HYPER, GENERIC], &[[20.0; 3]]);
     assert_eq!(
@@ -1256,6 +1283,11 @@ mod fakes {
                 "echo 'Loading'; echo 'error: bad infill' >&2; exit 1"
             ),
             "PrusaSlicer failed: error: bad infill"
+        );
+        // An OrcaSlicer that says nothing still leaves its code.
+        assert_eq!(
+            fail(EngineId::OrcaSlicer, &NO_SCREEN, "exit 206"),
+            "OrcaSlicer failed: no model is fully inside the print volume (code -50)"
         );
         let missing = fail(EngineId::PrusaSlicer, &NO_SCREEN, "exit 0");
         assert!(

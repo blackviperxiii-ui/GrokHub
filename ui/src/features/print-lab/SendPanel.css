@@ -29,6 +29,8 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
+  flex: 1 1 32rem;
+  justify-content: flex-end;
 }
 
 .send-panel-controls label {
@@ -160,6 +162,25 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
+}
+
+.send-why {
+  flex: 1 1 16rem;
+  min-width: 0;
+  margin: 0;
+  color: var(--muted, #8b98a5);
+  font-size: 0.82rem;
+}
+
+.send-file {
+  flex: 0 1 26rem;
+  min-width: 0;
+}
+
+.send-file select {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .send-approval {

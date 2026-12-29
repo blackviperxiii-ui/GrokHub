@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use nyx_core::creality::{
@@ -22,6 +22,7 @@ use nyx_core::creality::{
     FleetPrinter, JobFacts, Link, Pace, Ports, PreflightAsk, Receipt, SelfTest, SlotPlan, SlotRef,
     SlotState, SlotWatch, Snapshot, StartPermit, Target, UserTap, Verdict,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::{reach, str_field, ToolCtx, ToolOutput, ToolSet};
@@ -155,6 +156,46 @@ fn here(ctx: &ToolCtx<'_>, set: Option<&ToolSet>) -> Result<(), String> {
     Ok(())
 }
 
+/// What a tool changed, for the desktop to read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Area {
+    /// The saved printers.
+    Printers,
+    /// What a printer holds or does.
+    Prints,
+    /// The filament ledger and the known-good copies.
+    Ledger,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrintLabChange {
+    pub tool: String,
+    pub area: Area,
+}
+
+type ChangeObserver = Arc<dyn Fn(&PrintLabChange) + Send + Sync>;
+
+static CHANGES: Mutex<Option<ChangeObserver>> = Mutex::new(None);
+
+/// Registers the desktop's listener for what these tools change.
+pub fn set_change_observer(observer: ChangeObserver) {
+    *CHANGES.lock().unwrap_or_else(|e| e.into_inner()) = Some(observer);
+}
+
+fn changed(tool: &str, area: Area) {
+    let change = PrintLabChange {
+        tool: tool.into(),
+        area,
+    };
+    #[cfg(test)]
+    tests::record(&change);
+    let observer = CHANGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(observer) = observer {
+        observer(&change);
+    }
+}
+
 pub fn run(ctx: &ToolCtx<'_>, set: Option<&ToolSet>, name: &str, args: &Value) -> ToolOutput {
     run_at(ctx, set, name, args, Pace::default())
 }
@@ -181,6 +222,13 @@ fn run_at(
         CONTROL => control(ctx, args, pace),
         other => Err(format!("unknown tool `{other}`")),
     };
+    match name {
+        ADD if done.is_ok() => changed(name, Area::Printers),
+        UPLOAD if done.is_ok() => changed(name, Area::Prints),
+        // One with no answer may have gone through, so look again either way.
+        START | CONTROL => changed(name, Area::Prints),
+        _ => {}
+    }
     // A plain error: no kind, so the loop never tries the call again.
     match done {
         Ok(text) => ToolOutput::ok(text),

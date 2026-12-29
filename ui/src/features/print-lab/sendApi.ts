@@ -45,6 +45,8 @@ export interface SendSlot {
   label: string;
   tCode: string;
   state: string;
+  /** `?` when the printer can't read the spool, `/` when the slot is empty, else "". */
+  mark: string;
   material: string;
   name: string;
   color: string | null;
@@ -62,6 +64,8 @@ export interface SendInspect {
   printer: string | null;
   hasCfs: boolean;
   printerError: string | null;
+  /** What the printer is doing, when that keeps a new print from starting. */
+  printerBusy: string | null;
   filaments: SendFilament[];
   slots: SendSlot[];
 }

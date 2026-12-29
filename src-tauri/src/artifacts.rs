@@ -121,7 +121,7 @@ fn scan_dir(dir: &Path, chat: &ChatRow, media_only: bool) -> Vec<Artifact> {
             Kind::Image
         } else if video_mime(&name).is_some() {
             Kind::Video
-        } else if crate::print_lab::format_of(&path).is_some() {
+        } else if crate::print_lab::mesh_format(&path).is_some() {
             Kind::Model3d
         } else if media_only {
             continue;
@@ -347,7 +347,7 @@ fn resolve_file(config_dir: &Path, path: &str) -> Result<(PathBuf, Option<String
         let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if picture_mime(name).is_none()
             && video_mime(name).is_none()
-            && crate::print_lab::format_of(&file).is_none()
+            && crate::print_lab::mesh_format(&file).is_none()
         {
             return Err(NOT_OURS.into());
         }
@@ -363,7 +363,7 @@ pub(crate) fn model_preview(
 ) -> Result<crate::print_lab::PreviewAsset, String> {
     use base64::Engine;
     let (file, _) = resolve_file(config_dir, path)?;
-    let format = crate::print_lab::format_of(&file).ok_or("Not a supported 3D model.")?;
+    let format = crate::print_lab::mesh_format(&file).ok_or("Not a supported 3D model.")?;
     let bytes = crate::print_lab::read_model_bytes(&file)?;
     Ok(crate::print_lab::PreviewAsset {
         name: file

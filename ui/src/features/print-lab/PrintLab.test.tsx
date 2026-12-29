@@ -1,3 +1,4 @@
+import { Activity } from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import * as THREE from "three";
@@ -5,7 +6,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PrintLab } from "./PrintLab";
 import * as api from "./api";
 import * as ledgerApi from "./ledgerApi";
-import { sendInspect } from "./sendApi";
+import { listenToPrintLab } from "./printLabEvents";
+import { sendFleet, sendInspect } from "./sendApi";
 import { loadMesh } from "./loadMesh";
 
 vi.mock("./api", () => ({
@@ -30,6 +32,7 @@ vi.mock("./api", () => ({
   onPrintLabOutput: vi.fn(() => Promise.resolve(() => {})),
   printLabImport: vi.fn(),
   printLabImportArtifact: vi.fn(),
+  printLabImportDropped: vi.fn(),
   printLabOpenFolder: vi.fn(),
   printLabBlenderPreviews: vi.fn(),
 }));
@@ -542,12 +545,15 @@ describe("PrintLab", () => {
     // What can be sent to a printer is the clone on screen.
     await waitFor(() => expect(sendInspect).toHaveBeenLastCalledWith("known-good/bracket.gcode", null));
     expect(screen.getByRole("button", { name: /Upload only/ })).toBeInTheDocument();
-    // A file from this computer takes the preview over, so nothing is offered to send.
-    await user.upload(screen.getByLabelText("Open sliced file"), new File(["G28\n"], "other.gcode"));
-    expect(screen.queryByRole("button", { name: /Upload only/ })).not.toBeInTheDocument();
     // Closing the preview lets the clone go too.
     await user.click(screen.getByRole("button", { name: "Close preview" }));
-    expect(screen.queryByRole("button", { name: /Upload only/ })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Ready to print")).toHaveValue("");
+    expect(screen.getByRole("button", { name: /Upload only/ })).toBeDisabled();
+    // A file from this computer joins the library, and is the one to send.
+    vi.mocked(api.printLabImportDropped).mockResolvedValue({ name: "other (2).gcode", format: "gcode" });
+    await user.upload(screen.getByLabelText("Open sliced file"), new File(["G28\n"], "other.gcode"));
+    await waitFor(() => expect(sendInspect).toHaveBeenLastCalledWith("other (2).gcode", null));
+    expect(screen.getByLabelText("Ready to print")).toHaveValue("other (2).gcode");
   });
 
   it("reloads the library and opens copies that agent tools save", async () => {
@@ -581,7 +587,7 @@ describe("PrintLab", () => {
     act(() => emit({ tool: "print3d_slice", source: "bracket.stl", name: "bracket-sliced.gcode.3mf", predictionS: 3723 }));
     expect(await screen.findByText(/Saved sliced file bracket-sliced\.gcode\.3mf\. Estimated print time: 1 h 2 min\./)).toBeVisible();
     await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledWith("bracket-sliced.gcode.3mf"));
-    expect(await screen.findByText("bracket-sliced.gcode.3mf")).toBeVisible();
+    expect(await screen.findByText("bracket-sliced.gcode.3mf", { selector: ".gcode-drop span" })).toBeVisible();
     await user.click(screen.getByRole("tab", { name: "Viewport" }));
     expect(await screen.findByRole("button", { name: "Open bracket-sliced.gcode.3mf" })).toHaveAttribute("aria-pressed", "true");
     await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledWith("bracket-sliced.gcode.3mf"));
@@ -589,6 +595,91 @@ describe("PrintLab", () => {
     unmount();
     expect(unlisten).toHaveBeenCalledTimes(1);
     vi.mocked(api.onPrintLabOutput).mockImplementation(() => Promise.resolve(() => {}));
+  });
+
+  it("picks up a file the chat sliced while the page was hidden, ready to print", async () => {
+    let emit: (output: api.PrintLabOutput) => void = () => {};
+    vi.mocked(api.onPrintLabOutput).mockImplementation((handler) => {
+      emit = handler;
+      return Promise.resolve(() => {});
+    });
+    vi.mocked(sendFleet).mockResolvedValue({ printers: [{ name: "K2 Plus", link: "192.168.1.40", lan: true, k2Plus: true }] });
+    vi.mocked(sendInspect).mockResolvedValue({
+      file: "bracket.gcode.3mf", uploadName: "bracket.gcode", isSliced: true, hasPaintColor: false, hasSliceInfo: true,
+      predictionS: 60, printer: "K2 Plus", hasCfs: true, printerError: null, printerBusy: null,
+      filaments: [{
+        index: 1, tool: 0, toolId: "T1A", color: "#ff0000", material: "PLA", grams: 10, meters: 3, paintedTriangles: 0,
+        fromPaint: false, fromSliceInfo: true, suggestedSlot: null, suggestedLabel: null, materialMatch: false, warning: null,
+      }],
+      slots: [{
+        boxId: 1, slotId: 0, label: "A1", tCode: "T1A", state: "rfid", mark: "", material: "PLA", name: "", color: null,
+        percent: 90, selected: false,
+      }],
+    });
+    // App keeps the listener while the page is hidden.
+    const release = listenToPrintLab();
+    const page = (mode: "visible" | "hidden") => <Activity mode={mode}><PrintLab /></Activity>;
+    const { rerender, unmount } = render(page("visible"));
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("tab", { name: "Slicer" }));
+    expect(screen.getByRole("button", { name: "Upload & print" })).toBeDisabled();
+    rerender(page("hidden"));
+    // Written by a shell command, not the slice tool.
+    act(() => emit({ tool: "run_terminal_command", source: "bracket.gcode.3mf", name: "bracket.gcode.3mf", predictionS: null }));
+    rerender(page("visible"));
+
+    expect(await screen.findByLabelText("Ready to print")).toHaveValue("bracket.gcode.3mf");
+    expect(await screen.findByText("Filament 1 has no CFS slot (--). Pick one above.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Upload & print" })).toBeDisabled();
+    await user.selectOptions(screen.getByLabelText("Slot for Filament 1"), "1:0");
+    expect(screen.getByRole("button", { name: "Upload & print" })).toBeEnabled();
+
+    unmount();
+    release();
+    vi.mocked(api.onPrintLabOutput).mockImplementation(() => Promise.resolve(() => {}));
+    vi.mocked(sendFleet).mockResolvedValue({ printers: [] });
+    vi.mocked(sendInspect).mockRejectedValue(new Error("no printer"));
+  });
+
+  it("keeps one model picked in Viewport, Slicer and the chat", async () => {
+    vi.mocked(api.printLabModels).mockResolvedValue([
+      { name: "bracket.stl", format: "stl" },
+      { name: "clip.stl", format: "stl" },
+      { name: "clip.gcode", format: "gcode" },
+    ]);
+    const user = userEvent.setup();
+    render(<PrintLab initialModel="clip.stl" />);
+    // G-code has no shape, so the viewport's library leaves it out.
+    expect(await screen.findByRole("button", { name: "Open clip.stl" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("button", { name: "Open clip.gcode" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Slicer" }));
+    const picker = await screen.findByLabelText("Model");
+    expect(picker).toHaveValue("clip.stl");
+    await user.selectOptions(picker, "bracket.stl");
+    await user.click(screen.getByRole("tab", { name: "Viewport" }));
+    expect(await screen.findByRole("button", { name: "Open bracket.stl" })).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: "Open clip.stl" }));
+    await user.click(screen.getByRole("tab", { name: "Slicer" }));
+    expect(await screen.findByLabelText("Model")).toHaveValue("clip.stl");
+  });
+
+  it("opens the Slicer on the sliced file picked last, not the one the chat made before", async () => {
+    vi.mocked(api.printLabModels).mockResolvedValue([
+      { name: "a.gcode.3mf", format: "3mf" },
+      { name: "b.gcode.3mf", format: "3mf" },
+    ]);
+    let emit: (output: api.PrintLabOutput) => void = () => {};
+    vi.mocked(api.onPrintLabOutput).mockImplementation((handler) => {
+      emit = handler;
+      return Promise.resolve(() => {});
+    });
+    const user = userEvent.setup();
+    render(<PrintLab />);
+    await screen.findByRole("button", { name: "Open b.gcode.3mf" });
+    act(() => emit({ tool: "print3d_slice", source: "part.stl", name: "a.gcode.3mf", predictionS: null }));
+    await user.click(screen.getByRole("button", { name: "Open b.gcode.3mf" }));
+    await user.click(screen.getByRole("tab", { name: "Slicer" }));
+    expect(await screen.findByLabelText("Ready to print")).toHaveValue("b.gcode.3mf");
   });
 
   it("unsubscribes when Print Lab closes before the output listener is ready", async () => {

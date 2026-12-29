@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::tools::print3d::prepare::SlicedFiles;
 use crate::tools::shell::{spawn_background, Launch, WaitPoll};
 use crate::CancelToken;
 
@@ -22,6 +23,9 @@ pub const MONITOR_CAP_MS: u64 = 10 * 60 * 60 * 1000;
 const WAIT_CAP_MS: u64 = 120_000;
 /// The most tasks one output read waits on.
 pub(crate) const JOIN_MAX: usize = 8;
+/// Who wrote a file a background command left in Print Lab.
+const TASK_TOOL: &str = "background-task";
+
 /// After an adopted command ends, how long its foreground readers get to
 /// pass on the last of its output before the finished notice is written.
 const ADOPTED_SETTLE: Duration = Duration::from_millis(200);
@@ -493,7 +497,12 @@ impl TaskHub {
         let notice_hub = Arc::clone(self);
         let task_id = id.to_string();
         let watched = Arc::clone(&slot);
-        thread::spawn(move || supervise(proc, watched, notice_hub, task_id));
+        // The tool that started the command answers before it ends.
+        let sliced = SlicedFiles::before(TASK_TOOL);
+        thread::spawn(move || {
+            supervise(proc, watched, notice_hub, task_id);
+            sliced.announce(TASK_TOOL);
+        });
         slot
     }
 

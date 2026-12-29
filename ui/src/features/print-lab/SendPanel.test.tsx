@@ -28,6 +28,7 @@ const INSPECT: sendApi.SendInspect = {
   printer: "K2 Plus",
   hasCfs: true,
   printerError: null,
+  printerBusy: null,
   filaments: [
     {
       index: 1,
@@ -63,10 +64,10 @@ const INSPECT: sendApi.SendInspect = {
     },
   ],
   slots: [
-    { boxId: 1, slotId: 0, label: "A1", tCode: "T1A", state: "rfid", material: "PLA", name: "Red PLA", color: "#ff0000", percent: 90, selected: false },
-    { boxId: 1, slotId: 1, label: "A2", tCode: "T1B", state: "rfid", material: "PETG", name: "Green PETG", color: "#00ff00", percent: 80, selected: false },
-    { boxId: 1, slotId: 2, label: "A3", tCode: "T1C", state: "manual", material: "ABS", name: "Black ABS", color: "#111111", percent: 50, selected: false },
-    { boxId: 1, slotId: 3, label: "A4", tCode: "T1D", state: "rfid", material: "PLA", name: "Blue PLA", color: "#0000ff", percent: 70, selected: false },
+    { boxId: 1, slotId: 0, label: "A1", tCode: "T1A", state: "rfid", mark: "", material: "PLA", name: "Red PLA", color: "#ff0000", percent: 90, selected: false },
+    { boxId: 1, slotId: 1, label: "A2", tCode: "T1B", state: "rfid", mark: "", material: "PETG", name: "Green PETG", color: "#00ff00", percent: 80, selected: false },
+    { boxId: 1, slotId: 2, label: "A3", tCode: "T1C", state: "manual", mark: "", material: "ABS", name: "Black ABS", color: "#111111", percent: 50, selected: false },
+    { boxId: 1, slotId: 3, label: "A4", tCode: "T1D", state: "rfid", mark: "", material: "PLA", name: "Blue PLA", color: "#0000ff", percent: 70, selected: false },
   ],
 };
 
@@ -291,6 +292,53 @@ describe("SendPanel", () => {
     expect(screen.queryByText(/Confirm print start/)).not.toBeInTheDocument();
     expect(screen.getByText("Started a.gcode on K2 Plus.")).toBeVisible();
     expect(sendApi.sendDiscardCard).toHaveBeenCalledTimes(1);
+  });
+
+  it("never leaves the last file's card up when another file is chosen while it is prepared", async () => {
+    const user = userEvent.setup();
+    let prepared: (card: sendApi.SendApprovalCard) => void = () => {};
+    vi.mocked(sendApi.sendPreparePrint).mockReturnValueOnce(new Promise((resolve) => { prepared = resolve; }));
+    const panel = (file: string) => (
+      <SendPanel file={file} files={["a.gcode", "b.gcode"]} waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />
+    );
+    const { rerender } = render(panel("a.gcode"));
+    const print = await screen.findByRole("button", { name: "Upload & print" });
+    await waitFor(() => expect(print).toBeEnabled());
+    await user.click(print);
+    expect(screen.getByText("Sending to the printer. Wait for it to finish.")).toBeVisible();
+    rerender(panel("b.gcode"));
+    await act(async () => prepared(CARD));
+    expect(sendApi.sendDiscardCard).toHaveBeenCalledWith(7);
+    expect(screen.queryByText(/Confirm print start/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the slots as they are while the print is prepared, and drops the card when the file is written again", async () => {
+    const user = userEvent.setup();
+    let prepared: (card: sendApi.SendApprovalCard) => void = () => {};
+    vi.mocked(sendApi.sendPreparePrint).mockReturnValueOnce(new Promise((resolve) => { prepared = resolve; }));
+    const panel = (revision: number) => (
+      <SendPanel file="a.gcode" revision={revision} waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />
+    );
+    const { rerender } = render(panel(1));
+    const print = await screen.findByRole("button", { name: "Upload & print" });
+    await waitFor(() => expect(print).toBeEnabled());
+    await user.click(print);
+    for (const select of screen.getAllByLabelText(/^Slot for/)) expect(select).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Auto Mapping/ })).toBeDisabled();
+    await act(async () => prepared(CARD));
+    expect(screen.getByText(/Confirm print start/)).toBeVisible();
+    rerender(panel(2));
+    expect(screen.queryByText(/Confirm print start/)).not.toBeInTheDocument();
+    await waitFor(() => expect(sendApi.sendDiscardCard).toHaveBeenCalledWith(7));
+  });
+
+  it("checks the file and the printer once for each file", async () => {
+    const { rerender } = render(<SendPanel file="a.gcode" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    await screen.findByTestId("cfs-slot-A1");
+    expect(sendApi.sendInspect).toHaveBeenCalledTimes(1);
+    rerender(<SendPanel file="b.gcode" waste={sendApi.DEFAULT_WASTE_REDUCTION} onWasteChange={vi.fn()} />);
+    await screen.findByTestId("cfs-slot-A1");
+    expect(vi.mocked(sendApi.sendInspect).mock.calls).toEqual([["a.gcode", "K2 Plus"], ["b.gcode", "K2 Plus"]]);
   });
 
   it("disables approve when preflight fails and discards on Not now", async () => {

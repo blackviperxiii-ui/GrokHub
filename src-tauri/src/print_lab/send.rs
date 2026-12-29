@@ -15,6 +15,7 @@ use std::time::Instant;
 use nyx_core::creality::{
     preflight, snapshot, start, suggest_cfs_mapping, upload, Feed, Fleet, JobFacts, Link, Pace,
     PreflightAsk, Receipt, SlotRef, StartPermit, Target, ToolNeed, UserTap, Verdict, RECEIPT_TTL,
+    UNMAPPED_MARK,
 };
 use nyx_core::print3d::{extract_plate_gcode, Painted, PaintedSummary, WasteReduction};
 use nyx_core::print_ledger::KNOWN_GOOD_DIR;
@@ -226,6 +227,8 @@ pub struct SendSlotView {
     pub label: String,
     pub t_code: String,
     pub state: String,
+    /// `?` when the printer can't read the spool, `/` when the slot is empty.
+    pub mark: String,
     pub material: String,
     pub name: String,
     pub color: Option<String>,
@@ -245,6 +248,8 @@ pub struct SendInspectView {
     pub printer: Option<String>,
     pub has_cfs: bool,
     pub printer_error: Option<String>,
+    /// What the printer is doing, when that keeps a new print from starting.
+    pub printer_busy: Option<String>,
     pub filaments: Vec<SendFilamentView>,
     pub slots: Vec<SendSlotView>,
 }
@@ -325,20 +330,24 @@ fn inspect(config: &Path, file: &str, printer: Option<&str>) -> Result<SendInspe
     let mut slots = Vec::new();
     let mut has_cfs = false;
     let mut printer_error = None;
+    let mut printer_busy = None;
     let mut suggestions = Vec::new();
 
     if let Some(name) = printer.filter(|s| !s.trim().is_empty()) {
         match target_for(config, name).and_then(|(_, target)| snapshot(&target)) {
             Ok(snap) => {
+                let state = snap.telemetry.state;
+                printer_busy = state.busy().then(|| state.label().to_string());
                 if let Some(cfs) = snap.cfs.as_ref().filter(|_| snap.fingerprint.creality_ws) {
                     has_cfs = true;
-                    for slot in cfs.feed_slots() {
+                    for slot in cfs.cfs_slots() {
                         slots.push(SendSlotView {
                             box_id: slot.at.box_id,
                             slot_id: slot.at.slot_id,
                             label: slot.at.label(),
                             t_code: slot.at.t_code(),
                             state: format!("{:?}", slot.state).to_ascii_lowercase(),
+                            mark: slot.mark().to_string(),
                             material: slot.material.clone(),
                             name: slot.name.clone(),
                             color: slot.color.clone(),
@@ -419,6 +428,7 @@ fn inspect(config: &Path, file: &str, printer: Option<&str>) -> Result<SendInspe
         printer: printer.map(str::to_string),
         has_cfs,
         printer_error,
+        printer_busy,
         filaments,
         slots,
     })
@@ -453,6 +463,38 @@ fn waste_notes(waste: WasteReduction) -> Vec<String> {
     notes
 }
 
+/// Refuse a print whose filaments have no slot, or a slot the printer can't
+/// read, before the file goes out.
+fn check_mappings(target: &Target, mappings: &[SlotMappingInput]) -> Result<(), String> {
+    let seen = snapshot(target)?;
+    let Some(cfs) = seen.cfs.as_ref().filter(|_| seen.fingerprint.creality_ws) else {
+        return Ok(());
+    };
+    // With an empty CFS the print comes from the spool holder.
+    if cfs.feed_slots().next().is_none() {
+        return Ok(());
+    }
+    for mapping in mappings {
+        let filament = u16::from(mapping.tool) + 1;
+        let Some(at) = mapping.slot.clone().map(SlotRef::from) else {
+            return Err(format!(
+                "Filament {filament} has no CFS slot ({UNMAPPED_MARK}). Choose one, then print."
+            ));
+        };
+        let label = at.label();
+        match cfs.slot(at).map_or("/", |slot| slot.mark()) {
+            "?" => {
+                return Err(format!(
+                    "Slot {label} shows ?, so the printer can't read its spool. What it lists may be left over from the spool before. Set the filament on the printer or in Printers, then print."
+                ))
+            }
+            "/" => return Err(format!("Slot {label} is empty (/). Load it or choose another.")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn prepare_print_with_pace(
     config: &Path,
     request: SendPrepareRequest,
@@ -465,6 +507,10 @@ fn prepare_print_with_pace(
     let job = build_job_facts(&loaded);
     let (printer_name, target) = target_for(config, &request.printer)?;
     let address = address_of(&target);
+
+    if !request.use_spool_holder {
+        check_mappings(&target, &request.mappings)?;
+    }
 
     upload(&target, &loaded.upload_name, &gcode).map_err(|e| e.to_string())?;
 

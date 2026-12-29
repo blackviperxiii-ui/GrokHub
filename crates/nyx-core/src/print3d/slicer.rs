@@ -119,6 +119,8 @@ pub struct SliceRequest {
     pub orient: Option<bool>,
     pub allow_rotations: Option<bool>,
     pub convert_unit: bool,
+    /// Fail on a slicing warning that is otherwise only logged. 2.5 and newer.
+    pub strict: bool,
     pub datadir: Option<PathBuf>,
     pub timeout: Duration,
 }
@@ -137,6 +139,7 @@ impl Default for SliceRequest {
             orient: None,
             allow_rotations: None,
             convert_unit: false,
+            strict: false,
             datadir: None,
             timeout: Duration::from_secs(300),
         }
@@ -152,7 +155,9 @@ pub enum SliceError {
     Cancelled,
     TimedOut,
     SpawnFailed(String),
-    Failed { detail: String },
+    Failed {
+        detail: String,
+    },
     MissingOutput(PathBuf),
     InvalidOutput(String),
 }
@@ -195,6 +200,42 @@ pub struct SliceResult {
 struct RawResultJson {
     return_code: Option<i64>,
     error_string: Option<String>,
+}
+
+/// The code OrcaSlicer ended with. Its errors are -1 to -102, which Windows can
+/// report as an unsigned 32-bit number and Linux and macOS cut to 8 bits.
+pub(super) fn signed_exit(code: i64) -> i64 {
+    match code {
+        0x8000_0000..=0xFFFF_FFFF => code - 0x1_0000_0000,
+        154..=255 => code - 256,
+        _ => code,
+    }
+}
+
+/// What a code OrcaSlicer ended with means, for when it says nothing else.
+pub(super) fn exit_text(code: i64) -> String {
+    let code = signed_exit(code);
+    let why = match code {
+        -1 => "it couldn't use its working folders",
+        -2 => "it didn't take the options it was given",
+        -3 => "it couldn't find a file it needs",
+        -5 | -17 => "the presets don't fit together",
+        -6 => "it couldn't read the model",
+        -14 => "it ran out of memory",
+        -18 => "the settings have a value it doesn't take",
+        -21 => "the models don't fit on the plate",
+        -50 => "no model is fully inside the print volume",
+        -51 => "the settings don't work for these models",
+        -52 => "a model is partly outside the print volume",
+        -61 => "a filament can't print on this build plate",
+        -62 => "the filaments need temperatures that are too far apart",
+        -63 | -64 => "the models are too close to each other",
+        -100 => "slicing failed",
+        -101 => "the print paths of two models cross",
+        -102 => "part of the print is where the printer can't reach",
+        _ => return format!("it ended with code {code}"),
+    };
+    format!("{why} (code {code})")
 }
 
 fn join_profile_list(paths: &[&Path], flag: &str) -> Result<String, SliceError> {
@@ -246,6 +287,9 @@ pub fn build_cli_args(req: &SliceRequest) -> Result<Vec<OsString>, SliceError> {
     }
     if req.convert_unit {
         args.push(OsString::from("--convert-unit"));
+    }
+    if req.strict {
+        args.push(OsString::from("--strict"));
     }
     if let Some(allow_rot) = req.allow_rotations {
         args.push(OsString::from(format!(
@@ -377,6 +421,7 @@ pub enum PlateOperation {
 
 fn preparation_request(req: &SliceRequest, operation: PlateOperation) -> SliceRequest {
     SliceRequest {
+        strict: false,
         arrange: Some(operation == PlateOperation::Arrange),
         orient: Some(operation == PlateOperation::Orient),
         convert_unit: operation == PlateOperation::ConvertUnit,
@@ -445,21 +490,7 @@ pub fn prepare_copy(
         prepared.inputs.push(copy);
     }
     let args = build_prepare_args(&prepared, operation)?;
-    let result = run_cli(binary, &prepared, args, cancelled)?;
-    if let Some(json) = &result.result_json {
-        if let Some(code) = json.get("return_code").and_then(serde_json::Value::as_i64) {
-            if code != 0 {
-                return Err(SliceError::Failed {
-                    detail: json
-                        .get("error_string")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("preparation failed")
-                        .to_string(),
-                });
-            }
-        }
-    }
-    Ok(result)
+    run_cli(binary, &prepared, args, cancelled)
 }
 
 /// Run OrcaSlicer CLI strictly out-of-process with cooperative cancellation.
@@ -509,15 +540,17 @@ fn run_cli(
         .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
 
-    if !captured.success {
-        let from_json = result_json
-            .as_ref()
-            .and_then(|v| serde_json::from_value::<RawResultJson>(v.clone()).ok())
-            .and_then(|r| {
-                r.error_string
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| r.return_code.map(|c| format!("return_code={c}")))
-            });
+    // It can end well after an error, and then only its result file says so.
+    let result = result_json
+        .as_ref()
+        .and_then(|v| serde_json::from_value::<RawResultJson>(v.clone()).ok());
+    let failed = result.as_ref().and_then(|r| r.return_code).unwrap_or(0) != 0;
+    if !captured.success || failed {
+        let from_json = result.and_then(|r| {
+            r.error_string
+                .filter(|s| !s.is_empty())
+                .or_else(|| r.return_code.filter(|c| *c != 0).map(exit_text))
+        });
         let detail = from_json
             .or_else(|| {
                 (!captured.stderr.trim().is_empty()).then(|| captured.stderr.trim().to_string())
@@ -525,7 +558,8 @@ fn run_cli(
             .or_else(|| {
                 (!captured.stdout.trim().is_empty()).then(|| captured.stdout.trim().to_string())
             })
-            .unwrap_or_else(|| "non-zero exit status".into());
+            .or_else(|| captured.code.map(|c| exit_text(c.into())))
+            .unwrap_or_else(|| "it crashed".into());
         return Err(SliceError::Failed { detail });
     }
 

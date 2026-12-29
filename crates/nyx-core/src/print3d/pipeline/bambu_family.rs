@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use super::super::engines::CREALITY_CLI;
+use super::super::engines::{detect, CREALITY_CLI};
 use super::super::profiles::ResolvedProfiles;
 use super::super::slicer::{build_cli_args, SliceRequest};
 use super::gcode::{render, Names, Part};
@@ -73,8 +73,19 @@ impl SliceEngine for CrealityPrint {
 
 pub(super) struct OrcaSlicer;
 
+/// `--strict` came with 2.5, and older versions stop at a flag they don't know.
+fn takes_strict(program: &Path) -> bool {
+    detect::version_on_disk(program).is_some_and(|version| version >= (2, 5))
+}
+
+/// `--strict` turns the warning about missing supports into a failed slice.
+/// With supports turned off, the person already chose to print without them.
+fn builds_supports(profiles: &ResolvedProfiles) -> bool {
+    text(&profiles.process, "enable_support").is_some_and(|on| on == "1")
+}
+
 impl SliceEngine for OrcaSlicer {
-    fn plan(&self, job: &SliceJob<'_>, _program: &Path, dir: &Path) -> Result<Plan, SliceError> {
+    fn plan(&self, job: &SliceJob<'_>, program: &Path, dir: &Path) -> Result<Plan, SliceError> {
         let profiles = ResolvedProfiles {
             machine: within_limits(&job.profiles.machine),
             process: job.profiles.process.clone(),
@@ -92,6 +103,7 @@ impl SliceEngine for OrcaSlicer {
             plate: job.plate,
             arrange: Some(job.arranges()),
             orient: job.orient.then_some(true),
+            strict: takes_strict(program) && builds_supports(job.profiles),
             ..SliceRequest::default()
         };
         make(&dir.join("out"))?;
