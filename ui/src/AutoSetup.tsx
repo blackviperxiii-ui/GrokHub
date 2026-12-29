@@ -1,5 +1,5 @@
 // Auto setup settings page and shared appearance rows.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { autoSetup, TEXT_STEPS, type Act, type AutoReply } from "./autoSetupApi";
 import { AutoNote, AWAY_MS, LOOK_MS, NOTE_MS, useAutoSetup } from "./features/first-run/autoSetupNote";
 import { CHECKING, FirstRun, helperLine, WELCOME } from "./features/first-run/FirstRun";
@@ -7,6 +7,7 @@ import { PRODUCT_NAME } from "./brand";
 import { errorText } from "./errorText";
 import { ErrorCard } from "./features/page-boundary/ErrorCard";
 import { Toggle } from "./Toggle";
+import { ConfirmRow, StatusLine, useNote } from "./ui";
 
 export { AutoNote, AWAY_MS, CHECKING, FirstRun, helperLine, LOOK_MS, NOTE_MS, useAutoSetup, WELCOME };
 
@@ -15,37 +16,76 @@ export const PAGE_NOTE = `${PRODUCT_NAME} sets these for this PC and you, and ke
 /** Settings → Auto setup: what it set, with Undo, and the ways to start over. */
 export function AutoSetupPage() {
   const [reply, setReply] = useState<AutoReply | null>(null);
-  const [note, setNote] = useState<string | null>(null);
+  const { note, ok, fail, clear } = useNote();
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [confirmForget, setConfirmForget] = useState(false);
 
-  function run(a: Act, done?: string) {
-    autoSetup(a).then(
+  useEffect(() => {
+    let live = true;
+    autoSetup({ act: "view" }).then(
       (next) => {
-        if (next) setReply(next);
-        if (done) setNote(done);
+        if (live && next) setReply(next);
       },
-      (err) => setNote(errorText(err)),
+      (err) => {
+        if (live) fail(err);
+      },
     );
+    return () => {
+      live = false;
+    };
+  }, [fail]);
+
+  async function retry() {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    clear();
+    try {
+      const next = await autoSetup({ act: "view" });
+      if (next) setReply(next);
+    } catch (err) {
+      fail(err);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
   }
 
-  useEffect(() => run({ act: "view" }), []);
+  async function run(a: Act, done?: string) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    clear();
+    try {
+      const next = await autoSetup(a);
+      if (next) setReply(next);
+      setConfirmForget(false);
+      if (done) ok(done);
+    } catch (err) {
+      fail(err);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
 
   if (!reply) {
     return (
       <div className="auto-setup" role="group" aria-label="Auto setup">
-        <p className="note">{note ?? "Loading…"}</p>
-        {note && (
-          <div className="card-buttons">
-            <button
-              type="button"
-              className="quiet"
-              onClick={() => {
-                setNote(null);
-                run({ act: "view" });
-              }}
-            >
-              Try again
-            </button>
-          </div>
+        {note ? (
+          <>
+            <StatusLine note={note} className="note" errorRole="alert" />
+            <div className="card-buttons">
+              <button type="button" className="quiet" disabled={busy} onClick={() => void retry()}>
+                Try again
+              </button>
+            </div>
+          </>
+        ) : (
+          <p className="note" aria-busy="true">
+            Loading…
+          </p>
         )}
       </div>
     );
@@ -65,15 +105,22 @@ export function AutoSetupPage() {
                   <span className="note">{r.text}</span>
                 </span>
                 {r.undo ? (
-                  <button type="button" className="chip" aria-label={`Undo ${r.label}`} onClick={() => run({ act: "undo", key: r.key })}>
+                  <button
+                    type="button"
+                    className="chip"
+                    disabled={busy}
+                    aria-label={`Undo ${r.label}`}
+                    onClick={() => void run({ act: "undo", key: r.key })}
+                  >
                     Undo
                   </button>
                 ) : (
                   <button
                     type="button"
                     className="chip"
+                    disabled={busy}
                     aria-label={`Hand back ${r.label}`}
-                    onClick={() => run({ act: "handBack", key: r.key }, `${r.label} is ${PRODUCT_NAME}'s to tune again.`)}
+                    onClick={() => void run({ act: "handBack", key: r.key }, `${r.label} is ${PRODUCT_NAME}'s to tune again.`)}
                   >
                     Hand back
                   </button>
@@ -85,16 +132,29 @@ export function AutoSetupPage() {
         <div className="settings-group">
           <h2>Start over</h2>
           <p className="note">Let {PRODUCT_NAME} tune every setting you changed yourself again.</p>
-          <button type="button" onClick={() => run({ act: "handBackAll" }, `${PRODUCT_NAME} tunes every setting again.`)}>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void run({ act: "handBackAll" }, `${PRODUCT_NAME} tunes every setting again.`)}
+          >
             Hand everything back
           </button>
           <p className="note">Clears the answers, the change history and what you said no to. Settings stay as they are.</p>
-          <button type="button" onClick={() => run({ act: "forget" }, "Forgot what auto setup learned.")}>
+          <button type="button" disabled={busy} onClick={() => setConfirmForget(true)}>
             Forget what you learned
           </button>
+          {confirmForget && (
+            <ConfirmRow
+              question="Forget what auto setup learned?"
+              action="Forget"
+              busy={busy}
+              onConfirm={() => void run({ act: "forget" }, "Forgot what auto setup learned.")}
+              onCancel={() => setConfirmForget(false)}
+            />
+          )}
+          <StatusLine note={note} className="note" errorRole="alert" />
         </div>
       </div>
-      {note && <p className="note">{note}</p>}
     </div>
   );
 }
