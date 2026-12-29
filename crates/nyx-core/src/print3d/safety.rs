@@ -3,7 +3,7 @@
 //! or the person. Each finding says what is wrong in plain words, and most
 //! carry the change that puts it right.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
@@ -27,6 +27,8 @@ const WIDE_MM: f64 = 80.0;
 #[serde(rename_all = "camelCase")]
 pub enum Rule {
     TpuInCfs,
+    /// Filaments of one job that need different heat.
+    MixedMaterials,
     TpuCalibration,
     TpuFlow,
     MaterialMismatch,
@@ -138,12 +140,16 @@ pub fn is_soft(material: &str) -> bool {
     material.to_ascii_uppercase().contains("TPU")
 }
 
-/// Whether a slot name is a CFS slot, such as `A1` or `C4`.
-pub fn is_cfs_slot(slot: &str) -> bool {
-    matches!(
-        slot.trim().as_bytes(),
-        [b'A'..=b'Z' | b'a'..=b'z', b'1'..=b'4']
-    )
+/// The CFS slot a slot name stands for, such as `A1`. A printer with a CFS
+/// feeds `Extruder 5` from `B1`.
+pub fn cfs_slot(slot: &str, has_cfs: bool) -> Option<String> {
+    let slot = slot.trim();
+    if let [b'A'..=b'Z' | b'a'..=b'z', b'1'..=b'4'] = slot.as_bytes() {
+        return Some(slot.to_ascii_uppercase());
+    }
+    let number: u8 = slot.strip_prefix("Extruder ")?.trim().parse().ok()?;
+    let index = number.checked_sub(1).filter(|n| has_cfs && *n < 26 * 4)?;
+    Some(format!("{}{}", char::from(b'A' + index / 4), index % 4 + 1))
 }
 
 /// How bright a `#RRGGBB` color looks, from 0 to 1.
@@ -220,13 +226,15 @@ impl Job<'_> {
             let facts = self.filaments.get(n).cloned().unwrap_or_default();
             self.check_filament(n, preset, &facts, &mut found);
         }
+        self.check_together(&presets, &mut found);
         self.check_calibration(&presets, &mut found);
         if let Some(analysis) = self.analysis {
             self.check_shape(analysis, &presets, &mut found);
         }
         self.check_colors(&mut found);
         // One setting covers every filament, so say each thing once.
-        found.dedup_by(|a, b| a.rule == b.rule && a.message == b.message);
+        let mut seen = BTreeSet::new();
+        found.retain(|f| seen.insert((f.rule, f.message.clone())));
         found.sort_by_key(|f| f.severity == Severity::Warn);
         found
     }
@@ -244,7 +252,9 @@ impl Job<'_> {
     ) {
         let loaded = facts.loaded.as_deref().unwrap_or(preset);
         let slot = facts.slot.as_deref().unwrap_or_default();
-        if (is_soft(preset) || is_soft(loaded)) && is_cfs_slot(slot) {
+        let in_cfs = cfs_slot(slot, self.capabilities.has_cfs);
+        let slot = in_cfs.as_deref().unwrap_or(slot);
+        if (is_soft(preset) || is_soft(loaded)) && in_cfs.is_some() {
             found.push(Finding {
                 rule: Rule::TpuInCfs,
                 severity: Severity::Block,
@@ -345,6 +355,44 @@ impl Job<'_> {
                 ),
                 fix: fix("Use the filament's own temperature", &[(key, None)]),
             });
+        }
+    }
+
+    /// Filaments on one bed, in one chamber, have to stand the same heat.
+    fn check_together(&self, presets: &[String], found: &mut Vec<Finding>) {
+        let mut block = |message: String| {
+            found.push(Finding {
+                rule: Rule::MixedMaterials,
+                severity: Severity::Block,
+                settings: Vec::new(),
+                message,
+                fix: None,
+            });
+        };
+        let known: Vec<(usize, &Limits)> = presets
+            .iter()
+            .enumerate()
+            .filter_map(|(n, m)| Some((n, family(m)?)))
+            .collect();
+        for (n, cool) in &known {
+            for (m, warm) in &known {
+                let chamber = self
+                    .number(SettingKey::ChamberTemp, *m)
+                    .filter(|c| self.capabilities.has_chamber_temp && *c > COOL_CHAMBER);
+                if cool.bed.1 <= warm.bed.0 {
+                    block(format!(
+                        "{} and {} can't share a bed. {} needs it at {} °C or more and {} takes {} °C at most. Print them as separate jobs.",
+                        cool.name, warm.name, warm.name, warm.bed.0, cool.name, cool.bed.1
+                    ));
+                } else if let Some(chamber) = chamber.filter(|_| {
+                    needs_cool_chamber(cool.name) && !needs_cool_chamber(warm.name) && n != m
+                }) {
+                    block(format!(
+                        "{} warms the chamber to {chamber} °C, and {} clogs above {COOL_CHAMBER} °C. Print them as separate jobs.",
+                        warm.name, cool.name
+                    ));
+                }
+            }
         }
     }
 

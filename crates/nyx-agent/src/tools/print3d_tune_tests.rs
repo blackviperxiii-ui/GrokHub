@@ -56,7 +56,15 @@ fn the_ai_and_the_person_edit_one_setup() {
     let undone = call(json!({"action": "revert", "keys": ["infill"], "to": "preset"})).unwrap();
     assert_eq!(undone["settings"].as_array().unwrap().len(), 1);
     assert_eq!(setting(&undone, "infill")["value"], 15.0);
-    call(json!({"action": "revert"})).unwrap();
+    // Undoing everything leaves what the person set, unless they ask.
+    let undone = call(json!({"action": "revert", "to": "preset"})).unwrap();
+    assert_eq!(undone["keptUser"], json!(["walls"]));
+    assert_eq!(setting(&undone, "walls")["value"], 6.0);
+    call(json!({"action": "apply", "settings": [
+        {"key": "walls", "value": 3, "why": "Fewer walls print faster."},
+    ]}))
+    .unwrap();
+    call(json!({"action": "revert", "change_pinned": ["walls"]})).unwrap();
     let last = call(json!({"action": "read"})).unwrap();
     assert_eq!(setting(&last, "walls")["value"], 3.0);
     assert_eq!(setting(&last, "walls")["source"], "ai");

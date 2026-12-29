@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use super::layout::Layout;
 use super::painted::{open, read_named, Painted};
-use super::pipeline::printed_items;
+use super::pipeline::{helper_parts, plates};
 use super::plate::{apply, unit_mm, PlateMatrix};
 use super::threemf::{read_obj, read_stl};
 
@@ -332,15 +332,58 @@ fn bridge_span(patch: &[Point], anchors: &[Anchor]) -> Option<f64> {
         .min_by(f64::total_cmp)
 }
 
+/// How much of each hanging face has nothing under it, from 0 to 1. Another
+/// body right below it, or around it, holds it up.
+fn in_the_open(mesh: &Mesh, tree: &Tree, hangs: &[bool]) -> Vec<f64> {
+    /// A gap the next layer closes.
+    const TOUCHING_MM: f64 = 0.05;
+    let held = |face: usize, at: Point| {
+        let above = along(at, [0.0, 0.0, 1.0], TOUCHING_MM / 2.0);
+        let other = |n: usize| mesh.bodies[n] != mesh.bodies[face];
+        let under = tree.hit(above, [0.0, 0.0, -1.0], TOUCHING_MM * 1.5, &other);
+        under.is_some()
+            || tree
+                .hit(above, [0.0, 0.0, 1.0], f64::MAX, &other)
+                .is_some_and(|(_, n)| mesh.normals[n][2] > 0.0)
+    };
+    (0..mesh.faces.len())
+        .map(|n| {
+            if !hangs[n] || mesh.body_count == 1 {
+                return 1.0;
+            }
+            let [a, b, c] = mesh.corners(n);
+            let (u, v) = (sub(b, a), sub(c, a));
+            // The middles of the small triangles a big one splits into.
+            let rows = (mesh.areas[n].sqrt() / 2.0).ceil().clamp(1.0, 12.0) as usize;
+            let step = 1.0 / rows as f64;
+            let mut open = 0;
+            for i in 0..rows {
+                for j in 0..rows - i {
+                    for (corner, wanted) in [(1.0 / 3.0, true), (2.0 / 3.0, i + j + 1 < rows)] {
+                        let (x, y) = ((i as f64 + corner) * step, (j as f64 + corner) * step);
+                        open += usize::from(wanted && !held(n, along(along(a, u, x), v, y)));
+                    }
+                }
+            }
+            open as f64 / (rows * rows) as f64
+        })
+        .collect()
+}
+
 /// Every overhang, its flat parts, and which of it bridges.
-fn overhangs(mesh: &Mesh, bed: f64) -> (Overhangs, FlatUndersides, Bridges) {
+fn overhangs(mesh: &Mesh, tree: &Tree, bed: f64) -> (Overhangs, FlatUndersides, Bridges) {
     let mut out = Overhangs::default();
     let mut flat = FlatUndersides::default();
     let mut bridges = Bridges::default();
     let in_air = |n: usize| mesh.corners(n).iter().any(|p| p[2] > bed + BED_MM);
-    let hangs: Vec<bool> = (0..mesh.faces.len())
+    let mut hangs: Vec<bool> = (0..mesh.faces.len())
         .map(|n| mesh.lean(n) > OVERHANG_DEG + 0.5 && in_air(n))
         .collect();
+    let open = in_the_open(mesh, tree, &hangs);
+    for (hangs, open) in hangs.iter_mut().zip(&open) {
+        *hangs &= *open > 0.0;
+    }
+    let area_of = |n: &usize| mesh.areas[*n] * open[*n];
     let mut parents: Vec<usize> = (0..mesh.faces.len()).collect();
     let edges = mesh.edges();
     for faces in edges.values() {
@@ -371,7 +414,7 @@ fn overhangs(mesh: &Mesh, bed: f64) -> (Overhangs, FlatUndersides, Bridges) {
         }
     }
     for (faces, anchors) in patches.values() {
-        let area: f64 = faces.iter().map(|n| mesh.areas[*n]).sum();
+        let area: f64 = faces.iter().map(area_of).sum();
         if area < SPECK_MM2 {
             continue;
         }
@@ -391,7 +434,7 @@ fn overhangs(mesh: &Mesh, bed: f64) -> (Overhangs, FlatUndersides, Bridges) {
         let level: f64 = faces
             .iter()
             .filter(|n| mesh.lean(**n) >= FLAT_DEG)
-            .map(|n| mesh.areas[*n])
+            .map(area_of)
             .sum();
         if level >= SPECK_MM2 {
             flat.count += 1;
@@ -530,8 +573,15 @@ impl<'a> Tree<'a> {
         at
     }
 
-    /// The first face a ray meets within `reach`, and how far it is.
-    fn hit(&self, origin: Point, direction: Point, reach: f64) -> Option<(f64, usize)> {
+    /// The first face of those `counts` lets through that a ray meets within
+    /// `reach`, and how far it is.
+    fn hit(
+        &self,
+        origin: Point,
+        direction: Point,
+        reach: f64,
+        counts: &dyn Fn(usize) -> bool,
+    ) -> Option<(f64, usize)> {
         let mut best: Option<(f64, usize)> = None;
         let mut waiting = vec![0];
         while let Some(at) = waiting.pop() {
@@ -543,7 +593,7 @@ impl<'a> Tree<'a> {
             match node.kind {
                 NodeKind::Halves(low, high) => waiting.extend([low, high]),
                 NodeKind::Faces(from, to) => {
-                    for n in &self.order[from..to] {
+                    for n in self.order[from..to].iter().filter(|n| counts(**n)) {
                         let limit = best.map_or(reach, |(d, _)| d);
                         let hit = meets(self.mesh.corners(*n), origin, direction);
                         if let Some(d) = hit.filter(|d| *d > 1e-6 && *d <= limit) {
@@ -589,9 +639,9 @@ fn meets([a, b, c]: Triangle, origin: Point, direction: Point) -> Option<f64> {
 }
 
 /// Walls, pins and joints, measured with rays from faces all over the model.
-fn thin_and_joints(mesh: &Mesh) -> (Thin, Joints) {
+fn thin_and_joints(mesh: &Mesh, tree: &Tree) -> (Thin, Joints) {
     const WALL_MM: f64 = 3.0;
-    let tree = Tree::new(mesh);
+    let any = |_| true;
     let mut thin = Thin::default();
     let mut joints = Joints::default();
     let least = |slot: &mut Option<f64>, value: f64| {
@@ -606,7 +656,7 @@ fn thin_and_joints(mesh: &Mesh) -> (Thin, Joints) {
         let inward = normal.map(|v| -v);
         // A flat plate is thin on purpose, and prints fine lying down.
         let wall = (normal[2].abs() < 0.7)
-            .then(|| tree.hit(center, inward, WALL_MM))
+            .then(|| tree.hit(center, inward, WALL_MM, &any))
             .flatten()
             .filter(|(_, hit)| faces_back(*hit) && mesh.bodies[*hit] == mesh.bodies[n]);
         if let Some((thickness, _)) = wall {
@@ -617,8 +667,8 @@ fn thin_and_joints(mesh: &Mesh) -> (Thin, Joints) {
             if length > 0.5 {
                 let side = side.map(|v| v / length);
                 let middle = along(center, inward, thickness / 2.0);
-                let one = tree.hit(middle, side, WALL_MM);
-                let other = tree.hit(middle, side.map(|v| -v), WALL_MM);
+                let one = tree.hit(middle, side, WALL_MM, &any);
+                let other = tree.hit(middle, side.map(|v| -v), WALL_MM, &any);
                 if let (Some((a, _)), Some((b, _))) = (one, other) {
                     if a + b <= WALL_MM {
                         least(&mut thin.thinnest_pin_mm, thickness.max(a + b));
@@ -627,7 +677,7 @@ fn thin_and_joints(mesh: &Mesh) -> (Thin, Joints) {
             }
         }
         let gap = tree
-            .hit(center, normal, JOINT_MM)
+            .hit(center, normal, JOINT_MM, &any)
             .filter(|(gap, hit)| *gap > 0.02 && mesh.bodies[*hit] != mesh.bodies[n]);
         if let Some((gap, _)) = gap.filter(|(_, hit)| faces_back(*hit)) {
             joints.print_in_place = true;
@@ -659,7 +709,8 @@ fn measure(
     }
     let (min, max) = mesh.bounds();
     let size = sub(max, min);
-    let (mut hanging, mut flat, mut bridges) = overhangs(&mesh, min[2]);
+    let tree = Tree::new(&mesh);
+    let (mut hanging, mut flat, mut bridges) = overhangs(&mesh, &tree, min[2]);
     for value in [
         &mut hanging.steepest_deg,
         &mut hanging.area_mm2,
@@ -669,7 +720,7 @@ fn measure(
     ] {
         *value = tidy(*value);
     }
-    let (thin, joints) = thin_and_joints(&mesh);
+    let (thin, joints) = thin_and_joints(&mesh, &tree);
     let sloped = (0..mesh.faces.len())
         .filter(|n| (0.3..0.999).contains(&mesh.normals[*n][2]))
         .map(|n| mesh.areas[n])
@@ -690,15 +741,18 @@ fn measure(
     })
 }
 
-/// The parts of one file that print, and how many filaments it asks for.
-fn load(source: &AnalysisSource) -> Result<(Vec<Vec<Triangle>>, usize), String> {
+/// The parts that print on one plate.
+type Plate = Vec<Vec<Triangle>>;
+
+/// What prints of one file, and how many filaments it asks for.
+fn load(source: &AnalysisSource) -> Result<(Vec<Plate>, usize), String> {
     let kind = source
         .path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let (mut parts, filaments) = match kind.as_str() {
+    let (mut plates, filaments) = match kind.as_str() {
         "stl" | "obj" => {
             let mesh = if kind == "stl" {
                 read_stl(&source.path)?
@@ -712,7 +766,7 @@ fn load(source: &AnalysisSource) -> Result<(Vec<Vec<Triangle>>, usize), String> 
                 .map(|[a, b, c]| Some([corner(a)?, corner(b)?, corner(c)?]))
                 .collect();
             let triangles = triangles.ok_or("This model names corners it doesn't have.")?;
-            (vec![triangles], 1)
+            (vec![vec![triangles]], 1)
         }
         "3mf" => {
             let package = fs::read(&source.path).map_err(|e| e.to_string())?;
@@ -724,41 +778,105 @@ fn load(source: &AnalysisSource) -> Result<(Vec<Vec<Triangle>>, usize), String> 
                 "Metadata/model_settings.config",
                 &mut budget,
             )?;
-            let printed = printed_items(&layout, settings.as_deref())?;
-            let mut items = layout.item_triangles()?;
-            let parts = printed
+            let helpers = settings.as_deref().map(helper_parts).transpose()?;
+            let mut items = layout.item_triangles_without(&helpers.unwrap_or_default())?;
+            let mut part = |n: usize| -> Vec<Triangle> {
+                let part = std::mem::take(&mut items[n]).into_iter();
+                part.map(|t| t.map(|p| p.map(|v| v * unit))).collect()
+            };
+            let plates = plates(&layout, settings.as_deref())?
                 .into_iter()
-                .map(|n| std::mem::take(&mut items[n]))
-                .map(|part| {
-                    part.into_iter()
-                        .map(|t| t.map(|p| p.map(|v| v * unit)))
-                        .collect()
-                })
+                .map(|plate| plate.into_iter().map(&mut part).collect())
                 .collect();
             let used = Painted::read_summary(&package).map_or(1, |s| s.filaments.len().max(1));
-            (parts, used)
+            (plates, used)
         }
         _ => return Err("Only STL, OBJ and 3MF files can be measured.".into()),
     };
     if let Some(matrix) = &source.transform {
-        for point in parts.iter_mut().flatten().flatten() {
+        for point in plates.iter_mut().flatten().flatten().flatten() {
             *point = apply(matrix, *point);
         }
     }
-    Ok((parts, filaments))
+    Ok((plates, filaments))
 }
 
-/// Measure the models of one plate together. `bed` is the printer's build
-/// volume.
+impl ModelAnalysis {
+    /// The two plates of one project as one, with the worse of each.
+    fn and(self, other: Self) -> Self {
+        let least = |a: Option<f64>, b: Option<f64>| a.into_iter().chain(b).min_by(f64::total_cmp);
+        let (steady, shaky) = if self.stance.height_to_base > other.stance.height_to_base {
+            (other.stance, self.stance)
+        } else {
+            (self.stance, other.stance)
+        };
+        Self {
+            size_mm: [0, 1, 2].map(|i| self.size_mm[i].max(other.size_mm[i])),
+            fits_bed: self.fits_bed.zip(other.fits_bed).map(|(a, b)| a && b),
+            triangles: self.triangles + other.triangles,
+            bodies: self.bodies + other.bodies,
+            filaments: self.filaments.max(other.filaments),
+            overhangs: Overhangs {
+                steepest_deg: self
+                    .overhangs
+                    .steepest_deg
+                    .max(other.overhangs.steepest_deg),
+                area_mm2: tidy(self.overhangs.area_mm2 + other.overhangs.area_mm2),
+                unsupported_area_mm2: tidy(
+                    self.overhangs.unsupported_area_mm2 + other.overhangs.unsupported_area_mm2,
+                ),
+            },
+            flat_undersides: FlatUndersides {
+                count: self.flat_undersides.count + other.flat_undersides.count,
+                area_mm2: tidy(self.flat_undersides.area_mm2 + other.flat_undersides.area_mm2),
+            },
+            bridges: Bridges {
+                count: self.bridges.count + other.bridges.count,
+                longest_mm: self.bridges.longest_mm.max(other.bridges.longest_mm),
+            },
+            stance: Stance {
+                contact_area_mm2: tidy(steady.contact_area_mm2 + shaky.contact_area_mm2),
+                smallest_contact_mm2: steady.smallest_contact_mm2.min(shaky.smallest_contact_mm2),
+                longest_side_mm: steady.longest_side_mm.max(shaky.longest_side_mm),
+                ..shaky
+            },
+            thin: Thin {
+                thinnest_wall_mm: least(self.thin.thinnest_wall_mm, other.thin.thinnest_wall_mm),
+                thinnest_pin_mm: least(self.thin.thinnest_pin_mm, other.thin.thinnest_pin_mm),
+            },
+            joints: Joints {
+                print_in_place: self.joints.print_in_place || other.joints.print_in_place,
+                tightest_gap_mm: least(self.joints.tightest_gap_mm, other.joints.tightest_gap_mm),
+            },
+            sloped_top_area_mm2: tidy(self.sloped_top_area_mm2 + other.sloped_top_area_mm2),
+        }
+    }
+}
+
+/// Measure the models of one plate together. A project with several plates of
+/// its own prints them one after another, so each counts by itself. `bed` is
+/// the printer's build volume.
 pub fn analyze(sources: &[AnalysisSource], bed: Option<Point>) -> Result<ModelAnalysis, String> {
-    let mut parts = Vec::new();
+    let mut plates: Vec<Plate> = vec![Vec::new()];
     let mut filaments = 1;
     for source in sources {
-        let (more, used) = load(source)?;
-        parts.extend(more);
+        let (mut more, used) = load(source)?;
+        if more.len() == 1 {
+            plates[0].append(&mut more[0]);
+        } else {
+            plates.append(&mut more);
+        }
         filaments = filaments.max(used);
     }
-    measure(&parts, filaments, bed)
+    let measured: Vec<ModelAnalysis> = plates
+        .iter()
+        .filter(|plate| !plate.is_empty())
+        .map(|plate| measure(plate, filaments, bed))
+        .collect::<Result<_, _>>()?;
+    measured
+        .into_iter()
+        .reduce(ModelAnalysis::and)
+        .ok_or("This model has no shape to measure.".into())
 }
 
 #[cfg(test)]

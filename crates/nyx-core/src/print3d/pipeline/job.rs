@@ -425,7 +425,7 @@ pub(super) fn printed_items(
     layout: &Layout,
     parts: Option<&str>,
 ) -> Result<Vec<usize>, SliceError> {
-    let listed = parts.map_or(Ok(HashSet::new()), on_plate);
+    let listed = parts.map_or(Ok(HashMap::new()), on_plate);
     let listed = listed.map_err(invalid)?;
     let mut copies: HashMap<&str, usize> = HashMap::new();
     let items: Vec<(usize, bool)> = layout
@@ -434,7 +434,7 @@ pub(super) fn printed_items(
         .enumerate()
         .filter_map(|(n, (object, printable))| {
             let copy = copies.entry(object).or_default();
-            let here = listed.contains(&(object.to_string(), *copy));
+            let here = listed.contains_key(&(object.to_string(), *copy));
             *copy += 1;
             printable.then_some((n, here))
         })
@@ -452,19 +452,59 @@ pub(super) fn printed_items(
     Ok(printed)
 }
 
-/// The objects a project lists on its plates, each with the number of its copy.
-fn on_plate(parts: &str) -> Result<HashSet<(String, usize)>, String> {
+/// [`printed_items`] of each plate that has any.
+pub(super) fn plates(layout: &Layout, parts: Option<&str>) -> Result<Vec<Vec<usize>>, SliceError> {
+    let printed = printed_items(layout, parts)?;
+    let listed = parts.map_or(Ok(HashMap::new()), on_plate);
+    let listed = listed.map_err(invalid)?;
+    let mut copies: HashMap<&str, usize> = HashMap::new();
+    let mut plates: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (n, object) in layout.item_objects().enumerate() {
+        let copy = copies.entry(object).or_default();
+        let plate = listed.get(&(object.to_string(), *copy)).copied();
+        *copy += 1;
+        if printed.contains(&n) {
+            plates.entry(plate.unwrap_or_default()).or_default().push(n);
+        }
+    }
+    Ok(plates.into_values().collect())
+}
+
+/// Modifiers, support blockers and the like: the object and the part of it.
+pub(super) fn helper_parts(parts: &str) -> Result<HashSet<(String, String)>, String> {
     let mut found = HashSet::new();
-    let mut object = None;
+    let mut object = String::new();
     each_tag(parts, |tag| {
-        if tag.local_name().as_ref() == "model_instance" {
-            object = None;
+        let id = || Ok::<_, String>(attr(tag, "id")?.unwrap_or_default().into_owned());
+        match tag.local_name().as_ref() {
+            "object" => object = id()?,
+            "part" if attr(tag, "subtype")?.is_some_and(|kind| kind != "normal_part") => {
+                found.insert((object.clone(), id()?));
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// The objects a project lists on its plates, each with the number of its copy
+/// and of its plate.
+fn on_plate(parts: &str) -> Result<HashMap<(String, usize), usize>, String> {
+    let mut found = HashMap::new();
+    let mut object = None;
+    let mut plate = 0;
+    each_tag(parts, |tag| {
+        match tag.local_name().as_ref() {
+            "plate" => plate += 1,
+            "model_instance" => object = None,
+            _ => {}
         }
         match attr(tag, "key")?.as_deref() {
             Some("object_id") => object = attr(tag, "value")?.map(|id| id.into_owned()),
             Some("instance_id") => {
                 let copy = attr(tag, "value")?.and_then(|n| n.parse().ok());
-                found.extend(object.take().zip(copy));
+                found.extend(object.take().zip(copy).map(|at| (at, plate)));
             }
             _ => {}
         }

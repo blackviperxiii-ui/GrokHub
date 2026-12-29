@@ -218,3 +218,78 @@ fn files_are_read_where_they_stand_on_the_plate() {
         "Only STL, OBJ and 3MF files can be measured."
     );
 }
+
+#[test]
+fn a_part_that_lies_on_another_does_not_hang() {
+    let base = slab([60.0, 60.0, 2.0], [0.0; 3]);
+    let inlay = |x: f64, z: f64| slab([40.0, 40.0, 1.0], [x, 10.0, z]);
+    let on_top = of(&[base.clone(), inlay(10.0, 2.0)]);
+    assert_eq!(on_top.overhangs, Overhangs::default());
+    assert_eq!(on_top.flat_undersides, FlatUndersides::default());
+    // Sunk into the base it is held as well.
+    let sunk = of(&[base.clone(), inlay(10.0, 1.5)]);
+    assert_eq!(sunk.overhangs, Overhangs::default());
+    // Half a millimetre up it is not, and neither is what sticks out.
+    let floating = of(&[base.clone(), inlay(10.0, 2.5)]);
+    assert_eq!(floating.overhangs.unsupported_area_mm2, 1600.0);
+    let past_the_edge = of(&[base, inlay(40.0, 2.0)]);
+    let open = past_the_edge.overhangs.unsupported_area_mm2;
+    assert!((740.0..860.0).contains(&open), "{open}");
+}
+
+#[test]
+fn helper_parts_are_left_out_and_plates_count_one_by_one() {
+    use std::io::Write;
+    let dir = crate::print3d::plate::Scratch::new().unwrap();
+    let path = dir.0.join("project.3mf");
+    let cube = |id: u32, side: f64| {
+        let mut xml = format!(r#"<object id="{id}" type="model"><mesh><vertices>"#);
+        let faces = slab([side; 3], [0.0; 3]);
+        for [x, y, z] in faces.iter().flatten() {
+            xml.push_str(&format!(r#"<vertex x="{x}" y="{y}" z="{z}"/>"#));
+        }
+        xml.push_str("</vertices><triangles>");
+        for n in (0..faces.len()).map(|n| n * 3) {
+            xml.push_str(&format!(
+                r#"<triangle v1="{n}" v2="{}" v3="{}"/>"#,
+                n + 1,
+                n + 2
+            ));
+        }
+        xml + "</triangles></mesh></object>"
+    };
+    let model = format!(
+        r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>{}{}<object id="3" type="model"><components><component objectid="1"/><component objectid="2" transform="1 0 0 0 1 0 0 0 1 0 0 50"/></components></object></resources><build><item objectid="3"/><item objectid="3" transform="1 0 0 0 1 0 0 0 1 400 0 0"/></build></model>"#,
+        cube(1, 20.0),
+        cube(2, 90.0),
+    );
+    let on = |copy: u32| {
+        format!(
+            r#"<plate><model_instance><metadata key="object_id" value="3"/><metadata key="instance_id" value="{copy}"/></model_instance></plate>"#
+        )
+    };
+    let settings = format!(
+        r#"<config><object id="3"><part id="1" subtype="normal_part"/><part id="2" subtype="modifier_part"/></object>{}{}</config>"#,
+        on(0),
+        on(1),
+    );
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, text) in [
+        ("3D/3dmodel.model", &model),
+        ("Metadata/model_settings.config", &settings),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    let source = AnalysisSource {
+        path,
+        transform: None,
+    };
+    let found = analyze(&[source], Some([350.0; 3])).unwrap();
+    assert_eq!(found.size_mm, [20.0; 3]);
+    assert_eq!((found.fits_bed, found.bodies), (Some(true), 2));
+    assert_eq!(found.overhangs, Overhangs::default());
+    assert_eq!(found.stance.contact_area_mm2, 800.0);
+}

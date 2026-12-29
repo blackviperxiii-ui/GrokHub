@@ -22,6 +22,7 @@ mod prusa;
 mod run;
 mod settings;
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -119,12 +120,17 @@ fn adapter(id: EngineId) -> &'static dyn SliceEngine {
     }
 }
 
-/// The items of a 3MF that print, by their place in it.
-pub(super) fn printed_items(
+/// The items of a 3MF that print, plate by plate.
+pub(super) fn plates(
     layout: &super::layout::Layout,
     settings: Option<&str>,
-) -> Result<Vec<usize>, String> {
-    job::printed_items(layout, settings).map_err(|e| e.to_string())
+) -> Result<Vec<Vec<usize>>, String> {
+    job::plates(layout, settings).map_err(|e| e.to_string())
+}
+
+/// The components of a 3MF that never print: its object, and the part of it.
+pub(super) fn helper_parts(settings: &str) -> Result<HashSet<(String, String)>, String> {
+    job::helper_parts(settings)
 }
 
 fn invalid(why: impl Into<String>) -> SliceError {

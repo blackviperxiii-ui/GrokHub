@@ -1,6 +1,7 @@
 use super::*;
 use crate::print3d::plate::Scratch;
 use crate::print3d::profiles::{ProfileRegistry, Purpose, Tuning};
+use serde_json::json;
 
 const K2: &str = "Creality K2 Plus 0.4 nozzle";
 

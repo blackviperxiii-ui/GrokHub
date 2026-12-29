@@ -118,6 +118,7 @@ fn the_picker_lists_every_bundled_printer_and_starts_on_the_k2_plus() {
     let bare = options(&lab.0, "Creality Ender-5 Max 0.8 nozzle").unwrap();
     assert!(bare.filaments.is_empty());
     assert_eq!(bare.filament, None);
+    assert!(k2.has_cfs);
     assert_eq!(k2.volume.unwrap().size, [350.0; 3]);
     assert!(options(&lab.0, "no such printer").is_err());
 }
@@ -181,6 +182,14 @@ fn a_slice_that_cannot_run_is_refused_before_it_starts() {
             install(r);
             r["filaments"][0]["name"] = json!("Generic TPU @K2 Plus-all");
             r["slots"] = json!(["A1"]);
+        },
+        "TPU is mapped to CFS slot A1.",
+    );
+    refuse(
+        &|r| {
+            install(r);
+            r["filaments"][0]["name"] = json!("Generic TPU @K2 Plus-all");
+            r["slots"] = json!(["Extruder 1"]);
         },
         "TPU is mapped to CFS slot A1.",
     );

@@ -95,6 +95,8 @@ pub struct SlicerOptions {
     process: Option<String>,
     filament: Option<String>,
     volume: Option<BuildVolume>,
+    /// Whether every slot feeds from a CFS, whatever it is called.
+    has_cfs: bool,
 }
 
 fn options(config: &Path, machine: &str) -> Result<SlicerOptions, String> {
@@ -107,6 +109,7 @@ fn options(config: &Path, machine: &str) -> Result<SlicerOptions, String> {
         process: process.map(Into::into),
         filament: filament.map(Into::into),
         volume: profiles.build_volume(machine),
+        has_cfs: profiles.capabilities(machine)?.has_cfs,
         processes: profiles
             .compatible_processes(machine)
             .map(Into::into)
@@ -437,9 +440,9 @@ fn slice(
         let picked = request.filaments.get(usize::from(f.need.tool));
         picked.is_some_and(|c| c.pressure_advance.is_some())
     });
-    // Choosing it by hand counts more than a measured value, never more than TPU.
+    // The printer skips it for a file with a measured value, whatever was chosen.
     let chosen = request.overrides.0.get(&SettingKey::Calibration);
-    let opt_out = request.skip_calibration || chosen.map_or(measured, |v| !v.is_on());
+    let opt_out = request.skip_calibration || measured || chosen.is_some_and(|v| !v.is_on());
     let calibration = SelfTest::for_job(&materials, opt_out) == SelfTest::On;
     let filaments = done
         .filaments

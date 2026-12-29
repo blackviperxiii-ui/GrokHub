@@ -7,6 +7,7 @@ use super::split::{
 };
 use super::WorkerLaunch;
 use crate::test_support::mesh_worker::{python_with_mesh_packages, FakeWorker};
+use crate::test_support::TEST_BED_MM;
 
 struct Scratch(PathBuf);
 

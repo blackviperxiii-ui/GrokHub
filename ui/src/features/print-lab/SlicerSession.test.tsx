@@ -154,4 +154,55 @@ describe("the setup shared with Print Lab Chat", () => {
     await user.click(slice);
     expect(onSlice.mock.calls[0][0]).toMatchObject({ slots: ["Side spool"], keepSlots: true });
   });
+
+  it("treats extruder numbers as CFS slots on a CFS printer", async () => {
+    vi.mocked(sliceApi.slicerOptions).mockResolvedValue({
+      processes: ["0.20mm Standard"], process: "0.20mm Standard", filament: PLA, hasCfs: true,
+      filaments: [{ name: PLA, material: "PLA", brim: false }, { name: TPU, material: "TPU", brim: false }],
+    });
+    const user = userEvent.setup();
+    await open();
+    await user.selectOptions(screen.getByLabelText("Filament system"), "extruders");
+    await user.selectOptions(screen.getByLabelText("Slot"), "Extruder 3");
+    await waitFor(() => expect(vi.mocked(sessionApi.sessionSync).mock.lastCall?.[0].filaments[0]).toMatchObject({ slot: "Extruder 3", loaded: "PETG" }));
+    await user.selectOptions(screen.getByLabelText("Slot"), "Auto");
+    await user.selectOptions(screen.getByLabelText("Filament"), TPU);
+    await waitFor(() => expect(vi.mocked(sessionApi.sessionSync).mock.lastCall?.[0].filaments[0]).toMatchObject({ slot: "Side spool" }));
+  });
+
+  it("keeps an edit made before the first reply", async () => {
+    let reply = () => {};
+    vi.mocked(sessionApi.sessionSync).mockImplementation((selection) => new Promise((resolve) => {
+      reply = () => resolve({ state: next({ filaments: selection.filaments }) });
+    }));
+    const user = userEvent.setup();
+    render(<SliceForm candidates={["part.stl"]} modelsKey={0} busy={false} onSlice={vi.fn()} />);
+    await waitFor(() => expect(sessionApi.sessionSync).toHaveBeenCalled());
+    await user.click(screen.getByText("Overrides"));
+    await user.type(screen.getByLabelText("Walls"), "5");
+    expect(sessionApi.sessionEdit).not.toHaveBeenCalled();
+    await act(async () => reply());
+    await waitFor(() => expect(sessionApi.sessionEdit).toHaveBeenCalledWith({ walls: 5 }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Slice" })).toBeEnabled());
+    expect(screen.getByLabelText("Walls")).toHaveValue(5);
+  });
+
+  it("slices with an AI change that overtook the reply to an edit", async () => {
+    const user = userEvent.setup();
+    const { slice, onSlice } = await open();
+    let reply = () => {};
+    vi.mocked(sessionApi.sessionEdit).mockImplementation(() => new Promise((resolve) => {
+      const state = next({ settings: [setting("walls", "Walls", 2), setting("infill", "Infill", 8, { source: "user" })] });
+      reply = () => resolve({ state });
+    }));
+    await user.click(screen.getByText("Overrides"));
+    await user.type(screen.getByLabelText("Infill (%)"), "8");
+    act(() => announce(next({
+      settings: [setting("walls", "Walls", 5, { source: "ai", why: "Stiffer." }), setting("infill", "Infill", 8, { source: "user" })],
+    })));
+    await act(async () => reply());
+    await waitFor(() => expect(slice).toBeEnabled());
+    await user.click(slice);
+    expect(onSlice.mock.calls[0][0].overrides).toEqual({ walls: 5, infill: 8 });
+  });
 });

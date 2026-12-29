@@ -321,7 +321,7 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: print3d::ledger::HISTORY,
-            blurb: "Read a 3D printer's past prints and why they failed",
+            blurb: "Read a 3D printer's past prints and failures",
             defer: true,
             schema: print3d::ledger::history_schema,
             visible: print3d_on,
@@ -653,14 +653,14 @@ pub fn action_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: print3d::START,
-            blurb: "Start a checked 3D print on the person's tap",
+            blurb: "Start a checked 3D print",
             defer: true,
             schema: print3d::start_schema,
             visible: print3d_action_on,
         },
         ToolDef {
             name: print3d::CONTROL,
-            blurb: "Pause, stop, heat or move a 3D printer on the person's tap",
+            blurb: "Pause, stop, heat or move a 3D printer",
             defer: true,
             schema: print3d::control_schema,
             visible: print3d_action_on,
@@ -688,7 +688,7 @@ pub fn action_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: print3d::ledger::WRITE,
-            blurb: "Change the filament ledger, or clone a finished print's slice",
+            blurb: "Change the filament ledger or clone a past slice",
             defer: true,
             schema: print3d::ledger::write_schema,
             visible: not_readonly,
@@ -709,7 +709,7 @@ pub fn action_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: print3d::tune::TUNE,
-            blurb: "Read and tune the live Print Lab slicer settings",
+            blurb: "Tune the live slicer settings",
             defer: true,
             schema: print3d::tune::tune_schema,
             visible: not_readonly,

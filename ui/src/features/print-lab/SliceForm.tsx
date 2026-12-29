@@ -8,7 +8,7 @@ import { SessionNotes } from "./SessionNotes";
 import { SIDE_SPOOL, type SettingState, type SettingValue, type SlicerSession } from "./sessionApi";
 import type { PlateReport } from "./SlicePlate";
 import {
-  applyPreset, assignSlots, calibratesByDefault, chooseSlot, draftOf, filamentColor, isSoft, materialOf, nozzleOf,
+  applyPreset, assignSlots, calibratesByDefault, cfsSlot, chooseSlot, draftOf, filamentColor, isSoft, materialOf, nozzleOf,
   OVERRIDE_FIELDS, PRESETS, readOverrides, SLOT_SYSTEMS, slotNames, turnsCalibrationOff, type OverrideDraft, type PresetId, type SlotSystem,
 } from "./slotMapping";
 import type { ModelPose } from "./ViewportScene";
@@ -28,7 +28,7 @@ export interface PlateStart {
 }
 
 const PURPOSES: { id: Purpose; label: string; hint: string }[] = [
-  { id: "standard", label: "Standard", hint: "The process as Creality ships it." },
+  { id: "standard", label: "Standard", hint: "The process as its maker ships it." },
   { id: "decorative", label: "Decorative", hint: "Slower visible walls for detail." },
   { id: "functional", label: "Functional", hint: "6 walls and 30% infill for strength." },
   { id: "articulated", label: "Articulated", hint: "Slower walls, 30% infill and no supports, which would lock the joints." },
@@ -115,12 +115,13 @@ function Presets({ options, machine, printer, source, waste, board, blocked, lab
   const nozzle = nozzleOf(machine);
   const { overrides, invalid } = readOverrides(draft, nozzle);
   const changed = Object.keys(overrides).length + invalid.length;
-  const soft = materials.map(isSoft);
+  const cfs = system === "cfs" || options.hasCfs === true;
+  const soft = materials.map((material) => cfs && isSoft(material));
   const slots = assignSlots(system, filaments.map((f) => f.slot), soft);
   const mapped = filaments.some((f) => f.slot !== null);
   // Matching at the printer could put a soft filament in the CFS.
-  const routed = mapped || (system === "cfs" && soft.includes(true));
-  const inSlots = slots.map((slot) => (routed ? loaded[slot] ?? "" : ""));
+  const routed = mapped || soft.includes(true);
+  const inSlots = slots.map((slot) => (routed ? loaded[cfs ? cfsSlot(slot) : slot] ?? "" : ""));
   const measured = chosen.some((f) => typeof f.pressureAdvance === "number");
   const autoCalibrate = calibratesByDefault(materials, measured);
   const useCalibration = autoCalibrate && (calibration ?? true);
@@ -278,7 +279,7 @@ function Presets({ options, machine, printer, source, waste, board, blocked, lab
               }}>
                 <option value="">Auto</option>
                 {slotNames(system, filaments.length).map((name) => <option key={name}>{name}</option>)}
-                {system === "cfs" && <option>{SIDE_SPOOL}</option>}
+                {cfs && <option>{SIDE_SPOOL}</option>}
               </select>
             </label>
             <label className="slice-field slice-wide">
@@ -520,6 +521,7 @@ export function SliceForm({ candidates, modelsKey, busy, ended = null, waste, st
           </select>
         </label>
       </div>
+      {catalog.problems?.map((why) => <p key={why} className="slice-note">Printer presets left out. {why}</p>)}
       <MachinePresets
         key={current}
         machine={current}

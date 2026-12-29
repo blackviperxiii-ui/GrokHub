@@ -20,6 +20,13 @@ export function slotLabel(unitIndex: number, slotId: number): string {
   return `${letter}${slotId + 1}`;
 }
 
+/** The CFS slot a slot name stands for on a CFS printer: `Extruder 5` is `B1`. */
+export function cfsSlot(slot: string): string {
+  const found = /^Extruder (\d+)$/.exec(slot);
+  const index = found ? Number(found[1]) - 1 : -1;
+  return index < 0 ? slot : slotLabel(Math.floor(index / 4), index % 4);
+}
+
 /** The slots a printer of this kind offers for `count` filaments. */
 export function slotNames(system: SlotSystem, count: number): string[] {
   switch (system) {
@@ -42,12 +49,13 @@ export function isSoft(material: string): boolean {
 }
 
 /** Each filament's slot: the one chosen for it, or the next free one. A soft
- * one goes to the side spool unless the person chose a slot for it. */
+ * one goes to the side spool unless the person chose a slot for it. Leave
+ * `soft` out for a printer without a CFS. */
 export function assignSlots(system: SlotSystem, chosen: (string | null)[], soft: boolean[] = []): string[] {
   const names = slotNames(system, chosen.length);
   const taken = new Set<string>();
   const kept = chosen.map((slot, i) => {
-    if (system === "cfs" && (slot === SIDE_SPOOL || (slot === null && soft[i]))) return SIDE_SPOOL;
+    if (slot === SIDE_SPOOL || (slot === null && soft[i])) return SIDE_SPOOL;
     if (slot === null || !names.includes(slot) || taken.has(slot)) return null;
     taken.add(slot);
     return slot;

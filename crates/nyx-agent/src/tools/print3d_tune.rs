@@ -35,9 +35,15 @@ enum Ask {
         keys: Option<Vec<SettingKey>>,
         #[serde(default)]
         to: RevertTo,
+        #[serde(default)]
+        change_pinned: Vec<SettingKey>,
     },
     /// Make the change a warning suggests.
-    Fix { rule: Rule },
+    Fix {
+        rule: Rule,
+        #[serde(default)]
+        change_pinned: Vec<SettingKey>,
+    },
 }
 
 fn answer(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value, String> {
@@ -78,22 +84,30 @@ fn answer(ctx: &ToolCtx<'_>, args: &Value) -> Result<Value, String> {
             out["revision"] = json!(state.revision);
             Ok(out)
         }
-        Ask::Revert { keys, to } => {
-            let (_, state) = session::with(&config, |session, _| {
-                session.revert(keys.as_deref(), to);
-                Ok(())
+        Ask::Revert {
+            keys,
+            to,
+            change_pinned,
+        } => {
+            let (kept, state) = session::with(&config, |session, _| {
+                Ok(session.revert_own(keys.as_deref(), to, &change_pinned))
             })?;
             let shown = |key: &SettingKey| keys.as_ref().is_none_or(|keys| keys.contains(key));
             let settings: Vec<_> = state.settings.iter().filter(|s| shown(&s.key)).collect();
             Ok(json!({
                 "revision": state.revision,
+                "keptUser": kept,
                 "settings": settings,
                 "warnings": state.warnings,
             }))
         }
-        Ask::Fix { rule } => {
-            let (_, state) =
-                session::with(&config, |session, registry| session.fix(registry, rule))?;
+        Ask::Fix {
+            rule,
+            change_pinned,
+        } => {
+            let (_, state) = session::with(&config, |session, registry| {
+                session.fix_own(registry, rule, &change_pinned)
+            })?;
             Ok(json!({"revision": state.revision, "warnings": state.warnings}))
         }
     }
@@ -121,9 +135,9 @@ pub fn tune_schema() -> Value {
                 "value": {"description": "A number, true or false, or an option's id."},
                 "why": {"type": "string", "description": "One plain sentence for the person: what it does for this print."}
             }, "required": ["key", "value", "why"]}, "description": "apply: single settings, such as walls or infill."},
-            "change_pinned": {"type": "array", "items": {"type": "string"}, "description": "apply: settings the person set and has now asked you to change."},
-            "keys": {"type": "array", "items": {"type": "string"}, "description": "revert: only these settings. Without it, all."},
-            "to": {"type": "string", "enum": ["ai", "preset"], "description": "revert: back to your value (default) or the preset's."},
+            "change_pinned": {"type": "array", "items": {"type": "string"}, "description": "Settings the person set and has now asked you to change or undo."},
+            "keys": {"type": "array", "items": {"type": "string"}, "description": "revert: only these settings. Without it, all of yours."},
+            "to": {"type": "string", "enum": ["ai", "preset"], "description": "revert: ai (default) uncovers your value under a pinned one, preset drops yours."},
             "rule": {"type": "string", "description": "fix: the warning's rule."}
         }),
         &["action"],

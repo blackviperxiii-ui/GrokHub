@@ -18,7 +18,11 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
   const [synced, setSynced] = useState<string | null>(null);
   const [saving, setSaving] = useState(0);
   const wanted = selection === null ? null : JSON.stringify(selection);
-  const now = useRef({ revision: -1, saving: 0, synced: null as string | null, wanted, onAdopt });
+  const now = useRef({
+    latest: null as SlicerSession | null, saving: 0, synced: null as string | null, wanted, onAdopt,
+    /** Changes made before there was a session to change. */
+    early: [] as (() => void)[],
+  });
   useEffect(() => {
     now.current.wanted = wanted;
     now.current.onAdopt = onAdopt;
@@ -26,11 +30,13 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
 
   const take = useCallback((state: SlicerSession) => {
     const at = now.current;
-    if (state.revision < at.revision) return;
-    at.revision = state.revision;
-    setSession(state);
+    if (at.latest === null || state.revision >= at.latest.revision) {
+      at.latest = state;
+      setSession(state);
+    }
     // A state from before an edit or a new pick must not undo it on the page.
-    if (at.saving === 0 && at.synced === at.wanted) at.onAdopt(state);
+    // One that came meanwhile is taken over when the last reply is in.
+    if (at.saving === 0 && at.synced === at.wanted) at.onAdopt(at.latest);
   }, []);
 
   useEffect(() => {
@@ -64,11 +70,12 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
           setSynced(wanted);
           setNotes(reply.notes ?? []);
           setError(null);
+          for (const change of now.current.early.splice(0)) change();
           take(reply.state);
         },
         (err) => {
           // Without a session yet, the tab slices from what it shows.
-          if (live && now.current.revision >= 0) setError(errorText(err));
+          if (live && now.current.latest !== null) setError(errorText(err));
         },
       );
     }, SETTLE_MS);
@@ -78,8 +85,7 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
     };
   }, [wanted, take]);
 
-  const send = useCallback((change: () => Promise<SessionReply>) => {
-    if (now.current.revision < 0) return;
+  const start = useCallback((change: () => Promise<SessionReply>) => {
     const done = () => {
       now.current.saving -= 1;
       setSaving(now.current.saving);
@@ -98,6 +104,14 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
       },
     );
   }, [take]);
+
+  const send = useCallback((change: () => Promise<SessionReply>) => {
+    if (now.current.latest === null) {
+      now.current.early.push(() => start(change));
+      return;
+    }
+    start(change);
+  }, [start]);
 
   return {
     session,

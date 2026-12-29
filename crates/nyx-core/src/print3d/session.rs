@@ -190,6 +190,8 @@ pub struct Session {
     /// The slicer chosen in Settings.
     engine: Option<EngineId>,
     measured: Option<(MeasureKey, Result<ModelAnalysis, String>)>,
+    /// Whether the page has picked a printer yet.
+    picked: bool,
 }
 
 impl Session {
@@ -211,6 +213,12 @@ impl Session {
             },
             ..Self::default()
         }
+    }
+
+    /// Whether nobody has done anything with it, so it follows the printer
+    /// the person starts with.
+    fn untouched(&self) -> bool {
+        !self.picked && self.user.is_empty() && self.ai.is_empty()
     }
 
     pub fn selection(&self) -> &Selection {
@@ -248,6 +256,11 @@ impl Session {
             .map(|(key, pick)| (*key, pick.value.clone()))
             .collect();
         chosen.extend(self.user.iter().map(|(k, v)| (*k, v.clone())));
+        // The printer skips calibration for a file with a measured value.
+        let filaments = &self.selection.filaments;
+        if filaments.iter().any(|f| f.pressure_advance.is_some()) {
+            chosen.remove(&SettingKey::Calibration);
+        }
         let mut profiles = base.clone();
         apply(&mut profiles, &Overrides(chosen))?;
         Ok(profiles)
@@ -304,6 +317,7 @@ impl Session {
             && materials(before) == materials(&next);
         let mut changed = self.clone();
         changed.selection = next;
+        changed.picked = true;
         if !same_job {
             changed.ai.clear();
         }
@@ -319,13 +333,14 @@ impl Session {
         changed
             .ai
             .retain(|key, pick| base.check_setting(*key, &pick.value).is_ok());
-        changed.keep_soft_filaments_out(registry);
+        let has_cfs = registry.capabilities(&changed.selection.machine)?.has_cfs;
+        changed.keep_soft_filaments_out(registry, has_cfs);
         *self = changed;
         Ok(dropped)
     }
 
     /// Slots nobody picked never put TPU in a CFS.
-    fn keep_soft_filaments_out(&mut self, registry: &ProfileRegistry) {
+    fn keep_soft_filaments_out(&mut self, registry: &ProfileRegistry, has_cfs: bool) {
         if self.selection.keep_slots {
             return;
         }
@@ -334,7 +349,8 @@ impl Session {
                 .material(&filament.name)
                 .is_some_and(safety::is_soft)
                 || filament.loaded.as_deref().is_some_and(safety::is_soft);
-            if soft && filament.slot.as_deref().is_some_and(safety::is_cfs_slot) {
+            let slot = filament.slot.as_deref();
+            if soft && slot.is_some_and(|s| safety::cfs_slot(s, has_cfs).is_some()) {
                 filament.slot = Some(SIDE_SPOOL.into());
             }
         }
@@ -483,6 +499,60 @@ impl Session {
         if to == RevertTo::Preset {
             self.ai.retain(|key, _| !named(key));
         }
+    }
+
+    /// [`Self::revert`] for the AI. It takes back its own values, and the
+    /// person's only where `change_pinned` names them. The rest come back.
+    pub fn revert_own(
+        &mut self,
+        keys: Option<&[SettingKey]>,
+        to: RevertTo,
+        change_pinned: &[SettingKey],
+    ) -> Vec<SettingKey> {
+        let named = |key: &SettingKey| keys.is_none_or(|keys| keys.contains(key));
+        let kept = self.user.keys().copied();
+        let kept = kept
+            .filter(|key| named(key) && !change_pinned.contains(key))
+            .collect();
+        self.user
+            .retain(|key, _| !named(key) || !change_pinned.contains(key));
+        if to == RevertTo::Preset {
+            self.ai.retain(|key, _| !named(key));
+        }
+        kept
+    }
+
+    /// [`Self::fix`] for the AI, which leaves alone what the person set or
+    /// picked unless `change_pinned` names it.
+    pub fn fix_own(
+        &mut self,
+        registry: &ProfileRegistry,
+        rule: Rule,
+        change_pinned: &[SettingKey],
+    ) -> Result<(), String> {
+        let base = self.base(registry)?;
+        let found = self.check(registry, &base)?;
+        for fix in found
+            .iter()
+            .filter(|f| f.rule == rule)
+            .filter_map(|f| f.fix.as_ref())
+        {
+            let theirs =
+                |key: &&SettingKey| self.user.contains_key(key) && !change_pinned.contains(key);
+            if let Some(key) = fix.settings.keys().find(theirs) {
+                return Err(format!(
+                    "The person set {} themselves. Ask them first, then name it in change_pinned.",
+                    key.label()
+                ));
+            }
+            if self.selection.keep_slots && !fix.side_spool.is_empty() {
+                return Err(format!(
+                    "The person picked the slots themselves. Tell them about \"{}\" on the Slicer tab.",
+                    fix.label
+                ));
+            }
+        }
+        self.fix(registry, rule)
     }
 
     /// Make the change a finding suggests. The person asked for it, so it goes
@@ -662,9 +732,16 @@ pub fn with<T>(
     let mut live = sessions();
     let all = live.get_or_insert_default();
     let old = all.get(config_dir);
+    let machine = registry.default_machine(config_dir);
     let mut session = match old {
-        Some(session) => session.clone(),
-        None => Session::new(&registry, registry.default_machine(config_dir)),
+        Some(session) if !session.untouched() || session.selection.machine == machine => {
+            session.clone()
+        }
+        old => Session {
+            revision: old.map_or(0, |s| s.revision),
+            active_tab: old.and_then(|s| s.active_tab.clone()),
+            ..Session::new(&registry, machine)
+        },
     };
     session.engine = Some(engine);
     let done = change(&mut session, &registry)?;
@@ -734,6 +811,7 @@ pub fn machine_in_use(config_dir: &Path, registry: &ProfileRegistry) -> String {
     let picked = sessions()
         .as_ref()
         .and_then(|all| all.get(config_dir))
+        .filter(|session| !session.untouched())
         .map(|session| session.selection.machine.clone());
     picked.unwrap_or_else(|| registry.default_machine(config_dir).into())
 }

@@ -12,6 +12,8 @@ export interface SlicerCatalog {
   slicerProblem: string | null;
   /** `machines` holds one exact preset name per nozzle. */
   printers: { model: string; machines: string[] }[];
+  /** Preset files the person added that couldn't be read, and why. */
+  problems?: string[];
 }
 
 export interface FilamentOption {
@@ -28,6 +30,8 @@ export interface SlicerOptions {
   process: string | null;
   filament: string | null;
   volume?: BuildVolume | null;
+  /** Whether every slot feeds from a CFS, whatever it is called. */
+  hasCfs?: boolean;
 }
 
 export type Purpose = "standard" | "decorative" | "functional" | "articulated";

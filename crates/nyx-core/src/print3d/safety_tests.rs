@@ -95,7 +95,6 @@ fn tpu_never_feeds_from_the_cfs() {
     assert_eq!(message, "TPU is mapped to CFS slot A2. It is too soft for the CFS and jams there, so it has to feed from the side spool.");
     assert_eq!(fix.unwrap().side_spool, [0]);
     assert_eq!(check(&profiles, &[in_slot(SIDE_SPOOL)], None), []);
-    assert_eq!(check(&profiles, &[in_slot("Extruder 1")], None), []);
     assert_eq!(check(&job(&[PLA], json!({})), &[in_slot("A2")], None), []);
 }
 
@@ -324,4 +323,52 @@ fn parts_that_come_loose_get_a_brim() {
     let (rule, _, message, _) = only(check(&plain, &[], Some(&huge)));
     assert_eq!(rule, Rule::TooBig);
     assert_eq!(message, "The model is 400 × 40 × 40 mm and the printer builds 350 × 350 × 350 mm. Scale it down, turn it or split it.");
+}
+
+#[test]
+fn filaments_of_one_job_stand_the_same_heat() {
+    let (rule, severity, message, fix) = only(check(&job(&[PLA, ABS], json!({})), &[], None));
+    assert_eq!((rule, severity), (Rule::MixedMaterials, Severity::Block));
+    assert_eq!(
+        message,
+        "PLA and ABS can't share a bed. ABS needs it at 70 °C or more and PLA takes 70 °C at most. Print them as separate jobs."
+    );
+    assert_eq!(fix, None);
+    // The beds agree here, and the chamber doesn't.
+    let (rule, _, message, _) = only(check(
+        &job(&[PETG, "Generic ABS @K2 Plus-all"], json!({})),
+        &[],
+        None,
+    ));
+    assert_eq!(rule, Rule::MixedMaterials);
+    assert_eq!(
+        message,
+        "ABS warms the chamber to 50 °C, and PETG clogs above 35 °C. Print them as separate jobs."
+    );
+    for pair in [[PLA, PETG], [PLA, TPU], [PETG, TPU], [PLA, PLA]] {
+        assert_eq!(check(&job(&pair, json!({})), &[], None), []);
+    }
+}
+
+#[test]
+fn an_extruder_number_on_a_cfs_printer_is_a_cfs_slot() {
+    assert_eq!(cfs_slot("a3", false).as_deref(), Some("A3"));
+    assert_eq!(cfs_slot("Extruder 1", true).as_deref(), Some("A1"));
+    assert_eq!(cfs_slot("Extruder 6", true).as_deref(), Some("B2"));
+    assert_eq!(cfs_slot("Extruder 1", false), None);
+    assert_eq!(cfs_slot("Extruder 0", true), None);
+    assert_eq!(cfs_slot("Side spool", true), None);
+    let facts = FilamentFacts {
+        slot: Some("Extruder 1".into()),
+        ..FilamentFacts::default()
+    };
+    let found = check(&job(&[TPU], json!({})), &[facts], None);
+    assert_eq!(only(found).0, Rule::TpuInCfs);
+}
+
+#[test]
+fn one_problem_with_two_filaments_is_said_once() {
+    let hot = job(&[PLA, PLA], json!({"nozzleTemp": 290, "bedTemp": 110}));
+    let rules: Vec<Rule> = check(&hot, &[], None).iter().map(|f| f.rule).collect();
+    assert_eq!(rules, [Rule::NozzleTemp, Rule::BedTemp]);
 }

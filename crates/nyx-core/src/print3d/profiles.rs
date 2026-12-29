@@ -6,8 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use flate2::read::GzDecoder;
 use serde::Deserialize;
@@ -33,6 +34,9 @@ const FIRST_MACHINE: &str = "Creality K2 Plus 0.4 nozzle";
 /// Where a person puts another vendor's presets, one JSON file per vendor in
 /// the shape `scripts/bundle-creality-profiles.py` writes.
 pub const PRESETS_DIR: &str = "printer-profiles";
+
+/// The files last read, as they were then.
+type PresetFiles = Vec<(PathBuf, Option<SystemTime>, u64)>;
 
 /// Printers that take a CFS and say so nowhere in their presets. The `_CFS-C`
 /// printers are the ones upgraded with it.
@@ -257,6 +261,19 @@ impl ProfileRegistry {
             return Ok(bundled);
         }
         files.sort();
+        let stamp: PresetFiles = files
+            .iter()
+            .map(|path| {
+                let saved = fs::metadata(path).ok();
+                let time = saved.as_ref().and_then(|m| m.modified().ok());
+                (path.clone(), time, saved.map_or(0, |m| m.len()))
+            })
+            .collect();
+        static LAST: Mutex<Option<(PresetFiles, Arc<ProfileRegistry>)>> = Mutex::new(None);
+        let last = || LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, all)) = last().as_ref().filter(|(seen, _)| *seen == stamp) {
+            return Ok(all.clone());
+        }
         let mut all = Self::clone(&bundled);
         for path in files {
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -268,7 +285,9 @@ impl ProfileRegistry {
                 all.problems.push(format!("{name}: {why}"));
             }
         }
-        Ok(Arc::new(all))
+        let all = Arc::new(all);
+        *last() = Some((stamp, all.clone()));
+        Ok(all)
     }
 
     /// Take in another vendor's presets, all or none.

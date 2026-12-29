@@ -408,3 +408,92 @@ fn a_print_lab_preset_is_the_base_everything_else_goes_over() {
     s.revert(None, RevertTo::Preset);
     assert_eq!(setting(&s, "walls"), json!([3.0, "preset", null]));
 }
+
+#[test]
+fn the_ai_undoes_and_fixes_only_what_is_its_own() {
+    let mut s = Session::new(&registry(), K2);
+    tune(
+        &mut s,
+        json!({"settings": [
+            {"key": "walls", "value": 4, "why": "Stiffer."},
+            {"key": "infill", "value": 20, "why": "Stiffer."},
+        ]}),
+    );
+    edit(&mut s, json!({"walls": 6, "chamberTemp": 50}));
+    let kept = s.revert_own(None, RevertTo::Preset, &[]);
+    assert_eq!(kept, [SettingKey::Walls, SettingKey::ChamberTemp]);
+    assert_eq!(setting(&s, "walls"), json!([6.0, "user", null]));
+    assert_eq!(setting(&s, "infill"), json!([15.0, "preset", null]));
+    assert_eq!(
+        s.fix_own(&registry(), Rule::ChamberTemp, &[]).unwrap_err(),
+        format!(
+            "The person set {} themselves. Ask them first, then name it in change_pinned.",
+            SettingKey::ChamberTemp.label()
+        )
+    );
+    assert_eq!(setting(&s, "chamberTemp")[0], 50.0);
+    // Once the person asked for it, both go.
+    s.fix_own(&registry(), Rule::ChamberTemp, &[SettingKey::ChamberTemp])
+        .unwrap();
+    assert_eq!(setting(&s, "chamberTemp")[0], 35.0);
+    let walls = [SettingKey::Walls];
+    assert_eq!(s.revert_own(Some(&walls), RevertTo::Ai, &walls), []);
+    assert_eq!(setting(&s, "walls"), json!([2.0, "preset", null]));
+
+    let mut tpu = s.selection.clone();
+    tpu.filaments[0].name = TPU.into();
+    tpu.filaments[0].slot = Some("Extruder 1".into());
+    tpu.keep_slots = true;
+    s.select(&registry(), tpu.clone()).unwrap();
+    let said = s.fix_own(&registry(), Rule::TpuInCfs, &[]).unwrap_err();
+    assert_eq!(
+        said,
+        "The person picked the slots themselves. Tell them about \"Use the side spool\" on the Slicer tab."
+    );
+    tpu.keep_slots = false;
+    s.select(&registry(), tpu).unwrap();
+    assert_eq!(s.selection.filaments[0].slot.as_deref(), Some("Side spool"));
+}
+
+#[test]
+fn a_measured_pressure_advance_leaves_calibration_off() {
+    let mut s = Session::new(&registry(), K2);
+    edit(&mut s, json!({"calibration": true}));
+    let mut next = s.selection.clone();
+    next.filaments[0].pressure_advance = Some(0.036);
+    s.select(&registry(), next).unwrap();
+    assert_eq!(
+        s.ready(&registry())
+            .unwrap()
+            .setting(SettingKey::Calibration),
+        Some(false.into())
+    );
+}
+
+#[test]
+fn an_untouched_session_follows_the_first_printer_the_person_saves() {
+    let dir = Scratch::new().unwrap();
+    let show = |session: &mut Session, _: &ProfileRegistry| {
+        session.show_tab("viewport".into());
+        Ok(())
+    };
+    let (_, opened) = with(&dir.0, show).unwrap();
+    assert_eq!(opened.selection.machine, K2);
+    let mut fleet = crate::creality::Fleet::default();
+    fleet.put(
+        serde_json::from_value(json!({"name": "Ender-3 V2", "link": {"lan": {"ip": "192.0.2.7"}}}))
+            .unwrap(),
+    );
+    fleet.save(&dir.0).unwrap();
+    assert_eq!(machine_in_use(&dir.0, &registry()), ENDER);
+    assert_eq!(build_volume(&dir.0).unwrap(), [220.0, 220.0, 250.0]);
+    let (_, now) = with(&dir.0, |_, _| Ok(())).unwrap();
+    assert_eq!(now.selection.machine, ENDER);
+    assert_eq!(now.active_tab.as_deref(), Some("viewport"));
+    // What the person picks on the page stays.
+    let pick = |session: &mut Session, registry: &ProfileRegistry| {
+        session.select(registry, Session::new(registry, K2).selection)
+    };
+    with(&dir.0, pick).unwrap();
+    assert_eq!(machine_in_use(&dir.0, &registry()), K2);
+}
