@@ -1,21 +1,25 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useState, type Dispatch } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useState, type Dispatch, type ReactNode } from "react";
 import { COMPANION_NAME } from "../../brand";
 import { ErrorCard } from "../page-boundary/ErrorCard";
 import { printLabModels, type ModelFile } from "./api";
 import { needsLayout, plateReducer, RESTING, startPlate, type PlateAction, type PlateState } from "./plateState";
 import { slicerCatalog, slicerOptions, type Purpose, type SliceRequest, type SliceOverrides, type SlicerOptions } from "./sliceApi";
+import { AdvancedSettingsDrawer, SettingSource, visibleGroups, warningsElsewhere, type TypedFields } from "./AdvancedSettingsDrawer";
+import { AutoTuneCard } from "./AutoTuneCard";
+import { Place } from "./Place";
 import { SessionNotes } from "./SessionNotes";
-import { SIDE_SPOOL, type SettingState, type SettingValue, type SlicerSession } from "./sessionApi";
+import { SIDE_SPOOL, type SettingGroup, type SettingState, type SettingValue, type SlicerSession, type TuneGoal } from "./sessionApi";
 import type { PlateReport } from "./SlicePlate";
 import {
   applyPreset, assignSlots, calibratesByDefault, cfsSlot, chooseSlot, draftOf, filamentColor, isSoft, materialOf, nozzleOf,
-  OVERRIDE_FIELDS, PRESETS, readOverrides, SLOT_SYSTEMS, slotNames, turnsCalibrationOff, type OverrideDraft, type PresetId, type SlotSystem,
+  OVERRIDE_FIELDS, PRESETS, readOverrides, SLOT_SYSTEMS, slotNames, turnsCalibrationOff, type OverrideDraft, type OverrideKey, type PresetId, type SlotSystem,
 } from "./slotMapping";
 import type { ModelPose } from "./ViewportScene";
 import { isSendable } from "./sendable";
 import { DEFAULT_WASTE_REDUCTION, type WasteReduction } from "./sendApi";
 import { useLoad } from "./useLoad";
-import { useLoadedSlots } from "./useLoadedSlots";
+import { hasCfsBox, loadedSlots, usePrinterLink } from "./usePrinterLink";
+import { PrinterLinkPills } from "./StudioHeader";
 import { useSlicerSession } from "./useSlicerSession";
 import "./SliceForm.css";
 
@@ -85,6 +89,42 @@ function changedValue(settings: SettingState[], key: string): SettingValue | nul
   return found && found.source !== "preset" ? found.value : null;
 }
 
+/** What the AI should aim for, from the preset or the purpose picked. */
+function goalOf(preset: PresetId | null, purpose: Purpose): TuneGoal {
+  if (preset === "speed") return "speed";
+  if (preset === "strong" || purpose === "functional") return "strength";
+  if (preset === "quality" || purpose === "decorative") return "quality";
+  return "balanced";
+}
+
+/** The drawer without the desktop's list: the settings this form can always send. */
+const BASIC_SETTINGS: SettingGroup[] = ([
+  ["quality", "Quality & Layers", ["layerHeight"]],
+  ["strength", "Strength & Infill", ["walls", "infill"]],
+  ["speed", "Speed & Anti-Stringing", ["outerWallSpeed"]],
+] as const).map(([group, label, keys]) => ({
+  group, label,
+  settings: OVERRIDE_FIELDS.filter((f) => keys.some((key) => key === f.key)).map((f) => {
+    const [, name, unit = ""] = /^(.*?)(?: \((.*)\))?$/.exec(f.label) ?? [f.label, f.label];
+    return { key: f.key, label: name, kind: { type: "number" as const, min: f.min, max: f.max, whole: f.whole === true, unit } };
+  }),
+}));
+BASIC_SETTINGS.splice(2, 0, {
+  group: "supports", label: "Supports & Bed Adhesion",
+  settings: [{
+    key: "supportStyle", label: "Support style",
+    kind: { type: "choice", choices: [{ value: "normal", label: "Normal" }, { value: "tree", label: "Tree" }, { value: "organic", label: "Organic tree" }] },
+  }],
+});
+
+/** The studio's panes. Without them the form shows every part in its own place. */
+export interface StudioPanes {
+  header: HTMLElement | null;
+  link: HTMLElement | null;
+  canvas: HTMLElement | null;
+  footer: HTMLElement | null;
+}
+
 interface PlateProps {
   plate: PlateState;
   dispatch: Dispatch<PlateAction>;
@@ -101,9 +141,13 @@ interface FilamentRow {
 interface RunProps {
   /** Nothing can slice here now. */
   blocked: boolean;
-  /** Why, when the note under the form doesn't say it. */
+  /** Why. */
   blockedBy: string | null;
   label: string;
+  panes?: StudioPanes;
+  catalog?: SettingGroup[];
+  /** What comes after a slice, beside the button. */
+  next?: ReactNode;
   /** Everything outside these presets that shapes the sliced file. */
   setup: string;
   /** The model the picker shows. */
@@ -112,7 +156,7 @@ interface RunProps {
   onSlice: (job: Job) => void;
 }
 
-function Presets({ options, machine, printer, source, waste, board, blocked, blockedBy, label, setup, onInputs, onSlice }: RunProps & {
+function Presets({ options, machine, printer, source, waste, board, blocked, blockedBy, label, setup, panes, catalog, next, onInputs, onSlice }: RunProps & {
   options: SlicerOptions;
   machine: string;
   printer: string;
@@ -128,7 +172,9 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
   const [calibration, setCalibration] = useState<boolean | null>(null);
   const [report, setReport] = useState<PlateReport>({ kind: "as-saved" });
   const [purpose, setPurpose] = useState<Purpose>("standard");
-  const loaded = useLoadedSlots(printer);
+  const [advanced, setAdvanced] = useState(options.process === null);
+  const link = usePrinterLink(printer);
+  const loaded = loadedSlots(link);
   // Null follows the purpose or the material until something else is chosen.
   const [supports, setSupports] = useState<boolean | null>(null);
   const [brim, setBrim] = useState<boolean | null>(null);
@@ -143,7 +189,9 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
   const nozzle = nozzleOf(machine);
   const { overrides, invalid } = readOverrides(draft, nozzle);
   const changed = Object.keys(overrides).length + invalid.length;
-  const cfs = system === "cfs" || options.hasCfs === true;
+  // A printer whose preset has no CFS can still have one plugged in.
+  const takesCfs = options.hasCfs !== false || hasCfsBox(link);
+  const cfs = takesCfs && (system === "cfs" || options.hasCfs === true);
   const soft = materials.map((material) => cfs && isSoft(material));
   const slots = assignSlots(system, filaments.map((f) => f.slot), soft);
   const mapped = filaments.some((f) => f.slot !== null);
@@ -219,13 +267,37 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
     if (read.overrides[key] === undefined) setPresetSettings(({ [key]: _, ...rest }) => rest);
     live.edit({ [key]: read.overrides[key] ?? null });
   }
+  const settings = live.session?.settings ?? [];
+  const warnings = live.session?.warnings ?? [];
+  const stateOf = (key: string) => settings.find((s) => s.key === key);
+  const groups = visibleGroups(
+    catalog && live.session ? catalog : BASIC_SETTINGS, settings, live.session?.capabilities, { cfs, many: filaments.length > 1 },
+  );
+  const goal = goalOf(preset, purpose);
+  const custom = live.session ? settings.filter((s) => s.source === "user").length : changed;
+  const typed: TypedFields = {
+    owns: (key): key is OverrideKey => OVERRIDE_FIELDS.some((f) => f.key === key),
+    text: (key) => OVERRIDE_FIELDS.some((f) => f.key === key) ? draft.values[key as OverrideKey] : undefined,
+    invalid: (key) => invalid.some((k) => k === key),
+    type: (key, value) => setField(key, { ...draft, values: { ...draft.values, [key]: value } }),
+  };
+
+  function editSetting(key: string, value: SettingValue | null) {
+    if (key === "supportStyle") {
+      setField(key, { ...draft, supportStyle: value === "tree" || value === "normal" || value === "organic" ? value : "" });
+      return;
+    }
+    live.edit({ [key]: value });
+  }
+
   function whyNot(): string | null {
     if (blocked) return blockedBy;
     if (process === "") return "Pick a process to slice.";
     if (chosen.some((f) => f.name === "")) return "Pick a filament to slice.";
     if (chosen.some((f) => f.pressureAdvance === undefined)) return "Pressure advance has to be a number from 0 to 2, or empty.";
-    if (invalid.length > 0) return "An override above is out of range. Fix it or clear the overrides.";
+    if (invalid.length > 0) return "An advanced setting is out of range. Fix it or clear the overrides.";
     if (!layoutReady) return report.kind === "blocked" ? report.reason : "Checking the plate…";
+    if (warnings.some((w) => w.severity === "block")) return "A safety warning stops this slice. Use its fix, or change that setting.";
     return null;
   }
   const why = whyNot();
@@ -247,51 +319,16 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
     live.revert(null, "preset");
   }
 
-  return (
-    <>
-      {volume && (
-        <Suspense fallback={<p role="status">Loading the build plate…</p>}>
-          <SlicePlate
-            plate={board.plate}
-            dispatch={board.dispatch}
-            models={board.models}
-            volume={volume}
-            filaments={filaments.map((f, i) => `${i + 1}. ${routed ? `${slots[i]} · ` : ""}${materialOf(options.filaments, f.name) || f.name}`)}
-            onReport={setReport}
-          />
-        </Suspense>
-      )}
-      {layoutNeeded && (
-        <div className="slice-row">
-          <button type="button" onClick={board.onReset}>Reset plate</button>
-        </div>
-      )}
-      <div className="slice-row slice-presets" role="group" aria-label="Slice presets">
-        {PRESETS.map((p) => (
-          <button key={p.id} type="button" title={p.hint} aria-pressed={preset === p.id} onClick={() => pick(p.id)}>{p.label}</button>
-        ))}
-      </div>
-      <div className="slice-row">
-        <label className="slice-field">
-          <span>Purpose</span>
-          <select value={purpose} aria-describedby={`${hintId}-purpose`} onChange={(event) => {
-            const next = PURPOSES.find((p) => p.id === event.target.value);
-            if (next) setPurpose(next.id);
-            setPreset(null);
-          }}>
-            {PURPOSES.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-          </select>
-        </label>
-        <label className="slice-field slice-wide">
-          <span>Process</span>
-          <select value={process} onChange={(event) => { setProcess(event.target.value); setPreset(null); }}>
-            {process === "" && <option value="">Pick a process…</option>}
-            {options.processes.map((name) => <option key={name}>{name}</option>)}
-          </select>
-        </label>
-      </div>
-      <p className="slice-note" id={`${hintId}-purpose`}>{PURPOSES.find((p) => p.id === purpose)?.hint}</p>
-      <div className="slice-row">
+  const profile = (
+    <div className="advanced-profile">
+      <label className="slice-field slice-wide">
+        <span>Process</span>
+        <select value={process} onChange={(event) => { setProcess(event.target.value); setPreset(null); }}>
+          {process === "" && <option value="">Pick a process…</option>}
+          {options.processes.map((name) => <option key={name}>{name}</option>)}
+        </select>
+      </label>
+      {takesCfs && (
         <label className="slice-field">
           <span>Filament system</span>
           <select value={system} onChange={(event) => {
@@ -303,152 +340,214 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
             {SLOT_SYSTEMS.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
           </select>
         </label>
-        {system === "extruders" && <p className="slice-note">Extruder numbers label each filament. On a CFS printer they map to A1 onward in order.</p>}
-      </div>
-      {filaments.map((filament, index) => {
-        const which = filaments.length > 1 ? ` ${index + 1}` : "";
-        return (
-          <div className="slice-row" key={index}>
-            <label className="slice-field slice-slot">
-              <span>
-                {filaments.length > 1 && <span className="gcode-swatch" style={{ background: filamentColor(index) }} />}
-                Slot{which}
-              </span>
-              <select value={mapped ? slots[index] : ""} title="Auto matches the slot when you send." onChange={(event) => {
-                const value = event.target.value;
-                const next = value === "" ? null : chooseSlot(system, slots, index, value);
-                setFilaments((all) => all.map((f, i) => ({ ...f, slot: next?.[i] ?? null })));
-              }}>
-                <option value="">Auto</option>
-                {slotNames(system, filaments.length).map((name) => <option key={name}>{name}</option>)}
-                {cfs && <option>{SIDE_SPOOL}</option>}
-              </select>
-            </label>
-            <label className="slice-field slice-wide">
-              <span>Filament{which}</span>
-              <select value={filament.name} onChange={(event) => change(index, { name: event.target.value })}>
-                {filament.name === "" && <option value="">Pick a filament…</option>}
-                {options.filaments.map((f) => <option key={f.name} value={f.name}>{f.name}</option>)}
-              </select>
-            </label>
-            <label className="slice-field">
-              <span>Measured pressure advance{which}</span>
-              <input
-                type="number" min={0} max={2} step="any" placeholder="From preset"
-                value={filament.advance}
-                aria-invalid={chosen[index].pressureAdvance === undefined}
-                aria-describedby={`${hintId}-advance`}
-                onChange={(event) => change(index, { advance: event.target.value })}
-              />
-            </label>
-            {filaments.length > 1 && (
-              <button type="button" aria-label={`Remove filament ${index + 1}`}
-                onClick={() => {
-                  setFilaments((all) => all.filter((_, i) => i !== index));
-                  board.dispatch({ type: "filament-removed", filament: index + 1 });
-                }}>
-                Remove
-              </button>
-            )}
-          </div>
-        );
-      })}
+      )}
+      {takesCfs && system === "extruders" && (
+        <p className="slice-note">Extruder numbers label each filament. On a CFS printer they map to A1 onward in order.</p>
+      )}
+      {filaments.map((filament, index) => (
+        <label className="slice-field" key={index}>
+          <span>Measured pressure advance{filaments.length > 1 ? ` ${index + 1}` : ""}</span>
+          <input
+            type="number" min={0} max={2} step="any" placeholder="From preset"
+            value={filament.advance}
+            aria-invalid={chosen[index].pressureAdvance === undefined}
+            aria-describedby={`${hintId}-advance`}
+            onChange={(event) => change(index, { advance: event.target.value })}
+          />
+        </label>
+      ))}
       <p className="slice-note" id={`${hintId}-advance`}>
         Leave pressure advance empty and the printer calibrates before the print. A number from 0 to 2 is kept, and
         calibration is off. TPU also prints without calibration.
       </p>
-      <div className="slice-row">
-        <button type="button" disabled={filaments.length >= 16}
-          onClick={() => setFilaments((all) => [...all, { name: all[all.length - 1].name, advance: "", slot: null }])}>
-          Add filament
-        </button>
-        <label className="slice-check">
-          <input type="checkbox" checked={useSupports} onChange={(event) => {
-            setSupports(event.target.checked);
-            live.edit({ supports: event.target.checked });
-          }} />
-          Easy-removal supports
-        </label>
-        <label className="slice-check">
-          <input type="checkbox" checked={useBrim} onChange={(event) => {
-            setBrim(event.target.checked);
-            live.edit({ brimType: event.target.checked ? "outer" : "none" });
-          }} />
-          Snap-off brim, for tall or narrow parts
-        </label>
-        <label className="slice-check">
-          <input type="checkbox" checked={useCalibration} disabled={!autoCalibrate}
-            onChange={(event) => {
-              setCalibration(event.target.checked);
-              live.edit({ calibration: event.target.checked });
-            }} />
-          Calibrate before printing
-        </label>
-      </div>
-      <details className="slice-overrides">
-        <summary>Overrides{changed > 0 ? ` (${changed})` : ""}</summary>
-        <div className="slice-row">
-          {OVERRIDE_FIELDS.map((field) => (
-            <label key={field.key} className="slice-field">
-              <span>{field.label}</span>
-              <input type="number" step={field.whole ? 1 : "any"} min={field.min}
-                max={field.key === "layerHeight" ? nozzle : field.max} placeholder="From process"
-                value={draft.values[field.key] ?? ""} aria-invalid={invalid.includes(field.key)}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  setField(field.key, { ...draft, values: { ...draft.values, [field.key]: value } });
-                }} />
-            </label>
-          ))}
-          <label className="slice-field">
-            <span>Support style</span>
-            <select value={draft.supportStyle} onChange={(event) => {
-              const value = event.target.value;
-              const supportStyle = value === "tree" || value === "normal" || value === "organic" ? value : "";
-              setField("supportStyle", { ...draft, supportStyle });
-            }}>
-              <option value="">From process</option>
-              <option value="normal">Normal</option>
-              <option value="tree">Tree</option>
-              <option value="organic">Organic tree</option>
-            </select>
-          </label>
-          <button type="button" disabled={changed === 0} onClick={() => {
-            setDraft(draftOf({}));
-            setPresetSettings({});
-            live.revert([...OWN_FIELDS], "preset");
-          }}>Clear overrides</button>
-        </div>
-        {invalid.length > 0 && (
-          <p role="alert">
-            {OVERRIDE_FIELDS.filter((f) => invalid.includes(f.key))
-              .map((f) => `${f.label}: use ${f.whole ? "a whole number" : "a number"} from ${f.min} to ${f.key === "layerHeight" ? nozzle : f.max}.`)
-              .join(" ")}
-          </p>
+    </div>
+  );
+
+  return (
+    <>
+      <Place to={panes?.link}><PrinterLinkPills link={link} cfs={takesCfs && (options.hasCfs === true || hasCfsBox(link))} /></Place>
+      <Place to={panes?.canvas}>
+        {volume ? (
+          <Suspense fallback={<p role="status">Loading the build plate…</p>}>
+            <SlicePlate
+              plate={board.plate}
+              dispatch={board.dispatch}
+              models={board.models}
+              volume={volume}
+              filaments={filaments.map((f, i) => `${i + 1}. ${routed ? `${slots[i]} · ` : ""}${materialOf(options.filaments, f.name) || f.name}`)}
+              onReport={setReport}
+              onReset={layoutNeeded ? board.onReset : undefined}
+            />
+          </Suspense>
+        ) : panes && (
+          <p className="studio-empty">This printer&apos;s preset gives no bed size, so there is no plate to show. The slicer places the model itself.</p>
         )}
-      </details>
-      {live.session && (
-        <SessionNotes session={live.session} notes={live.notes} error={live.error} onRevert={live.revert} onFix={live.fix} />
-      )}
-      <div className="slice-row">
-        <button type="button" className="slice-go" disabled={blocked || why !== null || settling} aria-describedby={why ? `${hintId}-why` : undefined} onClick={() => {
-          onSlice({
-            ...(layoutNeeded && report.kind === "ready" ? { layout: report.layout } : {}),
-            ...(Object.keys(everything).length > 0 ? { overrides: everything } : {}),
-            ...(routed ? { slots, keepSlots: true } : {}),
-            ...(inSlots.some(Boolean) ? { loaded: inSlots } : {}),
-            ...(turnsCalibrationOff(materials, measured, calibration) ? { skipCalibration: true } : {}),
-            process,
-            filaments: chosen.map((f) => ({ name: f.name, pressureAdvance: f.pressureAdvance ?? null })),
-            purpose,
-            supports: useSupports,
-            brim: useBrim,
-          });
-        }}>
-          {label}
-        </button>
-        {why && <p className="slice-note" id={`${hintId}-why`}>{why}</p>}
+      </Place>
+
+      <AutoTuneCard settings={settings} analysis={live.session?.analysis} tuned={live.tuned} tuning={live.tuning} goal={goal}
+        waiting={live.session === null ? "Getting the model and presets ready…" : null}
+        onTune={live.tune}>
+        {live.session && (
+          <SessionNotes settings={settings} warnings={advanced ? warningsElsewhere(warnings, groups) : warnings}
+            notes={live.notes} error={live.error} onRevert={live.revert} onFix={live.fix} />
+        )}
+      </AutoTuneCard>
+
+      <div className="simple-field">
+        <span className="simple-label" id={`${hintId}-presets`}>What matters most?</span>
+        <div className="slice-presets" role="group" aria-label="Slice presets">
+          {PRESETS.map((p) => (
+            <button key={p.id} type="button" title={p.hint} aria-pressed={preset === p.id} onClick={() => pick(p.id)}>{p.label}</button>
+          ))}
+        </div>
+        <p className="slice-note">{PRESETS.find((p) => p.id === preset)?.hint ?? "Pick one, or keep the balanced default."}</p>
       </div>
+      <div className="simple-field">
+        <label className="slice-field">
+          <span>Purpose</span>
+          <select value={purpose} aria-describedby={`${hintId}-purpose`} onChange={(event) => {
+            const next = PURPOSES.find((p) => p.id === event.target.value);
+            if (next) setPurpose(next.id);
+            setPreset(null);
+          }}>
+            {PURPOSES.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+          </select>
+        </label>
+        <p className="slice-note" id={`${hintId}-purpose`}>{PURPOSES.find((p) => p.id === purpose)?.hint}</p>
+      </div>
+      <div className="simple-field">
+        {filaments.map((filament, index) => {
+          const which = filaments.length > 1 ? ` ${index + 1}` : "";
+          return (
+            <div className="slice-row slice-filament" key={index}>
+              <label className="slice-field slice-wide">
+                <span>
+                  {filaments.length > 1 && <span className="gcode-swatch" style={{ background: filamentColor(index) }} />}
+                  Filament{which}
+                </span>
+                <select value={filament.name} onChange={(event) => change(index, { name: event.target.value })}>
+                  {filament.name === "" && <option value="">Pick a filament…</option>}
+                  {options.filaments.map((f) => <option key={f.name} value={f.name}>{f.name}</option>)}
+                </select>
+              </label>
+              {takesCfs && (
+                <label className="slice-field slice-slot">
+                  <span>Slot{which}</span>
+                  <select value={mapped ? slots[index] : ""} title="Auto matches the slot when you send." onChange={(event) => {
+                    const value = event.target.value;
+                    const next = value === "" ? null : chooseSlot(system, slots, index, value);
+                    setFilaments((all) => all.map((f, i) => ({ ...f, slot: next?.[i] ?? null })));
+                  }}>
+                    <option value="">Auto</option>
+                    {slotNames(system, filaments.length).map((name) => <option key={name}>{name}</option>)}
+                    {cfs && <option>{SIDE_SPOOL}</option>}
+                  </select>
+                </label>
+              )}
+              {filaments.length > 1 && (
+                <button type="button" className="quiet" aria-label={`Remove filament ${index + 1}`}
+                  onClick={() => {
+                    setFilaments((all) => all.filter((_, i) => i !== index));
+                    board.dispatch({ type: "filament-removed", filament: index + 1 });
+                  }}>
+                  Remove
+                </button>
+              )}
+            </div>
+          );
+        })}
+        <div className="slice-row slice-between">
+          <p className="slice-note">{takesCfs ? "Match what is loaded. Auto finds its slot when you send." : "Match the spool on your printer."}</p>
+          <button type="button" className="quiet" disabled={filaments.length >= 16}
+            onClick={() => setFilaments((all) => [...all, { name: all[all.length - 1].name, advance: "", slot: null }])}>
+            Add filament
+          </button>
+        </div>
+      </div>
+      <div className="simple-checks">
+        <div className="simple-check">
+          <label className="slice-check">
+            <input type="checkbox" checked={useSupports} aria-describedby={`${hintId}-supports`} onChange={(event) => {
+              setSupports(event.target.checked);
+              live.edit({ supports: event.target.checked });
+            }} />
+            Easy-removal supports
+          </label>
+          <SettingSource setting={stateOf("supports")} onRevert={live.revert} />
+          <p className="slice-note" id={`${hintId}-supports`}>Holds up parts that would print in the air.</p>
+        </div>
+        <div className="simple-check">
+          <label className="slice-check">
+            <input type="checkbox" checked={useBrim} aria-describedby={`${hintId}-brim`} onChange={(event) => {
+              setBrim(event.target.checked);
+              live.edit({ brimType: event.target.checked ? "outer" : "none" });
+            }} />
+            Snap-off brim, for tall or narrow parts
+          </label>
+          <SettingSource setting={stateOf("brimType")} onRevert={live.revert} />
+          <p className="slice-note" id={`${hintId}-brim`}>A thin edge on the bed that keeps corners from lifting.</p>
+        </div>
+        {live.session?.capabilities?.hasCalibrationToggle !== false && (
+          <div className="simple-check">
+            <label className="slice-check">
+              <input type="checkbox" checked={useCalibration} disabled={!autoCalibrate} aria-describedby={`${hintId}-calibration`}
+                onChange={(event) => {
+                  setCalibration(event.target.checked);
+                  live.edit({ calibration: event.target.checked });
+                }} />
+              Calibrate before printing
+            </label>
+            <SettingSource setting={stateOf("calibration")} onRevert={live.revert} />
+            <p className="slice-note" id={`${hintId}-calibration`}>
+              {autoCalibrate ? "Levels and tunes flow first. Adds a few minutes." : "Off for TPU and for a measured pressure advance."}
+            </p>
+          </div>
+        )}
+      </div>
+
+      <AdvancedSettingsDrawer
+        open={advanced}
+        onOpen={setAdvanced}
+        // Without a shared setup, a style picked here still shows.
+        settings={live.session ? settings : [{ key: "supportStyle", label: "Support style", group: "supports", value: draft.supportStyle || null, source: "preset" }, ...OVERRIDE_FIELDS.map((f) => ({ key: f.key, label: f.label, group: "", value: null, source: "preset" as const }))]}
+        groups={groups}
+        warnings={warnings}
+        typed={typed}
+        filaments={filaments.length}
+        changed={custom}
+        onEdit={editSetting}
+        onRevert={live.revert}
+        onFix={live.fix}
+        onClear={() => {
+          setDraft(draftOf({}));
+          setPresetSettings({});
+          live.revert(null, "ai");
+        }}
+      >
+        {profile}
+      </AdvancedSettingsDrawer>
+
+      <Place to={panes?.footer}>
+        <div className="studio-actions">
+          <button type="button" className="slice-go cta" disabled={blocked || why !== null || settling} aria-describedby={why ? `${hintId}-why` : undefined} onClick={() => {
+            onSlice({
+              ...(layoutNeeded && report.kind === "ready" ? { layout: report.layout } : {}),
+              ...(Object.keys(everything).length > 0 ? { overrides: everything } : {}),
+              ...(routed ? { slots, keepSlots: true } : {}),
+              ...(inSlots.some(Boolean) ? { loaded: inSlots } : {}),
+              ...(turnsCalibrationOff(materials, measured, calibration) ? { skipCalibration: true } : {}),
+              process,
+              filaments: chosen.map((f) => ({ name: f.name, pressureAdvance: f.pressureAdvance ?? null })),
+              purpose,
+              supports: useSupports,
+              brim: useBrim,
+            });
+          }}>
+            {label}
+          </button>
+          {why ? <p className="studio-why" id={`${hintId}-why`}>{why}</p> : next}
+        </div>
+      </Place>
     </>
   );
 }
@@ -469,7 +568,7 @@ function MachinePresets({ machine, ...rest }: RunProps & {
 
 /** Pick a saved model, a printer and presets, then slice. */
 export function SliceForm({
-  candidates, picked = "", onPick, onModels, onInputs, modelsKey, busy, ended = null, waste, start = null, onSlice,
+  candidates, picked = "", onPick, onModels, onInputs, modelsKey, busy, ended = null, waste, start = null, panes, sliced, status, next, onSlice,
 }: {
   /** Models to start on, best first. Names that can't be sliced are passed over. */
   candidates: string[];
@@ -489,6 +588,14 @@ export function SliceForm({
   waste?: WasteReduction;
   /** Where the plate starts, when the viewport handed a model over. */
   start?: PlateStart | null;
+  /** Where the studio wants each part. */
+  panes?: StudioPanes;
+  /** Sliced files the file switcher offers beside the models, and the open one. */
+  sliced?: { files: string[]; open: string | null; onOpen: (name: string) => void };
+  /** Says whether the open file is sliced. */
+  status?: ReactNode;
+  /** What comes after a slice, beside the button. */
+  next?: ReactNode;
   onSlice: (request: SliceRequest) => void;
 }) {
   // The slice that had ended when a download was asked for.
@@ -520,7 +627,19 @@ export function SliceForm({
   const [catalog, saved] = state.value;
   const models = saved.filter(sliceable);
   if (models.length === 0) {
-    return <p>Import an STL, 3MF or OBJ model in Viewport to slice it here.</p>;
+    return (
+      <>
+        <p>Import an STL, 3MF or OBJ model in Viewport to slice it here.</p>
+        {panes && (
+          <Place to={panes.footer}>
+            <div className="studio-actions">
+              <button type="button" className="slice-go cta" disabled>Slice</button>
+              <p className="studio-why">There is no model to slice yet. Drop one on the canvas.</p>
+            </div>
+          </Place>
+        )}
+      </>
+    );
   }
   const offerDownload = !catalog.slicerInstalled && catalog.slicerProblem === null;
   const engine = engineName(catalog.slicer);
@@ -563,35 +682,53 @@ export function SliceForm({
     onReset: () => setEdited({ source, plate: startPlate(source) }),
   };
 
+  const openSliced = sliced?.open ?? null;
+  const slicedFiles = sliced ? [...new Set([...(openSliced ? [openSliced] : []), ...sliced.files])] : [];
+
   return (
-    <section className="slice-form" aria-label="Slice a model">
-      <div className="slice-row">
-        <label className="slice-field slice-wide">
-          <span>Model</span>
-          <select value={source} onChange={(event) => {
-            setModel(event.target.value);
-            setEdited(null);
-            onPick?.(event.target.value);
-          }}>
-            {models.map((m) => <option key={m.name}>{m.name}</option>)}
-          </select>
-        </label>
-        <label className="slice-field">
-          <span>Printer</span>
-          <select value={printer?.model ?? ""} onChange={(event) => {
-            const machines = catalog.printers.find((p) => p.model === event.target.value)?.machines ?? [];
-            pickMachine(machines.find((m) => m.endsWith(" 0.4 nozzle")) ?? machines[0] ?? null);
-          }}>
-            {catalog.printers.map((p) => <option key={p.model}>{p.model}</option>)}
-          </select>
-        </label>
-        <label className="slice-field">
-          <span>Nozzle</span>
-          <select value={current} onChange={(event) => pickMachine(event.target.value)}>
-            {printer?.machines.map((m) => <option key={m} value={m}>{nozzleLabel(printer.model, m)}</option>)}
-          </select>
-        </label>
-      </div>
+    <section className="slice-form" aria-label="Slice a model" data-studio={panes ? "true" : undefined}>
+      <Place to={panes?.header}>
+        <div className="slice-row studio-selects">
+          <label className="slice-field slice-wide">
+            <span>Model</span>
+            <select value={openSliced ?? source} onChange={(event) => {
+              const name = event.target.value;
+              if (sliced && slicedFiles.includes(name)) {
+                sliced.onOpen(name);
+                return;
+              }
+              setModel(name);
+              if (name !== source) setEdited(null);
+              onPick?.(name);
+            }}>
+              {slicedFiles.length === 0 ? models.map((m) => <option key={m.name}>{m.name}</option>) : (
+                <>
+                  <optgroup label="Models">{models.map((m) => <option key={m.name}>{m.name}</option>)}</optgroup>
+                  <optgroup label="Sliced files">
+                    {slicedFiles.map((name) => <option key={name} value={name}>{name.replace(/^known-good\//, "")}</option>)}
+                  </optgroup>
+                </>
+              )}
+            </select>
+          </label>
+          {status}
+          <label className="slice-field">
+            <span>Printer</span>
+            <select value={printer?.model ?? ""} onChange={(event) => {
+              const machines = catalog.printers.find((p) => p.model === event.target.value)?.machines ?? [];
+              pickMachine(machines.find((m) => m.endsWith(" 0.4 nozzle")) ?? machines[0] ?? null);
+            }}>
+              {catalog.printers.map((p) => <option key={p.model}>{p.model}</option>)}
+            </select>
+          </label>
+          <label className="slice-field slice-slot">
+            <span>Nozzle</span>
+            <select value={current} onChange={(event) => pickMachine(event.target.value)}>
+              {printer?.machines.map((m) => <option key={m} value={m}>{nozzleLabel(printer.model, m)}</option>)}
+            </select>
+          </label>
+        </div>
+      </Place>
       {catalog.problems?.map((why) => <p key={why} className="slice-note">Printer presets left out. {why}</p>)}
       <MachinePresets
         key={current}
@@ -600,7 +737,10 @@ export function SliceForm({
         waste={waste ?? DEFAULT_WASTE_REDUCTION}
         board={board}
         blocked={busy || catalog.slicerProblem !== null}
-        blockedBy={busy ? "A model is slicing. Wait for it to finish, or stop it." : null}
+        blockedBy={busy ? "A model is slicing. Wait for it to finish, or stop it." : catalog.slicerProblem}
+        panes={panes}
+        catalog={catalog.settings}
+        next={next}
         setup={JSON.stringify([plateKey(plate, models), current, waste])}
         source={source}
         onInputs={onInputs}
@@ -619,11 +759,13 @@ export function SliceForm({
           });
         }}
       />
-      <p className="slice-note">
-        {catalog.slicerProblem ?? (offerDownload
-          ? `One-time download. The ${engine} runs silently inside ${COMPANION_NAME}. Pick another under Slicer engines in Settings.`
-          : `Slices with ${catalog.slicer}. Pick another under Slicer engines in Settings.`)}
-      </p>
+      {catalog.slicerProblem === null && (
+        <p className="slice-note">
+          {offerDownload
+            ? `One-time download. The ${engine} runs silently inside ${COMPANION_NAME}. Pick another under Slicer engines in Settings.`
+            : `Slices with ${catalog.slicer}. Pick another under Slicer engines in Settings.`}
+        </p>
+      )}
     </section>
   );
 }

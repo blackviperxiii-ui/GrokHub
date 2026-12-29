@@ -13,6 +13,7 @@ import {
   type FleetView,
   type TelemetryView,
 } from "./api";
+import { PREPARING, PREPARING_NOTE } from "./printerState";
 import { CameraFeed } from "./CameraFeed";
 import { clearPrintLabPrinter } from "./contextView";
 import { CfsTray } from "./CfsTray";
@@ -434,7 +435,8 @@ function PrinterCard({
           {telemetry?.reachable && (
             <>
               <p>{telemetry.model ?? telemetry.bucket ?? "Printer"}</p>
-              <p>{telemetry.state ?? "unknown"}</p>
+              <p>{telemetry.state === PREPARING ? "preparing" : (telemetry.state ?? "unknown")}</p>
+              {telemetry.state === PREPARING && <p className="note">{PREPARING_NOTE}</p>}
               {telemetry.message && (
                 <p className="print-lab-fault" role="alert">
                   {telemetry.message}

@@ -98,7 +98,7 @@ describe("the setup shared with Print Lab Chat", () => {
   it("sends a value set by hand and keeps it when the AI changes another", async () => {
     const user = userEvent.setup();
     const { slice, onSlice } = await open();
-    await user.click(screen.getByText("Overrides"));
+    await user.click(screen.getByText("Advanced settings"));
     await user.type(screen.getByLabelText("Walls"), "6");
     expect(sessionApi.sessionEdit).toHaveBeenLastCalledWith({ walls: 6 });
     await user.click(screen.getByLabelText("Calibrate before printing"));
@@ -114,7 +114,7 @@ describe("the setup shared with Print Lab Chat", () => {
   it("leaves a half-typed number alone", async () => {
     const user = userEvent.setup();
     await open();
-    await user.click(screen.getByText("Overrides"));
+    await user.click(screen.getByText("Advanced settings"));
     await user.type(screen.getByLabelText("Infill (%)"), "150");
     act(() => announce(next({ settings: [setting("walls", "Walls", 3, { source: "ai", why: "Stiffer." }), setting("infill", "Infill", 15, { source: "user" })] })));
     expect(screen.getByLabelText("Infill (%)")).toHaveValue(150);
@@ -213,7 +213,7 @@ describe("the setup shared with Print Lab Chat", () => {
     const user = userEvent.setup();
     render(<SliceForm candidates={["part.stl"]} modelsKey={0} busy={false} onSlice={vi.fn()} />);
     await waitFor(() => expect(sessionApi.sessionSync).toHaveBeenCalled());
-    await user.click(screen.getByText("Overrides"));
+    await user.click(screen.getByText("Advanced settings"));
     await user.type(screen.getByLabelText("Walls"), "5");
     expect(sessionApi.sessionEdit).not.toHaveBeenCalled();
     await act(async () => reply());
@@ -230,7 +230,7 @@ describe("the setup shared with Print Lab Chat", () => {
       const state = next({ settings: [setting("walls", "Walls", 2), setting("infill", "Infill", 8, { source: "user" })] });
       reply = () => resolve({ state });
     }));
-    await user.click(screen.getByText("Overrides"));
+    await user.click(screen.getByText("Advanced settings"));
     await user.type(screen.getByLabelText("Infill (%)"), "8");
     act(() => announce(next({
       settings: [setting("walls", "Walls", 5, { source: "ai", why: "Stiffer." }), setting("infill", "Infill", 8, { source: "user" })],

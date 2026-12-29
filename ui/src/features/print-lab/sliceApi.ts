@@ -1,6 +1,6 @@
 import { call, subscribe } from "../../transport";
 import type { WasteReduction } from "./sendApi";
-import type { SettingValue } from "./sessionApi";
+import type { SettingGroup, SettingValue } from "./sessionApi";
 import type { BuildVolume } from "./volume";
 
 export interface SlicerCatalog {
@@ -12,6 +12,8 @@ export interface SlicerCatalog {
   slicerProblem: string | null;
   /** `machines` holds one exact preset name per nozzle. */
   printers: { model: string; machines: string[] }[];
+  /** Every setting in its eight groups, with what each one takes. */
+  settings?: SettingGroup[];
   /** Preset files the person added that couldn't be read, and why. */
   problems?: string[];
 }

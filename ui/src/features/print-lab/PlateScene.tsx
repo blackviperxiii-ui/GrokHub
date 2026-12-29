@@ -1,5 +1,5 @@
 import { Canvas, useThree, type ThreeEvent } from "@react-three/fiber";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import * as THREE from "three";
 import type { Vec3 } from "./plateApi";
 import type { Footprint } from "./plateLayout";
@@ -70,13 +70,15 @@ function PlateModel({ item, volume, selected, onSelect, onFace, onGrab }: {
 }
 
 /** Every model on the plate, on the Z-up bed. */
-export function PlateScene({ items, volume, selected, onSelect, onFace, onDrag }: {
+export function PlateScene({ items, volume, selected, onSelect, onFace, onDrag, children }: {
   items: SceneItem[];
   volume: PrinterVolume;
   selected: number | null;
   onSelect: (id: number) => void;
   onFace?: (id: number, normal: Vec3) => void;
   onDrag?: (id: number, dx: number, dy: number) => void;
+  /** Tools that float over the plate, beside the camera views. */
+  children?: ReactNode;
 }) {
   const rig = useRef<CameraRig>(null);
   const endDrag = useRef<(() => void) | null>(null);
@@ -91,12 +93,14 @@ export function PlateScene({ items, volume, selected, onSelect, onFace, onDrag }
     return { model, plate: volume.size };
   }, [items, volume, x, y, z]);
   useEffect(() => () => endDrag.current?.(), []);
-  // The plate sits in a long form, so the wheel scrolls the page past it.
+  // On a page that scrolls, the wheel scrolls it past the plate. Elsewhere it zooms.
   useEffect(() => {
     const element = stage.current;
     if (!element) return;
     const wheel = (event: WheelEvent) => {
-      if (!event.ctrlKey && !event.metaKey) event.stopPropagation();
+      const page = element.closest(".page-shell");
+      const scrolls = page !== null && page.scrollHeight > page.clientHeight + 1;
+      if (scrolls && !event.ctrlKey && !event.metaKey) event.stopPropagation();
     };
     element.addEventListener("wheel", wheel, { capture: true });
     return () => element.removeEventListener("wheel", wheel, { capture: true });
@@ -158,13 +162,16 @@ export function PlateScene({ items, volume, selected, onSelect, onFace, onDrag }
         ))}
         <Controls scene={scene} rigRef={rig} />
       </Canvas>
-      <div className="print-lab-stage-views" role="group" aria-label="Plate camera view">
-        {PRESETS.map(({ view, label, title }) => (
-          <button key={view} type="button" title={title} onClick={() => show(view)}>{label}</button>
-        ))}
+      <div className="slice-plate-tools">
+        {children}
+        <div className="float-group" role="group" aria-label="Plate camera view">
+          {PRESETS.map(({ view, label, title }) => (
+            <button key={view} type="button" title={title} onClick={() => show(view)}>{label}</button>
+          ))}
+        </div>
       </div>
       <p className="print-lab-stage-hint">
-        {onFace ? "Click a face to lay it on the bed" : onDrag ? "Drag a model to move it • Drag the bed to orbit" : "Click a model to select it • Drag to orbit"} • Ctrl + scroll to zoom
+        {onFace ? "Click a face to lay it on the bed" : onDrag ? "Drag a model to move it • Drag the bed to orbit" : "Click a model to select it • Drag to orbit"} • Scroll or Ctrl + scroll to zoom
       </p>
     </div>
   );

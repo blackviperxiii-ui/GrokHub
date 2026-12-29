@@ -1,4 +1,4 @@
-import { Activity, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Activity, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { errorText } from "../../errorText";
 import { PageShell } from "../../LayoutPrimitives";
 import { PageHead } from "../../ui";
@@ -10,11 +10,13 @@ import { HalotTab } from "./HalotTab";
 import { HeadlessPreviews } from "./HeadlessPreviews";
 import { sessionModel, sessionTab } from "./sessionApi";
 import { PrintersTab } from "./PrintersTab";
-import { PrintLabChat, PrintLabChatToggle } from "./PrintLabChat";
+import { printLabChat } from "./chatStore";
+import { PrintLabChat, PrintLabChatToggle, waitingAsks } from "./PrintLabChat";
 import { followOutputs } from "./printLabEvents";
 import { isSendable } from "./sendable";
 import { sliceable, type PlateStart } from "./SliceForm";
 import { SlicerTab } from "./SlicerTab";
+import { useStudioLayout } from "./useStudioLayout";
 import { Viewport } from "./Viewport";
 import { VisionAlertsBanner } from "./VisionGuard";
 import "./PrintLab.css";
@@ -122,6 +124,13 @@ export function PrintLab({
       live = false;
     };
   }, [importPath]);
+  const body = useRef<HTMLDivElement>(null);
+  const layout = useStudioLayout(body);
+  const chat = useSyncExternalStore(printLabChat.subscribe, printLabChat.get);
+  const inSlicer = tab === "slicer";
+  // Without room for a third column, the chat is a tab of the inspector.
+  const chatInRail = inSlicer && layout !== "wide";
+
   function open(next: PrintLabTab) {
     if (next !== "slicer") setStart(null);
     setTab(next);
@@ -130,7 +139,7 @@ export function PrintLab({
     onMove: (index) => open(PRINT_LAB_TABS[index] ?? tab),
   });
   return (
-    <PageShell className="print-lab" aria-label="Print Lab">
+    <PageShell className="print-lab" aria-label="Print Lab" data-studio={inSlicer ? layout : undefined}>
       <PageHead title="Print Lab">View a model, check the fleet, and keep filament straight.</PageHead>
       {importError && <p role="alert">{importError}</p>}
       <div className="print-lab-bar">
@@ -155,10 +164,10 @@ export function PrintLab({
             </button>
           ))}
         </div>
-        <PrintLabChatToggle />
+        {!chatInRail && <PrintLabChatToggle />}
       </div>
       {tab !== "printers" && <VisionAlertsBanner onOpen={() => open("printers")} />}
-      <div className="print-lab-body">
+      <div ref={body} className="print-lab-body">
         <div role="tabpanel" id={`print-lab-panel-${tab}`} aria-labelledby={`print-lab-tab-${tab}`}>
           {tab === "viewport" && (
             <>
@@ -187,6 +196,12 @@ export function PrintLab({
                 onSaved={onSaved}
                 modelsKey={modelsKey}
                 start={start}
+                chat={chatInRail ? {
+                  open: chat.open,
+                  onOpen: printLabChat.setOpen,
+                  waiting: waitingAsks(chat.asks) > 0,
+                  panel: <PrintLabChat model={pickedModel} onOpenChat={onOpenChat} inRail />,
+                } : undefined}
               />
             </Activity>
           )}
@@ -202,7 +217,7 @@ export function PrintLab({
           )}
           {tab === "halot" && <HalotTab />}
         </div>
-        <PrintLabChat model={pickedModel} onOpenChat={onOpenChat} />
+        {!chatInRail && <PrintLabChat model={pickedModel} onOpenChat={onOpenChat} />}
       </div>
     </PageShell>
   );

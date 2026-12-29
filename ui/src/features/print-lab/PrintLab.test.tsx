@@ -637,6 +637,7 @@ describe("PrintLab", () => {
     const { rerender, unmount } = render(page("visible"));
     const user = userEvent.setup();
     await user.click(await screen.findByRole("tab", { name: "Slicer" }));
+    await user.click(screen.getByRole("tab", { name: "Send to Printer" }));
     expect(screen.getByRole("button", { name: "Upload & print" })).toBeDisabled();
     rerender(page("hidden"));
     // Written by a shell command, not the slice tool.

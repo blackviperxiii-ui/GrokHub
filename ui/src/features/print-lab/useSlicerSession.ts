@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorText } from "../../errorText";
 import {
-  onSessionChange, sessionEdit, sessionFix, sessionRevert, sessionSync,
-  type SessionReply, type SessionSelection, type SettingValue, type SlicerSession,
+  onSessionChange, sessionEdit, sessionFix, sessionRevert, sessionSync, sessionTune,
+  type SessionReply, type SessionSelection, type SettingValue, type SlicerSession, type TuneGoal, type TuneReport,
 } from "./sessionApi";
 
 /** Dragging a model on the plate changes the selection many times a second. */
@@ -17,6 +17,8 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
   const [error, setError] = useState<string | null>(null);
   const [synced, setSynced] = useState<string | null>(null);
   const [saving, setSaving] = useState(0);
+  const [tuned, setTuned] = useState<{ report: TuneReport; about: string | null } | null>(null);
+  const [tuning, setTuning] = useState(false);
   const wanted = selection === null ? null : JSON.stringify(selection);
   const now = useRef({
     latest: null as SlicerSession | null, saving: 0, synced: null as string | null, wanted, onAdopt,
@@ -119,6 +121,17 @@ export function useSlicerSession(selection: SessionSelection | null, onAdopt: (s
     current: session !== null && saving === 0 && synced === wanted,
     notes,
     error,
+    /** What the last Auto-Tune did, until something else is picked. */
+    tuned: tuned?.about === wanted ? tuned.report : null,
+    tuning,
+    tune: useCallback((goal: TuneGoal) => {
+      const about = now.current.wanted;
+      setTuning(true);
+      start(() => sessionTune(goal).then((reply) => {
+        if (reply.tuned) setTuned({ report: reply.tuned, about });
+        return reply;
+      }).finally(() => setTuning(false)));
+    }, [start]),
     edit: useCallback((edits: Record<string, SettingValue | null>) => send(() => sessionEdit(edits)), [send]),
     revert: useCallback((keys: string[] | null, to: "ai" | "preset") => send(() => sessionRevert(keys, to)), [send]),
     fix: useCallback((rule: string) => send(() => sessionFix(rule)), [send]),
