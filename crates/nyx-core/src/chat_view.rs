@@ -1255,6 +1255,53 @@ const THOUGHT_TAGS: &[ThoughtTag] = &[
     },
 ];
 
+/// Where the words of the thinking that opens at `at` start, and where the
+/// block ends. No end means it never closes. `spoke` says the reply's own words
+/// have started. `past_call` says where the call around a place ends.
+pub(crate) fn thinking_at(
+    text: &str,
+    at: usize,
+    spoke: bool,
+    mut past_call: impl FnMut(usize) -> Option<usize>,
+) -> Option<(usize, Option<usize>)> {
+    let (tag, from) = THOUGHT_TAGS
+        .iter()
+        .filter(|tag| !(tag.leading && spoke))
+        .find_map(|tag| {
+            // Muse's opener has a word in front of its bracket.
+            let start = at.checked_sub(tag.open.find(['<', '['])?)?;
+            let opens = text.get(start..)?.starts_with(tag.open)
+                && !crate::reply_code::quoted(text, start, tag.open);
+            opens.then_some((tag, start + tag.open.len()))
+        })?;
+    let nested = tag.nests.then_some(tag.open);
+    let (mut depth, mut words, mut end, mut next) = (1, false, None, from);
+    while let Some((step, token)) =
+        first_tag(&text[next..], tag.close.iter().copied().chain(nested))
+    {
+        let found = next + step;
+        words |= !text[next..found].trim().is_empty();
+        if let Some(end) = past_call(found) {
+            next = end;
+            continue;
+        }
+        next = found + token.len();
+        if crate::reply_code::quoted(text, found, token) {
+            continue;
+        }
+        if nested == Some(token) {
+            depth += usize::from(words);
+            continue;
+        }
+        depth -= 1;
+        end = Some(next);
+        if depth == 0 {
+            break;
+        }
+    }
+    Some((from, end))
+}
+
 /// The first of `tags` in `s`, with where it starts.
 fn first_tag<'a>(s: &str, tags: impl IntoIterator<Item = &'a str>) -> Option<(usize, &'a str)> {
     tags.into_iter()

@@ -7,6 +7,7 @@
 //! never dropped: it comes back as [`Settled::Malformed`] with the reason, or,
 //! next to calls that can be read, as a call that fails and says why.
 
+use nyx_core::reply_code::{quoted, PAIRS};
 use serde_json::{json, Value};
 
 use super::local_harmony::offered_tool_names;
@@ -275,19 +276,6 @@ fn split_reply(text: &str) -> (String, String) {
         }
         rest = body;
     }
-}
-
-/// How thinking opens and closes in the text formats.
-pub(super) const PAIRS: [(&str, &str); 3] = [
-    ("<think>", "</think>"),
-    ("<|channel>thought", "<channel|>"),
-    ("[THINK]", "[/THINK]"),
-];
-
-/// The `tag` at `at` stands between quotes: the model is talking about it.
-pub(super) fn quoted(text: &str, at: usize, tag: &str) -> bool {
-    let quote = text[..at].chars().next_back();
-    matches!(quote, Some('`' | '"' | '\'')) && text[at + tag.len()..].chars().next() == quote
 }
 
 /// The opener a closer in `text` is missing, when there is one.
@@ -1134,6 +1122,9 @@ mod tests {
             format!("````markdown\n```xml\n{call}\n```\n{call}\n````"),
             format!("Example: ```xml\n{call}\n```\nThat is all."),
             format!("```xml\nIt ends with `</think>`.\n{call}\n```"),
+            format!("\u{4f7f}\u{7528}`{call}`\u{6765}"),
+            format!("the tag`{call}`"),
+            format!("`\n{call}\n`"),
             format!("<think>Show it.</think>```\nIt ends with </think>\n{call}\n```"),
         ] {
             let (settled, turn) = settle(Family::Qwen, &text);

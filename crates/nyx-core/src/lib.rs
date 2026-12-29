@@ -135,6 +135,7 @@ pub mod hub_mode;
 pub mod matter_bridge;
 pub mod matter_sidecar;
 pub mod recap;
+pub mod reply_code;
 pub mod thread_otbr;
 pub use nyx_proto::hub_sync;
 pub mod creative_moments;
