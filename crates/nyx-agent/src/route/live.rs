@@ -94,6 +94,9 @@ pub struct RouteCall<'a> {
     pub signature: &'a str,
     /// R3a: the step's data is marked sensitive (the local privacy route; off by default).
     pub sensitive: bool,
+    /// The request holds something private ([`super::private_text`]), so no
+    /// free model that may train on it is picked for it.
+    pub private_text: bool,
     /// R3a: you granted sending sensitive data to the cloud.
     pub cloud_grant: bool,
     /// The step offers a send, delete, credential or other hard-class tool.
@@ -108,6 +111,13 @@ pub struct RouteCall<'a> {
     pub step_up: bool,
     /// Project chat "Local models only and nonstop coding" is enabled for this project.
     pub code_local_only: bool,
+}
+
+impl RouteCall<'_> {
+    /// Marked private, or its text shows it is.
+    fn private(&self) -> bool {
+        self.sensitive || self.private_text
+    }
 }
 
 /// How the call went. Counts and ids only.
@@ -710,6 +720,8 @@ pub struct Decision {
     pub goal: Option<super::goal::RouteGoal>,
     /// Local-only evidence: alternative policy picks, never dispatched.
     pub comparison: Option<super::log::RouteComparison>,
+    /// The lane the step is in, and why.
+    pub placed: Option<super::cost_aware::Placed>,
 }
 
 impl Decision {
@@ -730,6 +742,17 @@ impl Decision {
     /// The router sent this step to the on-device model (R3a; never while the flag is off).
     pub fn on_device(&self) -> bool {
         self.live && !self.paused() && self.route.provider == super::local::PROVIDER_LOCAL
+    }
+
+    /// The step left the free lane for a model no new decision picked.
+    pub(super) fn left_free(&mut self, reason: super::cost_aware::Reason, here: bool) {
+        use super::cost_aware::Lane;
+        self.route.rule_ids.retain(|r| !r.starts_with("cost:"));
+        self.route.rule_ids.push(reason.code().into());
+        if let Some(placed) = &mut self.placed {
+            placed.lane = if here { Lane::Local } else { Lane::Frontier };
+            placed.reason = Some(reason);
+        }
     }
 
     /// The router sent this step to a provider you added (R3b): only with its key and your grant.
@@ -845,7 +868,17 @@ pub(crate) fn new_user_turn_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn call_turn(call: &RouteCall<'_>) -> u64 {
+/// The chat a call belongs to: what the pill, a one-turn override and the
+/// lane of the turn are kept under.
+pub(super) fn chat_key<'a>(call: &RouteCall<'a>) -> &'a str {
+    if call.session.trim().is_empty() {
+        call.episode
+    } else {
+        call.session
+    }
+}
+
+pub(super) fn call_turn(call: &RouteCall<'_>) -> u64 {
     call.turn_id.unwrap_or_else(|| turn_hash(call.text))
 }
 
@@ -1199,11 +1232,7 @@ fn decide_inspect_inner(
     }
     // Key by the chat session so the pill, the one-turn override, and later
     // steps of this turn all look up the same conversation.
-    let steer_key = if call.session.trim().is_empty() {
-        call.episode
-    } else {
-        call.session
-    };
+    let steer_key = chat_key(call);
     let route_steer = super::route_mode::steer(config_dir, steer_key);
     // Always Local / Keep Local: same local-only gate as the Settings offline
     // switch. `offline` opens the local pick; `offline_switch` then refuses
@@ -1306,7 +1335,7 @@ fn decide_inspect_inner(
     // Local / offline already set the local-only gate, so this pin stays off.
     let prefer_cloud = (route_steer.prefer_cloud || super::prefs::read(config_dir).prefer_cloud)
         && !route_steer.force_local;
-    let stage = (facing && !retry && call.provider != PROVIDER_GROK_BUILD)
+    let mut stage = (facing && !retry && call.provider != PROVIDER_GROK_BUILD)
         .then(|| {
             use super::escalate::Frontier;
             use super::stages::{decide, Limits, Side, StageInput};
@@ -1732,6 +1761,7 @@ fn decide_inspect_inner(
                         ctx_tokens: call.ctx_tokens,
                     },
                     sensitive: call.sensitive,
+                    private: call.private(),
                     facing,
                     local: !route.no_route
                         && !fallback
@@ -1744,6 +1774,331 @@ fn decide_inspect_inner(
     if let Some(choice) = &chosen {
         super::free_roster::apply(choice, &mut route, &reg);
     }
+    // The cheapest lane that can take the step, when nobody picked a model.
+    let private = nyx_core::offline::enabled()
+        || (input.local.sensitive && !input.local.cloud_grant && !route_steer.force_local);
+    let fallback = route
+        .rule_ids
+        .iter()
+        .any(|r| r == "local:cloud_down" || r == "local:no_keys");
+    let router_kept_it_here =
+        !route.no_route && !fallback && super::local::is_local_model(&reg, &route.model);
+    let before = super::cost_aware::placed(steer_key, turn);
+    let left_free =
+        super::free_gate::left_lane().or_else(|| super::cost_aware::left_free(steer_key, turn));
+    let pin = {
+        use super::cost_aware::{Lane, Pin};
+        use super::stages::Reason as Stage;
+        if let Some(reason) = left_free {
+            Some(Pin::LeftFree(reason))
+        } else if retry {
+            // Another cloud model failed: the router's own fallbacks have it.
+            before
+                .as_ref()
+                .filter(|p| p.lane == Lane::Local)
+                .map(|_| Pin::LeftLocal)
+        } else {
+            match stage.map(|v| v.reason) {
+                Some(Stage::LocalOnly) => None,
+                Some(Stage::RetryFrontier) => Some(Pin::Paid),
+                Some(Stage::PreferCloud) => Some(Pin::PreferCloud),
+                Some(Stage::StruckOut) => Some(Pin::LeftLocal),
+                // No hardware plan judged it: a pick for this computer stands.
+                None if router_kept_it_here => None,
+                _ => Some(Pin::Auto),
+            }
+        }
+    };
+    // Just connected: until OpenRouter's list is read there is no free lane to
+    // weigh, so a free model the router picked from the registry stands.
+    let list_unread = !route.no_route
+        && super::providers::is_free_model(&route.model)
+        && super::cost_aware::enabled(config_dir)
+        && super::free_roster::read_at(config_dir) == 0;
+    if list_unread && call.private() && input.named_model.is_none() && trains_on_it(&route.model) {
+        let mut quiet = (*reg).clone();
+        quiet.models.retain(|id, _| !trains_on_it(id));
+        route = Router::choose(&input, &quiet, &profiles, &table, now_ms);
+    }
+    let nobody_picked = chosen.is_none()
+        && !list_unread
+        && facing
+        && call.provider != PROVIDER_GROK_BUILD
+        && call.providers
+        && !held
+        && !is_offline
+        && !call.adult
+        && !super::adult::refusal_prone(call.text)
+        && !code_local_only
+        && !route_steer.force_local
+        && !(input.local.sensitive && !input.local.cloud_grant)
+        && input.voice_reply.is_none()
+        && input.named_model.is_none()
+        && agent_tier.is_none()
+        && super::providers::openrouter::pick(config_dir).is_none()
+        && !super::free_roster::on(config_dir);
+    let mut chosen = chosen;
+    let mut placed = None;
+    let mut paid_reg = None;
+    if let Some(pin) = pin.filter(|_| nobody_picked) {
+        use super::cost_aware::{
+            self as cost, Free, Input, Lane, Local, LocalModel, Pin, Placed, Quota, Reason,
+        };
+        use super::stages::{Reason as Stage, Side, Verdict};
+        let free_on = cost::enabled(config_dir);
+        let mut task = cost::classify(&cost::Signals {
+            text: call.text,
+            ask: ask.as_ref(),
+            class: call.class,
+            score: (d * 100.0).round() as u8,
+            ctx_tokens: call.ctx_tokens,
+            output_tokens: size_est.expected_output_tokens,
+            images: call.images.max(u32::from(call.needs_image)),
+            planned_tools: call.planned_tools,
+            tool_steps: size_est.expected_tool_steps,
+            plan_mode: call.plan_mode,
+            hard_tool: call.hard_tool,
+            tools: call.needs_tools,
+        });
+        task.hard |= steer == super::ladder::Steer::Harder;
+        // What a paid model would take: asked first, since "is one there" and
+        // "which one does this save" are the same question.
+        let account = input.quota.openrouter.clone();
+        let view = paid_view(&reg, openrouter_paid(&account));
+        let paid_ids: Vec<&str> = view
+            .models
+            .keys()
+            .map(String::as_str)
+            .filter(|id| !input.user_bench.matches_model(id))
+            .collect();
+        let paid_route = super::cloud_reachable(&view, &profiles, false, &spend, &paid_ids, now_ms)
+            .then(|| {
+                let mut ask_paid = input.clone();
+                if !stage.is_some_and(|v| v.side == Side::Frontier) {
+                    ask_paid.stage = Some(Verdict {
+                        side: Side::Frontier,
+                        reason: Stage::Difficulty,
+                    });
+                }
+                ask_paid.local_warm = false;
+                ask_paid.local_coding_first = false;
+                ask_paid.fleet_gpu_available = false;
+                ask_paid.episode_model = sticky.as_deref().filter(|m| view.get(m).is_some());
+                ask_paid.pin_turns = pin_turns.filter(|_| ask_paid.episode_model.is_some());
+                Router::choose(&ask_paid, &view, &profiles, &table, now_ms)
+            })
+            .filter(|r| !r.no_route && view.get(&r.model).is_some());
+        let paid = paid_route.is_some();
+        let need = nyx_core::model_registry::free_roster::Need {
+            tools: call.needs_tools,
+            vision: call.needs_image || call.images > 0,
+            structured: false,
+            ctx_tokens: call.ctx_tokens,
+        };
+        let quota = Quota::load(config_dir, now_ms);
+        let models = super::free_roster::lane_models(
+            config_dir,
+            &need,
+            call.private(),
+            &account,
+            &spend.providers,
+            now_ms,
+        );
+        let shifts = super::telemetry::free_shifts(config_dir);
+        let best = cost::best_of(&task, &models, |c| {
+            shifts.get(c.as_str()).copied().unwrap_or(0)
+        });
+        let local = Local::read(
+            stage,
+            input.local.enabled,
+            may_use_warm(true),
+            off_device || (code_holds_local && chat_online_first),
+        );
+        // The stages lock a loop to its side only where no pin or busy machine
+        // speaks first. Away from this computer those change nothing.
+        let looping = match stage.map(|v| v.reason) {
+            Some(Stage::LoopLock) => true,
+            Some(Stage::StruckOut | Stage::PreferCloud | Stage::Contended) | None => {
+                !retry && before.as_ref().is_some_and(|p| p.lane != Lane::Local)
+            }
+            _ => false,
+        };
+        // A tool loop stays with the model that started it, while that model
+        // can still take it and the loop stays short.
+        let kept = before.as_ref().filter(|_| looping).map(|p| {
+            if !p.on_free_lane() {
+                return (
+                    Some(cost::Choice {
+                        lane: p.lane,
+                        reason: p.reason,
+                    }),
+                    None,
+                );
+            }
+            let on = sticky.as_deref().and_then(super::free_roster::free_wire);
+            let wire = models
+                .iter()
+                .find(|m| Some(m.as_str()) == on)
+                .or(models.first())
+                .filter(|_| free_on && quota.open());
+            let long = paid && steps > cost::MOST_FREE_CALLS;
+            match wire {
+                Some(wire) if !long => (
+                    Some(cost::Choice {
+                        lane: Lane::FreeCloud,
+                        reason: p.reason,
+                    }),
+                    Some(wire.clone()),
+                ),
+                _ if paid => (
+                    Some(cost::Choice {
+                        lane: Lane::Frontier,
+                        reason: Some(if quota.open() {
+                            Reason::FrontierHard
+                        } else {
+                            Reason::FrontierFreeQuota
+                        }),
+                    }),
+                    None,
+                ),
+                _ => (None, None),
+            }
+        });
+        let (choice, wire) = kept.unwrap_or_else(|| {
+            let choice = cost::choose(&Input {
+                pin,
+                task: &task,
+                local,
+                free: best.as_ref().map(|(_, bar)| Free { bar: *bar, quota }),
+                free_on,
+                paid,
+            });
+            (choice, best.as_ref().map(|(wire, _)| wire.clone()))
+        });
+        let is_local = |r: &Route| !r.no_route && super::local::is_local_model(&reg, &r.model);
+        let is_free = |r: &Route| !r.no_route && super::providers::is_free_model(&r.model);
+        let instead_of = paid_route.as_ref().map(|r| r.model.clone());
+        let mut routed = false;
+        match choice {
+            Some(c) if c.lane == Lane::FreeCloud => {
+                if let Some(wire) = wire {
+                    let choice = super::free_roster::Choice::Model(
+                        nyx_core::model_registry::provider_model_id(
+                            super::providers::openrouter::ID,
+                            &wire,
+                        ),
+                        c.reason.map_or(cost::FREE_RULE, Reason::code),
+                    );
+                    super::free_roster::apply(&choice, &mut route, &reg);
+                    chosen = Some(choice);
+                    routed = true;
+                }
+            }
+            Some(c)
+                if c.lane == Lane::Local
+                    && !is_local(&route)
+                    && (free_on || matches!(pin, Pin::LeftFree(_))) =>
+            {
+                // Nothing is loaded yet, so the router looks at this computer
+                // alone: its pick of the installed models, started for this.
+                let mut here = (*reg).clone();
+                here.models
+                    .retain(|_, r| r.route() == nyx_core::model_registry::Route::Local);
+                let fits = Verdict {
+                    side: Side::Local,
+                    reason: Stage::Fits,
+                };
+                let mut ask_here = input.clone();
+                ask_here.stage = Some(fits);
+                ask_here.episode_model = None;
+                ask_here.pin_turns = None;
+                let mut picked = Router::choose(&ask_here, &here, &profiles, &table, now_ms);
+                if is_local(&picked) {
+                    picked
+                        .rule_ids
+                        .retain(|r| r != "local:cloud_down" && r != "local:no_keys");
+                    route = picked;
+                    stage = Some(fits);
+                }
+            }
+            Some(c) if c.lane == Lane::Frontier => {
+                let free_or_here = is_free(&route) || (is_local(&route) && free_on);
+                if let Some(paid_route) = paid_route.filter(|_| free_or_here || route.no_route) {
+                    route = paid_route;
+                    if stage.is_some_and(|v| v.side == Side::Local) {
+                        stage = Some(Verdict {
+                            side: Side::Frontier,
+                            reason: Stage::Difficulty,
+                        });
+                    }
+                }
+                paid_reg = Some(view);
+            }
+            _ => {}
+        }
+        let lane = if is_local(&route) {
+            Lane::Local
+        } else if is_free(&route) {
+            Lane::FreeCloud
+        } else {
+            Lane::Frontier
+        };
+        let reason = choice.filter(|c| c.lane == lane).and_then(|c| c.reason);
+        if let Some(code) = reason.map(Reason::code)
+            && !route.rule_ids.iter().any(|r| r == code)
+        {
+            route.rule_ids.push(code.into());
+        }
+        placed = Some(Placed {
+            lane,
+            routed: routed || (lane == Lane::Local && reason.is_some()),
+            reason,
+            kind: task.kind(),
+            band: (!models.is_empty() || before.is_some()).then_some(quota.band),
+            private: call.private(),
+            escape: paid
+                || (local.model != LocalModel::Unavailable
+                    && !local.busy
+                    && !matches!(pin, Pin::LeftLocal)),
+            instead_of,
+        });
+    } else if !route.no_route {
+        use super::cost_aware::{Lane, Placed, Reason, TaskClass};
+        let lane = if super::local::is_local_model(&reg, &route.model) {
+            Lane::Local
+        } else if super::providers::is_free_model(&route.model) {
+            Lane::FreeCloud
+        } else {
+            Lane::Frontier
+        };
+        let reason = (lane == Lane::Local && facing)
+            .then(|| {
+                if private {
+                    Some(Reason::PrivacyLocal)
+                } else {
+                    (router_kept_it_here && nobody_picked).then_some(Reason::LocalWarm)
+                }
+            })
+            .flatten();
+        if let Some(reason) = reason {
+            route.rule_ids.push(reason.code().into());
+        }
+        placed = facing.then_some(Placed {
+            lane,
+            routed: false,
+            reason,
+            kind: before.map_or(TaskClass::Chat, |p| p.kind),
+            band: None,
+            private: call.private(),
+            escape: false,
+            instead_of: None,
+        });
+    }
+    let chosen = chosen;
+    if let Some(placed) = &placed {
+        super::cost_aware::place(steer_key, turn, placed);
+    }
+    super::free_gate::note_placed(placed.as_ref());
     if let (Some(a), Some(p), Some((band, own))) = (&ask, &input.pick, chat_band)
         && !key.is_empty()
         && chosen.is_none()
@@ -1801,7 +2156,9 @@ fn decide_inspect_inner(
                 hold: holdout,
                 no_sample,
             };
-            route = super::bandit::steer(&steer, route, &input, &reg, &profiles, &table, now_ms);
+            // A step meant for a paid model isn't steered to a free one.
+            let among = paid_reg.as_ref().unwrap_or(&reg);
+            route = super::bandit::steer(&steer, route, &input, among, &profiles, &table, now_ms);
         } else {
             super::bandit::skip(key, turn);
         }
@@ -1940,7 +2297,50 @@ fn decide_inspect_inner(
         timing,
         goal,
         comparison,
+        placed,
     }
+}
+
+/// The part of a registry that costs money: no free model, nothing on this
+/// computer, and OpenRouter's paid models only where the account has credit.
+/// Kept until the registry changes, since every step asks.
+fn paid_view(reg: &Arc<Registry>, openrouter_paid: bool) -> Arc<Registry> {
+    type Kept = (Arc<Registry>, bool, Arc<Registry>);
+    static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((from, paid, view)) = kept.as_ref()
+        && Arc::ptr_eq(from, reg)
+        && *paid == openrouter_paid
+    {
+        return view.clone();
+    }
+    let prefix = format!("{}/", super::providers::openrouter::ID);
+    let mut view = (**reg).clone();
+    view.models.retain(|id, r| {
+        r.route() != nyx_core::model_registry::Route::Local
+            && !super::providers::is_free_model(id)
+            && (openrouter_paid || !id.starts_with(&prefix))
+    });
+    let view = Arc::new(view);
+    *kept = Some((reg.clone(), openrouter_paid, view.clone()));
+    view
+}
+
+/// [`openrouter_paid`] for the account saved in `config_dir`: false while only
+/// free models may answer.
+pub fn openrouter_takes_paid(config_dir: &Path) -> bool {
+    openrouter_paid(&super::quota::standing(config_dir, nyx_core::now_ms()).openrouter)
+}
+
+/// Whether the account behind the OpenRouter key has credit, as far as the
+/// last check of the key knows. Not checked yet is not a yes.
+fn openrouter_paid(account: &nyx_core::model_registry::quota::OpenRouterQuota) -> bool {
+    use nyx_core::model_registry::quota::OpenRouterState;
+    account.permits(false)
+        && matches!(
+            account.state,
+            OpenRouterState::Paid | OpenRouterState::PaidLow
+        )
 }
 
 /// Preflight result when a heavy (`needs: deep-tools`) skill is invoked under
@@ -2475,6 +2875,11 @@ pub(crate) fn outage_stand_in(
     outage_stand_in_among(config_dir, call, now_ms, |_| true)
 }
 
+/// A free model that may train on what it is sent.
+fn trains_on_it(id: &str) -> bool {
+    super::free_roster::free_wire(id).is_some_and(|w| !super::cost_aware::keeps_quiet(w))
+}
+
 /// [`outage_stand_in`] among the models `may` lets through.
 pub(crate) fn outage_stand_in_among(
     config_dir: &Path,
@@ -2491,6 +2896,15 @@ pub(crate) fn outage_stand_in_among(
     }
     let (reg, profiles) = snapshot(config_dir);
     let reg = free_only(config_dir, reg);
+    // An account known to have no credit is never sent a paid request.
+    let openrouter_pays = super::quota::standing(config_dir, now_ms)
+        .openrouter
+        .permits(false);
+    let unpaid = |id: &str| {
+        split_provider_model(id).is_some_and(|(p, m)| {
+            p == super::providers::openrouter::ID && !super::providers::is_free_model(m)
+        })
+    };
     let user_bench = super::user_bench::load(config_dir);
     let spend = Spend {
         providers,
@@ -2514,6 +2928,8 @@ pub(crate) fn outage_stand_in_among(
         .filter(|(id, r)| {
             !super::is_multi_agent(id)
                 && may(id)
+                && (openrouter_pays || !unpaid(id))
+                && !(call.private() && trains_on_it(id))
                 && r.meta
                     .card
                     .gone_since
@@ -2990,6 +3406,17 @@ fn last_user_images(input: &[InputItem]) -> u32 {
 /// A frontier model is signed in and reachable for `session`'s turn, which
 /// nothing keeps on this computer.
 pub(crate) fn frontier_ready(config_dir: &Path, session: &str, history: &[InputItem]) -> bool {
+    cloud_takes_over(config_dir, session, history, false)
+}
+
+/// Whether a paid model can take over from a free one ([`frontier_ready`]).
+pub(crate) fn paid_ready(config_dir: &Path, session: &str, history: &[InputItem]) -> bool {
+    !super::free_roster::on(config_dir)
+        && super::providers::openrouter::pick(config_dir).is_none()
+        && cloud_takes_over(config_dir, session, history, true)
+}
+
+fn cloud_takes_over(config_dir: &Path, session: &str, history: &[InputItem], paid: bool) -> bool {
     if super::escalate::local_only(config_dir, session)
         || super::refusal_retry::held(session)
         || super::adult::ask_explicit(history)
@@ -3002,7 +3429,11 @@ pub(crate) fn frontier_ready(config_dir: &Path, session: &str, history: &[InputI
     }
     let now_ms = nyx_core::now_ms();
     let (reg, profiles) = snapshot(config_dir);
-    let reg = paced(config_dir, reg, now_ms);
+    let mut reg = paced(config_dir, reg, now_ms);
+    if paid {
+        let account = super::quota::standing(config_dir, now_ms).openrouter;
+        reg = paid_view(&reg, openrouter_paid(&account));
+    }
     let user_bench = super::user_bench::load(config_dir);
     let cloud_ids: Vec<&str> = reg
         .models
@@ -3069,6 +3500,17 @@ pub(crate) fn refusal_local_room(
 
 /// Rule id on a step that runs here because an online model refused the task.
 pub(crate) const REFUSAL_LOCAL_RULE: &str = "refusal:local_retry";
+
+/// What a free model said before the step moved on to another lane.
+struct Spare {
+    /// The whole answer, when it was only a weak one.
+    turn: Option<TurnOutput>,
+    /// What the chat showed of it.
+    shown: String,
+    model: String,
+    effort: Option<String>,
+    decision: Decision,
+}
 
 /// An online refusal [`stream_routed`] is answering again on this computer's
 /// model: kept so a failed local answer still ends the turn on the refusal,
@@ -3154,6 +3596,7 @@ pub(crate) fn stream_routed_for_turn(
         needs_tools: !req.tools.is_empty() || req.hosted_search,
         providers: true,
         adult: turn_adult,
+        private_text: super::private_text::found(&sent.input),
         code_local_only,
         ..RouteCall::default()
     };
@@ -3418,10 +3861,17 @@ pub(crate) fn stream_routed_for_turn(
     let mut last_fail_rule: Option<&'static str> = None;
     let mut emitted_fallback_msg = false;
     let mut short_retried = false;
+    // This computer's model failed this step, so nothing sends it back here.
+    let mut here_failed = false;
+    // What a free model said before the step moved on, for when nobody else
+    // answers.
+    let mut spare: Option<Spare> = None;
     // The refusal this call is answering again here.
     let mut refused: Option<Refused> = None;
     let mut out = Err(ClientError::Protocol("no route".into()));
     let _step = super::free_gate::StepScope::enter();
+    super::free_gate::note_placed(active_decision.placed.as_ref());
+    let harmless = super::cost_aware::harmless(&text);
     let xai_plan = on_xai_plan(&dir);
     for attempt in 0..5 {
         if active_on_device {
@@ -3512,11 +3962,25 @@ pub(crate) fn stream_routed_for_turn(
                 (step_out, _) => step_out,
             };
             if let Err(err) = step_out {
-                if active_model == super::local::FLEET_GPU_ROUTE_ID
-                    && !matches!(err, ClientError::Cancelled)
-                    && attempt < 4
-                {
+                let fleet = active_model == super::local::FLEET_GPU_ROUTE_ID;
+                let may_leave = !forced_adult_local
+                    && !must_stay
+                    && allow_cross_provider_failover
+                    && fixed_eval.is_none()
+                    && active_decision
+                        .placed
+                        .as_ref()
+                        .is_some_and(super::cost_aware::Placed::may_leave_here);
+                if (fleet || may_leave) && !matches!(err, ClientError::Cancelled) && attempt < 4 {
+                    here_failed |= !fleet;
                     if fleet_streamed {
+                        spare = Some(Spare {
+                            turn: None,
+                            shown: reply.shown(),
+                            model: active_model.clone(),
+                            effort: active_effort.clone(),
+                            decision: active_decision.clone(),
+                        });
                         sink(StreamEvent::DraftDropped);
                         reply = nyx_core::adult_guard::ReplyGuard::default();
                     }
@@ -3538,6 +4002,7 @@ pub(crate) fn stream_routed_for_turn(
                             super::connectivity::NetState::Offline
                         );
                     let dec_ok = !next_dec.paused()
+                        && !(cand_local && here_failed)
                         && !user_bench.matches_model(&cand_model)
                         && cand_model != active_model
                         && (cand_local
@@ -3565,16 +4030,18 @@ pub(crate) fn stream_routed_for_turn(
                         None
                     }
                     .or_else(|| {
-                        (!user_bench.blocks_local() && super::local::on_device_installed_ready())
-                            .then(|| {
-                                (
-                                    super::local::live_tier().to_string(),
-                                    sent.effort.clone(),
-                                    true,
-                                    false,
-                                    None,
-                                )
-                            })
+                        (fleet
+                            && !user_bench.blocks_local()
+                            && super::local::on_device_installed_ready())
+                        .then(|| {
+                            (
+                                super::local::live_tier().to_string(),
+                                sent.effort.clone(),
+                                true,
+                                false,
+                                None,
+                            )
+                        })
                     });
                     if let Some((
                         next_model,
@@ -3591,7 +4058,9 @@ pub(crate) fn stream_routed_for_turn(
                             &err,
                         );
                         last_fail_rule = Some(super::handoff::stop_rule(&err));
-                        switch_line(&mut *sink, &err);
+                        if fleet {
+                            switch_line(&mut *sink, &err);
+                        }
                         failed_hops.push((active_model.clone(), err, started.elapsed()));
                         active_model = next_model;
                         active_effort = next_effort;
@@ -3714,6 +4183,19 @@ pub(crate) fn stream_routed_for_turn(
                 }),
             }
         };
+        // A free model the router picked gets one go. An answer that isn't
+        // good enough, a limit or a failure moves the step on, quietly.
+        let left = (attempt < 4 && allow_cross_provider_failover && !cancel.is_cancelled())
+            .then(|| super::cost_aware::exit(&step_out, &active_model, harmless))
+            .flatten();
+        let mut weak_answer = None;
+        let step_out = match step_out {
+            Ok(turn) if left.is_some() => {
+                weak_answer = Some(turn);
+                Err(super::cost_aware::dropped())
+            }
+            other => other,
+        };
         match step_out {
             Ok(turn) => {
                 out = Ok(turn);
@@ -3726,11 +4208,15 @@ pub(crate) fn stream_routed_for_turn(
                     out = Err(err);
                     break;
                 }
-                if !streamed && attempt < 4 && super::free_gate::again(&err, cancel) {
+                if left.is_none()
+                    && !streamed
+                    && attempt < 4
+                    && super::free_gate::again(&err, cancel)
+                {
                     tried.pop();
                     continue;
                 }
-                if !streamed && !short_retried {
+                if left.is_none() && !streamed && !short_retried {
                     if let Some(wait) = short_retry_after_wait(&err) {
                         if wait_short_retry(wait, cancel) {
                             short_retried = true;
@@ -3802,17 +4288,21 @@ pub(crate) fn stream_routed_for_turn(
                 }
                 let shown_empty = reply.shown().trim().is_empty();
                 let active_alt = active_on_provider || crate::chatgpt_plan::is_model(&active_model);
-                let retryable = attempt < 4
-                    && allow_cross_provider_failover
-                    && (!streamed || ((policy_refused(&err) || no_endpoint(&err)) && shown_empty))
-                    && !matches!(err, ClientError::Cancelled)
-                    && if active_alt {
-                        provider_fallible(&err)
-                    } else {
-                        xai_cant_answer(&err)
-                    };
+                let retryable = left.is_some()
+                    || (attempt < 4
+                        && allow_cross_provider_failover
+                        && (!streamed
+                            || ((policy_refused(&err) || no_endpoint(&err)) && shown_empty))
+                        && !matches!(err, ClientError::Cancelled)
+                        && if active_alt {
+                            provider_fallible(&err)
+                        } else {
+                            xai_cant_answer(&err)
+                        });
                 let retry_now = nyx_core::now_ms();
-                if (active_alt && provider_fallible(&err)) || (!active_alt && xai_cant_answer(&err))
+                if weak_answer.is_none()
+                    && ((active_alt && provider_fallible(&err))
+                        || (!active_alt && xai_cant_answer(&err)))
                 {
                     cool_down_for(&dir, &active_model, &err, retry_now);
                     if !active_alt {
@@ -3828,6 +4318,10 @@ pub(crate) fn stream_routed_for_turn(
                     out = Err(err);
                     break;
                 }
+                if let Some(reason) = left {
+                    super::free_gate::leave_lane(reason);
+                    super::cost_aware::leave_free(chat_key(&call), reason);
+                }
                 let may_follow = super::free_gate::follower(&active_model, xai_plan);
                 let next_dec = decide_retry(&dir, &call, retry_now);
                 let cand_model = next_dec.send_model(&req.model);
@@ -3840,11 +4334,17 @@ pub(crate) fn stream_routed_for_turn(
                 } else {
                     nyx_core::adult_guard::Dest::Xai
                 };
-                let leave_pool =
-                    leave_failing_pool(&err, &active_model, same_pool_tries(&tried, &active_model));
+                // Out of the free lane, a paid OpenRouter model is another place.
+                let leave_pool = left.is_none()
+                    && leave_failing_pool(
+                        &err,
+                        &active_model,
+                        same_pool_tries(&tried, &active_model),
+                    );
                 let stays_in_pool =
                     |m: &str| leave_pool && failover_pool(m) == failover_pool(&active_model);
                 let dec_ok = !next_dec.paused()
+                    && !(cand_local && here_failed)
                     && !user_bench.matches_model(&cand_model)
                     && cand_model != active_model
                     && (cand_local || !tried.contains(&cand_model))
@@ -3875,6 +4375,7 @@ pub(crate) fn stream_routed_for_turn(
                         nyx_core::adult_guard::Dest::Xai
                     };
                     let off_ok = !off.paused()
+                        && !(off_local && here_failed)
                         && !user_bench.matches_model(&off_model)
                         && off_model != active_model
                         && (off_local || !tried.contains(&off_model))
@@ -3904,6 +4405,7 @@ pub(crate) fn stream_routed_for_turn(
                         .map(|stand_in| (stand_in, active_effort.clone(), false, true, None));
                 }
                 if next.is_none()
+                    && !here_failed
                     && !user_bench.blocks_local()
                     && !(super::auto_route::is_active(code_local_only)
                         && super::gaming::is_active())
@@ -3941,9 +4443,28 @@ pub(crate) fn stream_routed_for_turn(
                 let Some((next_model, next_effort, next_on_device, next_on_provider, next_dec)) =
                     next
                 else {
-                    out = Err(err);
+                    // Nobody else after all: a thin answer beats none.
+                    out = weak_answer.ok_or(err);
                     break;
                 };
+                let was_weak = weak_answer.is_some();
+                if left.is_some() {
+                    let turn = weak_answer.filter(super::cost_aware::usable);
+                    let shown = reply.shown();
+                    if turn.is_some() || (!was_weak && !shown.trim().is_empty()) {
+                        spare = Some(Spare {
+                            turn,
+                            shown,
+                            model: active_model.clone(),
+                            effort: active_effort.clone(),
+                            decision: active_decision.clone(),
+                        });
+                    }
+                }
+                if left.is_some() && streamed {
+                    sink(StreamEvent::DraftDropped);
+                    reply = nyx_core::adult_guard::ReplyGuard::default();
+                }
                 super::handoff::note_switch(&req.conversation_id, &active_model, &next_model, &err);
                 last_fail_rule = Some(super::handoff::stop_rule(&err));
                 let auth_miss = !active_on_provider
@@ -3961,10 +4482,12 @@ pub(crate) fn stream_routed_for_turn(
                         ));
                     }
                     super::local::note_fallback(true);
-                } else {
+                } else if left.is_none() {
                     switch_line(&mut *sink, &err);
                 }
-                failed_hops.push((active_model.clone(), err, started.elapsed()));
+                if !was_weak {
+                    failed_hops.push((active_model.clone(), err, started.elapsed()));
+                }
                 active_model = next_model;
                 active_effort = next_effort;
                 active_on_device = next_on_device;
@@ -3972,6 +4495,8 @@ pub(crate) fn stream_routed_for_turn(
                 short_retried = false;
                 if let Some(d) = next_dec {
                     active_decision = d;
+                } else if let Some(reason) = left {
+                    active_decision.left_free(reason, active_on_device);
                 }
                 sent.model = active_model.clone();
                 sent.effort = if active_on_device {
@@ -3988,6 +4513,26 @@ pub(crate) fn stream_routed_for_turn(
                     super::ask::add_route_note(&mut sent.input, &n);
                 }
             }
+        }
+    }
+    // Nobody else answered: what the free model said comes back.
+    if out.is_err()
+        && !cancel.is_cancelled()
+        && reply.shown().trim().is_empty()
+        && let Some(spare) = spare
+    {
+        let text = spare.turn.as_ref().map_or(&spare.shown, |t| &t.text);
+        let text = StreamEvent::TextDelta(text.clone());
+        super::adult::guard(&mut reply, &mut *sink, text);
+        if let Some(turn) = spare.turn
+            && let Err(err) = std::mem::replace(&mut out, Ok(turn))
+        {
+            failed_hops.push((active_model, err, started.elapsed()));
+            active_model = spare.model;
+            active_effort = spare.effort;
+            active_decision = spare.decision;
+            active_on_device = false;
+            active_on_provider = true;
         }
     }
     let out = out.map_err(super::free_gate::gave_up);
@@ -4037,7 +4582,12 @@ pub(crate) fn stream_routed_for_turn(
                     &req.conversation_id,
                     &super::route_mode::reason_code(&codes, false),
                 );
-                super::local_live::note_place(&req.conversation_id, "cloud");
+                let free = super::providers::is_free_model(&active_model);
+                let place = if free { "free" } else { "cloud" };
+                super::local_live::note_place(&req.conversation_id, place);
+                if let Some(name) = super::free_roster::shown_name(&dir, &active_model) {
+                    super::local_live::keep_line(&req.conversation_id, name);
+                }
             }
         }
     }

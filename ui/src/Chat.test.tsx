@@ -235,6 +235,7 @@ const routeApi = vi.hoisted(() => ({
     forced: false,
     forcedWhy: null as string | null,
     cloudReady: false,
+    frontierReady: false,
     offline: false,
     resourcesFree: true,
   },
@@ -356,6 +357,7 @@ describe("Chat", () => {
       forced: false,
       forcedWhy: null,
       cloudReady: false,
+      frontierReady: false,
       offline: false,
       resourcesFree: true,
     };
@@ -2845,7 +2847,7 @@ describe("Chat", () => {
     });
 
     it("Retry on Frontier notes the override and re-runs the turn", async () => {
-      routeApi.view = { ...routeApi.view, cloudReady: true, resourcesFree: true };
+      routeApi.view = { ...routeApi.view, cloudReady: true, frontierReady: true, resourcesFree: true };
       routeApi.noteRouteOverride.mockClear();
       const finish = holdTurn();
       render(<Chat onOpenSettings={() => {}} />);
@@ -2868,7 +2870,7 @@ describe("Chat", () => {
     });
 
     it("Keep Local notes the override when the computer is free", async () => {
-      routeApi.view = { ...routeApi.view, cloudReady: true, resourcesFree: true };
+      routeApi.view = { ...routeApi.view, cloudReady: true, frontierReady: true, resourcesFree: true };
       routeApi.noteRouteOverride.mockClear();
       const finish = holdTurn();
       render(<Chat onOpenSettings={() => {}} />);
@@ -2895,6 +2897,7 @@ describe("Chat", () => {
         mode: "always_local",
         effective: "always_local",
         cloudReady: true,
+        frontierReady: true,
         resourcesFree: true,
       };
       const finish = holdTurn();
@@ -2925,6 +2928,7 @@ describe("Chat", () => {
         forced: true,
         forcedWhy: "Private is on, so replies stay on this computer.",
         cloudReady: false,
+        frontierReady: false,
         resourcesFree: true,
       };
       const finish = holdTurn();
@@ -2948,7 +2952,7 @@ describe("Chat", () => {
     });
 
     it("hides Retry and says cloud is not signed in", async () => {
-      routeApi.view = { ...routeApi.view, cloudReady: false };
+      routeApi.view = { ...routeApi.view, cloudReady: false, frontierReady: false };
       const finish = holdTurn();
       render(<Chat onOpenSettings={() => {}} />);
       await waitFor(() => expect(api.getSettings).toHaveBeenCalled());

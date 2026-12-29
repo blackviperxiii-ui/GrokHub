@@ -9,6 +9,7 @@ const START: RouteModeView = {
   forced: false,
   forcedWhy: null,
   cloudReady: true,
+  frontierReady: true,
   offline: false,
   resourcesFree: true,
 };
@@ -20,6 +21,7 @@ const api = vi.hoisted(() => ({
     forced: false,
     forcedWhy: null as string | null,
     cloudReady: true,
+    frontierReady: true,
     offline: false,
     resourcesFree: true,
   } as RouteModeView,

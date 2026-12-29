@@ -51,6 +51,7 @@ fn dummy_decision(provider: &str, model: &str) -> Decision {
         timing: Default::default(),
         goal: None,
         comparison: None,
+        placed: None,
     }
 }
 
@@ -179,11 +180,13 @@ fn stage_turns_and_user_overrides_record_asynchronously() {
     ));
     assert!(record_user_override(
         &dir,
+        "chat",
         TurnOverride::RetryFrontier,
         1_000_500,
     ));
     assert!(record_user_override(
         &dir,
+        "chat",
         TurnOverride::KeepLocal,
         1_001_000,
     ));
@@ -310,6 +313,13 @@ fn maybe_tune_updates_threshold_and_requests_reprobe_on_tps_drop() {
             auto_escalated: i < 30,
             user_override: None,
             contention_state: ContentionState::Idle,
+            route_lane: RouteLane::Local,
+            origin_lane: None,
+            task_kind: String::new(),
+            model_id: String::new(),
+            estimated_frontier_tokens_saved: 0,
+            estimated_cost_saved_usd: 0.0,
+            free_quota_band: None,
         };
         store.insert(&ev).unwrap();
     }

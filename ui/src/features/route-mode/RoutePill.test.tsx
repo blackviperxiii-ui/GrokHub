@@ -12,6 +12,7 @@ describe("RoutePill", () => {
         place="local"
         reason="offline:local"
         cloudReady
+        frontierReady
         resourcesFree
       />,
     );
@@ -31,6 +32,7 @@ describe("RoutePill", () => {
         place="local"
         reason="local:default"
         cloudReady
+        frontierReady
         resourcesFree
         onRetryFrontier={() => {}}
       />,
@@ -52,6 +54,7 @@ describe("RoutePill", () => {
         place="local"
         reason="local:default"
         cloudReady
+        frontierReady
         resourcesFree
         onRetryFrontier={onRetryFrontier}
       />,
@@ -69,6 +72,7 @@ describe("RoutePill", () => {
         place="local"
         reason="mode:always_local"
         cloudReady
+        frontierReady
         resourcesFree
         allowRetry={false}
         onRetryFrontier={() => {}}
@@ -82,6 +86,7 @@ describe("RoutePill", () => {
         place="local"
         reason="adult:local_only"
         cloudReady
+        frontierReady
         resourcesFree
         onRetryFrontier={() => {}}
       />,
@@ -93,6 +98,7 @@ describe("RoutePill", () => {
         place="local"
         reason="stage0:local_only"
         cloudReady
+        frontierReady
         resourcesFree
         onRetryFrontier={() => {}}
       />,
@@ -107,6 +113,7 @@ describe("RoutePill", () => {
         place="local"
         reason="local:no_keys"
         cloudReady={false}
+        frontierReady={false}
         resourcesFree
         onRetryFrontier={() => {}}
       />,
@@ -123,6 +130,7 @@ describe("RoutePill", () => {
         place="cloud"
         reason="chat:online_first"
         cloudReady
+        frontierReady
         resourcesFree
         onKeepLocal={onKeepLocal}
       />,
@@ -140,6 +148,7 @@ describe("RoutePill", () => {
         place="cloud"
         reason="auto:contended_online"
         cloudReady
+        frontierReady
         resourcesFree={false}
         onKeepLocal={() => {}}
       />,
@@ -154,6 +163,7 @@ describe("RoutePill", () => {
         place="cloud"
         reason="not:a:real:code"
         cloudReady
+        frontierReady
         resourcesFree={false}
       />,
     );
@@ -161,5 +171,74 @@ describe("RoutePill", () => {
     expect(screen.getByRole("tooltip")).toHaveTextContent(
       "This reply used the model named on the badge.",
     );
+  });
+
+  it("shows Free · model, why, and what it saved", async () => {
+    const { container } = render(
+      <RoutePill
+        text="GLM 5.3"
+        place="free"
+        reason="cost:free_local_cold"
+        savedTokens={2400}
+        cloudReady
+        frontierReady
+        resourcesFree
+      />,
+    );
+    const pill = screen.getByRole("button", {
+      name: "Free · GLM 5.3. Used a free cloud model — local model wasn't loaded. Estimated 2,400 frontier tokens saved.",
+    });
+    expect(pill).toHaveClass("badge", "model-badge", "route-pill");
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    await userEvent.tab();
+    expect(pill).toHaveFocus();
+    const tip = screen.getByRole("tooltip");
+    expect(tip).toHaveTextContent("Used a free cloud model — local model wasn't loaded.");
+    expect(container.querySelector(".route-pill-saved")).toHaveTextContent(
+      /^Estimated 2,400 frontier tokens saved$/,
+    );
+    await userEvent.tab();
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it.each([
+    { place: "free", frontierReady: true, resourcesFree: true, buttons: ["Retry on Frontier", "Keep Local"] },
+    { place: "free", frontierReady: true, resourcesFree: false, buttons: ["Retry on Frontier"] },
+    { place: "free", frontierReady: false, resourcesFree: true, buttons: ["Keep Local"] },
+    { place: "local", frontierReady: true, resourcesFree: true, buttons: ["Retry on Frontier"] },
+    { place: "local", frontierReady: false, resourcesFree: true, buttons: [] },
+    { place: "cloud", frontierReady: true, resourcesFree: true, buttons: ["Keep Local"] },
+  ])("offers $buttons on a $place reply (frontier $frontierReady, idle $resourcesFree)", (at) => {
+    render(
+      <RoutePill
+        text="Model"
+        place={at.place}
+        cloudReady
+        frontierReady={at.frontierReady}
+        resourcesFree={at.resourcesFree}
+        onRetryFrontier={() => {}}
+        onKeepLocal={() => {}}
+      />,
+    );
+    const [, ...rest] = screen.getAllByRole("button").map((b) => b.textContent);
+    expect(rest).toEqual(at.buttons);
+    expect(screen.queryByText("Cloud isn't signed in")).toBeNull();
+  });
+
+  it("keeps the tip inside a narrow window, under a pill at the very top", async () => {
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return (
+        this.classList.contains("route-pill-tip")
+          ? { left: 900, right: 1180, top: -20, bottom: 10 }
+          : { left: 0, right: 1024, top: 0, bottom: 700 }
+      ) as DOMRect;
+    });
+    render(<RoutePill text="GLM 5.3" place="free" cloudReady frontierReady resourcesFree />);
+    await userEvent.tab();
+    const tip = screen.getByRole("tooltip");
+    // jsdom's window is 1024 wide: 1024 - 8 - 1180.
+    expect(tip.style.left).toBe("-164px");
+    expect(tip).toHaveAttribute("data-below");
+    rect.mockRestore();
   });
 });

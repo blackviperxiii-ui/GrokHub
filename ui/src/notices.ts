@@ -23,7 +23,10 @@ export type NoticeAction =
   /** The plan nudge's Details: opens Settings → Account. */
   | { kind: "planDetails"; label: string }
   /** The plan nudge's Not now. */
-  | { kind: "planMute"; label: string };
+  | { kind: "planMute"; label: string }
+  /** The free cloud question's Yes and No. */
+  | { kind: "freeCloudYes"; label: string }
+  | { kind: "freeCloudNo"; label: string };
 
 export interface Notice {
   id: number;

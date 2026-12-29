@@ -8,6 +8,7 @@ import {
   getAiModels,
   pickOpenRouterModel,
   refreshOpenRouterModels,
+  setFreeCloud,
   setOpenRouterRetain,
   type AiModelsView,
   type OpenRouterSignIn,
@@ -167,6 +168,24 @@ export function OpenRouterSection({
         </>
       ) : (
         <State view={view} welcome={welcome} or={or} reload={reload} />
+      )}
+      {!welcome && (
+        <div className="openrouter-saves">
+          <label className="switch">
+            <span>{copy.FREE_CLOUD}</span>
+            <input
+              type="checkbox"
+              role="switch"
+              checked={view.freeCloud}
+              disabled={or.busy}
+              onChange={(e) => {
+                const on = e.target.checked;
+                void or.run(() => setFreeCloud(on));
+              }}
+            />
+          </label>
+          <p className="note">{connected ? copy.FREE_CLOUD_NOTE : `${copy.FREE_CLOUD_NOTE} ${copy.FREE_CLOUD_OFF_LINE}`}</p>
+        </div>
       )}
       <StatusLine note={or.note} errorRole="alert" />
       {left && connection === "disconnected" && or.step.at === "idle" && (

@@ -308,9 +308,12 @@ export type ChatEvent =
       model?: string;
       underBar?: boolean;
       warning?: string;
+      /** `local`, `free` (a free cloud model) or `cloud`. */
       place?: string;
       reason?: string;
       why?: string;
+      /** Paid model tokens the turn is estimated to have saved. */
+      savedTokens?: number;
     }
   /** Grounding check: cited repo paths that failed repo/line/read-ledger checks. */
   | {
@@ -6942,6 +6945,8 @@ export interface OpenRouterView {
   paid: OpenRouterPaidModel[];
   /** The account has credit a paid model can use. */
   paidReady: boolean;
+  /** Auto may answer with a free cloud model to save cost. */
+  freeCloud: boolean;
   /** Free models that keep prompts, but don't train on them, may answer. */
   retain: boolean;
   freeLimit: number | null;
@@ -7080,6 +7085,11 @@ export function refreshOpenRouterModels(due: boolean): Promise<AiModelsView> {
 
 export function setOpenRouterRetain(on: boolean): Promise<AiModelsView> {
   return invoke<AiModelsView>("set_openrouter_retain", { on });
+}
+
+/** Whether Auto may answer with free cloud models to save cost. */
+export function setFreeCloud(on: boolean): Promise<AiModelsView> {
+  return invoke<AiModelsView>("set_free_cloud", { on });
 }
 
 export interface ChatGptPlanModel {

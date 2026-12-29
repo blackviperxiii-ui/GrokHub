@@ -321,6 +321,9 @@ pub enum UiEvent {
         /// Plain-English why, when the router already worded it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         why: Option<String>,
+        /// Paid model tokens this turn is estimated to have saved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_tokens: Option<u64>,
     },
     /// A report something on this computer wrote into the chat after its
     /// reply ended, such as a screen recording's diagnosis. It is saved as
@@ -1447,6 +1450,7 @@ fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEve
     let place = nyx_agent::route::local_live::take_place(conversation_id);
     let reason = nyx_agent::route::local_live::take_reason_code(conversation_id);
     let why = nyx_agent::route::local_live::take_why(conversation_id);
+    let saved = nyx_agent::route::cost_aware::tokens_saved(conversation_id);
     // Empty badge text is only kept so a warning-only turn still emits.
     if text.is_empty() && warning.is_none() {
         return None;
@@ -1459,6 +1463,7 @@ fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEve
         place,
         reason,
         why,
+        saved_tokens: (saved > 0).then_some(saved),
     })
 }
 
@@ -3352,6 +3357,7 @@ mod tests {
                 place: None,
                 reason: None,
                 why: None,
+                saved_tokens: None,
             })
             .expect("json"),
             serde_json::json!({"kind": "modelLine", "text": "Gemma 4 E2B"})
@@ -3365,6 +3371,7 @@ mod tests {
                 place: None,
                 reason: None,
                 why: None,
+                saved_tokens: None,
             })
             .expect("json"),
             serde_json::json!({
@@ -3392,6 +3399,7 @@ mod tests {
                 place: None,
                 reason: None,
                 why: None,
+                saved_tokens: None,
             })
         );
         assert_eq!(model_line_event(SessionMode::Chat, id), None, "taken once");
@@ -3415,6 +3423,7 @@ mod tests {
                 place: Some("cloud".into()),
                 reason: None,
                 why: None,
+                saved_tokens: None,
             })
         );
         nyx_agent::route::local_live::keep_line(
@@ -3435,6 +3444,7 @@ mod tests {
                 place: None,
                 reason: None,
                 why: None,
+                saved_tokens: None,
             })
         );
         nyx_agent::route::local_live::note_cloud_reply(id, "grok-4.7");

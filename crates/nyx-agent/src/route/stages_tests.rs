@@ -39,7 +39,7 @@ fn warm_device() -> ForceOn {
     })))
 }
 
-fn plan(tier: HardwareTier) -> HardwarePlan {
+pub(super) fn plan(tier: HardwareTier) -> HardwarePlan {
     HardwarePlan {
         version: CACHE_VERSION,
         fingerprint: "test".into(),

@@ -442,7 +442,7 @@ pub fn get(id: &str) -> Option<Profile> {
 
 /// The row whose key is exactly `key`, `:free` included: a free variant never
 /// reads the paid model's row.
-pub(super) fn exact(key: &str) -> Option<Profile> {
+pub fn exact(key: &str) -> Option<Profile> {
     current().iter().find(|p| p.key == key).cloned()
 }
 

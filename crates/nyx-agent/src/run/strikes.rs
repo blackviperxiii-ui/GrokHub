@@ -30,14 +30,17 @@ pub(super) struct Strikes {
     /// row came back with them.
     check: Option<(Vec<String>, u8)>,
     errors: Vec<String>,
-    /// This turn already went to a frontier model.
+    /// This turn already left this computer.
     spent: bool,
+    /// This turn already left the free cloud models.
+    left_free: bool,
 }
 
 impl Strikes {
     pub(super) fn reset(&mut self) {
         *self = Self {
             spent: self.spent,
+            left_free: self.left_free,
             ..Self::default()
         };
     }
@@ -204,6 +207,22 @@ pub(super) fn output_of<'h>(history: &'h [InputItem], r: &Ran) -> &'h str {
         .unwrap_or_default()
 }
 
+/// What the first failed call whose arguments don't fit its tool returned. A
+/// device call is checked before it runs, a free cloud model's only here.
+pub(super) fn misfit<'h>(
+    replies: &[(&Ran, &'h str)],
+    offered: &[serde_json::Value],
+) -> Option<&'h str> {
+    replies
+        .iter()
+        .find(|(r, _)| {
+            !r.ok
+                && !tools::file_ops::is_file_change(&r.name)
+                && tools::local_schema_miss(offered, &r.name, &r.args).is_some()
+        })
+        .map(|(_, output)| *output)
+}
+
 /// The newest schema miss that says what was wrong with the call.
 pub(super) fn last_schema_miss(history: &[InputItem]) -> &str {
     history
@@ -220,8 +239,14 @@ pub(super) fn last_schema_miss(history: &[InputItem]) -> &str {
         .unwrap_or(tools::PLAIN_SCHEMA_ERROR)
 }
 
-/// Moves the rest of the turn to a frontier model and tells it where the
-/// device model got stuck. False when nothing can take over (no model signed
+/// Whether the step ran on a model whose failures are counted: this
+/// computer's own, or a free one the router picked to save money.
+pub(super) fn counts(state: &TurnState) -> bool {
+    state.step_on_device || state.step_on_free
+}
+
+/// Moves the rest of the turn to a stronger model and tells it where the
+/// device or free model got stuck. False when nothing can take over (no model signed
 /// in or reachable, or the turn has to stay here): the turn then goes on
 /// locally as before.
 pub(super) fn hand_off(
@@ -231,23 +256,38 @@ pub(super) fn hand_off(
     why: &str,
     state: &mut TurnState,
 ) -> bool {
-    if !state.step_on_device
-        || state.strikes.spent
-        || input.depth > 0
-        || input.conversation_id.is_empty()
-        || !crate::route::live::frontier_ready(
-            &crate::perm::app_config_dir(),
-            input.conversation_id,
-            history,
-        )
-    {
+    let free = state.step_on_free;
+    let spent = if free {
+        state.strikes.left_free
+    } else {
+        state.strikes.spent
+    };
+    if !counts(state) || spent || input.depth > 0 || input.conversation_id.is_empty() {
         return false;
     }
-    crate::route::escalate::strike_out(input.conversation_id);
-    let note = escalation_context(history, changed, why, &state.strikes.errors);
+    let dir = crate::perm::app_config_dir();
+    let ready = if free {
+        crate::route::live::paid_ready(&dir, input.conversation_id, history)
+    } else {
+        crate::route::live::frontier_ready(&dir, input.conversation_id, history)
+    };
+    if !ready {
+        return false;
+    }
+    if free {
+        crate::route::cost_aware::leave_free(
+            input.conversation_id,
+            crate::route::cost_aware::Reason::EscalateFreeWeak,
+        );
+    } else {
+        crate::route::escalate::strike_out(input.conversation_id);
+    }
+    let who = if free { "free cloud" } else { "on-device" };
+    let note = escalation_context(history, changed, who, why, &state.strikes.errors);
     history.push(cabin_note(&note));
     state.strikes = Strikes {
         spent: true,
+        left_free: free,
         ..Strikes::default()
     };
     state.repeats.clear();
@@ -262,12 +302,13 @@ pub(super) fn hand_off(
 fn escalation_context(
     history: &[InputItem],
     changed: &[String],
+    who: &str,
     why: &str,
     errors: &[String],
 ) -> String {
     let (ask, tried) = crate::route::handoff::goal_facts(history);
     let mut note = format!(
-        "[Escalation Context] The on-device model got stuck on {why}. You finish this turn: \
+        "[Escalation Context] The {who} model got stuck on {why}. You finish this turn: \
          start from the work below, and don't repeat what failed.\nThe ask: {ask}"
     );
     for (title, lines) in [

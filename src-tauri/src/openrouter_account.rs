@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use nyx_agent::route::cost_aware;
 use nyx_agent::route::free_roster::{self, Listed};
 use nyx_agent::route::providers::openrouter::{self, KeyFrom, Link, Selection};
 use nyx_agent::route::route_mode::{self, RouteMode};
@@ -79,6 +80,8 @@ pub struct OpenRouterView {
     pub paid: Vec<PaidModel>,
     /// The account has credit a paid model can use.
     pub paid_ready: bool,
+    /// "Use free cloud models to save cost": Auto may pick a free model.
+    pub free_cloud: bool,
     /// "Allow free models that retain but don't train on prompts".
     pub retain: bool,
     pub free_limit: Option<u64>,
@@ -185,6 +188,7 @@ pub fn view(config_dir: &Path, now_ms: u64) -> OpenRouterView {
             Vec::new()
         },
         paid_ready: connected && paid_account.permits(false),
+        free_cloud: cost_aware::enabled(config_dir),
         retain: routing.retain,
         free_limit: account.free_daily_limit,
         free_remaining: account.free_daily_remaining,
@@ -309,6 +313,36 @@ fn save_retain(config_dir: &Path, on: bool) -> Result<(), String> {
     host::sync(config_dir);
     free_roster::privacy_changed(config_dir);
     Ok(())
+}
+
+/// Whether Auto may answer with free cloud models to save cost.
+pub fn set_free_cloud(config_dir: &Path, on: bool) -> Result<AiModelsView, String> {
+    cost_aware::set_enabled(config_dir, on)?;
+    Ok(ai_models::view(config_dir, ""))
+}
+
+/// Whether to ask about free cloud models now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FreeCloudAsk {
+    /// OpenRouter isn't connected yet.
+    Later,
+    Now,
+    /// Asked before, or answered in Settings.
+    Never,
+}
+
+/// Answers `Now` once per person: saying it is what counts as asked, so a
+/// dismissed or closed question never comes back.
+pub fn ask_free_cloud(config_dir: &Path) -> Result<FreeCloudAsk, String> {
+    if cost_aware::asked(config_dir) {
+        return Ok(FreeCloudAsk::Never);
+    }
+    if openrouter::link(config_dir) != Link::On {
+        return Ok(FreeCloudAsk::Later);
+    }
+    cost_aware::note_asked(config_dir)?;
+    Ok(FreeCloudAsk::Now)
 }
 
 /// "Allow free models that retain but don't train on prompts".
@@ -480,6 +514,64 @@ mod tests {
         };
         save_quota(&dir, &ledger).unwrap();
         dir
+    }
+
+    #[test]
+    fn free_cloud_is_on_until_turned_off_and_stays_off_through_a_reconnect() {
+        let dir = connected("free-cloud");
+        assert!(view(&dir, NOON).free_cloud);
+        set_free_cloud(&dir, false).unwrap();
+        assert!(!view(&dir, NOON).free_cloud);
+        disconnect(&dir).unwrap();
+        assert!(!view(&dir, NOON).free_cloud);
+        ai_models::add(
+            &dir,
+            providers::OPENROUTER_BASE,
+            "sk-abcdefghijklmnopqrstuv",
+        )
+        .unwrap();
+        ai_models::allow(&dir, openrouter::ID).unwrap();
+        assert!(!view(&dir, NOON).free_cloud);
+        set_free_cloud(&dir, true).unwrap();
+        assert!(view(&dir, NOON).free_cloud);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_free_cloud_question_waits_for_openrouter_and_comes_once() {
+        let dir = connected("free-cloud-ask");
+        assert_eq!(ask_free_cloud(&dir), Ok(FreeCloudAsk::Now));
+        assert_eq!(ask_free_cloud(&dir), Ok(FreeCloudAsk::Never));
+        assert!(view(&dir, NOON).free_cloud, "asking changes nothing");
+
+        let fresh = connected("free-cloud-later");
+        disconnect(&fresh).unwrap();
+        assert_eq!(ask_free_cloud(&fresh), Ok(FreeCloudAsk::Later));
+        // Used in Settings first: there is nothing left to ask.
+        set_free_cloud(&fresh, true).unwrap();
+        assert_eq!(ask_free_cloud(&fresh), Ok(FreeCloudAsk::Never));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(fresh);
+    }
+
+    #[test]
+    fn retry_on_frontier_needs_a_paid_model_not_just_openrouter() {
+        let dir = connected("frontier");
+        let ready = || crate::route_mode::view(&dir).frontier_ready;
+        let account = |state| {
+            let mut ledger = QuotaLedger::default();
+            ledger.openrouter.state = state;
+            ledger.openrouter.checked_at_ms = NOON;
+            save_quota(&dir, &ledger).unwrap();
+        };
+        assert!(ready());
+        account(OpenRouterState::FreeOnly);
+        assert!(!ready());
+        account(OpenRouterState::Paid);
+        assert!(ready());
+        pick(&dir, "free").unwrap();
+        assert!(!ready(), "only free models may answer");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

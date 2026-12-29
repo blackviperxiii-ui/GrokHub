@@ -26,7 +26,7 @@ pub const DB_FILE: &str = "local/routing_telemetry.sqlite";
 pub const THRESHOLDS_FILE: &str = "local/route_thresholds.json";
 
 /// Current SQLite schema version (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 /// Current JSON schema version for [`TunedThresholds`].
 pub const THRESHOLDS_VERSION: u32 = 1;
 
@@ -64,6 +64,17 @@ pub const ASYNC_QUEUE_CAPACITY: usize = 1024;
 /// Run retention pruning on the writer thread after this many inserted rows.
 pub const PRUNE_EVERY_WRITES: u64 = 100;
 
+/// Bounds of the free cloud lane's difficulty bar, whatever it was seeded with.
+pub const FREE_BAR_FLOOR: u8 = 20;
+pub const FREE_BAR_CEILING: u8 = 80;
+/// How far tuning may move a class's free bar from its seed.
+pub const FREE_SHIFT_MIN: i16 = -40;
+pub const FREE_SHIFT_MAX: i16 = 10;
+/// Points a reliable class's free bar rises per tune run.
+pub const FREE_RAISE_STEP: i16 = 1;
+/// A class under this share of weak free answers counts as reliable.
+pub const FREE_RELIABLE_LIMIT: f64 = 0.05;
+
 const META_LAST_TUNED_ROW_ID: &str = "last_tuned_row_id";
 const META_LAST_TUNED_AT_MS: &str = "last_tuned_at_ms";
 const META_LAST_REPROBE_AT_MS: &str = "last_reprobe_at_ms";
@@ -97,6 +108,38 @@ CREATE TABLE telemetry_meta (
 PRAGMA user_version = 1;
 ";
 
+/// Auto-Route 7. `route_target` keeps saying whether a row ran on this
+/// computer; `route_lane` splits the rest into free and paid.
+const SCHEMA_V2: &str = "
+ALTER TABLE routing_telemetry ADD COLUMN route_lane TEXT NOT NULL DEFAULT 'frontier'
+    CHECK(route_lane IN ('local','free_cloud','frontier'));
+ALTER TABLE routing_telemetry ADD COLUMN origin_lane TEXT
+    CHECK(origin_lane IS NULL OR origin_lane IN ('local','free_cloud','frontier'));
+ALTER TABLE routing_telemetry ADD COLUMN task_kind TEXT NOT NULL DEFAULT '';
+ALTER TABLE routing_telemetry ADD COLUMN model_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE routing_telemetry ADD COLUMN estimated_frontier_tokens_saved INTEGER NOT NULL DEFAULT 0
+    CHECK(estimated_frontier_tokens_saved >= 0);
+ALTER TABLE routing_telemetry ADD COLUMN estimated_cost_saved_usd REAL NOT NULL DEFAULT 0
+    CHECK(estimated_cost_saved_usd >= 0);
+ALTER TABLE routing_telemetry ADD COLUMN free_quota_band TEXT
+    CHECK(free_quota_band IS NULL OR free_quota_band IN ('plenty','limited','reserve','spent'));
+UPDATE routing_telemetry SET route_lane = route_target;
+PRAGMA user_version = 2;
+";
+
+/// Every column [`decode_row`] reads, in its order.
+const COLUMNS: &str = "id, timestamp, hardware_tier, hardware_fingerprint, os_backend,
+    task_class, route_target, route_stage, route_reason_code,
+    was_warm, prompt_tokens, ttft_ms, tg_tps, tool_failures,
+    auto_escalated, user_override, contention_state,
+    route_lane, origin_lane, task_kind, model_id,
+    estimated_frontier_tokens_saved, estimated_cost_saved_usd, free_quota_band";
+
+/// Rows that say something about this computer's model. What the free cloud
+/// models got right or wrong tunes their own bar only.
+const LOCAL_EVIDENCE: &str = "COALESCE(origin_lane, '') <> 'free_cloud'
+    AND (route_lane <> 'free_cloud' OR origin_lane = 'local')";
+
 fn err(e: impl std::fmt::Display) -> String {
     format!("Routing telemetry: {e}")
 }
@@ -122,6 +165,69 @@ impl RouteTarget {
             "local" => Ok(Self::Local),
             "frontier" => Ok(Self::Frontier),
             other => Err(err(format!("unknown route_target `{other}`"))),
+        }
+    }
+}
+
+/// The cost lane a turn ran in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteLane {
+    Local,
+    FreeCloud,
+    Frontier,
+}
+
+impl RouteLane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::FreeCloud => "free_cloud",
+            Self::Frontier => "frontier",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "local" => Ok(Self::Local),
+            "free_cloud" => Ok(Self::FreeCloud),
+            "frontier" => Ok(Self::Frontier),
+            other => Err(err(format!("unknown route_lane `{other}`"))),
+        }
+    }
+}
+
+/// How much of the day's free requests was left when a turn was routed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaBand {
+    /// Over half.
+    Plenty,
+    /// Between the reserve and half.
+    Limited,
+    /// The last fifth.
+    Reserve,
+    /// Nothing, or OpenRouter refuses free requests for now.
+    Spent,
+}
+
+impl QuotaBand {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plenty => "plenty",
+            Self::Limited => "limited",
+            Self::Reserve => "reserve",
+            Self::Spent => "spent",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "plenty" => Ok(Self::Plenty),
+            "limited" => Ok(Self::Limited),
+            "reserve" => Ok(Self::Reserve),
+            "spent" => Ok(Self::Spent),
+            other => Err(err(format!("unknown free_quota_band `{other}`"))),
         }
     }
 }
@@ -295,6 +401,19 @@ pub struct TelemetryEvent {
     pub auto_escalated: bool,
     pub user_override: Option<UserOverride>,
     pub contention_state: ContentionState,
+    pub route_lane: RouteLane,
+    /// The lane that had the turn before `route_lane` took it over, or that
+    /// gave the reply a one-click override is about.
+    pub origin_lane: Option<RouteLane>,
+    /// The cost router's task class (`short_edit`), beside the router's own
+    /// `task_class`.
+    pub task_kind: String,
+    /// The answering model's public id. Empty for a file on this computer
+    /// the app has no name for.
+    pub model_id: String,
+    pub estimated_frontier_tokens_saved: u64,
+    pub estimated_cost_saved_usd: f64,
+    pub free_quota_band: Option<QuotaBand>,
 }
 
 /// A persisted row read back from `routing_telemetry`.
@@ -329,6 +448,8 @@ pub struct TuneWindow {
     pub max_row_id: i64,
     pub oldest_timestamp_ms: Option<u64>,
     pub by_class: BTreeMap<String, ClassStats>,
+    /// The free cloud lane's own counts, by [`TelemetryEvent::task_kind`].
+    pub free_by_kind: BTreeMap<String, ClassStats>,
     pub local_idle_tg_tps: Vec<f64>,
 }
 
@@ -425,15 +546,11 @@ impl TelemetryStore {
     pub fn recent(&self, limit: usize) -> Result<Vec<StoredTelemetryRow>, String> {
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT id, timestamp, hardware_tier, hardware_fingerprint, os_backend,
-                        task_class, route_target, route_stage, route_reason_code,
-                        was_warm, prompt_tokens, ttft_ms, tg_tps, tool_failures,
-                        auto_escalated, user_override, contention_state
-                 FROM routing_telemetry
+            .prepare(&format!(
+                "SELECT {COLUMNS} FROM routing_telemetry
                  ORDER BY timestamp DESC, id DESC
-                 LIMIT ?1",
-            )
+                 LIMIT ?1"
+            ))
             .map_err(err)?;
         let rows = stmt
             .query_map([limit as i64], decode_row)
@@ -564,52 +681,23 @@ impl TelemetryStore {
         window.max_row_id = max_id.unwrap_or(after_id);
         window.oldest_timestamp_ms = oldest.and_then(|t| u64::try_from(t).ok());
 
-        let mut class_stmt = if hardware_fingerprint.is_empty() {
-            self.conn
-                .prepare(
-                    "SELECT task_class,
-                            COUNT(*),
-                            SUM(CASE WHEN auto_escalated != 0 OR user_override = 'retry_frontier' THEN 1 ELSE 0 END),
-                            SUM(CASE WHEN user_override = 'keep_local' THEN 1 ELSE 0 END)
-                     FROM routing_telemetry
-                     WHERE id > ?1
-                     GROUP BY task_class",
-                )
-                .map_err(err)?
-        } else {
-            self.conn
-                .prepare(
-                    "SELECT task_class,
-                            COUNT(*),
-                            SUM(CASE WHEN auto_escalated != 0 OR user_override = 'retry_frontier' THEN 1 ELSE 0 END),
-                            SUM(CASE WHEN user_override = 'keep_local' THEN 1 ELSE 0 END)
-                     FROM routing_telemetry
-                     WHERE id > ?1 AND hardware_fingerprint = ?2
-                     GROUP BY task_class",
-                )
-                .map_err(err)?
-        };
-        let mut class_rows = if hardware_fingerprint.is_empty() {
-            class_stmt.query([after_id]).map_err(err)?
-        } else {
-            class_stmt
-                .query(params![after_id, hardware_fingerprint])
-                .map_err(err)?
-        };
-        while let Some(row) = class_rows.next().map_err(err)? {
-            let class: String = row.get(0).map_err(err)?;
-            let count: i64 = row.get(1).map_err(err)?;
-            let esc: i64 = row.get::<_, Option<i64>>(2).map_err(err)?.unwrap_or(0);
-            let keep: i64 = row.get::<_, Option<i64>>(3).map_err(err)?.unwrap_or(0);
-            window.by_class.insert(
-                class,
-                ClassStats {
-                    total: usize::try_from(count.max(0)).unwrap_or(0),
-                    escalated_or_retry_frontier: usize::try_from(esc.max(0)).unwrap_or(0),
-                    keep_local: usize::try_from(keep.max(0)).unwrap_or(0),
-                },
-            );
-        }
+        window.by_class = self.class_stats(
+            "task_class",
+            LOCAL_EVIDENCE,
+            "1",
+            after_id,
+            hardware_fingerprint,
+        )?;
+        // An answer counts once, whether it stood or was weak. A limit or an
+        // outage is a row of neither kind: it says nothing about the model.
+        window.free_by_kind = self.class_stats(
+            "task_kind",
+            "(route_lane = 'free_cloud' AND user_override IS NULL)
+             OR (origin_lane = 'free_cloud' AND (auto_escalated != 0 OR user_override IS NOT NULL))",
+            "COALESCE(origin_lane, '') = 'free_cloud'",
+            after_id,
+            hardware_fingerprint,
+        )?;
 
         let mut tps_stmt = if hardware_fingerprint.is_empty() {
             self.conn
@@ -650,6 +738,44 @@ impl TelemetryStore {
         }
         Ok(window)
     }
+
+    /// Counts per `label` over the rows matching `rows`. Only rows matching
+    /// `blamed` can count as escalated.
+    fn class_stats(
+        &self,
+        label: &str,
+        rows: &str,
+        blamed: &str,
+        after_id: i64,
+        hardware_fingerprint: &str,
+    ) -> Result<BTreeMap<String, ClassStats>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {label},
+                        COUNT(*),
+                        SUM(CASE WHEN ({blamed}) AND (auto_escalated != 0 OR user_override = 'retry_frontier') THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN user_override = 'keep_local' THEN 1 ELSE 0 END)
+                 FROM routing_telemetry
+                 WHERE id > ?1 AND (?2 = '' OR hardware_fingerprint = ?2) AND ({rows})
+                 GROUP BY {label}"
+            ))
+            .map_err(err)?;
+        let count = |n: Option<i64>| usize::try_from(n.unwrap_or(0).max(0)).unwrap_or(0);
+        stmt.query_map(params![after_id, hardware_fingerprint], |r| {
+            Ok((
+                r.get(0)?,
+                ClassStats {
+                    total: count(r.get(1)?),
+                    escalated_or_retry_frontier: count(r.get(2)?),
+                    keep_local: count(r.get(3)?),
+                },
+            ))
+        })
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)
+    }
 }
 
 fn migrate(conn: &mut Connection) -> Result<(), String> {
@@ -670,6 +796,9 @@ fn migrate(conn: &mut Connection) -> Result<(), String> {
             .map_err(err)?;
         if current < 1 {
             tx.execute_batch(SCHEMA_V1).map_err(err)?;
+        }
+        if current < 2 {
+            tx.execute_batch(SCHEMA_V2).map_err(err)?;
         }
         tx.commit().map_err(err)?;
     }
@@ -692,8 +821,11 @@ fn insert_with(conn: &Connection, event: &TelemetryEvent) -> Result<i64, String>
              timestamp, hardware_tier, hardware_fingerprint, os_backend,
              task_class, route_target, route_stage, route_reason_code,
              was_warm, prompt_tokens, ttft_ms, tg_tps, tool_failures,
-             auto_escalated, user_override, contention_state
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             auto_escalated, user_override, contention_state,
+             route_lane, origin_lane, task_kind, model_id,
+             estimated_frontier_tokens_saved, estimated_cost_saved_usd, free_quota_band
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                   ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
         params![
             event.timestamp,
             i64::from(event.hardware_tier.level()),
@@ -711,6 +843,17 @@ fn insert_with(conn: &Connection, event: &TelemetryEvent) -> Result<i64, String>
             i64::from(event.auto_escalated),
             user_override,
             event.contention_state.as_str(),
+            event.route_lane.as_str(),
+            event.origin_lane.map(RouteLane::as_str),
+            normalize_label(&event.task_kind, "", 24).to_ascii_lowercase(),
+            normalize_label(&event.model_id, "", 96),
+            i64::try_from(event.estimated_frontier_tokens_saved).unwrap_or(i64::MAX),
+            if event.estimated_cost_saved_usd.is_finite() {
+                event.estimated_cost_saved_usd.max(0.0)
+            } else {
+                0.0
+            },
+            event.free_quota_band.map(QuotaBand::as_str),
         ],
     )
     .map_err(err)?;
@@ -750,6 +893,18 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTelemetryRow> {
     };
     let contention_s: String = r.get(16)?;
     let contention_state = ContentionState::parse(&contention_s).map_err(to_sql)?;
+    let route_lane = RouteLane::parse(&r.get::<_, String>(17)?).map_err(to_sql)?;
+    let origin_lane = r
+        .get::<_, Option<String>>(18)?
+        .map(|s| RouteLane::parse(&s))
+        .transpose()
+        .map_err(to_sql)?;
+    let tokens_saved: i64 = r.get(21)?;
+    let free_quota_band = r
+        .get::<_, Option<String>>(23)?
+        .map(|s| QuotaBand::parse(&s))
+        .transpose()
+        .map_err(to_sql)?;
 
     Ok(StoredTelemetryRow {
         id,
@@ -770,6 +925,13 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTelemetryRow> {
             auto_escalated: auto_escalated != 0,
             user_override,
             contention_state,
+            route_lane,
+            origin_lane,
+            task_kind: r.get(19)?,
+            model_id: r.get(20)?,
+            estimated_frontier_tokens_saved: u64::try_from(tokens_saved).unwrap_or(0),
+            estimated_cost_saved_usd: r.get(22)?,
+            free_quota_band,
         },
     })
 }
@@ -779,7 +941,7 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTelemetryRow> {
 pub type BatchCallback = Arc<dyn Fn(u64) + Send + Sync>;
 
 enum WriteCmd {
-    Record(TelemetryEvent),
+    Record(Box<TelemetryEvent>),
     Prune { now_ms: u64 },
     Flush(mpsc::Sender<()>),
     Shutdown,
@@ -818,7 +980,7 @@ impl AsyncTelemetryWriter {
                     let mut shutdown = false;
 
                     match cmd {
-                        WriteCmd::Record(ev) => batch.push(ev),
+                        WriteCmd::Record(ev) => batch.push(*ev),
                         WriteCmd::Prune { now_ms } => prune_now = Some(now_ms),
                         WriteCmd::Flush(ack) => flush_acks.push(ack),
                         WriteCmd::Shutdown => shutdown = true,
@@ -827,7 +989,7 @@ impl AsyncTelemetryWriter {
                     // Drain queued commands so bursts commit in one transaction.
                     while let Ok(next) = rx.try_recv() {
                         match next {
-                            WriteCmd::Record(ev) => batch.push(ev),
+                            WriteCmd::Record(ev) => batch.push(*ev),
                             WriteCmd::Prune { now_ms } => prune_now = Some(now_ms),
                             WriteCmd::Flush(ack) => flush_acks.push(ack),
                             WriteCmd::Shutdown => {
@@ -877,7 +1039,7 @@ impl AsyncTelemetryWriter {
     /// Enqueues an event without blocking. Returns `false` if the queue is
     /// full or closed.
     pub fn enqueue(&self, event: TelemetryEvent) -> bool {
-        match self.tx.try_send(WriteCmd::Record(event)) {
+        match self.tx.try_send(WriteCmd::Record(Box::new(event))) {
             Ok(()) => true,
             Err(_) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -959,6 +1121,9 @@ pub struct TunedThresholds {
     pub hardware_fingerprint: String,
     pub tier: HardwareTier,
     pub by_class: BTreeMap<String, u8>,
+    /// Points added to the free cloud lane's seeded bar, per task class.
+    #[serde(default)]
+    pub free_shift: BTreeMap<String, i16>,
     pub updated_at_ms: u64,
     pub tune_runs: u64,
 }
@@ -971,6 +1136,7 @@ impl TunedThresholds {
             hardware_fingerprint: plan.fingerprint.clone(),
             tier: plan.tier,
             by_class: BTreeMap::new(),
+            free_shift: BTreeMap::new(),
             updated_at_ms: 0,
             tune_runs: 0,
         }
@@ -987,12 +1153,28 @@ impl TunedThresholds {
         clamp_threshold(self.tier, base)
     }
 
+    /// How far tuning moved the free cloud lane's bar for `task_kind`.
+    pub fn free_shift(&self, task_kind: &str) -> i16 {
+        let shift = self.free_shift.get(task_kind).copied().unwrap_or(0);
+        shift.clamp(FREE_SHIFT_MIN, FREE_SHIFT_MAX)
+    }
+
     /// Clamps every stored per-class threshold into `self.tier`'s bounds.
     pub fn clamp_all(&mut self) {
+        for v in self.free_shift.values_mut() {
+            *v = (*v).clamp(FREE_SHIFT_MIN, FREE_SHIFT_MAX);
+        }
         for v in self.by_class.values_mut() {
             *v = clamp_threshold(self.tier, *v);
         }
     }
+}
+
+/// The free cloud lane's difficulty bar: `seed` from the model's profile,
+/// moved by what tuning learned.
+pub fn free_bar(seed: u8, shift: i16) -> u8 {
+    let bar = i16::from(seed) + shift.clamp(FREE_SHIFT_MIN, FREE_SHIFT_MAX);
+    bar.clamp(i16::from(FREE_BAR_FLOOR), i16::from(FREE_BAR_CEILING)) as u8
 }
 
 /// Loads tuned thresholds matching `plan`. Missing, corrupt, outdated, or
@@ -1208,6 +1390,8 @@ pub fn evaluate_tuning(
         }
     }
 
+    tune_free(&mut next, window, cfg);
+
     next.updated_at_ms = now_ms;
     next.tune_runs = next.tune_runs.saturating_add(1);
 
@@ -1237,6 +1421,26 @@ pub fn evaluate_tuning(
         median_live_tps,
         baseline_tps,
         tps_drop_fraction,
+    }
+}
+
+/// Lowers the free bar of a class whose free answers keep needing a stronger
+/// model, and slowly raises it for one that is reliable.
+fn tune_free(next: &mut TunedThresholds, window: &TuneWindow, cfg: &TunerConfig) {
+    for (kind, stats) in &window.free_by_kind {
+        if kind.is_empty() || stats.total < cfg.min_class_samples {
+            continue;
+        }
+        let weak = stats.escalated_or_retry_frontier as f64 / stats.total as f64;
+        let step = if weak > cfg.escalation_pressure_limit {
+            -i16::from(cfg.threshold_step)
+        } else if weak < FREE_RELIABLE_LIMIT {
+            FREE_RAISE_STEP
+        } else {
+            continue;
+        };
+        let shift = (next.free_shift(kind) + step).clamp(FREE_SHIFT_MIN, FREE_SHIFT_MAX);
+        next.free_shift.insert(kind.clone(), shift);
     }
 }
 

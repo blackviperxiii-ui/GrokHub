@@ -71,6 +71,13 @@ fn sample_event(ts: i64, fp: &str, task_class: &str) -> TelemetryEvent {
         auto_escalated: false,
         user_override: None,
         contention_state: ContentionState::Idle,
+        route_lane: RouteLane::Local,
+        origin_lane: None,
+        task_kind: "chat".to_string(),
+        model_id: "test-model".to_string(),
+        estimated_frontier_tokens_saved: 0,
+        estimated_cost_saved_usd: 0.0,
+        free_quota_band: None,
     }
 }
 
@@ -482,4 +489,186 @@ fn thresholds_persist_clamp_and_reset_on_hardware_change() {
     assert_eq!(synced.hardware_fingerprint, "fp-gpu-b");
     assert!(synced.by_class.is_empty());
     assert_eq!(synced.effective("chat:default"), 55);
+}
+
+/// A free cloud answer, or with `weak` one a frontier model had to redo.
+fn free_event(kind: &str, weak: bool) -> TelemetryEvent {
+    let mut e = sample_event(1_000, "fp", "chat:default");
+    e.route_target = RouteTarget::Frontier;
+    e.route_lane = if weak {
+        RouteLane::Frontier
+    } else {
+        RouteLane::FreeCloud
+    };
+    e.origin_lane = weak.then_some(RouteLane::FreeCloud);
+    e.auto_escalated = weak;
+    e.task_kind = kind.to_string();
+    e.free_quota_band = Some(QuotaBand::Plenty);
+    e
+}
+
+#[test]
+fn a_v1_database_gains_the_cost_columns_and_keeps_its_rows() {
+    let tmp = TempDir::new("v2");
+    let path = tmp.0.join("old.sqlite");
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(SCHEMA_V1).unwrap();
+    old.execute_batch(
+        "INSERT INTO routing_telemetry (timestamp, hardware_tier, os_backend, task_class,
+             route_target, route_stage, route_reason_code, was_warm, prompt_tokens, contention_state)
+         VALUES (1, 2, 'linux/cuda', 'debug', 'local', 3, 'stage3:fits', 1, 700, 'idle'),
+                (2, 2, 'linux/cuda', 'plan', 'frontier', 2, 'stage2:difficulty', 0, 900, 'idle');",
+    )
+    .unwrap();
+    drop(old);
+
+    let store = TelemetryStore::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 2);
+    let rows = store.recent(10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].event.task_class, "plan");
+    assert_eq!(rows[0].event.route_lane, RouteLane::Frontier);
+    assert_eq!(rows[1].event.task_class, "debug");
+    assert_eq!(rows[1].event.prompt_tokens, 700);
+    assert_eq!(rows[1].event.route_lane, RouteLane::Local);
+    assert_eq!(rows[1].event.origin_lane, None);
+    assert_eq!(rows[1].event.estimated_frontier_tokens_saved, 0);
+    assert_eq!(rows[1].event.free_quota_band, None);
+}
+
+#[test]
+fn the_cost_columns_round_trip_and_a_saving_is_never_negative() {
+    let store = TelemetryStore::open_in_memory().unwrap();
+    let mut e = free_event("coding", false);
+    e.model_id = "openrouter/z-ai/glm-5.3:free".into();
+    e.estimated_frontier_tokens_saved = 2_400;
+    e.estimated_cost_saved_usd = 0.012;
+    store.insert(&e).unwrap();
+    assert_eq!(store.recent(1).unwrap()[0].event, e);
+
+    e.estimated_cost_saved_usd = -3.0;
+    e.timestamp = 2_000;
+    store.insert(&e).unwrap();
+    assert_eq!(
+        store.recent(1).unwrap()[0].event.estimated_cost_saved_usd,
+        0.0
+    );
+}
+
+#[test]
+fn weak_free_answers_lower_only_their_own_class_and_never_the_local_bar() {
+    let mut store = TelemetryStore::open_in_memory().unwrap();
+    let mut rows = Vec::new();
+    for i in 0..20 {
+        rows.push(free_event("coding", i < 5));
+        rows.push(free_event("chat", false));
+    }
+    store.insert_batch(&rows).unwrap();
+    let window = store.window_summary(0, "fp").unwrap();
+    assert_eq!(window.free_by_kind["coding"].total, 20);
+    assert_eq!(window.free_by_kind["coding"].escalated_or_retry_frontier, 5);
+    assert!(window.by_class.is_empty(), "{:?}", window.by_class);
+
+    let p = plan(HardwareTier::Tier2, "fp", None);
+    let before = TunedThresholds::for_plan(&p);
+    let out = evaluate_tuning(&before, &p, &window, &TunerConfig::default(), None, 1);
+    assert_eq!(out.thresholds.free_shift("coding"), -5);
+    assert_eq!(out.thresholds.free_shift("chat"), 1);
+    assert_eq!(out.thresholds.free_shift("vision"), 0);
+    assert_eq!(
+        out.thresholds.effective("chat:default"),
+        before.effective("chat:default")
+    );
+}
+
+#[test]
+fn a_retry_on_frontier_counts_against_the_lane_that_answered() {
+    let mut store = TelemetryStore::open_in_memory().unwrap();
+    let retried = |origin| {
+        let mut e = free_event("chat", false);
+        e.route_lane = RouteLane::Frontier;
+        e.origin_lane = Some(origin);
+        e.user_override = Some(UserOverride::RetryFrontier);
+        e
+    };
+    store
+        .insert_batch(&[
+            free_event("chat", false),
+            retried(RouteLane::FreeCloud),
+            retried(RouteLane::Local),
+        ])
+        .unwrap();
+    let window = store.window_summary(0, "fp").unwrap();
+    assert_eq!(
+        window.free_by_kind["chat"],
+        ClassStats {
+            total: 2,
+            escalated_or_retry_frontier: 1,
+            keep_local: 0
+        }
+    );
+    assert_eq!(
+        window.by_class["chat:default"],
+        ClassStats {
+            total: 1,
+            escalated_or_retry_frontier: 1,
+            keep_local: 0
+        }
+    );
+}
+
+#[test]
+fn a_free_limit_or_outage_says_nothing_about_the_model() {
+    let mut store = TelemetryStore::open_in_memory().unwrap();
+    let mut limited = free_event("chat", true);
+    limited.auto_escalated = false;
+    limited.route_reason_code = "cost:escalate_free_rate_limit".into();
+    store.insert_batch(&vec![limited; 30]).unwrap();
+    let window = store.window_summary(0, "fp").unwrap();
+    assert!(window.free_by_kind.is_empty());
+    assert!(window.by_class.is_empty());
+}
+
+#[test]
+fn a_device_that_struck_out_into_the_free_lane_counts_for_the_device() {
+    let store = TelemetryStore::open_in_memory().unwrap();
+    let mut e = free_event("coding", false);
+    e.origin_lane = Some(RouteLane::Local);
+    e.auto_escalated = true;
+    store.insert(&e).unwrap();
+    let window = store.window_summary(0, "fp").unwrap();
+    assert_eq!(
+        window.by_class["chat:default"].escalated_or_retry_frontier,
+        1
+    );
+    assert_eq!(window.free_by_kind["coding"].escalated_or_retry_frontier, 0);
+}
+
+#[test]
+fn the_free_bar_stays_in_bounds_however_often_it_is_tuned() {
+    let p = plan(HardwareTier::Tier2, "fp", None);
+    let window = |weak| TuneWindow {
+        free_by_kind: [(
+            "coding".to_string(),
+            ClassStats {
+                total: 100,
+                escalated_or_retry_frontier: weak,
+                keep_local: 0,
+            },
+        )]
+        .into(),
+        ..TuneWindow::default()
+    };
+    let run = |weak| {
+        let mut t = TunedThresholds::for_plan(&p);
+        for i in 0..200 {
+            t = evaluate_tuning(&t, &p, &window(weak), &TunerConfig::default(), None, i).thresholds;
+        }
+        t.free_shift("coding")
+    };
+    assert_eq!(run(100), -40);
+    assert_eq!(run(0), 10);
+    assert_eq!(free_bar(68, -40), 28);
+    assert_eq!(free_bar(30, -40), 20);
+    assert_eq!(free_bar(78, 10), 80);
 }

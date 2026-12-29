@@ -13,6 +13,7 @@ function asView(raw: unknown): RouteModeView {
     forced: Boolean(v.forced),
     forcedWhy: typeof v.forcedWhy === "string" ? v.forcedWhy : null,
     cloudReady: Boolean(v.cloudReady),
+    frontierReady: Boolean(v.frontierReady),
     offline: Boolean(v.offline),
     resourcesFree: Boolean(v.resourcesFree),
   };

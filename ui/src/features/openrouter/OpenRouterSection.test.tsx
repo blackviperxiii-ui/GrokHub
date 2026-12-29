@@ -14,6 +14,7 @@ const api = vi.hoisted(() => ({
   openRouterSignInStatus: vi.fn<() => Promise<OpenRouterSignInStatus>>(),
   pickOpenRouterModel: vi.fn<(choice: string) => Promise<AiModelsView>>(),
   refreshOpenRouterModels: vi.fn<(due: boolean) => Promise<AiModelsView>>(),
+  setFreeCloud: vi.fn<(on: boolean) => Promise<AiModelsView>>(),
   setOpenRouterRetain: vi.fn<(on: boolean) => Promise<AiModelsView>>(),
   startOpenRouterCodeSignIn: vi.fn<() => Promise<OpenRouterSignIn>>(),
   startOpenRouterSignIn: vi.fn<() => Promise<OpenRouterSignIn>>(),
@@ -425,6 +426,23 @@ describe("today's free requests", () => {
   it("stays on screen while the day is used up", () => {
     show({ ...CONNECTED, today: { ...TODAY, used: 50, pause: "dailyCap" }, pause: "dailyCap" });
     expect(screen.getByRole("meter", { name: "Free requests left today" })).toHaveAttribute("value", "0");
+  });
+});
+
+describe("free cloud models to save cost", () => {
+  it("is on by default, turns off with one click, and stays off after a disconnect", async () => {
+    api.setFreeCloud.mockImplementation((on) => Promise.resolve(page({ ...CONNECTED, freeCloud: on })));
+    api.disconnectOpenRouter.mockResolvedValue(page({ ...DISCONNECTED, freeCloud: false }));
+    show(CONNECTED);
+    const save = () => screen.getByRole("switch", { name: "Use free cloud models to save cost" });
+    expect(save()).toBeChecked();
+    await userEvent.click(save());
+    expect(api.setFreeCloud.mock.calls).toEqual([[false]]);
+    expect(save()).not.toBeChecked();
+    await userEvent.click(button("OpenRouter options"));
+    await userEvent.click(screen.getByRole("menuitem", { name: "Disconnect" }));
+    await waitFor(() => expect(save()).not.toBeChecked());
+    expect(screen.getByText(/Works once OpenRouter is connected\./)).toBeInTheDocument();
   });
 });
 

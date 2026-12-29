@@ -573,6 +573,9 @@ pub(super) fn stream_and_decode_step(
     state.step_start = history.len();
     state.step_on_device =
         crate::route::live::step_on_device() && !crate::route::local_worker::on_worker();
+    state.step_on_free = !state.step_on_device
+        && input.depth == 0
+        && crate::route::cost_aware::on_free_lane(input.conversation_id);
     history.extend(turn.reasoning_items.iter().cloned());
     if !turn.text.is_empty() {
         // Strip Hermes `<think>` (and THINKING:) so stored assistant text
@@ -690,7 +693,7 @@ pub(super) fn stream_and_decode_step(
                     state.text_edit_retries = state.text_edit_retries.saturating_add(1);
                     if state.text_edit_retries <= BAD_ARGS_RETRIES {
                         drop_failed_draft(history, on_event, &last_assistant);
-                        if state.step_on_device && state.strikes.note_edit_miss(&why) {
+                        if strikes::counts(state) && state.strikes.note_edit_miss(&why) {
                             let stuck = strikes::EDITS;
                             strikes::hand_off(input, history, modified_paths, stuck, state);
                         }

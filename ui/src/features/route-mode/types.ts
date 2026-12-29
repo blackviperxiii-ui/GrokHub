@@ -1,6 +1,6 @@
 export type RouteMode = "auto" | "always_local" | "prefer_cloud";
 
-export type RoutePlace = "local" | "cloud";
+export type RoutePlace = "local" | "free" | "cloud";
 
 export type TurnOverride = "retry_frontier" | "keep_local";
 
@@ -10,6 +10,8 @@ export interface RouteModeView {
   forced: boolean;
   forcedWhy: string | null;
   cloudReady: boolean;
+  /** A paid model can take a retry: more than free cloud models is set up. */
+  frontierReady: boolean;
   offline: boolean;
   resourcesFree: boolean;
 }
@@ -20,6 +22,7 @@ export const DEFAULT_ROUTE_VIEW: RouteModeView = {
   forced: false,
   forcedWhy: null,
   cloudReady: false,
+  frontierReady: false,
   offline: false,
   resourcesFree: false,
 };

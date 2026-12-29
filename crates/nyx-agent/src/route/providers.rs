@@ -3596,6 +3596,7 @@ fn tag_reasoning(turn: &mut TurnOutput, ready: &ReadyCall, answered: Option<&str
         .and_then(|m| named_in(m, &ready.sent).or(routed.then_some(m.trim())))
         .unwrap_or(&ready.wire_model)
         .to_string();
+    super::free_roster::note_served(&wrote);
     for item in &mut turn.reasoning_items {
         if let InputItem::Reasoning { model, .. } = item {
             *model = wrote.clone();
@@ -4266,12 +4267,26 @@ fn in_free_order(
     send: SendFn<'_>,
 ) -> Result<TurnOutput, ClientError> {
     use super::free_roster::{self, Skip};
-    let Some(first) = free_roster::free_wire(model).filter(|_| free_roster::on(config_dir)) else {
+    let routed = free_gate::routed();
+    let Some(first) =
+        free_roster::free_wire(model).filter(|_| routed.is_some() || free_roster::on(config_dir))
+    else {
         return send(model, effort, &[]).0;
     };
     let _step = free_gate::StepScope::enter_if_none();
-    let need = free_roster::need_of(req);
-    let mut order = free_roster::next(config_dir, &need, Some(first), nyx_core::now_ms());
+    let mut need = free_roster::need_of(req);
+    if routed.is_some() {
+        need = super::cost_aware::with_room(need);
+    }
+    let private = super::private_text::found(&req.input);
+    let now = nyx_core::now_ms();
+    let mut order = free_roster::next(config_dir, &need, Some(first), private, now);
+    if let Some(r) = routed {
+        order.retain(|wire| super::cost_aware::may_send(wire, &need, r.private || private));
+    }
+    // One more free model at most when a paid or local one could answer.
+    let mut second = routed.is_none_or(|r| !r.escape) || order.len() > 1;
+    let bounded = routed.is_some_and(|r| r.escape);
     let mut failed = None;
     while !order.is_empty() {
         let mut free = free_roster::request_models(config_dir, &order);
@@ -4304,6 +4319,9 @@ fn in_free_order(
             super::live::cool_down_for(config_dir, &id, &err, nyx_core::now_ms());
         }
         if matches!(err, ClientError::FreeModelBusy { .. }) && !free_gate::take_retry() {
+            return Err(err);
+        }
+        if bounded && !std::mem::take(&mut second) {
             return Err(err);
         }
         failed = Some(err);

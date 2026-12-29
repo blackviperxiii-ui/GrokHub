@@ -17,6 +17,9 @@ use crate::route::providers::{HttpReply, MemoryVault, ProviderTransport};
 use crate::route::{live, ModelCall};
 use crate::CancelToken;
 
+#[path = "cost_aware_live_tests.rs"]
+mod cost_lane;
+
 const KEY: &str = "sk-abcdefghijklmnopqrstuv";
 const GLM: &str = "z-ai/glm-5.3:free";
 const FLINT: &str = "recursive/flint-v1.1:free";
@@ -45,6 +48,8 @@ struct Wire {
     /// Held up at the list until told, when set.
     gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     list_status: Mutex<u16>,
+    /// Sent as is to a streamed request, when set.
+    stream: Mutex<Option<String>>,
 }
 
 impl Wire {
@@ -106,7 +111,7 @@ impl ProviderTransport for Wire {
             let status = *self.list_status.lock().unwrap();
             let row = |id: &str, input: &[&str]| {
                 json!({
-                    "id": id, "name": id, "context_length": 262_144,
+                    "id": id, "name": format!("Maker: {} (free)", &id[id.find('/').unwrap() + 1..]), "context_length": 262_144,
                     "architecture": {"input_modalities": input, "output_modalities": ["text"]},
                     "pricing": {"prompt": "0", "completion": "0"},
                     "supported_parameters": ["tools", "structured_outputs"],
@@ -134,10 +139,13 @@ impl ProviderTransport for Wire {
         assert_eq!(url, CHAT);
         let body: Value = serde_json::from_str(body).unwrap();
         self.sent.lock().unwrap().push(body.clone());
+        if let Some(raw) = &*self.stream.lock().unwrap() {
+            return reply(200, raw.clone());
+        }
         let (status, text) = (self.answer.lock().unwrap())(&body);
         if status == 200 && body["stream"] == true {
             let v: Value = serde_json::from_str(&text).unwrap();
-            let chunk = json!({"model": v["model"], "choices": [{"delta": v["choices"][0]["message"]}], "usage": v["usage"]});
+            let chunk = json!({"model": v["model"], "choices": [{"delta": v["choices"][0]["message"], "finish_reason": v["choices"][0]["finish_reason"]}], "usage": v["usage"]});
             return reply(200, format!("data: {chunk}\n\ndata: [DONE]\n\n"));
         }
         reply(status, text)
@@ -193,6 +201,7 @@ fn setup(label: &str, training_disabled: Value) -> (PathBuf, Arc<Wire>) {
         lists: AtomicUsize::new(0),
         gate: Mutex::default(),
         list_status: Mutex::new(200),
+        stream: Mutex::default(),
     });
     providers::use_transport_for(&dir, wire.clone());
     let now = nyx_core::now_ms();

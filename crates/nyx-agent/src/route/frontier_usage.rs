@@ -34,6 +34,8 @@ pub const ALL_PROJECT: &str = "_all";
 #[serde(rename_all = "snake_case")]
 pub enum Lane {
     Local,
+    /// A free OpenRouter model: online, but nobody pays for it.
+    FreeCloud,
     Frontier,
 }
 
@@ -41,16 +43,20 @@ impl Lane {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Local => "local",
+            Self::FreeCloud => "free_cloud",
             Self::Frontier => "frontier",
         }
     }
 }
 
 /// Classify the model that answered. Local ids and the local provider are
-/// local; everything else counts as frontier for this meter.
+/// local, a free OpenRouter model is free cloud, and everything else counts as
+/// frontier for this meter.
 pub fn lane_of(provider: &str, model: &str) -> Lane {
     if local::is_local(model) || provider.trim() == PROVIDER_LOCAL {
         Lane::Local
+    } else if super::providers::is_free_model(model) {
+        Lane::FreeCloud
     } else {
         Lane::Frontier
     }
@@ -96,6 +102,10 @@ pub struct DayBucket {
     #[serde(default)]
     pub frontier_turns: u32,
     #[serde(default)]
+    pub free_turns: u32,
+    #[serde(default)]
+    pub free_tokens: u64,
+    #[serde(default)]
     pub local_tokens: u64,
     #[serde(default)]
     pub frontier_tokens: u64,
@@ -109,6 +119,10 @@ impl DayBucket {
             Lane::Local => {
                 self.local_turns = self.local_turns.saturating_add(1);
                 self.local_tokens = self.local_tokens.saturating_add(tokens);
+            }
+            Lane::FreeCloud => {
+                self.free_turns = self.free_turns.saturating_add(1);
+                self.free_tokens = self.free_tokens.saturating_add(tokens);
             }
             Lane::Frontier => {
                 self.frontier_turns = self.frontier_turns.saturating_add(1);
@@ -125,11 +139,15 @@ impl DayBucket {
         self.frontier_turns = self.frontier_turns.saturating_add(other.frontier_turns);
         self.local_tokens = self.local_tokens.saturating_add(other.local_tokens);
         self.frontier_tokens = self.frontier_tokens.saturating_add(other.frontier_tokens);
+        self.free_turns = self.free_turns.saturating_add(other.free_turns);
+        self.free_tokens = self.free_tokens.saturating_add(other.free_tokens);
         self.escalations = self.escalations.saturating_add(other.escalations);
     }
 
     pub fn turns(&self) -> u32 {
-        self.local_turns.saturating_add(self.frontier_turns)
+        self.local_turns
+            .saturating_add(self.free_turns)
+            .saturating_add(self.frontier_turns)
     }
 }
 
@@ -170,6 +188,7 @@ impl Store {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WeekLine {
     pub local_turns: u32,
+    pub free_turns: u32,
     pub frontier_turns: u32,
     pub escalations: u32,
     pub local_tokens: u64,
@@ -178,7 +197,9 @@ pub struct WeekLine {
 
 impl WeekLine {
     pub fn turns(self) -> u32 {
-        self.local_turns.saturating_add(self.frontier_turns)
+        self.local_turns
+            .saturating_add(self.free_turns)
+            .saturating_add(self.frontier_turns)
     }
 
     /// Local share of turns, percent. `None` when nothing ran.
@@ -205,8 +226,14 @@ impl WeekLine {
     pub fn detail(self) -> Option<String> {
         let local = self.local_pct()?;
         let esc = self.escalation_pct().unwrap_or(0);
+        let free = u64::from(self.free_turns) * 100 / u64::from(self.turns());
+        let free = if self.free_turns > 0 {
+            format!(" · free cloud {free}%")
+        } else {
+            String::new()
+        };
         Some(format!(
-            "Local {local}% · frontier escalations {esc}% this week"
+            "Local {local}%{free} · frontier escalations {esc}% this week"
         ))
     }
 }
@@ -246,6 +273,7 @@ pub fn week_line(store: &Store, now_ms: u64, project: &str) -> WeekLine {
         if let Some(bucket) = store.days.get(&day).and_then(|d| d.get(key)) {
             out.local_turns = out.local_turns.saturating_add(bucket.local_turns);
             out.frontier_turns = out.frontier_turns.saturating_add(bucket.frontier_turns);
+            out.free_turns = out.free_turns.saturating_add(bucket.free_turns);
             out.escalations = out.escalations.saturating_add(bucket.escalations);
             out.local_tokens = out.local_tokens.saturating_add(bucket.local_tokens);
             out.frontier_tokens = out.frontier_tokens.saturating_add(bucket.frontier_tokens);
@@ -499,6 +527,42 @@ mod tests {
         assert_eq!(
             week_line(&Store::default(), now, ALL_PROJECT).detail(),
             None
+        );
+    }
+
+    #[test]
+    fn a_free_cloud_turn_has_its_own_share_of_the_week() {
+        let now = 1_795_651_200_000u64;
+        let mut store = Store {
+            schema: SCHEMA,
+            days: BTreeMap::new(),
+        };
+        let event = |lane| Event {
+            ts_ms: now,
+            day: day_key(now),
+            project: APP_PROJECT.into(),
+            episode: "e1".into(),
+            lane,
+            provider: String::new(),
+            model: String::new(),
+            class: "chat:default".into(),
+            escalated: lane == Lane::Frontier,
+            reason: String::new(),
+            tokens: RouteTokens::default(),
+            cost_usd: 0.0,
+            rules: vec![],
+        };
+        for lane in [Lane::Local, Lane::Local, Lane::FreeCloud, Lane::Frontier] {
+            store.note(&event(lane));
+        }
+        let week = week_line(&store, now, ALL_PROJECT);
+        assert_eq!(
+            (week.local_turns, week.free_turns, week.frontier_turns),
+            (2, 1, 1)
+        );
+        assert_eq!(
+            week.detail().as_deref(),
+            Some("Local 50% · free cloud 25% · frontier escalations 25% this week")
         );
     }
 

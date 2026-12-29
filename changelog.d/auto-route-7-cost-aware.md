@@ -1,0 +1,4 @@
+- Auto routing now picks the cheapest model that can handle each task: a warm model on this computer, then a free OpenRouter model, then a paid one. Hard and high-stakes work still goes straight to the strongest model you have. Replies from a free model show a `Free · <model>` pill that says why it was used and how many frontier tokens it saved, with Retry on Frontier and Keep Local beside it.
+- Settings → AI models has one switch for it, "Use free cloud models to save cost", on by default. The app asks about it once.
+- Chats that hold a key, a contact or card number, or your own health or money details go only to free models that don't train on what they are sent.
+- An OpenRouter account without credit is no longer sent a paid request when every other model is down.

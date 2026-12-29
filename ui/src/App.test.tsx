@@ -63,6 +63,7 @@ const api = vi.hoisted(() => ({
   }),
   takeSkillInstallOffer: vi.fn(() => Promise.resolve(null)),
   onSkillInstallOffer: vi.fn(() => Promise.resolve(() => {})),
+  setFreeCloud: vi.fn(() => Promise.resolve({})),
   workboardSweepUndo: vi.fn(() => Promise.resolve({})),
   listChats: vi.fn((): Promise<ChatRow[]> => Promise.resolve([{ id: "shell-c9", title: "Trip plans", created: 1, updated: 2 }])),
   shareSchedulerClock: vi.fn(() => Promise.resolve()),
@@ -1373,6 +1374,51 @@ describe("App", () => {
       await userEvent.click(within(menu).getByRole("button", { name: "Clear all" }));
       expect(invoke).toHaveBeenCalledWith("answer_budget_card", { key: "nudge", primary: false }, undefined);
       expect(screen.queryByText(TITLE)).toBeNull();
+    });
+  });
+
+  describe("the free cloud question", () => {
+    const desktop = window as unknown as Record<string, unknown>;
+    const TEXT =
+      "Nyx Agent can use free cloud models to reduce costs when local models aren't the best fit. Use free cloud models?";
+    const invoke = vi.fn(async (command: string): Promise<unknown> => {
+      if (command === "ask_free_cloud") return "now";
+      if (command === "plugin:event|listen") return 1;
+      if (command === "plugin:event|unlisten") return null;
+      throw new Error(`not mocked: ${command}`);
+    });
+
+    beforeEach(() => {
+      api.setFreeCloud.mockClear();
+      desktop.__TAURI_INTERNALS__ = { invoke, transformCallback: (fn: unknown) => fn };
+      desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+      api.getCapabilities.mockResolvedValue(DESKTOP);
+      return () => {
+        delete desktop.__TAURI_INTERNALS__;
+        delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+      };
+    });
+
+    it.each([
+      ["Yes", true],
+      ["No", false],
+    ])("waits in the bell, and %s saves the answer without another notice", async (name, on) => {
+      render(<App />);
+      await userEvent.click(await screen.findByRole("button", { name: "Notifications, 1 new" }));
+      const menu = screen.getByRole("region", { name: "Notifications" });
+      expect(menu).toHaveTextContent(TEXT);
+      await userEvent.click(within(menu).getByRole("button", { name }));
+      expect(api.setFreeCloud.mock.calls).toEqual([[on]]);
+      expect(screen.queryByText(TEXT)).toBeNull();
+      expect(screen.getByRole("button", { name: "Notifications" })).toBeVisible();
+    });
+
+    it("clearing the bell answers nothing", async () => {
+      render(<App />);
+      await userEvent.click(await screen.findByRole("button", { name: "Notifications, 1 new" }));
+      await userEvent.click(within(screen.getByRole("region", { name: "Notifications" })).getByRole("button", { name: "Clear all" }));
+      expect(screen.queryByText(TEXT)).toBeNull();
+      expect(api.setFreeCloud).not.toHaveBeenCalled();
     });
   });
 

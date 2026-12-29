@@ -19,6 +19,8 @@ import { markCodeTabOpened } from "./features/fleet/detectedTools";
 import { useDeveloperSettings } from "./features/fleet/useDeveloperSettings";
 import { startPoll } from "./features/poll/startPoll";
 import { answerPlanNudge, type PlanNudge } from "./features/plan-notice/api";
+import { FREE_CLOUD_QUESTION, useFreeCloudNotice } from "./features/free-cloud/useFreeCloudNotice";
+import { announceProviders } from "./features/openrouter/providersChanged";
 import { usePlanNotice } from "./features/plan-notice/usePlanNotice";
 import {
   CORE_ONLY,
@@ -51,6 +53,7 @@ import {
   type Profile,
   type RemoteAlert,
   type SkillInstallPreview,
+  setFreeCloud,
 } from "./api";
 import { SkillInstallConfirm } from "./SkillInstallConfirm";
 import { onGameCompanionNotice } from "./gameSession";
@@ -372,6 +375,14 @@ export function App() {
       const details: NoticeAction = { kind: "planDetails", label: nudge.primary };
       const mute: NoticeAction = { kind: "planMute", label: nudge.secondary };
       setNotices((now) => pushNotice(now, "info", nudge.title, Date.now(), details, "Your plan", undefined, mute));
+    }, []),
+  );
+  useFreeCloudNotice(
+    inShell() && !caps.remote,
+    useCallback(() => {
+      const yes: NoticeAction = { kind: "freeCloudYes", label: "Yes" };
+      const no: NoticeAction = { kind: "freeCloudNo", label: "No" };
+      setNotices((now) => pushNotice(now, "info", FREE_CLOUD_QUESTION, Date.now(), yes, "AI models", undefined, no));
     }, []),
   );
   /** Something happened in a chat: the entry names the chat and opens it. */
@@ -940,6 +951,12 @@ export function App() {
       run({ kind: "settings", section: "account", targetText: "Your plan" });
     }
     else if (action.kind === "planMute") answerPlan(picked, false);
+    else if (action.kind === "freeCloudYes" || action.kind === "freeCloudNo") {
+      setNotices((now) => removeNotice(now, picked.id));
+      setFreeCloud(action.kind === "freeCloudYes").then(announceProviders, (err) =>
+        notify("error", `Free cloud models weren't changed: ${errorText(err)}`, undefined, "AI models"),
+      );
+    }
     else if (action.kind === "undoHomeTriage") {
       const undo = homeUndoRef.current.get(action.id);
       if (undo) {

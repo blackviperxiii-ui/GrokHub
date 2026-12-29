@@ -1256,7 +1256,7 @@ const PASSWORD_WITH: &[&str] = &[
 ];
 
 /// `a` and `b` within `gap` words of each other.
-fn near(tokens: &[&str], a: &[&str], b: &[&str], gap: usize) -> bool {
+pub(super) fn near(tokens: &[&str], a: &[&str], b: &[&str], gap: usize) -> bool {
     tokens.iter().enumerate().any(|(i, w)| {
         a.contains(w)
             && tokens[i.saturating_sub(gap)..(i + gap + 1).min(tokens.len())]

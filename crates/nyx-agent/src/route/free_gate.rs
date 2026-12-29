@@ -23,7 +23,7 @@ use nyx_core::model_registry::free_budget::{
 use nyx_core::model_registry::discover::split_provider_model;
 
 use super::providers::{is_free_model, openrouter, Provider};
-use super::quota;
+use super::{cost_aware, quota};
 use crate::client::{CancelToken, ClientError, StreamEvent};
 use crate::harness::Origin;
 
@@ -34,6 +34,8 @@ const STEP_RETRIES: u8 = 2;
 const LONGEST_WAIT_MS: u64 = 5 * 60_000;
 /// How often a waiting request looks again, which also keeps its place.
 const LOOK_MS: u64 = 1_000;
+/// The longest a request stands in line while another model could answer.
+const SHORT_QUEUE_MS: u64 = 3_000;
 /// A shorter wait for a turn in the queue isn't worth a line in the chat.
 const TELL_FROM_MS: u64 = 3_000;
 
@@ -43,6 +45,17 @@ struct Step {
     retries: u8,
     /// It has waited a pause of the whole pool out, which it does once.
     waited: bool,
+    routed: Option<Routed>,
+    /// Why the free lane was left. The step never comes back to it.
+    left: Option<cost_aware::Reason>,
+}
+
+/// The router, not the person, gave the step to a free model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Routed {
+    /// Someone else can take the step, so it never waits for this one.
+    pub(crate) escape: bool,
+    pub(crate) private: bool,
 }
 
 thread_local! {
@@ -67,6 +80,8 @@ impl StepScope {
                 s.replace(Some(Step {
                     retries: STEP_RETRIES,
                     waited: false,
+                    routed: None,
+                    left: None,
                 }))
             }),
         }
@@ -77,6 +92,43 @@ impl Drop for StepScope {
     fn drop(&mut self) {
         STEP.with(|s| s.set(self.outer));
     }
+}
+
+/// The step goes to where `placed` says next.
+pub(crate) fn note_placed(placed: Option<&cost_aware::Placed>) {
+    let routed = placed.filter(|p| p.on_free_lane()).map(|p| Routed {
+        escape: p.escape,
+        private: p.private,
+    });
+    STEP.with(|s| s.set(s.get().map(|step| Step { routed, ..step })));
+}
+
+/// Set while the step under way is with a free model the router picked.
+pub(crate) fn routed() -> Option<Routed> {
+    STEP.with(Cell::get).and_then(|step| step.routed)
+}
+
+/// The free lane failed this step, so the router looks past it.
+pub(crate) fn leave_lane(reason: cost_aware::Reason) {
+    STEP.with(|s| {
+        s.set(s.get().map(|step| Step {
+            routed: None,
+            left: Some(reason),
+            ..step
+        }))
+    });
+}
+
+/// Why this step left the free lane, once it did.
+pub(crate) fn left_lane() -> Option<cost_aware::Reason> {
+    STEP.with(Cell::get).and_then(|step| step.left)
+}
+
+/// Whether a step the router put on a free model goes on elsewhere after
+/// `err`: anything but a stop and a refusal, when someone else can take it.
+pub(crate) fn lane_moves_on(err: &ClientError) -> bool {
+    routed().is_some_and(|r| r.escape)
+        && !matches!(err, ClientError::Cancelled | ClientError::Refused { .. })
 }
 
 /// Spend one of the step's retries. A call outside any step has none.
@@ -219,7 +271,11 @@ pub(crate) fn admit(
             Verdict::Stop(stop) => return quit(ClientError::FreePool(stop)),
             Verdict::Wait { ms, asked } => {
                 let until_ms = now + ms;
-                if until_ms - since > LONGEST_WAIT_MS {
+                // A turn in the queue is seconds; a pause is not worth it
+                // when another model can answer now.
+                let elsewhere =
+                    routed().is_some_and(|r| r.escape) && (asked || ms > SHORT_QUEUE_MS);
+                if elsewhere || until_ms - since > LONGEST_WAIT_MS {
                     return quit(ClientError::FreePool(FreeStop::Busy { until_ms }));
                 }
                 if (asked || ms >= TELL_FROM_MS) && until_ms > told_until + LOOK_MS {
@@ -270,6 +326,7 @@ pub(crate) fn again(err: &ClientError, cancel: &CancelToken) -> bool {
     matches!(err, ClientError::FreePool(FreeStop::Busy { until_ms })
         if until_ms.saturating_sub(clock::now()) <= LONGEST_WAIT_MS)
         && !cancel.is_cancelled()
+        && !routed().is_some_and(|r| r.escape)
         && take_wait()
 }
 
@@ -291,9 +348,15 @@ pub(crate) fn may_follow(from: &str, to: &str, xai_plan: bool) -> bool {
 /// What may take a step over from `from`, which failed. Another free
 /// OpenRouter model costs one of the step's retries.
 pub(crate) fn follower(from: &str, xai_plan: bool) -> impl Fn(&str) -> bool + use<> {
-    let retry = is_free_openrouter(from) && take_retry();
+    // The router chose free to save money, not the person: once the lane is
+    // left, anything but another free model may finish the step.
+    let left = left_lane().is_some();
+    let retry = is_free_openrouter(from) && !left && take_retry();
     let from = from.to_string();
     move |to| {
+        if left {
+            return !is_free_openrouter(to);
+        }
         may_follow(&from, to, xai_plan)
             && (retry || !is_free_openrouter(&from) || !is_free_openrouter(to))
     }

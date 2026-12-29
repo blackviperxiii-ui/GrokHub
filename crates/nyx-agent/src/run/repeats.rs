@@ -214,14 +214,19 @@ pub(super) fn after_tool_batch(
     let step_ran = &kept.ran[step_ran_start.min(kept.ran.len())..];
     state.last_step_failed = step_ran.iter().any(|r| !r.ok);
     state.missed_mcp_server = missed_mcp_in_batch(step_ran);
-    let struck = if state.step_on_device {
+    let struck = if strikes::counts(state) {
         let replies: Vec<(&crate::post_check::Ran, &str)> = step_ran
             .iter()
             .map(|r| (r, strikes::output_of(history, r)))
             .collect();
         let finished = crate::post_check::finished_commands(&kept.ran, step_ran_start);
-        let schema_miss =
-            (batch_schema_repair || batch_schema_plain).then(|| strikes::last_schema_miss(history));
+        let schema_miss = if batch_schema_repair || batch_schema_plain {
+            Some(strikes::last_schema_miss(history))
+        } else if state.step_on_free {
+            strikes::misfit(&replies, &state.last_tools)
+        } else {
+            None
+        };
         state
             .strikes
             .note_reply(&replies, &finished, schema_miss, denied_in_reply.is_some())

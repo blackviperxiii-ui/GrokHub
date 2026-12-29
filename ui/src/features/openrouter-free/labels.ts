@@ -37,7 +37,7 @@ export function badges(model: OpenRouterFreeModel): string[] {
   const privacy = router
     ? null
     : model.trains
-      ? "Trains on prompts"
+      ? "Provider may train on prompts"
       : model.trains === null
         ? "Privacy unknown"
         : model.retains

@@ -11,6 +11,7 @@ export const DISCONNECTED: OpenRouterView = {
   rosterReadMs: 0,
   paid: [],
   paidReady: false,
+  freeCloud: true,
   retain: false,
   freeLimit: null,
   freeRemaining: null,
