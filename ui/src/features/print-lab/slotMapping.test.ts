@@ -25,7 +25,7 @@ describe("slot mapping", () => {
   it("finds the printer's slot for a planned one", () => {
     const slot = (slotId: number): SendSlot => ({
       boxId: 1, slotId, label: `A${slotId + 1}`, tCode: `T1${slotId}`, state: "manual",
-      material: "PLA", name: "", color: null, percent: null, selected: false,
+      mark: "", material: "PLA", name: "", color: null, percent: null, selected: false,
     });
     const slots = [slot(0), slot(1), slot(2), slot(3)];
     expect(plannedSlot(slots, "A3")?.slotId).toBe(2);

@@ -42,7 +42,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub use cfs::{BoxKind, Cfs, MaterialBox, MaterialEdit, Slot, SlotDetails, SlotRef, SlotState};
+pub use cfs::{
+    BoxKind, Cfs, MaterialBox, MaterialEdit, Slot, SlotDetails, SlotRef, SlotState, UNMAPPED_MARK,
+};
 pub use control::{
     act, allowed, modify_material, slot_fault, start, upload, watch_slots, Action, ActionPermit,
     Axes, ControlDraft, ControlError, MaterialDraft, MaterialPermit, Pace, Sent, SlotPlan,

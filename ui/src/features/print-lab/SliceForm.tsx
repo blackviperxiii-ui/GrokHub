@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useId, useState, type Dispatch } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useState, type Dispatch } from "react";
 import { COMPANION_NAME } from "../../brand";
 import { ErrorCard } from "../page-boundary/ErrorCard";
 import { printLabModels, type ModelFile } from "./api";
@@ -10,6 +10,7 @@ import {
   OVERRIDE_FIELDS, PRESETS, readOverrides, SLOT_SYSTEMS, slotNames, turnsCalibrationOff, type PresetId, type SlotSystem,
 } from "./slotMapping";
 import type { ModelPose } from "./ViewportScene";
+import { isSendable } from "./sendable";
 import type { WasteReduction } from "./sendApi";
 import { useLoad } from "./useLoad";
 import "./SliceForm.css";
@@ -37,7 +38,24 @@ function nozzleLabel(model: string, machine: string): string {
 
 /** GLB needs a converted copy first, and a sliced file is already done. */
 export function sliceable(model: ModelFile): boolean {
-  return model.format !== "glb" && !model.name.toLowerCase().endsWith(".gcode.3mf");
+  return model.format !== "glb" && !isSendable(model.name);
+}
+
+/** What the next slice would be made from: the plate, the printer and every
+ * setting. Two that are equal make the same file, so a sliced file whose
+ * `key` differs from the form's is out of date. */
+export interface SliceInputs {
+  /** The model the picker shows. */
+  model: string;
+  key: string;
+}
+
+/** The plate as part of a key. A model file that was saved over counts as changed. */
+function plateKey(plate: PlateState, models: ModelFile[]): unknown {
+  return plate.items.map(({ model, pose, filament }) => {
+    const file = models.find((m) => m.name === model);
+    return [model, file?.size, file?.modified, pose, filament];
+  });
 }
 
 /** `OrcaSlicer engine`, without a second "engine" after `CuraEngine`. */
@@ -67,13 +85,24 @@ interface FilamentRow {
   slot: string | null;
 }
 
-function Presets({ options, machine, board, blocked, label, onSlice }: {
+interface RunProps {
+  /** Nothing can slice here now. */
+  blocked: boolean;
+  /** Why, when the note under the form doesn't say it. */
+  blockedBy: string | null;
+  label: string;
+  /** Everything outside these presets that shapes the sliced file. */
+  setup: string;
+  /** The model the picker shows. */
+  source: string;
+  onInputs?: (inputs: SliceInputs) => void;
+  onSlice: (job: Job) => void;
+}
+
+function Presets({ options, machine, board, blocked, blockedBy, label, setup, source, onInputs, onSlice }: RunProps & {
   options: SlicerOptions;
   machine: string;
   board: PlateProps;
-  blocked: boolean;
-  label: string;
-  onSlice: (job: Job) => void;
 }) {
   const [process, setProcess] = useState(options.process ?? "");
   const [filaments, setFilaments] = useState<FilamentRow[]>([{ name: options.filament ?? "", advance: "", slot: null }]);
@@ -87,10 +116,6 @@ function Presets({ options, machine, board, blocked, label, onSlice }: {
   const [supports, setSupports] = useState<boolean | null>(null);
   const [brim, setBrim] = useState<boolean | null>(null);
   const hintId = useId();
-
-  if (options.filaments.length === 0) {
-    return <p role="alert">No bundled filament fits this printer and nozzle. Pick another nozzle.</p>;
-  }
 
   const chosen = filaments.map((f) => ({ name: f.name, pressureAdvance: readAdvance(f.advance) }));
   const useSupports = supports ?? purpose !== "articulated";
@@ -106,8 +131,25 @@ function Presets({ options, machine, board, blocked, label, onSlice }: {
   const volume = options.volume ?? null;
   const layoutNeeded = volume !== null && needsLayout(board.plate);
   const layoutReady = !layoutNeeded || report.kind === "ready";
-  const ready = process !== "" && chosen.every((f) => f.name !== "" && f.pressureAdvance !== undefined)
-    && invalid.length === 0 && layoutReady;
+  const key = JSON.stringify([
+    setup, process, filaments, system, draft, purpose, useSupports, useBrim, useCalibration,
+  ]);
+  useEffect(() => onInputs?.({ model: source, key }), [source, key, onInputs]);
+
+  if (options.filaments.length === 0) {
+    return <p role="alert">No bundled filament fits this printer and nozzle. Pick another nozzle.</p>;
+  }
+
+  function whyNot(): string | null {
+    if (blocked) return blockedBy;
+    if (process === "") return "Pick a process to slice.";
+    if (chosen.some((f) => f.name === "")) return "Pick a filament to slice.";
+    if (chosen.some((f) => f.pressureAdvance === undefined)) return "Pressure advance has to be a number from 0 to 2, or empty.";
+    if (invalid.length > 0) return "An override above is out of range. Fix it or clear the overrides.";
+    if (!layoutReady) return report.kind === "blocked" ? report.reason : "Checking the plate…";
+    return null;
+  }
+  const why = whyNot();
 
   function change(index: number, next: Partial<FilamentRow>) {
     setFilaments((all) => all.map((f, i) => (i === index ? { ...f, ...next } : f)));
@@ -140,7 +182,6 @@ function Presets({ options, machine, board, blocked, label, onSlice }: {
       {layoutNeeded && (
         <div className="slice-row">
           <button type="button" onClick={board.onReset}>Reset plate</button>
-          {report.kind === "blocked" && <p className="slice-note">{report.reason}</p>}
         </div>
       )}
       <div className="slice-row slice-presets" role="group" aria-label="Slice presets">
@@ -290,7 +331,7 @@ function Presets({ options, machine, board, blocked, label, onSlice }: {
         )}
       </details>
       <div className="slice-row">
-        <button type="button" className="slice-go" disabled={blocked || !ready} onClick={() => {
+        <button type="button" className="slice-go" disabled={blocked || why !== null} aria-describedby={why ? `${hintId}-why` : undefined} onClick={() => {
           onSlice({
             ...(layoutNeeded && report.kind === "ready" ? { layout: report.layout } : {}),
             ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
@@ -305,17 +346,15 @@ function Presets({ options, machine, board, blocked, label, onSlice }: {
         }}>
           {label}
         </button>
+        {why && <p className="slice-note" id={`${hintId}-why`}>{why}</p>}
       </div>
     </>
   );
 }
 
-function MachinePresets({ machine, board, ...rest }: {
+function MachinePresets({ machine, board, ...rest }: RunProps & {
   machine: string;
   board: PlateProps;
-  blocked: boolean;
-  label: string;
-  onSlice: (job: Job) => void;
 }) {
   const { state, reload } = useLoad(useCallback(() => slicerOptions(machine), [machine]));
   if (state.kind === "loading") return <p role="status">Loading presets…</p>;
@@ -326,9 +365,19 @@ function MachinePresets({ machine, board, ...rest }: {
 }
 
 /** Pick a saved model, a printer and presets, then slice. */
-export function SliceForm({ candidates, modelsKey, busy, ended = null, waste, start = null, onSlice }: {
+export function SliceForm({
+  candidates, picked = "", onPick, onModels, onInputs, modelsKey, busy, ended = null, waste, start = null, onSlice,
+}: {
   /** Models to start on, best first. Names that can't be sliced are passed over. */
   candidates: string[];
+  /** The model open elsewhere in Print Lab. The form follows it when it changes. */
+  picked?: string;
+  /** The person chose another model here. */
+  onPick?: (model: string) => void;
+  /** Every file in the library, each time it is read. Pass a stable function. */
+  onModels?: (files: ModelFile[]) => void;
+  /** What a slice would be made from now. Pass a stable function. */
+  onInputs?: (inputs: SliceInputs) => void;
   /** Changes when the library gets a new file. */
   modelsKey: number;
   busy: boolean;
@@ -344,15 +393,22 @@ export function SliceForm({ candidates, modelsKey, busy, ended = null, waste, st
   // A slice that downloaded the engine may still fail or stop afterwards.
   const installedBy = askedInstall !== null && ended !== askedInstall.after ? ended : null;
   const { state, reload } = useLoad(
-    // `modelsKey` and `installedBy` make a new function, so both are read again.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    useCallback(() => Promise.all([slicerCatalog(), printLabModels()]), [modelsKey, installedBy]),
+    useCallback(() => {
+      const models = printLabModels().then((files) => {
+        onModels?.(files);
+        return files;
+      });
+      return Promise.all([slicerCatalog(), models]);
+      // `modelsKey` and `installedBy` make a new function, so both are read again.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [modelsKey, installedBy, onModels]),
   );
   const [model, setModel] = useState<string | null>(start?.model ?? null);
   const [machine, setMachine] = useState<string | null>(start?.machine ?? null);
   const [edited, setEdited] = useState<{ source: string; plate: PlateState } | null>(
     start ? { source: start.model, plate: startPlate(start.model, start.pose) } : null,
   );
+  const [followed, setFollowed] = useState<{ start: PlateStart | null; picked: string | null }>({ start, picked: null });
 
   if (state.kind === "loading") return <p role="status">Loading the slicer…</p>;
   if (state.kind === "failed") {
@@ -366,6 +422,18 @@ export function SliceForm({ candidates, modelsKey, busy, ended = null, waste, st
   const offerDownload = !catalog.slicerInstalled && catalog.slicerProblem === null;
   const engine = engineName(catalog.slicer);
   const source = [edited?.source, model, ...candidates].find((name) => models.some((m) => m.name === name)) ?? models[0].name;
+  if (start && start !== followed.start) {
+    setFollowed({ start, picked });
+    setModel(start.model);
+    setMachine(start.machine);
+    setEdited({ source: start.model, plate: startPlate(start.model, start.pose) });
+  } else if (picked !== followed.picked && models.some((m) => m.name === picked)) {
+    setFollowed((now) => ({ ...now, picked }));
+    if (picked !== source) {
+      setModel(picked);
+      setEdited(null);
+    }
+  }
   const known = catalog.printers.some((p) => machine !== null && p.machines.includes(machine));
   const current = known && machine !== null ? machine : catalog.defaultMachine;
   const printer = catalog.printers.find((p) => p.machines.includes(current));
@@ -386,6 +454,8 @@ export function SliceForm({ candidates, modelsKey, busy, ended = null, waste, st
         // The picker follows the first model left on the plate.
         return { source: next.items[0]?.model ?? source, plate: next };
       });
+      const first = action.type === "add" || action.type === "remove" ? plateReducer(plate, action).items[0]?.model : undefined;
+      if (first && first !== source) onPick?.(first);
     },
     onReset: () => setEdited({ source, plate: startPlate(source) }),
   };
@@ -398,6 +468,7 @@ export function SliceForm({ candidates, modelsKey, busy, ended = null, waste, st
           <select value={source} onChange={(event) => {
             setModel(event.target.value);
             setEdited(null);
+            onPick?.(event.target.value);
           }}>
             {models.map((m) => <option key={m.name}>{m.name}</option>)}
           </select>
@@ -423,17 +494,19 @@ export function SliceForm({ candidates, modelsKey, busy, ended = null, waste, st
         machine={current}
         board={board}
         blocked={busy || catalog.slicerProblem !== null}
+        blockedBy={busy ? "A model is slicing. Wait for it to finish, or stop it." : null}
+        setup={JSON.stringify([plateKey(plate, models), current, waste])}
+        source={source}
+        onInputs={onInputs}
         label={offerDownload ? `Download ${engine} & slice` : "Slice"}
         onSlice={(job) => {
           if (offerDownload) setAskedInstall({ after: ended });
           // The viewport moves on to the sliced copy; this form stays on its source.
           setModel(source);
-          const hasWaste = Boolean(
-            waste && (waste.flushIntoInfill || waste.flushIntoSupport || waste.reducePurgeVolume),
-          );
           onSlice({
             ...job,
-            ...(hasWaste ? { waste } : {}),
+            // Sent when everything is off too, so a preset that flushes is cleared.
+            ...(waste ? { waste } : {}),
             model: job.layout?.[0]?.model ?? plate.items[0]?.model ?? source,
             machine: current,
             install: !catalog.slicerInstalled,

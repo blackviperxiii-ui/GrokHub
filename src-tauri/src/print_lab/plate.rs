@@ -2,11 +2,12 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 use base64::Engine;
+use nyx_core::print3d::engines::{self, detect::Host, EngineId};
 use nyx_core::print3d::plate::{self, PlateInfo, PlateMatrix, Scratch};
 use nyx_core::print3d::profiles::{BuildVolume, CrealityProfiles};
 use nyx_core::print3d::slicer::{self, PlateOperation, SliceRequest};
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use super::{
-    format_of, library, models_folder, read_model_bytes, require_print_lab, ModelFile,
+    library, mesh_format, models_folder, read_model_bytes, require_print_lab, ModelFile,
     PREVIEW_MAX_BYTES,
 };
 use crate::ShellState;
@@ -56,6 +57,14 @@ fn decode(data: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// The OrcaSlicer the plate tools run: the copy chosen in Settings, the one
+/// installed here, or one found on this computer. No other engine can orient,
+/// arrange or convert a model without slicing it.
+fn orca(config: &Path) -> Option<PathBuf> {
+    let host = Host::current()?;
+    engines::resolve(config, &host, EngineId::OrcaSlicer).map(|found| found.path)
+}
+
 fn save_copy(
     config: &Path,
     req: &PlateRequest,
@@ -75,7 +84,7 @@ fn save_copy(
                 return Err("The model changed on disk. Refresh the library and try again.".into());
             }
         }
-        let format = format_of(&source).ok_or("Print Lab opens STL, 3MF, OBJ and GLB files.")?;
+        let format = mesh_format(&source).ok_or("Print Lab opens STL, 3MF, OBJ and GLB files.")?;
         let original = if format == "3mf" {
             plate::read_info(&bytes)
                 .map(|info| info.original)
@@ -98,7 +107,7 @@ fn save_copy(
         }
         for (i, name) in req.additional.iter().enumerate() {
             let path = library::library_path(config, name)?;
-            let format = format_of(&path).ok_or("That model format isn't supported.")?;
+            let format = mesh_format(&path).ok_or("That model format isn't supported.")?;
             if !matches!(format, "stl" | "3mf") {
                 return Err(format!(
                     "{name}: save a transformed copy first to arrange this model with others."
@@ -125,6 +134,7 @@ fn save_copy(
         let binary =
             binary.ok_or("Download OrcaSlicer to use Auto-Orient, Arrange and Convert units.")?;
         let _guard = SLICER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _in_use = engines::keep_in_place(EngineId::OrcaSlicer);
         let out = scratch.0.join("output");
         let mut slice = SliceRequest {
             inputs: std::mem::take(&mut inputs),
@@ -199,7 +209,7 @@ pub(crate) async fn print_lab_plate_setup(
     tauri::async_runtime::spawn_blocking(move || {
         Ok(PlateSetup {
             printers: CrealityProfiles::bundled()?.build_volumes(),
-            slicer_installed: slicer::installed(&dir),
+            slicer_installed: orca(&dir).is_some(),
         })
     })
     .await
@@ -213,12 +223,9 @@ pub(crate) async fn print_lab_plate_save(
 ) -> Result<ModelFile, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let binary = slicer::installed(&dir).then(|| slicer::cli_path(&dir));
-        save_copy(&dir, &request, binary.as_deref())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || save_copy(&dir, &request, orca(&dir).as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -251,7 +258,7 @@ pub(crate) fn lock_slicer(stop: &dyn Fn() -> bool) -> Option<MutexGuard<'static,
 fn install_slicer(dir: &Path) -> Result<(), String> {
     require_print_lab()?;
     let _guard = SLICER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if slicer::installed(dir) {
+    if orca(dir).is_some() {
         return Ok(());
     }
     nyx_core::offline::refuse()?;
@@ -374,6 +381,56 @@ mod tests {
         )
         .is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+    }
+
+    /// An OrcaSlicer the person picked in Settings runs the plate tools, with
+    /// no copy downloaded here.
+    #[cfg(unix)]
+    #[test]
+    fn the_plate_tools_run_the_orcaslicer_chosen_in_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        let config = Scratch::new().unwrap();
+        let dir = models_folder(&config.0).unwrap();
+        fs::write(dir.join("part.stl"), box_stl(10., 20., 30.)).unwrap();
+        let ready = plate::transformed_copy(
+            &dir.join("part.stl"),
+            &request("part.stl", PlateOperation::Orient).matrix,
+            None,
+        )
+        .unwrap();
+        fs::write(config.0.join("ready.3mf"), ready).unwrap();
+        let program = config.0.join("own/orca-slicer");
+        fs::create_dir(config.0.join("own")).unwrap();
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\necho ran >> '{0}/runs'\nwhile [ $# -gt 0 ]; do case \"$1\" in --outputdir) out=\"$2\";; --export-3mf) name=\"$2\";; esac; shift; done\ncp '{0}/ready.3mf' \"$out/$name\"\n",
+                config.0.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!slicer::installed(&config.0));
+        let host = Host::current().unwrap();
+        engines::set_custom_path(
+            &config.0,
+            &host,
+            EngineId::OrcaSlicer,
+            program.to_str().unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(orca(&config.0), Some(program));
+        // Nothing to download, so this needs no network.
+        install_slicer(&config.0).unwrap();
+        let saved = save_copy(
+            &config.0,
+            &request("part.stl", PlateOperation::Orient),
+            orca(&config.0).as_deref(),
+        )
+        .unwrap();
+        assert_eq!(saved.name, "part-oriented.3mf");
+        assert_eq!(fs::read_to_string(config.0.join("runs")).unwrap(), "ran\n");
     }
 
     // Runs the real pinned slicer when a developer supplies its executable.

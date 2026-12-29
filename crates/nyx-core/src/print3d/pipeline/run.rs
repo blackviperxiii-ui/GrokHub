@@ -12,6 +12,7 @@ use serde::Deserialize;
 use super::super::engines::launch::{command_for, on_hidden_screen, Screen};
 use super::super::engines::{engine, EngineId};
 use super::super::slice_progress::ProgressPipe;
+use super::super::slicer::exit_text;
 use super::{Plan, SliceEngine, SliceError, SliceProgress};
 use crate::proc_util::{capture_tapped, CaptureOutcome, Captured};
 
@@ -122,7 +123,7 @@ impl Run<'_> {
         }
         if let Some(result) = result.filter(|r| r.return_code != 0) {
             let mut detail = match result.error_string.trim() {
-                "" => format!("it ended with code {}", result.return_code),
+                "" => self.ended(result.return_code),
                 why => why.to_string(),
             };
             // The file has a general sentence; the output names the setting.
@@ -138,7 +139,7 @@ impl Run<'_> {
         let output = format!("{}\n{}", captured.stdout, captured.stderr);
         Err(Failure {
             detail: last_words(&output).unwrap_or_else(|| match captured.code {
-                Some(code) => format!("it ended with code {code}"),
+                Some(code) => self.ended(code.into()),
                 None => "it crashed".into(),
             }),
             wants_screen: output
@@ -147,6 +148,14 @@ impl Run<'_> {
                 .find(|line| mentions_screen(line))
                 .map(|line| line.chars().take(300).collect()),
         })
+    }
+
+    /// What an exit code means. Only OrcaSlicer documents its own.
+    fn ended(&self, code: i64) -> String {
+        match self.id {
+            EngineId::OrcaSlicer => exit_text(code),
+            _ => format!("it ended with code {code}"),
+        }
     }
 
     fn result_file(&self) -> Option<ResultFile> {

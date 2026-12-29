@@ -382,9 +382,20 @@ fn models_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(MODELS_DIR)
 }
 
-pub(crate) fn format_of(path: &Path) -> Option<&'static str> {
+/// A 3D model's format. G-code has none: there is no shape to edit in it.
+pub(crate) fn mesh_format(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     MODEL_EXTS.iter().copied().find(|allowed| *allowed == ext)
+}
+
+/// The format of a file the library keeps: a model, or G-code to print.
+fn format_of(path: &Path) -> Option<&'static str> {
+    let gcode = || {
+        path.extension()?
+            .eq_ignore_ascii_case("gcode")
+            .then_some("gcode")
+    };
+    mesh_format(path).or_else(gcode)
 }
 
 fn safe_model_path(config_dir: &Path, name: &str) -> Result<PathBuf, String> {
@@ -400,7 +411,7 @@ fn safe_model_path(config_dir: &Path, name: &str) -> Result<PathBuf, String> {
         return Err("That model path isn't allowed.".into());
     }
     if format_of(candidate).is_none() {
-        return Err("Print Lab opens STL, 3MF, OBJ and GLB files.".into());
+        return Err("Print Lab opens STL, 3MF, OBJ, GLB and G-code files.".into());
     }
     let root = models_dir(config_dir);
     let path = root.join(candidate);
@@ -499,7 +510,7 @@ pub fn preview_asset(config_dir: &Path, name: Option<&str>) -> Result<PreviewAss
         Some(name) => {
             let path = safe_model_path(config_dir, name)?;
             let format = format_of(&path)
-                .ok_or_else(|| "Print Lab opens STL, 3MF, OBJ and GLB files.".to_string())?
+                .ok_or_else(|| "Print Lab opens STL, 3MF, OBJ, GLB and G-code files.".to_string())?
                 .to_string();
             let bytes = read_model_bytes(&path)?;
             (name.to_string(), format, bytes)
@@ -512,10 +523,10 @@ pub fn preview_asset(config_dir: &Path, name: Option<&str>) -> Result<PreviewAss
     })
 }
 
-/// Copy a regular STL/3MF/OBJ/GLB under 32 MiB into the Print Lab folder.
+/// Copy a regular STL/3MF/OBJ/GLB/G-code file under 32 MiB into the Print Lab folder.
 pub fn import_model(config_dir: &Path, src: &Path) -> Result<ModelFile, String> {
     let Some(format) = format_of(src) else {
-        return Err("Print Lab opens STL, 3MF, OBJ and GLB files.".into());
+        return Err("Print Lab opens STL, 3MF, OBJ, GLB and G-code files.".into());
     };
     let name = src
         .file_name()
@@ -702,11 +713,18 @@ pub const OUTPUT_EVENT: &str = "print-lab://output-written";
 /// Sent with the newest slice each time its progress or state changes.
 pub const SLICE_EVENT: &str = "print-lab://slice-progress";
 
+/// Sent after an agent tool changes the printers, a print or the ledger.
+pub const CHANGED_EVENT: &str = "print-lab://changed";
+
 /// Connect the agent's Print Lab tools to this window and to the slicer installer.
 pub(crate) fn register_agent_tools(app: &AppHandle) {
     let handle = app.clone();
     nyx_agent::set_print_lab_output_observer(std::sync::Arc::new(move |output| {
         let _ = handle.emit(OUTPUT_EVENT, output);
+    }));
+    let handle = app.clone();
+    nyx_agent::set_print_lab_change_observer(std::sync::Arc::new(move |change| {
+        let _ = handle.emit(CHANGED_EVENT, change);
     }));
     let config = app.state::<ShellState>().config_dir.clone();
     nyx_agent::set_print_lab_slicer_installer(std::sync::Arc::new(move |dir, id, stop| {
@@ -1279,7 +1297,7 @@ mod tests {
         std::fs::write(&bad, b"not a model").unwrap();
         assert_eq!(
             import_model(&dir, &bad).unwrap_err(),
-            "Print Lab opens STL, 3MF, OBJ and GLB files."
+            "Print Lab opens STL, 3MF, OBJ, GLB and G-code files."
         );
 
         let huge = src_dir.join("huge.stl");

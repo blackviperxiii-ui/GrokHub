@@ -19,7 +19,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 /// path it had in the library, so it can go back where it came from.
 pub(super) const TRASH_DIR: &str = "print-lab-trash";
 pub(super) const BAD_PATH: &str = "That model path isn't allowed.";
-const UNSUPPORTED: &str = "Print Lab opens STL, 3MF, OBJ and GLB files.";
+const UNSUPPORTED: &str = "Print Lab opens STL, 3MF, OBJ, GLB and G-code files.";
 
 pub(super) fn model_file(
     name: String,
@@ -163,6 +163,18 @@ fn validate_filename(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A file name and its extension. A sliced project keeps both halves of
+/// `.gcode.3mf`: without the first one it is an unsliced project.
+pub(super) fn split_ext(name: &str) -> (&str, &str) {
+    const SLICED: &str = ".gcode.3mf";
+    let at = name.len().saturating_sub(SLICED.len());
+    let at = match name.get(at..) {
+        Some(end) if at > 0 && end.eq_ignore_ascii_case(SLICED) => at,
+        _ => name.rfind('.').unwrap_or(name.len()),
+    };
+    (&name[..at], name[at..].trim_start_matches('.'))
+}
+
 fn sibling(name: &str, file_name: &str) -> String {
     match name.rsplit_once('/') {
         Some((dir, _)) => format!("{dir}/{file_name}"),
@@ -256,8 +268,16 @@ pub fn rename_with_splits(
         return Err("Enter a file name without folders or special characters.".into());
     }
     let requested_path = Path::new(requested);
+    let file_name = source.file_name().and_then(|n| n.to_str());
+    let file_name = file_name.unwrap_or(name).to_string();
     let target = match format_of(requested_path) {
-        Some(found) if found == format => requested.to_string(),
+        Some(found) if found == format => {
+            let (_, ext) = split_ext(&file_name);
+            match split_ext(requested) {
+                (stem, given) if given.len() < ext.len() => format!("{stem}.{ext}"),
+                _ => requested.to_string(),
+            }
+        }
         Some(_) => {
             return Err(format!(
                 "Keep the .{} extension. Renaming does not convert the model.",
@@ -265,10 +285,7 @@ pub fn rename_with_splits(
             ));
         }
         None => {
-            let ext = source
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or(format);
+            let (_, ext) = split_ext(&file_name);
             format!("{requested}.{ext}")
         }
     };
@@ -441,13 +458,8 @@ pub fn import_dropped(
     }
     let _guard = LIBRARY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = models_folder(config_dir)?;
-    let path = Path::new(name);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default();
-    let format = format_of(path).ok_or(UNSUPPORTED)?;
+    let (stem, ext) = split_ext(name);
+    let format = format_of(Path::new(name)).ok_or(UNSUPPORTED)?;
     for n in 1..=10_000 {
         let candidate = if n == 1 {
             name.to_string()
@@ -484,13 +496,8 @@ pub(crate) fn import_reusing(
     }
     let _guard = LIBRARY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = models_folder(config_dir)?;
-    let path = Path::new(name);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default();
-    let format = format_of(path).ok_or(UNSUPPORTED)?;
+    let (stem, ext) = split_ext(name);
+    let format = format_of(Path::new(name)).ok_or(UNSUPPORTED)?;
     for n in 1..=10_000 {
         let candidate = if n == 1 {
             name.to_string()
@@ -671,6 +678,46 @@ pub(super) mod tests {
         assert_eq!(
             names,
             ["Beam.stl", "splits/Beam/manifold/left.obj", "taken.stl"]
+        );
+    }
+
+    #[test]
+    fn a_sliced_file_stays_one_when_dropped_twice_or_renamed() {
+        let t = Temp::new();
+        let drop = |name: &str, bytes: &[u8]| {
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            import_dropped(&t.0, name, &data).unwrap()
+        };
+        let first = drop("bird.gcode.3mf", b"one");
+        let second = drop("bird.gcode.3mf", b"two");
+        assert_eq!(
+            (first.name.as_str(), second.name.as_str()),
+            ("bird.gcode.3mf", "bird (2).gcode.3mf")
+        );
+        let plain = drop("bird.gcode", b"G28\n");
+        assert_eq!(
+            (plain.name.as_str(), plain.format.as_str()),
+            ("bird.gcode", "gcode")
+        );
+        for (from, to, name) in [
+            ("bird.gcode.3mf", "crow", "crow.gcode.3mf"),
+            ("crow.gcode.3mf", "owl.3mf", "owl.gcode.3mf"),
+            ("owl.gcode.3mf", "wren.gcode.3mf", "wren.gcode.3mf"),
+            ("bird.gcode", "crow", "crow.gcode"),
+        ] {
+            assert_eq!(rename_model(&t.0, from, to).unwrap().name, name);
+        }
+        // The trash keeps both halves too when it numbers a restored copy.
+        delete_model(&t.0, "wren.gcode.3mf", true).unwrap();
+        t.put("wren.gcode.3mf", b"new");
+        let trashed = crate::print_lab::trash::list_trash(&t.0).unwrap();
+        let restored = crate::print_lab::trash::restore_model(&t.0, &trashed[0].id).unwrap();
+        assert_eq!(restored.name, "wren (2).gcode.3mf");
+        // An unsliced project does not become a sliced one by its name.
+        t.put("plate.3mf", b"project");
+        assert_eq!(
+            rename_model(&t.0, "plate.3mf", "tray").unwrap().name,
+            "tray.3mf"
         );
     }
 

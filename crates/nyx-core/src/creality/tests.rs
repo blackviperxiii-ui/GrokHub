@@ -60,8 +60,27 @@ fn k2(
         ]}),
     );
     fake.ports.web = web(&fake, "F008", "AA:BB:CC:00:11:22");
-    fake.ports.stock = fake.stock(react);
+    // What the printer made of the last spool match.
+    let matched = std::sync::Arc::new(std::sync::Mutex::new(Map::new()));
+    let seen = matched.clone();
+    fake.ports.stock = fake.stock(move |set, state| {
+        if let Some(list) = set.pointer("/colorMatch/list").and_then(Value::as_array) {
+            *seen.lock().unwrap() = list
+                .iter()
+                .map(|row| {
+                    let letter = (b'A' + row["materialId"].as_u64().unwrap() as u8) as char;
+                    let slot = format!("T{}{letter}", row["boxId"]);
+                    (row["id"].as_str().unwrap().to_string(), json!(slot))
+                })
+                .collect();
+        }
+        react(set, state)
+    });
     fake.ports.moonraker = fake.http(move |line, _| match line {
+        "GET /printer/objects/query?box" => {
+            let map = matched.lock().unwrap().clone();
+            Some((200, json!({"result": {"status": {"box": {"map": map}}}})))
+        }
         "GET /server/info" => Some((200, json!({"result": {"klippy_state": "ready"}}))),
         "GET /server/files/roots" => Some((
             200,
@@ -93,6 +112,14 @@ fn prints(set: &Value, state: &mut Map<String, Value>) -> bool {
         state.insert("state".into(), json!(5));
     }
     true
+}
+
+/// Every `set` the printer was sent, in order.
+fn sets(fake: &Fake) -> Vec<Value> {
+    fake.heard()
+        .iter()
+        .filter_map(|h| serde_json::from_str(h.strip_prefix("set ")?).ok())
+        .collect()
 }
 
 fn ask() -> PreflightAsk {
@@ -458,11 +485,7 @@ fn a_cfs_print_sends_the_match_waits_and_then_starts_once_with_the_self_test_on(
     let permit = StartPermit::new(receipt(&fake, ask()), tapped()).unwrap();
     assert_eq!(start(permit, PACE, &GO), Ok(Sent { confirmed: true }));
     let path = "/mnt/UDISK/printer_data/gcodes/cube.gcode";
-    let sets: Vec<Value> = fake
-        .heard()
-        .iter()
-        .filter_map(|h| serde_json::from_str(h.strip_prefix("set ")?).ok())
-        .collect();
+    let sets = sets(&fake);
     assert_eq!(
         sets,
         [
@@ -493,14 +516,13 @@ fn the_self_test_is_off_only_for_tpu_or_when_asked() {
     };
     let permit = StartPermit::new(receipt(&fake, holder), tapped()).unwrap();
     start(permit, PACE, &GO).unwrap();
-    let start: Value =
-        serde_json::from_str(fake.heard().last().unwrap().strip_prefix("set ").unwrap()).unwrap();
+    // The printer keeps the choice, so it is set first and then the print starts.
     assert_eq!(
-        start,
-        json!({
-            "opGcodeFile": "printprt:/mnt/UDISK/printer_data/gcodes/cube.gcode",
-            "enableSelfTest": 0,
-        })
+        sets(&fake),
+        [
+            json!({"enableSelfTest": 0}),
+            json!({"opGcodeFile": "printprt:/mnt/UDISK/printer_data/gcodes/cube.gcode"}),
+        ]
     );
     assert_eq!(fake.count("colorMatch"), 0);
 }
@@ -1540,27 +1562,7 @@ fn a_lost_color_match_is_not_retried_and_never_starts_the_print() {
 
 #[test]
 fn two_materials_are_matched_together_before_one_start() {
-    let mut fake = k2("PLA", prints);
-    fake.ports.moonraker = fake.http(|line, _| match line {
-        "GET /server/info" => Some((200, json!({"result": {"klippy_state": "ready"}}))),
-        "GET /server/files/roots" => Some((
-            200,
-            json!({"result": [
-                {"name": "gcodes", "path": "/mnt/UDISK/printer_data/gcodes"}
-            ]}),
-        )),
-        "GET /server/files/metadata?filename=cube.gcode" => Some((
-            200,
-            json!({
-                "result": {
-                    "size": 1000, "filament_type": "PLA;PETG",
-                    "referenced_tools": [0, 1], "filament_weights": [40.0, 60.0],
-                    "filament_colors": ["#FF0000", "#00FF00"], "first_layer_extr_temp": 220.0
-                }
-            }),
-        )),
-        _ => None,
-    });
+    let fake = k2_with_box_map(json!({"T0": "T1A", "T1": "T1B"}));
     let checks = receipt(&fake, ask());
     let slots = checks.slot_plan().unwrap().slots;
     assert_eq!(
@@ -1571,11 +1573,7 @@ fn two_materials_are_matched_together_before_one_start() {
         start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO),
         Ok(Sent { confirmed: true })
     );
-    let sets: Vec<Value> = fake
-        .heard()
-        .iter()
-        .filter_map(|h| serde_json::from_str(h.strip_prefix("set ")?).ok())
-        .collect();
+    let sets = sets(&fake);
     assert_eq!(sets.len(), 2);
     let mapping = sets[0]["colorMatch"]["list"].as_array().unwrap();
     assert_eq!(mapping.len(), 2);
@@ -1647,6 +1645,60 @@ fn empty_box_map_refuses_multicolor_print_without_retry() {
     assert!(matches!(err, ControlError::Refused(_)), "{err:?}");
     assert_eq!(fake.count("colorMatch"), 1);
     assert_eq!(fake.count("multiColorPrint"), 0);
+}
+
+#[test]
+fn a_spool_match_that_cannot_be_read_back_starts_nothing() {
+    for (map, says) in [
+        (Value::Null, "didn't say which CFS slots it matched"),
+        (
+            json!({"T0": "T1A", "T1": "--"}),
+            "filament 2 to A2 (got --)",
+        ),
+        (json!({"T0": "T1A", "T1": ""}), "filament 2 to A2 (got --)"),
+        (json!({"T0": "T1A"}), "filament 2 to A2 (got --)"),
+    ] {
+        let fake = k2_with_box_map(map);
+        let checks = receipt(&fake, ask());
+        let err = start(StartPermit::new(checks, tapped()).unwrap(), PACE, &GO).unwrap_err();
+        assert!(matches!(err, ControlError::Refused(_)), "{err:?}");
+        assert!(err.to_string().contains(says), "{err}");
+        assert_eq!(fake.count("colorMatch"), 1);
+        assert_eq!(fake.count("multiColorPrint"), 0);
+    }
+}
+
+#[test]
+fn an_unread_slot_is_never_picked_and_cannot_be_chosen() {
+    let fake = k2("PLA", prints);
+    // The first slot still lists the spool before, in a state that isn't known.
+    fake.state.lock().unwrap()["boxsInfo"]["materialBoxs"][1]["materials"][0]["state"] = json!(9);
+    let cfs = snapshot(&fake.target()).unwrap().cfs.unwrap();
+    let a1 = SlotRef {
+        box_id: 1,
+        slot_id: 0,
+    };
+    assert!(cfs.slot(a1).unwrap().unread());
+    let need = ToolNeed {
+        tool: 0,
+        material: Some("PLA".into()),
+        color: Some("#ff0000".into()),
+        grams: Some(1.0),
+        ..ToolNeed::default()
+    };
+    let suggested = suggest_cfs_mapping(&cfs, &[need]);
+    assert_eq!(suggested[0].slot_label.as_deref(), Some("A4"));
+
+    let why = failed(
+        &fake,
+        PreflightAsk {
+            feed: Feed::Slots(vec![(0, a1)]),
+            ..ask()
+        },
+    );
+    assert!(why.contains("A1 (box 1 slot 1) shows ?"), "{why}");
+    assert!(why.contains("left over from the spool before"), "{why}");
+    assert_eq!(fake.count("set "), 0);
 }
 
 #[test]

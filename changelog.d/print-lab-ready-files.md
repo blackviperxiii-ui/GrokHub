@@ -1,0 +1,10 @@
+- Print Lab: The Slicer tab has a Ready to print picker with every sliced file, and a raw 3MF is never offered to a printer.
+- Print Lab: A slice made in the chat, or by any other tool, is picked up even when Print Lab was hidden while it was written.
+- Print Lab: A sliced file from this computer joins the library when you drop or open it, so it can be sent at once.
+- Print Lab: Changing the plate, the model or a setting marks the last slice as out of date, and Slice, Upload only and Upload & print say why they are off.
+- Print Lab: The model you pick stays the same in Viewport, Slicer and the Print Lab chat, and the plate and settings stay when you open another tab.
+- Print Lab: The plate tools use the OrcaSlicer you chose in Settings instead of asking to download another.
+- Print Lab: Printers, the filament ledger and the Send panel refresh when the chat changes them.
+- Print Lab: K2 prints always say whether to run the self-test, start only when the CFS match was read back, and refuse slots marked ? (unread), -- (not matched) or / (empty).
+- Print Lab: OrcaSlicer runs count as done only with exit code 0 and a saved file, and its error codes read the same on Windows.
+- Print Lab: Turning waste reduction off clears it from a preset that had it on.

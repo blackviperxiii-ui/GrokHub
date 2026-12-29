@@ -70,6 +70,7 @@ import { Automations, resultLine, type RunNotice } from "./Automations";
 import { NoticeBell } from "./NoticeBell";
 import { ToastStack } from "./features/toasts/ToastStack";
 import { printLabChat } from "./features/print-lab/chatStore";
+import { listenToPrintLab } from "./features/print-lab/printLabEvents";
 import { onAutoResumeStopped } from "./autoResume";
 import {
   chatFrom,
@@ -500,6 +501,9 @@ export function App() {
   useEffect(() => {
     if (palette === "all") getSettings().then((s) => setSignedOut(!s.hasApiKey && !s.signedIn), () => {});
   }, [palette]);
+  // Print Lab hears nothing while its page is hidden, so its events are kept here.
+  const printLabHere = inShell() && caps.printLab && !caps.remote;
+  useEffect(() => (printLabHere ? listenToPrintLab() : undefined), [printLabHere]);
   // The Activity Dock follows every chat turn, whichever view is open.
   useEffect(() => {
     let stop: (() => void) | undefined;

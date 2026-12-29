@@ -153,12 +153,11 @@ impl ResolvedProfiles {
         } else {
             set("brim_type", json!("no_brim"));
         }
-        if tuning.waste.flush_into_infill {
-            set("flush_into_infill", json!("1"));
-        }
-        if tuning.waste.flush_into_support {
-            set("flush_into_support", json!("1"));
-        }
+        // Off is written out too: a preset, or the engine for a missing key,
+        // may have it on.
+        let on = |yes: bool| json!(if yes { "1" } else { "0" });
+        set("flush_into_infill", on(tuning.waste.flush_into_infill));
+        set("flush_into_support", on(tuning.waste.flush_into_support));
         if lower_prime {
             set("prime_volume", json!("25"));
         }
@@ -334,6 +333,16 @@ mod tests {
     fn waste_reduction_sets_expected_process_keys() {
         let off = tuned(&[HYPER], Tuning::default(), &[]);
         assert_eq!(off.process.get("flush_into_infill"), Some(&json!("0")));
+        assert_eq!(off.process.get("flush_into_support"), Some(&json!("0")));
+        // Turned off again after a preset had them on.
+        let mut again = off;
+        again.process.insert("flush_into_infill".into(), json!("1"));
+        again
+            .process
+            .insert("flush_into_support".into(), json!("1"));
+        again.tune(Tuning::default(), &[]).unwrap();
+        assert_eq!(again.process["flush_into_infill"], "0");
+        assert_eq!(again.process["flush_into_support"], "0");
         let on = tuned(
             &[HYPER],
             Tuning {

@@ -81,7 +81,9 @@ fn a_spool_is_added_counted_and_corrected_from_the_chat() {
         before
     );
 
+    changes();
     let undone = bed.ok(WRITE, json!({"action": "count_job", "job": job}));
+    assert_eq!(changes(), [(WRITE.to_string(), Area::Ledger)]);
     assert_eq!(undone, "That print now counts against no spool.");
     assert!(bed
         .ok(READ, json!({"printer": "K2"}))
@@ -92,6 +94,8 @@ fn a_spool_is_added_counted_and_corrected_from_the_chat() {
     // Stock firmware can't send the file, and says so.
     let clone = bed.ledger(WRITE, json!({"action": "clone_slice", "job": job}));
     assert!(clone.failed);
+    // The count above, and nothing for the copy that failed.
+    assert_eq!(changes(), [(WRITE.to_string(), Area::Ledger)]);
     assert!(
         clone.text.contains("doesn't let Nyx copy it"),
         "{}",

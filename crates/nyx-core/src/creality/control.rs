@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use super::preflight::{find_file, Plan, Receipt};
 use super::router::{Bucket, Fingerprint};
 use super::telemetry::{JobState, Limits, Snapshot, Telemetry};
-use super::{halot, http, marlin, moonraker, snapshot, stock, Link, Slot, SlotRef, Target};
+use super::{cfs, halot, http, marlin, moonraker, snapshot, stock, Link, Slot, SlotRef, Target};
 
 /// How long a card may wait for its tap. Past it the printer may no longer be
 /// as the card described it.
@@ -831,8 +831,12 @@ pub fn start(
                 slots.iter().map(|(tool, slot)| (*tool, slot.at)).collect();
             start_stock(
                 &target,
-                Some(json!({"colorMatch": {"path": path, "list": list}})),
-                Some((&fingerprint, &expected_refs)),
+                Before::Match {
+                    set: json!({"colorMatch": {"path": path, "list": list}}),
+                    expected: &expected_refs,
+                    // Only Moonraker can say what the printer made of it.
+                    read_back: fingerprint.bucket == Bucket::Moonraker,
+                },
                 json!({"multiColorPrint": {"gcode": path, "enableSelfTest": self_test.wire()}}),
                 pace,
                 stop,
@@ -840,9 +844,8 @@ pub fn start(
         }
         Plan::Spool { path, self_test } => start_stock(
             &target,
-            None,
-            None,
-            json!({"opGcodeFile": format!("printprt:{path}"), "enableSelfTest": self_test.wire()}),
+            Before::SelfTest(json!({"enableSelfTest": self_test.wire()})),
+            json!({"opGcodeFile": format!("printprt:{path}")}),
             pace,
             stop,
         ),
@@ -901,18 +904,30 @@ pub(crate) fn verify_box_map(
         });
         if !ok {
             return Err(format!(
-                "Moonraker box.map did not match filament {} to {want_label} (got {found:?})",
-                u16::from(*tool) + 1
+                "Moonraker box.map did not match filament {} to {want_label} (got {}). Nothing was started",
+                u16::from(*tool) + 1,
+                found.filter(|v| !v.trim().is_empty()).unwrap_or(cfs::UNMAPPED_MARK)
             ));
         }
     }
     Ok(())
 }
 
+/// What the printer has to know before the command that starts a print.
+enum Before<'a> {
+    /// The printer keeps the last self-test choice, so it is set every time.
+    SelfTest(Value),
+    /// Which slot feeds each filament, and whether to check it was taken.
+    Match {
+        set: Value,
+        expected: &'a [(u8, SlotRef)],
+        read_back: bool,
+    },
+}
+
 fn start_stock(
     target: &Target,
-    color_match: Option<Value>,
-    verify_map: Option<(&Fingerprint, &[(u8, SlotRef)])>,
+    before: Before<'_>,
     go: Value,
     pace: Pace,
     stop: &dyn Fn() -> bool,
@@ -922,23 +937,30 @@ fn start_stock(
     };
     let mut ws = stock::Session::open(*ip, ports.stock).map_err(ControlError::not_sent)?;
     ws.clear_fault();
-    if let Some(color_match) = color_match {
-        let lost = |_| ControlError::refused("the connection closed before the print was started");
-        ws.set(color_match).map_err(lost)?;
-        ws.pump(pace.match_to_start, |s| s.fault().is_some())
-            .map_err(|_| lost(ControlError::unknown("")))?;
-        if let Some(fault) = ws.fault() {
-            return Err(ControlError::refused(format!(
-                "the printer turned the spool match down with a {fault}"
-            )));
-        }
-        if let Some((fp, expected)) = verify_map {
-            if fp.bucket == Bucket::Moonraker {
-                if let Some(actual) =
-                    moonraker::box_map(*ip, ports.moonraker, target.key.as_deref())
-                {
-                    verify_box_map(expected, &actual).map_err(ControlError::refused)?;
-                }
+    let lost = |_| ControlError::refused("the connection closed before the print was started");
+    match before {
+        Before::SelfTest(set) => ws.set(set).map_err(lost)?,
+        Before::Match {
+            set,
+            expected,
+            read_back,
+        } => {
+            ws.set(set).map_err(lost)?;
+            ws.pump(pace.match_to_start, |s| s.fault().is_some())
+                .map_err(|_| lost(ControlError::unknown("")))?;
+            if let Some(fault) = ws.fault() {
+                return Err(ControlError::refused(format!(
+                    "the printer turned the spool match down with a {fault}"
+                )));
+            }
+            if read_back {
+                let actual = moonraker::box_map(*ip, ports.moonraker, target.key.as_deref())
+                    .ok_or_else(|| {
+                        ControlError::refused(
+                            "the printer didn't say which CFS slots it matched. Nothing was started",
+                        )
+                    })?;
+                verify_box_map(expected, &actual).map_err(ControlError::refused)?;
             }
         }
     }

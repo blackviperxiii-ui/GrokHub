@@ -17,6 +17,7 @@ import { CameraFeed } from "./CameraFeed";
 import { clearPrintLabPrinter } from "./contextView";
 import { CfsTray } from "./CfsTray";
 import { PrinterControls } from "./PrinterControls";
+import { usePrintLabChanges } from "./printLabEvents";
 import { safePrintThumbnail } from "./thumbnail";
 import { VisionGuard } from "./VisionGuard";
 import { stopVisionMonitor, useVisionMonitor } from "./visionMonitor";
@@ -379,6 +380,12 @@ function PrinterCard({
   }
 
   const retry = () => pollNowRef.current?.();
+
+  // The chat sent a file, or started, paused or stopped a print.
+  const prints = usePrintLabChanges("prints");
+  useEffect(() => {
+    if (prints > 0) pollNowRef.current?.();
+  }, [prints]);
   const silent = telemetry && !telemetry.reachable ? (telemetry.error ?? "This printer didn't answer.") : null;
   // A USB printer is never read from here, so trying again can't help.
   const usbNote = card.lan ? null : silent;
@@ -616,13 +623,15 @@ export function PrintersTab() {
     );
   }, []);
 
+  // A printer saved from the chat joins the list without clearing the page.
+  const saved = usePrintLabChanges("printers");
   useEffect(() => {
     const active = reqRef;
     loadFleet();
     return () => {
       active.current += 1;
     };
-  }, [loadFleet]);
+  }, [loadFleet, saved]);
 
   function refresh() {
     setFleet({ kind: "loading" });

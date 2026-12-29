@@ -30,6 +30,9 @@ pub enum SlotState {
     Unread,
 }
 
+/// What the printer shows for a filament its spool match gave no slot.
+pub const UNMAPPED_MARK: &str = "--";
+
 /// One slot's place: the printer's own box and slot numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct SlotRef {
@@ -105,6 +108,16 @@ impl Slot {
                 material.as_str(),
                 "" | "0" | "-1" | "?" | "unknown" | "none"
             )
+    }
+
+    /// The mark the printer's own screen puts on a slot it has nothing to say
+    /// about: `?` when it can't read the spool and `/` when the slot is empty.
+    pub fn mark(&self) -> &'static str {
+        match self.state {
+            SlotState::Empty => "/",
+            _ if self.unread() => "?",
+            _ => "",
+        }
     }
 
     /// A loaded non-RFID spool whose details the user should enter.
@@ -188,11 +201,16 @@ impl Cfs {
         self.all().map(|(_, s)| s).find(|s| s.at == at)
     }
 
+    /// Every slot of the CFS units, the empty ones too.
+    pub fn cfs_slots(&self) -> impl Iterator<Item = &Slot> {
+        self.all()
+            .filter(|(b, _)| b.kind == BoxKind::Cfs)
+            .map(|(_, s)| s)
+    }
+
     /// Slots a CFS unit can feed from.
     pub fn feed_slots(&self) -> impl Iterator<Item = &Slot> {
-        self.all()
-            .filter(|(b, s)| b.kind == BoxKind::Cfs && s.state != SlotState::Empty)
-            .map(|(_, s)| s)
+        self.cfs_slots().filter(|s| s.state != SlotState::Empty)
     }
 
     /// What the spool holder has, when the printer lists one.

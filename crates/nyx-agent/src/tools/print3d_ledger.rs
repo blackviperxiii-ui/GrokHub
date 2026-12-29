@@ -11,7 +11,7 @@ use nyx_core::print_ledger::{
 };
 use serde_json::{json, Value};
 
-use super::{line, one_line, printer, schema, which};
+use super::{changed, line, one_line, printer, schema, which, Area};
 use crate::tools::{fence::fence, str_field, ToolCtx, ToolOutput};
 
 pub const READ: &str = "print3d_ledger_read";
@@ -36,6 +36,9 @@ pub fn run(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput {
         }
         other => Err(format!("unknown tool `{other}`")),
     };
+    if name == WRITE && done.is_ok() {
+        changed(name, Area::Ledger);
+    }
     match done {
         Ok(text) => ToolOutput::ok(text),
         Err(why) => ToolOutput::err(why),

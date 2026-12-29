@@ -16,6 +16,7 @@ import {
   type Spool,
 } from "./ledgerApi";
 import { PrintHistory, spoolName } from "./PrintHistory";
+import { usePrintLabChanges } from "./printLabEvents";
 import { useLoad, type Load } from "./useLoad";
 import "./FilamentTab.css";
 
@@ -111,8 +112,13 @@ function LedgerView({ ledger, printers, reloadLedger, onOpenClone }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // What the chat changed: the ledger itself, or a print that will count here.
+  const changed = usePrintLabChanges("ledger", "prints");
   useEffect(() => {
-    if (printer === "") return;
+    if (printer === "") {
+      if (changed > 0) void reloadLedger();
+      return;
+    }
     let live = true;
     printHistory(printer).then(
       (value) => {
@@ -128,7 +134,7 @@ function LedgerView({ ledger, printers, reloadLedger, onOpenClone }: {
     return () => {
       live = false;
     };
-  }, [printer, read, reloadLedger]);
+  }, [printer, read, reloadLedger, changed]);
 
   const readAgain = () => {
     setHistory({ kind: "loading" });
@@ -273,10 +279,13 @@ function LedgerView({ ledger, printers, reloadLedger, onOpenClone }: {
 
 /** Spools and resin by hand, and the prints that came off them. */
 export function FilamentTab({ onOpenClone }: { onOpenClone: (name: string) => void }) {
+  const saved = usePrintLabChanges("printers");
   const load = useCallback(async () => {
     const [ledger, fleet] = await Promise.all([printLabFilament(), printLabFleet()]);
     return { ledger, printers: fleet.printers.map((p) => p.name) };
-  }, []);
+    // `saved` makes a new function, so a printer the chat added is listed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [saved]);
   const { state, reload } = useLoad(load);
   const [fresh, setFresh] = useState<FilamentLedger | null>(null);
   const [error, setError] = useState<string | null>(null);

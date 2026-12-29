@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 
 use super::library::{
-    check_name, file_below, model_file, move_new, split_parent, BAD_PATH, LIBRARY_LOCK, TRASH_DIR,
+    check_name, file_below, model_file, move_new, split_ext, split_parent, BAD_PATH, LIBRARY_LOCK,
+    TRASH_DIR,
 };
 use super::{format_of, models_folder, require_print_lab, ModelFile};
 use crate::ShellState;
@@ -148,7 +149,7 @@ pub fn restore_model(config_dir: &Path, id: &str) -> Result<ModelFile, String> {
         }
     }
 
-    let (stem, ext) = file_name.rsplit_once('.').ok_or(BAD_PATH)?;
+    let (stem, ext) = split_ext(file_name);
     for n in 1..=10_000 {
         let candidate = if n == 1 {
             file_name.to_string()

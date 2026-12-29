@@ -7,7 +7,9 @@ import { SlicerTab } from "./SlicerTab";
 // Loaded ahead, so the lazy plate doesn't spend the test's time.
 import "./SlicePlate";
 
-vi.mock("./api", () => ({ printLabModels: vi.fn(), printLabPreview: vi.fn() }));
+vi.mock("./api", () => ({
+  printLabModels: vi.fn(), printLabPreview: vi.fn(), printLabImportDropped: vi.fn(), onPrintLabOutput: vi.fn(() => Promise.resolve(() => {})),
+}));
 vi.mock("./sliceApi", () => ({
   slicerCatalog: vi.fn(),
   slicerOptions: vi.fn(),
@@ -27,6 +29,8 @@ const K2 = "Creality K2 Plus 0.4 nozzle";
 const STANDARD = "0.20mm Standard @Creality K2 Plus 0.4 nozzle";
 const HYPER = "Hyper PLA @K2 Plus-all";
 const ABS = "Hyper ABS @K2 Plus-all";
+
+const OUT_OF_DATE = "The plate or settings changed after this file was sliced. Slice again to send the new version.";
 
 const RUNNING: sliceApi.SliceJob = { id: 4, model: "part.stl", state: "running", percent: 16, message: "Generating walls" };
 const DONE: sliceApi.SliceJob = {
@@ -182,6 +186,7 @@ describe("SlicerTab", () => {
     expect(sliceApi.sliceStart).toHaveBeenCalledWith({
       model: "part.stl", machine: K2, process: STANDARD, filaments: [{ name: HYPER, pressureAdvance: null }],
       purpose: "standard", supports: true, brim: false, install: false,
+      waste: { flushIntoInfill: false, flushIntoSupport: false, reducePurgeVolume: false },
     });
     expect(await screen.findByText("Slicing part.stl: Generating walls (16%)")).toBeVisible();
     expect(await sliceButton()).toBeDisabled();
@@ -313,6 +318,97 @@ describe("SlicerTab", () => {
     await act(() => vi.advanceTimersByTimeAsync(2100));
     expect(await screen.findByText(/Saved part-sliced\.gcode\.3mf/)).toBeVisible();
     expect(screen.queryByText(/Couldn't read the slicing progress/)).not.toBeInTheDocument();
+  });
+
+  it("marks a slice out of date when the settings change, and current again when they go back", async () => {
+    const user = userEvent.setup();
+    render(<SlicerTab picked="part.stl" />);
+    await user.click(await sliceButton());
+    act(() => progress(DONE));
+    expect(await screen.findByLabelText("Ready to print")).toHaveValue("part-sliced.gcode.3mf");
+    expect(screen.queryByText(OUT_OF_DATE)).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Functional");
+    expect(screen.getByText(OUT_OF_DATE)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Upload only" })).toBeDisabled();
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Standard");
+    expect(screen.queryByText(OUT_OF_DATE)).not.toBeInTheDocument();
+    await user.click(screen.getByLabelText("Flush into infill"));
+    expect(screen.getByText(OUT_OF_DATE)).toBeVisible();
+    await user.click(screen.getByLabelText("Flush into infill"));
+    await user.selectOptions(screen.getByLabelText("Model"), "bracket.stl");
+    expect(screen.getByText(OUT_OF_DATE)).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Send the older version instead" }));
+    expect(screen.queryByText(OUT_OF_DATE)).not.toBeInTheDocument();
+  });
+
+  it("doesn't choose a slice whose settings changed while it ran", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<SlicerTab picked="part.stl" />);
+    await user.click(await sliceButton());
+    act(() => progress(RUNNING));
+    await user.selectOptions(screen.getByLabelText("Purpose"), "Functional");
+    // The file is announced first, and its job ends after.
+    rerender(<SlicerTab picked="part.stl" sliced={{ tool: "print3d_slice", source: "part.stl", name: "part-sliced.gcode.3mf", predictionS: 2036 }} />);
+    expect(screen.getByLabelText("Ready to print")).toHaveValue("");
+    act(() => progress(DONE));
+    expect(await screen.findByText(/part-sliced\.gcode\.3mf was saved, but the plate or settings changed/)).toBeVisible();
+    expect(screen.getByLabelText("Ready to print")).toHaveValue("");
+    expect(api.printLabPreview).not.toHaveBeenCalled();
+  });
+
+  it("offers every sliced file, and never an unsliced 3MF", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabModels).mockResolvedValue([
+      { name: "plate.3mf", format: "3mf", modified: 9 },
+      { name: "old.gcode.3mf", format: "3mf", modified: 1 },
+      { name: "new.gcode", format: "gcode", modified: 2 },
+    ]);
+    render(<SlicerTab picked="plate.3mf" />);
+    expect(await screen.findByLabelText("Model")).toHaveValue("plate.3mf");
+    const ready = screen.getByLabelText("Ready to print");
+    expect(ready).toHaveValue("");
+    expect(within(ready).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "Choose a sliced file…", "new.gcode", "old.gcode.3mf",
+    ]);
+    expect(screen.getByText(/Nothing is sliced yet/)).toBeVisible();
+    await user.selectOptions(ready, "old.gcode.3mf");
+    expect(api.printLabPreview).toHaveBeenCalledTimes(1);
+    expect(api.printLabPreview).toHaveBeenCalledWith("old.gcode.3mf");
+  });
+
+  it("adds a dropped sliced file to the library, and says when it can't", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.printLabImportDropped).mockResolvedValueOnce({ name: "bird (2).gcode.3mf", format: "3mf" })
+      .mockRejectedValueOnce(new Error("That model is over 32 MiB."));
+    const onSaved = vi.fn();
+    render(<SlicerTab onSaved={onSaved} />);
+    const bird = new File(["PK"], "bird.gcode.3mf");
+    await user.upload(screen.getByLabelText("Open sliced file"), bird);
+    expect(api.printLabImportDropped).toHaveBeenCalledWith(bird);
+    await waitFor(() => expect(screen.getByLabelText("Ready to print")).toHaveValue("bird (2).gcode.3mf"));
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    // The copy already open is the preview.
+    expect(api.printLabPreview).not.toHaveBeenCalled();
+
+    await user.upload(screen.getByLabelText("Open sliced file"), new File(["G28"], "huge.gcode"));
+    expect(await screen.findByText("Couldn't add huge.gcode to Print Lab, so it can't be sent: That model is over 32 MiB.")).toBeVisible();
+    expect(screen.getByLabelText("Ready to print")).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Upload only" })).toBeDisabled();
+  });
+
+  it("reads a slice once when its job and its event both tell of it", async () => {
+    const event = { tool: "print3d_slice", source: "part.stl", name: "part-sliced.gcode.3mf", predictionS: 2036 };
+    vi.mocked(sliceApi.sliceStatus).mockResolvedValue(DONE);
+    const { rerender } = render(<SlicerTab />);
+    await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledTimes(1));
+    rerender(<SlicerTab sliced={event} />);
+    await act(async () => {});
+    expect(api.printLabPreview).toHaveBeenCalledTimes(1);
+    // Written again under the same name, it is read again.
+    rerender(<SlicerTab sliced={{ ...event }} />);
+    await waitFor(() => expect(api.printLabPreview).toHaveBeenCalledTimes(2));
   });
 
   it("shows print time, grams per filament and calibration, and stays on the source model", async () => {
