@@ -177,7 +177,8 @@ fn heal_after(
 }
 
 /// What a change of refreshes: the sign-in's kind (never the token), Local
-/// AI, and the providers added.
+/// AI, and the providers added. A provider's new key counts by when it was
+/// saved, never by the key.
 fn stamp(config_dir: &Path, sign_in: &SignIn) -> String {
     let kind = match sign_in {
         Some((_, Credential::Plan)) => "plan",
@@ -192,7 +193,7 @@ fn stamp(config_dir: &Path, sign_in: &SignIn) -> String {
         rows.iter()
             .map(|p| {
                 let ready = usable.iter().any(|u| u == &p.id);
-                format!("{}:{}:{}", p.id, p.base_url, ready as u8)
+                format!("{}:{}:{}:{}", p.id, p.base_url, ready as u8, p.added_at)
             })
             .collect::<Vec<_>>()
             .join(",")
@@ -472,6 +473,16 @@ mod tests {
             .contains_key("openrouter/vendor/a:free"));
         // Listed: back to the usual schedule.
         assert!(ran(t + 60 * RETRY_MS).is_none());
+        // A new key is asked with at once, even on the provider's long wait.
+        providers::add_provider(
+            &dir,
+            providers::OPENROUTER_BASE,
+            "sk-zyxwvutsrqponmlkjihgfe",
+            2,
+        )
+        .unwrap();
+        assert!(ran(t + 60 * RETRY_MS + 1).is_some());
+        assert!(ran(t + 60 * RETRY_MS + 2).is_none());
     }
 
     #[test]

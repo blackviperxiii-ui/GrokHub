@@ -22,7 +22,7 @@ vi.mock("../../api", () => api);
 
 import { dayEndsAt } from "./copy";
 import { DISCONNECTED } from "./fixtures";
-import { MODELS_LATE_MS, MODELS_POLL_MS, OpenRouterSection, OpenRouterWelcome } from "./OpenRouterSection";
+import { MODELS_LATE_MS, MODELS_POLL_MS, PAUSE_POLL_MS, OpenRouterSection, OpenRouterWelcome } from "./OpenRouterSection";
 import { PROVIDERS_CHANGED } from "./providersChanged";
 
 const LINK: OpenRouterSignIn = { url: "https://openrouter.ai/auth?state=s", opened: true, why: "" };
@@ -373,6 +373,20 @@ describe("a saved connection", () => {
     show(CONNECTED);
     await act(() => vi.advanceTimersByTimeAsync(MODELS_POLL_MS * 2));
     expect(reload).not.toHaveBeenCalled();
+  });
+});
+
+describe("a pause", () => {
+  it.each(["rateLimited", "dailyCap"] as const)("%s goes from an open page once it is over", async (pause) => {
+    vi.useFakeTimers();
+    const at = (view: OpenRouterView) => <OpenRouterSection view={view} onView={() => undefined} reload={reload} />;
+    const { rerender } = render(at({ ...CONNECTED, pause }));
+    await act(() => vi.advanceTimersByTimeAsync(PAUSE_POLL_MS));
+    expect(reload).toHaveBeenCalledTimes(1);
+    rerender(at(CONNECTED));
+    expect(screen.queryByText("Paused")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(PAUSE_POLL_MS * 4));
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 });
 

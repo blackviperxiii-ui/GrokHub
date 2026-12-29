@@ -22,6 +22,8 @@ import { useOpenRouter } from "./useOpenRouter";
 /** How often the page looks for the free models of a new connection, and when it says they are late. */
 export const MODELS_POLL_MS = 3000;
 export const MODELS_LATE_MS = 60_000;
+/** How often the page looks whether a pause is over. */
+export const PAUSE_POLL_MS = 15_000;
 
 const BADGES: Record<OpenRouterView["connection"], string> = {
   disconnected: "Not connected",
@@ -71,13 +73,15 @@ export function OpenRouterSection({
     if (stale) refresh();
   }, [stale]);
 
-  // The models of a new connection load in the background.
-  const loading = connected && !view.offline && view.freeModels === 0;
+  // The models of a new connection load in the background, and a pause ends on
+  // its own. Each look only reads what this computer knows.
+  const live = connected && !view.offline;
+  const lookMs = live && view.freeModels === 0 ? MODELS_POLL_MS : live && view.pause ? PAUSE_POLL_MS : null;
   const again = useEffectEvent(reload);
   useEffect(() => {
-    if (!loading) return;
-    return startPoll(() => again(), { intervalMs: MODELS_POLL_MS });
-  }, [loading]);
+    if (lookMs === null) return;
+    return startPoll(() => again(), { intervalMs: lookMs });
+  }, [lookMs]);
 
   function pick(act: () => void) {
     setMenu(false);
