@@ -10,3 +10,7 @@ pub mod http;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mesh_worker;
 pub mod shell;
+
+/// The bed tests print on, in millimetres.
+#[cfg(any(test, feature = "test-support"))]
+pub const TEST_BED_MM: [f64; 3] = [350.0; 3];

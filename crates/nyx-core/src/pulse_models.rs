@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model_drop::{self, ModelEntry};
 use crate::print3d::threemf::{profile_3mf_with_mesh, ThreeMfProfile, TriangleMm};
-use crate::print3d::{BoundsMm, K2_PLUS_BUILD_MM};
+use crate::print3d::BoundsMm;
 
 pub const DB_FILE: &str = "pulse-models.sqlite";
 pub const CONFIG_FILE: &str = "pulse-models.json";
@@ -42,7 +42,6 @@ pub enum DetailClass {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Geometry {
     pub bounds: BoundsMm,
-    pub fits_k2_plus: bool,
     pub fits_small_resin: bool,
     pub triangles: usize,
     pub shells: usize,
@@ -629,7 +628,6 @@ pub fn analyze(tris: &[TriangleMm]) -> Result<Geometry, String> {
         .then_some(tris.len() as f64 / density_volume)
         .filter(|v| v.is_finite());
 
-    let fits_k2_plus = (0..3).all(|i| extents[i] <= K2_PLUS_BUILD_MM[i]);
     let [rx, ry, rz] = SMALL_RESIN_BUILD_MM;
     let fits_small_resin = extents[2] <= rz
         && ((extents[0] <= rx && extents[1] <= ry) || (extents[0] <= ry && extents[1] <= rx));
@@ -643,7 +641,6 @@ pub fn analyze(tris: &[TriangleMm]) -> Result<Geometry, String> {
     }
     Ok(Geometry {
         bounds: BoundsMm { min, max, extents },
-        fits_k2_plus,
         fits_small_resin,
         triangles: tris.len(),
         shells,

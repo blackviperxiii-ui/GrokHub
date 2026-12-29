@@ -2,6 +2,7 @@ import { useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { errorText } from "../../errorText";
 import type { CfsBoxView } from "./api";
 import { editCfsSlot, type CfsSlot } from "./cfsTrayApi";
+import { slotLabel } from "./slotMapping";
 import "./CfsTray.css";
 
 const MATERIALS = {
@@ -66,11 +67,6 @@ function stateLabel(slot: CfsSlot): string {
     default:
       return "Loaded";
   }
-}
-
-function slotLabel(unitIndex: number, slotId: number): string {
-  const letter = unitIndex < 26 ? String.fromCharCode(65 + unitIndex) : `Box ${unitIndex + 1} `;
-  return `${letter}${slotId + 1}`;
 }
 
 function initialDraft(slot: CfsSlot): Draft {

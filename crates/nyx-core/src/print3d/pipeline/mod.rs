@@ -5,6 +5,7 @@
 //! - [`gcode`] fills in the presets' G-code for engines that don't know the
 //!   Bambu family's placeholders.
 //! - [`bambu_family`], [`prusa`] and [`cura`] know each engine's command line.
+//! - [`layers`] writes variable layer heights and color changes into a job.
 //! - [`run`] runs it, with progress, stopping and a stand-in screen.
 //! - [`pack`] turns bare G-code into the file Print Lab prints from.
 //!
@@ -15,11 +16,13 @@ mod bambu_family;
 mod cura;
 mod gcode;
 mod job;
+mod layers;
 mod pack;
 mod prusa;
 mod run;
 mod settings;
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,6 +48,14 @@ pub struct JobModel {
     pub transform: Option<PlateMatrix>,
 }
 
+impl JobModel {
+    fn is_3mf(&self) -> bool {
+        self.path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("3mf"))
+    }
+}
+
 /// What to slice, for any engine.
 pub struct SliceJob<'a> {
     pub models: Vec<JobModel>,
@@ -67,13 +78,8 @@ impl SliceJob<'_> {
         if self.placed() {
             return false;
         }
-        let is_3mf = |m: &JobModel| {
-            m.path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("3mf"))
-        };
         self.arrange
-            .unwrap_or(!matches!(&self.models[..], [only] if is_3mf(only)))
+            .unwrap_or(!matches!(&self.models[..], [only] if only.is_3mf()))
     }
 }
 
@@ -117,6 +123,19 @@ fn adapter(id: EngineId) -> &'static dyn SliceEngine {
     }
 }
 
+/// The items of a 3MF that print, plate by plate.
+pub(super) fn plates(
+    layout: &super::layout::Layout,
+    settings: Option<&str>,
+) -> Result<Vec<Vec<usize>>, String> {
+    job::plates(layout, settings).map_err(|e| e.to_string())
+}
+
+/// The components of a 3MF that never print: its object, and the part of it.
+pub(super) fn helper_parts(settings: &str) -> Result<HashSet<(String, String)>, String> {
+    job::helper_parts(settings)
+}
+
 fn invalid(why: impl Into<String>) -> SliceError {
     SliceError::InvalidRequest(why.into())
 }
@@ -131,6 +150,11 @@ fn simple_job(name: &str, job: &SliceJob<'_>) -> Result<(), SliceError> {
     }
     if job.orient {
         return Err(invalid(format!("{name} {NO_ORIENT}")));
+    }
+    if job.profiles.adaptive_layers == Some(true) {
+        return Err(invalid(format!(
+            "{name} can't vary the layer height from Print Lab. Turn that off, or choose OrcaSlicer in Settings"
+        )));
     }
     Ok(())
 }

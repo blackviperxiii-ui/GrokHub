@@ -300,28 +300,28 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: print3d::STATUS,
-            blurb: "Read a 3D printer's status and filament slots",
+            blurb: "Read a printer's status and filament slots",
             defer: true,
             schema: print3d::status_schema,
             visible: print3d_on,
         },
         ToolDef {
             name: print3d::PREFLIGHT,
-            blurb: "Check that a 3D print can start",
+            blurb: "Check a 3D print can start",
             defer: true,
             schema: print3d::preflight_schema,
             visible: print3d_on,
         },
         ToolDef {
             name: print3d::ledger::READ,
-            blurb: "Read the filament and resin ledger",
+            blurb: "Read filament and resin stock",
             defer: true,
             schema: print3d::ledger::read_schema,
             visible: always,
         },
         ToolDef {
             name: print3d::ledger::HISTORY,
-            blurb: "Read a 3D printer's past prints and why they failed",
+            blurb: "Read a printer's past prints and failures",
             defer: true,
             schema: print3d::ledger::history_schema,
             visible: print3d_on,
@@ -335,14 +335,14 @@ pub fn read_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: print3d::prepare::INSPECT,
-            blurb: "Check a Print Lab model's mesh and size",
+            blurb: "Check a model's mesh and size",
             defer: true,
             schema: print3d::prepare::inspect_schema,
             visible: always,
         },
         ToolDef {
             name: print3d::prepare::PROFILES,
-            blurb: "List compatible 3D printing presets",
+            blurb: "List slicer presets",
             defer: true,
             schema: print3d::prepare::profiles_schema,
             visible: always,
@@ -375,7 +375,7 @@ pub fn read_defs() -> &'static [ToolDef] {
 /// Mutating and gated tools. Edit and shell stay eager (the general coding set);
 /// scheduler, media, desktop, connection and the rest are deferred.
 pub fn action_defs() -> &'static [ToolDef] {
-    static DEFS: [ToolDef; 55] = [
+    static DEFS: [ToolDef; 56] = [
         ToolDef {
             name: "send_subagent_message",
             blurb: "Send a message to a spawned subagent",
@@ -646,21 +646,21 @@ pub fn action_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: print3d::UPLOAD,
-            blurb: "Copy a sliced file to a 3D printer",
+            blurb: "Send a sliced file to a printer",
             defer: true,
             schema: print3d::upload_schema,
             visible: print3d_action_on,
         },
         ToolDef {
             name: print3d::START,
-            blurb: "Start a checked 3D print on the person's tap",
+            blurb: "Start a checked 3D print",
             defer: true,
             schema: print3d::start_schema,
             visible: print3d_action_on,
         },
         ToolDef {
             name: print3d::CONTROL,
-            blurb: "Pause, stop, heat or move a 3D printer on the person's tap",
+            blurb: "Pause, stop, heat or move a printer",
             defer: true,
             schema: print3d::control_schema,
             visible: print3d_action_on,
@@ -688,14 +688,14 @@ pub fn action_defs() -> &'static [ToolDef] {
         },
         ToolDef {
             name: print3d::ledger::WRITE,
-            blurb: "Change the filament ledger, or clone a finished print's slice",
+            blurb: "Edit filament stock or clone a slice",
             defer: true,
             schema: print3d::ledger::write_schema,
             visible: not_readonly,
         },
         ToolDef {
             name: print3d::prepare::REPAIR,
-            blurb: "Repair a copy of a Print Lab model",
+            blurb: "Repair a Print Lab model copy",
             defer: true,
             schema: print3d::prepare::repair_schema,
             visible: not_readonly,
@@ -705,6 +705,13 @@ pub fn action_defs() -> &'static [ToolDef] {
             blurb: "Slice a Print Lab model",
             defer: true,
             schema: print3d::prepare::slice_schema,
+            visible: not_readonly,
+        },
+        ToolDef {
+            name: print3d::tune::TUNE,
+            blurb: "Tune live slicer settings",
+            defer: true,
+            schema: print3d::tune::tune_schema,
             visible: not_readonly,
         },
         ToolDef {

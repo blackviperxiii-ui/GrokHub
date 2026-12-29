@@ -12,6 +12,8 @@ export interface PlateInfo {
 
 export interface PlateSetup {
   printers: BuildVolume[];
+  /** The preset of the printer in use. */
+  defaultPrinter?: string;
   slicerInstalled: boolean;
 }
 

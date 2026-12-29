@@ -16,6 +16,7 @@ import {
   type WasteReduction,
 } from "./sendApi";
 import { usePrintLabChanges } from "./printLabEvents";
+import { SIDE_SPOOL } from "./sessionApi";
 import { sameMaterial, sendBlock, SPOOL_HOLDER, UNMAPPED } from "./sendBlock";
 import { slotNames } from "./slotMapping";
 import "./SendPanel.css";
@@ -273,6 +274,7 @@ export function SendPanel({
   function selectedValue(tool: number): string {
     if (overrides[tool] !== undefined) return overrides[tool];
     const plan = planOf(tool);
+    if (plan === SIDE_SPOOL) return SPOOL_HOLDER;
     if (plan) {
       const kept = plannedSlot(slots, plan);
       return kept ? slotKey(kept) : "";

@@ -19,13 +19,13 @@ use super::super::plate::{apply, transform_items, unit_mm, PlateMatrix, Scratch}
 use super::super::profiles::{BuildVolume, ResolvedProfiles};
 use super::super::threemf::{read_obj, read_stl, write_3mf, MeshData};
 use super::settings::{plain, text};
-use super::{invalid, SliceError, SliceJob};
+use super::{invalid, layers, SliceError, SliceJob};
 
-const PARTS: &str = "Metadata/model_settings.config";
+pub(super) const PARTS: &str = "Metadata/model_settings.config";
 const SETTINGS: &str = "Metadata/project_settings.config";
 const TYPES: &str = "[Content_Types].xml";
 /// Inflated bytes read from one job file.
-const MAX_INFLATED: u64 = 1024 * 1024 * 1024;
+pub(super) const MAX_INFLATED: u64 = 1024 * 1024 * 1024;
 /// Space between models, and between models and the prime tower.
 const GAP: f64 = 6.0;
 /// The brim around the prime tower.
@@ -198,7 +198,10 @@ pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, 
         }
     };
     let settings = serde_json::to_vec_pretty(&settings).map_err(|e| invalid(e.to_string()))?;
-    let package = assemble(&package, application, parts.as_bytes(), &settings).map_err(invalid)?;
+    let mut files = vec![(PARTS, parts.into_bytes()), (SETTINGS, settings)];
+    files.extend(layers::files(job.profiles, &package).map_err(invalid)?);
+    let without = layers::turned_off(job.profiles);
+    let package = assemble(&package, application, &files, &without).map_err(invalid)?;
     Ok(Project {
         package,
         colors: colors(job.profiles, saved.as_ref()),
@@ -419,8 +422,11 @@ fn check_prusa_project(package: &[u8]) -> Result<(), SliceError> {
 
 /// The build items that print: those the file doesn't switch off, and with a
 /// list of what is on the plate, only those on it.
-fn printed_items(layout: &Layout, parts: Option<&str>) -> Result<Vec<usize>, SliceError> {
-    let listed = parts.map_or(Ok(HashSet::new()), on_plate);
+pub(super) fn printed_items(
+    layout: &Layout,
+    parts: Option<&str>,
+) -> Result<Vec<usize>, SliceError> {
+    let listed = parts.map_or(Ok(HashMap::new()), on_plate);
     let listed = listed.map_err(invalid)?;
     let mut copies: HashMap<&str, usize> = HashMap::new();
     let items: Vec<(usize, bool)> = layout
@@ -429,7 +435,7 @@ fn printed_items(layout: &Layout, parts: Option<&str>) -> Result<Vec<usize>, Sli
         .enumerate()
         .filter_map(|(n, (object, printable))| {
             let copy = copies.entry(object).or_default();
-            let here = listed.contains(&(object.to_string(), *copy));
+            let here = listed.contains_key(&(object.to_string(), *copy));
             *copy += 1;
             printable.then_some((n, here))
         })
@@ -447,19 +453,59 @@ fn printed_items(layout: &Layout, parts: Option<&str>) -> Result<Vec<usize>, Sli
     Ok(printed)
 }
 
-/// The objects a project lists on its plates, each with the number of its copy.
-fn on_plate(parts: &str) -> Result<HashSet<(String, usize)>, String> {
+/// [`printed_items`] of each plate that has any.
+pub(super) fn plates(layout: &Layout, parts: Option<&str>) -> Result<Vec<Vec<usize>>, SliceError> {
+    let printed = printed_items(layout, parts)?;
+    let listed = parts.map_or(Ok(HashMap::new()), on_plate);
+    let listed = listed.map_err(invalid)?;
+    let mut copies: HashMap<&str, usize> = HashMap::new();
+    let mut plates: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (n, object) in layout.item_objects().enumerate() {
+        let copy = copies.entry(object).or_default();
+        let plate = listed.get(&(object.to_string(), *copy)).copied();
+        *copy += 1;
+        if printed.contains(&n) {
+            plates.entry(plate.unwrap_or_default()).or_default().push(n);
+        }
+    }
+    Ok(plates.into_values().collect())
+}
+
+/// Modifiers, support blockers and the like: the object and the part of it.
+pub(super) fn helper_parts(parts: &str) -> Result<HashSet<(String, String)>, String> {
     let mut found = HashSet::new();
-    let mut object = None;
+    let mut object = String::new();
     each_tag(parts, |tag| {
-        if tag.local_name().as_ref() == "model_instance" {
-            object = None;
+        let id = || Ok::<_, String>(attr(tag, "id")?.unwrap_or_default().into_owned());
+        match tag.local_name().as_ref() {
+            "object" => object = id()?,
+            "part" if attr(tag, "subtype")?.is_some_and(|kind| kind != "normal_part") => {
+                found.insert((object.clone(), id()?));
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// The objects a project lists on its plates, each with the number of its copy
+/// and of its plate.
+fn on_plate(parts: &str) -> Result<HashMap<(String, usize), usize>, String> {
+    let mut found = HashMap::new();
+    let mut object = None;
+    let mut plate = 0;
+    each_tag(parts, |tag| {
+        match tag.local_name().as_ref() {
+            "plate" => plate += 1,
+            "model_instance" => object = None,
+            _ => {}
         }
         match attr(tag, "key")?.as_deref() {
             Some("object_id") => object = attr(tag, "value")?.map(|id| id.into_owned()),
             Some("instance_id") => {
                 let copy = attr(tag, "value")?.and_then(|n| n.parse().ok());
-                found.extend(object.take().zip(copy));
+                found.extend(object.take().zip(copy).map(|at| (at, plate)));
             }
             _ => {}
         }
@@ -840,12 +886,13 @@ fn say_application(xml: &str, application: &str) -> Result<String, String> {
     ))
 }
 
-/// Copy a package with new settings and without anything from an old slice.
+/// Copy a package with new settings, and leave out `without` and anything from
+/// an old slice.
 fn assemble(
     package: &[u8],
     application: &str,
-    parts: &[u8],
-    settings: &[u8],
+    files: &[(&str, Vec<u8>)],
+    without: &[&str],
 ) -> Result<Vec<u8>, String> {
     let main = main_entry(package)?;
     let mut archive = open(package)?;
@@ -875,13 +922,16 @@ fn assemble(
             && (lower.ends_with(".gcode")
                 || lower.ends_with(".gcode.md5")
                 || lower == "metadata/slice_info.config");
-        if from_a_slice || [TYPES, PARTS, SETTINGS, &main].contains(&name.as_str()) {
+        let ours = files.iter().any(|(ours, _)| *ours == name);
+        let dropped = without.iter().any(|gone| gone.eq_ignore_ascii_case(&name));
+        if from_a_slice || dropped || ours || [TYPES, &main].contains(&name.as_str()) {
             continue;
         }
         out.raw_copy_file(file).map_err(broken)?;
     }
     put(&mut out, &main, model.as_bytes())?;
-    put(&mut out, PARTS, parts)?;
-    put(&mut out, SETTINGS, settings)?;
+    for (name, bytes) in files {
+        put(&mut out, name, bytes)?;
+    }
     Ok(out.finish().map_err(broken)?.into_inner())
 }

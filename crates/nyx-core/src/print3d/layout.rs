@@ -2,7 +2,7 @@
 //! places and skips the rest, so a file with a slicer's own attributes, such as
 //! paint, still gets a size.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use quick_xml::escape::unescape;
 use quick_xml::events::{BytesStart, Event};
@@ -190,12 +190,21 @@ impl Layout {
 
     /// [`Self::placed_triangles`] of each build item, in file order.
     pub(super) fn item_triangles(&self) -> Result<Vec<Vec<[Point; 3]>>, String> {
+        self.item_triangles_without(&HashSet::new())
+    }
+
+    /// [`Self::item_triangles`] less some components, each named by its object
+    /// and its own id.
+    pub(super) fn item_triangles_without(
+        &self,
+        skip: &HashSet<(String, String)>,
+    ) -> Result<Vec<Vec<[Point; 3]>>, String> {
         let mut all = Vec::new();
         let mut visits = 0;
         let mut starts = Vec::new();
         for item in &self.main.items {
             starts.push(all.len());
-            self.collect(&self.main, item, &IN_PLACE, 0, &mut visits, &mut all)?;
+            self.collect(&self.main, item, &IN_PLACE, 0, skip, &mut visits, &mut all)?;
         }
         let mut items: Vec<_> = starts.iter().rev().map(|at| all.split_off(*at)).collect();
         items.reverse();
@@ -208,6 +217,7 @@ impl Layout {
         placed: &Placed,
         outer: &Transform,
         nesting: usize,
+        skip: &HashSet<(String, String)>,
         visits: &mut usize,
         out: &mut Vec<[Point; 3]>,
     ) -> Result<(), String> {
@@ -245,7 +255,10 @@ impl Layout {
             out.push(tri);
         }
         for part in &object.parts {
-            self.collect(file, part, &at, nesting + 1, visits, out)?;
+            if nesting == 0 && skip.contains(&(placed.object.clone(), part.object.clone())) {
+                continue;
+            }
+            self.collect(file, part, &at, nesting + 1, skip, visits, out)?;
         }
         Ok(())
     }

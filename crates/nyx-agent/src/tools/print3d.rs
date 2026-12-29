@@ -33,6 +33,8 @@ use crate::web_origin::{self, RunOrigin};
 pub mod ledger;
 #[path = "print3d_prepare.rs"]
 pub mod prepare;
+#[path = "print3d_tune.rs"]
+pub mod tune;
 
 pub const PRINTERS: &str = "print3d_printers";
 pub const STATUS: &str = "print3d_status";

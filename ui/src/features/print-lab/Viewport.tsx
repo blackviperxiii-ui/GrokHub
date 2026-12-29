@@ -264,7 +264,7 @@ function PickedModel({
         {showSplit && (
           <p>
             <button type="button" onClick={onSplit} disabled={disabled || split.kind === "busy" || plateBusy}>
-              {split.kind === "busy" ? "Splitting…" : "Split for K2 Plus"}
+              {split.kind === "busy" ? "Splitting…" : `Split for ${volume.model}`}
             </button>
           </p>
         )}
@@ -400,8 +400,13 @@ export function Viewport({
   useEffect(() => {
     let live = true;
     plateSetup().then(
-      (value) => { if (live && value && Array.isArray(value.printers)) setSetup(value); },
-      () => { /* The default K2 Plus volume remains available without printer profiles. */ },
+      (value) => {
+        if (!live || !value || !Array.isArray(value.printers)) return;
+        setSetup(value);
+        const own = value.printers.find((p) => p.machine === value.defaultPrinter);
+        if (own) setSelectedVolume(own);
+      },
+      () => { /* The default volume remains available without printer profiles. */ },
     );
     return () => { live = false; };
   }, []);

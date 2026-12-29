@@ -494,11 +494,11 @@ with open(os.path.join(out, name), "wb") as f:
     }
 
     #[test]
-    fn lists_k2_plus_build_volume_first() {
-        let profiles = super::super::profiles::CrealityProfiles::bundled().unwrap();
+    fn every_printer_model_has_its_own_build_volume() {
+        let profiles = super::super::profiles::ProfileRegistry::bundled().unwrap();
         let volumes = profiles.build_volumes();
-        assert_eq!(volumes[0].machine, "Creality K2 Plus 0.4 nozzle");
-        assert_eq!(volumes[0].size, [350., 350., 350.]);
-        assert!(volumes.iter().any(|v| v.size != [350., 350., 350.]));
+        let size = |machine: &str| volumes.iter().find(|v| v.machine == machine).unwrap().size;
+        assert_eq!(size("Creality K2 Plus 0.4 nozzle"), [350., 350., 350.]);
+        assert_eq!(size("Creality Ender-3 V2 0.4 nozzle"), [220., 220., 250.]);
     }
 }

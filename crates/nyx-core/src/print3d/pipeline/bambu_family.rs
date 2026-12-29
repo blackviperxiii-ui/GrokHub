@@ -10,12 +10,13 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 
 use super::super::engines::{detect, CREALITY_CLI};
-use super::super::profiles::ResolvedProfiles;
+use super::super::profiles::{ColorChange, ResolvedProfiles};
 use super::super::slicer::{build_cli_args, SliceRequest};
 use super::gcode::{render, Names, Part};
 use super::job::project;
+use super::layers;
 use super::settings::{plain, text, Settings};
-use super::{invalid, Output, Plan, SliceEngine, SliceError, SliceJob, NO_ORIENT};
+use super::{invalid, JobModel, Output, Plan, SliceEngine, SliceError, SliceJob, NO_ORIENT};
 
 fn args(list: &[&str]) -> Vec<OsString> {
     list.iter().map(OsString::from).collect()
@@ -88,9 +89,7 @@ impl SliceEngine for OrcaSlicer {
     fn plan(&self, job: &SliceJob<'_>, program: &Path, dir: &Path) -> Result<Plan, SliceError> {
         let profiles = ResolvedProfiles {
             machine: within_limits(&job.profiles.machine),
-            process: job.profiles.process.clone(),
-            filaments: job.profiles.filaments.clone(),
-            self_test: job.profiles.self_test(),
+            ..job.profiles.clone()
         };
         let job = &SliceJob {
             models: job.models.clone(),
@@ -107,7 +106,17 @@ impl SliceEngine for OrcaSlicer {
             ..SliceRequest::default()
         };
         make(&dir.join("out"))?;
-        if job.placed() || job.models.iter().any(|m| m.filament.is_some()) {
+        if let Some(bands) = profiles.color_changes.as_ref().filter(|b| !b.is_empty()) {
+            let path = dir.join("color-changes.json");
+            save(&path, &color_changes(bands)?)?;
+            request.custom_gcodes = Some(path);
+        }
+        if job.placed()
+            || profiles.adaptive_layers == Some(true)
+            || (job.models.iter().any(JobModel::is_3mf)
+                && !layers::turned_off(&profiles).is_empty())
+            || job.models.iter().any(|m| m.filament.is_some())
+        {
             // It takes a filament per STL only, so any mix goes into a project.
             let project = project(job, "OrcaSlicer-2.5.4")?;
             let input = dir.join("job.3mf");
@@ -128,6 +137,26 @@ impl SliceEngine for OrcaSlicer {
             output: Output::Package(dir.join("out/sliced.gcode.3mf")),
         })
     }
+}
+
+/// The heights to change filament at, as OrcaSlicer's `--load-custom-gcodes`
+/// reads them. Seen on 2.5.4: without the mode, or with the type as a number,
+/// it slices on without a single change.
+fn color_changes(bands: &[ColorChange]) -> Result<Vec<u8>, SliceError> {
+    let changes: Vec<Value> = bands
+        .iter()
+        .map(|change| {
+            json!({
+                "print_z": change.z,
+                "type": "ToolChange",
+                "extruder": change.filament,
+                "color": "",
+                "extra": "",
+            })
+        })
+        .collect();
+    serde_json::to_vec(&json!({"mode": "MultiAsSingle", "gcodes": changes}))
+        .map_err(|e| invalid(e.to_string()))
 }
 
 pub(super) struct BambuStudio;
@@ -161,7 +190,7 @@ impl SliceEngine for BambuStudio {
             machine: bambu_machine(&job.profiles.machine),
             process,
             filaments: bambu_filaments(job)?,
-            self_test: job.profiles.self_test(),
+            ..job.profiles.clone()
         };
         let job = SliceJob {
             models: job.models.clone(),

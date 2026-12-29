@@ -123,11 +123,14 @@ pub(crate) fn attach(config: &Path, cards: &[UpdateCard], posts: &mut [crate::pu
         .map(|c| (c.id.as_str(), c))
         .collect();
     let saved = imports(config);
+    let Ok(printer) = nyx_core::print3d::session::printer_in_use(config) else {
+        return;
+    };
     for post in posts {
         let Some(card) = by_id.get(post.id.as_str()) else {
             continue;
         };
-        let mut details = view::view(card, local.as_ref());
+        let mut details = view::view(card, local.as_ref(), &printer);
         if let Some(d) = details.as_mut() {
             if card.pulse.print3d.is_some()
                 && saved.get(&card.id).is_some_and(|name| {
