@@ -1776,6 +1776,42 @@ const RESUME_HEAD: &str = "Resuming workboard card ";
 const SKILL_HEAD: &str = "Active skill ";
 const SKILL_LAST: &str = "\n## Verify";
 
+/// The ask is about the chat as a whole ("recap this conversation"), so an
+/// answer from a trimmed one would be wrong.
+pub(super) fn needs_whole_chat(text: &str) -> bool {
+    const WHOLE: &[&str] = &[
+        "this chat",
+        "our chat",
+        "whole chat",
+        "entire chat",
+        "full chat",
+        "this conversation",
+        "our conversation",
+        "whole conversation",
+        "entire conversation",
+        "full conversation",
+        "this thread",
+        "whole thread",
+        "entire thread",
+        "everything we",
+        "everything i said",
+        "everything i told you",
+    ];
+    const READ: &[&str] = &[
+        "summar",
+        "recap",
+        "tldr",
+        "tl;dr",
+        "review",
+        "go over",
+        "go back over",
+        "look back",
+        "list ",
+    ];
+    let text = own_words(text).to_lowercase();
+    WHOLE.iter().any(|w| text.contains(w)) && READ.iter().any(|w| text.contains(w))
+}
+
 /// The words the user typed: `text` without a leading resume or skill block.
 /// Those blocks describe the work, not the ask, so the read never weighs them.
 pub fn own_words(text: &str) -> &str {

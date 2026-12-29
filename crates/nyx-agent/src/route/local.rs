@@ -1989,8 +1989,11 @@ pub(super) fn serve_request_streaming(
         || ((super::connectivity::state().prefer_local() || nyx_core::offline::enabled())
             && super::local_sidecar::loaded().is_some()
             && TIERS.contains(&req.model.trim()));
-    let _non_coding =
-        super::local_swap::NonCodingOnlyGuard::arm(!is_code_turn && !local_only_reuse);
+    let _non_coding = super::local_swap::NonCodingOnlyGuard::arm(
+        !is_code_turn
+            && !local_only_reuse
+            && super::local_swap::chat_avoids_coders(&config_dir, &req.model),
+    );
     let _coding_only =
         super::local_swap::CodingOnlyGuard::arm(code_local_only && !local_only_reuse);
     if req.model.trim() == FLEET_GPU_ROUTE_ID {

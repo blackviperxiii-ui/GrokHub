@@ -345,6 +345,14 @@ pub(crate) fn plant_idle_for_test() -> u32 {
     pid
 }
 
+/// Tests only: the server is up with the file `model` loaded.
+#[cfg(test)]
+pub(crate) fn plant_model_for_test(model: &Path) {
+    let mut side = tests::idle_child_sidecar(600, unix_secs());
+    side.model = model.to_path_buf();
+    *global_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(side);
+}
+
 /// Whether a keep-warm load would be refused now.
 #[cfg(test)]
 pub(crate) fn warm_refused_for_test() -> Option<&'static str> {

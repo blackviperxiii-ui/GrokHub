@@ -20,6 +20,7 @@ pub mod capabilities;
 pub mod check;
 pub mod cleanup;
 pub mod coaching;
+mod cold_start;
 pub mod connectivity;
 pub mod contention;
 pub mod cost_aware;
@@ -873,7 +874,8 @@ pub struct RouteInput<'a> {
     pub local_coding_first: bool,
     /// User-benched models/providers to exclude from routing.
     pub user_bench: user_bench::UserBench,
-    /// Chat surface: online-first always (never warm-local default or coding-first).
+    /// Chat surface: never coding-first, and a turn the device doesn't take
+    /// tries the online models before the device's own fallbacks.
     pub chat_online_first: bool,
     /// A project chat currently holds the loaded local sidecar.
     pub code_holds_local: bool,
@@ -2080,7 +2082,9 @@ impl Router {
             input.ctx_tokens
         };
         let fit_for = |id: &str| {
-            if local::is_local(id) && (local::fits_by_trimming(input.class) || device_tokens == 0) {
+            if local::is_local_model(reg, id)
+                && (local::fits_by_trimming(input.class) || device_tokens == 0)
+            {
                 policy::Fit {
                     ctx_tokens: 0,
                     ..fit
@@ -2100,10 +2104,12 @@ impl Router {
                 .as_ref()
                 .is_none_or(|p| p.moved != ladder::Move::Up);
         let online_ask = input.ask_kind.is_some_and(ask::AskKind::online_only);
-        // The stages found the device free, warm and up to this turn.
-        let stage_fits = input
+        // The stages found the device free and up to this turn: its model is
+        // loaded, or worth starting for a casual chat.
+        let stage_fits = input.stage.is_some_and(stages::Verdict::takes_it_here);
+        let starts_cold = input
             .stage
-            .is_some_and(|v| v.reason == stages::Reason::Fits);
+            .is_some_and(|v| v.reason == stages::Reason::ColdLoad);
         let warm_size = stage_fits
             || sizing::warm_local_default(
                 input.size.map(|s| s.size),
@@ -2423,7 +2429,7 @@ impl Router {
             Vec::new()
         };
         // Surface-partitioned local candidates:
-        // - Chat: non-coding local models only (never coding-tagged).
+        // - Chat: every local LLM; the ladder prefers the general ones.
         // - Code: coding-tagged local models only.
         // When the registry contains named/catalog local models (beyond the
         // legacy `local:small` / `local:tiny` placeholder tiers), route via
@@ -2444,7 +2450,7 @@ impl Router {
                     !input.user_bench.matches_model(id)
                         && local::is_local_model(reg, id)
                         && !local::TIERS.contains(id)
-                        && local_ladder::fits_surface(local_ladder::LocalSurface::Chat, id)
+                        && local_ladder::can_chat(id)
                         && policy::fits(reg, profiles, id, fit_for(id), &input.spend, now_ms)
                 })
                 .collect()
@@ -2552,12 +2558,19 @@ impl Router {
         {
             if input.chat_online_first && has_named_local_models {
                 // Light chat on the chat surface uses the model already
-                // loaded, never a swap: a load would cost the turn its speed
-                // and step past Dynamic OFF or a model the user named.
-                loaded_local.filter(|m| {
-                    ids.contains(m)
-                        && local_ladder::fits_surface(local_ladder::LocalSurface::Chat, m)
-                })
+                // loaded, whatever its kind, never a swap: a load would cost
+                // the turn its speed and step past Dynamic OFF or a model the
+                // user named. With none loaded it starts an installed one.
+                loaded_local
+                    .filter(|m| !starts_cold && ids.contains(m) && local_ladder::can_chat(m))
+                    .or_else(|| {
+                        local_ladder::pick_for_tier(
+                            local_ladder::LocalSurface::Chat,
+                            local_ladder::LocalTier::Light,
+                            &chat_local_candidates,
+                        )
+                        .filter(|_| stage_fits)
+                    })
             } else if is_background || !has_named_local_models {
                 ids.iter().find(|id| local::is_local(id)).copied()
             } else {
@@ -2667,33 +2680,21 @@ impl Router {
             && !is_background
             && !input.adult
             && !matches!(input.voice_reply, Some(voice_route::ReplyPref::LocalOnly))
+            && surface == local_ladder::LocalSurface::Code
             && loaded_local.is_some_and(|loaded| !local_ladder::fits_surface(surface, loaded))
         {
-            // Online available + wrong local model kind already loaded:
-            // use an online (cloud) model instead of loading a second local model.
+            // Code only: a general model is loaded and the cloud is there, so
+            // use it instead of loading a second local model. Chat runs on
+            // whichever kind is loaded.
             if !cloud_ids.is_empty()
                 && cloud_can_answer(reg, profiles, fit.grok_build, &input.spend, now_ms)
             {
                 rules.push("local:loaded_mismatch_online".into());
-                if input.chat_online_first {
-                    Self::pick_chat_online_first(
-                        input, reg, profiles, &cloud_ids, table, e2, stronger, calm, now_ms,
-                        &mut rules,
-                    )
-                } else {
-                    Self::pick_model(
-                        input, reg, profiles, &cloud_ids, table, e2, stronger, now_ms, &mut rules,
-                    )
-                }
+                Self::pick_model(
+                    input, reg, profiles, &cloud_ids, table, e2, stronger, now_ms, &mut rules,
+                )
             } else {
-                rules.push(
-                    if surface == local_ladder::LocalSurface::Chat {
-                        "chat:code_holds_local"
-                    } else {
-                        "local:loaded_mismatch_blocked"
-                    }
-                    .into(),
-                );
+                rules.push("local:loaded_mismatch_blocked".into());
                 ModelPick {
                     model: input.current_model.trim().to_string(),
                     no_route: true,
@@ -2990,11 +2991,12 @@ impl Router {
                 replaced: None,
             }
         } else if let Some(id) = warm_local {
-            // The warm-local default (above): the loaded device model takes
-            // this less challenging turn. The one place the device wins over
-            // a healthy cloud on purpose — because it is already loaded, not
-            // because starting it would be cheaper.
-            rules.push("size:warm_local".into());
+            // The warm-local default (above): the device takes this less
+            // challenging turn over a healthy cloud on purpose. A cold start
+            // is named by its stage rule.
+            if !starts_cold {
+                rules.push("size:warm_local".into());
+            }
             ModelPick {
                 model: id.to_string(),
                 no_route: false,
@@ -3364,6 +3366,8 @@ mod r2a_tests;
 #[cfg(test)]
 mod r2b_tests;
 
+#[cfg(test)]
+mod local_first_tests;
 #[cfg(test)]
 mod matrix_tests;
 #[cfg(test)]

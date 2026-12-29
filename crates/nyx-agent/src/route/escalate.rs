@@ -123,6 +123,13 @@ pub fn frontier_turn(session: &str) -> Option<Frontier> {
     }
 }
 
+/// Drop a frontier retry that hasn't run, and the stronger model a stalled
+/// turn was moved to.
+pub(super) fn forget(session: &str) {
+    frontier().remove(session);
+    set_held(session, None);
+}
+
 fn begin_frontier(session: &str) {
     let mut pins = frontier();
     if pins.remove(session) == Some(Pinned::NextTurn) {

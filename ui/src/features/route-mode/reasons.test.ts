@@ -27,6 +27,18 @@ describe("route why tooltip", () => {
     expect(routeWhy(code)).toBe(text);
   });
 
+  it.each([
+    ["stage2:context", "Used the cloud because this chat is too long for this computer."],
+    ["stage3:cold_load", "Started the local model for this chat."],
+    ["local:busy_code", "Used the cloud because a project chat is using the local model."],
+    ["local:none_installed", "Used the cloud because no local model is installed."],
+    ["local:turned_off", "Used the cloud because Local AI is turned off."],
+    ["local:start_failed", "Used the cloud because the local model couldn't start."],
+    ["handoff:stall", "Switched because the first model stopped responding."],
+  ])("names the cause for %s", (code, text) => {
+    expect(routeWhy(code)).toBe(text);
+  });
+
   it("falls back for an unknown code", () => {
     expect(routeWhy("not:a:real:code")).toBe(ROUTE_WHY_FALLBACK);
     expect(routeWhy(undefined, "already warm on this computer")).toBe(

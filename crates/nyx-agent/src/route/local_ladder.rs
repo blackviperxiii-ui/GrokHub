@@ -1,8 +1,9 @@
 //! Local model surface partition and Light <-> Standard hot-swap ladder.
 //!
 //! Policy:
-//! - Chat uses light and standard non-coding local models only (never
-//!   coding-tagged models).
+//! - Chat prefers light and standard general local models. A coding model
+//!   takes it when nothing else is installed: a model's category alone never
+//!   sends a chat to the cloud.
 //! - Code uses coding-tagged local models only.
 //! - Only one local model may run at a time (never in parallel).
 //! - Both Chat and Code hot-swap between their Light and Standard tiers
@@ -50,11 +51,10 @@ fn bare_id(id: &str) -> &str {
     trimmed.strip_prefix(local::LOCAL_PREFIX).unwrap_or(trimmed)
 }
 
-/// True when `id` is a runnable chat/coding LLM that fits `surface`.
+/// True when `id` is a runnable chat/coding LLM of the kind `surface` prefers.
 ///
-/// - [`LocalSurface::Chat`] admits non-coding chat/reasoning models only
-///   (never coding-tagged models, drafters, projectors, voice, or image/video
-///   generators).
+/// - [`LocalSurface::Chat`] prefers non-coding chat/reasoning models
+///   (never drafters, projectors, voice, or image/video generators).
 /// - [`LocalSurface::Code`] admits coding-tagged local models only.
 pub fn fits_surface(surface: LocalSurface, id: &str) -> bool {
     let raw = id.trim();
@@ -77,6 +77,12 @@ pub fn fits_surface(surface: LocalSurface, id: &str) -> bool {
         LocalSurface::Chat => !is_coding,
         LocalSurface::Code => is_coding,
     }
+}
+
+/// True when `id` is an installed LLM a chat can run on: one Chat prefers, or
+/// a coding model, which follows instructions as well.
+pub fn can_chat(id: &str) -> bool {
+    fits_surface(LocalSurface::Chat, id) || fits_surface(LocalSurface::Code, id)
 }
 
 /// Classify a local model id into the surface's [`LocalTier::Light`] or
@@ -165,20 +171,26 @@ pub fn tier_for_turn(
 
 /// Pick the best candidate for `(surface, tier)` from `candidates`.
 ///
-/// Strictly filters `candidates` by [`fits_surface`]: Chat never picks a
-/// coding model and Code never picks a non-coding model. If the requested tier
-/// is not installed in `candidates`, falls back to the other tier within the
-/// same surface.
+/// Filters `candidates` by [`fits_surface`]. Code never picks a non-coding
+/// model; Chat picks a coding one only when no general model is there. If the
+/// requested tier is not installed in `candidates`, falls back to the other
+/// tier within the same surface.
 pub fn pick_for_tier<'a>(
     surface: LocalSurface,
     tier: LocalTier,
     candidates: &[&'a str],
 ) -> Option<&'a str> {
-    let eligible: Vec<&'a str> = candidates
-        .iter()
-        .copied()
-        .filter(|id| fits_surface(surface, id))
-        .collect();
+    let of = |kind: LocalSurface| -> Vec<&'a str> {
+        candidates
+            .iter()
+            .copied()
+            .filter(|id| fits_surface(kind, id))
+            .collect()
+    };
+    let mut eligible = of(surface);
+    if eligible.is_empty() && surface == LocalSurface::Chat {
+        eligible = of(LocalSurface::Code);
+    }
     if eligible.is_empty() {
         return None;
     }
@@ -360,7 +372,7 @@ mod tests {
                 LocalTier::Light,
                 &[CODE_LIGHT, CODE_STANDARD]
             ),
-            None
+            Some(CODE_LIGHT)
         );
         assert_eq!(
             pick_for_tier(
@@ -373,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_local_hot_swaps_light_to_standard_and_back_and_never_picks_coding_model() {
+    fn chat_local_hot_swaps_light_to_standard_and_back_and_prefers_a_general_model() {
         let _on = local::ForceOn::with(Some(Arc::new(FakeRt)));
         let reg = catalog_registry(true, true);
         let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
@@ -429,15 +441,14 @@ mod tests {
         );
 
         // When ONLY coding local models are installed (and none is currently loaded),
-        // Chat must NEVER pick a coding model in local-only mode.
+        // Chat starts the light one: nothing better for it is here.
         let coding_only_reg = catalog_registry(false, true);
         let inp4 = base_input("chat:default", false, "hello", 0.2, gate);
         let r4 = Router::choose(&inp4, &coding_only_reg, &profiles, &table, 40);
-        assert_ne!(r4.model.as_str(), CODE_LIGHT);
-        assert_ne!(r4.model.as_str(), CODE_STANDARD);
-        assert!(
-            r4.no_route,
-            "chat with only coding local models should not load one: {r4:?}"
+        assert_eq!(
+            (r4.provider.as_str(), r4.model.as_str()),
+            ("local", CODE_LIGHT),
+            "{r4:?}"
         );
     }
 
@@ -505,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn loaded_local_model_reused_in_local_only_and_routes_online_on_mismatch_otherwise() {
+    fn loaded_local_model_reused_in_local_only_and_only_code_routes_online_on_mismatch() {
         let _on = local::ForceOn::with(Some(Arc::new(FakeRt)));
         let reg = catalog_registry(true, true);
         let profiles: BTreeMap<String, ModelProfile> = BTreeMap::new();
@@ -557,19 +568,24 @@ mod tests {
             r.rule_ids
         );
 
-        // 4. NOT local-only mode: coding model loaded -> Chat uses online model.
+        // 4. NOT local-only mode: a loaded coding model never sends Chat online.
         let mut chat_mismatch = base_input("chat:default", false, "hi", 0.2, gate);
         chat_mismatch.local.offline_switch = false;
-        chat_mismatch.chat_online_first = false;
+        chat_mismatch.chat_online_first = true;
         chat_mismatch.local_warm = true;
         chat_mismatch.loaded_local_model = Some(CODE_STANDARD);
+        chat_mismatch.light_chat = true;
+        chat_mismatch.stage = Some(super::super::stages::Verdict {
+            side: super::super::stages::Side::Local,
+            reason: super::super::stages::Reason::Fits,
+        });
         let r = Router::choose(&chat_mismatch, &reg, &profiles, &table, 40);
         assert_eq!(
             (r.provider.as_str(), r.model.as_str()),
-            ("xai", CLOUD_MODEL)
+            ("local", CODE_STANDARD)
         );
         assert!(
-            r.rule_ids.contains(&"local:loaded_mismatch_online".into()),
+            !r.rule_ids.contains(&"local:loaded_mismatch_online".into()),
             "{:?}",
             r.rule_ids
         );
