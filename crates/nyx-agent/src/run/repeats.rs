@@ -7,7 +7,7 @@ use crate::tools::{self, ToolOutput};
 use crate::{FunctionCall, InputItem};
 
 use super::events::{cabin_note, note_steer, stop_with_note, user_message};
-use super::{LoopEvent, LoopIn, StopReason};
+use super::{strikes, LoopEvent, LoopIn, StopReason};
 
 /// How many times the same call (name and arguments) may run before the next
 /// one is refused. Refused calls and waits on a task still running don't
@@ -207,17 +207,35 @@ pub(super) fn after_tool_batch(
     batch_schema_repair: bool,
     batch_schema_plain: bool,
     step_ran_start: usize,
-    ran: &[crate::post_check::Ran],
+    kept: &super::Kept,
     state: &mut super::TurnState,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Option<StopReason> {
-    let step_ran = &ran[step_ran_start.min(ran.len())..];
+    let step_ran = &kept.ran[step_ran_start.min(kept.ran.len())..];
     state.last_step_failed = step_ran.iter().any(|r| !r.ok);
     state.missed_mcp_server = missed_mcp_in_batch(step_ran);
+    let struck = if state.step_on_device {
+        let replies: Vec<(&crate::post_check::Ran, &str)> = step_ran
+            .iter()
+            .map(|r| (r, strikes::output_of(history, r)))
+            .collect();
+        let finished = crate::post_check::finished_commands(&kept.ran, step_ran_start);
+        let schema_miss =
+            (batch_schema_repair || batch_schema_plain).then(|| strikes::last_schema_miss(history));
+        state
+            .strikes
+            .note_reply(&replies, &finished, schema_miss, denied_in_reply.is_some())
+            // A second miss that ends the turn is reason enough to hand it on.
+            .or(batch_schema_plain.then_some(strikes::CALLS))
+    } else {
+        None
+    };
     if batch_schema_repair {
         state.schema_repairs = state.schema_repairs.saturating_add(1);
     }
-    if batch_schema_plain {
+    let handed_off = struck
+        .is_some_and(|why| strikes::hand_off(input, history, &kept.modified_paths, why, state));
+    if batch_schema_plain && !handed_off {
         return Some(state.end(super::EndCause::SchemaGaveUp, StopReason::EndTurn));
     }
     if let Some(trip) = state.breaker.record(denied_in_reply.is_some()) {
@@ -338,6 +356,7 @@ pub(super) fn after_tool_batch(
         note_steer(input, &note);
         state.repeats.clear();
         state.stall_tracker.reset();
+        state.strikes.reset();
         history.push(user_message(&note, None));
     }
     None

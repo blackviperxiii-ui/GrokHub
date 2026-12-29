@@ -304,6 +304,8 @@ pub fn routing_reason(rules: &[String], handoff_rule: Option<&str>) -> &'static 
         }
     } else if has("local:cloud_down") {
         "online models were unavailable"
+    } else if has("stage3:loop_lock") {
+        "finishing the task on the model that started it"
     } else {
         "selected for on-device execution"
     }

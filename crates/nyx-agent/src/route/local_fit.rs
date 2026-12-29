@@ -480,6 +480,32 @@ fn cap_agents(input: &mut [InputItem], max_tokens: u64) -> bool {
     true
 }
 
+/// Tokens of the guidance [`fit`] drops before it touches the chat.
+pub fn guidance_tokens(input: &[InputItem]) -> u64 {
+    let mut bytes = 0;
+    for item in input {
+        let InputItem::Message { role, content } = item else {
+            break;
+        };
+        if role != "system" {
+            break;
+        }
+        for part in content {
+            let ContentPart::InputText(text) = part else {
+                continue;
+            };
+            for tag in OPTIONAL_SECTIONS {
+                let close = format!("</{tag}>");
+                bytes += text
+                    .find(&format!("<{tag}>\n"))
+                    .and_then(|start| text[start..].find(&close))
+                    .map_or(0, |len| len + close.len());
+            }
+        }
+    }
+    crate::tokens::estimate_token_bytes(bytes as u64)
+}
+
 /// Remove `<tag>…</tag>` from the leading system messages. True when found.
 fn strip_system_section(input: &mut [InputItem], tag: &str) -> bool {
     let open = format!("<{tag}>\n");

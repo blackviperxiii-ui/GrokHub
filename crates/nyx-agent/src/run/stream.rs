@@ -11,7 +11,7 @@ use super::events::{
 };
 use super::prepare::PreparedRequest;
 use super::{
-    LoopEvent, LoopIn, RetryPhase, StopReason, TurnKept, BAD_ARGS_RETRIES, BAD_ARGS_STOP,
+    strikes, LoopEvent, LoopIn, RetryPhase, StopReason, TurnKept, BAD_ARGS_RETRIES, BAD_ARGS_STOP,
     BAD_ARGS_TOOL, BUSY_GAVE_UP, TRUNCATED_STOP, TRUNCATED_STREAK_LIMIT, TRUNCATED_TOOL,
 };
 
@@ -567,6 +567,8 @@ pub(super) fn stream_and_decode_step(
     // xAI's sealed reasoning goes first, as it came: the next request sends it
     // back so the model keeps its working and the prompt cache keeps matching.
     state.step_start = history.len();
+    state.step_on_device =
+        crate::route::live::step_on_device() && !crate::route::local_worker::on_worker();
     history.extend(turn.reasoning_items.iter().cloned());
     if !turn.text.is_empty() {
         // Strip Hermes `<think>` (and THINKING:) so stored assistant text
@@ -684,6 +686,10 @@ pub(super) fn stream_and_decode_step(
                     state.text_edit_retries = state.text_edit_retries.saturating_add(1);
                     if state.text_edit_retries <= BAD_ARGS_RETRIES {
                         drop_failed_draft(history, on_event, &last_assistant);
+                        if state.step_on_device && state.strikes.note_edit_miss(&why) {
+                            let stuck = strikes::EDITS;
+                            strikes::hand_off(input, history, modified_paths, stuck, state);
+                        }
                         history.push(cabin_note(&why));
                         return StepOutcome::RetryStep;
                     }

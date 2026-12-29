@@ -10,6 +10,7 @@ mod job_tools;
 mod prepare;
 mod repeats;
 mod stream;
+mod strikes;
 mod tool_exec;
 
 use std::collections::{HashSet, VecDeque};
@@ -516,6 +517,9 @@ struct TurnState {
     stall: crate::stall::Stall,
     stall_tracker: crate::stall::StallTracker,
     step_model: Option<String>,
+    /// This step's reply came from this computer's model.
+    step_on_device: bool,
+    strikes: strikes::Strikes,
     nonstop_guard: Option<crate::code_panel::NonstopGuard>,
     edited_files_in_turn: HashSet<String>,
     pushback: bool,
@@ -664,6 +668,8 @@ impl TurnState {
             stall: crate::stall::Stall::default(),
             stall_tracker: crate::stall::StallTracker::default(),
             step_model: None,
+            step_on_device: false,
+            strikes: strikes::Strikes::default(),
             nonstop_guard,
             edited_files_in_turn: HashSet::new(),
             pushback,
@@ -1276,7 +1282,7 @@ fn run_turn(
             batch_schema_repair,
             batch_schema_plain,
             step_ran_start,
-            &kept.ran,
+            kept,
             &mut state,
             on_event,
         ) {
