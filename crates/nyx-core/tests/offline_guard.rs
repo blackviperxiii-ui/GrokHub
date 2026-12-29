@@ -118,7 +118,7 @@ const GUARDED: &[(&str, usize, &str)] = &[
     ("src-tauri/src/skills.rs", 1, "Store catalog item download: github_download_url_ok + guard_quiet on every hop, public_only, no redirects"),
     ("crates/nyx-agent/src/vstack_sync.rs", 1, "runtime upstream vstack skills sync: offline::refuse + github host allowlist + guard_quiet on every hop, public_only"),
     // On-device model (loopback only).
-    ("crates/nyx-agent/src/route/local_http.rs", 2, "llama-server chat and the /props context-window read, both loopback only"),
+    ("crates/nyx-agent/src/route/local_http.rs", 3, "llama-server chat, the side model's JSON asks and the /props context-window read, all loopback only"),
     ("crates/nyx-agent/src/route/local.rs", 1, "Ollama context-window probe: guard_quiet (a model name, no user data) before each /api/tags and /api/show read; loopback unless OLLAMA_HOST names another host"),
     ("crates/nyx-agent/src/route/local_sidecar.rs", 1, "llama-server /health on loopback"),
     ("crates/nyx-agent/src/route/local_sidecar_safety.rs", 1, "Managed::slots reads /slots on loopback only: spawn_llama refuses non-loopback hosts and local_pair uses 127.0.0.1; connects and sends the bearer token only after the OS confirms the app's own server listens on the port"),
