@@ -616,6 +616,15 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     requires: (c) => c.localAi,
   },
   {
+    id: "ai-models-openrouter-free",
+    section: "aiModels",
+    label: "Free models and their order",
+    help: "The free OpenRouter models in the order they are tried, Refresh, and whether models that keep prompts may answer.",
+    keywords: ["free models", "privacy", "retain", "train on prompts", "refresh", "fallback"],
+    targetText: "OpenRouter",
+    requires: (c) => c.localAi,
+  },
+  {
     id: "ai-models-providers",
     section: "aiModels",
     label: "Other AI providers",

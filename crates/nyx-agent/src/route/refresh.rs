@@ -264,9 +264,7 @@ pub fn run_refresh(job: &RefreshJob<'_>) -> RefreshDone {
         &job.default_model,
         job.now_ms,
     );
-    // Failover step 9: a few probes for free models on tryout, then every
-    // tryout judged and close expiries logged.
-    super::trial::run_probes(dir, &mut reg, job.now_ms);
+    // Failover step 9: every tryout judged and close expiries logged.
     let judged = super::trial::judge(dir, &mut reg, job.now_ms);
     for ev in &judged {
         let _ = append_span(dir, &event_span(ev));

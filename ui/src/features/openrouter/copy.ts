@@ -1,3 +1,4 @@
+import type { OpenRouterView } from "../../api";
 import { PRODUCT_NAME } from "../../brand";
 
 export const CONNECT = "Connect OpenRouter";
@@ -25,10 +26,14 @@ export const KEYS_LINK = "Delete the key on OpenRouter too";
 export const CREDITS_PAGE = "https://openrouter.ai/settings/credits";
 
 /** Which of OpenRouter's providers may see chats, by the saved data policy. */
-export function policyLine(policy: string): string {
+export function policyLine({ dataPolicy: policy, retain, roster }: OpenRouterView): string {
   if (policy === "zdr") return "Chats go only to providers that keep nothing.";
   if (policy === "allow") return "Chats may go to providers that keep or train on them.";
-  return "Chats go only to providers that don't keep them for training.";
+  if (!retain) return "Chats go only to providers that don't keep them for training.";
+  // The switch opens the door to these only when the OpenRouter account does too.
+  return roster.some((m) => m.place !== null && m.trains)
+    ? "Free models may keep chats. The ones marked Trains on prompts may learn from them, because your OpenRouter account allows it."
+    : "Free models may keep chats, but don't train on them.";
 }
 
 /** OpenRouter's free day ends at midnight UTC; this is when that is here. */

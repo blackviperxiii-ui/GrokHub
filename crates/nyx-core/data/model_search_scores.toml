@@ -257,13 +257,6 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "cohere/north-mini-code:free"
-search = 58
-source = "https://openrouter.ai/docs/guides/features/tool-calling"
-verified = "2026-12-17"
-estimate = true
-
-[[model]]
 key = "nvidia/nemotron-3.5-lightning:free"
 search = 56
 source = "https://openrouter.ai/docs/guides/features/tool-calling"
@@ -285,74 +278,11 @@ verified = "2026-12-17"
 estimate = true
 
 [[model]]
-key = "nvidia/nemotron-3-super-120b-a12b:free"
-search = 0
-source = "https://openrouter.ai/api/v1/models"
-verified = "2026-12-17"
-estimate = false
-
-[[model]]
-key = "thinkingmachines/inkling:free"
-search = 0
-source = "https://openrouter.ai/api/v1/models"
-verified = "2026-12-17"
-estimate = false
-
-[[model]]
-key = "thinkingmachines/inkling-2-small:free"
-search = 57
-source = "https://openrouter.ai/docs/guides/features/tool-calling"
-verified = "2026-12-17"
-estimate = true
-
-[[model]]
-key = "baidu/ernie-5.5-flash-preview:free"
-search = 57
-source = "https://openrouter.ai/docs/guides/features/tool-calling"
-verified = "2026-12-17"
-estimate = true
-
-[[model]]
-key = "poolside/laguna-s-2.1:free"
-search = 0
-source = "https://openrouter.ai/api/v1/models"
-verified = "2026-12-17"
-estimate = false
-
-[[model]]
-key = "dots-studio/dots-3-note-preview:free"
-search = 0
-source = "https://openrouter.ai/api/v1/models"
-verified = "2026-12-17"
-estimate = false
-
-[[model]]
-key = "stealth/crouton-alpha:free"
-search = 0
-source = "https://openrouter.ai/api/v1/models"
-verified = "2026-12-17"
-estimate = false
-
-[[model]]
 key = "liquid/lfm-3-1.7b:free"
 search = 57
 source = "https://openrouter.ai/docs/guides/features/tool-calling"
 verified = "2026-12-17"
 estimate = true
-
-[[model]]
-key = "liquid/lfm-2.5-2.6b:free"
-search = 0
-source = "https://openrouter.ai/api/v1/models"
-verified = "2026-12-17"
-estimate = false
-
-[[model]]
-key = "xingchen-agi/xing4.0-29b-a4b:free"
-search = 0
-source = "https://openrouter.ai/api/v1/models"
-verified = "2026-12-17"
-estimate = false
 
 [[model]]
 key = "google/gemma-4-31b-it:free"
@@ -364,13 +294,6 @@ estimate = true
 [[model]]
 key = "google/gemma-4-26b-a4b-it:free"
 search = 55
-source = "https://openrouter.ai/docs/guides/features/tool-calling"
-verified = "2026-12-17"
-estimate = true
-
-[[model]]
-key = "inclusionai/ling-3.2-flash:free"
-search = 57
 source = "https://openrouter.ai/docs/guides/features/tool-calling"
 verified = "2026-12-17"
 estimate = true

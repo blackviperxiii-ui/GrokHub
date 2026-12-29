@@ -85,6 +85,13 @@ pub struct OpenRouterQuota {
     /// The key is fine; Settings says so.
     #[serde(default)]
     pub limited_until_ms: u64,
+    /// The account keeps free-model providers that train on prompts out.
+    /// `None`: OpenRouter didn't say.
+    #[serde(default)]
+    pub free_training_disabled: Option<bool>,
+    /// The same for paid models.
+    #[serde(default)]
+    pub paid_training_disabled: Option<bool>,
     /// You picked "Free — automatic": paid models are out, whatever the
     /// account could pay for. Kept with the provider, never here on disk.
     #[serde(skip)]
@@ -134,6 +141,8 @@ pub fn parse_openrouter_key(v: &Value, now_ms: u64) -> OpenRouterQuota {
         free_daily_limit: fmdr.and_then(|f| u64_at(f, "limit")),
         free_daily_remaining: fmdr.and_then(|f| u64_at(f, "remaining")),
         checked_at_ms: now_ms,
+        free_training_disabled: d["data_policy"]["free_model_training_disabled"].as_bool(),
+        paid_training_disabled: d["data_policy"]["paid_model_training_disabled"].as_bool(),
         ..OpenRouterQuota::default()
     }
 }
@@ -635,6 +644,24 @@ mod tests {
         assert_eq!(q.free_daily_remaining, Some(38));
         assert_eq!(q.usage_daily_usd, 0.5);
         assert_eq!(q.checked_at_ms, NOON);
+    }
+
+    #[test]
+    fn the_accounts_training_choices_are_read_with_the_key() {
+        let read = |policy: serde_json::Value| {
+            let q = parse_openrouter_key(&json!({ "data": { "data_policy": policy } }), 5);
+            (q.free_training_disabled, q.paid_training_disabled)
+        };
+        assert_eq!(
+            read(json!({
+                "free_model_training_disabled": true,
+                "paid_model_training_disabled": false
+            })),
+            (Some(true), Some(false))
+        );
+        // Not said is not a yes.
+        assert_eq!(read(json!({})), (None, None));
+        assert_eq!(read(serde_json::Value::Null), (None, None));
     }
 
     #[test]

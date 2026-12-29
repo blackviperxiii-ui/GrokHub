@@ -228,6 +228,8 @@ impl GrokCliProxyClient {
         let url = self.responses_url();
         offline::check_url(&url)
             .map_err(|e| ProxyError::Fallback(ClientError::Transport(e.to_string())))?;
+        crate::route::free_roster::check_paid_service(&self.config_dir, &url)
+            .map_err(ProxyError::Fallback)?;
         let data = [DataClass::Chat, DataClass::Personal];
         if let GateOutcome::Park { reason, .. } | GateOutcome::Refuse { reason } =
             guard_egress(&self.config_dir, &EgressReq::new(&url, &data))

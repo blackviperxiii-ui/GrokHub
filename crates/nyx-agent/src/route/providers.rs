@@ -35,7 +35,8 @@ use zeroize::Zeroizing;
 use sha2::{Digest, Sha256};
 
 use nyx_core::model_registry::discover::{
-    parse_anthropic_catalog, parse_openai_compatible_catalog, split_provider_model,
+    parse_anthropic_catalog, parse_openai_compatible_catalog, provider_model_id,
+    split_provider_model,
 };
 use nyx_core::model_registry::probe::DAY_MS;
 use nyx_core::model_registry::profile::ModelProfile;
@@ -276,9 +277,13 @@ pub struct Provider {
     pub base_url: String,
     #[serde(default)]
     pub added_at: u64,
-    /// OpenRouter's "Free — automatic": Auto picks only free models there.
+    /// OpenRouter: only free models may answer, anywhere in the app.
     #[serde(default)]
     pub free_only: bool,
+    /// The OpenRouter model you picked, by OpenRouter's own id. With
+    /// `free_only` it leads the free order; without, chats go to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick: Option<String>,
 }
 
 impl Provider {
@@ -292,7 +297,7 @@ impl Provider {
         self.kind == ProviderKind::OpenAiCompatible && is_openrouter_host(&self.dest())
     }
 
-    fn api_root(&self) -> String {
+    pub(super) fn api_root(&self) -> String {
         let base = self.base_url.trim_end_matches('/');
         match self.kind {
             ProviderKind::OpenAiCompatible => base.to_string(),
@@ -351,7 +356,7 @@ impl Provider {
     }
 
     /// The auth headers. Built at send time from the keyring; never logged.
-    fn headers(&self, key: &str) -> Vec<(String, String)> {
+    pub(super) fn headers(&self, key: &str) -> Vec<(String, String)> {
         let mut h = vec![
             ("User-Agent".to_string(), USER_AGENT.to_string()),
             ("Content-Type".into(), "application/json".into()),
@@ -565,6 +570,7 @@ pub fn add_provider_as(
         added_at: now_ms,
         // A new key for the same provider keeps what you picked.
         free_only: all.iter().any(|x| x.id == id && x.free_only),
+        pick: all.iter().find(|x| x.id == id).and_then(|x| x.pick.clone()),
     };
     match all.iter_mut().find(|x| x.id == id) {
         Some(slot) => *slot = p.clone(),
@@ -800,7 +806,7 @@ fn read_key(config_dir: &Path, id: &str) -> Result<Option<Zeroizing<String>>, ()
     Ok(found.filter(|k| !k.trim().is_empty()))
 }
 
-fn key(config_dir: &Path, id: &str) -> Option<Zeroizing<String>> {
+pub(super) fn key(config_dir: &Path, id: &str) -> Option<Zeroizing<String>> {
     read_key(config_dir, id).ok().flatten()
 }
 
@@ -1123,7 +1129,7 @@ pub fn use_transport_for(config_dir: &Path, t: Arc<dyn ProviderTransport>) {
     all.push((config_dir.to_path_buf(), t));
 }
 
-fn transport_for(config_dir: &Path) -> Arc<dyn ProviderTransport> {
+pub(super) fn transport_for(config_dir: &Path) -> Arc<dyn ProviderTransport> {
     let over = TRANSPORTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1261,23 +1267,36 @@ impl ProviderSource {
         if !(200..300).contains(&r.status) {
             return Err(format!("{}: HTTP {}", p.id, r.status));
         }
-        let mut rows = match p.kind {
-            ProviderKind::OpenAiCompatible => parse_openai_compatible_catalog(&p.id, &r.body)?,
-            ProviderKind::Anthropic => parse_anthropic_catalog(&p.id, &r.body)?,
+        let rows = if daily {
+            keep_listing(&self.config_dir, p, &r.body, now_ms)?
+        } else {
+            match p.kind {
+                ProviderKind::OpenAiCompatible => parse_openai_compatible_catalog(&p.id, &r.body)?,
+                ProviderKind::Anthropic => parse_anthropic_catalog(&p.id, &r.body)?,
+            }
         };
-        if daily {
-            openrouter_efforts(&mut rows);
-            let _ = write_json(
-                &listing_path(&self.config_dir, &p.id),
-                &ListingCache {
-                    fetched_ms: now_ms,
-                    base_url: p.base_url.clone(),
-                    models: rows.clone(),
-                },
-            );
-        }
         Ok(Listing::new(self.kind(), rows))
     }
+}
+
+/// OpenRouter's `/models` answer as the day's list, kept for the next read.
+pub(super) fn keep_listing(
+    config_dir: &Path,
+    p: &Provider,
+    body: &str,
+    now_ms: u64,
+) -> Result<Vec<ModelMeta>, String> {
+    let mut rows = parse_openai_compatible_catalog(&p.id, body)?;
+    openrouter_efforts(&mut rows);
+    let _ = write_json(
+        &listing_path(config_dir, &p.id),
+        &ListingCache {
+            fetched_ms: now_ms,
+            base_url: p.base_url.clone(),
+            models: rows.clone(),
+        },
+    );
+    Ok(rows)
 }
 
 impl CatalogSource for ProviderSource {
@@ -3484,6 +3503,9 @@ pub struct Routing {
     /// zero-data-retention endpoints only) or "allow"
     /// (`provider.data_collection: allow`).
     pub data: String,
+    /// Settings → AI models: free models that keep prompts, but don't train
+    /// on them, may answer. Reaches free models only.
+    pub retain: bool,
 }
 
 impl Routing {
@@ -3536,12 +3558,12 @@ pub fn openrouter_session_id(conversation_id: &str) -> Option<String> {
 }
 
 /// The OpenRouter-only fields after [`apply_openrouter_routing`]: the
-/// `models` fallback list (the router's pick, then its backup; left out with
-/// no backup) and the chat's `session_id`. `model` stays the pick.
-pub fn apply_openrouter_picks(body: &mut Value, backup: Option<&str>, conversation_id: &str) {
-    if let Some(b) = backup {
-        let primary = body["model"].clone();
-        body["models"] = json!([primary, b]);
+/// `models` fallback list (`sent`: the pick, then who may stand in for it;
+/// left out when nobody may) and the chat's `session_id`. `model` stays the
+/// pick.
+pub fn apply_openrouter_picks(body: &mut Value, sent: &[String], conversation_id: &str) {
+    if sent.len() > 1 {
+        body["models"] = json!(sent);
     }
     if let Some(sid) = openrouter_session_id(conversation_id) {
         body["session_id"] = json!(sid);
@@ -3549,24 +3571,25 @@ pub fn apply_openrouter_picks(body: &mut Value, backup: Option<&str>, conversati
 }
 
 /// `model` (the model a `/chat/completions` reply says answered) when it
-/// is one of `sent` (the pick or its backup), as `sent` spells it. Read
+/// is one of `sent` (the pick or a stand-in), as `sent` spells it. Read
 /// only to give the reply's reasoning back to the model that wrote it;
 /// never shown, never kept on the turn.
-fn named_in<'a>(model: &str, sent: &[&'a str]) -> Option<&'a str> {
+fn named_in<'a>(model: &str, sent: &'a [String]) -> Option<&'a str> {
     let m = model.trim();
-    sent.iter().copied().find(|s| s.eq_ignore_ascii_case(m))
+    sent.iter()
+        .map(String::as_str)
+        .find(|s| s.eq_ignore_ascii_case(m))
 }
 
-/// The reasoning items of a turn from `wire_model` (or, on OpenRouter,
-/// its `backup`), tagged with the model the reply says wrote them, so
-/// the next request gives them back to that model alone.
+/// The reasoning items of a turn, tagged with the model that wrote them, so
+/// the next request gives them back to that model alone: on OpenRouter the
+/// one of `ready.sent` the reply names, or whichever model its free router
+/// says it picked.
 fn tag_reasoning(turn: &mut TurnOutput, ready: &ReadyCall, answered: Option<&str>) {
-    let sent: Vec<&str> = std::iter::once(ready.wire_model.as_str())
-        .chain(ready.backup_wire.as_deref())
-        .collect();
+    let routed = ready.sent.iter().any(|s| s == OPENROUTER_FREE_ROUTER);
     let wrote = answered
         .filter(|_| ready.openrouter)
-        .and_then(|m| named_in(m, &sent))
+        .and_then(|m| named_in(m, &ready.sent).or(routed.then_some(m.trim())))
         .unwrap_or(&ready.wire_model)
         .to_string();
     for item in &mut turn.reasoning_items {
@@ -3642,7 +3665,8 @@ struct ReadyCall {
     openrouter: bool,
     search_route: crate::tools::search_route::SearchRoute,
     anthropic_web_fetch: bool,
-    backup_wire: Option<String>,
+    /// The models the request names, the pick first.
+    sent: Vec<String>,
     reg: Arc<Registry>,
     body: Value,
     call_timeout: Option<Duration>,
@@ -3781,7 +3805,9 @@ enum Prep {
 /// Everything a provider call does before the wire: the guards, the
 /// grant (one egress line, `span_id` on it; with no grant the send rail
 /// refuses and nothing is sent) and the body.
-/// `stream` asks the provider for its event stream.
+/// `stream` asks the provider for its event stream. `free` names the free
+/// models of the request, `model` first ([`in_free_order`]); empty for any
+/// other call.
 #[allow(clippy::too_many_arguments)]
 fn prepare_call(
     config_dir: &Path,
@@ -3794,6 +3820,7 @@ fn prepare_call(
     cancel: &CancelToken,
     stream: bool,
     native_failed: bool,
+    free: &[String],
 ) -> Result<Prep, ClientError> {
     use crate::tools::search_route::{
         classify_provider, is_x_query, latest_user_text, openrouter_opt_in, resolve, RouteCtx,
@@ -3845,14 +3872,6 @@ fn prepare_call(
     // Nyx stays the assistant persona; the provider model is identified
     // separately so it can be named truthfully when asked.
     super::identity::stamp(&mut req.to_mut().input, model, None, effort);
-    // A pick made before "Free — automatic" was (a model kept for the session,
-    // a helper's) must not spend either. The router then takes another route.
-    if p.free_only && openrouter && !is_free_model(model) {
-        return Err(ClientError::PaymentRequired {
-            status: 402,
-            message: openrouter::FREE_ONLY.into(),
-        });
-    }
     let key = key(config_dir, &p.id)
         .ok_or_else(|| ClientError::Protocol(format!("no key for {}: add it in Settings", p.id)))?;
     let url = p.call_url_for(search_route, wire_model, stream);
@@ -3888,16 +3907,32 @@ fn prepare_call(
     if let Some(meta) = meta.filter(|_| openrouter) {
         fit_openrouter_body(&mut body, meta);
     }
-    let backup = openrouter
-        .then(|| call_backup(config_dir, &reg, &profiles, class, model, &body, &req))
-        .flatten();
-    let backup_wire = backup
-        .as_deref()
-        .and_then(split_provider_model)
-        .map(|(_, m)| m);
+    let mut sent = vec![wire_model.to_string()];
+    if !free.is_empty() {
+        // Its thinking goes back to the model that wrote it, so a request
+        // that carries some names that model alone.
+        let thinking = body["messages"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|m| !m["reasoning_details"].is_null()));
+        if !thinking {
+            sent = free.to_vec();
+        }
+    } else if openrouter {
+        sent.extend(
+            call_backup(config_dir, &reg, &profiles, class, model, &body, &req)
+                .as_deref()
+                .and_then(split_provider_model)
+                .map(|(_, m)| m.to_string()),
+        );
+    }
     if openrouter {
-        apply_openrouter_routing(&mut body, &routing());
-        apply_openrouter_picks(&mut body, backup_wire, &req.conversation_id);
+        let mut routing = routing();
+        let names: Vec<&str> = sent.iter().map(String::as_str).collect();
+        if routing.data.is_empty() && super::free_roster::collects(config_dir, &names) {
+            routing.data = "allow".into();
+        }
+        apply_openrouter_routing(&mut body, &routing);
+        apply_openrouter_picks(&mut body, &sent, &req.conversation_id);
     }
     // The same for a Claude model, which thinks only when asked to.
     let claude = p.kind == ProviderKind::Anthropic;
@@ -3927,7 +3962,7 @@ fn prepare_call(
         openrouter,
         search_route,
         anthropic_web_fetch,
-        backup_wire: backup_wire.map(str::to_string),
+        sent,
         reg,
         body,
         call_timeout: req.call_timeout,
@@ -4032,6 +4067,7 @@ fn call_model_once(
     span_id: &str,
     cancel: &CancelToken,
     native_failed: bool,
+    free: &[String],
 ) -> Result<(TurnOutput, crate::tools::search_route::SearchRoute), ClientError> {
     let mut ready = match prepare_call(
         config_dir,
@@ -4044,12 +4080,14 @@ fn call_model_once(
         cancel,
         false,
         native_failed,
+        free,
     )? {
         Prep::Held(turn) => return Ok((*turn, crate::tools::search_route::SearchRoute::Disabled)),
         Prep::Ready(r) => r,
     };
     let route = ready.search_route;
     let r = loop {
+        super::free_roster::check_send(config_dir, &ready.url, &ready.body)?;
         let body = ready.body.to_string();
         let r = transport_for(config_dir)
             .post_within(&ready.url, &ready.headers(), &body, ready.call_timeout)
@@ -4105,8 +4143,83 @@ pub fn call_model(
     span_id: &str,
     cancel: &CancelToken,
 ) -> Result<TurnOutput, ClientError> {
+    in_free_order(
+        config_dir,
+        model,
+        effort,
+        req,
+        &mut |model, effort, free| {
+            let sent = call_model_direct(
+                config_dir, class, model, effort, req, data, span_id, cancel, free,
+            );
+            (sent, false)
+        },
+    )
+}
+
+/// Sends one call: its outcome, and whether any of the reply already showed.
+type SendFn<'a> =
+    &'a mut dyn FnMut(&str, Option<&str>, &[String]) -> (Result<TurnOutput, ClientError>, bool);
+
+/// Send a call to `model`, and while only free models may answer, on to the
+/// next free model when one is gone or down. `send` gets the model, its
+/// effort and the free models its request may name, and says whether any of
+/// the answer already showed: then the call ends there. Every model is asked
+/// at most once.
+fn in_free_order(
+    config_dir: &Path,
+    model: &str,
+    effort: Option<&str>,
+    req: &ResponsesRequest,
+    send: SendFn<'_>,
+) -> Result<TurnOutput, ClientError> {
+    use super::free_roster::{self, Skip};
+    let Some(first) = free_roster::free_wire(model).filter(|_| free_roster::on(config_dir)) else {
+        return send(model, effort, &[]).0;
+    };
+    let need = free_roster::need_of(req);
+    let mut order = free_roster::next(config_dir, &need, Some(first), nyx_core::now_ms());
+    let mut failed = None;
+    while !order.is_empty() {
+        let free = free_roster::request_models(config_dir, &order);
+        let id = provider_model_id(openrouter::ID, &order[0]);
+        // The effort was picked for `model` from its own list.
+        let effort = effort.filter(|_| order[0] == first);
+        let (sent, showed) = send(&id, effort, &free);
+        let err = match sent {
+            Err(err) if !showed => err,
+            done => return done,
+        };
+        let Some(skip) = free_roster::skip(config_dir, &err) else {
+            return Err(err);
+        };
+        let gone = match skip {
+            Skip::One => 1,
+            Skip::All => free.len(),
+        };
+        for wire in order.drain(..gone) {
+            let id = provider_model_id(openrouter::ID, &wire);
+            super::live::cool_down_for(config_dir, &id, &err, nyx_core::now_ms());
+        }
+        failed = Some(err);
+    }
+    Err(failed.unwrap_or_else(|| ClientError::Protocol(free_roster::none_left(&need).into())))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_model_direct(
+    config_dir: &Path,
+    class: &str,
+    model: &str,
+    effort: Option<&str>,
+    req: &ResponsesRequest,
+    data: &[DataClass],
+    span_id: &str,
+    cancel: &CancelToken,
+    free: &[String],
+) -> Result<TurnOutput, ClientError> {
     match call_model_once(
-        config_dir, class, model, effort, req, data, span_id, cancel, false,
+        config_dir, class, model, effort, req, data, span_id, cancel, false, free,
     ) {
         Ok((turn, route))
             if route.is_native()
@@ -4115,7 +4228,7 @@ pub fn call_model(
                 && turn.calls.is_empty() =>
         {
             call_model_once(
-                config_dir, class, model, effort, req, data, span_id, cancel, true,
+                config_dir, class, model, effort, req, data, span_id, cancel, true, free,
             )
             .map(|(fallback_turn, _)| fallback_turn)
         }
@@ -4125,7 +4238,7 @@ pub fn call_model(
                 && has_plainer_route(config_dir, class, model, req) =>
         {
             call_model_once(
-                config_dir, class, model, effort, req, data, span_id, cancel, true,
+                config_dir, class, model, effort, req, data, span_id, cancel, true, free,
             )
             .map(|(fallback_turn, _)| fallback_turn)
         }
@@ -4156,6 +4269,7 @@ fn stream_model_once(
     cancel: &CancelToken,
     sink: &mut dyn FnMut(StreamEvent),
     native_failed: bool,
+    free: &[String],
 ) -> Result<(TurnOutput, crate::tools::search_route::SearchRoute), ClientError> {
     let mut ready = match prepare_call(
         config_dir,
@@ -4168,6 +4282,7 @@ fn stream_model_once(
         cancel,
         true,
         native_failed,
+        free,
     )? {
         Prep::Held(turn) => {
             show_whole(&turn, sink);
@@ -4180,6 +4295,7 @@ fn stream_model_once(
     // stops generating (and billing) a reply nobody will read.
     let stop = cancel.stop_switch();
     let mut s = loop {
+        super::free_roster::check_send(config_dir, &ready.url, &ready.body)?;
         let body = ready.body.to_string();
         let opened = nyx_core::http::with_stop(&stop, || {
             transport_for(config_dir).post_streamed(
@@ -4289,6 +4405,46 @@ pub fn stream_model(
     cancel: &CancelToken,
     sink: &mut dyn FnMut(StreamEvent),
 ) -> Result<TurnOutput, ClientError> {
+    in_free_order(
+        config_dir,
+        model,
+        effort,
+        req,
+        &mut |model, effort, free| {
+            let mut showed = false;
+            let sent = stream_model_direct(
+                config_dir,
+                class,
+                model,
+                effort,
+                req,
+                data,
+                span_id,
+                cancel,
+                &mut |ev| {
+                    showed |= matches!(&ev, StreamEvent::TextDelta(t) if !t.is_empty());
+                    sink(ev);
+                },
+                free,
+            );
+            (sent, showed)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_model_direct(
+    config_dir: &Path,
+    class: &str,
+    model: &str,
+    effort: Option<&str>,
+    req: &ResponsesRequest,
+    data: &[DataClass],
+    span_id: &str,
+    cancel: &CancelToken,
+    sink: &mut dyn FnMut(StreamEvent),
+    free: &[String],
+) -> Result<TurnOutput, ClientError> {
     let mut streamed_any = false;
     let first = stream_model_once(
         config_dir,
@@ -4306,6 +4462,7 @@ pub fn stream_model(
             sink(ev);
         },
         false,
+        free,
     );
     match first {
         Ok((turn, route))
@@ -4316,7 +4473,7 @@ pub fn stream_model(
                 && turn.calls.is_empty() =>
         {
             stream_model_once(
-                config_dir, class, model, effort, req, data, span_id, cancel, sink, true,
+                config_dir, class, model, effort, req, data, span_id, cancel, sink, true, free,
             )
             .map(|(fallback_turn, _)| fallback_turn)
         }
@@ -4327,7 +4484,7 @@ pub fn stream_model(
                 && has_plainer_route(config_dir, class, model, req) =>
         {
             stream_model_once(
-                config_dir, class, model, effort, req, data, span_id, cancel, sink, true,
+                config_dir, class, model, effort, req, data, span_id, cancel, sink, true, free,
             )
             .map(|(fallback_turn, _)| fallback_turn)
         }
@@ -4388,47 +4545,18 @@ fn note_anthropic_turn(
     );
 }
 
-/// A tryout probe's data: synthetic chat text, nothing of yours.
-pub const PROBE_DATA: &[DataClass] = &[DataClass::Chat];
-/// The tool a tryout probe asks the model to call.
-pub const PROBE_TOOL: &str = "record_number";
+/// The connection check's data: synthetic chat text, nothing of yours.
+const PROBE_DATA: &[DataClass] = &[DataClass::Chat];
 
-/// What a tryout probe checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrialProbe {
-    /// Call [`PROBE_TOOL`] with `n` = 7, as valid JSON.
-    Tool,
-    /// Answer one word.
-    Text,
-}
-
-/// Send one small tryout probe to `model` (a provider model on its
-/// two-week tryout) and say whether it passed. It goes out only under a
-/// grant that already covers [`PROBE_DATA`] (the caller checks
-/// [`usable`] first; nothing here parks a card), with no OpenRouter
+/// Ask `model` for one word, for the connection check you started, and say
+/// whether it answered with it. It goes out only under a grant that already
+/// covers [`PROBE_DATA`] (nothing here parks a card), with no OpenRouter
 /// backup, so the answer is the model's own.
 pub fn probe_model(
     config_dir: &Path,
     model: &str,
-    kind: TrialProbe,
     span_id: &str,
 ) -> Result<bool, ClientError> {
-    let (ask, tools) = match kind {
-        TrialProbe::Tool => (
-            format!("Call the {PROBE_TOOL} tool with n set to 7. Do not answer in text."),
-            vec![json!({
-                "type": "function",
-                "name": PROBE_TOOL,
-                "description": "Records one number.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"n": {"type": "integer"}},
-                    "required": ["n"],
-                },
-            })],
-        ),
-        TrialProbe::Text => ("Reply with the single word: ready".to_string(), Vec::new()),
-    };
     // A model that always thinks gets Low effort and room to think first,
     // or its probe could spend the whole allowance before it answers.
     let thinks = always_thinks(model);
@@ -4439,10 +4567,12 @@ pub fn probe_model(
         effort: effort.map(str::to_string),
         input: vec![InputItem::Message {
             role: "user".into(),
-            content: vec![ContentPart::InputText(ask)],
+            content: vec![ContentPart::InputText(
+                "Reply with the single word: ready".into(),
+            )],
         }],
         conversation_id: String::new(),
-        tools,
+        tools: Vec::new(),
         hosted_search: false,
         call_timeout: Some(Duration::from_secs(60)),
     };
@@ -4458,6 +4588,7 @@ pub fn probe_model(
         &cancel,
         false,
         false,
+        &[],
     )? {
         // Held back before the wire (a cancel, a spend hold): that says
         // nothing about the model.
@@ -4474,6 +4605,7 @@ pub fn probe_model(
         };
         body.insert("max_tokens".into(), json!(room));
     }
+    super::free_roster::check_send(config_dir, &ready.url, &ready.body)?;
     let r = transport_for(config_dir)
         .post_within(
             &ready.url,
@@ -4490,27 +4622,15 @@ pub fn probe_model(
         ProviderKind::OpenAiCompatible => parse_openai_reply(&r.body),
         ProviderKind::Anthropic => parse_anthropic_reply(&r.body),
     }?;
-    Ok(probe_passed(kind, &turn))
+    Ok(turn.text.to_ascii_lowercase().contains("ready"))
 }
 
-/// The class a tryout probe is sent under.
-pub const PROBE_CLASS: &str = "background:probe";
+/// The class the check's question is sent under.
+const PROBE_CLASS: &str = "background:probe";
 /// Room for a probe's answer, thinking included.
 const PROBE_MAX_TOKENS: u64 = 512;
 /// The same for a model that always thinks ([`always_thinks`]).
 const PROBE_THINKING_MAX_TOKENS: u64 = 4_096;
-
-/// A probe's answer passed its check.
-pub fn probe_passed(kind: TrialProbe, turn: &TurnOutput) -> bool {
-    match kind {
-        TrialProbe::Tool => turn.calls.iter().any(|c| {
-            c.name == PROBE_TOOL
-                && serde_json::from_str::<Value>(&c.arguments)
-                    .is_ok_and(|a| a["n"].as_i64() == Some(7) || a["n"].as_str() == Some("7"))
-        }),
-        TrialProbe::Text => turn.text.to_ascii_lowercase().contains("ready"),
-    }
-}
 
 /// A live read of `id`'s model listing with its saved key, for the
 /// connection check ([`super::check`]): how many models it lists, or the
@@ -4842,7 +4962,7 @@ mod tests {
         use_vault_for(&dir, std::sync::Arc::new(MemoryVault::default()));
         let p = add_provider(&dir, "https://api.openai.com/v1", "sk-test-key-1234", 1_000).unwrap();
         let model = format!("{}/gpt-5", p.id);
-        let err = probe_model(&dir, &model, TrialProbe::Text, "span-1").unwrap_err();
+        let err = probe_model(&dir, &model, "span-1").unwrap_err();
         assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
         assert!(!dir.join("harness").join("park").exists());
         let _ = std::fs::remove_dir_all(dir);
