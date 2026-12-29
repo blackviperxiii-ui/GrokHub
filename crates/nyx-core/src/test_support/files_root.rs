@@ -7,7 +7,7 @@
 //! written.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The default files root for a test. Shipped builds never read it.
 pub const FILES_ROOT_VAR: &str = "NYX_FILES_ROOT";
@@ -70,21 +70,26 @@ pub(crate) fn pinned() -> Option<PathBuf> {
 
 /// `path` with links resolved in the part that exists, so macOS's
 /// `/var` → `/private/var` and Windows short names compare equal, and a link
-/// out of the temp folder doesn't pass for a folder in it.
-fn resolved(path: &Path) -> PathBuf {
-    path.ancestors()
-        .find_map(|there| {
-            let real = super::data_dir::on_disk(&there.canonicalize().ok()?);
-            Some(real.join(path.strip_prefix(there).ok()?))
-        })
-        .unwrap_or_else(|| path.to_path_buf())
+/// out of the temp folder doesn't pass for a folder in it. `None` when the
+/// part that doesn't exist yet has a `..`: once its folders are made, that can
+/// climb out of the temp folder.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let (real, rest) = path.ancestors().find_map(|there| {
+        let real = super::data_dir::on_disk(&there.canonicalize().ok()?);
+        Some((real, path.strip_prefix(there).ok()?))
+    })?;
+    let climbs = rest.components().any(|part| part == Component::ParentDir);
+    (!climbs).then(|| real.join(rest))
 }
 
 /// `path` when it is under the temp folder; fails the test otherwise.
 #[track_caller]
 pub(crate) fn refuse_real(path: PathBuf) -> PathBuf {
-    if super::data_dir::uses_real() || resolved(&path).starts_with(resolved(&std::env::temp_dir()))
-    {
+    let in_temp = || {
+        let temp = resolved(&std::env::temp_dir())?;
+        Some(resolved(&path)?.starts_with(temp))
+    };
+    if super::data_dir::uses_real() || in_temp() == Some(true) {
         return path;
     }
     panic!(
@@ -164,6 +169,27 @@ mod tests {
         assert!(refusal(|| user_files::default_files_root(&config)).contains("not-real-files"));
         assert!(!outside.exists());
         let _ = std::fs::remove_dir_all(&config);
+    }
+
+    /// `<temp>/missing/../..` reads as a folder in temp until `missing` is made.
+    #[test]
+    fn a_missing_folder_then_dot_dot_out_of_temp_is_refused() {
+        let root = temp("climb");
+        let config = root.join("cfg");
+        let missing = root.join("missing");
+        // Climbs from `missing` to the folder that holds the temp folder.
+        let up = missing.components().count() - std::env::temp_dir().components().count() + 1;
+        let mut outside = missing.clone();
+        outside.extend(std::iter::repeat_n("..", up));
+        outside.push("not-real-files");
+        assert!(outside.starts_with(std::env::temp_dir()));
+        let why = refusal(|| user_files::set_files_root(&config, &outside));
+        assert!(why.contains("not-real-files"), "{why}");
+        let _pin = pin_files_root(&outside);
+        let why = refusal(|| user_files::folder(&config, UserFolder::Diagnostics));
+        assert!(why.contains("not-real-files"), "{why}");
+        assert!(!missing.exists() && !config.exists(), "nothing was made");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
