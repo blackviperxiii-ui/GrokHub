@@ -94,7 +94,7 @@ fn resume_wait(attempt: u32, err: &ClientError, cancel: &CancelToken) -> bool {
 
 fn rate_wait_note(wait: std::time::Duration) -> String {
     let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
-    format!("\n\nGrok is busy right now, trying again in {secs} s.\n\n")
+    format!("\n\nThe model is busy right now, trying again in {secs} s.\n\n")
 }
 
 /// Note one rate-limit wait. The thought keeps the wait in seconds; the
@@ -110,6 +110,7 @@ fn note_rate_retry(
         helper: input.agent_id.map(str::to_string),
         attempt: state.retry_attempt,
         state: RetryPhase::Retrying,
+        wait_ms: None,
     });
 }
 
@@ -127,6 +128,7 @@ fn note_rate_recovered(
         helper: input.agent_id.map(str::to_string),
         attempt: state.retry_attempt,
         state: RetryPhase::Recovered,
+        wait_ms: None,
     });
 }
 
@@ -144,6 +146,7 @@ fn clear_rate_retry(
         helper: input.agent_id.map(str::to_string),
         attempt: state.retry_attempt,
         state: RetryPhase::Cleared,
+        wait_ms: None,
     });
 }
 
@@ -317,6 +320,7 @@ pub(super) fn stream_and_decode_step(
                     helper: input.agent_id.map(str::to_string),
                     attempt: retry_attempt,
                     state: RetryPhase::Retrying,
+                    wait_ms: Some(wait.as_millis() as u64),
                 });
                 on_event(LoopEvent::Thought(rate_wait_note(wait).into()));
             }

@@ -21,6 +21,7 @@
   white-space: nowrap;
 }
 
+.model-trigger > .free-count,
 .model-trigger > svg {
   flex: none;
 }
@@ -38,7 +39,6 @@
   max-height: min(60vh, 560px);
   min-height: 0;
   overflow-y: auto;
-  overscroll-behavior: contain;
   padding: 6px;
   border: 1px solid var(--border);
   border-radius: var(--radius-menu);
@@ -103,6 +103,28 @@
 @container chat-column (max-width: 760px) {
   .model-trigger {
     max-width: 7rem;
+  }
+
+  .composer .model-trigger:has(.free-count) {
+    max-width: 10rem;
+    padding-inline: 4px;
+  }
+
+  .model-trigger:has(.free-count) > svg {
+    display: none;
+  }
+}
+
+/* Shorter still: the count alone says a free model is picked. */
+@container chat-column (max-width: 700px) {
+  .composer .model-trigger:has(.free-count) {
+    gap: 0;
+    padding-inline: 2px;
+    letter-spacing: -0.02em;
+  }
+
+  .model-trigger:has(.free-count) > span:first-child {
+    display: none;
   }
 }
 
@@ -182,4 +204,72 @@
 
 .free-roster-list .model-detail {
   flex: 1 0 100%;
+}
+
+/* Today's free OpenRouter requests: Settings' meter and the composer's count. */
+
+.free-meter {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.free-meter strong,
+.free-meter-facts,
+.free-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.free-meter meter {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 4px;
+  border: 0;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.free-meter meter::-webkit-meter-inner-element {
+  display: block;
+  height: 100%;
+}
+
+.free-meter meter::-webkit-meter-bar {
+  height: 100%;
+  border: 0;
+  border-radius: 2px;
+  background: var(--border);
+}
+
+.free-meter meter::-webkit-meter-optimum-value {
+  background: var(--red);
+}
+
+.free-meter meter::-webkit-meter-suboptimum-value {
+  background: var(--amber);
+}
+
+.free-meter meter::-moz-meter-bar {
+  background: var(--red);
+}
+
+.free-meter meter:-moz-meter-sub-optimum::-moz-meter-bar {
+  background: var(--amber);
+}
+
+.free-meter .free-meter-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-16);
+}
+
+.free-count {
+  color: var(--muted);
+}
+
+.free-count[data-low] {
+  color: var(--amber);
 }

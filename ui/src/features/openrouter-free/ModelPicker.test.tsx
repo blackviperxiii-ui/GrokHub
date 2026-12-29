@@ -9,6 +9,8 @@ const api = vi.hoisted(() => ({
   refreshOpenRouterModels: vi.fn<(due: boolean) => Promise<AiModelsView>>(),
 }));
 vi.mock("../../api", () => api);
+const transport = vi.hoisted(() => ({ call: vi.fn() }));
+vi.mock("../../transport", async (real) => ({ ...(await real<object>()), call: transport.call }));
 
 import { DISCONNECTED } from "../openrouter/fixtures";
 import { FREE_VIEW } from "./fixtures";
@@ -18,7 +20,7 @@ const page = (openrouter: OpenRouterView) => ({ openrouter }) as AiModelsView;
 
 async function open(view: OpenRouterView) {
   api.getAiModels.mockResolvedValue(page(view));
-  render(<ModelPicker active />);
+  render(<ModelPicker active chat="chat-1" busy={false} />);
   await userEvent.click(await screen.findByRole("button", { name: /^Model: / }));
   return screen.getByRole("dialog", { name: "Choose a model" });
 }
@@ -28,7 +30,7 @@ beforeEach(() => vi.resetAllMocks());
 describe("the composer's model selector", () => {
   it("stays away until OpenRouter is connected", async () => {
     api.getAiModels.mockResolvedValue(page(DISCONNECTED));
-    const { container } = render(<ModelPicker active />);
+    const { container } = render(<ModelPicker active chat="chat-1" busy={false} />);
     await waitFor(() => expect(api.getAiModels).toHaveBeenCalled());
     expect(container).toBeEmptyDOMElement();
   });
@@ -100,14 +102,33 @@ describe("the composer's model selector", () => {
 
   it("falls back to Free — automatic for a model OpenRouter dropped", async () => {
     api.getAiModels.mockResolvedValue(page({ ...FREE_VIEW, pick: "vendor/gone:free" }));
-    render(<ModelPicker active />);
+    render(<ModelPicker active chat="chat-1" busy={false} />);
     expect(await screen.findByRole("button", { name: "Model: Free — automatic" })).toBeVisible();
+  });
+
+  it("counts today's free requests inside the button, and drops them on a paid pick", async () => {
+    const today = { used: 13, limit: 50, reserve: 10, resetAt: Date.UTC(2026, 11, 30) };
+    transport.call.mockResolvedValue(today);
+    const panel = await open(FREE_VIEW);
+    const button = screen.getByRole("button", { name: "Model: Free — automatic" });
+    expect(await within(button).findByText("37/50")).toBeVisible();
+    expect(within(button).getByRole("img", { name: "37 of 50 free requests left today" })).toBeVisible();
+    expect(transport.call).toHaveBeenCalledWith("free_requests", { conversationId: "chat-1" });
+
+    transport.call.mockResolvedValue(null);
+    const paid = page({ ...FREE_VIEW, freeOnly: false, pick: "vendor/reasoner" });
+    api.pickOpenRouterModel.mockResolvedValue(paid);
+    api.getAiModels.mockResolvedValue(paid);
+    await userEvent.click(within(panel).getByText("Paid (2)"));
+    await userEvent.click(within(panel).getByRole("button", { name: /^vendor\/reasoner/ }));
+    await screen.findByRole("button", { name: "Model: vendor/reasoner" });
+    expect(screen.queryByText("37/50")).toBeNull();
   });
 
   it("asks for an old list again when the window comes back", async () => {
     api.getAiModels.mockResolvedValue(page(FREE_VIEW));
     api.refreshOpenRouterModels.mockResolvedValue(page(FREE_VIEW));
-    render(<ModelPicker active />);
+    render(<ModelPicker active chat="chat-1" busy={false} />);
     await screen.findByRole("button", { name: "Model: Free — automatic" });
     expect(api.refreshOpenRouterModels).not.toHaveBeenCalled();
     await act(async () => window.dispatchEvent(new Event("focus")));

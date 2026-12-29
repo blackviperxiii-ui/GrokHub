@@ -2591,6 +2591,7 @@ mod tests {
             helper: Some("s1".into()),
             attempt: 1,
             state: crate::RetryPhase::Retrying,
+            wait_ms: None,
         }));
         assert!(!forwardable(&LoopEvent::Thought("busy".into())));
     }

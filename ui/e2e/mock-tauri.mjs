@@ -706,6 +706,7 @@ const EMPTY_AI_MODELS = {
     retain: false,
     freeLimit: null,
     freeRemaining: null,
+    today: null,
     freeModels: 0,
     stale: false,
     dataPolicy: "",
@@ -1166,6 +1167,10 @@ export function initScript(theme = "ops-dark") {
           return new Promise(() => {});
         case "stop_openrouter_sign_in":
           return null;
+        case "free_requests":
+          return fix.aiModels.openrouter.today;
+        case "local_model_ready":
+          return Boolean(window.__GROKHUB_LOCAL_READY__);
         case "finish_openrouter_code_sign_in":
         case "connect_openrouter_key":
         case "disconnect_openrouter":

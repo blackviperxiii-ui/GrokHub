@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+use nyx_core::model_registry::free_budget;
 use nyx_core::model_registry::quota::OpenRouterState;
 use nyx_core::model_registry::store::{load_quota, save_quota, save_registry};
 use nyx_core::model_registry::{Listing, ModelMeta, Prices, SourceKind};
@@ -10,6 +11,7 @@ use super::openrouter::{connect, select, KeyFrom, Selection};
 use super::*;
 use crate::client::{ModelClient, StreamEvent, TurnOutput};
 use crate::harness::test_dir;
+use crate::route::free_gate::clock::{self, FakeClock};
 use crate::route::policy::CLASS_TABLE;
 use crate::route::providers::{HttpReply, MemoryVault, ProviderTransport};
 use crate::route::{live, ModelCall};
@@ -364,6 +366,63 @@ fn every_free_model_down_is_asked_once_and_nothing_is_paid() {
         wire.asked(),
         [GLM, FLINT, GEMMA_31, GEMMA_26, PARTICLE, INTELLECT, NEMOTRON, ROUTER]
     );
+    all_free(&wire.sent());
+    assert_eq!(grok.0.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn busy_providers_cost_the_step_two_more_requests_at_most() {
+    let (dir, wire) = setup("all-busy", json!(false));
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _routing = Retain::on();
+    wire.answers(|_| (429, FULL.into()));
+    let grok = Grok::default();
+    // It carries GLM's thinking, so the first request names GLM alone.
+    let details = json!([{"type": "reasoning.text", "text": "2+2"}]);
+    let thought = InputItem::provider_reasoning(&details, GLM).unwrap();
+    let out = live::stream_routed(
+        &grok,
+        &request("all-busy", vec![said("2+2?"), thought, said("sure?")]),
+        &CancelToken::new(),
+        &mut |_| {},
+        "chat:default",
+    );
+    assert!(
+        matches!(out, Err(ClientError::FreePool(FreeStop::Busy { .. }))),
+        "{out:?}"
+    );
+    assert_eq!(wire.asked(), [GLM, FLINT, PARTICLE]);
+    let today = free_budget::load(&dir).snapshot(nyx_core::now_ms());
+    assert_eq!(today.minute_used, 3, "each one was counted");
+    assert_eq!(grok.0.load(Ordering::SeqCst), 0);
+    // All of those rest. The next turn starts on the one not asked yet.
+    wire.answers(|b| ok(b["model"].as_str().unwrap()));
+    say(&grok, "all-busy-2", "and now?").unwrap();
+    assert_eq!(wire.asked()[3], ROUTER);
+}
+
+#[test]
+fn openrouters_own_limit_keeps_the_free_model_and_asks_it_again() {
+    let (dir, wire) = setup("platform", json!(true));
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _routing = Retain::on();
+    let start = nyx_core::now_ms();
+    let _clock = FakeClock::at(start);
+    let asked = AtomicUsize::new(0);
+    wire.answers(move |b| {
+        if asked.fetch_add(1, Ordering::SeqCst) > 0 {
+            return ok(b["model"].as_str().unwrap());
+        }
+        let headers = json!({"X-RateLimit-Reset": (start + 9_000).to_string()});
+        let message = "Rate limit exceeded: free-models-per-min.";
+        let error = json!({"code": 429, "message": message, "metadata": {"headers": headers}});
+        (429, json!({ "error": error }).to_string())
+    });
+    let grok = Grok::default();
+    let out = say(&grok, "platform", "what is a monad?").unwrap();
+    assert_eq!(out.text, "hello for free");
+    assert_eq!(wire.asked(), [GLM, GLM]);
+    assert!(clock::now() >= start + 9_250, "it waited for the reset");
     all_free(&wire.sent());
     assert_eq!(grok.0.load(Ordering::SeqCst), 0);
 }
@@ -753,7 +812,10 @@ fn no_kind_of_call_leaves_for_a_paid_model_in_free_mode() {
             }
         });
         let grok = Grok::default();
+        let start = nyx_core::now_ms();
         for (i, row) in CLASS_TABLE.iter().enumerate() {
+            // A day of its own for each, so the day's limit holds none back.
+            let _clock = FakeClock::at(start + i as u64 * 86_400_000);
             let session = format!("paths-{label}-{i}");
             let _ = live::stream_routed(
                 &grok,
@@ -782,6 +844,7 @@ fn no_kind_of_call_leaves_for_a_paid_model_in_free_mode() {
         }
         assert_eq!(grok.0.load(Ordering::SeqCst), 0, "{label}");
         all_free(&wire.sent());
+        assert!(!up || wire.sent().len() >= CLASS_TABLE.len());
     }
 }
 

@@ -2178,6 +2178,8 @@ mod tests {
             "connect_openrouter_key",
             "disconnect_openrouter",
             "check_openrouter",
+            "free_requests",
+            "local_model_ready",
             "pick_openrouter_model",
             "refresh_openrouter_models",
             "set_openrouter_retain",

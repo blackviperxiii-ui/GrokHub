@@ -209,11 +209,9 @@ pub(crate) async fn print_lab_plate_setup(
 ) -> Result<PlateSetup, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        setup(&dir)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || setup(&dir))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn setup(config: &Path) -> Result<PlateSetup, String> {
@@ -221,9 +219,10 @@ fn setup(config: &Path) -> Result<PlateSetup, String> {
     let printers = registry.build_volumes();
     // The list names one nozzle for each printer, which may not be the one in use.
     let own = registry.build_volume(&session::machine_in_use(config, &registry));
-    let listed = printers
-        .iter()
-        .find(|v| own.as_ref().is_some_and(|o| v.model == o.model && v.size == o.size));
+    let listed = printers.iter().find(|v| {
+        own.as_ref()
+            .is_some_and(|o| v.model == o.model && v.size == o.size)
+    });
     Ok(PlateSetup {
         default_printer: listed.map(|v| v.machine.clone()).unwrap_or_default(),
         printers,

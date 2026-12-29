@@ -5961,6 +5961,8 @@ pub fn run() {
             commands::models::connect_openrouter_key,
             commands::models::disconnect_openrouter,
             commands::models::check_openrouter,
+            commands::models::free_requests,
+            commands::models::local_model_ready,
             commands::models::pick_openrouter_model,
             commands::models::refresh_openrouter_models,
             commands::models::set_openrouter_retain,

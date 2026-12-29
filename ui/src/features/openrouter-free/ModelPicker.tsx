@@ -10,12 +10,13 @@ import {
 import { useDismiss } from "../../ui";
 import { errorText } from "../../errorText";
 import { announceProviders, PROVIDERS_CHANGED } from "../openrouter/providersChanged";
+import { FreeCount } from "./FreeCount";
 import * as labels from "./labels";
 import "./openrouter-free.css";
 
 /** The composer's model selector. It is there once OpenRouter is connected;
  * before that Auto is all there is to pick. */
-export function ModelPicker({ active }: { active: boolean }) {
+export function ModelPicker({ active, chat, busy }: { active: boolean; chat: string; busy: boolean }) {
   const [view, setView] = useState<OpenRouterView | null>(null);
   const [open, setOpen] = useState(false);
   const [why, setWhy] = useState("");
@@ -23,6 +24,7 @@ export function ModelPicker({ active }: { active: boolean }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const names = useId();
+  const countId = useId();
   const box = useDismiss<HTMLDivElement>(open, (reason) => close(reason === "escape"));
 
   function close(refocus: boolean) {
@@ -139,10 +141,12 @@ export function ModelPicker({ active }: { active: boolean }) {
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`Model: ${labels.pickedName(view)}`}
+        aria-describedby={countId}
         title="Choose which model answers"
         onClick={() => (open ? close(false) : setOpen(true))}
       >
         <span>{now === "free" ? labels.FREE_SHORT : labels.pickedName(view)}</span>
+        {active && <FreeCount key={now} id={countId} chat={chat} busy={busy} />}
         <ChevronDown size={14} aria-hidden="true" />
       </button>
       {open && (
