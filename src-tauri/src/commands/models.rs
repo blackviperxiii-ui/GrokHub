@@ -172,15 +172,38 @@ pub(crate) async fn local_model_ready() -> Result<bool, String> {
     off_main(nyx_agent::route::local::on_device_installed_ready).await
 }
 
-/// Picks "Free — automatic", or lets Auto use paid models too.
+/// Picks Auto ("auto"), "Free — automatic" ("free") or one OpenRouter model.
 #[tauri::command]
-pub(crate) async fn set_openrouter_free_only(
+pub(crate) async fn pick_openrouter_model(
+    state: State<'_, ShellState>,
+    choice: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::pick(&dir, &choice)).await?
+}
+
+/// Reads OpenRouter's list of free models; `due` only when it is old. Asks
+/// nothing of a model.
+#[tauri::command]
+pub(crate) async fn refresh_openrouter_models(
+    state: State<'_, ShellState>,
+    due: bool,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::refresh_models(&dir, due)).await?
+}
+
+/// Whether free models that keep prompts, but don't train on them, may answer.
+#[tauri::command]
+pub(crate) async fn set_openrouter_retain(
     state: State<'_, ShellState>,
     on: bool,
 ) -> Result<ai_models::AiModelsView, String> {
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
     let dir = state.config_dir.clone();
-    off_main(move || openrouter_account::set_free_only(&dir, on)).await?
+    off_main(move || openrouter_account::set_retain(&dir, on)).await?
 }
 
 /// ChatGPT plan status: signed in or not, whether OpenAI is allowed, models.

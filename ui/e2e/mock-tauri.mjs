@@ -342,6 +342,25 @@ const PRINT_LAB = {
     process: "0.20mm Standard",
     filament: "Hyper PLA",
   },
+  // The AI changed three settings, the person one, and one needs a fix.
+  session: {
+    state: {
+      revision: 1, machine: "K2 Plus 0.4 nozzle", filaments: [{ name: "Hyper PLA", pressureAdvance: null, slot: null, loaded: null }],
+      settings: [
+        { key: "layerHeight", label: "Layer height", group: "quality", value: 0.24, source: "ai", preset: 0.2, why: "Thicker layers finish sooner." },
+        { key: "walls", label: "Walls", group: "strength", value: 6, source: "user", preset: 2, recommended: { value: 2, why: "Two walls print faster." } },
+        { key: "infill", label: "Infill", group: "strength", value: 10, source: "ai", preset: 15, why: "Light infill is enough for a part nobody loads." },
+        { key: "supports", label: "Supports", group: "supports", value: true, source: "preset" },
+        { key: "brimType", label: "Brim", group: "supports", value: "ears", source: "ai", preset: "none", why: "The part is 9 times taller than its base, so mouse ears hold it down." },
+        { key: "chamberTemp", label: "Chamber temperature", group: "temperature", value: 50, source: "user", preset: 0 },
+      ],
+      warnings: [{
+        rule: "chamberTemp", severity: "block", settings: ["chamberTemp"],
+        message: "A 50 °C chamber is too warm for PLA. It softens in the hotend and jams.",
+        fix: { label: "Set the chamber to 35 °C", settings: { chamberTemp: 35 } },
+      }],
+    },
+  },
   halotPrinters: {
     printers: [{ id: "saved:Resin", name: "Resin", address: "192.168.1.60", model: null, saved: true }],
     unreachable: 0,
@@ -654,6 +673,12 @@ const EMPTY_AI_MODELS = {
     pause: null,
     offline: false,
     freeOnly: false,
+    pick: null,
+    roster: [],
+    rosterReadMs: 0,
+    paid: [],
+    paidReady: false,
+    retain: false,
     freeLimit: null,
     freeRemaining: null,
     today: null,
@@ -1125,7 +1150,9 @@ export function initScript(theme = "ops-dark") {
         case "connect_openrouter_key":
         case "disconnect_openrouter":
         case "check_openrouter":
-        case "set_openrouter_free_only":
+        case "pick_openrouter_model":
+        case "refresh_openrouter_models":
+        case "set_openrouter_retain":
           return fix.aiModels;
         case "get_ai_models":
         case "add_ai_provider":
@@ -1497,6 +1524,11 @@ export function initScript(theme = "ops-dark") {
           return fix.printLab.options;
         case "print_lab_slice_status":
           return null;
+        case "print_lab_session_sync":
+        case "print_lab_session_edit":
+        case "print_lab_session_revert":
+        case "print_lab_session_fix":
+          return fix.printLab.session;
         case "print_lab_filament":
           return fix.printLab.filament;
         case "print_lab_print_history":

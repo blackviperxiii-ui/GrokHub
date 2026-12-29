@@ -53,6 +53,12 @@ describe("SliceForm", () => {
     expect(onSlice).toHaveBeenLastCalledWith(expect.objectContaining({ install: false }));
   });
 
+  it("says which added printer presets couldn't be read", async () => {
+    vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, problems: ["acme: Unknown printer model: Acme Box"] });
+    render(form(0));
+    expect(await screen.findByText("Printer presets left out. acme: Unknown printer model: Acme Box")).toBeVisible();
+  });
+
   it("names CuraEngine once", async () => {
     vi.mocked(sliceApi.slicerCatalog).mockResolvedValue({ ...CATALOG, slicer: "CuraEngine" });
     render(form(0));

@@ -206,6 +206,12 @@ describe("plate tools", () => {
     await user.tab();
   }
 
+  it("starts on the printer in use", async () => {
+    vi.mocked(plate.plateSetup).mockResolvedValue({ printers: [DEFAULT_BUILD_VOLUME, SMALL], defaultPrinter: SMALL.machine, slicerInstalled: true });
+    await open();
+    expect(await screen.findByText(new RegExp(`the ${SMALL.model} `))).toBeVisible();
+  });
+
   it("moves, rotates and scales with live fit checks, undo and redo", async () => {
     const user = await open();
     await enter(user, "Move X (mm)", "174");

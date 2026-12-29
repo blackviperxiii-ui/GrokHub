@@ -219,7 +219,10 @@ pub fn desktop_dir() -> Option<PathBuf> {
     let platform = dirs::desktop_dir()
         .filter(|_| dirs::home_dir().as_deref() == Some(home.as_path()))
         .filter(|d| d != &home);
-    Some(platform.unwrap_or_else(|| home.join("Desktop")))
+    let dir = platform.unwrap_or_else(|| home.join("Desktop"));
+    #[cfg(any(test, feature = "test-support"))]
+    let dir = crate::test_support::files_root::refuse_real(dir);
+    Some(dir)
 }
 
 /// The user's Downloads folder, found the same way as [`desktop_dir`].
@@ -228,7 +231,10 @@ pub fn downloads_dir() -> Option<PathBuf> {
     let platform = dirs::download_dir()
         .filter(|_| dirs::home_dir().as_deref() == Some(home.as_path()))
         .filter(|d| d != &home);
-    Some(platform.unwrap_or_else(|| home.join("Downloads")))
+    let dir = platform.unwrap_or_else(|| home.join("Downloads"));
+    #[cfg(any(test, feature = "test-support"))]
+    let dir = crate::test_support::files_root::refuse_real(dir);
+    Some(dir)
 }
 
 /// The user's Documents folder, found the same way as [`desktop_dir`]
@@ -238,7 +244,10 @@ pub fn documents_dir() -> Option<PathBuf> {
     let platform = dirs::document_dir()
         .filter(|_| dirs::home_dir().as_deref() == Some(home.as_path()))
         .filter(|d| d != &home);
-    Some(platform.unwrap_or_else(|| home.join("Documents")))
+    let dir = platform.unwrap_or_else(|| home.join("Documents"));
+    #[cfg(any(test, feature = "test-support"))]
+    let dir = crate::test_support::files_root::refuse_real(dir);
+    Some(dir)
 }
 
 /// Folders a sync client uploads: the OneDrive roots Windows names in the
@@ -307,6 +316,8 @@ pub fn diagnostics_zip_path(at: SystemTime) -> Result<PathBuf, String> {
     let dir = pick_diagnostics_dir(desktop, downloads, home, &sync_roots_from_env()).ok_or_else(
         || "Not saved: your Desktop, Downloads and home folder all sync to the cloud".to_string(),
     )?;
+    #[cfg(any(test, feature = "test-support"))]
+    let dir = crate::test_support::files_root::refuse_real(dir);
     Ok(dir.join(diagnostics_zip_name(at)))
 }
 
@@ -1594,12 +1605,18 @@ mod tests {
             diagnostics_place(&config, &path),
             DiagnosticsPlace::Diagnostics
         );
-        // A files folder inside OneDrive is skipped for the old chain.
+        // A files folder inside OneDrive is skipped for the old chain, here in
+        // a home of this test's own.
+        let home = root.join("home");
+        let _home = crate::test_support::files_root::pin_home(&home);
         let synced = root.join("OneDrive").join("Nyx Agent");
         crate::user_files::set_files_root(&config, &synced).unwrap();
-        if let Ok(other) = diagnostics_zip_path_in(&config, at) {
-            assert!(!other.starts_with(&synced), "{other:?}");
-        }
+        let other = diagnostics_zip_path_in(&config, at).unwrap();
+        assert_eq!(other.parent(), Some(home.join("Desktop").as_path()));
+        assert_eq!(
+            diagnostics_place(&config, &other),
+            DiagnosticsPlace::Desktop
+        );
         assert!(!synced.join("Diagnostics").exists());
         let _ = std::fs::remove_dir_all(&root);
     }

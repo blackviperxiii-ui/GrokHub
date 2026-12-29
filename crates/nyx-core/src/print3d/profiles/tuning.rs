@@ -8,11 +8,11 @@ use serde_json::{json, Value};
 use super::{string, strings, ResolvedProfiles};
 use crate::creality::{SelfTest, MANUAL_PA_NOTE};
 
-/// What the part is for. The numbers are the vendor's own K2 Plus 0.20 mm
+/// What the part is for. The numbers are one vendor's own 0.20 mm
 /// High Quality speeds and Strength walls, infill and speeds. Speeds are upper
 /// limits and strength a lower one, so a slow printer never speeds up and a
 /// dense process never thins out.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Purpose {
     /// The process as the vendor ships it.
@@ -106,7 +106,7 @@ impl ResolvedProfiles {
     /// Apply [`Tuning`] to the process, and measured pressure advances to the
     /// filaments in job order.
     pub fn tune(&mut self, tuning: Tuning, pressure_advance: &[Option<f64>]) -> Result<(), String> {
-        let layer = string(&self.process, "layer_height")
+        string(&self.process, "layer_height")
             .and_then(|h| h.parse::<f64>().ok())
             .filter(|h| h.is_finite() && *h > 0.0)
             .ok_or("This process has no layer height.")?;
@@ -138,15 +138,6 @@ impl ResolvedProfiles {
             "enable_support",
             json!(if tuning.supports { "1" } else { "0" }),
         );
-        if tuning.supports {
-            set(
-                "support_top_z_distance",
-                json!(release_gap(layer).to_string()),
-            );
-            set("support_object_xy_distance", json!("0.4"));
-            set("support_interface_top_layers", json!("2"));
-            set("support_interface_spacing", json!("0.5"));
-        }
         if tuning.brim {
             set("brim_type", json!("outer_only"));
             set("brim_object_gap", json!("0.15"));
@@ -160,6 +151,9 @@ impl ResolvedProfiles {
         set("flush_into_support", on(tuning.waste.flush_into_support));
         if lower_prime {
             set("prime_volume", json!("25"));
+        }
+        if tuning.supports {
+            self.easy_supports(|_| false);
         }
         for (filament, advance) in self.filaments.iter_mut().zip(pressure_advance) {
             let Some(advance) = advance else { continue };
@@ -185,17 +179,18 @@ impl ResolvedProfiles {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{CrealityProfiles, DEFAULT_MACHINE};
+    use super::super::ProfileRegistry;
     use super::*;
 
+    const K2: &str = "Creality K2 Plus 0.4 nozzle";
     const PROCESS: &str = "0.20mm Standard @Creality K2 Plus 0.4 nozzle";
     const HYPER: &str = "Hyper PLA @K2 Plus-all";
     const TPU: &str = "Generic TPU @K2 Plus-all";
 
     fn tuned(filaments: &[&str], tuning: Tuning, pa: &[Option<f64>]) -> ResolvedProfiles {
-        let mut resolved = CrealityProfiles::bundled()
+        let mut resolved = ProfileRegistry::bundled()
             .unwrap()
-            .resolve(DEFAULT_MACHINE, Some(PROCESS), filaments)
+            .resolve(K2, Some(PROCESS), filaments)
             .unwrap();
         resolved.tune(tuning, pa).unwrap();
         resolved
@@ -203,11 +198,8 @@ mod tests {
 
     #[test]
     fn the_k2_plus_starts_with_standard_layers_and_normal_hyper_pla() {
-        let c = CrealityProfiles::bundled().unwrap();
-        assert_eq!(
-            c.starting_presets(DEFAULT_MACHINE),
-            (Some(PROCESS), Some(HYPER))
-        );
+        let c = ProfileRegistry::bundled().unwrap();
+        assert_eq!(c.starting_presets(K2), (Some(PROCESS), Some(HYPER)));
         assert_eq!(c.material(HYPER), Some("PLA"));
         assert_eq!(
             c.starting_presets("Creality K2 Plus 0.6 nozzle").1,
@@ -244,7 +236,7 @@ mod tests {
 
     #[test]
     fn purposes_never_speed_up_a_slow_printer_or_thin_out_a_dense_process() {
-        let c = CrealityProfiles::bundled().unwrap();
+        let c = ProfileRegistry::bundled().unwrap();
         let tuned = |machine: &str, process: &str, purpose| {
             let mut resolved = c.resolve(machine, Some(process), &[]).unwrap();
             let tuning = Tuning {
@@ -265,7 +257,7 @@ mod tests {
             assert_eq!(slow["sparse_infill_speed"], "50");
         }
         let dense = tuned(
-            DEFAULT_MACHINE,
+            K2,
             "0.08mm HueForge @Creality K2 Plus 0.4 nozzle",
             Purpose::Articulated,
         );

@@ -41,7 +41,7 @@ describe("ComposerRouteToggle", () => {
   });
 
   it("cycles Auto to Always Local in one click", async () => {
-    render(<ComposerRouteToggle chat="chat-1" busy={false} />);
+    render(<ComposerRouteToggle />);
     const btn = await screen.findByRole("button", { name: "Routing: Auto" });
     expect(btn).toHaveTextContent("Route · Auto");
     await userEvent.click(btn);

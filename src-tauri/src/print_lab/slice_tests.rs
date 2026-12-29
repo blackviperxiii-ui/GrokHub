@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use super::*;
 
+const K2: &str = "Creality K2 Plus 0.4 nozzle";
 const PROCESS: &str = "0.20mm Standard @Creality K2 Plus 0.4 nozzle";
 const HYPER: &str = "Hyper PLA @K2 Plus-all";
 
@@ -60,7 +61,7 @@ impl Drop for Lab {
 fn request() -> Value {
     json!({
         "model": "part.stl",
-        "machine": DEFAULT_MACHINE,
+        "machine": K2,
         "process": PROCESS,
         "filaments": [{"name": HYPER, "pressureAdvance": null}],
         "purpose": "standard",
@@ -107,18 +108,19 @@ fn the_picker_lists_every_bundled_printer_and_starts_on_the_k2_plus() {
     let machines: usize = found.printers.iter().map(|p| p.machines.len()).sum();
     assert_eq!(machines, 120);
 
-    let k2 = options(DEFAULT_MACHINE).unwrap();
+    let k2 = options(&lab.0, K2).unwrap();
     assert_eq!(k2.process.as_deref(), Some(PROCESS));
     assert_eq!(k2.filament.as_deref(), Some(HYPER));
     let brim = |name: &str| k2.filaments.iter().find(|f| f.name == name).unwrap().brim;
     assert!(!brim(HYPER));
     assert!(brim("Hyper ABS @K2 Plus-all"));
 
-    let bare = options("Creality Ender-5 Max 0.8 nozzle").unwrap();
+    let bare = options(&lab.0, "Creality Ender-5 Max 0.8 nozzle").unwrap();
     assert!(bare.filaments.is_empty());
     assert_eq!(bare.filament, None);
+    assert!(k2.has_cfs);
     assert_eq!(k2.volume.unwrap().size, [350.0; 3]);
-    assert!(options("no such printer").is_err());
+    assert!(options(&lab.0, "no such printer").is_err());
 }
 
 #[test]
@@ -174,6 +176,37 @@ fn a_slice_that_cannot_run_is_refused_before_it_starts() {
             r["overrides"] = json!({"infill": 150});
         },
         "Infill must be from 0 to 100.",
+    );
+    refuse(
+        &|r| {
+            install(r);
+            r["filaments"][0]["name"] = json!("Generic TPU @K2 Plus-all");
+            r["slots"] = json!(["A1"]);
+        },
+        "TPU is mapped to CFS slot A1.",
+    );
+    refuse(
+        &|r| {
+            install(r);
+            r["filaments"][0]["name"] = json!("Generic TPU @K2 Plus-all");
+            r["slots"] = json!(["Extruder 1"]);
+        },
+        "TPU is mapped to CFS slot A1.",
+    );
+    refuse(
+        &|r| {
+            install(r);
+            r["slots"] = json!(["A1"]);
+            r["loaded"] = json!(["PETG"]);
+        },
+        "Filament 1 is set up for PLA, and slot A1 holds PETG.",
+    );
+    refuse(
+        &|r| {
+            install(r);
+            r["overrides"] = json!({"chamberTemp": 50});
+        },
+        "A 50 °C chamber is too warm for PLA.",
     );
     assert!(status().is_none());
     assert_eq!(lab.files(), ["part.stl"]);
@@ -299,6 +332,27 @@ fn a_slice_shows_progress_then_time_and_grams_per_filament() {
     let mut measured = request();
     measured["filaments"][0]["pressureAdvance"] = json!(0.036);
     begin(&lab, measured).unwrap();
+    let done = wait_for(|s| !matches!(s, SliceState::Running { .. }));
+    assert!(
+        matches!(
+            done.state,
+            SliceState::Done {
+                calibration: false,
+                ..
+            }
+        ),
+        "{done:?}"
+    );
+
+    // A printer of another family goes the same way, and so does calibration
+    // that was turned off by hand.
+    let mut ender = request();
+    ender["machine"] = json!("Creality Ender-3 V2 0.4 nozzle");
+    let options = options(&lab.0, "Creality Ender-3 V2 0.4 nozzle").unwrap();
+    ender["process"] = json!(options.process);
+    ender["filaments"][0]["name"] = json!(options.filament);
+    ender["overrides"] = json!({"walls": 5, "calibration": false});
+    begin(&lab, ender).unwrap();
     let done = wait_for(|s| !matches!(s, SliceState::Running { .. }));
     assert!(
         matches!(

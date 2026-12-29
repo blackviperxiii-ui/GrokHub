@@ -1,26 +1,55 @@
-//! Official Creality data for the pinned, out-of-process OrcaSlicer CLI.
+//! Printer, process and filament presets for the pinned, out-of-process
+//! OrcaSlicer CLI, and what each printer can do. Creality's own presets come
+//! with the app; other vendors' go into a folder beside the settings.
 //! No slicer code is embedded. The separate data package retains its upstream license.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::slicer::{SliceRequest, ORCA_VERSION};
-use crate::creality::SelfTest;
+use crate::creality::{Fleet, SelfTest};
 
 mod overrides;
+mod settings;
 mod tuning;
-pub use overrides::{Overrides, SupportStyle};
+pub use overrides::Overrides;
+pub use settings::{
+    catalog as settings_catalog, ColorChange, SettingGroup, SettingKey, SettingKind, SettingSpec,
+    SettingValue, SETTINGS,
+};
 pub use tuning::{brim_by_default, FilamentChoice, Purpose, Tuning, WasteReduction};
 
-/// The printer Print Lab starts with.
-pub const DEFAULT_MACHINE: &str = "Creality K2 Plus 0.4 nozzle";
+/// The printer to show before the person saved or picked one. Nothing else
+/// may depend on it.
+const FIRST_MACHINE: &str = "Creality K2 Plus 0.4 nozzle";
+
+/// Where a person puts another vendor's presets, one JSON file per vendor in
+/// the shape `scripts/bundle-creality-profiles.py` writes.
+pub const PRESETS_DIR: &str = "printer-profiles";
+
+/// The files last read, as they were then.
+type PresetFiles = Vec<(PathBuf, Option<SystemTime>, u64)>;
+
+/// Printers that take a CFS and say so nowhere in their presets. The `_CFS-C`
+/// printers are the ones upgraded with it.
+const CFS_MODELS: [&str; 6] = [
+    "Creality Hi",
+    "Creality K2",
+    "Creality K2 Plus",
+    "Creality K2 Pro",
+    "Creality K2 SE",
+    "Creality SPARKX i7",
+];
+/// Printers whose print start takes the calibration switch.
+const CALIBRATION_FAMILIES: [&str; 3] = ["Creality K2", "Creality K1", "Creality Hi"];
 
 const DATA: &[u8] = include_bytes!("../../data/print3d/creality/profiles.json.gz");
 const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
@@ -49,13 +78,31 @@ struct Bundle {
     profiles: BTreeMap<String, Profile>,
 }
 
-/// All machine models, nozzle variants, processes and materials from the
-/// version-matched Creality index, with inheritance resolved within each kind.
-pub struct CrealityProfiles {
+/// Every printer model, nozzle variant, process and material Print Lab knows,
+/// with inheritance resolved within each kind.
+#[derive(Clone, Default)]
+pub struct ProfileRegistry {
     models: Profiles,
     machines: Profiles,
     processes: Profiles,
     filaments: Profiles,
+    problems: Vec<String>,
+}
+
+/// What one printer and nozzle can do.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    /// It can feed filaments from a CFS.
+    pub has_cfs: bool,
+    /// Its print start can level and calibrate first, or skip that.
+    pub has_calibration_toggle: bool,
+    pub has_chamber_temp: bool,
+    pub has_aux_fan: bool,
+    /// Width, depth and height.
+    pub bed_size_mm: Option<[f64; 3]>,
+    /// Every nozzle the printer model has presets for.
+    pub nozzle_sizes: Vec<f64>,
 }
 
 fn string<'a>(p: &'a Profile, key: &str) -> Option<&'a str> {
@@ -134,52 +181,222 @@ fn load_kind(
     Ok(cache)
 }
 
-impl CrealityProfiles {
-    /// The bundled profiles, unpacked on the first call and shared after that.
-    pub fn bundled() -> Result<&'static Self, String> {
-        static CACHE: OnceLock<Result<CrealityProfiles, String>> = OnceLock::new();
-        CACHE.get_or_init(Self::load).as_ref().map_err(Clone::clone)
+/// One vendor's presets, as the bundle script writes them.
+fn read_bundle(raw: &[u8], vendor: &str) -> Result<ProfileRegistry, String> {
+    let mut bundle: Bundle = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    if bundle.version != ORCA_VERSION {
+        return Err(format!(
+            "{vendor} profiles require OrcaSlicer {}, not {ORCA_VERSION}",
+            bundle.version
+        ));
+    }
+    let mut load = |entries, kind| load_kind(entries, &mut bundle.profiles, kind);
+    let models = load(bundle.index.machine_model_list, "machine_model")?;
+    let machines = load(bundle.index.machine_list, "machine")?;
+    let processes = load(bundle.index.process_list, "process")?;
+    let filaments = load(bundle.index.filament_list, "filament")?;
+    if !bundle.profiles.is_empty() {
+        return Err(format!("{vendor} profile bundle has unindexed entries"));
+    }
+    for (name, machine) in machines.iter().filter(|(_, p)| instantiated(p)) {
+        let model = string(machine, "printer_model")
+            .ok_or_else(|| format!("Missing printer model: {name}"))?;
+        if !models.contains_key(model) {
+            return Err(format!("Unknown printer model: {model}"));
+        }
+    }
+    Ok(ProfileRegistry {
+        models,
+        machines,
+        processes,
+        filaments,
+        problems: Vec::new(),
+    })
+}
+
+fn read_all(source: impl Read, what: &str) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    source
+        .take(MAX_JSON_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("{what} profile bundle: {e}"))?;
+    if raw.len() as u64 > MAX_JSON_BYTES {
+        return Err(format!("{what} profile bundle is oversized"));
+    }
+    Ok(raw)
+}
+
+/// Lowercase letters and digits, so `K2Plus` and `k2 plus` match.
+fn plain_name(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+impl ProfileRegistry {
+    /// The presets that come with the app, read once.
+    pub fn bundled() -> Result<Arc<Self>, String> {
+        static BUNDLED: OnceLock<Result<Arc<ProfileRegistry>, String>> = OnceLock::new();
+        BUNDLED
+            .get_or_init(|| {
+                let raw = read_all(GzDecoder::new(DATA), "Creality")?;
+                read_bundle(&raw, "Creality").map(Arc::new)
+            })
+            .clone()
     }
 
-    fn load() -> Result<Self, String> {
-        let mut raw = Vec::new();
-        GzDecoder::new(DATA)
-            .take(MAX_JSON_BYTES + 1)
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("Creality profile bundle: {e}"))?;
-        if raw.len() as u64 > MAX_JSON_BYTES {
-            return Err("Creality profile bundle is oversized".into());
+    /// The bundled presets and the ones the person added. A file that can't be
+    /// used is left out and named in [`Self::problems`].
+    pub fn load(config_dir: &Path) -> Result<Arc<Self>, String> {
+        let bundled = Self::bundled()?;
+        let Ok(folder) = fs::read_dir(config_dir.join(PRESETS_DIR)) else {
+            return Ok(bundled);
+        };
+        let mut files: Vec<_> = folder
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| path.extension().is_some_and(|e| e == "json"))
+            .collect();
+        if files.is_empty() {
+            return Ok(bundled);
         }
-        let mut bundle: Bundle = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-        if bundle.version != ORCA_VERSION {
-            return Err(format!(
-                "Creality profiles require OrcaSlicer {}, not {ORCA_VERSION}",
-                bundle.version
-            ));
+        files.sort();
+        let stamp: PresetFiles = files
+            .iter()
+            .map(|path| {
+                let saved = fs::metadata(path).ok();
+                let time = saved.as_ref().and_then(|m| m.modified().ok());
+                (path.clone(), time, saved.map_or(0, |m| m.len()))
+            })
+            .collect();
+        static LAST: Mutex<Option<(PresetFiles, Arc<ProfileRegistry>)>> = Mutex::new(None);
+        let last = || LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, all)) = last().as_ref().filter(|(seen, _)| *seen == stamp) {
+            return Ok(all.clone());
         }
-        let models = load_kind(
-            bundle.index.machine_model_list,
-            &mut bundle.profiles,
-            "machine_model",
-        )?;
-        let machines = load_kind(bundle.index.machine_list, &mut bundle.profiles, "machine")?;
-        let processes = load_kind(bundle.index.process_list, &mut bundle.profiles, "process")?;
-        let filaments = load_kind(bundle.index.filament_list, &mut bundle.profiles, "filament")?;
-        if !bundle.profiles.is_empty() {
-            return Err("Creality profile bundle has unindexed entries".into());
-        }
-        for (name, machine) in machines.iter().filter(|(_, p)| instantiated(p)) {
-            let model = string(machine, "printer_model")
-                .ok_or_else(|| format!("Missing printer model: {name}"))?;
-            if !models.contains_key(model) {
-                return Err(format!("Unknown printer model: {model}"));
+        let mut all = Self::clone(&bundled);
+        for path in files {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            let added = fs::File::open(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|file| read_bundle(&read_all(file, &name)?, &name))
+                .and_then(|vendor| all.add(vendor));
+            if let Err(why) = added {
+                all.problems.push(format!("{name}: {why}"));
             }
         }
-        Ok(Self {
-            models,
-            machines,
-            processes,
-            filaments,
+        let all = Arc::new(all);
+        *last() = Some((stamp, all.clone()));
+        Ok(all)
+    }
+
+    /// Take in another vendor's presets, all or none.
+    fn add(&mut self, vendor: Self) -> Result<(), String> {
+        let kinds = |r: Self| [r.models, r.machines, r.processes, r.filaments];
+        let mine = [
+            &mut self.models,
+            &mut self.machines,
+            &mut self.processes,
+            &mut self.filaments,
+        ];
+        let theirs = kinds(vendor);
+        for (mine, theirs) in mine.iter().zip(&theirs) {
+            // Vendors share the names of the base presets nobody picks.
+            let taken = theirs
+                .iter()
+                .find(|(name, p)| instantiated(p) && mine.contains_key(*name));
+            if let Some((name, _)) = taken {
+                return Err(format!("{name} is already there"));
+            }
+        }
+        for (mine, theirs) in mine.into_iter().zip(theirs) {
+            for (name, profile) in theirs {
+                mine.entry(name).or_insert(profile);
+            }
+        }
+        Ok(())
+    }
+
+    /// Preset files that were left out, and why.
+    pub fn problems(&self) -> &[String] {
+        &self.problems
+    }
+
+    fn machine(&self, machine: &str) -> Result<&Profile, String> {
+        self.machines
+            .get(machine)
+            .filter(|p| instantiated(p))
+            .ok_or_else(|| format!("Unknown printer or nozzle: {machine}"))
+    }
+
+    /// The preset of a printer the person named or a printer that says its
+    /// model, with its 0.4 mm nozzle when it has one.
+    pub fn machine_for(&self, printer: &str) -> Option<&str> {
+        if self.machine(printer).is_ok() {
+            return self
+                .machines
+                .get_key_value(printer)
+                .map(|(n, _)| n.as_str());
+        }
+        let wanted = plain_name(printer);
+        let words: Vec<String> = printer
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .map(plain_name)
+            .collect();
+        let model = self
+            .models()
+            .filter(|model| {
+                let vendor = model.split(' ').next().unwrap_or_default();
+                let short = plain_name(&model[vendor.len()..]);
+                // `Hi` is in too many other words.
+                words.contains(&short) || (short.len() > 3 && wanted.contains(&short))
+            })
+            .max_by_key(|model| model.len())?;
+        self.usual_nozzle(model)
+    }
+
+    fn usual_nozzle<'a>(&'a self, model: &'a str) -> Option<&'a str> {
+        self.machine_variants(model)
+            .find(|name| nozzle(&self.machines[*name]) == Some(0.4))
+            .or_else(|| self.machine_variants(model).next())
+    }
+
+    /// The printer to start with: one the person saved, or else the first one
+    /// Print Lab shows.
+    pub fn default_machine(&self, config_dir: &Path) -> &str {
+        let saved = Fleet::load(config_dir)
+            .unwrap_or_default()
+            .known(config_dir);
+        saved
+            .iter()
+            .find_map(|(name, _)| self.machine_for(name))
+            .unwrap_or(FIRST_MACHINE)
+    }
+
+    /// The build volume of [`Self::default_machine`].
+    pub fn default_volume(&self, config_dir: &Path) -> Option<BuildVolume> {
+        self.build_volume(self.default_machine(config_dir))
+    }
+
+    pub fn capabilities(&self, machine: &str) -> Result<Capabilities, String> {
+        let m = self.machine(machine)?;
+        let model = string(m, "printer_model").unwrap_or_default();
+        let on = |key| string(m, key) == Some("1");
+        let mut nozzle_sizes: Vec<f64> = self
+            .machine_variants(model)
+            .filter_map(|name| nozzle(&self.machines[name]))
+            .collect();
+        nozzle_sizes.sort_by(f64::total_cmp);
+        nozzle_sizes.dedup();
+        Ok(Capabilities {
+            has_cfs: CFS_MODELS.contains(&model) || model.contains("CFS"),
+            has_calibration_toggle: CALIBRATION_FAMILIES
+                .iter()
+                .any(|family| model.starts_with(family)),
+            has_chamber_temp: on("support_chamber_temp_control"),
+            has_aux_fan: on("auxiliary_fan"),
+            bed_size_mm: build_volume(machine, m).map(|v| v.size),
+            nozzle_sizes,
         })
     }
 
@@ -193,11 +410,7 @@ impl CrealityProfiles {
         if let Ok(resolved) = self.resolve(machine, None, &[]) {
             return resolved.prepare_slice(req, dir);
         }
-        let m = self
-            .machines
-            .get(machine)
-            .filter(|p| instantiated(p))
-            .ok_or_else(|| format!("Unknown Creality printer/nozzle: {machine}"))?;
+        let m = self.machine(machine)?;
         if !dir.is_absolute() || dir.to_str().is_none_or(|s| s.contains(';')) {
             return Err("Select an absolute, UTF-8 job directory without semicolons".into());
         }
@@ -220,22 +433,16 @@ impl CrealityProfiles {
             let Some(volume) = build_volume(name, machine) else {
                 continue;
             };
-            if let Some(existing) = volumes
-                .iter_mut()
-                .find(|v| v.model == volume.model && v.min == volume.min && v.size == volume.size)
-            {
-                if name == "Creality K2 Plus 0.4 nozzle" {
-                    *existing = volume;
-                }
-            } else {
-                volumes.push(volume);
+            let same = |v: &&mut BuildVolume| {
+                v.model == volume.model && v.min == volume.min && v.size == volume.size
+            };
+            match volumes.iter_mut().find(same) {
+                Some(existing) if nozzle(machine) == Some(0.4) => *existing = volume,
+                Some(_) => {}
+                None => volumes.push(volume),
             }
         }
-        volumes.sort_by(|a, b| {
-            (b.machine == "Creality K2 Plus 0.4 nozzle")
-                .cmp(&(a.machine == "Creality K2 Plus 0.4 nozzle"))
-                .then_with(|| a.model.cmp(&b.model))
-        });
+        volumes.sort_by(|a, b| a.model.cmp(&b.model));
         volumes
     }
 
@@ -286,26 +493,28 @@ impl CrealityProfiles {
             .map(|(name, _)| name.as_str())
     }
 
-    /// Print Lab's starting process and filament for a printer. The K2 Plus
-    /// starts with normal Hyper PLA, not a slower tagged-spool preset, and its
-    /// 0.4 mm nozzle with 0.20 mm Standard. The rest are the vendor's defaults;
-    /// `None` when the pinned index names one that doesn't fit.
+    /// Print Lab's starting process and filament for a printer: 0.20 mm
+    /// Standard for a 0.4 mm nozzle, and the vendor's own filament. A vendor
+    /// default that doesn't fit gives way to a plain PLA that does.
     pub fn starting_presets<'a>(&'a self, machine: &'a str) -> (Option<&'a str>, Option<&'a str>) {
-        let vendor = self.machines.get(machine).filter(|p| instantiated(p));
-        let process = if machine == DEFAULT_MACHINE {
-            Some("0.20mm Standard @Creality K2 Plus 0.4 nozzle")
-        } else {
-            vendor.and_then(|m| string(m, "default_print_profile"))
+        let Ok(m) = self.machine(machine) else {
+            return (None, None);
         };
-        let filament = if machine.starts_with("Creality K2 Plus ") {
-            Some("Hyper PLA @K2 Plus-all")
-        } else {
-            vendor.and_then(|m| strings(m, "default_filament_profile").next())
-        };
-        (
-            process.and_then(|p| self.compatible_processes(machine).find(|n| *n == p)),
-            filament.and_then(|f| self.compatible_filaments(machine).find(|n| *n == f)),
-        )
+        let process = self
+            .compatible_processes(machine)
+            .find(|p| nozzle(m) == Some(0.4) && p.starts_with("0.20mm Standard @"))
+            .or_else(|| {
+                let vendor = string(m, "default_print_profile")?;
+                self.compatible_processes(machine).find(|p| *p == vendor)
+            });
+        let vendor = strings(m, "default_filament_profile").next();
+        let fits =
+            |wanted: &dyn Fn(&str) -> bool| self.compatible_filaments(machine).find(|f| wanted(f));
+        let filament = fits(&|f| Some(f) == vendor)
+            .or_else(|| fits(&|f| f.starts_with("Hyper PLA @")))
+            .or_else(|| fits(&|f| f.starts_with("Generic PLA @")))
+            .or_else(|| fits(&|f| self.material(f) == Some("PLA")));
+        (process, filament)
     }
 
     /// The material a filament preset is for, such as `PLA`.
@@ -316,19 +525,15 @@ impl CrealityProfiles {
     /// Exact machine/nozzle and process/material selections. Missing or
     /// incompatible upstream defaults are not silently replaced by a generic
     /// printer, process, or material. Pick a compatible named preset instead.
-    /// Empty filament selections use the validated upstream default (with a
-    /// specific correction for the K2 Plus default PLA mismatch in v2.5.4).
+    /// Empty filament selections use the validated upstream default, or the
+    /// same filament for this printer when the default names another one's.
     pub fn resolve(
         &self,
         machine: &str,
         process: Option<&str>,
         filaments: &[&str],
     ) -> Result<ResolvedProfiles, String> {
-        let m = self
-            .machines
-            .get(machine)
-            .filter(|p| instantiated(p))
-            .ok_or_else(|| format!("Unknown Creality printer/nozzle: {machine}"))?;
+        let m = self.machine(machine)?;
         let process = process
             .or_else(|| string(m, "default_print_profile"))
             .ok_or_else(|| format!("Select a process for {machine}"))?;
@@ -348,16 +553,17 @@ impl CrealityProfiles {
             }) && !default_names.is_empty()
             {
                 default_names
-            } else if string(m, "printer_model") == Some("Creality K2 Plus")
-                && default_names == ["Generic PLA @Creality K2-all"]
-                && self
-                    .filaments
-                    .get("Generic PLA @K2 Plus-all")
-                    .is_some_and(|p| compatible(p, machine))
-            {
-                vec!["Generic PLA @K2 Plus-all"]
             } else {
-                return Err(format!("Select a compatible filament for {machine}; the upstream default is unavailable"));
+                // Some presets name their neighbour's variant of a filament.
+                let own = |name: &&str| {
+                    let filament = name.split('@').next().unwrap_or_default();
+                    self.compatible_filaments(machine)
+                        .find(|f| !filament.is_empty() && f.split('@').next() == Some(filament))
+                };
+                let own: Option<Vec<&str>> = default_names.iter().map(own).collect();
+                own.filter(|names| !names.is_empty()).ok_or_else(|| {
+                    format!("Select a compatible filament for {machine}; the upstream default is unavailable")
+                })?
             }
         } else {
             filaments.to_vec()
@@ -381,6 +587,8 @@ impl CrealityProfiles {
             process: p.clone(),
             filaments: resolved,
             self_test: SelfTest::for_job(&types, false),
+            adaptive_layers: None,
+            color_changes: None,
         })
     }
 }
@@ -392,6 +600,10 @@ pub struct BuildVolume {
     pub model: String,
     pub min: [f64; 2],
     pub size: [f64; 3],
+}
+
+fn nozzle(machine: &Profile) -> Option<f64> {
+    strings(machine, "nozzle_diameter").next()?.parse().ok()
 }
 
 fn build_volume(name: &str, machine: &Profile) -> Option<BuildVolume> {
@@ -434,11 +646,16 @@ fn build_volume(name: &str, machine: &Profile) -> Option<BuildVolume> {
 /// A validated selection; material order is preserved for multi-material jobs.
 /// Calibration is informational here: only the existing preflight receipt can
 /// authorize any printer operation, and the actual job materials determine it.
+#[derive(Clone)]
 pub struct ResolvedProfiles {
     pub(super) machine: Profile,
     pub(super) process: Profile,
     pub(super) filaments: Vec<Profile>,
     pub(super) self_test: SelfTest,
+    /// Thinner layers where the model slopes. `None` keeps what a 3MF saved.
+    pub(super) adaptive_layers: Option<bool>,
+    /// From the lowest up. `None` keeps what a 3MF saved.
+    pub(super) color_changes: Option<Vec<ColorChange>>,
 }
 
 impl ResolvedProfiles {
@@ -451,7 +668,7 @@ impl ResolvedProfiles {
         self.filaments.len()
     }
 
-    pub(super) fn build_volume(&self) -> Option<BuildVolume> {
+    pub fn build_volume(&self) -> Option<BuildVolume> {
         let machine = string(&self.machine, "name").unwrap_or_default();
         build_volume(machine, &self.machine)
     }
@@ -522,7 +739,7 @@ mod tests {
 
     #[test]
     fn all_indexed_profiles_load_and_resolve_inheritance() {
-        let c = CrealityProfiles::bundled().unwrap();
+        let c = ProfileRegistry::bundled().unwrap();
         assert_eq!(c.models().count(), 57);
         assert_eq!(c.machines().count(), 120);
         for model in c.models() {
@@ -576,10 +793,10 @@ mod tests {
 
     #[test]
     fn the_bundle_is_unpacked_once_and_then_shared() {
-        let first = CrealityProfiles::bundled().unwrap();
+        let first = ProfileRegistry::bundled().unwrap();
         let warm = std::time::Instant::now();
         for _ in 0..1000 {
-            assert!(std::ptr::eq(first, CrealityProfiles::bundled().unwrap()));
+            assert!(Arc::ptr_eq(&first, &ProfileRegistry::bundled().unwrap()));
         }
         // At most 0.01 ms each. Unpacking the bundle once would take longer
         // than all of them together may.
@@ -589,7 +806,7 @@ mod tests {
 
     #[test]
     fn k2_defaults_and_tpu_calibration_match_preflight() {
-        let c = CrealityProfiles::bundled().unwrap();
+        let c = ProfileRegistry::bundled().unwrap();
         let pla = c.resolve(K2, None, &[]).unwrap();
         assert_eq!(pla.machine["printer_model"], json!("Creality K2 Plus"));
         assert_eq!(pla.machine["printable_height"], json!("350"));
@@ -628,5 +845,106 @@ mod tests {
         assert!(flatten("a", &source, &mut Profiles::new(), &mut BTreeSet::new()).is_err());
         source.insert("b".into(), b);
         assert!(flatten("a", &source, &mut Profiles::new(), &mut BTreeSet::new()).is_err());
+    }
+
+    #[test]
+    fn capabilities_come_from_the_printer_that_was_picked() {
+        let c = ProfileRegistry::bundled().unwrap();
+        let of = |machine: &str| c.capabilities(machine).unwrap();
+        assert_eq!(
+            of("Creality Ender-3 V2 0.4 nozzle"),
+            Capabilities {
+                has_cfs: false,
+                has_calibration_toggle: false,
+                has_chamber_temp: false,
+                has_aux_fan: false,
+                bed_size_mm: Some([220.0, 220.0, 250.0]),
+                nozzle_sizes: vec![0.4],
+            }
+        );
+        let k2 = of(K2);
+        assert!(k2.has_cfs && k2.has_calibration_toggle && k2.has_chamber_temp);
+        assert_eq!(k2.bed_size_mm, Some([350.0, 350.0, 350.0]));
+        assert_eq!(k2.nozzle_sizes, [0.2, 0.4, 0.6, 0.8]);
+        assert_eq!(
+            c.capabilities("no such printer").unwrap_err(),
+            "Unknown printer or nozzle: no such printer"
+        );
+    }
+
+    #[test]
+    fn a_saved_printer_picks_the_default_machine() {
+        let c = ProfileRegistry::bundled().unwrap();
+        assert_eq!(c.machine_for("K2Plus in the garage"), Some(K2));
+        assert_eq!(c.machine_for("the machine"), None);
+        assert_eq!(c.machine_for("Hi"), Some("Creality Hi 0.4 nozzle"));
+        let scratch = crate::print3d::plate::Scratch::new().unwrap();
+        let dir = scratch.0.clone();
+        assert_eq!(c.default_machine(&dir), K2);
+        let mut fleet = Fleet::default();
+        fleet.printers.push(
+            serde_json::from_value(json!({
+                "name": "Ender-3 V2",
+                "link": {"usb": {"path": "/dev/ttyUSB0"}},
+            }))
+            .unwrap(),
+        );
+        fleet.save(&dir).unwrap();
+        assert_eq!(c.default_machine(&dir), "Creality Ender-3 V2 0.4 nozzle");
+        assert_eq!(c.default_volume(&dir).unwrap().size, [220.0, 220.0, 250.0]);
+    }
+
+    #[test]
+    fn another_vendors_presets_join_and_a_broken_file_is_named() {
+        let scratch = crate::print3d::plate::Scratch::new().unwrap();
+        let dir = scratch.0.clone();
+        let folder = dir.join(PRESETS_DIR);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("broken.json"), "{").unwrap();
+        let machine = "Example One 0.4 nozzle";
+        let bundle = json!({
+            "version": ORCA_VERSION,
+            "index": {
+                "machine_model_list": [{"name": "Example One", "sub_path": "m.json"}],
+                "machine_list": [{"name": machine, "sub_path": "n.json"}],
+                "process_list": [{"name": "0.20mm Standard @Example", "sub_path": "p.json"}],
+                "filament_list": [{"name": "Example PETG", "sub_path": "f.json"}],
+            },
+            "profiles": {
+                "m.json": {"name": "Example One", "type": "machine_model"},
+                "n.json": {
+                    "name": machine, "type": "machine", "instantiation": "true",
+                    "printer_model": "Example One", "nozzle_diameter": ["0.4"],
+                    "printable_area": ["0x0", "180x0", "180x180", "0x180"], "printable_height": "160",
+                },
+                "p.json": {
+                    "name": "0.20mm Standard @Example", "type": "process", "instantiation": "true",
+                    "compatible_printers": [machine], "layer_height": "0.2",
+                },
+                "f.json": {
+                    "name": "Example PETG", "type": "filament", "instantiation": "true",
+                    "compatible_printers": [machine], "filament_type": ["PETG"],
+                },
+            },
+        });
+        fs::write(folder.join("example.json"), bundle.to_string()).unwrap();
+        let all = ProfileRegistry::load(&dir).unwrap();
+        assert_eq!(all.machines().count(), 121);
+        assert_eq!(all.problems().len(), 1);
+        assert!(
+            all.problems()[0].starts_with("broken: "),
+            "{:?}",
+            all.problems()
+        );
+        let caps = all.capabilities(machine).unwrap();
+        assert_eq!(caps.bed_size_mm, Some([180.0, 180.0, 160.0]));
+        assert!(!caps.has_cfs && !caps.has_calibration_toggle && !caps.has_chamber_temp);
+        assert_eq!(
+            all.starting_presets(machine).0,
+            Some("0.20mm Standard @Example")
+        );
+        assert!(all
+            .resolve(machine, Some("0.20mm Standard @Example"), &["Example PETG"])
+            .is_ok());
     }
 }

@@ -6,7 +6,9 @@ import {
   connectOpenRouterKey,
   finishOpenRouterCodeSignIn,
   getAiModels,
-  setOpenRouterFreeOnly,
+  pickOpenRouterModel,
+  refreshOpenRouterModels,
+  setOpenRouterRetain,
   type AiModelsView,
   type OpenRouterSignIn,
   type OpenRouterView,
@@ -16,6 +18,8 @@ import { ExternalLink, StatusLine, useDismiss } from "../../ui";
 import { copyText } from "../clipboard/copyText";
 import { FreeMeter } from "../openrouter-free/FreeMeter";
 import { startPoll } from "../poll/startPoll";
+import { FreeRoster } from "../openrouter-free/FreeRoster";
+import { choiceOf, pickedName } from "../openrouter-free/labels";
 import * as copy from "./copy";
 import "./OpenRouterSection.css";
 import { useOpenRouter } from "./useOpenRouter";
@@ -192,7 +196,17 @@ function State({
         <>
           <Account view={view} />
           {view.today && !view.offline && view.pause !== "noCredit" && <FreeMeter today={view.today} />}
-          {!welcome && <Models view={view} busy={or.busy} onPick={(on) => void or.run(() => setOpenRouterFreeOnly(on))} />}
+          {!welcome && (
+            <>
+              <Models view={view} busy={or.busy} onPick={(choice) => void or.run(() => pickOpenRouterModel(choice))} />
+              <FreeRoster
+                view={view}
+                busy={or.busy}
+                onRefresh={() => void or.run(() => refreshOpenRouterModels(false))}
+                onRetain={(on) => void or.run(() => setOpenRouterRetain(on))}
+              />
+            </>
+          )}
         </>
       );
     case "notAllowed":
@@ -270,19 +284,21 @@ function ModelsLoading() {
   return <p role="status">{late ? copy.MODELS_LATE : copy.LOADING_MODELS}</p>;
 }
 
-function Models({ view, busy, onPick }: { view: OpenRouterView; busy: boolean; onPick: (freeOnly: boolean) => void }) {
+function Models({ view, busy, onPick }: { view: OpenRouterView; busy: boolean; onPick: (choice: string) => void }) {
+  const picked = choiceOf(view);
   return (
     <>
       <label className="openrouter-models">
         Models
-        <select value={view.freeOnly ? "free" : "all"} disabled={busy} onChange={(e) => onPick(e.target.value === "free")}>
+        <select value={picked} disabled={busy} onChange={(e) => onPick(e.target.value)}>
           <option value="free">{copy.FREE}</option>
-          <option value="all">{copy.FREE_AND_PAID}</option>
+          <option value="auto">{copy.FREE_AND_PAID}</option>
+          {picked !== "free" && picked !== "auto" && <option value={picked}>{pickedName(view)}</option>}
         </select>
       </label>
       <p className="note">
         {!view.freeOnly && `${copy.PAID_NOTE} `}
-        {copy.policyLine(view.dataPolicy)}
+        {copy.policyLine(view)}
       </p>
     </>
   );

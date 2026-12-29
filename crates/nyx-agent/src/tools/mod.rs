@@ -509,6 +509,7 @@ fn dispatch_writing(
         print3d::prepare::REPAIR | print3d::prepare::SLICE => {
             print3d::prepare::run(ctx, name, args)
         }
+        print3d::tune::TUNE => print3d::tune::run(ctx, args),
         print3d::ledger::WRITE => print3d::ledger::run(ctx, name, args),
         print3d::ADD | print3d::UPLOAD | print3d::START | print3d::CONTROL => {
             print3d::run(ctx, set, name, args)

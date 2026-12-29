@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 
 use super::split::{
     split_oversized, HostDrivers, SplitDrivers, SplitJob, SplitOutcome, SplitPart, SplitRoute,
-    FALLBACK_ORDER, K2_PLUS_BUILD_MM,
+    FALLBACK_ORDER,
 };
 use super::WorkerLaunch;
 use crate::test_support::mesh_worker::{python_with_mesh_packages, FakeWorker};
+use crate::test_support::TEST_BED_MM;
 
 struct Scratch(PathBuf);
 
@@ -107,7 +108,7 @@ impl SplitDrivers for Scripted {
 fn oversized_job(tmp: &Scratch) -> SplitJob {
     let input = tmp.0.join("oversized.stl");
     ascii_box(&input, 400.0, 40.0, 40.0);
-    SplitJob::k2_plus(input, tmp.0.join("out"), tmp.0.join("config"))
+    SplitJob::new(input, tmp.0.join("out"), tmp.0.join("config"), TEST_BED_MM)
 }
 
 fn outcome(route: SplitRoute, connectors: usize) -> SplitOutcome {
@@ -215,7 +216,7 @@ fn host_designer_parts_are_used_when_each_file_fits() {
     ascii_box(&input, 400.0, 40.0, 40.0);
     ascii_box(&tmp.0.join("figure_part1.stl"), 40.0, 40.0, 40.0);
     ascii_box(&tmp.0.join("figure_part2.stl"), 40.0, 40.0, 40.0);
-    let job = SplitJob::k2_plus(input, tmp.0.join("out"), tmp.0.join("config"));
+    let job = SplitJob::new(input, tmp.0.join("out"), tmp.0.join("config"), TEST_BED_MM);
     let got = split_oversized(&job, &mut HostDrivers).unwrap();
     assert_eq!(got.route, SplitRoute::DesignerPresplit);
     assert_eq!(got.parts.len(), 2);
@@ -276,9 +277,9 @@ fn host_manifold_splits_oversized_bar_with_connectors() {
     assert!(got.connectors >= 1, "connectors={}", got.connectors);
     for part in &got.parts {
         assert!(part.path.is_file(), "{}", part.path.display());
-        assert!(part.extents_mm[0] <= K2_PLUS_BUILD_MM[0]);
-        assert!(part.extents_mm[1] <= K2_PLUS_BUILD_MM[1]);
-        assert!(part.extents_mm[2] <= K2_PLUS_BUILD_MM[2]);
+        assert!(part.extents_mm[0] <= TEST_BED_MM[0]);
+        assert!(part.extents_mm[1] <= TEST_BED_MM[1]);
+        assert!(part.extents_mm[2] <= TEST_BED_MM[2]);
         assert!(part.fits);
     }
     assert!(!got.purchased);

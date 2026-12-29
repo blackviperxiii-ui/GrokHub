@@ -174,7 +174,12 @@ fn the_split_check_counts_the_space_between_saved_parts() {
     let route = |name: &str, bytes: &[u8]| {
         let input = dir.join(name);
         std::fs::write(&input, bytes).unwrap();
-        let job = SplitJob::k2_plus(input, dir.join("out"), dir.join("config"));
+        let job = SplitJob::new(
+            input,
+            dir.join("out"),
+            dir.join("config"),
+            crate::test_support::TEST_BED_MM,
+        );
         split_oversized(&job, &mut HostDrivers).unwrap().route
     };
     let part = solid(1, [20.0, 20.0, 20.0]);

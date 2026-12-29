@@ -1,0 +1,557 @@
+//! Every slicer setting Print Lab can change, in one table: what it is called,
+//! which group it sits in, what it takes, and which preset keys it writes.
+//! Overrides, provenance, safety checks and the agent tool all read this table.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// The groups Print Lab shows, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SettingGroup {
+    Quality,
+    Strength,
+    Supports,
+    Surface,
+    Speed,
+    Temperature,
+    Fit,
+    Multicolor,
+}
+
+impl SettingGroup {
+    pub const ALL: [Self; 8] = [
+        Self::Quality,
+        Self::Strength,
+        Self::Supports,
+        Self::Surface,
+        Self::Speed,
+        Self::Temperature,
+        Self::Fit,
+        Self::Multicolor,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quality => "Quality & Layers",
+            Self::Strength => "Strength & Infill",
+            Self::Supports => "Supports & Bed Adhesion",
+            Self::Surface => "Surface & Seams",
+            Self::Speed => "Speed & Anti-Stringing",
+            Self::Temperature => "Temperatures & Cooling",
+            Self::Fit => "Dimensional Fit",
+            Self::Multicolor => "Multicolor & Waste",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SettingKey {
+    LayerHeight,
+    AdaptiveLayers,
+    FirstLayerHeight,
+    Walls,
+    WallOrder,
+    Infill,
+    InfillPattern,
+    TopLayers,
+    BottomLayers,
+    Supports,
+    SupportStyle,
+    SupportAngle,
+    SupportGap,
+    SupportInterfaceLayers,
+    SupportInterfaceSpacing,
+    BrimType,
+    BrimWidth,
+    Seam,
+    ScarfSeam,
+    Ironing,
+    FuzzySkin,
+    OverhangSlowdown,
+    OuterWallSpeed,
+    InnerWallSpeed,
+    Retraction,
+    Wipe,
+    ZHop,
+    MaxFlow,
+    Calibration,
+    NozzleTemp,
+    BedTemp,
+    ChamberTemp,
+    PartFan,
+    AuxFan,
+    ElephantFoot,
+    XyHole,
+    XyContour,
+    FlushMultiplier,
+    FlushIntoInfill,
+    FlushIntoSupport,
+    PrimeVolume,
+    ColorChanges,
+}
+
+/// Switch to another filament from a height up.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorChange {
+    /// Millimetres above the bed.
+    pub z: f64,
+    /// The filament from there up, from 1.
+    pub filament: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SettingValue {
+    Toggle(bool),
+    Number(f64),
+    Choice(String),
+    Bands(Vec<ColorChange>),
+}
+
+impl SettingValue {
+    pub fn number(&self) -> Option<f64> {
+        match self {
+            Self::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn is_on(&self) -> bool {
+        matches!(self, Self::Toggle(true))
+    }
+
+    pub fn choice(&self) -> Option<&str> {
+        match self {
+            Self::Choice(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+impl From<bool> for SettingValue {
+    fn from(on: bool) -> Self {
+        Self::Toggle(on)
+    }
+}
+
+impl From<f64> for SettingValue {
+    fn from(number: f64) -> Self {
+        Self::Number(number)
+    }
+}
+
+impl From<&str> for SettingValue {
+    fn from(choice: &str) -> Self {
+        Self::Choice(choice.into())
+    }
+}
+
+/// One choice: our name, the words for it, and the slicer's own value.
+pub(super) type Choice = (&'static str, &'static str, &'static str);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SettingKind {
+    Number {
+        min: f64,
+        max: f64,
+        whole: bool,
+        unit: &'static str,
+    },
+    Toggle,
+    Choice(&'static [Choice]),
+    Bands,
+}
+
+/// Which part of the job a setting changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+    Process(&'static str),
+    /// Every filament of the job.
+    Filament(&'static str),
+    /// Print Lab itself, or the job file.
+    Job,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SettingSpec {
+    pub key: SettingKey,
+    pub group: SettingGroup,
+    pub label: &'static str,
+    pub kind: SettingKind,
+    pub(super) target: Target,
+    /// Whether Print Lab translates it for PrusaSlicer and CuraEngine. The
+    /// Bambu family gets every setting.
+    pub(super) every_engine: bool,
+}
+
+const fn number(min: f64, max: f64, unit: &'static str) -> SettingKind {
+    SettingKind::Number {
+        min,
+        max,
+        whole: false,
+        unit,
+    }
+}
+
+const fn whole(min: f64, max: f64, unit: &'static str) -> SettingKind {
+    SettingKind::Number {
+        min,
+        max,
+        whole: true,
+        unit,
+    }
+}
+
+const WALL_ORDERS: &[Choice] = &[
+    ("innerOuter", "Inner walls first", "inner wall/outer wall"),
+    ("outerInner", "Outer wall first", "outer wall/inner wall"),
+    (
+        "innerOuterInner",
+        "Inner, outer, inner",
+        "inner-outer-inner wall",
+    ),
+];
+const PATTERNS: &[Choice] = &[
+    ("gyroid", "Gyroid", "gyroid"),
+    ("crosshatch", "Cross hatch", "crosshatch"),
+    ("grid", "Grid", "grid"),
+    ("cubic", "Cubic", "cubic"),
+    ("adaptiveCubic", "Adaptive cubic", "adaptivecubic"),
+    ("lightning", "Lightning", "lightning"),
+    ("honeycomb", "Honeycomb", "honeycomb"),
+];
+const SUPPORT_STYLES: &[Choice] = &[
+    ("normal", "Normal", "normal(auto)"),
+    ("tree", "Tree", "tree(auto)"),
+    ("organic", "Organic tree", "tree(auto)"),
+];
+const BRIMS: &[Choice] = &[
+    ("none", "No brim", "no_brim"),
+    ("outer", "Outer brim", "outer_only"),
+    ("ears", "Mouse ears", "brim_ears"),
+    ("auto", "Automatic", "auto_brim"),
+];
+const SEAMS: &[Choice] = &[
+    ("aligned", "Aligned", "aligned"),
+    ("nearest", "Nearest", "nearest"),
+    ("back", "Back", "back"),
+    ("random", "Random", "random"),
+];
+const SCARVES: &[Choice] = &[
+    ("none", "Off", "none"),
+    ("external", "Outer walls", "external"),
+    ("all", "All walls", "all"),
+];
+const IRONING: &[Choice] = &[
+    ("none", "Off", "no ironing"),
+    ("top", "All top surfaces", "top"),
+    ("topmost", "Topmost surface", "topmost"),
+];
+const FUZZY: &[Choice] = &[
+    ("none", "Off", "none"),
+    ("external", "Outer walls", "external"),
+    ("all", "Outer walls and holes", "all"),
+];
+
+const fn spec(
+    key: SettingKey,
+    group: SettingGroup,
+    label: &'static str,
+    kind: SettingKind,
+    target: Target,
+    every_engine: bool,
+) -> SettingSpec {
+    SettingSpec {
+        key,
+        group,
+        label,
+        kind,
+        target,
+        every_engine,
+    }
+}
+
+/// In the order of [`SettingKey`].
+#[rustfmt::skip]
+pub const SETTINGS: &[SettingSpec] = {
+    use SettingGroup::*;
+    use SettingKey as K;
+    use SettingKind::{Bands, Choice, Toggle};
+    use Target::*;
+    &[
+        // The nozzle sets the real top of both heights.
+        spec(K::LayerHeight, Quality, "Layer height", number(0.04, 2.0, "mm"), Process("layer_height"), true),
+        spec(K::AdaptiveLayers, Quality, "Variable layer height", Toggle, Job, false),
+        spec(K::FirstLayerHeight, Quality, "First layer height", number(0.08, 2.0, "mm"), Process("initial_layer_print_height"), true),
+        spec(K::Walls, Strength, "Walls", whole(1.0, 20.0, ""), Process("wall_loops"), true),
+        spec(K::WallOrder, Strength, "Wall order", Choice(WALL_ORDERS), Process("wall_sequence"), false),
+        spec(K::Infill, Strength, "Infill", number(0.0, 100.0, "%"), Process("sparse_infill_density"), true),
+        spec(K::InfillPattern, Strength, "Infill pattern", Choice(PATTERNS), Process("sparse_infill_pattern"), true),
+        spec(K::TopLayers, Strength, "Top layers", whole(0.0, 30.0, ""), Process("top_shell_layers"), true),
+        spec(K::BottomLayers, Strength, "Bottom layers", whole(0.0, 30.0, ""), Process("bottom_shell_layers"), true),
+        spec(K::Supports, Supports, "Supports", Toggle, Process("enable_support"), true),
+        spec(K::SupportStyle, Supports, "Support style", Choice(SUPPORT_STYLES), Process("support_type"), true),
+        spec(K::SupportAngle, Supports, "Support angle", whole(0.0, 90.0, "°"), Process("support_threshold_angle"), true),
+        spec(K::SupportGap, Supports, "Support gap", number(0.0, 2.0, "mm"), Process("support_top_z_distance"), true),
+        spec(K::SupportInterfaceLayers, Supports, "Support interface layers", whole(0.0, 10.0, ""), Process("support_interface_top_layers"), true),
+        spec(K::SupportInterfaceSpacing, Supports, "Support interface spacing", number(0.0, 5.0, "mm"), Process("support_interface_spacing"), true),
+        spec(K::BrimType, Supports, "Brim", Choice(BRIMS), Process("brim_type"), true),
+        spec(K::BrimWidth, Supports, "Brim width", number(0.0, 50.0, "mm"), Process("brim_width"), true),
+        spec(K::Seam, Surface, "Seam", Choice(SEAMS), Process("seam_position"), true),
+        spec(K::ScarfSeam, Surface, "Scarf seam", Choice(SCARVES), Process("seam_slope_type"), false),
+        spec(K::Ironing, Surface, "Ironing", Choice(IRONING), Process("ironing_type"), false),
+        spec(K::FuzzySkin, Surface, "Fuzzy skin", Choice(FUZZY), Process("fuzzy_skin"), false),
+        spec(K::OverhangSlowdown, Speed, "Slow down for overhangs", Toggle, Process("enable_overhang_speed"), false),
+        spec(K::OuterWallSpeed, Speed, "Outer wall speed", number(5.0, 600.0, "mm/s"), Process("outer_wall_speed"), true),
+        spec(K::InnerWallSpeed, Speed, "Inner wall speed", number(5.0, 1000.0, "mm/s"), Process("inner_wall_speed"), true),
+        spec(K::Retraction, Speed, "Retraction", number(0.0, 10.0, "mm"), Filament("filament_retraction_length"), true),
+        spec(K::Wipe, Speed, "Wipe while retracting", Toggle, Filament("filament_wipe"), false),
+        spec(K::ZHop, Speed, "Z hop", number(0.0, 5.0, "mm"), Filament("filament_z_hop"), true),
+        spec(K::MaxFlow, Speed, "Maximum flow", number(0.5, 100.0, "mm³/s"), Filament("filament_max_volumetric_speed"), true),
+        spec(K::Calibration, Speed, "Calibrate before printing", Toggle, Job, true),
+        spec(K::NozzleTemp, Temperature, "Nozzle temperature", whole(150.0, 350.0, "°C"), Filament("nozzle_temperature"), true),
+        spec(K::BedTemp, Temperature, "Bed temperature", whole(0.0, 130.0, "°C"), Filament("hot_plate_temp"), true),
+        spec(K::ChamberTemp, Temperature, "Chamber temperature", whole(0.0, 80.0, "°C"), Filament("chamber_temperature"), false),
+        spec(K::PartFan, Temperature, "Part cooling fan", whole(0.0, 100.0, "%"), Filament("fan_max_speed"), true),
+        spec(K::AuxFan, Temperature, "Auxiliary fan", whole(0.0, 100.0, "%"), Filament("additional_cooling_fan_speed"), false),
+        spec(K::ElephantFoot, Fit, "Elephant foot compensation", number(0.0, 1.0, "mm"), Process("elefant_foot_compensation"), true),
+        spec(K::XyHole, Fit, "Hole compensation", number(-1.0, 1.0, "mm"), Process("xy_hole_compensation"), false),
+        spec(K::XyContour, Fit, "Contour compensation", number(-1.0, 1.0, "mm"), Process("xy_contour_compensation"), false),
+        spec(K::FlushMultiplier, Multicolor, "Flush multiplier", number(0.1, 3.0, "×"), Process("flush_multiplier"), false),
+        spec(K::FlushIntoInfill, Multicolor, "Flush into infill", Toggle, Process("flush_into_infill"), false),
+        spec(K::FlushIntoSupport, Multicolor, "Flush into supports", Toggle, Process("flush_into_support"), false),
+        spec(K::PrimeVolume, Multicolor, "Prime volume", number(0.0, 200.0, "mm³"), Process("prime_volume"), false),
+        spec(K::ColorChanges, Multicolor, "Color changes by height", Bands, Job, false),
+    ]
+};
+
+const MAX_COLOR_CHANGES: usize = 64;
+
+impl SettingKey {
+    pub fn spec(self) -> &'static SettingSpec {
+        &SETTINGS[self as usize]
+    }
+
+    pub fn label(self) -> &'static str {
+        self.spec().label
+    }
+
+    /// Whether PrusaSlicer and CuraEngine get this value too.
+    pub fn carried_by_every_engine(self, value: &SettingValue) -> bool {
+        let own_brim = self == Self::BrimType && matches!(value.choice(), Some("ears" | "auto"));
+        let leaves_out = matches!(value, SettingValue::Toggle(false))
+            || matches!(value, SettingValue::Bands(bands) if bands.is_empty())
+            || value.choice() == Some("none");
+        (self.spec().every_engine && !own_brim) || leaves_out
+    }
+
+    /// The name JSON uses, such as `layerHeight`.
+    pub fn name(self) -> String {
+        json!(self).as_str().unwrap_or_default().to_string()
+    }
+
+    /// The key a JSON name stands for.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        serde_json::from_value(json!(name)).map_err(|_| format!("There is no setting {name:?}."))
+    }
+
+    /// Check a value against the table. `nozzle` caps the layer heights.
+    pub fn check(self, value: &SettingValue, nozzle: f64) -> Result<(), String> {
+        let spec = self.spec();
+        let what = spec.label;
+        match (spec.kind, value) {
+            (
+                SettingKind::Number {
+                    min, max, whole, ..
+                },
+                SettingValue::Number(n),
+            ) => {
+                let max = match self {
+                    Self::LayerHeight | Self::FirstLayerHeight => nozzle,
+                    _ => max,
+                };
+                if !n.is_finite() || !(min..=max).contains(n) {
+                    return Err(format!("{what} must be from {min} to {max}."));
+                }
+                if whole && n.fract() != 0.0 {
+                    return Err(format!("{what} must be a whole number."));
+                }
+                Ok(())
+            }
+            (SettingKind::Toggle, SettingValue::Toggle(_)) => Ok(()),
+            (SettingKind::Choice(choices), SettingValue::Choice(name)) => {
+                if choices.iter().any(|(id, ..)| id == name) {
+                    return Ok(());
+                }
+                let names: Vec<&str> = choices.iter().map(|(id, ..)| *id).collect();
+                Err(format!("{what} must be one of {}.", names.join(", ")))
+            }
+            (SettingKind::Bands, SettingValue::Bands(bands)) => {
+                if bands.len() > MAX_COLOR_CHANGES {
+                    return Err(format!("{what} takes at most {MAX_COLOR_CHANGES} heights."));
+                }
+                let rising = bands.windows(2).all(|pair| pair[0].z < pair[1].z);
+                if !rising || bands.iter().any(|b| !b.z.is_finite() || b.z <= 0.0) {
+                    return Err(format!("{what} needs rising heights above 0 mm."));
+                }
+                Ok(())
+            }
+            (kind, _) => Err(format!("{what} must be {}.", kind.words())),
+        }
+    }
+
+    /// The value in the words Print Lab shows, such as `0.16 mm`.
+    pub fn show(self, value: &SettingValue) -> String {
+        match (self.spec().kind, value) {
+            (SettingKind::Number { unit, .. }, SettingValue::Number(n)) => match unit {
+                "%" | "°" | "°C" | "×" | "" => format!("{n}{unit}"),
+                _ => format!("{n} {unit}"),
+            },
+            (SettingKind::Choice(choices), SettingValue::Choice(name)) => choices
+                .iter()
+                .find(|(id, ..)| id == name)
+                .map_or(name.as_str(), |(_, label, _)| label)
+                .to_string(),
+            (_, SettingValue::Toggle(on)) => if *on { "on" } else { "off" }.into(),
+            (_, SettingValue::Bands(bands)) if bands.is_empty() => "none".into(),
+            (_, SettingValue::Bands(bands)) => bands
+                .iter()
+                .map(|b| format!("filament {} from {} mm", b.filament, b.z))
+                .collect::<Vec<_>>()
+                .join(", "),
+            (_, other) => json!(other).to_string(),
+        }
+    }
+}
+
+impl SettingKind {
+    fn words(self) -> &'static str {
+        match self {
+            Self::Number { .. } => "a number",
+            Self::Toggle => "true or false",
+            Self::Choice(_) => "one of its named choices",
+            Self::Bands => "a list of heights and filaments",
+        }
+    }
+
+    /// What a value looks like, for the agent tool and the UI.
+    pub fn describe(self) -> Value {
+        match self {
+            Self::Number {
+                min,
+                max,
+                whole,
+                unit,
+            } => json!({"type": "number", "min": min, "max": max, "whole": whole, "unit": unit}),
+            Self::Toggle => json!({"type": "toggle"}),
+            Self::Choice(choices) => json!({
+                "type": "choice",
+                "choices": choices.iter().map(|(id, label, _)| json!({"value": id, "label": label})).collect::<Vec<_>>(),
+            }),
+            Self::Bands => json!({"type": "bands"}),
+        }
+    }
+}
+
+/// The whole table as data, one entry per group.
+pub fn catalog() -> Value {
+    let groups = SettingGroup::ALL.map(|group| {
+        let settings: Vec<Value> = SETTINGS
+            .iter()
+            .filter(|s| s.group == group)
+            .map(|s| json!({"key": s.key, "label": s.label, "kind": s.kind.describe()}))
+            .collect();
+        json!({"group": group, "label": group.label(), "settings": settings})
+    });
+    json!(groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_table_follows_the_keys_and_fills_all_eight_groups() {
+        for (n, spec) in SETTINGS.iter().enumerate() {
+            assert_eq!(spec.key as usize, n, "{}", spec.label);
+            assert_eq!(SettingKey::parse(&spec.key.name()), Ok(spec.key));
+        }
+        let catalog = catalog();
+        let labels: Vec<&str> = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Quality & Layers",
+                "Strength & Infill",
+                "Supports & Bed Adhesion",
+                "Surface & Seams",
+                "Speed & Anti-Stringing",
+                "Temperatures & Cooling",
+                "Dimensional Fit",
+                "Multicolor & Waste",
+            ]
+        );
+        assert_eq!(catalog[6]["settings"][0]["key"], "elephantFoot");
+        assert_eq!(
+            SettingKey::parse("sandpaper").unwrap_err(),
+            "There is no setting \"sandpaper\"."
+        );
+    }
+
+    #[test]
+    fn values_are_checked_and_worded() {
+        let check =
+            |key: SettingKey, value: Value| key.check(&serde_json::from_value(value).unwrap(), 0.4);
+        assert_eq!(check(SettingKey::Walls, json!(6)), Ok(()));
+        for (key, value, why) in [
+            (
+                SettingKey::Walls,
+                json!(2.5),
+                "Walls must be a whole number.",
+            ),
+            (
+                SettingKey::LayerHeight,
+                json!(0.6),
+                "Layer height must be from 0.04 to 0.4.",
+            ),
+            (
+                SettingKey::Seam,
+                json!("left"),
+                "Seam must be one of aligned, nearest, back, random.",
+            ),
+            (
+                SettingKey::Supports,
+                json!("yes"),
+                "Supports must be true or false.",
+            ),
+            (
+                SettingKey::ColorChanges,
+                json!([{"z": 4, "filament": 2}, {"z": 2, "filament": 1}]),
+                "Color changes by height needs rising heights above 0 mm.",
+            ),
+        ] {
+            assert_eq!(check(key, value).unwrap_err(), why);
+        }
+        assert_eq!(SettingKey::LayerHeight.show(&0.16.into()), "0.16 mm");
+        assert_eq!(
+            SettingKey::WallOrder.show(&"outerInner".into()),
+            "Outer wall first"
+        );
+        let bands = SettingValue::Bands(vec![ColorChange {
+            z: 3.0,
+            filament: 2,
+        }]);
+        assert_eq!(
+            SettingKey::ColorChanges.show(&bands),
+            "filament 2 from 3 mm"
+        );
+    }
+}

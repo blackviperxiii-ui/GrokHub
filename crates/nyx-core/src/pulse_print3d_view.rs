@@ -9,6 +9,7 @@ use super::{
     contains, detect_tech, normalize, outbound_only, search_chips, value_of, Price, Provider,
     Request, SearchChip, Settings,
 };
+use crate::print3d::session::PrinterInUse;
 use crate::pulse_models::visual::PrintTechnology;
 use crate::pulse_models::{IndexedModel, ModelIndex};
 use crate::pulse_sources::query_value;
@@ -159,7 +160,7 @@ fn badge(label: String, fit: &'static str) -> PrinterBadge {
     PrinterBadge { label, fit }
 }
 
-pub fn view(card: &UpdateCard, local: Option<&LocalIndex>) -> Option<View> {
+pub fn view(card: &UpdateCard, local: Option<&LocalIndex>, printer: &PrinterInUse) -> Option<View> {
     if !is_print_card(card) {
         return None;
     }
@@ -224,12 +225,21 @@ pub fn view(card: &UpdateCard, local: Option<&LocalIndex>) -> Option<View> {
 
     let mut printers = Vec::new();
     if tech != Some(PrintTechnology::Resin) && (tech.is_some() || size.is_some()) {
-        let mut label = String::from("K2 Plus FDM / 350³");
+        let [x, y, z] = printer.volume_mm;
+        let mut label = if x == y && y == z {
+            format!("{} FDM / {x}³", printer.name)
+        } else {
+            format!("{} FDM / {x} × {y} × {z}", printer.name)
+        };
         if multicolor {
-            label.push_str(" / CFS multicolor");
+            label.push_str(if printer.has_cfs {
+                " / CFS multicolor"
+            } else {
+                " / multicolor"
+            });
         }
         let fit = match size {
-            Some(s) if (0..3).all(|i| s[i] <= crate::print3d::K2_PLUS_BUILD_MM[i]) => "fits",
+            Some(s) if (0..3).all(|i| s[i] <= printer.volume_mm[i]) => "fits",
             Some(_) => {
                 label.push_str(" / too large");
                 "too_large"

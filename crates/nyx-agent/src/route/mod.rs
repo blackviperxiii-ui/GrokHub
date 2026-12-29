@@ -27,6 +27,7 @@ pub mod escalate;
 pub mod feedback;
 pub mod fleet_compute;
 pub(crate) mod free_gate;
+pub mod free_roster;
 pub mod frontier_usage;
 pub mod gaming;
 pub mod goal;

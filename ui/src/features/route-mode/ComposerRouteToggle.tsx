@@ -1,6 +1,5 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useState } from "react";
 import { Route } from "lucide-react";
-import { FreeCount } from "../openrouter-free/FreeCount";
 import { getRouteMode, setRouteMode } from "./api";
 import { MODE_HINT, MODE_LABEL, type RouteMode, type RouteModeView } from "./types";
 import "./route-mode.css";
@@ -11,15 +10,7 @@ const NEXT: Record<RouteMode, RouteMode> = {
   prefer_cloud: "auto",
 };
 
-export function ComposerRouteToggle({
-  chat,
-  busy,
-}: {
-  /** The chat on screen, or null while its page is hidden. */
-  chat: string | null;
-  busy: boolean;
-}) {
-  const countId = useId();
+export function ComposerRouteToggle() {
   const [view, setView] = useState<RouteModeView | null>(null);
 
   useEffect(() => {
@@ -47,14 +38,12 @@ export function ComposerRouteToggle({
       type="button"
       className="quiet composer-route-toggle"
       aria-label={`Routing: ${label}`}
-      aria-describedby={countId}
       title={view.forcedWhy ?? `${MODE_HINT[current]} Click to change.`}
       disabled={view.forced}
       onClick={() => void cycle()}
     >
       <Route size={14} aria-hidden="true" />
       <span>Route · {label}</span>
-      {chat !== null && current !== "always_local" && <FreeCount id={countId} chat={chat} busy={busy} />}
     </button>
   );
 }

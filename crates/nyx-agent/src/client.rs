@@ -1462,7 +1462,9 @@ impl XaiClient {
         // EgressGuard (Spike-4a): api.x.ai is a default model host, so this
         // logs one `egress.jsonl` line and goes. Loopback test servers are local.
         let data = [DataClass::Chat, DataClass::Personal];
-        let egress = guard_egress(&crate::perm::config_dir(), &EgressReq::new(url, &data));
+        let config_dir = crate::perm::config_dir();
+        crate::route::free_roster::check_paid_service(&crate::perm::app_config_dir(), url)?;
+        let egress = guard_egress(&config_dir, &EgressReq::new(url, &data));
         if let GateOutcome::Park { reason, .. } | GateOutcome::Refuse { reason } = egress {
             return Err(ClientError::Protocol(reason));
         }
@@ -1677,6 +1679,10 @@ impl XaiClient {
         let config_dir = crate::perm::app_config_dir();
         if !crate::ws_mode::enabled_at(&config_dir) {
             return None;
+        }
+        if let Err(stopped) = crate::route::free_roster::check_paid_service(&config_dir, &self.url)
+        {
+            return Some(Err(stopped));
         }
         // The same EgressGuard as HTTP, for the same endpoint.
         let data = [DataClass::Chat, DataClass::Personal];

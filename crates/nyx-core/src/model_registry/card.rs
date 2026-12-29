@@ -434,22 +434,33 @@ mod tests {
 
     #[test]
     fn the_free_roster_and_probation_rows_are_in_the_table() {
-        let north = bundled_card("openrouter/cohere/north-mini-code:free").unwrap();
+        let flint = bundled_card("openrouter/recursive/flint-v1.1:free").unwrap();
         assert_eq!(
-            (north.data_policy.trains, north.data_policy.retains),
+            (flint.data_policy.trains, flint.data_policy.retains),
             (Some(false), Some(true)),
-            "North Mini Code is the private free option"
         );
-        assert_eq!(north.speed_tps, Some(136));
-        let dots = bundled_card("openrouter/dots-studio/dots-3-note-preview:free").unwrap();
-        assert_eq!(dots.expires.as_deref(), Some("2026-12-31"));
+        let particle = bundled_card("openrouter/particle-ai/particle-1:free").unwrap();
+        assert_eq!(particle.data_policy.trains, Some(true));
+        assert!(
+            !bundled_card("openrouter/z-ai/glm-5.3:free")
+                .unwrap()
+                .probation,
+            "the first free model serves no tryout"
+        );
+        assert!(
+            bundled_card("openrouter/liquid/lfm-3-1.7b:free")
+                .unwrap()
+                .probation
+        );
+        // Retired free models read nothing, and never the paid model's row.
         for id in [
+            "openrouter/cohere/north-mini-code:free",
             "openrouter/thinkingmachines/inkling:free",
             "openrouter/poolside/laguna-s-2.1:free",
             "openrouter/nvidia/nemotron-3-super-120b-a12b:free",
             "openrouter/stealth/crouton-alpha:free",
         ] {
-            assert!(bundled_card(id).unwrap().probation, "{id}");
+            assert_eq!(bundled_card(id), None, "{id}");
         }
         assert_eq!(bundled_card("openrouter/openrouter/auto"), None);
         assert_eq!(bundled_card("grok-4.7-fast"), None);
@@ -579,8 +590,13 @@ mod tests {
 
     #[test]
     fn gone_since_propagates_to_model_card() {
-        let mut gone = ModelMeta::bare("openrouter/cohere/north-mini-code:free");
-        fill(&mut gone, &[SourceKind::OpenAiCompatible]);
+        let p = Profile {
+            key: "v/gone".into(),
+            gone_since: Some("2026-11-26".into()),
+            ..Profile::default()
+        };
+        let mut gone = ModelMeta::bare("openrouter/v/gone");
+        fill_from(&mut gone, &p, false, false);
         assert_eq!(gone.card.gone_since.as_deref(), Some("2026-11-26"));
         let mut live = ModelMeta::bare("grok-4.7");
         fill(&mut live, &[SourceKind::XaiApi]);

@@ -2251,13 +2251,14 @@ mod tests {
         assert_eq!(windows_exit_line("exit-long", &command), "exit 5");
     }
 
-    /// A command writes to the person's Downloads folder, outside the
-    /// workspace: nothing fences it in.
+    /// A command writes to a Downloads folder outside the workspace: nothing
+    /// fences it in. The home is this test's own, never the real one.
     #[cfg(windows)]
     #[test]
     fn windows_a_command_writes_to_the_downloads_folder() {
         let dir = scratch("downloads-write");
-        let downloads = nyx_core::user_home().expect("home").join("Downloads");
+        let home = scratch("downloads-write-home");
+        let downloads = home.join("Downloads");
         std::fs::create_dir_all(&downloads).unwrap();
         let name = format!("nyx-shell-write-{}.txt", std::process::id());
         let target = downloads.join(&name);
@@ -2270,7 +2271,7 @@ mod tests {
             std::fs::read_to_string(&target).unwrap().trim(),
             "nyx-wrote-this"
         );
-        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_dir_all(home);
         let _ = std::fs::remove_dir_all(dir);
     }
 

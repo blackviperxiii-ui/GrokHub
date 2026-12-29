@@ -56,6 +56,11 @@ pub(crate) struct StepScope {
 }
 
 impl StepScope {
+    /// The step already under way on this thread, or one for this call alone.
+    pub(crate) fn enter_if_none() -> Option<Self> {
+        STEP.with(Cell::get).is_none().then(Self::enter)
+    }
+
     pub(crate) fn enter() -> Self {
         Self {
             outer: STEP.with(|s| {
@@ -311,13 +316,6 @@ pub(crate) fn stopped(config_dir: &Path, now_ms: u64) -> Option<FreeStop> {
     } else {
         None
     }
-}
-
-/// Work nobody waits for would be turned away at the gate now.
-pub(crate) fn holds_background(config_dir: &Path) -> bool {
-    let now = clock::now();
-    let today = free_budget::load(config_dir).snapshot(now);
-    today.no_credit || today.daily_cap || today.limit - today.used <= today.reserve
 }
 
 /// Read the day in the background when the last read is a minute old. The

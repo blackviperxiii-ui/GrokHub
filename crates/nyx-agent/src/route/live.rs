@@ -350,17 +350,18 @@ pub(super) fn paced(config_dir: &Path, reg: Arc<Registry>, now_ms: u64) -> Arc<R
     Arc::new(view)
 }
 
-/// The registry without OpenRouter's paid models while "Free — automatic" is
-/// picked there, so no pick and no last resort can spend credit.
+/// The registry with nothing but free OpenRouter models and this computer's
+/// own while only free models may answer, so no pick, step-up or last resort
+/// can reach a paid one.
 fn free_only(config_dir: &Path, reg: Arc<Registry>) -> Arc<Registry> {
-    let paid = nyx_core::model_registry::Route::OpenRouterPaid;
-    if !super::providers::openrouter::free_only(config_dir)
-        || !reg.models.values().any(|r| r.route() == paid)
-    {
+    if !super::free_roster::on(config_dir) {
         return reg;
     }
     let mut view = (*reg).clone();
-    view.models.retain(|_, r| r.route() != paid);
+    view.models.retain(|id, r| {
+        r.route() == nyx_core::model_registry::Route::Local
+            || super::free_roster::free_wire(id).is_some()
+    });
     Arc::new(view)
 }
 
@@ -467,14 +468,15 @@ pub(crate) fn cool_down_for(config_dir: &Path, model: &str, err: &ClientError, n
     };
     let until = now_ms.saturating_add(ms);
     cool_until(config_dir, model, until);
-    // Privacy settings belong to the OpenRouter account: one refused `:free`
-    // model means the rest of that pool will refuse the same way.
+    // Privacy settings belong to the OpenRouter account: one refused free
+    // model that trains on prompts (or may) means the others that do will be
+    // refused too. It says nothing about the ones that don't.
     if policy_refused(err) && super::providers::is_free_model(model) {
-        cool_until(
-            config_dir,
-            OPENROUTER_FREE_POOL,
-            now_ms.saturating_add(OUT_FOR_SESSION_MS),
-        );
+        let until = now_ms.saturating_add(OUT_FOR_SESSION_MS);
+        cool_until(config_dir, model, until);
+        if may_train(model) {
+            cool_until(config_dir, FREE_TRAINING_POOL, until);
+        }
     }
     if matches!(rule, "handoff:credit" | "handoff:auth") {
         if let Some(account) = account_key(model) {
@@ -508,6 +510,23 @@ pub(crate) fn clear_xai_cool(config_dir: &Path) {
     }
 }
 
+/// Forget why free OpenRouter models were passed over: a fresh list, or a
+/// changed privacy setting, says what they do now.
+pub(crate) fn clear_free_cool(config_dir: &Path) {
+    let mut cooling = COOLING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = cooling.get_mut(config_dir) {
+        m.retain(|k, _| k != FREE_TRAINING_POOL && super::free_roster::free_wire(k).is_none());
+    }
+}
+
+/// A single free model that trains on prompts, or doesn't say.
+fn may_train(model: &str) -> bool {
+    super::free_roster::free_wire(model).is_some_and(|wire| {
+        wire != super::providers::OPENROUTER_FREE_ROUTER
+            && nyx_core::model_registry::free_roster::data_use(wire).0 != Some(false)
+    })
+}
+
 /// The key that stands for every paid model on `model`'s provider account:
 /// `openrouter/vendor/x` → `openrouter/*`. A bare id (an xAI model) has none.
 fn account_key(model: &str) -> Option<String> {
@@ -535,7 +554,7 @@ pub(crate) fn cooling(config_dir: &Path, model: &str, now_ms: u64) -> bool {
     let hot = |key: &str| m.get(key).is_some_and(|until| now_ms < *until);
     hot(model)
         || (!model.ends_with(":free") && account_key(model).is_some_and(|account| hot(&account)))
-        || (super::providers::is_free_model(model) && hot(OPENROUTER_FREE_POOL))
+        || (hot(FREE_TRAINING_POOL) && may_train(model))
         || (!model.contains('/') && !super::local::is_local(model) && hot("xai/*"))
 }
 
@@ -771,6 +790,10 @@ impl Decision {
         if rule("auto:offline_gaming_hold") {
             return super::auto_route::OFFLINE_GAMING_MSG.to_string();
         }
+        let free = |r: &String| super::free_roster::pause_text(r);
+        if let Some(why) = self.route.rule_ids.iter().find_map(free) {
+            return why.to_string();
+        }
         // Order 0.104: heavy_under_bar (and legacy heavy_weak / heavy_stand_in)
         // no longer pause — the turn runs with a badge marker instead.
         self.pause_msg().to_string()
@@ -791,6 +814,19 @@ impl Decision {
         self.d as f64 / 100.0
     }
 }
+
+/// Why a turn has no route when that isn't for want of a model: a setting or
+/// something running here holds it.
+const HELD_RULES: [&str; 8] = [
+    "local:paused",
+    "offline:switch",
+    "voice:no_local",
+    "code:no_local",
+    "code:local_only:no_coding",
+    "auto:offline_gaming_hold",
+    "bench:all_benched",
+    "chat:code_holds_local",
+];
 
 /// The id the ladder and the holdout key on: the episode, else the chat session.
 fn episode_key<'a>(call: &RouteCall<'a>) -> &'a str {
@@ -1668,8 +1704,49 @@ fn decide_inspect_inner(
             route.rule_ids.push(super::contention::RULE.into());
         }
     }
+    // The model selector has the last word, inside what already keeps a turn
+    // on this computer.
+    let held = route.rule_ids.iter().any(|r| {
+        HELD_RULES.contains(&r.as_str()) || r.starts_with("offline:") || r == "voice:local_only"
+    });
+    let chosen = (call.providers
+        && !held
+        && !is_offline
+        && !call.adult
+        && !super::adult::refusal_prone(call.text)
+        && !input.code_local_only
+        && !route_steer.force_local)
+        .then(|| {
+            // Local only because nothing in the cloud was open to the router.
+            let fallback = route
+                .rule_ids
+                .iter()
+                .any(|r| r == "local:cloud_down" || r == "local:no_keys");
+            super::free_roster::choose(
+                config_dir,
+                &super::free_roster::Step {
+                    need: nyx_core::model_registry::free_roster::Need {
+                        tools: call.needs_tools,
+                        vision: call.needs_image,
+                        structured: false,
+                        ctx_tokens: call.ctx_tokens,
+                    },
+                    sensitive: call.sensitive,
+                    facing,
+                    local: !route.no_route
+                        && !fallback
+                        && super::local::is_local_model(&reg, &route.model),
+                },
+                now_ms,
+            )
+        })
+        .flatten();
+    if let Some(choice) = &chosen {
+        super::free_roster::apply(choice, &mut route, &reg);
+    }
     if let (Some(a), Some(p), Some((band, own))) = (&ask, &input.pick, chat_band)
         && !key.is_empty()
+        && chosen.is_none()
     {
         let model = route.base.as_deref().unwrap_or(&route.model);
         // C9: only a turn the read routed in the cloud, in the open, outside a canary.
@@ -1732,7 +1809,7 @@ fn decide_inspect_inner(
     if let Some(a) = &ask {
         route.rule_ids.splice(0..0, a.rules.iter().cloned());
         super::ask::remember(key, a.kind);
-        if !route.no_route && !key.is_empty() && !call.adult {
+        if !route.no_route && !key.is_empty() && !call.adult && chosen.is_none() {
             let chosen_base = route.base.as_deref().unwrap_or(&route.model);
             if !super::is_multi_agent(chosen_base) {
                 keep_session_model(key, turn, chosen_base);
@@ -1780,10 +1857,11 @@ fn decide_inspect_inner(
         && !key.is_empty())
     .then(|| compare_objectives(&input, &reg, &profiles, &table, now_ms));
     laps.mark("route:shadow");
-    let live = POLICY_LIVE && row.is_some();
+    let live = POLICY_LIVE && (row.is_some() || chosen.is_some());
     // Item 34: between boundaries the segment's first effort is sent again.
     if live
         && !route.no_route
+        && chosen.is_none()
         && !key.is_empty()
         && facing
         && !holdout
@@ -1832,16 +1910,11 @@ fn decide_inspect_inner(
     // switch: neither is a model to wait for.
     if live
         && route.no_route
-        && !route.rule_ids.iter().any(|r| {
-            r == "local:paused"
-                || r == "offline:switch"
-                || r == "voice:no_local"
-                || r == "code:no_local"
-                || r == "code:local_only:no_coding"
-                || r == "auto:offline_gaming_hold"
-                || r == "bench:all_benched"
-                || r == "chat:code_holds_local"
-        })
+        && chosen.is_none()
+        && !route
+            .rule_ids
+            .iter()
+            .any(|r| HELD_RULES.contains(&r.as_str()))
     {
         let failed = reg
             .get(call.model)
@@ -2317,9 +2390,11 @@ pub(crate) fn no_endpoint(err: &ClientError) -> bool {
     matches!(err, ClientError::Protocol(m) if m == super::providers::NO_ENDPOINT)
 }
 
-/// Cooling key for every OpenRouter `:free` model. A privacy refusal is the
-/// account's, so the rest of that pool fails the same way.
+/// The failover pool of OpenRouter's free models.
 const OPENROUTER_FREE_POOL: &str = "openrouter:free";
+/// Cooling key for the free models that may train on prompts: the account's
+/// privacy setting refuses them all alike.
+const FREE_TRAINING_POOL: &str = "openrouter:free:training";
 
 /// The pool a failover hop stays inside: OpenRouter `:free`, one paid
 /// provider, xAI, or this computer.
@@ -2335,13 +2410,11 @@ pub(crate) fn failover_pool(model: &str) -> String {
     }
 }
 
-/// Leave this failing pool now: a `:free` privacy refusal (the rest of the
-/// pool shares the account settings), or two hops already spent on
-/// `handoff:error` / `handoff:limit` / `handoff:free_cap` inside it.
+/// Leave this failing pool now: a privacy refusal of a free model that may
+/// train on prompts, or two hops already spent on `handoff:error` /
+/// `handoff:limit` / `handoff:free_cap` inside it.
 pub(crate) fn leave_failing_pool(err: &ClientError, model: &str, same_pool_tries: usize) -> bool {
-    if policy_refused(err) && super::providers::is_free_model(model)
-        || matches!(err, ClientError::FreePool(_))
-    {
+    if policy_refused(err) && may_train(model) || matches!(err, ClientError::FreePool(_)) {
         return true;
     }
     // Another free model's provider may be idle; the step's own retry count

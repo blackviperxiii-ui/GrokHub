@@ -5141,6 +5141,7 @@ pub fn run() {
             let t_tidy = std::time::Instant::now();
             catalog_refresh::tidy(&config_dir);
             startup_timing::mark_step_if_slow("catalog_refresh_tidy", t_tidy);
+            error_reports::drop_test_fixtures(&config_dir);
             let t_settings = std::time::Instant::now();
             let loaded = settings::load(&config_dir);
             nyx_agent::providers::grok_cli_proxy::set_enabled(loaded.grok_cli_proxy);
@@ -5962,7 +5963,9 @@ pub fn run() {
             commands::models::check_openrouter,
             commands::models::free_requests,
             commands::models::local_model_ready,
-            commands::models::set_openrouter_free_only,
+            commands::models::pick_openrouter_model,
+            commands::models::refresh_openrouter_models,
+            commands::models::set_openrouter_retain,
             commands::models::chatgpt_plan_status,
             commands::models::start_chatgpt_sign_in,
             commands::models::wait_chatgpt_sign_in,
@@ -6405,6 +6408,12 @@ pub fn run() {
             print_lab::slice::print_lab_slice_start,
             print_lab::slice::print_lab_slice_status,
             print_lab::slice::print_lab_slice_cancel,
+            print_lab::state::print_lab_session_sync,
+            print_lab::state::print_lab_session_edit,
+            print_lab::state::print_lab_session_tab,
+            print_lab::state::print_lab_session_model,
+            print_lab::state::print_lab_session_revert,
+            print_lab::state::print_lab_session_fix,
             print_lab::send::print_lab_send_inspect,
             print_lab::send::print_lab_send_upload,
             print_lab::send::print_lab_send_prepare_print,

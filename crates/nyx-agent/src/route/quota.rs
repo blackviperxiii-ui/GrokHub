@@ -241,6 +241,9 @@ pub fn note_provider_error(
     if !p.is_openrouter() && p.kind != ProviderKind::Anthropic {
         return;
     }
+    if p.is_openrouter() && status == 429 && !openrouter::account_limited(body) {
+        return;
+    }
     update(config_dir, |ledger| {
         if p.is_openrouter() {
             ledger.note_openrouter_error(providers::is_free_model(model), status, now_ms);
@@ -437,6 +440,7 @@ mod tests {
             base_url: "https://openrouter.ai/api/v1".into(),
             added_at: 0,
             free_only: false,
+            pick: None,
         };
         // Seed a FreeOnly read, then a free model's 402 stands it Negative.
         let seed = QuotaLedger {
@@ -468,6 +472,7 @@ mod tests {
             base_url: "https://api.anthropic.com".into(),
             added_at: 0,
             free_only: false,
+            pick: None,
         };
         let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#;
         note_provider_error(

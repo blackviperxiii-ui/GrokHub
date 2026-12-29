@@ -9,7 +9,8 @@ use std::time::Duration;
 use base64::Engine;
 use nyx_core::print3d::engines::{self, detect::Host, EngineId};
 use nyx_core::print3d::plate::{self, PlateInfo, PlateMatrix, Scratch};
-use nyx_core::print3d::profiles::{BuildVolume, CrealityProfiles};
+use nyx_core::print3d::profiles::{BuildVolume, ProfileRegistry};
+use nyx_core::print3d::session;
 use nyx_core::print3d::slicer::{self, PlateOperation, SliceRequest};
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -20,7 +21,6 @@ use super::{
 };
 use crate::ShellState;
 
-const DEFAULT_PRINTER: &str = "Creality K2 Plus 0.4 nozzle";
 static SLICER_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Deserialize)]
@@ -41,6 +41,8 @@ pub struct PlateRequest {
 #[serde(rename_all = "camelCase")]
 pub struct PlateSetup {
     printers: Vec<BuildVolume>,
+    /// The preset to start with.
+    default_printer: String,
     slicer_installed: bool,
 }
 
@@ -72,7 +74,12 @@ fn save_copy(
 ) -> Result<ModelFile, String> {
     plate::validate_matrix(&req.matrix)?;
     let scratch = Scratch::new()?;
-    let printer = req.printer.as_deref().unwrap_or(DEFAULT_PRINTER);
+    let registry = ProfileRegistry::load(config)?;
+    let printer = match &req.printer {
+        Some(printer) => printer.clone(),
+        None => session::machine_in_use(config, &registry),
+    };
+    let printer = printer.as_str();
     let (source_name, original, mut inputs) = {
         let _guard = library::LIBRARY_LOCK
             .lock()
@@ -143,11 +150,7 @@ fn save_copy(
             timeout: Duration::from_secs(120),
             ..SliceRequest::default()
         };
-        CrealityProfiles::bundled()?.prepare_plate(
-            printer,
-            &mut slice,
-            &scratch.0.join("profiles"),
-        )?;
+        registry.prepare_plate(printer, &mut slice, &scratch.0.join("profiles"))?;
         let done = slicer::prepare_copy(binary, &slice, req.operation, || false)
             .map_err(|e| e.to_string())?;
         read_model_bytes(&done.output_3mf)?
@@ -206,14 +209,25 @@ pub(crate) async fn print_lab_plate_setup(
 ) -> Result<PlateSetup, String> {
     require_print_lab()?;
     let dir = state.config_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        Ok(PlateSetup {
-            printers: CrealityProfiles::bundled()?.build_volumes(),
-            slicer_installed: orca(&dir).is_some(),
-        })
+    tauri::async_runtime::spawn_blocking(move || setup(&dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn setup(config: &Path) -> Result<PlateSetup, String> {
+    let registry = ProfileRegistry::load(config)?;
+    let printers = registry.build_volumes();
+    // The list names one nozzle for each printer, which may not be the one in use.
+    let own = registry.build_volume(&session::machine_in_use(config, &registry));
+    let listed = printers.iter().find(|v| {
+        own.as_ref()
+            .is_some_and(|o| v.model == o.model && v.size == o.size)
+    });
+    Ok(PlateSetup {
+        default_printer: listed.map(|v| v.machine.clone()).unwrap_or_default(),
+        printers,
+        slicer_installed: orca(config).is_some(),
     })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -284,6 +298,28 @@ fn install_slicer(dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_viewport_starts_on_the_printer_in_use_whatever_its_nozzle() {
+        let dir = Scratch::new().unwrap();
+        assert_eq!(
+            setup(&dir.0).unwrap().default_printer,
+            "Creality K2 Plus 0.4 nozzle"
+        );
+        session::with(&dir.0, |session, registry| {
+            let mut picked = session.selection().clone();
+            picked.machine = "Creality Ender-3 V3 SE 0.6 nozzle".into();
+            let (process, filament) = registry.starting_presets(&picked.machine);
+            picked.process = process.unwrap_or_default().into();
+            picked.filaments[0].name = filament.unwrap().into();
+            session.select(registry, picked)
+        })
+        .unwrap();
+        assert_eq!(
+            setup(&dir.0).unwrap().default_printer,
+            "Creality Ender-3 V3 SE 0.4 nozzle"
+        );
+    }
 
     fn box_stl(x: f64, y: f64, z: f64) -> String {
         let v = [

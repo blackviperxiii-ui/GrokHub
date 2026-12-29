@@ -10,6 +10,7 @@
 use std::cell::Cell;
 
 use nyx_core::model_registry::free_budget;
+use nyx_core::model_registry::free_roster::is_free_wire;
 use nyx_core::model_registry::quota::{parse_openrouter_key, OpenRouterQuota};
 
 use super::*;
@@ -27,8 +28,6 @@ pub const CANCELLED: &str = "Connection cancelled";
 pub const STOPPED: &str = "OpenRouter sign-in stopped";
 pub const TIMED_OUT: &str = "OpenRouter sign-in timed out";
 pub const KEY_REFUSED: &str = "OpenRouter refused that key. Check it and try again.";
-/// A paid model asked for while "Free — automatic" is picked.
-pub(super) const FREE_ONLY: &str = "OpenRouter is set to free models only in Settings.";
 const NOT_CHECKED: &str = "The key wasn't saved, because OpenRouter couldn't check it. Try again.";
 const BAD_CODE: &str = "Paste the whole code from OpenRouter's page.";
 
@@ -214,6 +213,22 @@ pub(in crate::route) fn pause_ms(headers: &[(String, String)], now_ms: u64) -> u
         .min(LONGEST_PAUSE_MS)
 }
 
+/// Whether a 429 is the account's own limit. A model's provider running out
+/// of room is news about that model alone, and its answer names the provider.
+pub(in crate::route) fn account_limited(body: &str) -> bool {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let error = &v["error"];
+    let message = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let upstream = ["provider_name", "provider_code", "raw"]
+        .iter()
+        .any(|k| !error["metadata"][*k].is_null())
+        || message.contains("upstream");
+    message.contains("free-models-per") || !upstream
+}
+
 /// The account behind `key`. Asks nothing of a model and carries no user data.
 fn read_account(
     config_dir: &Path,
@@ -310,6 +325,7 @@ pub fn connect(
         base_url,
         added_at: now_ms,
         free_only: false,
+        pick: None,
     };
     let url = format!("{}/key", candidate.api_root());
     guard_quiet(config_dir, &EgressReq::new(&url, &[]))?;
@@ -349,7 +365,7 @@ pub fn connect(
         true
     });
     if first && !other_ai {
-        set_free_only(config_dir, true)?;
+        select(config_dir, Selection::Free)?;
     }
     let dest = candidate.dest();
     if ConsentLedger::load(config_dir)
@@ -403,16 +419,39 @@ pub fn disconnect(config_dir: &Path) -> Result<(), String> {
     failed.take().map_or(Ok(()), Err)
 }
 
-/// Whether "Free — automatic" is picked.
+/// Whether only free models may answer: "Free — automatic", or one free
+/// model you picked.
 pub fn free_only(config_dir: &Path) -> bool {
     provider(config_dir, ID).is_some_and(|p| p.free_only)
 }
 
-/// Pick "Free — automatic" (`true`), or let Auto use paid models too.
-pub fn set_free_only(config_dir: &Path, on: bool) -> Result<(), String> {
+/// The model you picked, by OpenRouter's own id. `None`: automatic.
+pub fn pick(config_dir: &Path) -> Option<String> {
+    provider(config_dir, ID).and_then(|p| p.pick)
+}
+
+/// What the model selector can be set to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    /// Auto, over everything connected.
+    Auto,
+    /// The best free model that is up.
+    Free,
+    /// One OpenRouter model. A free one keeps the app to free models.
+    Model(String),
+}
+
+/// Save what the person chose.
+pub fn select(config_dir: &Path, to: Selection) -> Result<(), String> {
+    let (free_only, pick) = match to {
+        Selection::Auto => (false, None),
+        Selection::Free => (true, None),
+        Selection::Model(id) => (is_free_wire(&id), Some(id)),
+    };
     let mut all = saved_rows(config_dir);
     let row = all.iter_mut().find(|p| p.id == ID).ok_or(NOT_ADDED)?;
-    row.free_only = on;
+    row.free_only = free_only;
+    row.pick = pick;
     save_providers(config_dir, &all)
 }
 

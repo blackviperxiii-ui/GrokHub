@@ -387,7 +387,9 @@ fn truth(yes: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::print3d::profiles::{CrealityProfiles, DEFAULT_MACHINE};
+    use crate::print3d::profiles::ProfileRegistry;
+
+    const K2: &str = "Creality K2 Plus 0.4 nozzle";
 
     const PART: Part = Part {
         min: [165.0, 165.0, 0.0],
@@ -396,10 +398,10 @@ mod tests {
     };
 
     fn k2(run: impl FnOnce(&Names)) {
-        let catalog = CrealityProfiles::bundled().unwrap();
+        let catalog = ProfileRegistry::bundled().unwrap();
         let profiles = catalog
             .resolve(
-                DEFAULT_MACHINE,
+                K2,
                 Some("0.20mm Standard @Creality K2 Plus 0.4 nozzle"),
                 &["Hyper PLA @K2 Plus-all"],
             )
@@ -471,7 +473,7 @@ mod tests {
     /// G-code can't be filled in couldn't be sliced for at all.
     #[test]
     fn every_bundled_printer_and_filament_renders() {
-        let catalog = CrealityProfiles::bundled().unwrap();
+        let catalog = ProfileRegistry::bundled().unwrap();
         let mut rendered = 0;
         for machine in catalog.machines() {
             let (process, filament) = catalog.starting_presets(machine);

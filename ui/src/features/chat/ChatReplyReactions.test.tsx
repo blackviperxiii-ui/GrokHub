@@ -37,6 +37,7 @@ vi.mock("../../autoSetupApi", () => ({
 
 vi.mock("../../api", () => ({
   getQueue: () => Promise.resolve({ todos: [], tasks: [] }),
+  getAiModels: () => Promise.reject(new Error("no providers")),
   onTasksChanged: () => Promise.resolve(() => {}),
   workboardAddFromSession: () => Promise.resolve({ columns: [], archived: [], stamp: 1, swept: null, queueNote: null }),
   steerTask: () => Promise.resolve({ todos: [], tasks: [] }),

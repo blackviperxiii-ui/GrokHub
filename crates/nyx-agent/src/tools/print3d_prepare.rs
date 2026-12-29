@@ -15,10 +15,9 @@ use nyx_core::print3d::engines::{self, detect::Host, EngineId};
 use nyx_core::print3d::estimates::PlateEstimate;
 use nyx_core::print3d::pipeline::{self, JobModel, SliceJob};
 use nyx_core::print3d::plate::{PlateMatrix, Scratch};
-use nyx_core::print3d::profiles::DEFAULT_MACHINE;
 use nyx_core::print3d::{
-    mesh_worker, CrealityProfiles, MeshWorkerClient, ResolvedProfiles, SliceProgress, SliceRequest,
-    WorkerLaunch, K2_PLUS_BUILD_MM,
+    mesh_worker, safety, session, MeshWorkerClient, ProfileRegistry, ResolvedProfiles,
+    SliceProgress, SliceRequest, WorkerLaunch,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -150,7 +149,7 @@ pub fn tier(name: &str) -> Option<u8> {
         | super::PREFLIGHT
         | super::ledger::READ
         | super::ledger::HISTORY => Some(0),
-        REPAIR | SLICE | super::ledger::WRITE => Some(1),
+        REPAIR | SLICE | super::ledger::WRITE | super::tune::TUNE => Some(1),
         other if super::PHYSICAL.contains(&other) => Some(2),
         _ => None,
     }
@@ -239,7 +238,7 @@ fn list(config: &Path) -> Result<Vec<Model>, String> {
 }
 
 /// A library identifier, never a path outside Print Lab and never a link.
-fn resolve_model(config: &Path, raw: &str) -> Result<(String, PathBuf), String> {
+pub(super) fn resolve_model(config: &Path, raw: &str) -> Result<(String, PathBuf), String> {
     let root = library(config);
     let bad = || {
         format!(
@@ -383,9 +382,10 @@ fn whole(args: &Value, key: &str) -> Result<u64, String> {
 }
 
 /// Exact machine name, or a printer model whose 0.4 mm nozzle is preferred.
-fn machine_name(profiles: &CrealityProfiles, args: &Value) -> Result<String, String> {
+/// Without one, the printer on the Slicer tab.
+fn machine_name(config: &Path, profiles: &ProfileRegistry, args: &Value) -> Result<String, String> {
     let Some(wanted) = text(args, "machine")? else {
-        return Ok(DEFAULT_MACHINE.into());
+        return Ok(session::machine_in_use(config, profiles));
     };
     if let Some(found) = profiles.machines().find(|m| *m == wanted) {
         return Ok(found.into());
@@ -407,18 +407,14 @@ fn machine_name(profiles: &CrealityProfiles, args: &Value) -> Result<String, Str
         }
     }
     Err(format!(
-        "Unknown Creality printer or nozzle: {wanted}. Call {PROFILES} with list_machines."
+        "Unknown printer or nozzle: {wanted}. Call {PROFILES} with list_machines."
     ))
 }
 
-fn volume(profiles: &CrealityProfiles, args: &Value) -> Result<[f64; 3], String> {
-    if text(args, "machine")?.is_none() {
-        return Ok(K2_PLUS_BUILD_MM);
-    }
-    let machine = machine_name(profiles, args)?;
-    if machine.starts_with("Creality K2 Plus ") {
-        return Ok(K2_PLUS_BUILD_MM);
-    }
+/// The build volume of the printer the call names, or of the one in use.
+fn volume(config: &Path, args: &Value) -> Result<[f64; 3], String> {
+    let profiles = ProfileRegistry::load(config)?;
+    let machine = machine_name(config, &profiles, args)?;
     profiles
         .build_volume(&machine)
         .map(|v| v.size)
@@ -430,15 +426,16 @@ struct Selection {
     resolved: ResolvedProfiles,
 }
 
-fn select(profiles: &CrealityProfiles, args: &Value) -> Result<Selection, String> {
-    let machine = machine_name(profiles, args)?;
+fn select(config: &Path, profiles: &ProfileRegistry, args: &Value) -> Result<Selection, String> {
+    let machine = machine_name(config, profiles, args)?;
     let (process, filament) = profiles.starting_presets(&machine);
     let process = text(args, "process")?.or(process);
     let mut filaments = string_list(args, "filaments")?;
     if filaments.is_empty() {
         filaments.extend(filament);
     }
-    let resolved = profiles.resolve(&machine, process, &filaments)?;
+    let mut resolved = profiles.resolve(&machine, process, &filaments)?;
+    safety::correct_presets(&mut resolved);
     Ok(Selection { machine, resolved })
 }
 
@@ -650,11 +647,7 @@ fn inspect(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, Stri
             .filter(|d| d.is_finite() && (0.0..=90.0).contains(d))
             .ok_or("overhang_deg must be between 0 and 90.")?,
     };
-    let build = if text(args, "machine")?.is_none() {
-        K2_PLUS_BUILD_MM
-    } else {
-        volume(CrealityProfiles::bundled()?, args)?
-    };
+    let build = volume(config, args)?;
     inspect_library_model(config, name, build, overhang, ctx.stop)
 }
 
@@ -698,11 +691,7 @@ fn repair(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, Strin
     if !matches!(format, "stl" | "3mf" | "obj") {
         return Err("format must be stl, 3mf or obj.".into());
     }
-    let build = if text(args, "machine")?.is_none() {
-        K2_PLUS_BUILD_MM
-    } else {
-        volume(CrealityProfiles::bundled()?, args)?
-    };
+    let build = volume(config, args)?;
     let result = repair_library_model(config, name, build, format, ctx.stop, true, None)?;
     if let (Some(source), Some(saved)) = (result["source"].as_str(), result["saved"].as_str()) {
         notify(&OutputWritten {
@@ -785,14 +774,16 @@ pub fn repair_library_model(
 }
 
 fn profiles(config: &Path, args: &Value) -> Result<Value, String> {
-    let catalog = CrealityProfiles::bundled()?;
+    let catalog = ProfileRegistry::load(config)?;
     let filter = text(args, "filter")?.unwrap_or("").to_lowercase();
     let matches = |s: &&str| filter.is_empty() || s.to_lowercase().contains(&filter);
     if flag(args, "list_machines")?.unwrap_or(false) {
         let machines: Vec<&str> = catalog.machines().filter(matches).collect();
-        return Ok(json!({ "machines": machines, "default_machine": DEFAULT_MACHINE }));
+        return Ok(
+            json!({ "machines": machines, "default_machine": session::machine_in_use(config, &catalog) }),
+        );
     }
-    let machine = machine_name(catalog, args)?;
+    let machine = machine_name(config, &catalog, args)?;
     let processes: Vec<&str> = catalog
         .compatible_processes(&machine)
         .filter(matches)
@@ -803,7 +794,7 @@ fn profiles(config: &Path, args: &Value) -> Result<Value, String> {
         .collect();
     let explicit = args.get("process").is_some_and(|v| !v.is_null())
         || args.get("filaments").is_some_and(|v| !v.is_null());
-    let selected = match select(catalog, args) {
+    let selected = match select(config, &catalog, args) {
         Ok(s) => s.resolved.summary(),
         Err(e) if explicit => return Err(e),
         Err(e) => json!({ "unavailable": e }),
@@ -1047,8 +1038,29 @@ fn slice(ctx: &ToolCtx<'_>, config: &Path, args: &Value) -> Result<Value, String
     let plate = u32::try_from(whole(args, "plate")?).map_err(|_| "plate is too large.")?;
     let arrange = flag(args, "arrange")?;
     let orient = flag(args, "orient")?.unwrap_or(false);
-    let catalog = CrealityProfiles::bundled()?;
-    let selection = select(catalog, args)?;
+    let catalog = ProfileRegistry::load(config)?;
+    // With no presets named, it is the setup on the Slicer tab that slices.
+    let named = ["machine", "process", "filaments"]
+        .iter()
+        .any(|key| args.get(key).is_some_and(|v| !v.is_null()));
+    let selection = if named {
+        let selection = select(config, &catalog, args)?;
+        let job = safety::Job {
+            preset: &selection.resolved,
+            profiles: &selection.resolved,
+            filaments: &[],
+            capabilities: &catalog.capabilities(&selection.machine)?,
+            analysis: None,
+        };
+        safety::refuse(&job.check())?;
+        selection
+    } else {
+        let (resolved, state) = session::with(config, |session, registry| session.ready(registry))?;
+        Selection {
+            machine: state.selection.machine,
+            resolved,
+        }
+    };
     stopped(ctx)?;
     let host = Host::current().ok_or("Slicers run on a computer.")?;
     let (engine, program) = slicer_program(config, &host, ctx.stop)?;
@@ -1126,7 +1138,7 @@ fn model_arg() -> Value {
 }
 
 fn machine_arg() -> Value {
-    json!({"type": "string", "description": "Creality printer and nozzle preset from print3d_profiles. Default: Creality K2 Plus 0.4 nozzle."})
+    json!({"type": "string", "description": "Printer and nozzle preset from print3d_profiles. Default: the printer on the Slicer tab."})
 }
 
 fn filaments_arg() -> Value {
@@ -1148,7 +1160,7 @@ pub fn models_schema() -> Value {
 pub fn inspect_schema() -> Value {
     schema(
         INSPECT,
-        "Tier 0, read-only. Inspect a Print Lab model and check that it is watertight, fits the build volume (350 x 350 x 350 mm for K2 Plus) and whether it needs supports.",
+        "Tier 0, read-only. Inspect a Print Lab model and check that it is watertight, fits the printer's build volume and whether it needs supports.",
         json!({
             "model": model_arg(),
             "machine": machine_arg(),
@@ -1174,7 +1186,7 @@ pub fn repair_schema() -> Value {
 pub fn profiles_schema() -> Value {
     schema(
         PROFILES,
-        "Tier 0, read-only. List compatible bundled Creality printer, nozzle, process and filament presets, and check a selection.",
+        "Tier 0, read-only. List compatible printer, nozzle, process and filament presets, and check a selection.",
         json!({
             "machine": machine_arg(),
             "process": {"type": "string", "description": "A process preset to check."},
@@ -1189,13 +1201,13 @@ pub fn profiles_schema() -> Value {
 pub fn slice_schema() -> Value {
     schema(
         SLICE,
-        "Tier 1. Slice Print Lab models into a new .gcode.3mf copy with the slicer chosen in Settings (OrcaSlicer unless changed). Returns estimated time, layers per plate, filament grams and length per tool, filament cost in the presets' currency, and the saved path. The original stays unchanged. This never uploads, starts or changes a print.",
+        "Tier 1. Slice Print Lab models into a new .gcode.3mf copy with the slicer chosen in Settings (OrcaSlicer unless changed). Returns estimated time, layers per plate, filament grams and length per tool, filament cost in the presets' currency, and the saved path. The original stays unchanged. Without machine, process and filaments it uses the Slicer tab's setup with every setting changed there or with print3d_tune. This never uploads, starts or changes a print.",
         json!({
             "model": model_arg(),
             "additional_models": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "More Print Lab models to slice on the same plate."},
             "model_filaments": {"type": "array", "items": {"type": "integer", "minimum": 1}, "maxItems": 17, "description": "The filament each model prints with, as a number from 1 into `filaments`: first `model`, then `additional_models`. Default: the filament the file asks for, or the first."},
             "machine": machine_arg(),
-            "process": {"type": "string", "description": "Compatible process preset. K2 Plus 0.4 mm default: 0.20mm Standard."},
+            "process": {"type": "string", "description": "Compatible process preset. Default: the printer's 0.20 mm standard one."},
             "filaments": filaments_arg(),
             "plate": {"type": "integer", "minimum": 0, "description": "0 slices all plates (default); 1 or more slices one plate."},
             "arrange": {"type": "boolean", "description": "Arrange models on the bed. Default: keep the placement of a single 3MF, arrange other files."},

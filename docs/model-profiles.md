@@ -62,6 +62,7 @@ Direct xAI prices and windows come only from the xAI API listing, or from the pr
   Direct Claude and xAI rows have no public price list. Check them against the providers' pricing pages, set `verified`, and run `format`. `check` reports when a direct row differs from its OpenRouter mirror.
 - **A new model:** add a row with the provider's facts, set `source` and `verified`, put judgment values in `caps` and list `caps` under `estimate`. The tests in `model_registry::builtin` and `test_model_profiles.py` check the file.
 
+- **Order of the free models:** the top-level `free_chain` list names the OpenRouter `:free` ids that "Free — automatic" tries, in order, with `openrouter/free` last. The updater preserves it. An id OpenRouter stopped offering is skipped, and models that train on prompts are skipped unless the account and the user's privacy setting allow them. A `free_chain` in `profile_overrides.toml` replaces the whole order.
 - **Retiring a superseded OpenRouter model:** remove its profile and add the exact wire id to the top-level `retired` list. The updater preserves this list and skips these ids and all `~` floating aliases in both new-free and new-paid discovery. The registry also excludes them from Auto discovery and retires existing cached records, so an available alias cannot silently become a separate measured model. Keep pinned versions and distinct direct/failover routes. Retirements are a bundled-catalog policy, not a user price or capability override.
 
 ## User overrides

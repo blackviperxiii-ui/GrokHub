@@ -25,7 +25,7 @@
 - Allowing non-loopback URLs in `validate_loopback_base_url` or skipping `run_mandatory_repair` before `.3mf` export / `slice_repaired`.
 
 ## What depends on it
-- [print3d-pipeline](print3d-pipeline.md) supplies `MeshWorkerClient`, `threemf`, `K2_PLUS_BUILD_MM`, and `slice_headless`.
+- [print3d-pipeline](print3d-pipeline.md) supplies `MeshWorkerClient`, `threemf`, and `slice_headless`.
 
 ## Non-obvious
 - `RepairedMesh` keeps its fields private and seals the SHA-256 of the repaired STL; any post-repair edit fails `verify_intact`.

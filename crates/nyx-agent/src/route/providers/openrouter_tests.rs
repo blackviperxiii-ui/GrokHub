@@ -307,7 +307,7 @@ fn with_another_ai_answering_a_connection_leaves_paid_models_in() {
 fn reconnecting_swaps_the_key_and_keeps_the_pick_and_one_grant() {
     let (dir, _, _) = setup("reconnect");
     sign_in(&dir, OLD).unwrap();
-    set_free_only(&dir, false).unwrap();
+    select(&dir, Selection::Auto).unwrap();
     sign_in(&dir, NEW).unwrap();
     assert_eq!(saved(&dir).as_deref(), Some(NEW));
     assert!(!standing(&dir, NOON).openrouter.free_only);
@@ -641,19 +641,21 @@ fn free_automatic_never_picks_a_paid_model_even_with_credit() {
     };
     let both = || vec![listed(FREE, 0), listed(PAID, 50)];
     let hard = "think hard: design a fault-tolerant consensus engine and prove it";
-    assert_eq!(pick(both(), "hi there!"), FREE);
-    assert_eq!(pick(both(), hard), FREE);
+    // Before OpenRouter's list is read, its own free router answers: it alone
+    // is known to keep to the account's privacy setting.
+    assert_eq!(pick(both(), "hi there!"), "openrouter/openrouter/free");
+    assert_eq!(pick(both(), hard), "openrouter/openrouter/free");
     // With no free model at all it still doesn't spend.
     assert_ne!(pick(vec![listed(PAID, 50)], hard), PAID);
     // Nor does a pick made earlier, for a chat or a helper.
     let asked = wire.urls().len();
-    assert!(matches!(
-        ask(&dir, PAID),
-        ClientError::PaymentRequired { .. }
-    ));
+    assert_eq!(
+        ask(&dir, PAID).to_string(),
+        "This request was stopped because it would have used a paid model."
+    );
     assert_eq!(wire.urls().len(), asked);
     // The same account, once you let paid models in.
-    set_free_only(&dir, false).unwrap();
+    select(&dir, Selection::Auto).unwrap();
     assert_eq!(pick(vec![listed(PAID, 50)], hard), PAID);
 }
 

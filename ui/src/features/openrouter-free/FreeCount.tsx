@@ -2,7 +2,7 @@ import { clockTime } from "./time";
 import { useFreeRequests } from "./useFreeRequests";
 import "./openrouter-free.css";
 
-/** "37/50" inside the composer's route control, only while a free OpenRouter
+/** "37/50" inside the composer's model selector, only while a free OpenRouter
  * model answers the chat. */
 export function FreeCount({ id, chat, busy }: { id?: string; chat: string; busy: boolean }) {
   const today = useFreeRequests(chat, busy);
@@ -11,6 +11,7 @@ export function FreeCount({ id, chat, busy }: { id?: string; chat: string; busy:
   return (
     <span
       id={id}
+      role="img"
       className="free-count"
       data-low={limit - used <= today.reserve || undefined}
       aria-label={`${used} of ${limit} free requests used today`}

@@ -18,6 +18,8 @@ export function chatTabApiStubs() {
     chatTabSoftDelete: () => Promise.resolve({ ...emptyTab }),
     chatTabRestoreDeleted: () => Promise.resolve({ ...emptyTab }),
     clearChat: () => Promise.resolve(null),
+    // No provider: the composer shows no model selector.
+    getAiModels: () => Promise.reject(new Error("no providers")),
     // No profile: the rail shows no avatar unless a suite gives one.
     getProfile: () => Promise.reject(new Error("no profile")),
     // No hub and no screenshot: the empty chat shows no device glance.

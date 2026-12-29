@@ -25,7 +25,6 @@ use crate::tool_engine::{Build, Tool};
 use super::mesh_worker::{
     BrepCompileRequest, BrepCompileResult, MeshInspect, MeshWorkerClient, WorkerError,
 };
-use super::split::K2_PLUS_BUILD_MM;
 use super::threemf::{read_3mf, read_stl, write_3mf, ThreeMfInfo};
 
 /// Pinned OpenSCAD release version supporting `--backend=Manifold`.
@@ -659,14 +658,18 @@ fn parse_mm_after(lower: &str, keywords: &[&str]) -> Option<f64> {
     None
 }
 
+/// The widest a bracket gets, short of the bed.
+const BED_MARGIN_MM: f64 = 10.0;
+
 /// Parse common L-bracket specifications from natural language text.
-pub fn parse_bracket_spec(prompt: &str) -> BracketSpec {
+pub fn parse_bracket_spec(prompt: &str, build_volume_mm: [f64; 3]) -> BracketSpec {
     let mut spec = BracketSpec::default();
     let lower = prompt.to_ascii_lowercase();
     if let Some((w, d, h)) = parse_dimensions_mm(&lower) {
-        spec.width_mm = w.clamp(15.0, K2_PLUS_BUILD_MM[0] - 10.0);
-        spec.depth_mm = d.clamp(15.0, K2_PLUS_BUILD_MM[1] - 10.0);
-        spec.height_mm = h.clamp(15.0, K2_PLUS_BUILD_MM[2] - 10.0);
+        let most = build_volume_mm.map(|side| (side - BED_MARGIN_MM).max(15.0));
+        spec.width_mm = w.clamp(15.0, most[0]);
+        spec.depth_mm = d.clamp(15.0, most[1]);
+        spec.height_mm = h.clamp(15.0, most[2]);
     }
     if let Some(t) = parse_mm_after(&lower, &["thick", "wall"]) {
         spec.thickness_mm = t.clamp(2.0, (spec.depth_mm.min(spec.height_mm) * 0.4).max(2.5));
@@ -847,8 +850,9 @@ pub struct CadLoopConfig {
     pub timeout: Duration,
 }
 
-impl Default for CadLoopConfig {
-    fn default() -> Self {
+impl CadLoopConfig {
+    /// The usual loop for a printer with this build volume.
+    pub fn new(build_volume_mm: [f64; 3]) -> Self {
         Self {
             backend: CadBackend::OpenScad,
             prompt: String::new(),
@@ -856,7 +860,7 @@ impl Default for CadLoopConfig {
             work_dir: PathBuf::new(),
             output_3mf: PathBuf::new(),
             output_step: None,
-            build_volume_mm: K2_PLUS_BUILD_MM,
+            build_volume_mm,
             max_iterations: 3,
             render_preview: true,
             require_visual_review: false,
@@ -1238,6 +1242,7 @@ pub type CritiqueFn<'a> = Box<
 /// and an optional local VLM critique callback.
 pub struct HostCadDrivers<'a> {
     pub config_dir: PathBuf,
+    pub build_volume_mm: [f64; 3],
     pub openscad: Option<PathBuf>,
     pub worker: &'a mut MeshWorkerClient,
     pub blender: Option<Blender>,
@@ -1253,7 +1258,7 @@ impl<'a> CadLoopDrivers for HostCadDrivers<'a> {
         _iteration: usize,
         _feedback: &[String],
     ) -> Result<String, String> {
-        let spec = parse_bracket_spec(prompt);
+        let spec = parse_bracket_spec(prompt, self.build_volume_mm);
         Ok(match backend {
             CadBackend::OpenScad => render_bracket_scad(&spec),
             CadBackend::Build123d => render_bracket_build123d(&spec),

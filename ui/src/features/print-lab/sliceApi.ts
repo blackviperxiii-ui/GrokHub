@@ -1,5 +1,6 @@
 import { call, subscribe } from "../../transport";
 import type { WasteReduction } from "./sendApi";
+import type { SettingValue } from "./sessionApi";
 import type { BuildVolume } from "./volume";
 
 export interface SlicerCatalog {
@@ -11,6 +12,8 @@ export interface SlicerCatalog {
   slicerProblem: string | null;
   /** `machines` holds one exact preset name per nozzle. */
   printers: { model: string; machines: string[] }[];
+  /** Preset files the person added that couldn't be read, and why. */
+  problems?: string[];
 }
 
 export interface FilamentOption {
@@ -27,11 +30,13 @@ export interface SlicerOptions {
   process: string | null;
   filament: string | null;
   volume?: BuildVolume | null;
+  /** Whether every slot feeds from a CFS, whatever it is called. */
+  hasCfs?: boolean;
 }
 
 export type Purpose = "standard" | "decorative" | "functional" | "articulated";
 
-export type SupportStyle = "normal" | "tree";
+export type SupportStyle = "normal" | "tree" | "organic";
 
 /** Settings changed by hand. One left out keeps the process's own. */
 export interface SliceOverrides {
@@ -40,6 +45,8 @@ export interface SliceOverrides {
   infill?: number;
   outerWallSpeed?: number;
   supportStyle?: SupportStyle;
+  /** Every other setting, by its key. */
+  [key: string]: SettingValue | undefined;
 }
 
 /** One model on the plate. `matrix` is a row-vector 3MF transform onto the bed. */
@@ -65,6 +72,8 @@ export interface SliceRequest {
   overrides?: SliceOverrides;
   /** The printer slot of each filament, in the same order. */
   slots?: string[];
+  /** The material the printer reports in each of them, empty when unknown. */
+  loaded?: string[];
   keepSlots?: boolean;
   skipCalibration?: boolean;
 }

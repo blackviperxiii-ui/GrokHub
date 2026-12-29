@@ -447,7 +447,7 @@ fn threemf_rejects_unsafe_internal_references_and_symlinks() {
 fn geometry_reports_build_volume_fit_shells_and_flat_base() {
     let small = analyze(&cuboid([0.0; 3], [20.0, 10.0, 5.0])).unwrap();
     assert_eq!(small.bounds.extents, [20.0, 10.0, 5.0]);
-    assert!(small.fits_k2_plus && small.fits_small_resin);
+    assert!(small.fits_small_resin);
     assert_eq!(small.shells, 1);
     assert_eq!(small.triangles, 12);
     assert!((small.volume_cm3 - 1.0).abs() < 1e-9);
@@ -460,10 +460,10 @@ fn geometry_reports_build_volume_fit_shells_and_flat_base() {
     let rotated = analyze(&cuboid([0.0; 3], [60.0, 120.0, 150.0])).unwrap();
     assert!(rotated.fits_small_resin);
     let large = analyze(&cuboid([0.0; 3], [350.0, 350.0, 350.0])).unwrap();
-    assert!(large.fits_k2_plus);
+    assert_eq!(large.bounds.extents, [350.0; 3]);
     assert!(!large.fits_small_resin);
     let too_large = analyze(&cuboid([0.0; 3], [350.1, 10.0, 10.0])).unwrap();
-    assert!(!too_large.fits_k2_plus);
+    assert!(!too_large.fits_small_resin);
 
     let mut two = cuboid([0.0; 3], [10.0; 3]);
     two.extend(cuboid([20.0, 0.0, 0.0], [10.0; 3]));

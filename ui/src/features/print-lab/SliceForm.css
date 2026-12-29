@@ -82,3 +82,50 @@
 .slice-go {
   font-weight: 600;
 }
+
+.slice-session {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.slice-session p,
+.slice-session ul {
+  margin: 0;
+  padding: 0;
+}
+
+.slice-session ul {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+}
+
+.slice-session li,
+.slice-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.slice-session li > span,
+.slice-warning > span {
+  flex: 1 1 260px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.slice-session > button {
+  justify-self: start;
+}
+
+.slice-warning {
+  padding-left: 10px;
+  border-left: 3px solid #d9a441;
+}
+
+.slice-warning[data-severity="block"] {
+  border-left-color: #e5534b;
+}
