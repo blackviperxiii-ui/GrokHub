@@ -271,19 +271,42 @@ pub(crate) fn finished_commands(ran: &[Ran], from: usize) -> Vec<Ran> {
                             .iter()
                             .filter(|read| read.tasks_read().iter().any(|t| t == id)),
                     )
-                    .map(|part| part.output.as_str())
+                    .flat_map(|part| part.output.lines())
+                    .filter(|line| !is_task_line(line))
                     .collect();
-                done.push(Ran::new(
+                let mut whole = Ran::new(
                     &command.name,
                     &serde_json::json!({ "command": command.command }).to_string(),
                     ended == "exit 0",
-                    &format!("{ended}\n{}", output.join("\n")),
+                    "",
                     None,
-                ));
+                );
+                // Set whole: each part was capped when it was kept, and
+                // another cut could drop the lines that name the errors.
+                whole.output = format!("{ended}\n{}", output.join("\n"));
+                done.push(whole);
             }
         }
     }
     done
+}
+
+/// A line the task tools write around a command's own output. Its task id
+/// and the number of looks differ between runs that failed the same way.
+fn is_task_line(line: &str) -> bool {
+    [
+        "task id: ",
+        "still running after ",
+        "(task ",
+        "status: ",
+        "exit_code: ",
+        "(earlier output dropped)",
+        crate::tools::fence::OPEN_PREFIX,
+        crate::tools::fence::CLOSE_PREFIX,
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
+        || line == "output:"
 }
 
 /// How the subagent call at `ran[at]` ended: the `status:` its result

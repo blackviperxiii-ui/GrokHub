@@ -433,43 +433,77 @@ mod tests {
         assert_eq!(step(read("t2")), CHECKS);
     }
 
-    #[test]
-    fn a_background_checks_errors_are_read_from_every_look_at_it() {
-        let run = |id: &str, error: &str| {
-            let read = |output: String| {
-                Ran::new(
+    /// The strike after two background runs of one check, each given as what
+    /// every look at it printed.
+    fn after_two_runs(first: &[&str], second: &[&str]) -> Option<&'static str> {
+        let mut ran = Vec::new();
+        for (id, looks) in [("t1", first), ("t2", second)] {
+            ran.push(Ran::new(
+                "run_terminal_command",
+                r#"{"command":"cargo test -p app","is_background":true}"#,
+                true,
+                &format!("task id: {id}"),
+                None,
+            ));
+            for (i, printed) in looks.iter().enumerate() {
+                let head = if i + 1 == looks.len() {
+                    "status: exited\nexit_code: 101"
+                } else {
+                    "status: running"
+                };
+                ran.push(Ran::new(
                     "get_command_or_subagent_output",
                     &serde_json::json!({ "task_id": id }).to_string(),
                     true,
-                    &output,
+                    &format!(
+                        "{head}\noutput:\n{}",
+                        crate::tools::fence::fence("background-task", printed)
+                    ),
                     None,
-                )
-            };
-            vec![
-                Ran::new(
-                    "run_terminal_command",
-                    r#"{"command":"cargo test -p app","is_background":true}"#,
-                    true,
-                    &format!("task id: {id}"),
-                    None,
-                ),
-                read(format!("status: running\noutput:\n{error}")),
-                read("status: exited\nexit_code: 101\noutput:\nerror: test failed".into()),
-            ]
-        };
-        let strikes = |first: &str, second: &str| {
-            let ran = [run("t1", first), run("t2", second)].concat();
-            let mut s = Strikes::default();
-            (0..ran.len())
-                .map(|at| {
-                    let finished = crate::post_check::finished_commands(&ran[..=at], at);
-                    s.note_reply(&[], &finished, None, false)
-                })
-                .last()
-                .flatten()
-        };
-        assert_eq!(strikes("error: a.rs broke", "error: b.rs broke"), None);
-        assert_eq!(strikes("error: a.rs broke", "error: a.rs broke"), CHECKS);
+                ));
+            }
+        }
+        let mut s = Strikes::default();
+        let mut last = None;
+        for at in 0..ran.len() {
+            let finished = crate::post_check::finished_commands(&ran[..=at], at);
+            last = s.note_reply(&[], &finished, None, false);
+        }
+        last
+    }
+
+    #[test]
+    fn a_background_checks_errors_are_read_from_every_look_at_it() {
+        let end = "error: test failed";
+        assert_eq!(
+            after_two_runs(&["error: a.rs broke", end], &["error: b.rs broke", end]),
+            None
+        );
+        assert_eq!(
+            after_two_runs(&["error: a.rs broke", end], &["error: a.rs broke", end]),
+            CHECKS
+        );
+    }
+
+    #[test]
+    fn task_ids_and_the_number_of_looks_do_not_hide_a_repeat() {
+        // No line here has a word that names an error, so all of it is compared.
+        assert_eq!(
+            after_two_runs(
+                &["# app", "./main.go:3:6: undefined: missing"],
+                &["# app\n./main.go:3:6: undefined: missing"],
+            ),
+            CHECKS
+        );
+    }
+
+    #[test]
+    fn an_error_between_long_looks_is_not_cut_away() {
+        let progress = "Compiling app\n".repeat(1_000);
+        let run = |error: &str| format!("{error}\n{progress}error: test failed");
+        let (a, b) = (run("error: a.rs broke"), run("error: b.rs broke"));
+        assert_eq!(after_two_runs(&[&progress, &a], &[&progress, &b]), None);
+        assert_eq!(after_two_runs(&[&progress, &a], &[&progress, &a]), CHECKS);
     }
 
     #[test]
