@@ -17,9 +17,14 @@ use serde_json::{Map, Value};
 use super::slicer::{SliceRequest, ORCA_VERSION};
 use crate::creality::{Fleet, SelfTest};
 
+pub mod engine_keys;
 mod overrides;
 mod settings;
 mod tuning;
+pub use engine_keys::{
+    EngineKeySupport, EngineTarget, EngineVersion, KeyScope, ValueShape, ValueTransform,
+    BAMBU_UNSUPPORTED_KEYS, FORBIDDEN_BAMBU_FAMILY_KEYS,
+};
 pub use overrides::Overrides;
 pub use settings::{
     catalog as settings_catalog, ColorChange, SettingGroup, SettingKey, SettingKind, SettingSpec,

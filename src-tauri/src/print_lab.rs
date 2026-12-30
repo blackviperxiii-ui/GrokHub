@@ -181,7 +181,7 @@ fn is_k2_plus(model: Option<&str>, name: &str) -> bool {
 
 pub fn fleet_view(config_dir: &Path) -> Result<FleetView, String> {
     let fleet = Fleet::load(config_dir)?;
-    let printers = fleet
+    let printers: Vec<FleetCard> = fleet
         .known(config_dir)
         .into_iter()
         .map(|(name, target)| FleetCard {
@@ -191,6 +191,12 @@ pub fn fleet_view(config_dir: &Path) -> Result<FleetView, String> {
             name,
         })
         .collect();
+    #[cfg(desktop)]
+    if printers.is_empty() {
+        crate::situational::note_no_printers();
+    } else {
+        crate::situational::note_printers_configured(true);
+    }
     Ok(FleetView { printers })
 }
 
@@ -372,6 +378,8 @@ pub fn telemetry_view(config_dir: &Path, name: &str) -> Result<TelemetryView, St
             if state.busy() || state.ready() {
                 ledger::saw(config_dir, &found, &target, state.busy());
             }
+            #[cfg(desktop)]
+            crate::situational::note_print(crate::situational::print_phase_from_job(state));
             Ok(telemetry_from_snapshot(&found, snap))
         }
         Err(error) => Ok(unreachable(&found, k2_plus, error)),

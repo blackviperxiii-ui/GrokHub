@@ -69,4 +69,11 @@ describe("MessageBubble", () => {
       "theres no test repo just create one on the desktop",
     );
   });
+
+  it("renders a steered user bubble plain without any Steered badge", () => {
+    render(<UserBubble text="Focus on tests" steered />);
+    expect(screen.getByText("Focus on tests")).toBeVisible();
+    expect(screen.queryByText("Steered")).toBeNull();
+    expect(document.querySelector(".steer-badge")).toBeNull();
+  });
 });

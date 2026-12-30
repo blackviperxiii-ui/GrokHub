@@ -605,6 +605,7 @@ mod tests {
                 key: "pack".into(),
                 summary: "Pack for the trip".into(),
                 status: "open".into(),
+                ..Default::default()
             }],
             &[],
             1_000,

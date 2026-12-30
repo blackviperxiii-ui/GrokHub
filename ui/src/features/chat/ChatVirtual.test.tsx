@@ -322,4 +322,27 @@ describe("Chat message list virtualization", () => {
     await screen.findByText(/chunk-19/);
     expect(markdownRenderCounts.get("Untouched prior reply")).toBe(rendersBeforeStreaming);
   });
+
+  it("auto-expands and highlights grouped commentary when found via Find-in-chat", async () => {
+    api.getStartChat.mockResolvedValue({
+      id: "chat-virtual-grouped-find",
+      title: "grouped find",
+      lines: [
+        { role: "user", text: "refactor it" },
+        { role: "assistant", text: "Intermediate unique-commentary-token step." },
+        { role: "tools", text: "read_file, edit_file" },
+        { role: "assistant", text: "All done." },
+      ],
+    });
+    render(<Chat onOpenSettings={() => {}} active />);
+    await screen.findByText("All done.");
+    expect(screen.queryByText(/unique-commentary-token/)).toBeNull();
+
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const findInput = await screen.findByPlaceholderText(/Find/i);
+    fireEvent.change(findInput, { target: { value: "unique-commentary-token" } });
+
+    const commentary = await screen.findByText(/unique-commentary-token/);
+    expect(commentary.closest('[data-node="commentary"]')).not.toBeNull();
+  });
 });

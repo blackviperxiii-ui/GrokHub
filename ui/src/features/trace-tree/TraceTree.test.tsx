@@ -106,6 +106,50 @@ describe("TraceTree", () => {
     render(tree([{ kind: "tool", id: "t1", title: "bash", status: "failed", detail: "exit 1" }]));
     expect(screen.getByText("Failed")).toBeVisible();
   });
+
+  it("aggregates multiple failures, wires aria-controls, and shows commentary under the Commentary channel", async () => {
+    const { rerender } = render(
+      <TraceTree
+        items={[
+          { kind: "commentary", itemIndex: 1, msgId: "m1", text: "Checking build logs." },
+          { kind: "tool", id: "t1", title: "bash", status: "failed", detail: "exit 1" },
+          { kind: "tool", id: "t2", title: "grep", status: "failed", detail: "no match" },
+        ]}
+        fold="minimized"
+        live={false}
+        active={false}
+        grouped
+        onFold={() => {}}
+      />,
+    );
+    const toggle = screen.getByRole("button", { name: /Worked · 2 tools/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).not.toHaveAttribute("aria-controls");
+    expect(screen.getByText("2 failed")).toBeVisible();
+
+    rerender(
+      <TraceTree
+        items={[
+          { kind: "commentary", itemIndex: 1, msgId: "m1", text: "Checking build logs." },
+          { kind: "tool", id: "t1", title: "bash", status: "failed", detail: "exit 1" },
+          { kind: "tool", id: "t2", title: "grep", status: "failed", detail: "no match" },
+        ]}
+        fold="expanded"
+        live={false}
+        active={false}
+        grouped
+        highlightedMsgId="m1"
+        onFold={() => {}}
+      />,
+    );
+    const openToggle = screen.getByRole("button", { name: /Worked · 2 tools/ });
+    expect(openToggle).toHaveAttribute("aria-expanded", "true");
+    expect(openToggle.getAttribute("aria-controls")).toBeTruthy();
+    await userEvent.click(screen.getByRole("tab", { name: "Commentary" }));
+    const node = screen.getByText("Checking build logs.").closest('[data-node="commentary"]');
+    expect(node).not.toBeNull();
+    expect(node).toHaveClass("msg-jump-highlight");
+  });
 });
 
 describe("ToolNode", () => {

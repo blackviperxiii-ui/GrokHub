@@ -92,6 +92,7 @@ function useLongPressReveal() {
 export const UserBubble = memo(function UserBubble({
   text,
   pictures,
+  steered: _steered,
   msgId,
   replyTo,
   reactions,
@@ -103,6 +104,7 @@ export const UserBubble = memo(function UserBubble({
 }: {
   text: string;
   pictures?: SentPicture[];
+  steered?: boolean;
   msgId?: string;
   replyTo?: ReplyRef;
   reactions?: ReactionEntry[];

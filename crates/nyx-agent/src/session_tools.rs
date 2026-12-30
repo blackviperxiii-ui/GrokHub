@@ -1496,8 +1496,14 @@ fn validate_completion(
     }
     let step_id = candidate.id.as_str();
     let single_use = required != EvidenceKind::Other;
+    let lock_read = !(is_new_plan && required == EvidenceKind::Other);
     let matches_kind = |rec: &EvidenceRecord| -> bool {
-        if !rec.ok || ((single_use || rec.step_id.is_some()) && rec.consumed_by.is_some()) {
+        if !rec.ok
+            || ((single_use
+                || rec.step_id.is_some()
+                || (lock_read && rec.kind == EvidenceKind::ReadSearch))
+                && rec.consumed_by.is_some())
+        {
             return false;
         }
         match required {
@@ -1528,9 +1534,21 @@ fn validate_completion(
         })
         .or_else(|| {
             evidence.records.iter().position(|r| {
-                r.step_id.is_none()
-                    && matches_kind(r)
-                    && (required != EvidenceKind::ReadSearch || evidence_matches_step(r, candidate))
+                if r.step_id.is_some() || !matches_kind(r) {
+                    return false;
+                }
+                if r.kind == EvidenceKind::ReadSearch || required == EvidenceKind::ReadSearch {
+                    if r.seq < evidence.latest_write_seq {
+                        return false;
+                    }
+                    if is_new_plan {
+                        return required != EvidenceKind::ReadSearch
+                            || evidence_matches_step(r, candidate);
+                    }
+                    return prior.is_some_and(|p| p.status == "in_progress")
+                        && evidence_matches_step(r, candidate);
+                }
+                true
             })
         })
         .or_else(|| {
@@ -1543,7 +1561,10 @@ fn validate_completion(
         });
     if let Some(idx) = pick {
         let rec = &mut evidence.records[idx];
-        if single_use || rec.step_id.is_some() {
+        if single_use
+            || rec.step_id.is_some()
+            || (lock_read && rec.kind == EvidenceKind::ReadSearch)
+        {
             rec.consumed_by = Some(candidate.id.clone());
         }
         let proof = if rec.target.is_empty() {
@@ -1709,7 +1730,11 @@ pub(crate) fn note_tool_on_active_step(
     failed: bool,
     output: &str,
 ) {
-    if session.is_empty() || is_session_tool(name) || self_update::active(session) {
+    if session.is_empty()
+        || is_session_tool(name)
+        || self_update::active(session)
+        || crate::checkpoint::topic_switch(session)
+    {
         return;
     }
     let mut rows = todos_for(session);
@@ -4153,6 +4178,106 @@ mod tests {
         assert!(matched[1].evidence.is_none());
         assert_eq!(rejected_match.len(), 1);
         assert_eq!(rejected_match[0].id, "2");
+    }
+
+    #[test]
+    fn pre_plan_read_cannot_complete_unrelated_other_pending_or_post_write_step() {
+        // Case 1: pre-plan read cannot satisfy an unrelated in_progress Other step on merge.
+        let mut ev_other = RunEvidence::default();
+        ev_other.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            None,
+            true,
+            "card contents",
+        );
+        let mut other_plan = vec![TodoItem {
+            id: "1".into(),
+            content: "Investigate config.toml".into(),
+            status: "in_progress".into(),
+            kind: Some("other".into()),
+            ..TodoItem::default()
+        }];
+        let rej_other = apply_todos_validated(
+            &mut other_plan,
+            &json!({"merge": true, "todos": [{"id": "1", "status": "completed"}]}),
+            &mut ev_other,
+            false,
+        )
+        .unwrap();
+        assert_eq!(other_plan[0].status, "in_progress");
+        assert!(other_plan[0].evidence.is_none());
+        assert_eq!(rej_other.len(), 1);
+        assert_eq!(rej_other[0].id, "1");
+
+        // Case 2: pre-plan read cannot satisfy a later pending read step even if it mentions the file.
+        let mut ev_pending = RunEvidence::default();
+        ev_pending.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            None,
+            true,
+            "card contents",
+        );
+        let mut pending_plan = vec![
+            TodoItem {
+                id: "1".into(),
+                content: "Create helper".into(),
+                status: "in_progress".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "2".into(),
+                content: "Re-read card.md".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+        ];
+        let rej_pending = apply_todos_validated(
+            &mut pending_plan,
+            &json!({"merge": true, "todos": [{"id": "2", "status": "completed"}]}),
+            &mut ev_pending,
+            false,
+        )
+        .unwrap();
+        assert_eq!(pending_plan[1].status, "pending");
+        assert!(pending_plan[1].evidence.is_none());
+        assert_eq!(rej_pending.len(), 1);
+        assert_eq!(rej_pending[0].id, "2");
+
+        // Case 3: pre-plan read cannot satisfy an in_progress read step after a write occurred.
+        let mut ev_write = RunEvidence::default();
+        ev_write.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            None,
+            true,
+            "old card contents",
+        );
+        ev_write.record(
+            "write",
+            r#"{"path":"card.md","content":"updated"}"#,
+            Some("w".into()),
+            true,
+            "wrote card.md",
+        );
+        let mut post_write_plan = vec![TodoItem {
+            id: "1".into(),
+            content: "Read card.md".into(),
+            status: "in_progress".into(),
+            ..TodoItem::default()
+        }];
+        let rej_write = apply_todos_validated(
+            &mut post_write_plan,
+            &json!({"merge": true, "todos": [{"id": "1", "status": "completed"}]}),
+            &mut ev_write,
+            false,
+        )
+        .unwrap();
+        assert_eq!(post_write_plan[0].status, "in_progress");
+        assert!(post_write_plan[0].evidence.is_none());
+        assert_eq!(rej_write.len(), 1);
+        assert_eq!(rej_write[0].id, "1");
     }
 
     fn plan_cfg(label: &str) -> (std::path::PathBuf, crate::perm::ConfigGuard) {

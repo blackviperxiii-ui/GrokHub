@@ -24,7 +24,7 @@ pub struct Hub;
 
 impl Trust for Hub {
     fn weigh(&self, p: &Proposal, now_ms: u64) -> Option<Decision> {
-        hub::decide_all(vec![p.clone()], hub::now().situation(), now_ms)
+        hub::decide_all(vec![p.clone()], hub::context().situation(), now_ms)
             .into_iter()
             .next()
     }

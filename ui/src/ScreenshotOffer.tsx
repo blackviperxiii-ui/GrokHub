@@ -119,6 +119,7 @@ export function useScreenshotOffer({
     busy: busy || working,
     note,
     onTap: (id) => {
+      if (busy || working) return;
       if (id === "shot:explain") void explain(shown);
       else notNow();
     },

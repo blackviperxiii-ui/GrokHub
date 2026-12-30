@@ -446,4 +446,59 @@ describe("useChipRow", () => {
     rerender(<Switcher id="chat-b" />);
     expect(screen.queryByRole("button", { name: "Old chip" })).toBeNull();
   });
+
+  it("hides immediately with hideWhileBusy and ignores stale responses tagged with an older runGen", async () => {
+    let resolveStale!: (rows: QuickChip[]) => void;
+    api.quickChips
+      .mockResolvedValueOnce([chip("idle-1", "Idle chip")])
+      .mockImplementationOnce(
+        () =>
+          new Promise<QuickChip[]>((resolve) => {
+            resolveStale = resolve;
+          }),
+      )
+      .mockResolvedValueOnce([chip("fresh-1", "Fresh chip")]);
+
+    const Controlled = ({ busy, runGen }: { busy: boolean; runGen: number }) => {
+      const row = useChipRow({
+        surface: "composer",
+        conversationId: "chat-run",
+        busy,
+        hideWhileBusy: true,
+        runGen,
+      });
+      return (
+        <QuickChips
+          chips={engineStripChips(row.chips)}
+          busy={busy}
+          onTap={(item) => {
+            const found = row.chips.find((c) => c.id === item.id);
+            if (found) row.picked(found);
+          }}
+          onHide={(item) => {
+            const found = row.chips.find((c) => c.id === item.id);
+            if (found) row.hide(found);
+          }}
+        />
+      );
+    };
+
+    const { rerender } = render(<Controlled busy={false} runGen={0} />);
+    expect(await screen.findByRole("button", { name: "Idle chip" })).toBeVisible();
+
+    // Run starts: hidden synchronously with no dismissal call.
+    rerender(<Controlled busy runGen={1} />);
+    expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull();
+    expect(api.chipOutcome).not.toHaveBeenCalled();
+
+    // Run settles briefly and starts a second request; force a new runGen before it resolves.
+    rerender(<Controlled busy={false} runGen={2} />);
+    await vi.waitFor(() => expect(api.quickChips).toHaveBeenCalledTimes(2));
+    rerender(<Controlled busy={false} runGen={3} />);
+    await act(async () => {
+      resolveStale([chip("stale-1", "Stale chip")]);
+    });
+    expect(screen.queryByRole("button", { name: "Stale chip" })).toBeNull();
+    expect(await screen.findByRole("button", { name: "Fresh chip" })).toBeVisible();
+  });
 });

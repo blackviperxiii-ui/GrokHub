@@ -17,6 +17,7 @@ pub enum Goal {
     Quality,
     Speed,
     Strength,
+    Articulated,
 }
 
 /// One value the AI chose, and why.
@@ -29,10 +30,20 @@ pub struct Pick {
 
 pub type Picks = BTreeMap<SettingKey, Pick>;
 
+/// Picks together with learned notes and diagnostics for skipped out-of-range values.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Recommendation {
+    pub picks: Picks,
+    pub learned_notes: Vec<String>,
+    pub adjusted: Vec<String>,
+}
+
 /// Picks that differ from what the presets already say.
 pub(super) struct Picker<'a> {
     pub(super) job: &'a Job<'a>,
-    picks: Picks,
+    pub(super) picks: Picks,
+    pub(super) learned_notes: Vec<String>,
+    pub(super) adjusted: Vec<String>,
 }
 
 impl Picker<'_> {
@@ -57,8 +68,11 @@ impl Picker<'_> {
         why: impl Into<String>,
     ) {
         let value = value.into();
-        let fits = self.job.profiles.check_setting(key, &value).is_ok();
-        if !fits {
+        if let Err(reason) = self.job.profiles.check_setting(key, &value) {
+            let note = format!("Skipped {} ({}): {reason}", key.label(), key.show(&value));
+            if !self.adjusted.contains(&note) {
+                self.adjusted.push(note);
+            }
             return;
         }
         if self.now(key).as_ref() == Some(&value) {
@@ -88,17 +102,28 @@ fn of_nozzle(nozzle: f64, share: f64) -> f64 {
     (nozzle * share * 100.0).round() / 100.0
 }
 
+/// The settings for a goal, with what past prints taught and any diagnostics.
+pub(super) fn recommend_with_notes(goal: Goal, job: &Job<'_>) -> Recommendation {
+    let mut p = Picker {
+        job,
+        picks: Picks::new(),
+        learned_notes: Vec::new(),
+        adjusted: Vec::new(),
+    };
+    pick_for(goal, &mut p);
+    p.learn();
+    Recommendation {
+        picks: p.picks,
+        learned_notes: p.learned_notes,
+        adjusted: p.adjusted,
+    }
+}
+
 /// The settings for a goal, with what past prints taught. What a safety check
 /// would add, such as supports and a brim, comes from [`Job::check`] and not
 /// from here.
 pub fn recommend(goal: Goal, job: &Job<'_>) -> Picks {
-    let mut p = Picker {
-        job,
-        picks: Picks::new(),
-    };
-    pick_for(goal, &mut p);
-    p.learn();
-    p.picks
+    recommend_with_notes(goal, job).picks
 }
 
 fn pick_for(goal: Goal, p: &mut Picker<'_>) {
@@ -177,6 +202,43 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             );
             p.at_least(K::BottomLayers, 5.0, "More bottom layers stiffen the base.");
         }
+        Goal::Articulated => {
+            p.at_most(
+                K::OuterWallSpeed,
+                80.0,
+                "Slower outer walls keep moving joint clearances clean.",
+            );
+            p.set(
+                K::Seam,
+                "aligned",
+                "An aligned seam keeps bumps out of moving joint clearances.",
+            );
+            p.at_least(
+                K::Infill,
+                30.0,
+                "Articulated joints need solid walls and infill to snap free cleanly.",
+            );
+            p.set(
+                K::InfillPattern,
+                "gyroid",
+                "Gyroid is equally strong in every direction.",
+            );
+            p.set(
+                K::Supports,
+                false,
+                "Supports inside moving joints can lock them together.",
+            );
+            p.set(
+                K::BrimType,
+                "none",
+                "Leaving the brim off keeps moving joint clearances open.",
+            );
+            p.at_least(
+                K::ElephantFoot,
+                0.15,
+                "Elephant-foot compensation keeps first-layer joint gaps from fusing.",
+            );
+        }
     }
     if soft {
         p.at_most(
@@ -219,7 +281,7 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
         p.at_most(
             K::PartFan,
             30.0,
-            "ABS and ASA split between layers when they cool too fast.",
+            "ABS, ASA, PC, PA/Nylon, and PP split between layers when they cool too fast.",
         );
     }
     let Some(a) = job.analysis else {
@@ -272,7 +334,10 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             "Layers get thinner only where the model slopes, so curves look smooth without slowing the rest.",
         );
     }
-    let narrow = a.thin.thinnest_wall_mm.is_some_and(|w| w < nozzle * 3.0);
+    let narrow = a
+        .thin
+        .thinnest_wall_mm
+        .is_some_and(|w| w < nozzle * 3.0 - 1e-9);
     if let Some(wall) = a.thin.thinnest_wall_mm.filter(|_| narrow) {
         p.at_most(
             K::OuterWallSpeed,

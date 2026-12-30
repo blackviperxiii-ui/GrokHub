@@ -85,4 +85,22 @@ describe("Chat hiddenRows memoization", () => {
     await userEvent.type(input, "drafting a long message");
     expect(state.hiddenRowsCalls).toBe(callsAfterStream);
   });
+
+  it("keeps hiddenRows memoized while typing with grouped tool and commentary rows", async () => {
+    let cid = "";
+    render(<Chat onOpenSettings={() => {}} onConversation={(id) => { cid = id; }} />);
+    const input = await screen.findByLabelText("Message");
+    await userEvent.type(input, "run task{Enter}");
+    act(() => {
+      state.handler?.({ conversationId: cid, event: { kind: "text", text: "Scanning" } });
+      state.handler?.({
+        conversationId: cid,
+        event: { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "" },
+      });
+      state.handler?.({ conversationId: cid, event: { kind: "text", text: "Finished" } });
+    });
+    const afterGroup = state.hiddenRowsCalls;
+    await userEvent.type(input, "still drafting");
+    expect(state.hiddenRowsCalls).toBe(afterGroup);
+  });
 });

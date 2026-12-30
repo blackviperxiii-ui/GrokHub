@@ -64,7 +64,7 @@ pub(super) fn handle_empty_reply(
     input: &LoopIn<'_>,
     history: &mut Vec<InputItem>,
     user_text: &str,
-    last_assistant: &str,
+    last_assistant: &mut String,
     kept: &mut super::Kept,
     state: &mut super::TurnState,
     on_event: &mut dyn FnMut(LoopEvent),
@@ -370,11 +370,25 @@ pub(super) fn handle_empty_reply(
             }
             crate::drive::Verdict::Blocked(text) => {
                 drive_blocked = true;
-                on_event(LoopEvent::Text(format!("\n\n{text}")));
-                history.push(InputItem::Message {
-                    role: "assistant".into(),
-                    content: vec![ContentPart::InputText(text)],
-                });
+                // A false "The task is done!" / "No further action is needed"
+                // draft must not sit above the honest "Not done:" stop note —
+                // even when tools already ran (unbacked_done alone skips those).
+                if crate::drive::claims_completion(last_assistant) {
+                    drop_failed_draft(history, on_event, last_assistant);
+                    on_event(LoopEvent::Text(text.clone()));
+                    history.push(InputItem::Message {
+                        role: "assistant".into(),
+                        content: vec![ContentPart::InputText(text.clone())],
+                    });
+                    *last_assistant = text;
+                } else {
+                    // Keep useful partial findings; append the blocked note cleanly.
+                    on_event(LoopEvent::Text(format!("\n\n{text}")));
+                    history.push(InputItem::Message {
+                        role: "assistant".into(),
+                        content: vec![ContentPart::InputText(text)],
+                    });
+                }
                 // Brain 5: a repair or research run still ends with its findings card.
                 if let Some(card) = gaps
                     .findings
@@ -554,7 +568,7 @@ pub(super) fn handle_empty_reply(
                 ContentPart::InputImage(_) => None,
             })
             .collect();
-        if text != last_assistant && text.ends_with(&format!("\n\n{}", last_assistant.trim())) {
+        if text != *last_assistant && text.ends_with(&format!("\n\n{}", last_assistant.trim())) {
             final_reply = text;
         }
     }
