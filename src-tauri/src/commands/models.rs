@@ -438,6 +438,17 @@ pub(crate) async fn set_local_dynamic(
     off_main(move || local_ai::set_dynamic(&dir, on)).await?
 }
 
+/// Settings → Local AI → Include a dedicated local coding model.
+#[tauri::command]
+pub(crate) async fn set_local_coding(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<model_library::LibraryView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || model_library::set_coding(&dir, on)).await?
+}
+
 /// Settings → Local AI → Use Local AI on this computer.
 #[tauri::command]
 pub(crate) async fn set_local_use(

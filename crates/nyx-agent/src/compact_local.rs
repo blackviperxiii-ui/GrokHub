@@ -881,6 +881,7 @@ mod tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
+            plan: Default::default(),
         };
         let mut h = vec![msg("system", "Be brief.")];
         let mut compactions = 0;

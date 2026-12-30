@@ -303,10 +303,26 @@ fn last_send(config_dir: &Path) -> Option<u64> {
 /// `haltHoldMin` minutes after the stamp (`heartbeat` in `app.json`, 15 by
 /// default; 0 holds until you send), or until you send a message after it.
 pub(crate) fn halted(config_dir: &Path, now: u64) -> bool {
+    halt_view(config_dir, now).0
+}
+
+/// Live Halt bit plus when a timed hold ends (`None` = not halted, or holds
+/// until the next send when `haltHoldMin` is 0).
+pub(crate) fn halt_view(config_dir: &Path, now: u64) -> (bool, Option<u64>) {
     let Some(stamp) = nyx_core::desktop_mcp::read_halt_stamp_in(config_dir) else {
-        return false;
+        return (false, None);
     };
-    halt_holds(stamp, last_send(config_dir), &pace(config_dir), now)
+    let pace = pace(config_dir);
+    let sent = last_send(config_dir);
+    let active = halt_holds(stamp, sent, &pace, now);
+    if !active {
+        return (false, None);
+    }
+    if pace.halt_hold_min == 0 {
+        return (true, None);
+    }
+    let until = stamp.saturating_add(u64::from(pace.halt_hold_min) * 60_000);
+    (true, Some(until))
 }
 
 /// The cabin's own hold: a Halt at `stamp`, then a send at `sent` ends it.

@@ -4783,6 +4783,7 @@ fn swap_plan_for(
         secs_since_use: secs_since_reply(now_ms),
         load_ms_per_gb: super::switch_cost::local_load_rate(),
         tier_model: super::hardware_profiler::model(),
+        engine_build: nyx_core::runtime_download::marked_build(config_dir),
     };
     if !unprompted(want) {
         let ask = super::local_swap::ask_outcome(&now)
@@ -4961,6 +4962,7 @@ fn best_model_for(config_dir: &Path, home: &Path, kind: TaskKind) -> Option<Path
         secs_since_use: u64::MAX,
         load_ms_per_gb: super::switch_cost::local_load_rate(),
         tier_model: super::hardware_profiler::model(),
+        engine_build: nyx_core::runtime_download::marked_build(config_dir),
     }) {
         Plan::Load {
             model,
@@ -5836,7 +5838,9 @@ pub enum ContendedStop {
 
 /// The running server's pid and whether one is starting, without waiting on
 /// a busy slot.
-pub(crate) fn contention_view() -> (Option<u32>, bool) {
+/// Pid of the running server (if any) and whether one is starting. Used by
+/// the contention watch and the desktop situational context.
+pub fn contention_view() -> (Option<u32>, bool) {
     // The profiler's trial launches run outside the slot but are ours.
     let starting = STARTING.load(Ordering::SeqCst)
         || RELAUNCHING.load(Ordering::SeqCst)

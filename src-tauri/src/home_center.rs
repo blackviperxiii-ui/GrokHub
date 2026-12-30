@@ -10,13 +10,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use nyx_core::anticipation::{self, LoopStatus};
+use nyx_core::anticipation;
 use nyx_core::creality::Fleet;
 use nyx_core::home::updates::{Drivers, Found, Sources as UpdateSources};
 use nyx_core::home::Tone;
 use nyx_core::model_drop;
 use nyx_core::print_alerts;
 use nyx_core::pulse_writer::write_atomic;
+use nyx_core::text_quality;
 use nyx_core::update_feed::{UpdateCard, UpdateStatus};
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -84,6 +85,12 @@ pub struct AttentionItem {
     pub source: String,
     pub title: String,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why_now: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_artifact: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
     pub severity: String,
     pub target_view: String,
     pub target_id: Option<String>,
@@ -376,6 +383,7 @@ fn build_needs_attention(
     let mut counts = AttentionCounts::default();
     let mut items = Vec::new();
     let mut print_alert_card_ids = HashSet::new();
+    let mut active_dedup_keys: HashSet<String> = HashSet::new();
 
     for dec in decisions {
         let is_helper = helper_ids.contains(&dec.id);
@@ -402,6 +410,7 @@ fn build_needs_attention(
                 action("dismiss", "Cancel ask", "cancel", "low"),
             ]
         };
+        active_dedup_keys.insert(text_quality::dedup_key(&dec.what));
         items.push(AttentionItem {
             id: format!("{source}:{}", dec.id),
             source: source.to_string(),
@@ -415,6 +424,9 @@ fn build_needs_attention(
             } else {
                 "Question waiting".to_string()
             }),
+            why_now: None,
+            target_artifact: None,
+            pinned: false,
             severity: if dec.hard { "high" } else { "normal" }.to_string(),
             target_view: "chat".to_string(),
             target_id: Some(dec.chat_id),
@@ -463,6 +475,7 @@ fn build_needs_attention(
                 ));
             }
         }
+        active_dedup_keys.insert(text_quality::dedup_key(&card.title));
         items.push(AttentionItem {
             id: format!("printer_alert:{}", card.id),
             source: "printer_alert".to_string(),
@@ -470,6 +483,9 @@ fn build_needs_attention(
             detail: meta
                 .and_then(|m| m.progress.clone())
                 .or_else(|| card.body.clone()),
+            why_now: None,
+            target_artifact: None,
+            pinned: false,
             severity: severity.to_string(),
             target_view: "print-lab".to_string(),
             target_id: Some(
@@ -490,6 +506,7 @@ fn build_needs_attention(
                 continue;
             }
             for card in &col.cards {
+                active_dedup_keys.insert(text_quality::dedup_key(&card.title));
                 let waits = col.lane == Lane::Blocked
                     || (col.lane == Lane::FollowUp && card.fresh)
                     || card.can_resume;
@@ -520,6 +537,9 @@ fn build_needs_attention(
                     source: "workboard".to_string(),
                     title: card.title.clone(),
                     detail: Some(why.to_string()),
+                    why_now: None,
+                    target_artifact: None,
+                    pinned: false,
                     severity: severity.to_string(),
                     target_view: target_view.to_string(),
                     target_id,
@@ -532,27 +552,41 @@ fn build_needs_attention(
     }
 
     let store = anticipation::load(config_dir);
-    for open_loop in store.loops {
-        if open_loop.status != LoopStatus::Open || open_loop.expires_ms <= now_ms {
-            continue;
-        }
-        let growth_key = format!("loop:{}", open_loop.key);
-        if store.dismissed.contains(&growth_key) {
+    let mut visible_loops: Vec<&anticipation::OpenLoop> = store
+        .loops
+        .iter()
+        .filter(|open_loop| anticipation::is_loop_visible(&store, open_loop, now_ms))
+        .collect();
+    visible_loops.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.opened_ms.cmp(&a.opened_ms)));
+    for open_loop in visible_loops {
+        let title = open_loop.display_text().to_string();
+        let dk = text_quality::dedup_key(&title);
+        if !active_dedup_keys.insert(dk) {
             continue;
         }
         counts.open_loops += 1;
         items.push(AttentionItem {
             id: format!("open_loop:{}", open_loop.key),
             source: "open_loop".to_string(),
-            title: open_loop.summary,
+            title,
             detail: Some("Open loop".to_string()),
+            why_now: open_loop.why_now.clone(),
+            target_artifact: open_loop.target_artifact.clone(),
+            pinned: open_loop.pinned,
             severity: "normal".to_string(),
             target_view: "chat".to_string(),
-            target_id: Some(open_loop.key),
+            target_id: Some(open_loop.key.clone()),
             control_printer: None,
             created_at_ms: Some(open_loop.opened_ms),
             actions: vec![
                 action("continue", "Continue", "open", "low"),
+                action(
+                    "pin",
+                    if open_loop.pinned { "Pinned" } else { "Pin" },
+                    "pin",
+                    "low",
+                ),
+                action("snooze", "Snooze", "snooze", "low"),
                 action("dismiss", "Dismiss", "dismiss", "low"),
             ],
         });
@@ -1208,11 +1242,7 @@ pub(crate) async fn get_home_center(
 
 /// Dismiss an open loop by key, stamping `closed_ms` and recording its dismissal key.
 pub fn dismiss_open_loop(config_dir: &Path, key: &str, now_ms: u64) -> Result<(), String> {
-    let trimmed = key.trim();
-    let clean = trimmed
-        .strip_prefix("open_loop:")
-        .or_else(|| trimmed.strip_prefix("loop:"))
-        .unwrap_or(trimmed);
+    let clean = anticipation::normalize_loop_key(key);
     if clean.is_empty() {
         return Err("Open loop key is required.".to_string());
     }
@@ -1233,10 +1263,95 @@ pub(crate) async fn dismiss_home_open_loop(
     off_main(move || dismiss_open_loop(&dir, &key, nyx_core::now_ms())).await?
 }
 
+/// Pin or unpin an open loop. Pinning starts the 14-day window once; unpinning
+/// returns an unaccepted, non-time-bound loop to its original 72-hour window.
+pub fn pin_open_loop(
+    config_dir: &Path,
+    key: &str,
+    pinned: bool,
+    now_ms: u64,
+) -> Result<bool, String> {
+    let clean = anticipation::normalize_loop_key(key);
+    if clean.is_empty() {
+        return Err("Open loop key is required.".to_string());
+    }
+    anticipation::update_store(config_dir, |store| {
+        if !anticipation::pin_loop(store, &clean, pinned, now_ms) {
+            return Err("Open loop not found.".to_string());
+        }
+        Ok(pinned)
+    })
+}
+
+/// Pin or unpin an open loop surfaced in Home Needs Attention.
+#[tauri::command]
+pub(crate) async fn pin_home_open_loop(
+    state: State<'_, ShellState>,
+    key: String,
+    pinned: bool,
+) -> Result<bool, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || pin_open_loop(&dir, &key, pinned, nyx_core::now_ms())).await?
+}
+
+/// Snooze an open loop across all surfaces until `until_ms` (default 24 hours)
+/// or genuinely new activity. Does not count as dismissal.
+pub fn snooze_open_loop(
+    config_dir: &Path,
+    key: &str,
+    until_ms: Option<u64>,
+    now_ms: u64,
+) -> Result<u64, String> {
+    let clean = anticipation::normalize_loop_key(key);
+    if clean.is_empty() {
+        return Err("Open loop key is required.".to_string());
+    }
+    let until = until_ms.unwrap_or_else(|| now_ms.saturating_add(anticipation::DEFAULT_SNOOZE_MS));
+    anticipation::update_store(config_dir, |store| {
+        if !anticipation::snooze_loop(store, &clean, until, now_ms) {
+            return Err("Open loop not found.".to_string());
+        }
+        Ok(until)
+    })
+}
+
+/// Snooze an open loop surfaced in Home Needs Attention.
+#[tauri::command]
+pub(crate) async fn snooze_home_open_loop(
+    state: State<'_, ShellState>,
+    key: String,
+    until_ms: Option<u64>,
+) -> Result<u64, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || snooze_open_loop(&dir, &key, until_ms, nyx_core::now_ms())).await?
+}
+
+/// Mark an open loop accepted (user clicked Continue or set a reminder).
+/// Starts the 14-day window once; repeated calls do not extend it.
+pub fn accept_open_loop(config_dir: &Path, key: &str, now_ms: u64) -> Result<bool, String> {
+    let clean = anticipation::normalize_loop_key(key);
+    if clean.is_empty() {
+        return Err("Open loop key is required.".to_string());
+    }
+    anticipation::update_store(config_dir, |store| {
+        Ok(anticipation::accept_loop(store, &clean, now_ms))
+    })
+}
+
+/// Mark an open loop accepted from Home Needs Attention.
+#[tauri::command]
+pub(crate) async fn accept_home_open_loop(
+    state: State<'_, ShellState>,
+    key: String,
+) -> Result<bool, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || accept_open_loop(&dir, &key, nyx_core::now_ms())).await?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nyx_core::anticipation::{OpenLoop, OpenLoopsStore};
+    use nyx_core::anticipation::{LoopStatus, OpenLoop, OpenLoopsStore};
     use nyx_core::creality::{FleetPrinter, Link, Ports};
     use nyx_core::home::updates::UpdateItem;
     use nyx_core::model_drop::{ModelFile, ModelOffer};
@@ -1299,6 +1414,7 @@ mod tests {
                     opened_ms: now - 5000,
                     closed_ms: None,
                     expires_ms: now + 60_000,
+                    ..Default::default()
                 },
                 OpenLoop {
                     key: "expired-loop".into(),
@@ -1307,6 +1423,7 @@ mod tests {
                     opened_ms: now - 90_000,
                     closed_ms: None,
                     expires_ms: now - 1,
+                    ..Default::default()
                 },
                 OpenLoop {
                     key: "dismissed-loop".into(),
@@ -1315,6 +1432,7 @@ mod tests {
                     opened_ms: now - 5000,
                     closed_ms: None,
                     expires_ms: now + 60_000,
+                    ..Default::default()
                 },
                 OpenLoop {
                     key: "closed-loop".into(),
@@ -1323,6 +1441,7 @@ mod tests {
                     opened_ms: now - 5000,
                     closed_ms: Some(now - 1000),
                     expires_ms: now + 60_000,
+                    ..Default::default()
                 },
             ],
             dismissed: vec!["loop:dismissed-loop".into()],
@@ -1796,6 +1915,7 @@ mod tests {
                     opened_ms: now - 5_000,
                     expires_ms: now + 60_000,
                     closed_ms: None,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -1840,6 +1960,347 @@ mod tests {
         );
         assert_eq!(after.payload.needs_attention.counts.open_loops, 0);
         assert!(after.payload.needs_attention.items.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_open_loops_file_filters_echoes_sensitive_dismissed_and_expired_without_touching_learn_files(
+    ) {
+        let dir = tmp_dir("legacy-filter");
+        let learn_dir = dir.join("learn");
+        std::fs::create_dir_all(&learn_dir).unwrap();
+        let unrelated_path = learn_dir.join("beliefs.json");
+        let unrelated_bytes = r#"{"keep":true}"#;
+        std::fs::write(&unrelated_path, unrelated_bytes).unwrap();
+
+        let now = 1_750_000_000_000u64;
+        let legacy_json = serde_json::json!({
+            "loops": [
+                {
+                    "key": "shot-overwhelmed",
+                    "summary": "Check if user feels less overwhelmed by SpaceX/Grok 4.8 news...",
+                    "status": "open",
+                    "openedMs": now - 1_000,
+                    "expiresMs": now + 100_000
+                },
+                {
+                    "key": "shot-waiting",
+                    "summary": "Waiting on Grok usage to reset before getting more done.",
+                    "status": "open",
+                    "openedMs": now - 1_000,
+                    "expiresMs": now + 100_000
+                },
+                {
+                    "key": "shot-upgrades",
+                    "summary": "Four upgrades carded; waiting until more is sorted and Claude's work lands.",
+                    "status": "open",
+                    "openedMs": now - 1_000,
+                    "expiresMs": now + 100_000
+                },
+                {
+                    "key": "shot-fire",
+                    "summary": "Job hunting while employer builds a case to fire them.",
+                    "status": "open",
+                    "openedMs": now - 1_000,
+                    "expiresMs": now + 100_000
+                },
+                {
+                    "key": "tier-b",
+                    "summary": "Follow up on feeling overwhelmed after therapy",
+                    "status": "open",
+                    "openedMs": now - 1_000,
+                    "expiresMs": now + 100_000
+                },
+                {
+                    "key": "dismissed-bare",
+                    "summary": "Verify nozzle offset before print",
+                    "status": "open",
+                    "openedMs": now - 1_000,
+                    "expiresMs": now + 100_000
+                },
+                {
+                    "key": "dismissed-prefixed",
+                    "summary": "Check extruder tension knob",
+                    "status": "open",
+                    "openedMs": now - 1_000,
+                    "expiresMs": now + 100_000
+                },
+                {
+                    "key": "growth-rejected-loop",
+                    "summary": "Inspect filament sensor wiring",
+                    "status": "open",
+                    "openedMs": now - 1_000,
+                    "expiresMs": now + 100_000
+                },
+                {
+                    "key": "expired-old",
+                    "summary": "Review old benchmark log",
+                    "status": "open",
+                    "openedMs": now - anticipation::UNCONFIRMED_EXPIRE_MS,
+                    "expiresMs": now + 100_000
+                },
+                {
+                    "key": "valid-legacy",
+                    "summary": "Review PR #3555 camera reconnect fixes",
+                    "status": "open",
+                    "openedMs": now - 10_000,
+                    "expiresMs": now + 100_000
+                }
+            ],
+            "dismissed": ["dismissed-bare", "anticipate:loop:dismissed-prefixed"],
+            "growthRejected": ["loop:growth-rejected-loop"]
+        });
+        std::fs::write(
+            anticipation::open_loops_path(&dir),
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let fake_telemetry = |name: &str| Err(format!("offline: {name}"));
+        let snap = collect_with(
+            &dir,
+            now,
+            LiveInputs {
+                decisions: Vec::new(),
+                helper_ids: HashSet::new(),
+                bg_jobs: Vec::new(),
+                updates_sources: None,
+                update_phase: UpdatePhase::Idle,
+                print_lab_enabled: false,
+                pulse_enabled: false,
+                telemetry_reader: &fake_telemetry,
+            },
+        );
+        let loop_titles: Vec<&str> = snap
+            .payload
+            .needs_attention
+            .items
+            .iter()
+            .filter(|i| i.source == "open_loop")
+            .map(|i| i.title.as_str())
+            .collect();
+        assert_eq!(loop_titles, vec!["Review PR #3555 camera reconnect fixes"]);
+        assert_eq!(
+            std::fs::read_to_string(&unrelated_path).unwrap(),
+            unrelated_bytes
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dismiss_from_home_hides_across_surfaces_and_survives_replay() {
+        let dir = tmp_dir("dismiss-cross-surface");
+        let now = 1_750_000_000_000u64;
+        let draft = anticipation::LoopDraft {
+            key: "verify-mesh".into(),
+            next_action: Some("Run K2 bed mesh calibration".into()),
+            status: "open".into(),
+            ..Default::default()
+        };
+        anticipation::update_store(&dir, |store| {
+            anticipation::ingest(store, std::slice::from_ref(&draft), &[], now);
+            Ok(())
+        })
+        .unwrap();
+
+        dismiss_open_loop(&dir, "open_loop:verify-mesh", now + 1_000).unwrap();
+
+        // Replay the same open loop after restart.
+        anticipation::update_store(&dir, |store| {
+            anticipation::ingest(store, std::slice::from_ref(&draft), &[], now + 2_000);
+            Ok(())
+        })
+        .unwrap();
+
+        let reloaded = anticipation::load(&dir);
+        let gate = anticipation::Gate {
+            quiet: false,
+            gaming: false,
+            budget_room: 3,
+        };
+        assert!(anticipation::chips(&reloaded, gate, 10, now + 3_000).is_empty());
+        assert!(anticipation::conversation_candidates(&reloaded, now + 3_000).is_empty());
+
+        let fake_telemetry = |name: &str| Err(format!("offline: {name}"));
+        let snap = collect_with(
+            &dir,
+            now + 3_000,
+            LiveInputs {
+                decisions: Vec::new(),
+                helper_ids: HashSet::new(),
+                bg_jobs: Vec::new(),
+                updates_sources: None,
+                update_phase: UpdatePhase::Idle,
+                print_lab_enabled: false,
+                pulse_enabled: false,
+                telemetry_reader: &fake_telemetry,
+            },
+        );
+        assert_eq!(snap.payload.needs_attention.counts.open_loops, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_loops_dedup_against_workboard_and_inbox() {
+        let dir = tmp_dir("cross-dedup");
+        let now = 1_750_000_000_000u64;
+
+        let mut wb_card = BoardCard::new("Fix K2 extrusion", "Check nozzle", "");
+        wb_card.status = BoardStatus::Blocked;
+        wb_card.updated_ms = now - 1_000;
+        write_board(&dir, vec![wb_card]);
+
+        let mut store = OpenLoopsStore::default();
+        anticipation::ingest(
+            &mut store,
+            &[
+                anticipation::LoopDraft {
+                    key: "wb-dup".into(),
+                    next_action: Some("Fix the K2 extrusion!".into()),
+                    status: "open".into(),
+                    ..Default::default()
+                },
+                anticipation::LoopDraft {
+                    key: "inbox-dup".into(),
+                    next_action: Some("Run build script".into()),
+                    status: "open".into(),
+                    ..Default::default()
+                },
+                anticipation::LoopDraft {
+                    key: "unique".into(),
+                    next_action: Some("Review camera reconnect logs".into()),
+                    status: "open".into(),
+                    ..Default::default()
+                },
+            ],
+            &[],
+            now,
+        );
+        anticipation::save(&dir, &store).unwrap();
+
+        let fake_telemetry = |name: &str| Err(format!("offline: {name}"));
+        let snap = collect_with(
+            &dir,
+            now,
+            LiveInputs {
+                decisions: vec![Decision {
+                    id: "d1".into(),
+                    kind: "permission".into(),
+                    chat_id: "chat-1".into(),
+                    what: "Run build script".into(),
+                    hard: false,
+                }],
+                helper_ids: HashSet::new(),
+                bg_jobs: Vec::new(),
+                updates_sources: None,
+                update_phase: UpdatePhase::Idle,
+                print_lab_enabled: false,
+                pulse_enabled: false,
+                telemetry_reader: &fake_telemetry,
+            },
+        );
+        let loop_titles: Vec<&str> = snap
+            .payload
+            .needs_attention
+            .items
+            .iter()
+            .filter(|i| i.source == "open_loop")
+            .map(|i| i.title.as_str())
+            .collect();
+        assert_eq!(loop_titles, vec!["Review camera reconnect logs"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_snooze_and_accept_round_trip_with_fake_clock() {
+        let dir = tmp_dir("pin-snooze-accept");
+        let t0 = 1_750_000_000_000u64;
+        let hour = 60 * 60 * 1000u64;
+        let mut store = OpenLoopsStore::default();
+        anticipation::ingest(
+            &mut store,
+            &[anticipation::LoopDraft {
+                key: "check-logs".into(),
+                next_action: Some("Check gateway logs".into()),
+                why_now: Some("Timeout seen in last run".into()),
+                target_artifact: Some("gateway.log".into()),
+                status: "open".into(),
+                ..Default::default()
+            }],
+            &[],
+            t0,
+        );
+        anticipation::save(&dir, &store).unwrap();
+
+        let fake_telemetry = |name: &str| Err(format!("offline: {name}"));
+        let snap_at = |ts| {
+            collect_with(
+                &dir,
+                ts,
+                LiveInputs {
+                    decisions: Vec::new(),
+                    helper_ids: HashSet::new(),
+                    bg_jobs: Vec::new(),
+                    updates_sources: None,
+                    update_phase: UpdatePhase::Idle,
+                    print_lab_enabled: false,
+                    pulse_enabled: false,
+                    telemetry_reader: &fake_telemetry,
+                },
+            )
+        };
+
+        // Pin starts 14d window once; survives past 72h.
+        assert!(pin_open_loop(&dir, "open_loop:check-logs", true, t0 + hour).unwrap());
+        let pinned_snap = snap_at(t0 + 80 * hour);
+        let row = &pinned_snap.payload.needs_attention.items[0];
+        assert!(row.pinned);
+        assert_eq!(row.why_now.as_deref(), Some("Timeout seen in last run"));
+        assert_eq!(row.target_artifact.as_deref(), Some("gateway.log"));
+        let labels: Vec<&str> = row.actions.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(labels, vec!["Continue", "Pinned", "Snooze", "Dismiss"]);
+
+        // Re-pin after unpinning before 72h keeps the original extended_window_start_ms.
+        assert!(!pin_open_loop(&dir, "check-logs", false, t0 + 2 * hour).unwrap());
+        assert!(pin_open_loop(&dir, "check-logs", true, t0 + 50 * hour).unwrap());
+        let after_repin = anticipation::load(&dir);
+        assert_eq!(
+            after_repin.loops[0].extended_window_start_ms,
+            Some(t0 + hour)
+        );
+        assert_eq!(
+            after_repin.loops[0].expires_ms,
+            t0 + hour + anticipation::EXTENDED_EXPIRE_MS
+        );
+
+        // Snooze with default 24h hides immediately and returns at until_ms.
+        let until = snooze_open_loop(&dir, "check-logs", None, t0 + 80 * hour).unwrap();
+        assert_eq!(until, t0 + 80 * hour + anticipation::DEFAULT_SNOOZE_MS);
+        assert_eq!(
+            snap_at(t0 + 81 * hour)
+                .payload
+                .needs_attention
+                .counts
+                .open_loops,
+            0
+        );
+        assert_eq!(snap_at(until).payload.needs_attention.counts.open_loops, 1);
+
+        // Custom snooze & accept idempotency.
+        let custom =
+            snooze_open_loop(&dir, "check-logs", Some(t0 + 120 * hour), t0 + 105 * hour).unwrap();
+        assert_eq!(custom, t0 + 120 * hour);
+        assert!(accept_open_loop(&dir, "check-logs", t0 + 121 * hour).unwrap());
+        let accepted_store = anticipation::load(&dir);
+        assert!(accepted_store.loops[0].accepted);
+        assert_eq!(
+            accepted_store.loops[0].extended_window_start_ms,
+            Some(t0 + hour)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

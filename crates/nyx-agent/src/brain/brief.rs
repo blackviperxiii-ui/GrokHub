@@ -937,6 +937,22 @@ fn names_game(t: &str, ws: &[&str]) -> bool {
     any_word(ws, GAME_WORDS) || whole_phrase(t, GAME_TITLE_PHRASES)
 }
 
+/// Finding people to play with or arranging a session: conversational, not a
+/// file/system change. Tuning, breakage, code, and desktop asks stay out.
+fn is_social_play(t: &str, ws: &[&str]) -> bool {
+    if is_gaming(t, ws) || system_change(t, ws) || any_word(ws, CODE_WORDS) {
+        return false;
+    }
+    if any_word(ws, DESKTOP_WORDS) && !whole_phrase(t, NOT_DESKTOP_PHRASES) {
+        return false;
+    }
+    let people = any_word(
+        ws,
+        &["duo", "squad", "teammate", "teammates", "lfg"],
+    );
+    people || (is_scheduling(t, ws) && (names_game(t, ws) || people))
+}
+
 /// The ask is about when or with whom to play.
 fn is_scheduling(t: &str, ws: &[&str]) -> bool {
     any_word(ws, SCHEDULE_WORDS) || whole_phrase(t, SCHEDULE_PHRASES)
@@ -1664,6 +1680,79 @@ pub fn is_follow_up(text: &str) -> bool {
     only_goes_on(&t, &BriefInput::default())
 }
 
+/// Words too common to count as shared task keywords across asks.
+const TOPIC_STOP: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "your", "you", "have", "has",
+    "was", "were", "are", "been", "being", "into", "onto", "about", "then", "than",
+    "them", "they", "their", "what", "when", "where", "which", "while", "will",
+    "would", "could", "should", "please", "just", "make", "made", "need", "wants",
+    "want", "like", "also", "still", "only", "some", "more", "most", "over", "under",
+    "after", "before", "again", "once", "open", "done", "task", "asked", "change",
+    "result", "checked", "work", "working", "keep", "going", "continue", "finish",
+];
+
+/// True when `ask` shares a concrete file/repo/task keyword with unfinished work.
+fn shares_work_keywords(ask: &str, unfinished: &[String]) -> bool {
+    if unfinished.is_empty() {
+        return false;
+    }
+    let ask_l = ask.to_lowercase();
+    let ask_tokens: Vec<&str> = ask_l
+        .split(|c: char| !c.is_alphanumeric() && c != '.' && c != '_' && c != '-')
+        .filter(|w| w.len() >= 4 && !TOPIC_STOP.contains(w))
+        .collect();
+    if ask_tokens.is_empty() {
+        return false;
+    }
+    let blob = unfinished.join(" ").to_lowercase();
+    let unfinished_tokens: Vec<&str> = blob
+        .split(|c: char| !c.is_alphanumeric() && c != '.' && c != '_' && c != '-')
+        .filter(|w| w.len() >= 4 && !TOPIC_STOP.contains(w))
+        .collect();
+    ask_tokens
+        .iter()
+        .any(|a| unfinished_tokens.iter().any(|u| u == a))
+}
+
+/// Deterministic local topic-switch detection (no network/model): the new
+/// message is clearly unrelated to unfinished work in the same chat.
+///
+/// Continuations ("continue", "keep going", "finish the repo task") and asks
+/// that share file/repo/task keywords with the unfinished work are not switches.
+/// Prior unfinished items stay saved; callers skip re-injecting them for this turn.
+pub fn is_topic_switch(input: &BriefInput<'_>, unfinished: &[String]) -> bool {
+    if unfinished.is_empty() || input.background {
+        return false;
+    }
+    let t = input.text.trim().to_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    let ws = words(&t);
+    let mut rest = t.as_str();
+    for p in POLITE {
+        rest = rest.strip_prefix(p).map(str::trim_start).unwrap_or(rest);
+    }
+    let rest_words = words(rest);
+    if only_goes_on(&t, input) || points_back(&t, &ws, &rest_words, input) {
+        return false;
+    }
+    if shares_work_keywords(&t, unfinished) {
+        return false;
+    }
+    let Some(brief) = rules(&BriefInput {
+        recent: &[],
+        anchor: None,
+        ..*input
+    }) else {
+        return false;
+    };
+    matches!(
+        brief.intent,
+        Intent::Chat | Intent::Question | Intent::Creative | Intent::Image
+    ) || is_social_play(&t, &ws)
+}
+
 /// "yeah could use that info": a go-ahead word, then nothing new named
 /// (LO-51). A new subject after it ("yeah what about the boss") is a new ask.
 fn go_ahead(ws: &[&str]) -> bool {
@@ -1805,12 +1894,20 @@ pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
         Intent::Task
     } else if casual || bare_verb {
         Intent::Chat
-    } else if QUESTION_WORDS.contains(&first) || t.ends_with('?') || library || game_help {
+    } else if QUESTION_WORDS.contains(&first)
+        || t.ends_with('?')
+        || library
+        || game_help
+        || is_social_play(&t, &ws)
+    {
         // Library / tips asks with no verb still need a specialist, not None.
+        // "Find a duo tonight" / arranging a game session is a social ask, not
+        // a file-mutation task with "the asked change is made" (and not Chat,
+        // so Home chips stay out of small-talk).
         Intent::Question
     } else if gaming || game {
-        // "Cyberpunk settings on this PC" or "Find a duo" with no verb is
-        // still sorted here, not by a silent fall-through to the model.
+        // "Cyberpunk settings on this PC" with no verb is still sorted here,
+        // not by a silent fall-through to the model.
         Intent::Task
     } else if ws.len() <= 4 && CHAT_WORDS.contains(&first) {
         Intent::Chat
@@ -3104,12 +3201,93 @@ mod pc_health_tests {
         let duo = sort("Find a duo tonight");
         assert_eq!(
             (duo.intent, duo.domain.as_str(), duo.by.as_str()),
-            (Intent::Task, "general", "rules")
+            (Intent::Question, "general", "rules")
         );
+        assert_eq!(
+            duo.done,
+            vec!["answered first".to_string(), "no task offered".to_string()]
+        );
+        assert!(!duo
+            .done
+            .iter()
+            .any(|d| d == "the asked change is made" || d == "result checked"));
         assert_eq!(sort("Fix my stutter").domain, "gaming");
         assert_eq!(sort("Plan my week").domain, "planning");
         assert_eq!(sort("Plan my weekend").domain, "planning");
         assert_eq!(sort("Roast my build").domain, "loadout");
+    }
+
+    #[test]
+    fn social_and_casual_asks_skip_the_change_task_checklist() {
+        for ask in [
+            "Find a duo tonight",
+            "looking for a squad",
+            "lfg for ranked",
+            "what should we play tonight",
+        ] {
+            let b = sort(ask);
+            assert!(
+                !b.done
+                    .iter()
+                    .any(|d| d == "the asked change is made" || d == "result checked"),
+                "{ask}: {:?}",
+                b.done
+            );
+        }
+        let edit = sort("rename the login button label in settings.rs");
+        assert_eq!(edit.intent, Intent::Task);
+        assert!(
+            edit.done.contains(&"the asked change is made".into())
+                || edit.done.contains(&"it builds".into())
+                || edit.domain == "code"
+                || edit.domain == "files"
+                || edit.domain == "desktop",
+            "{:?}",
+            edit
+        );
+    }
+
+    #[test]
+    fn topic_switch_stands_down_unrelated_social_asks() {
+        let unfinished = vec![
+            "the asked change is made".into(),
+            "result checked".into(),
+            "fix nyx-coding-gate-test-repo auth".into(),
+        ];
+        let duo = BriefInput {
+            text: "Find a duo tonight",
+            ..Default::default()
+        };
+        assert!(is_topic_switch(&duo, &unfinished));
+        assert!(!is_topic_switch(
+            &BriefInput {
+                text: "continue",
+                ..Default::default()
+            },
+            &unfinished
+        ));
+        assert!(!is_topic_switch(
+            &BriefInput {
+                text: "keep going",
+                ..Default::default()
+            },
+            &unfinished
+        ));
+        assert!(!is_topic_switch(
+            &BriefInput {
+                text: "finish the repo task",
+                ..Default::default()
+            },
+            &unfinished
+        ));
+        assert!(!is_topic_switch(
+            &BriefInput {
+                text: "continue working on the repo",
+                ..Default::default()
+            },
+            &unfinished
+        ));
+        assert!(!is_topic_switch(&duo, &[]));
     }
 
     #[test]
