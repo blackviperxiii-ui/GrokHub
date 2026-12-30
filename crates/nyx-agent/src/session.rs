@@ -57,7 +57,10 @@ enum Record {
         /// turns carried a time, and side-call usage, have none.
         at: Option<u64>,
     },
-    /// Replaces every earlier item. Later items append after this prefix.
+    /// Rebuilds the *model* context from `items`. The person's visible
+    /// transcript keeps every earlier saved line; only the turn's own
+    /// items (see `own`) that were never saved on their own lines are
+    /// recovered for display.
     Compaction {
         items: Vec<InputItem>,
         /// How many of the last items are the own items of a turn that
@@ -1881,6 +1884,25 @@ fn drop_slots(records: &mut Vec<Record>, doomed: &[Slot]) {
             }
         }
     }
+    // Display keeps the original Top lines across compaction. When a Kept
+    // copy is forgotten from the model context, drop the matching Top line
+    // too so the chat view forgets the same turn.
+    let mut also_top: Vec<usize> = Vec::new();
+    for &(i, ref js) in &kept {
+        if let Some(Record::Compaction { items, .. }) = records.get(i) {
+            for &j in js {
+                if let Some(target) = items.get(j) {
+                    for (ti, rec) in records.iter().enumerate() {
+                        if let Record::Item(item) = rec {
+                            if shows_same(item, target) {
+                                also_top.push(ti);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for (i, js) in kept {
         if let Some(Record::Compaction { items, own, .. }) = records.get_mut(i) {
             let first_own = items.len() - *own;
@@ -1895,7 +1917,7 @@ fn drop_slots(records: &mut Vec<Record>, doomed: &[Slot]) {
     }
     let mut i = 0;
     records.retain(|_| {
-        let keep = !doomed.contains(&Slot::Top(i));
+        let keep = !doomed.contains(&Slot::Top(i)) && !also_top.contains(&i);
         i += 1;
         keep
     });
@@ -2821,42 +2843,28 @@ fn replay_items(records: &[Record]) -> Vec<InputItem> {
     items
 }
 
-/// Items before a compaction marker drop out of the transcript. Usage lines stay.
+/// Display transcript: keep every original saved line. A compaction marker
+/// never drops or replaces earlier visible records. Non-artifact items from
+/// the compaction that were never saved on their own lines (the `own` tail,
+/// or a kept ask/reply with no Top copy) are appended once. Model context
+/// still uses [`replay_items`].
 fn visible_records(records: &[Record]) -> Vec<Record> {
     let mut out = Vec::new();
     for record in records {
         match record {
-            Record::Compaction { items, own, .. } => {
-                // The compacting turn's thoughts, saved just before it.
-                let since = out
-                    .iter()
-                    .rposition(|entry| matches!(entry, Record::Usage { .. }))
-                    .map_or(0, |at| at + 1);
-                let thoughts: Vec<Record> = if *own == 0 {
-                    Vec::new()
-                } else {
-                    out[since..]
-                        .iter()
-                        .filter(|entry| matches!(entry, Record::Thought(_)))
-                        .cloned()
-                        .collect()
-                };
-                out.retain(|entry| {
-                    matches!(
-                        entry,
-                        Record::Usage { .. }
-                            | Record::Reaction { .. }
-                            | Record::ReplyLink { .. }
-                            | Record::TurnRoute { .. }
-                            | Record::TurnOpen { .. }
-                            | Record::BackgroundDelivery(_)
-                            | Record::FailedCalls(_)
-                    )
-                });
-                let first_own = items.len() - own;
-                for (j, item) in items.iter().enumerate() {
-                    if j == first_own {
-                        out.extend(thoughts.iter().cloned());
+            Record::Compaction { items, .. } => {
+                // Thoughts of a mid-turn compact sit just before the marker
+                // and are already in `out`. Recover any compaction item that
+                // is not an artifact and not already present as a saved line.
+                for item in items {
+                    if crate::compact::is_compaction_message(item) {
+                        continue;
+                    }
+                    if out.iter().any(|entry| match entry {
+                        Record::Item(existing) => shows_same(existing, item),
+                        _ => false,
+                    }) {
+                        continue;
                     }
                     out.push(Record::Item(item.clone()));
                 }
@@ -3447,27 +3455,144 @@ mod tests {
         };
         assert_eq!(forget_message(id, what).unwrap(), Forgotten::Removed);
         let info = load_session(id).unwrap();
+        // Display keeps the full original transcript (minus the forgotten
+        // reply). Compaction artifacts never appear as chat lines.
         assert_eq!(
             message_pairs(&info)
                 .into_iter()
                 .map(|(_, text)| text)
                 .collect::<Vec<_>>(),
             [
-                format!(
-                    "{}\n[image]",
-                    crate::compact::message_text(&summary_of("Dock."))
-                ),
-                "and the bar\n[image]".to_string()
+                "fix the dock\n[image]".to_string(),
+                "On it.".to_string(),
+                "and the bar\n[image]".to_string(),
             ],
-            "the reply is gone"
+            "the reply is gone; summary stays model-only"
         );
         let times = user_turn_times(&info);
         assert_eq!(times.len(), 2, "{times:?}");
         assert_eq!(times[1], Some(2_000));
         assert_ne!(times[0], Some(2_000));
-        // The deleted reply's saved copy is still under the compaction, so it
-        // counts with what the compaction hid.
-        assert_eq!(compacted_messages(&info), 3);
+        // Forget removes the reply from both the compaction's kept items and
+        // its original Top line, so only the first ask+reply stay hidden.
+        assert_eq!(compacted_messages(&info), 2);
+    }
+
+    #[test]
+    fn shown_rows_keep_full_history_and_hide_compaction_artifacts() {
+        let (_dir, _guard) = isolated("display-keep");
+        let id = "native-display-keep";
+        let usage = Usage::default();
+        record_turn(id, "/work", "grok-4.7", &sample_items(), &usage, "", "fix").unwrap();
+        let second = [user("and the bar"), assistant("Done.")];
+        record_turn(id, "/work", "grok-4.7", &second, &usage, "", "bar").unwrap();
+        let ledger = user(
+            "<harness_ledger>\nKept by the app from the tool calls themselves.\n\
+             Files written:\n- /home/user/SPEC.md\n</harness_ledger>",
+        );
+        let rules = user(
+            "<standing_rules>\nKeep it short.\n\
+             <dangerous_actions>\nnone\n</dangerous_actions>\n</standing_rules>",
+        );
+        let summary = summary_of("Fixed the dock and the bar.");
+        let roof = [user("now the roof"), assistant("Roof done.")];
+        let kept = [
+            summary.clone(),
+            ledger.clone(),
+            rules.clone(),
+            roof[0].clone(),
+            roof[1].clone(),
+        ];
+        record_compacted_turn(id, "/work", "grok-4.7", &kept, (2, 0), &[], &usage, "").unwrap();
+        let info = load_session(id).unwrap();
+
+        let texts: Vec<String> = shown_rows(&info)
+            .into_iter()
+            .filter_map(|row| match row {
+                ShownRow::Message { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("fix the dock")),
+            "original ask stays: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "On it."),
+            "original reply stays: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("and the bar")),
+            "second ask stays: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Done."),
+            "second reply stays: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("now the roof")),
+            "compacting turn's own ask is recovered: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Roof done."),
+            "compacting turn's own reply is recovered: {texts:?}"
+        );
+        for artifact in [
+            "This session is being continued",
+            "<harness_ledger>",
+            "<standing_rules>",
+            "<conversation_summary>",
+            "<dangerous_actions>",
+        ] {
+            assert!(
+                texts.iter().all(|t| !t.contains(artifact)),
+                "artifact {artifact:?} leaked into display: {texts:?}"
+            );
+        }
+
+        let md = export_markdown(id).unwrap();
+        assert!(md.contains("fix the dock"), "{md}");
+        assert!(md.contains("and the bar"), "{md}");
+        assert!(md.contains("now the roof"), "{md}");
+        assert!(!md.contains("<harness_ledger>"), "{md}");
+        assert!(!md.contains("<standing_rules>"), "{md}");
+        assert!(!md.contains("This session is being continued"), "{md}");
+
+        // Model context still gets the compacted rebuild.
+        let replay_text: String = info
+            .input()
+            .iter()
+            .filter_map(|item| match item {
+                InputItem::Message { content, .. } => Some(
+                    content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContentPart::InputText(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        assert!(
+            replay_text.contains("This session is being continued"),
+            "model still sees the summary: {replay_text}"
+        );
+        assert!(
+            replay_text.contains("<harness_ledger>"),
+            "model still sees the ledger: {replay_text}"
+        );
+        assert!(
+            replay_text.contains("<standing_rules>"),
+            "model still sees standing rules: {replay_text}"
+        );
+        assert!(
+            !replay_text.contains("fix the dock"),
+            "model context is compacted, not the full transcript: {replay_text}"
+        );
     }
 
     #[test]
@@ -3879,7 +4004,9 @@ mod tests {
         assert_eq!(
             shown(id),
             pairs(&[
-                ("user", "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation."),
+                ("user", "fix the dock"),
+                ("thought", "An old thought."),
+                ("assistant", "On it."),
                 ("thought", "Roof first."),
                 ("thought", "Roof checked."),
                 ("user", "now the roof"),
@@ -3892,8 +4019,16 @@ mod tests {
         };
         assert_eq!(forget_message(id, what).unwrap(), Forgotten::Removed);
         let after = shown(id);
-        assert_eq!(after.len(), 2, "{after:?}");
-        assert_eq!(after[1], ("user".to_string(), "now the roof".to_string()));
+        assert_eq!(
+            after,
+            pairs(&[
+                ("user", "fix the dock"),
+                ("thought", "An old thought."),
+                ("assistant", "On it."),
+                ("user", "now the roof"),
+            ]),
+            "{after:?}"
+        );
     }
 
     #[test]
@@ -4937,7 +5072,12 @@ mod tests {
         assert_eq!(loaded.usage.cost_in_usd_ticks, 12);
         let pairs = transcript_pairs(&loaded);
         assert!(pairs.iter().any(|(_, text)| text.contains("keep me")));
-        assert!(!pairs.iter().any(|(_, text)| text.contains("OLD_TOPIC")));
+        // Display keeps the original turns; only the model input is compacted.
+        assert!(pairs.iter().any(|(_, text)| text.contains("OLD_TOPIC")));
+        assert!(!loaded
+            .input()
+            .iter()
+            .any(|item| format!("{item:?}").contains("OLD_TOPIC")));
         let raw = fs::read_to_string(session_file(id).unwrap()).unwrap();
         assert!(raw.contains("\"type\":\"compaction\""), "{raw}");
     }
@@ -5134,15 +5274,18 @@ mod tests {
             file.contains(r#"{"digest":"User: OLD_TOPIC\nAssistant: old reply","raw":"{ \"id\":\"cmp_7\", \"type\":\"compaction\",\"encrypted_content\":\"gAAAAB+x/y==\\u00e9\" }","type":"server_compaction"}"#),
             "{file}"
         );
-        assert_eq!(
-            export_markdown(id).unwrap(),
-            "# Renamed\n\n## Usage\n\n0 in · 0 out · API credits\n\n\
-             _Earlier conversation compacted_\n\n## Assistant\n\nkeep me\n\n\
-             ## Usage\n\n0 in · 0 out · API credits\n"
-        );
+        let md = export_markdown(id).unwrap();
+        assert!(md.contains("OLD_TOPIC"), "{md}");
+        assert!(md.contains("old reply"), "{md}");
+        assert!(md.contains("keep me"), "{md}");
+        assert!(md.contains(&format!("_{COMPACTED_NOTE}_")), "{md}");
         assert_eq!(
             transcript_pairs(&loaded),
-            vec![("assistant".to_string(), "keep me".to_string())]
+            vec![
+                ("user".to_string(), "OLD_TOPIC\n[image]".to_string()),
+                ("assistant".to_string(), "old reply".to_string()),
+                ("assistant".to_string(), "keep me".to_string()),
+            ]
         );
     }
 

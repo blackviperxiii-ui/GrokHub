@@ -1,10 +1,11 @@
 //! What the person sees in chat vs what the model keeps in history.
 //!
-//! Harness steering (`<cabin-note>`, `<background-notice>`) and discarded
-//! attempt stubs stay model-only. Stall "Blocked after N… Tell the user…"
-//! instructions are rewritten to a plain friendly line. Assistant prose never
-//! shows raw MCP tool ids (`notion__notion-get-self`); those stay inside
-//! collapsed tool rows.
+//! Harness steering (`<cabin-note>`, `<background-notice>`), compaction
+//! artifacts (`<harness_ledger>`, `<standing_rules>`, conversation summary),
+//! and discarded attempt stubs stay model-only. Stall "Blocked after N…
+//! Tell the user…" instructions are rewritten to a plain friendly line.
+//! Assistant prose never shows raw MCP tool ids (`notion__notion-get-self`);
+//! those stay inside collapsed tool rows.
 
 /// Stub left in the model's history when a failed draft is withdrawn.
 pub const DISCARDED_ATTEMPT: &str = "(previous attempt discarded)";
@@ -19,11 +20,31 @@ const BLOCKED_TELL_USER: &str =
 
 const CABIN_NOTE_OPEN: &str = "<cabin-note>";
 const NOTICE_OPEN: &str = "<background-notice>";
+const LEDGER_OPEN: &str = "<harness_ledger>";
+const STANDING_OPEN: &str = "<standing_rules>";
+const CONVERSATION_SUMMARY_OPEN: &str = "<conversation_summary>";
+const PRIOR_SUMMARY_OPEN: &str = "<prior_conversation_summary>";
+/// How a compaction summary (or the digest that stands in for one) opens.
+/// Matched as a prefix so shorter saved digests still hide.
+const SUMMARY_PREAMBLE: &str = "This session is being continued from a previous conversation";
 
 /// True when `text` is an app note for the model, not something the person typed.
 pub fn is_harness_steering_text(text: &str) -> bool {
     let t = text.trim_start();
     t.starts_with(CABIN_NOTE_OPEN) || t.starts_with(NOTICE_OPEN)
+}
+
+/// True when `text` is a compaction artifact for the model (summary, ledger,
+/// standing rules), not something the person typed. Matches only when the
+/// message opens with the artifact, so a normal ask that merely mentions a
+/// tag name in prose still shows.
+pub fn is_compaction_artifact_text(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with(SUMMARY_PREAMBLE)
+        || t.starts_with(LEDGER_OPEN)
+        || t.starts_with(STANDING_OPEN)
+        || t.starts_with(CONVERSATION_SUMMARY_OPEN)
+        || t.starts_with(PRIOR_SUMMARY_OPEN)
 }
 
 /// True when `text` is (or contains) the stall ladder's model-only Blocked line.
@@ -64,44 +85,67 @@ pub fn is_discarded_attempt_text(text: &str) -> bool {
     text.trim() == DISCARDED_ATTEMPT
 }
 
-/// Drop harness steering blocks that leaked into a stored or streamed string.
+/// Drop harness steering and compaction-artifact blocks that leaked into a
+/// stored or streamed string.
 pub fn strip_harness_steering(text: &str) -> String {
-    if !text.contains(CABIN_NOTE_OPEN) && !text.contains(NOTICE_OPEN) {
+    let tags: &[(&str, &str)] = &[
+        (CABIN_NOTE_OPEN, "</cabin-note>"),
+        (NOTICE_OPEN, "</background-notice>"),
+        (LEDGER_OPEN, "</harness_ledger>"),
+        (STANDING_OPEN, "</standing_rules>"),
+        (CONVERSATION_SUMMARY_OPEN, "</conversation_summary>"),
+        (PRIOR_SUMMARY_OPEN, "</prior_conversation_summary>"),
+    ];
+    if tags.iter().all(|(open, _)| !text.contains(open)) && !text.contains(SUMMARY_PREAMBLE) {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
-        let cabin = rest.find(CABIN_NOTE_OPEN);
-        let notice = rest.find(NOTICE_OPEN);
-        let start = match (cabin, notice) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
+        let preamble_at = rest.find(SUMMARY_PREAMBLE);
+        let next_tag = tags
+            .iter()
+            .filter_map(|(open, close)| rest.find(open).map(|at| (at, *close)))
+            .min_by_key(|(at, _)| *at);
+        enum Cut {
+            Preamble(usize),
+            Tag(usize, &'static str),
+        }
+        let cut = match (preamble_at, next_tag) {
+            (Some(p), Some((t, _))) if p <= t => Cut::Preamble(p),
+            (Some(p), None) => Cut::Preamble(p),
+            (_, Some((t, close))) => Cut::Tag(t, close),
             (None, None) => {
                 out.push_str(rest);
                 break;
             }
         };
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start..];
-        let close = if after_open.starts_with(CABIN_NOTE_OPEN) {
-            after_open.find("</cabin-note>")
-        } else {
-            after_open.find("</background-notice>")
-        };
-        match close {
-            Some(end) => {
-                let tag_end = if after_open.starts_with(CABIN_NOTE_OPEN) {
-                    end + "</cabin-note>".len()
+        match cut {
+            Cut::Preamble(start) => {
+                out.push_str(&rest[..start]);
+                let after = &rest[start + SUMMARY_PREAMBLE.len()..];
+                if let Some(sum_at) = after.find(CONVERSATION_SUMMARY_OPEN) {
+                    let from_sum = &after[sum_at..];
+                    match from_sum.find("</conversation_summary>") {
+                        Some(end) => {
+                            rest = from_sum[end + "</conversation_summary>".len()..]
+                                .trim_start_matches(['\r', '\n']);
+                        }
+                        None => break,
+                    }
                 } else {
-                    end + "</background-notice>".len()
-                };
-                rest = after_open[tag_end..].trim_start_matches(['\r', '\n']);
+                    rest = after.trim_start_matches(['\r', '\n', ' ']);
+                }
             }
-            None => {
-                // Unclosed block: drop the rest so a partial leak never shows.
-                break;
+            Cut::Tag(start, close) => {
+                out.push_str(&rest[..start]);
+                let after = &rest[start..];
+                match after.find(close) {
+                    Some(end) => {
+                        rest = after[end + close.len()..].trim_start_matches(['\r', '\n']);
+                    }
+                    None => break,
+                }
             }
         }
     }
@@ -179,7 +223,9 @@ pub fn hide_from_transcript(role: &str, text: &str) -> bool {
     if text.trim().is_empty() {
         return true;
     }
-    if role != "assistant" && is_harness_steering_text(text) {
+    if role != "assistant"
+        && (is_harness_steering_text(text) || is_compaction_artifact_text(text))
+    {
         return true;
     }
     if role == "assistant" && is_discarded_attempt_text(text) {
@@ -247,6 +293,52 @@ mod tests {
             "<cabin-note>\nRedirect: the last several steps\n</cabin-note>"
         ));
         assert!(!hide_from_transcript("user", "please continue"));
+    }
+
+    #[test]
+    fn hide_compaction_artifact_user_lines() {
+        let summary = "This session is being continued from a previous conversation that ran out of context. \
+             The summary below covers the earlier portion of the conversation.\n\n\
+             <conversation_summary>\nFixed the dock.\n</conversation_summary>";
+        assert!(is_compaction_artifact_text(summary));
+        assert!(hide_from_transcript("user", summary));
+        assert!(hide_from_transcript(
+            "user",
+            "<harness_ledger>\nKept by the app from the tool calls themselves.\nFiles written:\n- /home/user/SPEC.md\n</harness_ledger>"
+        ));
+        assert!(hide_from_transcript(
+            "user",
+            "<standing_rules>\nKeep it short.\n<dangerous_actions>\nnone\n</dangerous_actions>\n</standing_rules>"
+        ));
+        assert!(hide_from_transcript(
+            "user",
+            "<prior_conversation_summary>\nEarlier work.\n</prior_conversation_summary>"
+        ));
+        // A normal ask that only mentions a tag name still shows.
+        assert!(!hide_from_transcript(
+            "user",
+            "what does a <harness_ledger> look like?"
+        ));
+        assert!(!is_compaction_artifact_text(
+            "please continue from a previous conversation"
+        ));
+    }
+
+    #[test]
+    fn strip_removes_leaked_compaction_blocks_from_assistant_text() {
+        let raw = "Done.\n<harness_ledger>\nFiles written:\n- a.rs\n</harness_ledger>\n\
+                   <standing_rules>\nKeep going.\n</standing_rules>";
+        assert_eq!(scrub_visible_assistant_text(raw), "Done.");
+        let with_summary = format!(
+            "{SUMMARY_PREAMBLE}\n\n<conversation_summary>\nOld turns.\n</conversation_summary>\nOk."
+        );
+        assert_eq!(scrub_visible_assistant_text(&with_summary), "Ok.");
+        assert_eq!(
+            scrub_visible_assistant_text(&format!(
+                "{SUMMARY_PREAMBLE}\n\n<conversation_summary>\nOld turns.\n</conversation_summary>"
+            )),
+            ""
+        );
     }
 
     #[test]
