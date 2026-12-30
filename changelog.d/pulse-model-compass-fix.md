@@ -1,1 +1,0 @@
-- Docs: keep the 3D printing compass maps within the documentation test limits.
