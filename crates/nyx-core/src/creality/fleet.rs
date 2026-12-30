@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{Link, Ports, Target};
-use crate::print_alerts::{self, PrintAlertsLedger, PrinterKind};
+use crate::print_alerts::{self, PrintAlertsLedger, PrinterKind, SavedPrinter};
 
 pub const FLEET_FILE: &str = "creality-fleet.json";
 
@@ -96,6 +96,33 @@ impl Fleet {
         self.with_alert_printers(&ledger)
     }
 
+    /// The [`Self::known`] name of a print alert's printer, so Home can send its
+    /// controls directly. `None` unless the name leads to exactly that printer:
+    /// a control must never reach a different one.
+    pub fn alert_printer(&self, config_dir: &Path, alert_key: &str) -> Option<String> {
+        let ledger = std::fs::read_to_string(config_dir.join(print_alerts::LEDGER_FILE))
+            .ok()
+            .and_then(|t| serde_json::from_str::<PrintAlertsLedger>(&t).ok())?;
+        let ip_of = |saved: &SavedPrinter| Some(saved.endpoint.parse::<SocketAddr>().ok()?.ip());
+        let ip = ip_of(ledger.printers.get(alert_key)?)?;
+        // Two servers on one address share one fleet entry.
+        if ledger
+            .printers
+            .values()
+            .filter(|p| ip_of(p) == Some(ip))
+            .count()
+            > 1
+        {
+            return None;
+        }
+        let known = self.with_alert_printers(&ledger);
+        let at_ip = |t: &Target| matches!(&t.link, Link::Lan { ip: at, .. } if *at == ip);
+        let (name, _) = known.iter().find(|(_, t)| at_ip(t))?;
+        // Controls look a printer up by name, and the first match wins.
+        let (_, first) = known.iter().find(|(n, _)| n.eq_ignore_ascii_case(name))?;
+        at_ip(first).then(|| name.clone())
+    }
+
     fn with_alert_printers(&self, ledger: &PrintAlertsLedger) -> Vec<(String, Target)> {
         let mut all: Vec<(String, Target)> = self
             .printers
@@ -138,7 +165,6 @@ impl Fleet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::print_alerts::SavedPrinter;
 
     fn lan(ip: &str) -> Link {
         Link::Lan {
@@ -231,6 +257,54 @@ mod tests {
         assert!(Fleet::remove_known(&dir, "corner k1").unwrap());
         assert!(Fleet::load(&dir).unwrap().known(&dir).is_empty());
         assert!(!Fleet::remove_known(&dir, "missing").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_alert_printer_resolves_only_to_a_name_that_leads_back_to_it() {
+        let dir = tempfile_dir("fleet-alert-printer");
+        let saved = |endpoint: &str, name: &str| {
+            let printer = SavedPrinter {
+                endpoint: endpoint.into(),
+                kind: PrinterKind::Moonraker,
+                name: name.into(),
+                enabled: true,
+                api_key: None,
+            };
+            (endpoint.to_string(), printer)
+        };
+        let ledger = PrintAlertsLedger {
+            printers: [
+                saved("192.168.1.40:7125", "Alert name"),
+                saved("192.168.1.50:7125", "Bench"),
+                // Same name as the fleet's printer at another address.
+                saved("192.168.1.60:7125", "big one"),
+                // Two servers on one computer.
+                saved("192.168.1.70:5000", "Left"),
+                saved("192.168.1.70:5001", "Right"),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.join(print_alerts::LEDGER_FILE),
+            serde_json::to_vec(&ledger).unwrap(),
+        )
+        .unwrap();
+        let mut fleet = Fleet::default();
+        fleet.put(FleetPrinter {
+            name: "Big one".into(),
+            link: lan("192.168.1.40"),
+            key: None,
+        });
+
+        let name = |key: &str| fleet.alert_printer(&dir, key);
+        assert_eq!(name("192.168.1.40:7125").as_deref(), Some("Big one"));
+        assert_eq!(name("192.168.1.50:7125").as_deref(), Some("Bench"));
+        assert_eq!(name("192.168.1.60:7125"), None);
+        assert_eq!(name("192.168.1.70:5000"), None);
+        assert_eq!(name("192.168.1.99:7125"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

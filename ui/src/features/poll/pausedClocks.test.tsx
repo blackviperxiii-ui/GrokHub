@@ -174,6 +174,7 @@ const CLOCKS: Clock[] = [
         onDeepLink={() => {}}
         onAsk={() => {}}
         onAskNow={() => {}}
+        onResumeRun={() => {}}
         onReload={() => {}}
       />
     ),
