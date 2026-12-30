@@ -318,7 +318,7 @@ pub use tools::print3d::prepare::{
     set_output_observer as set_print_lab_output_observer,
     set_slicer_installer as set_print_lab_slicer_installer,
     slice_library_models as slice_print_lab_models, LibrarySlice as PrintLabSlice,
-    SliceReport as PrintLabSliceReport,
+    SliceProblem as PrintLabSliceProblem, SliceReport as PrintLabSliceReport,
 };
 pub use tools::print3d::set_change_observer as set_print_lab_change_observer;
 pub use tools::shell::command_with_dir;

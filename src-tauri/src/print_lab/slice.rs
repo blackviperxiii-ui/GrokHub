@@ -214,9 +214,15 @@ pub enum SliceState {
         calibration: bool,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         keep_slots: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        repair_note: Option<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        repairs: Vec<nyx_core::print3d::pipeline::SettingRepair>,
     },
     Failed {
         error: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        details: Option<String>,
     },
     Stopped,
 }
@@ -369,11 +375,12 @@ fn start(config: PathBuf, request: SliceStart, observer: Observer) -> Result<Sli
         let (ended, summary) = match result {
             Ok((done, saved)) => (done, Ok(format!("Saved {saved}"))),
             Err(_) if cancel.is_cancelled() => (SliceState::Stopped, Err(String::new())),
-            Err(error) => (
+            Err(problem) => (
                 SliceState::Failed {
-                    error: error.clone(),
+                    error: problem.message.clone(),
+                    details: problem.details,
                 },
-                Err(error),
+                Err(problem.message),
             ),
         };
         set(ended);
@@ -396,7 +403,7 @@ fn slice(
     profiles: &nyx_core::print3d::ResolvedProfiles,
     set: &dyn Fn(SliceState),
     stop: &dyn Fn() -> bool,
-) -> Result<(SliceState, String), String> {
+) -> Result<(SliceState, String), nyx_agent::PrintLabSliceProblem> {
     let report = |percent: Option<u8>, message: String| {
         set(SliceState::Running { percent, message });
     };
@@ -472,6 +479,8 @@ fn slice(
             filaments,
             calibration,
             keep_slots: request.keep_slots,
+            repair_note: done.repair_note,
+            repairs: done.repairs,
         },
         done.saved,
     ))
