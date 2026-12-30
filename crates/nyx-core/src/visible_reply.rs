@@ -105,8 +105,11 @@ impl VisibleReplyFilter {
                 let (release, _keep) = turn_timeline::split_at_last_sentence(&self.raw);
                 // Prefer completed sentences; otherwise stream the unfinished
                 // buffer live so cut-offs and short replies still emit Text.
+                // `split_at_last_sentence` trims trailing whitespace for timeline
+                // seams — restore it here so a trailing `\n` before `<chips>`
+                // (or after the last sentence) still streams.
                 let show = if !release.trim().is_empty() {
-                    release
+                    with_trailing_ws_after(&release, &self.raw)
                 } else {
                     self.raw.clone()
                 };
@@ -294,6 +297,25 @@ pub fn user_requested_writing(ask: &str) -> bool {
         return true;
     }
     has("word count") || has("explain the prompt") || has("show me a draft")
+}
+
+/// `release` plus any whitespace that still follows it in `raw`.
+fn with_trailing_ws_after(release: &str, raw: &str) -> String {
+    if release.is_empty() {
+        return String::new();
+    }
+    if let Some(at) = raw.find(release) {
+        let after = &raw[at + release.len()..];
+        let ws_len = after
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .map(char::len_utf8)
+            .sum::<usize>();
+        if ws_len > 0 {
+            return format!("{release}{}", &after[..ws_len]);
+        }
+    }
+    release.to_string()
 }
 
 fn merge_sealed(mut parts: VisibleParts, meta: &StepMeta) -> VisibleParts {
@@ -876,6 +898,23 @@ mod tests {
             "Plug it in.\n"
         );
         assert_eq!(crate::scrub_visible_assistant_text("\n"), "\n");
+    }
+
+    #[test]
+    fn filter_push_keeps_newline_before_chips_block() {
+        let mut filter = VisibleReplyFilter::new(StepMeta::default());
+        let full = "Plug it in, then pick it in Settings.\n<chips>\nask|Explain step two|Explain step two\nopen|automations|See automations\n</chips>";
+        let parts = filter.push(full);
+        assert_eq!(
+            parts.answer,
+            "Plug it in, then pick it in Settings.\n",
+            "push dropped trailing newline: {:?}",
+            parts.answer
+        );
+        assert!(
+            !parts.answer.contains("<chips>"),
+            "chips must stay out of the streamed answer"
+        );
     }
 
     #[test]

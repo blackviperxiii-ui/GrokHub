@@ -2024,11 +2024,15 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     reply = reply_fold.text().to_string();
                 }
                 UiEvent::TextReplace { text, .. } => {
-                    // Defense in depth: replaces come from VisibleStep, but
-                    // still scrub so a host never paints a leaked monologue.
-                    // `correct` keeps the draft mark so DraftDropped can discard.
+                    // Finish may re-send the full buffer including a trailing
+                    // `<chips>` block. Feed the trailer so follow-ups still
+                    // parse; do not re-run marker/tool-tag filters (those already
+                    // saw the streamed deltas). `correct` keeps the draft mark.
+                    *text = trailer.feed(text);
+                    *text = nyx_core::strip_prompt_echo(text, &echo);
                     let scrubbed =
                         nyx_core::scrub_visible_assistant_text_for(text, requested_writing);
+                    *text = scrubbed.clone();
                     reply_fold.correct(scrubbed);
                     reply = reply_fold.text().to_string();
                 }
