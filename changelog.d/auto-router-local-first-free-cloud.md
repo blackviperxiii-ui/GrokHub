@@ -1,0 +1,1 @@
+- Auto routing: the decision table now matches what Chat does. A small ask takes a model on this computer first, then a free cloud model, then a subscription or paid one.

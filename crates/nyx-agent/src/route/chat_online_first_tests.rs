@@ -1014,3 +1014,55 @@ fn auto_route_respects_local_first_toggle_when_not_gaming() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The model the live router gives a subscriber who also has a free OpenRouter
+/// account, for one ask.
+fn subscriber_route(label: &str, holder: Option<SidecarHolder>, warm: bool, text: &str) -> String {
+    let dir = setup_env(
+        label,
+        true,
+        true,
+        false,
+        Some(OpenRouterQuota {
+            state: OpenRouterState::FreeOnly,
+            is_free_tier: Some(true),
+            free_daily_remaining: Some(25),
+            ..OpenRouterQuota::default()
+        }),
+    );
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _holder = HolderGuard::set(holder);
+    let _on = warm.then(|| {
+        ForceOn::with(Some(Arc::new(CountingLocalRt {
+            calls: Arc::new(AtomicUsize::new(0)),
+        })))
+    });
+    let ep = non_holdout_session(label);
+    let call = RouteCall {
+        provider: "xai",
+        class: "chat:default",
+        model: XAI_MODEL,
+        episode: &ep,
+        session: &ep,
+        text,
+        ctx_tokens: 400,
+        providers: true,
+        ..RouteCall::default()
+    };
+    let d = live::decide(&dir, &call, NOW);
+    assert!(!d.route.no_route, "{:?}", d.route);
+    let _ = std::fs::remove_dir_all(dir);
+    d.route.model
+}
+
+#[test]
+fn live_subscriber_small_ask_goes_local_then_free_and_big_ask_goes_frontier() {
+    let small = "what port is HTTP on?";
+    let code = Some(SidecarHolder::Code);
+    let here = subscriber_route("sub-local", None, true, small);
+    assert!(local::is_local(&here), "{here}");
+    assert_eq!(subscriber_route("sub-free", None, false, small), OR_FREE);
+    assert_eq!(subscriber_route("sub-held", code, true, small), OR_FREE);
+    let big = "think hard: design a fault-tolerant Raft consensus engine and analyze split-brain recovery";
+    assert_eq!(subscriber_route("sub-big", None, true, big), XAI_MODEL);
+}

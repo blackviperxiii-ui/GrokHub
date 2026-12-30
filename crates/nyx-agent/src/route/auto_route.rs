@@ -142,6 +142,8 @@ pub struct FleetGpuCandidate {
 #[derive(Debug, Clone, Default)]
 pub struct AutoCtx<'a> {
     pub is_code: bool,
+    /// The ask needs tool calls. Code always does; casual Chat does not.
+    pub needs_tools: bool,
     pub local_first: bool,
     pub connectivity: NetState,
     pub gaming: bool,
@@ -189,17 +191,22 @@ fn pick_best_online(candidates: &[OnlineCandidate], is_code: bool) -> Option<&On
     })
 }
 
-fn pick_small_online(candidates: &[OnlineCandidate], is_code: bool) -> Option<&OnlineCandidate> {
+/// Cheapest first, so a `$0.00` free cloud model wins over a subscription.
+/// Equal cost goes to the prepaid or plan route, then to the better model.
+fn pick_small_online(
+    candidates: &[OnlineCandidate],
+    needs_tools: bool,
+) -> Option<&OnlineCandidate> {
     candidates.iter().min_by(|a, b| {
-        let tools_a = !is_code || a.supports_tools;
-        let tools_b = !is_code || b.supports_tools;
+        let tools_a = !needs_tools || a.supports_tools;
+        let tools_b = !needs_tools || b.supports_tools;
         tools_b
             .cmp(&tools_a)
-            .then_with(|| b.is_prepaid_or_plan.cmp(&a.is_prepaid_or_plan))
             .then_with(|| {
                 finite_score(a.estimated_cost_usd, f64::INFINITY)
                     .total_cmp(&finite_score(b.estimated_cost_usd, f64::INFINITY))
             })
+            .then_with(|| b.is_prepaid_or_plan.cmp(&a.is_prepaid_or_plan))
             .then_with(|| {
                 finite_score(b.quality_score, f64::NEG_INFINITY)
                     .total_cmp(&finite_score(a.quality_score, f64::NEG_INFINITY))
@@ -472,14 +479,17 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
         };
     }
 
-    // 5. Small ask: Code may use warm reliable local; Chat stays online-first;
-    // otherwise cheapest good fit (prepaid / plan routes first).
-    if ctx.is_code {
-        if let Some(loc) = ctx
-            .local
-            .as_ref()
-            .filter(|l| l.is_warm && l.fits_vram && l.supports_tools && !l.malformed_over_threshold)
-        {
+    // 5. Small ask: local first, then the cheapest online model. Code only
+    // takes a local model that is already warm; Chat may start one, but never
+    // while Code holds the sidecar. Gaming already returned at step 2.
+    let needs_tools = ctx.is_code || ctx.needs_tools;
+    if ctx.is_code || !ctx.code_holds_sidecar {
+        if let Some(loc) = ctx.local.as_ref().filter(|l| {
+            l.fits_vram
+                && !l.malformed_over_threshold
+                && (l.is_warm || !ctx.is_code)
+                && (l.supports_tools || !needs_tools)
+        }) {
             return AutoDecision {
                 target: AutoTarget::Local {
                     model: loc.model.clone(),
@@ -497,7 +507,7 @@ pub fn auto_route(_ask: &str, ctx: &AutoCtx<'_>) -> AutoDecision {
         }
     }
 
-    let small = pick_small_online(&ctx.online_candidates, ctx.is_code).expect("non-empty online");
+    let small = pick_small_online(&ctx.online_candidates, needs_tools).expect("non-empty online");
     AutoDecision {
         target: AutoTarget::Online {
             provider: small.provider.clone(),
@@ -557,6 +567,7 @@ mod tests {
     fn base_ctx() -> AutoCtx<'static> {
         AutoCtx {
             is_code: false,
+            needs_tools: false,
             local_first: false,
             connectivity: NetState::Online,
             gaming: false,
@@ -742,8 +753,9 @@ mod tests {
     }
 
     #[test]
-    fn small_ask_picks_prepaid_openrouter_and_no_usage_guard_changes_route() {
+    fn small_ask_picks_free_openrouter_and_no_usage_guard_changes_route() {
         let mut unmetered = base_ctx();
+        unmetered.local = None;
         unmetered.usage = UsageSnapshot {
             metered_connection: false,
             plan_pool_remaining_pct: Some(100),
@@ -772,6 +784,129 @@ mod tests {
         assert_eq!(d1.rule, d2.rule);
         assert_eq!(d1.planner_model, d2.planner_model);
         assert_ne!(d1.usage, d2.usage);
+    }
+
+    fn target_model(d: &AutoDecision) -> &str {
+        match &d.target {
+            AutoTarget::Online { model, .. } | AutoTarget::Local { model, .. } => model,
+            other => panic!("no model in {other:?}"),
+        }
+    }
+
+    /// A metered free model beside a frontier subscription.
+    fn free_and_plan() -> Vec<OnlineCandidate> {
+        vec![
+            online("xai", "grok-4.7", true, 0.02, 0.95),
+            online(
+                "openrouter",
+                "openrouter/vendor/small:free",
+                false,
+                0.0,
+                0.6,
+            ),
+        ]
+    }
+
+    #[test]
+    fn chat_small_ask_takes_the_eligible_local_before_a_frontier_plan() {
+        let mut ctx = base_ctx();
+        ctx.online_candidates = vec![online("xai", "grok-4.7", true, 0.02, 0.95)];
+        for warm in [true, false] {
+            // Casual chat needs neither tools nor a model that is already loaded.
+            let loc = ctx.local.as_mut().unwrap();
+            loc.is_warm = warm;
+            loc.supports_tools = false;
+            let d = auto_route("what is TLS?", &ctx);
+            assert_eq!(
+                d.target,
+                AutoTarget::Local {
+                    model: "local:qwen-coder".into(),
+                    cpu_only: false
+                }
+            );
+            assert_eq!(d.rule, "auto:small_fit");
+            assert!(d.gpu_load_allowed);
+        }
+    }
+
+    #[test]
+    fn small_ask_skips_a_local_model_that_cannot_serve_it() {
+        type Spoil = fn(&mut AutoCtx<'static>);
+        let cases: [(&str, Spoil); 5] = [
+            ("too big", |c| c.local.as_mut().unwrap().fits_vram = false),
+            ("bad tool calls", |c| {
+                c.local.as_mut().unwrap().malformed_over_threshold = true
+            }),
+            ("chat needs tools", |c| {
+                c.needs_tools = true;
+                c.local.as_mut().unwrap().supports_tools = false;
+            }),
+            ("code, not loaded", |c| {
+                c.is_code = true;
+                c.local.as_mut().unwrap().is_warm = false;
+            }),
+            ("gaming", |c| c.gaming = true),
+        ];
+        for (label, spoil) in cases {
+            let mut ctx = base_ctx();
+            spoil(&mut ctx);
+            let d = auto_route("quick question", &ctx);
+            assert!(
+                matches!(d.target, AutoTarget::Online { .. }),
+                "{label}: {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn small_ask_without_local_takes_the_free_model_over_a_subscription() {
+        let mut ctx = base_ctx();
+        ctx.local = None;
+        ctx.online_candidates = free_and_plan();
+        assert_eq!(
+            target_model(&auto_route("what is TLS?", &ctx)),
+            "openrouter/vendor/small:free"
+        );
+
+        // A free model that cannot call tools hands a tool ask to the plan.
+        ctx.needs_tools = true;
+        ctx.online_candidates[1].supports_tools = false;
+        assert_eq!(
+            target_model(&auto_route("check my calendar", &ctx)),
+            "grok-4.7"
+        );
+    }
+
+    #[test]
+    fn equal_cost_goes_to_the_plan_then_to_quality() {
+        let mut ctx = base_ctx();
+        ctx.local = None;
+        ctx.online_candidates = vec![
+            online("a", "metered-best", false, 0.01, 0.99),
+            online("b", "plan-weak", true, 0.01, 0.5),
+            online("c", "plan-strong", true, 0.01, 0.8),
+        ];
+        assert_eq!(target_model(&auto_route("hi", &ctx)), "plan-strong");
+    }
+
+    #[test]
+    fn chat_beside_code_takes_the_free_model_and_leaves_the_gpu_alone() {
+        let mut ctx = base_ctx();
+        ctx.code_holds_sidecar = true;
+        ctx.online_candidates = free_and_plan();
+        let d = auto_route("what is TLS?", &ctx);
+        assert_eq!(target_model(&d), "openrouter/vendor/small:free");
+        assert!(!d.gpu_load_allowed);
+    }
+
+    #[test]
+    fn big_chat_ask_still_goes_to_the_frontier_past_local_and_free() {
+        let mut ctx = base_ctx();
+        ctx.online_candidates = free_and_plan();
+        ctx.planned_steps = 3;
+        let d = auto_route("plan and build a site", &ctx);
+        assert_eq!(d.rule, "auto:big_online");
+        assert_eq!(target_model(&d), "grok-4.7");
     }
 
     #[test]
