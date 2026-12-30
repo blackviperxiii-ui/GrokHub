@@ -78,13 +78,10 @@ pub(super) fn handle_empty_reply(
             crate::post_check::came_up_empty(last_assistant, &kept.ran),
         );
     }
-    let notes = input.steer.drain();
-    if !notes.is_empty() {
-        for note in notes {
-            super::events::note_steer(input, &note);
-            // The person's word may change what a call finds.
-            state.repeats.clear();
-            history.push(super::events::user_message(&note, None));
+    if super::events::take_steers(input, history, &mut state.repeats) {
+        let rows = crate::session_tools::todos_for(input.conversation_id);
+        if !rows.is_empty() {
+            on_event(LoopEvent::Todos(rows));
         }
         return EmptyReplyOutcome::ContinueStep;
     }
@@ -178,6 +175,10 @@ pub(super) fn handle_empty_reply(
     // model call, before the end checks below read a reply it may
     // change.
     if take_steers(input, history, &mut state.repeats) {
+        let rows = crate::session_tools::todos_for(input.conversation_id);
+        if !rows.is_empty() {
+            on_event(LoopEvent::Todos(rows));
+        }
         return EmptyReplyOutcome::ContinueStep;
     }
     // An online model refused the task in words: the same request runs
@@ -525,6 +526,10 @@ pub(super) fn handle_empty_reply(
     // call, the Stop hook) also goes on: once the turn ends, a
     // queued steer is handed back unsent.
     if take_steers(input, history, &mut state.repeats) {
+        let rows = crate::session_tools::todos_for(input.conversation_id);
+        if !rows.is_empty() {
+            on_event(LoopEvent::Todos(rows));
+        }
         return EmptyReplyOutcome::ContinueStep;
     }
     // Last of the checks that can send the run back, so it grades the
@@ -634,6 +639,13 @@ pub(super) fn handle_empty_reply(
         if !banners.is_empty() {
             prepend_banner(history, on_event, &final_reply, banners.join("\n\n"));
         }
+    }
+    if input.depth == 0 && !drive_blocked && !final_reply.trim().is_empty() {
+        crate::session_tools::complete_final_text_step(
+            input.conversation_id,
+            &final_reply,
+            on_event,
+        );
     }
     EmptyReplyOutcome::Finish(StopReason::EndTurn, state.stop_hook_active)
 }

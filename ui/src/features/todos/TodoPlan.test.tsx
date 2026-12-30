@@ -306,4 +306,36 @@ describe("TodoPlan", () => {
     expect(screen.getAllByText("grok-code-fast")).toHaveLength(3);
     expect(screen.queryByText(/rung/)).toBeNull();
   });
+
+  it("renders each step title once per row, hides duplicate how text, and links checkbox via aria-labelledby", () => {
+    const dupes: TodoWire[] = [
+      {
+        id: "s1",
+        content: "Read the card",
+        status: "in_progress",
+        how: "  read   the CARD ",
+      },
+      {
+        id: "s2",
+        content: "Write the files",
+        status: "pending",
+        how: "Create index.ts",
+      },
+      {
+        id: "s1",
+        content: "Read the card",
+        status: "completed",
+        how: "  read   the CARD ",
+      },
+    ];
+    render(<TodoPlan todos={dupes} surface="pill" conversationId="c1" />);
+    const items = screen.getAllByRole("listitem");
+    expect(items).toHaveLength(2);
+    // Title appears only once in the row DOM (no duplicate hidden span or duplicate how).
+    expect(within(items[0]).getAllByText("Read the card")).toHaveLength(1);
+    const checkbox = within(items[0]).getByRole("checkbox", { name: "Read the card" });
+    expect(checkbox).not.toHaveAttribute("aria-label");
+    expect(checkbox).toHaveAttribute("aria-labelledby");
+    expect(within(items[1]).getByText("Create index.ts")).toBeVisible();
+  });
 });

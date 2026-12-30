@@ -37,6 +37,12 @@ impl MissionCheckStatus {
             _ => Self::Planned,
         }
     }
+
+    /// True when the step is completed (counted as done in Objectives),
+    /// regardless of whether the whole chat has been accepted for XP.
+    pub fn is_completed(self) -> bool {
+        matches!(self, Self::Verified | Self::Unverified)
+    }
 }
 
 /// Lifecycle of the one foreground mission.
@@ -231,6 +237,22 @@ impl MissionView {
             outcome,
             resume_ok: seed.resume_ok,
         })
+    }
+
+    /// Count completed checklist rows (verified or unverified), excluding cancelled rows.
+    pub fn done_count(&self) -> usize {
+        self.checklist
+            .iter()
+            .filter(|c| c.status != MissionCheckStatus::Cancelled && c.status.is_completed())
+            .count()
+    }
+
+    /// Count non-cancelled checklist rows.
+    pub fn total_count(&self) -> usize {
+        self.checklist
+            .iter()
+            .filter(|c| c.status != MissionCheckStatus::Cancelled)
+            .count()
     }
 
     /// One-line header for the Work tree.
@@ -473,10 +495,36 @@ mod tests {
     fn unfinished_completed_todos_without_verify_stay_unverified() {
         let item = MissionCheckStatus::from_todo("completed", false);
         assert_eq!(item, MissionCheckStatus::Unverified);
+        assert!(item.is_completed());
+        assert!(MissionCheckStatus::Verified.is_completed());
+        assert!(!MissionCheckStatus::Planned.is_completed());
+        assert!(!MissionCheckStatus::Attempted.is_completed());
+        assert!(!MissionCheckStatus::Cancelled.is_completed());
         assert_eq!(
             MissionCheckStatus::from_todo("pending", true).as_str(),
             "planned"
         );
+    }
+
+    #[test]
+    fn done_and_total_count_completed_steps_immediately_and_exclude_cancelled() {
+        let s = MissionSeed {
+            id: "chat:counts".into(),
+            title: "Card task".into(),
+            todos: vec![
+                ("1".into(), "Find card".into(), "completed".into()),
+                ("2".into(), "Read card".into(), "completed".into()),
+                ("3".into(), "Skip old".into(), "cancelled".into()),
+                ("4".into(), "Implement".into(), "in_progress".into()),
+            ],
+            todos_verified: false,
+            ..MissionSeed::default()
+        };
+        let m = MissionView::project(&s).expect("mission");
+        assert_eq!(m.done_count(), 2);
+        assert_eq!(m.total_count(), 3);
+        assert_eq!(m.checklist[0].status, MissionCheckStatus::Unverified);
+        assert_eq!(m.checklist[3].status, MissionCheckStatus::Attempted);
     }
 
     #[test]

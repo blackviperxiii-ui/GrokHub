@@ -16,16 +16,91 @@ use super::{strikes, LoopEvent, LoopIn, StopReason};
 /// over, so "edit, test, edit, test, edit, test" keeps going. A change made
 /// before counts like any call and starts only the other calls' counts over,
 /// so the same change made three times is refused on the third, and so are
-/// two changes that undo each other in turn. A steer starts every count over
-/// too.
+/// two changes that undo each other in turn.
 pub(super) const REPEAT_LIMIT: u32 = 2;
 
-/// How often each call ran, by [`repeat_key`], for [`REPEAT_LIMIT`].
+/// Maximum cached read entries kept in memory per run.
+pub(super) const READ_CACHE_MAX: usize = 128;
+/// Maximum bytes of full original output retained per cached read.
+const FULL_OUTPUT_MAX_BYTES: usize = 64 * 1024;
+/// Concise summary target for repeated-read responses (~60-120 tokens total).
+const SUMMARY_MAX_CHARS: usize = 240;
+/// Bounded excerpt returned after compaction removed the original output.
+const EXCERPT_MAX_CHARS: usize = 600;
+/// Required hint line returned on suppressed duplicate read-only calls.
+pub(crate) const ALREADY_FETCHED_HINT: &str = "Already fetched this turn — move to the next step.";
+/// Suppressed repeats without progress before escalating once via the ladder.
+pub(super) const ESCALATE_AFTER_SUPPRESSED: u32 = 3;
+/// Additional suppressed repeats after escalation (or when offline/no stronger
+/// model exists) before stopping cleanly with an honest message.
+pub(super) const STOP_AFTER_ESCALATE_SUPPRESSED: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ReadScope {
+    /// Local file read — invalidated by edits to this file or disk fingerprint mismatch.
+    File(std::path::PathBuf),
+    /// Directory/search/shell inspection of workspace — invalidated by any local file edit.
+    Workspace,
+    /// Connector/MCP read scoped to one server name (e.g. `notion`).
+    Connector(String),
+    /// Read whose side-effect scope is general (e.g. web fetch, memory, board_cards).
+    General,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedRead {
+    pub(super) key: String,
+    pub(super) fuzzy_key: Option<String>,
+    pub(super) tool: String,
+    pub(super) target_label: String,
+    pub(super) scope: ReadScope,
+    #[allow(dead_code)]
+    pub(super) full_output: String,
+    pub(super) summary: String,
+    pub(super) excerpt: String,
+    pub(super) compacted_since: bool,
+    pub(super) hit_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PersistentLoopAction {
+    None,
+    Escalate,
+    StopHonest,
+}
+
+#[derive(Debug, Default)]
+struct FailedReadState {
+    attempts: u32,
+    transient_retried: bool,
+}
+
+/// How often each call ran (by [`repeat_key`] for [`REPEAT_LIMIT`]), plus the
+/// per-run read-only duplicate guard cache. Isolated per `TurnState` (run/chat/subagent).
 #[derive(Debug, Default)]
 pub(super) struct Repeats {
     counts: HashMap<String, u32>,
     /// The changes made so far.
     changes: HashSet<String>,
+    /// Bounded in-memory cache of successful read-only calls for this run.
+    read_cache: Vec<CachedRead>,
+    /// Failed read-only call attempts by canonical key.
+    failed_reads: HashMap<String, FailedReadState>,
+    /// Suppressed duplicate reads since the last real progress (`Changed`/`Worked`).
+    suppressed_since_progress: u32,
+    /// True once escalation was attempted for the current repeat loop.
+    repeat_escalated: bool,
+    /// Suppressed duplicate reads since escalation attempt (or offline fallback).
+    suppressed_after_escalation: u32,
+    /// Pending escalation signal to consume after the tool batch finishes.
+    pending_escalate: bool,
+    /// Latest user steer text received during this run.
+    latest_steer: Option<String>,
+    /// When the latest user steer explicitly requested a refresh/recheck,
+    /// allow fresh reads until satisfied (cleared once a fresh read executes).
+    allow_fresh_read: bool,
+    /// Short descriptions of real work completed this run (for honest loop stop).
+    done_notes: Vec<String>,
 }
 
 impl Repeats {
@@ -33,10 +108,854 @@ impl Repeats {
         self.counts.get(key).copied().unwrap_or(0)
     }
 
-    pub(super) fn clear(&mut self) {
+    /// Clear only write-repeat counts on model handoff while preserving the
+    /// read cache, latest steer, and repeat-loop counters.
+    pub(super) fn clear_write_counts_for_handoff(&mut self) {
         self.counts.clear();
         self.changes.clear();
     }
+
+    /// Latest user steering instruction seen in this run.
+    pub(super) fn latest_steer(&self) -> Option<&str> {
+        self.latest_steer.as_deref()
+    }
+
+    /// Compact summary of already-fetched reads for compaction and escalation context.
+    pub(super) fn already_read_summary(&self) -> Vec<String> {
+        self.read_cache
+            .iter()
+            .rev()
+            .take(10)
+            .rev()
+            .map(|entry| {
+                let fact = clip_chars(&entry.summary, 100);
+                if entry.target_label.is_empty() {
+                    format!("{}: {}", entry.tool, fact)
+                } else {
+                    format!("{} ({}): {}", entry.tool, entry.target_label, fact)
+                }
+            })
+            .collect()
+    }
+
+    /// Record a user steer while retaining cached reads and repeat tracking.
+    pub(super) fn on_steer(&mut self, note: &str) {
+        let trimmed = note.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.latest_steer = Some(trimmed.to_string());
+        if steer_requests_refresh(trimmed) {
+            self.allow_fresh_read = true;
+        }
+        // Let the user's new instruction trigger fresh write attempts if needed,
+        // without wiping the read cache or loop suppression history.
+        self.counts.retain(|k, _| self.changes.contains(k));
+    }
+
+    /// Concise top-priority steer reminder listing already-fetched data and the
+    /// current open step, or `None` when nothing has been cached yet.
+    pub(super) fn steer_context_note(&self, session: &str) -> Option<String> {
+        let steer = self.latest_steer.as_deref()?;
+        if self.read_cache.is_empty() && !self.allow_fresh_read {
+            return None;
+        }
+        let mut lines = vec![format!(
+            "Top priority — follow the latest user instruction: {steer}"
+        )];
+        if !self.read_cache.is_empty() {
+            lines
+                .push("Already fetched this turn (do not re-read unless asked to refresh):".into());
+            for item in self.already_read_summary().into_iter().take(6) {
+                lines.push(format!("- {item}"));
+            }
+        }
+        if let Some((id, content)) = crate::session_tools::current_open_step(session) {
+            lines.push(format!("Next open step: Step {id} ({content})."));
+        }
+        Some(lines.join("\n"))
+    }
+
+    /// Mark all cached reads as compacted so subsequent hits return bounded
+    /// excerpts with useful facts rather than only a brief pointer.
+    pub(super) fn mark_compacted(&mut self) {
+        for entry in &mut self.read_cache {
+            entry.compacted_since = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_cached_reads(&self) -> bool {
+        !self.read_cache.is_empty()
+    }
+
+    /// Return the canonical read key if `call` is a cacheable read-only tool.
+    pub(super) fn canonical_read_key_for(workspace: &Path, call: &FunctionCall) -> Option<String> {
+        classify_read(workspace, call).map(|spec| spec.key)
+    }
+
+    fn specs_match_cached(entry: &CachedRead, spec: &ReadSpec) -> bool {
+        if entry.key == spec.key {
+            return true;
+        }
+        if entry.fuzzy_key.is_some() || spec.fuzzy_key.is_some() {
+            let ek = entry.fuzzy_key.as_deref().unwrap_or(&entry.key);
+            let sk = spec.fuzzy_key.as_deref().unwrap_or(&spec.key);
+            return ek == sk;
+        }
+        false
+    }
+
+    fn find_cached_index(&self, spec: &ReadSpec) -> Option<usize> {
+        self.read_cache
+            .iter()
+            .position(|entry| Self::specs_match_cached(entry, spec))
+    }
+
+    fn is_entry_stale_on_disk(&self, session: &str, entry: &CachedRead) -> bool {
+        if let ReadScope::File(ref path) = entry.scope {
+            if !session.is_empty() && tools::seen::changed_on_disk(Some(session), path) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if executing `call` would be suppressed by the read cache (used by
+    /// parallel batching to fall back to the sequential path).
+    pub(super) fn would_suppress_read(
+        &self,
+        session: &str,
+        workspace: &Path,
+        call: &FunctionCall,
+    ) -> bool {
+        if self.allow_fresh_read {
+            return false;
+        }
+        let Some(spec) = classify_read(workspace, call) else {
+            return false;
+        };
+        if let Some(idx) = self.find_cached_index(&spec) {
+            return !self.is_entry_stale_on_disk(session, &self.read_cache[idx]);
+        }
+        if let Some(fail) = self.failed_reads.get(&spec.key) {
+            if fail.attempts >= 2 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Check the per-run read-only cache before dispatching `call`. Returns
+    /// `Some(ToolOutput)` when the call should be suppressed without hitting the
+    /// tool/connector again.
+    pub(super) fn check_cached_read(
+        &mut self,
+        session: &str,
+        workspace: &Path,
+        call: &FunctionCall,
+    ) -> Option<ToolOutput> {
+        let spec = classify_read(workspace, call)?;
+        if self.allow_fresh_read {
+            // Let this fresh read execute and clear the matching cached copy first.
+            self.read_cache
+                .retain(|entry| !Self::specs_match_cached(entry, &spec));
+            self.failed_reads.remove(&spec.key);
+            return None;
+        }
+        if let Some(idx) = self.find_cached_index(&spec) {
+            if self.is_entry_stale_on_disk(session, &self.read_cache[idx]) {
+                self.read_cache.remove(idx);
+                return None;
+            }
+            self.read_cache[idx].hit_count = self.read_cache[idx].hit_count.saturating_add(1);
+            let entry = self.read_cache[idx].clone();
+            self.record_suppressed();
+            let text = format_cached_hint(
+                &entry,
+                session,
+                self.latest_steer.as_deref(),
+                self.suppressed_since_progress,
+            );
+            return Some(ToolOutput::ok(text));
+        }
+        if let Some(fail) = self.failed_reads.get(&spec.key) {
+            if fail.attempts >= 2 {
+                self.record_suppressed();
+                let open = crate::session_tools::current_open_step(session)
+                    .map(|(id, content)| format!(" Current open step: Step {id} ({content})."))
+                    .unwrap_or_default();
+                return Some(ToolOutput::err(format!(
+                    "not run: this exact read already failed twice. Fix the arguments or move to the next step.{open}"
+                )));
+            }
+        }
+        None
+    }
+
+    fn record_suppressed(&mut self) {
+        self.suppressed_since_progress = self.suppressed_since_progress.saturating_add(1);
+        if self.repeat_escalated {
+            self.suppressed_after_escalation = self.suppressed_after_escalation.saturating_add(1);
+        } else if self.suppressed_since_progress == ESCALATE_AFTER_SUPPRESSED {
+            self.pending_escalate = true;
+        }
+    }
+
+    /// Check whether the persistent-loop guard should escalate once or stop cleanly.
+    pub(super) fn persistent_loop_action(&mut self) -> PersistentLoopAction {
+        if self.pending_escalate && !self.repeat_escalated {
+            self.pending_escalate = false;
+            self.repeat_escalated = true;
+            self.suppressed_after_escalation = 0;
+            return PersistentLoopAction::Escalate;
+        }
+        if self.repeat_escalated
+            && self.suppressed_after_escalation >= STOP_AFTER_ESCALATE_SUPPRESSED
+        {
+            return PersistentLoopAction::StopHonest;
+        }
+        PersistentLoopAction::None
+    }
+
+    /// Honest chat message when a persistent repeat loop cannot progress further.
+    pub(super) fn honest_loop_stop_message(&self, session: &str) -> String {
+        let done = if !self.done_notes.is_empty() {
+            self.done_notes.join(", ")
+        } else if !self.read_cache.is_empty() {
+            let tools: Vec<String> = self
+                .read_cache
+                .iter()
+                .take(4)
+                .map(|r| {
+                    if r.target_label.is_empty() {
+                        r.tool.clone()
+                    } else {
+                        format!("{} ({})", r.tool, r.target_label)
+                    }
+                })
+                .collect();
+            format!("fetched {}", tools.join(", "))
+        } else {
+            "checked the available context".to_string()
+        };
+        let remaining = match crate::session_tools::current_open_step(session) {
+            Some((id, content)) => format!("Step {id} ({content}) is still open."),
+            None => "The remaining work is still open.".to_string(),
+        };
+        format!(
+            "I stopped because I kept repeating the same already-fetched read without making progress. \
+             So far I {done}. {remaining} Send a follow-up hint if you'd like me to continue."
+        )
+    }
+
+    /// Record the outcome of a real (non-suppressed) tool call: cache successful
+    /// reads, track failed reads, invalidate affected reads on writes, and reset
+    /// loop counters on real progress.
+    pub(super) fn note_tool_outcome(
+        &mut self,
+        workspace: &Path,
+        call: &FunctionCall,
+        output: &ToolOutput,
+        did: crate::stall::Did,
+    ) {
+        if crate::drive::is_session_tool(&call.name) {
+            return;
+        }
+        if !output.failed && matches!(did, crate::stall::Did::Changed | crate::stall::Did::Worked) {
+            self.suppressed_since_progress = 0;
+            self.repeat_escalated = false;
+            self.suppressed_after_escalation = 0;
+            self.pending_escalate = false;
+            self.allow_fresh_read = false;
+            if self.done_notes.len() < 8 {
+                let target = short_target_label(&call.name, &call.arguments);
+                let note = if target.is_empty() {
+                    call.name.clone()
+                } else {
+                    format!("{} ({})", call.name, target)
+                };
+                if !self.done_notes.contains(&note) {
+                    self.done_notes.push(note);
+                }
+            }
+            self.invalidate_on_change(workspace, call);
+            return;
+        }
+        if let Some(spec) = classify_read(workspace, call) {
+            if output.failed {
+                let is_transient = output.error_kind == Some(tools::ToolErrorKind::Transient);
+                let entry = self.failed_reads.entry(spec.key).or_default();
+                if is_transient && !entry.transient_retried {
+                    // Allow one real retry after a transient error.
+                    entry.transient_retried = true;
+                    entry.attempts = entry.attempts.max(1);
+                } else {
+                    entry.attempts = entry.attempts.saturating_add(1);
+                }
+            } else {
+                self.failed_reads.remove(&spec.key);
+                self.allow_fresh_read = false;
+                let entry = build_cached_read(spec, &output.text);
+                if let Some(existing) = self.read_cache.iter().position(|r| r.key == entry.key) {
+                    self.read_cache[existing] = entry;
+                } else {
+                    if self.read_cache.len() >= READ_CACHE_MAX {
+                        self.read_cache.remove(0);
+                    }
+                    self.read_cache.push(entry);
+                }
+            }
+            return;
+        }
+        if !output.failed {
+            // Unknown non-session successful call may have side effects.
+            self.invalidate_on_change(workspace, call);
+        }
+    }
+
+    /// Invalidate cached reads affected by a write, edit, connector update,
+    /// shell command with possible side effects, or checkpoint restore.
+    pub(super) fn invalidate_on_change(&mut self, workspace: &Path, call: &FunctionCall) {
+        if crate::drive::is_session_tool(&call.name) {
+            return;
+        }
+        if let Some(mcp) = crate::mcp::classify_call(&call.name, &call.arguments) {
+            if !mcp.read_only {
+                let server = mcp
+                    .target
+                    .split_once("__")
+                    .map(|(s, _)| s.to_ascii_lowercase());
+                if let Some(srv) = server {
+                    self.read_cache.retain(|entry| match &entry.scope {
+                        ReadScope::Connector(other) => other != &srv,
+                        ReadScope::General => !entry.tool.to_ascii_lowercase().contains(&srv),
+                        _ => true,
+                    });
+                } else {
+                    self.read_cache
+                        .retain(|entry| !matches!(entry.scope, ReadScope::Connector(_)));
+                }
+            }
+            return;
+        }
+        let changed_paths = tools::file_ops::changed_paths_in(&call.name, &call.arguments);
+        if !changed_paths.is_empty() {
+            let resolved: Vec<std::path::PathBuf> = changed_paths
+                .iter()
+                .filter_map(|raw| tools::reach(workspace, raw).ok())
+                .collect();
+            self.read_cache.retain(|entry| match &entry.scope {
+                ReadScope::File(path) => !resolved.iter().any(|changed| changed == path),
+                ReadScope::Workspace => false,
+                ReadScope::Connector(_) | ReadScope::General => true,
+            });
+            return;
+        }
+        if call.name == "run_terminal_command" {
+            let cmd = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                .ok()
+                .and_then(|v| {
+                    v.get("command")
+                        .and_then(|c| c.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            if crate::perm::shell_is_readonly(&cmd) && !crate::file_checkpoint::changes_files(&cmd)
+            {
+                return;
+            }
+            self.read_cache.clear();
+            return;
+        }
+        if call.name == "restore_point" || call.name == "repair_step" || call.name == "merge_work" {
+            self.read_cache.clear();
+            return;
+        }
+        // Any other unknown side-effecting tool invalidates all cached reads.
+        self.read_cache.clear();
+    }
+}
+
+fn steer_requests_refresh(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    [
+        "refresh",
+        "recheck",
+        "re-check",
+        "re-read",
+        "reread",
+        "fetch again",
+        "read again",
+        "check again",
+        "look again",
+        "reload",
+        "latest version",
+        "fresh copy",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let mut out: String = flat.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+fn build_cached_read(spec: ReadSpec, output: &str) -> CachedRead {
+    let full_output = if output.len() > FULL_OUTPUT_MAX_BYTES {
+        let mut end = FULL_OUTPUT_MAX_BYTES;
+        while end > 0 && !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        output[..end].to_string()
+    } else {
+        output.to_string()
+    };
+    let summary = clip_chars(output, SUMMARY_MAX_CHARS);
+    let excerpt = clip_chars(output, EXCERPT_MAX_CHARS);
+    CachedRead {
+        key: spec.key,
+        fuzzy_key: spec.fuzzy_key,
+        tool: spec.tool,
+        target_label: spec.target_label,
+        scope: spec.scope,
+        full_output,
+        summary,
+        excerpt,
+        compacted_since: false,
+        hit_count: 0,
+    }
+}
+
+fn format_cached_hint(
+    entry: &CachedRead,
+    session: &str,
+    latest_steer: Option<&str>,
+    suppressed_since_progress: u32,
+) -> String {
+    let body = if entry.compacted_since {
+        &entry.excerpt
+    } else {
+        &entry.summary
+    };
+    let mut out = format!("{ALREADY_FETCHED_HINT}\n");
+    if let Some(steer) = latest_steer.filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!(
+            "Follow latest instruction: {}\n",
+            clip_chars(steer, 120)
+        ));
+    }
+    if let Some((id, content)) = crate::session_tools::current_open_step(session) {
+        out.push_str(&format!(
+            "Open step: Step {id} ({}).\n",
+            clip_chars(&content, 80)
+        ));
+    }
+    if suppressed_since_progress >= 2 {
+        out.push_str("Do not call this read again — act on the current step now.\n");
+    }
+    out.push_str(&format!("Cached summary: {body}"));
+    out
+}
+
+#[derive(Debug, Clone)]
+struct ReadSpec {
+    key: String,
+    fuzzy_key: Option<String>,
+    tool: String,
+    target_label: String,
+    scope: ReadScope,
+}
+
+fn is_cacheable_native_read(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "list_dir"
+            | "grep"
+            | "glob"
+            | "lsp"
+            | "repo_map"
+            | "code_explore"
+            | "board_cards"
+            | "web_search"
+            | "web_fetch"
+            | "recall_memory"
+            | "session_search"
+            | "pulse_read"
+            | "scheduler_list"
+            | "tool_search"
+            | "search_tool"
+            | "local_ai_status"
+            | "models_check"
+            | "mods_search"
+            | "mods_detail"
+            | "mods_installed"
+            | "home_list_entities"
+            | "home_list_devices"
+            | "home_get_state"
+            | "home_list_services"
+            | "print3d_printers"
+            | "print3d_status"
+            | "print3d_preflight"
+            | "print3d_ledger_read"
+            | "print3d_history"
+            | "print3d_inspect"
+            | "print3d_profiles"
+            | "print_lab_models"
+            | "blender_inspect_scene"
+            | "cad_status"
+    )
+}
+
+fn is_never_cached(name: &str) -> bool {
+    matches!(
+        name,
+        "todo_write"
+            | "ask_user_question"
+            | "report_findings"
+            | "preference"
+            | "restore_point"
+            | "repair_step"
+            | "show_panel"
+            | "get_command_or_subagent_output"
+            | "spawn_subagent"
+            | "send_subagent_message"
+            | "merge_work"
+            | "merge_subagent_work"
+    ) || tools::file_ops::is_file_change(name)
+}
+
+fn canonical_tool_alias(name: &str) -> &str {
+    match name {
+        "search_tool" => "tool_search",
+        other => other,
+    }
+}
+
+fn is_hex_uuid_32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn normalize_uuid_str(s: &str) -> String {
+    let trimmed = s.trim();
+    // Direct 32-hex ID (no hyphens) or 36-char hyphenated UUID.
+    let stripped: String = trimmed.chars().filter(|c| *c != '-').collect();
+    if is_hex_uuid_32(&stripped)
+        && (trimmed.len() == 32
+            || (trimmed.len() == 36
+                && trimmed.as_bytes()[8] == b'-'
+                && trimmed.as_bytes()[13] == b'-'
+                && trimmed.as_bytes()[18] == b'-'
+                && trimmed.as_bytes()[23] == b'-'))
+    {
+        return stripped.to_ascii_lowercase();
+    }
+    // Notion page URL or collection:// URL containing a 32-hex or hyphenated UUID.
+    if let Some(rest) = trimmed.strip_prefix("collection://") {
+        let stripped: String = rest.chars().filter(|c| *c != '-').collect();
+        if is_hex_uuid_32(&stripped) {
+            return format!("collection://{}", stripped.to_ascii_lowercase());
+        }
+    }
+    if trimmed.contains("notion.so/") || trimmed.contains("notion.com/") {
+        if let Some(tail) = trimmed.split('?').next().and_then(|u| u.rsplit('/').next()) {
+            let candidate = tail.rsplit('-').next().unwrap_or(tail);
+            let stripped: String = candidate.chars().filter(|c| *c != '-').collect();
+            if is_hex_uuid_32(&stripped) {
+                return stripped.to_ascii_lowercase();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_search_field(key: &str) -> bool {
+    matches!(key, "query" | "q" | "search" | "text" | "keywords")
+}
+
+fn is_case_sensitive_field(key: &str) -> bool {
+    matches!(
+        key,
+        "pattern"
+            | "regex"
+            | "path"
+            | "file_path"
+            | "target_file"
+            | "old_string"
+            | "new_string"
+            | "command"
+    )
+}
+
+fn canonicalize_json(
+    value: &serde_json::Value,
+    key_hint: Option<&str>,
+    fuzzy_search: bool,
+) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut sorted = serde_json::Map::new();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                let v = &map[k];
+                if v.is_null() {
+                    continue;
+                }
+                // Drop known false default on board_cards so omitting and false match.
+                if k == "with_body" && v.as_bool() == Some(false) {
+                    continue;
+                }
+                let child = canonicalize_json(v, Some(k.as_str()), fuzzy_search);
+                sorted.insert(k.clone(), child);
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|v| canonicalize_json(v, key_hint, fuzzy_search))
+                .collect(),
+        ),
+        serde_json::Value::String(s) => {
+            let k = key_hint.unwrap_or("");
+            if is_case_sensitive_field(k) {
+                return serde_json::Value::String(s.trim().to_string());
+            }
+            let norm_id = normalize_uuid_str(s);
+            if norm_id != s.trim() {
+                return serde_json::Value::String(norm_id);
+            }
+            if is_search_field(k) {
+                let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                if fuzzy_search {
+                    let tokens: Vec<String> = collapsed
+                        .to_ascii_lowercase()
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|t| {
+                            !t.is_empty()
+                                && !matches!(
+                                    *t,
+                                    "the"
+                                        | "a"
+                                        | "an"
+                                        | "please"
+                                        | "for"
+                                        | "of"
+                                        | "to"
+                                        | "in"
+                                        | "my"
+                                )
+                        })
+                        .map(str::to_string)
+                        .collect();
+                    return serde_json::Value::String(tokens.join(" "));
+                }
+                return serde_json::Value::String(collapsed);
+            }
+            serde_json::Value::String(s.trim().to_string())
+        }
+        other => other.clone(),
+    }
+}
+
+fn normalize_path_arg(
+    workspace: &Path,
+    tool: &str,
+    args: &serde_json::Value,
+) -> Option<std::path::PathBuf> {
+    let raw = tools::tool_path_arg(tool, args)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = tools::reach(workspace, trimmed).unwrap_or_else(|_| {
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            workspace.join(p)
+        }
+    });
+    // Lexical cleanup if path doesn't exist on disk yet.
+    let mut clean = std::path::PathBuf::new();
+    for comp in resolved.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other),
+        }
+    }
+    Some(clean)
+}
+
+fn short_target_label(tool: &str, arguments: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return String::new();
+    };
+    let (inner_tool, inner_args) = if tool == "use_tool" {
+        let target = v.get("name").and_then(|n| n.as_str()).unwrap_or("").trim();
+        let inner = v.get("arguments").unwrap_or(&v);
+        (target, inner)
+    } else {
+        (tool, &v)
+    };
+    for key in [
+        "id",
+        "page_id",
+        "target_file",
+        "file_path",
+        "path",
+        "url",
+        "query",
+        "command",
+    ] {
+        if let Some(s) = inner_args.get(key).and_then(|x| x.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return clip_chars(trimmed, 48);
+            }
+        }
+    }
+    if inner_tool != tool && !inner_tool.is_empty() {
+        return inner_tool.to_string();
+    }
+    String::new()
+}
+
+fn classify_read(workspace: &Path, call: &FunctionCall) -> Option<ReadSpec> {
+    if is_never_cached(&call.name) {
+        return None;
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&call.arguments).unwrap_or_else(|_| serde_json::json!({}));
+
+    // Check MCP metadata first (handles both direct `server__tool` and `use_tool` wrapper).
+    if let Some(mcp) = crate::mcp::classify_call(&call.name, &call.arguments) {
+        if !mcp.read_only {
+            return None;
+        }
+        let inner_args = if call.name == "use_tool" {
+            parsed
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}))
+        } else {
+            parsed
+        };
+        let canon = canonicalize_json(&inner_args, None, false);
+        let fuzzy_val = canonicalize_json(&inner_args, None, true);
+        let key = format!("{}\n{}", mcp.target, canon);
+        let fuzzy_key = (fuzzy_val != canon).then(|| format!("{}\n{}", mcp.target, fuzzy_val));
+        let server = mcp
+            .target
+            .split_once("__")
+            .map(|(s, _)| s.to_ascii_lowercase())
+            .unwrap_or_else(|| mcp.target.to_ascii_lowercase());
+        return Some(ReadSpec {
+            key,
+            fuzzy_key,
+            tool: mcp.target,
+            target_label: short_target_label(&call.name, &call.arguments),
+            scope: ReadScope::Connector(server),
+        });
+    }
+
+    if call.name == "run_terminal_command" {
+        let cmd = parsed
+            .get("command")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .trim();
+        if cmd.is_empty()
+            || !crate::perm::shell_is_readonly(cmd)
+            || crate::file_checkpoint::changes_files(cmd)
+        {
+            return None;
+        }
+        let mut norm = parsed.clone();
+        if let Some(obj) = norm.as_object_mut() {
+            obj.insert(
+                "command".into(),
+                serde_json::Value::String(cmd.split_whitespace().collect::<Vec<_>>().join(" ")),
+            );
+        }
+        let canon = canonicalize_json(&norm, None, false);
+        return Some(ReadSpec {
+            key: format!("run_terminal_command\n{canon}"),
+            fuzzy_key: None,
+            tool: "run_terminal_command".into(),
+            target_label: clip_chars(cmd, 48),
+            scope: ReadScope::Workspace,
+        });
+    }
+
+    if !is_cacheable_native_read(&call.name) {
+        return None;
+    }
+    let tool = canonical_tool_alias(&call.name).to_string();
+    let mut norm_args = parsed.clone();
+    let scope = if tool == "read_file" {
+        if let Some(path) = normalize_path_arg(workspace, &tool, &parsed) {
+            if let Some(obj) = norm_args.as_object_mut() {
+                for k in ["target_file", "file_path", "path"] {
+                    if obj.contains_key(k) {
+                        obj.insert(
+                            k.into(),
+                            serde_json::Value::String(path.to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+            }
+            ReadScope::File(path)
+        } else {
+            ReadScope::Workspace
+        }
+    } else if matches!(
+        tool.as_str(),
+        "list_dir" | "grep" | "glob" | "lsp" | "repo_map" | "code_explore"
+    ) {
+        if let Some(path) = normalize_path_arg(workspace, &tool, &parsed) {
+            if let Some(obj) = norm_args.as_object_mut() {
+                if obj.contains_key("path") {
+                    obj.insert(
+                        "path".into(),
+                        serde_json::Value::String(path.to_string_lossy().into_owned()),
+                    );
+                }
+            }
+        }
+        ReadScope::Workspace
+    } else {
+        ReadScope::General
+    };
+    let canon = canonicalize_json(&norm_args, None, false);
+    let has_search = matches!(
+        tool.as_str(),
+        "web_search" | "tool_search" | "recall_memory" | "session_search" | "mods_search"
+    );
+    let fuzzy_val = if has_search {
+        canonicalize_json(&norm_args, None, true)
+    } else {
+        canon.clone()
+    };
+    let fuzzy_key = (has_search && fuzzy_val != canon).then(|| format!("{tool}\n{fuzzy_val}"));
+    Some(ReadSpec {
+        key: format!("{tool}\n{canon}"),
+        fuzzy_key,
+        target_label: short_target_label(&tool, &call.arguments),
+        tool,
+        scope,
+    })
 }
 
 pub(super) fn repeat_key(call: &FunctionCall) -> String {
@@ -67,7 +986,9 @@ pub(super) fn note_repeat(
     match did {
         crate::stall::Did::Waited => return,
         crate::stall::Did::Changed => {
-            let Repeats { counts, changes } = repeats;
+            let Repeats {
+                counts, changes, ..
+            } = repeats;
             if changes.insert(key.clone()) {
                 counts.clear();
             } else {
@@ -82,6 +1003,9 @@ pub(super) fn note_repeat(
                 repeats
                     .counts
                     .retain(|key, _| !reads_file(key, workspace, &file));
+                repeats
+                    .read_cache
+                    .retain(|entry| !matches!(&entry.scope, ReadScope::File(p) if p == &file));
             }
         }
     }
@@ -357,13 +1281,58 @@ pub(super) fn after_tool_batch(
         // model.
         on_event(LoopEvent::Thought(note.into()));
     }
-    for note in input.steer.drain() {
-        note_steer(input, &note);
-        state.repeats.clear();
+    match state.repeats.persistent_loop_action() {
+        PersistentLoopAction::Escalate => {
+            if !strikes::hand_off(
+                input,
+                history,
+                &kept.modified_paths,
+                "repeated already-fetched reads",
+                state,
+            ) {
+                let current = state
+                    .step_model
+                    .as_deref()
+                    .unwrap_or(input.model)
+                    .to_string();
+                if let Some(model) =
+                    crate::route::escalate::stronger_route(input.conversation_id, &current)
+                {
+                    if input.depth == 0 {
+                        crate::route::escalate::hold(input.conversation_id, &model);
+                    }
+                    state.step_model = Some(model);
+                }
+            }
+        }
+        PersistentLoopAction::StopHonest => {
+            let msg = state
+                .repeats
+                .honest_loop_stop_message(input.conversation_id);
+            stop_with_note(history, on_event, msg);
+            return Some(state.end(super::EndCause::RepeatCut, StopReason::EndTurn));
+        }
+        PersistentLoopAction::None => {}
+    }
+    let drained_steers = input.steer.drain();
+    for note in &drained_steers {
+        note_steer(input, note);
+        state.repeats.on_steer(note);
+        crate::session_tools::reopen_steps_for_steer(input.conversation_id, note);
         state.stall_tracker.reset();
         state.strikes.reset();
-        history.push(user_message(&note, None));
+        history.push(user_message(note, None));
     }
+    if !drained_steers.is_empty() {
+        if let Some(summary) = state.repeats.steer_context_note(input.conversation_id) {
+            history.push(cabin_note(&summary));
+        }
+    }
+    crate::compact::set_run_context(
+        input.conversation_id,
+        state.repeats.latest_steer(),
+        state.repeats.already_read_summary(),
+    );
     None
 }
 
@@ -425,5 +1394,257 @@ mod failed_check_ran_tests {
             Some(ToolErrorKind::Denied),
         );
         assert!(!failed_check_ran(&ran));
+    }
+}
+
+#[cfg(test)]
+mod read_repeat_guard_tests {
+    use super::*;
+    use crate::mcp::ResolvedMcp;
+    use crate::stall::Did;
+    use crate::tools::ToolErrorKind;
+
+    fn fn_call(id: &str, name: &str, args: &str) -> FunctionCall {
+        FunctionCall {
+            call_id: id.into(),
+            name: name.into(),
+            arguments: args.into(),
+        }
+    }
+
+    fn temp_ws(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("nyx-repeats-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello world\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn canonical_keys_match_json_order_whitespace_and_aliases() {
+        let ws = temp_ws("canon");
+        let a = fn_call(
+            "1",
+            "tool_search",
+            r#"{ "limit": 5, "query": "  find   docs " }"#,
+        );
+        let b = fn_call("2", "search_tool", r#"{"query":"find docs","limit":5}"#);
+        assert_eq!(
+            Repeats::canonical_read_key_for(&ws, &a),
+            Repeats::canonical_read_key_for(&ws, &b)
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn canonical_keys_normalize_equivalent_notion_ids_and_urls() {
+        let _guard = crate::mcp::set_test_classifier(|name, args| {
+            let target = if name == "use_tool" {
+                serde_json::from_str::<serde_json::Value>(args)
+                    .ok()
+                    .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string))?
+            } else {
+                name.to_string()
+            };
+            if target.starts_with("notion__") {
+                return Some(ResolvedMcp {
+                    target,
+                    read_only: !name.contains("update") && !args.contains("update"),
+                });
+            }
+            None
+        });
+        let ws = temp_ws("notion-ids");
+        let raw = fn_call(
+            "1",
+            "notion__fetch",
+            r#"{"id":"4463a07c31a28118a88fce02b488d1a3"}"#,
+        );
+        let dashed = fn_call(
+            "2",
+            "notion__fetch",
+            r#"{"id":"4463a07c-31a2-8118-a88f-ce02b488d1a3"}"#,
+        );
+        let url = fn_call(
+            "3",
+            "notion__fetch",
+            r#"{"id":"https://app.notion.com/p/Sample-Card-4463a07c31a28118a88fce02b488d1a3?source=copy"}"#,
+        );
+        let wrapped = fn_call(
+            "4",
+            "use_tool",
+            r#"{"name":"notion__fetch","arguments":{"id":"4463a07c-31a2-8118-a88f-ce02b488d1a3"}}"#,
+        );
+        let k_raw = Repeats::canonical_read_key_for(&ws, &raw).expect("raw key");
+        assert_eq!(
+            Some(k_raw.clone()),
+            Repeats::canonical_read_key_for(&ws, &dashed)
+        );
+        assert_eq!(
+            Some(k_raw.clone()),
+            Repeats::canonical_read_key_for(&ws, &url)
+        );
+        assert_eq!(Some(k_raw), Repeats::canonical_read_key_for(&ws, &wrapped));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn near_identical_search_queries_suppress_but_distinct_filters_do_not() {
+        let _guard = crate::mcp::set_test_classifier(|name, _| {
+            name.starts_with("notion__").then(|| ResolvedMcp {
+                target: name.to_string(),
+                read_only: true,
+            })
+        });
+        let ws = temp_ws("fuzzy-search");
+        let mut repeats = Repeats::default();
+        let c1 = fn_call("1", "notion__search", r#"{"query":"the  Ready Card"}"#);
+        let c2 = fn_call("2", "notion__search", r#"{"query":"ready card"}"#);
+        let c3 = fn_call(
+            "3",
+            "notion__search",
+            r#"{"query":"ready card","cursor":"page-2"}"#,
+        );
+
+        repeats.note_tool_outcome(&ws, &c1, &ToolOutput::ok("card-1 found"), Did::Looked);
+        assert!(repeats.check_cached_read("s1", &ws, &c2).is_some());
+        assert!(repeats.check_cached_read("s1", &ws, &c3).is_none());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn writes_session_tools_and_background_polling_are_never_cached() {
+        let _guard = crate::mcp::set_test_classifier(|name, _| {
+            if name == "notion__update_page" {
+                return Some(ResolvedMcp {
+                    target: name.to_string(),
+                    read_only: false,
+                });
+            }
+            None
+        });
+        let ws = temp_ws("never-cache");
+        for c in [
+            fn_call(
+                "1",
+                "write_file",
+                r#"{"target_file":"a.txt","content":"x"}"#,
+            ),
+            fn_call("2", "todo_write", r#"{"todos":[]}"#),
+            fn_call("3", "ask_user_question", r#"{"question":"ok?"}"#),
+            fn_call("4", "get_command_or_subagent_output", r#"{"id":"bg-1"}"#),
+            fn_call("5", "notion__update_page", r#"{"id":"abc"}"#),
+        ] {
+            assert!(
+                Repeats::canonical_read_key_for(&ws, &c).is_none(),
+                "must never cache {}",
+                c.name
+            );
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn invalidation_handles_file_writes_connector_writes_shell_restore_and_disk_change() {
+        let _guard = crate::mcp::set_test_classifier(|name, _| match name {
+            "notion__fetch" => Some(ResolvedMcp {
+                target: name.into(),
+                read_only: true,
+            }),
+            "notion__update_page" => Some(ResolvedMcp {
+                target: name.into(),
+                read_only: false,
+            }),
+            "github__get_issue" => Some(ResolvedMcp {
+                target: name.into(),
+                read_only: true,
+            }),
+            _ => None,
+        });
+        let ws = temp_ws("invalidate");
+        let file_path = ws.join("a.txt");
+        let mut r = Repeats::default();
+        let read_a = fn_call("1", "read_file", r#"{"target_file":"a.txt"}"#);
+        let read_notion = fn_call("2", "notion__fetch", r#"{"id":"p1"}"#);
+        let read_gh = fn_call("3", "github__get_issue", r#"{"id":"10"}"#);
+
+        tools::seen::note(Some("inv-s"), &file_path, b"hello world\n");
+        r.note_tool_outcome(&ws, &read_a, &ToolOutput::ok("hello world"), Did::Looked);
+        r.note_tool_outcome(
+            &ws,
+            &read_notion,
+            &ToolOutput::ok("notion body"),
+            Did::Looked,
+        );
+        r.note_tool_outcome(&ws, &read_gh, &ToolOutput::ok("gh body"), Did::Looked);
+
+        // Connector write invalidates only that server.
+        let upd = fn_call("4", "notion__update_page", r#"{"id":"p1"}"#);
+        r.note_tool_outcome(&ws, &upd, &ToolOutput::ok("updated"), Did::Changed);
+        assert!(r.check_cached_read("inv-s", &ws, &read_notion).is_none());
+        assert!(r.check_cached_read("inv-s", &ws, &read_gh).is_some());
+
+        // External disk fingerprint change invalidates file read via tools::seen.
+        std::fs::write(&file_path, "changed on disk\n").unwrap();
+        assert!(r.check_cached_read("inv-s", &ws, &read_a).is_none());
+
+        // Restore point clears all cached reads.
+        r.note_tool_outcome(&ws, &read_gh, &ToolOutput::ok("gh body"), Did::Looked);
+        let restore = fn_call("5", "restore_point", r#"{}"#);
+        r.note_tool_outcome(&ws, &restore, &ToolOutput::ok("restored"), Did::Changed);
+        assert!(!r.has_cached_reads());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn transient_failed_read_retries_once_then_suppresses() {
+        let ws = temp_ws("transient");
+        let mut r = Repeats::default();
+        let c = fn_call("1", "read_file", r#"{"target_file":"a.txt"}"#);
+        let mut transient = ToolOutput::err("timeout");
+        transient.error_kind = Some(ToolErrorKind::Transient);
+        r.note_tool_outcome(&ws, &c, &transient, Did::Nothing);
+        assert!(
+            r.check_cached_read("t1", &ws, &c).is_none(),
+            "first transient failure allows one retry"
+        );
+        r.note_tool_outcome(&ws, &c, &transient, Did::Nothing);
+        let blocked = r
+            .check_cached_read("t1", &ws, &c)
+            .expect("second failure suppresses");
+        assert!(blocked.failed);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn runs_are_isolated_and_alternating_loops_escalate_then_stop() {
+        let ws = temp_ws("alt-loop");
+        let mut r1 = Repeats::default();
+        let r2 = Repeats::default();
+        let a = fn_call("1", "read_file", r#"{"target_file":"a.txt"}"#);
+        let b = fn_call("2", "list_dir", r#"{"path":"."}"#);
+
+        r1.note_tool_outcome(&ws, &a, &ToolOutput::ok("file a"), Did::Looked);
+        r1.note_tool_outcome(&ws, &b, &ToolOutput::ok("dir ."), Did::Looked);
+        assert!(!r2.has_cached_reads(), "separate run must not share cache");
+
+        // Alternating A, B, A hits 3 suppressed repeats -> Escalate.
+        assert!(r1.check_cached_read("iso", &ws, &a).is_some());
+        assert_eq!(r1.persistent_loop_action(), PersistentLoopAction::None);
+        assert!(r1.check_cached_read("iso", &ws, &b).is_some());
+        assert_eq!(r1.persistent_loop_action(), PersistentLoopAction::None);
+        assert!(r1.check_cached_read("iso", &ws, &a).is_some());
+        assert_eq!(r1.persistent_loop_action(), PersistentLoopAction::Escalate);
+
+        // Two more suppressed repeats -> StopHonest.
+        assert!(r1.check_cached_read("iso", &ws, &b).is_some());
+        assert_eq!(r1.persistent_loop_action(), PersistentLoopAction::None);
+        assert!(r1.check_cached_read("iso", &ws, &a).is_some());
+        assert_eq!(
+            r1.persistent_loop_action(),
+            PersistentLoopAction::StopHonest
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

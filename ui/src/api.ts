@@ -184,6 +184,43 @@ export interface Decision {
   hard: boolean;
 }
 
+export type PlanOrigin = "user" | "nyx" | "legacy_unknown";
+
+export type PlanTrigger =
+  | "composer"
+  | "voice"
+  | "remote_user"
+  | "background"
+  | "proactive"
+  | "routine"
+  | "follow_up"
+  | "helper"
+  | "workflow"
+  | "migration";
+
+export type PlanState =
+  | "active"
+  | "waiting"
+  | "completed"
+  | "stopped"
+  | "retired"
+  | "dismissed";
+
+export interface PlanMeta {
+  planId: string;
+  conversationId: string;
+  runId: string;
+  activeRunId: string;
+  origin: PlanOrigin;
+  trigger?: PlanTrigger;
+  state: PlanState;
+  createdMs: number;
+  updatedMs: number;
+  finishedMs?: number;
+  revision: number;
+  boardCardId?: string;
+}
+
 export interface TodoWire {
   id: string;
   content: string;
@@ -200,6 +237,8 @@ export interface TodoWire {
   findings?: string[];
   decisions?: string[];
   verification?: { checks?: string[]; verdict: string };
+  kind?: string;
+  evidence?: string;
 }
 
 /** What a thought holds: a cloud model's summary, a local model's own words,
@@ -347,9 +386,10 @@ export type ChatEvent =
       id: string;
       prompt: string;
     }
-  | {
+    | {
       kind: "todos";
       todos: TodoWire[];
+      plan?: PlanMeta;
     }
   /** A rate-limit wait on the lead turn, or on a helper when `helper` is set.
    * Never saved as reply text. `state` is retrying, recovered, or cleared. */
@@ -3141,6 +3181,8 @@ export interface Mission {
   canAccept: boolean;
   /** The newest outcome is a success, so Undo has something to undo. */
   accepted: boolean;
+  /** Monotonic revision of the backing plan snapshot. */
+  planRevision?: number;
 }
 
 /** This week on the local clock, Monday first. */

@@ -23,8 +23,12 @@ const FILES_HEAD: &str = "Files written:";
 const COMMANDS_HEAD: &str = "Commands run, newest last:";
 const TODOS_HEAD: &str = "Work ledger:";
 const SCREENS_HEAD: &str = "Screenshots:";
+const ALREADY_READ_HEAD: &str = "Already fetched this turn:";
+const LATEST_STEER_HEAD: &str = "Latest user instruction:";
 /// Newest screenshots whose hash and window line the ledger keeps.
 const LEDGER_SCREENSHOTS: usize = 20;
+/// Maximum already-fetched entries kept in the compaction ledger.
+const LEDGER_ALREADY_READ: usize = 20;
 /// The head older ledgers used for the same list.
 const OLD_TODOS_HEAD: &str = "Open todos:";
 /// Files listed; the most recently written win.
@@ -34,12 +38,65 @@ pub(super) const LEDGER_COMMANDS: usize = 20;
 /// Characters kept from one command line.
 const COMMAND_CHARS: usize = 200;
 
+#[derive(Debug, Default, Clone)]
+struct RunContext {
+    latest_steer: Option<String>,
+    already_read: Vec<String>,
+}
+
+fn run_contexts() -> &'static std::sync::Mutex<std::collections::HashMap<String, RunContext>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, RunContext>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Update the compact in-memory run context (latest user steer and already-fetched
+/// read summary) carried into both server and local compaction ledgers.
+pub(crate) fn set_run_context(
+    conversation_id: &str,
+    latest_steer: Option<&str>,
+    already_read: Vec<String>,
+) {
+    if conversation_id.is_empty() {
+        return;
+    }
+    let mut map = run_contexts().lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(
+        conversation_id.to_string(),
+        RunContext {
+            latest_steer: latest_steer
+                .map(|s| one_line(s, COMMAND_CHARS))
+                .filter(|s| !s.is_empty()),
+            already_read: already_read
+                .into_iter()
+                .map(|s| one_line(&s, COMMAND_CHARS))
+                .filter(|s| !s.is_empty())
+                .take(LEDGER_ALREADY_READ)
+                .collect(),
+        },
+    );
+}
+
+/// Drop the transient run context when a turn ends.
+pub(crate) fn clear_run_context(conversation_id: &str) {
+    if conversation_id.is_empty() {
+        return;
+    }
+    run_contexts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(conversation_id);
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Ledger {
     files: Vec<String>,
     commands: Vec<String>,
     todos: Vec<String>,
     screenshots: Vec<String>,
+    latest_steer: Vec<String>,
+    already_read: Vec<String>,
 }
 
 /// One line, no tags that could close the ledger early.
@@ -75,6 +132,8 @@ fn prior_ledger(items: &[InputItem]) -> Ledger {
             COMMANDS_HEAD => list = Some(&mut ledger.commands),
             TODOS_HEAD | OLD_TODOS_HEAD => list = Some(&mut ledger.todos),
             SCREENS_HEAD => list = Some(&mut ledger.screenshots),
+            LATEST_STEER_HEAD => list = Some(&mut ledger.latest_steer),
+            ALREADY_READ_HEAD => list = Some(&mut ledger.already_read),
             _ => {
                 if let (Some(rest), Some(list)) = (line.strip_prefix("- "), list.as_deref_mut()) {
                     list.push(rest.to_string());
@@ -336,6 +395,27 @@ fn build(conversation_id: &str, folded: &[InputItem], modified_paths: &[String])
         let drop = ledger.screenshots.len() - LEDGER_SCREENSHOTS;
         ledger.screenshots.drain(..drop);
     }
+    if !conversation_id.is_empty() {
+        let ctx = run_contexts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(conversation_id)
+            .cloned();
+        if let Some(ctx) = ctx {
+            if let Some(steer) = ctx.latest_steer {
+                ledger.latest_steer = vec![steer];
+            }
+            for line in ctx.already_read {
+                if !ledger.already_read.iter().any(|seen| seen == &line) {
+                    ledger.already_read.push(line);
+                }
+            }
+            if ledger.already_read.len() > LEDGER_ALREADY_READ {
+                let drop = ledger.already_read.len() - LEDGER_ALREADY_READ;
+                ledger.already_read.drain(..drop);
+            }
+        }
+    }
     ledger
 }
 
@@ -351,6 +431,8 @@ pub(super) fn ledger_message(
     }
     let mut body = format!("{LEDGER_OPEN}\n{LEDGER_HEAD}\n");
     for (head, list) in [
+        (LATEST_STEER_HEAD, &ledger.latest_steer),
+        (ALREADY_READ_HEAD, &ledger.already_read),
         (FILES_HEAD, &ledger.files),
         (COMMANDS_HEAD, &ledger.commands),
         (TODOS_HEAD, &ledger.todos),

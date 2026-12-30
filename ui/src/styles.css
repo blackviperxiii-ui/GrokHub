@@ -13265,6 +13265,7 @@ fieldset.channel label {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .todo-plan-label {
@@ -13272,12 +13273,19 @@ fieldset.channel label {
   align-items: flex-start;
   gap: 8px;
   cursor: pointer;
+  min-width: 0;
+}
+
+.todo-plan-label input[type="checkbox"] {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .todo-plan-open {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: 8px;
   background: none;
   border: 0;
@@ -13288,6 +13296,13 @@ fieldset.channel label {
   cursor: pointer;
   min-width: 0;
   flex: 1;
+}
+
+.todo-plan-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .todo-plan-detail-window ul {
@@ -13320,6 +13335,7 @@ fieldset.channel label {
 
 .todo-plan-state {
   flex-shrink: 0;
+  white-space: nowrap;
   font-size: var(--font-caption);
   color: var(--muted);
 }
@@ -13332,6 +13348,7 @@ fieldset.channel label {
   padding-left: 24px;
   font-size: var(--font-caption);
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .todo-plan-work-head {
@@ -13340,12 +13357,14 @@ fieldset.channel label {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .todo-plan-expand {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: 8px;
   background: none;
   border: 0;

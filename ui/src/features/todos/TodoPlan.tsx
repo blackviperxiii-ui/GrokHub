@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useId,
   useRef,
   useState,
   type FormEvent,
@@ -15,6 +16,7 @@ import { errorText } from "../../errorText";
 import { TodoProgress } from "../../Progress";
 import { useModalFocus } from "../../ui";
 import { useRailSlot } from "../rail/RailContext";
+import { dedupeTodos, dismissPlan, publishManualToggle } from "./planStore";
 
 export type TodoSurface = "rail" | "pill" | "code" | "inline";
 
@@ -45,6 +47,19 @@ const STATE_TAGS: Record<string, string> = {
   failed: "Failed",
   cancelled: "Stopped",
 };
+
+function normalizeLabel(text: string): string {
+  return text.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+/** Returns `how` only when it adds information distinct from the step title. */
+export function distinctHow(content: string, how?: string | null): string | null {
+  if (!how) return null;
+  const trimmed = how.trim();
+  if (!trimmed) return null;
+  if (normalizeLabel(trimmed) === normalizeLabel(content)) return null;
+  return trimmed;
+}
 
 /** Milestone label for a work-order plan row. */
 export function workOrderPhase(todo: TodoWire): string {
@@ -90,10 +105,11 @@ export function summarizeTodos(todos: readonly TodoWire[]): {
   total: number;
   allDone: boolean;
 } {
-  const work = isWorkPlan(todos);
+  const deduped = dedupeTodos(todos);
+  const work = isWorkPlan(deduped);
   const rows: Array<{ todo: TodoWire; index: number }> = [];
   let done = 0;
-  todos.forEach((todo, index) => {
+  deduped.forEach((todo, index) => {
     // Plain plans hide cancelled steps; work-order plans keep them as stopped.
     if (todo.status === "cancelled" && !work) return;
     if (todo.status === "completed") done += 1;
@@ -144,6 +160,7 @@ function TodoTaskDetail({
     close.current?.focus();
   }, []);
   const tag = todoStateTag(todo);
+  const how = distinctHow(todo.content, todo.how);
   return (
     <div className="fix-backdrop" onClick={onClose}>
       <div
@@ -167,9 +184,9 @@ function TodoTaskDetail({
           </button>
         </div>
         {tag && <p className={`todo-plan-state todo-plan-state--${todo.status}`}>{tag}</p>}
-        {todo.how && (
+        {how && (
           <p>
-            <span className="side-strong">How</span> {todo.how}
+            <span className="side-strong">How</span> {how}
           </p>
         )}
         {todo.order && (
@@ -204,7 +221,7 @@ function TodoTaskDetail({
             )}
           </div>
         )}
-        {!todo.how && !todo.order && !(todo.findings?.length) && !todo.verification && (
+        {!how && !todo.order && !(todo.findings?.length) && !todo.verification && (
           <p className="todo-plan-how">No extra detail for this step yet.</p>
         )}
         {onComment && (
@@ -237,6 +254,7 @@ export function TodoPlan({
   onCommentPlan,
   onMarkDone,
 }: TodoPlanProps) {
+  const idPrefix = useId();
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [detailKey, setDetailKey] = useState<string | null>(null);
@@ -294,6 +312,7 @@ export function TodoPlan({
     void sessionToggleTodo(chat, index, nextDone).then(
       (next) => {
         if (chatRef.current === chat && toggleSeqRef.current.get(key) === nextSeq) {
+          publishManualToggle(chat, next);
           onTodos?.(next);
         }
       },
@@ -504,6 +523,8 @@ export function TodoPlan({
                 </li>
               );
             }
+            const plainHow = distinctHow(todo.content, todo.how);
+            const titleId = `${idPrefix}-todo-${index}`;
             return (
               <li
                 key={key}
@@ -513,21 +534,24 @@ export function TodoPlan({
                   <input
                     type="checkbox"
                     checked={checked}
-                    aria-label={todo.content}
+                    aria-labelledby={titleId}
                     onChange={() => handleToggle(index, !checked)}
                   />
                   <button
                     type="button"
                     className="todo-plan-open"
+                    aria-labelledby={tag ? `${titleId} ${titleId}-state` : titleId}
                     onClick={() => openDetail(key)}
                   >
-                    <span className="todo-plan-text">{todo.content}</span>
+                    <span id={titleId} className="todo-plan-text">{todo.content}</span>
                     {tag && (
-                      <span className={`todo-plan-state todo-plan-state--${todo.status}`}>{tag}</span>
+                      <span id={`${titleId}-state`} className={`todo-plan-state todo-plan-state--${todo.status}`}>
+                        {tag}
+                      </span>
                     )}
                   </button>
                 </div>
-                {!compact && !omitFiller && todo.how && <span className="todo-plan-how">{todo.how}</span>}
+                {!compact && !omitFiller && plainHow && <span className="todo-plan-how">{plainHow}</span>}
               </li>
             );
           })}
@@ -641,7 +665,10 @@ export function RailTodoPlan({
         onError={onError}
         onComment={onComment}
         onCommentPlan={onCommentPlan}
-        onMarkDone={() => setDismissedId(planId)}
+        onMarkDone={() => {
+          dismissPlan(conversationId, planId);
+          setDismissedId(planId);
+        }}
       />
     </section>
   );

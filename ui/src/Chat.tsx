@@ -73,7 +73,6 @@ import {
   type SlashHit,
   type Staged,
   type QuickChip,
-  type TodoWire,
   type Transcript,
   type TurnRead,
 } from "./api";
@@ -124,6 +123,13 @@ import { isPrintLabChat, PRINT_LAB_BUSY, printLabChat } from "./features/print-l
 import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
 import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
 import { RailTodoPlan, TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
+import {
+  beginPlanPoll,
+  publishLiveTodos,
+  publishManualToggle,
+  publishPolledTodos,
+  usePlanSnapshot,
+} from "./features/todos/planStore";
 import { TodoProgress } from "./Progress";
 import { useMinWidth } from "./features/rail/useMinWidth";
 import { NyxFace } from "./NyxFace";
@@ -1038,7 +1044,6 @@ function LogItem({
         <UserBubble
           text={item.text}
           pictures={item.pictures}
-          steered={item.steered}
           msgId={msgId}
           replyTo={item.replyTo}
           reactions={item.reactions}
@@ -1543,10 +1548,10 @@ function ChatInner({
   "use memo";
   const [conversationId, setConversationId] = useState(newConversationId);
   const [items, setItems] = useState<Item[]>([]);
-  const [sessionTodos, setSessionTodos] = useState<{ chat: string; todos: TodoWire[] }>({ chat: "", todos: [] });
+  const planSnapshot = usePlanSnapshot(conversationId);
   const [boardSent, setBoardSent] = useState<string | null>(null);
   const [pillOpen, setPillOpen] = useState(false);
-  const activeTodos = sessionTodos.chat === conversationId ? sessionTodos.todos : [];
+  const activeTodos = planSnapshot && !planSnapshot.dismissed ? planSnapshot.todos : [];
   const todoSummary = summarizeTodos(activeTodos);
   const needsYou = collectNeedsYou(items);
   const [density, setDensity] = useState<ActivityDensity>(loadActivityDensity);
@@ -2662,8 +2667,8 @@ function ChatInner({
         applyToChat(id, (now) => withHelperEvent(now, event));
         return;
       }
-      if (onScreen && event.kind === "todos") {
-        setSessionTodos({ chat: id, todos: event.todos });
+      if (event.kind === "todos") {
+        publishLiveTodos(id, event.todos, event.plan);
         return;
       }
       // An event that lands after the turn ended must not reopen it.
@@ -2732,12 +2737,13 @@ function ChatInner({
     let stopTasks: (() => void) | undefined;
     const loadTodos = () => {
       if (dropped) return;
+      const pollToken = beginPlanPoll(conversationId);
       getQueue?.(conversationId)?.then(
         (q) => {
           if (dropped || !q) return;
-          setSessionTodos({
-            chat: conversationId,
-            todos: q.todos.map((t) => ({
+          publishPolledTodos(
+            conversationId,
+            q.todos.map((t) => ({
               id: t.id,
               content: t.content,
               status: t.status,
@@ -2751,7 +2757,8 @@ function ChatInner({
               decisions: t.decisions,
               verification: t.verification,
             })),
-          });
+            pollToken,
+          );
         },
         () => {},
       );
@@ -4257,7 +4264,7 @@ function ChatInner({
                 conversationId={conversationId}
                 surface="pill"
                 linked={boardSent === conversationId}
-                onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next })}
+                onTodos={(next) => publishManualToggle(conversationId, next)}
                 onAddToBoard={() => {
                   void workboardAddFromSession(conversationId).then(
                     () => setBoardSent(conversationId),
@@ -4517,7 +4524,7 @@ function ChatInner({
               todos={activeTodos}
               conversationId={conversationId}
               linked={boardSent === conversationId}
-              onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next })}
+              onTodos={(next) => publishManualToggle(conversationId, next)}
               onAddToBoard={() => {
                 void workboardAddFromSession(conversationId).then(
                   () => setBoardSent(conversationId),

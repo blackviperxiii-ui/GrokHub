@@ -283,14 +283,23 @@ pub(super) fn hand_off(
         crate::route::escalate::strike_out(input.conversation_id);
     }
     let who = if free { "free cloud" } else { "on-device" };
-    let note = escalation_context(history, changed, who, why, &state.strikes.errors);
+    let already_read = state.repeats.already_read_summary();
+    let note = escalation_context(
+        history,
+        changed,
+        who,
+        why,
+        &state.strikes.errors,
+        state.repeats.latest_steer(),
+        &already_read,
+    );
     history.push(cabin_note(&note));
     state.strikes = Strikes {
         spent: true,
         left_free: free,
         ..Strikes::default()
     };
-    state.repeats.clear();
+    state.repeats.clear_write_counts_for_handoff();
     state.stall = crate::stall::Stall::default();
     state.stall_tracker.reset();
     state.schema_repairs = 0;
@@ -305,13 +314,19 @@ fn escalation_context(
     who: &str,
     why: &str,
     errors: &[String],
+    latest_steer: Option<&str>,
+    already_read: &[String],
 ) -> String {
     let (ask, tried) = crate::route::handoff::goal_facts(history);
     let mut note = format!(
         "[Escalation Context] The {who} model got stuck on {why}. You finish this turn: \
          start from the work below, and don't repeat what failed.\nThe ask: {ask}"
     );
+    if let Some(steer) = latest_steer.filter(|s| !s.trim().is_empty()) {
+        note.push_str(&format!("\nLatest user instruction: {}", steer.trim()));
+    }
     for (title, lines) in [
+        ("Already fetched this turn", already_read),
         ("Tried", tried.as_slice()),
         ("Files changed so far", changed),
         ("Last errors", errors),

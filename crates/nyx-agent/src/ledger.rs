@@ -209,6 +209,7 @@ pub fn land(session: &str, l: &Landing<'_>) {
         "stopped" => (State::Cancelled, "incomplete"),
         _ => (State::InProgress, "incomplete"),
     };
+    let mut completed_id = None;
     crate::session_tools::update_todos(session, |rows| {
         let Some(row) = rows
             .iter_mut()
@@ -217,6 +218,12 @@ pub fn land(session: &str, l: &Landing<'_>) {
             return false;
         };
         row.status = state.as_str().to_string();
+        if state == State::Completed {
+            row.evidence = Some(format!("helper:{}", l.worker));
+            completed_id = Some(row.id.clone());
+        } else {
+            row.evidence = None;
+        }
         row.model = Some(l.model.to_string()).filter(|m| !m.is_empty());
         row.rung = l.rung.or(row.rung);
         let said = one_line(l.report, FINDING_CHARS);
@@ -235,6 +242,9 @@ pub fn land(session: &str, l: &Landing<'_>) {
             .verdict = verdict.into();
         true
     });
+    if let Some(step_id) = completed_id {
+        crate::session_tools::record_helper_completion(session, &step_id, l.worker);
+    }
 }
 
 /// The note a turn carries when the last run stopped mid-turn and left

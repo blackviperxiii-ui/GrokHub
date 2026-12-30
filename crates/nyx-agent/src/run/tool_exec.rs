@@ -60,7 +60,6 @@ pub(super) fn execute_tool_batch(
     }
     // Per-step file checkpoints: one step id for this tool batch.
     let _ = crate::file_checkpoint::begin_step(input.conversation_id);
-    crate::session_tools::begin_step_work(input.conversation_id);
     // Spike-2b: a denied hard step stops the rest of this batch.
     let mut batch_failed = false;
     // The breaker counts replies, not calls: calls in one reply were all
@@ -98,6 +97,25 @@ pub(super) fn execute_tool_batch(
         }
         if stop_for_halt(input) {
             return BatchStepResult::Stop(StopReason::Halted);
+        }
+        // User steer priority: before starting any unstarted call in a batch,
+        // skip the rest with valid paired outputs so the steer lands next.
+        if call_i > 0 && !input.steer.is_empty() {
+            for skipped in &calls[call_i..] {
+                let output = ToolOutput::ok(
+                    "skipped: user sent a new instruction — follow the latest message next.",
+                );
+                emit_tool(
+                    on_event,
+                    &tool_id(skipped),
+                    skipped,
+                    "completed",
+                    &output.text,
+                    None,
+                );
+                push_refusal(history, input.conversation_id, skipped, output);
+            }
+            break;
         }
         if batch_failed {
             let output = ToolOutput::err(gate::NOT_EXECUTED);
@@ -318,6 +336,25 @@ pub(super) fn execute_tool_batch(
                 (output, Usage::default())
             }
             Decision::Run => {
+                if let Some(cached) =
+                    state
+                        .repeats
+                        .check_cached_read(input.conversation_id, input.workspace, call)
+                {
+                    emit_tool(on_event, &id, call, "in_progress", &call.arguments, None);
+                    emit_tool(
+                        on_event,
+                        &id,
+                        call,
+                        if cached.failed { "failed" } else { "completed" },
+                        &cached.text,
+                        None,
+                    );
+                    state.stall.note(crate::stall::Did::Nothing, &cached);
+                    push_refusal(history, input.conversation_id, call, cached);
+                    call_i += 1;
+                    continue;
+                }
                 prepare_code_panel_backup(input, call, &mut state.edited_files_in_turn, on_event);
                 note_tool(
                     input,
@@ -346,6 +383,14 @@ pub(super) fn execute_tool_batch(
             let did = crate::stall::Did::of(&call.name, &call.arguments, &output);
             did_for_nonstop = did;
             note_repeat(&mut state.repeats, input.workspace, call, &output, did);
+            state
+                .repeats
+                .note_tool_outcome(input.workspace, call, &output, did);
+            crate::compact::set_run_context(
+                input.conversation_id,
+                state.repeats.latest_steer(),
+                state.repeats.already_read_summary(),
+            );
             state.stall.note(did, &output);
             if let Some(step) =
                 state
@@ -616,7 +661,9 @@ fn check_pre_gate_policy(
         refuse_call(REQUEST_DONE, history, on_event);
         return Some(PreGateOutcome::RefusedAndContinue);
     }
-    if repeats.count(&key) >= REPEAT_LIMIT {
+    if repeats.count(&key) >= REPEAT_LIMIT
+        && !repeats.would_suppress_read(input.conversation_id, input.workspace, call)
+    {
         // Shown in the chat too, so a stalled step isn't silent.
         refuse_call(&super::repeat_refusal(&call.name), history, on_event);
         return Some(PreGateOutcome::Redirected(format!("repeat:{}", call.name)));
@@ -782,6 +829,7 @@ pub(crate) fn push_output(
     crate::session_tools::note_tool_on_active_step(
         conversation_id,
         &call.name,
+        &call.arguments,
         output.failed,
         &output.text,
     );
@@ -1482,15 +1530,25 @@ fn run_readonly_tool_batch(
     usage: &mut Usage,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> ReadonlyBatchOutcome {
+    if !input.steer.is_empty() {
+        return ReadonlyBatchOutcome::Fallback;
+    }
     let mut prepared = Vec::with_capacity(calls.len());
+    let mut seen_canon = HashSet::new();
     for call in calls {
         let key = repeat_key(call);
         let queued = prepared
             .iter()
             .filter(|(c, _, _): &&(&FunctionCall, String, _)| repeat_key(c) == key)
             .count() as u32;
-        if repeats.count(&key) + queued >= REPEAT_LIMIT || scope_refusal(input, call).is_some() {
-            // One at a time, so the refusal shows like any other.
+        let dup_canon = Repeats::canonical_read_key_for(input.workspace, call)
+            .is_some_and(|ck| !seen_canon.insert(ck));
+        if repeats.count(&key) + queued >= REPEAT_LIMIT
+            || repeats.would_suppress_read(input.conversation_id, input.workspace, call)
+            || dup_canon
+            || scope_refusal(input, call).is_some()
+        {
+            // One at a time, so the cached hint or refusal shows uniformly.
             return ReadonlyBatchOutcome::Fallback;
         }
         let id = tool_id(call);
@@ -1648,6 +1706,12 @@ fn run_readonly_tool_batch(
         }
         let did = crate::stall::Did::of(&call.name, &call.arguments, &output);
         note_repeat(repeats, input.workspace, call, &output, did);
+        repeats.note_tool_outcome(input.workspace, call, &output, did);
+        crate::compact::set_run_context(
+            input.conversation_id,
+            repeats.latest_steer(),
+            repeats.already_read_summary(),
+        );
         stall.note(did, &output);
         stall_tracker.note_batched_call(&call.name, &call.arguments, did, &output, &mut recovery);
         push_output(history, input.conversation_id, call, output);

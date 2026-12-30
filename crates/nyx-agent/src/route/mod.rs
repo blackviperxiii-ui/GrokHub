@@ -4021,7 +4021,12 @@ mod tests {
         assert_eq!(
             sent_effort(
                 &echo,
-                &req("grok-4.7", Some("xhigh"), &s, "fix the typo on line 3 of README.md"),
+                &req(
+                    "grok-4.7",
+                    Some("xhigh"),
+                    &s,
+                    "fix the typo on line 3 of README.md"
+                ),
                 "chat:default"
             )
             .as_deref(),
