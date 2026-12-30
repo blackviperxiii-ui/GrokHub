@@ -1028,7 +1028,9 @@ fn plate_gcode_index(name: &str) -> Option<u32> {
 fn cmp_plate_gcode(a: &str, b: &str) -> std::cmp::Ordering {
     match (plate_gcode_index(a), plate_gcode_index(b)) {
         (Some(left), Some(right)) => left.cmp(&right).then_with(|| a.cmp(b)),
-        _ => a.cmp(b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
     }
 }
 

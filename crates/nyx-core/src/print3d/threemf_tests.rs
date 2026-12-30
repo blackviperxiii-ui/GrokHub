@@ -355,6 +355,82 @@ fn plate_gcode_is_ordered_by_plate_number_not_by_name() {
     assert_eq!(slice_info.as_deref(), Some("<config/>"));
 }
 
+#[test]
+fn mixed_plate_gcode_names_sort_numbered_plates_before_other_names() {
+    // Zip order that made the old comparator panic in sort_by.
+    let order = [
+        "Metadata/plate_7.gcode",
+        "Metadata/plate_1.gcode",
+        "Metadata/plate_5_backup.gcode",
+        "Metadata/plate_8_backup.gcode",
+        "Metadata/plate_2_backup.gcode",
+        "Metadata/plate_13.gcode",
+        "Metadata/plate_4_backup.gcode",
+        "Metadata/plate_6.gcode",
+        "Metadata/plate_8.gcode",
+        "Metadata/plate_9.gcode",
+        "Metadata/plate_1_backup.gcode",
+        "Metadata/plate_2.gcode",
+        "Metadata/plate_10.gcode",
+        "Metadata/plate_3.gcode",
+        "Metadata/plate_6_backup.gcode",
+        "Metadata/plate_4.gcode",
+        "Metadata/plate_3_backup.gcode",
+        "Metadata/plate_5.gcode",
+        "Metadata/plate_11.gcode",
+        "Metadata/plate_12.gcode",
+        "Metadata/plate_7_backup.gcode",
+    ];
+    let bodies: Vec<String> = order
+        .iter()
+        .map(|name| format!(";LAYER_CHANGE\n; {name}\n"))
+        .collect();
+    let mut files: Vec<(&str, &[u8])> = order
+        .iter()
+        .zip(bodies.iter())
+        .map(|(name, body)| (*name, body.as_bytes()))
+        .collect();
+    files.push(("Metadata/slice_info.config", b"<config/>"));
+    let bytes = model_package(&files);
+    let info = read_3mf_bytes(&bytes).unwrap();
+    assert_eq!(
+        info.gcode_entries,
+        [
+            "Metadata/plate_1.gcode",
+            "Metadata/plate_2.gcode",
+            "Metadata/plate_3.gcode",
+            "Metadata/plate_4.gcode",
+            "Metadata/plate_5.gcode",
+            "Metadata/plate_6.gcode",
+            "Metadata/plate_7.gcode",
+            "Metadata/plate_8.gcode",
+            "Metadata/plate_9.gcode",
+            "Metadata/plate_10.gcode",
+            "Metadata/plate_11.gcode",
+            "Metadata/plate_12.gcode",
+            "Metadata/plate_13.gcode",
+            "Metadata/plate_1_backup.gcode",
+            "Metadata/plate_2_backup.gcode",
+            "Metadata/plate_3_backup.gcode",
+            "Metadata/plate_4_backup.gcode",
+            "Metadata/plate_5_backup.gcode",
+            "Metadata/plate_6_backup.gcode",
+            "Metadata/plate_7_backup.gcode",
+            "Metadata/plate_8_backup.gcode",
+        ]
+    );
+    let (gcode, slice_info) = read_3mf_slice_with(&bytes, |reader| {
+        let mut text = String::new();
+        std::io::Read::read_to_string(reader, &mut text).unwrap();
+        text
+    })
+    .unwrap()
+    .unwrap();
+    assert!(gcode.contains("Metadata/plate_1.gcode"), "{gcode}");
+    assert!(!gcode.contains("backup"), "{gcode}");
+    assert_eq!(slice_info.as_deref(), Some("<config/>"));
+}
+
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 #[test]
