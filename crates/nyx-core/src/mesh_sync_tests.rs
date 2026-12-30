@@ -2150,7 +2150,8 @@ fn sync_receiver_handles_cursor_expired_without_resurrecting_gc_tombstones() {
         !page.delta.skills.iter().any(|s| s.name == "alpha"),
         "GC'd tombstone must be absent from the snapshot"
     );
-    apply_page_from(&b.store, &b.dir, &page.delta, later, &a.id).unwrap();
+    // Single complete page: apply_page reconciles after merge.
+    apply_page(&b.store, &b.dir, &page.delta, later).unwrap();
     assert!(
         b.skill_text("alpha").is_none(),
         "receiver must drop GC'd remote skill on cursor_expired"
@@ -2159,6 +2160,151 @@ fn sync_receiver_handles_cursor_expired_without_resurrecting_gc_tombstones() {
         b.skill_text("keep")
             .is_some_and(|t| t.contains("Keep me.")),
         "live snapshot skills stay"
+    );
+}
+
+#[test]
+fn sync_expired_cursor_multipage_preserves_live_items_across_pages() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let filler = "y".repeat(400);
+    for i in 0..12 {
+        a.write_skill(
+            &format!("pack-{i:02}"),
+            &format!("{filler} skill-{i}\n"),
+        );
+    }
+    a.write_skill("doomed", "gone soon\n");
+    let mut cur = Cursors::default();
+    cur.sync_over(&b, &a, &mut Direct::to(&a, now), 900)
+        .unwrap();
+    assert!(b.skill_text("pack-00").is_some());
+    assert!(b.skill_text("doomed").is_some());
+
+    fs::remove_dir_all(a.dir.join("skills/doomed")).unwrap();
+    let _ = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now + 1,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    crate::sync_gc::note_peer(&a.dir, &b.id);
+    let log_raw = fs::read_to_string(a.dir.join(ITEMS_FILE)).unwrap();
+    let mut log: ItemLog = serde_json::from_str(&log_raw).unwrap();
+    let rev = log.items.get("skill:doomed").map(|m| m.rev).unwrap();
+    let gone_at = log.items.get("skill:doomed").and_then(|m| m.gone_at_ms);
+    crate::sync_gc::record_ack(&a.dir, &b.id, rev, 0, now);
+    let mut gc_map = std::collections::BTreeMap::new();
+    gc_map.insert("skill:doomed".into(), (rev, gone_at));
+    let later = now + crate::sync_gc::GC_FALLBACK_MS + 5;
+    assert!(!crate::sync_gc::collect_tombstones(&a.dir, &mut gc_map, later).is_empty());
+    log.items.remove("skill:doomed");
+    fs::write(
+        a.dir.join(ITEMS_FILE),
+        serde_json::to_vec_pretty(&log).unwrap(),
+    )
+    .unwrap();
+
+    // Force an expired pull with a tiny budget so the snapshot spans pages.
+    let key = (b.id.clone(), a.id.clone());
+    let mut stale = cur.0.get(&key).copied().unwrap_or_default();
+    stale.pulled.items = 1;
+    cur.0.insert(key.clone(), stale);
+    let mut link = Direct::to(&a, later);
+    link.from_id = b.id.clone();
+    let run = cur.sync_over(&b, &a, &mut link, 900).unwrap();
+    assert!(
+        run.pages_pulled >= 2,
+        "expired snapshot must paginate, got {}",
+        run.pages_pulled
+    );
+    assert!(
+        link.pulled.iter().all(|d| d.cursor_expired),
+        "every expired snapshot page must set cursor_expired"
+    );
+    // Cursors advanced past page 1 (no page-1 loop).
+    let after = cur.0.get(&key).unwrap();
+    assert!(
+        after.pulled.items > 1,
+        "pagination must advance items cursor, got {}",
+        after.pulled.items
+    );
+    for i in 0..12 {
+        assert!(
+            b.skill_text(&format!("pack-{i:02}")).is_some(),
+            "live skill pack-{i:02} must survive multipage expired snapshot"
+        );
+    }
+    assert!(
+        b.skill_text("doomed").is_none(),
+        "GC'd skill still drops after the full snapshot"
+    );
+}
+
+#[test]
+fn sync_expired_cursor_keeps_sync_disabled_chat_on_receiver() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_chat(
+        "shell-shared",
+        "Shared",
+        now,
+        "/home/user/a",
+        false,
+        0,
+        &[("hello", "hi", now + 1)],
+    );
+    a.write_skill("marker", "mark\n");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert!(mesh_chat::session_path(&b.dir, "shell-shared").is_file());
+
+    // Sender stops syncing the chat (policy exclusion) and GC's an unrelated
+    // skill so the next pull is an expired snapshot that omits the chat.
+    a.set_main_and_opt_out("shell-main-a", &["shell-shared"]);
+    fs::remove_dir_all(a.dir.join("skills/marker")).unwrap();
+    let _ = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now + 2,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    crate::sync_gc::note_peer(&a.dir, &b.id);
+    let log_raw = fs::read_to_string(a.dir.join(ITEMS_FILE)).unwrap();
+    let mut log: ItemLog = serde_json::from_str(&log_raw).unwrap();
+    let rev = log.items.get("skill:marker").map(|m| m.rev).unwrap();
+    let gone_at = log.items.get("skill:marker").and_then(|m| m.gone_at_ms);
+    crate::sync_gc::record_ack(&a.dir, &b.id, rev, 0, now);
+    let mut gc_map = std::collections::BTreeMap::new();
+    gc_map.insert("skill:marker".into(), (rev, gone_at));
+    let later = now + crate::sync_gc::GC_FALLBACK_MS + 5;
+    assert!(!crate::sync_gc::collect_tombstones(&a.dir, &mut gc_map, later).is_empty());
+    log.items.remove("skill:marker");
+    fs::write(
+        a.dir.join(ITEMS_FILE),
+        serde_json::to_vec_pretty(&log).unwrap(),
+    )
+    .unwrap();
+
+    let key = (b.id.clone(), a.id.clone());
+    let mut stale = cur.0.get(&key).copied().unwrap_or_default();
+    stale.pulled.items = 1;
+    cur.0.insert(key, stale);
+    cur.sync(&b, &a, later);
+
+    assert!(
+        mesh_chat::session_path(&b.dir, "shell-shared").is_file(),
+        "syncDisabled omission must not delete the receiver's local chat"
+    );
+    assert!(
+        b.skill_text("marker").is_none(),
+        "unrelated GC'd skill still drops"
     );
 }
 

@@ -713,6 +713,17 @@ pub fn export_legacy_page(
     )
 }
 
+/// True when `since_items` matches a live item-log rev (a cursor we issued on
+/// an earlier snapshot page), so pagination must continue instead of resetting.
+fn snapshot_cursor_continues(config_dir: &Path, since_items: u64) -> bool {
+    if since_items == 0 {
+        return true;
+    }
+    read_item_log(config_dir)
+        .ok()
+        .is_some_and(|log| log.items.values().any(|m| m.rev == since_items))
+}
+
 fn export_page_in(
     store: &AmrStore,
     config_dir: &Path,
@@ -724,19 +735,81 @@ fn export_page_in(
     for_peer: Option<&str>,
     caps: &SyncCaps,
 ) -> Result<SyncPage, MeshError> {
+    export_page_in_gated(
+        store,
+        config_dir,
+        since,
+        device_id,
+        now_ms,
+        max_bytes,
+        newest_first,
+        for_peer,
+        caps,
+        true,
+    )
+}
+
+/// Snapshot page body: same as [`export_page_in`] but never re-enters the
+/// `cursor_expired` restart gate (used for paginated expired snapshots).
+fn export_page_snapshot(
+    store: &AmrStore,
+    config_dir: &Path,
+    since: SyncCursor,
+    device_id: &str,
+    now_ms: u64,
+    max_bytes: usize,
+    newest_first: bool,
+    caps: &SyncCaps,
+) -> Result<SyncPage, MeshError> {
+    export_page_in_gated(
+        store,
+        config_dir,
+        since,
+        device_id,
+        now_ms,
+        max_bytes,
+        newest_first,
+        None,
+        caps,
+        false,
+    )
+}
+
+fn export_page_in_gated(
+    store: &AmrStore,
+    config_dir: &Path,
+    since: SyncCursor,
+    device_id: &str,
+    now_ms: u64,
+    max_bytes: usize,
+    newest_first: bool,
+    for_peer: Option<&str>,
+    caps: &SyncCaps,
+    check_expired: bool,
+) -> Result<SyncPage, MeshError> {
     let max_bytes = max_bytes.clamp(MIN_PAGE_BYTES, MAX_PAGE_BYTES);
-    if since.items > 0 && crate::sync_gc::cursor_expired(config_dir, since.items) {
-        // Full snapshot: do not skip_echo — the peer must see every live item
-        // so omitted GC'd tombstones can be reconciled on apply.
-        let page = export_page_in(
+    if check_expired && crate::sync_gc::cursor_expired(config_dir, since.items) {
+        // Stale cursor → snapshot mode. Page 1 starts at items=0. Later pages
+        // pass `next` from the prior page; that cursor may still be below the
+        // GC watermark, so only reset when `since.items` is not a live rev we
+        // previously handed out (no log entry with that exact rev).
+        let start = if since.items == 0 || snapshot_cursor_continues(config_dir, since.items)
+        {
+            SyncCursor {
+                amr: 0,
+                items: since.items,
+            }
+        } else {
+            SyncCursor::default()
+        };
+        let page = export_page_snapshot(
             store,
             config_dir,
-            SyncCursor::default(),
+            start,
             device_id,
             now_ms,
             max_bytes,
             newest_first,
-            None,
             caps,
         )?;
         let mut delta = page.delta;
@@ -1171,13 +1244,23 @@ fn file_mtime_ms(path: &Path) -> u64 {
 /// mandatory verify-and-quarantine path (a tombstone archives the local copy,
 /// never deletes it), allowlisted prefs by last-writer-wins, chats by
 /// append-only message merge with tombstones, and content-addressed attachments.
+///
+/// A single-page `cursor_expired` delta is treated as a complete snapshot and
+/// reconciled here. Multi-page expired snapshots must go through
+/// [`sync_with_peer`], which reconciles only after every page arrives.
 pub fn apply_page(
     store: &AmrStore,
     config_dir: &Path,
     delta: &AmrDelta,
     now_ms: u64,
 ) -> Result<ApplyReport, MeshError> {
-    apply_page_from(store, config_dir, delta, now_ms, "")
+    let mut report = apply_page_from(store, config_dir, delta, now_ms, "")?;
+    if delta.cursor_expired {
+        let skills: BTreeSet<String> = delta.skills.iter().map(|s| s.name.clone()).collect();
+        let chats: BTreeSet<String> = delta.chats.iter().map(|c| c.id.clone()).collect();
+        reconcile_expired_snapshot(config_dir, &skills, &chats, "", now_ms, &mut report)?;
+    }
+    Ok(report)
 }
 
 /// Merge one page that arrived from `peer_id` (empty when unknown).
@@ -1457,9 +1540,6 @@ pub fn apply_page_from(
     if report.chats_applied > 0 || report.chats_deleted > 0 {
         mesh_chat::rebuild_session_search_index(config_dir).map_err(MeshError::Failed)?;
     }
-    if delta.cursor_expired {
-        reconcile_expired_snapshot(config_dir, delta, peer_id, now_ms, &mut report)?;
-    }
     if !peer_id.is_empty() {
         let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(mut log) = read_item_log(config_dir) {
@@ -1557,19 +1637,23 @@ pub fn apply_blob_chunk(config_dir: &Path, chunk: &BlobChunk) -> Result<(bool, u
     Ok((true, outcome.written_targets.len()))
 }
 
-/// After a `cursor_expired` snapshot, drop locally held copies of items the
-/// peer no longer lists (tombstones already GC'd on their side). Concurrent
-/// local-authored edits (no `held_by` / `origin_node`) stay as recoverable
-/// copies and are not deleted.
+/// After a **complete** `cursor_expired` snapshot (every page collected), drop
+/// locally held skills the peer no longer lists (tombstones already GC'd on
+/// their side). Concurrent local-authored edits stay as recoverable copies.
+///
+/// Chats are never deleted from omission alone: a sender marking `syncDisabled`
+/// or excluding Main must only stop syncing, and explicit chat tombstones still
+/// flow through the normal apply path. Call only once the full multi-page
+/// snapshot is in `snap_skills` / `snap_chats`.
 fn reconcile_expired_snapshot(
     config_dir: &Path,
-    delta: &AmrDelta,
+    snap_skills: &BTreeSet<String>,
+    snap_chats: &BTreeSet<String>,
     peer_id: &str,
     now_ms: u64,
     report: &mut ApplyReport,
 ) -> Result<(), MeshError> {
-    let snap_skills: BTreeSet<&str> = delta.skills.iter().map(|s| s.name.as_str()).collect();
-    let snap_chats: BTreeSet<&str> = delta.chats.iter().map(|c| c.id.as_str()).collect();
+    let _ = snap_chats; // reserved: omission must not delete chats (syncDisabled).
     let skills_dir = skills_dir(config_dir);
     let _guard = ITEM_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut log = read_item_log(config_dir).map_err(MeshError::Failed)?;
@@ -1601,16 +1685,8 @@ fn reconcile_expired_snapshot(
                 }
                 dirty |= bump_tombstone(&mut log, &key, now_ms);
             }
-            Some((ItemKind::Chat, id))
-                if !snap_chats.contains(id) && mesh_chat::safe_session_id(id) =>
-            {
-                let path = mesh_chat::session_path(config_dir, id);
-                if path.is_file() {
-                    let _ = fs::remove_file(&path);
-                    report.chats_deleted += 1;
-                }
-                dirty |= bump_tombstone(&mut log, &key, now_ms);
-            }
+            // Chats / chatstate / attachments: never hard-delete from snapshot
+            // omission (policy exclusion must not wipe peers).
             _ => {}
         }
     }
@@ -1755,12 +1831,25 @@ pub fn sync_with_peer(
     let mut run = SyncRun::default();
     let chunk_bytes =
         page_bytes.clamp(mesh_chat::MIN_BLOB_CHUNK_BYTES, mesh_chat::BLOB_CHUNK_BYTES);
+    let mut expired_snap = false;
+    let mut snap_skills: BTreeSet<String> = BTreeSet::new();
+    let mut snap_chats: BTreeSet<String> = BTreeSet::new();
+    let mut expired_complete = false;
     loop {
         if run.pages_pulled == MAX_PAGES_PER_RUN {
             run.more_pending = true;
             break;
         }
         let page = link.pull(cursors.pulled, page_bytes)?;
+        if page.delta.cursor_expired {
+            expired_snap = true;
+            for rec in &page.delta.skills {
+                snap_skills.insert(rec.name.clone());
+            }
+            for rec in &page.delta.chats {
+                snap_chats.insert(rec.id.clone());
+            }
+        }
         let report = apply_page_from(me.store, me.config_dir, &page.delta, now_ms, link.peer_id())?;
         run.pages_pulled += 1;
         if report.memory.skipped_locked > 0 {
@@ -1772,8 +1861,20 @@ pub fn sync_with_peer(
         save(cursors, &report);
         merge_report(&mut run.applied, report);
         if !page.more {
+            expired_complete = expired_snap;
             break;
         }
+    }
+    if expired_complete {
+        reconcile_expired_snapshot(
+            me.config_dir,
+            &snap_skills,
+            &snap_chats,
+            link.peer_id(),
+            now_ms,
+            &mut run.applied,
+        )?;
+        save(cursors, &run.applied);
     }
     let mut blob_drop: Option<MeshError> = None;
     for sha256 in mesh_chat::pending_blob_hashes(me.config_dir) {
