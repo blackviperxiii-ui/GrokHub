@@ -52,7 +52,8 @@ pub const RULE_CAP: usize = 500;
 pub const PAGE_ANSWERS: [Area; 1] = [Area::Router];
 /// An offer nobody weighed again for this long is gone, not waiting.
 pub const ASK_FRESH_MS: u64 = 7 * DAY_MS;
-const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+const HOUR_MS: u64 = 60 * 60 * 1_000;
+const DAY_MS: u64 = 24 * HOUR_MS;
 
 /// A part of the app that can change something on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -343,8 +344,16 @@ struct Rule {
 pub struct State {
     dials: BTreeMap<Area, Dial>,
     rules: BTreeMap<Subject, Rule>,
-    day: u64,
+    /// Signed local-day number (days since Unix epoch in local time). The
+    /// daily budget resets when this advances at local midnight. Traveling
+    /// west or a clock step backward does not reset again until the stored
+    /// day is surpassed. Legacy files stored a UTC day here; see
+    /// [`Self::ensure_local_budget_day`].
+    day: i64,
     acts_today: u32,
+    /// True once `day` is a local-day number. Missing on older files.
+    #[serde(default)]
+    budget_local: bool,
     paused_until_ms: u64,
     /// Changes the app made in the last day: when, and by which rule.
     recent_acts: VecDeque<(u64, Subject)>,
@@ -434,9 +443,70 @@ impl State {
         &self.score
     }
 
-    /// Changes left today.
+    /// Signed local-day number for `now_ms` at the hub's UTC offset.
+    pub fn local_budget_day(now_ms: u64) -> i64 {
+        super::hub::local_day(now_ms)
+    }
+
+    /// Migrate a legacy UTC-day budget onto local days without granting an
+    /// extra budget on upgrade. Idempotent once [`Self::budget_local`] is set.
+    pub fn ensure_local_budget_day(&mut self, now_ms: u64, offset_min: i32) {
+        if self.budget_local {
+            return;
+        }
+        let utc_today = (now_ms / DAY_MS) as i64;
+        let local_today = {
+            let local_min = (now_ms / 60_000) as i64 + i64::from(offset_min);
+            local_min.div_euclid(1440)
+        };
+        let stored = self.day;
+        if stored == utc_today {
+            // Same UTC day that held the budget → keep the count on today's
+            // local day.
+            self.day = local_today;
+        } else if stored + 1 == utc_today {
+            // UTC rolled; keep acts only when that UTC day still maps to
+            // today's local calendar day (evening west of UTC).
+            let old_mid_ms = (stored as u64).saturating_mul(DAY_MS).saturating_add(12 * HOUR_MS);
+            let old_local = {
+                let local_min = (old_mid_ms / 60_000) as i64 + i64::from(offset_min);
+                local_min.div_euclid(1440)
+            };
+            if old_local == local_today {
+                self.day = local_today;
+            } else {
+                self.day = local_today;
+                self.acts_today = 0;
+            }
+        } else {
+            self.day = local_today;
+            self.acts_today = 0;
+        }
+        self.budget_local = true;
+    }
+
+    /// Roll the daily budget forward at local midnight. A clock or timezone
+    /// step that moves local time backward does not reset again.
+    fn roll_budget_day(&mut self, now_ms: u64) {
+        self.ensure_local_budget_day(now_ms, super::hub::utc_offset_min());
+        let today = Self::local_budget_day(now_ms);
+        if today > self.day {
+            self.day = today;
+            self.acts_today = 0;
+        }
+    }
+
+    /// Changes left today (local calendar day).
     pub fn budget_left(&self, now_ms: u64) -> u32 {
-        let used = if self.day == now_ms / DAY_MS {
+        let today = Self::local_budget_day(now_ms);
+        let used = if self.budget_local && self.day == today {
+            self.acts_today
+        } else if !self.budget_local && self.day == (now_ms / DAY_MS) as i64 {
+            // Pre-migration path for callers that have not loaded through
+            // [`Self::ensure_local_budget_day`] yet.
+            self.acts_today
+        } else if self.budget_local && today < self.day {
+            // Clock moved west: still the same budget period.
             self.acts_today
         } else {
             0
@@ -591,6 +661,9 @@ impl State {
                 self.rules.remove(&key);
             }
         }
+        if verdict == Verdict::Act {
+            self.roll_budget_day(now_ms);
+        }
         let rule = self.rules.entry(p.rule.clone()).or_default();
         rule.last_ms = now_ms;
         rule.area = Some(p.area);
@@ -604,11 +677,6 @@ impl State {
         if verdict == Verdict::Act {
             rule.acted += 1;
             rule.yes = false;
-            let day = now_ms / DAY_MS;
-            if self.day != day {
-                self.day = day;
-                self.acts_today = 0;
-            }
             // The day's budget is for changes the app made on its own.
             if reason != Reason::YouSaidYes {
                 self.acts_today += 1;
@@ -693,20 +761,29 @@ impl State {
     }
 }
 
-/// The saved state. A missing or unreadable file reads as new.
-pub fn load(config_dir: &Path) -> State {
+fn read_file(config_dir: &Path) -> State {
     std::fs::read_to_string(store::dir(config_dir).join(FILE))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
 
+/// The saved state. A missing or unreadable file reads as new. Legacy UTC
+/// day numbers are mapped to local days in memory; the first
+/// [`with_state`] persists that migration.
+pub fn load(config_dir: &Path) -> State {
+    let mut state = read_file(config_dir);
+    state.ensure_local_budget_day(crate::now_ms(), super::hub::utc_offset_min());
+    state
+}
+
 /// Reads the state, runs `change` on it and writes it back when it changed,
 /// all under the engine's lock, so two apps on one folder share one budget.
 pub fn with_state<R>(config_dir: &Path, change: impl FnOnce(&mut State) -> R) -> R {
     let _lock = store::hold_lock(config_dir);
-    let mut state = load(config_dir);
+    let mut state = read_file(config_dir);
     let before = state.clone();
+    state.ensure_local_budget_day(crate::now_ms(), super::hub::utc_offset_min());
     let out = change(&mut state);
     if state != before {
         if let Ok(text) = serde_json::to_string(&state) {

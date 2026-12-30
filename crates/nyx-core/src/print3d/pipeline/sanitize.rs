@@ -314,6 +314,37 @@ pub fn sanitize_map(
         }
     }
 
+    if matches!(
+        engine,
+        EngineId::OrcaSlicer | EngineId::BambuStudio | EngineId::CrealityPrint
+    ) {
+        let forbidden: Vec<String> = map
+            .keys()
+            .filter(|k| {
+                super::super::profiles::FORBIDDEN_BAMBU_FAMILY_KEYS.contains(&k.as_str())
+                    || (engine == EngineId::BambuStudio
+                        && super::super::profiles::BAMBU_UNSUPPORTED_KEYS.contains(&k.as_str()))
+            })
+            .cloned()
+            .collect();
+        for key in forbidden {
+            let old = value_summary(map.get(&key));
+            map.remove(&key);
+            let (label, _) = setting_label_and_unit(&key);
+            record_repair(
+                repairs,
+                SettingRepair {
+                    key,
+                    label,
+                    old_value: old,
+                    new_value: String::new(),
+                    reason: "removed setting unsupported by slicer".into(),
+                },
+            );
+            changed = true;
+        }
+    }
+
     if matches!(engine, EngineId::OrcaSlicer | EngineId::BambuStudio) {
         let unknown: Vec<String> = map
             .keys()

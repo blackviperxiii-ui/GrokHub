@@ -337,6 +337,12 @@ fn values(s: &Settings<'_>, part: &Part) -> Result<Vec<(String, String)>, SliceE
     let bridge = s.speed("bridge_speed", 50.0);
     set(&["bridge_settings_enabled"], "true".into());
     set(&["bridge_wall_speed", "bridge_skin_speed"], plain(bridge));
+    if let Some(flow) = s.number("bridge_flow") {
+        set(
+            &["bridge_skin_material_flow", "bridge_wall_material_flow"],
+            plain(flow * 100.0),
+        );
+    }
 
     // Accelerations.
     let usual = s.of("default_acceleration", 0.0).unwrap_or(0.0);

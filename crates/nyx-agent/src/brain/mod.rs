@@ -15,8 +15,8 @@ mod policy;
 pub(crate) use brief::SYSTEM_DONE_TEXT;
 pub use brief::{
     brief_for_turn, carried_ask, classify, classify_effort, effort_word, is_follow_up, is_go_on,
-    is_picture_ask, is_video_ask, read_briefs, record_brief, rules, AskModel, Brief, BriefInput,
-    BriefLine, Care, Intent, BRIEF_CLASS, BRIEF_PROMPT,
+    is_picture_ask, is_topic_switch, is_video_ask, read_briefs, record_brief, rules, AskModel,
+    Brief, BriefInput, BriefLine, Care, Intent, BRIEF_CLASS, BRIEF_PROMPT,
 };
 pub use no_playbook::{
     ask_without_goal_appendix, decide_no_playbook_todos, is_nyx_goal_follow_up,

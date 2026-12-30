@@ -335,4 +335,43 @@ describe("TodoPlan", () => {
     expect(screen.getAllByText("grok-code-fast")).toHaveLength(3);
     expect(screen.queryByText(/rung/)).toBeNull();
   });
+
+  it("renders Open Objectives and XpBar inside TodoPlan when provided and respects collapsed/omitFiller", async () => {
+    const { ChatPlanSummary } = await import("./TodoPlan");
+    const onOpenObjectives = vi.fn();
+    const xp = {
+      level: 7,
+      title: "Builder",
+      xp: 350,
+      nextLevelXp: 500,
+      frac: 0.7,
+      today: 40,
+      week: { days: [], streak: 2 },
+    } as unknown as import("../../api").Xp;
+    const { rerender } = render(
+      <TodoPlan todos={TODOS} surface="rail" xp={xp} onOpenObjectives={onOpenObjectives} />,
+    );
+    expect(screen.getByRole("progressbar", { name: /Level 7/i })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Open Objectives" }));
+    expect(onOpenObjectives).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <TodoPlan todos={TODOS} surface="rail" xp={xp} omitFiller onOpenObjectives={onOpenObjectives} />,
+    );
+    expect(screen.queryByRole("progressbar", { name: /Level 7/i })).toBeNull();
+
+    rerender(
+      <ChatPlanSummary
+        label="✓ Plan done · 3/3"
+        expanded={false}
+        onExpandedChange={() => {}}
+        todos={TODOS.map((t) => ({ ...t, status: "completed" }))}
+        surface="rail"
+        xp={xp}
+        onOpenObjectives={onOpenObjectives}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open Objectives" }));
+    expect(onOpenObjectives).toHaveBeenCalledTimes(2);
+  });
 });

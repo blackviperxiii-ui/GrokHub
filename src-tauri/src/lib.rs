@@ -149,6 +149,8 @@ mod net_watch;
 #[cfg(desktop)]
 mod night;
 mod nudges;
+#[cfg(desktop)]
+mod situational;
 pub mod nyx;
 mod priority_tier;
 mod profile;
@@ -1360,7 +1362,13 @@ async fn send_chat(
     set_last_chat(&state, &conversation_id);
     // A message you send ends a Halt's hold on the background passes.
     #[cfg(desktop)]
-    night::note_send(&state.config_dir, nyx_core::now_ms());
+    let now = nyx_core::now_ms();
+    night::note_send(&state.config_dir, now);
+    // A user send ends Halt's hold; clear the learning latch once night says so.
+    #[cfg(desktop)]
+    if !night::halted(&state.config_dir, now) {
+        situational::note_halt_cleared();
+    }
     // How long the composer's chip row stood before this message; off the
     // send's path.
     let timing = app.clone();
@@ -2190,7 +2198,12 @@ fn background_busy(app: &tauri::AppHandle) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .values()
         .any(|s| s.busy());
-    chatting || !inbox::decisions(&state.config_dir).is_empty()
+    let waiting = !inbox::decisions(&state.config_dir).is_empty();
+    let busy = chatting || waiting;
+    // Shell-side busy (decision waiting) without a chat turn still holds
+    // automatic learning actions.
+    situational::note_shell_busy(waiting);
+    busy
 }
 
 /// Halt from the top bar, Ctrl+Alt+H, the tray or Super+Shift+Esc: stops
@@ -2201,6 +2214,8 @@ fn halt_now(app: &AppHandle) -> Vec<String> {
     let state = app.state::<ShellState>();
     // Halt ends a screen recording too, and its report sends nothing more.
     screen_record::halt();
+    // Publish Halt before any decision can read a stale pre-Halt context.
+    situational::note_halt();
     let (busy, open) = halt_work(&state.config_dir, &state.chats);
     let _ = app.emit(HALT_EVENT, &busy);
     emit_ended(app, open, "halt");
@@ -2786,7 +2801,28 @@ fn chip_row(
     let anticipate_extra = if matches!(surface, chips::COMPOSER | chips::HOME) && !quiet {
         let budget = crate::proactive::load_budget(dir);
         let store = nyx_core::anticipation::ingest_from_outcomes_jsonl(dir, 20, local.now_ms);
-        nyx_core::anticipation::chips(
+        let mut excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Ok(wb) = workboard::load(dir) {
+            for col in wb.columns {
+                if col.lane != workboard::Lane::Done {
+                    for card in col.cards {
+                        excluded.insert(nyx_core::text_quality::dedup_key(&card.title));
+                    }
+                }
+            }
+        }
+        for dec in inbox::decisions(dir) {
+            excluded.insert(nyx_core::text_quality::dedup_key(&dec.what));
+        }
+        // Surface priority: explicit chat ask > Home > chips > proactive.
+        if surface == chips::HOME {
+            for loop_ in &store.loops {
+                if nyx_core::anticipation::is_loop_visible(&store, loop_, local.now_ms) {
+                    excluded.insert(nyx_core::text_quality::dedup_key(loop_.display_text()));
+                }
+            }
+        }
+        nyx_core::anticipation::chips_excluding(
             &store,
             nyx_core::anticipation::Gate {
                 quiet,
@@ -2795,6 +2831,7 @@ fn chip_row(
             },
             local.hour,
             local.now_ms,
+            &excluded,
         )
     } else {
         Vec::new()
@@ -3098,11 +3135,20 @@ async fn edit_automation(
 /// The window's wall clock, so the scheduler fires jobs at local times. Only
 /// this window reports it: a paired browser may be in another time zone.
 #[tauri::command]
-fn set_scheduler_clock(clock: automations::Clock) {
+fn set_scheduler_clock(clock: automations::Clock, state: State<'_, ShellState>) {
     #[cfg(desktop)]
-    scheduler::note_ui_clock(clock, nyx_core::now_ms());
+    {
+        let now = nyx_core::now_ms();
+        scheduler::note_ui_clock(clock, now);
+        // Learning, Pulse ask-offers and the scheduler share one offset. The
+        // newest window report wins over a stale Pulse-persisted value.
+        if let Some(offset) = scheduler::utc_offset() {
+            situational::note_clock(offset);
+            let _ = pulse_feed::note_offset_min(&state.config_dir, offset);
+        }
+    }
     #[cfg(not(desktop))]
-    let _ = clock;
+    let _ = (clock, state);
 }
 
 #[tauri::command]
@@ -3702,10 +3748,7 @@ async fn save_github_token(
     .await??;
     if trimmed.is_empty() {
         github_readiness::discard();
-        let _ = app.emit(
-            github_readiness::CHANGED_EVENT,
-            github_readiness::get(&dir),
-        );
+        let _ = app.emit(github_readiness::CHANGED_EVENT, github_readiness::get(&dir));
     } else if view.token_set {
         github_readiness::start_auto(app, dir);
     }
@@ -5421,6 +5464,9 @@ pub fn run() {
             // here on. Memory only, with one small write when one is due.
             let t_learn = std::time::Instant::now();
             nyx_core::learn::hub::start(&config_dir);
+            #[cfg(desktop)]
+            situational::start(config_dir.clone());
+            debug_assert!(situational::started());
             dialogue_reflect::start(config_dir.clone());
             startup_timing::mark_step_if_slow("learn_hub_start", t_learn);
             #[cfg(desktop)]
@@ -6472,6 +6518,9 @@ pub fn run() {
             home_center::get_home_center,
             home_center::get_home_center_snapshot,
             home_center::dismiss_home_open_loop,
+            home_center::pin_home_open_loop,
+            home_center::snooze_home_open_loop,
+            home_center::accept_home_open_loop,
             get_pc_snapshot,
             startup_timing::ui_ready,
             get_mission,

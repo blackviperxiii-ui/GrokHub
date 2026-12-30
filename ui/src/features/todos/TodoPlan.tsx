@@ -11,11 +11,13 @@ import {
   stopTask,
   type PlanStateWire,
   type TodoWire,
+  type Xp,
 } from "../../api";
 import { isPlanSummaryState } from "./planVisibility";
 import { errorText } from "../../errorText";
 import { TodoProgress } from "../../Progress";
 import { useModalFocus } from "../../ui";
+import { XpBar } from "../../xp";
 import { useRailSlot } from "../rail/RailContext";
 
 export type TodoSurface = "rail" | "pill" | "code" | "inline";
@@ -42,6 +44,8 @@ export interface TodoPlanProps {
   planState?: PlanStateWire;
   summaryLabel?: string;
   markDoneError?: string | null;
+  xp?: Xp | null;
+  onOpenObjectives?: () => void;
 }
 
 /** A row's state when it is neither open nor done, in words. */
@@ -245,6 +249,8 @@ export function TodoPlan({
   planState,
   summaryLabel,
   markDoneError,
+  xp,
+  onOpenObjectives,
 }: TodoPlanProps) {
   const summary = planState && isPlanSummaryState(planState);
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
@@ -309,6 +315,8 @@ export function TodoPlan({
         onCommentPlan={onCommentPlan}
         onMarkDone={onMarkDone}
         markError={markDoneError}
+        xp={xp}
+        onOpenObjectives={onOpenObjectives}
       />
     );
   }
@@ -401,6 +409,11 @@ export function TodoPlan({
       <div className="todo-plan-head">
         <span className="side-strong">{title}</span>
         <TodoProgress done={done} total={total} label={`${title} progress`} />
+        {collapsed && onOpenObjectives && (
+          <button type="button" className="quiet" onClick={onOpenObjectives}>
+            Open Objectives
+          </button>
+        )}
         {defaultCollapsed && (
           <button
             type="button"
@@ -572,11 +585,20 @@ export function TodoPlan({
         </p>
       )}
 
-      {!collapsed && onAddToBoard && (
+      {!collapsed && xp && !compact && !omitFiller && <XpBar xp={xp} />}
+
+      {!collapsed && (onAddToBoard || onOpenObjectives) && (
         <div className="todo-plan-actions">
-          <button type="button" className="quiet" onClick={() => void onAddToBoard()}>
-            {linked ? "On board ✓" : "Add to board"}
-          </button>
+          {onAddToBoard && (
+            <button type="button" className="quiet" onClick={() => void onAddToBoard()}>
+              {linked ? "On board ✓" : "Add to board"}
+            </button>
+          )}
+          {onOpenObjectives && (
+            <button type="button" className="quiet" onClick={onOpenObjectives}>
+              Open Objectives
+            </button>
+          )}
         </div>
       )}
 
@@ -622,6 +644,8 @@ export function ChatPlanSummary({
   onCommentPlan,
   onMarkDone,
   markError,
+  xp,
+  onOpenObjectives,
 }: {
   label: string;
   expanded: boolean;
@@ -637,6 +661,8 @@ export function ChatPlanSummary({
   onCommentPlan?: () => void;
   onMarkDone?: () => void;
   markError?: string | null;
+  xp?: Xp | null;
+  onOpenObjectives?: () => void;
 }) {
   return (
     <div
@@ -652,6 +678,11 @@ export function ChatPlanSummary({
         >
           {label}
         </button>
+        {!expanded && onOpenObjectives && (
+          <button type="button" className="quiet" onClick={onOpenObjectives}>
+            Open Objectives
+          </button>
+        )}
         {!expanded && onMarkDone && (
           <button type="button" className="quiet" onClick={onMarkDone}>
             Mark done
@@ -676,6 +707,8 @@ export function ChatPlanSummary({
           onComment={onComment}
           onCommentPlan={onCommentPlan}
           onMarkDone={onMarkDone}
+          xp={xp}
+          onOpenObjectives={onOpenObjectives}
         />
       )}
     </div>
@@ -696,6 +729,8 @@ export function RailTodoPlan({
   onMarkDone,
   planState,
   summaryLabel,
+  xp,
+  onOpenObjectives,
 }: {
   todos: readonly TodoWire[];
   conversationId: string;
@@ -708,6 +743,8 @@ export function RailTodoPlan({
   onMarkDone?: () => void;
   planState?: PlanStateWire;
   summaryLabel?: string;
+  xp?: Xp | null;
+  onOpenObjectives?: () => void;
 }) {
   const { total, allDone } = summarizeTodos(todos);
   const planId = `${conversationId}:${todos.map((t) => t.id).join("|")}`;
@@ -763,6 +800,8 @@ export function RailTodoPlan({
         }
         planState={planState}
         summaryLabel={summaryLabel}
+        xp={xp}
+        onOpenObjectives={onOpenObjectives}
       />
     </section>
   );

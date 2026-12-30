@@ -1,5 +1,6 @@
 import { ChevronRight } from "lucide-react";
 import { memo, useId, useLayoutEffect, useRef, useState } from "react";
+import { PRODUCT_NAME } from "../../brand";
 import { Markdown } from "../../Markdown";
 import { displayText } from "../../md";
 import { OutputText } from "../code/OutputText";
@@ -9,6 +10,7 @@ import { formatToolDetail, previewToolDetail } from "./toolDetail";
 import {
   argPreview,
   CHANNEL_LABEL,
+  failedToolCount,
   LIVE_LABEL,
   nodeChannel,
   REDACTED_LABEL,
@@ -18,12 +20,13 @@ import {
   toolState,
   traceChannels,
   traceLabel,
+  traceLiveLabel,
   traceNodes,
   tracePreview,
   type Channel,
   type Fold,
   type ToolItem,
-  type TraceItem,
+  type TraceEntry,
   type TraceNode,
 } from "./trace";
 
@@ -51,6 +54,42 @@ function ThoughtNode({ text, source }: Extract<TraceNode, { kind: "thought" }>) 
           <Markdown text={displayText(text)} />
         </div>
       )}
+    </li>
+  );
+}
+
+function CommentaryNode({
+  itemIndex,
+  msgId,
+  text,
+  streaming,
+  unverified,
+  highlighted,
+}: Extract<TraceNode, { kind: "commentary" }> & { highlighted: boolean }) {
+  return (
+    <li
+      className={`trace-node${highlighted ? " msg-jump-highlight" : ""}`}
+      data-node="commentary"
+      data-row={itemIndex}
+      data-msg-id={msgId}
+    >
+      {unverified && unverified.length > 0 && (
+        <div
+          className="unverified-banner"
+          role="status"
+          aria-label={unverified.length === 1 ? "Unconfirmed file" : "Unconfirmed files"}
+        >
+          <strong>
+            {unverified.length === 1
+              ? `${PRODUCT_NAME} couldn't confirm this file exists:`
+              : `${PRODUCT_NAME} couldn't confirm these files exist:`}
+          </strong>{" "}
+          <span>{unverified.join(", ")}</span>
+        </div>
+      )}
+      <div className="thought-body">
+        <Markdown text={displayText(text)} streaming={Boolean(streaming)} />
+      </div>
     </li>
   );
 }
@@ -131,7 +170,17 @@ export function ToolNode({ tool, active = false }: { tool: ToolItem; active?: bo
 }
 
 /** The open tree's steps, with a tab per channel once there is more than one. */
-function TraceSteps({ nodes, active }: { nodes: readonly TraceNode[]; active: boolean }) {
+function TraceSteps({
+  nodes,
+  active,
+  highlightedMsgId,
+  findCurrent,
+}: {
+  nodes: readonly TraceNode[];
+  active: boolean;
+  highlightedMsgId?: string | null;
+  findCurrent?: number;
+}) {
   const [chosen, setChosen] = useState<Channel | "all">("all");
   const panel = useId();
   const roving = useRovingTabs({ onMove: (_index, tab) => tab.click() });
@@ -144,6 +193,15 @@ function TraceSteps({ nodes, active }: { nodes: readonly TraceNode[]; active: bo
         .map((node) =>
           node.kind === "thought" ? (
             <ThoughtNode {...node} key={node.key} />
+          ) : node.kind === "commentary" ? (
+            <CommentaryNode
+              {...node}
+              key={node.key}
+              highlighted={Boolean(
+                (highlightedMsgId && node.msgId === highlightedMsgId) ||
+                  (findCurrent !== undefined && findCurrent >= 0 && node.itemIndex === findCurrent),
+              )}
+            />
           ) : (
             <ToolNode key={node.key} tool={node.tool} active={active} />
           ),
@@ -176,8 +234,31 @@ function TraceSteps({ nodes, active }: { nodes: readonly TraceNode[]; active: bo
   );
 }
 
+function sameUnverified(a?: readonly string[], b?: readonly string[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((v, i) => v === b[i]);
+}
+
+function sameEntry(a: TraceEntry, b: TraceEntry): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "commentary" && b.kind === "commentary") {
+    return (
+      a.itemIndex === b.itemIndex &&
+      a.msgId === b.msgId &&
+      a.text === b.text &&
+      a.streaming === b.streaming &&
+      a.startedAt === b.startedAt &&
+      a.endedAt === b.endedAt &&
+      sameUnverified(a.unverified, b.unverified)
+    );
+  }
+  return false;
+}
+
 export type TraceTreeProps = {
-  items: readonly TraceItem[];
+  items: readonly TraceEntry[];
   fold: Fold;
   /** The turn is still on this tree: no answer has started under it. */
   live: boolean;
@@ -186,19 +267,37 @@ export type TraceTreeProps = {
   onFold: (fold: Fold) => void;
   /** Whether a folded live tree shows its newest line under it. */
   preview?: boolean;
+  /** True when this block groups a tool-using turn across commentary gaps. */
+  grouped?: boolean;
+  /** Highlighted message id for reply/quote jumps inside expanded commentary. */
+  highlightedMsgId?: string | null;
+  /** Current find match item index inside expanded commentary. */
+  findCurrent?: number;
 };
 
 /** One turn's thinking and tool steps, in the order they came. Folded it is
  * one line, with a timer and a preview while it streams. */
 export const TraceTree = memo(
-  function TraceTree({ items, fold, live, active, onFold, preview: showsPreview = true }: TraceTreeProps) {
+  function TraceTree({
+    items,
+    fold,
+    live,
+    active,
+    onFold,
+    preview: showsPreview = true,
+    grouped = false,
+    highlightedMsgId,
+    findCurrent,
+  }: TraceTreeProps) {
+    const stepsId = useId();
     const nodes = traceNodes(items);
-    const label = live ? LIVE_LABEL : traceLabel(items);
+    const label = live ? (grouped ? traceLiveLabel(items) : LIVE_LABEL) : traceLabel(items);
     if (label === null) return null;
     const open = fold === "expanded" && nodes.length > 0;
-    const failed = !live && nodes.some((node) => node.kind === "tool" && toolState(node.tool.status) === "failed");
+    const failures = failedToolCount(nodes);
+    const showFailed = failures > 0 && (!live || grouped);
     const preview = showsPreview && live && !open ? tracePreview(items) : "";
-    const since = items[0]?.startedAt;
+    const since = items.find((item) => item.startedAt !== undefined)?.startedAt;
     return (
       <div className={open ? "thought trace" : "thought trace minimized"} data-role="trace">
         <div className="thought-head">
@@ -207,6 +306,7 @@ export const TraceTree = memo(
               type="button"
               className="link trace-row"
               aria-expanded={open}
+              aria-controls={open ? stepsId : undefined}
               onClick={() => onFold(open ? "minimized" : "expanded")}
             >
               <ChevronRight className="trace-chevron" size={12} aria-hidden />
@@ -216,14 +316,23 @@ export const TraceTree = memo(
             <span className="thought-label">{label}</span>
           )}
           {live && since !== undefined && <LiveTimer since={since} />}
-          {failed && (
+          {showFailed && (
             <span className="trace-tool-state" data-state="failed">
-              {STATE_LABEL.failed}
+              {failures === 1 ? STATE_LABEL.failed : `${failures} failed`}
             </span>
           )}
         </div>
         {preview && <p className="trace-preview">{preview}</p>}
-        {open && <TraceSteps nodes={nodes} active={active} />}
+        {open && (
+          <div id={stepsId}>
+            <TraceSteps
+              nodes={nodes}
+              active={active}
+              highlightedMsgId={highlightedMsgId}
+              findCurrent={findCurrent}
+            />
+          </div>
+        )}
       </div>
     );
   },
@@ -232,7 +341,10 @@ export const TraceTree = memo(
     prev.live === next.live &&
     prev.active === next.active &&
     prev.preview === next.preview &&
+    prev.grouped === next.grouped &&
+    prev.highlightedMsgId === next.highlightedMsgId &&
+    prev.findCurrent === next.findCurrent &&
     prev.onFold === next.onFold &&
     prev.items.length === next.items.length &&
-    prev.items.every((item, i) => item === next.items[i]),
+    prev.items.every((item, i) => sameEntry(item, next.items[i])),
 );

@@ -533,7 +533,18 @@ fn another_slicer_drops_only_the_ai_values_it_cannot_take() {
         .map(|s| s.key.name())
         .collect();
     assert_eq!(from_ai, ["infill"]);
-    assert_eq!(profiles.setting(SettingKey::Infill), Some(25.0.into()));
+    let prusa = EngineTarget::pinned(EngineId::PrusaSlicer);
+    assert_eq!(
+        profiles.setting_for(prusa, SettingKey::Infill),
+        Some(25.0.into())
+    );
+    assert_eq!(
+        profiles
+            .process
+            .get("fill_density")
+            .and_then(|v| v.as_str()),
+        Some("25%")
+    );
     assert_eq!(
         profiles.setting(SettingKey::Ironing),
         Some("none".into()),
@@ -961,4 +972,157 @@ fn articulated_tpu_still_skips_calibration() {
     s.see_shape(nested_star(1.5));
     tune(&mut s, json!({"goal": "quality"}));
     assert_eq!(setting(&s, "calibration")[0], json!(false));
+}
+
+#[test]
+fn print_in_place_model_skips_learned_brim_and_emits_note() {
+    let dir = rated("PLA", &["adhesion", "warping"]);
+    with(&dir.0, |s, r| {
+        let mut next = s.selection().clone();
+        next.machine = K2.into();
+        next.process = "0.20mm Standard @Creality K2 Plus 0.4 nozzle".into();
+        next.printer = Some("Shop".into());
+        next.filaments = vec![SessionFilament {
+            name: PLA.into(),
+            slot: Some("A1".into()),
+            ..SessionFilament::default()
+        }];
+        s.select(r, next)?;
+        let mut pip = nested_star(0.2);
+        pip.joints.articulated = false;
+        pip.joints.print_in_place = true;
+        s.see_shape(pip);
+        Ok(())
+    })
+    .unwrap();
+    let (reply, state) = super::tune(
+        &dir.0,
+        serde_json::from_value(json!({"goal": "balanced"})).unwrap(),
+    )
+    .unwrap();
+    let brim = state
+        .settings
+        .iter()
+        .find(|s| s.key == SettingKey::BrimType)
+        .unwrap();
+    assert_ne!(brim.value, Some("outer".into()));
+    assert_eq!(brim.source, Source::Preset);
+    assert!(
+        reply
+            .learned
+            .iter()
+            .any(|n| n.contains("print-in-place") && n.contains("Clean the bed")),
+        "{:?}",
+        reply.learned
+    );
+}
+
+#[test]
+fn rotating_or_scaling_plate_clears_stale_ai_picks_and_analysis() {
+    let mut s = Session::new(&registry(), K2);
+    let mut initial = s.selection().clone();
+    let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+    initial.plate = vec![PlacedModel {
+        model: "part.stl".into(),
+        matrix: identity,
+        filament: None,
+    }];
+    s.select(&registry(), initial.clone()).unwrap();
+    s.see_shape(nested_star(1.5));
+    tune(
+        &mut s,
+        json!({"settings": [{"key": "walls", "value": 4, "why": "Test pick."}]}),
+    );
+    assert_eq!(setting(&s, "walls")[1], "ai");
+    assert!(s.analysis().is_some());
+
+    // Rotate 90° around Z.
+    let mut rotated = initial;
+    rotated.plate[0].matrix = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+    s.select(&registry(), rotated).unwrap();
+    assert_eq!(setting(&s, "walls")[1], "preset");
+    assert!(s.analysis().is_none());
+}
+
+#[test]
+fn cover_removal_during_tune_is_recorded_in_reply_applied() {
+    let mut s = Session::new(&registry(), K2);
+    // Start with an AI nozzleTemp that is out of range for PLA (fix sets value to None -> removes AI pick).
+    s.ai.insert(
+        SettingKey::NozzleTemp,
+        Pick {
+            value: 300.0.into(),
+            why: "Too hot.".into(),
+        },
+    );
+    let reply = tune(
+        &mut s,
+        json!({"settings": [{"key": "infill", "value": 20, "why": "Stiffer."}]}),
+    );
+    assert!(
+        reply.applied.iter().any(|c| c.key == SettingKey::NozzleTemp
+            && c.from == Some(300.0.into())
+            && c.to == Some(220.0.into())),
+        "{:?}",
+        reply.applied
+    );
+}
+
+#[test]
+fn bambu_session_state_shows_effective_filament_scarf_setting() {
+    let mut s = Session::new(&registry(), K2);
+    let mut next = s.selection().clone();
+    next.filaments.push(SessionFilament {
+        name: PLA.into(),
+        ..SessionFilament::default()
+    });
+    s.select(&registry(), next).unwrap();
+    s.set_engine_target(EngineTarget::new(
+        EngineId::BambuStudio,
+        super::super::profiles::EngineVersion::new(2, 9, 2),
+    ));
+    let mut base = s.base(&registry()).unwrap();
+    base.process
+        .insert("override_filament_scarf_seam_setting".into(), json!("0"));
+    base.process.insert("seam_slope_type".into(), json!("none"));
+    base.filaments[0].insert("filament_scarf_seam_type".into(), json!(["contour"]));
+    base.filaments[1].insert("filament_scarf_seam_type".into(), json!(["none"]));
+    let target = s.target();
+    assert_eq!(
+        base.filament_setting_for(target, SettingKey::ScarfSeam, 0),
+        Some("external".into())
+    );
+    assert_eq!(
+        base.filament_setting_for(target, SettingKey::ScarfSeam, 1),
+        Some("none".into())
+    );
+}
+
+#[test]
+fn picker_records_diagnostic_when_skipping_out_of_range_value() {
+    let registry = registry();
+    let profiles = registry.resolve(K2, None, &[PLA]).unwrap();
+    let capabilities = registry.capabilities(K2).unwrap();
+    let job = Job {
+        preset: &profiles,
+        profiles: &profiles,
+        filaments: &[],
+        capabilities: &capabilities,
+        analysis: None,
+    };
+    let mut p = crate::print3d::recommend::Picker {
+        job: &job,
+        picks: Picks::new(),
+        learned_notes: Vec::new(),
+        adjusted: Vec::new(),
+    };
+    // 0.8 mm layer height exceeds 0.4 mm nozzle.
+    p.set(SettingKey::LayerHeight, 0.8, "Too thick.");
+    assert!(p.picks.is_empty());
+    assert_eq!(p.adjusted.len(), 1);
+    assert!(
+        p.adjusted[0].contains("Skipped Layer height"),
+        "{:?}",
+        p.adjusted
+    );
 }

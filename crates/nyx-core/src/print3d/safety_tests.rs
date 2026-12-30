@@ -320,9 +320,93 @@ fn parts_that_come_loose_get_a_brim() {
     let mut huge = cube();
     huge.size_mm = [400.0, 40.0, 40.0];
     huge.fits_bed = Some(false);
-    let (rule, _, message, _) = only(check(&plain, &[], Some(&huge)));
-    assert_eq!(rule, Rule::TooBig);
-    assert_eq!(message, "The model is 400 × 40 × 40 mm and the printer builds 350 × 350 × 350 mm. Scale it down, turn it or split it.");
+    let (rule, severity, message, _) = only(check(&plain, &[], Some(&huge)));
+    assert_eq!((rule, severity), (Rule::TooBig, Severity::Warn));
+    assert!(message.contains("Rotate to fit"), "{message}");
+
+    // Cannot fit even rotated (400 x 200 on 350 x 350 -> diag 424 > 350).
+    let mut impossible = cube();
+    impossible.size_mm = [400.0, 200.0, 40.0];
+    impossible.fits_bed = Some(false);
+    let (rule, severity, _, _) = only(check(&plain, &[], Some(&impossible)));
+    assert_eq!((rule, severity), (Rule::TooBig, Severity::Block));
+
+    // Too tall never fits rotated either.
+    let mut too_tall = cube();
+    too_tall.size_mm = [40.0, 40.0, 400.0];
+    too_tall.fits_bed = Some(false);
+    let (rule, severity, _, _) = only(check(&plain, &[], Some(&too_tall)));
+    assert_eq!((rule, severity), (Rule::TooBig, Severity::Block));
+}
+
+#[test]
+fn branded_families_and_soft_filaments_match_tokens() {
+    assert_eq!(family_name("Hyper PLA"), Some("PLA"));
+    assert_eq!(family_name("Generic PETG"), Some("PETG"));
+    assert_eq!(family_name("Bambu PLA Basic"), Some("PLA"));
+    assert_eq!(family_name("Polymaker ABS"), Some("ABS"));
+    assert_eq!(family_name("Polymaker Nylon PA12"), Some("PA"));
+    assert_eq!(family_name("Nylon"), Some("PA"));
+    assert_eq!(family_name("PCTG-CF"), Some("PCTG"));
+    assert_eq!(family_name("PET-CF"), Some("PET"));
+    assert_eq!(family_name("PPS-CF"), Some("PPS"));
+    assert_eq!(family_name("PP-GF"), Some("PP"));
+    assert_eq!(family_name("PLA"), Some("PLA"));
+
+    assert!(is_soft("NinjaFlex TPE 85A"));
+    assert!(is_soft("TPU 95A"));
+    assert!(is_soft("Generic TPE"));
+    assert!(is_soft("PolyFlex 90A"));
+    assert!(is_soft("70A"));
+    assert!(is_soft("98A"));
+    assert!(!is_soft("PLA"));
+    assert!(!is_soft("PETG"));
+    assert!(!is_soft("ABS"));
+}
+
+#[test]
+fn auto_brim_still_triggers_bed_grip_and_warping_corners() {
+    let mut tall = cube();
+    tall.stance.base_width_mm = 8.0;
+    tall.stance.height_to_base = 5.0;
+    let auto_pla = job(&[PLA], json!({"brimType": "auto"}));
+    assert_eq!(only(check(&auto_pla, &[], Some(&tall))).0, Rule::BedGrip);
+
+    let mut wide = cube();
+    wide.stance.longest_side_mm = 200.0;
+    let auto_abs = job(&[ABS], json!({"brimType": "auto"}));
+    assert_eq!(
+        only(check(&auto_abs, &[], Some(&wide))).0,
+        Rule::WarpingCorners
+    );
+}
+
+#[test]
+fn supports_fix_clears_adaptive_layers_when_trees_are_active() {
+    let mut arm = cube();
+    arm.overhangs.steepest_deg = 70.0;
+    arm.overhangs.unsupported_area_mm2 = 200.0;
+    let varied_tree = job(
+        &[PLA],
+        json!({"adaptiveLayers": true, "supports": false, "supportStyle": "tree"}),
+    );
+    let (rule, _, _, fix) = only(check(&varied_tree, &[], Some(&arm)));
+    assert_eq!(rule, Rule::Supports);
+    let fix = fix.unwrap();
+    assert_eq!(
+        fix.settings.get(&SettingKey::AdaptiveLayers),
+        Some(&Some(false.into()))
+    );
+    let mut fixed = varied_tree.clone();
+    let applied: Overrides = fix
+        .settings
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect();
+    fixed.override_settings(&applied).unwrap();
+    assert!(!check(&fixed, &[], Some(&arm))
+        .iter()
+        .any(|f| f.rule == Rule::TreesUnderVariedLayers));
 }
 
 fn articulated(gap: f64) -> ModelAnalysis {

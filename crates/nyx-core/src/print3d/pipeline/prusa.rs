@@ -330,6 +330,21 @@ fn ini(s: &Settings<'_>, part: &Part) -> Result<String, SliceError> {
         flag(s.on("support_on_build_plate_only")),
     );
     set(
+        "avoid_crossing_perimeters",
+        flag(s.on("reduce_crossing_wall")),
+    );
+    if let Some(flow) = s.number("bridge_flow") {
+        set("bridge_flow_ratio", plain(flow));
+    }
+    if let Some(scarf) = s.text("seam_slope_type") {
+        let placement = match scarf.as_str() {
+            "external" => "contours",
+            "all" => "everywhere",
+            _ => "nowhere",
+        };
+        set("scarf_seam_placement", placement.into());
+    }
+    set(
         "support_material_contact_distance",
         number("support_top_z_distance", 0.2),
     );

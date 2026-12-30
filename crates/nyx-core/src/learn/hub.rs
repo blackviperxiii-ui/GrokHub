@@ -7,12 +7,13 @@
 //! call it without a switch.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Duration;
 
 use super::decide::{self, Alarm, Area, Decision, Dial, Outcome, Proposal, Situation};
 use super::habit;
+use super::now::SituationalContext;
 use super::view::{self, View};
 use super::{Engine, Kind, Signal, Subject};
 
@@ -95,6 +96,10 @@ pub fn start(config_dir: &Path) {
     if !first {
         return;
     }
+    // Context-change log: baseline the live picture, then only diffs.
+    // Async and off the Chat / routing / printing paths.
+    super::context_log::start(config_dir);
+    super::context_log::observe(context());
     // The thread lives as long as the app. If it can't start, signals still
     // reach the beliefs in memory and `flush` still writes them.
     let _ = std::thread::Builder::new()
@@ -113,18 +118,33 @@ pub fn started() -> bool {
     HUB.get().is_some()
 }
 
-/// Minutes local time is east of UTC, as the app last told us. UTC until then.
+/// Minutes local time is east of UTC, as the app last told us.
 static UTC_OFFSET_MIN: AtomicI32 = AtomicI32::new(0);
+/// True once [`set_utc_offset_min`] has run with a real offset (including
+/// UTC+0). False only before any offset has been set.
+static OFFSET_KNOWN: AtomicBool = AtomicBool::new(false);
 
 /// When this process started the engine for the first time in its folder,
 /// while the old logs still wait to be read. 0 otherwise.
 static HEAD_START_BEFORE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The app's local clock offset, so habits are counted in local hours. The
-/// first call also gives a folder new to the engine its head start
-/// ([`super::head_start`]), now that old runs can be put in their local hour.
+/// The app's local clock offset, so habits are counted in local hours. A
+/// real UTC+0 is a valid known value; this never silently assumes UTC for a
+/// user outside it. The first call also gives a folder new to the engine its
+/// head start ([`super::head_start`]), now that old runs can be put in their
+/// local hour.
 pub fn set_utc_offset_min(offset_min: i32) {
     UTC_OFFSET_MIN.store(offset_min.clamp(-840, 840), Ordering::Relaxed);
+    OFFSET_KNOWN.store(true, Ordering::Relaxed);
+    // Keep the in-memory context's clock fields in step without waiting for
+    // the next shell publish.
+    let mut ctx = context();
+    ctx.offset_known = true;
+    let (weekday, hour) = crate::rhythm::local_slot(crate::now_ms(), utc_offset_min());
+    ctx.weekday = weekday;
+    ctx.local_hour = hour.min(23) as u8;
+    ctx.at_ms = crate::now_ms();
+    set_context(ctx);
     let before_ms = HEAD_START_BEFORE_MS.swap(0, Ordering::Relaxed);
     if before_ms > 0 {
         // Off the caller's thread: the cabin calls this while it paints.
@@ -132,6 +152,16 @@ pub fn set_utc_offset_min(offset_min: i32) {
             .name("learn-head-start".into())
             .spawn(move || head_start(before_ms));
     }
+}
+
+/// Minutes east of UTC last reported to the hub.
+pub fn utc_offset_min() -> i32 {
+    UTC_OFFSET_MIN.load(Ordering::Relaxed)
+}
+
+/// Whether a real UTC offset has been set (OS or window).
+pub fn offset_known() -> bool {
+    OFFSET_KNOWN.load(Ordering::Relaxed)
 }
 
 fn head_start(before_ms: u64) {
@@ -158,20 +188,111 @@ fn head_start(before_ms: u64) {
 
 /// The local hour of `at_ms`, 0 to 23.
 pub fn local_hour(at_ms: u64) -> u32 {
-    crate::rhythm::local_slot(at_ms, UTC_OFFSET_MIN.load(Ordering::Relaxed)).1
+    crate::rhythm::local_slot(at_ms, utc_offset_min()).1
 }
 
-/// The app's last word on what is going on right now.
-static NOW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Local weekday (0 = Sunday) and hour of `at_ms`.
+pub fn local_slot(at_ms: u64) -> (u8, u32) {
+    crate::rhythm::local_slot(at_ms, utc_offset_min())
+}
 
-/// The app's picture of this moment. Every decider reads the same one.
+/// Signed local-day number of `at_ms` (days since the Unix epoch in local
+/// time). Used by the decision budget so it resets at local midnight.
+pub fn local_day(at_ms: u64) -> i64 {
+    let local_min = (at_ms / 60_000) as i64 + i64::from(utc_offset_min());
+    local_min.div_euclid(1440)
+}
+
+/// The live situational context. One writer publishes immutable copies.
+static CONTEXT: RwLock<SituationalContext> = RwLock::new(SituationalContext {
+    at_ms: 0,
+    local_hour: 0,
+    weekday: 0,
+    offset_known: false,
+    quiet_hours: false,
+    gaming: super::now::Tri::Unknown,
+    fullscreen: false,
+    gpu_busy: super::now::GpuBusy::Unknown,
+    on_battery: false,
+    contended: false,
+    print: super::now::PrintPhase::None,
+    local_model: super::now::LocalModel::NotLoaded,
+    net: super::now::Net::Online,
+    cloud_limited: false,
+    turn_busy: false,
+    halted: false,
+    halt_expires_at_ms: None,
+    recent_dismissals: super::now::CountBucket::Zero,
+    error_streak: super::now::CountBucket::Zero,
+    stalled: false,
+});
+
+/// Monotonic seq for [`set_context_at`]; a lower seq never overwrites a higher one.
+static CONTEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Highest seq that successfully wrote [`CONTEXT`].
+static CONTEXT_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Next publish sequence number for [`set_context_at`].
+pub fn next_context_seq() -> u64 {
+    CONTEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+/// Publish the live context. Learning-paused still accepts updates so quiet
+/// hours and Halt continue to hold automatic actions.
+pub fn set_context(ctx: SituationalContext) {
+    set_context_at(ctx, next_context_seq());
+}
+
+/// Publish the live context only when `seq` is at least as new as the last
+/// accepted write. Used by the desktop situational publisher so a stale
+/// snapshot cannot clobber a fresher Halt or turn state.
+pub fn set_context_at(ctx: SituationalContext, seq: u64) {
+    use std::sync::atomic::Ordering;
+    let mut slot = match CONTEXT.write() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    // Strictly newer than the last accepted write. Equal seq is a stale twin
+    // of an already-applied publish and must not clobber.
+    if seq <= CONTEXT_WRITTEN.load(Ordering::Acquire) {
+        return;
+    }
+    *slot = ctx;
+    CONTEXT_WRITTEN.fetch_max(seq, Ordering::AcqRel);
+    drop(slot);
+    // Non-blocking: full queue or DB failure only bumps a drop counter.
+    super::context_log::observe(ctx);
+}
+
+/// Copy of the live context. Defaults until the shell publishes one.
+pub fn context() -> SituationalContext {
+    CONTEXT
+        .read()
+        .map(|g| *g)
+        .unwrap_or_else(|e| *e.into_inner())
+}
+
+/// Compatibility wrapper: merge a thin [`super::now::Snapshot`] into the
+/// single context state. Prefer [`set_context`] in production.
 pub fn set_now(now: super::now::Snapshot) {
-    NOW.store(now.bits(), Ordering::Relaxed);
+    let mut ctx = context();
+    ctx.quiet_hours = now.quiet;
+    ctx.turn_busy = now.busy;
+    ctx.halted = now.halted;
+    ctx.gaming = if now.gaming {
+        super::now::Tri::Yes
+    } else {
+        super::now::Tri::No
+    };
+    ctx.on_battery = now.on_battery;
+    ctx.at_ms = crate::now_ms();
+    set_context(ctx);
 }
 
-/// What is going on right now, as the app last said. All clear until then.
+/// Compatibility wrapper: derive [`super::now::Snapshot`] from the live
+/// context. Decision callers should prefer `context().situation()`.
 pub fn now() -> super::now::Snapshot {
-    super::now::Snapshot::from_bits(NOW.load(Ordering::Relaxed))
+    context().snapshot()
 }
 
 /// Whether the user has learning paused. While it is, nothing is recorded.
@@ -213,6 +334,7 @@ pub fn flush() {
     if let Some(mut e) = engine() {
         e.flush(crate::now_ms());
     }
+    let _ = super::context_log::flush();
 }
 
 /// Reads the engine, e.g. to list the beliefs. `None` before [`start`].
@@ -225,7 +347,7 @@ pub fn view(now_ms: u64) -> View {
     let mut out = read(|e| view::view(e.beliefs(), now_ms)).unwrap_or_default();
     out.paused = paused();
     let state = engine().map(|e| decide::load(e.config_dir()));
-    out.trust = view::trust(&state.unwrap_or_default(), now(), now_ms);
+    out.trust = view::trust(&state.unwrap_or_default(), context().snapshot(), now_ms);
     out
 }
 
@@ -299,7 +421,7 @@ pub fn weigh_setup(
     let Some(e) = engine() else {
         return plan;
     };
-    let situation = now().situation();
+    let situation = context().situation();
     decide::with_state(e.config_dir(), |s| {
         super::setup::weigh(plan, moment, &mut |p| Some(s.decide(p, situation, now_ms)))
     })
@@ -585,5 +707,35 @@ mod pause_tests {
         );
         let current = pause.recording_generation().unwrap();
         assert_eq!(pause.record_if_current(current, || 42), Some(42));
+    }
+}
+
+#[cfg(test)]
+mod context_seq_tests {
+    use super::*;
+
+    #[test]
+    fn stale_context_seq_cannot_clobber_a_newer_halt() {
+        let fresh_seq = next_context_seq();
+        let fresh = SituationalContext {
+            halted: true,
+            ..Default::default()
+        };
+        set_context_at(fresh, fresh_seq);
+        assert!(context().halted);
+
+        let stale = SituationalContext {
+            halted: false,
+            ..Default::default()
+        };
+        set_context_at(stale, 1);
+        assert!(
+            context().halted,
+            "a lower seq must not clear a fresher Halt"
+        );
+
+        let clear_seq = next_context_seq();
+        set_context_at(SituationalContext::default(), clear_seq);
+        assert!(!context().halted);
     }
 }

@@ -139,14 +139,130 @@ const FAMILIES: [Limits; 14] = [
     limits("HIPS", (215.0, 255.0), (70.0, 115.0)),
 ];
 
+fn tokens(material: &str) -> Vec<String> {
+    material
+        .to_ascii_uppercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_soft_token(tok: &str) -> bool {
+    if tok == "TPU"
+        || tok.starts_with("TPU")
+        || tok == "TPE"
+        || tok.starts_with("TPE")
+        || tok == "FLEX"
+        || tok.ends_with("FLEX")
+        || tok == "NINJAFLEX"
+    {
+        return true;
+    }
+    tok.strip_suffix('A')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (70..=98).contains(&n))
+}
+
+fn match_family_token(tok: &str) -> Option<&'static str> {
+    if tok == "PETG" || tok.starts_with("PETG") {
+        Some("PETG")
+    } else if tok == "PCTG" || tok.starts_with("PCTG") {
+        Some("PCTG")
+    } else if tok == "BVOH" {
+        Some("BVOH")
+    } else if tok == "HIPS" {
+        Some("HIPS")
+    } else if is_soft_token(tok) {
+        Some("TPU")
+    } else if tok == "NYLON"
+        || tok.starts_with("NYLON")
+        || tok == "PA"
+        || tok.strip_prefix("PA").is_some_and(|r| {
+            r.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || matches!(r, "CF" | "GF" | "HT" | "HTCF" | "CF15")
+        })
+    {
+        Some("PA")
+    } else if tok == "PLA"
+        || tok.strip_prefix("PLA").is_some_and(|r| {
+            r.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || matches!(r, "CF" | "GF" | "HF" | "HT" | "HS" | "LW" | "PRO" | "PLUS")
+        })
+    {
+        Some("PLA")
+    } else if tok == "ABS"
+        || tok.strip_prefix("ABS").is_some_and(|r| {
+            r.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || matches!(r, "CF" | "GF" | "HT" | "FR")
+        })
+    {
+        Some("ABS")
+    } else if tok == "ASA"
+        || tok.strip_prefix("ASA").is_some_and(|r| {
+            r.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || matches!(r, "CF" | "GF" | "AERO")
+        })
+    {
+        Some("ASA")
+    } else if tok == "PPS"
+        || tok
+            .strip_prefix("PPS")
+            .is_some_and(|r| matches!(r, "CF" | "GF" | "U"))
+    {
+        Some("PPS")
+    } else if tok == "PET"
+        || tok
+            .strip_prefix("PET")
+            .is_some_and(|r| matches!(r, "CF" | "GF"))
+    {
+        Some("PET")
+    } else if tok == "PC"
+        || tok.strip_prefix("PC").is_some_and(|r| {
+            r.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || matches!(r, "CF" | "GF" | "FR" | "PBT" | "ABS")
+        })
+    {
+        Some("PC")
+    } else if tok == "PP"
+        || tok
+            .strip_prefix("PP")
+            .is_some_and(|r| matches!(r, "CF" | "GF"))
+    {
+        Some("PP")
+    } else if tok == "PVA" {
+        Some("PVA")
+    } else {
+        None
+    }
+}
+
+/// The canonical material family name matched anywhere in a filament name.
+pub(crate) fn family_name(material: &str) -> Option<&'static str> {
+    let toks = tokens(material);
+    // Check specific/longer families across all tokens before shorter ones.
+    let checks: [fn(&str) -> Option<&'static str>; 4] = [
+        |t| (t == "PETG" || t.starts_with("PETG")).then_some("PETG"),
+        |t| (t == "PCTG" || t.starts_with("PCTG")).then_some("PCTG"),
+        |t| (is_soft_token(t)).then_some("TPU"),
+        match_family_token,
+    ];
+    for check in checks {
+        if let Some(name) = toks.iter().find_map(|t| check(t)) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 fn family(material: &str) -> Option<&'static Limits> {
-    let material = material.trim().to_ascii_uppercase();
-    FAMILIES.iter().find(|f| material.starts_with(f.name))
+    let name = family_name(material)?;
+    FAMILIES.iter().find(|f| f.name == name)
 }
 
 /// Whether a material is too soft for a CFS and for the calibration lines.
 pub fn is_soft(material: &str) -> bool {
-    material.to_ascii_uppercase().contains("TPU")
+    tokens(material).iter().any(|t| is_soft_token(t))
 }
 
 /// The CFS slot a slot name stands for, such as `A1`. A printer with a CFS
@@ -170,6 +286,18 @@ fn brightness(color: &str) -> Option<f64> {
             .map(f64::from)
     };
     Some((0.2126 * part(0)? + 0.7152 * part(2)? + 0.0722 * part(4)?) / 255.0)
+}
+
+/// Whether a model's bounding box can fit on the bed with a 90° or 45° Z-rotation.
+fn fits_z_rotated([w, d, h]: [f64; 3], [x, y, z]: [f64; 3]) -> bool {
+    const EPS: f64 = 1e-3;
+    if h > z + EPS {
+        return false;
+    }
+    let fits_90 = d <= x + EPS && w <= y + EPS;
+    let diag = (w + d) / std::f64::consts::SQRT_2;
+    let fits_45 = diag <= x + EPS && diag <= y + EPS;
+    fits_90 || fits_45
 }
 
 fn fix(label: &str, settings: &[(SettingKey, Option<SettingValue>)]) -> Option<Fix> {
@@ -423,6 +551,26 @@ impl Job<'_> {
     }
 
     fn check_shape(&self, a: &ModelAnalysis, presets: &[String], found: &mut Vec<Finding>) {
+        if let (Some(false), Some([x, y, z])) = (a.fits_bed, self.capabilities.bed_size_mm) {
+            let [w, d, h] = a.size_mm;
+            if fits_z_rotated(a.size_mm, [x, y, z]) {
+                found.push(Finding {
+                    rule: Rule::TooBig,
+                    severity: Severity::Warn,
+                    settings: Vec::new(),
+                    message: format!("The model is {w} × {d} × {h} mm and the printer builds {x} × {y} × {z} mm. Rotate to fit on the bed, or scale it down."),
+                    fix: None,
+                });
+            } else {
+                found.push(Finding {
+                    rule: Rule::TooBig,
+                    severity: Severity::Block,
+                    settings: Vec::new(),
+                    message: format!("The model is {w} × {d} × {h} mm and the printer builds {x} × {y} × {z} mm. It cannot fit even rotated — scale it down or split it."),
+                    fix: None,
+                });
+            }
+        }
         let mut warn = |rule, settings: &[SettingKey], message: String, fix| {
             found.push(Finding {
                 rule,
@@ -432,15 +580,6 @@ impl Job<'_> {
                 fix,
             });
         };
-        if let (Some(false), Some([x, y, z])) = (a.fits_bed, self.capabilities.bed_size_mm) {
-            let [w, d, h] = a.size_mm;
-            warn(
-                Rule::TooBig,
-                &[],
-                format!("The model is {w} × {d} × {h} mm and the printer builds {x} × {y} × {z} mm. Scale it down, turn it or split it."),
-                None,
-            );
-        }
         let on = |key| self.profiles.setting(key).is_some_and(|v| v.is_on());
         let supported = on(SettingKey::Supports);
         let area = a.overhangs.unsupported_area_mm2;
@@ -466,6 +605,9 @@ impl Job<'_> {
                 if flat {
                     settings.extend(dense.clone());
                 }
+                if on(SettingKey::AdaptiveLayers) && self.profiles.trees() {
+                    settings.push((SettingKey::AdaptiveLayers, Some(false.into())));
+                }
                 warn(
                     Rule::Supports,
                     &[SettingKey::Supports],
@@ -489,7 +631,15 @@ impl Job<'_> {
             );
         }
         let brim = self.profiles.setting(SettingKey::BrimType);
-        let brim_on = brim.as_ref().and_then(|b| b.choice()) != Some("none");
+        let brim_choice = brim.as_ref().and_then(|b| b.choice());
+        let raw_brim = self.profiles.raw_process_str("brim_type");
+        let explicit_brim = matches!(brim_choice, Some("outer" | "inner" | "both" | "ears"))
+            || matches!(
+                raw_brim,
+                Some("outer_only" | "inner_only" | "outer_and_inner" | "brim_ears")
+            );
+        let brim_not_none =
+            explicit_brim || matches!(brim_choice, Some("auto")) || raw_brim == Some("auto_brim");
         if a.joints.articulated {
             if let Some(gap) = a.joints.smallest_layer1_gap_mm {
                 let nozzle = self.profiles.nozzle();
@@ -525,7 +675,7 @@ impl Job<'_> {
                     );
                 }
             }
-            if brim_on {
+            if brim_not_none {
                 warn(
                     Rule::ArticulatedBrim,
                     &[SettingKey::BrimType],
@@ -537,7 +687,10 @@ impl Job<'_> {
             // fill the gaps, so the bed-grip brim fix stays off.
             return;
         }
-        if brim_on {
+        // Only skip bed-grip / corner-warp checks when a real brim is explicitly on
+        // or the model is print-in-place (a brim would fuse its moving joints).
+        // "auto" may still omit the brim.
+        if explicit_brim || a.joints.print_in_place {
             return;
         }
         let s = &a.stance;
