@@ -1767,7 +1767,7 @@ describe("App", () => {
 
     it("the unread number and the entries survive a reload", async () => {
       const first = await shown();
-      act(() => updateHandlers[0](update));
+      act(() => ranHandlers[0]({ id: "digest", name: "digest", result: { text: "3 new posts.", error: "", stop: "end_turn" } }));
       act(() => ranHandlers[0](failed("board")));
       expect(screen.getByRole("button", { name: "Notifications, 2 new" })).toBeVisible();
       first.unmount();
@@ -1778,10 +1778,26 @@ describe("App", () => {
       const menu = screen.getByRole("dialog", { name: "Notifications" });
       expect(within(menu).getAllByRole("listitem").map((item) => item.className)).toEqual([
         "notice-item error unread",
-        "notice-item info unread",
+        "notice-item success unread",
       ]);
       expect(menu).toHaveTextContent("board failed");
-      expect(menu).toHaveTextContent("Version 1.0.1 is ready to install.");
+      expect(menu).toHaveTextContent("3 new posts.");
+    });
+
+    it("a reload does not list the same Workboard tidy twice", async () => {
+      const tidied = { columns: [], archived: [], stamp: 1, swept: { text: "Archived 2 finished cards", ids: ["a", "b"], at: 7 } };
+      api.getWorkboard.mockResolvedValueOnce(tidied as never);
+      const first = await shown();
+      await screen.findByRole("button", { name: "Notifications, 1 new" });
+      first.unmount();
+
+      api.getWorkboard.mockClear().mockResolvedValueOnce(tidied as never);
+      await shown();
+      await waitFor(() => expect(api.getWorkboard).toHaveBeenCalled());
+      await userEvent.click(await screen.findByRole("button", { name: "Notifications, 1 new" }));
+      const menu = screen.getByRole("dialog", { name: "Notifications" });
+      expect(within(menu).getAllByRole("listitem")).toHaveLength(1);
+      expect(menu).toHaveTextContent(/Archived 2 finished cards(?! \(x)/);
     });
 
     describe("in the desktop shell", () => {

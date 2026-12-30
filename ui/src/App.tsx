@@ -178,7 +178,7 @@ const UpdatesDrivers = retryableLazy(VIEW_LOADERS.updates);
 /** How often the window tells the scheduler its clock. */
 const CLOCK_SHARE_MS = 5 * 60 * 1000;
 
-type NoticeMore = Pick<NoticeOptions, "dedupKey" | "priority" | "delivery">;
+type NoticeMore = Pick<NoticeOptions, "dedupKey" | "once" | "priority" | "delivery">;
 /** Background work that ended. Finished work earns a toast as well as the
  * bell; work that died is critical, so its toast waits to be dismissed. */
 function ended(ok: boolean): NoticeMore {
@@ -412,6 +412,7 @@ export function App() {
           decline: mute,
           from: "Your plan",
           dedupKey: "plan-nudge",
+          once: true,
         }),
       );
     }, []),
@@ -427,6 +428,7 @@ export function App() {
           decline: no,
           from: "AI models",
           dedupKey: "free-cloud",
+          once: true,
         }),
       );
     }, []),
@@ -473,7 +475,10 @@ export function App() {
         return;
       }
       swept.current = sweep.at;
-      notify("info", sweep.text, { kind: "undoSweep", label: "Undo" }, "Workboard");
+      notify("info", sweep.text, { kind: "undoSweep", label: "Undo" }, "Workboard", {
+        dedupKey: `sweep:${sweep.at}`,
+        once: true,
+      });
     },
     [notify],
   );
@@ -1419,7 +1424,7 @@ export function App() {
           )}
           <NoticeBell
             notices={notices}
-            onOpen={() => setNotices(markSeen)}
+            onSeen={() => setNotices(markSeen)}
             onOpenChange={setNoticeOpen}
             onRead={(id) => setNotices((now) => markNoticeRead(now, id))}
             onMarkAllRead={() => setNotices(markAllRead)}

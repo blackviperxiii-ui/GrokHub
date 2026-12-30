@@ -134,6 +134,34 @@ describe("toast model", () => {
     expect(visibleToasts(state, notices).map((n) => n.text)).toEqual(["b", "c", "f"]);
   });
 
+  it("a toast that waits to be dismissed outlasts three newer ones", () => {
+    let notices = pushNotice(NO_NOTICES, "error", "Reply failed", 0, { priority: "critical" });
+    let state = syncToasts(NO_TOASTS, notices);
+    for (const [i, words] of ["Saved 1", "Saved 2", "Saved 3"].entries()) {
+      notices = pushToastOnly(notices, "success", words, (i + 1) * 5_000);
+      state = syncToasts(state, notices);
+    }
+    expect(visibleToasts(state, notices).map((n) => n.text)).toEqual(["Reply failed", "Saved 2", "Saved 3"]);
+    // Only waiting toasts left: the oldest of those makes room.
+    for (const [i, words] of ["mail failed", "sync failed", "notes failed"].entries()) {
+      notices = pushNotice(notices, "error", words, 60_000 + i * 5_000, { priority: "critical" });
+      state = syncToasts(state, notices);
+    }
+    expect(visibleToasts(state, notices).map((n) => n.text)).toEqual(["mail failed", "sync failed", "notes failed"]);
+  });
+
+  it("the burst guard never drops the echo of a click, which is nowhere but its toast", () => {
+    let notices = NO_NOTICES;
+    for (const [i, words] of ["one done", "two done", "three done", "four done"].entries()) {
+      notices = pushNotice(notices, "success", words, i * 100, TOAST);
+    }
+    notices = pushToastOnly(notices, "info", "Dismissed: First post", 450, {
+      action: { kind: "undoHomeTriage", label: "Undo", id: "home:1" },
+    });
+    const state = syncToasts(NO_TOASTS, notices);
+    expect(visibleToasts(state, notices).map((n) => n.text)).toEqual(["two done", "three done", "Dismissed: First post"]);
+  });
+
   it("while the bell is open nothing shows, and what arrived meanwhile never toasts", () => {
     let notices = pushNotice(NO_NOTICES, "error", "before", 0);
     let state = syncToasts(NO_TOASTS, notices);

@@ -3,7 +3,7 @@
 // (activity.ts); this keeps what finished, failed or needs a look later.
 // The bell's entries are kept in localStorage, so a reload keeps what is unread.
 
-import { compareVersions } from "./features/shell-update/compareVersions";
+import { compareReleases } from "./features/shell-update/releaseOrder";
 
 export type NoticeKind = "info" | "success" | "error";
 
@@ -71,6 +71,8 @@ export interface NoticeOptions {
   from?: string;
   durationMs?: number;
   dedupKey?: string;
+  /** The key names one event, not a kind of event: seeing it again changes nothing. */
+  once?: boolean;
   priority?: NoticePriority;
   delivery?: NoticeDelivery;
 }
@@ -121,7 +123,7 @@ function skipping(notices: Notices, handled: Notice[]): Notices {
   for (const n of handled) {
     if (!n.dedupKey?.startsWith(UPDATE_KEY)) continue;
     const version = n.dedupKey.slice(UPDATE_KEY.length);
-    if (!skipped || compareVersions(version, skipped) > 0) skipped = version;
+    if (!skipped || compareReleases(version, skipped) > 0) skipped = version;
   }
   return skipped === notices.skippedUpdate ? notices : { ...notices, skippedUpdate: skipped };
 }
@@ -176,6 +178,7 @@ export function pushNotice(
           sameAction(n.decline, fresh.decline),
   );
   if (!old) return { ...notices, items: capped([fresh, ...notices.items]), next: notices.next + 1 };
+  if (opts.once) return notices;
   const escalated = RANK[priority] > RANK[old.priority];
   const repeat: Notice = { ...fresh, count: old.count + 1, priority: escalated ? priority : old.priority };
   if (!escalated && (now - old.at <= COALESCE_MS || (old.dedupKey !== undefined && old.seen))) {
@@ -215,7 +218,7 @@ export function pushToastOnly(
  * version replaces an older one's entry. A version the user has already seen
  * or cleared, and anything older, is not announced again. */
 export function pushUpdateNotice(notices: Notices, version: string, now: number): Notices {
-  if (notices.skippedUpdate && compareVersions(version, notices.skippedUpdate) <= 0) return notices;
+  if (notices.skippedUpdate && compareReleases(version, notices.skippedUpdate) <= 0) return notices;
   const dedupKey = UPDATE_KEY + version;
   if (notices.items.some((n) => n.dedupKey === dedupKey)) return notices;
   const items = notices.items.filter((n) => !n.dedupKey?.startsWith(UPDATE_KEY));
@@ -305,7 +308,7 @@ function parseAction(raw: unknown): NoticeAction | undefined {
 function parseNotice(raw: unknown): Notice | null {
   if (!isRecord(raw)) return null;
   const { id, kind, text, at, count, priority } = raw;
-  if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) return null;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 || id >= MAX_SAVED_ID) return null;
   if (kind !== "info" && kind !== "success" && kind !== "error") return null;
   if (typeof text !== "string" || typeof at !== "number" || !Number.isFinite(at)) return null;
   if (priority !== "critical" && priority !== "high" && priority !== "normal" && priority !== "low") return null;
@@ -333,6 +336,9 @@ function parseNotice(raw: unknown): Notice | null {
 
 type NoticeStore = Pick<Storage, "getItem" | "setItem">;
 
+/** Ids only count up, so a saved one near the number limit would stall them. */
+const MAX_SAVED_ID = 2 ** 31;
+
 function browserStore(): NoticeStore | undefined {
   try {
     return typeof localStorage === "undefined" ? undefined : localStorage;
@@ -357,7 +363,7 @@ export function loadNotices(store: NoticeStore | undefined = browserStore()): No
     .slice(0, NOTICE_CAP);
   const next = Math.max(
     1,
-    typeof saved.next === "number" && Number.isSafeInteger(saved.next) ? saved.next : 1,
+    typeof saved.next === "number" && Number.isSafeInteger(saved.next) && saved.next <= MAX_SAVED_ID ? saved.next : 1,
     ...items.map((n) => n.id + 1),
   );
   return {
@@ -367,10 +373,13 @@ export function loadNotices(store: NoticeStore | undefined = browserStore()): No
   };
 }
 
-/** Saves the bell's entries; toast-only echoes are never kept. A full or
- * blocked store loses nothing but the reload. */
+/** Saves the bell's entries. Toast-only echoes are never kept, and neither is
+ * an update entry: after a restart the shell says again whether one is still
+ * waiting, so an installed version can't linger as "ready to install". A full
+ * or blocked store loses nothing but the reload. */
 export function saveNotices(notices: Notices, store: NoticeStore | undefined = browserStore()): void {
-  const kept: Notices = { ...notices, items: notices.items.filter((n) => !n.toastOnly).slice(0, NOTICE_CAP) };
+  const items = notices.items.filter((n) => !n.toastOnly && !n.dedupKey?.startsWith(UPDATE_KEY)).slice(0, NOTICE_CAP);
+  const kept: Notices = { ...notices, items };
   try {
     store?.setItem(NOTICES_STORAGE_KEY, JSON.stringify(kept));
   } catch {

@@ -1,10 +1,10 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { NoticeBell } from "./NoticeBell";
 import { useState } from "react";
-import { markAllRead, markNoticeRead, markSeen, NO_NOTICES, pushNotice, type Notices } from "./notices";
+import { clearNotices, markAllRead, markNoticeRead, markSeen, NO_NOTICES, pushNotice, type Notices } from "./notices";
 
 const notices = pushNotice(
   pushNotice(NO_NOTICES, "success", "Digest finished: 3 new posts", 0, {
@@ -23,25 +23,46 @@ function LiveBell({ start, onOpenChange }: { start: Notices; onOpenChange?: (ope
   return (
     <NoticeBell
       notices={held}
-      onOpen={() => setHeld(markSeen)}
+      onSeen={() => setHeld(markSeen)}
       onOpenChange={onOpenChange}
       onRead={(id) => setHeld((now) => markNoticeRead(now, id))}
       onMarkAllRead={() => setHeld(markAllRead)}
-      onClear={() => {}}
+      onClear={() => setHeld(clearNotices)}
       onAction={() => {}}
       now={120_000}
     />
   );
 }
 
+/** The live bell beside something that makes a notice land, as a finished run would. */
+function BellWithArrival() {
+  const [held, setHeld] = useState(notices);
+  return (
+    <>
+      <NoticeBell
+        notices={held}
+        onSeen={() => setHeld(markSeen)}
+        onRead={() => {}}
+        onMarkAllRead={() => {}}
+        onClear={() => {}}
+        onAction={() => {}}
+        now={120_000}
+      />
+      <button type="button" onFocus={() => setHeld((now) => pushNotice(now, "error", "mail failed", 110_000))}>
+        Arrival
+      </button>
+    </>
+  );
+}
+
 describe("NoticeBell", () => {
   it("shows the unread number, and opening it reads them", async () => {
-    const onOpen = vi.fn();
-    render(<NoticeBell notices={notices} onOpen={onOpen} onClear={() => {}} onAction={() => {}} {...quiet} now={120_000} />);
+    const onSeen = vi.fn();
+    render(<NoticeBell notices={notices} onSeen={onSeen} onClear={() => {}} onAction={() => {}} {...quiet} now={120_000} />);
     const bell = screen.getByRole("button", { name: "Notifications, 2 new" });
     expect(bell).toHaveTextContent("2");
     await userEvent.click(bell);
-    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(onSeen).toHaveBeenCalledTimes(1);
     const menu = screen.getByRole("dialog", { name: "Notifications" });
     const rows = within(menu).getAllByRole("listitem");
     expect(rows[0]).toHaveTextContent("board failed: API key rejected");
@@ -52,7 +73,7 @@ describe("NoticeBell", () => {
   it("runs a row's button and closes, and Clear all empties it", async () => {
     const onAction = vi.fn();
     const onClear = vi.fn();
-    render(<NoticeBell notices={notices} onOpen={() => {}} onClear={onClear} onAction={onAction} {...quiet} now={120_000} />);
+    render(<NoticeBell notices={notices} onSeen={() => {}} onClear={onClear} onAction={onAction} {...quiet} now={120_000} />);
     await userEvent.click(screen.getByRole("button", { name: /Notifications/ }));
     await userEvent.click(screen.getByRole("button", { name: "Ask about it" }));
     expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ text: "Digest finished: 3 new posts" }), {
@@ -71,7 +92,7 @@ describe("NoticeBell", () => {
     const yes = { kind: "planDetails", label: "Details" } as const;
     const no = { kind: "planMute", label: "Not now" } as const;
     const asked = pushNotice(NO_NOTICES, "info", "Want details?", 0, { action: yes, decline: no, from: "Your plan" });
-    render(<NoticeBell notices={asked} onOpen={() => {}} onClear={() => {}} onAction={onAction} {...quiet} now={0} />);
+    render(<NoticeBell notices={asked} onSeen={() => {}} onClear={() => {}} onAction={onAction} {...quiet} now={0} />);
     await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
     await userEvent.click(screen.getByRole("button", { name: "Not now" }));
     await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
@@ -80,7 +101,7 @@ describe("NoticeBell", () => {
   });
 
   it("an empty bell has no number and says what lands there", async () => {
-    render(<NoticeBell notices={NO_NOTICES} onOpen={() => {}} onClear={() => {}} onAction={() => {}} {...quiet} />);
+    render(<NoticeBell notices={NO_NOTICES} onSeen={() => {}} onClear={() => {}} onAction={() => {}} {...quiet} />);
     const bell = screen.getByRole("button", { name: "Notifications" });
     expect(bell).not.toHaveTextContent(/\d/);
     await userEvent.click(bell);
@@ -89,7 +110,7 @@ describe("NoticeBell", () => {
   });
 
   it("returns focus to the Notifications toggle button when dismissed with Escape", async () => {
-    render(<NoticeBell notices={notices} onOpen={() => {}} onClear={() => {}} onAction={() => {}} {...quiet} now={120_000} />);
+    render(<NoticeBell notices={notices} onSeen={() => {}} onClear={() => {}} onAction={() => {}} {...quiet} now={120_000} />);
     const bell = screen.getByRole("button", { name: "Notifications, 2 new" });
     await userEvent.click(bell);
     const ask = screen.getByRole("button", { name: "Ask about it" });
@@ -127,6 +148,34 @@ describe("NoticeBell", () => {
     expect(within(menu).getByRole("button", { name: "Clear all" })).toBeVisible();
   });
 
+  it("a notice that lands while the menu is open is listed without lighting the number", async () => {
+    render(<BellWithArrival />);
+    await userEvent.click(screen.getByRole("button", { name: "Notifications, 2 new" }));
+    // Focus moves without a click, so the menu stays open while the notice lands.
+    act(() => screen.getByRole("button", { name: "Arrival" }).focus());
+    const rows = within(screen.getByRole("dialog", { name: "Notifications" })).getAllByRole("listitem");
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining("mail failed"),
+      expect.stringContaining("board failed"),
+      expect.stringContaining("Digest finished"),
+    ]);
+    expect(rows[0]).toHaveClass("unread");
+    expect(screen.getByRole("button", { name: "Notifications" })).not.toHaveTextContent(/\d/);
+  });
+
+  it("Mark all read and Clear all leave the keyboard in the panel when they go", async () => {
+    render(<LiveBell start={notices} />);
+    await userEvent.click(screen.getByRole("button", { name: "Notifications, 2 new" }));
+    const menu = screen.getByRole("dialog", { name: "Notifications" });
+    await userEvent.click(within(menu).getByRole("button", { name: "Mark all read" }));
+    expect(menu).toHaveFocus();
+    await userEvent.click(within(menu).getByRole("button", { name: "Clear all" }));
+    expect(menu).toHaveTextContent("Nothing new.");
+    expect(menu).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.getByRole("button", { name: "Notifications" })).toHaveFocus();
+  });
+
   it("is a dialog that takes the keyboard when it opens, without trapping it", async () => {
     render(<LiveBell start={notices} />);
     await userEvent.click(screen.getByRole("button", { name: "Notifications, 2 new" }));
@@ -155,7 +204,7 @@ describe("NoticeBell", () => {
   });
 
   it("hides the tooltip while the Notifications popover is open", async () => {
-    render(<NoticeBell notices={NO_NOTICES} onOpen={() => {}} onClear={() => {}} onAction={() => {}} {...quiet} />);
+    render(<NoticeBell notices={NO_NOTICES} onSeen={() => {}} onClear={() => {}} onAction={() => {}} {...quiet} />);
     const bell = screen.getByRole("button", { name: "Notifications" });
     await userEvent.hover(bell);
     expect(await screen.findByRole("tooltip")).toHaveTextContent("Notifications");

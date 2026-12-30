@@ -17,7 +17,7 @@ import {
  * Mark all read is pressed. */
 export function NoticeBell({
   notices,
-  onOpen,
+  onSeen,
   onOpenChange,
   onRead,
   onMarkAllRead,
@@ -26,8 +26,8 @@ export function NoticeBell({
   now: fixedNow,
 }: {
   notices: Notices;
-  /** Opening the menu clears the number. */
-  onOpen: () => void;
+  /** The open menu is listing entries the number still counts: clear it. */
+  onSeen: () => void;
   /** Whether the menu is open, so the app can keep toasts and banners off it. */
   onOpenChange?: (open: boolean) => void;
   /** An entry was clicked. */
@@ -52,7 +52,17 @@ export function NoticeBell({
     if (open) menuRef.current?.focus({ preventScroll: true });
   }, [open]);
   const items = notices.items.filter((n) => !n.toastOnly);
-  const badge = unreadBadge(unreadCount(notices));
+  const unread = unreadCount(notices);
+  // Opening the menu clears the number, and so does a notice that lands while it is open.
+  useEffect(() => {
+    if (open && unread > 0) onSeen();
+  }, [open, unread, onSeen]);
+  /** Mark all read and Clear all remove themselves: the panel keeps the keyboard. */
+  function leaving(act: () => void) {
+    act();
+    menuRef.current?.focus({ preventScroll: true });
+  }
+  const badge = unreadBadge(unread);
   // The clock for "5 min ago", read each time the menu opens.
   const [clock, setClock] = useState(() => Date.now());
   const now = fixedNow ?? clock;
@@ -68,10 +78,7 @@ export function NoticeBell({
           aria-label={label}
           aria-expanded={open}
           onClick={() => {
-            if (!open) {
-              setClock(Date.now());
-              onOpen();
-            }
+            if (!open) setClock(Date.now());
             setOpen((o) => !o);
           }}
         >
@@ -99,11 +106,11 @@ export function NoticeBell({
             {items.length > 0 && (
               <span className="notice-menu-tools">
                 {items.some((n) => !n.read) && (
-                  <button type="button" className="link" onClick={onMarkAllRead}>
+                  <button type="button" className="link" onClick={() => leaving(onMarkAllRead)}>
                     Mark all read
                   </button>
                 )}
-                <button type="button" className="link" onClick={onClear}>
+                <button type="button" className="link" onClick={() => leaving(onClear)}>
                   Clear all
                 </button>
               </span>

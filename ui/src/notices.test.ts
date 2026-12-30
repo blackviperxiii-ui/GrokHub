@@ -228,6 +228,30 @@ describe("the Notifications menu's model", () => {
   });
 });
 
+describe("a key that names one event", () => {
+  it("is added once: seeing it again changes nothing, seen or not", () => {
+    const tidy = { action: { kind: "undoSweep", label: "Undo" }, from: "Workboard", dedupKey: "sweep:7", once: true } as const;
+    const first = pushNotice(NO_NOTICES, "info", "Archived 2 finished cards", 0, tidy);
+    expect(pushNotice(first, "info", "Archived 2 finished cards", 10 * 60_000, tidy)).toBe(first);
+    const seen = markSeen(first);
+    expect(pushNotice(seen, "info", "Archived 2 finished cards", 20 * 60_000, tidy)).toBe(seen);
+    // A later tidy is another event, with its own key.
+    const next = pushNotice(seen, "info", "Archived 1 finished card", 30 * 60_000, { ...tidy, dedupKey: "sweep:8" });
+    expect(next.items.map((i) => [i.text, i.count])).toEqual([
+      ["Archived 1 finished card", 1],
+      ["Archived 2 finished cards", 1],
+    ]);
+  });
+
+  it("still matches after a reload took the entry's one-time Undo away", () => {
+    const store = memoryStore();
+    const tidy = { action: { kind: "undoSweep", label: "Undo" }, from: "Workboard", dedupKey: "sweep:7", once: true } as const;
+    saveNotices(pushNotice(NO_NOTICES, "info", "Archived 2 finished cards", 0, tidy), store);
+    const back = loadNotices(store);
+    expect(pushNotice(back, "info", "Archived 2 finished cards", 1, tidy)).toBe(back);
+  });
+});
+
 describe("the update notice", () => {
   const HOUR = 3_600_000;
 
@@ -261,6 +285,18 @@ describe("the update notice", () => {
     n = clearNotices(n);
     expect(pushUpdateNotice(n, "3.18.0", 4 * HOUR).items).toEqual([]);
     expect(pushUpdateNotice(n, "3.17.9", 4 * HOUR).items).toEqual([]);
+  });
+
+  it("a seen beta build does not hide the release that follows it, only the same build and older ones", () => {
+    const n = markSeen(pushUpdateNotice(NO_NOTICES, "3.18.0-beta.50", 0));
+    expect(n.skippedUpdate).toBe("3.18.0-beta.50");
+    expect(pushUpdateNotice(n, "3.18.0-beta.50", HOUR)).toBe(n);
+    expect(pushUpdateNotice(n, "3.18.0-beta.9", HOUR)).toBe(n);
+    expect(pushUpdateNotice(n, "3.17.0", HOUR)).toBe(n);
+    expect(pushUpdateNotice(n, "3.18.0-beta.51", HOUR).items.map((i) => i.text)).toEqual([
+      "Version 3.18.0-beta.51 is ready to install.",
+    ]);
+    expect(pushUpdateNotice(n, "3.18.0", HOUR).items.map((i) => i.text)).toEqual(["Version 3.18.0 is ready to install."]);
   });
 
   it("clearing an update nobody opened skips that version too", () => {
@@ -304,6 +340,36 @@ describe("the saved bell", () => {
     // A restored entry is history: it never raises its toast a second time.
     expect(back.items.map((i) => i.delivery)).toEqual(["bell", "bell"]);
     expect(NOTICES_STORAGE_KEY).toBe("shell.notices.v1");
+  });
+
+  it("does not keep an update entry: the shell says after a restart whether one still waits", () => {
+    const store = memoryStore();
+    let n = pushUpdateNotice(NO_NOTICES, "3.18.0", 1);
+    n = pushNotice(n, "error", "board failed", 2);
+    saveNotices(n, store);
+    const back = loadNotices(store);
+    expect(back.items.map((i) => i.text)).toEqual(["board failed"]);
+    expect(unreadCount(back)).toBe(1);
+    // Not seen, so not skipped: the next check announces it again.
+    expect(pushUpdateNotice(back, "3.18.0", 3).items.map((i) => i.text)).toEqual([
+      "Version 3.18.0 is ready to install.",
+      "board failed",
+    ]);
+  });
+
+  it("drops a saved id too large to count on from, so new notices still get their own", () => {
+    const huge = {
+      items: [
+        { id: Number.MAX_SAFE_INTEGER, kind: "info", text: "junk", at: 1, count: 1, priority: "normal", read: false, seen: false },
+        { id: 4, kind: "info", text: "kept", at: 1, count: 1, priority: "normal", read: false, seen: false },
+      ],
+      next: Number.MAX_SAFE_INTEGER,
+    };
+    const back = loadNotices(memoryStore(JSON.stringify(huge)));
+    expect(back.items.map((i) => i.text)).toEqual(["kept"]);
+    expect(back.next).toBe(5);
+    const more = pushNotice(pushNotice(back, "info", "one", 2), "info", "two", 3);
+    expect(more.items.map((i) => i.id)).toEqual([6, 5, 4]);
   });
 
   it("remembers the skipped update across a reload", () => {

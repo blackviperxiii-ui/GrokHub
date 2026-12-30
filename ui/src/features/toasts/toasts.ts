@@ -52,13 +52,22 @@ export function syncToasts(state: ToastState, notices: Notices, bellOpen = false
     .sort((a, b) => a.id - b.id);
   let { ids, raisedAt } = state;
   for (const notice of fresh) {
-    const recent = raisedAt.filter((at) => notice.at - at < TOAST_BURST_MS);
-    if (recent.length >= MAX_TOASTS) continue;
-    raisedAt = [...recent, notice.at];
+    // The echo of a click is nowhere but its toast, so the burst guard never drops it.
+    if (!notice.toastOnly) {
+      const recent = raisedAt.filter((at) => notice.at - at < TOAST_BURST_MS);
+      if (recent.length >= MAX_TOASTS) continue;
+      raisedAt = [...recent, notice.at];
+    }
     ids = [...ids, notice.id];
   }
-  const live = new Set(notices.items.map((n) => n.id));
-  return { ids: ids.filter((id) => live.has(id)).slice(-MAX_TOASTS), lastSeenId, raisedAt };
+  const byId = new Map(notices.items.map((n) => [n.id, n]));
+  ids = ids.filter((id) => byId.has(id));
+  // Over the limit the oldest goes first, but a toast that waits to be dismissed outlasts the rest.
+  while (ids.length > MAX_TOASTS) {
+    const oldest = ids.find((id) => !isSticky(byId.get(id)!)) ?? ids[0];
+    ids = ids.filter((id) => id !== oldest);
+  }
+  return { ids, lastSeenId, raisedAt };
 }
 
 export function dismissToast(state: ToastState, id: number): ToastState {
