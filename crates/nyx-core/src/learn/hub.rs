@@ -709,13 +709,17 @@ mod context_seq_tests {
     #[test]
     fn stale_context_seq_cannot_clobber_a_newer_halt() {
         let fresh_seq = next_context_seq();
-        let mut fresh = SituationalContext::default();
-        fresh.halted = true;
+        let fresh = SituationalContext {
+            halted: true,
+            ..Default::default()
+        };
         set_context_at(fresh, fresh_seq);
         assert!(context().halted);
 
-        let mut stale = SituationalContext::default();
-        stale.halted = false;
+        let stale = SituationalContext {
+            halted: false,
+            ..Default::default()
+        };
         set_context_at(stale, 1);
         assert!(
             context().halted,
