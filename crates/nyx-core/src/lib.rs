@@ -177,6 +177,7 @@ pub mod local_sysmem;
 pub mod mcp_catalog;
 pub mod mcp_oauth;
 pub mod md;
+pub mod chat_sync_policy;
 pub mod mesh_chat;
 pub mod mesh_sync;
 pub mod mission;

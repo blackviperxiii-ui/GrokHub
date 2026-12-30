@@ -1258,6 +1258,10 @@ export interface ChatTab {
   archivedAt?: number;
   deletedAt?: number;
   project?: string;
+  /** True when this chat does not sync (Main always; regular chats when opted out). */
+  syncDisabled?: boolean;
+  /** True when sync cannot be enabled (Main and previously received Main copies). */
+  syncLocked?: boolean;
 }
 
 /** Live tabs under the title bar (not archived, not soft-deleted). */
@@ -1279,6 +1283,11 @@ export function chatTabSwitch(id: string): Promise<ChatTab> {
 
 export function chatTabPin(id: string): Promise<boolean> {
   return invoke<boolean>("chat_tab_pin", { id });
+}
+
+/** Opt a regular chat out of (or back into) mesh and manual `/sync`. */
+export function chatTabSetSync(id: string, syncDisabled: boolean): Promise<ChatTab> {
+  return invoke<ChatTab>("chat_tab_set_sync", { id, syncDisabled });
 }
 
 export function chatTabRename(id: string, title: string): Promise<void> {

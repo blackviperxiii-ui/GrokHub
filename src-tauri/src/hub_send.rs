@@ -243,9 +243,11 @@ fn memory_files(config_dir: &Path) -> Result<Vec<(&'static str, String, u64)>, S
 /// steps left out), the memory tabs, skills, automations and the board,
 /// with keys, tokens and passwords masked.
 fn snapshot(config_dir: &Path, hub: &HubPeers) -> Result<nyx_core::HubSnapshot, String> {
+    let policy = nyx_core::chat_sync_policy::load_policy(config_dir);
     let mut threads: Vec<Value> = crate::history::list(config_dir)
         .into_iter()
         .filter(|row| !nyx_agent::scratch::is_scratch(&row.id))
+        .filter(|row| nyx_core::chat_sync_policy::chat_sync_allowed(&policy, &row.id))
         .take(40)
         .filter_map(|row| {
             let info = crate::history::saved(config_dir, &row.id).ok()?;
@@ -785,5 +787,39 @@ mod tests {
             Err(NOTHING_TO_HAND.into())
         );
         assert_eq!(sent(&hub.cfg), Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn manual_sync_snapshot_excludes_main_and_opted_out_chats_before_limit() {
+        let hub = hub("sync-filter");
+        let main = crate::chat_tabs::ensure_main(&hub.cfg, 5_000).expect("main");
+        chat(
+            &hub.cfg,
+            "shell-opted",
+            "opted out chat",
+            "should not appear",
+        );
+        crate::chat_tabs::set_tab_sync(&hub.cfg, "shell-opted", true).expect("opt out");
+        // Fill past the 40-chat take so exclusion must happen before the limit.
+        for i in 0..42 {
+            chat(
+                &hub.cfg,
+                &format!("shell-fill-{i}"),
+                &format!("fill {i}"),
+                "ok",
+            );
+        }
+        let peers = hub.share.peers();
+        let snap = snapshot(&hub.cfg, &peers).expect("snapshot");
+        let ids: Vec<String> = snap
+            .threads
+            .iter()
+            .filter_map(|t| t.get("id").and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        assert!(!ids.contains(&main), "{ids:?}");
+        assert!(!ids.iter().any(|id| id == "shell-opted"), "{ids:?}");
+        assert!(!ids.iter().any(|id| id.starts_with("shell-main")), "{ids:?}");
+        assert!(ids.len() <= 40, "{ids:?}");
+        assert!(ids.iter().any(|id| id.starts_with("shell-fill-")), "{ids:?}");
     }
 }

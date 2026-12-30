@@ -12,6 +12,7 @@ export function chatTabApiStubs() {
     listDeletedChats: () => Promise.resolve([] as typeof emptyTab[]),
     chatTabSwitch: () => Promise.resolve({ ...emptyTab }),
     chatTabPin: () => Promise.resolve(false),
+    chatTabSetSync: () => Promise.resolve({ ...emptyTab }),
     chatTabRename: () => Promise.resolve(),
     chatTabArchive: () => Promise.resolve({ ...emptyTab }),
     chatTabUnarchive: () => Promise.resolve({ ...emptyTab }),

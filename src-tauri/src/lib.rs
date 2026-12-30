@@ -5903,6 +5903,7 @@ pub fn run() {
             commands::chat_history::list_deleted_chats,
             commands::chat_history::chat_tab_switch,
             commands::chat_history::chat_tab_pin,
+            commands::chat_history::chat_tab_set_sync,
             commands::chat_history::chat_tab_rename,
             commands::chat_history::chat_tab_archive,
             commands::chat_history::chat_tab_unarchive,
