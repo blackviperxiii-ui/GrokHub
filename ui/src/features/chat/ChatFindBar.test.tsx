@@ -3,8 +3,8 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { ChatFindBar, FIND_LABEL, FIND_PLACEHOLDER } from "./ChatFindBar";
-import { findLabel, findRows, findStep } from "./chatFind";
+import { ChatFindBar, FIND_LABEL, FIND_PLACEHOLDER } from "../../ChatFindBar";
+import { findLabel, findRows, findStep } from "../../chatFind";
 
 const ROWS = [
   "Printer bed is level",
