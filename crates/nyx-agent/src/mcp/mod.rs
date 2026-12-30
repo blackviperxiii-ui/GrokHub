@@ -1669,6 +1669,60 @@ enum Resolved {
     Missing(String),
 }
 
+/// Resolved target name and read-only classification for a direct MCP call
+/// (`server__tool`) or a `use_tool` wrapper call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedMcp {
+    pub target: String,
+    pub read_only: bool,
+}
+
+#[cfg(test)]
+type TestClassifyFn = std::sync::Arc<dyn Fn(&str, &str) -> Option<ResolvedMcp> + Send + Sync>;
+
+#[cfg(test)]
+static TEST_CLASSIFY: std::sync::Mutex<Option<TestClassifyFn>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct TestClassifyGuard;
+
+#[cfg(test)]
+impl Drop for TestClassifyGuard {
+    fn drop(&mut self) {
+        *TEST_CLASSIFY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_classifier(
+    f: impl Fn(&str, &str) -> Option<ResolvedMcp> + Send + Sync + 'static,
+) -> TestClassifyGuard {
+    *TEST_CLASSIFY.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(f));
+    TestClassifyGuard
+}
+
+/// Classify a tool call as an MCP call using server metadata, including
+/// `use_tool` wrappers. Returns `None` when the call is not a known MCP tool.
+pub(crate) fn classify_call(name: &str, arguments: &str) -> Option<ResolvedMcp> {
+    #[cfg(test)]
+    if let Some(f) = TEST_CLASSIFY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        if let Some(hit) = f(name, arguments) {
+            return Some(hit);
+        }
+    }
+    match resolve(name, arguments)? {
+        Resolved::Known { name, read_only } => Some(ResolvedMcp {
+            target: name,
+            read_only,
+        }),
+        Resolved::Missing(_) => None,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn permission(
     gate: &Gate,

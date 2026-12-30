@@ -22,10 +22,21 @@ import { NO_STEPS, XpBar } from "./xp";
 import { NyxDeskControls } from "./NyxDock";
 import { startPoll } from "./features/poll/startPoll";
 import { RailProvider, type RailSlotHandlers, useMaybeRail, useRailSlot } from "./features/rail/RailContext";
+import { mergeMissionWithPlan, usePlanSnapshot } from "./features/todos/planStore";
 import { useChatPlan } from "./features/todos/chatPlanContext";
 import { matchMissionToPlan } from "./features/todos/planDedupe";
 import { TodoPlan, summarizeTodos } from "./features/todos/TodoPlan";
 import type { View } from "./Palette";
+
+const EMPTY_XP: MissionPage["xp"] = {
+  level: 1,
+  title: "",
+  xp: 0,
+  nextLevelXp: 200,
+  frac: 0,
+  today: 0,
+  week: { days: [false, false, false, false, false, false, false], today: 0, active: 0, target: 2, inARow: 0, played: 0, freezes: 0 },
+};
 
 /** How often the cards read again while Chat shows, in ms. */
 const POLL_MS = 30_000;
@@ -91,7 +102,14 @@ function readSharedMission(key: string, conversationId: string | undefined): Pro
     .then(
       (next) => {
         if (missionEntries.get(key) !== entry) return;
-        entry.value = next;
+        const prevRev = entry.value?.mission?.planRevision ?? 0;
+        const nextRev = next.mission?.planRevision ?? 0;
+        if (entry.value?.mission && next.mission && nextRev > 0 && prevRev > 0 && nextRev < prevRev) {
+          // Reject stale poll for mission steps, while reconciling XP.
+          entry.value = { mission: entry.value.mission, xp: next.xp };
+        } else {
+          entry.value = next;
+        }
         for (const fn of entry.listeners) fn();
       },
       () => {
@@ -222,7 +240,10 @@ function Objectives({ page, onOpen }: { page: MissionPage; onOpen: () => void })
     (step) => step.status !== "verified" && step.status !== "cancelled",
   );
   const hasContent = Boolean(
-    mission && openSteps.length > 0 && (match === null || match.kind === "independent"),
+    mission &&
+      (match === null
+        ? mission.total > 0
+        : match.kind === "independent" && openSteps.length > 0),
   );
   const slot = useRailSlot({
     id: "objectives",
@@ -249,7 +270,10 @@ function Objectives({ page, onOpen }: { page: MissionPage; onOpen: () => void })
       {mission.title && <p className="side-strong">{mission.title}</p>}
       <ul className="side-steps">
         {steps.map((step) => (
-          <li key={step.id} className={step.status === "verified" ? "done" : undefined}>
+          <li
+            key={step.id}
+            className={step.status === "verified" || step.status === "unverified" ? "done" : undefined}
+          >
             {step.text}
           </li>
         ))}
@@ -391,7 +415,16 @@ export function ChatSide({
 }) {
   const rail = useMaybeRail();
   const id = conversationId ?? "";
-  const mission = useSharedMission(active, conversationId);
+  const polledMission = useSharedMission(active, conversationId);
+  const planSnapshot = usePlanSnapshot(conversationId);
+  const effectiveMission = useMemo(() => {
+    const merged = mergeMissionWithPlan(polledMission?.mission ?? null, planSnapshot, conversationId);
+    if (!polledMission && !merged) return null;
+    return {
+      mission: merged,
+      xp: polledMission?.xp ?? EMPTY_XP,
+    };
+  }, [polledMission, planSnapshot, conversationId]);
   const snapshot = useSharedPcSnapshot(active && !remote);
   const home = usePolled(active && remote, () => getHome(conversationId), `home:${id}`);
   const feed = usePolled(
@@ -407,7 +440,7 @@ export function ChatSide({
   const pc = remote ? (slot?.kind === "view" ? slot.view : null) : snapshot;
   const content = (
     <>
-      {mission && <Objectives page={mission} onOpen={() => onOpen("objectives")} />}
+      {effectiveMission && <Objectives page={effectiveMission} onOpen={() => onOpen("objectives")} />}
       {pc && pc.state !== "unsupported" && <PcCard view={pc} onOpen={() => onOpen("home")} />}
       {pulse && feed && <FromPulse page={feed} onOpen={() => onOpen("pulse")} />}
     </>
@@ -445,8 +478,15 @@ export function ChatLeft({
   const id = conversationId ?? "";
   const chatPlan = useChatPlan();
   const page = useSharedMission(active, conversationId);
+  const planSnapshot = usePlanSnapshot(conversationId);
   const chats = usePolled(active, () => listChats(), `chats:${id}`);
-  const mission = page?.mission ?? null;
+  const mission = useMemo(
+    () =>
+      chatPlan
+        ? (page?.mission ?? null)
+        : mergeMissionWithPlan(page?.mission ?? null, planSnapshot, conversationId),
+    [chatPlan, page, planSnapshot, conversationId],
+  );
   const match = chatPlan ? matchMissionToPlan(mission, chatPlan) : null;
   const showPlanInLeft = Boolean(
     chatPlan &&
@@ -461,7 +501,7 @@ export function ChatLeft({
       : match.kind === "independent"
         ? match.steps
         : [];
-  const current = steps.find((step) => step.status !== "verified")?.id;
+  const current = steps.find((step) => step.status !== "verified" && step.status !== "unverified")?.id;
   const recent = chats ? recentChats(chats, conversationId) : [];
   const openObjectives = () => {
     if (chatPlan?.onOpenObjectives) chatPlan.onOpenObjectives();
@@ -505,15 +545,18 @@ export function ChatLeft({
             <>
               {mission.title && <p className="side-strong">{mission.title}</p>}
               <ol className="side-steps">
-                {steps.map((step) => (
-                  <li
-                    key={step.id}
-                    className={step.status === "verified" ? "done" : step.id === current ? "current" : undefined}
-                    aria-current={step.id === current ? "step" : undefined}
-                  >
-                    {step.text}
-                  </li>
-                ))}
+                {steps.map((step) => {
+                  const isDone = step.status === "verified" || step.status === "unverified";
+                  return (
+                    <li
+                      key={step.id}
+                      className={isDone ? "done" : step.id === current ? "current" : undefined}
+                      aria-current={step.id === current ? "step" : undefined}
+                    >
+                      {step.text}
+                    </li>
+                  );
+                })}
               </ol>
             </>
           ) : (
@@ -536,15 +579,18 @@ export function ChatLeft({
           </div>
           {mission.title && <p className="side-strong">{mission.title}</p>}
           <ol className="side-steps">
-            {steps.map((step) => (
-              <li
-                key={step.id}
-                className={step.status === "verified" ? "done" : step.id === current ? "current" : undefined}
-                aria-current={step.id === current ? "step" : undefined}
-              >
-                {step.text}
-              </li>
-            ))}
+            {steps.map((step) => {
+              const isDone = step.status === "verified" || step.status === "unverified";
+              return (
+                <li
+                  key={step.id}
+                  className={isDone ? "done" : step.id === current ? "current" : undefined}
+                  aria-current={step.id === current ? "step" : undefined}
+                >
+                  {step.text}
+                </li>
+              );
+            })}
           </ol>
           <button type="button" className="quiet" onClick={openObjectives}>
             Open Objectives

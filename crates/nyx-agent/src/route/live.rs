@@ -886,7 +886,8 @@ const HELD_RULES: [&str; 10] = [
 
 /// Casual chat with no local model able to answer it.
 pub(crate) const CASUAL_NEEDS_LOCAL: &str = "casual:needs_local";
-pub(crate) const CASUAL_NEEDS_LOCAL_MSG: &str = "This conversation needs a local model. Enable or install one in Settings → Local AI.";
+pub(crate) const CASUAL_NEEDS_LOCAL_MSG: &str =
+    "This conversation needs a local model. Enable or install one in Settings → Local AI.";
 
 /// The first step of a user turn records whether it is casual; later steps
 /// of the same turn keep that answer through tools and compaction.
