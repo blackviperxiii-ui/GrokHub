@@ -1,6 +1,6 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PulsePost } from "./api";
+import type { PulsePost } from "../../api";
 import {
   ACTIVE_ALERTS_LABEL,
   DATE_UNAVAILABLE_LABEL,

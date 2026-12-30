@@ -3,7 +3,7 @@
 // timestamp read in the viewer's time zone. Nothing here names a zone or an
 // offset: the runtime's zone is used unless a test injects one.
 import { useSyncExternalStore } from "react";
-import type { PulsePost } from "./api";
+import type { PulsePost } from "../../api";
 
 export const ACTIVE_ALERTS_LABEL = "Active alerts";
 export const TODAY_LABEL = "Today";

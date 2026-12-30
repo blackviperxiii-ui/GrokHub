@@ -267,8 +267,6 @@ ui/src/Pulse.test.tsx
 ui/src/Pulse.tsx
 ui/src/PulseAuto.test.tsx
 ui/src/PulseAuto.tsx
-ui/src/pulseDays.test.ts
-ui/src/pulseDays.ts
 ui/src/PulseFix.tsx
 ui/src/PulseLive.test.tsx
 ui/src/PulseLive.tsx

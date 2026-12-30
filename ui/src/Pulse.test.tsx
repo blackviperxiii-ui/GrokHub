@@ -2265,6 +2265,44 @@ describe("Pulse day groups", () => {
     vi.useRealTimers();
   });
 
+  it("a regroup that moves the selected card past the page count keeps it on the page, focused", async () => {
+    installMockIO();
+    // Oldest first from the backend, so newest-first under Yesterday turns the order around.
+    const feed = Array.from({ length: 22 }, (_, i) => today(i + 1));
+    api.getPulse.mockResolvedValue(page(feed));
+    const { container } = render(<Pulse onRun={() => {}} />);
+    const focused = await screen.findByRole("listitem", { name: "Today 5" });
+    expect(rows()).toEqual([...feed.slice(0, PAGE_SIZE).map((p) => p.title), "…"]);
+    act(() => focused.focus());
+    blurOnMove();
+
+    vi.setSystemTime(at(2026, 12, 30, 7));
+    act(() => void window.dispatchEvent(new Event("focus")));
+    // "Today 5" is now 18th. The page grows just far enough to keep it.
+    expect(rows()).toEqual([
+      `(${NO_POSTS_TODAY})`,
+      "# Yesterday",
+      ...Array.from({ length: 18 }, (_, i) => `Today ${22 - i}`),
+      "…",
+    ]);
+    expect(screen.getByRole("listitem", { name: "Today 5" })).toBe(focused);
+    expect(focused).toHaveFocus();
+    expect(focused).toHaveAttribute("tabindex", "0");
+
+    // The next page still loads from there.
+    const end = container.querySelector("li.feed-card.skeleton")!;
+    await vi.waitFor(() => expect(observers.some((o) => o.els.has(end))).toBe(true));
+    act(() => trigger(end, 1));
+    await screen.findByRole("listitem", { name: "Today 1" });
+    expect(rows()).toEqual([
+      `(${NO_POSTS_TODAY})`,
+      "# Yesterday",
+      ...Array.from({ length: 22 }, (_, i) => `Today ${22 - i}`),
+    ]);
+    expect(focused).toHaveFocus();
+    vi.restoreAllMocks();
+  });
+
   it("regrouping leaves focus alone when it is outside the feed", async () => {
     api.getPulse.mockResolvedValue(page([today(20), today(9), yesterday(9)]));
     render(<Pulse onRun={() => {}} />);

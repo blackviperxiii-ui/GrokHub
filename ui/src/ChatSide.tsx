@@ -17,7 +17,7 @@ import {
   type PulsePage,
   type TileView,
 } from "./api";
-import { groupPulseByLocalDay, pulseTodayCount, recheckPulseClock, usePulseClock } from "./pulseDays";
+import { groupPulseByLocalDay, pulseTodayCount, recheckPulseClock, usePulseClock } from "./features/pulse-days/pulseDays";
 import { NO_STEPS, XpBar } from "./xp";
 import { NyxDeskControls } from "./NyxDock";
 import { startPoll } from "./features/poll/startPoll";

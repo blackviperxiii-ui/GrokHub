@@ -46,7 +46,7 @@ import {
   recheckPulseClock,
   usePulseClock,
   type PulseDayMarker,
-} from "./pulseDays";
+} from "./features/pulse-days/pulseDays";
 import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
 import { startPoll } from "./features/poll/startPoll";
@@ -474,14 +474,19 @@ export function Pulse({
   const days = useMemo(() => groupPulseByLocalDay(feed, clock.nowMs), [feed, clock]);
   const markers = useMemo(() => pulseDayMarkers(days.groups), [days]);
   const total = days.ordered.length;
+  // A regroup can move the selected card past the page count (at midnight a
+  // day turns newest-first). The page grows to keep it, so focus and the
+  // keyboard's place stay on that card.
+  const selectedAt = selected ? days.ordered.findIndex((p) => p.id === selected.id) : -1;
   // Without IntersectionObserver nothing can tell when the end is in view, so every post shows.
-  const shown = typeof IntersectionObserver === "undefined" ? total : paged;
+  const shown = typeof IntersectionObserver === "undefined" ? total : Math.max(paged, selectedAt + 1);
   const more = tab === "feed" && shown < total;
   useEffect(() => {
     const el = end.current;
     if (!more || !el) return;
     const seen = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting)) setPaged((n) => n + PAGE_SIZE);
+      // From what is shown, which a kept selection can put ahead of `paged`.
+      if (entries.some((e) => e.isIntersecting)) setPaged(shown + PAGE_SIZE);
     });
     seen.observe(el);
     return () => seen.disconnect();
@@ -815,7 +820,7 @@ export function Pulse({
       const nextPost = visibleFeed[nextIndex];
       if (!nextPost) return;
       if (nextIndex >= visibleFeed.length - 1 && more) {
-        setPaged((n) => n + PAGE_SIZE);
+        setPaged(shown + PAGE_SIZE);
       }
       setSelected({ id: nextPost.id, index: nextIndex });
       focusCard(nextPost.id);
