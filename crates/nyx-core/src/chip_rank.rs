@@ -800,18 +800,28 @@ mod tests {
     fn a_habit_shifts_no_odds_but_the_chips_it_moves() {
         let mut mem = ChipMemory::default();
         mem.ranker.learned = 500;
-        let even = |pool: Vec<QuickChip>| -> Vec<QuickChip> {
-            pool.into_iter()
-                .map(|c| QuickChip { score: 5.0, ..c })
+        // Equal scores and different kinds: the drawn weights decide the order.
+        let kinds = [ChipKind::Chat, ChipKind::Nav, ChipKind::Shell];
+        let mixed = |habits: &[&str]| -> Vec<QuickChip> {
+            four_and(habits)
+                .into_iter()
+                .zip(kinds.into_iter().cycle())
+                .map(|(c, kind)| QuickChip {
+                    score: 5.0,
+                    kind,
+                    ..c
+                })
                 .collect()
         };
-        let plain = rank_quick_chips(&mut mem, even(four_and(&[])), ctx(3));
+        // No history of its own, whatever else ran in this process.
+        let none = Beliefs::default();
+        let plain = rank_quick_chips_from(&none, &mut mem, mixed(&[]), ctx(3));
         let before = mem.ranker.last.clone();
-        let row = rank_quick_chips(&mut mem, even(four_and(&["habit-1"])), ctx(3));
+        assert!(before[0].p < 1.0, "{before:?}");
+        let row = rank_quick_chips_from(&none, &mut mem, mixed(&["habit-1"]), ctx(3));
         assert_eq!(ids(&row)[..2], ids(&plain)[..2]);
         let after = &mem.ranker.last;
         assert_eq!((after[0].p, after[1].p), (before[0].p, before[1].p));
-        assert!(before[0].p < 1.0);
         // The habit is there in every draw.
         assert_eq!((row[2].id.as_str(), after[2].p), ("habit-1", 1.0));
     }
