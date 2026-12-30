@@ -1,8 +1,13 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { X } from "lucide-react";
 import { shownText, type Notice, type Notices } from "../../notices";
-import { dismissToast, NO_TOASTS, syncToasts, toastDuration, visibleToasts } from "./toasts";
+import { dismissToast, isSticky, NO_TOASTS, syncToasts, toastDuration, visibleToasts } from "./toasts";
+import { usePoll } from "../poll/usePoll";
+import { measureComposerClearance } from "./composerClearance";
 import "./Toasts.css";
+
+/** How often a visible stack checks that it still clears the message box (ms). */
+const CLEARANCE_CHECK_MS = 250;
 
 function ToastItem({
   notice,
@@ -19,13 +24,14 @@ function ToastItem({
   const [paused, setPaused] = useState(false);
   const timerStateRef = useRef<{ key: string; remaining: number; startedAt: number | null }>({
     key: "",
-    remaining: ms,
+    remaining: ms ?? 0,
     startedAt: null,
   });
   const timerKey = `${notice.id}:${notice.count}:${ms}`;
 
   // A repeat folds into this toast and starts its time again; hover/focus pauses it.
   useEffect(() => {
+    if (ms === null) return;
     const state = timerStateRef.current;
     if (state.key !== timerKey) {
       state.key = timerKey;
@@ -46,7 +52,8 @@ function ToastItem({
 
   // Live-region role stays on an inner node so the <li> keeps its listitem
   // role (axe "list" rule). The stack itself stays a real <ul>.
-  const liveRole = notice.kind === "error" ? "alert" : "status";
+  // Only a critical failure interrupts a screen reader; the rest wait their turn.
+  const liveRole = isSticky(notice) ? "alert" : "status";
 
   return (
     <li
@@ -93,22 +100,36 @@ function ToastItem({
   );
 }
 
-/** The toasts in the corner: each new or repeated notice shows for a few
+/** The toasts in the corner: a notice that asks for one shows for a few
  * seconds without opening the bell, which keeps the full history. Pressing a
  * toast's button runs the same action as the bell's and dismisses the toast. */
 export function ToastStack({
   notices,
   onAction,
+  onDismiss,
   suppressed = false,
+  bellOpen = false,
 }: {
   notices: Notices;
   onAction: (notice: Notice) => void;
+  /** A toast left the stack: closed, timed out, pressed, pushed out or dropped. */
+  onDismiss?: (notice: Notice) => void;
+  /** Hidden for now (a dialog or the Activity list is open); they return after. */
   suppressed?: boolean;
+  /** The bell is open: it shows everything, so the toasts go for good. */
+  bellOpen?: boolean;
 }) {
   const [state, setState] = useState(NO_TOASTS);
-  const next = syncToasts(state, notices);
+  const next = syncToasts(state, notices, bellOpen);
   if (next !== state) setState(next);
   const shown = visibleToasts(next, notices);
+  const lastShownRef = useRef<Notice[]>([]);
+  useEffect(() => {
+    const still = new Set(shown.map((n) => n.id));
+    const gone = lastShownRef.current.filter((n) => !still.has(n.id));
+    lastShownRef.current = shown;
+    for (const notice of gone) onDismiss?.(notice);
+  }, [shown, onDismiss]);
   const stackRef = useRef<HTMLUListElement>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
   const pendingFocusRef = useRef<number | null>(null);
@@ -142,11 +163,25 @@ export function ToastStack({
     }
   }, [shown]);
 
-  if (suppressed || shown.length === 0) return null;
+  const drawn = !suppressed && shown.length > 0;
+  // The stack rises above a message box in its corner, and follows it as the
+  // box grows or the page changes.
+  const [clearance, setClearance] = useState(0);
+  const checkClearance = useCallback(() => {
+    const width = stackRef.current?.getBoundingClientRect().width;
+    if (width) setClearance(measureComposerClearance(width));
+  }, []);
+  useLayoutEffect(() => {
+    if (drawn) checkClearance();
+  }, [drawn, checkClearance]);
+  usePoll(checkClearance, { intervalMs: CLEARANCE_CHECK_MS, enabled: drawn });
+
+  if (!drawn) return null;
   return (
     <ul
       ref={stackRef}
       className="toast-stack"
+      style={{ "--toast-clearance": `${clearance}px` } as CSSProperties}
       aria-label="Recent notifications"
       onFocusCapture={(e) => {
         if (e.relatedTarget instanceof HTMLElement && !e.currentTarget.contains(e.relatedTarget)) {

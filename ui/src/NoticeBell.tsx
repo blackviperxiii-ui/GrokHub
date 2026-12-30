@@ -1,21 +1,38 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Tooltip } from "./features/floating/Tooltip";
-import { useDismiss } from "./ui";
-import { noticeAge, shownText, unreadBadge, type Notice, type NoticeAction, type Notices } from "./notices";
+import { useDismiss, useReportOpen } from "./ui";
+import {
+  noticeAge,
+  shownText,
+  unreadBadge,
+  unreadCount,
+  type Notice,
+  type NoticeAction,
+  type Notices,
+} from "./notices";
 
 /** The Notifications menu in the views bar, beside Activity: the record of
- * what finished, failed or wants a look, so nothing pops up over the page.
- * The number counts what you haven't read; opening the menu reads them. */
+ * what finished, failed or wants a look. The number counts what arrived since
+ * the menu was last open; an entry stays marked unread until it is clicked or
+ * Mark all read is pressed. */
 export function NoticeBell({
   notices,
   onOpen,
+  onOpenChange,
+  onRead,
+  onMarkAllRead,
   onClear,
   onAction,
   now: fixedNow,
 }: {
   notices: Notices;
-  /** Opening the menu marks everything read. */
+  /** Opening the menu clears the number. */
   onOpen: () => void;
+  /** Whether the menu is open, so the app can keep toasts and banners off it. */
+  onOpenChange?: (open: boolean) => void;
+  /** An entry was clicked. */
+  onRead: (id: number) => void;
+  onMarkAllRead: () => void;
   onClear: () => void;
   /** `action` is the button pressed: the notice's `action` or its `decline`. */
   onAction: (notice: Notice, action: NoticeAction) => void;
@@ -24,12 +41,18 @@ export function NoticeBell({
 }) {
   const [open, setOpen] = useState(false);
   const toggleRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const bell = useDismiss<HTMLDivElement>(open, (reason) => {
     setOpen(false);
     if (reason === "escape") toggleRef.current?.focus();
   });
+  useReportOpen(open, onOpenChange);
+  // The panel takes the keyboard when it opens; Escape hands it back to the bell.
+  useEffect(() => {
+    if (open) menuRef.current?.focus({ preventScroll: true });
+  }, [open]);
   const items = notices.items.filter((n) => !n.toastOnly);
-  const badge = unreadBadge(notices.unread);
+  const badge = unreadBadge(unreadCount(notices));
   // The clock for "5 min ago", read each time the menu opens.
   const [clock, setClock] = useState(() => Date.now());
   const now = fixedNow ?? clock;
@@ -70,13 +93,20 @@ export function NoticeBell({
         </button>
       </Tooltip>
       {open && (
-        <div className="notice-menu" role="region" aria-label="Notifications">
+        <div ref={menuRef} className="notice-menu" role="dialog" aria-label="Notifications" tabIndex={-1}>
           <div className="notice-menu-head">
             <span className="activity-title">Notifications</span>
             {items.length > 0 && (
-              <button type="button" className="link" onClick={onClear}>
-                Clear all
-              </button>
+              <span className="notice-menu-tools">
+                {items.some((n) => !n.read) && (
+                  <button type="button" className="link" onClick={onMarkAllRead}>
+                    Mark all read
+                  </button>
+                )}
+                <button type="button" className="link" onClick={onClear}>
+                  Clear all
+                </button>
+              </span>
             )}
           </div>
           {items.length === 0 ? (
@@ -84,8 +114,15 @@ export function NoticeBell({
           ) : (
             <ul className="notice-list">
               {items.map((n) => (
-                <li key={n.id} className={`notice-item ${n.kind}`}>
-                  <span className="notice-text">{shownText(n)}</span>
+                <li
+                  key={n.id}
+                  className={n.read ? `notice-item ${n.kind}` : `notice-item ${n.kind} unread`}
+                  onClick={() => onRead(n.id)}
+                >
+                  <span className="notice-text">
+                    {!n.read && <span className="sr-only">Unread: </span>}
+                    {shownText(n)}
+                  </span>
                   <span className="activity-detail">
                     {n.from ? `${n.from} · ${noticeAge(n.at, now)}` : noticeAge(n.at, now)}
                   </span>

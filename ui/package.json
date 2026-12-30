@@ -19,6 +19,7 @@
     "web": "node e2e/web.mjs",
     "shots": "node e2e/shots.mjs",
     "shot:order-0110": "node e2e/order-0110-used-tools-shot.mjs",
+    "shot:notifications-bell": "node e2e/notifications-bell-shot.mjs",
     "shot:card-0-09": "node e2e/card-0-09-local-ai-manual-shot.mjs",
     "shot:card-0-139": "node e2e/card-0-139-lineup-shot.mjs",
     "shot:card-0-0902": "node e2e/card-0-0902-lineup-shot.mjs",
