@@ -1,10 +1,13 @@
 import { useState } from "react";
 import type { SafetyFinding, SettingState, SettingValue } from "./sessionApi";
 
-function shown(value: SettingValue | null): string {
+function shown(value: SettingValue | null, unit?: string): string {
   if (value === null) return "the slicer's own";
   if (typeof value === "boolean") return value ? "on" : "off";
   if (Array.isArray(value)) return value.map((c) => `filament ${c.filament} from ${c.z} mm`).join(", ") || "none";
+  if (typeof value === "number" && unit) {
+    return ["%", "°", "°C", "×"].includes(unit) ? `${value}${unit}` : `${value} ${unit}`;
+  }
   return String(value);
 }
 
@@ -39,23 +42,23 @@ export function SessionNotes({ settings, warnings, notes, error, onRevert, onFix
   return (
     <section className="slice-session" aria-label="Changed settings">
       {error && <p role="alert">{error}</p>}
-      {notes.map((note) => <p key={note} className="slice-note">{note}</p>)}
       {sortedWarnings.map((w) => <SafetyWarning key={w.rule + w.message} finding={w} onFix={onFix} />)}
+      {notes.map((note) => <p key={note} className="slice-note">{note}</p>)}
       {changed.length > 0 && (
         <ul>
           {(all ? changed : changed.slice(0, FEW)).map((s) => {
-            const hasDiff = s.source === "ai" && s.preset !== undefined && shown(s.preset) !== shown(s.value);
+            const hasDiff = s.source === "ai" && s.preset !== undefined && shown(s.preset, s.unit) !== shown(s.value, s.unit);
             const perFil = s.perFilament && s.perFilament.length > 1
-              ? ` (${s.perFilament.map((v, i) => `F${i + 1}: ${shown(v)}`).join(", ")})`
+              ? ` (${s.perFilament.map((v, i) => `F${i + 1}: ${shown(v, s.unit)}`).join(", ")})`
               : "";
-            const suggested = s.source === "user" && s.recommended ? shown(s.recommended.value) : null;
+            const suggested = s.source === "user" && s.recommended ? shown(s.recommended.value, s.unit) : null;
             return (
               <li key={s.key}>
                 <span>
                   <strong>{s.label}</strong>{" "}
                   {hasDiff
-                    ? <span className="slice-diff">{shown(s.preset ?? null)} → {shown(s.value)}</span>
-                    : shown(s.value)}
+                    ? <span className="slice-diff">{shown(s.preset ?? null, s.unit)} → {shown(s.value, s.unit)}</span>
+                    : shown(s.value, s.unit)}
                   {perFil}{" "}
                   <span className="slice-note">
                     {s.source === "ai"

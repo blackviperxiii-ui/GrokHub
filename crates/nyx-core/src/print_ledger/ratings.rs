@@ -2,7 +2,7 @@
 //! filament. A rating sits on its job. When an old job is let go, its rating
 //! moves to [`Ledger::rated`], so what was learned stays.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,9 @@ const RATED_KEPT: usize = 500;
 /// Newest ratings that count for one filament, so a problem that was solved
 /// fades as good prints follow it.
 const RECENT: usize = 10;
+/// This many consecutive `Great` ratings on the newest prints for a
+/// filament+printer marks older failures as resolved.
+const RESOLVED_STREAK: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +27,12 @@ pub enum Outcome {
     Adhesion,
     SupportMarks,
     Warping,
+    FusedJoints,
+    PoorOverhangs,
+    UnderExtrusion,
+    OverExtrusion,
+    LayerShift,
+    Spaghetti,
 }
 
 impl Outcome {
@@ -34,8 +43,28 @@ impl Outcome {
             Self::Adhesion => "bed adhesion trouble",
             Self::SupportMarks => "support marks",
             Self::Warping => "warping",
+            Self::FusedJoints => "fused joints",
+            Self::PoorOverhangs => "poor overhangs",
+            Self::UnderExtrusion => "under-extrusion",
+            Self::OverExtrusion => "over-extrusion",
+            Self::LayerShift => "layer shift",
+            Self::Spaghetti => "spaghetti",
         }
     }
+
+    /// Mechanical/extruder outcomes stay scoped to the printer that produced
+    /// them; material-inherent warping carries across printers.
+    pub fn is_printer_scoped(self) -> bool {
+        !matches!(self, Self::Warping)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RatingSource {
+    #[default]
+    User,
+    Vision,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +72,8 @@ impl Outcome {
 pub struct Rating {
     pub outcome: Outcome,
     pub at_ms: u64,
+    #[serde(default)]
+    pub source: RatingSource,
 }
 
 /// One filament of a rated print.
@@ -61,6 +92,8 @@ pub struct RatedFilament {
 pub struct Rated {
     #[serde(flatten)]
     pub rating: Rating,
+    #[serde(default)]
+    pub printer: Option<String>,
     pub filaments: Vec<RatedFilament>,
 }
 
@@ -81,11 +114,26 @@ pub struct PastPrints {
     pub filament: String,
     /// How often each came up in the newest prints.
     pub seen: BTreeMap<Outcome, usize>,
+    /// Weighted warping score (`2` per same-printer warp, `1` per cross-printer warp).
+    pub warping_weight: usize,
+    /// Outcomes in `seen` that include at least one Vision Guard detection.
+    pub vision_outcomes: BTreeSet<Outcome>,
 }
 
 impl PastPrints {
     pub fn times(&self, outcome: Outcome) -> usize {
         self.seen.get(&outcome).copied().unwrap_or(0)
+    }
+
+    /// Effective weight for ranking/sizing an outcome. For `Warping`, same-printer
+    /// warps carry weight 2 and cross-printer warps carry weight 1 (falling back to
+    /// `times * 2` if constructed directly without `warping_weight`).
+    pub fn weight(&self, outcome: Outcome) -> usize {
+        match outcome {
+            Outcome::Warping if self.warping_weight > 0 => self.warping_weight,
+            Outcome::Warping => self.times(Outcome::Warping) * 2,
+            other => self.times(other),
+        }
     }
 }
 
@@ -106,18 +154,73 @@ pub fn rate(
         if found.job.end == JobEnd::Running {
             return Err("That print is still running. Say how it went once it ends.".into());
         }
-        if found.rating.map(|r| r.outcome) != outcome {
+        if found.rating.map(|r| (r.outcome, r.source)) != outcome.map(|o| (o, RatingSource::User)) {
             found.rating = outcome.map(|outcome| Rating {
                 outcome,
                 at_ms: now_ms,
+                source: RatingSource::User,
             });
         }
         Ok(())
     })
 }
 
+fn base_name(s: &str) -> &str {
+    s.trim().rsplit(['/', '\\']).next().unwrap_or(s.trim())
+}
+
+fn file_fits(job: &Job, want: &str) -> bool {
+    same(&job.job.file, want)
+        || same(&job.job.name, want)
+        || same(base_name(&job.job.file), base_name(want))
+        || same(base_name(&job.job.name), base_name(want))
+}
+
+/// Tag the matching active or newest matching job on `printer` with a Vision Guard
+/// outcome (`source: RatingSource::Vision`). Returns `Ok(true)` if tagged, `Ok(false)`
+/// if no matching job is in the ledger yet or the user already set a manual rating.
+pub fn record_vision_outcome(
+    config_dir: &Path,
+    printer: &str,
+    file: Option<&str>,
+    outcome: Outcome,
+    now_ms: u64,
+) -> Result<bool, String> {
+    edit(config_dir, |ledger| {
+        let want_file = file.map(str::trim).filter(|f| !f.is_empty());
+        let newest = |pred: &dyn Fn(&Job) -> bool| -> Option<usize> {
+            ledger
+                .jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| same(&j.printer, printer) && pred(j))
+                .max_by_key(|(_, j)| j.job.started)
+                .map(|(idx, _)| idx)
+        };
+        let target = if let Some(want) = want_file {
+            newest(&|j| j.job.end == JobEnd::Running && file_fits(j, want))
+                .or_else(|| newest(&|j| file_fits(j, want)))
+        } else {
+            newest(&|j| j.job.end == JobEnd::Running)
+        };
+        let Some(idx) = target else {
+            return Ok(false);
+        };
+        let found = &mut ledger.jobs[idx];
+        if found.rating.is_some_and(|r| r.source == RatingSource::User) {
+            return Ok(false);
+        }
+        found.rating = Some(Rating {
+            outcome,
+            at_ms: now_ms,
+            source: RatingSource::Vision,
+        });
+        Ok(true)
+    })
+}
+
 impl Ledger {
-    /// A job's rating with its filaments. A printer that didn't say the
+    /// A job's rating with its printer and filaments. A printer that didn't say the
     /// material leaves it to the spool the print came off.
     fn rated(&self, job: &Job) -> Option<Rated> {
         let filaments = job.spent.iter().map(|used| {
@@ -133,8 +236,10 @@ impl Ledger {
                 spool,
             }
         });
+        let printer = (!job.printer.trim().is_empty()).then(|| job.printer.clone());
         Some(Rated {
             rating: job.rating?,
+            printer,
             filaments: filaments.collect(),
         })
     }
@@ -167,19 +272,28 @@ impl Ledger {
     }
 
     /// How prints with a filament turned out. Warping comes with the material,
-    /// so every spool of it counts. The rest is about the one filament.
+    /// so every spool and printer counts (weighted higher on the same printer).
+    /// Mechanical and extruder outcomes stay scoped to the printer when both
+    /// are known. Three consecutive `Great` ratings mark older failures resolved.
     pub fn past_prints(&self, wanted: &Wanted<'_>) -> PastPrints {
         let spool = self.spool_for(wanted);
-        self.past(spool, wanted.material, wanted.color)
+        self.past(wanted.printer, spool, wanted.material, wanted.color)
     }
 
     /// [`Self::past_prints`] for a spool in the ledger.
     pub fn past_of(&self, spool: &Spool) -> PastPrints {
+        let printer = (!spool.printer.trim().is_empty()).then_some(spool.printer.as_str());
         let color = Some(spool.color.as_str()).filter(|c| !c.is_empty());
-        self.past(Some(spool), &spool.material, color)
+        self.past(printer, Some(spool), &spool.material, color)
     }
 
-    fn past(&self, spool: Option<&Spool>, material: &str, color: Option<&str>) -> PastPrints {
+    fn past(
+        &self,
+        printer: Option<&str>,
+        spool: Option<&Spool>,
+        material: &str,
+        color: Option<&str>,
+    ) -> PastPrints {
         let of_material = |f: &RatedFilament| same(&f.material, material);
         let this_one = |f: &RatedFilament| {
             let came_off = f
@@ -197,27 +311,64 @@ impl Ledger {
             let clash = color.is_some_and(|c| !f.color.is_empty() && !same(c, &f.color));
             of_material(f) && !clash
         };
+        let same_printer = |r: &Rated| match (printer, r.printer.as_deref()) {
+            (Some(want), Some(have)) => same(want, have),
+            _ => true,
+        };
         let mut all: Vec<Rated> = self.jobs.iter().filter_map(|j| self.rated(j)).collect();
         all.extend(self.rated.iter().cloned());
         all.sort_by_key(|r| std::cmp::Reverse(r.rating.at_ms));
-        let newest = |fits: &dyn Fn(&RatedFilament) -> bool| -> Vec<Outcome> {
-            all.iter()
-                .filter(|r| r.filaments.iter().any(fits))
-                .take(RECENT)
-                .map(|r| r.rating.outcome)
-                .collect()
-        };
+
+        let scoped: Vec<&Rated> = all
+            .iter()
+            .filter(|r| same_printer(r) && r.filaments.iter().any(this_one))
+            .take(RECENT)
+            .collect();
+        let resolved = scoped.len() >= RESOLVED_STREAK
+            && scoped[..RESOLVED_STREAK]
+                .iter()
+                .all(|r| r.rating.outcome == Outcome::Great);
+
         let mut seen = BTreeMap::new();
-        for outcome in newest(&this_one) {
-            if outcome != Outcome::Warping {
+        let mut vision_outcomes = BTreeSet::new();
+        for r in &scoped {
+            let outcome = r.rating.outcome;
+            if outcome == Outcome::Great {
                 *seen.entry(outcome).or_insert(0) += 1;
+            } else if !resolved && outcome.is_printer_scoped() {
+                *seen.entry(outcome).or_insert(0) += 1;
+                if r.rating.source == RatingSource::Vision {
+                    vision_outcomes.insert(outcome);
+                }
             }
         }
-        let warped = newest(&of_material);
-        let warped = warped.iter().filter(|o| **o == Outcome::Warping).count();
-        if warped > 0 {
-            seen.insert(Outcome::Warping, warped);
+
+        let mut same_warps = 0usize;
+        let mut other_warps = 0usize;
+        if !resolved {
+            for r in all
+                .iter()
+                .filter(|r| r.filaments.iter().any(of_material))
+                .take(RECENT)
+            {
+                if r.rating.outcome == Outcome::Warping {
+                    if same_printer(r) {
+                        same_warps += 1;
+                    } else {
+                        other_warps += 1;
+                    }
+                    if r.rating.source == RatingSource::Vision {
+                        vision_outcomes.insert(Outcome::Warping);
+                    }
+                }
+            }
         }
+        let warping_weight = same_warps * 2 + other_warps;
+        let warping_count = same_warps + other_warps.div_ceil(2);
+        if warping_count > 0 {
+            seen.insert(Outcome::Warping, warping_count);
+        }
+
         let named = spool.map(|s| {
             let name = if s.name.is_empty() {
                 &s.material
@@ -232,6 +383,8 @@ impl Ledger {
         PastPrints {
             filament: named.unwrap_or_else(|| material.trim().to_string()),
             seen,
+            warping_weight,
+            vision_outcomes,
         }
     }
 }

@@ -776,6 +776,23 @@ impl ResolvedProfiles {
             .filter(|h| *h > 0.0)
     }
 
+    /// Number of raft layers configured on the process profile (0 when raft is off).
+    pub(crate) fn raft_layers(&self) -> f64 {
+        first_number(&self.process, "raft_layers")
+            .unwrap_or(0.0)
+            .max(0.0)
+    }
+
+    /// Whether a raft is enabled on the process profile.
+    pub(crate) fn has_raft(&self) -> bool {
+        self.raft_layers() > 0.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_process_raw(&mut self, key: &str, value: Value) {
+        self.process.insert(key.to_string(), value);
+    }
+
     /// Set one filament's own value, for a limit that belongs to its material.
     pub(crate) fn set_filament(&mut self, filament: usize, key: SettingKey, value: f64) {
         if let (Target::Filament(name), Some(profile)) =

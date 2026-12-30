@@ -200,7 +200,17 @@ describe("FilamentTab", () => {
     const asked = await screen.findByRole("group", { name: "How did cube turn out?" });
     expect(screen.queryByRole("group", { name: "How did vase turn out?" })).not.toBeInTheDocument();
     expect(within(asked).getAllByRole("button").map((b) => b.textContent)).toEqual([
-      "Great", "Stringing", "Adhesion issue", "Support marks", "Warping",
+      "Great",
+      "Stringing",
+      "Adhesion issue",
+      "Support marks",
+      "Warping",
+      "Fused joints",
+      "Poor overhangs",
+      "Under-extrusion",
+      "Over-extrusion",
+      "Layer shift",
+      "Spaghetti",
     ]);
 
     vi.mocked(ledgerApi.printLabFilament).mockResolvedValue({
@@ -216,5 +226,72 @@ describe("FilamentTab", () => {
     await user.click(within(asked).getByRole("button", { name: "Stringing" }));
     expect(ledgerApi.ratePrint).toHaveBeenLastCalledWith("K2", "creality:5:5", null);
     await waitFor(() => expect(within(asked).getByRole("button", { name: "Stringing" })).toHaveAttribute("aria-pressed", "false"));
+  });
+
+  it("shows a Vision Guard badge with single-click Confirm without modals", async () => {
+    const tagged: PastPrint = {
+      ...CUBE,
+      rating: { outcome: "spaghetti", atMs: 12, source: "vision" },
+    };
+    const running: PastPrint = {
+      ...CUBE,
+      key: "creality:6:6",
+      name: "vase",
+      end: "running",
+      ended: null,
+      rating: { outcome: "layerShift", atMs: 13, source: "vision" },
+    };
+    vi.mocked(ledgerApi.printHistory).mockResolvedValue({ ...HISTORY, jobs: [running, tagged] });
+    vi.mocked(ledgerApi.ratePrint).mockImplementation((_printer, _job, outcome) => (
+      Promise.resolve([running, { ...tagged, rating: outcome ? { outcome, atMs: 20, source: "user" } : null }])
+    ));
+
+    const user = await open();
+    expect(await screen.findByText("Vision Guard detected: Layer shift")).toBeVisible();
+    const asked = await screen.findByRole("group", { name: "How did cube turn out?" });
+    expect(within(asked).getByText("Vision Guard: Spaghetti")).toBeVisible();
+    expect(within(asked).getByText(/Detected by Vision Guard/)).toBeVisible();
+
+    await user.click(within(asked).getByRole("button", { name: "Confirm Vision Guard rating Spaghetti for cube" }));
+    expect(ledgerApi.ratePrint).toHaveBeenLastCalledWith("K2", "creality:5:5", "spaghetti");
+    await waitFor(() => expect(within(asked).queryByText("Vision Guard: Spaghetti")).toBeNull());
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("clears or overrides a Vision Guard rating in one click", async () => {
+    const tagged: PastPrint = {
+      ...CUBE,
+      rating: { outcome: "spaghetti", atMs: 12, source: "vision" },
+    };
+    vi.mocked(ledgerApi.printHistory).mockResolvedValue({ ...HISTORY, jobs: [tagged] });
+    vi.mocked(ledgerApi.ratePrint).mockImplementation((_printer, _job, outcome) => (
+      Promise.resolve([{ ...tagged, rating: outcome ? { outcome, atMs: 20, source: "user" } : null }])
+    ));
+
+    const user = await open();
+    const asked = await screen.findByRole("group", { name: "How did cube turn out?" });
+    await user.click(within(asked).getByRole("button", { name: "Clear Vision Guard rating for cube" }));
+    expect(ledgerApi.ratePrint).toHaveBeenLastCalledWith("K2", "creality:5:5", null);
+    await waitFor(() => expect(within(asked).queryByText("Vision Guard: Spaghetti")).toBeNull());
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("overrides a Vision Guard rating directly with another outcome pill", async () => {
+    const tagged: PastPrint = {
+      ...CUBE,
+      rating: { outcome: "spaghetti", atMs: 12, source: "vision" },
+    };
+    vi.mocked(ledgerApi.printHistory).mockResolvedValue({ ...HISTORY, jobs: [tagged] });
+    vi.mocked(ledgerApi.ratePrint).mockImplementation((_printer, _job, outcome) => (
+      Promise.resolve([{ ...tagged, rating: outcome ? { outcome, atMs: 20, source: "user" } : null }])
+    ));
+
+    const user = await open();
+    const asked = await screen.findByRole("group", { name: "How did cube turn out?" });
+    await user.click(within(asked).getByRole("button", { name: "Layer shift" }));
+    expect(ledgerApi.ratePrint).toHaveBeenLastCalledWith("K2", "creality:5:5", "layerShift");
+    await waitFor(() => expect(within(asked).queryByText("Vision Guard: Spaghetti")).toBeNull());
+    expect(within(asked).getByRole("button", { name: "Layer shift" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });

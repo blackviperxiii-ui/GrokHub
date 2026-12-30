@@ -101,6 +101,8 @@ pub struct SettingState {
     /// The AI's value, when the person's covers it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recommended: Option<Pick>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<&'static str>,
     /// Per-filament effective values when they differ across slots.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub per_filament: Vec<Option<SettingValue>>,
@@ -814,6 +816,12 @@ impl Session {
                 } else {
                     Vec::new()
                 };
+                let unit = match spec.kind {
+                    super::profiles::SettingKind::Number { unit, .. } if !unit.is_empty() => {
+                        Some(unit)
+                    }
+                    _ => None,
+                };
                 SettingState {
                     key: spec.key,
                     label: spec.label,
@@ -825,6 +833,7 @@ impl Session {
                         .then(|| base.setting_for(target, spec.key))
                         .flatten(),
                     recommended: user.and(ai).cloned(),
+                    unit,
                     per_filament,
                 }
             })
@@ -1104,9 +1113,8 @@ pub fn measure(
     if done {
         return Ok(state);
     }
-    let result = (!sources.is_empty()).then(|| {
-        analyze_with(&sources, key.0 .1, clearance, key.0 .2)
-    });
+    let result =
+        (!sources.is_empty()).then(|| analyze_with(&sources, key.0 .1, clearance, key.0 .2));
     let (_, state) = with(config_dir, |session, registry| {
         // The page may have moved on; its next change measures again.
         let same_files = session.to_measure(registry, find)?.1 == base_key;

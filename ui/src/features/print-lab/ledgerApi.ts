@@ -15,7 +15,20 @@ export type SpoolTag =
   | { kind: "percent"; percent: number }
   | { kind: "grams"; percent: number; grams: number; off: boolean };
 
-export type Outcome = "great" | "stringing" | "adhesion" | "supportMarks" | "warping";
+export type RatingSource = "user" | "vision";
+
+export type Outcome =
+  | "great"
+  | "stringing"
+  | "adhesion"
+  | "supportMarks"
+  | "warping"
+  | "fusedJoints"
+  | "poorOverhangs"
+  | "underExtrusion"
+  | "overExtrusion"
+  | "layerShift"
+  | "spaghetti";
 
 export const OUTCOMES: { id: Outcome; label: string }[] = [
   { id: "great", label: "Great" },
@@ -23,6 +36,12 @@ export const OUTCOMES: { id: Outcome; label: string }[] = [
   { id: "adhesion", label: "Adhesion issue" },
   { id: "supportMarks", label: "Support marks" },
   { id: "warping", label: "Warping" },
+  { id: "fusedJoints", label: "Fused joints" },
+  { id: "poorOverhangs", label: "Poor overhangs" },
+  { id: "underExtrusion", label: "Under-extrusion" },
+  { id: "overExtrusion", label: "Over-extrusion" },
+  { id: "layerShift", label: "Layer shift" },
+  { id: "spaghetti", label: "Spaghetti" },
 ];
 
 export interface Spool {
@@ -91,8 +110,8 @@ export interface PastPrint {
   spent: FilamentUse[];
   /** The exact sliced file can still be copied from the printer. */
   fileKept: boolean;
-  /** How the person said it turned out. */
-  rating?: { outcome: Outcome; atMs: number } | null;
+  /** How the person or Vision Guard said it turned out. */
+  rating?: { outcome: Outcome; atMs: number; source?: RatingSource } | null;
 }
 
 export interface UntrackedSlot {

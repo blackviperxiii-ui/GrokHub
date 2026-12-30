@@ -9,7 +9,10 @@ use nyx_agent::route::{local_sidecar, local_vision};
 use nyx_core::creality::Target;
 use nyx_core::gguf::split_shard_paths;
 use nyx_core::local_discover::{self, FoundModel, Source};
-use nyx_core::print_alerts::vision::{VisionConfig, VisionGuard, VisionJob, VisionStatus};
+use nyx_core::print_alerts::vision::{
+    VisionAlert, VisionConfig, VisionGuard, VisionJob, VisionStatus,
+};
+use nyx_core::print_ledger::Outcome;
 use tauri::State;
 
 use super::notice::PrintNotice;
@@ -29,6 +32,42 @@ static SESSIONS: LazyLock<Mutex<HashMap<String, Arc<Session>>>> =
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 const ENDED: &str = "The vision failure guard is off.";
+
+/// Map a confirmed Vision Guard alert to the closest ledger outcome.
+fn classify_vision_outcome(alert: &VisionAlert) -> Outcome {
+    let reason = alert
+        .verdict
+        .as_ref()
+        .map(|v| v.reason.to_ascii_lowercase())
+        .unwrap_or_default();
+    if reason.contains("layer shift") || reason.contains("layershift") || reason.contains("shifted")
+    {
+        Outcome::LayerShift
+    } else if reason.contains("detach")
+        || reason.contains("came loose")
+        || reason.contains("lifted")
+        || reason.contains("adhesion")
+        || reason.contains("unstuck")
+        || reason.contains("unstick")
+        || reason.contains("off the bed")
+        || reason.contains("knocked over")
+    {
+        Outcome::Adhesion
+    } else {
+        Outcome::Spaghetti
+    }
+}
+
+/// Record a Vision Guard critical alert on the matching ledger job without failing
+/// when the job is not in the ledger yet.
+fn ingest_vision_alert(dir: &Path, printer: &str, alert: &VisionAlert) -> Result<bool, String> {
+    super::ledger::tag_vision_failure(
+        dir,
+        printer,
+        alert.file.as_deref(),
+        classify_vision_outcome(alert),
+    )
+}
 
 fn start(dir: &Path, name: &str, config: VisionConfig) -> Result<String, String> {
     if !config.enabled {
@@ -94,6 +133,7 @@ fn frame(
     if s.stopped.load(Ordering::SeqCst) {
         return Err(ENDED.into());
     }
+    let prev_alert_id = guard.status().alert.as_ref().map(|a| a.id);
     let printing = guard.observe(&job);
     let result = if !printing {
         Ok(guard.status())
@@ -113,6 +153,17 @@ fn frame(
     };
     if s.stopped.load(Ordering::SeqCst) {
         return Err(ENDED.into());
+    }
+    if let Ok(ref status) = result {
+        if let Some(alert) = status
+            .alert
+            .as_ref()
+            .filter(|a| prev_alert_id != Some(a.id))
+        {
+            if let Err(err) = ingest_vision_alert(dir, &s.printer, alert) {
+                eprintln!("vision guard: couldn't record alert to ledger: {err}");
+            }
+        }
     }
     result
 }

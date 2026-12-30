@@ -39,6 +39,8 @@ export interface SettingState {
   preset?: SettingValue;
   /** The AI's value under one the person set. */
   recommended?: { value: SettingValue; why: string };
+  /** Display unit for numeric settings (for example `mm`, `%`, `mm/s`). */
+  unit?: string;
   /** Per-filament effective values when they differ across slots. */
   perFilament?: (SettingValue | null)[];
 }

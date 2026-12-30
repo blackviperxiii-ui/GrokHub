@@ -330,6 +330,16 @@ fn rate(
     Ok(ledger::jobs_of(&ledger::load(config)?, printer))
 }
 
+/// Tag the matching active/recent job with a Vision Guard critical failure outcome.
+pub(super) fn tag_vision_failure(
+    config: &Path,
+    printer: &str,
+    file: Option<&str>,
+    outcome: Outcome,
+) -> Result<bool, String> {
+    ledger::record_vision_outcome(config, printer, file, outcome, nyx_core::now_ms())
+}
+
 /// Save how a print turned out, or with `null` take that back. Returns the
 /// printer's saved prints.
 #[tauri::command]

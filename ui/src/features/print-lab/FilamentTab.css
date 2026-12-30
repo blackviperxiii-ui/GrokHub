@@ -88,6 +88,10 @@
   border-radius: var(--radius-sm);
 }
 
+.ledger-card {
+  container: ledger-card / inline-size;
+}
+
 .ledger-form {
   grid-column: 1 / -1;
   padding: var(--space-16);
@@ -251,23 +255,43 @@
 
 .ledger-rating {
   display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.ledger-vision-row {
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-8);
+  min-width: 0;
+}
+
+.ledger-badge[data-source="vision"] {
+  border-color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 14%, var(--panel));
+  color: var(--warn-text);
 }
 
 .ledger-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-4);
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
 }
 
 .ledger-chips button {
+  min-block-size: 28px;
+  max-width: 100%;
   padding: 3px 11px;
   border: 1px solid var(--border);
   border-radius: 999px;
   font-size: var(--font-caption);
   line-height: var(--lh-caption);
+  white-space: nowrap;
 }
 
 .ledger-chips button[aria-pressed="true"] {
@@ -275,4 +299,19 @@
   background: var(--panel);
   color: var(--text);
   font-weight: 600;
+}
+
+:is(.ledger-chips, .ledger-vision-row) button:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+@container ledger-card (min-width: 640px) {
+  .ledger-rating {
+    gap: 6px;
+  }
+
+  .ledger-chips {
+    gap: 6px 8px;
+  }
 }

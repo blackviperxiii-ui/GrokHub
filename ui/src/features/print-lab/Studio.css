@@ -394,6 +394,12 @@
   color: var(--fg, var(--muted));
 }
 
+.auto-tune-summary .auto-tune-learned {
+  max-width: 72ch;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
 /* Every button in the card shows where the keyboard is, inside the card's edge. */
 .auto-tune :is(button, summary):focus-visible {
   outline: 2px solid var(--red);
