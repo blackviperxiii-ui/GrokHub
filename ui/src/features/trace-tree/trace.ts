@@ -14,8 +14,31 @@ export type TraceItem = Extract<Item, { kind: "thought" | "tool" | "tools" }>;
 type ThoughtItem = Extract<Item, { kind: "thought" }>;
 export type ToolItem = Extract<Item, { kind: "tool" }>;
 
+/** Intermediate assistant commentary folded into a grouped turn's activity block. */
+export type TraceCommentaryEntry = {
+  kind: "commentary";
+  itemIndex: number;
+  msgId?: string;
+  text: string;
+  streaming?: boolean;
+  unverified?: string[];
+  startedAt?: number;
+  endedAt?: number;
+};
+
+export type TraceEntry = TraceItem | TraceCommentaryEntry;
+
 export type TraceNode =
   | { kind: "thought"; key: string; text: string; source?: ThoughtSource; draft?: true }
+  | {
+      kind: "commentary";
+      key: string;
+      itemIndex: number;
+      msgId?: string;
+      text: string;
+      streaming?: boolean;
+      unverified?: string[];
+    }
   | { kind: "tool"; key: string; tool: ToolItem };
 
 export type ToolState = "running" | "failed" | "done";
@@ -240,11 +263,25 @@ export function savedTraceItems(line: TranscriptLine): TraceItem[] {
 
 /** What the open tree lists. A thought with no words is left out, unless the
  * provider says it hid them. */
-export function traceNodes(items: readonly TraceItem[]): TraceNode[] {
+export function traceNodes(items: readonly TraceEntry[]): TraceNode[] {
   return items.flatMap((item, i): TraceNode[] => {
     if (item.kind === "tool") return [{ kind: "tool", key: `${i}-${item.id}`, tool: item }];
     if (item.kind === "tools") {
       return toolsFromNames(item.text).map((tool) => ({ kind: "tool", key: `${i}-${tool.id}`, tool }));
+    }
+    if (item.kind === "commentary") {
+      if (!item.text.trim() && !item.unverified?.length) return [];
+      return [
+        {
+          kind: "commentary",
+          key: `commentary-${item.itemIndex}`,
+          itemIndex: item.itemIndex,
+          ...(item.msgId ? { msgId: item.msgId } : {}),
+          text: item.text,
+          ...(item.streaming ? { streaming: true } : {}),
+          ...(item.unverified?.length ? { unverified: item.unverified } : {}),
+        },
+      ];
     }
     if (!item.text.trim() && item.source !== "redacted") return [];
     return [
@@ -255,6 +292,7 @@ export function traceNodes(items: readonly TraceItem[]): TraceNode[] {
 
 export function nodeChannel(node: TraceNode): Channel {
   if (node.kind === "tool") return "tools";
+  if (node.kind === "commentary") return "commentary";
   return node.draft ? "commentary" : "thinking";
 }
 
@@ -266,27 +304,60 @@ export function traceChannels(nodes: readonly TraceNode[]): Channel[] {
   return channels.length > 1 ? channels : [];
 }
 
+/** Count of failed tool steps inside a trace. */
+export function failedToolCount(nodes: readonly TraceNode[]): number {
+  let count = 0;
+  for (const node of nodes) {
+    if (node.kind === "tool" && toolState(node.tool.status) === "failed") count += 1;
+  }
+  return count;
+}
+
 /** How long the tree ran; undefined for a saved one. */
-export function traceMs(items: readonly TraceItem[]): number | undefined {
-  const from = items[0]?.startedAt;
-  const to = items[items.length - 1]?.endedAt;
+export function traceMs(items: readonly TraceEntry[]): number | undefined {
+  let from: number | undefined;
+  for (const item of items) {
+    if (item.startedAt !== undefined) {
+      from = item.startedAt;
+      break;
+    }
+  }
+  let to: number | undefined;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].endedAt !== undefined) {
+      to = items[i].endedAt;
+      break;
+    }
+  }
   return from === undefined || to === undefined ? undefined : Math.max(0, to - from);
 }
 
-/** "8s", "1m 5s"; empty under a second. */
+/** "8s", "20m 0s", "1m 5s"; empty under a second. */
 export function seconds(ms: number | undefined): string {
   const s = Math.floor((ms ?? 0) / 1000);
   if (s < 1) return "";
-  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+  if (s < 60) return `${s}s`;
+  return `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
+/** The live grouped tree's header label while running. */
+export function traceLiveLabel(items: readonly TraceEntry[]): string {
+  const tools = traceNodes(items).filter((node) => node.kind === "tool").length;
+  if (tools === 0) return LIVE_LABEL;
+  return `Working · ${tools} ${tools === 1 ? "tool" : "tools"}`;
 }
 
 /** The finished tree's one line, or null when there is nothing to say: no
  * words, no steps and no time worth naming. */
-export function traceLabel(items: readonly TraceItem[]): string | null {
+export function traceLabel(items: readonly TraceEntry[]): string | null {
   const nodes = traceNodes(items);
   const tools = nodes.filter((node) => node.kind === "tool").length;
-  const took = seconds(traceMs(items));
+  const took = seconds(traceMs(items)).replace(/ 0s$/, "");
   const count = `${tools} ${tools === 1 ? "tool" : "tools"}`;
+  if (nodes.some((node) => node.kind === "commentary")) {
+    const head = took ? `Worked for ${took}` : "Worked";
+    return tools > 0 ? `${head} · ${count}` : head;
+  }
   const thought = items.some((item) => item.kind === "thought") && (nodes.length > tools || took !== "");
   if (!thought) return tools > 0 ? `Used ${count}` : null;
   return `${took ? `Thought for ${took}` : "Thought"}${tools > 0 ? ` · ${count}` : ""}`;
@@ -294,19 +365,19 @@ export function traceLabel(items: readonly TraceItem[]): string | null {
 
 /** The line under a live tree: the newest output line of the step that runs
  * now, or its name while it wrote nothing, else the newest words
- * of the latest thought. */
-export function tracePreview(items: readonly TraceItem[]): string {
+ * of the latest commentary or thought. */
+export function tracePreview(items: readonly TraceEntry[]): string {
   const nodes = traceNodes(items);
-  const last = nodes[nodes.length - 1];
-  if (last?.kind === "tool" && toolState(last.tool.status) === "running") {
-    const line = shownLive(last.tool.live ?? "").split("\n").pop()?.trim();
-    return line || `Running ${last.tool.title}…`;
-  }
   for (let i = nodes.length - 1; i >= 0; i--) {
     const node = nodes[i];
-    if (node.kind !== "thought") continue;
-    const lines = node.text.split("\n").map(plain).filter(Boolean);
-    if (lines.length > 0) return lines[lines.length - 1];
+    if (node.kind === "tool" && toolState(node.tool.status) === "running") {
+      const line = shownLive(node.tool.live ?? "").split("\n").pop()?.trim();
+      return line || `Running ${node.tool.title}…`;
+    }
+    if (node.kind === "commentary" || node.kind === "thought") {
+      const lines = node.text.split("\n").map(plain).filter(Boolean);
+      if (lines.length > 0) return lines[lines.length - 1];
+    }
   }
   return "";
 }
