@@ -895,6 +895,45 @@ fn family_profiles_keep_preset_shapes_and_skip_foreign_settings() {
 }
 
 #[test]
+fn measured_sizes_round_trip_through_engine_profiles() {
+    use crate::print3d::profiles::{EngineTarget, SettingKey};
+    for engine in [
+        EngineId::OrcaSlicer,
+        EngineId::BambuStudio,
+        EngineId::CrealityPrint,
+        EngineId::PrusaSlicer,
+        EngineId::CuraEngine,
+    ] {
+        let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
+        let target = EngineTarget::pinned(engine);
+        for measured in [100.0_f64, 99.0, 94.0] {
+            let overrides = serde_json::from_value(json!({
+                "filamentShrink": measured, "filamentShrinkageZ": measured
+            }))
+            .unwrap();
+            let skipped = bench
+                .profiles
+                .override_settings_for(target, &overrides)
+                .unwrap();
+            assert_eq!(skipped.len(), usize::from(engine == EngineId::BambuStudio));
+            for key in [SettingKey::FilamentShrink, SettingKey::FilamentShrinkageZ] {
+                if engine == EngineId::BambuStudio && key == SettingKey::FilamentShrinkageZ {
+                    assert!(bench.profiles.setting_for(target, key).is_none());
+                    continue;
+                }
+                let restored = bench
+                    .profiles
+                    .setting_for(target, key)
+                    .unwrap()
+                    .number()
+                    .unwrap();
+                assert!((restored - measured).abs() < 1e-8, "{engine:?} {key:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn prusa_omits_excessive_compensation_and_unmeasured_pa() {
     let mut bench = Bench::new(&[HYPER], &[[20.0; 3]]);
     bench.profiles.tune(Tuning::default(), &[]).unwrap();

@@ -97,13 +97,13 @@ pub enum SettingKey {
     XyHole,
     XyContour,
     FilamentFlowRatio,
+    FilamentShrink,
     FilamentShrinkageZ,
     FlushMultiplier,
     FlushIntoInfill,
     FlushIntoSupport,
     PrimeVolume,
     ColorChanges,
-    FilamentShrink,
 }
 
 /// Switch to another filament from a height up.
