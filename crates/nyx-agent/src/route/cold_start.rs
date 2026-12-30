@@ -54,17 +54,27 @@ pub(super) fn window(config_dir: &Path, id: Option<&str>) -> Window {
     window
 }
 
+/// The file a launch would load. One pinned in Settings or by the environment
+/// always runs, whatever the router picked.
+pub(super) fn file_to_start(forced: bool, home: PathBuf, picked: Option<PathBuf>) -> PathBuf {
+    match picked {
+        Some(path) if !forced => path,
+        _ => home,
+    }
+}
+
 fn plan(config_dir: &Path, id: Option<&str>) -> Window {
     let Some(paths) = super::local_sidecar::resolve_paths(config_dir) else {
         return Window::Unknown;
     };
-    let model = id
-        .and_then(|id| {
-            super::local_sidecar::on_disk(config_dir)
-                .into_iter()
-                .find(|(m, _)| m.id == id)
-        })
-        .map_or(paths.model, |(_, path)| path);
+    let picked = id.and_then(|id| {
+        super::local_sidecar::on_disk(config_dir)
+            .into_iter()
+            .find(|(m, _)| m.id == id)
+            .map(|(_, path)| path)
+    });
+    let forced = super::local_sidecar::home_forced(config_dir);
+    let model = file_to_start(forced, paths.model, picked);
     match super::local_autoconfig::planned_window(&paths.binary, &model) {
         None => Window::Unknown,
         Some(None) => Window::TooBig,
