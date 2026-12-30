@@ -49,15 +49,18 @@ export function usePrinterLink(model: string): PrinterLink {
     let known: string | null = null;
     let failures = 0;
     let pausedByHide = document.hidden;
+    let generation = 0;
     const clearTimer = () => {
       clearTimeout(timer);
       timer = undefined;
     };
     const poll = async () => {
       if (!live || document.hidden) return;
+      const mine = ++generation;
+      clearTimer();
       const next = await (known === null ? findPrinter(model) : answers(known).then((t) => linkTo(known!, t)))
         .catch((): PrinterLink => ({ kind: "unmatched" }));
-      if (!live) return;
+      if (!live || mine !== generation) return;
       failures = next.kind === "online" ? 0 : failures + 1;
       // One that was off may come back as another model, so look at all again.
       known = next.kind === "online" ? next.name : null;

@@ -15,8 +15,19 @@ function mountStudio(layout: "wide" | "rail" | "stacked") {
     <div class="print-lab-body">
       <div role="tabpanel">
         <div class="studio">
+          <div class="studio-canvas">
+            <div class="studio-canvas-bar"></div>
+            <div class="studio-plate">
+              <section class="slice-plate">
+                <div class="slice-plate-stage"></div>
+                <div class="slice-plate-bar"></div>
+              </section>
+            </div>
+          </div>
+          <div class="studio-inspector">
+            <div class="studio-scroll"></div>
+          </div>
           <div class="studio-layers"></div>
-          <div class="studio-scroll"></div>
         </div>
       </div>
     </div>
@@ -31,7 +42,7 @@ afterEach(() => {
 });
 
 describe("Studio scroll", () => {
-  it("keeps a single vertical scroller in wide and rail layouts", () => {
+  it("keeps the page still in wide and rail layouts", () => {
     for (const layout of ["wide", "rail"] as const) {
       const page = mountStudio(layout);
       const body = page.querySelector(".print-lab-body");
@@ -41,8 +52,22 @@ describe("Studio scroll", () => {
     }
   });
 
+  it("scrolls a long build-plate pane inside wide and rail Studio", () => {
+    for (const layout of ["wide", "rail"] as const) {
+      const page = mountStudio(layout);
+      const canvas = page.querySelector(".studio-canvas");
+      const plate = page.querySelector(".studio-plate");
+      expect(getComputedStyle(page).overflowY).toBe("hidden");
+      expect(getComputedStyle(canvas!).overflowY).not.toBe("auto");
+      expect(getComputedStyle(plate!).overflowY).toBe("auto");
+      expect(getComputedStyle(plate!).minHeight).toBe("0px");
+      page.remove();
+    }
+  });
+
   it("lets the stacked layout scroll as a page", () => {
     const page = mountStudio("stacked");
     expect(getComputedStyle(page).overflowY).toBe("auto");
+    expect(getComputedStyle(page.querySelector(".studio-plate")!).overflowY).not.toBe("auto");
   });
 });

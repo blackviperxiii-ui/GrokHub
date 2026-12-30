@@ -100,4 +100,58 @@ describe("usePrinterLink", () => {
     });
     expect(api.printLabTelemetry).toHaveBeenCalledTimes(4);
   });
+
+  it("ignores a stale in-flight poll after the window is shown again", async () => {
+    vi.useFakeTimers();
+    let resolveFirst: (value: TelemetryView) => void = () => {
+      throw new Error("first telemetry was not started");
+    };
+    let resolveSecond: (value: TelemetryView) => void = () => {
+      throw new Error("second telemetry was not started");
+    };
+    vi.mocked(api.printLabTelemetry)
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveFirst = resolve;
+      }))
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveSecond = resolve;
+      }))
+      .mockResolvedValue(TELEMETRY());
+
+    const { result, unmount } = renderHook(() => usePrinterLink("Creality K2 Plus"));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.printLabTelemetry).toHaveBeenCalledTimes(1);
+    expect(result.current.kind).toBe("checking");
+
+    act(() => setHidden(true));
+    act(() => setHidden(false));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.printLabTelemetry).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveSecond(TELEMETRY());
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current).toMatchObject({ kind: "online", name: "K2 Plus" });
+
+    await act(async () => {
+      resolveFirst(TELEMETRY({ reachable: false }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current).toMatchObject({ kind: "online", name: "K2 Plus" });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(LINK_POLL_MS);
+    });
+    expect(api.printLabTelemetry).toHaveBeenCalledTimes(3);
+    unmount();
+  });
 });

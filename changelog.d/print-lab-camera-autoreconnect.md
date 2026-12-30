@@ -1,1 +1,1 @@
-- Print Lab: reconnect the K2 Plus chamber camera after a drop, resume Slicer printer checks when the window is shown, and keep Studio on one scrollbar.
+- Print Lab: reconnect the K2 Plus chamber camera after a drop, resume Slicer printer checks when the window is shown, and keep Studio on one scrollbar. Wide and rail Studio scroll a long build-plate pane so Add and Reset stay reachable.

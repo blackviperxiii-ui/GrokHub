@@ -606,6 +606,15 @@ button.setting-revert {
   flex: 1 1 0;
 }
 
+.print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-canvas {
+  overflow: hidden;
+}
+
+.print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-plate {
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-layers {
   container-type: size;
   overflow-y: auto;
