@@ -71,6 +71,9 @@ vi.mock("./features/home-center/api", async (importOriginal) => ({
   getHomeCenter: homeCenter.getHomeCenter,
   getHomeCenterSnapshot: () => Promise.resolve(null),
   dismissHomeOpenLoop: () => Promise.resolve(),
+  pinHomeOpenLoop: () => Promise.resolve(true),
+  snoozeHomeOpenLoop: () => Promise.resolve(0),
+  acceptHomeOpenLoop: () => Promise.resolve(true),
 }));
 vi.mock("./Chat", () => ({
   newConversationId: () => "shell-new",
@@ -487,7 +490,8 @@ describe("Home triage and the Notifications drawer", () => {
     await userEvent.click(
       within(screen.getByRole("region", { name: "Needs attention" })).getByRole("button", { name: "Dismiss" }),
     );
-    expect(within(toasts()).getByText("Dismissed: Check gateway logs")).toBeInTheDocument();
+    expect(screen.queryByText("Check gateway logs")).toBeNull();
+    expect(screen.queryByRole("list", { name: "Recent notifications" })).toBeNull();
     await userEvent.click(
       within(within(whatsNew).getByText("First post").closest("li")!).getByRole("button", { name: "Dismiss" }),
     );
