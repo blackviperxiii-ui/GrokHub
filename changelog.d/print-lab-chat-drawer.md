@@ -1,1 +1,0 @@
-- Print Lab: a chat drawer beside the tabs keeps one conversation, with quick asks for the picked model and print approval cards you can answer in place.

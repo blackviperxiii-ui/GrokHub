@@ -1,1 +1,0 @@
-- Settings: add an inline confirmation before forgetting Auto setup history, lock Auto setup buttons while a request runs, show results beside Start over with status/alert roles, and add loading, retry, distinct switch label, and plain wording to PC health while gaming.

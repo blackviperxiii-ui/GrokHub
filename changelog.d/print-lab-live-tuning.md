@@ -1,1 +1,0 @@
-- Print Lab: the AI measures your model and puts settings straight into the Slicer tab, each with its reason and a one-click undo. What you set yourself stays yours. Unsafe setups, such as TPU in a CFS slot or a hot chamber for PLA, are caught before slicing. More than 40 settings and any printer preset you add work the same way.
