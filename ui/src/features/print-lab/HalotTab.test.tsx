@@ -101,7 +101,7 @@ beforeEach(() => {
         const uploads = request.action === "upload" || request.action === "upload_and_start";
         return {
           id: "card-1",
-          tier: 2,
+          tier: request.action === "upload" || request.action === "pause" ? 1 : 2,
           printer: "Resin",
           address: "192.168.1.60",
           action: request.action,
@@ -212,11 +212,58 @@ describe("HalotTab", () => {
     expect(await screen.findByText("Uploaded cube.ctb and started the print.")).toBeVisible();
   });
 
+  it("uploads on one click, with progress and the result inline", async () => {
+    const user = await open();
+    await choose();
+    await screen.findByText("cube.ctb · 6 B");
+    expect(screen.getByText(/An upload can replace files on the printer/)).toBeVisible();
+    let finish = () => {};
+    approval = () =>
+      new Promise((resolve) => {
+        finish = () => {
+          status = {
+            ...status,
+            uploaded: "cube.ctb",
+            result: { ok: true, message: "Uploaded cube.ctb. The print has not started." },
+          };
+          resolve(status.result);
+        };
+      });
+
+    await user.click(screen.getByRole("button", { name: "Upload" }));
+    await waitFor(() => expect(calls("halot_approve")).toHaveLength(1));
+    expect(calls("halot_prepare")).toEqual([
+      ["halot_prepare", { request: { printer: "saved:Resin", action: "upload", fileId: "file-1" } }],
+    ]);
+    expect(screen.queryByRole("region", { name: "Confirm Halot action" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Upload" })).toBeDisabled();
+    act(() => progress?.({ address: "192.168.1.60", file: "cube.ctb", sent: 3, total: 6 }));
+    expect(screen.getByText("cube.ctb: 3 B of 6 B (50%)")).toBeVisible();
+
+    await act(async () => finish());
+    expect(await screen.findByText("Uploaded cube.ctb. The print has not started.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Start uploaded file" })).toBeEnabled();
+    expect(calls("halot_approve")).toHaveLength(1);
+  });
+
+  it("shows a failed upload inline and lets the user try again", async () => {
+    const user = await open();
+    await choose();
+    await screen.findByText("cube.ctb · 6 B");
+    approval = async () => {
+      throw new Error("The printer didn't answer.");
+    };
+    await user.click(screen.getByRole("button", { name: "Upload" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The printer didn't answer.");
+    expect(screen.queryByRole("region", { name: "Confirm Halot action" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Upload" })).toBeEnabled();
+  });
+
   it("cancels a confirmation without sending anything", async () => {
     const user = await open();
     await choose();
     await screen.findByText("cube.ctb · 6 B");
-    await user.click(screen.getByRole("button", { name: "Upload" }));
+    await user.click(screen.getByRole("button", { name: "Upload and start" }));
     const card = await screen.findByRole("region", { name: "Confirm Halot action" });
     await user.click(within(card).getByRole("button", { name: "Cancel" }));
     expect(call).toHaveBeenCalledWith("halot_discard", { id: "card-1" });
