@@ -1,13 +1,13 @@
 # Compass: the learning engine
 ## Owns
 - One stream of what happened (`Signal`: a time, a `Kind`, a `Subject` id, a number) and one store of what the app concluded (`Belief`: counters or a running average, a confidence, the user's Forget and Wrong).
-- The files under `{config}/learn` (signal log, one rotated copy, belief file, lock), local only. The one engine a running app shares (`hub`), and what the chip, card and run logs mean as signals (`sources`). Backup and move (`backup.rs`): `/learned backup` writes `{config}/learned-backup.json` (beliefs and decision state), `/learned import` takes it and keeps one restore point (`learn/restore.json`), `/learned restore` puts that back.
+- The files under `{config}/learn` (signal log, beliefs, lock, `context_changes.sqlite`), local only. The shared `hub`, chip/card/run `sources`, and backup/import/restore under `backup.rs`.
 ## Quick commands
 - `cargo test -p nyx-core --lib learn:: --locked`
 
 ## Key files
 - `crates/nyx-core/src/learn/mod.rs`: `Engine` (`record`, `tick`, `flush`, `forget`, `mark_wrong`, `forget_all`), `BELIEF_SAVE_MS`, `UNSAVED_MAX`.
-- `crates/nyx-core/src/learn/hub.rs` and `sources.rs`: `start`, `note_all`, `flush`; `chips_shown`, `chip_outcome`, `card`, `run`, `taste`, `interest_topic`, `automation_toggle`.
+- `crates/nyx-core/src/learn/hub.rs`, `sources.rs`, `context_log.rs`: `start`, `note_all`, `flush`; async SQLite context-change log (baseline + field diffs; Forget clears it); chip/card/run sources.
 - `crates/nyx-core/src/learn/view.rs`: `view` (beliefs as lines), `text`, `run` (the cabin's `/learned`), `act` (the desktop app's buttons). `ui/src/Learned.tsx` shows them in Settings, Privacy & data.
 - `crates/nyx-core/src/learn/signal.rs`: `Subject`, `Kind`, `Signal`, `Stream`, `FLUSH_AT`, `FLUSH_MS`.
 - `crates/nyx-core/src/learn/belief.rs`: `Beliefs`, `Shape`, `Standing`, `HALF_LIFE_MS`, `BELIEF_CAP`; `BREAK_RUN` votes in a row against a settled belief drop most of its old side.
