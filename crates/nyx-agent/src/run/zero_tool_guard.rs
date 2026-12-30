@@ -88,11 +88,14 @@ pub(super) fn handle(
                 .as_deref()
                 .unwrap_or(input.model)
                 .to_string();
+            let priors = crate::route::action_intent::prior_user_texts(history, state.ask_at);
+            let prior_refs = crate::route::action_intent::prior_refs(&priors);
             if let Some(model) = crate::route::action_escalate::pick_next(
                 input.conversation_id,
                 &current,
                 &state.tried_escalate_models,
                 user_text,
+                &prior_refs,
             ) {
                 state.tried_escalate_models.push(model.clone());
                 crate::route::escalate::hold(input.conversation_id, &model);
@@ -114,11 +117,14 @@ pub(super) fn handle(
                 .as_deref()
                 .unwrap_or(input.model)
                 .to_string();
+            let priors = crate::route::action_intent::prior_user_texts(history, state.ask_at);
+            let prior_refs = crate::route::action_intent::prior_refs(&priors);
             if let Some(model) = crate::route::action_escalate::pick_next(
                 input.conversation_id,
                 &current,
                 &state.tried_escalate_models,
                 user_text,
+                &prior_refs,
             ) {
                 state.tried_escalate_models.push(model.clone());
                 crate::route::escalate::hold(input.conversation_id, &model);

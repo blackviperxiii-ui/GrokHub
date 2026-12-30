@@ -11854,8 +11854,16 @@ fn edit_verify_after_mid_turn_folder_bind_uses_bound_workspace() {
         "empty LoopIn workspace must not be the lint root"
     );
     assert!(
+        crate::edit_verify::detect_command(&empty, &paths).is_none(),
+        "empty LoopIn workspace must not be the test-detector root"
+    );
+    assert!(
         crate::edit_verify::detect_lint(effective, &paths).is_some(),
         "lint must resolve against the mid-turn bound workspace"
+    );
+    assert!(
+        crate::edit_verify::detect_command(effective, &paths).is_some(),
+        "test detector must resolve against the mid-turn bound workspace"
     );
     assert!(
         !crate::edit_verify::plan_edit_checks(effective, &paths).is_empty(),

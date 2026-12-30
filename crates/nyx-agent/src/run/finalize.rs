@@ -125,9 +125,10 @@ pub(super) fn handle_empty_reply(
         && !state.gate.readonly_session
         && !crate::code_guard::is_chat_only(input.conversation_id)
     {
+        let workspace_buf = state.workspace(input.workspace).to_path_buf();
         state
             .edit_verify
-            .apply_manual_checks(input.workspace, &kept.modified_paths);
+            .apply_manual_checks(workspace_buf.as_path(), &kept.modified_paths);
     }
 
     if input.depth == 0
@@ -258,9 +259,10 @@ pub(super) fn handle_empty_reply(
         && !state.citation_noted
         && !crate::code_guard::is_chat_only(input.conversation_id)
     {
+        let workspace_buf = state.workspace(input.workspace).to_path_buf();
         if let Some(note) = citation_note(
             last_assistant,
-            input.workspace,
+            workspace_buf.as_path(),
             &state.read_ledger,
             &kept.modified_paths,
         ) {
@@ -542,8 +544,9 @@ pub(super) fn handle_empty_reply(
         }
     }
     if !state.stop_hook_active {
+        let workspace_buf = state.workspace(input.workspace).to_path_buf();
         if let Some(reason) =
-            crate::hooks::on_stop(input.conversation_id, input.workspace, "Stop", false)
+            crate::hooks::on_stop(input.conversation_id, workspace_buf.as_path(), "Stop", false)
         {
             state.stop_hook_active = true;
             drop_failed_draft(history, on_event, last_assistant);
@@ -630,9 +633,10 @@ pub(super) fn handle_empty_reply(
             }
             on_event(event);
         };
+        let workspace_buf = state.workspace(input.workspace).to_path_buf();
         finalize_grounding(
             last_assistant,
-            input.workspace,
+            workspace_buf.as_path(),
             state.heavy_skill_active,
             &state.read_ledger,
             history,
@@ -644,9 +648,10 @@ pub(super) fn handle_empty_reply(
         && !crate::code_guard::is_chat_only(input.conversation_id)
     {
         // Include a Chat Test that finished while the closing checks ran.
+        let workspace_buf = state.workspace(input.workspace).to_path_buf();
         state
             .edit_verify
-            .apply_manual_checks(input.workspace, &kept.modified_paths);
+            .apply_manual_checks(workspace_buf.as_path(), &kept.modified_paths);
         let mut banners = Vec::new();
         let is_code = |p: &String| crate::edit_verify::is_code_path(p);
         let paths = if kept.modified_paths.iter().any(is_code) {
@@ -656,7 +661,7 @@ pub(super) fn handle_empty_reply(
         };
         if state.edit_verify.untested()
             && paths.iter().any(is_code)
-            && crate::edit_verify::detect_command(input.workspace, paths).is_none()
+            && crate::edit_verify::detect_command(workspace_buf.as_path(), paths).is_none()
         {
             banners.push(crate::edit_verify::no_detector_banner(paths));
         }
@@ -698,7 +703,8 @@ fn run_judge(
         return None;
     }
     let used = crate::skills::used_skills_in_history(history);
-    let how = crate::skills::how_to_check(input.workspace, &used);
+    let workspace_buf = state.workspace(input.workspace).to_path_buf();
+    let how = crate::skills::how_to_check(workspace_buf.as_path(), &used);
     let verdict = crate::judge::grade(&mut crate::judge::JudgeIn {
         criteria: &criteria,
         model: input.model,
@@ -1229,8 +1235,9 @@ pub(super) fn attach_post_edit_lsp_diagnostics(
         return;
     }
     let session = (!input.conversation_id.is_empty()).then_some(input.conversation_id);
+    let workspace_buf = state.workspace(input.workspace).to_path_buf();
     if let Some(note) = crate::tools::lsp::post_edit_diagnostics(
-        input.workspace,
+        workspace_buf.as_path(),
         session,
         &edited,
         crate::tools::lsp::POST_EDIT_DIAGNOSTICS_BUDGET,

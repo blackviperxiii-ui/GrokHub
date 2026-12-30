@@ -68,16 +68,29 @@ pub(crate) fn explicit_stay_local(user_text: &str) -> bool {
     MARKERS.iter().any(|m| t.contains(m))
 }
 
+/// Stay on-device for this turn: the current ask says so, or a go-ahead
+/// inherits an earlier offline / local-coding ask.
+pub(crate) fn stay_local_for_turn(user_text: &str, prior_user: &[&str]) -> bool {
+    if explicit_stay_local(user_text) {
+        return true;
+    }
+    matches!(
+        super::action_intent::classify(user_text, prior_user),
+        Some(intent) if intent.inherits_prior
+    ) && prior_user.iter().any(|t| explicit_stay_local(t))
+}
+
 /// Next capable model not in `tried`, or `None` when exhausted.
 pub fn pick_next(
     conversation_id: &str,
     current: &str,
     tried: &[String],
     user_text: &str,
+    prior_user: &[&str],
 ) -> Option<String> {
     let dir = crate::perm::config_dir();
-    let local_only =
-        escalate::local_only(&dir, conversation_id) || explicit_stay_local(user_text);
+    let local_only = escalate::local_only(&dir, conversation_id)
+        || stay_local_for_turn(user_text, prior_user);
     let tried_set: HashSet<&str> = tried.iter().map(|s| s.as_str()).collect();
     let reg = registry();
 
@@ -162,7 +175,7 @@ mod tests {
         ]);
         let _guard = RegistryForTests::set(r);
         assert_eq!(
-            pick_next("conv", "qwen2.5-coder-7b", &[], "").as_deref(),
+            pick_next("conv", "qwen2.5-coder-7b", &[], "", &[]).as_deref(),
             Some("qwen3-coder-30b-a3b")
         );
     }
@@ -176,7 +189,7 @@ mod tests {
         ]);
         let _guard = RegistryForTests::set(r);
         let tried = vec!["qwen3-coder-30b-a3b".to_string()];
-        let next = pick_next("conv", "qwen3-coder-30b-a3b", &tried, "");
+        let next = pick_next("conv", "qwen3-coder-30b-a3b", &tried, "", &[]);
         assert!(next.is_some_and(|m| providers::is_free_model(&m) || m == "grok-4"));
     }
 
@@ -185,7 +198,10 @@ mod tests {
         let r = reg(&[("qwen2.5-coder-7b", SourceKind::Local), ("grok-4", SourceKind::XaiApi)]);
         let _guard = RegistryForTests::set(r);
         let _off = nyx_core::offline::force_for_thread(true);
-        assert_eq!(pick_next("offline-conv", "qwen2.5-coder-7b", &[], ""), None);
+        assert_eq!(
+            pick_next("offline-conv", "qwen2.5-coder-7b", &[], "", &[]),
+            None
+        );
     }
 
     #[test]
@@ -201,12 +217,43 @@ mod tests {
                 "ask-offline",
                 "qwen2.5-coder-7b",
                 &[],
-                "Please test this offline with the local coding model"
+                "Please test this offline with the local coding model",
+                &[]
             ),
             None,
             "explicit offline/local-coding request must stay on device"
         );
         assert!(explicit_stay_local("run local coding tests on this computer"));
         assert!(!explicit_stay_local("fix the typo in main.rs"));
+    }
+
+    #[test]
+    fn go_ahead_inherits_prior_offline_ask_and_never_picks_online() {
+        let r = reg(&[
+            ("qwen2.5-coder-7b", SourceKind::Local),
+            ("grok-4", SourceKind::XaiApi),
+        ]);
+        let _guard = RegistryForTests::set(r);
+        let _online = nyx_core::offline::force_for_thread(false);
+        let prior = ["Please run an offline test of the local coding path."];
+        assert!(
+            stay_local_for_turn("ok get it done", &prior),
+            "go-ahead must inherit the earlier offline/local ask"
+        );
+        assert_eq!(
+            pick_next(
+                "ask-offline-go",
+                "qwen2.5-coder-7b",
+                &[],
+                "ok get it done",
+                &prior
+            ),
+            None,
+            "offline test then ok get it done must never escalate online"
+        );
+        assert!(
+            !stay_local_for_turn("ok get it done", &["Implement the Ready card."]),
+            "go-ahead after a plain card ask is not offline-only"
+        );
     }
 }
