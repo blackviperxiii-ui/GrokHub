@@ -45,6 +45,7 @@ import {
 import { ago } from "./ago";
 import { startPoll } from "./features/poll/startPoll";
 import { usePoll } from "./features/poll/usePoll";
+import { hasUnsavedText, useDirtySource } from "./features/unsaved/useDirtySource";
 import { useRovingTabs } from "./features/roving-tabs/useRovingTabs";
 import {
   BoardCardPreview,
@@ -296,8 +297,9 @@ export function Workboard({
     setCardStatus(id, page, errorText(err), true);
   }
 
-  async function run(work: () => Promise<BoardPage>, done?: string, cardId?: string) {
-    if (busyRef.current) return false;
+  /** Throws when the change wasn't saved; the board's note says so too. */
+  async function commit(work: () => Promise<BoardPage>, done?: string, cardId?: string): Promise<void> {
+    if (busyRef.current) throw new Error("The board is still saving. Try again in a moment.");
     busyRef.current = true;
     mutationGenRef.current += 1;
     setBusy(true);
@@ -314,7 +316,6 @@ export function Workboard({
         if (cardId) setCardNote((prev) => (prev?.id === cardId ? null : prev));
         noteClear();
       }
-      return true;
     } catch (err) {
       // The cabin may have changed it; show what the file holds now.
       const latest = await getWorkboard().catch(() => null);
@@ -325,11 +326,18 @@ export function Workboard({
         setCardNote(null);
         noteFail(err);
       }
-      return false;
+      throw err;
     } finally {
       busyRef.current = false;
       setBusy(false);
     }
+  }
+
+  function run(work: () => Promise<BoardPage>, done?: string, cardId?: string): Promise<boolean> {
+    return commit(work, done, cardId).then(
+      () => true,
+      () => false,
+    );
   }
 
   async function add(event: FormEvent) {
@@ -649,6 +657,7 @@ export function Workboard({
                       }
                       onToggle={() => setOpen(open === card.id ? null : card.id)}
                       onAct={(what, done) => act(card, what, done)}
+                      onCommit={(what, done) => commit(() => workboardAct(card.id, what), done, card.id)}
                       onWork={() => void work(card)}
                       onResume={() => void resume(card)}
                       onPlaybook={(id, name) => void startWork(() => workboardPlaybook(card.id, id, name), card.id)}
@@ -1198,6 +1207,8 @@ function CardDetail({
   );
 }
 
+type CardText = { title: string; detail: string };
+
 function BoardCardRow({
   card,
   lane,
@@ -1218,6 +1229,7 @@ function BoardCardRow({
   onStepsDraftChange,
   onToggle,
   onAct,
+  onCommit,
   onWork,
   onResume,
   onPlaybook,
@@ -1245,6 +1257,8 @@ function BoardCardRow({
   onStepsDraftChange: (next: string | null) => void;
   onToggle: () => void;
   onAct: OnAct;
+  /** `onAct` that throws the reason when the change wasn't saved. */
+  onCommit: (what: BoardAct, done?: string) => Promise<void>;
   onWork: () => void;
   onResume: () => void;
   onPlaybook: (id: string, name: string) => void;
@@ -1253,8 +1267,8 @@ function BoardCardRow({
   onPage: (page: BoardPage) => void;
   onError: (err: unknown) => void;
 }) {
-  const [editing, setEditing] = useState<{ title: string; detail: string } | null>(null);
-  const [notes, setNotes] = useState<string | null>(null);
+  const [editing, setEditing] = useState<CardText & { base: CardText } | null>(null);
+  const [notes, setNotes] = useState<{ text: string; base: string } | null>(null);
   const [editPick, setEditPick] = useState<WorkflowPick>(null);
   const [checking, setChecking] = useState<number | null>(null);
   const [confirmAction, setConfirmAction] = useState<null | "stop" | "unlink" | "delete">(null);
@@ -1268,28 +1282,54 @@ function BoardCardRow({
     { draggable: !busy && canDrag, droppable: !filtered && lane !== "followUp" },
   );
 
-  async function saveEdit(event: FormEvent) {
-    event.preventDefault();
-    if (!editing || !editing.title.trim()) return;
-    if (await onAct({ kind: "edit", title: editing.title, detail: editing.detail }, "Saved.")) {
-      try {
-        const page = await attachPick(card.id, editPick);
-        if (page) onPage(page);
-        setEditPick(null);
-        setEditing(null);
-      } catch (err) {
-        onError(err);
-      }
+  async function commitEdit(): Promise<void> {
+    if (!editing) return;
+    if (!editing.title.trim()) throw new Error("Give the card a title first.");
+    await onCommit({ kind: "edit", title: editing.title, detail: editing.detail }, "Saved.");
+    try {
+      const page = await attachPick(card.id, editPick);
+      if (page) onPage(page);
+    } catch (err) {
+      onError(err);
+      throw err;
     }
+    setEditPick(null);
+    setEditing(null);
   }
 
-  async function saveNotes(event: FormEvent) {
-    event.preventDefault();
+  async function commitNotes(): Promise<void> {
     if (notes === null) return;
-    if (await onAct({ kind: "notes", notes }, "Notes saved. Work hands them to the chat.")) {
-      setNotes(null);
-    }
+    await onCommit({ kind: "notes", notes: notes.text }, "Notes saved. Work hands them to the chat.");
+    setNotes(null);
   }
+
+  function saveEdit(event: FormEvent) {
+    event.preventDefault();
+    commitEdit().catch(() => {});
+  }
+
+  function saveNotes(event: FormEvent) {
+    event.preventDefault();
+    commitNotes().catch(() => {});
+  }
+
+  const editUnsaved =
+    editing !== null &&
+    (editPick !== null ||
+      hasUnsavedText(editing.title, editing.base.title) ||
+      hasUnsavedText(editing.detail, editing.base.detail));
+  const notesUnsaved = notes !== null && hasUnsavedText(notes.text, notes.base);
+  useDirtySource(`workboard:${card.id}`, editUnsaved || notesUnsaved ? `Card ${clip(card.title, LEFT_OFF_MAX)}` : null, {
+    save: async () => {
+      if (editUnsaved) await commitEdit();
+      if (notesUnsaved) await commitNotes();
+    },
+    discard: () => {
+      setEditPick(null);
+      setEditing(null);
+      setNotes(null);
+    },
+  });
 
   const meta: string[] = [];
   if (card.leftOff) meta.push(`Left off: ${clip(card.leftOff, LEFT_OFF_MAX)}`);
@@ -1318,7 +1358,7 @@ function BoardCardRow({
         </button>
       )}
       {editing ? (
-        <form className="board-edit" onSubmit={(e) => void saveEdit(e)}>
+        <form className="board-edit" onSubmit={saveEdit}>
           <input
             aria-label="Title"
             value={editing.title}
@@ -1423,12 +1463,12 @@ function BoardCardRow({
         </>
       )}
       {notes !== null && (
-        <form className="board-notes-edit" onSubmit={(e) => void saveNotes(e)}>
+        <form className="board-notes-edit" onSubmit={saveNotes}>
           <textarea
             aria-label="Notes for the agent"
             rows={3}
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
+            value={notes.text}
+            onChange={(e) => setNotes({ ...notes, text: e.target.value })}
           />
           <div className="card-buttons">
             <button type="submit" disabled={busy}>
@@ -1529,10 +1569,11 @@ function BoardCardRow({
             lanes={lanes}
             busy={busy}
             canStop={canStop}
-            onNotes={() => setNotes(card.notes)}
+            onNotes={() => setNotes({ text: card.notes, base: card.notes })}
             onEdit={() => {
               setEditPick(null);
-              setEditing({ title: card.title, detail: card.detail });
+              const base = { title: card.title, detail: card.detail };
+              setEditing({ ...base, base });
             }}
             onMove={(to) => void onAct({ kind: "move", to })}
             onUnlink={() => setConfirmAction("unlink")}

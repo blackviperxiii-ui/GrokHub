@@ -49,6 +49,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock("./api", () => api);
 
+import { editorCloseHandlers, editorDirtyPath, isEditorDirty, resetEditorDirtyForTests } from "./features/unsaved/editorDirty";
 import {
   Automations,
   AUTOMATIONS_EMPTY,
@@ -97,6 +98,50 @@ describe("Automations", () => {
     api.listAutomationBlueprints.mockReset().mockResolvedValue([]);
     api.getAutomationsService.mockRejectedValue("unknown command");
     ranHandlers.length = 0;
+  });
+
+  describe("unsaved words", () => {
+    beforeEach(() => resetEditorDirtyForTests());
+
+    it("a new automation is marked until it is added", async () => {
+      api.listAutomations.mockResolvedValue([]);
+      api.addAutomation.mockResolvedValue([row({})]);
+      render(<Automations />);
+      const box = screen.getByLabelText("New automation");
+      await userEvent.type(box, "   ");
+      expect(isEditorDirty()).toBe(false);
+      await userEvent.type(box, "every day at 9 say hi");
+      expect(editorDirtyPath()).toBe("New automation");
+      await userEvent.click(screen.getByRole("button", { name: "Add" }));
+      expect(isEditorDirty()).toBe(false);
+    });
+
+    it("an edit is marked once it differs, and Cancel clears it", async () => {
+      api.listAutomations.mockResolvedValue([row({})]);
+      render(<Automations />);
+      await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+      expect(isEditorDirty()).toBe(false);
+      await userEvent.type(screen.getByLabelText("Edit summarize my inbox"), " twice");
+      expect(editorDirtyPath()).toBe("Automation summarize my inbox");
+      await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(isEditorDirty()).toBe(false);
+    });
+
+    it("the close prompt saves both, says why when one fails, and Discard drops the rest", async () => {
+      api.listAutomations.mockResolvedValue([row({})]);
+      api.editAutomation.mockResolvedValue([row({})]);
+      api.addAutomation.mockRejectedValue(new Error("no schedule in that"));
+      render(<Automations />);
+      await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+      await userEvent.type(screen.getByLabelText("Edit summarize my inbox"), " twice");
+      await userEvent.type(screen.getByLabelText("New automation"), "say hi");
+      await act(() => expect(editorCloseHandlers()!.save()).rejects.toThrow("no schedule in that"));
+      expect(api.editAutomation).toHaveBeenCalledWith("auto-1", "every weekday at 9am summarize my inbox twice");
+      expect(editorDirtyPath()).toBe("New automation");
+      act(() => editorCloseHandlers()!.discard());
+      expect(isEditorDirty()).toBe(false);
+      expect(screen.getByLabelText("New automation")).toHaveValue("");
+    });
   });
 
   it("checkLine names the command and gate", () => {

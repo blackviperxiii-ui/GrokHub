@@ -222,6 +222,7 @@ import { NEEDS_YOU_ANNOUNCE_LABEL } from "./features/chat/NeedsYouLiveRegion";
 import { PRINT_LAB_BUSY, printLabChat } from "./features/print-lab/chatStore";
 import type { ChatProject } from "./features/projects/api";
 import { DISMISSED_KEY } from "./features/signed-out/SignedOutCard";
+import { COMPOSER_DRAFTS_KEY, writeComposerDraft } from "./features/chat/composerDrafts";
 
 const projectGet = vi.hoisted(() => vi.fn<(id: string) => Promise<ChatProject | null>>(() => Promise.resolve(null)));
 vi.mock("./features/projects/api", async (load) => ({
@@ -365,6 +366,7 @@ describe("Chat", () => {
     routeApi.getRouteMode.mockClear();
     routeApi.noteRouteOverride.mockClear();
     localStorage.removeItem(DISMISSED_KEY);
+    localStorage.removeItem(COMPOSER_DRAFTS_KEY);
     for (const fn of [
       api.sendChat,
       api.cancelChat,
@@ -1760,6 +1762,92 @@ describe("Chat", () => {
     // Back in the first chat, its half-written message is back in the box.
     rerender(<Chat onOpenSettings={() => {}} remote prefill={{ text: "", n: 3, conversationId: id }} />);
     expect(box).toHaveValue("my half-written next message");
+  });
+
+  describe("unsent words", () => {
+    const MAIN: Transcript = { ...SAVED, id: "shell-main" };
+    const OTHER: Transcript = { ...SAVED, id: "shell-b" };
+    const box = () => screen.getByRole("textbox", { name: "Message" });
+
+    beforeEach(() => {
+      api.getStartChat.mockResolvedValue(MAIN);
+      api.loadChat.mockImplementation((id: string) => Promise.resolve(id === OTHER.id ? OTHER : MAIN));
+    });
+
+    async function openMain(props: Partial<Parameters<typeof Chat>[0]> = {}) {
+      const view = render(<Chat onOpenSettings={() => {}} {...props} />);
+      await waitFor(() => expect(document.querySelector(".bubble.user")).not.toBeNull());
+      return view;
+    }
+
+    it("come back exactly after a switch away and back, and after a reload in either chat", async () => {
+      const first = await openMain();
+      fireEvent.change(box(), { target: { value: "  half a thought\nline two " } });
+      first.rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-b", n: 1 }} />);
+      await waitFor(() => expect(box()).toHaveValue(""));
+      fireEvent.change(box(), { target: { value: "words for B" } });
+      first.rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-main", n: 2 }} />);
+      await waitFor(() => expect(box()).toHaveValue("  half a thought\nline two "));
+      first.unmount();
+
+      const second = await openMain();
+      await waitFor(() => expect(box()).toHaveValue("  half a thought\nline two "));
+      second.rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-b", n: 1 }} />);
+      await waitFor(() => expect(box()).toHaveValue("words for B"));
+    });
+
+    it("are gone from the next launch once sent, or once the box is emptied", async () => {
+      api.sendChat.mockResolvedValue("end_turn");
+      const first = await openMain();
+      await userEvent.type(box(), "send me");
+      await waitFor(() => expect(localStorage.getItem(COMPOSER_DRAFTS_KEY)).toContain("send me"));
+      await userEvent.type(box(), "{Enter}");
+      await waitFor(() => expect(api.sendChat).toHaveBeenCalled());
+      expect(localStorage.getItem(COMPOSER_DRAFTS_KEY)).toBeNull();
+      fireEvent.change(box(), { target: { value: "never mind" } });
+      await waitFor(() => expect(localStorage.getItem(COMPOSER_DRAFTS_KEY)).toContain("never mind"));
+      fireEvent.change(box(), { target: { value: "" } });
+      expect(localStorage.getItem(COMPOSER_DRAFTS_KEY)).toBeNull();
+      first.unmount();
+      await openMain();
+      expect(box()).toHaveValue("");
+    });
+
+    it("typed in a new chat that never got a message come back in Main's empty box, once", async () => {
+      const first = await openMain();
+      first.rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "", n: 1, conversationId: "shell-fresh" }} />);
+      await waitFor(() => expect(document.querySelector(".bubble.user")).toBeNull());
+      fireEvent.change(box(), { target: { value: "a long new prompt" } });
+      first.unmount();
+
+      const second = await openMain();
+      await waitFor(() => expect(box()).toHaveValue("a long new prompt"));
+      fireEvent.change(box(), { target: { value: "" } });
+      second.unmount();
+      await openMain();
+      expect(box()).toHaveValue("");
+    });
+
+    it("go above a page's prompt that reached the box first at launch", async () => {
+      writeComposerDraft("shell-main", { text: "typed before", untyped: [], unsent: false });
+      await openMain({ prefill: { text: "Fix the failing tests", n: 1 } });
+      await waitFor(() => expect(box()).toHaveValue("typed before\n\nFix the failing tests"));
+    });
+
+    it("go with their chat when it is deleted", async () => {
+      writeComposerDraft("shell-b", { text: "words for B", untyped: [], unsent: false });
+      const view = await openMain();
+      view.rerender(<Chat onOpenSettings={() => {}} deleted={{ id: "shell-b", n: 1 }} />);
+      await waitFor(() => expect(localStorage.getItem(COMPOSER_DRAFTS_KEY)).toBeNull());
+    });
+
+    it("in the web app's new chat come back after a refresh", async () => {
+      const first = render(<Chat onOpenSettings={() => {}} remote />);
+      fireEvent.change(box(), { target: { value: "from my phone" } });
+      first.unmount();
+      render(<Chat onOpenSettings={() => {}} remote />);
+      expect(box()).toHaveValue("from my phone");
+    });
   });
 
   it("a page's prompt goes under what the person typed, never over it", async () => {

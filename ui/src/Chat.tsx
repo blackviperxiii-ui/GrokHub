@@ -215,6 +215,13 @@ import { RetryCountdown } from "./features/openrouter-free/RetryLine";
 import { freeStopOf } from "./features/openrouter-free/stop";
 import { LiveTimer, TraceTree } from "./features/trace-tree/TraceTree";
 import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
+import {
+  clearComposerDrafts,
+  readComposerDraft,
+  takeUnsentDraft,
+  useSavedComposerDraft,
+  writeComposerDraft,
+} from "./features/chat/composerDrafts";
 function escapeMessageId(targetId: string): string {
   return typeof CSS !== "undefined" && typeof CSS.escape === "function"
     ? CSS.escape(targetId)
@@ -537,6 +544,12 @@ export const SCRATCH_MARK = "Scratch chat · no memory read or saved";
 
 export function isScratchChat(conversationId: string): boolean {
   return conversationId.trimStart().startsWith("shell-scratch-");
+}
+
+/** A chat with no message yet is in no chat list. A scratch chat's words
+ * never count: they must not turn up in a chat that reads memory. */
+function isUnsentChat(conversationId: string, items: Item[]): boolean {
+  return !isScratchChat(conversationId) && !items.some((it) => it.kind === "user");
 }
 
 /** Folds one engine event into the log. Errors and Done are handled by the caller. */
@@ -1687,6 +1700,7 @@ function ChatInner({
     itemsNow.current = items;
     errorNow.current = error;
   }, [draft, conversationId, items, error]);
+  useSavedComposerDraft(conversationId, draft, boxUntyped, isUnsentChat(conversationId, items));
   /** The same, by message, once a message leaves the box: to steer in, as
    * a side question, as a slash line's text. */
   const untypedOf = useRef(new Map<string, string[]>());
@@ -2266,12 +2280,27 @@ function ChatInner({
     const untyped = boxUntyped.current;
     if (text.trim()) parked.current.set(from, { text, untyped });
     else parked.current.delete(from);
-    const back = parked.current.get(to);
+    writeComposerDraft(from, { text, untyped, unsent: isUnsentChat(from, itemsNow.current) });
+    const back = parked.current.get(to) ?? readComposerDraft(to);
     parked.current.delete(to);
     draftNow.current = back?.text ?? "";
     boxUntyped.current = back ? [...back.untyped] : [];
     setDraft(draftNow.current);
     return typedPart(text, untyped) !== "";
+  }
+
+  /** At launch the box takes what was typed in `to` before the app closed,
+   * above anything already in it. Words left in a new chat that never got a
+   * message have no chat to go back to, so an empty box takes them instead. */
+  function reopenBox(to: string) {
+    clearComposerDrafts([convNow.current]);
+    convNow.current = to;
+    const box = draftNow.current;
+    const back = readComposerDraft(to) ?? (box.trim() ? null : takeUnsentDraft());
+    if (!back) return;
+    draftNow.current = box.trim() ? withLines(back.text, [box]) : back.text;
+    boxUntyped.current = [...back.untyped, ...boxUntyped.current];
+    setDraft(draftNow.current);
   }
 
   const keptNote = `Your typed message is kept in the previous ${embedded ? "session" : "chat"}`;
@@ -2307,7 +2336,7 @@ function ChatInner({
     nextAs.current = undefined;
     setAskDelete(null);
     setMsgMenu(null);
-    if (keepBox) convNow.current = transcript.id;
+    if (keepBox) reopenBox(transcript.id);
     const kept = moveBox(transcript.id);
     leaveSides();
     if (kept) setAck(keptNote);
@@ -2381,7 +2410,11 @@ function ChatInner({
     if (last && !touched.current) show(last, true);
   });
 
+  // The web app starts in a new chat, so only words with no chat come back.
+  const reopenRemoteBox = useEffectEvent(() => reopenBox(conversationId));
+
   useEffect(() => {
+    if (remote) reopenRemoteBox();
     if (remote || embedded) return;
     getStartChat().then(
       (start) => restoreLast(start),
@@ -2467,6 +2500,7 @@ function ChatInner({
   // Deleting the chat on screen starts a new one; deleting another leaves it.
   const dropDeleted = useEffectEvent((ids: string[]) => {
     if (ids.includes(conversationId)) startFresh();
+    clearComposerDrafts(ids);
   });
 
   useEffect(() => {
@@ -2489,6 +2523,7 @@ function ChatInner({
         else {
           const waiting = takeWaiting(id);
           startFresh();
+          clearComposerDrafts([id]);
           putWaitingInBox(waiting);
         }
       },
