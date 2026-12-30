@@ -416,3 +416,20 @@ fn a_chat_another_plan_account_reasoned_in_still_gets_an_answer() {
     );
     assert_eq!(out.unwrap().text, "Hi.");
 }
+
+/// The error names the problem; the megabytes read so far stay out of it.
+#[test]
+fn a_frame_that_never_ends_fails_with_a_short_error() {
+    let endless = std::io::Cursor::new(vec![b'a'; 16 * 1024 * 1024 + 1]);
+    let err = fold_sse(
+        Box::new(endless),
+        "gpt-5.5",
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ClientError::Protocol("Stream frame exceeded maximum size".into())
+    );
+}

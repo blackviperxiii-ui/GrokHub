@@ -58,6 +58,7 @@ ui/src/ChatDeskLook.test.tsx
 ui/src/ChatEpisode.test.tsx
 ui/src/chatFind.test.ts
 ui/src/chatFind.ts
+ui/src/ChatFindBar.test.tsx
 ui/src/ChatFindBar.tsx
 ui/src/ChatHeavySkill.test.tsx
 ui/src/chatKeys.ts

@@ -100,7 +100,7 @@ fn fetch_and_pull_that_name_a_program_or_transport_are_not_routine() {
     for cmd in [
         "git fetch --upload-pack=touch .",
         "git fetch --upload-pack touch .",
-        "git fetch --upload-pack=/tmp/x origin",
+        "git fetch --upload-pack=/var/x origin",
         "git fetch --upl=touch .",
         "git fetch --no-upload-pack .",
         "git pull --upload-pack=touch .",
@@ -229,7 +229,7 @@ fn fetch_and_pull_outside_the_closed_grammar_are_not_routine() {
         // Other transports and remote spellings.
         "git fetch http://example.com/my-app.git",
         "git fetch git://example.com/my-app.git",
-        "git fetch file:///tmp/my-app",
+        "git fetch file:///var/my-app",
         "git fetch example.com:my-app.git",
         "git fetch https://user:secret@example.com/my-app.git",
         "git fetch https://example.com:abc/my-app.git",

@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useGcodePreview } from "@chestnutlabs/gcode-preview-react";
 import type { PlateSummary, ToolpathIR } from "@chestnutlabs/toolpath-core";
-import { FILAMENT_COLORS, type GcodeAnalysis, type ScalarMode } from "./gcodeAnalysis";
+import { FILAMENT_COLORS, type GapMark, type GcodeAnalysis, type ScalarMode } from "./gcodeAnalysis";
+import { previewCamera, projectGapPoint } from "./gapOverlay";
 import { allLayers, moveCount, progressAt, scrub, type ScrubAction, type Selection } from "./layerScrubber";
 import "./GcodePreview.css";
 
@@ -66,6 +67,54 @@ export function formatPrintTime(seconds: number): string {
   if (h > 0) return `${h}h ${m}m ${s}s`;
   if (m > 0) return `${m}m ${s}s`;
   return `${s}s`;
+}
+
+function Layer1GapOverlay({
+  preview,
+  ir,
+  marks,
+}: {
+  preview: ReturnType<typeof useGcodePreview>;
+  ir: ToolpathIR;
+  marks: GapMark[];
+}) {
+  const svg = useRef<SVGSVGElement>(null);
+  const [view, setView] = useState({ width: 0, height: 0, camera: previewCamera(null) });
+  useEffect(() => {
+    let live = true;
+    let frame = 0;
+    const tick = () => {
+      if (!live) return;
+      const node = svg.current;
+      const box = node?.getBoundingClientRect();
+      setView({
+        width: box?.width || node?.clientWidth || 0,
+        height: box?.height || node?.clientHeight || 0,
+        camera: previewCamera(preview.raw.renderer()),
+      });
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => {
+      live = false;
+      cancelAnimationFrame(frame);
+    };
+  }, [preview]);
+  const z = ir.layers[0]?.z ?? 0;
+  const place = (x: number, y: number) =>
+    projectGapPoint({ x, y, z }, { camera: view.camera, bounds: ir.bounds, width: view.width, height: view.height });
+  return (
+    <svg ref={svg} className="gcode-gap-overlay" viewBox={`0 0 ${Math.max(view.width, 1)} ${Math.max(view.height, 1)}`} aria-hidden="true">
+      {marks.map((mark, i) => {
+        const a = place(mark.x0, mark.y0);
+        const b = place(mark.x1, mark.y1);
+        if (!a || !b) return null;
+        return mark.kind === "closed"
+          ? <circle key={i} cx={a.x} cy={a.y} r="5" fill="#ff4d6d" />
+          : <line key={i} x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="#ff4d6d" strokeWidth="2" />;
+      })}
+    </svg>
+  );
 }
 
 function hasAnalysis(data: unknown): data is { type: "done"; ir: ToolpathIR; analysis: GcodeAnalysis } {
@@ -155,6 +204,7 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
   const [load, setLoad] = useState<LoadState>({ kind: "loading" });
   const [selection, setSelection] = useState<Selection>({ lower: 0, upper: 0, move: 0 });
   const [travel, setTravel] = useState(false);
+  const [layer1Gaps, setLayer1Gaps] = useState(false);
   const [workers] = useState(createWorkerBridge);
   const preview = useGcodePreview({
     createWorker: workers.create,
@@ -286,6 +336,22 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
           />
           Show travel moves
         </label>
+        <label className="gcode-check">
+          <input
+            type="checkbox"
+            checked={layer1Gaps}
+            disabled={!loaded}
+            onChange={(event) => {
+              const on = event.target.checked;
+              setLayer1Gaps(on);
+              if (on && analysis) {
+                preview.controls.setLayerRange(0, 0);
+                setSelection({ lower: 0, upper: 0, move: 0 });
+              }
+            }}
+          />
+          Layer 1 gaps
+        </label>
       </div>
 
       {load.kind === "loading" && (
@@ -294,12 +360,16 @@ function Viewer({ file, plate, renderer, colorBy, onColorBy, onRenderer, onPlate
         </p>
       )}
       {load.kind === "error" && <p role="alert">Couldn't preview {file.name}: {load.message}</p>}
+      {layer1Gaps && analysis && <p className="gcode-gap-note">{analysis.layer1Gaps.summary}</p>}
       {load.kind === "ready" && error && error.code !== "E_RENDERER_LOAD" && (
         <p role="alert">Preview: {error.message}</p>
       )}
 
       <div className="gcode-stage" hidden={load.kind === "error"}>
-        <canvas ref={attachCanvas} className="gcode-canvas" aria-label="G-code toolpath" />
+        <div className="gcode-canvas-wrap">
+          <canvas ref={attachCanvas} className="gcode-canvas" aria-label="G-code toolpath" />
+          {layer1Gaps && loaded && <Layer1GapOverlay preview={preview} ir={loaded.ir} marks={loaded.analysis.layer1Gaps.marks} />}
+        </div>
         {analysis && (
           <div className="gcode-layers" role="group" aria-label="Layer range">
             <label>
@@ -540,15 +610,23 @@ export function GcodePreview({ file, slots }: { file: File; slots?: ToolSlots })
   const [plates, setPlates] = useState<PlateSummary[]>([]);
   const [renderer, setRenderer] = useState<"3d" | "2d">("3d");
   const [colorBy, setColorBy] = useState<ColorBy>("feature");
+  const [source, setSource] = useState(file);
+  const [fileSeq, setFileSeq] = useState(0);
+  if (file !== source) {
+    setSource(file);
+    setFileSeq((seq) => seq + 1);
+    setPlate(0);
+    setPlates([]);
+  }
   return (
     <>
       {plates.length > 1 && (
         <label className="gcode-plate">
           Plate{" "}
           <select value={plate} onChange={(event) => setPlate(Number(event.target.value))}>
-            {plates.map((p, i) => (
-              <option key={p.index} value={i}>
-                Plate {p.number ?? i + 1}
+            {plates.map((p) => (
+              <option key={p.index} value={p.index}>
+                Plate {p.number ?? p.index + 1}
                 {p.displayName ? ` · ${p.displayName}` : ""}
               </option>
             ))}
@@ -556,7 +634,7 @@ export function GcodePreview({ file, slots }: { file: File; slots?: ToolSlots })
         </label>
       )}
       <Viewer
-        key={`${plate}-${renderer}`}
+        key={`${fileSeq}-${plate}-${renderer}`}
         file={file}
         plate={plate}
         renderer={renderer}

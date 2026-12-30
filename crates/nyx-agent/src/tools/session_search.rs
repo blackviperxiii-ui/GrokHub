@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::{json, Value};
 
 use super::ToolOutput;
@@ -59,7 +59,8 @@ fn index_path(config_dir: &Path) -> PathBuf {
 }
 
 fn open(config_dir: &Path) -> rusqlite::Result<Connection> {
-    let db = Connection::open(index_path(config_dir))?;
+    // Mesh sync rebuilds the same file, maybe right now.
+    let db = nyx_core::sqlite_wal::open_wal(&index_path(config_dir))?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, stamp TEXT NOT NULL, title TEXT NOT NULL, created INTEGER NOT NULL);
          CREATE VIRTUAL TABLE IF NOT EXISTS said USING fts5(chat UNINDEXED, line UNINDEXED, role UNINDEXED, text, tokenize='trigram');",
@@ -101,7 +102,10 @@ fn refresh(db: &mut Connection) -> rusqlite::Result<()> {
         .prepare("SELECT id, stamp FROM chats")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let tx = db.transaction()?;
+    if known == disk {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for id in known.keys().filter(|id| !disk.contains_key(*id)) {
         tx.execute("DELETE FROM said WHERE chat = ?1", [id])?;
         tx.execute("DELETE FROM chats WHERE id = ?1", [id])?;
@@ -377,6 +381,49 @@ mod tests {
             ask,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn the_index_is_wal_with_a_five_second_wait() {
+        let dir = crate::harness::test_dir("session-search-wal");
+        let db = open(&dir).unwrap();
+        let mode: String = db
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let wait: i64 = db
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((mode.as_str(), wait), ("wal", 5000));
+    }
+
+    /// The agent's searches and mesh sync's rebuilds share one file.
+    #[test]
+    fn searches_and_mesh_rebuilds_at_the_same_time_all_succeed() {
+        let dir = crate::harness::test_dir("session-search-race");
+        let _config = crate::perm::ConfigGuard::set(&dir);
+        for n in 0..10 {
+            turn(&format!("shell-{n}"), "ferry times", "It leaves at 7:15.");
+        }
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|s| {
+            for n in 0..6 {
+                let (dir, start) = (&dir, &start);
+                s.spawn(move || {
+                    let _config = crate::perm::ConfigGuard::set(dir);
+                    start.wait();
+                    for i in 0..10 {
+                        // A new chat each time, so every pass has rows to write.
+                        turn(&format!("shell-{n}-{i}"), "bus times", "At noon.");
+                        if n % 2 == 0 {
+                            nyx_core::mesh_chat::rebuild_session_search_index(dir).unwrap();
+                        } else {
+                            let found = search(dir, "ferry", 1, None).unwrap();
+                            assert!(found.starts_with("10 hits"), "{found}");
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[test]

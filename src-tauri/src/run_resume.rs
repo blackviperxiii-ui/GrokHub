@@ -264,6 +264,12 @@ pub(crate) fn hold_for_test(config: &Path, id: &str) -> impl Drop + use<> {
     held
 }
 
+/// Whether the held run `id` was told to stop.
+#[cfg(test)]
+pub(crate) fn stop_asked_for_test(id: &str) -> bool {
+    live().get(id).is_some_and(|(_, stop)| stop.is_cancelled())
+}
+
 /// Run a prepared resume to its end, and settle its card: done, or
 /// Interrupted again with its checkpoint when it failed.
 pub fn run(

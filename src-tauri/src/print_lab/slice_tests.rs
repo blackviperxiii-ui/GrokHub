@@ -419,7 +419,8 @@ fn stop_ends_the_slicer_and_saves_nothing_and_a_failure_says_why() {
     assert_eq!(
         failed.state,
         SliceState::Failed {
-            error: "OrcaSlicer failed: no object fits the plate".into()
+            error: "OrcaSlicer failed: no object fits the plate".into(),
+            details: Some("no object fits the plate".into()),
         }
     );
     assert_eq!(lab.files(), ["part.stl"]);

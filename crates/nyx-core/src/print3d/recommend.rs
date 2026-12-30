@@ -58,20 +58,26 @@ impl Picker<'_> {
     ) {
         let value = value.into();
         let fits = self.job.profiles.check_setting(key, &value).is_ok();
-        if fits && self.now(key).as_ref() != Some(&value) {
+        if !fits {
+            return;
+        }
+        if self.now(key).as_ref() == Some(&value) {
+            // Back at the preset, so an earlier pick no longer holds.
+            self.picks.remove(&key);
+        } else {
             let why = why.into();
             self.picks.insert(key, Pick { value, why });
         }
     }
 
     pub(super) fn at_least(&mut self, key: SettingKey, least: f64, why: &str) {
-        if self.number(key).is_none_or(|now| now < least) {
+        if self.picked_number(key).is_none_or(|now| now < least) {
             self.set(key, least, why);
         }
     }
 
     fn at_most(&mut self, key: SettingKey, most: f64, why: &str) {
-        if self.number(key).is_none_or(|now| now > most) {
+        if self.picked_number(key).is_none_or(|now| now > most) {
             self.set(key, most, why);
         }
     }
@@ -209,6 +215,13 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             "Color changes flush into supports that come off anyway.",
         );
     }
+    if materials.iter().any(|m| brim_by_default(m)) {
+        p.at_most(
+            K::PartFan,
+            30.0,
+            "ABS and ASA split between layers when they cool too fast.",
+        );
+    }
     let Some(a) = job.analysis else {
         return;
     };
@@ -222,7 +235,8 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             ),
         );
     }
-    if a.overhangs.unsupported_area_mm2 > 25.0 && !a.joints.print_in_place {
+    if a.overhangs.unsupported_area_mm2 > 25.0 && !a.joints.print_in_place && !a.joints.articulated
+    {
         let flat = a.flat_undersides.area_mm2 > a.overhangs.unsupported_area_mm2 * 0.5;
         if flat {
             p.set(
@@ -239,7 +253,9 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
         }
     }
     // Slicers refuse layers of changing height with tree supports.
-    let supported = a.overhangs.unsupported_area_mm2 > 25.0 && !a.joints.print_in_place
+    let supported = a.overhangs.unsupported_area_mm2 > 25.0
+        && !a.joints.print_in_place
+        && !a.joints.articulated
         || p.now(K::Supports).is_some_and(|v| v.is_on());
     let trees = match p.picks.get(&K::SupportStyle) {
         Some(pick) => pick.value.choice() != Some("normal"),
@@ -264,7 +280,46 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             &format!("The thinnest wall is {wall} mm, and it wobbles when printed fast."),
         );
     }
-    if let Some(gap) = a.joints.tightest_gap_mm {
+    if a.joints.articulated || a.joints.print_in_place {
+        let gap = a
+            .joints
+            .smallest_layer1_gap_mm
+            .or(a.joints.tightest_gap_mm)
+            .unwrap_or(0.0);
+        let tight = gap > 0.0 && gap < 0.4;
+        p.at_least(
+            K::ElephantFoot,
+            if tight { 0.2 } else { 0.15 },
+            &format!("Joints {gap} mm apart fuse when the first layer squashes outward."),
+        );
+        p.at_least(
+            K::Infill,
+            25.0,
+            "Printed joints need solid parts to snap free.",
+        );
+        if a.joints.articulated {
+            let islands = a.joints.bed_islands.max(a.bodies);
+            let gap_words = a
+                .joints
+                .smallest_layer1_gap_mm
+                .map(|g| format!("{g} mm"))
+                .unwrap_or_else(|| "narrow".into());
+            p.set(
+                K::BrimType,
+                "none",
+                format!(
+                    "This model has {islands} parts that need to move, so I left the brim off. A brim would fill the {gap_words} gaps and glue them together."
+                ),
+            );
+            if !soft && job.capabilities.has_calibration_toggle {
+                p.set(
+                    K::Calibration,
+                    true,
+                    "Calibration stays on so the first layer keeps the size those gaps need.",
+                );
+            }
+        }
+    } else if let Some(gap) = a.joints.tightest_gap_mm {
         p.at_least(
             K::ElephantFoot,
             0.15,
@@ -274,13 +329,6 @@ fn pick_for(goal: Goal, p: &mut Picker<'_>) {
             K::Infill,
             25.0,
             "Printed joints need solid parts to snap free.",
-        );
-    }
-    if materials.iter().any(|m| brim_by_default(m)) {
-        p.at_most(
-            K::PartFan,
-            30.0,
-            "ABS and ASA split between layers when they cool too fast.",
         );
     }
 }

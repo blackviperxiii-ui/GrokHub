@@ -152,13 +152,20 @@ impl Receipt {
         (&self.target, &self.fingerprint)
     }
 
+    /// Each slicer tool the file uses and the CFS slot that feeds it. Tools
+    /// can skip numbers. Empty when the print does not feed from the CFS.
+    pub fn tool_slots(&self) -> &[(u8, Slot)] {
+        match &self.plan {
+            Plan::Cfs { slots, .. } => slots,
+            _ => &[],
+        }
+    }
+
     /// The CFS slots to watch once the print runs; `None` when it does not
     /// feed from the CFS.
     pub fn slot_plan(&self) -> Option<SlotPlan> {
-        let Plan::Cfs { slots, .. } = &self.plan else {
-            return None;
-        };
-        Some(SlotPlan {
+        let slots = self.tool_slots();
+        (!slots.is_empty()).then(|| SlotPlan {
             file: self.file.clone(),
             slots: slots.iter().map(|(_, s)| s.clone()).collect(),
         })
@@ -811,9 +818,16 @@ impl HalotAction {
     pub fn starts(self) -> bool {
         matches!(self, Self::UploadAndStart | Self::Start)
     }
+
+    /// Starting or stopping a print needs a second click. An upload on its
+    /// own and a pause run on the first one.
+    pub fn needs_confirmation(self) -> bool {
+        matches!(self, Self::UploadAndStart | Self::Start | Self::Stop)
+    }
 }
 
-/// What the user ticked on the confirmation card.
+/// What the user ticked on the confirmation card. An upload on its own and a
+/// pause have no card: the click is the approval, and neither moves the printer.
 #[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HalotConfirmation {
@@ -992,12 +1006,12 @@ impl HalotDraft {
                 "the approval is too old. Ask again with the printer as it is now",
             ));
         }
-        if (self.action.uploads() || self.action.starts()) && !confirmation.vat_film_plate {
+        if self.action.starts() && !confirmation.vat_film_plate {
             return failed(ControlError::refused(
                 "confirm that the vat has resin, the film is intact, and the last print is off the plate",
             ));
         }
-        if self.action.uploads() && !confirmation.overwrite {
+        if self.action == HalotAction::UploadAndStart && !confirmation.overwrite {
             return failed(ControlError::refused(
                 "confirm that existing files on the printer may be deleted or replaced",
             ));

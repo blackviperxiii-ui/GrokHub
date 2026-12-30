@@ -1,36 +1,3 @@
 # Baseline for scripts/ci-guards.d/27-unbounded-commands.sh
 # One hit per line: path:kind:snippet (no line numbers; a repeated line is counted)
-# Only new hits fail CI. Shrink this file when a hit is cleaned up.
-crates/nyx-agent/src/claude_plan/engine.rs:unbounded-command:let _ = tree.status();
-crates/nyx-agent/src/elevate.rs:unbounded-command:.output();
-crates/nyx-agent/src/elevate.rs:unbounded-command:match cmd.output() {
-crates/nyx-agent/src/eval/mod.rs:unbounded-command:let Ok(output) = cmd.current_dir(dir).output() else {
-crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/harness/backup.rs:unbounded-command:.output()
-crates/nyx-agent/src/tools/lsp.rs:unbounded-command:.status()
-crates/nyx-agent/src/work.rs:unbounded-command:let _ = tree.status();
-crates/nyx-agent/src/workflow_gate.rs:unbounded-command:.status();
-crates/nyx-agent/src/workflow_gate.rs:unbounded-command:let _ = c.status();
-crates/nyx-core/src/at_context.rs:unbounded-command:.output()
-crates/nyx-core/src/at_context.rs:unbounded-command:let out = cmd.output().map_err(|err| format!("git failed: {err}"))?;
-crates/nyx-core/src/at_context.rs:unbounded-command:.output()
-crates/nyx-core/src/at_context.rs:unbounded-command:.output()
-crates/nyx-desktop/src/foreground.rs:unbounded-command:.output()
-crates/nyx-desktop/src/signals.rs:unbounded-command:.status()
-crates/nyx-desktop/src/signals.rs:unbounded-command:.output()
-src-tauri/src/headless_service.rs:unbounded-command:.output()
-# Added 2026-12-10 when CI came back on: these landed on beta while CI was off. Follow-up: clean up and shrink.
-crates/nyx-core/src/http.rs:unbounded-command:let output = &self.buffers.output()[..amount];
-crates/nyx-core/src/thread_otbr.rs:unbounded-command:.output()
-crates/nyx-core/src/thread_otbr.rs:unbounded-command:.output()
+# Empty: every child process the guard sees has a deadline. Keep it that way.

@@ -152,7 +152,7 @@ fn a_settled_turn_logs_ids_and_probabilities_and_every_signal_moves_its_quality(
         !in_holdout(ep),
         "{ep} sits in the holdout; pick another name"
     );
-    let text = "how does ray tracing work?";
+    let text = "fix the typo on line 3 of README.md";
     let first = turn(&dir, &chat(ep, text), 1_000, 2_000_000_000);
     assert!(
         read_log(&dir).is_empty(),
@@ -160,7 +160,7 @@ fn a_settled_turn_logs_ids_and_probabilities_and_every_signal_moves_its_quality(
     );
     // You copied a code block from the answer, then moved on.
     note_copy(ep);
-    turn(&dir, &chat(ep, "thanks, what about shadows?"), 2_000, 0);
+    turn(&dir, &chat(ep, "fix the typo on line 4 of README.md"), 2_000, 0);
     let log = read_log(&dir);
     assert_eq!(log.len(), 1);
     let r = read(text, &AskContext::default());
@@ -188,13 +188,23 @@ fn a_settled_turn_logs_ids_and_probabilities_and_every_signal_moves_its_quality(
         "{raw}"
     );
     // A redo says the last answer was wrong; a tool error read late is trouble.
-    turn(&dir, &chat(ep, "that's wrong, try again"), 3_000, 0);
+    turn(
+        &dir,
+        &chat(ep, "that's wrong, try again: fix the typo on line 5 of README.md"),
+        3_000,
+        0,
+    );
     crate::route::ladder::note_tool_error();
-    turn(&dir, &chat(ep, "ok and now the bounce light?"), 4_000, 0);
+    turn(
+        &dir,
+        &chat(ep, "ok and now the bounce light in src/light.rs?"),
+        4_000,
+        0,
+    );
     let qs: Vec<f64> = read_log(&dir).iter().map(|l| l.q).collect();
     assert_eq!(qs[1..], [Q_REDO, Q_TROUBLE]);
     // A cancelled turn teaches nothing.
-    let call = chat(ep, "and caustics?");
+    let call = chat(ep, "and caustics in src/light.rs?");
     let d = live::decide(&dir, &call, 5_000);
     log_sent(
         &dir,
@@ -211,10 +221,10 @@ fn a_settled_turn_logs_ids_and_probabilities_and_every_signal_moves_its_quality(
     let state = load_state(&dir);
     assert_eq!(state.contexts.values().map(|c| c.settled).sum::<u32>(), 4);
     // The redo turn climbed to its own context; with no reported cost a turn
-    // pays the arm's estimate ($0.00778 for medium here).
+    // pays the arm's estimate ($0.01042 for medium on this small edit).
     let sum = state.contexts[&log[0].ctx].arms[&base].sum;
     assert!(
-        (sum - (0.8 + 0.0 - 0.00778 + 0.8 - 0.00778)).abs() < 1e-9,
+        (sum - (0.8 + 0.0 - 0.01042 + 0.8 - 0.01042)).abs() < 1e-9,
         "{sum}"
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -235,7 +245,7 @@ fn a_self_check_can_step_up_without_teaching_the_original_arm() {
     );
     let _ = crate::route::ladder::take_stage(true);
     let _ = crate::route::ladder::take_tool_errors();
-    let text = "how does ray tracing work?";
+    let text = "fix the typo on line 3 of README.md";
     let first = turn(&dir, &chat(ep, text), 1_000, 0);
     // The same turn's next step, after a check sent the model back.
     crate::route::ladder::note_low_check();
@@ -245,7 +255,7 @@ fn a_self_check_can_step_up_without_teaching_the_original_arm() {
         (Some("medium"), Some("high"))
     );
     assert!(step.route.rule_ids.iter().any(|rule| rule == "E4"));
-    turn(&dir, &chat(ep, "thanks, what about shadows?"), 2_000, 0);
+    turn(&dir, &chat(ep, "fix the typo on line 4 of README.md"), 2_000, 0);
     // There was real trouble, but the final result came from a different
     // effort arm. The original medium arm must not learn that result.
     assert!(read_log(&dir).is_empty());
@@ -260,14 +270,14 @@ fn an_adult_turn_and_the_holdout_never_steer_and_only_the_holdout_is_logged() {
     let ep = "bandit-ep-adult";
     assert!(!in_holdout(ep));
     turn(&dir, &chat(ep, "write me an nsfw sex scene"), 1_000, 0);
-    turn(&dir, &chat(ep, "thanks!"), 2_000, 0);
+    turn(&dir, &chat(ep, "fix the typo on line 4 of README.md"), 2_000, 0);
     assert!(read_log(&dir).is_empty());
     let held = (0..)
         .map(|i| format!("bandit-hold-{i}"))
         .find(|s| in_holdout(s))
         .unwrap();
-    turn(&dir, &chat(&held, "how does ray tracing work?"), 3_000, 0);
-    turn(&dir, &chat(&held, "thanks!"), 4_000, 0);
+    turn(&dir, &chat(&held, "fix the typo on line 3 of README.md"), 3_000, 0);
+    turn(&dir, &chat(&held, "fix the typo on line 4 of README.md"), 4_000, 0);
     let log = read_log(&dir);
     assert_eq!(log.len(), 1);
     assert!(log[0].hold && log[0].arm.ends_with("@high") && log[0].p == 1.0);
@@ -318,7 +328,7 @@ fn a_learned_arm_steers_the_route_through_the_router_and_logs_its_propensity() {
         Some((r.kind.id().to_string(), up.clone()))
     );
     log_sent(&dir, &call, &d, &done(0));
-    turn(&dir, &chat(ep, "thanks!"), 3_000, 0);
+    turn(&dir, &chat(ep, "fix the typo on line 4 of README.md"), 3_000, 0);
     let log = read_log(&dir);
     assert_eq!(log.len(), 1);
     assert_eq!((log[0].arm.as_str(), log[0].explore), (up.as_str(), false));
@@ -333,7 +343,7 @@ fn casual_chat_and_low_difficulty_turns_never_sample_bandit() {
     save_registry(&dir, &fleet()).unwrap();
     let ep = "bandit-ep-casual";
     assert!(!in_holdout(ep));
-    let text = "how does ray tracing work?";
+    let text = "fix the typo on line 3 of README.md";
     let r = read(text, &AskContext::default());
     let ctx = context(r.lane(), r.kind.id(), r.d);
     let base = live::decide(&dir, &chat("bandit-ep-casual-plain", text), 1_000).route;
@@ -479,7 +489,7 @@ fn comparisons_are_unserved_and_a_handoff_does_not_teach_the_initial_arm() {
         .map(|i| format!("route-compare-{i}"))
         .find(|key| !in_holdout(key))
         .unwrap();
-    let call = chat(&ep, "Explain eclipse shadows without quoting this fixture.");
+    let call = chat(&ep, "fix the typo on line 3 of README.md");
     let first = live::decide(&dir, &call, 1_000);
     let comparison = first.comparison.as_ref().expect("first chat decision");
     assert!(comparison.cost_weighted.is_some());

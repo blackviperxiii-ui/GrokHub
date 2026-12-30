@@ -18,7 +18,7 @@ use nyx_core::self_review::{self as sr, QuietEntry};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-use crate::ShellState;
+use crate::{off_main, off_main_in_turn, ShellState};
 
 /// The cabin's switch in `app.json`.
 pub const QUIET_KEY: &str = "selfImproveQuiet";
@@ -208,37 +208,49 @@ pub struct IssueText {
 }
 
 #[tauri::command]
-pub(crate) fn get_self_improve(state: State<'_, ShellState>) -> SelfImproveView {
-    view(&state.config_dir, nyx_core::now_ms())
+pub(crate) async fn get_self_improve(
+    state: State<'_, ShellState>,
+) -> Result<SelfImproveView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || view(&dir, nyx_core::now_ms())).await
 }
 
 #[tauri::command]
-pub(crate) fn set_self_improve_quiet(
+pub(crate) async fn set_self_improve_quiet(
     state: State<'_, ShellState>,
     on: bool,
 ) -> Result<SelfImproveView, String> {
-    nyx_core::app_json::patch(&state.config_dir, &[(QUIET_KEY, on.into())])?;
-    Ok(view(&state.config_dir, nyx_core::now_ms()))
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || {
+        nyx_core::app_json::patch(&dir, &[(QUIET_KEY, on.into())])?;
+        Ok(view(&dir, nyx_core::now_ms()))
+    })
+    .await?
 }
 
 #[tauri::command]
-pub(crate) fn self_improve_revert(
+pub(crate) async fn self_improve_revert(
     state: State<'_, ShellState>,
     version: String,
 ) -> Result<String, String> {
-    revert(&state.config_dir, &version, nyx_core::now_ms())
+    let dir = state.config_dir.clone();
+    off_main_in_turn(move || revert(&dir, &version, nyx_core::now_ms())).await?
 }
 
 #[tauri::command]
-pub(crate) fn self_improve_issue(
+pub(crate) async fn self_improve_issue(
     state: State<'_, ShellState>,
     title: String,
 ) -> Result<IssueText, String> {
-    let home = nyx_core::user_home().map(|h| h.to_string_lossy().into_owned());
-    Ok(IssueText {
-        text: issue(&state.config_dir, &title, home.as_deref())?,
-        copied: issue_copied(),
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        let home = nyx_core::user_home().map(|h| h.to_string_lossy().into_owned());
+        Ok(IssueText {
+            text: issue(&dir, &title, home.as_deref())?,
+            copied: issue_copied(),
+        })
     })
+    .await?
 }
 
 #[cfg(test)]

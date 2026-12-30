@@ -1,6 +1,10 @@
 //! Order 0.1195: pure toggle-free `auto_route` decision table,
 //! gaming guard, and usage-visibility-only snapshot.
 //!
+//! Non-live legacy. Live turns are picked by [`super::live`] and
+//! [`super::cost_aware::choose`]. Helpers this crate still calls stay here:
+//! `is_active`, `live_rule_tag`, and [`OFFLINE_GAMING_MSG`].
+//!
 //! Default-on whenever `Local first` is off (`is_active(false) == true`).
 
 use serde::{Deserialize, Serialize};

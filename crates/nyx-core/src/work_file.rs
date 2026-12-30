@@ -353,9 +353,12 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{name}.board-{}-{n}.tmp", std::process::id()));
     let mut f = create_private(&tmp).map_err(|e| e.to_string())?;
-    f.write_all(bytes).map_err(|e| e.to_string())?;
-    f.sync_all().map_err(|e| e.to_string())?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
     drop(f);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     // Windows refuses a replace while another reader holds the file for a moment.
     let mut renamed = fs::rename(&tmp, path);
     for _ in 0..5 {

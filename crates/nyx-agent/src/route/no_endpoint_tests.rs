@@ -141,7 +141,7 @@ fn openrouter_no_endpoints_cools_that_model_and_hands_the_turn_on() {
     let mut shown = String::new();
     let out = live::stream_routed(
         &XaiDown,
-        &chat("no-endpoints-1", &["hey"]),
+        &chat("no-endpoints-1", &["solve for x: 3x + 7 = 22"]),
         &CancelToken::new(),
         &mut |ev| {
             if let StreamEvent::TextDelta(t) = ev {
@@ -176,6 +176,8 @@ fn non_stream_no_endpoints_hands_off_and_cools() {
     let w = wire(404, NO_ENDPOINTS_404);
     let dir = free_dir("no-endpoints-call", &w, true);
     let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _routing = super::ROUTING_SET.lock().unwrap_or_else(|e| e.into_inner());
+    let _retain = super::RetainOn::on();
     let grok = GrokOk(Mutex::new(String::new()));
     let call = super::super::ModelCall::xai(
         FREE_A,
@@ -184,7 +186,7 @@ fn non_stream_no_endpoints_hands_off_and_cools() {
         "no-endpoints-call-1",
         vec![InputItem::Message {
             role: "user".into(),
-            content: vec![ContentPart::InputText("hey".into())],
+            content: vec![ContentPart::InputText("solve for x: 3x + 7 = 22".into())],
         }],
     );
     let routed = super::super::call_model(&grok, &call, &CancelToken::new()).unwrap();
@@ -204,7 +206,7 @@ fn exhausted_no_endpoints_failover_ends_on_the_plain_message() {
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let err = live::stream_routed(
         &XaiDown,
-        &chat("no-endpoints-x", &["hey"]),
+        &chat("no-endpoints-x", &["solve for x: 3x + 7 = 22"]),
         &CancelToken::new(),
         &mut |_| {},
         "chat:default",
@@ -337,7 +339,7 @@ fn the_backup_takes_the_thinking_a_shown_turn_asks_for() {
     let body = body_for(&dir, &wire, FREE_A, "chat:quick", None);
     assert_eq!(
         body["models"],
-        json!(["vendor/free-a:free", "vendor/free-b:free"])
+        json!(["z-ai/glm-5.3:free", "recursive/flint-v1.1:free"])
     );
     let _ = std::fs::remove_dir_all(dir);
 }

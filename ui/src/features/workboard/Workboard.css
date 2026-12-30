@@ -1006,22 +1006,15 @@
 }
 
 /* The feed's row gap by name, so day rows can tighten or widen it. */
-.pulse.page-shell .rows.feed {
-  --feed-gap: var(--space-16);
+.pulse.page-shell ul.rows.feed {
+  --feed-gap: var(--page-gap);
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(420px, 32cqi, 600px)), 1fr));
+  /* In order, never dense: a later day's card must not fill a gap left
+     above the day-end divider. A day's last row may end short instead. */
+  grid-auto-flow: row;
   gap: var(--feed-gap);
-}
-
-@container page (min-width: 720px) {
-  .pulse.page-shell ul.rows.feed {
-    --feed-gap: var(--page-gap);
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr));
-    /* In order, never dense: a later day's card must not fill a gap left
-       above the day-end divider. A day's last row may end short instead. */
-    grid-auto-flow: row;
-    gap: var(--feed-gap);
-    align-items: stretch;
-  }
+  align-items: stretch;
 }
 
 .pulse.page-shell .card.feed-card,

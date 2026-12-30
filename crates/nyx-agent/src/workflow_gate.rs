@@ -292,24 +292,19 @@ pub enum ShellRun {
 /// Kill the gate's whole process group: its shell and any grandchildren it spawned.
 #[cfg(unix)]
 fn kill_tree(pid: u32) {
-    let _ = nyx_core::proc_util::command("kill")
-        .args(["-KILL", "--", &format!("-{pid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = nyx_core::proc_util::output_within(
+        nyx_core::proc_util::command("kill").args(["-KILL", "--", &format!("-{pid}")]),
+        Duration::from_secs(10),
+        4 * 1024,
+    );
 }
 
 /// Kill the gate's shell and every process under it on Windows.
 #[cfg(not(unix))]
 fn kill_tree(pid: u32) {
     let mut c = nyx_core::proc_util::command("taskkill");
-    c.args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    nyx_core::proc_util::hide_windows_console(&mut c);
-    let _ = c.status();
+    c.args(["/PID", &pid.to_string(), "/T", "/F"]);
+    let _ = nyx_core::proc_util::output_within(&mut c, Duration::from_secs(10), 4 * 1024);
 }
 
 /// Run `command` in the platform shell in `cwd`, killed at `timeout`, each

@@ -112,6 +112,9 @@ impl Picker<'_> {
     }
 
     fn brim(&mut self, width: f64, why: &str) {
+        if self.job.analysis.is_some_and(|a| a.joints.articulated) {
+            return;
+        }
         let now = self.now(K::BrimType);
         let sure = now.as_ref().and_then(SettingValue::choice);
         // "auto" may still leave it out.

@@ -1354,6 +1354,7 @@ fn uncatalogued_local_models(config_dir: &std::path::Path) -> Vec<ModelMeta> {
             source: nyx_core::local_discover::Source::Folder,
             sha256: None,
             blocked,
+            vision: false,
         });
     }
 

@@ -201,6 +201,40 @@ fn plate_number(name: &str) -> Option<u32> {
         .ok()
 }
 
+/// G-code or estimates left by an earlier slice.
+fn from_a_slice(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "metadata/slice_info.config"
+        || (lower.starts_with("metadata/plate_")
+            && (lower.ends_with(".gcode") || lower.ends_with(".gcode.md5")))
+}
+
+/// Write `bytes` to `path` through a sibling temp file, then rename.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "the packed 3mf needs a file name".to_string())?;
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    let mut renamed = fs::rename(&tmp, path);
+    for _ in 0..5 {
+        if renamed.is_ok() || !cfg!(windows) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        renamed = fs::rename(&tmp, path);
+    }
+    renamed.map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
 /// Pack every `plate_<n>.gcode` in `from`, with the project they came from.
 pub(super) fn pack(
     project: &[u8],
@@ -223,8 +257,31 @@ pub(super) fn pack(
     }
     let filaments = filaments(profiles, settings(project).as_ref());
     let write = || -> Result<(), String> {
-        let mut out = zip::ZipWriter::new_append(Cursor::new(project.to_vec())).map_err(broken)?;
+        let mut archive = open(project)?;
+        let mut sliced = false;
+        for i in 0..archive.len() {
+            let file = archive.by_index_raw(i).map_err(broken)?;
+            if from_a_slice(&file.name().map_err(broken)?) {
+                sliced = true;
+                break;
+            }
+        }
         let options = zip::write::SimpleFileOptions::default();
+        let mut out = if sliced {
+            let mut rebuilt = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for i in 0..archive.len() {
+                let file = archive.by_index_raw(i).map_err(broken)?;
+                let name = file.name().map_err(broken)?.into_owned();
+                if from_a_slice(&name) {
+                    continue;
+                }
+                rebuilt.raw_copy_file(file).map_err(broken)?;
+            }
+            zip::ZipWriter::new_append(Cursor::new(rebuilt.finish().map_err(broken)?.into_inner()))
+                .map_err(broken)?
+        } else {
+            zip::ZipWriter::new_append(Cursor::new(project.to_vec())).map_err(broken)?
+        };
         let mut plates = BTreeMap::new();
         for (plate, path) in &files {
             let gcode = fs::read(path).map_err(|e| e.to_string())?;
@@ -241,7 +298,7 @@ pub(super) fn pack(
         out.write_all(slice_info(&plates, &filaments).as_bytes())
             .map_err(broken)?;
         let bytes = out.finish().map_err(broken)?.into_inner();
-        fs::write(output, bytes).map_err(|e| e.to_string())
+        write_atomic(output, &bytes)
     };
     write().map_err(fail)
 }

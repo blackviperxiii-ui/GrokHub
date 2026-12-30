@@ -749,6 +749,7 @@ fn a_local_reply_that_comes_whole_still_shows_its_thinking_first() {
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let mut reg = fleet();
     reg.entitlement.credential = Credential::None;
+    super::with_local(&mut reg);
     save_registry(&dir, &reg).unwrap();
     let _on = super::super::local::ForceOn::with(Some(Arc::new(ThinksWhole)));
     let mut seen = Vec::new();
@@ -813,6 +814,7 @@ fn an_on_device_chat_shows_each_piece_of_thinking_as_it_comes() {
     let _cfg = crate::perm::ConfigGuard::set(&dir);
     let mut reg = fleet();
     reg.entitlement.credential = Credential::None;
+    super::with_local(&mut reg);
     save_registry(&dir, &reg).unwrap();
     let _on = super::super::local::ForceOn::with(Some(Arc::new(ThinksLive)));
     let mut seen = Vec::new();
