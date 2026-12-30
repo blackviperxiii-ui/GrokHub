@@ -1,1 +1,0 @@
-- File tools preserve UTF-8 byte order marks and existing line endings, reject edits copied from truncated lines, and keep recently seen files tracked. Glob excludes Git metadata and reports truncated results, and repository maps report parser failures.
