@@ -40,6 +40,11 @@ use crate::mesh_chat::{self, ParsedChat};
 /// Item-log file in the config directory.
 pub const ITEMS_FILE: &str = "mesh-sync-items.json";
 
+/// Per-peer flag: sender is mid expired-cursor snapshot export (`more` still true).
+const EXPIRED_EXPORT_FILE: &str = "mesh-sync-expired-export.json";
+/// Accumulated skill/chat ids seen while receiving an expired snapshot.
+const EXPIRED_IMPORT_FILE: &str = "mesh-sync-expired-import.json";
+
 /// Plaintext JSON budget for one page. Matches the order of Syncthing's index
 /// batches (250 KiB) and keeps a sealed, base64 page well under 1 MiB.
 pub const PAGE_BYTES: usize = 256 * 1024;
@@ -724,6 +729,134 @@ fn snapshot_cursor_continues(config_dir: &Path, since_items: u64) -> bool {
         .is_some_and(|log| log.items.values().any(|m| m.rev == since_items))
 }
 
+fn peer_state_key(peer: Option<&str>) -> String {
+    peer.filter(|s| !s.is_empty()).unwrap_or("").to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpiredExportState {
+    /// Peer id → snapshot export still has pages left.
+    #[serde(default)]
+    peers: BTreeMap<String, bool>,
+}
+
+fn read_expired_export(config_dir: &Path) -> ExpiredExportState {
+    fs::read_to_string(config_dir.join(EXPIRED_EXPORT_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_expired_export(config_dir: &Path, state: &ExpiredExportState) {
+    let path = config_dir.join(EXPIRED_EXPORT_FILE);
+    if state.peers.is_empty() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(state) {
+        let _ = fs::write(&path, bytes);
+    }
+}
+
+fn snapshot_export_active(config_dir: &Path, peer: Option<&str>) -> bool {
+    let key = peer_state_key(peer);
+    read_expired_export(config_dir)
+        .peers
+        .get(&key)
+        .copied()
+        .unwrap_or(false)
+}
+
+fn set_snapshot_export_active(config_dir: &Path, peer: Option<&str>, active: bool) {
+    let key = peer_state_key(peer);
+    let mut state = read_expired_export(config_dir);
+    if active {
+        state.peers.insert(key, true);
+    } else {
+        state.peers.remove(&key);
+    }
+    write_expired_export(config_dir, &state);
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpiredImportPeer {
+    #[serde(default)]
+    skills: BTreeSet<String>,
+    #[serde(default)]
+    chats: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpiredImportState {
+    #[serde(default)]
+    peers: BTreeMap<String, ExpiredImportPeer>,
+}
+
+fn read_expired_import(config_dir: &Path) -> ExpiredImportState {
+    fs::read_to_string(config_dir.join(EXPIRED_IMPORT_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_expired_import(config_dir: &Path, state: &ExpiredImportState) {
+    let path = config_dir.join(EXPIRED_IMPORT_FILE);
+    if state.peers.is_empty() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(state) {
+        let _ = fs::write(&path, bytes);
+    }
+}
+
+fn clear_expired_import(config_dir: &Path, peer_id: &str) {
+    let key = peer_state_key(Some(peer_id));
+    let mut state = read_expired_import(config_dir);
+    state.peers.remove(&key);
+    write_expired_import(config_dir, &state);
+}
+
+/// Merge one `cursor_expired` page into the durable seen-set for `peer_id`.
+/// When `more` is false, reconcile against the full accumulated set and clear
+/// progress. A non-expired page abandons in-progress state without deleting.
+///
+/// Used by [`sync_with_peer`], single-page [`apply_page`], and the hub push path.
+pub fn finish_expired_snapshot_page(
+    config_dir: &Path,
+    peer_id: &str,
+    delta: &AmrDelta,
+    more: bool,
+    now_ms: u64,
+    report: &mut ApplyReport,
+) -> Result<(), MeshError> {
+    let key = peer_state_key(Some(peer_id));
+    if !delta.cursor_expired {
+        clear_expired_import(config_dir, peer_id);
+        return Ok(());
+    }
+    let mut state = read_expired_import(config_dir);
+    let entry = state.peers.entry(key.clone()).or_default();
+    for rec in &delta.skills {
+        entry.skills.insert(rec.name.clone());
+    }
+    for rec in &delta.chats {
+        entry.chats.insert(rec.id.clone());
+    }
+    if more {
+        write_expired_import(config_dir, &state);
+        return Ok(());
+    }
+    let skills = entry.skills.clone();
+    let chats = entry.chats.clone();
+    state.peers.remove(&key);
+    write_expired_import(config_dir, &state);
+    reconcile_expired_snapshot(config_dir, &skills, &chats, peer_id, now_ms, report)
+}
+
 fn export_page_in(
     store: &AmrStore,
     config_dir: &Path,
@@ -788,16 +921,24 @@ fn export_page_in_gated(
     check_expired: bool,
 ) -> Result<SyncPage, MeshError> {
     let max_bytes = max_bytes.clamp(MIN_PAGE_BYTES, MAX_PAGE_BYTES);
-    if check_expired && crate::sync_gc::cursor_expired(config_dir, since.items) {
-        // Stale cursor → snapshot mode. Page 1 starts at items=0. Later pages
-        // pass `next` from the prior page; that cursor may still be below the
-        // GC watermark, so only reset when `since.items` is not a live rev we
-        // previously handed out (no log entry with that exact rev).
-        let start = if since.items == 0 || snapshot_cursor_continues(config_dir, since.items)
+    let mid_snapshot = snapshot_export_active(config_dir, for_peer);
+    if check_expired
+        && (crate::sync_gc::cursor_expired(config_dir, since.items) || mid_snapshot)
+    {
+        // Stale cursor or an in-progress expired export for this peer: stay in
+        // full-snapshot mode (no skip_echo, cursor_expired on every page) until
+        // `!more`, even after `since.items` crosses the GC watermark.
+        let start = if mid_snapshot
+            || since.items == 0
+            || snapshot_cursor_continues(config_dir, since.items)
         {
             SyncCursor {
                 amr: 0,
-                items: since.items,
+                items: if mid_snapshot || snapshot_cursor_continues(config_dir, since.items) {
+                    since.items
+                } else {
+                    0
+                },
             }
         } else {
             SyncCursor::default()
@@ -814,6 +955,7 @@ fn export_page_in_gated(
         )?;
         let mut delta = page.delta;
         delta.cursor_expired = true;
+        set_snapshot_export_active(config_dir, for_peer, page.more);
         let out = SyncPage {
             delta,
             next: page.next,
@@ -1247,7 +1389,8 @@ fn file_mtime_ms(path: &Path) -> u64 {
 ///
 /// A single-page `cursor_expired` delta is treated as a complete snapshot and
 /// reconciled here. Multi-page expired snapshots must go through
-/// [`sync_with_peer`], which reconciles only after every page arrives.
+/// [`sync_with_peer`] / [`finish_expired_snapshot_page`], which reconcile only
+/// after every page arrives (`more == false`).
 pub fn apply_page(
     store: &AmrStore,
     config_dir: &Path,
@@ -1256,9 +1399,7 @@ pub fn apply_page(
 ) -> Result<ApplyReport, MeshError> {
     let mut report = apply_page_from(store, config_dir, delta, now_ms, "")?;
     if delta.cursor_expired {
-        let skills: BTreeSet<String> = delta.skills.iter().map(|s| s.name.clone()).collect();
-        let chats: BTreeSet<String> = delta.chats.iter().map(|c| c.id.clone()).collect();
-        reconcile_expired_snapshot(config_dir, &skills, &chats, "", now_ms, &mut report)?;
+        finish_expired_snapshot_page(config_dir, "", delta, false, now_ms, &mut report)?;
     }
     Ok(report)
 }
@@ -1831,26 +1972,24 @@ pub fn sync_with_peer(
     let mut run = SyncRun::default();
     let chunk_bytes =
         page_bytes.clamp(mesh_chat::MIN_BLOB_CHUNK_BYTES, mesh_chat::BLOB_CHUNK_BYTES);
-    let mut expired_snap = false;
-    let mut snap_skills: BTreeSet<String> = BTreeSet::new();
-    let mut snap_chats: BTreeSet<String> = BTreeSet::new();
-    let mut expired_complete = false;
     loop {
         if run.pages_pulled == MAX_PAGES_PER_RUN {
             run.more_pending = true;
             break;
         }
         let page = link.pull(cursors.pulled, page_bytes)?;
-        if page.delta.cursor_expired {
-            expired_snap = true;
-            for rec in &page.delta.skills {
-                snap_skills.insert(rec.name.clone());
-            }
-            for rec in &page.delta.chats {
-                snap_chats.insert(rec.id.clone());
-            }
-        }
-        let report = apply_page_from(me.store, me.config_dir, &page.delta, now_ms, link.peer_id())?;
+        let mut report =
+            apply_page_from(me.store, me.config_dir, &page.delta, now_ms, link.peer_id())?;
+        // Durable seen-set: survive disconnect / MAX_PAGES_PER_RUN. Reconcile
+        // only when this expired snapshot ends (`!more` on a flagged page).
+        finish_expired_snapshot_page(
+            me.config_dir,
+            link.peer_id(),
+            &page.delta,
+            page.more,
+            now_ms,
+            &mut report,
+        )?;
         run.pages_pulled += 1;
         if report.memory.skipped_locked > 0 {
             // WritesOff or locked private memory: keep the AMR cursor.
@@ -1861,20 +2000,8 @@ pub fn sync_with_peer(
         save(cursors, &report);
         merge_report(&mut run.applied, report);
         if !page.more {
-            expired_complete = expired_snap;
             break;
         }
-    }
-    if expired_complete {
-        reconcile_expired_snapshot(
-            me.config_dir,
-            &snap_skills,
-            &snap_chats,
-            link.peer_id(),
-            now_ms,
-            &mut run.applied,
-        )?;
-        save(cursors, &run.applied);
     }
     let mut blob_drop: Option<MeshError> = None;
     for sha256 in mesh_chat::pending_blob_hashes(me.config_dir) {

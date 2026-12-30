@@ -221,7 +221,10 @@ impl PeerLink for HttpPeerLink<'_> {
         let url = format!("{}/v1/sync/delta", self.base_url);
         let resp = self
             .request(self.agent.post(&url))
-            .send_json(json!({ "envelope": env }))
+            .send_json(json!({
+                "envelope": env,
+                "more": page.more,
+            }))
             .map_err(|_| self.unreachable())?;
         let (status, content_type, raw) = read_capped(resp).map_err(MeshError::Failed)?;
         if status != 200 {

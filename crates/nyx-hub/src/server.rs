@@ -53,6 +53,11 @@ struct SyncDeltaPushRequest {
     since: Option<u64>,
     #[serde(default, rename = "itemsSince")]
     items_since: Option<u64>,
+    /// When the sealed delta is a `cursor_expired` snapshot page, `true` means
+    /// more snapshot pages follow. Omitted (legacy) + `cursor_expired` means
+    /// the page is the complete snapshot.
+    #[serde(default)]
+    more: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1107,7 +1112,7 @@ fn handle(
                 json!({ "ok": false, "error": "AMR store has no config dir." }),
             );
         };
-        let report =
+        let mut report =
             match nyx_core::mesh_sync::apply_page_from(&store, &cfg, &incoming, now_ms, &peer.id) {
                 Ok(report) => report,
                 Err(nyx_core::mesh_sync::MeshError::Locked(why)) => {
@@ -1120,6 +1125,27 @@ fn handle(
                     return send_json(req, 400, json!({ "ok": false, "error": why }));
                 }
             };
+        // Expired snapshots: accumulate across pages; reconcile only when the
+        // client says this page finishes the snapshot (`more: false` / omitted).
+        let snapshot_more = push.more.unwrap_or(false);
+        if let Err(err) = nyx_core::mesh_sync::finish_expired_snapshot_page(
+            &cfg,
+            &peer.id,
+            &incoming,
+            snapshot_more,
+            now_ms,
+            &mut report,
+        ) {
+            match err {
+                nyx_core::mesh_sync::MeshError::Locked(why) => {
+                    return send_json(req, 423, json!({ "ok": false, "error": why }));
+                }
+                nyx_core::mesh_sync::MeshError::Failed(why)
+                | nyx_core::mesh_sync::MeshError::Unavailable(why) => {
+                    return send_json(req, 400, json!({ "ok": false, "error": why }));
+                }
+            }
+        }
         let mut merged = report.memory;
         merged.skills_synced = report.skills_applied;
         merged.skills_quarantined = report.quarantined_skills.len();

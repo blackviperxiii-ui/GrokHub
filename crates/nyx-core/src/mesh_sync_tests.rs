@@ -359,12 +359,20 @@ impl PeerLink for Direct<'_> {
     }
 
     fn push(&mut self, page: &SyncPage) -> Result<PushReceipt, MeshError> {
-        let report = apply_page_from(
+        let mut report = apply_page_from(
             &self.peer.store,
             &self.peer.dir,
             &page.delta,
             self.now,
             &self.from_id,
+        )?;
+        finish_expired_snapshot_page(
+            &self.peer.dir,
+            &self.from_id,
+            &page.delta,
+            page.more,
+            self.now,
+            &mut report,
         )?;
         self.pushed.push(page.delta.clone());
         Ok(PushReceipt {
@@ -2306,6 +2314,227 @@ fn sync_expired_cursor_keeps_sync_disabled_chat_on_receiver() {
         b.skill_text("marker").is_none(),
         "unrelated GC'd skill still drops"
     );
+}
+
+/// Force-GC one skill tombstone on `owner` after peer ack; returns `now` advanced
+/// past the GC fallback window.
+fn force_gc_skill(owner: &Device, peer_id: &str, skill: &str, now: u64) -> u64 {
+    fs::remove_dir_all(owner.dir.join(format!("skills/{skill}"))).unwrap();
+    let _ = export_page(
+        &owner.store,
+        &owner.dir,
+        SyncCursor::default(),
+        &owner.id,
+        now + 1,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    crate::sync_gc::note_peer(&owner.dir, peer_id);
+    let log_raw = fs::read_to_string(owner.dir.join(ITEMS_FILE)).unwrap();
+    let mut log: ItemLog = serde_json::from_str(&log_raw).unwrap();
+    let key = format!("skill:{skill}");
+    let rev = log.items.get(&key).map(|m| m.rev).unwrap();
+    let gone_at = log.items.get(&key).and_then(|m| m.gone_at_ms);
+    crate::sync_gc::record_ack(&owner.dir, peer_id, rev, 0, now);
+    let mut gc_map = std::collections::BTreeMap::new();
+    gc_map.insert(key.clone(), (rev, gone_at));
+    let later = now + crate::sync_gc::GC_FALLBACK_MS + 5;
+    assert!(!crate::sync_gc::collect_tombstones(&owner.dir, &mut gc_map, later).is_empty());
+    log.items.remove(&key);
+    fs::write(
+        owner.dir.join(ITEMS_FILE),
+        serde_json::to_vec_pretty(&log).unwrap(),
+    )
+    .unwrap();
+    later
+}
+
+#[test]
+fn sync_expired_cursor_keeps_flag_past_gc_watermark() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let filler = "z".repeat(400);
+    for i in 0..12 {
+        a.write_skill(
+            &format!("live-{i:02}"),
+            &format!("{filler} body-{i}\n"),
+        );
+    }
+    a.write_skill("early-gone", "tombstone seed\n");
+    let mut cur = Cursors::default();
+    cur.sync_over(&b, &a, &mut Direct::to(&a, now), 900)
+        .unwrap();
+    let later = force_gc_skill(&a, &b.id, "early-gone", now);
+    let watermark = crate::sync_gc::gc_watermark(&a.dir);
+    assert!(watermark > 0, "GC must raise the items watermark");
+
+    let key = (b.id.clone(), a.id.clone());
+    let mut stale = cur.0.get(&key).copied().unwrap_or_default();
+    stale.pulled.items = 1;
+    cur.0.insert(key.clone(), stale);
+    let mut link = Direct::to(&a, later);
+    link.from_id = b.id.clone();
+    let run = cur.sync_over(&b, &a, &mut link, 900).unwrap();
+    assert!(
+        run.pages_pulled >= 2,
+        "expected a multi-page expired snapshot, got {}",
+        run.pages_pulled
+    );
+    assert!(
+        link.pulled.iter().all(|d| d.cursor_expired),
+        "every snapshot page must keep cursor_expired after crossing the watermark ({watermark})"
+    );
+    let last_next = cur.0.get(&key).unwrap().pulled.items;
+    assert!(
+        last_next >= watermark,
+        "final items cursor {last_next} should sit at/above watermark {watermark}"
+    );
+    for i in 0..12 {
+        assert!(
+            b.skill_text(&format!("live-{i:02}")).is_some(),
+            "live-{i:02} must survive pages past the GC watermark"
+        );
+        assert!(
+            a.skill_text(&format!("live-{i:02}")).is_some(),
+            "sender must not archive its own live-{i:02}"
+        );
+    }
+    assert!(b.skill_text("early-gone").is_none());
+}
+
+#[test]
+fn sync_expired_cursor_interrupted_resume_archives_no_live_skills() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    let filler = "w".repeat(400);
+    for i in 0..12 {
+        a.write_skill(
+            &format!("keep-{i:02}"),
+            &format!("{filler} keep-{i}\n"),
+        );
+    }
+    a.write_skill("doomed", "remove me\n");
+    let mut cur = Cursors::default();
+    cur.sync_over(&b, &a, &mut Direct::to(&a, now), 900)
+        .unwrap();
+    let later = force_gc_skill(&a, &b.id, "doomed", now);
+
+    let key = (b.id.clone(), a.id.clone());
+    let mut stale = cur.0.get(&key).copied().unwrap_or_default();
+    stale.pulled.items = 1;
+    cur.0.insert(key.clone(), stale);
+
+    // Drop the link after the first expired page (cursor advanced, seen-set on disk).
+    let mut link = Direct::to(&a, later);
+    link.from_id = b.id.clone();
+    link.fail_after_pulls = Some(1);
+    assert!(
+        cur.sync_over(&b, &a, &mut link, 900).is_err(),
+        "forced disconnect after page 1"
+    );
+    assert!(
+        b.dir.join("mesh-sync-expired-import.json").is_file(),
+        "in-progress snapshot seen-set must be durable"
+    );
+    for i in 0..12 {
+        assert!(
+            b.skill_text(&format!("keep-{i:02}")).is_some(),
+            "interrupt must not archive keep-{i:02} on the receiver"
+        );
+        assert!(
+            a.skill_text(&format!("keep-{i:02}")).is_some(),
+            "interrupt must not archive keep-{i:02} on the sender"
+        );
+    }
+
+    // Resume: remaining pages merge into the durable set; reconcile only at !more.
+    let mut link2 = Direct::to(&a, later);
+    link2.from_id = b.id.clone();
+    let run = cur.sync_over(&b, &a, &mut link2, 900).unwrap();
+    assert!(run.pages_pulled >= 1);
+    assert!(
+        !b.dir.join("mesh-sync-expired-import.json").exists(),
+        "import progress clears after a complete snapshot"
+    );
+    for i in 0..12 {
+        assert!(
+            b.skill_text(&format!("keep-{i:02}")).is_some(),
+            "keep-{i:02} must survive interrupted+resumed expired snapshot"
+        );
+    }
+    assert!(b.skill_text("doomed").is_none());
+}
+
+#[test]
+fn finish_expired_snapshot_page_hub_style_waits_for_more_false() {
+    let now = crate::now_ms();
+    let hub = Device::new("hub");
+    let peer = "client-a";
+    hub.write_skill("from-peer", "held\n");
+    hub.write_skill("missing-remote", "gone\n");
+    let _ = export_page(
+        &hub.store,
+        &hub.dir,
+        SyncCursor::default(),
+        &hub.id,
+        now,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    // Pretend both skills came from the peer so reconcile can consider them.
+    {
+        let mut log: ItemLog =
+            serde_json::from_str(&fs::read_to_string(hub.dir.join(ITEMS_FILE)).unwrap()).unwrap();
+        for name in ["from-peer", "missing-remote"] {
+            if let Some(m) = log.items.get_mut(&format!("skill:{name}")) {
+                m.origin_node = Some(peer.into());
+                m.held_by.insert(peer.into());
+            }
+        }
+        fs::write(
+            hub.dir.join(ITEMS_FILE),
+            serde_json::to_vec_pretty(&log).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let page1 = AmrDelta {
+        cursor_expired: true,
+        skills: vec![SkillSyncRecord {
+            name: "from-peer".into(),
+            skill_md: "held\n".into(),
+            updated_ms: now,
+            enabled: true,
+            ..SkillSyncRecord::default()
+        }],
+        ..AmrDelta::default()
+    };
+    let mut report = ApplyReport::default();
+    finish_expired_snapshot_page(&hub.dir, peer, &page1, true, now, &mut report).unwrap();
+    assert!(
+        hub.skill_text("missing-remote").is_some(),
+        "more=true must not reconcile yet"
+    );
+    assert!(hub.dir.join("mesh-sync-expired-import.json").is_file());
+
+    let page2 = AmrDelta {
+        cursor_expired: true,
+        skills: vec![SkillSyncRecord {
+            name: "from-peer".into(),
+            skill_md: "held\n".into(),
+            updated_ms: now,
+            enabled: true,
+            ..SkillSyncRecord::default()
+        }],
+        ..AmrDelta::default()
+    };
+    finish_expired_snapshot_page(&hub.dir, peer, &page2, false, now, &mut report).unwrap();
+    assert!(
+        hub.skill_text("missing-remote").is_none(),
+        "more=false completes hub-side expired reconcile"
+    );
+    assert!(hub.skill_text("from-peer").is_some());
+    assert!(!hub.dir.join("mesh-sync-expired-import.json").exists());
 }
 
 #[test]

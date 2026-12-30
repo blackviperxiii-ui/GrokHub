@@ -27,7 +27,7 @@
 ## Non-obvious
 - Delete that observed the current HLC wins; a concurrent edit is kept as `{id}-conflict-{ts}`.
 - `personalLocations` travels only when both sides set `syncPersonalLocations`. Device-local prefs stay local. A late receiver opt-in re-emits withheld locations even when the items cursor already passed them (`held_by` stops repeat sends).
-- `cursor_expired` snapshots export without `skip_echo` and paginate without resetting to page 1 when `next` is a live rev. Receivers reconcile **only after the full multi-page snapshot**; omission never deletes chats (`syncDisabled` / Main stay local). Skills omitted after GC still archive.
+- `cursor_expired` snapshots stay in snapshot mode (flag + no `skip_echo`) until `!more`, even after the items cursor crosses the GC watermark (`mesh-sync-expired-export.json`). Receivers persist the seen-set (`mesh-sync-expired-import.json`) across disconnect / `MAX_PAGES_PER_RUN` and reconcile only when a flagged page ends the snapshot. Hub push sends `more` and calls `finish_expired_snapshot_page`. Omission never deletes chats (`syncDisabled` / Main). Skills omitted after GC still archive.
 - Skill body and enabled use independent HLCs. Attachment blob failure retries; outbound push still runs.
 - Lock order: policy gate → item-log → pending; never hold the policy gate across network I/O.
 ## See also
