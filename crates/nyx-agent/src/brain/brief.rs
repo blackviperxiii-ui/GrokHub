@@ -1366,18 +1366,98 @@ pub(crate) const SYSTEM_DONE_TEXT: &str = if cfg!(windows) {
     "services, packages, boot errors, ports"
 };
 
+/// Check-up / suggest turn for this PC: diagnose and offer, never a terminal
+/// "changed nothing" goal models parrot back instead of applying fixes.
+const PC_HEALTH_CHECK_DONE: &[&str] = &[
+    "this PC checked with real numbers",
+    "findings explained plainly",
+    "fixes ranked and offered to run",
+];
+
+/// Apply turn: the user approved (or asked to apply). Execute, re-check, report.
+const PC_HEALTH_APPLY_DONE: &[&str] = &[
+    "approved fixes applied",
+    "same checks re-run to verify",
+    "before/after results reported",
+];
+
+/// Phrases that approve applying the ranked tune-up fixes.
+const PC_HEALTH_APPLY_PHRASES: &[&str] = &[
+    "do all three",
+    "do all 3",
+    "do all of them",
+    "apply them",
+    "apply those",
+    "apply the fixes",
+    "apply the changes",
+    "run them",
+    "run the fixes",
+    "run the tune-up",
+    "run the tune up",
+    "go ahead and apply",
+    "go ahead and fix",
+    "make the changes",
+    "do the fixes",
+    "fix them all",
+    "yes do all",
+    "yes apply",
+];
+
+/// The line asks Nyx to apply / run tune-up fixes, not only check and suggest.
+fn wants_pc_health_apply(t: &str, ws: &[&str]) -> bool {
+    whole_phrase(t, PC_HEALTH_APPLY_PHRASES)
+        || (any_word(ws, &["apply", "fix"])
+            && (whole_phrase(t, PC_HEALTH_PHRASES)
+                || any_word(ws, &["fixes", "fix", "changes", "suggestions"])))
+}
+
+/// Bare yes / go-ahead that means "apply the ranked fixes", not "keep checking".
+const PC_HEALTH_YES: &[&str] = &[
+    "yes", "yeah", "yea", "yep", "yup", "go", "do it", "ok", "okay", "sure", "go ahead",
+];
+
+/// A short approval of the prior tune-up suggestions ("yes", "do all 3",
+/// "apply them") so the turn brief becomes apply, not check-only.
+/// "continue" / "keep going" stay on the prior check brief — they nudge a
+/// stalled scan, they don't approve changes.
+fn approves_pc_health_fixes(t: &str, ws: &[&str]) -> bool {
+    let bare = t.trim_end_matches(['.', '!']).trim();
+    PC_HEALTH_YES.contains(&bare)
+        || go_ahead(ws)
+        || wants_pc_health_apply(t, ws)
+        || (ws.len() <= 10
+            && any_word(ws, &["apply", "fix", "run", "do"])
+            && any_word(
+                ws,
+                &[
+                    "them", "those", "all", "three", "3", "fixes", "fix", "changes",
+                    "suggestions", "tune", "tuneup",
+                ],
+            ))
+}
+
+/// When the prior turn was a pc-health check and this line approves the
+/// ranked fixes, switch the brief to an apply / execute turn.
+fn pc_health_apply_brief(prior: Brief) -> Brief {
+    Brief {
+        intent: Intent::Task,
+        care: Care::Critical,
+        done: done_for(Intent::Task, "pc-health"),
+        domain: "pc-health".into(),
+        by: "rules".into(),
+        confidence: 100,
+        mood: prior.mood,
+    }
+}
+
 fn done_for(intent: Intent, domain: &str) -> Vec<String> {
     let list: &[&str] = match (intent, domain) {
         // Windows has no packages or ports check, so a run there could only
         // cancel those items.
         (Intent::Repair, "system") if cfg!(windows) => &["services", "boot errors"],
         (Intent::Repair, "system") => &["services", "packages", "boot errors", "ports"],
-        (Intent::Repair, "pc-health") => &[
-            "read-only check run first",
-            "findings explained",
-            "fixes ranked by impact",
-            "nothing changed without a yes",
-        ],
+        (Intent::Repair, "pc-health") | (Intent::Question, "pc-health") => PC_HEALTH_CHECK_DONE,
+        (Intent::Task, "pc-health") => PC_HEALTH_APPLY_DONE,
         (Intent::Task, "app-update") | (Intent::Repair, "app-update") => &[
             "installed version found",
             "official update applied",
@@ -1513,11 +1593,13 @@ fn domain_of(
         }
     } else if !system
         && !feature_ask
-        && !any_word(ws, REPAIR_WORDS)
-        && !any_phrase(t, REPAIR_PHRASES)
-        && is_pc_health(t, ws)
+        && (is_pc_health(t, ws)
+            || (wants_pc_health_apply(t, ws) && any_word(ws, MACHINE_WORDS)))
+        && (!any_word(ws, REPAIR_WORDS) && !any_phrase(t, REPAIR_PHRASES)
+            || wants_pc_health_apply(t, ws))
     {
-        // A check-up, not a breakage or a change: the tune-up playbook.
+        // A check-up, or applying ranked tune-up fixes on this machine.
+        // "fix the tune-up" keeps pc-health; a breakage ("pc keeps crashing") does not.
         "pc-health"
     } else if is_app_update(t, ws) {
         "app-update"
@@ -1787,27 +1869,50 @@ pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
     let acted_on = has_object(rest_words.get(1..).unwrap_or_default());
     // "stop", "delete it": a task verb with nothing named to act on.
     let bare_verb = TASK_VERBS.contains(&first) && !acted_on;
-    if !input.background
-        && !input.recent.is_empty()
-        && (only_goes_on(&t, input) || (bare_verb && last_was_work()))
-    {
-        // The latest real ask is the work; a nudge never starts a new one.
+    if !input.background && !input.recent.is_empty() {
         let last = last_real_ask(input).unwrap_or_default();
-        return rules(&BriefInput {
+        let prior = rules(&BriefInput {
             text: last,
             recent: &[],
             ..*input
         });
+        // After a tune-up suggestion, "yes" / "do all 3" / "apply them" must
+        // become an apply turn — never re-inject the check-only done-list.
+        if let Some(prior) = prior
+            .as_ref()
+            .filter(|b| b.domain == "pc-health")
+            .filter(|_| approves_pc_health_fixes(&t, &ws))
+        {
+            return Some(pc_health_apply_brief(prior.clone()));
+        }
+        if only_goes_on(&t, input) || (bare_verb && last_was_work()) {
+            // The latest real ask is the work; a nudge never starts a new one.
+            return prior.or_else(|| {
+                rules(&BriefInput {
+                    text: last,
+                    recent: &[],
+                    ..*input
+                })
+            });
+        }
     }
     if !input.background && points_back(&t, &ws, &rest_words, input) {
         let last_work = input.recent.last().filter(|_| last_was_work());
         if let Some(back) = last_work.map(String::as_str).or(input.anchor) {
-            return rules(&BriefInput {
+            let carried = rules(&BriefInput {
                 text: back,
                 recent: &[],
                 anchor: None,
                 ..*input
             });
+            if let Some(prior) = carried
+                .as_ref()
+                .filter(|b| b.domain == "pc-health")
+                .filter(|_| approves_pc_health_fixes(&t, &ws))
+            {
+                return Some(pc_health_apply_brief(prior.clone()));
+            }
+            return carried;
         }
     }
     if t.is_empty() && input.files == 0 {
@@ -1860,14 +1965,22 @@ pub fn rules(input: &BriefInput<'_>) -> Option<Brief> {
                 "choppy",
             ],
         ));
-    let pc_health = !feature && !gaming && is_pc_health(&t, &ws);
+    let apply_ask = wants_pc_health_apply(&t, &ws);
+    let pc_health = !feature
+        && !gaming
+        && (is_pc_health(&t, &ws) || (apply_ask && any_word(&ws, MACHINE_WORDS)));
+    let apply_pc = pc_health && apply_ask;
     let diagnose = any_word(&ws, &["scan", "diagnose", "diagnostics", "troubleshoot"])
         || (any_word(&ws, DIAGNOSE_WORDS) && is_pc_health(&t, &ws));
-    let repair = broken || gaming_lag || pc_health || (diagnose && !feature);
+    // A direct "apply the tune-up" ask is Task (execute), not a check-only Repair.
+    let repair = broken || gaming_lag || (pc_health && !apply_pc) || (diagnose && !feature);
     let intent = if input.background {
         Intent::Background
     } else if !feature && picture_ask(&t, &rest_words) {
         Intent::Image
+    } else if apply_pc {
+        // "apply/fix the tune-up" is execute, even when "fix" is a repair word.
+        Intent::Task
     } else if repair {
         Intent::Repair
     } else if feature || is_app_update(&t, &ws) {
@@ -3161,6 +3274,7 @@ mod pc_health_tests {
             "free up some disk space",
             "my drive is almost full",
             "my laptop is running hot",
+            "Check this PC and suggest a tune-up.",
         ] {
             let b = sort(ask);
             assert_eq!(
@@ -3168,6 +3282,95 @@ mod pc_health_tests {
                 (Intent::Repair, "pc-health", "rules"),
                 "{ask}"
             );
+            assert_eq!(
+                b.done,
+                PC_HEALTH_CHECK_DONE
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect::<Vec<_>>(),
+                "{ask}"
+            );
+            assert!(
+                !b.done.iter().any(|d| d.contains("nothing changed")),
+                "check-only done-list must not teach models to stop without applying: {ask} → {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn approving_tune_up_fixes_is_an_apply_turn() {
+        let recent = ["Check this PC and suggest a tune-up.".to_string()];
+        let apply_done: Vec<String> = PC_HEALTH_APPLY_DONE
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let check_done: Vec<String> = PC_HEALTH_CHECK_DONE
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for text in [
+            "yes",
+            "yeah",
+            "ok",
+            "sure",
+            "go ahead",
+            "do it",
+            "do all 3",
+            "do all three",
+            "apply them",
+            "apply the fixes",
+            "run the tune-up",
+            "yes please apply them",
+        ] {
+            let b = rules(&BriefInput {
+                text,
+                recent: &recent,
+                ..Default::default()
+            })
+            .unwrap_or_else(|| panic!("{text}: no brief"));
+            assert_eq!(
+                (b.intent, b.domain.as_str(), b.by.as_str()),
+                (Intent::Task, "pc-health", "rules"),
+                "{text}"
+            );
+            assert_eq!(b.done, apply_done, "{text}");
+            assert!(
+                !b.done.iter().any(|d| d.contains("nothing changed")),
+                "apply turn must never keep check-only done items: {text} → {b:?}"
+            );
+        }
+        // A stalled check nudge keeps the check brief; it is not an approval.
+        let keep = rules(&BriefInput {
+            text: "keep going",
+            recent: &recent,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            (keep.intent, keep.domain.as_str()),
+            (Intent::Repair, "pc-health")
+        );
+        assert_eq!(keep.done, check_done);
+    }
+
+    #[test]
+    fn a_direct_apply_tune_up_ask_is_task_pc_health() {
+        let apply_done: Vec<String> = PC_HEALTH_APPLY_DONE
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for ask in [
+            "apply the tune-up fixes",
+            "run the tune-up on my PC",
+            "apply the suggested fixes to my computer",
+        ] {
+            let b = sort(ask);
+            assert_eq!(
+                (b.intent, b.domain.as_str(), b.by.as_str()),
+                (Intent::Task, "pc-health", "rules"),
+                "{ask}"
+            );
+            assert_eq!(b.done, apply_done, "{ask}");
         }
     }
 

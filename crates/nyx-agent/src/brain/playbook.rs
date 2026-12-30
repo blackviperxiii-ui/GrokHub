@@ -529,8 +529,10 @@ mod tests {
         // One PC-fix family covers macOS too; the any-task playbook no longer does.
         assert_eq!(id("repair", "system", "macos").as_deref(), Some("pc-fix"));
         // A check-up of a PC that isn't broken gets the tune-up, never small talk.
+        // Apply / Task turns after the user says yes use the same playbook.
         for os in ["linux", "windows", "macos"] {
             assert_eq!(id("repair", "pc-health", os).as_deref(), Some("pc-tuneup"));
+            assert_eq!(id("task", "pc-health", os).as_deref(), Some("pc-tuneup"));
             assert_eq!(
                 id("question", "pc-health", os).as_deref(),
                 Some("pc-tuneup")
@@ -600,6 +602,40 @@ mod tests {
             id("chat", "general", "linux").as_deref(),
             Some("chat-hangout")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pc_tuneup_directs_apply_after_approval_not_hand_off() {
+        let dir = crate::harness::test_dir("playbook-tuneup-apply");
+        let (all, _) = load(&dir);
+        let p = pick(&all, "repair", "pc-health", "linux", "calm").expect("pc-tuneup");
+        assert_eq!(p.id, "pc-tuneup");
+        for os in ["linux", "windows", "macos"] {
+            let block = p.for_os(os).prompt_block();
+            assert!(
+                block.contains("offer to run the ones the user picks"),
+                "{os}: missing offer-to-run contract\n{block}"
+            );
+            assert!(
+                block.contains("apply those fixes yourself"),
+                "{os}: missing apply-yourself contract\n{block}"
+            );
+            assert!(
+                block.contains("never echo checklist wording")
+                    || block.contains("never echo internal checklist"),
+                "{os}: missing no-echo rule\n{block}"
+            );
+            assert!(
+                block.contains("never say the fixes are up to them")
+                    || block.contains("never leave approved fixes for the user"),
+                "{os}: missing no-hand-off rule\n{block}"
+            );
+            assert!(
+                !block.contains("change nothing until the user picks one"),
+                "{os}: old terminal read-only summary still present\n{block}"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
