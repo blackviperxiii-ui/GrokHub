@@ -264,6 +264,11 @@ static STATE: AtomicU8 = AtomicU8::new(State::Idle as u8);
 static HOLD_BACK: AtomicBool = AtomicBool::new(false);
 static GAME: AtomicBool = AtomicBool::new(false);
 static REASON: Mutex<Option<Reason>> = Mutex::new(None);
+/// Last hardware reading from the 1 s watch. Learners read this instead of
+/// starting another poll.
+static LAST_READING: Mutex<Option<Reading>> = Mutex::new(None);
+/// Optional listener (desktop situational context) after each sample.
+static ON_SAMPLE: Mutex<Option<fn()>> = Mutex::new(None);
 
 #[cfg(test)]
 thread_local! {
@@ -303,6 +308,21 @@ pub fn reason() -> Option<Reason> {
 /// The shell's own game reading, handed over by the governor's sampler.
 pub fn note_game(on: bool) {
     GAME.store(on, Ordering::Relaxed);
+}
+
+/// Bucketed-friendly copy of the last watch reading. `None` before the first
+/// sample or while local AI is switched off.
+pub fn last_reading() -> Option<Reading> {
+    LAST_READING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Register a listener called after each sample is published. One slot; the
+/// desktop situational builder owns it.
+pub fn on_sample(listener: fn()) {
+    *ON_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
 }
 
 #[cfg(test)]
@@ -469,6 +489,10 @@ fn run(config_dir: &Path) {
             local_sidecar::unload_for_contention(why.words())
         });
         publish(&watch, required);
+        *LAST_READING.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        if let Some(listen) = *ON_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) {
+            listen();
+        }
         match change {
             Some(Change::Tripped(why)) => {
                 if !required {

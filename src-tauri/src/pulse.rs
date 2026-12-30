@@ -1190,6 +1190,10 @@ pub fn act(config_dir: &Path, id: &str, act: Act, day: &Day, now_ms: u64) -> Res
     // too, so "Nothing was changed" stays true.
     if let Some(outcome) = outcome {
         react(config_dir, &card, outcome, shift, now_ms);
+        #[cfg(desktop)]
+        if outcome == Outcome::Dismissed {
+            crate::situational::note_dismissal(now_ms);
+        }
     }
     if changed {
         save(config_dir, &cards)?;
