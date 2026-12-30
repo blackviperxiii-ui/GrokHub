@@ -5100,6 +5100,43 @@ export function runGithub(tool: GithubTool): Promise<GithubRan> {
   return invoke<GithubRan>("run_github", { tool });
 }
 
+/** Local Git readiness for Connectors → GitHub (never includes credentials). */
+export type GithubReadinessState =
+  | "disconnected"
+  | "checking"
+  | "ready"
+  | "attention"
+  | "missing";
+
+export interface GithubReadinessItem {
+  state: GithubReadinessState;
+  message: string;
+}
+
+export interface GithubReadiness {
+  state: GithubReadinessState;
+  summary: string;
+  git: GithubReadinessItem;
+  gh: GithubReadinessItem;
+  identity: GithubReadinessItem;
+  push: GithubReadinessItem;
+  windowsShell?: GithubReadinessItem;
+  name?: string;
+  email?: string;
+  details: string[];
+  checking: boolean;
+}
+
+/** Read-only snapshot of local Git / gh / Windows readiness. Never writes. */
+export function getGithubReadiness(): Promise<GithubReadiness> {
+  return invoke<GithubReadiness>("get_github_readiness");
+}
+
+/** Apply only missing local Git settings; used by Check / Fix. */
+export function ensureGithubReadiness(): Promise<GithubReadiness> {
+  return invoke<GithubReadiness>("ensure_github_readiness");
+}
+
 /** Connectors → Hooks (src-tauri/src/project_hooks.rs). */
 export type HookOrigin = "user" | "project" | "plugin";
 

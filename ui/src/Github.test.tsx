@@ -2,17 +2,33 @@ import "@testing-library/jest-dom/vitest";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { GithubRan, GithubTool, GithubView } from "./api";
+import type { GithubRan, GithubReadiness, GithubTool, GithubView } from "./api";
 
 const api = vi.hoisted(() => ({
   getGithub: vi.fn<() => Promise<GithubView>>(),
   saveGithubToken: vi.fn<(token: string) => Promise<GithubView>>(),
   runGithub: vi.fn<(tool: GithubTool) => Promise<GithubRan>>(),
+  getGithubReadiness: vi.fn<() => Promise<GithubReadiness>>(),
+  ensureGithubReadiness: vi.fn<() => Promise<GithubReadiness>>(),
 }));
 
 vi.mock("./api", () => api);
+vi.mock("./transport", () => ({
+  subscribe: vi.fn(async () => () => {}),
+}));
 
-import { Github, TOKEN_SET, TOKEN_UNSET } from "./Github";
+import { Github, GITHUB_NOTE, TOKEN_SET, TOKEN_UNSET } from "./Github";
+
+const READY: GithubReadiness = {
+  state: "ready",
+  summary: "GitHub connected · Git identity & push ready",
+  git: { state: "ready", message: "Git is installed." },
+  gh: { state: "ready", message: "GitHub CLI is signed in." },
+  identity: { state: "ready", message: "Git identity is set." },
+  push: { state: "ready", message: "HTTPS push credentials are ready." },
+  details: [],
+  checking: false,
+};
 
 const FAKE = "sk-abcdefghijklmnopqrstuv";
 const SAVED: GithubView = { tokenSet: true, status: "GitHub token saved." };
@@ -20,6 +36,15 @@ const SAVED: GithubView = { tokenSet: true, status: "GitHub token saved." };
 describe("Github", () => {
   beforeEach(() => {
     for (const fn of Object.values(api)) fn.mockReset();
+    api.getGithubReadiness.mockResolvedValue(READY);
+    api.ensureGithubReadiness.mockResolvedValue(READY);
+  });
+
+  it("states that connecting fills missing local Git settings", async () => {
+    api.getGithub.mockResolvedValue({ tokenSet: false, status: "" });
+    render(<Github />);
+    expect(await screen.findByText(GITHUB_NOTE)).toBeVisible();
+    expect(screen.getByLabelText("Git readiness")).toBeVisible();
   });
 
   it("saves a pasted token, clears the field, and only then offers the calls", async () => {
