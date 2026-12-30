@@ -759,11 +759,6 @@ pub use shortcuts::{
     palette_shortcut, perm_key, shortcut_help, ComposerEnter, ComposerGo, PermKey, SHORTCUTS,
 };
 pub use situation::{echoes_source, learn_from_turns, LearnedMove, MoveKind};
-pub use text_quality::{
-    classify_sensitivity, dedup_key, evaluate, evaluate_with, has_actionable_value, is_echo,
-    is_third_person_user_narration, rejection_feedback, QualityVerdict, RejectReason, Sensitivity,
-    Surface,
-};
 pub use skill::{
     apply_skill_follow, bump_skill_run, classify_prompt_injection_cpu, is_allowed_spdx_license,
     is_feedback_ask, is_hard_run, is_junk_skill, load_skill_lock, match_skill, parse_skill_md,
@@ -840,6 +835,11 @@ pub use stream::{
     sse_done, sse_live_delta, stream_was_truncated, take_ui_text, StreamTokenKind, StreamUsage,
 };
 pub use task::{HubTask, Receipt};
+pub use text_quality::{
+    classify_sensitivity, contains_tier_a, dedup_key, evaluate, evaluate_open_loop, evaluate_with,
+    has_actionable_value, has_time_bound_hint, is_echo, is_third_person_user_narration,
+    rejection_feedback, QualityVerdict, RejectReason, Sensitivity, Surface,
+};
 pub use thread_tab::{
     apply_auto_title, apply_auto_title_in, apply_manual_rename, auto_title_blocked,
     clean_tab_title, default_thread_title, delete_thread, display_tab_title, empty_chat_draft,

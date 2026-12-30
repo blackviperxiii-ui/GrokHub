@@ -36,16 +36,27 @@ fn seed_chat(id: &str, pairs: &[(&str, &str)]) -> SessionInfo {
 
 struct ScriptedClient {
     calls: AtomicUsize,
-    reply: String,
+    replies: Vec<String>,
     seen_reqs: Mutex<Vec<(String, String, String)>>,
+    seen_formats: Mutex<Vec<Option<crate::client::TextFormat>>>,
 }
 
 impl ScriptedClient {
     fn new(reply: impl Into<String>) -> Self {
         Self {
             calls: AtomicUsize::new(0),
-            reply: reply.into(),
+            replies: vec![reply.into()],
             seen_reqs: Mutex::new(Vec::new()),
+            seen_formats: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn sequence(replies: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            replies: replies.into_iter().map(Into::into).collect(),
+            seen_reqs: Mutex::new(Vec::new()),
+            seen_formats: Mutex::new(Vec::new()),
         }
     }
 
@@ -61,7 +72,13 @@ impl ModelClient for ScriptedClient {
         _cancel: &CancelToken,
         sink: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnOutput, ClientError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        let reply = self
+            .replies
+            .get(idx)
+            .or_else(|| self.replies.last())
+            .cloned()
+            .unwrap_or_default();
         let user_prompt = req
             .input
             .iter()
@@ -82,9 +99,10 @@ impl ModelClient for ScriptedClient {
             req.effort.clone().unwrap_or_default(),
             user_prompt,
         ));
-        sink(StreamEvent::TextDelta(self.reply.clone()));
+        self.seen_formats.lock().unwrap().push(req.text_format);
+        sink(StreamEvent::TextDelta(reply.clone()));
         Ok(TurnOutput {
-            text: self.reply.clone(),
+            text: reply,
             usage: Usage {
                 input_tokens: 180,
                 output_tokens: 75,
@@ -782,4 +800,382 @@ fn change_ledger_undo_restores_exact_bytes_and_skips_reapplying_undone_bytes() {
     assert!(!playbook_path(&dir).exists());
     assert!(load_playbook_rules(&dir).is_empty());
     assert!(load_store(&dir).active_rules.is_empty());
+}
+
+#[test]
+fn system_prompt_states_three_qualifying_cases_waiting_rule_fields_and_tiers() {
+    for needle in [
+        "concrete next step",
+        "decision or answer",
+        "time-bound follow-up",
+        "waiting on X",
+        "unblock condition",
+        "due time",
+        "status: \"closed\"",
+        "next_action",
+        "why_now",
+        "target_artifact",
+        "Tier A",
+        "Tier B",
+        "[]",
+        "third-person",
+    ] {
+        assert!(
+            SYSTEM_PROMPT.contains(needle),
+            "SYSTEM_PROMPT missing {needle:?}"
+        );
+    }
+}
+
+#[test]
+fn dialogue_reflect_format_survives_local_grammar_sanitize_and_prepare() {
+    let parsed: serde_json::Value = serde_json::from_str(DIALOGUE_REFLECT_FORMAT.schema).unwrap();
+    let sanitized = crate::local_harness::grammar::sanitize(&parsed);
+    assert_eq!(sanitized["type"], "object");
+    let loop_props = &sanitized["properties"]["open_loops"]["items"]["properties"];
+    for field in ["key", "next_action", "why_now", "target_artifact", "status"] {
+        assert!(loop_props.get(field).is_some(), "missing {field}");
+    }
+
+    let mut body = serde_json::json!({"messages": [{"role": "user", "content": "Reflect"}]});
+    let caps = crate::prompt::local::Caps {
+        llama: true,
+        native_tools: Some(true),
+        ..Default::default()
+    };
+    crate::prompt::local::prepare(
+        &mut body,
+        &caps,
+        crate::prompt::local::RequestInfo {
+            server: "local-test".into(),
+            conversation: "background:dream",
+            model: "local-test",
+            effort: Some("low"),
+            format: Some(DIALOGUE_REFLECT_FORMAT),
+        },
+    )
+    .unwrap();
+    assert_eq!(body["response_format"]["type"], "json_schema");
+    assert_eq!(
+        body["response_format"]["json_schema"]["name"],
+        "dialogue_reflect"
+    );
+    assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+}
+
+#[test]
+fn mocked_model_table_filters_open_loops_and_strips_tier_a_fields() {
+    let dir = crate::harness::test_dir("dr-table-filter");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let source_turn = "I'm waiting on Grok usage to reset before getting more done.";
+    let info = seed_chat(
+        "chat-table",
+        &[(source_turn, "We can resume once it resets.")],
+    );
+
+    let reply = serde_json::json!({
+        "desired_output_met": true,
+        "open_loops": [
+            {
+                "key": "step-ok",
+                "next_action": "Review PR #3555 camera reconnect fixes",
+                "why_now": "Blocks beta release",
+                "target_artifact": "PR #3555",
+                "status": "open"
+            },
+            {
+                "key": "decision-ok",
+                "next_action": "Should we ship beta on Friday?",
+                "why_now": "Release cut scheduled",
+                "target_artifact": "",
+                "status": "open"
+            },
+            {
+                "key": "dated-ok",
+                "next_action": "Follow up with vendor on 2026-12-31",
+                "why_now": "Quote expires end of year",
+                "target_artifact": "",
+                "status": "open"
+            },
+            {
+                "key": "waiting-ok",
+                "next_action": "Waiting on CI green for PR #3555 to merge",
+                "why_now": "Unblocks merge once checks pass",
+                "target_artifact": "PR #3555",
+                "status": "open"
+            },
+            {
+                "key": "waiting-due-ok",
+                "next_action": "Waiting on vendor quote",
+                "why_now": "Follow up by Friday 3:00 PM",
+                "target_artifact": "",
+                "status": "open"
+            },
+            {
+                "key": "waiting-bad",
+                "next_action": "Waiting on Grok usage to reset",
+                "why_now": "",
+                "target_artifact": "",
+                "status": "open"
+            },
+            {
+                "key": "echo-bad",
+                "next_action": "Waiting on Grok usage to reset before getting more done.",
+                "why_now": "",
+                "target_artifact": "",
+                "status": "open"
+            },
+            {
+                "key": "third-person-bad",
+                "next_action": "Check if user feels less overwhelmed by release news",
+                "why_now": "",
+                "target_artifact": "",
+                "status": "open"
+            },
+            {
+                "key": "tier-b-bad",
+                "next_action": "Follow up after therapy session tomorrow",
+                "why_now": "",
+                "target_artifact": "",
+                "status": "open"
+            },
+            {
+                "key": "secret-action-bad",
+                "next_action": "Rotate token sk-abcdefghijklmnopqrstuv",
+                "why_now": "",
+                "target_artifact": "",
+                "status": "open"
+            },
+            {
+                "key": "secret-why-stripped",
+                "next_action": "Run K2 bed mesh calibration before next print",
+                "why_now": "Email alice@example.com or use sk-abcdefghijklmnopqrstuv",
+                "target_artifact": "415-555-0199",
+                "status": "open"
+            }
+        ]
+    })
+    .to_string();
+
+    let client = ScriptedClient::new(reply);
+    let cancel = CancelToken::new();
+    let outcome = reflect_session(
+        &dir,
+        &info,
+        ReflectTrigger::TurnIdle,
+        &client,
+        "grok-4.7",
+        &cancel,
+        T0,
+    )
+    .unwrap();
+
+    assert_eq!(client.call_count(), 1);
+    assert_eq!(
+        *client.seen_formats.lock().unwrap(),
+        vec![Some(DIALOGUE_REFLECT_FORMAT)]
+    );
+
+    let DialogueReflectOutcome::Completed(report) = outcome else {
+        panic!("expected Completed");
+    };
+    let keys: Vec<&str> = report
+        .output
+        .open_loops
+        .iter()
+        .map(|l| l.key.as_str())
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            "step-ok",
+            "decision-ok",
+            "dated-ok",
+            "waiting-ok",
+            "waiting-due-ok",
+            "secret-why-stripped",
+        ]
+    );
+    let stripped = report
+        .output
+        .open_loops
+        .iter()
+        .find(|l| l.key == "secret-why-stripped")
+        .unwrap();
+    assert!(stripped.why_now.is_empty());
+    assert!(stripped.target_artifact.is_empty());
+
+    let raw_outcomes = fs::read_to_string(outcomes_path(&dir)).unwrap();
+    for forbidden in [
+        "sk-abcdefghijklmnopqrstuv",
+        "alice@example.com",
+        "415-555-0199",
+        "overwhelmed",
+        "therapy",
+    ] {
+        assert!(
+            !raw_outcomes.contains(forbidden),
+            "sensitive text leaked into outcomes jsonl: {forbidden}"
+        );
+    }
+
+    // Verify sanitize_output helper stays exercised directly.
+    let direct = sanitize_output(DialogueReflectOutput {
+        open_loops: vec![OpenLoopItem {
+            key: "direct".into(),
+            next_action: "Waiting on Grok usage to reset".into(),
+            status: "open".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(direct.open_loops.is_empty());
+}
+
+#[test]
+fn single_bounded_retry_rewrites_rejected_loops_or_drops_cleanly() {
+    let dir = crate::harness::test_dir("dr-retry");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let info = seed_chat(
+        "chat-retry",
+        &[(
+            "I'm waiting on Grok usage to reset before getting more done.",
+            "Understood.",
+        )],
+    );
+
+    let bad = serde_json::json!({
+        "open_loops": [{
+            "key": "echo-loop",
+            "next_action": "Waiting on Grok usage to reset before getting more done.",
+            "why_now": "",
+            "target_artifact": "",
+            "status": "open"
+        }]
+    })
+    .to_string();
+    let good = serde_json::json!({
+        "open_loops": [{
+            "key": "check-build",
+            "next_action": "Review nightly build log tomorrow",
+            "why_now": "Verify fix landed",
+            "target_artifact": "build.log",
+            "status": "open"
+        }]
+    })
+    .to_string();
+
+    // Case 1: retry succeeds -> 2 calls total, accepted loop kept.
+    let client_ok = ScriptedClient::sequence([bad.clone(), good]);
+    let cancel = CancelToken::new();
+    let out_ok = reflect_session(
+        &dir,
+        &info,
+        ReflectTrigger::TurnIdle,
+        &client_ok,
+        "grok-4.7",
+        &cancel,
+        T0,
+    )
+    .unwrap();
+    assert_eq!(client_ok.call_count(), 2);
+    let DialogueReflectOutcome::Completed(rep_ok) = out_ok else {
+        panic!("expected Completed");
+    };
+    assert_eq!(rep_ok.output.open_loops.len(), 1);
+    assert_eq!(rep_ok.output.open_loops[0].key, "check-build");
+    assert_eq!(rep_ok.tokens.input, 360);
+
+    // Case 2: retry still invalid -> stops at 2 calls, drops cleanly without raw source text.
+    let client_fail = ScriptedClient::sequence([bad.clone(), bad]);
+    let out_fail = reflect_session(
+        &dir,
+        &info,
+        ReflectTrigger::TurnIdle,
+        &client_fail,
+        "grok-4.7",
+        &cancel,
+        T0 + 1_000,
+    )
+    .unwrap();
+    assert_eq!(client_fail.call_count(), 2);
+    let DialogueReflectOutcome::Completed(rep_fail) = out_fail else {
+        panic!("expected Completed");
+    };
+    assert!(rep_fail.output.open_loops.is_empty());
+}
+
+#[test]
+fn resolved_waiting_loop_closes_in_anticipation_store() {
+    let dir = crate::harness::test_dir("dr-close-waiting");
+    let _config = crate::perm::ConfigGuard::set(&dir);
+    let mut store = nyx_core::anticipation::OpenLoopsStore::default();
+    nyx_core::anticipation::ingest(
+        &mut store,
+        &[nyx_core::anticipation::LoopDraft {
+            key: "wait-pr-3555".into(),
+            next_action: Some("Waiting on CI green for PR #3555 to merge".into()),
+            why_now: Some("Unblocks merge once checks pass".into()),
+            target_artifact: Some("PR #3555".into()),
+            status: "open".into(),
+            ..Default::default()
+        }],
+        &[],
+        T0,
+    );
+    assert_eq!(
+        store.loops[0].status,
+        nyx_core::anticipation::LoopStatus::Open
+    );
+
+    let info = seed_chat(
+        "chat-ci-green",
+        &[(
+            "CI checks for PR #3555 are green now.",
+            "Great, it is unblocked.",
+        )],
+    );
+    let reply = serde_json::json!({
+        "open_loops": [{
+            "key": "wait-pr-3555",
+            "next_action": "",
+            "why_now": "",
+            "target_artifact": "",
+            "status": "closed"
+        }]
+    })
+    .to_string();
+    let client = ScriptedClient::new(reply);
+    let cancel = CancelToken::new();
+    let out = reflect_session(
+        &dir,
+        &info,
+        ReflectTrigger::TurnIdle,
+        &client,
+        "grok-4.7",
+        &cancel,
+        T0 + 60_000,
+    )
+    .unwrap();
+    let DialogueReflectOutcome::Completed(rep) = out else {
+        panic!("expected Completed");
+    };
+    let drafts: Vec<_> = rep
+        .output
+        .open_loops
+        .iter()
+        .map(|l| nyx_core::anticipation::LoopDraft {
+            key: l.key.clone(),
+            summary: l.summary.clone(),
+            next_action: (!l.next_action.is_empty()).then(|| l.next_action.clone()),
+            why_now: (!l.why_now.is_empty()).then(|| l.why_now.clone()),
+            target_artifact: (!l.target_artifact.is_empty()).then(|| l.target_artifact.clone()),
+            status: l.status.clone(),
+        })
+        .collect();
+    nyx_core::anticipation::ingest(&mut store, &drafts, &[], T0 + 60_000);
+    assert_eq!(
+        store.loops[0].status,
+        nyx_core::anticipation::LoopStatus::Closed
+    );
 }
