@@ -2952,15 +2952,12 @@ mod tests {
         }
         let transcript = load(&config, id, LOAD_CAP).expect("load compacted");
         let texts: Vec<&str> = transcript.lines.iter().map(|line| line.text.as_str()).collect();
-        assert!(
-            texts.iter().any(|t| *t == "fix the dock"),
-            "{texts:?}"
-        );
-        assert!(texts.iter().any(|t| *t == "On it."), "{texts:?}");
-        assert!(texts.iter().any(|t| *t == "and the bar"), "{texts:?}");
-        assert!(texts.iter().any(|t| *t == "Done."), "{texts:?}");
-        assert!(texts.iter().any(|t| *t == "now the roof"), "{texts:?}");
-        assert!(texts.iter().any(|t| *t == "Roof done."), "{texts:?}");
+        assert!(texts.contains(&"fix the dock"), "{texts:?}");
+        assert!(texts.contains(&"On it."), "{texts:?}");
+        assert!(texts.contains(&"and the bar"), "{texts:?}");
+        assert!(texts.contains(&"Done."), "{texts:?}");
+        assert!(texts.contains(&"now the roof"), "{texts:?}");
+        assert!(texts.contains(&"Roof done."), "{texts:?}");
         for artifact in [
             "This session is being continued",
             "<harness_ledger>",
