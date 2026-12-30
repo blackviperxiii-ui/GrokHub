@@ -152,13 +152,20 @@ impl Receipt {
         (&self.target, &self.fingerprint)
     }
 
+    /// Each slicer tool the file uses and the CFS slot that feeds it. Tools
+    /// can skip numbers. Empty when the print does not feed from the CFS.
+    pub fn tool_slots(&self) -> &[(u8, Slot)] {
+        match &self.plan {
+            Plan::Cfs { slots, .. } => slots,
+            _ => &[],
+        }
+    }
+
     /// The CFS slots to watch once the print runs; `None` when it does not
     /// feed from the CFS.
     pub fn slot_plan(&self) -> Option<SlotPlan> {
-        let Plan::Cfs { slots, .. } = &self.plan else {
-            return None;
-        };
-        Some(SlotPlan {
+        let slots = self.tool_slots();
+        (!slots.is_empty()).then(|| SlotPlan {
             file: self.file.clone(),
             slots: slots.iter().map(|(_, s)| s.clone()).collect(),
         })
