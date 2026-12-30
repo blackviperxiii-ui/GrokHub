@@ -21,6 +21,8 @@ static CONTENDED: AtomicBool = AtomicBool::new(false);
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static BATTERY: AtomicBool = AtomicBool::new(false);
 static GPU: AtomicU8 = AtomicU8::new(255);
+/// Timed Halt deadline for test disk injectors (`0` = none / until send).
+static HALT_EXPIRES_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn test_sources() -> Sources {
     Sources {
@@ -53,6 +55,14 @@ fn test_disk() -> TestDiskSources {
         || QUIET.load(Ordering::Relaxed),
         || HALTED.load(Ordering::Relaxed),
         || false,
+        || {
+            let at = HALT_EXPIRES_AT.load(Ordering::Relaxed);
+            if at == 0 {
+                None
+            } else {
+                Some(at)
+            }
+        },
     )
 }
 
@@ -64,6 +74,7 @@ fn reset_flags() {
     FULLSCREEN.store(false, Ordering::Relaxed);
     BATTERY.store(false, Ordering::Relaxed);
     GPU.store(255, Ordering::Relaxed);
+    HALT_EXPIRES_AT.store(0, Ordering::Relaxed);
 }
 
 fn boot(name: &str) -> PathBuf {
@@ -175,6 +186,37 @@ fn halt_expiry_resumes_automatic_learning() {
         "automatic learning must resume when Halt expires"
     );
     assert!(!hub::context().halted);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn halt_expires_without_contention_sample_when_local_models_off() {
+    // Contention's watch skips ON_SAMPLE while local models / sidecar assets
+    // are missing. Expiry must still clear from the in-memory deadline on a
+    // plain publish (no disk refresh).
+    let dir = boot("halt-no-sample");
+    note_halt();
+    HALTED.store(true, Ordering::Relaxed);
+    // Confirm with a future deadline (as a normal 15-minute hold would).
+    let future = nyx_core::now_ms().saturating_add(15 * 60 * 1_000);
+    HALT_EXPIRES_AT.store(future, Ordering::Relaxed);
+    refresh_and_publish();
+    assert!(hub::context().halted);
+    let refreshes = disk_refresh_count();
+
+    // Local models off: no further contention refresh. Deadline passes in memory.
+    force_halt_expires_at(1);
+    publish();
+    assert!(
+        !hub::context().situation().halted,
+        "timed Halt must end without a contention sample"
+    );
+    assert!(!hub::context().halted);
+    assert_eq!(
+        disk_refresh_count(),
+        refreshes,
+        "expiry must not require a disk refresh"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

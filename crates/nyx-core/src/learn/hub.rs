@@ -217,6 +217,7 @@ static CONTEXT: RwLock<SituationalContext> = RwLock::new(SituationalContext {
     cloud_limited: false,
     turn_busy: false,
     halted: false,
+    halt_expires_at_ms: None,
     recent_dismissals: super::now::CountBucket::Zero,
     error_streak: super::now::CountBucket::Zero,
     stalled: false,

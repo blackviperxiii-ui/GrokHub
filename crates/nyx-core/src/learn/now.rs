@@ -141,6 +141,11 @@ pub struct SituationalContext {
     /// A turn is running, or the user is typing / has a question waiting.
     pub turn_busy: bool,
     pub halted: bool,
+    /// When a timed Halt hold ends (unix ms). `None` means not on a timed
+    /// hold (cleared, or `haltHoldMin` 0 until send). Decision reads apply
+    /// this so learning resumes after expiry even if no publisher refresh
+    /// has run yet (e.g. local models off).
+    pub halt_expires_at_ms: Option<u64>,
     /// Dismissals in the last 24 h, bucketed.
     pub recent_dismissals: CountBucket,
     /// Current-turn strike / repeat / stall count, bucketed.
@@ -156,6 +161,18 @@ impl SituationalContext {
     /// fullscreen or contention so macOS (no game probe) still holds under
     /// a fullscreen or contended machine without blocking the app when both
     /// are clear.
+    /// Halt still holds right now, honouring a timed deadline without a
+    /// publisher refresh.
+    pub fn halted_now(self) -> bool {
+        if !self.halted {
+            return false;
+        }
+        match self.halt_expires_at_ms {
+            Some(until) => crate::now_ms() < until,
+            None => true,
+        }
+    }
+
     pub fn situation(self) -> Situation {
         let gaming_busy = match self.gaming {
             Tri::Yes => true,
@@ -165,7 +182,7 @@ impl SituationalContext {
         Situation {
             quiet: self.quiet_hours,
             busy: self.turn_busy || gaming_busy,
-            halted: self.halted,
+            halted: self.halted_now(),
         }
     }
 
@@ -174,7 +191,7 @@ impl SituationalContext {
         Snapshot {
             quiet: self.quiet_hours,
             busy: self.turn_busy,
-            halted: self.halted,
+            halted: self.halted_now(),
             gaming: matches!(self.gaming, Tri::Yes),
             on_battery: self.on_battery,
         }
@@ -339,6 +356,33 @@ mod tests {
         };
         assert!(yes.situation().busy);
         assert!(yes.snapshot().gaming);
+    }
+
+    #[test]
+    fn timed_halt_expires_on_read_without_publisher() {
+        let active = SituationalContext {
+            halted: true,
+            halt_expires_at_ms: Some(crate::now_ms().saturating_add(60_000)),
+            ..Default::default()
+        };
+        assert!(active.halted_now());
+        assert!(active.situation().halted);
+
+        let expired = SituationalContext {
+            halted: true,
+            halt_expires_at_ms: Some(1),
+            ..Default::default()
+        };
+        assert!(!expired.halted_now());
+        assert!(!expired.situation().halted);
+        assert!(!expired.snapshot().halted);
+
+        let until_send = SituationalContext {
+            halted: true,
+            halt_expires_at_ms: None,
+            ..Default::default()
+        };
+        assert!(until_send.halted_now());
     }
 
     #[test]

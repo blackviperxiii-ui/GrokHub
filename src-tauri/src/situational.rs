@@ -71,6 +71,10 @@ struct Fragments {
     halt_latched: bool,
     /// Live Halt was seen true while latched.
     halt_confirmed: bool,
+    /// When a timed Halt hold ends (unix ms). `None` while unconfirmed, after
+    /// clear, or when `haltHoldMin` is 0 (until send). Checked in memory on
+    /// every publish so expiry does not depend on the contention sample.
+    halt_expires_at_ms: Option<u64>,
     print: PrintPhase,
     /// Printer configured; when false and print is None, stays None.
     printers_configured: bool,
@@ -97,6 +101,8 @@ pub(crate) struct TestDiskSources {
     quiet: fn() -> bool,
     halted: fn() -> bool,
     cloud_limited: fn() -> bool,
+    /// Timed Halt deadline while `halted` is true; `None` = until send.
+    halt_expires_at_ms: fn() -> Option<u64>,
 }
 
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -288,27 +294,57 @@ fn refresh_disk_cache(state: &mut State) {
         state.disk.quiet = (disk.quiet)();
         state.disk.halted = (disk.halted)();
         state.disk.cloud_limited = (disk.cloud_limited)();
-        apply_halt_from_cache(&mut state.fragments, state.disk.halted);
+        let expires = if state.disk.halted {
+            (disk.halt_expires_at_ms)()
+        } else {
+            None
+        };
+        apply_halt_from_cache(&mut state.fragments, state.disk.halted, expires);
         return;
     }
     state.disk.quiet = quiet_hours_from_disk(&state.config_dir, now_ms);
-    state.disk.halted = crate::night::halted(&state.config_dir, now_ms);
+    let (halted, expires) = crate::night::halt_view(&state.config_dir, now_ms);
+    state.disk.halted = halted;
     state.disk.cloud_limited = cloud_limited_from_disk(&state.config_dir, now_ms);
-    apply_halt_from_cache(&mut state.fragments, state.disk.halted);
+    apply_halt_from_cache(&mut state.fragments, halted, expires);
 }
 
-/// Apply Halt latch rules from a (cached) live Halt bit.
-fn apply_halt_from_cache(fragments: &mut Fragments, live_halted: bool) {
+/// Apply Halt latch rules from a (cached) live Halt bit and optional deadline.
+fn apply_halt_from_cache(
+    fragments: &mut Fragments,
+    live_halted: bool,
+    expires_at_ms: Option<u64>,
+) {
     if live_halted {
         fragments.halt_latched = true;
         fragments.halt_confirmed = true;
+        fragments.halt_expires_at_ms = expires_at_ms;
     } else if fragments.halt_confirmed {
         // Expiry or resume: live Halt ended after we had confirmed it.
         fragments.halt_latched = false;
         fragments.halt_confirmed = false;
+        fragments.halt_expires_at_ms = None;
     }
     // else: latched but not yet confirmed — keep the sticky Halt until the
     // stamp is readable or note_halt_cleared runs.
+}
+
+/// Clear a timed Halt hold from memory alone when its deadline has passed.
+/// Independent of the contention sample (local models may be off).
+fn expire_halt_if_due(fragments: &mut Fragments, disk: &mut DiskCache, now_ms: u64) {
+    if !fragments.halt_confirmed {
+        return;
+    }
+    let Some(until) = fragments.halt_expires_at_ms else {
+        return;
+    };
+    if now_ms < until {
+        return;
+    }
+    fragments.halt_latched = false;
+    fragments.halt_confirmed = false;
+    fragments.halt_expires_at_ms = None;
+    disk.halted = false;
 }
 
 /// Rebuild and publish the context from in-memory state only.
@@ -331,6 +367,10 @@ fn publish_locked(state: &mut State) {
 
 fn build_from_state(state: &mut State) -> SituationalContext {
     let now_ms = nyx_core::now_ms();
+    // Timed Halt ends in memory even when the contention watch skips samples
+    // (local models off / missing sidecar assets).
+    expire_halt_if_due(&mut state.fragments, &mut state.disk, now_ms);
+
     let src = state.sources.clone();
     let reading = (src.reading)();
     let prev_gpu = state.fragments.gpu_busy;
@@ -378,6 +418,7 @@ fn build_from_state(state: &mut State) -> SituationalContext {
         cloud_limited: state.disk.cloud_limited,
         turn_busy,
         halted,
+        halt_expires_at_ms: state.fragments.halt_expires_at_ms,
         recent_dismissals: dismissals,
         error_streak: state.fragments.error_streak,
         stalled: state.fragments.stalled,
@@ -410,6 +451,7 @@ pub fn note_halt_cleared() {
     mutate_and_publish(|frag, disk| {
         frag.halt_latched = false;
         frag.halt_confirmed = false;
+        frag.halt_expires_at_ms = None;
         disk.halted = false;
     });
 }
@@ -559,11 +601,23 @@ pub fn test_disk_sources(
     quiet: fn() -> bool,
     halted: fn() -> bool,
     cloud_limited: fn() -> bool,
+    halt_expires_at_ms: fn() -> Option<u64>,
 ) -> TestDiskSources {
     TestDiskSources {
         quiet,
         halted,
         cloud_limited,
+        halt_expires_at_ms,
+    }
+}
+
+/// Test helper: set the in-memory Halt deadline without a disk refresh
+/// (simulates local models off / no contention sample).
+#[cfg(test)]
+pub fn force_halt_expires_at(at_ms: u64) {
+    let mut guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = guard.as_mut() {
+        state.fragments.halt_expires_at_ms = Some(at_ms);
     }
 }
 

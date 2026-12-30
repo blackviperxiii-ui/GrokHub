@@ -461,6 +461,12 @@ fn run(config_dir: &Path) {
                 watch = Watch::default();
                 publish(&watch, false);
                 probe = None;
+                // Still notify situational listeners so Halt expiry, quiet
+                // hours, and quota stay current when local models are off or
+                // sidecar assets are missing (no hardware sample this tick).
+                if let Some(listen) = *ON_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) {
+                    listen();
+                }
                 std::thread::sleep(Duration::from_secs(5));
                 continue;
             }
