@@ -876,7 +876,7 @@ export function SendPanel({
             <ul>
               {card.mappings.map((m) => (
                 <li key={m.tool}>
-                  Filament {filaments.find((f) => f.tool === m.tool)?.index ?? m.tool + 1} → Slot {m.slotLabel}
+                  Filament {filaments.find((f) => f.tool === m.tool)?.index ?? m.tool + 1} (T{m.tool}) → Slot {m.slotLabel}
                 </li>
               ))}
             </ul>
