@@ -3565,14 +3565,18 @@ button.danger:not(:disabled)::before {
 .journal,
 .history,
 .devices,
-.agents,
+.agents {
+  width: 100%;
+  max-width: 880px;
+  margin-inline: auto;
+}
+
 .team,
 .skills,
 .imagine,
 .updates-page {
   width: 100%;
-  max-width: 880px;
-  margin-inline: auto;
+  max-width: none;
 }
 
 /* A page opens with its title and, when it has one, a one-line lede. */
@@ -5351,9 +5355,7 @@ label.toggle-row {
 
 .pulse .rows.feed {
   width: 100%;
-  /* Wide enough for body text plus a related image beside it later. */
-  max-width: 880px;
-  margin: 0 auto;
+  margin: 0;
 }
 
 .card.feed-card {
@@ -5810,7 +5812,7 @@ a.feed-title:focus-visible {
 }
 
 .feed-instructions {
-  max-width: 880px;
+  max-width: min(100%, 72ch);
   width: 100%;
   margin: 0 auto;
   flex-direction: column;
@@ -5878,8 +5880,7 @@ a.feed-title:focus-visible {
 /* Pulse Ideas: Muse-style rows, not cards. */
 .pulse .idea-group {
   width: 100%;
-  max-width: 880px;
-  margin: 0 auto;
+  margin: 0;
 }
 
 .pulse .idea-group h3 {
@@ -6564,7 +6565,7 @@ th,
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(200px, 18cqi, 320px)), 1fr));
   gap: 12px;
 }
 
@@ -6614,7 +6615,7 @@ th,
 }
 
 .imagine-gallery:has(.artifact-tile) {
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(240px, 20cqi, 360px)), 1fr));
 }
 
 .artifact-tile {
@@ -12212,6 +12213,13 @@ fieldset.channel label {
   max-width: min(100%, 72ch);
 }
 
+.team.page-shell .rows {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(420px, 32cqi, 600px)), 1fr));
+  gap: var(--page-gap);
+  align-items: stretch;
+}
+
 .automations.page-shell pre,
 .agents.page-shell pre {
   max-width: 100%;
@@ -12228,16 +12236,11 @@ fieldset.channel label {
 }
 
 @container page (min-width: 960px) {
-  .automations.page-shell .rows,
-  .team.page-shell .rows {
+  .automations.page-shell .rows {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
     gap: var(--page-gap);
     align-items: start;
-  }
-
-  .team.page-shell .rows {
-    align-items: stretch;
   }
 
   .agents.page-shell:not(.helpers-panel) .rows {
@@ -12254,6 +12257,13 @@ fieldset.channel label {
 .marketplace.page-shell,
 .mods.page-shell {
   max-width: none;
+}
+
+.skills.page-shell .rows {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(420px, 32cqi, 600px)), 1fr));
+  gap: var(--page-gap);
+  align-items: start;
 }
 
 .marketplace.page-shell {
@@ -12673,10 +12683,10 @@ fieldset.channel label {
   font-size: var(--font-prose);
 }
 
-/* Only a handful of kinds exist, so past 1080p their cards widen instead of
-   leaving empty columns: four across at most. */
+/* Only a handful of kinds exist, so cards widen instead of packing tiny
+   columns: about two on a laptop, three on 1080p, four on 1440p, five on ultrawide. */
 .updates-page.page-shell .rows {
-  --grid-min: max(340px, 23cqi);
+  --grid-min: clamp(420px, 32cqi, 600px);
 }
 
 .updates-page.page-shell .rows > .card {
@@ -12720,7 +12730,6 @@ fieldset.channel label {
 }
 
 @container page (min-width: 960px) {
-  .skills.page-shell .rows,
   .connectors.page-shell .rows,
   .marketplace.page-shell .rows {
     display: grid;
@@ -12800,6 +12809,10 @@ fieldset.channel label {
   min-width: 0;
 }
 
+.pulse.page-shell .card.feed-instructions {
+  max-width: min(100%, 72ch);
+}
+
 .memory.page-shell .memory-view-tabs,
 .pulse.page-shell .pulse-head,
 .pulse.page-shell .switch,
@@ -12843,15 +12856,12 @@ fieldset.channel label {
   }
 }
 
-@container page (min-width: 720px) {
-  .pulse.page-shell .rows.feed,
-  .pulse.page-shell .idea-rows {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
-    grid-auto-flow: dense;
-    gap: var(--page-gap);
-    align-items: start;
-  }
+.pulse.page-shell .rows.feed,
+.pulse.page-shell .idea-rows {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(420px, 32cqi, 600px)), 1fr));
+  gap: var(--page-gap);
+  align-items: start;
 }
 
 @container page (min-width: 1080px) {

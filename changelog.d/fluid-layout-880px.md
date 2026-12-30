@@ -1,0 +1,1 @@
+- Pulse, Team, Skills, Imagine and Updates fill the workspace on wide screens, card grids add columns as the window grows, and running text stays within 72 characters.
