@@ -39,37 +39,44 @@ pub(crate) fn classify_piped(raw: &str, meta: &StepMeta) -> VisibleParts {
 pub(crate) struct VisibleStep {
     step_id: String,
     filter: VisibleReplyFilter,
-    tools_offered: bool,
     /// Answer text already sent as [`LoopEvent::Text`] this step.
     streamed_answer: String,
 }
 
 impl VisibleStep {
-    pub(crate) fn new(conversation_id: &str, turn_no: u32, tools: &[serde_json::Value]) -> Self {
-        let tools_offered = !tools.is_empty();
-        let role = if tools_offered {
-            StepRole::PreTool
-        } else {
-            StepRole::Final
-        };
+    pub(crate) fn new(
+        conversation_id: &str,
+        turn_no: u32,
+        tools: &[serde_json::Value],
+        requested_writing: bool,
+    ) -> Self {
+        // Start as Final so a no-tool reply with tools still offered can stream
+        // and save. [`Self::finish`] switches to PreTool only when the model
+        // actually emitted tool calls.
         let step_id = step_id(conversation_id, turn_no);
         let meta = StepMeta {
             turn_id: conversation_id.to_string(),
             step_id: step_id.clone(),
-            role,
+            role: StepRole::Final,
             offered_tools: offered_tool_names(tools),
+            requested_writing,
             ..StepMeta::default()
         };
         Self {
             step_id,
             filter: VisibleReplyFilter::new(meta),
-            tools_offered,
             streamed_answer: String::new(),
         }
     }
 
-    pub(crate) fn reset(&mut self, conversation_id: &str, turn_no: u32, tools: &[serde_json::Value]) {
-        *self = Self::new(conversation_id, turn_no, tools);
+    pub(crate) fn reset(
+        &mut self,
+        conversation_id: &str,
+        turn_no: u32,
+        tools: &[serde_json::Value],
+        requested_writing: bool,
+    ) {
+        *self = Self::new(conversation_id, turn_no, tools, requested_writing);
     }
 
     pub(crate) fn push_body(
@@ -104,7 +111,7 @@ impl VisibleStep {
     ) -> VisibleParts {
         let role = if interrupted {
             StepRole::Interrupted
-        } else if self.tools_offered && has_tool_calls {
+        } else if has_tool_calls {
             StepRole::PreTool
         } else {
             StepRole::Final
@@ -138,6 +145,7 @@ pub(crate) fn scrub_pretool_assistant(
     conversation_id: &str,
     turn_no: u32,
     offered_tools: &[serde_json::Value],
+    requested_writing: bool,
     last_assistant: &mut String,
     history: &mut Vec<crate::InputItem>,
 ) {
@@ -148,6 +156,7 @@ pub(crate) fn scrub_pretool_assistant(
         step_id: step_id(conversation_id, turn_no),
         role: StepRole::PreTool,
         offered_tools: offered_tool_names(offered_tools),
+        requested_writing,
         ..StepMeta::default()
     };
     let parts = classify_piped(last_assistant, &meta);
@@ -168,6 +177,7 @@ pub(crate) fn polish_final_assistant(
     conversation_id: &str,
     turn_no: u32,
     offered_tools: &[serde_json::Value],
+    requested_writing: bool,
     posted_findings: bool,
     already_recovered: &mut bool,
     last_assistant: &mut String,
@@ -179,6 +189,7 @@ pub(crate) fn polish_final_assistant(
         step_id: step_id(conversation_id, turn_no),
         role: StepRole::Final,
         offered_tools: offered_tool_names(offered_tools),
+        requested_writing,
         ..StepMeta::default()
     };
     if last_assistant.trim() == nyx_core::REPLY_RECOVERY_STATUS

@@ -864,8 +864,9 @@ pub use turn_timeline::{
     turn_needs_timeline, turn_says, views_up_to_last_user, LiveBlock, LiveKind, ToolRow, TurnPart,
 };
 pub use visible_reply::{
-    classify_visible_reply, scrub_leaked_assistant, visible_reply_text, VisibleParts,
-    VisibleReplyFilter, StepMeta, StepRole, FINDINGS_POINT_STATUS, REPLY_RECOVERY_STATUS,
+    classify_visible_reply, scrub_leaked_assistant, user_requested_writing, visible_reply_text,
+    VisibleParts, VisibleReplyFilter, StepMeta, StepRole, FINDINGS_POINT_STATUS,
+    REPLY_RECOVERY_STATUS,
 };
 pub use update_feed::{
     archive_digest, archived_digests, audio_check_card, automate_offer_card, automation_done_card,

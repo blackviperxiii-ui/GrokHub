@@ -243,7 +243,12 @@ import { RetryCountdown } from "./features/openrouter-free/RetryLine";
 import { freeStopOf } from "./features/openrouter-free/stop";
 import { LiveTimer, TraceTree } from "./features/trace-tree/TraceTree";
 import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
-import { classifyVisibleReply, hasLeakSignal, visibleReplyText } from "./features/chat/visibleReply";
+import {
+  classifyVisibleReply,
+  hasLeakSignal,
+  userRequestedWriting,
+  visibleReplyText,
+} from "./features/chat/visibleReply";
 import { projectRunRows } from "./features/chat/runGroups";
 import {
   clearComposerDrafts,
@@ -562,6 +567,14 @@ function scrubAssistantText(text: string): string {
   );
 }
 
+function lastUserAsk(items: Item[]): string {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item?.kind === "user") return item.text;
+  }
+  return "";
+}
+
 function pushStreamingAssistant(items: Item[], chunk: string): Item[] {
   const last = items[items.length - 1];
   let joinedRaw =
@@ -570,7 +583,10 @@ function pushStreamingAssistant(items: Item[], chunk: string): Item[] {
     joinedRaw = collapseExactRepeat(joinedRaw);
   }
   const scrubbed = scrubAssistantText(joinedRaw);
-  const parts = classifyVisibleReply(scrubbed, { role: "Final" });
+  const parts = classifyVisibleReply(scrubbed, {
+    role: "Final",
+    requestedWriting: userRequestedWriting(lastUserAsk(items)),
+  });
   const visible = parts.answer;
   const hold =
     parts.leaked && !visible.trim() && hasLeakSignal(scrubbed);
@@ -592,51 +608,59 @@ function pushStreamingAssistant(items: Item[], chunk: string): Item[] {
 
 /** A saved chat's lines as the log shows them. */
 export function itemsFrom(transcript: Transcript): Item[] {
-  return transcript.lines.flatMap((line): Item[] => {
-    if (hideHarnessLine(line.role, line.text)) return [];
+  let lastAsk = "";
+  const out: Item[] = [];
+  for (const line of transcript.lines) {
+    if (hideHarnessLine(line.role, line.text)) continue;
     if (line.role === "user") {
       const display = displayPromptText(line.text);
-      return [
-        {
-          kind: "user",
-          text: display,
-          ...(display !== line.text ? { sent: line.text } : {}),
-          ...(line.id ? { msgId: line.id } : {}),
-          ...(line.replyTo ? { replyTo: line.replyTo } : {}),
-          ...(line.reactions?.length ? { reactions: line.reactions } : {}),
-        },
-      ];
+      lastAsk = display;
+      out.push({
+        kind: "user",
+        text: display,
+        ...(display !== line.text ? { sent: line.text } : {}),
+        ...(line.id ? { msgId: line.id } : {}),
+        ...(line.replyTo ? { replyTo: line.replyTo } : {}),
+        ...(line.reactions?.length ? { reactions: line.reactions } : {}),
+      });
+      continue;
     }
-    if (line.role === "tools") return savedTraceItems(line);
+    if (line.role === "tools") {
+      out.push(...savedTraceItems(line));
+      continue;
+    }
     if (line.role === "thought") {
       const scrubbed = {
         ...line,
         text: scrubAssistantText(line.text),
       };
-      if (!scrubbed.text.trim()) return [];
-      return savedTraceItems(scrubbed);
+      if (!scrubbed.text.trim()) continue;
+      out.push(...savedTraceItems(scrubbed));
+      continue;
     }
     const scrubbed = scrubAssistantText(line.text);
-    const parts = classifyVisibleReply(scrubbed);
+    const parts = classifyVisibleReply(scrubbed, {
+      requestedWriting: userRequestedWriting(lastAsk),
+    });
     if (parts.leaked && !parts.answer.trim()) {
       const inner = [parts.thought, parts.commentary].filter((t) => t.trim()).join("\n\n").trim();
-      if (!inner) return [];
-      return [{ kind: "thought", text: inner, ...(line.id ? { msgId: line.id } : {}) }];
+      if (!inner) continue;
+      out.push({ kind: "thought", text: inner, ...(line.id ? { msgId: line.id } : {}) });
+      continue;
     }
     const text = (parts.answer || scrubbed).trim();
-    if (!text) return [];
-    return [
-      {
-        kind: "assistant",
-        text,
-        streaming: false,
-        ...(line.picture ? { picture: line.picture } : {}),
-        ...(line.unverified?.length ? { unverified: line.unverified } : {}),
-        ...(line.id ? { msgId: line.id } : {}),
-        ...(line.reactions?.length ? { reactions: line.reactions } : {}),
-      },
-    ];
-  });
+    if (!text) continue;
+    out.push({
+      kind: "assistant",
+      text,
+      streaming: false,
+      ...(line.picture ? { picture: line.picture } : {}),
+      ...(line.unverified?.length ? { unverified: line.unverified } : {}),
+      ...(line.id ? { msgId: line.id } : {}),
+      ...(line.reactions?.length ? { reactions: line.reactions } : {}),
+    });
+  }
+  return out;
 }
 
 /** How many more older lines each Show earlier loads. */
@@ -707,7 +731,9 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
       return pushStreamingAssistant(items, event.text);
     case "textReplace": {
       const scrubbed = scrubAssistantText(event.text);
-      const visible = visibleReplyText(scrubbed);
+      const visible = visibleReplyText(scrubbed, {
+        requestedWriting: userRequestedWriting(lastUserAsk(items)),
+      });
       let at = -1;
       for (let i = items.length - 1; i >= 0; i--) {
         const item = items[i];

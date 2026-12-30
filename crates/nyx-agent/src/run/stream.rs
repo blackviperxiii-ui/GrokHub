@@ -326,7 +326,13 @@ pub(super) fn stream_and_decode_step(
     // What the chat showed of this reply, kept if the reply fails partway.
     let mut shown = String::new();
     let mut held_text = String::new();
-    let mut visible = VisibleStep::new(input.conversation_id, state.turns, &prepared.req.tools);
+    let requested_writing = nyx_core::user_requested_writing(user_text);
+    let mut visible = VisibleStep::new(
+        input.conversation_id,
+        state.turns,
+        &prepared.req.tools,
+        requested_writing,
+    );
     let mut tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
     // Local and compatible models put their thinking in content; fold it into the
     // Thought panel even when the tags split across chunks or never close.
@@ -374,7 +380,12 @@ pub(super) fn stream_and_decode_step(
                 held_text.clear();
                 tool_tags = nyx_core::tool_tags::ToolTagFilter::new();
                 think_tags = nyx_core::ThinkTagFold::new();
-                visible.reset(input.conversation_id, state.turns, &prepared.req.tools);
+                visible.reset(
+                    input.conversation_id,
+                    state.turns,
+                    &prepared.req.tools,
+                    requested_writing,
+                );
                 if showed {
                     on_event(LoopEvent::DraftDropped);
                 }
@@ -519,6 +530,7 @@ pub(super) fn stream_and_decode_step(
                     step_id: visible_stream::step_id(input.conversation_id, state.turns),
                     role: nyx_core::StepRole::Interrupted,
                     offered_tools: visible_stream::offered_tool_names(&state.last_tools),
+                    requested_writing,
                     ..StepMeta::default()
                 };
                 if let Some(text) = visible_stream::assistant_history_text(&shown, &meta) {
@@ -645,15 +657,18 @@ pub(super) fn stream_and_decode_step(
         && crate::route::cost_aware::on_free_lane(input.conversation_id);
     history.extend(turn.reasoning_items.iter().cloned());
     if !turn.text.is_empty() {
+        // PreTool only when this step actually emitted tool calls — tools
+        // merely offered must not empty a normal final reply from history.
         let save_meta = StepMeta {
             turn_id: input.conversation_id.to_string(),
             step_id: visible_stream::step_id(input.conversation_id, state.turns),
-            role: if prepared.req.tools.is_empty() {
+            role: if turn.calls.is_empty() {
                 nyx_core::StepRole::Final
             } else {
                 nyx_core::StepRole::PreTool
             },
             offered_tools: visible_stream::offered_tool_names(&prepared.req.tools),
+            requested_writing,
             ..StepMeta::default()
         };
         if let Some(text) = visible_stream::assistant_history_text(&turn.text, &save_meta) {

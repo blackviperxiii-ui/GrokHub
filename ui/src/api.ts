@@ -261,7 +261,6 @@ export type ChatEvent =
   /** The current attempt's text is dropped. The streaming bubble keeps only
    * text from before that attempt. */
   | { kind: "draftDropped" }
-  | { kind: "textReplace"; stepId: string; text: string }
   /** The reply stopped partway. `resuming`: the next free model goes on by itself. */
   | { kind: "interrupted"; resuming: boolean }
   /** The model's thinking as it streams; never part of the reply. */

@@ -72,9 +72,158 @@ const TAG_PAIRS: Array<{ open: string; close: string[] }> = [
   { open: "[THINK]", close: ["[/THINK]"] },
 ];
 
+type LabelKind = "thought" | "tool" | "say";
+
+function isLabelDecoration(c: string): boolean {
+  return "*#[]<>`/".includes(c);
+}
+
+function isFenceLine(line: string): boolean {
+  const t = line.trimStart();
+  return t.startsWith("```") || t.startsWith("~~~");
+}
+
+/** Port of nyx_core::turn_timeline::label_at for common TURN_* spellings. */
+function labelAt(s: string): { kind: LabelKind; len: number } | undefined {
+  let i = 0;
+  while (i < s.length && (isLabelDecoration(s[i]!) || s[i] === " ")) i += 1;
+  if (!s.slice(i, i + 4).toLowerCase().startsWith("turn")) return undefined;
+  i += 4;
+  if (i < s.length && "_ -".includes(s[i]!)) i += 1;
+  const kinds: Array<[string, LabelKind]> = [
+    ["thought", "thought"],
+    ["tool", "tool"],
+    ["say", "say"],
+  ];
+  let kind: LabelKind | undefined;
+  for (const [word, k] of kinds) {
+    if (s.slice(i, i + word.length).toLowerCase() === word) {
+      kind = k;
+      i += word.length;
+      break;
+    }
+  }
+  if (!kind) return undefined;
+  if (s[i] === "s" || s[i] === "S") i += 1;
+  const next = s[i];
+  if (next && /[a-z0-9_]/i.test(next)) return undefined;
+  while (i < s.length && isLabelDecoration(s[i]!)) i += 1;
+  if (s[i] === ":") {
+    i += 1;
+    while (i < s.length && isLabelDecoration(s[i]!)) i += 1;
+  } else if (s.slice(i).trim() !== "") {
+    return undefined;
+  }
+  return { kind, len: i };
+}
+
+function labelsIn(line: string): Array<{ at: number; kind: LabelKind; end: number }> {
+  const found: Array<{ at: number; kind: LabelKind; end: number }> = [];
+  let from = 0;
+  while (from < line.length) {
+    let at = -1;
+    for (let i = from; i < line.length; i++) {
+      const ch = line[i]!;
+      if (isLabelDecoration(ch) || line.slice(i, i + 4).toLowerCase() === "turn") {
+        at = i;
+        break;
+      }
+    }
+    if (at < 0) break;
+    const prev = at === 0 ? "" : line[at - 1]!;
+    const startsWord = at === 0 || /\s/.test(prev) || isLabelDecoration(prev);
+    const hit = startsWord ? labelAt(line.slice(at)) : undefined;
+    if (hit) {
+      found.push({ at, kind: hit.kind, end: at + hit.len });
+      from = at + hit.len;
+    } else {
+      from = at + 1;
+    }
+  }
+  return found;
+}
+
+/**
+ * Port of `strip_turn_labels_keep_blank`: keep SAY text, drop THOUGHT/TOOL,
+ * never promote thought-only leftovers into the answer.
+ */
 function stripTurnLabelsKeepBlank(text: string): string {
-  if (!/\bTURN_(SAY|THOUGHT|TOOL)\b/i.test(text)) return text;
-  return text;
+  if (!/turn/i.test(text)) return text;
+  type Mode = "say" | "thought" | "tool";
+  let mode: Mode = "say";
+  let thoughtEndsAtBlank = false;
+  const says: string[][] = [[]];
+  let fence = false;
+  const pushSay = (line: string) => {
+    says[says.length - 1]!.push(line);
+  };
+  for (const line of text.split("\n")) {
+    if (fence || isFenceLine(line)) {
+      if (isFenceLine(line)) fence = !fence;
+      if (mode === "say") pushSay(line);
+      continue;
+    }
+    if (!line.trim()) {
+      if (mode === "thought" && thoughtEndsAtBlank) {
+        mode = "say";
+        says.push([]);
+      } else if (mode === "tool") {
+        mode = "say";
+        says.push([]);
+      } else if (mode === "say") {
+        pushSay("");
+      }
+      continue;
+    }
+    const labels = labelsIn(line);
+    if (!labels.length) {
+      if (mode === "say") pushSay(line);
+      continue;
+    }
+    let kept = "";
+    let cursor = 0;
+    for (const { at, kind, end } of labels) {
+      const piece = line.slice(cursor, at);
+      if (mode === "say") kept += piece;
+      const atLineStart = !line.slice(0, at).trim();
+      if (kind === "say") {
+        if (mode !== "say") {
+          if (kept.trim()) {
+            pushSay(kept.trimEnd());
+            kept = "";
+          }
+          says.push([]);
+        }
+        mode = "say";
+      } else if (kind === "thought") {
+        mode = "thought";
+        thoughtEndsAtBlank = !atLineStart;
+      } else {
+        mode = "tool";
+      }
+      cursor = end;
+    }
+    const rest = line.slice(cursor);
+    if (mode === "say") kept += rest;
+    const cleaned = kept.split(/\s+/).filter(Boolean).join(" ");
+    if (cleaned) pushSay(cleaned);
+  }
+  return says
+    .map((lines) => lines.join("\n").trim())
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/** Port of nyx_core::user_requested_writing. */
+export function userRequestedWriting(ask: string): boolean {
+  const t = ask.toLowerCase();
+  const has = (s: string) => t.includes(s);
+  if (has("draft") || has("compose") || has("outline")) return true;
+  const artifact =
+    has("email") || has("message") || has("post") || has("letter") || has("tweet") || has("reply");
+  const verb = has("write") || has("send me") || has("give me") || has("make me");
+  if (artifact && verb) return true;
+  return has("word count") || has("explain the prompt") || has("show me a draft");
 }
 
 function quoted(text: string, at: number, tag: string): boolean {
@@ -278,6 +427,8 @@ function stripChipLeakNoise(text: string): string {
       }
       rest = rest.slice(end);
     } else {
+      // Unclosed: drop from open tag onward (matches nyx_core::visible_reply).
+      rest = "";
       break;
     }
   }

@@ -236,6 +236,27 @@ pub fn scrub_leaked_assistant(text: &str) -> VisibleParts {
     classify_visible_reply(text, &StepMeta::default())
 }
 
+/// Whether the user's ask explicitly wants a draft, email, message, post,
+/// outline, quote, or similar writing the filter must not treat as self-talk.
+pub fn user_requested_writing(ask: &str) -> bool {
+    let t = ask.to_ascii_lowercase();
+    let has = |s: &str| t.contains(s);
+    if has("draft") || has("compose") || has("outline") {
+        return true;
+    }
+    let artifact = has("email")
+        || has("message")
+        || has("post")
+        || has("letter")
+        || has("tweet")
+        || has("reply");
+    let verb = has("write") || has("send me") || has("give me") || has("make me");
+    if artifact && verb {
+        return true;
+    }
+    has("word count") || has("explain the prompt") || has("show me a draft")
+}
+
 fn merge_sealed(mut parts: VisibleParts, meta: &StepMeta) -> VisibleParts {
     if !meta.sealed_reasoning.is_empty() {
         let seal = meta.sealed_reasoning.trim();
@@ -492,6 +513,7 @@ fn strip_chip_leak_noise(text: &str) -> String {
             rest = &rest[end..];
         } else {
             // Unclosed: drop from open tag onward for leak scrubbing.
+            rest = "";
             break;
         }
     }
@@ -788,6 +810,35 @@ mod tests {
         let parts = classify_visible_reply(draft, &meta);
         assert!(parts.answer.contains("Dear team"), "{:?}", parts);
         assert!(!parts.leaked);
+    }
+
+    #[test]
+    fn user_requested_writing_detects_draft_asks() {
+        assert!(user_requested_writing("Draft an email to the team about the outage."));
+        assert!(user_requested_writing("Write a message I can post."));
+        assert!(user_requested_writing("Compose a letter and keep a word count."));
+        assert!(!user_requested_writing("Check this PC and suggest a tune-up."));
+        assert!(!user_requested_writing("Write a file named note.txt with hello."));
+    }
+
+    #[test]
+    fn unclosed_chips_are_dropped_from_answers() {
+        let text = "Hello.\n<chips>\nstatus unfinished";
+        let parts = classify_visible_reply(text, &StepMeta::default());
+        assert_eq!(parts.answer, "Hello.");
+        assert!(!parts.answer.contains("<chips>"));
+    }
+
+    #[test]
+    fn turn_labels_are_stripped_without_promoting_thoughts() {
+        let text = "TURN_THOUGHT:\nplanning the reply\nTURN_SAY:\nDisk checks look fine.";
+        let parts = classify_visible_reply(text, &StepMeta::default());
+        assert!(parts.answer.contains("Disk checks look fine"), "{:?}", parts);
+        assert!(!parts.answer.contains("planning the reply"), "{:?}", parts);
+
+        let thought_only = "TURN_THOUGHT:\nonly thinking here";
+        let parts = classify_visible_reply(thought_only, &StepMeta::default());
+        assert!(parts.answer.trim().is_empty(), "{:?}", parts);
     }
 
     #[test]

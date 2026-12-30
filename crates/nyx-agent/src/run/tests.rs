@@ -14252,6 +14252,61 @@ impl ModelClient for ProviderShaped {
 }
 
 #[test]
+fn offered_tools_without_calls_keep_final_reply_in_history() {
+    let dir = workspace("visible-reply-offered-no-call");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    // Script still offers tools via the normal gate (tools are on), but this
+    // turn only replies — no function call. The clean answer must stay saved.
+    let script = said(&["Disk checks look fine. I'd take a restore point first."]);
+    let (_, history, events) = run(&script, &dir, 4, &CancelToken::new(), &SteerQueue::new(), &NeverHalt);
+    assert_eq!(visible_reply(&events), "Disk checks look fine. I'd take a restore point first.");
+    let stored = input_text(&history);
+    assert!(
+        stored.contains("Disk checks look fine"),
+        "final reply dropped from history when tools were only offered: {stored}"
+    );
+    assert!(
+        !history.iter().any(|item| matches!(item, InputItem::FunctionCall { .. })),
+        "{history:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn requested_writing_preserves_user_asked_drafts() {
+    let dir = workspace("visible-reply-requested-draft");
+    let _guard = crate::perm::ConfigGuard::set(dir.join("config"));
+    let draft = "Draft:\nDear team,\nPlease review the outage notes.\nCount: ~60 words.\nFinal reply:\nThanks,\nNyx";
+    let script = Script {
+        turns: Mutex::new(vec![ScriptTurn::text(draft)]),
+        seen: Mutex::new(Vec::new()),
+        cancel_on_text: false,
+        steer: None,
+    };
+    let (out, history, events) = run_prompt(
+        &script,
+        &dir,
+        4,
+        &CancelToken::new(),
+        &SteerQueue::new(),
+        &NeverHalt,
+        "Draft an email to the team about the outage.",
+    );
+    assert_eq!(out.stop, StopReason::EndTurn);
+    let reply = visible_reply(&events);
+    assert!(
+        reply.contains("Dear team") && reply.contains("Count: ~60 words"),
+        "requested draft was stripped: {reply:?}"
+    );
+    assert!(
+        input_text(&history).contains("Dear team"),
+        "draft missing from history: {}",
+        input_text(&history)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn providers_keep_reasoning_separate_and_filter_content_leaks() {
     for (label, reasoning, content, expect_reply) in [
         (

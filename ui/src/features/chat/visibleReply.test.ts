@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import FIXTURE from "./fixtures/reported_tuneup_monologue.txt?raw";
-import { classifyVisibleReply, visibleReplyText, type StepMeta } from "./visibleReply";
+import {
+  classifyVisibleReply,
+  userRequestedWriting,
+  visibleReplyText,
+  type StepMeta,
+} from "./visibleReply";
 
 const BANNED = [
   "This turn's required elements",
@@ -61,5 +66,37 @@ describe("visibleReply fixture", () => {
     const once = visibleReplyText(FIXTURE);
     expect(visibleReplyText(once)).toBe(once);
     assertNoBanned(once);
+  });
+
+  it("strips turn labels and drops unclosed chips like Rust", () => {
+    const labeled = "TURN_THOUGHT:\nplanning the reply\nTURN_SAY:\nDisk checks look fine.";
+    const labeledParts = classifyVisibleReply(labeled);
+    expect(labeledParts.answer).toContain("Disk checks look fine");
+    expect(labeledParts.answer.includes("planning the reply")).toBe(false);
+
+    const thoughtOnly = classifyVisibleReply("TURN_THOUGHT:\nonly thinking here");
+    expect(thoughtOnly.answer.trim()).toBe("");
+
+    // Closed chips with real payload stay for chip_trailer (Rust keeps them too).
+    const closed = 'Hello <chips>[{"name":"x"}]</chips> world';
+    expect(visibleReplyText(closed)).toContain("<chips>");
+
+    const open = classifyVisibleReply("Hello.\n<chips>\nstatus unfinished");
+    expect(open.answer).toBe("Hello.");
+    expect(open.answer.includes("<chips>")).toBe(false);
+  });
+
+  it("userRequestedWriting detects multi-signal drafting asks", () => {
+    expect(userRequestedWriting("Please draft an email to the team")).toBe(true);
+    expect(userRequestedWriting("What is the disk usage?")).toBe(false);
+  });
+
+  it("keeps a normal Final reply when tools were only offered", () => {
+    const parts = classifyVisibleReply("Disk is fine.", {
+      role: "Final",
+      offeredTools: ["bash"],
+    });
+    expect(parts.answer).toBe("Disk is fine.");
+    expect(parts.leaked).toBe(false);
   });
 });

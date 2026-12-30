@@ -1325,6 +1325,7 @@ fn run_turn(
             input.conversation_id,
             state.turns,
             &state.last_tools,
+            nyx_core::user_requested_writing(user_text),
             &mut last_assistant,
             history,
         );

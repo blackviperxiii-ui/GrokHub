@@ -671,6 +671,7 @@ pub(super) fn handle_empty_reply(
         input.conversation_id,
         state.turns,
         &state.last_tools,
+        nyx_core::user_requested_writing(user_text),
         kept.fresh.posted_findings(),
         &mut state.visible_reply_recovery,
         &mut final_reply,
