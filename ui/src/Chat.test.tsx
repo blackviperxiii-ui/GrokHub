@@ -3799,6 +3799,79 @@ describe("Chat history", () => {
     ]);
   });
 
+  it("hides compaction summary, ledger and standing rules on reload", () => {
+    const compacted: Transcript = {
+      ...SAVED,
+      lines: [
+        { role: "user", text: "fix the dock" },
+        { role: "assistant", text: "On it." },
+        { role: "user", text: "and the bar" },
+        { role: "assistant", text: "Done." },
+        {
+          role: "user",
+          text:
+            "This session is being continued from a previous conversation that ran out of context. " +
+            "The summary below covers the earlier portion of the conversation.\n\n" +
+            "<conversation_summary>\nFixed the dock and the bar.\n</conversation_summary>",
+        },
+        {
+          role: "user",
+          text: "<harness_ledger>\nKept by the app from the tool calls themselves.\nFiles written:\n- /home/user/SPEC.md\n</harness_ledger>",
+        },
+        {
+          role: "user",
+          text: "<standing_rules>\nKeep it short.\n<dangerous_actions>\nnone\n</dangerous_actions>\n</standing_rules>",
+        },
+        {
+          role: "user",
+          text: "<dangerous_actions>\nnone\n</dangerous_actions>",
+        },
+        { role: "user", text: "now the roof" },
+        {
+          role: "assistant",
+          text: "Roof done.\n<harness_ledger>\nFiles written:\n- a.rs\n</harness_ledger>",
+        },
+        {
+          role: "thought",
+          text: "Planning.\n<standing_rules>\nKeep short.\n</standing_rules>",
+        },
+        { role: "user", text: "what does a <standing_rules> tag mean?" },
+      ],
+    };
+    const items = itemsFrom(compacted);
+    expect(items).toEqual([
+      { kind: "user", text: "fix the dock" },
+      { kind: "assistant", text: "On it.", streaming: false },
+      { kind: "user", text: "and the bar" },
+      { kind: "assistant", text: "Done.", streaming: false },
+      { kind: "user", text: "now the roof" },
+      { kind: "assistant", text: "Roof done.", streaming: false },
+      { kind: "thought", text: "Planning." },
+      { kind: "user", text: "what does a <standing_rules> tag mean?" },
+    ]);
+    // Artifact-only bubbles are gone; a normal ask that names a tag still shows.
+    expect(items.some((i) => i.kind === "user" && i.text.startsWith("<standing_rules>"))).toBe(
+      false,
+    );
+    expect(items.some((i) => i.kind === "user" && i.text.startsWith("<harness_ledger>"))).toBe(
+      false,
+    );
+    expect(items.some((i) => i.kind === "user" && i.text.startsWith("<dangerous_actions>"))).toBe(
+      false,
+    );
+    expect(
+      items.some(
+        (i) =>
+          i.kind === "user" &&
+          i.text.startsWith("This session is being continued from a previous conversation"),
+      ),
+    ).toBe(false);
+    const roof = items.find(
+      (i) => i.kind === "assistant" && "text" in i && i.text.startsWith("Roof done"),
+    );
+    expect(roof && "text" in roof ? roof.text : "").toBe("Roof done.");
+  });
+
   it("replaces leaked stall Blocked harness text with a friendly line", () => {
     const harness =
       "Blocked after 5 recovery attempts: tool web_search failed twice with `Web search found no source that answered`. Tell the user exactly what is blocked and what is needed to continue.";
