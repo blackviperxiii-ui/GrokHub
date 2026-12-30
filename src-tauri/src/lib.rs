@@ -6378,6 +6378,7 @@ pub fn run() {
             print_lab::camera::print_lab_camera_snapshot,
             print_lab::camera::print_lab_camera_save_snapshot,
             clipboard::copy_clipboard_image,
+            print_lab::vision::print_lab_vision_models,
             print_lab::vision::print_lab_vision_start,
             print_lab::vision::print_lab_vision_frame,
             print_lab::vision::print_lab_vision_dismiss,

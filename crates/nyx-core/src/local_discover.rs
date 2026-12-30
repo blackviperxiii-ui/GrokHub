@@ -23,6 +23,9 @@ pub struct FoundModel {
     pub sha256: Option<String>,
     /// Why the GGUF safety scanner blocked this file, if any.
     pub blocked: Option<String>,
+    /// It has what it needs to read pictures: a vision projector beside it,
+    /// in its Ollama manifest, or built into the file.
+    pub vision: bool,
 }
 
 /// Folders deeper than this under a root are not walked.
@@ -76,6 +79,44 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// `name` in lower-case letters and digits, without `.gguf`.
+fn squash(name: &str) -> String {
+    name.to_ascii_lowercase()
+        .trim_end_matches(".gguf")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect()
+}
+
+/// A vision projector for `model` sits beside it. LM Studio keeps one model
+/// per folder, so any projector there is its own. A shared folder holds many
+/// models, so there the projector has to name this one.
+fn projector_beside(model: &Path, source: Source) -> bool {
+    let (Some(dir), Some(name)) = (model.parent(), model.file_name().and_then(|n| n.to_str()))
+    else {
+        return false;
+    };
+    let model = squash(name);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let file = e.file_name().to_string_lossy().to_ascii_lowercase();
+        if !file.ends_with(".gguf") || !file.contains("mmproj") {
+            return false;
+        }
+        if source == Source::LmStudio {
+            return true;
+        }
+        let squashed = squash(&file).replace("mmproj", "");
+        let base = ["bf16", "f16", "f32", "q80"]
+            .iter()
+            .find_map(|q| squashed.strip_suffix(q))
+            .unwrap_or(&squashed);
+        !matches!(base, "" | "model") && model.starts_with(base)
+    })
+}
+
 fn found(root: &Path, path: PathBuf, source: Source) -> Option<FoundModel> {
     let bytes = fs::metadata(&path).ok()?.len();
     let name = path
@@ -84,6 +125,7 @@ fn found(root: &Path, path: PathBuf, source: Source) -> Option<FoundModel> {
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|| path.display().to_string());
     let blocked = crate::gguf_scan::scan_file(&path).err();
+    let vision = projector_beside(&path, source);
     Some(FoundModel {
         name,
         path,
@@ -91,7 +133,13 @@ fn found(root: &Path, path: PathBuf, source: Source) -> Option<FoundModel> {
         source,
         sha256: None,
         blocked,
+        vision,
     })
+}
+
+/// One model file the user added, wherever it is.
+pub fn added_file(path: &Path) -> Option<FoundModel> {
+    found(path.parent()?, path.to_path_buf(), Source::Folder)
 }
 
 /// Every model GGUF under `roots`, named by its path under the root.
@@ -103,6 +151,18 @@ pub fn scan_folders(roots: &[PathBuf], source: Source) -> Vec<FoundModel> {
         out.extend(files.into_iter().filter_map(|p| found(root, p, source)));
     }
     out
+}
+
+/// The GGUF header at `path` lists vision layers of its own.
+fn has_vision(path: &Path) -> bool {
+    fs::File::open(path).is_ok_and(|f| {
+        crate::gguf::parse_header_scan(
+            &mut std::io::BufReader::new(f),
+            false,
+            crate::gguf::GgufExpect::Llm,
+        )
+        .is_ok_and(|info| info.vision)
+    })
 }
 
 /// Ollama models: each manifest under `manifests/<registry>/<namespace>/<name>/<tag>`
@@ -123,9 +183,8 @@ pub fn scan_ollama(root: &Path) -> Vec<FoundModel> {
             };
             let json: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(&m).ok()?).ok()?;
-            let digest = json
-                .get("layers")?
-                .as_array()?
+            let layers = json.get("layers")?.as_array()?;
+            let digest = layers
                 .iter()
                 .find(|l| {
                     l.get("mediaType").and_then(|t| t.as_str())
@@ -146,6 +205,10 @@ pub fn scan_ollama(root: &Path) -> Vec<FoundModel> {
                 format!("{ns}/{name}:{tag}")
             };
             let blocked = crate::gguf_scan::scan_file(&path).err();
+            let vision = layers.iter().any(|l| {
+                l.get("mediaType").and_then(|t| t.as_str())
+                    == Some("application/vnd.ollama.image.projector")
+            }) || has_vision(&path);
             Some(FoundModel {
                 name,
                 path,
@@ -153,6 +216,7 @@ pub fn scan_ollama(root: &Path) -> Vec<FoundModel> {
                 source: Source::Ollama,
                 sha256: Some(hex),
                 blocked,
+                vision,
             })
         })
         .collect()
@@ -326,6 +390,67 @@ mod tests {
             .map(|f| f.path)
             .collect();
         assert_eq!(found, vec![models.join(chat.file)]);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_model_reads_pictures_only_with_a_projector_of_its_own() {
+        let home = tmp("vision");
+        let lm = home.join(".lmstudio/models/maker");
+        put(&lm.join("Eyes-GGUF/Eyes-8B-Q4_K_M.gguf"), b"m");
+        put(&lm.join("Eyes-GGUF/mmproj-F16.gguf"), b"p");
+        put(&lm.join("Text-GGUF/Text-8B-Q4_K_M.gguf"), b"m");
+        // A folder with many models: only the one the projector names.
+        let mine = home.join("mine");
+        put(&mine.join("Look3VL-8B-Instruct-Q4_K_M.gguf"), b"m");
+        put(&mine.join("mmproj-Look3VL-8B-Instruct-F16.gguf"), b"p");
+        put(&mine.join("mmproj-model-f16.gguf"), b"p");
+        put(&mine.join("Plain-7B.gguf"), b"m");
+
+        // Ollama: a projector layer, a reader inside the file, and neither.
+        let ollama = home.join(".ollama/models");
+        let mut built_in = tiny_gguf("sees");
+        built_in[16] = 2;
+        let key = "sees.vision.block_count";
+        built_in.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        built_in.extend_from_slice(key.as_bytes());
+        built_in.extend_from_slice(&4u32.to_le_bytes());
+        built_in.extend_from_slice(&27u32.to_le_bytes());
+        for (name, hex, body, projector) in [
+            ("layered", "a", tiny_gguf("llama"), true),
+            ("built-in", "b", built_in, false),
+            ("text", "c", tiny_gguf("llama"), false),
+        ] {
+            let digest = hex.repeat(64);
+            put(&ollama.join(format!("blobs/sha256-{digest}")), &body);
+            let extra = if projector {
+                r#",{"mediaType":"application/vnd.ollama.image.projector","digest":"sha256:d"}"#
+            } else {
+                ""
+            };
+            put(
+                &ollama.join(format!("manifests/registry.ollama.ai/library/{name}/8b")),
+                format!(
+                    r#"{{"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:{digest}"}}{extra}]}}"#
+                )
+                .as_bytes(),
+            );
+        }
+
+        let got: Vec<(String, bool)> = discover(&home, None, std::slice::from_ref(&mine))
+            .into_iter()
+            .map(|m| (m.name, m.vision))
+            .collect();
+        let want = [
+            ("maker/Eyes-GGUF/Eyes-8B-Q4_K_M.gguf", true),
+            ("maker/Text-GGUF/Text-8B-Q4_K_M.gguf", false),
+            ("built-in:8b", true),
+            ("layered:8b", true),
+            ("text:8b", false),
+            ("Look3VL-8B-Instruct-Q4_K_M.gguf", true),
+            ("Plain-7B.gguf", false),
+        ];
+        assert_eq!(got, want.map(|(name, vision)| (name.to_string(), vision)));
         let _ = fs::remove_dir_all(home);
     }
 
