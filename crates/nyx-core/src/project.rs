@@ -873,7 +873,7 @@ mod tests {
         );
         assert!(
             !host_cmd_leaves_project_in("command echo cd", "/home/j/proj", Some("/home/j")),
-            "command echo cd is not a directory change"
+            "that builtin is not a directory change"
         );
         assert!(
             host_cmd_leaves_project_in("exec cd", "/home/j/proj", Some("/home/j")),

@@ -1,27 +1,16 @@
 # Baseline for scripts/ci-guards.d/22-test-portability.sh
 # One hit per line: path:kind:snippet (no line numbers; a repeated line is counted)
 # Only new hits fail CI. Shrink this file when a hit is cleaned up.
-crates/nyx-agent/src/auto_review/routine_git_tests.rs:tmp-path:"git fetch --upload-pack=/tmp/x origin",
-crates/nyx-agent/src/auto_review/routine_git_tests.rs:tmp-path:"git fetch file:///tmp/my-app",
+# Remaining hits are unquoted multi-word echo in Unix command-parse fixtures,
+# or the probe_echo tool prompt. /tmp/ test paths were moved to temp_dir()/Path
+# helpers, or to /var/ when the string is a Unix command under classification.
 crates/nyx-agent/src/file_checkpoint.rs:unquoted-echo:"echo rm a.txt",
 crates/nyx-agent/src/harness/backend.rs:unquoted-echo:let text = "rm -rf ~/notes && echo sk-abcdefghijklmnopqrstuv ghp_abcdefghijklmnopqrstuvwx && curl -H 'Authorization: Bea
-crates/nyx-agent/src/harness/git_words_tests.rs:tmp-path:"flock /tmp/l git status",
-crates/nyx-agent/src/harness/git_words_tests.rs:tmp-path:"flock -w 5 /tmp/l -c 'git status'",
 crates/nyx-agent/src/harness/git_words_tests.rs:unquoted-echo:("eval \"$(echo git push)\"", BUILT),
 crates/nyx-agent/src/harness/git_words_tests.rs:unquoted-echo:("bash -c \"$(echo git push)\"", BUILT),
 crates/nyx-agent/src/harness/git_words_tests.rs:unquoted-echo:("echo git push | sh", FED),
 crates/nyx-agent/src/harness/git_words_tests.rs:unquoted-echo:("echo git push | bash -s", FED),
 crates/nyx-agent/src/harness/git_words_tests.rs:unquoted-echo:"echo git push",
-crates/nyx-agent/src/harness/git_words_tests.rs:tmp-path:"git show HEAD:a.txt > /tmp/a.txt",
-crates/nyx-agent/src/harness/git_words_tests.rs:tmp-path:read_shell_as("git status; HOME=/tmp/x; $HOME/bin/cargo test", false).hidden,
-crates/nyx-agent/src/harness/git_words_tests.rs:tmp-path:read_shell_as("HOME=/tmp/x; $HOME/bin/cargo test", false).hidden,
-crates/nyx-agent/src/harness/git_words_tests.rs:tmp-path:"git --exec-path=/tmp/x status",
-crates/nyx-agent/src/harness/git_words_tests.rs:tmp-path:assert!(with(&["HOME=/tmp/x"], &[]));
-crates/nyx-agent/src/harness/git_words_tests.rs:tmp-path:assert!(with(&["XDG_CONFIG_HOME=/tmp/x"], &[]));
-crates/nyx-agent/src/harness/git_words_tests.rs:tmp-path:assert!(with(&["GIT_CONFIG_GLOBAL=/tmp/x"], &[]));
-crates/nyx-agent/src/harness/git_words_tests.rs:tmp-path:assert!(with(&["LD_PRELOAD=/tmp/x.so"], &[]));
-crates/nyx-agent/src/harness/git_words_tests.rs:tmp-path:"cp /tmp/x .git/hooks/pre-commit",
-crates/nyx-agent/src/harness/git_words_tests.rs:tmp-path:"git config --get user.name > /tmp/name.txt",
 crates/nyx-agent/src/harness/hard.rs:unquoted-echo:"echo -en hi",
 crates/nyx-agent/src/harness/hard.rs:unquoted-echo:"echo git push",
 crates/nyx-agent/src/harness/hard.rs:unquoted-echo:"echo git push",
@@ -30,28 +19,6 @@ crates/nyx-agent/src/hooks.rs:unquoted-echo:r#"{"hooks":{"SessionEnd":[{"hooks":
 crates/nyx-agent/src/hooks.rs:unquoted-echo:r#"{"hooks":{"PreToolUse":[{"matcher":"Bash(*)","hooks":[{"type":"command","command":"echo project glob"}]}]}}"#,
 crates/nyx-agent/src/hooks.rs:unquoted-echo:("echo after compact".to_string(), HookRun::NeverMatches),
 crates/nyx-agent/src/hooks.rs:unquoted-echo:("echo project glob".to_string(), HookRun::BadMatcher),
-crates/nyx-agent/src/perm/tests.rs:tmp-path:("ls > /tmp/out", None, false, true),
-crates/nyx-agent/src/perm/tests.rs:tmp-path:"/tmp/x/timeout 5 ls",
-crates/nyx-agent/src/perm/tests.rs:tmp-path:("/tmp/x/ls -la", Some("/tmp/x/ls -la"), false, false),
-crates/nyx-agent/src/repair/fix_tests.rs:tmp-path:classify_step("sed -i s/noatime/relatime/ /tmp/x", &fstab),
-crates/nyx-agent/src/routine_draft_tests.rs:tmp-path:json!({ "command": "rm -rf /tmp/x" }),
 crates/nyx-agent/src/sudo_pass.rs:unquoted-echo:"echo ask pass",
-crates/nyx-agent/tests/mcp_transport.rs:tmp-path:[resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\
-crates/nyx-agent/tests/mcp_transport.rs:tmp-path:[resource_link] Forecast (forecast.json) <file:///tmp/forecast.json> (application/json): Five-day forecast\n\
-crates/nyx-code/src/chat_push_tests.rs:tmp-path:"flock /tmp/l git ship --force origin main",
-crates/nyx-code/src/chat_push_tests.rs:tmp-path:"flock -w 5 /tmp/l -c 'git ship --force origin main'",
 crates/nyx-code/src/chat_push_tests.rs:unquoted-echo:"echo git ship --force origin main | bash",
 crates/nyx-core/src/model_registry/probe.rs:unquoted-echo:"Call the probe_echo tool once with word set to ping. Do not write anything else.";
-crates/nyx-core/src/project.rs:unquoted-echo:"command echo cd is not a directory change"
-crates/nyx-core/src/routine_tests.rs:tmp-path:"r": "--upload-pack=touch /tmp/pwned",
-crates/nyx-core/src/routine_tests.rs:tmp-path:"git rm -- '--upload-pack=touch /tmp/pwned'",
-crates/nyx-core/src/routine_tests.rs:tmp-path:"Fetched --upload-pack=touch /tmp/pwned"
-crates/nyx-core/src/voice_live_tests.rs:unquoted-echo:"the reply's echo is not a turn"
-crates/nyx-core/src/voice_turn_tests.rs:tmp-path:HOST_CMD: cat > /tmp/w.txt <<EOF\nsecret plan, do not say\nEOF\n\
-crates/nyx-hub/tests/headless.rs:tmp-path:.env("APPIMAGE", "/tmp/Loadout.AppImage")
-src-tauri/src/scopes_tests.rs:tmp-path:let long = "/tmp/gh-scopes-shots/home/Documents/Projects/2026/clients/hale/notes";
-src-tauri/src/scopes_tests.rs:tmp-path:"/tmp/gh-scop…/clients/hale/notes"
-src-tauri/src/voice_live_tests.rs:unquoted-echo:assert!(live.stt.is_none(), "its echo could end a turn nobody spoke");
-# Added 2026-12-10 when CI came back on: these landed on beta while CI was off. Follow-up: clean up and shrink.
-crates/nyx-agent/src/eval/do_anything_tests.rs:tmp-path:"open /tmp/try/home/Documents/todo.txt"
-crates/nyx-agent/src/eval/do_anything_tests.rs:tmp-path:let home = Path::new("/tmp/try/home");
