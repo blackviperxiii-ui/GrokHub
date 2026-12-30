@@ -801,7 +801,10 @@ fn a_stream_that_opens_while_a_reply_plays_is_not_used() {
     assert!(!live.playing_changed(true));
     let link = open();
     live.take_back(open, link);
-    assert!(live.stt.is_none(), "its echo could end a turn nobody spoke");
+    assert!(
+        live.stt.is_none(),
+        "its playback could end a turn nobody spoke"
+    );
 }
 
 #[test]

@@ -12,6 +12,7 @@ import {
 import { PRODUCT_NAME } from "./brand";
 import { errorText } from "./errorText";
 import { NewPlaybookCard, type NewPlaybookStep } from "./features/playbooks/NewPlaybookCard";
+import { hasUnsavedText, useDirtySource } from "./features/unsaved/useDirtySource";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 import "./features/workboard/Workboard.css";
 
@@ -211,9 +212,10 @@ export function Playbooks() {
     }
   }
 
-  async function save(event: FormEvent) {
-    event.preventDefault();
-    if (!draft || busy || busyRef.current) return;
+  /** Throws when the playbook wasn't saved; the editor says so too. */
+  async function commitDraft(): Promise<void> {
+    if (!draft) return;
+    if (busyRef.current) throw new Error("Playbooks are still saving. Try again in a moment.");
     busyRef.current = true;
     setBusy(true);
     try {
@@ -226,11 +228,28 @@ export function Playbooks() {
     } catch (err) {
       // The editor stays open with the reason.
       setError(errorText(err));
+      throw err;
     } finally {
       busyRef.current = false;
       setBusy(false);
     }
   }
+
+  function save(event: FormEvent) {
+    event.preventDefault();
+    commitDraft().catch(() => {});
+  }
+
+  // A draft written from a description isn't saved anywhere, edited or not.
+  const unsaved = draft !== null && hasUnsavedText(draft.text, draft.saved ? draft.initialText : "");
+  useDirtySource("playbooks", unsaved ? `Playbook ${draft.name}` : null, {
+    save: commitDraft,
+    discard: () => {
+      setDraft(null);
+      setError(null);
+      setPendingDiscard(null);
+    },
+  });
 
   async function reset(row: PlaybookRow) {
     if (busyRef.current) return;
@@ -303,7 +322,7 @@ export function Playbooks() {
           className="card playbook-editor"
           aria-label={editorTitle ?? undefined}
           onKeyDown={onEditorKeyDown}
-          onSubmit={(e) => void save(e)}
+          onSubmit={save}
         >
           <div className="card-title">{editorTitle}</div>
           {!draft.saved && <p className="note">{NEW_DRAFT_NOTE}</p>}

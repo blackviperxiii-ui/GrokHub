@@ -12,6 +12,7 @@ import {
 } from "./api";
 import { newConversationId } from "./Chat";
 import { FluidGrid, PageShell } from "./LayoutPrimitives";
+import { hasUnsavedText, useDirtySource } from "./features/unsaved/useDirtySource";
 import { PageHead, StatusLine, useNote } from "./ui";
 
 export const JOURNAL_EMPTY =
@@ -21,6 +22,10 @@ function normalizeJournal(next: JournalPage | null | undefined): JournalPage {
   return next && Array.isArray(next.active)
     ? { active: next.active, history: Array.isArray(next.history) ? next.history : [] }
     : { active: [], history: [] };
+}
+
+function takesOptions(q: JournalQuestion): boolean {
+  return q.options.length < 5 && q.status !== "Deferred";
 }
 
 /** The cabin's decision journal, from the same file. `onMission` puts the
@@ -57,8 +62,9 @@ export function Journal({
 
   useEffect(load, [load]);
 
-  async function run(work: () => Promise<JournalPage>, done?: string) {
-    if (busyRef.current) return false;
+  /** Throws when the change wasn't saved; the page's note says so too. */
+  async function commit(work: () => Promise<JournalPage>, done?: string): Promise<void> {
+    if (busyRef.current) throw new Error("The journal is still saving. Try again in a moment.");
     busyRef.current = true;
     const seq = ++seqRef.current;
     setBusy(true);
@@ -68,7 +74,6 @@ export function Journal({
         setPage(next);
         ok(done ?? null);
       }
-      return true;
     } catch (err) {
       if (seq === seqRef.current) fail(err);
       // The cabin may have changed it; show what the file holds now.
@@ -78,12 +83,45 @@ export function Journal({
         },
         () => {},
       );
-      return false;
+      throw err;
     } finally {
       busyRef.current = false;
       setBusy(false);
     }
   }
+
+  function run(work: () => Promise<JournalPage>, done?: string): Promise<boolean> {
+    return commit(work, done).then(
+      () => true,
+      () => false,
+    );
+  }
+
+  /** Option boxes on screen with words in them. */
+  const unsavedOptions = (page?.active ?? []).filter(
+    (q) => takesOptions(q) && hasUnsavedText(options[q.id] ?? ""),
+  );
+  const unsaved = [
+    ...(hasUnsavedText(question) ? ["Journal question"] : []),
+    ...(unsavedOptions.length > 0 ? ["Journal option"] : []),
+  ];
+  useDirtySource("journal", unsaved.length > 0 ? unsaved.join(", ") : null, {
+    save: async () => {
+      if (hasUnsavedText(question)) {
+        await commit(() => journalAdd(question), "Added.");
+        setQuestion("");
+      }
+      for (const q of unsavedOptions) {
+        const label = options[q.id].trim();
+        await commit(() => journalAct(q.id, { kind: "addOption", label }));
+        setOptions((now) => ({ ...now, [q.id]: "" }));
+      }
+    },
+    discard: () => {
+      setQuestion("");
+      setOptions({});
+    },
+  });
 
   async function add(event: FormEvent) {
     event.preventDefault();
@@ -212,7 +250,7 @@ export function Journal({
                   ))}
                 </div>
               )}
-              {q.options.length < 5 && q.status !== "Deferred" && (
+              {takesOptions(q) && (
                 <form className="journal-option" onSubmit={(e) => void addOption(e, q)}>
                   <input
                     aria-label="New option"

@@ -14,8 +14,8 @@ use std::time::Instant;
 
 use nyx_core::creality::{
     preflight, snapshot, start, suggest_cfs_mapping, upload, Feed, Fleet, JobFacts, Link, Pace,
-    PreflightAsk, Receipt, SlotRef, StartPermit, Target, ToolNeed, UserTap, Verdict, RECEIPT_TTL,
-    UNMAPPED_MARK,
+    PreflightAsk, Receipt, SlotRef, Snapshot, StartPermit, Target, ToolNeed, UserTap, Verdict,
+    RECEIPT_TTL, UNMAPPED_MARK,
 };
 use nyx_core::print3d::{extract_plate_gcode, Painted, PaintedSummary, WasteReduction};
 use nyx_core::print_ledger::KNOWN_GOOD_DIR;
@@ -59,7 +59,7 @@ fn target_for(config: &Path, name: &str) -> Result<(String, Target), String> {
     fleet
         .known(config)
         .into_iter()
-        .find(|(n, _)| n == name)
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
         .ok_or_else(|| format!("Unknown printer: {name}"))
 }
 
@@ -495,10 +495,25 @@ fn waste_notes(waste: WasteReduction) -> Vec<String> {
     notes
 }
 
+/// Refuse a print the printer can't start now, before the file goes out.
+fn check_ready(printer: &str, seen: &Snapshot) -> Result<(), String> {
+    let now = &seen.telemetry;
+    if now.state.ready() {
+        return Ok(());
+    }
+    let mut why = format!(
+        "{printer} is {}, so nothing was uploaded.",
+        now.state.label()
+    );
+    if let Some(message) = &now.message {
+        why = format!("{why} {message}");
+    }
+    Err(why)
+}
+
 /// Refuse a print whose filaments have no slot, or a slot the printer can't
 /// read, before the file goes out.
-fn check_mappings(target: &Target, mappings: &[SlotMappingInput]) -> Result<(), String> {
-    let seen = snapshot(target)?;
+fn check_mappings(seen: &Snapshot, mappings: &[SlotMappingInput]) -> Result<(), String> {
     let Some(cfs) = seen.cfs.as_ref().filter(|_| seen.fingerprint.creality_ws) else {
         return Ok(());
     };
@@ -540,8 +555,10 @@ fn prepare_print_with_pace(
     let (printer_name, target) = target_for(config, &request.printer)?;
     let address = address_of(&target);
 
+    let seen = snapshot(&target)?;
+    check_ready(&printer_name, &seen)?;
     if !request.use_spool_holder {
-        check_mappings(&target, &request.mappings)?;
+        check_mappings(&seen, &request.mappings)?;
     }
 
     upload(&target, &loaded.upload_name, &gcode).map_err(|e| e.to_string())?;
@@ -598,16 +615,13 @@ fn prepare_print_with_pace(
     let (card_id, can_start) = match checked.receipt {
         Some(receipt) => {
             if summary_mappings.is_empty() {
-                if let Some(plan) = receipt.slot_plan() {
-                    for (idx, slot) in plan.slots.iter().enumerate() {
-                        let tool = u8::try_from(idx).unwrap_or(0);
-                        summary_mappings.push(SlotMappingSummary {
-                            tool,
-                            tool_id: tool_id_label(tool),
-                            slot_label: slot.at.label(),
-                            t_code: slot.at.t_code(),
-                        });
-                    }
+                for (tool, slot) in receipt.tool_slots() {
+                    summary_mappings.push(SlotMappingSummary {
+                        tool: *tool,
+                        tool_id: tool_id_label(*tool),
+                        slot_label: slot.at.label(),
+                        t_code: slot.at.t_code(),
+                    });
                 }
             }
             let id = NEXT_CARD_ID.fetch_add(1, Ordering::Relaxed);

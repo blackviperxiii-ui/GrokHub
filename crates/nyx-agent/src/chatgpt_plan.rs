@@ -675,6 +675,10 @@ fn apply_sse(
         }
         SseEvent::FunctionCall(call) => out.calls.push(call),
         SseEvent::Completed { usage: got, .. } => out.usage = got,
+        // Not the server's words, and `raw` is megabytes of an unfinished frame.
+        SseEvent::Error(message) if message == crate::sse::FRAME_TOO_LARGE => {
+            return Err(ClientError::Protocol(message));
+        }
         SseEvent::Error(message) => {
             return Err(map_stream_client_error(&format!("{message}\n{raw}")));
         }

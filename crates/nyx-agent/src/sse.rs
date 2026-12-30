@@ -8,6 +8,12 @@ use serde_json::Value;
 use crate::client::HostedUsage;
 use crate::{ClientError, FunctionCall, Usage};
 
+/// Most bytes kept while waiting for the blank line that ends a frame.
+const MAX_SSE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
+/// The [`SseEvent::Error`] text when a frame passes [`MAX_SSE_BUFFER_BYTES`].
+pub(crate) const FRAME_TOO_LARGE: &str = "Stream frame exceeded maximum size";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseEvent {
     TextDelta(String),
@@ -32,6 +38,8 @@ pub enum SseEvent {
 
 pub struct SseParser {
     buf: String,
+    /// Bytes at the front of `buf` already searched for a frame end.
+    scanned: usize,
     completed: bool,
     errored: bool,
     seen: HashSet<String>,
@@ -44,6 +52,7 @@ impl SseParser {
     pub fn new() -> Self {
         Self {
             buf: String::new(),
+            scanned: 0,
             completed: false,
             errored: false,
             seen: HashSet::new(),
@@ -52,11 +61,32 @@ impl SseParser {
     }
 
     pub fn push(&mut self, chunk: &str) -> Vec<SseEvent> {
-        self.buf.push_str(chunk);
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.push_str(chunk);
         let mut out = Vec::new();
-        while let Some((frame, rest)) = split_frame(&self.buf) {
-            self.buf = rest;
-            out.extend(self.parse_frame(&frame));
+        let mut consumed = 0;
+        let mut from = self.scanned;
+        let scanned = loop {
+            match split_frame(&buf, from) {
+                Ok((end, next)) => {
+                    out.extend(self.parse_frame(&buf[consumed..end]));
+                    consumed = next;
+                    from = next;
+                }
+                Err(resume) => break resume,
+            }
+        };
+        buf.drain(..consumed);
+        self.scanned = scanned - consumed;
+        self.buf = buf;
+        if self.buf.len() > MAX_SSE_BUFFER_BYTES {
+            self.buf = String::new();
+            self.scanned = 0;
+            // The turn is already decided: this is only socket noise.
+            if !self.completed {
+                self.errored = true;
+                out.push(SseEvent::Error(FRAME_TOO_LARGE.into()));
+            }
         }
         out
     }
@@ -94,6 +124,7 @@ impl SseParser {
         let mut out = Vec::new();
         if !self.buf.trim().is_empty() {
             let rest = std::mem::take(&mut self.buf);
+            self.scanned = 0;
             out.extend(self.parse_frame(&rest));
         }
         if self.completed || self.errored {
@@ -284,27 +315,32 @@ impl Default for SseParser {
     }
 }
 
-fn split_frame(buf: &str) -> Option<(String, String)> {
+/// Where the frame that starts at or before `from` ends: the end of its text and
+/// the start of the next frame. Without one, `Err` is where to scan again once
+/// more bytes arrive: the last line ending, which a later one can complete
+/// (`\r` then `\n`), or the end of `buf`.
+fn split_frame(buf: &str, from: usize) -> Result<(usize, usize), usize> {
     let bytes = buf.as_bytes();
-    let mut i = 0;
-    let mut prev_eol_end: Option<usize> = None;
+    let mut i = from;
+    // Start of the line ending that `i` stands right after.
+    let mut prev_eol: Option<usize> = None;
     while i < bytes.len() {
         let n = match (bytes[i], bytes.get(i + 1).copied()) {
             (b'\r', Some(b'\n')) => 2,
             (b'\n', _) | (b'\r', _) => 1,
             _ => {
-                prev_eol_end = None;
+                prev_eol = None;
                 i += 1;
                 continue;
             }
         };
-        if prev_eol_end == Some(i) {
-            return Some((buf[..i].to_string(), buf[i + n..].to_string()));
+        if prev_eol.is_some() {
+            return Ok((i, i + n));
         }
-        prev_eol_end = Some(i + n);
+        prev_eol = Some(i);
         i += n;
     }
-    None
+    Err(prev_eol.unwrap_or(i))
 }
 
 /// One SSE line, treating `\r\n`, `\n`, and `\r` as the same ending.
@@ -875,6 +911,80 @@ mod tests {
         )));
         assert_eq!(done.len(), 1);
         assert!(matches!(done[0], SseEvent::Completed { .. }));
+        p.finish().unwrap();
+    }
+
+    fn delta(text: &str) -> String {
+        format!(r#"{{"type":"response.output_text.delta","delta":"{text}"}}"#)
+    }
+
+    #[test]
+    fn a_thousand_frames_in_one_chunk_all_come_out_in_order() {
+        let chunk: String = (0..1000).map(|n| frame(&delta(&format!("w{n}")))).collect();
+        let mut p = SseParser::new();
+        let mut ev = p.push(&(chunk + "data: {\"type\":\"response.output_text.delta\","));
+        assert_eq!(ev.len(), 1000);
+        assert_eq!(ev[0], SseEvent::TextDelta("w0".into()));
+        assert_eq!(ev[999], SseEvent::TextDelta("w999".into()));
+        // The unfinished frame at the end waits for its rest.
+        ev = p.push("\"delta\":\"tail\"}\n\n");
+        assert_eq!(ev, vec![SseEvent::TextDelta("tail".into())]);
+        assert!(p.buf.is_empty());
+    }
+
+    /// Every line ending frames the same way wherever the reads fall, also
+    /// between the `\r` and the `\n` of one ending.
+    #[test]
+    fn line_endings_frame_the_same_at_every_split() {
+        let want = vec![
+            SseEvent::TextDelta("é1".into()),
+            SseEvent::TextDelta("2".into()),
+        ];
+        for eol in ["\n", "\r\n", "\r"] {
+            let (a, b) = (delta("é1"), delta("2"));
+            let sse = format!("event: x{eol}data: {a}{eol}{eol}data: {b}{eol}{eol}");
+            for at in (0..=sse.len()).filter(|at| sse.is_char_boundary(*at)) {
+                let mut p = SseParser::new();
+                let mut ev = p.push(&sse[..at]);
+                ev.extend(p.push(&sse[at..]));
+                assert_eq!(ev, want, "{eol:?} split at {at}");
+            }
+            let mut p = SseParser::new();
+            let ev: Vec<_> = sse
+                .chars()
+                .flat_map(|c| p.push(c.encode_utf8(&mut [0; 4])))
+                .collect();
+            assert_eq!(ev, want, "{eol:?} one character at a time");
+        }
+    }
+
+    /// Fed in socket-sized reads, so searching the whole buffer again on each
+    /// read would show as a very slow test.
+    #[test]
+    fn a_frame_that_never_ends_fails_the_stream_and_frees_the_buffer() {
+        let read = "a".repeat(4096);
+        let mut p = SseParser::new();
+        for _ in 0..4096 {
+            assert!(p.push(&read).is_empty());
+        }
+        assert_eq!(p.buf.len(), 16 * 1024 * 1024, "the cap itself is allowed");
+        assert_eq!(
+            p.push("a"),
+            vec![SseEvent::Error("Stream frame exceeded maximum size".into())]
+        );
+        assert_eq!(p.buf.capacity(), 0);
+        assert_eq!(p.finish().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn endless_bytes_after_the_final_event_do_not_fail_the_turn() {
+        let mut p = SseParser::new();
+        let done = p.push(&frame(
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":1},"output":[]}}"#,
+        ));
+        assert!(matches!(done[..], [SseEvent::Completed { .. }]));
+        assert!(p.push(&"a".repeat(16 * 1024 * 1024 + 1)).is_empty());
+        assert_eq!(p.buf.capacity(), 0);
         p.finish().unwrap();
     }
 }

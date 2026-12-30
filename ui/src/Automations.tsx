@@ -23,6 +23,7 @@ import { errorText } from "./errorText";
 import { PageShell } from "./LayoutPrimitives";
 import { Routines } from "./Routines";
 import { Toggle } from "./Toggle";
+import { hasUnsavedText, useDirtySource } from "./features/unsaved/useDirtySource";
 import { ConfirmRow, PageHead } from "./ui";
 import "./features/automations/Automations.css";
 
@@ -56,6 +57,8 @@ export function lifecycleLine(row: AutomationRow): string | null {
 export const KEEP_RUNNING = "Keep running when the app is closed";
 export const KEEP_RUNNING_HELP =
   "Installs a login service so scheduled automations keep firing after you quit. Off means they run only while the app is open or in the tray.";
+
+const STILL_SAVING = "Automations are still saving. Try again in a moment.";
 
 export const SUGGESTED_NOTE = "Suggested from your recent work";
 
@@ -120,7 +123,7 @@ export function Automations({
   const [note, setNote] = useState<string | null>(null);
   const [running, setRunning] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, string>>({});
-  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
+  const [editing, setEditing] = useState<{ id: string; text: string; base: string } | null>(null);
   const [asking, setAsking] = useState<string | null>(null);
   const [tiles, setTiles] = useState<SuggestedTile[]>([]);
   const [blueprints, setBlueprints] = useState<Blueprint[]>([]);
@@ -234,11 +237,11 @@ export function Automations({
     };
   }, [active]);
 
-  async function saveEdit(event: FormEvent) {
-    event.preventDefault();
-    if (!editing || pending !== null || pendingRef.current) return;
-    const text = editing.text.trim();
-    if (!text) return;
+  /** Throws when the edit wasn't saved; the page's note says so too. */
+  async function commitEdit(): Promise<void> {
+    const text = editing?.text.trim();
+    if (!editing || !text) return;
+    if (pendingRef.current) throw new Error(STILL_SAVING);
     pendingRef.current = true;
     setPending(editing.id);
     try {
@@ -247,10 +250,16 @@ export function Automations({
       setNote(null);
     } catch (err) {
       setNote(errorText(err));
+      throw err;
     } finally {
       pendingRef.current = false;
       setPending(null);
     }
+  }
+
+  function saveEdit(event: FormEvent) {
+    event.preventDefault();
+    commitEdit().catch(() => {});
   }
 
   async function act(id: string, step: () => Promise<AutomationRow[]>) {
@@ -268,10 +277,11 @@ export function Automations({
     }
   }
 
-  async function add(event: FormEvent) {
-    event.preventDefault();
+  /** Throws when the automation wasn't added; the page's note says so too. */
+  async function commitNew(): Promise<void> {
     const text = draft.trim();
-    if (!text || submitting || submittingRef.current) return;
+    if (!text) return;
+    if (submittingRef.current) throw new Error(STILL_SAVING);
     submittingRef.current = true;
     setSubmitting(true);
     try {
@@ -280,11 +290,35 @@ export function Automations({
       setNote(null);
     } catch (err) {
       setNote(errorText(err));
+      throw err;
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
     }
   }
+
+  function add(event: FormEvent) {
+    event.preventDefault();
+    commitNew().catch(() => {});
+  }
+
+  // An edit whose automation is gone has no form on screen, so nothing to save.
+  const editedRow =
+    editing && hasUnsavedText(editing.text, editing.base) ? rows?.find((row) => row.id === editing.id) : undefined;
+  const unsaved = [
+    ...(editedRow ? [`Automation ${editedRow.name}`] : []),
+    ...(hasUnsavedText(draft) ? ["New automation"] : []),
+  ];
+  useDirtySource("automations", unsaved.length > 0 ? unsaved.join(", ") : null, {
+    save: async () => {
+      if (editedRow) await commitEdit();
+      await commitNew();
+    },
+    discard: () => {
+      setEditing(null);
+      setDraft("");
+    },
+  });
 
   async function addTile(seed: string) {
     if (addingRef.current) return;
@@ -496,7 +530,7 @@ export function Automations({
                     <input
                       aria-label={`Edit ${row.name}`}
                       value={editing.text}
-                      onChange={(e) => setEditing({ id: row.id, text: e.target.value })}
+                      onChange={(e) => setEditing({ ...editing, text: e.target.value })}
                     />
                     <button
                       type="submit"
@@ -544,7 +578,7 @@ export function Automations({
                         type="button"
                         className="quiet"
                         disabled={pending !== null || editing?.id === row.id}
-                        onClick={() => setEditing({ id: row.id, text: row.describe ?? "" })}
+                        onClick={() => setEditing({ id: row.id, text: row.describe ?? "", base: row.describe ?? "" })}
                       >
                         Edit
                       </button>

@@ -63,14 +63,38 @@ const HOOK = `(() => {
       };
     }
     if (cmd === "print_lab_send_approve_print") window.__APPROVED__ = true;
-    if (cmd === "print_lab_slice_start" && mode.prepare) {
+    if (cmd === "print_lab_slice_start" && (mode.prepare || mode.prepareFail)) {
       window.__SLICED__ = true;
       return { id: 9, model: args.request.model, state: "running", percent: 42, message: "Slicing" };
     }
     if (cmd === "print_lab_slice_status" && window.__SLICED__) {
+      if (mode.prepareFail) {
+        return {
+          id: 9,
+          model: "Knife 2.3mf",
+          state: "failed",
+          error: "The slicer rejected 'Retraction distance when cut' = 30 mm. It allows 10 to 18 mm.",
+          details: [
+            'warning: /home/user/Knife 2.3mf: value "AutoForSaving" for filament_map_mode is not valid, using "Auto For Flush" instead',
+            "Param values in 3mf/config error:",
+            "retraction_distances_when_cut: 30 not in range [10, 18]",
+            "Slic3r::CLI::run found error, exit",
+          ].join("\\n"),
+        };
+      }
       return {
         id: 9, model: "cube.stl", state: "done", slicer: "OrcaSlicer", saved: "cube.gcode", path: "/home/user/cube.gcode",
         predictionS: 3600, layers: [100], totalGrams: 31, cost: null, filaments: [], calibration: true,
+        ...(mode.repaired ? {
+          repairNote: "Adjusted 1 setting for the slicer: retraction distance when cut 30 → 18 mm",
+          repairs: [{
+            key: "retraction_distances_when_cut",
+            label: "Retraction distance when cut",
+            oldValue: "30",
+            newValue: "18 mm",
+            reason: "clamped to slicer CLI range [10..18]",
+          }],
+        } : {}),
       };
     }
     if (cmd === "print_lab_session_sync" && mode.bands) {
@@ -128,7 +152,7 @@ function audit(layout) {
   const page = document.querySelector(".page-shell.print-lab");
   if (page.dataset.studio !== layout) issues.push(`layout is ${page.dataset.studio}, not ${layout}`);
   for (const el of [document.documentElement, page, ...document.querySelectorAll(".studio, .studio *")]) {
-    if (!shown(el) || el.closest("table, .gcode-table-wrap, svg, canvas")) continue;
+    if (!shown(el) || el.classList.contains("sr-only") || el.closest("table, .gcode-table-wrap, svg, canvas, .sr-only")) continue;
     if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== "visible" && !el.matches("input, select")) {
       issues.push(`${el.tagName}.${el.className} scrolls sideways: ${el.scrollWidth} > ${el.clientWidth}`);
     }
@@ -288,6 +312,23 @@ const STATES = [
     await page.waitForTimeout(500);
     const { prepared, approved } = await page.evaluate(() => ({ prepared: window.__PREPARED__, approved: window.__APPROVED__ === true }));
     if (prepared !== 1 || approved) throw new Error(`prepared ${prepared} times, approved: ${approved}`);
+  } },
+  { name: "prepared-repaired", mode: { prepare: true, sliced: true, repaired: true }, async go(page) {
+    await page.getByRole("button", { name: "Auto-Tune, Slice & Prepare to Print" }).click();
+    await page.getByRole("group", { name: "Approve print start" }).waitFor({ timeout: 15_000 });
+    const flow = page.getByRole("region", { name: "Prepare to print" });
+    await flow.getByText("Adjusted 1 setting for the slicer: retraction distance when cut 30 → 18 mm").waitFor();
+    await page.waitForTimeout(400);
+    const { prepared, approved } = await page.evaluate(() => ({ prepared: window.__PREPARED__, approved: window.__APPROVED__ === true }));
+    if (prepared !== 1 || approved) throw new Error(`prepared ${prepared} times, approved: ${approved}`);
+  } },
+  { name: "prepare-error-details", mode: { prepareFail: true }, async go(page) {
+    await page.getByRole("button", { name: "Auto-Tune, Slice & Prepare to Print" }).click();
+    const flow = page.getByRole("region", { name: "Prepare to print" });
+    await flow.getByText(/The slicer rejected 'Retraction distance when cut' = 30 mm/).waitFor({ timeout: 15_000 });
+    await flow.locator("summary", { hasText: "Details" }).click();
+    await flow.getByRole("region", { name: "Raw slicer output" }).getByText(/retraction_distances_when_cut: 30 not in range \[10, 18\]/).waitFor();
+    await page.waitForTimeout(300);
   } },
   { name: "chat", mode: { preparing: true }, async go(page) {
     const tab = page.locator(".studio-tabs").getByRole("tab", { name: "Chat" });

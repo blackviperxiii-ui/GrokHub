@@ -13,16 +13,18 @@ use std::io::{Cursor, Write};
 use quick_xml::escape::escape;
 use serde_json::{json, Map, Value};
 
+use super::super::engines::EngineId;
 use super::super::layout::{main_entry, Layout};
 use super::super::painted::{attr, broken, open, read_named, Painted};
 use super::super::plate::{apply, transform_items, unit_mm, PlateMatrix, Scratch};
 use super::super::profiles::{BuildVolume, ResolvedProfiles};
 use super::super::threemf::{read_obj, read_stl, write_3mf, MeshData};
+use super::sanitize::{self, SettingRepair};
 use super::settings::{plain, text};
 use super::{invalid, layers, SliceError, SliceJob};
 
 pub(super) const PARTS: &str = "Metadata/model_settings.config";
-const SETTINGS: &str = "Metadata/project_settings.config";
+pub(super) const PROJECT_SETTINGS: &str = "Metadata/project_settings.config";
 const TYPES: &str = "[Content_Types].xml";
 /// Inflated bytes read from one job file.
 pub(super) const MAX_INFLATED: u64 = 1024 * 1024 * 1024;
@@ -36,7 +38,7 @@ const COLORS: [&str; 8] = [
 ];
 /// Keys that describe a preset rather than set anything. OrcaSlicer drops the
 /// settings after a `renamed_from` or a filament's `bed_type`, without a word.
-const PRESET_ONLY: [&str; 17] = [
+pub(super) const PRESET_ONLY: [&str; 17] = [
     "name",
     "type",
     "from",
@@ -81,7 +83,24 @@ fn stem(path: &std::path::Path) -> String {
 /// The job as a project of the Bambu family. `application` is the program the
 /// file says it comes from: each engine trusts plates and positions only from
 /// names it knows.
+#[cfg(test)]
 pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, SliceError> {
+    let engine = if application.starts_with("Creality") {
+        EngineId::CrealityPrint
+    } else if application.starts_with("Bambu") {
+        EngineId::BambuStudio
+    } else {
+        EngineId::OrcaSlicer
+    };
+    project_for_engine(engine, job, application, &mut Vec::new())
+}
+
+pub(super) fn project_for_engine(
+    engine: EngineId,
+    job: &SliceJob<'_>,
+    application: &str,
+    repairs: &mut Vec<SettingRepair>,
+) -> Result<Project, SliceError> {
     let bed = bed(job.profiles)?;
     let filaments = job.profiles.filaments.len();
     let (package, parts, saved, made) = match &job.models[..] {
@@ -91,7 +110,7 @@ pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, 
             let mut archive = open(&package).map_err(invalid)?;
             let mut read = |name| read_named(&mut archive, name, &mut budget).map_err(invalid);
             let parts = read(PARTS)?;
-            let saved = read(SETTINGS)?.and_then(|s| serde_json::from_str(&s).ok());
+            let saved = read(PROJECT_SETTINGS)?.and_then(|s| serde_json::from_str(&s).ok());
             check_filaments(&package, parts.as_deref(), only.filament, filaments)?;
             check_prusa_project(&package)?;
             let package = match only.transform {
@@ -121,6 +140,7 @@ pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, 
         )));
     }
     let mut settings = project_settings(job.profiles, saved.as_ref());
+    sanitize::sanitize_map(engine, &mut settings, true, repairs);
     let package = if plates > 1 {
         // The other plates sit beside the bed, so nothing here may move.
         if job.placed() {
@@ -185,7 +205,11 @@ pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, 
         }
     };
     let parts = match parts {
-        Some(parts) => parts,
+        Some(parts) => {
+            let (cleaned, _) =
+                sanitize::sanitize_model_settings_xml(engine, &parts, repairs).map_err(invalid)?;
+            cleaned
+        }
         None => {
             let layout = Layout::read(&package, MAX_INFLATED).map_err(invalid)?;
             let objects: Vec<&str> = layout.item_objects().collect();
@@ -198,7 +222,7 @@ pub(super) fn project(job: &SliceJob<'_>, application: &str) -> Result<Project, 
         }
     };
     let settings = serde_json::to_vec_pretty(&settings).map_err(|e| invalid(e.to_string()))?;
-    let mut files = vec![(PARTS, parts.into_bytes()), (SETTINGS, settings)];
+    let mut files = vec![(PARTS, parts.into_bytes()), (PROJECT_SETTINGS, settings)];
     files.extend(layers::files(job.profiles, &package).map_err(invalid)?);
     let without = layers::turned_off(job.profiles);
     let package = assemble(&package, application, &files, &without).map_err(invalid)?;
@@ -922,9 +946,18 @@ fn assemble(
             && (lower.ends_with(".gcode")
                 || lower.ends_with(".gcode.md5")
                 || lower == "metadata/slice_info.config");
+        let foreign_config = lower.starts_with("metadata/")
+            && lower.ends_with(".config")
+            && lower != PARTS.to_ascii_lowercase()
+            && lower != PROJECT_SETTINGS.to_ascii_lowercase();
         let ours = files.iter().any(|(ours, _)| *ours == name);
         let dropped = without.iter().any(|gone| gone.eq_ignore_ascii_case(&name));
-        if from_a_slice || dropped || ours || [TYPES, &main].contains(&name.as_str()) {
+        if from_a_slice
+            || foreign_config
+            || dropped
+            || ours
+            || [TYPES, &main].contains(&name.as_str())
+        {
             continue;
         }
         out.raw_copy_file(file).map_err(broken)?;

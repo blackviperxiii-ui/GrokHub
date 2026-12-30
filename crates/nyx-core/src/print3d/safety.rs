@@ -45,6 +45,10 @@ pub enum Rule {
     BedGrip,
     WarpingCorners,
     ColorBleed,
+    /// First-layer gaps between moving parts that may fuse.
+    Layer1Gaps,
+    /// A brim the person kept on an articulated model.
+    ArticulatedBrim,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -485,7 +489,55 @@ impl Job<'_> {
             );
         }
         let brim = self.profiles.setting(SettingKey::BrimType);
-        if brim.as_ref().and_then(|b| b.choice()) != Some("none") {
+        let brim_on = brim.as_ref().and_then(|b| b.choice()) != Some("none");
+        if a.joints.articulated {
+            if let Some(gap) = a.joints.smallest_layer1_gap_mm {
+                let nozzle = self.profiles.nozzle();
+                let line = self.profiles.first_layer_line_width();
+                if gap < super::model_analysis::layer1_expand_fuse_mm(line, nozzle) {
+                    let foot = self
+                        .profiles
+                        .setting(SettingKey::ElephantFoot)
+                        .and_then(|value| value.number())
+                        .unwrap_or(0.0);
+                    let raise = foot < 0.2;
+                    let message = if raise {
+                        format!(
+                            "The smallest first-layer gap is {gap} mm. The first-layer line width is {line} mm. Grown by half that width, the moving parts may fuse. Elephant-foot compensation of 0.2 mm can help, and extra elephant-foot layers are optional. Review the change before applying it."
+                        )
+                    } else {
+                        format!(
+                            "The smallest first-layer gap is {gap} mm. The first-layer line width is {line} mm. Grown by half that width, the moving parts may fuse. Elephant-foot compensation is already {foot} mm."
+                        )
+                    };
+                    warn(
+                        Rule::Layer1Gaps,
+                        &[SettingKey::ElephantFoot],
+                        message,
+                        raise
+                            .then(|| {
+                                fix(
+                                    "Set elephant-foot compensation to 0.2 mm",
+                                    &[(SettingKey::ElephantFoot, Some(0.2.into()))],
+                                )
+                            })
+                            .flatten(),
+                    );
+                }
+            }
+            if brim_on {
+                warn(
+                    Rule::ArticulatedBrim,
+                    &[SettingKey::BrimType],
+                    "A brim can fuse the moving parts of this model. The gaps stay open without it.".into(),
+                    None,
+                );
+            }
+            // Combined contact holds the print; a brim around each island would
+            // fill the gaps, so the bed-grip brim fix stays off.
+            return;
+        }
+        if brim_on {
             return;
         }
         let s = &a.stance;

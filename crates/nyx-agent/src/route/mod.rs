@@ -378,6 +378,21 @@ fn send_call(
     local::retry_for_turn(&call.class);
     free_gate::settle_day(&dir, cancel);
     let decision = live::decide(&dir, &rc, now);
+    let decision = if decision.casual && !rc.adult && !decision.paused() && !decision.on_device() {
+        let mut held = decision;
+        held.route.no_route = true;
+        if !held
+            .route
+            .rule_ids
+            .iter()
+            .any(|r| r == live::CASUAL_NEEDS_LOCAL)
+        {
+            held.route.rule_ids.push(live::CASUAL_NEEDS_LOCAL.into());
+        }
+        held
+    } else {
+        decision
+    };
     if decision.paused() {
         route_log(&dir, &rc, &decision, &RouteDone::unseen());
         if decision
@@ -597,6 +612,7 @@ fn send_call(
                 let next_ok = !next.paused()
                     && !bench.matches_model(&next_model)
                     && next_model != sent.model
+                    && (next_local || !active_decision.casual)
                     && (next_local
                         || (may_follow(&next_model)
                             && !tried.contains(&next_model)
@@ -628,6 +644,7 @@ fn send_call(
                     let off_ok = !off.paused()
                         && !bench.matches_model(&off_model)
                         && off_model != sent.model
+                        && (off_local || !active_decision.casual)
                         && (off_local
                             || (may_follow(&off_model)
                                 && !tried.contains(&off_model)
@@ -3948,13 +3965,13 @@ mod tests {
         // An ordinary turn carries no route note: the words go out as typed.
         live::stream_routed(
             &echo,
-            &req("grok-4.7", None, &s, "tell me a joke about creepers"),
+            &req("grok-4.7", None, &s, "fix the typo on line 3 of README.md"),
             &CancelToken::new(),
             &mut |_| {},
             "chat:default",
         )
         .unwrap();
-        assert_eq!(sent_user_text(&echo), "tell me a joke about creepers");
+        assert_eq!(sent_user_text(&echo), "fix the typo on line 3 of README.md");
         // Asked: the answering model learns what it really is and at what effort.
         live::stream_routed(
             &echo,
@@ -3962,7 +3979,7 @@ mod tests {
                 "grok-4.7",
                 None,
                 &s,
-                "btw what model are you and what effort?",
+                "fix the typo on line 4 of README.md. btw what model are you and what effort?",
             ),
             &CancelToken::new(),
             &mut |_| {},
@@ -3989,7 +4006,7 @@ mod tests {
         );
         assert_eq!(
             crate::prefix_cache::visible_user_text(&text),
-            "btw what model are you and what effort?"
+            "fix the typo on line 4 of README.md. btw what model are you and what effort?"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4004,13 +4021,13 @@ mod tests {
         assert_eq!(
             sent_effort(
                 &echo,
-                &req("grok-4.7", Some("xhigh"), &s, "hi"),
+                &req("grok-4.7", Some("xhigh"), &s, "fix the typo on line 3 of README.md"),
                 "chat:default"
             )
             .as_deref(),
-            Some("low")
+            Some("medium")
         );
-        let ask = "think hard on this rename";
+        let ask = "think hard: fix the typo on line 3 of README.md";
         assert_eq!(
             sent_effort(
                 &echo,
@@ -4030,7 +4047,7 @@ mod tests {
             Some("xhigh"),
             "a tool step in the same episode keeps it"
         );
-        let next = "Explain how the parser works";
+        let next = "fix the typo on line 3 of README.md";
         assert_eq!(
             sent_effort(
                 &echo,
@@ -4057,7 +4074,12 @@ mod tests {
         assert_eq!(
             sent_effort(
                 &echo,
-                &req("grok-4.7", None, &s, "no, wrong file"),
+                &req(
+                    "grok-4.7",
+                    None,
+                    &s,
+                    "no, wrong file: fix the typo on line 3 of README.md",
+                ),
                 "chat:default"
             )
             .as_deref(),
@@ -4106,7 +4128,7 @@ mod tests {
         ladder::note_tool_run("read_file", r#"{"path":"notes.md"}"#, false);
         assert_eq!(send(push).as_deref(), Some("high"));
         // A4 on an everyday turn: a read-only step thinks at low, for that call only.
-        let next = "Explain how the parser works";
+        let next = "fix the typo on line 3 of README.md";
         assert_eq!(send(next).as_deref(), Some("medium"));
         ladder::note_tool_run("read_file", r#"{"path":"src/parse.rs"}"#, false);
         assert_eq!(send(next).as_deref(), Some("low"));
@@ -4121,7 +4143,10 @@ mod tests {
         ladder::note_tool_run("grep", r#"{"pattern":"parse"}"#, false);
         assert_eq!(send(next).as_deref(), Some("xhigh"));
         // "try again" is a redo: the next answer starts one rung up (E3).
-        assert_eq!(send("try again").as_deref(), Some("high"));
+        assert_eq!(
+            send("try again: fix the typo on line 3 of README.md").as_deref(),
+            Some("high")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4137,7 +4162,7 @@ mod tests {
         assert_eq!(
             sent_effort(
                 &echo,
-                &req("grok-4.7", None, &s, "think hard about it"),
+                &req("grok-4.7", None, &s, "fix the typo on line 3 of README.md"),
                 "chat:default"
             )
             .as_deref(),
@@ -4148,7 +4173,7 @@ mod tests {
         let rec: crate::harness::Span = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
         let route = rec.route.unwrap();
         assert!(route.holdout && !route.shadow);
-        assert_eq!(route.reason, "balanced · High: everyday chat.");
+        assert_eq!(route.reason, "balanced · High: a small code edit.");
         // prepare:hard is never held out.
         let hard = (0..)
             .map(|i| format!("hard-{i}"))

@@ -1,28 +1,28 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { errorText } from "../../errorText";
 import { printLabTelemetry, type TelemetryView } from "./api";
 import { usePrinterControl } from "./usePrinterControl";
 import {
   dismissVisionAlert,
+  loadVisionSettings,
+  saveVisionSettings,
   startVisionMonitor,
   stopVisionMonitor,
   useVisionMonitor,
   useVisionMonitors,
+  validPort,
   VISION_INTERVAL_MS,
+  visionModels,
   type VisionAlert,
-  type VisionModel,
   type VisionView,
 } from "./visionMonitor";
 import "./PrinterControls.css";
 import "./VisionGuard.css";
 
-const MODELS: readonly VisionModel[] = ["Qwen3-VL-8B-Instruct-GGUF", "Qwen3.6-35B-A3B-GGUF"];
-
-function validPort(value: string): boolean {
-  return /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 65535;
-}
-
-function isModel(value: string): value is VisionModel {
-  return MODELS.some((model) => model === value);
+/** The typed port, or null while it isn't one. */
+function port(value: string): number | null {
+  const number = /^\d+$/.test(value) ? Number(value) : null;
+  return validPort(number) ? number : null;
 }
 
 function statusText(view: VisionView | null): string {
@@ -66,10 +66,14 @@ export function VisionGuard({
   onChanged: () => void;
 }) {
   const view = useVisionMonitor(printer);
-  const [obicoPort, setObicoPort] = useState("3333");
-  const [dockerBridge, setDockerBridge] = useState(false);
-  const [model, setModel] = useState<VisionModel | "">("");
-  const [modelPort, setModelPort] = useState("8080");
+  const [saved] = useState(() => loadVisionSettings(printer));
+  const [obicoPort, setObicoPort] = useState(String(saved.obicoPort));
+  const [dockerBridge, setDockerBridge] = useState(saved.dockerBridge);
+  const [model, setModel] = useState(saved.model);
+  const [modelPort, setModelPort] = useState(String(saved.modelPort));
+  const [models, setModels] = useState<string[] | null>(null);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const looking = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const on = view !== null && view.phase !== "off";
 
@@ -79,21 +83,37 @@ export function VisionGuard({
     }
   }, [view, link, printer]);
 
+  /** Looks again on each opening, so a model installed meanwhile shows up. */
+  async function findModels() {
+    if (looking.current) return;
+    looking.current = true;
+    try {
+      setModels(await visionModels());
+      setModelsError(null);
+    } catch (err) {
+      setModelsError(errorText(err));
+    } finally {
+      looking.current = false;
+    }
+  }
+
   function toggle(checked: boolean) {
     setError(null);
     if (!checked) {
       stopVisionMonitor(printer);
       return;
     }
-    if (!validPort(obicoPort) || (model && !validPort(modelPort))) {
+    const detector = port(obicoPort);
+    const server = port(modelPort);
+    if (detector === null || (model && server === null)) {
       setError("Enter a local port between 1 and 65535.");
       return;
     }
     void startVisionMonitor(printer, link, {
       enabled: true,
-      obicoPort: Number(obicoPort),
+      obicoPort: detector,
       dockerBridge,
-      vlm: model ? { model, port: Number(modelPort) } : null,
+      vlm: model && server !== null ? { model, port: server } : null,
     });
   }
 
@@ -141,64 +161,60 @@ export function VisionGuard({
           onChanged={onChanged}
         />
       )}
-      <details>
+      <details
+        onToggle={(event) => {
+          if (event.currentTarget.open) void findModels();
+        }}
+      >
         <summary>Detector settings</summary>
         <fieldset disabled={on}>
-          <label>
-            Obico port
-            <input
-              type="number"
-              min={1}
-              max={65535}
-              value={obicoPort}
-              onChange={(event) => setObicoPort(event.target.value)}
-            />
-          </label>
-          <p className="print-lab-vision-muted">
-            Run the separate Obico detector (AGPL-3.0) with host networking:
-          </p>
-          <code>
-            docker run -d --name obico-ml-api --network host
-            ghcr.io/thespaghettidetective/obico-ml-api-cpu:release
-          </code>
-          <label className="print-lab-vision-check">
-            <input
-              type="checkbox"
-              checked={dockerBridge}
-              onChange={(event) => setDockerBridge(event.target.checked)}
-            />
-            Use Docker bridge networking
-          </label>
-          {dockerBridge && (
-            <>
-              <p className="print-lab-vision-muted">
-                Use bridge networking with Docker Desktop on Windows and macOS. On Linux, it uses the docker0 bridge.
-              </p>
-              <code>
-                docker run -d --name obico-ml-api --add-host=host.docker.internal:host-gateway
-                -p 127.0.0.1:3333:3333 ghcr.io/thespaghettidetective/obico-ml-api-cpu:release
-              </code>
-            </>
-          )}
-          <label>
-            Second opinion
-            <select
-              value={model}
-              onChange={(event) => {
-                const value = event.target.value;
-                setModel(isModel(value) ? value : "");
-              }}
-            >
-              <option value="">None</option>
-              {MODELS.map((item) => (
-                <option key={item} value={item}>
-                  {item}
-                </option>
-              ))}
-            </select>
-          </label>
-          {model && (
-            <>
+          <div className="print-lab-vision-fields">
+            <label>
+              Obico port
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={obicoPort}
+                onChange={(event) => {
+                  setObicoPort(event.target.value);
+                  const valid = port(event.target.value);
+                  if (valid !== null) saveVisionSettings(printer, { obicoPort: valid });
+                }}
+              />
+            </label>
+            <label className="print-lab-vision-check">
+              <input
+                type="checkbox"
+                checked={dockerBridge}
+                onChange={(event) => {
+                  setDockerBridge(event.target.checked);
+                  saveVisionSettings(printer, { dockerBridge: event.target.checked });
+                }}
+              />
+              Use Docker bridge networking
+            </label>
+            <label>
+              Second opinion
+              <select
+                value={model}
+                onChange={(event) => {
+                  setModel(event.target.value);
+                  saveVisionSettings(printer, { model: event.target.value });
+                }}
+              >
+                <option value="">None</option>
+                {model && !models?.includes(model) && (
+                  <option value={model}>{models ? `${model} (not found)` : model}</option>
+                )}
+                {models?.map((item) => (
+                  <option key={item} value={item}>
+                    {item}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {model && (
               <label>
                 Vision model port
                 <input
@@ -206,14 +222,48 @@ export function VisionGuard({
                   min={1}
                   max={65535}
                   value={modelPort}
-                  onChange={(event) => setModelPort(event.target.value)}
+                  onChange={(event) => {
+                    setModelPort(event.target.value);
+                    const valid = port(event.target.value);
+                    if (valid !== null) saveVisionSettings(printer, { modelPort: valid });
+                  }}
                 />
               </label>
-              <p className="print-lab-vision-muted">
-                Start the selected model with its vision projector in a local OpenAI-compatible server.
-                The model reviews only frames that Obico flags.
-              </p>
-            </>
+            )}
+          </div>
+          {!models && !modelsError && (
+            <p className="print-lab-vision-muted">Looking for vision models on this computer…</p>
+          )}
+          {modelsError && (
+            <p className="print-lab-vision-muted">Couldn&apos;t list the vision models: {modelsError}</p>
+          )}
+          {models?.length === 0 && (
+            <p className="print-lab-vision-muted">
+              No vision model is installed on this computer. The guard works without one. To add a second opinion,
+              download a model that reads pictures, with its vision projector.
+            </p>
+          )}
+          {model && (
+            <p className="print-lab-vision-muted">
+              Start the selected model with its vision projector in a local OpenAI-compatible server.
+              The model reviews only frames that Obico flags.
+            </p>
+          )}
+          <p className="print-lab-vision-muted">
+            {dockerBridge
+              ? "Run the separate Obico detector (AGPL-3.0) with bridge networking. Use it with Docker Desktop on Windows and macOS. On Linux, it uses the docker0 bridge."
+              : "Run the separate Obico detector (AGPL-3.0) with host networking:"}
+          </p>
+          {dockerBridge ? (
+            <code>
+              docker run -d --name obico-ml-api --add-host=host.docker.internal:host-gateway
+              -p 127.0.0.1:3333:3333 ghcr.io/thespaghettidetective/obico-ml-api-cpu:release
+            </code>
+          ) : (
+            <code>
+              docker run -d --name obico-ml-api --network host
+              ghcr.io/thespaghettidetective/obico-ml-api-cpu:release
+            </code>
           )}
         </fieldset>
       </details>

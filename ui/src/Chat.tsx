@@ -12,7 +12,6 @@ import {
   type ReactNode,
 } from "react";
 import { X } from "lucide-react";
-import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   checkOpenRouter,
   addAutomation,
@@ -105,6 +104,11 @@ import {
   withoutCut,
 } from "./DeleteMessage";
 import { Lightbox } from "./features/chat/Lightbox";
+import {
+  VirtualizedTranscript,
+  type VirtualizedTranscriptHandle,
+  type VirtualLogRow,
+} from "./features/chat/VirtualizedTranscript";
 import { AssistantBubble, type MenuAt, type SentPicture, UserBubble } from "./features/chat/MessageBubble";
 import type { View } from "./features/views/viewRegistry";
 import { appendDraft, MAX_MS, Mic, REMOTE_MAX_MS } from "./Mic";
@@ -115,7 +119,7 @@ import { ElicitCard, type ElicitItem } from "./Modes";
 import { SIDE_MARK, SideCards, withSide, type Side } from "./Side";
 import { DOCK_MIN_WIDTH, NyxDock, SIDE_MIN_WIDTH } from "./NyxDock";
 import { RailProvider } from "./features/rail/RailContext";
-import { ActivePrintCard, printActionRequest, useActivePrints } from "./features/print-lab/ActivePrintCard";
+import { ActivePrintCard, useActivePrints } from "./features/print-lab/ActivePrintCard";
 import { isPrintLabChat, PRINT_LAB_BUSY, printLabChat } from "./features/print-lab/chatStore";
 import { NeedsYouCard, collectNeedsYou } from "./features/rail/NeedsYouCard";
 import { NeedsYouLiveRegion } from "./features/chat/NeedsYouLiveRegion";
@@ -191,7 +195,6 @@ import {
   isNewCall,
   joinsThought,
   liveTool,
-  onlyFoldsChanged,
   sameContent,
   savedTraceItems,
   setFold,
@@ -215,13 +218,16 @@ import { RetryCountdown } from "./features/openrouter-free/RetryLine";
 import { freeStopOf } from "./features/openrouter-free/stop";
 import { LiveTimer, TraceTree } from "./features/trace-tree/TraceTree";
 import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
-function escapeMessageId(targetId: string): string {
-  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
-    ? CSS.escape(targetId)
-    : targetId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-}
+import {
+  clearComposerDrafts,
+  readComposerDraft,
+  takeUnsentDraft,
+  useSavedComposerDraft,
+  writeComposerDraft,
+} from "./features/chat/composerDrafts";
 
 export { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
+export { scrollLogToBottom } from "./features/chat/VirtualizedTranscript";
 
 export { sentPictureAlt, type SentPicture } from "./features/chat/MessageBubble";
 
@@ -349,17 +355,6 @@ export const RATE_RETRIED = "Retried after rate limit";
 export const JUMP_TO_LATEST_LABEL = "Jump to latest";
 
 /** Text to put back in the box, after what is typed there. */
-/** The log row a find match is on: each row sits right after its hidden
- * `data-row` marker. A tools group shares one card after several markers. */
-function findRow(log: HTMLElement, i: number): Element | null {
-  let next = log.querySelector(`[data-row="${i}"]`)?.nextElementSibling ?? null;
-  while (next?.hasAttribute("data-row")) next = next.nextElementSibling;
-  if (next?.classList.contains("msg-block")) {
-    return next.querySelector(".bubble") ?? next;
-  }
-  return next;
-}
-
 function computeRowMsgIds(items: Item[]): (string | undefined)[] {
   let nextIdx = 0;
   return items.map((it) => {
@@ -537,6 +532,12 @@ export const SCRATCH_MARK = "Scratch chat · no memory read or saved";
 
 export function isScratchChat(conversationId: string): boolean {
   return conversationId.trimStart().startsWith("shell-scratch-");
+}
+
+/** A chat with no message yet is in no chat list. A scratch chat's words
+ * never count: they must not turn up in a chat that reads memory. */
+function isUnsentChat(conversationId: string, items: Item[]): boolean {
+  return !isScratchChat(conversationId) && !items.some((it) => it.kind === "user");
 }
 
 /** Folds one engine event into the log. Errors and Done are handled by the caller. */
@@ -1257,48 +1258,6 @@ function LogItem({
   }
 }
 
-/** Whether `row` showed in the log before the log lost `shrunk` pixels at
- * its bottom. */
-function wasInView(row: Element, log: Element, shrunk: number): boolean {
-  const r = row.getBoundingClientRect();
-  const l = log.getBoundingClientRect();
-  return r.bottom >= l.top && r.top <= l.bottom + Math.max(shrunk, 0);
-}
-
-/** How long after a wheel or touch move its scroll events still count as the user's. */
-const USER_SCROLL_MS = 400;
-
-/** Whether the log is scrolled to (within a few pixels of) its end. */
-function atLogEnd(log: HTMLElement): boolean {
-  return log.scrollHeight - log.scrollTop - log.clientHeight < 24;
-}
-
-/** Snap the conversation log and end marker to the real bottom edge. */
-export function scrollLogToBottom(log: HTMLElement | null, endEl: HTMLElement | null): void {
-  if (log && (log.scrollHeight > 0 || log.clientHeight > 0)) {
-    log.scrollTop = Math.max(0, log.scrollHeight - log.clientHeight);
-  }
-  endEl?.scrollIntoView?.({ block: "end" });
-}
-
-type VirtualLogRow =
-  | {
-      type: "trace";
-      key: string;
-      start: number;
-      end: number;
-      items: TraceItem[];
-      fold: Fold | undefined;
-      live: boolean;
-      active: boolean;
-    }
-  | {
-      type: "single";
-      key: string;
-      index: number;
-      item: Item;
-    };
-
 function buildVirtualRows(
   items: readonly Item[],
   rowMsgIds: readonly (string | undefined)[],
@@ -1356,26 +1315,6 @@ function buildVirtualRows(
     rows.push({ type: "single", key: `row-${i}`, index: i, item: items[i] });
   }
   return { rows, itemToRow, msgIdToRow };
-}
-
-function estimateVirtualRowHeight(row: VirtualLogRow | undefined, stayOpen: boolean): number {
-  if (!row) return 60;
-  if (row.type === "trace") {
-    const media = row.items.filter((it) => it.kind === "tool" && (it.picture || it.video)).length * 280;
-    if ((row.fold ?? (stayOpen ? "expanded" : "minimized")) === "minimized") return (row.live ? 56 : 38) + media;
-    return row.items.reduce(
-      (sum, it) => sum + (it.kind === "thought" ? Math.ceil((it.text.length || 40) / 70) * 20 + 8 : 28),
-      38 + media,
-    );
-  }
-  const item = row.item;
-  if (item.kind === "user" || item.kind === "assistant") {
-    const lineBreaks = item.text ? item.text.split("\n").length - 1 : 0;
-    const approxLines = 1 + lineBreaks + Math.floor((item.text?.length ?? 0) / 72);
-    return Math.min(480, Math.max(54, approxLines * 22 + 34));
-  }
-  if (item.kind === "halted" || item.kind === "interrupted" || item.kind === "retry" || item.kind === "modelLine" || item.kind === "slash") return 48;
-  return 112;
 }
 
 type VirtualRowHandlers = {
@@ -1687,6 +1626,7 @@ function ChatInner({
     itemsNow.current = items;
     errorNow.current = error;
   }, [draft, conversationId, items, error]);
+  useSavedComposerDraft(conversationId, draft, boxUntyped, isUnsentChat(conversationId, items));
   /** The same, by message, once a message leaves the box: to steer in, as
    * a side question, as a slash line's text. */
   const untypedOf = useRef(new Map<string, string[]>());
@@ -1873,7 +1813,7 @@ function ChatInner({
   }, [voice.session]);
   const sideWide = useMinWidth(SIDE_MIN_WIDTH);
   const leftWide = useMinWidth(DOCK_MIN_WIDTH);
-  const activePrints = useActivePrints(!remote && !embedded && active && leftWide && inShell());
+  const { prints: activePrints, refresh: refreshActivePrints } = useActivePrints(!remote && !embedded && active && leftWide && inShell());
 
   useEffect(() => {
     if (!active) return;
@@ -1973,16 +1913,10 @@ function ChatInner({
     composerRef.current?.focus();
   }
 
-  const virtualRevealRef = useRef<{
-    jumpToMessage: (targetId: string) => void;
-    jumpToItem: (index: number) => void;
-  }>({
-    jumpToMessage: () => {},
-    jumpToItem: () => {},
-  });
+  const transcriptRef = useRef<VirtualizedTranscriptHandle>(null);
 
   function jumpToMessage(targetId: string) {
-    virtualRevealRef.current.jumpToMessage(targetId);
+    transcriptRef.current?.jumpToMessage(targetId);
     setHighlightedMsgId(targetId);
   }
 
@@ -2266,12 +2200,27 @@ function ChatInner({
     const untyped = boxUntyped.current;
     if (text.trim()) parked.current.set(from, { text, untyped });
     else parked.current.delete(from);
-    const back = parked.current.get(to);
+    writeComposerDraft(from, { text, untyped, unsent: isUnsentChat(from, itemsNow.current) });
+    const back = parked.current.get(to) ?? readComposerDraft(to);
     parked.current.delete(to);
     draftNow.current = back?.text ?? "";
     boxUntyped.current = back ? [...back.untyped] : [];
     setDraft(draftNow.current);
     return typedPart(text, untyped) !== "";
+  }
+
+  /** At launch the box takes what was typed in `to` before the app closed,
+   * above anything already in it. Words left in a new chat that never got a
+   * message have no chat to go back to, so an empty box takes them instead. */
+  function reopenBox(to: string) {
+    clearComposerDrafts([convNow.current]);
+    convNow.current = to;
+    const box = draftNow.current;
+    const back = readComposerDraft(to) ?? (box.trim() ? null : takeUnsentDraft());
+    if (!back) return;
+    draftNow.current = box.trim() ? withLines(back.text, [box]) : back.text;
+    boxUntyped.current = [...back.untyped, ...boxUntyped.current];
+    setDraft(draftNow.current);
   }
 
   const keptNote = `Your typed message is kept in the previous ${embedded ? "session" : "chat"}`;
@@ -2307,7 +2256,7 @@ function ChatInner({
     nextAs.current = undefined;
     setAskDelete(null);
     setMsgMenu(null);
-    if (keepBox) convNow.current = transcript.id;
+    if (keepBox) reopenBox(transcript.id);
     const kept = moveBox(transcript.id);
     leaveSides();
     if (kept) setAck(keptNote);
@@ -2368,12 +2317,26 @@ function ChatInner({
     heldBackToBox();
   }
 
-  /** Clear on Main hands back an empty Main: like a new chat, the old
-   * chat's waiting messages go back in the box. */
-  function showClearedMain(fresh: Transcript) {
-    const waiting = takeWaiting(conversationId);
-    show(fresh);
-    putWaitingInBox(waiting);
+  /** A chat that is gone takes the words left in its box with it. */
+  function forgetBoxes(ids: readonly string[]) {
+    for (const id of ids) parked.current.delete(id);
+    clearComposerDrafts(ids);
+  }
+
+  /** After chat `id` was cleared: Main hands back an empty Main (`fresh`),
+   * another chat gives way to a new one. Its waiting messages go back in the
+   * box either way. */
+  function leaveCleared(id: string, fresh: Transcript | null) {
+    if (openNow.current === id) {
+      const waiting = takeWaiting(id);
+      if (fresh) show(fresh);
+      else startFresh();
+      putWaitingInBox(waiting);
+      // Not kept: that chat is gone.
+      setAck(null);
+    }
+    // Last, as moving off the chat saves its box.
+    if (openNow.current !== id) forgetBoxes([id]);
   }
 
   // The saved chat shows only if nothing was typed or picked meanwhile.
@@ -2381,7 +2344,11 @@ function ChatInner({
     if (last && !touched.current) show(last, true);
   });
 
+  // The web app starts in a new chat, so only words with no chat come back.
+  const reopenRemoteBox = useEffectEvent(() => reopenBox(conversationId));
+
   useEffect(() => {
+    if (remote) reopenRemoteBox();
     if (remote || embedded) return;
     getStartChat().then(
       (start) => restoreLast(start),
@@ -2466,7 +2433,11 @@ function ChatInner({
 
   // Deleting the chat on screen starts a new one; deleting another leaves it.
   const dropDeleted = useEffectEvent((ids: string[]) => {
-    if (ids.includes(conversationId)) startFresh();
+    if (ids.includes(conversationId)) {
+      startFresh();
+      setAck(null);
+    }
+    forgetBoxes(ids);
   });
 
   useEffect(() => {
@@ -2484,13 +2455,7 @@ function ChatInner({
     touched.current = true;
     clearChat(id).then(
       (fresh) => {
-        if (openNow.current !== id) return;
-        if (fresh) showClearedMain(fresh);
-        else {
-          const waiting = takeWaiting(id);
-          startFresh();
-          putWaitingInBox(waiting);
-        }
+        leaveCleared(id, fresh);
       },
       (err) => {
         if (openNow.current === id) setError(errorText(err));
@@ -2598,7 +2563,6 @@ function ChatInner({
     if (prefill) applyPrefill(prefill);
   }, [prefill]);
 
-  const endRef = useRef<HTMLDivElement>(null);
   const sideFold = useRef(new Map<string, { text: string; mark: number; afterTool: boolean }>());
 
   useEffect(() => {
@@ -2838,77 +2802,6 @@ function ChatInner({
     [items, rowMsgIds, hidden, showThinking, busy],
   );
   const [find, setFind] = useState<{ query: string; at: Item | null; seek: number } | null>(null);
-  const logRef = useRef<HTMLDivElement>(null);
-  const virtualizer = useVirtualizer({
-    count: virtualRows.length,
-    useFlushSync: false,
-    getScrollElement: () => logRef.current,
-    getItemKey: (rowIndex) => virtualRows[rowIndex]?.key ?? rowIndex,
-    estimateSize: (rowIndex) =>
-      estimateVirtualRowHeight(virtualRows[rowIndex], stayOpen),
-    overscan: 4,
-    initialRect: { width: 800, height: 600 },
-    observeElementRect: (instance, cb) => {
-      const el = instance.scrollElement;
-      if (!el) return;
-      const readRect = () => {
-        const rect = el.getBoundingClientRect();
-        const width = Math.round(rect.width || el.clientWidth);
-        const height = Math.round(rect.height || el.clientHeight);
-        if (width === 0 && height === 0) {
-          return instance.options.initialRect ?? { width: 800, height: 600 };
-        }
-        return {
-          width: width || 800,
-          height: height || 600,
-        };
-      };
-      cb(readRect());
-      if (typeof ResizeObserver === "undefined") return;
-      const observer = new ResizeObserver(() => cb(readRect()));
-      observer.observe(el);
-      return () => observer.disconnect();
-    },
-    scrollToFn: (offset, { behavior }, instance) => {
-      const el = instance.scrollElement;
-      if (!el) return;
-      if (behavior === "smooth" && typeof el.scrollTo === "function") {
-        el.scrollTo({ top: offset, behavior });
-        return;
-      }
-      el.scrollTop = offset;
-      const inJsdom =
-        typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent ?? "");
-      if (
-        (inJsdom || (el.scrollHeight === 0 && el.clientHeight === 0)) &&
-        typeof Event !== "undefined"
-      ) {
-        el.dispatchEvent(new Event("scroll"));
-      }
-    },
-    measureElement: (el) => {
-      const rectHeight = el.getBoundingClientRect().height;
-      if (rectHeight > 0) return rectHeight;
-      const offsetHeight = (el as HTMLElement).offsetHeight;
-      if (offsetHeight > 0) return offsetHeight;
-      return Number((el as HTMLElement).dataset.estSize) || 60;
-    },
-  });
-  const virtualItems = virtualizer.getVirtualItems();
-  const virtualTotalSize = virtualizer.getTotalSize();
-
-  function scrollToItemIndex(
-    itemIndex: number,
-    align: "start" | "center" | "end" = "center",
-  ): boolean {
-    const rowIndex = itemToRow.get(itemIndex);
-    if (rowIndex === undefined || virtualRows.length === 0) return false;
-    virtualizer.scrollToIndex(rowIndex, { align });
-    return true;
-  }
-
-  const pendingSeekRef = useRef<number | null>(null);
-  const pendingMsgJumpRef = useRef<string | null>(null);
   const visibleText = (list: Item[]) => list.map((it, i) => (hidden.has(i) ? "" : itemText(it)));
   const hits = find ? findRows(visibleText(items), find.query) : [];
   // Folding a tree makes a new object with the same words.
@@ -2918,6 +2811,7 @@ function ChatInner({
   const pick = atHit >= 0 ? atHit : Math.max(hits.length - 1, 0);
   const findOpen = find !== null;
   const seek = find?.seek ?? 0;
+  const current = hits[pick] ?? -1;
 
   function findQuery(query: string) {
     const rows = findRows(visibleText(items), query);
@@ -2955,288 +2849,8 @@ function ChatInner({
     return () => window.removeEventListener("keydown", onKey);
   }, [active, embedded]);
 
-  // Each row sits right after a hidden `data-row` marker, so a match is
-  // marked on the row's own element and each kind of row keeps its markup.
-  const hitRows = hits.join(",");
-  const current = hits[pick] ?? -1;
-  useEffect(() => {
-    const log = logRef.current;
-    if (!log) return;
-    for (const el of log.querySelectorAll("[data-find]")) el.removeAttribute("data-find");
-    if (!hitRows) return;
-    for (const i of hitRows.split(",").map(Number)) {
-      findRow(log, i)?.setAttribute("data-find", i === current ? "current" : "hit");
-    }
-    if (pendingSeekRef.current === current && current >= 0) {
-      const el = findRow(log, current);
-      if (el) {
-        pendingSeekRef.current = null;
-        el.scrollIntoView?.({ block: "center" });
-        logAtEnd.current = atLogEnd(log);
-      }
-    }
-  }, [hitRows, current, items, virtualItems]);
-  const centreMatch = useEffectEvent(() => {
-    const log = logRef.current;
-    if (!log || current < 0) return;
-    pendingSeekRef.current = current;
-    scrollToItemIndex(current, "center");
-    const el = findRow(log, current);
-    if (el) {
-      pendingSeekRef.current = null;
-      el.setAttribute("data-find", "current");
-      el.scrollIntoView?.({ block: "center" });
-    }
-    logAtEnd.current = atLogEnd(log);
-  });
-  useEffect(() => {
-    if (seek > 0) centreMatch();
-  }, [seek]);
-
-  const jumpRevealAction = useEffectEvent((targetId: string) => {
-    const log = logRef.current;
-    if (!log) return;
-    const escaped = escapeMessageId(targetId);
-    const el = log.querySelector(`[data-msg-id="${escaped}"]`);
-    if (el) {
-      pendingMsgJumpRef.current = null;
-      if (typeof el.scrollIntoView === "function") {
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-      logAtEnd.current = atLogEnd(log);
-      return;
-    }
-    pendingMsgJumpRef.current = targetId;
-    const rowIndex = msgIdToRow.get(targetId);
-    if (rowIndex !== undefined && virtualRows.length > 0) {
-      virtualizer.scrollToIndex(rowIndex, { align: "center" });
-      logAtEnd.current = atLogEnd(log);
-    }
-  });
-  const jumpItemRevealAction = useEffectEvent((itemIndex: number) => {
-    const log = logRef.current;
-    if (!log) return;
-    scrollToItemIndex(itemIndex, "center");
-    findRow(log, itemIndex)?.scrollIntoView?.({ block: "center" });
-    logAtEnd.current = atLogEnd(log);
-  });
-  useLayoutEffect(() => {
-    virtualRevealRef.current = {
-      jumpToMessage: jumpRevealAction,
-      jumpToItem: jumpItemRevealAction,
-    };
-  });
-  useEffect(() => {
-    const targetId = pendingMsgJumpRef.current;
-    const log = logRef.current;
-    if (!targetId || !log) return;
-    const escaped = escapeMessageId(targetId);
-    const el = log.querySelector(`[data-msg-id="${escaped}"]`);
-    if (el) {
-      pendingMsgJumpRef.current = null;
-      if (typeof el.scrollIntoView === "function") {
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-      logAtEnd.current = atLogEnd(log);
-    }
-  }, [virtualItems]);
-
-  // Stick to the latest output while following. Virtualization (#2550) can
-  // leave a gap after the first snap (estimate → measure); that used to flip
-  // logAtEnd false and never re-pin. Keep following until the user scrolls up,
-  // re-snap when the virtual list grows, and offer Jump to latest.
-  const scrolledFor = useRef<Item[]>([]);
-  const logAtEnd = useRef(true);
-  const followingRef = useRef(true);
-  const [following, setFollowing] = useState(true);
-  const lastLogHeight = useRef(0);
-  const snapping = useRef(false);
-  /**
-   * When the last wheel or touch move happened. Only a recent one un-pins:
-   * a tick at the end long ago must not let a later layout snap read as
-   * the user scrolling away.
-   */
-  const userScrollAt = useRef(0);
-  const userScrolledJustNow = () => performance.now() - userScrollAt.current < USER_SCROLL_MS;
-  const skipNextResize = useRef(false);
-  const followRaf = useRef(0);
-  function setFollowingLatest(next: boolean) {
-    followingRef.current = next;
-    logAtEnd.current = next;
-    if (next) {
-      userScrollAt.current = 0;
-    } else if (followRaf.current && typeof cancelAnimationFrame === "function") {
-      // Drop a pending follow snap so it cannot re-pin after the user scrolls up.
-      cancelAnimationFrame(followRaf.current);
-      followRaf.current = 0;
-      snapping.current = false;
-    }
-    setFollowing((was) => (was === next ? was : next));
-  }
-  function runSnap() {
-    snapping.current = true;
-    if (virtualRows.length > 0) {
-      virtualizer.scrollToEnd();
-    }
-    scrollLogToBottom(logRef.current, endRef.current);
-    if (logRef.current) lastLogHeight.current = logRef.current.clientHeight;
-    // Programmatic snaps must not look like a user scroll-away.
-    followingRef.current = true;
-    logAtEnd.current = true;
-    snapping.current = false;
-  }
-  const snapToEnd = useEffectEvent(runSnap);
-  const snapIfNotFinding = useEffectEvent(() => {
-    if (!findOpen) snapToEnd();
-  });
-  /** Re-snap after virtual measure / late layout while still following. */
-  function runFollowSnap() {
-    if (findOpen || !followingRef.current) return;
-    snapping.current = true;
-    if (virtualRows.length > 0) {
-      virtualizer.scrollToEnd();
-    }
-    scrollLogToBottom(logRef.current, endRef.current);
-    if (logRef.current) lastLogHeight.current = logRef.current.clientHeight;
-    followingRef.current = true;
-    logAtEnd.current = true;
-    if (typeof requestAnimationFrame !== "function") {
-      snapping.current = false;
-      return;
-    }
-    if (followRaf.current) cancelAnimationFrame(followRaf.current);
-    followRaf.current = requestAnimationFrame(() => {
-      if (findOpen || !followingRef.current) {
-        followRaf.current = 0;
-        snapping.current = false;
-        return;
-      }
-      const log = logRef.current;
-      if (log && !atLogEnd(log)) {
-        if (virtualRows.length > 0) virtualizer.scrollToEnd();
-        scrollLogToBottom(log, endRef.current);
-        if (log) lastLogHeight.current = log.clientHeight;
-      }
-      followRaf.current = requestAnimationFrame(() => {
-        followRaf.current = 0;
-        const again = logRef.current;
-        if (!findOpen && followingRef.current && again) {
-          if (!atLogEnd(again)) {
-            if (virtualRows.length > 0) virtualizer.scrollToEnd();
-            scrollLogToBottom(again, endRef.current);
-            lastLogHeight.current = again.clientHeight;
-          }
-          followingRef.current = true;
-          logAtEnd.current = true;
-        }
-        snapping.current = false;
-        // A wheel/touch during the settle window un-pins once snapping ends.
-        if (
-          userScrolledJustNow() &&
-          again &&
-          !atLogEnd(again) &&
-          followingRef.current
-        ) {
-          setFollowingLatest(false);
-        }
-      });
-    });
-  }
-  const scheduleFollowSnap = useEffectEvent(() => {
-    runFollowSnap();
-  });
-  const shouldSnapOnResume = useEffectEvent(() => !findOpen && followingRef.current);
-  useLayoutEffect(() => {
-    setFollowingLatest(true);
-    skipNextResize.current = false;
-    snapIfNotFinding();
-  }, [conversationId]);
-  const followEnd = useEffectEvent((before: Item[]) => {
-    if (findOpen) return;
-    if (items.length > 0 && onlyFoldsChanged(before, items)) {
-      skipNextResize.current = true;
-      return;
-    }
-    skipNextResize.current = false;
-    if (followingRef.current) scheduleFollowSnap();
-  });
-  useLayoutEffect(() => {
-    const before = scrolledFor.current;
-    scrolledFor.current = items;
-    followEnd(before);
-  }, [items]);
-  // Virtual total size grows when measureElement catches up; keep following.
-  // (Thinking / busy flips are covered by items + ResizeObserver on the log.)
-  useLayoutEffect(() => {
-    if (followingRef.current && !skipNextResize.current) scheduleFollowSnap();
-  }, [virtualTotalSize]);
-  useEffect(() => {
-    return () => {
-      if (followRaf.current && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(followRaf.current);
-      }
-    };
-  }, []);
-  const wasActive = useRef(active);
-  useLayoutEffect(() => {
-    const resumed = !wasActive.current && active;
-    wasActive.current = active;
-    if (!resumed || !shouldSnapOnResume()) return;
-    scheduleFollowSnap();
-  }, [active]);
-  useEffect(() => {
-    const log = logRef.current;
-    if (!log || !active) return;
-    const onLateLayout = () => {
-      if (skipNextResize.current) {
-        skipNextResize.current = false;
-        return;
-      }
-      if (followingRef.current) scheduleFollowSnap();
-    };
-    log.addEventListener("load", onLateLayout, true);
-    if (typeof ResizeObserver === "undefined") {
-      return () => log.removeEventListener("load", onLateLayout, true);
-    }
-    const ro = new ResizeObserver(() => onLateLayout());
-    ro.observe(log);
-    for (const child of Array.from(log.children)) ro.observe(child);
-    const mo =
-      typeof MutationObserver !== "undefined"
-        ? new MutationObserver((records) => {
-            for (const rec of records) {
-              for (const node of Array.from(rec.addedNodes)) {
-                if (node instanceof Element) ro.observe(node);
-              }
-            }
-          })
-        : null;
-    mo?.observe(log, { childList: true });
-    return () => {
-      log.removeEventListener("load", onLateLayout, true);
-      mo?.disconnect();
-      ro.disconnect();
-    };
-  }, [active, conversationId]);
-  // Voice mode's caption above the composer grows as they talk and makes
-  // the log shorter: a log that was at its end stays there. With find open
-  // a match that was in view stays in view instead; one they scrolled away
-  // from stays where they left it.
-  const logHeight = useRef(0);
-  const keepAtEnd = useEffectEvent(() => {
-    const log = logRef.current;
-    const shrunk = log ? logHeight.current - log.clientHeight : 0;
-    if (log) logHeight.current = log.clientHeight;
-    if (findOpen) {
-      const row = log && findRow(log, current);
-      if (row && log && wasInView(row, log, shrunk)) row.scrollIntoView?.({ block: "nearest" });
-    } else if (followingRef.current) {
-      scheduleFollowSnap();
-    }
-  });
   // What shows: a caption appears and goes with listening, too.
   const shownCaption = voice.state === "listening" ? voice.caption : "";
-  useLayoutEffect(() => keepAtEnd(), [shownCaption]);
 
   function startOver(scratch = false) {
     // A browser's chat with no message sent is refused; the new chat starts anyway.
@@ -4406,14 +4020,7 @@ function ChatInner({
           onNew={() => startOver()}
           onClear={async (id) => {
             touched.current = true;
-            const fresh = await clearChat(id);
-            if (openNow.current !== id) return;
-            if (fresh) showClearedMain(fresh);
-            else {
-              const waiting = takeWaiting(id);
-              startFresh();
-              putWaitingInBox(waiting);
-            }
+            leaveCleared(id, await clearChat(id));
           }}
           onError={setError}
         />
@@ -4450,7 +4057,7 @@ function ChatInner({
           inline
           notices={needsYou}
           onJump={(index) => {
-            virtualRevealRef.current.jumpToItem(index);
+            transcriptRef.current?.jumpToItem(index);
           }}
           onAnswer={(notice, approve) => {
             const item = items[notice.index];
@@ -4480,148 +4087,101 @@ function ChatInner({
           {SCRATCH_MARK}
         </p>
       )}
-      {/* Focusable so the keyboard can scroll a long conversation. */}
-      <div
-        ref={logRef}
-        className="log"
-        role="log"
-        aria-live="polite"
-        tabIndex={0}
-        onWheel={() => {
-          userScrollAt.current = performance.now();
-        }}
-        onTouchMove={() => {
-          userScrollAt.current = performance.now();
-        }}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          // A wheel or touch scroll counts even mid-snap: the settle frames
-          // must not swallow it and pull the log back to its end.
-          if (snapping.current && !userScrolledJustNow()) return;
-          if (el.clientHeight === 0 && el.scrollHeight === 0) return;
-          const shrank = lastLogHeight.current > 0 && el.clientHeight < lastLogHeight.current;
-          lastLogHeight.current = el.clientHeight;
-          if (shrank && followingRef.current) {
-            runFollowSnap();
-            return;
-          }
-          const atEnd = atLogEnd(el);
-          logAtEnd.current = atEnd;
-          if (atEnd) {
-            if (!followingRef.current) setFollowingLatest(true);
-            return;
-          }
-          // Only a real user scroll un-pins; content growth re-snaps instead.
-          if (userScrolledJustNow()) {
-            setFollowingLatest(false);
-          } else if (followingRef.current) {
-            runFollowSnap();
-          }
-        }}
-      >
-        {signedOutCard ??
-          (items.length === 0 && !busy && (
-            <div className="nyx-empty">
-              {nyx && <NyxFace url={nyx.url} size={96} />}
-              <p className="empty">{embedded ? AGENT_EMPTY : CHAT_EMPTY}</p>
-              <p className="empty-hint">
-                {embedded
-                  ? "Type below or press / for project commands."
-                  : "Type below, tap a starter chip, or press / for commands."}
-              </p>
-              {!embedded && !remote && onOpenView && (
-                <DeviceGlanceRow active={active} onOpen={() => onOpenView("devices")} />
-              )}
-            </div>
-          ))}
-        {earlier > 0 && (
-          <button
-            type="button"
-            className="link earlier"
-            disabled={busy}
-            onClick={() => void showEarlier()}
-          >
-            Show earlier messages ({earlier})
-          </button>
-        )}
-        {virtualRows.length > 0 && (
-          <div className="log-virtual-list" style={{ height: `${virtualTotalSize}px` }}>
-            {virtualItems.map((virtualRow) => {
-              const row = virtualRows[virtualRow.index];
-              if (!row) return null;
-              const lastRow = virtualRow.index === virtualRows.length - 1;
-              return (
-                <div
-                  key={row.key}
-                  ref={virtualizer.measureElement}
-                  data-index={virtualRow.index}
-                  data-est-size={virtualRow.size}
-                  data-last={lastRow ? "true" : undefined}
-                  className="log-virtual-row"
-                  style={{ transform: `translateY(${virtualRow.start}px)` }}
-                >
-                  {row.type === "trace" ? (
-                    <TraceRow
-                      start={row.start}
-                      end={row.end}
-                      items={row.items}
-                      fold={row.fold ?? (stayOpen && !row.live ? "expanded" : "minimized")}
-                      live={row.live}
-                      active={row.active}
-                      onFoldTrace={stableFoldTrace}
-                    />
-                  ) : (
-                    <MemoLogItemRow
-                      index={row.index}
-                      item={row.item}
-                      msgId={rowMsgIds[row.index]}
-                      highlighted={Boolean(
-                        rowMsgIds[row.index] && rowMsgIds[row.index] === highlightedMsgId,
-                      )}
-                      busy={busy}
-                      hasThoughts={
-                        row.item.kind === "assistant" &&
-                        showThinking &&
-                        !showsThinking(density, true) &&
-                        thoughtsBefore(items, row.index) !== ""
-                      }
-                      canAct={!remote}
-                      nyxUrl={nyx?.url}
-                      handlers={rowHandlers}
-                      routeView={routeView}
-                    />
+      <VirtualizedTranscript
+        ref={transcriptRef}
+        conversationId={conversationId}
+        active={active}
+        items={items}
+        virtualRows={virtualRows}
+        itemToRow={itemToRow}
+        msgIdToRow={msgIdToRow}
+        stayOpen={stayOpen}
+        busy={busy}
+        findOpen={findOpen}
+        findHits={hits}
+        findCurrent={current}
+        findSeek={seek}
+        captionKey={shownCaption}
+        jumpLatestLabel={JUMP_TO_LATEST_LABEL}
+        leading={
+          <>
+            {signedOutCard ??
+              (items.length === 0 && !busy && (
+                <div className="nyx-empty">
+                  {nyx && <NyxFace url={nyx.url} size={96} />}
+                  <p className="empty">{embedded ? AGENT_EMPTY : CHAT_EMPTY}</p>
+                  <p className="empty-hint">
+                    {embedded
+                      ? "Type below or press / for project commands."
+                      : "Type below, tap a starter chip, or press / for commands."}
+                  </p>
+                  {!embedded && !remote && onOpenView && (
+                    <DeviceGlanceRow active={active} onOpen={() => onOpenView("devices")} />
                   )}
                 </div>
-              );
-            })}
-          </div>
-        )}
-        {busy && waiting && showsThinking(density, busy) && (
-          <p className="activity-thinking" role="status">
-            {THINKING_LABEL}
-            {sentAt !== undefined && <LiveTimer since={sentAt} />}
-          </p>
-        )}
-        {busy && waiting && !showsThinking(density, busy) && (
-          <div className="bubble assistant streaming" data-role="assistant">
-            <Orb state={orbFor(activity)} label={orbLabel(activity)} />
-            {sentAt !== undefined && <LiveTimer since={sentAt} />}
-          </div>
-        )}
-        <div ref={endRef} data-log-end="" />
-      </div>
-      {!following && (items.length > 0 || busy) && (
-        <button
-          type="button"
-          className="jump-latest"
-          onClick={() => {
-            setFollowingLatest(true);
-            runFollowSnap();
-          }}
-        >
-          {JUMP_TO_LATEST_LABEL}
-        </button>
-      )}
+              ))}
+            {earlier > 0 && (
+              <button
+                type="button"
+                className="link earlier"
+                disabled={busy}
+                onClick={() => void showEarlier()}
+              >
+                Show earlier messages ({earlier})
+              </button>
+            )}
+          </>
+        }
+        trailing={
+          <>
+            {busy && waiting && showsThinking(density, busy) && (
+              <p className="activity-thinking" role="status">
+                {THINKING_LABEL}
+                {sentAt !== undefined && <LiveTimer since={sentAt} />}
+              </p>
+            )}
+            {busy && waiting && !showsThinking(density, busy) && (
+              <div className="bubble assistant streaming" data-role="assistant">
+                <Orb state={orbFor(activity)} label={orbLabel(activity)} />
+                {sentAt !== undefined && <LiveTimer since={sentAt} />}
+              </div>
+            )}
+          </>
+        }
+        renderRow={(row) =>
+          row.type === "trace" ? (
+            <TraceRow
+              start={row.start}
+              end={row.end}
+              items={row.items}
+              fold={row.fold ?? (stayOpen && !row.live ? "expanded" : "minimized")}
+              live={row.live}
+              active={row.active}
+              onFoldTrace={stableFoldTrace}
+            />
+          ) : (
+            <MemoLogItemRow
+              index={row.index}
+              item={row.item}
+              msgId={rowMsgIds[row.index]}
+              highlighted={Boolean(
+                rowMsgIds[row.index] && rowMsgIds[row.index] === highlightedMsgId,
+              )}
+              busy={busy}
+              hasThoughts={
+                row.item.kind === "assistant" &&
+                showThinking &&
+                !showsThinking(density, true) &&
+                thoughtsBefore(items, row.index) !== ""
+              }
+              canAct={!remote}
+              nyxUrl={nyx?.url}
+              handlers={rowHandlers}
+              routeView={routeView}
+            />
+          )
+        }
+      />
       {msgMenu && (
         <MessageMenu at={msgMenu.at} onDelete={() => pickDelete(msgMenu.i)} onClose={() => setMsgMenu(null)} />
       )}
@@ -4935,9 +4495,7 @@ function ChatInner({
         {lane}
         {sideWide && (activePrints.length > 0 ? (
           <RailProvider className="chat-snapshot">
-            <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onRequest={(action, print) => {
-              if (!busyRef.current) void deliver(printActionRequest(action, print), [], false);
-            }} />
+            <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onChanged={refreshActivePrints} />
           </RailProvider>
         ) : snapshot)}
       </div>
@@ -4975,13 +4533,11 @@ function ChatInner({
             <NeedsYouCard
               notices={needsYou}
               onJump={(index) => {
-                virtualRevealRef.current.jumpToItem(index);
+                transcriptRef.current?.jumpToItem(index);
               }}
             />
           )}
-          {railPrints && <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onRequest={(action, print) => {
-            if (!busyRef.current) void deliver(printActionRequest(action, print), [], false);
-          }} />}
+          {railPrints && <ActivePrintCard prints={activePrints} disabled={busy} onOpenPrintLab={onOpenPrintLab} onChanged={refreshActivePrints} />}
           {cards && side}
         </RailProvider>
       )}

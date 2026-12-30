@@ -438,8 +438,7 @@ pub fn prompt_cache_mb(
     beside_mb: u64,
 ) -> u64 {
     let (gpu, ram) = launch_need_mb(meta, l);
-    let own_vram = p.device_plan().gpus.iter().any(|g| !g.unified);
-    let need = if !own_vram {
+    let need = if gpu_shares_ram(p) {
         gpu + ram + beside_mb
     } else if gpu == 0 {
         ram + beside_mb
@@ -985,7 +984,7 @@ fn autoconfig_beside(
             .and_then(|m| m.disk_shard())
             .map(|s| PathBuf::from(s.file))
     });
-    let rocm_table = cfg!(target_os = "windows") && backend == Backend::Rocm && ple.is_some();
+    let rocm_table = p.os == "windows" && backend == Backend::Rocm && ple.is_some();
     let experts_mb = (meta.expert_bytes > 0).then(|| meta.expert_mb().min(meta.file_mb));
     let pick = |cpu_only: bool| {
         o.threads
@@ -1035,17 +1034,9 @@ fn autoconfig_beside(
         ple,
         rocm_table,
         device: None,
-        tensor_split: if windows_dedicated {
-            let plan = p.device_plan();
-            (plan.gpus.len() > 1).then(|| {
-                plan.gpus
-                    .iter()
-                    .map(|g| g.free_vram_mb.unwrap_or(0))
-                    .collect()
-            })
-        } else {
-            p.device_plan().tensor_split
-        },
+        // A card with no free reading counts its whole VRAM; a full card
+        // keeps its 0 unless every card is full.
+        tensor_split: p.device_plan().tensor_split,
         draft: None,
         cpu_only: false,
         run,
@@ -1053,6 +1044,12 @@ fn autoconfig_beside(
     };
     args.load = load_for(p, meta, &args, state, beside.mb(meta, ctx, kv, seqs));
     args
+}
+
+/// Whether the GPU a launch runs on has no memory of its own (Apple Silicon,
+/// an AMD or Intel integrated GPU), so what it takes comes out of RAM.
+fn gpu_shares_ram(p: &LocalProfile) -> bool {
+    p.device_plan().gpus.iter().all(|g| g.unified)
 }
 
 /// The load mode for `l`, with `beside_mb` loaded next to the model.
@@ -1064,7 +1061,7 @@ fn load_for(
     beside_mb: u64,
 ) -> LoadMode {
     let (gpu, mut need_ram_mb) = launch_need_mb(meta, l);
-    if l.backend == Backend::Metal {
+    if l.backend == Backend::Metal || gpu_shares_ram(p) {
         need_ram_mb += gpu;
     }
     local_load::plan(local_load::LoadPlan {
@@ -2652,7 +2649,7 @@ fn planned_as(
             let other_gpu = local_profile::engine_backends(&files)
                 .into_iter()
                 .any(|b| !matches!(b, Backend::Cpu | Backend::Vulkan));
-            if args.device.is_none() && other_gpu {
+            if args.device.is_none() && args.tensor_split.is_none() && other_gpu {
                 args.device = Some(vulkan_device(binary));
             }
         }

@@ -1,5 +1,6 @@
 //! Halot resin workspace. Preparing a card writes nothing to the printer;
-//! one approval consumes the card and runs its action once.
+//! one approval consumes the card and runs its action once. A tier 1 card
+//! (upload or pause) is approved by the click that asked for it.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -491,7 +492,11 @@ fn prepare(config_dir: &Path, request: PrepareRequest) -> Result<ApprovalCard, S
     let id = next_id("halot");
     let card = ApprovalCard {
         id: id.clone(),
-        tier: 2,
+        tier: if request.action.needs_confirmation() {
+            2
+        } else {
+            1
+        },
         printer: name,
         address: at.1.ip().to_string(),
         action: request.action,

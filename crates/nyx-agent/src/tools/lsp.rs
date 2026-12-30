@@ -280,14 +280,12 @@ fn find_binary_in_paths(name: &str, path_var: &OsStr) -> Option<PathBuf> {
             let full = dir.join(cand);
             if full.is_file() {
                 if name == "rust-analyzer" {
-                    let ok = nyx_core::proc_util::command(&full)
-                        .arg("--version")
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .is_ok_and(|s| s.success());
-                    if !ok {
+                    let version = nyx_core::proc_util::output_within(
+                        nyx_core::proc_util::command(&full).arg("--version"),
+                        Duration::from_secs(10),
+                        4 * 1024,
+                    );
+                    if version.is_none() {
                         continue;
                     }
                 }
