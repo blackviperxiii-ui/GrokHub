@@ -1392,6 +1392,8 @@ mod tests {
     /// `working_directory` and `pty` on the shell tool, with longer blurbs for
     /// the two code map tools, add +177 bytes
     /// (-> chat/agent 20_348; plan/ask and background stay under).
+    /// Deferred `project_folder` adds its index line
+    /// (+57 bytes -> chat/agent 20_405; plan/ask and background stay under).
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1405,13 +1407,13 @@ mod tests {
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                20_348,
+                20_405,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                20_348,
+                20_405,
             ),
             (
                 "plan/ask",

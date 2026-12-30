@@ -434,6 +434,12 @@ pub(super) fn prepare_turn_context(
     let ask_at = history.len().saturating_sub(1);
     let mut state =
         super::TurnState::new(input, user_text, chat_only_turn, style, recalled, ask_at);
+    if input.depth == 0 {
+        super::zero_tool_guard::seed_action_turn(&mut state, user_text, history);
+        if state.zero_tool_action {
+            state.tools_forced = true;
+        }
+    }
     if input.depth == 0 && !state.gate.readonly_session && !chat_only_turn {
         state
             .edit_verify
@@ -518,17 +524,31 @@ pub(super) fn build_step_request(
         serde_json::json!({"model": input.model}),
     );
     let chat_isolated = crate::code_guard::is_chat_only(input.conversation_id);
-    let board = if chat_isolated {
-        None
-    } else {
-        crate::tools::board_cards::configured_board(input.workspace)
-    };
-    if !chat_isolated
-        && state.turns == 1
+    // Unbound chats can still read a single saved Notion board; several
+    // boards without a workspace match ask which one. Mid-turn binds use
+    // the live workspace from project_folder.
+    let live_ws = crate::tools::project_folder::live_workspace(input.conversation_id);
+    let workspace = live_ws
+        .as_deref()
+        .unwrap_or(input.workspace);
+    let board = crate::tools::board_cards::configured_board(workspace);
+    let board_ask = board
+        .is_none()
+        .then(|| crate::tools::board_cards::board_choice_prompt(workspace))
+        .flatten();
+    if state.turns == 1
         && board.is_none()
+        && board_ask.is_none()
         && crate::tools::board_cards::names_board_card(user_text)
     {
         history.push(cabin_note(crate::tools::board_cards::NO_BOARD));
+    }
+    if state.turns == 1 {
+        if let Some(ask) = board_ask.as_ref() {
+            if crate::tools::board_cards::names_board_card(user_text) {
+                history.push(cabin_note(ask));
+            }
+        }
     }
     let board_connector = board.as_ref().and_then(|row| {
         let provider = row.provider.trim().to_ascii_lowercase();
@@ -699,12 +719,25 @@ pub(super) fn build_step_request(
     };
     #[cfg(test)]
     req.tools.extend(tools::written_stub_schemas());
-    if !chat_only
-        && state.turns == 1
-        && board.is_some()
+    // Card asks: offer board_cards even in unbound Chat (single saved board
+    // or a choice prompt). Project-folder binds stay available alongside.
+    if state.turns == 1
         && crate::tools::board_cards::names_board_card(user_text)
+        && (board.is_some() || board_ask.is_some())
     {
-        req.tools = vec![crate::tools::board_cards::schema()];
+        let mut card_tools = vec![crate::tools::board_cards::schema()];
+        if !req
+            .tools
+            .iter()
+            .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(crate::tools::project_folder::NAME))
+        {
+            // Keep project_folder discoverable on the same first step when
+            // the chat still has no folder attached.
+            if chat_isolated || input.workspace.as_os_str().is_empty() {
+                card_tools.push(crate::tools::project_folder::schema());
+            }
+        }
+        req.tools = card_tools;
     }
     // Each request should extend the last one; a rewrite logs its first changed segment.
     crate::prefix_guard::observe(&state.guard_key, &req);

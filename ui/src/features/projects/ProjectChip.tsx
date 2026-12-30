@@ -24,10 +24,19 @@ export const RECENT_FAILED = "Recent projects couldn't load";
 export const DISMISS = "Dismiss";
 
 const OPEN_PICKER = "nyx:open-project-picker";
+/** Agent mid-turn bind via `project_folder` — refresh the chip while busy. */
+export const PROJECT_BOUND = "nyx:project-bound";
 
 /** Open the composer's Project menu, as the palette's Code row does. */
 export function openProjectPicker() {
   window.dispatchEvent(new Event(OPEN_PICKER));
+}
+
+/** Tell the chip a project was attached mid-reply. */
+export function noteProjectBound(conversationId?: string) {
+  window.dispatchEvent(
+    new CustomEvent(PROJECT_BOUND, { detail: { conversationId: conversationId ?? "" } }),
+  );
 }
 
 function errorText(err: unknown): string {
@@ -74,6 +83,29 @@ export function useChatProject(conversationId: string, busy: boolean, enabled = 
       },
     );
   }, [conversationId, busy, enabled, reads]);
+  useEffect(() => {
+    if (!enabled) return;
+    const onBound = (ev: Event) => {
+      const id = (ev as CustomEvent<{ conversationId?: string }>).detail?.conversationId;
+      if (id && id !== conversationId) return;
+      const seq = ++seqRef.current;
+      const chat = conversationId;
+      chatProjectGet(chat).then(
+        (project) => {
+          if (seqRef.current === seq && activeChatRef.current === chat) {
+            setHeld({ chat, project, readFailed: false });
+          }
+        },
+        () => {
+          if (seqRef.current === seq && activeChatRef.current === chat) {
+            setHeld({ chat, project: null, readFailed: true });
+          }
+        },
+      );
+    };
+    window.addEventListener(PROJECT_BOUND, onBound);
+    return () => window.removeEventListener(PROJECT_BOUND, onBound);
+  }, [conversationId, enabled]);
   const run = (job: Promise<ChatProject | null | void>, keep: boolean) => {
     const chat = conversationId;
     const seq = ++seqRef.current;

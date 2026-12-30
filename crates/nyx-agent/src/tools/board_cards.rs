@@ -65,6 +65,11 @@ pub fn names_board_card(ask: &str) -> bool {
 }
 
 /// Saved board for the project whose folder is `workspace`.
+///
+/// When the chat has no project folder (or the folder isn't linked to a
+/// board), falls back to the single distinct saved Notion board. Several
+/// saved boards without a clear workspace match leave this as `None`; call
+/// [`board_choice_prompt`] for the one question to ask.
 pub fn configured_board(workspace: &Path) -> Option<ProjectBoard> {
     #[cfg(test)]
     match override_board() {
@@ -72,7 +77,34 @@ pub fn configured_board(workspace: &Path) -> Option<ProjectBoard> {
         BoardOverride::Some(board) => return Some(*board),
         BoardOverride::Unset => {}
     }
-    board_from_disk(workspace)
+    board_from_disk(workspace).or_else(single_saved_board)
+}
+
+/// When several saved boards exist and none match `workspace`, the one
+/// question listing their project ids so the model (or person) can pick.
+pub fn board_choice_prompt(workspace: &Path) -> Option<String> {
+    if configured_board(workspace).is_some() {
+        return None;
+    }
+    let boards = saved_boards_distinct();
+    if boards.len() < 2 {
+        return None;
+    }
+    let names: Vec<&str> = boards
+        .iter()
+        .map(|b| {
+            let id = b.project_id.trim();
+            if id.is_empty() {
+                b.board_id.as_str()
+            } else {
+                id
+            }
+        })
+        .collect();
+    Some(format!(
+        "Which board should I use: {}?",
+        names.join(", ")
+    ))
 }
 
 pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
@@ -80,6 +112,9 @@ pub fn run(workspace: &Path, args: &Value) -> ToolOutput {
         return ToolOutput::err(why);
     }
     let Some(board) = configured_board(workspace) else {
+        if let Some(ask) = board_choice_prompt(workspace) {
+            return ToolOutput::ok(ask);
+        }
         return ToolOutput::err(NO_BOARD);
     };
     let assigned = opt_str(args, "assigned");
@@ -434,6 +469,36 @@ fn board_from_disk(workspace: &Path) -> Option<ProjectBoard> {
     saved_board(&config, &project_id)
 }
 
+/// One distinct saved board across all projects, or `None` when zero or many.
+fn single_saved_board() -> Option<ProjectBoard> {
+    let boards = saved_boards_distinct();
+    if boards.len() == 1 {
+        boards.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn saved_boards_distinct() -> Vec<ProjectBoard> {
+    let dir = crate::perm::config_dir();
+    let Ok(config) = nyx_core::load_board_watch(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in &config.projects {
+        if row.board_id.trim().is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|b: &ProjectBoard| b.board_id == row.board_id)
+        {
+            out.push(row.clone());
+        }
+    }
+    out
+}
+
 fn saved_board(config: &WatchConfig, project_id: &str) -> Option<ProjectBoard> {
     config
         .projects
@@ -748,6 +813,73 @@ mod tests {
         let found = configured_board(&workspace).expect("board");
         assert_eq!(found.board_id, BOARD_ID);
         assert_eq!(found.provider, "notion");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unbound_chat_uses_the_single_saved_board() {
+        let root = std::env::temp_dir().join(format!(
+            "gh-board-unbound-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let board = fake_board();
+        nyx_core::board_watch::save_config(
+            &cfg,
+            &WatchConfig {
+                enabled: false,
+                poll_ms: nyx_core::board_watch::DEFAULT_POLL_MS,
+                projects: vec![board.clone()],
+            },
+        )
+        .unwrap();
+        // No projects.json link — unbound workspace.
+        let unbound = root.join("nowhere");
+        std::fs::create_dir_all(&unbound).unwrap();
+        let found = configured_board(&unbound).expect("single saved board");
+        assert_eq!(found.board_id, BOARD_ID);
+        assert!(board_choice_prompt(&unbound).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn several_saved_boards_ask_which_one() {
+        let root = std::env::temp_dir().join(format!(
+            "gh-board-multi-{}-{}",
+            std::process::id(),
+            nyx_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let mut a = fake_board();
+        a.project_id = "alpha".into();
+        a.board_id = "board-a".into();
+        let mut b = fake_board();
+        b.project_id = "beta".into();
+        b.board_id = "board-b".into();
+        nyx_core::board_watch::save_config(
+            &cfg,
+            &WatchConfig {
+                enabled: false,
+                poll_ms: nyx_core::board_watch::DEFAULT_POLL_MS,
+                projects: vec![a, b],
+            },
+        )
+        .unwrap();
+        let unbound = root.join("nowhere");
+        std::fs::create_dir_all(&unbound).unwrap();
+        assert!(configured_board(&unbound).is_none());
+        let ask = board_choice_prompt(&unbound).expect("ask");
+        assert!(ask.contains("alpha") && ask.contains("beta"), "{ask}");
+        let out = run(&unbound, &json!({}));
+        assert!(!out.failed, "{}", out.text);
+        assert!(out.text.contains("Which board"), "{}", out.text);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

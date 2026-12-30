@@ -390,6 +390,14 @@ const INTENT_ACTION_VERBS: &[(&str, &str)] = &[
     ("list", "list it"),
     ("find", "find it"),
     ("do", "do it"),
+    ("work", "work on it"),
+    ("finish", "finish it"),
+    ("build", "build it"),
+    ("create", "create it"),
+    ("start", "start it"),
+    ("implement", "implement it"),
+    ("complete", "complete it"),
+    ("handle", "handle it"),
 ];
 
 const NON_ANNOUNCEMENT_PREV: &[&str] = &[
@@ -1015,6 +1023,8 @@ mod tests {
             "On it now.",
             "Checking the folder now, want me to clean it?",
             "Fair. Trying a different command.",
+            "I'll work on that card next.",
+            "I'll finish up this task for you.",
         ] {
             assert!(
                 announced_not_done(reply, false).is_some(),

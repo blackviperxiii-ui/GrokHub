@@ -12,6 +12,7 @@ mod repeats;
 mod stream;
 mod strikes;
 mod tool_exec;
+mod zero_tool_guard;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -504,6 +505,18 @@ pub struct TurnKept {
     pub folded: usize,
 }
 
+/// Zero-tool action guard state for one user turn (finalize + escalate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ZeroToolGuard {
+    #[default]
+    Initial,
+    Retried,
+    Escalating,
+    ToolStarted,
+    Clarified,
+    ReportedBlocked,
+}
+
 /// Mutable per-turn state threaded across the loop stages inside [`run_turn`].
 struct TurnState {
     /// Stable for this submitted ask, even when its wire messages are rebuilt.
@@ -609,9 +622,24 @@ struct TurnState {
     retry_attempt: u32,
     /// A retry line is showing and has not recovered or been cleared.
     retry_open: bool,
+    zero_tool_guard: ZeroToolGuard,
+    /// This turn was classified as a tool-backed action ask.
+    zero_tool_action: bool,
+    /// Models already tried on this turn's zero-tool escalate ladder.
+    tried_escalate_models: Vec<String>,
+    /// Mid-turn project folder bind from [`crate::tools::project_folder`].
+    /// Preview, prompt, checkpoints, tools, and verification use this when set.
+    workspace_live: Option<std::path::PathBuf>,
 }
 
 impl TurnState {
+    /// Effective workspace for this turn: mid-turn bind, else the LoopIn path.
+    pub(crate) fn workspace<'a>(&'a self, fallback: &'a Path) -> &'a Path {
+        self.workspace_live
+            .as_deref()
+            .unwrap_or(fallback)
+    }
+
     fn new(
         input: &LoopIn<'_>,
         user_text: &str,
@@ -759,6 +787,10 @@ impl TurnState {
             native_search_failed: false,
             retry_attempt: 0,
             retry_open: false,
+            zero_tool_guard: ZeroToolGuard::default(),
+            zero_tool_action: false,
+            tried_escalate_models: Vec::new(),
+            workspace_live: None,
         }
     }
 }
@@ -870,7 +902,7 @@ fn flush_turn_disk(
         at.saturating_sub(thoughts.from),
         &thoughts.marks.borrow().thoughts,
     );
-    let cwd = input.workspace.display().to_string();
+    let cwd = state.workspace(input.workspace).display().to_string();
     let _ = crate::session::append_turn_progress(
         input.conversation_id,
         &cwd,
