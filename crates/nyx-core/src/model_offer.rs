@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::local_facts::ToolStanding;
 use crate::local_setup::{self as ls, LocalModel, ModelKind};
 use crate::local_skills::{self, TaskKind};
 use crate::model_library::{Fit, Row};
@@ -27,7 +28,8 @@ pub const OFFER_EVERY_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Chat models not on disk that beat every chat model on disk at `kind` by
 /// [`OFFER_MARGIN`], best first (the lighter one first on a tie). Empty for
 /// everyday chat and 18+ chat, and when no chat model is on disk: setup
-/// offers the first one.
+/// offers the first one. For code, a model with an open tool-call bug is
+/// never one of them.
 pub fn worth_offering(
     catalog: &'static [LocalModel],
     kind: TaskKind,
@@ -47,6 +49,10 @@ pub fn worth_offering(
     let bar = have.saturating_add(OFFER_MARGIN);
     let mut wanted: Vec<&'static LocalModel> = chat()
         .filter(|m| m.offered && !on_disk(m) && local_skills::skill(m, kind) >= bar)
+        .filter(|m| {
+            kind != TaskKind::Code
+                || ls::facts(m.id).is_none_or(|f| f.tool_standing(None) == ToolStanding::Clear)
+        })
         .collect();
     wanted.sort_by(|a, b| {
         local_skills::skill(b, kind)
@@ -125,6 +131,9 @@ mod tests {
             .all(|x| local_skills::skill(x, TaskKind::Code) >= 50));
         assert!(!ids(&w).contains(&MID));
         assert!(!ids(&w).contains(&"qwen2.5-coder-7b-heretic-q4_k_m"));
+        // Open tool-call bugs: never offered for code, still for other work.
+        assert!(!ids(&w).iter().any(|id| id.contains("gemma-4")));
+        assert!(!ids(&w).contains(&"qwen4-35b-a3b-uncensored-q4_k_m"));
         assert_eq!(
             w.iter()
                 .find(|x| local_skills::skill(x, TaskKind::Code) == 90)

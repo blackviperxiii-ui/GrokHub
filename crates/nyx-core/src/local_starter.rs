@@ -5,7 +5,7 @@
 //! buckets never score lower. Scores stay below catalog chat models of a
 //! similar download size (clamped one point under the weakest peer).
 
-use crate::local_setup::{local_models, LocalModel};
+use crate::local_setup::{local_models, use_case, LocalModel, UseCase};
 use crate::local_skills::{self, Skills};
 
 /// File-size buckets for provisional starter scores (MiB on disk).
@@ -106,6 +106,23 @@ pub fn raw_skills(bucket: SizeBucket) -> Skills {
     }
 }
 
+/// How far a coding specialist sits above its bucket's `code` score.
+const CODING_BONUS: u8 = 12;
+
+/// [`raw_skills`] for a model made for `job`. A coding specialist of 4 GiB or
+/// more codes better than a general model its size (54, 64 and 70 for m, l
+/// and xl); smaller ones and every other column keep the table's score.
+pub fn raw_skills_for(bucket: SizeBucket, job: UseCase) -> Skills {
+    let raw = raw_skills(bucket);
+    if job == UseCase::Coding && bucket >= SizeBucket::M {
+        return Skills {
+            code: raw.code + CODING_BONUS,
+            ..raw
+        };
+    }
+    raw
+}
+
 /// Catalog chat models whose download size sits in the same bucket as `file_mb`.
 fn peers(file_mb: u64) -> impl Iterator<Item = &'static LocalModel> {
     let bucket = SizeBucket::from_file_mb(file_mb);
@@ -113,6 +130,16 @@ fn peers(file_mb: u64) -> impl Iterator<Item = &'static LocalModel> {
     local_models()
         .iter()
         .filter(move |m| m.is_chat() && m.download_mb >= lo && hi.is_none_or(|h| m.download_mb < h))
+}
+
+/// One under the weakest `code` score among the coding models of this size
+/// bucket, when any.
+fn coding_ceiling(file_mb: u64) -> Option<u8> {
+    peers(file_mb)
+        .filter(|m| use_case(m.id) == UseCase::Coding)
+        .map(|m| local_skills::resolved(m).code)
+        .min()
+        .map(|c| c.saturating_sub(1))
 }
 
 /// One under the weakest catalog chat quality in this size bucket, when any.
@@ -130,15 +157,23 @@ fn clamp_skill(v: u8, ceiling: Option<u8>) -> u8 {
     }
 }
 
-/// Provisional starter skills for a GGUF of `file_mb`, never above a catalog
-/// chat model of the same size bucket.
-pub fn starter_skills(file_mb: u64) -> Skills {
-    let raw = raw_skills(SizeBucket::from_file_mb(file_mb));
+/// Provisional starter skills for a GGUF of `file_mb` made for `job`, never
+/// above a catalog chat model of the same size bucket. A coding specialist's
+/// `code` is held under the bucket's coding models instead: the general ones
+/// would take its bonus back.
+pub fn starter_skills(file_mb: u64, job: UseCase) -> Skills {
+    let bucket = SizeBucket::from_file_mb(file_mb);
+    let raw = raw_skills_for(bucket, job);
     let ceil = catalog_ceiling(file_mb);
+    let code_ceil = if raw.code > raw_skills(bucket).code {
+        coding_ceiling(file_mb)
+    } else {
+        ceil
+    };
     Skills {
         quality: clamp_skill(raw.quality, ceil),
         chat: clamp_skill(raw.chat, ceil),
-        code: clamp_skill(raw.code, ceil),
+        code: clamp_skill(raw.code, code_ceil),
         reason: clamp_skill(raw.reason, ceil),
         write: clamp_skill(raw.write, ceil),
         long: clamp_skill(raw.long, ceil),
@@ -177,7 +212,7 @@ mod tests {
     #[test]
     fn starter_stays_at_or_below_catalog_peers() {
         for mb in [0_u64, 2_000, 5_000, 10_000, 20_000] {
-            let s = starter_skills(mb);
+            let s = starter_skills(mb, UseCase::GeneralChat);
             if let Some(ceil) = catalog_ceiling(mb) {
                 assert!(
                     s.quality <= ceil,
@@ -191,8 +226,28 @@ mod tests {
             }
         }
         // Granite (2140 MiB, quality 38) lives in S: starter must be ≤ 37.
-        let s = starter_skills(2_140);
+        let s = starter_skills(2_140, UseCase::GeneralChat);
         assert!(s.quality <= 37, "{}", s.quality);
+    }
+
+    #[test]
+    fn a_coding_specialist_scores_twelve_more_on_code_and_nothing_else() {
+        let bucket_mb = [1_000_u64, 2_000, 5_000, 10_000, 20_000];
+        let code = |job| bucket_mb.map(|mb| starter_skills(mb, job).code);
+        assert_eq!(code(UseCase::GeneralChat), [26, 33, 42, 52, 58]);
+        assert_eq!(code(UseCase::Coding), [26, 33, 54, 64, 70]);
+        for mb in bucket_mb {
+            let general = starter_skills(mb, UseCase::GeneralChat);
+            let coding = starter_skills(mb, UseCase::Coding);
+            assert_eq!(
+                Skills {
+                    code: general.code,
+                    ..coding
+                },
+                general,
+                "{mb}"
+            );
+        }
     }
 
     #[test]

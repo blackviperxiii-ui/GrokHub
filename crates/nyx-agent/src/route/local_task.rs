@@ -224,46 +224,83 @@ pub fn dynamic_row(on: bool) -> (&'static str, &'static str) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Routing {
     dynamic: bool,
+    /// The lineup includes a dedicated coding model. Off until asked for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    coding: bool,
 }
 
 impl Default for Routing {
     fn default() -> Self {
-        Routing { dynamic: true }
-    }
-}
-
-static DYNAMIC: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
-
-/// Dynamic is on: the router picks the best model on disk per task. On by
-/// default.
-pub fn dynamic(config_dir: &Path) -> bool {
-    let mut slot = DYNAMIC.lock().unwrap_or_else(|e| e.into_inner());
-    match slot.as_ref() {
-        Some((dir, on)) if dir == config_dir => *on,
-        _ => {
-            let on = std::fs::read_to_string(config_dir.join(ROUTING_FILE))
-                .ok()
-                .and_then(|s| serde_json::from_str::<Routing>(&s).ok())
-                .unwrap_or_default()
-                .dynamic;
-            *slot = Some((config_dir.to_path_buf(), on));
-            on
+        Routing {
+            dynamic: true,
+            coding: false,
         }
     }
 }
 
-/// Turn Dynamic on or off and save it.
-pub fn set_dynamic(config_dir: &Path, on: bool) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(&Routing { dynamic: on }).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(config_dir)
-        .map_err(|e| format!("couldn't save the Dynamic setting: {e}"))?;
+static ROUTING: Mutex<Option<(PathBuf, Routing)>> = Mutex::new(None);
+
+/// The saved switches (read once, then kept).
+fn routing(config_dir: &Path) -> Routing {
+    let mut slot = ROUTING.lock().unwrap_or_else(|e| e.into_inner());
+    match slot.as_ref() {
+        Some((dir, r)) if dir == config_dir => *r,
+        _ => {
+            let r = read_routing(config_dir);
+            *slot = Some((config_dir.to_path_buf(), r));
+            r
+        }
+    }
+}
+
+fn read_routing(config_dir: &Path) -> Routing {
+    std::fs::read_to_string(config_dir.join(ROUTING_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Change one switch and save the file, keeping the other.
+fn save_routing(
+    config_dir: &Path,
+    what: &str,
+    change: impl FnOnce(&mut Routing),
+) -> Result<(), String> {
+    let mut slot = ROUTING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = match slot.as_ref() {
+        Some((dir, r)) if dir == config_dir => *r,
+        _ => read_routing(config_dir),
+    };
+    change(&mut r);
+    let json = serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?;
     crate::harness::private_write(
         &config_dir.join(ROUTING_FILE),
         format!("{json}\n").as_bytes(),
     )
-    .map_err(|e| format!("couldn't save the Dynamic setting: {e}"))?;
-    *DYNAMIC.lock().unwrap_or_else(|e| e.into_inner()) = Some((config_dir.to_path_buf(), on));
+    .map_err(|e| format!("couldn't save the {what} setting: {e}"))?;
+    *slot = Some((config_dir.to_path_buf(), r));
     Ok(())
+}
+
+/// Dynamic is on: the router picks the best model on disk per task. On by
+/// default.
+pub fn dynamic(config_dir: &Path) -> bool {
+    routing(config_dir).dynamic
+}
+
+/// Turn Dynamic on or off and save it.
+pub fn set_dynamic(config_dir: &Path, on: bool) -> Result<(), String> {
+    save_routing(config_dir, "Dynamic", |r| r.dynamic = on)
+}
+
+/// The lineup includes a dedicated coding model. Off by default.
+pub fn coding(config_dir: &Path) -> bool {
+    routing(config_dir).coding
+}
+
+/// Put a coding model in the lineup, or take it out, and save it.
+pub fn set_coding(config_dir: &Path, on: bool) -> Result<(), String> {
+    save_routing(config_dir, "coding model", |r| r.coding = on)
 }
 
 #[cfg(test)]
@@ -338,10 +375,10 @@ mod tests {
     fn dynamic_is_on_by_default_and_saves() {
         let dir = std::env::temp_dir().join(format!("grokhub-dyn-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
-        *DYNAMIC.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *ROUTING.lock().unwrap_or_else(|e| e.into_inner()) = None;
         assert!(dynamic(&dir));
         set_dynamic(&dir, false).expect("save");
-        *DYNAMIC.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *ROUTING.lock().unwrap_or_else(|e| e.into_inner()) = None;
         assert!(!dynamic(&dir), "read back from the file");
         let fresh_dir = dir.join("nested-fresh-config");
         assert!(
@@ -351,6 +388,27 @@ mod tests {
         set_dynamic(&fresh_dir, false).expect("creates missing dir");
         assert!(!dynamic(&fresh_dir));
         set_dynamic(&dir, true).expect("save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_coding_model_is_off_until_asked_for_and_each_switch_keeps_the_other() {
+        let dir = std::env::temp_dir().join(format!("grokhub-coding-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let reread = || *ROUTING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // A file saved before the coding switch existed.
+        std::fs::write(dir.join(ROUTING_FILE), "{\"dynamic\": false}").expect("write");
+        reread();
+        assert_eq!((dynamic(&dir), coding(&dir)), (false, false));
+        set_coding(&dir, true).expect("save");
+        reread();
+        assert_eq!((dynamic(&dir), coding(&dir)), (false, true));
+        set_dynamic(&dir, true).expect("save");
+        reread();
+        assert_eq!((dynamic(&dir), coding(&dir)), (true, true));
+        set_coding(&dir, false).expect("save");
+        reread();
+        assert_eq!((dynamic(&dir), coding(&dir)), (true, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

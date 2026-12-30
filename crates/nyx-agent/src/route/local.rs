@@ -785,8 +785,14 @@ pub fn is_coding_local_id(id: &str) -> bool {
     nyx_core::local_setup::local_models()
         .iter()
         .filter(|m| nyx_core::local_setup::use_case(m.id) == nyx_core::local_setup::UseCase::Coding)
+        .filter(|m| !nyx_core::local_setup::facts(m.id).is_some_and(|f| f.general_model))
         .any(|m| {
             let cat = coding_key(m.id);
+            // Qwen3 is not Qwen3-Coder: a coder of a general family is only
+            // matched by a name that says so.
+            if cat.contains("coder") && !needle.contains("coder") {
+                return false;
+            }
             let name = coding_key(m.name);
             let file = coding_key(m.shards.first().map_or(m.file, |s| s.file));
             // Stock gpt-oss builds suffered Harmony tool-call parse failures;
@@ -1232,9 +1238,10 @@ pub fn catalog_model_meta(m: &nyx_core::local_setup::LocalModel) -> ModelMeta {
 }
 
 /// Provisional card for a non-catalog GGUF: size-bucket starter scores,
-/// `probation`, and the `starter` role. See [`nyx_core::local_starter`].
-pub fn starter_card(file_mb: u64) -> ModelCard {
-    let s = nyx_core::local_starter::starter_skills(file_mb);
+/// `probation`, and the `starter` role. `job` lifts a coding specialist's
+/// `code` score. See [`nyx_core::local_starter`].
+pub fn starter_card(file_mb: u64, job: nyx_core::local_setup::UseCase) -> ModelCard {
+    let s = nyx_core::local_starter::starter_skills(file_mb, job);
     ModelCard {
         caps: CapabilityScores {
             chat: Some(s.chat),
@@ -1247,6 +1254,22 @@ pub fn starter_card(file_mb: u64) -> ModelCard {
         roles: vec!["starter".into()],
         probation: true,
         ..ModelCard::default()
+    }
+}
+
+/// What a GGUF the user added is for, from its file name: a catalog coding
+/// family, or a name that says it codes.
+fn discovered_job(path: &std::path::Path) -> nyx_core::local_setup::UseCase {
+    use nyx_core::local_setup::UseCase;
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let key = coding_key(stem);
+    let says_so = ["coder", "devstral", "codestral", "codellama", "codegemma"]
+        .iter()
+        .any(|w| key.contains(w));
+    if says_so || is_coding_local_id(stem) {
+        UseCase::Coding
+    } else {
+        UseCase::GeneralChat
     }
 }
 
@@ -1313,7 +1336,7 @@ pub fn discovered_model_meta(
             completion: Some(0),
             ..Prices::default()
         },
-        card: starter_card(file_mb),
+        card: starter_card(file_mb, discovered_job(path)),
         fingerprint: sha256.map(str::to_string),
         ..ModelMeta::default()
     })

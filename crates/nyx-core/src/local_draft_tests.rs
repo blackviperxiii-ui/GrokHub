@@ -873,6 +873,21 @@ fn qwen4_pairs_use_their_own_mtp_heads_only_when_the_engine_runs_mtp() {
 /// Every curated Chat-tab model (12 standard + 5 optional): its draft model, or why not.
 const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
     (
+        "qwen3-coder-next-80b-a3b-q4_k_m",
+        "",
+        Err("its vocabulary isn't recorded"),
+    ),
+    (
+        "qwen3-coder-next-80b-a3b-iq4_xs",
+        "",
+        Err("its vocabulary isn't recorded"),
+    ),
+    (
+        "qwen3-coder-next-80b-a3b-ud-iq4_xs",
+        "",
+        Err("its vocabulary isn't recorded"),
+    ),
+    (
         "qwen4-35b-a3b-uncensored-q4_k_m",
         "qwen3.5",
         Ok("qwen4-35b-a3b-mtp"),
@@ -888,9 +903,24 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         Err("its vocabulary isn't recorded"),
     ),
     (
+        "nanbeige4.3-33b-q4_k_m",
+        "",
+        Err("its vocabulary isn't recorded"),
+    ),
+    (
         "hermes-4.3-36b-heretic-i1-iq4_xs",
         "qwen3",
         Ok("qwen3-0.6b-heretic-drafter-q4_k_m"),
+    ),
+    (
+        "nanbeige4.3-33b-iq4_xs",
+        "",
+        Err("its vocabulary isn't recorded"),
+    ),
+    (
+        "qwen3-coder-30b-a3b-instruct-q4_k_m",
+        "",
+        Err("its vocabulary isn't recorded"),
     ),
     (
         "nvidia-nemotron3.5-lightning-30b-a3b-q4_0",
@@ -916,6 +946,11 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         "qwen3.6-35b-a3b-cad-ud-iq3_s",
         "",
         Err("its vocabulary isn't recorded"),
+    ),
+    (
+        "qwen2.5-coder-14b-instruct-q4_k_m",
+        "qwen2",
+        Err("no draft model shares its vocabulary"),
     ),
     (
         "nous-hermes4-14b-abliterated-q4_k_m",
@@ -957,13 +992,19 @@ const AUDIT: &[(&str, &str, Result<&str, &str>)] = &[
         "gemma4",
         Ok("gemma-4-e2b-it-abliterated-mtp"),
     ),
+    ("qwen3-4b-q4_k_m", "", Err("its vocabulary isn't recorded")),
+    (
+        "qwen2.5-coder-3b-instruct-q4_k_m",
+        "qwen2",
+        Err("no draft model shares its vocabulary"),
+    ),
 ];
 
 #[test]
 fn every_chat_model_drafts_with_its_best_compatible_model_or_names_why_not() {
     let catalog = local_setup::local_models();
     let chat: Vec<&LocalModel> = catalog.iter().filter(|m| m.is_chat()).collect();
-    assert_eq!(chat.len(), 17);
+    assert_eq!(chat.len(), 26);
     let seen: Vec<(&str, &str, Result<&str, &str>)> = chat
         .iter()
         .map(|m| {

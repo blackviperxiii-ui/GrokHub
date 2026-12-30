@@ -6266,6 +6266,7 @@ pub fn run() {
             commands::models::set_local_preferred,
             commands::models::apply_memory_fix,
             commands::models::set_local_dynamic,
+            commands::models::set_local_coding,
             commands::models::set_local_use,
             commands::route_mode::get_route_mode,
             commands::route_mode::set_route_mode,
