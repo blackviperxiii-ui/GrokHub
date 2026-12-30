@@ -1,0 +1,1 @@
+- Chat keeps the full visible transcript across context compaction; summary, harness ledger, and standing rules stay model-only and never replace earlier turns.

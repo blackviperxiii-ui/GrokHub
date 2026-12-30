@@ -433,10 +433,19 @@ export const CHAT_EMPTY = `Ask ${PRODUCT_NAME} anything.`;
 /** An embedded chat, before its first message. No page embeds one now. */
 export const AGENT_EMPTY = "Tell the agent what to build or fix in this project.";
 export const AGENT_PLACEHOLDER = "Message the agent";
-/** Harness steering and discarded stubs never become chat bubbles (defense in depth). */
+/** Harness steering, compaction artifacts, and discarded stubs never become chat bubbles. */
 function hideHarnessLine(role: string, text: string): boolean {
   const t = text.trimStart();
   if (t.startsWith("<cabin-note>") || t.startsWith("<background-notice>")) return true;
+  if (
+    t.startsWith("This session is being continued from a previous conversation") ||
+    t.startsWith("<harness_ledger>") ||
+    t.startsWith("<standing_rules>") ||
+    t.startsWith("<conversation_summary>") ||
+    t.startsWith("<prior_conversation_summary>")
+  ) {
+    return true;
+  }
   if (role === "assistant" && text.trim() === "(previous attempt discarded)") return true;
   return false;
 }
@@ -447,21 +456,79 @@ const BLOCKED_TELL_USER =
 const FRIENDLY_BLOCKED =
   "I hit a wall on that step and couldn't finish. Try a different approach, or ask again with more detail.";
 
+/** Strip compaction artifact blocks that leaked into assistant prose. */
+function stripCompactionArtifacts(text: string): string {
+  const tags: Array<[string, string]> = [
+    ["<harness_ledger>", "</harness_ledger>"],
+    ["<standing_rules>", "</standing_rules>"],
+    ["<conversation_summary>", "</conversation_summary>"],
+    ["<prior_conversation_summary>", "</prior_conversation_summary>"],
+  ];
+  const preamble = "This session is being continued from a previous conversation";
+  let rest = text;
+  let out = "";
+  while (rest.length > 0) {
+    const preambleAt = rest.indexOf(preamble);
+    let nextTagAt = -1;
+    let nextClose = "";
+    for (const [open, close] of tags) {
+      const at = rest.indexOf(open);
+      if (at >= 0 && (nextTagAt < 0 || at < nextTagAt)) {
+        nextTagAt = at;
+        nextClose = close;
+      }
+    }
+    let cutAt = -1;
+    let kind: "preamble" | "tag" | null = null;
+    if (preambleAt >= 0 && (nextTagAt < 0 || preambleAt <= nextTagAt)) {
+      cutAt = preambleAt;
+      kind = "preamble";
+    } else if (nextTagAt >= 0) {
+      cutAt = nextTagAt;
+      kind = "tag";
+    }
+    if (kind == null || cutAt < 0) {
+      out += rest;
+      break;
+    }
+    out += rest.slice(0, cutAt);
+    const after = rest.slice(cutAt);
+    if (kind === "preamble") {
+      const afterPreamble = after.slice(preamble.length);
+      const sumAt = afterPreamble.indexOf("<conversation_summary>");
+      if (sumAt >= 0) {
+        const fromSum = afterPreamble.slice(sumAt);
+        const end = fromSum.indexOf("</conversation_summary>");
+        if (end < 0) break;
+        rest = fromSum.slice(end + "</conversation_summary>".length).replace(/^[\r\n]+/, "");
+      } else {
+        rest = afterPreamble.replace(/^[\r\n ]+/, "");
+      }
+      continue;
+    }
+    const end = after.indexOf(nextClose);
+    if (end < 0) break;
+    rest = after.slice(end + nextClose.length).replace(/^[\r\n]+/, "");
+  }
+  return out.trim();
+}
+
 /** Raw MCP ids in assistant prose read as plain words; harness Blocked lines become a friendly note. */
 function scrubAssistantText(text: string): string {
-  if (text.includes(BLOCKED_TELL_USER)) {
-    const trimmed = text.trim();
+  let next = stripCompactionArtifacts(text);
+  if (next.includes(BLOCKED_TELL_USER)) {
+    const trimmed = next.trim();
     if (trimmed.startsWith("Blocked after") || trimmed.includes("Blocked after stall recovery")) {
       return FRIENDLY_BLOCKED;
     }
-    const kept = text
+    const kept = next
       .split("\n")
       .filter((line) => !line.includes(BLOCKED_TELL_USER))
       .join("\n")
       .trim();
     return kept || FRIENDLY_BLOCKED;
   }
-  return text.replace(
+  return next.replace(
     /\b([a-z][a-z0-9_-]*__[a-z][a-z0-9_-]*)\b/g,
     (id) => {
       const parts = id.split("__");

@@ -62,16 +62,19 @@ const GROUPS: &[(&[&str], &[&str])] = &[
             "script",
             "test",
         ],
+        // The first eight are a coding ask's whole list on the smallest
+        // tier ([`Tier::tool_budget`]): read, edit, run, find, map.
         &[
             "read_file",
             "search_replace",
+            "multi_edit",
             "write",
             "run_terminal_command",
             "grep",
-            "todo_write",
-            "skill",
             "repo_map",
             "code_explore",
+            "todo_write",
+            "skill",
         ],
     ),
     (
@@ -175,6 +178,20 @@ fn known(n: &str) -> bool {
         || n == crate::tools::registry::VIDEO_GENERATE
 }
 
+/// `ask` (lowercased as `low`, split into `words`) uses key word `k`.
+fn hit(low: &str, words: &[&str], k: &str) -> bool {
+    if k.chars().all(char::is_alphanumeric) {
+        words.iter().any(|w| {
+            *w == k
+                || (w.len() > k.len()
+                    && w.starts_with(k)
+                    && matches!(&w[k.len()..], "s" | "es" | "ed" | "ing" | "er"))
+        })
+    } else {
+        low.contains(k)
+    }
+}
+
 /// How well `tool` fits `ask`; 0 when it doesn't.
 pub(crate) fn relevance(tool: &str, ask: &str) -> u32 {
     let low = ask.to_lowercase();
@@ -182,18 +199,7 @@ pub(crate) fn relevance(tool: &str, ask: &str) -> u32 {
         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty())
         .collect();
-    let hit = |k: &str| {
-        if k.chars().all(char::is_alphanumeric) {
-            words.iter().any(|w| {
-                *w == k
-                    || (w.len() > k.len()
-                        && w.starts_with(k)
-                        && matches!(&w[k.len()..], "s" | "es" | "ed" | "ing" | "er"))
-            })
-        } else {
-            low.contains(k)
-        }
-    };
+    let hit = |k: &str| hit(&low, &words, k);
     if tool.contains('_') && hit(tool) {
         return 1_000;
     }
@@ -228,7 +234,42 @@ fn used(input: &[InputItem]) -> Vec<&str> {
         .collect()
 }
 
-/// Names worth showing for `ask` among `tools`, best first.
+/// The coding group's row in [`GROUPS`].
+const CODING: usize = 1;
+/// The rows of the groups a coding ask also draws on: files and commands.
+const BESIDE_CODING: [usize; 2] = [0, 2];
+/// How many of the coding group's tools a coding ask is shown before any
+/// other, whatever else its words score: the smallest tier's whole budget.
+const CODING_FIRST: usize = 8;
+
+/// The ask is about code: it uses the coding group's words, and more of
+/// them than of any group that is not about files or commands. One loose
+/// word ("update me on the weather") does not give the code tools the list.
+fn coding_ask(ask: &str) -> bool {
+    let low = ask.to_lowercase();
+    let words: Vec<&str> = low
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let hits = |row: usize| {
+        GROUPS[row]
+            .0
+            .iter()
+            .filter(|k| hit(&low, &words, k))
+            .count()
+    };
+    let coding = hits(CODING);
+    let other = (0..GROUPS.len())
+        .filter(|row| *row != CODING && !BESIDE_CODING.contains(row))
+        .map(hits)
+        .max()
+        .unwrap_or(0);
+    coding > other
+}
+
+/// Names worth showing for `ask` among `tools`, best first. A coding ask
+/// starts with the tools it reads, edits, runs and finds its way with, so
+/// they fit the smallest tier's budget whatever else the ask's words score.
 pub(crate) fn relevant(tools: &[Value], ask: &str, budget: usize) -> Vec<String> {
     let mut scored: Vec<(u32, usize, &str)> = tools
         .iter()
@@ -238,11 +279,22 @@ pub(crate) fn relevant(tools: &[Value], ask: &str, budget: usize) -> Vec<String>
         .filter(|(s, _, _)| *s > 0)
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let mut out: Vec<String> = scored
-        .into_iter()
-        .take(budget)
-        .map(|(_, _, n)| n.to_string())
+    let first: &[&str] = if coding_ask(ask) {
+        &GROUPS[CODING].1[..CODING_FIRST]
+    } else {
+        &[]
+    };
+    let mut out: Vec<String> = first
+        .iter()
+        .filter(|n| tools.iter().any(|t| name(t) == **n))
+        .map(|n| (*n).to_string())
         .collect();
+    for (_, _, n) in scored {
+        if !out.iter().any(|o| o == n) {
+            out.push(n.to_string());
+        }
+    }
+    out.truncate(budget);
     for base in BASE {
         if out.len() >= budget {
             break;
@@ -277,8 +329,19 @@ pub(crate) fn disclose(
     let pinned = registry::pinned_tools(&id);
     let in_use: Vec<String> = used(&req.input).into_iter().map(str::to_string).collect();
     let budget = tier.tool_budget();
-    let wanted = relevant(&req.tools, ask, budget);
-    let offered = std::mem::take(&mut req.tools);
+    let mut offered = std::mem::take(&mut req.tools);
+    if coding_ask(ask) {
+        // Some of a coding ask's tools wait behind `load_tool_schema` in a
+        // plain chat. A small model spends a round trip it may not make on
+        // loading one, so they join the end of the list here.
+        let waiting: Vec<&str> = GROUPS[CODING].1[..CODING_FIRST]
+            .iter()
+            .copied()
+            .filter(|n| !offered.iter().any(|t| name(t) == *n))
+            .collect();
+        offered.extend(registry::load_for_ask(&id, &waiting));
+    }
+    let wanted = relevant(&offered, ask, budget);
     req.tools = super::with_session(&id, |s| {
         let shown = s.tools.get_or_insert_with(Shown::default);
         let is_offered = |n: &str| offered.iter().any(|t| name(t) == n);
@@ -418,7 +481,7 @@ pub(crate) fn note_loaded(id: &str, tool: &str) {
 }
 
 /// Tools this chat disclosed that the window fit would otherwise drop.
-pub(crate) fn kept_extras(id: &str, core: &[&str]) -> Vec<String> {
+pub(crate) fn kept_extras(id: &str, core: &dyn Fn(&str) -> bool) -> Vec<String> {
     super::session(id)
         .and_then(|s| s.tools)
         .filter(|s| s.search.is_some())
@@ -428,7 +491,7 @@ pub(crate) fn kept_extras(id: &str, core: &[&str]) -> Vec<String> {
                 if out.len() == 3 {
                     break;
                 }
-                if !core.contains(&n.as_str()) && s.order.contains(n) && !out.contains(n) {
+                if !core(n) && s.order.contains(n) && !out.contains(n) {
                     out.push(n.clone());
                 }
             }
@@ -497,5 +560,156 @@ pub(crate) fn release(id: &str) {
                 shown.search = None;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gate::{Gate, PermMode};
+
+    fn gate(readonly: bool) -> Gate {
+        Gate {
+            mode: PermMode::Always,
+            readonly_session: readonly,
+            attended: true,
+            desktop: false,
+        }
+    }
+
+    /// The tools a chat under `gate` is sent at the start of a turn.
+    fn chat_tools(id: &str, gate: &Gate) -> Vec<Value> {
+        registry::begin_turn(id);
+        crate::tools::schemas_for(gate)
+    }
+
+    fn names(tools: &[Value]) -> Vec<&str> {
+        tools.iter().map(name).collect()
+    }
+
+    fn request(id: &str, tools: Vec<Value>) -> ResponsesRequest {
+        ResponsesRequest {
+            text_format: None,
+            model: crate::route::local::live_tier().into(),
+            effort: None,
+            input: Vec::new(),
+            conversation_id: id.into(),
+            tools,
+            hosted_search: false,
+            call_timeout: None,
+        }
+    }
+
+    const CODING_EIGHT: [&str; 8] = [
+        "read_file",
+        "search_replace",
+        "multi_edit",
+        "write",
+        "run_terminal_command",
+        "grep",
+        "repo_map",
+        "code_explore",
+    ];
+
+    #[test]
+    fn the_smallest_tier_shows_a_coding_ask_its_eight_coding_tools() {
+        assert_eq!(Tier::T0.tool_budget(), 8);
+        for (n, ask) in [
+            "fix the bug in src/parser.rs",
+            // "run" also scores the command tools, which used to push
+            // `repo_map` off the end of the list.
+            "run the tests",
+            "refactor the config loader and update its tests",
+            // Words of two other groups ("review", "plan"), fewer than of code.
+            "fix the failing test in parser.rs, review the change and plan it",
+            "write a script that installs the build tools",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("disclose-coding-t0-{n}");
+            let tools = chat_tools(&id, &gate(false));
+            // A plain chat's list holds the first five; the rest wait
+            // behind `load_tool_schema`.
+            let before = names(&tools);
+            assert!(before.contains(&"search_replace"), "{before:?}");
+            for waiting in ["multi_edit", "repo_map", "code_explore"] {
+                assert!(!before.contains(&waiting), "{waiting}: {before:?}");
+            }
+            let mut req = request(&id, tools);
+            assert!(disclose(&mut req, ask, Tier::T0, &[], true));
+            let shown = names(&req.tools);
+            assert_eq!(&shown[..2], [TOOL_SEARCH, LOAD_TOOL_SCHEMA], "{ask}");
+            assert_eq!(shown[2..10], CODING_EIGHT, "{ask}");
+
+            // The next step's list now holds the three, and shows the same.
+            registry::bind_session(&id);
+            let next = crate::tools::schemas_for(&gate(false));
+            let tail = names(&next);
+            assert_eq!(
+                tail[tail.len() - 3..],
+                ["multi_edit", "repo_map", "code_explore"],
+                "{ask}"
+            );
+            let mut again = request(&id, next);
+            assert!(disclose(&mut again, ask, Tier::T0, &[], false));
+            assert_eq!(names(&again.tools), shown, "{ask}");
+        }
+    }
+
+    #[test]
+    fn a_read_only_chat_is_shown_no_edit_tool() {
+        let id = "disclose-coding-readonly";
+        let mut req = request(id, chat_tools(id, &gate(true)));
+        assert!(disclose(
+            &mut req,
+            "fix the bug in src/parser.rs",
+            Tier::T0,
+            &[],
+            true
+        ));
+        let shown = names(&req.tools);
+        for edit in ["search_replace", "multi_edit", "write"] {
+            assert!(!shown.contains(&edit), "{edit}: {shown:?}");
+        }
+        for read in ["read_file", "grep", "repo_map", "code_explore"] {
+            assert!(shown.contains(&read), "{read}: {shown:?}");
+        }
+    }
+
+    #[test]
+    fn an_ask_that_is_not_about_code_keeps_its_own_tools() {
+        for (id, ask, first) in [
+            ("disclose-weather", "update me on the weather", "web_search"),
+            (
+                "disclose-memory",
+                "what do you remember about me",
+                "recall_memory",
+            ),
+        ] {
+            let mut req = request(id, chat_tools(id, &gate(false)));
+            assert!(disclose(&mut req, ask, Tier::T0, &[], true));
+            let shown = names(&req.tools);
+            assert!(shown.contains(&first), "{ask}: {shown:?}");
+            for code in ["multi_edit", "repo_map", "code_explore"] {
+                assert!(!shown.contains(&code), "{ask}: {code}: {shown:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_loose_coding_word_is_not_a_coding_ask() {
+        assert!(coding_ask("fix the bug in src/parser.rs"));
+        assert!(coding_ask("run the tests"));
+        assert!(coding_ask("write a script that installs the build tools"));
+        // "update" and "weather" each score one group: not more code than not.
+        assert!(!coding_ask("update me on the weather"));
+        assert!(!coding_ask("change my plan for today"));
+        // Two words of code, two of review, two of planning: no more code.
+        assert!(!coding_ask(
+            "fix the test, review the findings and plan the steps"
+        ));
+        assert!(!coding_ask("search the web for the latest news"));
+        assert!(!coding_ask("hi"));
     }
 }
