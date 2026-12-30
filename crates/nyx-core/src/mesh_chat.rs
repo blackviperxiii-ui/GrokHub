@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use base64::Engine as _;
-use rusqlite::{params, Connection};
+use rusqlite::{params, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -1582,7 +1582,8 @@ pub fn open_sealed_blob_chunk(
 /// and stamp format consumed by `nyx-agent`'s `session_search` tool.
 pub fn rebuild_session_search_index(config_dir: &Path) -> Result<(), String> {
     private_dir(config_dir)?;
-    let mut db = Connection::open(config_dir.join("session_search.sqlite"))
+    // The agent's search tool opens the same file, maybe right now.
+    let mut db = crate::sqlite_wal::open_wal(&config_dir.join("session_search.sqlite"))
         .map_err(|e| format!("open session_search.sqlite: {e}"))?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, stamp TEXT NOT NULL, title TEXT NOT NULL, created INTEGER NOT NULL);
@@ -1634,7 +1635,12 @@ pub fn rebuild_session_search_index(config_dir: &Path) -> Result<(), String> {
             .map_err(|e| e.to_string())?
     };
 
-    let tx = db.transaction().map_err(|e| e.to_string())?;
+    if known.len() == disk.len() && disk.iter().all(|(id, (s, _))| known.get(id) == Some(s)) {
+        return Ok(());
+    }
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     for id in known.keys().filter(|id| !disk.contains_key(*id)) {
         tx.execute("DELETE FROM said WHERE chat = ?1", [id])
             .map_err(|e| e.to_string())?;
@@ -1787,6 +1793,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_rebuilt_search_index_is_wal() {
+        let dir = tmp("search-wal");
+        rebuild_session_search_index(&dir).unwrap();
+        let mode: String = rusqlite::Connection::open(dir.join("session_search.sqlite"))
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
