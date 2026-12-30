@@ -5221,6 +5221,7 @@ https://xstack.grok.me/post ZEPHYRTAIL"
                             filename: Some("bracket.gcode".into()),
                             message: None,
                             camera_path: None,
+                            cancelled: false,
                         },
                         camera_enabled: false,
                     },

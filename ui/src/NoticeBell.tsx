@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { Tooltip } from "./features/floating/Tooltip";
 import { useDismiss } from "./ui";
-import { noticeAge, shownText, unreadBadge, type Notice, type NoticeAction, type Notices } from "./notices";
+import { channelOf, noticeAge, shownText, unreadBadge, type Notice, type NoticeAction, type Notices } from "./notices";
 
 /** The Notifications menu in the views bar, beside Activity: the record of
  * what finished, failed or wants a look, so nothing pops up over the page.
@@ -17,7 +17,7 @@ export function NoticeBell({
   /** Opening the menu marks everything read. */
   onOpen: () => void;
   onClear: () => void;
-  /** `action` is the button pressed: the notice's `action` or its `decline`. */
+  /** `action` is the button pressed: the notice's `action`, `secondary` or `decline`. */
   onAction: (notice: Notice, action: NoticeAction) => void;
   /** Tests pin the clock. */
   now?: number;
@@ -28,7 +28,7 @@ export function NoticeBell({
     setOpen(false);
     if (reason === "escape") toggleRef.current?.focus();
   });
-  const items = notices.items.filter((n) => !n.toastOnly);
+  const items = notices.items.filter((n) => channelOf(n) !== "toast");
   const badge = unreadBadge(notices.unread);
   // The clock for "5 min ago", read each time the menu opens.
   const [clock, setClock] = useState(() => Date.now());
@@ -91,7 +91,7 @@ export function NoticeBell({
                   </span>
                   {n.action && (
                     <div className="notice-actions">
-                      {[n.action, n.decline].map(
+                      {[n.action, n.secondary, n.decline].map(
                         (action) =>
                           action && (
                             <button

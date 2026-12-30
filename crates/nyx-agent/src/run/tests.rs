@@ -9326,6 +9326,24 @@ fn a_written_call_runs_only_from_the_reply_itself() {
 }
 
 #[test]
+fn a_plain_shell_command_tag_promotes_to_run_terminal_command() {
+    let offered = ["run_terminal_command".to_string()];
+    let leaked = r#"<shell_command>cd "$env:USERPROFILE\Desktop\ts-harness"; node --test</shell_command>"#;
+    let calls = promote_written_calls(leaked, &offered);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "run_terminal_command");
+    let args: serde_json::Value = serde_json::from_str(&calls[0].arguments).unwrap();
+    assert_eq!(
+        args["command"].as_str(),
+        Some(r#"cd "$env:USERPROFILE\Desktop\ts-harness"; node --test"#)
+    );
+    // Not offered → not promoted (handle_written_calls nudges instead).
+    assert!(promote_written_calls(leaked, &[]).is_empty());
+    // Code fence stays an example.
+    assert!(promote_written_calls(&format!("```\n{leaked}\n```"), &offered).is_empty());
+}
+
+#[test]
 fn qwen_function_tags_follow_the_offered_list() {
     let offered = [
         "read_file",

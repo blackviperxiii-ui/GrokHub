@@ -1297,10 +1297,14 @@ pub fn plain_why(card: &UpdateCard) -> Option<String> {
     })
 }
 
-/// The Feed view split in two: today's set (posted in the last
+/// The Feed view split in two: the curated selection (posted in the last
 /// `TODAY_WINDOW_MS`, at most `TODAY_PER_SOURCE` per source and
 /// `TODAY_MAX` in all, mixed across areas), then everything else. Retired
 /// posts are left out. No score gate: the writer already chose what is worth posting.
+///
+/// This split is for ranking only: it decides which posts lead the feed. It
+/// is not the Pulse view's calendar-day divider, which the page derives from
+/// each post's `created_at` in the viewer's own time zone.
 pub fn feed_day(cards: &[UpdateCard], inputs: &PulseInputs) -> (Vec<UpdateCard>, Vec<UpdateCard>) {
     feed_day_ranked(cards, inputs, |_| true, std::convert::identity)
 }

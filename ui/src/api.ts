@@ -55,6 +55,10 @@ export interface Settings {
   summonHotkey: boolean;
   /** Settings → General → notifications while the window is in the background. */
   notifications: boolean;
+  /** Settings → General → a failing print alerts in quiet hours and mid-game. */
+  printCriticalAlerts?: boolean;
+  /** Settings → General → Print Lab alerts play a chime. */
+  alertChime?: boolean;
   /** Settings → Appearance → Objectives beside chat. Missing from an older
    * desktop, which reads as off. */
   chatObjectives?: boolean;
@@ -513,6 +517,16 @@ export function setSummonHotkey(on: boolean): Promise<Settings> {
 
 export function setNotifications(on: boolean): Promise<Settings> {
   return invoke<Settings>("set_notifications", { on });
+}
+
+/** Settings → General: a failing print alerts in quiet hours and mid-game. */
+export function setPrintCriticalAlerts(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_print_critical_alerts", { on });
+}
+
+/** Settings → General: Print Lab alerts play a chime. */
+export function setAlertChime(on: boolean): Promise<Settings> {
+  return invoke<Settings>("set_alert_chime", { on });
 }
 
 export function setDockPanels(on: boolean): Promise<Settings> {
@@ -2135,6 +2149,9 @@ export interface PulsePost {
   weatherSeverity?: string;
   /** Local expiry line on an alert. */
   weatherUntil?: string;
+  /** A weather alert still in force: it stays on top even when it was posted
+   * on an earlier day. Absent from an older backend, which reads as false. */
+  weatherAlertActive?: boolean;
   /** Details for a card in the 3D Prints section. */
   print3d?: PulsePrint;
 }
@@ -2301,7 +2318,10 @@ export interface FixView {
 
 export interface PulsePage {
   feed: PulsePost[];
-  /** How many of `feed` are today's set; "That's all for today" follows them. */
+  /** How many of `feed` are the backend's curated selection, the posts that
+   * ranking put first. Not a calendar day: the Pulse view and the Chat
+   * sidebar group by each post's `createdAt` in the viewer's time zone
+   * (`groupPulseByLocalDay`) and place "That's all for today" from that. */
   today: number;
   /** What the feed writer's last run did, shown on an empty feed. */
   note: string;

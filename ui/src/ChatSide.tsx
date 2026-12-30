@@ -5,7 +5,7 @@
 // so or stays out. The PC card reads this PC's tile on its own, whether or not
 // Home shows it; a paired browser reads it from the host's Home instead.
 // Amber stays on the chat's own Send.
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
   getHome,
   getMission,
@@ -17,6 +17,7 @@ import {
   type PulsePage,
   type TileView,
 } from "./api";
+import { groupPulseByLocalDay, pulseTodayCount, recheckPulseClock, usePulseClock } from "./features/pulse-days/pulseDays";
 import { NO_STEPS, XpBar } from "./xp";
 import { NyxDeskControls } from "./NyxDock";
 import { startPoll } from "./features/poll/startPoll";
@@ -310,7 +311,13 @@ function PcCard({ view, onOpen }: { view: TileView; onOpen: () => void }) {
 }
 
 function FromPulse({ page, onOpen }: { page: PulsePage; onOpen: () => void }) {
-  const posts = page.feed.slice(0, 2);
+  // The same day groups as the Pulse page: "new" counts only posts dated
+  // today in the viewer's time zone, and the count rolls over at midnight.
+  const clock = usePulseClock();
+  const days = useMemo(() => groupPulseByLocalDay(page.feed, clock.nowMs), [page.feed, clock]);
+  const newToday = pulseTodayCount(days.groups);
+  // With nothing posted today the preview still shows the feed's first posts.
+  const posts = days.ordered.slice(0, 2);
   const slot = useRailSlot({
     id: "pulse",
     priority: 4,
@@ -326,7 +333,7 @@ function FromPulse({ page, onOpen }: { page: PulsePage; onOpen: () => void }) {
     <section className="card side-glance rail-slot" aria-label="From Pulse" {...slot.slotProps}>
       <div className="side-head">
         <h3>From Pulse</h3>
-        {page.today > 0 && <span className="side-count">{page.today} new</span>}
+        {newToday > 0 && <span className="side-count">{newToday} new</span>}
       </div>
       <ul className="side-posts">
         {posts.map((post) => (
@@ -365,7 +372,15 @@ export function ChatSide({
   const mission = useSharedMission(active, conversationId);
   const snapshot = useSharedPcSnapshot(active && !remote);
   const home = usePolled(active && remote, () => getHome(conversationId), `home:${id}`);
-  const feed = usePolled(active && pulse, () => getPulse(), "pulse");
+  const feed = usePolled(
+    active && pulse,
+    () => {
+      // Each poll also checks the date and time zone, so the count follows both.
+      recheckPulseClock();
+      return getPulse();
+    },
+    "pulse",
+  );
   const slot = home?.slots.find((s) => s.module === "pc_loadout")?.tile;
   const pc = remote ? (slot?.kind === "view" ? slot.view : null) : snapshot;
   const content = (

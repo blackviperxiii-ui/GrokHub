@@ -85,6 +85,24 @@ describe("PrintersTab", () => {
     vi.restoreAllMocks();
   });
 
+  it("scrolls the printer a notification named into view, whatever its letter case", async () => {
+    const scrolled: string[] = [];
+    const scrollIntoView = vi.fn(function (this: HTMLElement) {
+      scrolled.push(this.getAttribute("aria-label") ?? "");
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scrollIntoView });
+    try {
+      vi.mocked(api.printLabFleet).mockResolvedValue({ printers: [{ ...K2_CARD, name: "Ender" }, K2_CARD] });
+      render(<PrintersTab focus=" k2 plus " />);
+      const card = await screen.findByRole("article", { name: "K2 Plus" });
+      expect(card).toHaveAttribute("data-focused", "true");
+      expect(screen.getByRole("article", { name: "Ender" })).not.toHaveAttribute("data-focused");
+      expect(scrolled).toEqual(["K2 Plus"]);
+    } finally {
+      Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
+  });
+
   it("groups a printer's status, controls and CFS into separate panels", async () => {
     vi.mocked(api.printLabFleet).mockResolvedValue({ printers: [K2_CARD] });
     vi.mocked(api.printLabTelemetry).mockResolvedValue(baseTelemetry());

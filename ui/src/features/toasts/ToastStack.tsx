@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
-import { shownText, type Notice, type Notices } from "../../notices";
+import { shownText, type Notice, type NoticeAction, type Notices } from "../../notices";
 import { dismissToast, NO_TOASTS, syncToasts, toastDuration, visibleToasts } from "./toasts";
 import "./Toasts.css";
 
@@ -11,7 +11,7 @@ function ToastItem({
 }: {
   notice: Notice;
   onDismiss: (id: number, advanceFocus?: boolean) => void;
-  onAction: (notice: Notice) => void;
+  onAction: (notice: Notice, action: NoticeAction) => void;
 }) {
   const ms = toastDuration(notice);
   const itemRef = useRef<HTMLLIElement>(null);
@@ -46,13 +46,14 @@ function ToastItem({
 
   // Live-region role stays on an inner node so the <li> keeps its listitem
   // role (axe "list" rule). The stack itself stays a real <ul>.
-  const liveRole = notice.kind === "error" ? "alert" : "status";
+  const critical = notice.priority === "critical";
+  const liveRole = notice.kind === "error" || critical ? "alert" : "status";
 
   return (
     <li
       ref={itemRef}
       data-toast-id={notice.id}
-      className={`toast ${notice.kind}`}
+      className={`toast ${notice.kind}${critical ? " critical" : ""}${notice.secondary ? " two-actions" : ""}`}
       onMouseEnter={() => {
         hoveredRef.current = true;
         setPaused(true);
@@ -68,17 +69,21 @@ function ToastItem({
     >
       <div role={liveRole} className="toast-body">
         <span className="toast-text">{shownText(notice)}</span>
-        {notice.action && (
-          <button
-            type="button"
-            className="toast-action"
-            onClick={() => {
-              onDismiss(notice.id, false);
-              onAction(notice);
-            }}
-          >
-            {notice.action.label}
-          </button>
+        {[notice.action, notice.secondary].map(
+          (action) =>
+            action && (
+              <button
+                key={action.kind}
+                type="button"
+                className="toast-action"
+                onClick={() => {
+                  onDismiss(notice.id, false);
+                  onAction(notice, action);
+                }}
+              >
+                {action.label}
+              </button>
+            ),
         )}
         <button
           type="button"
@@ -102,7 +107,8 @@ export function ToastStack({
   suppressed = false,
 }: {
   notices: Notices;
-  onAction: (notice: Notice) => void;
+  /** `action` is the button pressed: the notice's `action` or its `secondary`. */
+  onAction: (notice: Notice, action: NoticeAction) => void;
   suppressed?: boolean;
 }) {
   const [state, setState] = useState(NO_TOASTS);
