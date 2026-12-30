@@ -1885,22 +1885,50 @@ fn drop_slots(records: &mut Vec<Record>, doomed: &[Slot]) {
         }
     }
     // Display keeps the original Top lines across compaction. When a Kept
-    // copy is forgotten from the model context, drop the matching Top line
-    // too so the chat view forgets the same turn.
+    // copy is forgotten from the model context, drop the one Top line that
+    // stands for that same instance — never every Top with the same text.
     let mut also_top: Vec<usize> = Vec::new();
-    for &(i, ref js) in &kept {
-        if let Some(Record::Compaction { items, .. }) = records.get(i) {
-            for &j in js {
-                if let Some(target) = items.get(j) {
-                    for (ti, rec) in records.iter().enumerate() {
-                        if let Record::Item(item) = rec {
-                            if shows_same(item, target) {
-                                also_top.push(ti);
-                            }
+    let mut claimed: HashSet<usize> = HashSet::new();
+    for &(comp_i, ref js) in &kept {
+        let Some(Record::Compaction { items, own, .. }) = records.get(comp_i) else {
+            continue;
+        };
+        let first_own = items.len() - *own;
+        let since = records[..comp_i]
+            .iter()
+            .rposition(|r| matches!(r, Record::Usage { .. }))
+            .map_or(0, |u| u + 1);
+        // Newest doomed Kept index first so later duplicates claim later Tops.
+        let mut js_desc = js.clone();
+        js_desc.sort_unstable_by(|a, b| b.cmp(a));
+        for j in js_desc {
+            let Some(target) = items.get(j) else {
+                continue;
+            };
+            // Own tail: only mid-turn Tops written just before this compaction.
+            // Kept prior: only completed-turn Tops before that region.
+            let range = if j >= first_own {
+                since..comp_i
+            } else {
+                0..since
+            };
+            let Some(ti) = records[range.clone()].iter().enumerate().rev().find_map(
+                |(off, rec)| {
+                    let ti = range.start + off;
+                    match rec {
+                        Record::Item(item)
+                            if shows_same(item, target) && !claimed.contains(&ti) =>
+                        {
+                            Some(ti)
                         }
+                        _ => None,
                     }
-                }
-            }
+                },
+            ) else {
+                continue;
+            };
+            claimed.insert(ti);
+            also_top.push(ti);
         }
     }
     for (i, js) in kept {
@@ -3476,6 +3504,68 @@ mod tests {
         // Forget removes the reply from both the compaction's kept items and
         // its original Top line, so only the first ask+reply stay hidden.
         assert_eq!(compacted_messages(&info), 2);
+    }
+
+    #[test]
+    fn forgetting_latest_duplicate_ask_after_compaction_keeps_the_earlier_one() {
+        let (_dir, _guard) = isolated("dup-continue");
+        let id = "native-dup-continue";
+        let first = [user("continue"), assistant("Step one done.")];
+        let second = [user("continue"), assistant("Step two done.")];
+        write_timed(id, &[(&first, 1_000), (&second, 2_000)]);
+        // Compaction keeps only the latest "continue" (and its reply).
+        let summary = summary_of("Two continues.");
+        let kept = [summary, second[0].clone(), second[1].clone()];
+        record_compaction(id, "/work", "grok-4.7", &kept, &Usage::default(), "").unwrap();
+        // Display still has both asks.
+        let before = message_pairs(&load_session(id).unwrap())
+            .into_iter()
+            .filter(|(role, _)| role == "user")
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            before,
+            [
+                "continue\n[image]".to_string(),
+                "continue\n[image]".to_string(),
+            ],
+            "{before:?}"
+        );
+        // Forget only the latest "continue" (model view has one; later=0).
+        let what = Forget::Ask {
+            text: "continue",
+            later: 0,
+        };
+        assert_eq!(forget_message(id, what).unwrap(), Forgotten::Removed);
+        let info = load_session(id).unwrap();
+        let asks = message_pairs(&info)
+            .into_iter()
+            .filter(|(role, _)| role == "user")
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            asks,
+            ["continue\n[image]".to_string()],
+            "earlier continue must survive: {asks:?}"
+        );
+        assert!(
+            message_pairs(&info)
+                .iter()
+                .any(|(role, text)| role == "assistant" && text == "Step one done."),
+            "earlier reply stays: {:?}",
+            message_pairs(&info)
+        );
+        // Model context lost the kept ask; display still has the earlier Top.
+        let input_asks: Vec<_> = info
+            .input()
+            .iter()
+            .filter_map(user_text)
+            .filter(|t| squash(t) == "continue")
+            .collect();
+        assert!(
+            input_asks.is_empty(),
+            "model no longer sees the forgotten kept ask: {input_asks:?}"
+        );
     }
 
     #[test]
