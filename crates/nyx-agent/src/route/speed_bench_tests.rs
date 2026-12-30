@@ -34,7 +34,7 @@ use crate::timing::{self, Stat};
 use crate::CancelToken;
 
 const SESSION: &str = "bench-chat";
-const ASK: &str = "summarize the release notes for the cabin and list what changed";
+const ASK: &str = "fix the bug in src/queue.rs";
 
 /// A config folder the size of a few weeks of use.
 fn fixture(name: &str) -> PathBuf {
