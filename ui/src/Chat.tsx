@@ -2397,12 +2397,26 @@ function ChatInner({
     heldBackToBox();
   }
 
-  /** Clear on Main hands back an empty Main: like a new chat, the old
-   * chat's waiting messages go back in the box. */
-  function showClearedMain(fresh: Transcript) {
-    const waiting = takeWaiting(conversationId);
-    show(fresh);
-    putWaitingInBox(waiting);
+  /** A chat that is gone takes the words left in its box with it. */
+  function forgetBoxes(ids: readonly string[]) {
+    for (const id of ids) parked.current.delete(id);
+    clearComposerDrafts(ids);
+  }
+
+  /** After chat `id` was cleared: Main hands back an empty Main (`fresh`),
+   * another chat gives way to a new one. Its waiting messages go back in the
+   * box either way. */
+  function leaveCleared(id: string, fresh: Transcript | null) {
+    if (openNow.current === id) {
+      const waiting = takeWaiting(id);
+      if (fresh) show(fresh);
+      else startFresh();
+      putWaitingInBox(waiting);
+      // Not kept: that chat is gone.
+      setAck(null);
+    }
+    // Last, as moving off the chat saves its box.
+    if (openNow.current !== id) forgetBoxes([id]);
   }
 
   // The saved chat shows only if nothing was typed or picked meanwhile.
@@ -2499,8 +2513,11 @@ function ChatInner({
 
   // Deleting the chat on screen starts a new one; deleting another leaves it.
   const dropDeleted = useEffectEvent((ids: string[]) => {
-    if (ids.includes(conversationId)) startFresh();
-    clearComposerDrafts(ids);
+    if (ids.includes(conversationId)) {
+      startFresh();
+      setAck(null);
+    }
+    forgetBoxes(ids);
   });
 
   useEffect(() => {
@@ -2518,14 +2535,7 @@ function ChatInner({
     touched.current = true;
     clearChat(id).then(
       (fresh) => {
-        if (openNow.current !== id) return;
-        if (fresh) showClearedMain(fresh);
-        else {
-          const waiting = takeWaiting(id);
-          startFresh();
-          clearComposerDrafts([id]);
-          putWaitingInBox(waiting);
-        }
+        leaveCleared(id, fresh);
       },
       (err) => {
         if (openNow.current === id) setError(errorText(err));
@@ -4441,14 +4451,7 @@ function ChatInner({
           onNew={() => startOver()}
           onClear={async (id) => {
             touched.current = true;
-            const fresh = await clearChat(id);
-            if (openNow.current !== id) return;
-            if (fresh) showClearedMain(fresh);
-            else {
-              const waiting = takeWaiting(id);
-              startFresh();
-              putWaitingInBox(waiting);
-            }
+            leaveCleared(id, await clearChat(id));
           }}
           onError={setError}
         />

@@ -1841,6 +1841,36 @@ describe("Chat", () => {
       await waitFor(() => expect(localStorage.getItem(COMPOSER_DRAFTS_KEY)).toBeNull());
     });
 
+    it("go with an empty Main when it is cleared, and don't come back at the next launch", async () => {
+      api.getStartChat.mockResolvedValue({ id: "shell-main", title: "Main", lines: [], earlier: 0 });
+      api.clearChat.mockReset().mockResolvedValue({ id: "shell-main-2", title: "Main", lines: [], earlier: 0 });
+      writeComposerDraft("shell-main", { text: "clear me", untyped: [], unsent: true });
+      const view = render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(box()).toHaveValue("clear me"));
+      view.rerender(<Chat onOpenSettings={() => {}} clear={{ n: 1 }} />);
+      await waitFor(() => expect(box()).toHaveValue(""));
+      expect(localStorage.getItem(COMPOSER_DRAFTS_KEY)).toBeNull();
+    });
+
+    it("go with a chat cleared from its tab's menu", async () => {
+      const tab = { id: "shell-main", title: "Main", subtitle: "", pinned: true, main: true, updated: 0 };
+      api.listChatTabs.mockResolvedValue([tab] as never);
+      api.clearChat.mockReset().mockResolvedValue({ id: "shell-main-2", title: "Main", lines: [], earlier: 0 });
+      try {
+        await openMain();
+        fireEvent.change(box(), { target: { value: "clear me too" } });
+        fireEvent.contextMenu(await screen.findByRole("tab", { name: /Main/ }));
+        await userEvent.click(screen.getByRole("menuitem", { name: /Clear chat/ }));
+        await userEvent.click(await screen.findByRole("button", { name: "Clear chat" }));
+        await waitFor(() => expect(api.clearChat).toHaveBeenCalledWith("shell-main"));
+        await waitFor(() => expect(box()).toHaveValue(""));
+        expect(screen.queryByText(/Your typed message is kept/)).toBeNull();
+        expect(localStorage.getItem(COMPOSER_DRAFTS_KEY)).toBeNull();
+      } finally {
+        api.listChatTabs.mockResolvedValue([]);
+      }
+    });
+
     it("in the web app's new chat come back after a refresh", async () => {
       const first = render(<Chat onOpenSettings={() => {}} remote />);
       fireEvent.change(box(), { target: { value: "from my phone" } });
