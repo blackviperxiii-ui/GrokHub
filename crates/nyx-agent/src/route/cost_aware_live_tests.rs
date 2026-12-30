@@ -267,6 +267,47 @@ fn off_means_no_free_request_and_a_picked_free_model_stays_free() {
 }
 
 #[test]
+fn with_free_models_off_a_cold_local_model_goes_before_the_paid_one() {
+    let (dir, wire) = auto("off-local");
+    with_local(&dir);
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let _routing = Retain::on();
+    let _plan = PlanForTests::set(plan(HardwareTier::Tier2));
+    let _on = local::ForceOn::with(Some(Arc::new(Cold)));
+    cost_aware::set_enabled(&dir, false).unwrap();
+    let decide = |session: &str, text: &str| {
+        let call = live::RouteCall {
+            provider: "xai",
+            class: "chat:default",
+            model: "grok-4.7",
+            episode: session,
+            session,
+            turn_id: Some(1),
+            text,
+            ctx_tokens: 3_000,
+            providers: true,
+            ..live::RouteCall::default()
+        };
+        live::decide(&dir, &call, nyx_core::now_ms())
+    };
+    let plain = decide("cost-off-local", ASK);
+    assert!(plain.on_device(), "{:?}", plain.route);
+    let placed = plain.placed.unwrap();
+    assert_eq!(placed.lane, Lane::Local);
+    assert_eq!(placed.reason, Some(Reason::LocalWarm));
+    // The switch doesn't keep a high-stakes ask here either.
+    let hard = decide(
+        "cost-off-local-hard",
+        "should I sell my stocks to pay off the mortgage?",
+    );
+    assert_eq!(hard.route.model, "grok-4.7");
+    let placed = hard.placed.unwrap();
+    assert_eq!(placed.lane, Lane::Frontier);
+    assert_eq!(placed.reason, Some(Reason::FrontierHard));
+    assert_eq!(wire.asked().len(), 0);
+}
+
+#[test]
 fn a_person_without_a_paid_model_never_sends_a_paid_request() {
     let (dir, wire) = auto("unpaid");
     // OpenRouter lists paid models too, for an account without credit.
@@ -348,6 +389,24 @@ impl local::LocalRuntime for Broken {
     ) -> Result<String, String> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Err("engine stopped".into())
+    }
+}
+
+/// This computer's engine, installed and not loaded yet.
+struct Cold;
+
+impl local::LocalRuntime for Cold {
+    fn classify(&self, _: &str, labels: &[&str]) -> Result<Value, String> {
+        Ok(json!({ "label": labels[0], "score": 0.9 }))
+    }
+    fn summarize(&self, _: &str, _: u32) -> Result<Value, String> {
+        Ok(json!({ "summary": "x" }))
+    }
+    fn difficulty(&self, _: &str) -> Result<Value, String> {
+        Ok(json!({ "d": 0.1 }))
+    }
+    fn warmed(&self) -> bool {
+        false
     }
 }
 
