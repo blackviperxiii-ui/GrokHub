@@ -379,10 +379,12 @@ fn clamp_key_in_map(
     };
     if key == "retraction_distances_when_cut" {
         if let Some(gcode) = text(map, "change_filament_gcode") {
-            let placeholder = format!("{key}[previous_extruder]");
-            if gcode.contains(&placeholder) {
-                let updated = gcode.replace(&placeholder, &old_first);
-                map.insert("change_filament_gcode".into(), json!(updated));
+            let terms = extract_extruder_terms(&current, key);
+            if let Some(expr) = per_extruder_gcode_expr(&terms) {
+                let updated = rewrite_cut_distance_gcode(&gcode, key, &expr);
+                if updated != gcode {
+                    map.insert("change_filament_gcode".into(), json!(updated));
+                }
             }
         }
     }
@@ -527,6 +529,65 @@ fn clamp_delimited_numbers(raw: &str, min: f64, max: f64) -> Option<(String, Str
         return None;
     }
     Some((parts_out.join(","), first_old?, first_new?))
+}
+
+fn extract_extruder_terms(value: &Value, key: &str) -> Vec<String> {
+    let fallback = || format!("{key}[previous_extruder]");
+    let mut out = Vec::new();
+    match value {
+        Value::Number(n) => {
+            if let Some(v) = n.as_f64().filter(|v| v.is_finite()) {
+                out.push(plain(v));
+            }
+        }
+        Value::String(s) => push_str_terms(&mut out, s, &fallback),
+        Value::Array(items) => {
+            for item in items {
+                match item {
+                    Value::Number(n) => match n.as_f64().filter(|v| v.is_finite()) {
+                        Some(v) => out.push(plain(v)),
+                        None => out.push(fallback()),
+                    },
+                    Value::String(s) => push_str_terms(&mut out, s, &fallback),
+                    _ => out.push(fallback()),
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn push_str_terms(out: &mut Vec<String>, raw: &str, fallback: &dyn Fn() -> String) {
+    for part in raw.split(',') {
+        let clean = part.trim().trim_end_matches('%').trim();
+        match clean.parse::<f64>().ok().filter(|v| v.is_finite()) {
+            Some(v) => out.push(plain(v)),
+            None => out.push(fallback()),
+        }
+    }
+}
+
+fn per_extruder_gcode_expr(values: &[String]) -> Option<String> {
+    let first = values.first()?;
+    if values.iter().all(|v| v == first) {
+        return Some(first.clone());
+    }
+    let last = values.last()?;
+    let mut expr = last.clone();
+    for (idx, val) in values[..values.len() - 1].iter().enumerate().rev() {
+        expr = format!("(previous_extruder == {idx} ? {val} : {expr})");
+    }
+    Some(expr)
+}
+
+fn rewrite_cut_distance_gcode(gcode: &str, key: &str, expr: &str) -> String {
+    let indexed = format!("{key}[previous_extruder]");
+    let legacy_bracketed = format!("[{indexed}]");
+    let braced = format!("{{{expr}}}");
+    gcode
+        .replace(&legacy_bracketed, &braced)
+        .replace(&indexed, expr)
 }
 
 fn replace_enum_in_map(

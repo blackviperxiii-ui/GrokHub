@@ -1825,6 +1825,32 @@ fn sanitizer_clamps_cut_distances_applies_enum_fallbacks_and_drops_unknown_keys(
         }
     }
 
+    // Multi-extruder profile with distinct per-extruder cut distances keeps each
+    // extruder's configured distance in `change_filament_gcode` rather than
+    // collapsing every slot to the first out-of-range value.
+    let mut multi = serde_json::Map::new();
+    multi.insert("retraction_distances_when_cut".into(), json!(["12", "30"]));
+    multi.insert(
+        "change_filament_gcode".into(),
+        json!("G1 E-{retraction_distances_when_cut[previous_extruder]}\nM8200 R E-[retraction_distances_when_cut[previous_extruder]]"),
+    );
+    let mut multi_repairs = Vec::new();
+    assert!(sanitize::sanitize_map(
+        EngineId::OrcaSlicer,
+        &mut multi,
+        false,
+        &mut multi_repairs
+    ));
+    assert_eq!(multi["retraction_distances_when_cut"], json!(["12", "18"]));
+    assert_eq!(
+        multi["change_filament_gcode"],
+        json!("G1 E-{(previous_extruder == 0 ? 12 : 30)}\nM8200 R E-{(previous_extruder == 0 ? 12 : 30)}")
+    );
+    assert_eq!(
+        sanitize::format_repair_note(&multi_repairs).as_deref(),
+        Some("Adjusted 1 setting for the slicer: retraction distance when cut 30 → 18 mm")
+    );
+
     let mut map = serde_json::Map::new();
     map.insert("filament_map_mode".into(), json!("AutoForSaving"));
     map.insert("curr_bed_type".into(), json!("Epoxy Resin Plate"));
