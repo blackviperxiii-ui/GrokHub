@@ -1,0 +1,1 @@
+- Linux: the AppImage and `.deb` start on older distros again, such as Debian stable and Ubuntu 22.04. Release builds had picked up a requirement for glibc 2.42 or newer.
