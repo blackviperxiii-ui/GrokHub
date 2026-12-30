@@ -1,1 +1,0 @@
-- Print Lab: checking OrcaSlicer and Creality Print on Windows no longer opens a console window, and Creality Print older than 7.3.0 is no longer started, so its window can't appear; an inline note says what to install instead.

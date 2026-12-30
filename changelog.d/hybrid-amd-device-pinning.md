@@ -1,1 +1,0 @@
-- Local models: pin HIP and Vulkan launches, fallback starts, and draft models to the discrete GPU on hybrid AMD systems, resolving the device again at each launch.

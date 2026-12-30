@@ -1,1 +1,0 @@
-- Nyx can now patch several files at once, make several edits to one file, and delete or rename files with its own tools. A patch or a set of edits lands whole or not at all, and `/rewind step` brings back what was deleted or renamed.
