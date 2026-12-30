@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { errorText } from "../../errorText";
 import type { ModelFile } from "./api";
 import type { ModelFormat } from "./decode";
+import { OrientationSuggestion, type Picker } from "./OrientationSuggestion";
 import { plateInstallSlicer, plateSave, type PlateInfo, type PlateOperation, type PlateSetup, type Vec3 } from "./plateApi";
 import type { BuildVolume } from "./volume";
 import type { ModelPose } from "./ViewportScene";
@@ -68,7 +69,7 @@ function setAxis(values: Vec3, axis: number, value: number): Vec3 {
 }
 
 export function PlateTools({
-  model, format, object, scene, pose, onPose, onEditEnd, onUndo, onRedo, onReset,
+  model, format, object, scene, pose, onPreview, onPick, onPose, onEditEnd, onUndo, onRedo, onReset,
   canUndo, canRedo, volume, setup, onSetup, onVolume, picking, onPicking,
   models, info, source, disabled, onBusy, onSaved, onOriginal,
 }: {
@@ -76,6 +77,8 @@ export function PlateTools({
   format: ModelFormat;
   object: Object3D;
   scene: typeof import("./ViewportScene");
+  onPreview: (pose: ModelPose | null) => void;
+  onPick: (picker: Picker | null) => void;
   pose: ModelPose;
   onPose: (pose: ModelPose, group?: string) => void;
   onEditEnd: () => void;
@@ -300,7 +303,6 @@ export function PlateTools({
           </select>
         </label>
         <button type="button" disabled={locked || !model} onClick={() => void save("save")}>Save as copy</button>
-        <button type="button" disabled={slicerDisabled} onClick={() => void save("orient")}>Auto-Orient</button>
         <button type="button" disabled={slicerDisabled} onClick={() => void save("arrange")}>Arrange</button>
         <button type="button" disabled={slicerDisabled} onClick={() => void save("convert-unit")}>Convert units</button>
         {info && (
@@ -312,6 +314,8 @@ export function PlateTools({
           <button type="button" disabled={locked} onClick={() => void install()}>Download OrcaSlicer</button>
         )}
       </div>
+      <OrientationSuggestion name={model} object={object} source={source} pose={pose} volume={volume}
+        disabled={locked || !model} onUndo={onUndo} onApply={onPose} onPreview={onPreview} onPick={onPick} />
       {candidates.length > 0 && (
         <details>
           <summary>Arrange with other models{additional.length ? ` (${additional.length})` : ""}</summary>
@@ -327,8 +331,8 @@ export function PlateTools({
         </details>
       )}
       <p className="print-lab-plate-note">
-        {info ? `Copy of ${info.original}. ` : ""}Saving, Auto-Orient, Arrange and Convert units create a new 3MF and keep the original file.
-        {setup && !setup.slicerInstalled ? " Download OrcaSlicer to use Auto-Orient, Arrange and Convert units." : ""}
+        {info ? `Copy of ${info.original}. ` : ""}Saving, Arrange and Convert units create a new 3MF and keep the original file.
+        {setup && !setup.slicerInstalled ? " Download OrcaSlicer to use Arrange and Convert units." : ""}
       </p>
       {working && <p role="status">{working}</p>}
       {error && <p role="alert">{error}</p>}

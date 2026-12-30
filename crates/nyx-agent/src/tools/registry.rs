@@ -1394,6 +1394,9 @@ mod tests {
     /// (-> chat/agent 20_348; plan/ask and background stay under).
     /// Deferred `project_folder` adds its index line
     /// (+57 bytes -> chat/agent 20_405; plan/ask and background stay under).
+    /// Shell `elevated: true` (native UAC/polkit/macOS) adds +439 bytes on top of
+    /// `project_folder` (-> chat/agent 20_844) and +284 on background (-> 12_324);
+    /// plan/ask stays under.
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1407,13 +1410,13 @@ mod tests {
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                20_405,
+                20_844,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                20_405,
+                20_844,
             ),
             (
                 "plan/ask",
@@ -1425,7 +1428,7 @@ mod tests {
                 "background",
                 profile(PermMode::Auto, false, false),
                 ToolSet::background(),
-                12_040,
+                12_324,
             ),
         ];
         for (label, gate, set, budget) in cases {
