@@ -967,6 +967,9 @@ pub struct ReplyAccum {
     mark: usize,
     /// A tool was seen; the next text starts a new attempt.
     after_tool: bool,
+    /// Byte offsets where a tool split the reply into a new segment.
+    /// `segments()` returns the slices between 0, these cuts, and `reply.len()`.
+    cuts: Vec<usize>,
 }
 
 impl ReplyAccum {
@@ -981,6 +984,9 @@ impl ReplyAccum {
     pub fn push_text(&mut self, text: &str) {
         if self.after_tool {
             self.mark = self.reply.len();
+            if self.mark > 0 && self.cuts.last().copied() != Some(self.mark) {
+                self.cuts.push(self.mark);
+            }
             self.after_tool = false;
         }
         self.reply.push_str(text);
@@ -992,6 +998,7 @@ impl ReplyAccum {
 
     pub fn drop_draft(&mut self) {
         self.reply.truncate(self.mark);
+        self.cuts.retain(|&cut| cut <= self.mark);
         self.after_tool = false;
     }
 
@@ -1000,6 +1007,41 @@ impl ReplyAccum {
         self.reply = text.into();
         self.mark = self.reply.len();
         self.after_tool = false;
+        // A wholesale replace is one segment (caller may re-cut via saw_tool).
+        self.cuts.clear();
+    }
+
+    /// Assistant bubbles around tools: one segment per stretch of text that
+    /// was not interrupted by a tool card. Empty segments are dropped.
+    pub fn segments(&self) -> Vec<String> {
+        if self.reply.is_empty() {
+            return Vec::new();
+        }
+        let mut bounds = self.cuts.clone();
+        bounds.retain(|&cut| cut > 0 && cut < self.reply.len());
+        bounds.sort_unstable();
+        bounds.dedup();
+        let mut out = Vec::with_capacity(bounds.len() + 1);
+        let mut start = 0usize;
+        for cut in bounds {
+            if cut > start {
+                let part = self.reply[start..cut].to_string();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+            }
+            start = cut;
+        }
+        if start < self.reply.len() {
+            let part = self.reply[start..].to_string();
+            if !part.is_empty() {
+                out.push(part);
+            }
+        }
+        if out.is_empty() && !self.reply.is_empty() {
+            out.push(self.reply.clone());
+        }
+        out
     }
 }
 
@@ -1110,9 +1152,6 @@ fn collapse_separated_half(text: &str) -> Option<String> {
         // Try every cut that leaves equal halves around `sep`.
         let total = chars.len();
         let sep_len = sep_chars.len();
-        if total <= sep_len || (total - sep_len) % 2 != 0 {
-            // Still try a direct find of unit+sep+unit for the whole string.
-        }
         let body = total.saturating_sub(sep_len);
         if body >= 2 && body.is_multiple_of(2) {
             let half = body / 2;
@@ -1956,6 +1995,23 @@ mod tests {
         assert!(user_asked_to_repeat("please say it twice"));
         assert!(user_asked_to_repeat("Repeat this paragraph"));
         assert!(!user_asked_to_repeat("what color would you pick"));
+    }
+
+    #[test]
+    fn reply_accum_segments_split_around_tools() {
+        let mut fold = ReplyAccum::new();
+        fold.push_text("Let me read the file.");
+        fold.saw_tool();
+        fold.push_text("The file is valid.");
+        assert_eq!(
+            fold.segments(),
+            vec![
+                "Let me read the file.".to_string(),
+                "The file is valid.".to_string()
+            ]
+        );
+        fold.drop_draft();
+        assert_eq!(fold.segments(), vec!["Let me read the file.".to_string()]);
     }
 
     #[test]

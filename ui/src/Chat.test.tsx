@@ -3413,6 +3413,63 @@ describe("applyEvent", () => {
     expect(applyDoneReply(once, [unit])).toEqual(once);
   });
 
+  it("Done keeps narration above a tool card and the final answer below it", () => {
+    const live: Item[] = [
+      { kind: "user", text: "check the file" },
+      { kind: "assistant", text: "Let me read the file.", streaming: false },
+      { kind: "tool", id: "c1", title: "read_file", status: "done", detail: "" },
+      { kind: "assistant", text: "The file is valid.", streaming: true },
+    ];
+    const done = applyDoneReply(live, ["Let me read the file.", "The file is valid."]);
+    expect(done.map((item) => item.kind)).toEqual(["user", "assistant", "tool", "assistant"]);
+    expect(done.filter((item) => item.kind === "assistant").map((item) => item.text)).toEqual([
+      "Let me read the file.",
+      "The file is valid.",
+    ]);
+    // A single joined segment must not fold the final answer up above the tool.
+    const joined = applyDoneReply(live, ["Let me read the file.The file is valid."]);
+    expect(joined.map((item) => item.kind)).toEqual(["user", "assistant", "tool", "assistant"]);
+    expect(joined.filter((item) => item.kind === "assistant").map((item) => item.text)).toEqual([
+      "Let me read the file.",
+      "The file is valid.",
+    ]);
+  });
+
+  it("Done does not put a Finished block back after a recap card took it", () => {
+    const live: Item[] = [
+      { kind: "user", text: "fix it" },
+      { kind: "assistant", text: "Fixed it.", streaming: false },
+      {
+        kind: "recap",
+        body: "Fixed it.",
+        lines: [{ status: "done", text: "Read the file" }],
+        needsYou: [],
+        undo: [],
+        steps: [],
+      },
+    ];
+    const withFinished = applyDoneReply(live, [
+      "Fixed it.\n\nFinished\n- Done: Read the file",
+    ]);
+    expect(withFinished.find((item) => item.kind === "assistant")).toEqual({
+      kind: "assistant",
+      text: "Fixed it.",
+      streaming: false,
+    });
+    expect(withFinished.some((item) => item.kind === "recap")).toBe(true);
+  });
+
+  it("keeps a user-requested repeat when collapsing a streaming bubble", () => {
+    const unit =
+      "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+    let items: Item[] = [{ kind: "user", text: "please say it twice" }];
+    items = applyEvent(items, { kind: "text", text: unit });
+    items = applyEvent(items, { kind: "text", text: `\n\n${unit}` });
+    expect(items.filter((item) => item.kind === "assistant")).toEqual([
+      { kind: "assistant", text: `${unit}\n\n${unit}`, streaming: true },
+    ]);
+  });
+
   it("folds a failed draft into a thought so one bubble shows only the final attempt", () => {
     let items: Item[] = [{ kind: "user", text: "what is the card?" }];
     items = applyEvent(items, { kind: "text", text: "Draft one: I'll check the card." });

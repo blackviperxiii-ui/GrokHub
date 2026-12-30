@@ -759,7 +759,8 @@ fn resumed_stream_repeating_full_answer_shows_once() {
     );
 }
 
-/// First stream cuts after a partial; the retry continues with the rest.
+/// First stream cuts after a partial; the retry continues with only the rest
+/// (handoff: do not repeat what was already said).
 struct ResumeContinuation {
     calls: AtomicUsize,
 }
@@ -776,10 +777,10 @@ impl ModelClient for ResumeContinuation {
             sink(StreamEvent::TextDelta("lives in".into()));
             return Err(ClientError::CutOff("stream disconnected".into()));
         }
-        sink(StreamEvent::TextDelta("First, the config ".into()));
-        sink(StreamEvent::TextDelta("lives in src/app.toml.".into()));
+        // Genuine continuation: only the new suffix, no repeated prefix.
+        sink(StreamEvent::TextDelta(" src/app.toml.".into()));
         Ok(crate::TurnOutput {
-            text: "First, the config lives in src/app.toml.".into(),
+            text: " src/app.toml.".into(),
             ..Default::default()
         })
     }

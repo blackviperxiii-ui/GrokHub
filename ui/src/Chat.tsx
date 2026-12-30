@@ -244,7 +244,11 @@ import { FreeStopNotice } from "./features/openrouter-free/FreeStopNotice";
 import { RetryCountdown } from "./features/openrouter-free/RetryLine";
 import { freeStopOf } from "./features/openrouter-free/stop";
 import { LiveTimer, TraceTree } from "./features/trace-tree/TraceTree";
-import { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
+import {
+  collapseExactRepeat,
+  endsForCollapse,
+  userAskedToRepeat,
+} from "./features/chat/collapseExactRepeat";
 import { projectRunRows } from "./features/chat/runGroups";
 import {
   clearComposerDrafts,
@@ -254,7 +258,11 @@ import {
   writeComposerDraft,
 } from "./features/chat/composerDrafts";
 
-export { collapseExactRepeat, endsForCollapse } from "./features/chat/collapseExactRepeat";
+export {
+  collapseExactRepeat,
+  endsForCollapse,
+  userAskedToRepeat,
+} from "./features/chat/collapseExactRepeat";
 export { scrollLogToBottom } from "./features/chat/VirtualizedTranscript";
 
 export { sentPictureAlt, type SentPicture } from "./features/chat/MessageBubble";
@@ -561,9 +569,17 @@ function scrubAssistantText(text: string): string {
   );
 }
 
+/** Latest user ask in a saved transcript before `at` (for keep-repeat on load). */
+function priorUserText(lines: Transcript["lines"], at: number): string {
+  for (let i = at - 1; i >= 0; i--) {
+    if (lines[i].role === "user") return lines[i].text;
+  }
+  return "";
+}
+
 /** A saved chat's lines as the log shows them. */
 export function itemsFrom(transcript: Transcript): Item[] {
-  return transcript.lines.flatMap((line): Item[] => {
+  return transcript.lines.flatMap((line, index): Item[] => {
     if (hideHarnessLine(line.role, line.text)) return [];
     if (line.role === "user") {
       const display = displayPromptText(line.text);
@@ -587,7 +603,8 @@ export function itemsFrom(transcript: Transcript): Item[] {
       if (!scrubbed.text.trim()) return [];
       return savedTraceItems(scrubbed);
     }
-    const text = scrubAssistantText(line.text);
+    const keep = userAskedToRepeat(priorUserText(transcript.lines, index));
+    const text = collapseExactRepeat(scrubAssistantText(line.text), keep);
     if (!text.trim()) return [];
     return [
       {
@@ -649,9 +666,19 @@ function isUnsentChat(conversationId: string, items: Item[]): boolean {
   return !isScratchChat(conversationId) && !items.some((it) => it.kind === "user");
 }
 
+/** Latest user ask in the live log (for keep-repeat while streaming). */
+function lastUserAsk(items: Item[]): string {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "user") return item.text;
+  }
+  return "";
+}
+
 /** Folds one engine event into the log. Errors and Done are handled by the caller. */
 function sameTurnReply(items: Item[], text: string): boolean {
-  const folded = collapseExactRepeat(text);
+  const keep = userAskedToRepeat(lastUserAsk(items));
+  const folded = collapseExactRepeat(text, keep);
   if (folded === text && !endsForCollapse(text)) return false;
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
@@ -661,9 +688,33 @@ function sameTurnReply(items: Item[], text: string): boolean {
   return false;
 }
 
-/** Replace this turn's assistant bubbles with the canonical Done reply. */
+/** True when this turn already moved a Finished block into a recap card. */
+function turnHasRecap(rest: Item[]): boolean {
+  return rest.some((item) => item.kind === "recap");
+}
+
+/** Drop a trailing Finished block that a recap card already owns. */
+function withoutFinishedBlock(text: string): string {
+  const lines = text.split("\n");
+  let at = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const t = lines[i].trim().replace(/^#+\s*/, "").replace(/:\s*$/, "");
+    if (/^\*{0,2}Finished\*{0,2}$/i.test(t)) {
+      at = i;
+      break;
+    }
+  }
+  if (at < 0) return text;
+  return lines.slice(0, at).join("\n").trimEnd();
+}
+
+/**
+ * Replace this turn's assistant bubbles with the canonical Done reply.
+ * Segments map 1:1 onto assistant bubbles so tool cards between them stay put.
+ * When a recap card is already present, Finished is not written back into text.
+ */
 export function applyDoneReply(items: Item[], reply: string[]): Item[] {
-  const segs = reply.filter((part) => part.length > 0);
+  let segs = reply.filter((part) => part.length > 0);
   if (segs.length === 0) return items;
   let lastUser = -1;
   for (let i = items.length - 1; i >= 0; i--) {
@@ -674,6 +725,17 @@ export function applyDoneReply(items: Item[], reply: string[]): Item[] {
   }
   const prefix = items.slice(0, lastUser + 1);
   const rest = items.slice(lastUser + 1);
+  if (turnHasRecap(rest) && segs.length > 0) {
+    const last = segs.length - 1;
+    segs = segs.map((text, i) => (i === last ? withoutFinishedBlock(text) : text));
+    segs = segs.filter((part) => part.length > 0);
+    if (segs.length === 0) {
+      // Recap already holds the whole reply; leave bubbles as the recap left them.
+      return items.map((item) =>
+        item.kind === "assistant" && item.streaming ? { ...item, streaming: false } : item,
+      );
+    }
+  }
   const assistantAt: number[] = [];
   rest.forEach((item, i) => {
     if (item.kind === "assistant") assistantAt.push(i);
@@ -684,6 +746,16 @@ export function applyDoneReply(items: Item[], reply: string[]): Item[] {
       ...rest,
       ...segs.map((text) => ({ kind: "assistant" as const, text, streaming: false })),
     ];
+  }
+  const toolBetween =
+    assistantAt.length >= 2 &&
+    rest
+      .slice(assistantAt[0], assistantAt[assistantAt.length - 1] + 1)
+      .some((item) => item.kind === "tool");
+  // When Done carries a different segment count than the live bubbles around
+  // tool cards, keep the live texts so narration stays above its tool card.
+  if (toolBetween && segs.length !== assistantAt.length) {
+    return [...prefix, ...rest.map((item) => (item.kind === "assistant" ? { ...item, streaming: false } : item))];
   }
   const extras = new Set(assistantAt.slice(segs.length));
   let seg = 0;
@@ -718,11 +790,12 @@ export function modelBadgeShows(_items: Item[], _model: string | undefined): boo
 export function applyEvent(items: Item[], event: ChatEvent): Item[] {
   switch (event.kind) {
     case "text": {
+      const keep = userAskedToRepeat(lastUserAsk(items));
       const last = items[items.length - 1];
       if (last?.kind === "assistant" && last.streaming) {
         if (event.text === last.text && endsForCollapse(last.text)) return items;
         const joined = last.text + event.text;
-        const text = endsForCollapse(joined) ? collapseExactRepeat(joined) : joined;
+        const text = endsForCollapse(joined) ? collapseExactRepeat(joined, keep) : joined;
         return [...items.slice(0, -1), { ...last, text }];
       }
       if (sameTurnReply(items, event.text)) return items;

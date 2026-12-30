@@ -4,11 +4,25 @@
 pub(super) struct OverlapSuppressor {
     prefix: String,
     prefix_chars: usize,
+    mode: Mode,
+    /// New attempt text that does not share the resume prefix.
     diverged: bool,
-    drop_on_diverge: bool,
+    /// True once a rewrite dropped the draft already on screen.
     emitted_drop: bool,
+    /// True when a non-overlapping feed is a genuine continuation (append).
+    continuing: bool,
     attempt: String,
     emitted_suffix_chars: usize,
+    /// Characters of a non-overlapping continuation already emitted.
+    emitted_cont_chars: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    /// Cut-off / truncated resume: keep partial; drop only on a full rewrite.
+    Resume,
+    /// Later step that may repeat the prior answer: never drop the prior bubble.
+    RepeatPrior,
 }
 
 /// What one visible chunk should do to the chat.
@@ -18,27 +32,30 @@ pub(super) struct OverlapOut {
 }
 
 impl OverlapSuppressor {
-    /// Resume a cut-off reply: a rewrite drops the draft already shown.
+    /// Resume a cut-off reply. A full rewrite drops the draft; a genuine
+    /// continuation (handoff: do not repeat what was already said) appends.
     pub(super) fn resume(prefix: String) -> Self {
-        Self::new(prefix, true)
+        Self::new(prefix, Mode::Resume)
     }
 
     /// A later step repeating the previous assistant text: keep that text,
     /// and if this step diverges emit the new answer without dropping it.
     pub(super) fn repeat_prior(prefix: String) -> Self {
-        Self::new(prefix, false)
+        Self::new(prefix, Mode::RepeatPrior)
     }
 
-    fn new(prefix: String, drop_on_diverge: bool) -> Self {
+    fn new(prefix: String, mode: Mode) -> Self {
         let prefix_chars = prefix.chars().count();
         Self {
             prefix,
             prefix_chars,
+            mode,
             diverged: false,
-            drop_on_diverge,
             emitted_drop: false,
+            continuing: false,
             attempt: String::new(),
             emitted_suffix_chars: 0,
+            emitted_cont_chars: 0,
         }
     }
 
@@ -51,17 +68,34 @@ impl OverlapSuppressor {
         }
         self.attempt.push_str(chunk);
         if self.diverged {
+            if self.emitted_drop {
+                return OverlapOut {
+                    drop_draft: false,
+                    emit: chunk.to_string(),
+                };
+            }
+            if self.continuing {
+                let emit = slice_chars(&self.attempt, self.emitted_cont_chars);
+                self.emitted_cont_chars = self.attempt.chars().count();
+                return OverlapOut {
+                    drop_draft: false,
+                    emit,
+                };
+            }
+            // RepeatPrior rewrite-shaped diverge: emit only new chunk bytes.
             return OverlapOut {
                 drop_draft: false,
                 emit: chunk.to_string(),
             };
         }
+        // Still matching the kept prefix (model replaying it).
         if starts_with_chars(&self.prefix, &self.attempt) {
             return OverlapOut {
                 drop_draft: false,
                 emit: String::new(),
             };
         }
+        // Model restreamed the prefix then continued.
         if starts_with_chars(&self.attempt, &self.prefix) {
             let suffix = slice_chars(&self.attempt, self.prefix_chars);
             let suffix_chars = suffix.chars().count();
@@ -72,20 +106,45 @@ impl OverlapSuppressor {
                 emit,
             };
         }
+        // Neither side is a prefix of the other.
         self.diverged = true;
-        let drop_draft = self.drop_on_diverge && !self.emitted_drop;
-        if drop_draft {
-            self.emitted_drop = true;
-        }
-        OverlapOut {
-            drop_draft,
-            emit: self.attempt.clone(),
+        match self.mode {
+            Mode::Resume if looks_like_continuation(&self.attempt) => {
+                // Handoff continuation: model omitted the kept prefix and
+                // sent only the next characters (usually starting with space).
+                self.continuing = true;
+                let emit = slice_chars(&self.attempt, self.emitted_cont_chars);
+                self.emitted_cont_chars = self.attempt.chars().count();
+                OverlapOut {
+                    drop_draft: false,
+                    emit,
+                }
+            }
+            Mode::Resume => {
+                // Different full answer (free-lane failover, model restart).
+                self.emitted_drop = true;
+                OverlapOut {
+                    drop_draft: true,
+                    emit: self.attempt.clone(),
+                }
+            }
+            Mode::RepeatPrior => OverlapOut {
+                drop_draft: false,
+                emit: self.attempt.clone(),
+            },
         }
     }
 
-    /// What the UI effectively has of this attempt.
+    /// What the UI / history effectively has of this attempt.
     pub(super) fn shown(&self) -> String {
+        if self.emitted_drop {
+            return self.attempt.clone();
+        }
+        if self.continuing {
+            return format!("{}{}", self.prefix, self.attempt);
+        }
         if self.diverged {
+            // RepeatPrior: the new step's answer alone (a new bubble after a tool).
             return self.attempt.clone();
         }
         if starts_with_chars(&self.attempt, &self.prefix) {
@@ -93,6 +152,16 @@ impl OverlapSuppressor {
         }
         self.prefix.clone()
     }
+}
+
+/// Genuine handoff continuations omit the kept prefix and start with the next
+/// characters — typically a leading space/newline or connecting punctuation.
+/// A fresh answer that starts a new word is a rewrite (free-lane failover).
+fn looks_like_continuation(attempt: &str) -> bool {
+    let Some(first) = attempt.chars().next() else {
+        return false;
+    };
+    first.is_whitespace() || matches!(first, ',' | ';' | ':' | '.' | '!' | '?' | ')' | ']' | '}' | '…')
 }
 
 fn starts_with_chars(text: &str, prefix: &str) -> bool {
@@ -137,15 +206,30 @@ mod tests {
     }
 
     #[test]
+    fn genuine_non_overlapping_continuation_keeps_prefix() {
+        // Handoff tells the model not to repeat what it already said.
+        let mut s = OverlapSuppressor::resume("First, the config lives in".into());
+        let out = s.feed(" src/app.toml.");
+        assert!(!out.drop_draft, "continuation must not drop the partial");
+        assert_eq!(out.emit, " src/app.toml.");
+        assert_eq!(s.shown(), "First, the config lives in src/app.toml.");
+        let more = s.feed(" Done.");
+        assert!(!more.drop_draft);
+        assert_eq!(more.emit, " Done.");
+        assert_eq!(s.shown(), "First, the config lives in src/app.toml. Done.");
+    }
+
+    #[test]
     fn rewrite_drops_once_then_emits_the_new_attempt() {
-        let mut s = OverlapSuppressor::resume("Cleaning the temp folder now".into());
-        let out = s.feed("All done.");
+        // Incomplete partial; a fresh answer from the next model replaces it.
+        let mut s = OverlapSuppressor::resume("Half an".into());
+        let out = s.feed("hello for free");
         assert!(out.drop_draft);
-        assert_eq!(out.emit, "All done.");
-        assert_eq!(s.shown(), "All done.");
-        let next = s.feed(" Thanks.");
+        assert_eq!(out.emit, "hello for free");
+        assert_eq!(s.shown(), "hello for free");
+        let next = s.feed(".");
         assert!(!next.drop_draft);
-        assert_eq!(next.emit, " Thanks.");
+        assert_eq!(next.emit, ".");
     }
 
     #[test]
@@ -163,5 +247,6 @@ mod tests {
         let out = s.feed("The note says hello.");
         assert!(!out.drop_draft);
         assert_eq!(out.emit, "The note says hello.");
+        assert_eq!(s.shown(), "The note says hello.");
     }
 }

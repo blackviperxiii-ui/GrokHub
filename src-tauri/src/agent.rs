@@ -38,6 +38,7 @@ fn casual_plan_turn(text: &str) -> bool {
             planned_tools: 0,
             plan_mode: false,
             prior: None,
+            prior_user: &[],
         },
     );
     // A money or health decision can read as everyday chat. It is not casual.
@@ -2090,16 +2091,21 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                             emit(UiEvent::Text { text: tail });
                         }
                     }
-                    reply = nyx_core::scrub_visible_assistant_text(
-                        &nyx_core::collapse_exact_repeat_with(
-                            &reply,
-                            nyx_core::user_asked_to_repeat(&text),
-                        ),
-                    );
+                    let keep_repeat = nyx_core::user_asked_to_repeat(&text);
+                    // Collapse each tool-bounded segment on its own so Done
+                    // can replace bubbles around tool cards without joining them.
+                    let mut segs: Vec<String> = reply_fold
+                        .segments()
+                        .into_iter()
+                        .map(|seg| {
+                            nyx_core::scrub_visible_assistant_text(
+                                &nyx_core::collapse_exact_repeat_with(&seg, keep_repeat),
+                            )
+                        })
+                        .filter(|seg| !seg.trim().is_empty())
+                        .collect();
+                    reply = segs.join("");
                     reply_fold.replace(reply.clone());
-                    if !reply.trim().is_empty() {
-                        *canon = Some(vec![reply.clone()]);
-                    }
                     // The turn's extras, before Done as the Goal card is:
                     // the recap card for its Finished block, then the
                     // line naming the on-device model that answered. The
@@ -2112,6 +2118,18 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         );
                     if route.session != SessionMode::Btw {
                         if let Some(card) = recap_event(&reply, &tool_rows) {
+                            // Done must not put the Finished block back into
+                            // the bubble the recap card already took it from.
+                            if let UiEvent::Recap { body, .. } = &card {
+                                if let Some(last) = segs.last_mut() {
+                                    if let Some((without, _)) = nyx_core::recap::split_recap(last) {
+                                        *last = without;
+                                    } else if last.contains("Finished") {
+                                        *last = body.clone();
+                                    }
+                                }
+                                reply = segs.join("");
+                            }
                             emit(card);
                         }
                         let on_device = model_line.is_some();
@@ -2126,6 +2144,9 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                         if let Some(card) = offer_card(&config_dir, offer) {
                             emit(card);
                         }
+                    }
+                    if !segs.is_empty() {
+                        *canon = Some(segs);
                     }
                     let btw = route.session == SessionMode::Btw;
                     if route.suggestions && crate::chips::follow_ups_wanted(btw, s) {
@@ -2350,6 +2371,48 @@ mod tests {
     }
 
     #[test]
+    fn done_reply_keeps_segments_around_tools_and_strips_finished_for_recap() {
+        let mut fold = nyx_core::chat_view::ReplyAccum::new();
+        fold.push_text("Let me read the file.");
+        fold.saw_tool();
+        fold.push_text("The file is valid.\n\nFinished\n- Done: Read the file");
+        let segs = fold.segments();
+        assert_eq!(
+            segs,
+            vec![
+                "Let me read the file.".to_string(),
+                "The file is valid.\n\nFinished\n- Done: Read the file".to_string()
+            ]
+        );
+        let (body, _) = nyx_core::recap::split_recap(segs.last().unwrap()).expect("recap");
+        let mut canon = segs;
+        *canon.last_mut().unwrap() = body;
+        assert_eq!(
+            canon,
+            vec![
+                "Let me read the file.".to_string(),
+                "The file is valid.".to_string()
+            ]
+        );
+        let done = UiEvent::Done {
+            stop: "end_turn".into(),
+            worked: true,
+            reply: Some(canon),
+        };
+        assert_eq!(
+            done,
+            UiEvent::Done {
+                stop: "end_turn".into(),
+                worked: true,
+                reply: Some(vec![
+                    "Let me read the file.".into(),
+                    "The file is valid.".into()
+                ]),
+            }
+        );
+    }
+
+    #[test]
     fn reply_accum_drops_the_attempt_and_keeps_text_before_a_tool() {
         let mut fold = nyx_core::chat_view::ReplyAccum::new();
         fold.push_text("A");
@@ -2362,6 +2425,7 @@ mod tests {
         kept.saw_tool();
         kept.push_text("B");
         assert_eq!(kept.text(), "AB");
+        assert_eq!(kept.segments(), vec!["A".to_string(), "B".to_string()]);
     }
 
     fn temp_dir(name: &str) -> PathBuf {

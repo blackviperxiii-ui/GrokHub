@@ -296,6 +296,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
     let assign_ids = info.id.starts_with(PREFIX);
     let mut msg_idx: usize = 0;
+    let mut last_user_text = String::new();
     let mut next_id = || {
         if assign_ids {
             let id = format!("m-{msg_idx}");
@@ -381,14 +382,20 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 );
                 let (text, picture) = match creative {
                     Some((caption, picture)) => (caption, Some(picture)),
-                    None => (
-                        nyx_core::collapse_exact_repeat(&nyx_core::scrub_visible_assistant_text(
-                            &nyx_core::objectives::without_markers(
-                                &nyx_core::split_chip_trailer(&text).0,
+                    None => {
+                        let keep = nyx_core::user_asked_to_repeat(&last_user_text);
+                        (
+                            nyx_core::collapse_exact_repeat_with(
+                                &nyx_core::scrub_visible_assistant_text(
+                                    &nyx_core::objectives::without_markers(
+                                        &nyx_core::split_chip_trailer(&text).0,
+                                    ),
+                                ),
+                                keep,
                             ),
-                        )),
-                        None,
-                    ),
+                            None,
+                        )
+                    }
                 };
                 if text.trim().is_empty() {
                     continue;
@@ -406,6 +413,7 @@ pub fn lines(info: &SessionInfo) -> Vec<Line> {
                 if nyx_core::hide_from_transcript("user", &text) {
                     continue;
                 }
+                last_user_text = text.clone();
                 let (reply_to, clean) = nyx_core::chat_meta::parse_reply_context(&text);
                 // The automatic Print Lab snapshot is for the model; the person
                 // sees the message they sent.

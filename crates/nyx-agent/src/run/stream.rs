@@ -362,11 +362,14 @@ fn store_assistant_text(
         let resume_overlap = resume_prefix.is_some_and(|prefix| {
             overlapping_resume(&prev, prefix) || overlapping_resume(&prev, text)
         });
-        if resume_overlap {
+        // A resumed attempt replaces the partial (overlap or genuine
+        // continuation that absorbed the prefix into `text`).
+        if resume_overlap || resume_prefix.is_some_and(|prefix| text.starts_with(prefix)) {
             history[i] = assistant_message(text.to_string());
             return;
         }
         if resume_prefix.is_some() {
+            // True rewrite: mark the superseded partial discarded.
             history[i] = assistant_message(nyx_core::DISCARDED_ATTEMPT.into());
         }
     }
@@ -778,12 +781,24 @@ pub(super) fn stream_and_decode_step(
         && input.depth == 0
         && crate::route::cost_aware::on_free_lane(input.conversation_id);
     history.extend(turn.reasoning_items.iter().cloned());
-    if !turn.text.is_empty() {
+    if !turn.text.is_empty() || !shown.trim().is_empty() {
+        // Prefer what the chat actually showed after overlap reconciliation
+        // (covers genuine continuations that omit the earlier prefix).
+        let raw = if suppressor
+            .as_ref()
+            .is_some_and(|guard| !guard.shown().trim().is_empty())
+        {
+            suppressor.as_ref().map(|guard| guard.shown()).unwrap_or_default()
+        } else if !shown.trim().is_empty() {
+            shown.clone()
+        } else {
+            turn.text.clone()
+        };
         // Strip Hermes `<think>` (and THINKING:) so stored assistant text
         // never paints raw tags; the panel already got them as Thoughts.
         let text = nyx_core::collapse_exact_repeat_with(
             &nyx_core::strip_known_prompt_echo(&nyx_core::strip_thinking(
-                &nyx_core::tool_tags::strip_tool_tags(&nyx_core::strip_turn_labels(&turn.text)),
+                &nyx_core::tool_tags::strip_tool_tags(&nyx_core::strip_turn_labels(&raw)),
             )),
             state.keep_repeat,
         );

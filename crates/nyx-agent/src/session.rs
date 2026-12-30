@@ -2374,6 +2374,7 @@ pub enum ShownRow {
 /// call and result where it ran.
 pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
     let mut rows = Vec::new();
+    let mut last_user_text = String::new();
     for record in &visible_records(&info.records) {
         match record {
             Record::Item(InputItem::Message { role, content }) if role != "system" => {
@@ -2388,8 +2389,13 @@ pub fn shown_rows(info: &SessionInfo) -> Vec<ShownRow> {
                     continue;
                 }
                 let text = if role == "assistant" {
-                    nyx_core::collapse_exact_repeat(&nyx_core::scrub_visible_assistant_text(&text))
+                    let keep = nyx_core::user_asked_to_repeat(&last_user_text);
+                    nyx_core::collapse_exact_repeat_with(
+                        &nyx_core::scrub_visible_assistant_text(&text),
+                        keep,
+                    )
                 } else {
+                    last_user_text = text.clone();
                     text
                 };
                 if !text.trim().is_empty() {
@@ -3807,6 +3813,52 @@ mod tests {
         assert!(
             !replay_text.contains("fix the dock"),
             "model context is compacted, not the full transcript: {replay_text}"
+        );
+    }
+
+    #[test]
+    fn shown_rows_keep_user_requested_repeats_on_reload() {
+        let (_dir, _guard) = isolated("display-keep-repeat");
+        let id = "native-display-keep-repeat";
+        let unit = "Ha, my underwear situation is strictly theoretical—I'm a text gremlin with no body to dress.";
+        let doubled = format!("{unit}\n\n{unit}");
+        let usage = Usage::default();
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("please say it twice"), assistant(&doubled)],
+            &usage,
+            "",
+            "say it twice",
+        )
+        .unwrap();
+        let accidental = format!("{unit}\n\n{unit}");
+        record_turn(
+            id,
+            "/work",
+            "grok-4.7",
+            &[user("what color would you pick"), assistant(&accidental)],
+            &usage,
+            "",
+            "color",
+        )
+        .unwrap();
+        let info = load_session(id).unwrap();
+        let assistant: Vec<String> = shown_rows(&info)
+            .into_iter()
+            .filter_map(|row| match row {
+                ShownRow::Message {
+                    role: "assistant",
+                    text,
+                } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assistant,
+            vec![doubled, unit.to_string()],
+            "requested double stays; accidental double folds: {assistant:?}"
         );
     }
 
