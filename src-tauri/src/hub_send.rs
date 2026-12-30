@@ -391,6 +391,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&cfg);
         std::fs::create_dir_all(&cfg).expect("cfg");
+        std::fs::create_dir_all(cfg.join("sessions")).expect("sessions");
         let keys = Arc::new(MemoryKeyStore::new());
         use_key_store_for(&cfg, keys.clone());
         chat(
@@ -792,7 +793,19 @@ mod tests {
     #[test]
     fn manual_sync_snapshot_excludes_main_and_opted_out_chats_before_limit() {
         let hub = hub("sync-filter");
+        // Pin config and ensure sessions/ exists before ensure_main: rename_session
+        // writes `{cfg}/sessions/<id>.jsonl`, and a missing parent yields ENOENT.
+        std::fs::create_dir_all(hub.cfg.join("sessions")).expect("sessions");
+        let _pin = nyx_agent::perm::ConfigGuard::set(&hub.cfg);
         let main = crate::chat_tabs::ensure_main(&hub.cfg, 5_000).expect("main");
+        assert!(
+            hub.cfg
+                .join("sessions")
+                .join(format!("{main}.jsonl"))
+                .is_file(),
+            "main session missing under {}",
+            hub.cfg.display()
+        );
         chat(
             &hub.cfg,
             "shell-opted",
