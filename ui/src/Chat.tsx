@@ -821,7 +821,13 @@ export function applyEvent(items: Item[], event: ChatEvent): Item[] {
           ? items
           : items.map((item, i) =>
               i === at && item.kind === "assistant"
-                ? { ...item, text: visibleReplyText(scrubAssistantText(event.body)) }
+                ? {
+                    ...item,
+                    text: visibleReplyText(scrubAssistantText(event.body)),
+                    // Keep streamBuf aligned with the bubble after Finished
+                    // moves onto the recap card.
+                    streamBuf: event.body,
+                  }
                 : item,
             );
       return [...swapped, { ...event }];
@@ -3351,13 +3357,15 @@ function ChatInner({
     try {
       const paths = files.map((f) => f.path);
       const untyped = untypedOf.current.get(text) ?? [];
-      stop = await (activeReply || planCtx
+      stop = await (planCtx
         ? sendChat(from, text, runs, paths, untyped, activeReply, planCtx)
-        : untyped.length
-          ? sendChat(from, text, runs, paths, untyped)
-          : paths.length
-            ? sendChat(from, text, runs, paths)
-            : sendChat(from, text, runs));
+        : activeReply
+          ? sendChat(from, text, runs, paths, untyped, activeReply)
+          : untyped.length
+            ? sendChat(from, text, runs, paths, untyped)
+            : paths.length
+              ? sendChat(from, text, runs, paths)
+              : sendChat(from, text, runs));
     } catch (err) {
       if (openNow.current === from) setError(errorText(err));
       else {
