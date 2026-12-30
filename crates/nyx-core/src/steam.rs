@@ -754,8 +754,7 @@ pub fn load_prefs(config_dir: &Path) -> SteamPrefs {
 
 pub fn save_prefs(config_dir: &Path, prefs: &SteamPrefs) -> Result<(), String> {
     let text = serde_json::to_string_pretty(prefs).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
-    std::fs::write(prefs_path(config_dir), text).map_err(|e| e.to_string())
+    crate::work_file::write_private_atomic(&prefs_path(config_dir), text.as_bytes())
 }
 
 /// The games that feed Pulse: unmuted, most recently played first.
@@ -1380,6 +1379,26 @@ mod tests {
             std::fs::read_to_string(dir.join(PREFS_FILE)).unwrap(),
             "{\n  \"on\": false,\n  \"muted\": [\n    570\n  ]\n}"
         );
+        assert_eq!(names(&dir), [PREFS_FILE], "no temp file is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    /// A folder in the way makes the final rename fail.
+    #[test]
+    fn a_failed_prefs_save_leaves_no_temp_file() {
+        let dir =
+            std::env::temp_dir().join(format!("grokhub-steam-prefs-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(PREFS_FILE)).unwrap();
+        save_prefs(&dir, &SteamPrefs::default()).unwrap_err();
+        assert_eq!(names(&dir), [PREFS_FILE]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
