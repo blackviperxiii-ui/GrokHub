@@ -144,7 +144,13 @@ pub(super) fn execute_tool_batch(
         }
         if batched_tools_on {
             let run_len = tools::batch::batch_run_len(&calls, call_i);
-            if run_len > 1 {
+            // The check above covers only this call. With a later one malformed,
+            // the run goes one by one, so that call gets its repair.
+            let later_malformed = local_turn
+                && calls[call_i..call_i + run_len].iter().skip(1).any(|c| {
+                    tools::local_schema_miss(&state.last_tools, &c.name, &c.arguments).is_some()
+                });
+            if run_len > 1 && !later_malformed {
                 match run_readonly_tool_batch(
                     &calls[call_i..call_i + run_len],
                     input,
@@ -167,6 +173,17 @@ pub(super) fn execute_tool_batch(
                 ) {
                     ReadonlyBatchOutcome::Ran { blocked } => {
                         skill_track.note_calls(&calls[call_i..call_i + run_len]);
+                        if local_turn {
+                            // The check above counted the first call only.
+                            for _ in 1..run_len {
+                                crate::route::session_metrics::note_local_tool(
+                                    config_dir,
+                                    input.conversation_id,
+                                    false,
+                                    nyx_core::now_ms(),
+                                );
+                            }
+                        }
                         call_i += run_len;
                         if input.cancel.is_cancelled() {
                             return BatchStepResult::Stop(StopReason::Cancelled);

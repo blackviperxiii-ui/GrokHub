@@ -15708,6 +15708,64 @@ fn calls_after_the_second_schema_miss_in_a_reply_do_not_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// (checked, malformed) local tool calls the metrics file in `dir` holds for
+/// [`loop_on`]'s chat.
+fn local_tool_counts(dir: &std::path::Path) -> (u32, u32) {
+    let m = crate::route::session_metrics::load(dir);
+    let c = &m.chats["schema-repair"];
+    (c.tool_calls, c.malformed)
+}
+
+#[test]
+fn a_malformed_later_call_in_a_read_only_batch_gets_the_schema_repair() {
+    let dir = workspace("schema-batch");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let read = |id: &str| call(id, "read_file", r#"{"target_file":"note.txt"}"#);
+    let bad = |id: &str| call(id, "grep", r#"{"path":"."}"#);
+    let script = script_of(vec![
+        ScriptTurn::calls(vec![read("r1"), bad("g1")], Usage::default()),
+        ScriptTurn::calls(vec![read("r2"), bad("g2")], Usage::default()),
+        ScriptTurn::text("never"),
+    ]);
+    let (out, history) = loop_on(&script, &dir, "grok-4.7", 6, true);
+    let outputs = outputs_of(&history);
+    assert_eq!(outputs.len(), 4, "{outputs:?}");
+    assert!(outputs[0].contains("hello native"), "{}", outputs[0]);
+    assert!(
+        outputs[1].starts_with(tools::SCHEMA_MISS_START),
+        "{}",
+        outputs[1]
+    );
+    assert!(outputs[1].contains("missing pattern"), "{}", outputs[1]);
+    // The miss counted as the one repair, so the next one ends the turn.
+    assert_eq!(outputs[3], tools::PLAIN_SCHEMA_ERROR);
+    assert_eq!(out.cause, EndCause::SchemaGaveUp);
+    assert_eq!(script.seen.lock().unwrap().len(), 2);
+    assert_eq!(local_tool_counts(&dir), (4, 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn every_well_formed_call_in_a_local_read_only_batch_is_counted() {
+    let dir = workspace("schema-batch-ok");
+    let _cfg = crate::perm::ConfigGuard::set(&dir);
+    let script = script_of(vec![
+        ScriptTurn::calls(
+            vec![
+                call("r1", "read_file", r#"{"target_file":"note.txt"}"#),
+                call("g1", "grep", r#"{"pattern":"hello"}"#),
+                call("l1", "list_dir", r#"{"path":"."}"#),
+            ],
+            Usage::default(),
+        ),
+        ScriptTurn::text("done"),
+    ]);
+    let (out, _) = loop_on(&script, &dir, "grok-4.7", 4, true);
+    assert_eq!(out.cause, EndCause::Finished);
+    assert_eq!(local_tool_counts(&dir), (3, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn refused_repeats_are_redirected_with_a_next_action_and_do_not_stall_the_run() {
     let dir = workspace("repeat-redirect");
