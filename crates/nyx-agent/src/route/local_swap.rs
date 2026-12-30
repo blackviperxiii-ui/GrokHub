@@ -166,9 +166,11 @@ pub fn non_coding_only() -> bool {
 }
 
 /// Whether a chat's load must stay off coding models: the router didn't pick
-/// one for this turn, and a general chat model is installed to run instead.
+/// one for this turn, none is pinned, and a general chat model is installed to
+/// run instead.
 pub(super) fn chat_avoids_coders(config_dir: &Path, requested: &str) -> bool {
     !super::local::is_coding_local_id(requested)
+        && !super::local_sidecar::home_forced(config_dir)
         && (super::local_sidecar::on_disk(config_dir)
             .iter()
             .any(|(m, _)| local_setup::use_case(m.id) != local_setup::UseCase::Coding)
