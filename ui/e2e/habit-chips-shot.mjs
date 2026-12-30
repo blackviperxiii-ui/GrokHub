@@ -51,8 +51,8 @@ try {
       const chip = (id, label, hint, primary = false) => ({ id, label, value: `/${label}`, action: "ask", hint, primary });
       window.__chipRow = [
         chip("home-brief", "Brief me on today", "You often start here", true),
-        chip("habit-morning-tidy-up", "Tidy up", "You often run this in the morning"),
-        chip("habit-morning-water-plants", "Water plants", "Trying this: you sometimes run it in the morning"),
+        chip("habit-morning-tidy-up", "tidy up", "You often run this in the morning"),
+        chip("habit-morning-water-plants", "water plants", "Trying this: you sometimes run it in the morning"),
       ];
       const orig = window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
       window.__TAURI_INTERNALS__.invoke = async (cmd, args) =>
@@ -79,7 +79,7 @@ try {
     // A narrow composer keeps the rest under +N, which opens over the chat.
     const more = row.locator(".composer-chip-more");
     if (await more.count()) await more.click();
-    await row.getByRole("button", { name: "Tidy up", exact: true }).last().waitFor();
+    await row.getByRole("button", { name: "tidy up", exact: true }).last().waitFor();
     await sleep(200);
     await page.screenshot({ path: join(OUT, `habit-chips-${width}x${height}.png`) });
     if (await more.count()) await more.click();

@@ -1564,6 +1564,7 @@ mod tests {
                     follow_ups: &follow,
                     last: LastTurn::default(),
                     skill_count: 0,
+                    skills: &[],
                     last_project: "",
                     mode: "chat",
                     ai_ready: true,

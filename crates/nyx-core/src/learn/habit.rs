@@ -288,10 +288,7 @@ pub fn chip(habit: &Habit, skills: &[SkillMd], score: f32) -> Option<QuickChip> 
 pub fn skill_chip(skill: &SkillMd) -> QuickChip {
     QuickChip {
         id: format!("{CHIP_PREFIX}{}", crate::skill::skill_dir_name(&skill.name)),
-        // Sentence case, like the chips beside it.
-        label: crate::proactive::upper_first(&crate::chips::chip_label(
-            &skill.name.replace('-', " "),
-        )),
+        label: crate::chips::chip_label(&skill.name.replace('-', " ")),
         value: crate::skill::skill_use_in_chat_prompt(&skill.slash, &skill.name),
         kind: ChipKind::Chat,
         score: 0.0,

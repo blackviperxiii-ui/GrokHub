@@ -422,7 +422,7 @@ pub fn proactive_card(candidate: &Candidate, route: ProactiveRoute, now_ms: u64)
 }
 
 /// `action` with its first letter capitalized: a suggestion card's title.
-pub(crate) fn upper_first(action: &str) -> String {
+fn upper_first(action: &str) -> String {
     let mut chars = action.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),

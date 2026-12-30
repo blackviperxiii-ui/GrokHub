@@ -168,7 +168,7 @@ fn a_due_habit_reaches_the_composers_row_and_holds_when_it_should() {
     assert_eq!(shown[0].id, plain[0].id);
     assert_eq!(shown[2].id, format!("habit-{}-tidy-up", part.as_str()));
     assert_eq!(shown[2].value, "/tidy-up");
-    assert_eq!(shown[2].label, "Tidy up");
+    assert_eq!(shown[2].label, "tidy up");
     assert_eq!(shown[2].hint, format!("You often run this {}", part.when()));
     // The log has the row the page got, with each chip's odds.
     let log = shell.memory();
@@ -179,7 +179,7 @@ fn a_due_habit_reaches_the_composers_row_and_holds_when_it_should() {
     // The same skill learned as a plain chip: one chip, not two.
     let learned = QuickChip {
         id: "x".into(),
-        label: "Tidy up".into(),
+        label: "tidy up".into(),
         value: "/tidy-up".into(),
         kind: ChipKind::Chat,
         score: 1.0,
