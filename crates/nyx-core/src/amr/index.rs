@@ -53,9 +53,15 @@ pub struct AmrIndex {
 impl AmrIndex {
     /// Open (or create) `index.sqlite` at `path`.
     pub fn open(path: &Path) -> Result<Self, AmrError> {
-        let conn = crate::sqlite_wal::open_wal(path).map_err(db_err)?;
+        Self::open_checked(path).map_err(db_err)
+    }
+
+    /// Open (or create) `index.sqlite` returning the raw `rusqlite::Error` so
+    /// callers can distinguish `SQLITE_CORRUPT` / `SQLITE_NOTADB` from I/O.
+    pub(super) fn open_checked(path: &Path) -> rusqlite::Result<Self> {
+        let conn = crate::sqlite_wal::open_wal(path)?;
         let index = Self { conn };
-        index.create()?;
+        index.create_checked()?;
         Ok(index)
     }
 
@@ -72,137 +78,130 @@ impl AmrIndex {
     /// move is one transaction with the version bump last, so an error or a
     /// crash leaves the old rows and the old version in place.
     fn create(&self) -> Result<(), AmrError> {
-        if self.schema_version()? >= INDEX_SCHEMA_VERSION {
-            return self.conn.execute_batch(CREATE_TABLES).map_err(db_err);
+        self.create_checked().map_err(db_err)
+    }
+
+    fn create_checked(&self) -> rusqlite::Result<()> {
+        if self.schema_version_checked()? >= INDEX_SCHEMA_VERSION {
+            return self.conn.execute_batch(CREATE_TABLES);
         }
-        let tx = self.write_tx()?;
+        let tx = self.write_tx_checked()?;
         // Another connection may have moved it while this one waited its turn.
-        if self.schema_version()? < INDEX_SCHEMA_VERSION {
-            let old = self.v1_rows()?;
-            tx.execute_batch("DROP TABLE IF EXISTS nodes_fts; DROP TABLE IF EXISTS nodes_meta;")
-                .map_err(db_err)?;
-            tx.execute_batch(CREATE_TABLES).map_err(db_err)?;
+        if self.schema_version_checked()? < INDEX_SCHEMA_VERSION {
+            let old = self.v1_rows_checked()?;
+            tx.execute_batch("DROP TABLE IF EXISTS nodes_fts; DROP TABLE IF EXISTS nodes_meta;")?;
+            tx.execute_batch(CREATE_TABLES)?;
             for (id, body, tags) in old {
                 tx.execute(
                     "INSERT INTO nodes_fts (id, body, tags, why_saved, learned, continue_learning, category) \
                      VALUES (?1, ?2, ?3, '', '', '', '')",
                     params![id, body, tags],
-                )
-                .map_err(db_err)?;
+                )?;
                 tx.execute(
                     "INSERT OR REPLACE INTO nodes_meta (id) VALUES (?1)",
                     params![id],
-                )
-                .map_err(db_err)?;
+                )?;
             }
-            tx.pragma_update(None, "user_version", INDEX_SCHEMA_VERSION)
-                .map_err(db_err)?;
+            tx.pragma_update(None, "user_version", INDEX_SCHEMA_VERSION)?;
         }
-        tx.commit().map_err(db_err)
+        tx.commit()
     }
 
-    fn schema_version(&self) -> Result<i32, AmrError> {
+    fn schema_version_checked(&self) -> rusqlite::Result<i32> {
         self.conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(db_err)
     }
 
     /// `(id, body, tags)` of every row in an older index, none when it is new.
-    fn v1_rows(&self) -> Result<Vec<(String, String, String)>, AmrError> {
-        let had_fts: bool = self
-            .conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(db_err)?;
+    fn v1_rows_checked(&self) -> rusqlite::Result<Vec<(String, String, String)>> {
+        let had_fts: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes_fts')",
+            [],
+            |row| row.get(0),
+        )?;
         if !had_fts {
             return Ok(Vec::new());
         }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, body, tags FROM nodes_fts")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .map_err(db_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+        let mut stmt = self.conn.prepare("SELECT id, body, tags FROM nodes_fts")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()
     }
 
     /// A transaction that takes the write lock now and rolls back on drop.
     /// Every write goes through one (see [`crate::sqlite_wal::open_wal`]).
     fn write_tx(&self) -> Result<Transaction<'_>, AmrError> {
-        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate).map_err(db_err)
+        self.write_tx_checked().map_err(db_err)
+    }
+
+    fn write_tx_checked(&self) -> rusqlite::Result<Transaction<'_>> {
+        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
     }
 
     /// Drop every row and index `nodes` instead, all or nothing.
     pub fn replace_all(&self, nodes: &[Node]) -> Result<(), AmrError> {
-        let tx = self.write_tx()?;
-        tx.execute("DELETE FROM nodes_fts", []).map_err(db_err)?;
-        tx.execute("DELETE FROM nodes_meta", []).map_err(db_err)?;
+        self.replace_all_checked(nodes).map_err(db_err)
+    }
+
+    pub(super) fn replace_all_checked(&self, nodes: &[Node]) -> rusqlite::Result<()> {
+        let tx = self.write_tx_checked()?;
+        tx.execute("DELETE FROM nodes_fts", [])?;
+        tx.execute("DELETE FROM nodes_meta", [])?;
         for node in nodes {
-            self.add_rows(node)?;
+            self.add_rows_checked(node)?;
         }
-        tx.commit().map_err(db_err)
+        tx.commit()
     }
 
     pub fn add(&self, node: &Node) -> Result<(), AmrError> {
         let tx = self.write_tx()?;
-        self.add_rows(node)?;
+        self.add_rows_checked(node).map_err(db_err)?;
         tx.commit().map_err(db_err)
     }
 
-    fn add_rows(&self, node: &Node) -> Result<(), AmrError> {
-        self.remove_rows(&node.id)?;
+    fn add_rows_checked(&self, node: &Node) -> rusqlite::Result<()> {
+        self.remove_rows_checked(&node.id)?;
         let category = node.category_name();
-        self.conn
-            .execute(
-                "INSERT INTO nodes_fts (id, body, tags, why_saved, learned, continue_learning, category) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    node.id,
-                    node.body,
-                    index_terms(node),
-                    node.why_saved,
-                    node.learned,
-                    node.continue_learning,
-                    category,
-                ],
-            )
-            .map_err(db_err)?;
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO nodes_meta \
-                 (id, node_type, category, why_saved, learned, continue_learning, updated) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    node.id,
-                    node.node_type.as_str(),
-                    category,
-                    node.why_saved,
-                    node.learned,
-                    node.continue_learning,
-                    node.updated,
-                ],
-            )
-            .map_err(db_err)?;
+        self.conn.execute(
+            "INSERT INTO nodes_fts (id, body, tags, why_saved, learned, continue_learning, category) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                node.id,
+                node.body,
+                index_terms(node),
+                node.why_saved,
+                node.learned,
+                node.continue_learning,
+                category,
+            ],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO nodes_meta \
+             (id, node_type, category, why_saved, learned, continue_learning, updated) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                node.id,
+                node.node_type.as_str(),
+                category,
+                node.why_saved,
+                node.learned,
+                node.continue_learning,
+                node.updated,
+            ],
+        )?;
         Ok(())
     }
 
     pub fn remove(&self, id: &str) -> Result<(), AmrError> {
         let tx = self.write_tx()?;
-        self.remove_rows(id)?;
+        self.remove_rows_checked(id).map_err(db_err)?;
         tx.commit().map_err(db_err)
     }
 
-    fn remove_rows(&self, id: &str) -> Result<(), AmrError> {
+    fn remove_rows_checked(&self, id: &str) -> rusqlite::Result<()> {
         self.conn
-            .execute("DELETE FROM nodes_fts WHERE id = ?1", params![id])
-            .map_err(db_err)?;
+            .execute("DELETE FROM nodes_fts WHERE id = ?1", params![id])?;
         self.conn
-            .execute("DELETE FROM nodes_meta WHERE id = ?1", params![id])
-            .map_err(db_err)?;
+            .execute("DELETE FROM nodes_meta WHERE id = ?1", params![id])?;
         Ok(())
     }
 

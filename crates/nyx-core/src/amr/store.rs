@@ -865,7 +865,8 @@ impl AmrStore {
     }
 
     /// Rebuild `index.sqlite` from the plain recallable nodes. Sealed text
-    /// never goes in it. Refuses scratch.
+    /// never goes in it. Refuses scratch. Routes confirmed runtime corruption
+    /// (`SQLITE_CORRUPT` / `SQLITE_NOTADB`) through quarantine + rebuild.
     pub fn rebuild_index(&self) -> Result<AmrIndex, AmrError> {
         if self.scratch {
             return Err(AmrError::Scratch);
@@ -876,9 +877,37 @@ impl AmrStore {
             .into_iter()
             .filter(|n| !n.sensitivity.sealed())
             .collect();
-        let index = AmrIndex::open(&self.index_path())?;
-        index.replace_all(&plain)?;
-        Ok(index)
+        let db_path = self.index_path();
+        let build_once = || -> rusqlite::Result<AmrIndex> {
+            let index = AmrIndex::open_checked(&db_path)?;
+            index.replace_all_checked(&plain)?;
+            Ok(index)
+        };
+        match build_once() {
+            Ok(index) => Ok(index),
+            Err(err) if crate::sqlite_wal::is_corruption_error(&err) => {
+                let config_dir = self.root.parent().unwrap_or(&self.root);
+                let summary = format!("runtime index error: {err}");
+                let rebuilt = std::cell::RefCell::new(None);
+                crate::sqlite_wal::recover_corrupt_sqlite_runtime(
+                    config_dir,
+                    &db_path,
+                    "amr/index.sqlite",
+                    crate::now_ms(),
+                    &summary,
+                    || {
+                        let idx = build_once().map_err(|e| e.to_string())?;
+                        *rebuilt.borrow_mut() = Some(idx);
+                        Ok(())
+                    },
+                )
+                .map_err(AmrError::Io)?;
+                rebuilt
+                    .into_inner()
+                    .ok_or_else(|| AmrError::Io("index rebuild produced no handle".into()))
+            }
+            Err(err) => Err(AmrError::Io(format!("index: {err}"))),
+        }
     }
 
     /// Replace `index.sqlite`, when there is one, with a new file built from
@@ -1363,7 +1392,41 @@ impl AmrStore {
 
     /// Current local incremental sync cursor (`0` when no sync metadata exists yet).
     pub fn sync_cursor(&self) -> u64 {
-        read_sync_meta(&self.root).map(|m| m.cursor).unwrap_or(0)
+        read_or_recover_sync_meta(&self.root, crate::now_ms())
+            .map(|(m, _, _)| m.cursor)
+            .unwrap_or(0)
+    }
+
+    /// Persistent random UUID `logId` for this AMR sync log.
+    /// Creates and persists one on first read/migration if missing.
+    pub fn sync_log_id(&self) -> Result<String, AmrError> {
+        self.sync_cursor_and_log_id().map(|(_, id)| id)
+    }
+
+    /// Current `(cursor, logId)` for this AMR sync log, migrating or recovering
+    /// `sync-meta.json` under the root lock if needed.
+    pub fn sync_cursor_and_log_id(&self) -> Result<(u64, String), AmrError> {
+        self.with_root_lock(|| {
+            let (meta, migrated, recovered) =
+                read_or_recover_sync_meta(&self.root, crate::now_ms())?;
+            if (migrated || recovered) && !self.scratch {
+                write_sync_meta(&self.root, &meta)?;
+            }
+            Ok((meta.cursor, meta.log_id))
+        })
+    }
+
+    /// Rotate this AMR sync log's `logId` to a fresh UUID v4 (e.g. after a
+    /// local backup restore), forcing peers to take an explicit snapshot reset.
+    pub fn rotate_sync_log_id(&self) -> Result<String, AmrError> {
+        self.with_root_lock(|| {
+            let (mut meta, _, _) = read_or_recover_sync_meta(&self.root, crate::now_ms())?;
+            meta.log_id = crate::sync_recovery::new_uuid_v4();
+            if !self.scratch {
+                write_sync_meta(&self.root, &meta)?;
+            }
+            Ok(meta.log_id)
+        })
     }
 
     /// Sorted pre-merge backup folder names in `sync-backups/`.
@@ -1611,6 +1674,9 @@ impl AmrStore {
                 source_device_id: source_device_id.trim().to_string(),
                 since_cursor,
                 next_cursor: if more { last_rev } else { meta.cursor },
+                amr_log_id: Some(meta.log_id),
+                items_log_id: None,
+                snapshot: false,
                 nodes,
                 edges,
                 skills: Vec::new(),
@@ -1725,7 +1791,7 @@ impl AmrStore {
             return Ok(AmrMergeSummary::default());
         }
 
-        let current_meta = read_sync_meta(&self.root)?;
+        let (current_meta, _, _) = read_or_recover_sync_meta(&self.root, now_ms)?;
         let mut plan = MergePlan::default();
         let mut paused_overrides: BTreeMap<String, u64> = BTreeMap::new();
         let mut bump_tombstone_revs: Vec<String> = Vec::new();
@@ -2055,8 +2121,8 @@ impl AmrStore {
         paused_overrides: &BTreeMap<String, u64>,
         bump_tombstones: &[String],
     ) -> Result<SyncMeta, AmrError> {
-        let mut meta = read_sync_meta(&self.root)?;
-        let mut changed = false;
+        let (mut meta, migrated, recovered) = read_or_recover_sync_meta(&self.root, now_ms)?;
+        let mut changed = migrated || recovered;
 
         let mut ids = BTreeSet::new();
         match fs::read_dir(self.root.join("nodes")) {
@@ -2196,6 +2262,8 @@ impl AmrStore {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct SyncMeta {
+    #[serde(rename = "logId", skip_serializing_if = "String::is_empty")]
+    log_id: String,
     cursor: u64,
     nodes: BTreeMap<String, SyncNodeMeta>,
     edges: BTreeMap<String, u64>,
@@ -2243,15 +2311,56 @@ struct PlannedNodeWrite {
     is_new: bool,
 }
 
-fn read_sync_meta(root: &Path) -> Result<SyncMeta, AmrError> {
+/// Read `amr/sync-meta.json`, distinguishing OS/permission errors (returned
+/// without quarantining) from empty/invalid JSON (quarantined to
+/// `sync-meta.json.corrupt.<ts>` and replaced with a fresh `logId`).
+/// Returns `(meta, migrated_log_id, recovered_from_corrupt)`.
+fn read_or_recover_sync_meta(root: &Path, now_ms: u64) -> Result<(SyncMeta, bool, bool), AmrError> {
     let path = root.join(SYNC_META_FILE);
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(SyncMeta::default()),
-        Err(err) => return Err(io_err(err)),
-    };
-    serde_json::from_str(&raw)
-        .map_err(|err| AmrError::Io(format!("corrupt {SYNC_META_FILE}: {err}")))
+    match crate::sync_recovery::read_json_checked::<SyncMeta>(&path) {
+        Ok(None) => Ok((
+            SyncMeta {
+                log_id: crate::sync_recovery::new_uuid_v4(),
+                ..SyncMeta::default()
+            },
+            true,
+            false,
+        )),
+        Ok(Some(mut meta)) => {
+            let migrated = meta.log_id.trim().is_empty();
+            if migrated {
+                meta.log_id = crate::sync_recovery::new_uuid_v4();
+            }
+            Ok((meta, migrated, false))
+        }
+        Err(crate::sync_recovery::StoreReadError::Io(err)) => Err(io_err(err)),
+        Err(crate::sync_recovery::StoreReadError::Corrupt(why)) => {
+            let quarantined =
+                crate::sync_recovery::quarantine_file(&path, now_ms).map_err(AmrError::Io)?;
+            let q_name = quarantined
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let fresh = SyncMeta {
+                log_id: crate::sync_recovery::new_uuid_v4(),
+                ..SyncMeta::default()
+            };
+            write_sync_meta(root, &fresh)?;
+            if let Some(config_dir) = root.parent() {
+                crate::sync_recovery::record_store_repaired(
+                    config_dir,
+                    "amr/sync-meta.json",
+                    &q_name,
+                    now_ms,
+                    crate::sync_recovery::RecoveryPhase::Recovering,
+                    Some(why),
+                    true,
+                );
+            }
+            Ok((fresh, true, true))
+        }
+    }
 }
 
 fn write_sync_meta(root: &Path, meta: &SyncMeta) -> Result<(), AmrError> {

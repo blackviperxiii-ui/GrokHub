@@ -9,6 +9,7 @@ import type {
   HubJoin,
   RemoteFleetView,
   Share,
+  SyncRecoveryStatus,
 } from "./api";
 
 const api = vi.hoisted(() => ({
@@ -26,6 +27,9 @@ const api = vi.hoisted(() => ({
   joinHub: vi.fn<(address: string, code: string) => Promise<HubJoin>>(),
   leaveHub: vi.fn<() => Promise<HubJoin>>(),
   getFleetLinks: vi.fn<() => Promise<FleetLink[]>>(),
+  getSyncRecoveryStatus: vi.fn<() => Promise<SyncRecoveryStatus>>(() =>
+    Promise.resolve({ phase: "healthy", records: [], rebuildFailures: 0, outboundPaused: false }),
+  ),
   syncFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   unpairFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   getFleetService: vi.fn<() => Promise<FleetServiceView>>(),
@@ -195,11 +199,18 @@ describe("Devices", () => {
     api.leaveHub.mockReset();
     api.getHubJoin.mockResolvedValue(NOT_JOINED);
     api.getFleetLinks.mockReset();
+    api.getSyncRecoveryStatus.mockReset();
     api.syncFleetPeer.mockReset();
     api.unpairFleetPeer.mockReset();
     api.getFleetService.mockReset();
     api.setFleetService.mockReset();
     api.getFleetLinks.mockResolvedValue([]);
+    api.getSyncRecoveryStatus.mockResolvedValue({
+      phase: "healthy",
+      records: [],
+      rebuildFailures: 0,
+      outboundPaused: false,
+    });
     api.getFleetService.mockResolvedValue({ serviceInstalled: false, closeToTray: true });
     for (const fn of [
       api.getCompanions,

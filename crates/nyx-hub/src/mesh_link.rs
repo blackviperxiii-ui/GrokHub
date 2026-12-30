@@ -125,17 +125,54 @@ impl HttpPeerLink<'_> {
     }
 }
 
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 impl PeerLink for HttpPeerLink<'_> {
-    fn pull(&mut self, since: SyncCursor, max_bytes: usize) -> Result<PulledPage, MeshError> {
-        let url = format!(
-            "{}/v1/sync/delta?since={}&itemsSince={}&maxBytes={max_bytes}",
+    fn pull(
+        &mut self,
+        since: SyncCursor,
+        expected: &nyx_core::hub_sync::SyncLogIds,
+        max_bytes: usize,
+    ) -> Result<PulledPage, MeshError> {
+        let mut url = format!(
+            "{}/v1/sync/delta?since={}&itemsSince={}&maxBytes={max_bytes}&syncProto=2",
             self.base_url, since.amr, since.items
         );
+        if let Some(ref id) = expected.amr
+            && !id.is_empty()
+        {
+            url.push_str(&format!("&amrLogId={}", url_encode_query(id)));
+        }
+        if let Some(ref id) = expected.items
+            && !id.is_empty()
+        {
+            url.push_str(&format!("&itemsLogId={}", url_encode_query(id)));
+        }
         let resp = self
             .request(self.agent.get(&url))
             .call()
             .map_err(|_| self.unreachable())?;
         let (status, content_type, raw) = read_capped(resp).map_err(MeshError::Failed)?;
+        if status == 409 {
+            if let Ok(body) = serde_json::from_str::<Value>(&raw)
+                && let Some(reset_val) = body.get("resetRequired")
+                && let Ok(reset) =
+                    serde_json::from_value::<nyx_core::hub_sync::ResetRequired>(reset_val.clone())
+            {
+                return Err(MeshError::ResetRequired(reset));
+            }
+            return Err(self.status_error(status, content_type.as_deref(), &raw));
+        }
         if status != 200 {
             return Err(self.status_error(status, content_type.as_deref(), &raw));
         }
@@ -164,6 +201,18 @@ impl PeerLink for HttpPeerLink<'_> {
             .open_sealed_delta(&env, self.root_key, min_epoch, &aad)
             .map_err(|e| MeshError::Failed(e.to_string()))?;
         self.epoch = claimed.unwrap_or(min_epoch).max(env.epoch).max(min_epoch);
+        let amr_log_id = body
+            .get("amrLogId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| delta.amr_log_id.clone());
+        let items_log_id = body
+            .get("itemsLogId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| delta.items_log_id.clone());
         // An older hub names no items cursor and sends every item each time.
         let next = SyncCursor {
             amr: body["nextCursor"].as_u64().unwrap_or(since.amr),
@@ -173,6 +222,8 @@ impl PeerLink for HttpPeerLink<'_> {
             delta,
             next,
             more: body["more"].as_bool().unwrap_or(false),
+            amr_log_id,
+            items_log_id,
         })
     }
 
@@ -194,6 +245,16 @@ impl PeerLink for HttpPeerLink<'_> {
             .send_json(json!({ "envelope": env }))
             .map_err(|_| self.unreachable())?;
         let (status, content_type, raw) = read_capped(resp).map_err(MeshError::Failed)?;
+        if status == 409 {
+            if let Ok(body) = serde_json::from_str::<Value>(&raw)
+                && let Some(reset_val) = body.get("resetRequired")
+                && let Ok(reset) =
+                    serde_json::from_value::<nyx_core::hub_sync::ResetRequired>(reset_val.clone())
+            {
+                return Err(MeshError::ResetRequired(reset));
+            }
+            return Err(self.status_error(status, content_type.as_deref(), &raw));
+        }
         if status != 200 {
             return Err(self.status_error(status, content_type.as_deref(), &raw));
         }

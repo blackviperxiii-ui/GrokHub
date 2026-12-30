@@ -517,3 +517,98 @@
   font-size: var(--font-caption);
   overflow-x: auto;
 }
+
+.fleet-recovery-banner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding: var(--space-12) var(--space-16);
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+  background: color-mix(in srgb, var(--panel) 80%, var(--bg));
+  min-width: 0;
+}
+
+.fleet-recovery-banner--error {
+  border-color: color-mix(in srgb, var(--amber) 48%, var(--border));
+  background: color-mix(in srgb, var(--amber-wash) 45%, var(--panel));
+}
+
+.fleet-recovery-line {
+  margin: 0;
+  font-size: var(--font-caption);
+  line-height: var(--lh-prose);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.fleet-recovery-details {
+  min-width: 0;
+}
+
+.fleet-recovery-details > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  cursor: pointer;
+  font-size: var(--font-caption);
+  color: var(--muted);
+  border-radius: var(--radius-xs);
+  padding: var(--space-2) var(--space-4);
+  margin-inline-start: calc(var(--space-4) * -1);
+}
+
+.fleet-recovery-details > summary:focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .fleet-recovery-details > summary:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+}
+
+.fleet-recovery-list {
+  list-style: none;
+  margin: var(--space-8) 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.fleet-recovery-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-4) var(--space-12);
+  font-size: var(--font-caption);
+  color: var(--steel);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.fleet-recovery-store {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.fleet-recovery-state {
+  color: var(--muted);
+}
+
+.fleet-recovery-file {
+  font-size: var(--font-caption);
+  color: var(--steel);
+  overflow-wrap: anywhere;
+}
+
+.fleet-recovery-detail {
+  flex-basis: 100%;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+

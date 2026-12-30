@@ -4,13 +4,19 @@
 //! pairing/mesh tokens, and secret files off the wire. Chat messages merge
 //! append-only by deterministic id; attachments transfer as chunked,
 //! SHA-256-addressed blobs only to targets previously declared in a synced delta.
+//!
+//! Lock order (never hold across network I/O):
+//! 1. `chat_sync_policy` gate
+//! 2. `ITEM_LOG_LOCK` in `mesh_sync`
+//! 3. per-session lock (`with_session_lock`)
+//! 4. `PENDING_LOCK` (pending attachments, pending merges, alias map)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine as _;
 use rusqlite::{params, TransactionBehavior};
@@ -33,14 +39,26 @@ pub const BLOB_CHUNK_BYTES: usize = 128 * 1024;
 pub const MIN_BLOB_CHUNK_BYTES: usize = 1024;
 pub const MAX_BLOB_CHUNK_BYTES: usize = 256 * 1024;
 /// Inline `data:image/...` payloads larger than this are replaced by the placeholder
-/// so one message can never blow up a delta page.
+/// on OUTBOUND WIRE COPIES ONLY so one message can never blow up a delta page.
+/// Local disk storage always keeps the full raw inline image.
 const MAX_INLINE_IMAGE_BYTES: usize = 256 * 1024;
 /// Prefix for local scratch sessions (never synced, never indexed).
 const SCRATCH_PREFIX: &str = "shell-scratch-";
 /// Pending attachment target manifest under `{config_dir}`.
 pub const PENDING_ATTACHMENTS_FILE: &str = "mesh-pending-attachments.json";
+/// Durable pending chat-merge queue directory under `{config_dir}`.
+pub const PENDING_MERGES_DIR: &str = "mesh-pending-merges";
+/// Persistent legacy-to-new message ID alias map under `{config_dir}`.
+pub const SYNC_ALIASES_FILE: &str = "mesh-sync-aliases.json";
 /// Staging folder for partial chunked blob downloads under `{config_dir}`.
 pub const BLOBS_DIR: &str = "mesh-blobs";
+/// Initial default settle window (seconds) before exporting a trailing unclosed
+/// legacy turn that has no `turn_open` marker.
+pub const LEGACY_UNCLOSED_SETTLE_SECS: u64 = 5;
+/// Stale cross-process session lock age (broken if older — crashed writer).
+const SESSION_LOCK_STALE: Duration = Duration::from_secs(10);
+/// Maximum wait for another writer holding a session lock.
+const SESSION_LOCK_WAIT: Duration = Duration::from_secs(12);
 /// Matches `nyx-agent`'s `image_budget::OLD_IMAGE_PLACEHOLDER`.
 const OLD_IMAGE_PLACEHOLDER: &str = "[An earlier image was removed to save space and is no longer visible. Do not describe or reason about its contents from memory; take a new screenshot or ask the user to re-share it if you need to see it again.]";
 const WRAPPER_START: &str = "<cabin-volatile>\n";
@@ -48,14 +66,160 @@ const WRAPPER_END: &str = "\n</cabin-volatile>";
 const AT_MARKER: &str = "is on this computer at ";
 
 static PENDING_LOCK: Mutex<()> = Mutex::new(());
+static SESSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 
-/// A parsed native chat session ready for incremental export or conflict-safe merge.
+fn session_lock_registry() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+    SESSION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct SessionFileLock(PathBuf);
+
+impl Drop for SessionFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn session_lock_path(config_dir: &Path, session_id: &str) -> PathBuf {
+    config_dir
+        .join("sessions")
+        .join(format!("{session_id}.jsonl.lock"))
+}
+
+fn acquire_session_file_lock(
+    config_dir: &Path,
+    session_id: &str,
+) -> Result<SessionFileLock, String> {
+    let lock = session_lock_path(config_dir, session_id);
+    if let Some(dir) = lock.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("create sessions dir: {e}"))?;
+    }
+    let mut start = Instant::now();
+    let mut holder = None;
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Ok(mut f) => {
+                let _ = write!(f, "{}", std::process::id());
+                return Ok(SessionFileLock(lock));
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                let taken_at = fs::metadata(&lock).and_then(|m| m.modified()).ok();
+                let stale = taken_at
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= SESSION_LOCK_STALE);
+                if stale {
+                    let _ = fs::remove_file(&lock);
+                    continue;
+                }
+                if taken_at.is_some() && taken_at != holder {
+                    holder = taken_at;
+                    start = Instant::now();
+                }
+                if start.elapsed() >= SESSION_LOCK_WAIT {
+                    return Err(format!("session {session_id} is locked by another writer"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("lock session {session_id}: {e}")),
+        }
+    }
+}
+
+/// Run `f` holding BOTH the in-process per-session mutex and the cross-process
+/// `<session>.jsonl.lock` file lock. Never hold across network I/O.
+pub fn with_session_lock<R>(
+    config_dir: &Path,
+    session_id: &str,
+    f: impl FnOnce() -> Result<R, String>,
+) -> Result<R, String> {
+    let key = session_path(config_dir, session_id);
+    let mutex = {
+        let mut map = session_lock_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    };
+    let _in_proc = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = acquire_session_file_lock(config_dir, session_id)?;
+    f()
+}
+
+/// Generate a persistent 16-hex-char turn identifier at write time.
+pub fn new_sync_turn_id() -> String {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        panic!("getrandom failed — refusing to mint a predictable syncTurn");
+    }
+    hex::encode(bytes)
+}
+
+/// Generate a persistent 24-hex-char message identifier at write time.
+pub fn new_sync_msg_id() -> String {
+    let mut bytes = [0u8; 12];
+    if getrandom::fill(&mut bytes).is_err() {
+        panic!("getrandom failed — refusing to mint a predictable syncId");
+    }
+    hex::encode(bytes)
+}
+
+/// Stamp persistent `syncId`, `syncTs`, `syncTurn`, and `syncSeq` onto a JSON
+/// record object at append time. Never overwrites existing non-empty stamps,
+/// and never stamps `turn_open` crash-recovery markers.
+pub fn stamp_record_value(val: &mut Value, turn_id: &str, seq: u32, ts_ms: u64) {
+    let Some(map) = val.as_object_mut() else {
+        return;
+    };
+    if map.get("type").and_then(Value::as_str) == Some("turn_open") {
+        return;
+    }
+    let has_id = map
+        .get("syncId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !has_id {
+        map.insert("syncId".into(), json!(new_sync_msg_id()));
+    }
+    if map.get("syncTs").and_then(Value::as_u64).is_none() {
+        map.insert("syncTs".into(), json!(ts_ms));
+    }
+    let has_turn = map
+        .get("syncTurn")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !has_turn {
+        map.insert("syncTurn".into(), json!(turn_id));
+    }
+    if map.get("syncSeq").and_then(Value::as_u64).is_none() {
+        map.insert("syncSeq".into(), json!(seq));
+    }
+}
+
+/// A parsed native chat session keeping raw local headers, raw local payloads
+/// (including >256 KiB inline images and local paths), `turn_open` crash
+/// recovery markers, and unknown lines intact. Wire sanitization is applied ONLY
+/// on outbound export copies via [`export_wire_header`] / [`export_wire_message`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedChat {
     pub header: ChatSyncHeader,
+    /// Full raw local header JSON object preserving unknown keys (`pinned`,
+    /// `archived`, etc.) and device-local `cwd`, `model`, `engine`.
+    pub raw_header: Map<String, Value>,
     /// Strictly device-local working directory; never placed on the wire.
     pub local_cwd: String,
+    /// Raw local messages (unsanitized payloads; `sync*` wrapper keys stripped
+    /// from `payload` and stored in the struct fields).
     pub messages: Vec<ChatSyncMessage>,
+    /// IDs of messages belonging to a trailing unclosed turn (not ended by `usage`).
+    pub trailing_unclosed_ids: BTreeSet<String>,
+    /// True when a `turn_open` marker appears after the last `usage` record.
+    pub has_open_turn: bool,
+    /// Local `turn_open` crash-recovery records preserved on disk, never exported.
+    pub turn_open_records: Vec<Value>,
+    /// Any unknown JSON lines without a `"type"` field, preserved on disk, never exported.
+    pub extra_raw_lines: Vec<Value>,
     pub updated_ms: u64,
 }
 
@@ -161,10 +325,19 @@ fn write_canonical(val: &Value, out: &mut String) {
     }
 }
 
-/// Stable digest of a chat header for the item log.
+/// Stable digest of merge-owned chat header fields for the item log.
+/// Device-local `model` is excluded so peers running different models never echo.
 pub fn header_digest(header: &ChatSyncHeader) -> String {
-    let raw = serde_json::to_vec(header).unwrap_or_default();
-    digest_parts(&[b"chat-header", &raw])
+    let owned = json!({
+        "id": header.id,
+        "title": header.title,
+        "created": header.created,
+        "renamed": header.renamed,
+        "titleUpdatedMs": header.title_updated_ms,
+        "forkedFrom": header.forked_from,
+    });
+    let raw = canonical_json(&owned);
+    digest_parts(&[b"chat-header", raw.as_bytes()])
 }
 
 /// Stable digest of one chat message record for the item log.
@@ -591,7 +764,96 @@ fn pending_path(config_dir: &Path) -> PathBuf {
     config_dir.join(PENDING_ATTACHMENTS_FILE)
 }
 
-/// Parse one local native session file into sanitized sync header + append-only messages.
+fn strip_sync_wrapper_keys(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut clean = Map::new();
+            for (k, v) in map {
+                if matches!(k.as_str(), "syncId" | "syncTs" | "syncTurn" | "syncSeq") {
+                    continue;
+                }
+                clean.insert(k.clone(), v.clone());
+            }
+            Value::Object(clean)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Produce an outbound wire copy of a chat header with machine-local paths and
+/// secrets stripped. Never writes back to local disk.
+pub fn export_wire_header(chat: &ParsedChat, config_dir: &Path) -> ChatSyncHeader {
+    let title = sanitize_sync_text(&chat.header.title, config_dir);
+    let title = if title.trim().is_empty() {
+        "Chat".to_string()
+    } else {
+        title
+    };
+    let forked_from = if chat.header.forked_from.is_empty() {
+        String::new()
+    } else {
+        sanitize_sync_text(&chat.header.forked_from, config_dir)
+    };
+    ChatSyncHeader {
+        id: chat.header.id.clone(),
+        title,
+        created: chat.header.created,
+        model: String::new(), // device-local; never force onto peers
+        renamed: chat.header.renamed,
+        title_updated_ms: chat.header.title_updated_ms,
+        forked_from,
+    }
+}
+
+/// Produce an outbound wire copy of one chat message with secrets, local paths,
+/// and >256 KiB inline images sanitized. Never writes back to local disk.
+pub fn export_wire_message(msg: &ChatSyncMessage, config_dir: &Path) -> ChatSyncMessage {
+    ChatSyncMessage {
+        id: msg.id.clone(),
+        ts_ms: msg.ts_ms,
+        turn_id: msg.turn_id.clone(),
+        seq: msg.seq,
+        payload: sanitize_record_value(&msg.payload, config_dir),
+    }
+}
+
+/// Return outbound wire-sanitized messages while gating any trailing unclosed
+/// turn. While `turn_open` is present, trailing unclosed messages are never
+/// exported. For legacy sessions without `turn_open`, defer export if the file
+/// was modified less than [`LEGACY_UNCLOSED_SETTLE_SECS`] seconds ago.
+/// Returns `(wire_messages, deferred)`.
+pub fn exportable_wire_messages(
+    chat: &ParsedChat,
+    path: &Path,
+    config_dir: &Path,
+) -> (Vec<ChatSyncMessage>, bool) {
+    let defer = if chat.has_open_turn {
+        !chat.trailing_unclosed_ids.is_empty()
+    } else if !chat.trailing_unclosed_ids.is_empty() {
+        fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(LEGACY_UNCLOSED_SETTLE_SECS))
+    } else {
+        false
+    };
+    let out = chat
+        .messages
+        .iter()
+        .filter(|m| !(defer && chat.trailing_unclosed_ids.contains(&m.id)))
+        .map(|m| export_wire_message(m, config_dir))
+        .collect();
+    (out, defer)
+}
+
+/// Parse one local native session file keeping raw local headers, raw local
+/// message payloads (full >256 KiB inline images & local paths), `turn_open`
+/// markers, and unknown lines intact.
+///
+/// Legacy unstamped completed turns compute their IDs from the exact same
+/// sanitized canonical JSON formula as pre-Sync-01 builds so message IDs
+/// stay identical after upgrade.
 pub fn parse_local_session(path: &Path, id: &str, config_dir: &Path) -> Option<ParsedChat> {
     if !safe_session_id(id) {
         return None;
@@ -610,6 +872,7 @@ pub fn parse_local_session(path: &Path, id: &str, config_dir: &Path) -> Option<P
     if head.get("engine").and_then(Value::as_str) != Some("native") {
         return None;
     }
+    let raw_header = head.as_object().cloned().unwrap_or_default();
     let header_id = head
         .get("id")
         .and_then(Value::as_str)
@@ -620,12 +883,12 @@ pub fn parse_local_session(path: &Path, id: &str, config_dir: &Path) -> Option<P
     let raw_title = head
         .get("title")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let title = sanitize_sync_text(raw_title, config_dir);
-    let title = if title.trim().is_empty() {
+        .unwrap_or_default()
+        .to_string();
+    let title = if raw_title.trim().is_empty() {
         "Chat".to_string()
     } else {
-        title
+        raw_title
     };
     let model = head
         .get("model")
@@ -644,7 +907,7 @@ pub fn parse_local_session(path: &Path, id: &str, config_dir: &Path) -> Option<P
         .get("forkedFrom")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(|s| sanitize_sync_text(s, config_dir))
+        .map(str::to_string)
         .unwrap_or_default();
     let local_cwd = head
         .get("cwd")
@@ -664,14 +927,24 @@ pub fn parse_local_session(path: &Path, id: &str, config_dir: &Path) -> Option<P
 
     let mut groups: Vec<Vec<Value>> = Vec::new();
     let mut current: Vec<Value> = Vec::new();
+    let mut has_open_turn = false;
+    let mut turn_open_records: Vec<Value> = Vec::new();
+    let mut extra_raw_lines: Vec<Value> = Vec::new();
     for val in lines {
         let Some(kind) = val.get("type").and_then(Value::as_str) else {
+            extra_raw_lines.push(val);
             continue;
         };
         if kind == "turn_open" {
+            has_open_turn = true;
+            turn_open_records.push(val);
             continue;
         }
         let is_usage = kind == "usage";
+        if is_usage {
+            has_open_turn = false;
+            turn_open_records.clear();
+        }
         current.push(val);
         if is_usage {
             groups.push(std::mem::take(&mut current));
@@ -706,11 +979,21 @@ pub fn parse_local_session(path: &Path, id: &str, config_dir: &Path) -> Option<P
     }
 
     let mut messages = Vec::new();
+    let mut trailing_unclosed_ids = BTreeSet::new();
     let mut prev_ts = created;
     let mut turn_dups: HashMap<String, usize> = HashMap::new();
     let mut line_dups: HashMap<String, usize> = HashMap::new();
+    let group_count = groups.len();
 
-    for group in groups {
+    for (g_idx, group) in groups.into_iter().enumerate() {
+        let is_trailing_unclosed = g_idx + 1 == group_count && {
+            let last_type = group
+                .last()
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str);
+            last_type != Some("usage")
+                && !matches!(last_type, Some("reaction" | "reply_link" | "turn_route"))
+        };
         let all_stamped = group.iter().all(|v| {
             v.get("syncId")
                 .and_then(Value::as_str)
@@ -723,24 +1006,35 @@ pub fn parse_local_session(path: &Path, id: &str, config_dir: &Path) -> Option<P
         });
         if all_stamped {
             for raw_val in group {
-                let Some(sync_id) = raw_val.get("syncId").and_then(Value::as_str) else {
+                let Some(sync_id) = raw_val
+                    .get("syncId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
                     continue;
                 };
                 let Some(ts_ms) = raw_val.get("syncTs").and_then(Value::as_u64) else {
                     continue;
                 };
-                let Some(turn_id) = raw_val.get("syncTurn").and_then(Value::as_str) else {
+                let Some(turn_id) = raw_val
+                    .get("syncTurn")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
                     continue;
                 };
                 let Some(seq_u64) = raw_val.get("syncSeq").and_then(Value::as_u64) else {
                     continue;
                 };
-                let payload = sanitize_record_value(&raw_val, config_dir);
+                let payload = strip_sync_wrapper_keys(&raw_val);
                 prev_ts = prev_ts.max(ts_ms);
+                if is_trailing_unclosed {
+                    trailing_unclosed_ids.insert(sync_id.clone());
+                }
                 messages.push(ChatSyncMessage {
-                    id: sync_id.to_string(),
+                    id: sync_id,
                     ts_ms,
-                    turn_id: turn_id.to_string(),
+                    turn_id,
                     seq: u32::try_from(seq_u64).unwrap_or(u32::MAX),
                     payload,
                 });
@@ -758,11 +1052,12 @@ pub fn parse_local_session(path: &Path, id: &str, config_dir: &Path) -> Option<P
             .unwrap_or(prev_ts.max(created));
         prev_ts = prev_ts.max(group_ts);
 
-        let sanitized: Vec<Value> = group
+        // Compute legacy IDs from sanitized canonical JSON for upgrade stability,
+        // while keeping the RAW local payload intact inside `ParsedChat`.
+        let canons: Vec<String> = group
             .iter()
-            .map(|v| sanitize_record_value(v, config_dir))
+            .map(|v| canonical_json(&sanitize_record_value(v, config_dir)))
             .collect();
-        let canons: Vec<String> = sanitized.iter().map(canonical_json).collect();
         let mut turn_base_parts: Vec<&[u8]> = vec![header_id.as_bytes()];
         let ts_bytes = group_ts.to_le_bytes();
         turn_base_parts.push(&ts_bytes);
@@ -775,25 +1070,31 @@ pub fn parse_local_session(path: &Path, id: &str, config_dir: &Path) -> Option<P
         let turn_id_full = digest_parts(&[turn_base.as_bytes(), &(turn_dup as u64).to_le_bytes()]);
         let turn_id = turn_id_full[..16].to_string();
 
-        for (seq_idx, (raw_val, payload)) in group.into_iter().zip(sanitized).enumerate() {
+        for (seq_idx, raw_val) in group.into_iter().enumerate() {
             let seq = u32::try_from(seq_idx).unwrap_or(u32::MAX);
+            let payload = strip_sync_wrapper_keys(&raw_val);
             if let (Some(sync_id), Some(ts_ms), Some(existing_turn), Some(existing_seq)) = (
                 raw_val
                     .get("syncId")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty()),
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 raw_val.get("syncTs").and_then(Value::as_u64),
                 raw_val
                     .get("syncTurn")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty()),
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 raw_val.get("syncSeq").and_then(Value::as_u64),
             ) {
                 prev_ts = prev_ts.max(ts_ms);
+                if is_trailing_unclosed {
+                    trailing_unclosed_ids.insert(sync_id.clone());
+                }
                 messages.push(ChatSyncMessage {
-                    id: sync_id.to_string(),
+                    id: sync_id,
                     ts_ms,
-                    turn_id: existing_turn.to_string(),
+                    turn_id: existing_turn,
                     seq: u32::try_from(existing_seq).unwrap_or(seq),
                     payload,
                 });
@@ -810,8 +1111,12 @@ pub fn parse_local_session(path: &Path, id: &str, config_dir: &Path) -> Option<P
             *line_dups.entry(line_base.clone()).or_insert(0) += 1;
             let msg_id_full =
                 digest_parts(&[line_base.as_bytes(), &(line_dup as u64).to_le_bytes()]);
+            let msg_id = msg_id_full[..24].to_string();
+            if is_trailing_unclosed {
+                trailing_unclosed_ids.insert(msg_id.clone());
+            }
             messages.push(ChatSyncMessage {
-                id: msg_id_full[..24].to_string(),
+                id: msg_id,
                 ts_ms: group_ts,
                 turn_id: turn_id.clone(),
                 seq,
@@ -832,8 +1137,13 @@ pub fn parse_local_session(path: &Path, id: &str, config_dir: &Path) -> Option<P
 
     Some(ParsedChat {
         header,
+        raw_header,
         local_cwd,
         messages,
+        trailing_unclosed_ids,
+        has_open_turn,
+        turn_open_records,
+        extra_raw_lines,
         updated_ms,
     })
 }
@@ -871,6 +1181,171 @@ pub fn scan_live_chats(config_dir: &Path) -> (BTreeSet<String>, BTreeMap<String,
     (present, parsed)
 }
 
+fn aliases_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(SYNC_ALIASES_FILE)
+}
+
+fn read_all_aliases_locked(
+    config_dir: &Path,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    match crate::sync_recovery::read_json_checked::<BTreeMap<String, BTreeMap<String, String>>>(
+        &aliases_path(config_dir),
+    ) {
+        Ok(Some(map)) => Ok(map),
+        Ok(None) => Ok(BTreeMap::new()),
+        Err(crate::sync_recovery::StoreReadError::Corrupt(_)) => Ok(BTreeMap::new()),
+        Err(crate::sync_recovery::StoreReadError::Io(e)) => {
+            Err(format!("{SYNC_ALIASES_FILE}: {e}"))
+        }
+    }
+}
+
+/// Load persisted message-ID aliases (`old_id -> canonical_id`) for `session_id`.
+pub fn load_sync_aliases(config_dir: &Path, session_id: &str) -> BTreeMap<String, String> {
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_all_aliases_locked(config_dir)
+        .ok()
+        .and_then(|mut all| all.remove(session_id))
+        .unwrap_or_default()
+}
+
+/// Persist new message-ID aliases (`old_id -> canonical_id`) for `session_id`.
+pub fn record_sync_aliases(
+    config_dir: &Path,
+    session_id: &str,
+    pairs: &[(String, String)],
+) -> Result<(), String> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = read_all_aliases_locked(config_dir)?;
+    let entry = all.entry(session_id.to_string()).or_default();
+    for (old_id, new_id) in pairs {
+        if old_id != new_id {
+            entry.insert(old_id.clone(), new_id.clone());
+        }
+    }
+    private_dir(config_dir)?;
+    let body = serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?;
+    crate::work_file::write_private_atomic(&aliases_path(config_dir), &body)
+}
+
+/// Resolve a message ID through up to 8 alias hops to guard against cycles.
+pub fn resolve_alias<'a>(aliases: &'a BTreeMap<String, String>, mut id: &'a str) -> &'a str {
+    for _ in 0..8 {
+        match aliases.get(id) {
+            Some(next) if next != id => id = next.as_str(),
+            _ => break,
+        }
+    }
+    id
+}
+
+fn legacy_turn_id(header_id: &str, ts_ms: u64, canons: &[String]) -> String {
+    let mut parts: Vec<&[u8]> = vec![header_id.as_bytes()];
+    let ts_bytes = ts_ms.to_le_bytes();
+    parts.push(&ts_bytes);
+    for c in canons {
+        parts.push(c.as_bytes());
+    }
+    let turn_base = digest_parts(&parts);
+    let full = digest_parts(&[turn_base.as_bytes(), &0u64.to_le_bytes()]);
+    full[..16].to_string()
+}
+
+/// Repair ONLY provable pre-Sync-01 partial+completed turn duplicates where:
+/// 1. `P` has no `usage`, `C` ends with `usage`, and `P.len() < C.len()`,
+/// 2. `P`'s `turn_id` equals the legacy unstamped hash of `P`'s sanitized payloads,
+/// 3. `C`'s `turn_id` equals the legacy unstamped hash of `C`'s sanitized payloads, and
+/// 4. every message in `P` matches the corresponding prefix message in `C`.
+///
+/// Two legitimate identical user messages never match these conditions and are
+/// always preserved. Returns `(old_id, canonical_id)` alias pairs removed.
+pub fn repair_provable_partial_duplicates(
+    chat: &mut ParsedChat,
+    config_dir: &Path,
+) -> Vec<(String, String)> {
+    let mut by_turn: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, msg) in chat.messages.iter().enumerate() {
+        by_turn.entry(msg.turn_id.clone()).or_default().push(idx);
+    }
+    struct TurnInfo {
+        turn_id: String,
+        ts_ms: u64,
+        indices: Vec<usize>,
+        canons: Vec<String>,
+        has_usage: bool,
+        is_legacy_hash: bool,
+    }
+    let mut turns: Vec<TurnInfo> = by_turn
+        .into_iter()
+        .map(|(turn_id, mut indices)| {
+            indices.sort_by_key(|&i| (chat.messages[i].seq, i));
+            let ts_ms = chat.messages[indices[0]].ts_ms;
+            let canons: Vec<String> = indices
+                .iter()
+                .map(|&i| {
+                    canonical_json(&sanitize_record_value(
+                        &chat.messages[i].payload,
+                        config_dir,
+                    ))
+                })
+                .collect();
+            let has_usage = indices.iter().any(|&i| {
+                chat.messages[i].payload.get("type").and_then(Value::as_str) == Some("usage")
+            });
+            let is_legacy_hash = legacy_turn_id(&chat.header.id, ts_ms, &canons) == turn_id;
+            TurnInfo {
+                turn_id,
+                ts_ms,
+                indices,
+                canons,
+                has_usage,
+                is_legacy_hash,
+            }
+        })
+        .collect();
+    turns.sort_by_key(|t| (t.ts_ms, t.turn_id.clone()));
+
+    let mut drop_indices = BTreeSet::new();
+    let mut aliases = Vec::new();
+    for p_idx in 0..turns.len() {
+        let p = &turns[p_idx];
+        if p.has_usage || !p.is_legacy_hash || p.indices.is_empty() {
+            continue;
+        }
+        let matched = turns.iter().enumerate().find(|(c_idx, c)| {
+            *c_idx != p_idx
+                && c.has_usage
+                && c.is_legacy_hash
+                && c.ts_ms >= p.ts_ms
+                && p.canons.len() < c.canons.len()
+                && p.canons.iter().zip(c.canons.iter()).all(|(a, b)| a == b)
+        });
+        if let Some((_, c)) = matched {
+            for (pos, &old_i) in p.indices.iter().enumerate() {
+                drop_indices.insert(old_i);
+                aliases.push((
+                    chat.messages[old_i].id.clone(),
+                    chat.messages[c.indices[pos]].id.clone(),
+                ));
+            }
+        }
+    }
+    if !drop_indices.is_empty() {
+        let mut idx = 0usize;
+        chat.messages.retain(|_| {
+            let keep = !drop_indices.contains(&idx);
+            idx += 1;
+            keep
+        });
+        chat.trailing_unclosed_ids
+            .retain(|id| chat.messages.iter().any(|m| m.id == *id));
+    }
+    aliases
+}
+
 fn min_nonzero(a: u64, b: u64) -> u64 {
     match (a, b) {
         (0, x) | (x, 0) => x,
@@ -878,45 +1353,110 @@ fn min_nonzero(a: u64, b: u64) -> u64 {
     }
 }
 
-fn title_rank(header: &ChatSyncHeader) -> (bool, bool, u64, &str) {
+fn title_rank_str(renamed: bool, title: &str, title_updated_ms: u64) -> (bool, bool, u64, &str) {
     (
-        header.renamed,
-        !header.title.trim().is_empty() && header.title != "Chat",
-        header.title_updated_ms,
-        header.title.as_str(),
+        renamed,
+        !title.trim().is_empty() && title != "Chat",
+        title_updated_ms,
+        title,
     )
 }
 
+fn payload_contains_old_image_placeholder(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s == OLD_IMAGE_PLACEHOLDER,
+        Value::Array(items) => items.iter().any(payload_contains_old_image_placeholder),
+        Value::Object(map) => map.values().any(payload_contains_old_image_placeholder),
+        _ => false,
+    }
+}
+
+fn payload_has_inline_image(val: &Value) -> bool {
+    match val {
+        Value::Array(items) => items.iter().any(payload_has_inline_image),
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("input_image")
+                && map
+                    .get("image_url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| u.starts_with("data:"))
+            {
+                return true;
+            }
+            map.values().any(payload_has_inline_image)
+        }
+        _ => false,
+    }
+}
+
 /// Conflict-safe, commutative, associative, idempotent merge of a remote chat
-/// delta into an optional local [`ParsedChat`]. Returns `(merged, changed)`.
-pub fn merge_chat(local: Option<ParsedChat>, remote: &ChatSyncRecord) -> (ParsedChat, bool) {
+/// delta into an optional local [`ParsedChat`].
+///
+/// - Starts from the existing local `raw_header`, updating only merge-owned
+///   fields (`id`, `title`, `created`, `renamed`, `titleUpdatedMs`,
+///   `forkedFrom`) while preserving ALL unknown header keys (`pinned`,
+///   `archived`, etc.) and device-local `cwd`, `model`, and `engine`.
+/// - Retains full raw local message payloads (including >256 KiB inline images
+///   and local paths) whenever the incoming copy is sanitized or carries
+///   `OLD_IMAGE_PLACEHOLDER`.
+/// - Preserves local `turn_open` crash-recovery markers and unknown raw lines.
+pub fn merge_chat_with_config(
+    local: Option<ParsedChat>,
+    remote: &ChatSyncRecord,
+    config_dir: &Path,
+    aliases: &BTreeMap<String, String>,
+) -> (ParsedChat, bool) {
+    let orig_raw_header = local.as_ref().map(|c| c.raw_header.clone());
+    let orig_messages = local.as_ref().map(|c| c.messages.clone());
     let local_cwd = local
         .as_ref()
         .map(|c| c.local_cwd.clone())
         .unwrap_or_default();
+    let has_open_turn = local.as_ref().is_some_and(|c| c.has_open_turn);
+    let turn_open_records = local
+        .as_ref()
+        .map(|c| c.turn_open_records.clone())
+        .unwrap_or_default();
+    let extra_raw_lines = local
+        .as_ref()
+        .map(|c| c.extra_raw_lines.clone())
+        .unwrap_or_default();
+    let trailing_unclosed_ids = local
+        .as_ref()
+        .map(|c| c.trailing_unclosed_ids.clone())
+        .unwrap_or_default();
+
     let local_header = local.as_ref().map(|c| &c.header);
     let remote_header = remote.header.as_ref();
 
+    let mut raw_header = local
+        .as_ref()
+        .map(|c| c.raw_header.clone())
+        .unwrap_or_default();
+
     let mut header = match (local_header, remote_header) {
         (Some(lh), Some(rh)) => {
-            let (title, renamed, title_updated_ms) = if title_rank(rh) > title_rank(lh) {
-                (rh.title.clone(), rh.renamed, rh.title_updated_ms)
-            } else {
-                (lh.title.clone(), lh.renamed, lh.title_updated_ms)
-            };
-            let local_upd = local.as_ref().map_or(0, |c| c.updated_ms);
-            let model = match (lh.model.is_empty(), rh.model.is_empty()) {
-                (true, false) => rh.model.clone(),
-                (false, true) => lh.model.clone(),
-                _ if (remote.updated_ms, rh.model.as_str()) > (local_upd, lh.model.as_str()) => {
-                    rh.model.clone()
-                }
-                _ => lh.model.clone(),
-            };
-            let forked_from = match (lh.forked_from.is_empty(), rh.forked_from.is_empty()) {
+            let lh_wire_title = sanitize_sync_text(&lh.title, config_dir);
+            let (title, renamed, title_updated_ms) =
+                if title_rank_str(rh.renamed, &rh.title, rh.title_updated_ms)
+                    > title_rank_str(lh.renamed, &lh_wire_title, lh.title_updated_ms)
+                {
+                    (rh.title.clone(), rh.renamed, rh.title_updated_ms)
+                } else {
+                    (lh.title.clone(), lh.renamed, lh.title_updated_ms)
+                };
+            let lh_wire_fork = sanitize_sync_text(&lh.forked_from, config_dir);
+            let forked_from = match (lh_wire_fork.is_empty(), rh.forked_from.is_empty()) {
                 (true, false) => rh.forked_from.clone(),
                 (false, true) => lh.forked_from.clone(),
-                _ => lh.forked_from.clone().max(rh.forked_from.clone()),
+                _ if rh.forked_from > lh_wire_fork => rh.forked_from.clone(),
+                _ => lh.forked_from.clone(),
+            };
+            // Device-local `model` stays untouched when present locally.
+            let model = if lh.model.is_empty() {
+                rh.model.clone()
+            } else {
+                lh.model.clone()
             };
             ChatSyncHeader {
                 id: remote.id.clone(),
@@ -951,35 +1491,84 @@ pub fn merge_chat(local: Option<ParsedChat>, remote: &ChatSyncRecord) -> (Parsed
         header.title = "Chat".to_string();
     }
 
+    // Update ONLY merge-owned fields in raw_header; preserve ALL unknown keys
+    // and device-local `cwd`, `model`, `engine` on existing local sessions.
+    raw_header.insert("id".into(), json!(header.id));
+    raw_header.insert("title".into(), json!(header.title));
+    raw_header.insert("created".into(), json!(header.created));
+    if header.renamed || raw_header.contains_key("renamed") {
+        raw_header.insert("renamed".into(), json!(header.renamed));
+    }
+    if header.title_updated_ms != header.created || raw_header.contains_key("titleUpdatedMs") {
+        raw_header.insert("titleUpdatedMs".into(), json!(header.title_updated_ms));
+    }
+    if !header.forked_from.is_empty() {
+        raw_header.insert("forkedFrom".into(), json!(header.forked_from));
+    }
+    raw_header
+        .entry("cwd".to_string())
+        .or_insert_with(|| json!(local_cwd));
+    if !header.model.is_empty() {
+        raw_header
+            .entry("model".to_string())
+            .or_insert_with(|| json!(header.model));
+    }
+    raw_header
+        .entry("engine".to_string())
+        .or_insert_with(|| json!("native"));
+
     let mut by_id: BTreeMap<String, ChatSyncMessage> = BTreeMap::new();
-    if let Some(ref loc) = local {
-        for msg in &loc.messages {
-            by_id.insert(msg.id.clone(), msg.clone());
+    if let Some(loc) = local {
+        for msg in loc.messages {
+            let canon_id = resolve_alias(aliases, &msg.id).to_string();
+            by_id.entry(canon_id).or_insert(msg);
         }
     }
     for msg in &remote.messages {
-        match by_id.get(&msg.id) {
+        let canon_id = resolve_alias(aliases, &msg.id).to_string();
+        match by_id.get(&canon_id) {
             None => {
-                by_id.insert(msg.id.clone(), msg.clone());
+                let mut localized = msg.clone();
+                localized.id = canon_id.clone();
+                localized.payload = localize_record_value(&msg.payload, config_dir);
+                by_id.insert(canon_id, localized);
             }
-            Some(existing) if existing != msg => {
+            Some(existing) => {
+                // Never overwrite a local raw payload (inline image or local path)
+                // with a sanitized wire copy or OLD_IMAGE_PLACEHOLDER.
+                let local_has_img = payload_has_inline_image(&existing.payload);
+                let remote_placeholder = payload_contains_old_image_placeholder(&msg.payload);
+                if local_has_img && remote_placeholder {
+                    continue;
+                }
+                let local_wire = sanitize_record_value(&existing.payload, config_dir);
+                let remote_wire = sanitize_record_value(&msg.payload, config_dir);
+                if local_wire == remote_wire
+                    && existing.ts_ms == msg.ts_ms
+                    && existing.turn_id == msg.turn_id
+                    && existing.seq == msg.seq
+                {
+                    continue;
+                }
                 let inc_key = (
                     msg.ts_ms,
                     msg.turn_id.as_str(),
                     msg.seq,
-                    canonical_json(&msg.payload),
+                    canonical_json(&remote_wire),
                 );
                 let cur_key = (
                     existing.ts_ms,
                     existing.turn_id.as_str(),
                     existing.seq,
-                    canonical_json(&existing.payload),
+                    canonical_json(&local_wire),
                 );
                 if inc_key > cur_key {
-                    by_id.insert(msg.id.clone(), msg.clone());
+                    let mut localized = msg.clone();
+                    localized.id = canon_id.clone();
+                    localized.payload = localize_record_value(&msg.payload, config_dir);
+                    by_id.insert(canon_id, localized);
                 }
             }
-            Some(_) => {}
         }
     }
 
@@ -994,44 +1583,45 @@ pub fn merge_chat(local: Option<ParsedChat>, remote: &ChatSyncRecord) -> (Parsed
     let max_msg_ts = messages.iter().map(|m| m.ts_ms).max().unwrap_or(0);
     let updated_ms = header.created.max(header.title_updated_ms).max(max_msg_ts);
 
+    let changed =
+        orig_raw_header.as_ref() != Some(&raw_header) || orig_messages.as_ref() != Some(&messages);
+
     let merged = ParsedChat {
         header,
+        raw_header,
         local_cwd,
         messages,
+        trailing_unclosed_ids,
+        has_open_turn,
+        turn_open_records,
+        extra_raw_lines,
         updated_ms,
     };
-    let changed = local
-        .as_ref()
-        .is_none_or(|l| l.header != merged.header || l.messages != merged.messages);
     (merged, changed)
 }
 
-/// Write a merged chat session atomically with localized attachment paths and
-/// preserved `syncId` / `syncTs` / `syncTurn` / `syncSeq` metadata.
-pub fn write_merged_session(config_dir: &Path, chat: &ParsedChat) -> Result<(), String> {
+/// Convenience wrapper for callers without a config dir or alias map.
+pub fn merge_chat(local: Option<ParsedChat>, remote: &ChatSyncRecord) -> (ParsedChat, bool) {
+    let empty_aliases = BTreeMap::new();
+    merge_chat_with_config(local, remote, Path::new(""), &empty_aliases)
+}
+
+/// Write a merged chat session atomically using its preserved `raw_header`,
+/// raw local message payloads (with `syncId`/`syncTs`/`syncTurn`/`syncSeq`),
+/// unknown lines, and `turn_open` crash-recovery markers.
+/// Caller must hold [`with_session_lock`].
+pub fn write_merged_session_locked(config_dir: &Path, chat: &ParsedChat) -> Result<(), String> {
     if !safe_session_id(&chat.header.id) {
         return Err("invalid session id".into());
     }
     let sessions = config_dir.join("sessions");
     private_dir(&sessions)?;
-    let mut header = json!({
-        "id": chat.header.id,
-        "title": chat.header.title,
-        "created": chat.header.created,
-        "cwd": chat.local_cwd,
-        "model": chat.header.model,
-        "engine": "native",
-        "renamed": chat.header.renamed,
-        "titleUpdatedMs": chat.header.title_updated_ms,
-    });
-    if !chat.header.forked_from.is_empty() {
-        header["forkedFrom"] = json!(chat.header.forked_from);
-    }
     let mut buf = Vec::new();
-    serde_json::to_writer(&mut buf, &header).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut buf, &Value::Object(chat.raw_header.clone()))
+        .map_err(|e| e.to_string())?;
     buf.push(b'\n');
     for msg in &chat.messages {
-        let mut obj = localize_record_value(&msg.payload, config_dir);
+        let mut obj = strip_sync_wrapper_keys(&msg.payload);
         if let Some(map) = obj.as_object_mut() {
             map.insert("syncId".into(), json!(msg.id));
             map.insert("syncTs".into(), json!(msg.ts_ms));
@@ -1041,7 +1631,262 @@ pub fn write_merged_session(config_dir: &Path, chat: &ParsedChat) -> Result<(), 
         serde_json::to_writer(&mut buf, &obj).map_err(|e| e.to_string())?;
         buf.push(b'\n');
     }
+    for extra in &chat.extra_raw_lines {
+        serde_json::to_writer(&mut buf, extra).map_err(|e| e.to_string())?;
+        buf.push(b'\n');
+    }
+    if chat.has_open_turn {
+        for rec in &chat.turn_open_records {
+            serde_json::to_writer(&mut buf, rec).map_err(|e| e.to_string())?;
+            buf.push(b'\n');
+        }
+    }
     crate::work_file::write_private_atomic(&session_path(config_dir, &chat.header.id), &buf)
+}
+
+/// Write a merged chat session under [`with_session_lock`].
+pub fn write_merged_session(config_dir: &Path, chat: &ParsedChat) -> Result<(), String> {
+    with_session_lock(config_dir, &chat.header.id, || {
+        write_merged_session_locked(config_dir, chat)
+    })
+}
+
+fn pending_merges_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(PENDING_MERGES_DIR)
+}
+
+fn pending_merge_path(config_dir: &Path, session_id: &str) -> PathBuf {
+    pending_merges_dir(config_dir).join(format!("{session_id}.json"))
+}
+
+fn read_pending_merges_locked(
+    config_dir: &Path,
+    session_id: &str,
+) -> Result<Vec<ChatSyncRecord>, String> {
+    match crate::sync_recovery::read_json_checked::<Vec<ChatSyncRecord>>(&pending_merge_path(
+        config_dir, session_id,
+    )) {
+        Ok(Some(list)) => Ok(list),
+        Ok(None) => Ok(Vec::new()),
+        Err(crate::sync_recovery::StoreReadError::Corrupt(_)) => Ok(Vec::new()),
+        Err(crate::sync_recovery::StoreReadError::Io(e)) => {
+            Err(format!("pending merge queue {session_id}: {e}"))
+        }
+    }
+}
+
+fn append_pending_merge_locked(config_dir: &Path, rec: &ChatSyncRecord) -> Result<(), String> {
+    let dir = pending_merges_dir(config_dir);
+    private_dir(&dir)?;
+    let mut queue = read_pending_merges_locked(config_dir, &rec.id)?;
+    queue.push(rec.clone());
+    let body = serde_json::to_vec_pretty(&queue).map_err(|e| e.to_string())?;
+    crate::work_file::write_private_atomic(&pending_merge_path(config_dir, &rec.id), &body)
+}
+
+fn remove_pending_merge_locked(config_dir: &Path, session_id: &str) {
+    let path = pending_merge_path(config_dir, session_id);
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    prune_empty_dir(&pending_merges_dir(config_dir));
+}
+
+/// Number of queued incoming chat merges waiting for `session_id`'s open turn to close.
+pub fn pending_merge_count(config_dir: &Path, session_id: &str) -> usize {
+    if !safe_session_id(session_id) {
+        return 0;
+    }
+    let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_pending_merges_locked(config_dir, session_id)
+        .map(|q| q.len())
+        .unwrap_or(0)
+}
+
+/// Outcome of applying an incoming remote chat record under the per-session lock.
+#[derive(Debug, Clone)]
+pub enum ChatApplyOutcome {
+    /// Local session has an open turn; record was durably queued in
+    /// `mesh-pending-merges/<id>.json` and will drain when the turn closes or on startup.
+    Deferred,
+    /// Merge produced no change; file was NOT rewritten.
+    NoOp(Option<ParsedChat>),
+    /// Merge changed the session and wrote it atomically.
+    Applied(ParsedChat, Vec<(String, String)>),
+    /// Remote deletion tombstone applied under the session lock (`true` if local files existed).
+    Deleted(bool),
+}
+
+/// Safely apply one remote chat record under [`with_session_lock`]:
+/// Lock -> re-read raw local session -> defer if `turn_open` (unless
+/// `allow_open_turn_merge`) -> merge with any queued records -> atomic temp write
+/// + flush + rename (skipping rewrite on no-op) -> unlock.
+pub fn apply_remote_chat_locked(
+    config_dir: &Path,
+    rec: &ChatSyncRecord,
+    allow_open_turn_merge: bool,
+) -> Result<ChatApplyOutcome, String> {
+    if !safe_session_id(&rec.id) {
+        return Ok(ChatApplyOutcome::NoOp(None));
+    }
+    with_session_lock(config_dir, &rec.id, || {
+        let path = session_path(config_dir, &rec.id);
+        let local = parse_local_session(&path, &rec.id, config_dir);
+        if !allow_open_turn_merge && local.as_ref().is_some_and(|c| c.has_open_turn) {
+            let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            append_pending_merge_locked(config_dir, rec)?;
+            return Ok(ChatApplyOutcome::Deferred);
+        }
+        if rec.deleted {
+            if local
+                .as_ref()
+                .is_some_and(|c| c.updated_ms > rec.deleted_at_ms)
+            {
+                return Ok(ChatApplyOutcome::NoOp(local));
+            }
+            let removed = remove_session_files(config_dir, &rec.id)?;
+            let _ = remove_pending_for_session(config_dir, &rec.id);
+            let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            remove_pending_merge_locked(config_dir, &rec.id);
+            return Ok(ChatApplyOutcome::Deleted(removed));
+        }
+        let (queued, aliases) = {
+            let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let q = read_pending_merges_locked(config_dir, &rec.id)?;
+            let a = read_all_aliases_locked(config_dir)
+                .ok()
+                .and_then(|mut all| all.remove(&rec.id))
+                .unwrap_or_default();
+            (q, a)
+        };
+        let mut current = local;
+        let mut any_changed = false;
+        for pending in queued.iter().chain(std::iter::once(rec)) {
+            if pending.deleted {
+                continue;
+            }
+            let (merged, changed) = merge_chat_with_config(current, pending, config_dir, &aliases);
+            any_changed |= changed;
+            current = Some(merged);
+        }
+        let mut alias_pairs = Vec::new();
+        if let Some(ref mut chat) = current {
+            let repaired = repair_provable_partial_duplicates(chat, config_dir);
+            if !repaired.is_empty() {
+                any_changed = true;
+                alias_pairs = repaired;
+            }
+        }
+        if any_changed && let Some(ref chat) = current {
+            write_merged_session_locked(config_dir, chat)?;
+            if !alias_pairs.is_empty() {
+                let _ = record_sync_aliases(config_dir, &rec.id, &alias_pairs);
+            }
+        }
+        if !queued.is_empty() {
+            let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            remove_pending_merge_locked(config_dir, &rec.id);
+        }
+        if any_changed && let Some(chat) = current {
+            Ok(ChatApplyOutcome::Applied(chat, alias_pairs))
+        } else {
+            Ok(ChatApplyOutcome::NoOp(current))
+        }
+    })
+}
+
+/// Drain durably queued remote merges for `session_id` (called when a turn
+/// closes, or on startup after a crash). Returns `Ok(true)` if the session file
+/// changed. Honors `chat_sync_policy` exclusions unconditionally.
+pub fn drain_pending_merges_for_session(
+    config_dir: &Path,
+    session_id: &str,
+    allow_open_turn_merge: bool,
+) -> Result<bool, String> {
+    if !safe_session_id(session_id) {
+        return Ok(false);
+    }
+    let policy = crate::chat_sync_policy::load_policy(config_dir);
+    if !crate::chat_sync_policy::chat_sync_allowed(&policy, session_id) {
+        let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        remove_pending_merge_locked(config_dir, session_id);
+        return Ok(false);
+    }
+    let changed = with_session_lock(config_dir, session_id, || {
+        let (queued, aliases) = {
+            let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let q = read_pending_merges_locked(config_dir, session_id)?;
+            if q.is_empty() {
+                return Ok(false);
+            }
+            let a = read_all_aliases_locked(config_dir)
+                .ok()
+                .and_then(|mut all| all.remove(session_id))
+                .unwrap_or_default();
+            (q, a)
+        };
+        let path = session_path(config_dir, session_id);
+        let local = parse_local_session(&path, session_id, config_dir);
+        if !allow_open_turn_merge && local.as_ref().is_some_and(|c| c.has_open_turn) {
+            return Ok(false);
+        }
+        let mut current = local;
+        let mut any_changed = false;
+        let mut deleted = false;
+        for pending in &queued {
+            if pending.deleted {
+                let local_upd = current.as_ref().map_or(0, |c| c.updated_ms);
+                if local_upd <= pending.deleted_at_ms {
+                    deleted = true;
+                }
+                continue;
+            }
+            let (merged, ch) = merge_chat_with_config(current, pending, config_dir, &aliases);
+            any_changed |= ch;
+            current = Some(merged);
+        }
+        if deleted {
+            let _ = remove_session_files(config_dir, session_id);
+            any_changed = true;
+        } else if any_changed && let Some(ref chat) = current {
+            let mut chat = chat.clone();
+            let repaired = repair_provable_partial_duplicates(&mut chat, config_dir);
+            write_merged_session_locked(config_dir, &chat)?;
+            if !repaired.is_empty() {
+                let _ = record_sync_aliases(config_dir, session_id, &repaired);
+            }
+        }
+        let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        remove_pending_merge_locked(config_dir, session_id);
+        Ok(any_changed)
+    })?;
+    if changed {
+        let _ = rebuild_session_search_index(config_dir);
+    }
+    Ok(changed)
+}
+
+/// Drain every pending chat merge queued before a restart/crash (preserving any
+/// `turn_open` markers intact). Returns the number of sessions updated.
+pub fn drain_pending_merges_on_startup(config_dir: &Path) -> Result<usize, String> {
+    let dir = pending_merges_dir(config_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(0);
+    };
+    let mut updated = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if drain_pending_merges_for_session(config_dir, id, true)? {
+            updated += 1;
+        }
+    }
+    Ok(updated)
 }
 
 /// Scan all valid attachments under `sessions/<id>/attach/<name>`. Returns
@@ -1615,16 +2460,36 @@ pub fn open_sealed_blob_chunk(
 
 /// Rebuild or refresh `{config_dir}/session_search.sqlite` using the exact schema
 /// and stamp format consumed by `nyx-agent`'s `session_search` tool.
+/// Routes confirmed runtime corruption (`SQLITE_CORRUPT` / `SQLITE_NOTADB`)
+/// through quarantine + rebuild.
 pub fn rebuild_session_search_index(config_dir: &Path) -> Result<(), String> {
     private_dir(config_dir)?;
+    let db_path = config_dir.join("session_search.sqlite");
+    match rebuild_session_search_index_inner(config_dir) {
+        Ok(()) => Ok(()),
+        Err(err) if crate::sqlite_wal::is_corruption_error(&err) => {
+            let summary = format!("runtime session_search error: {err}");
+            crate::sqlite_wal::recover_corrupt_sqlite_runtime(
+                config_dir,
+                &db_path,
+                "session_search.sqlite",
+                crate::now_ms(),
+                &summary,
+                || rebuild_session_search_index_inner(config_dir).map_err(|e| e.to_string()),
+            )
+            .map(|_| ())
+        }
+        Err(err) => Err(format!("session_search.sqlite: {err}")),
+    }
+}
+
+fn rebuild_session_search_index_inner(config_dir: &Path) -> rusqlite::Result<()> {
     // The agent's search tool opens the same file, maybe right now.
-    let mut db = crate::sqlite_wal::open_wal(&config_dir.join("session_search.sqlite"))
-        .map_err(|e| format!("open session_search.sqlite: {e}"))?;
+    let mut db = crate::sqlite_wal::open_wal(&config_dir.join("session_search.sqlite"))?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, stamp TEXT NOT NULL, title TEXT NOT NULL, created INTEGER NOT NULL);
          CREATE VIRTUAL TABLE IF NOT EXISTS said USING fts5(chat UNINDEXED, line UNINDEXED, role UNINDEXED, text, tokenize='trigram');",
-    )
-    .map_err(|e| format!("init session_search schema: {e}"))?;
+    )?;
 
     let sessions_dir = config_dir.join("sessions");
     let mut disk: HashMap<String, (String, PathBuf)> = HashMap::new();
@@ -1660,36 +2525,25 @@ pub fn rebuild_session_search_index(config_dir: &Path) -> Result<(), String> {
     }
 
     let known: HashMap<String, String> = {
-        let mut stmt = db
-            .prepare("SELECT id, stamp FROM chats")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<_>>()
-            .map_err(|e| e.to_string())?
+        let mut stmt = db.prepare("SELECT id, stamp FROM chats")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
     };
 
     if known.len() == disk.len() && disk.iter().all(|(id, (s, _))| known.get(id) == Some(s)) {
         return Ok(());
     }
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for id in known.keys().filter(|id| !disk.contains_key(*id)) {
-        tx.execute("DELETE FROM said WHERE chat = ?1", [id])
-            .map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM chats WHERE id = ?1", [id])
-            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM said WHERE chat = ?1", [id])?;
+        tx.execute("DELETE FROM chats WHERE id = ?1", [id])?;
     }
     for (id, (stamp, path)) in &disk {
         if known.get(id) == Some(stamp) {
             continue;
         }
-        tx.execute("DELETE FROM said WHERE chat = ?1", [id])
-            .map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM chats WHERE id = ?1", [id])
-            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM said WHERE chat = ?1", [id])?;
+        tx.execute("DELETE FROM chats WHERE id = ?1", [id])?;
         let Some(indexed) = read_session_pairs_for_index(path) else {
             continue;
         };
@@ -1701,16 +2555,14 @@ pub fn rebuild_session_search_index(config_dir: &Path) -> Result<(), String> {
             tx.execute(
                 "INSERT INTO said(chat, line, role, text) VALUES (?1, ?2, ?3, ?4)",
                 params![id, line as i64, role, redacted],
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
         }
         tx.execute(
             "INSERT INTO chats(id, stamp, title, created) VALUES (?1, ?2, ?3, ?4)",
             params![id, stamp, indexed.title, indexed.created as i64],
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
     }
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit()
 }
 
 struct IndexedSession {
@@ -1946,7 +2798,14 @@ mod tests {
         let (ab, changed_ab) = merge_chat(Some(chat_a.clone()), &rec_b);
         let (ba, changed_ba) = merge_chat(Some(chat_b.clone()), &rec_a);
         assert!(changed_ab && changed_ba);
-        assert_eq!(ab.header, ba.header);
+        assert_eq!(ab.header.id, ba.header.id);
+        assert_eq!(ab.header.title, ba.header.title);
+        assert_eq!(ab.header.created, ba.header.created);
+        assert_eq!(ab.header.renamed, ba.header.renamed);
+        assert_eq!(ab.header.title_updated_ms, ba.header.title_updated_ms);
+        assert_eq!(ab.header.forked_from, ba.header.forked_from);
+        assert_eq!(ab.header.model, "m1");
+        assert_eq!(ba.header.model, "m2");
         assert_eq!(ab.messages, ba.messages);
         assert_eq!(ab.local_cwd, "/work/a");
         assert_eq!(ba.local_cwd, "/work/b");
@@ -2040,5 +2899,489 @@ mod tests {
         assert!(!safe_session_id("shell-scratch-abc"));
         assert!(!safe_session_id("../evil"));
         assert!(safe_session_id("shell-abc-123"));
+    }
+
+    fn temp_cfg(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "grokhub-sync01-{label}-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sessions")).unwrap();
+        dir
+    }
+
+    fn write_jsonl(path: &Path, lines: &[Value]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut out = String::new();
+        for v in lines {
+            out.push_str(&serde_json::to_string(v).unwrap());
+            out.push('\n');
+        }
+        fs::write(path, out).unwrap();
+    }
+
+    fn read_jsonl(path: &Path) -> Vec<Value> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn sync_merge_concurrent_append_preserves_all_lines() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let cfg = Arc::new(temp_cfg("concurrent-append"));
+        let id = "shell-concurrent-1";
+        let path = session_path(&cfg, id);
+        write_jsonl(
+            &path,
+            &[json!({
+                "id": id,
+                "engine": "native",
+                "title": "Concurrent",
+                "created": 1000,
+                "model": "local-m",
+                "cwd": "/home/user/proj"
+            })],
+        );
+
+        let cfg_a = Arc::clone(&cfg);
+        let cfg_m = Arc::clone(&cfg);
+        let appender = thread::spawn(move || {
+            for i in 0..25u32 {
+                with_session_lock(&cfg_a, id, || {
+                    let p = session_path(&cfg_a, id);
+                    let mut raw = fs::read_to_string(&p).unwrap();
+                    let line = json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": format!("local-line-{i}"),
+                        "syncId": format!("local-{i}"),
+                        "syncTs": 1000 + i as u64,
+                        "syncTurn": format!("lt-{i}"),
+                        "syncSeq": 0
+                    });
+                    raw.push_str(&serde_json::to_string(&line).unwrap());
+                    raw.push('\n');
+                    crate::work_file::write_private_atomic(&p, raw.as_bytes()).unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            }
+        });
+
+        let merger = thread::spawn(move || {
+            for i in 0..25u32 {
+                let rec = ChatSyncRecord {
+                    id: id.into(),
+                    header: Some(ChatSyncHeader {
+                        id: id.into(),
+                        title: "Concurrent".into(),
+                        created: 1000,
+                        model: "remote-m".into(),
+                        renamed: false,
+                        title_updated_ms: 1000,
+                        forked_from: String::new(),
+                    }),
+                    messages: vec![ChatSyncMessage {
+                        id: format!("remote-{i}"),
+                        ts_ms: 2000 + i as u64,
+                        turn_id: format!("rt-{i}"),
+                        seq: 0,
+                        payload: json!({
+                            "type": "message",
+                            "role": "user",
+                            "content": format!("remote-line-{i}")
+                        }),
+                    }],
+                    updated_ms: 2000 + i as u64,
+                    deleted: false,
+                    deleted_at_ms: 0,
+                };
+                let _ = apply_remote_chat_locked(&cfg_m, &rec, false).unwrap();
+            }
+        });
+
+        appender.join().unwrap();
+        merger.join().unwrap();
+
+        let parsed = parse_local_session(&path, id, &cfg).expect("parsed");
+        let contents: Vec<String> = parsed
+            .messages
+            .iter()
+            .filter_map(|m| m.payload.get("content").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        for i in 0..25 {
+            assert!(
+                contents.contains(&format!("local-line-{i}")),
+                "missing local-line-{i}"
+            );
+            assert!(
+                contents.contains(&format!("remote-line-{i}")),
+                "missing remote-line-{i}"
+            );
+        }
+        assert_eq!(parsed.messages.len(), 50);
+        let _ = fs::remove_dir_all(&*cfg);
+    }
+
+    #[test]
+    fn sync_merge_defers_until_turn_closed_and_survives_crash() {
+        let cfg = temp_cfg("defer-turn");
+        let id = "shell-defer-1";
+        let path = session_path(&cfg, id);
+        write_jsonl(
+            &path,
+            &[
+                json!({ "id": id, "engine": "native", "title": "Defer", "created": 1000 }),
+                json!({
+                    "type": "message", "role": "user", "content": "working",
+                    "syncId": "u1", "syncTs": 1100, "syncTurn": "t1", "syncSeq": 0
+                }),
+                json!({ "type": "turn_open", "turn": "t1", "at": 1100 }),
+            ],
+        );
+
+        let rec = ChatSyncRecord {
+            id: id.into(),
+            header: Some(ChatSyncHeader {
+                id: id.into(),
+                title: "Defer Renamed".into(),
+                created: 1000,
+                model: "remote-m".into(),
+                renamed: true,
+                title_updated_ms: 2000,
+                forked_from: String::new(),
+            }),
+            messages: vec![ChatSyncMessage {
+                id: "r1".into(),
+                ts_ms: 1900,
+                turn_id: "rt1".into(),
+                seq: 0,
+                payload: json!({ "type": "message", "role": "user", "content": "from peer" }),
+            }],
+            updated_ms: 2000,
+            deleted: false,
+            deleted_at_ms: 0,
+        };
+
+        // Active turn defers merge to durable queue without mutating the open file.
+        let outcome = apply_remote_chat_locked(&cfg, &rec, false).unwrap();
+        assert!(matches!(outcome, ChatApplyOutcome::Deferred));
+        assert_eq!(pending_merge_count(&cfg, id), 1);
+        let before = parse_local_session(&path, id, &cfg).unwrap();
+        assert!(before.has_open_turn);
+        assert_eq!(before.messages.len(), 1);
+
+        // Simulated restart/crash recovery drains the durable pending merge queue.
+        let drained = drain_pending_merges_on_startup(&cfg).unwrap();
+        assert_eq!(drained, 1);
+        assert_eq!(pending_merge_count(&cfg, id), 0);
+        let after = parse_local_session(&path, id, &cfg).unwrap();
+        assert!(after.has_open_turn, "turn_open marker must survive drain");
+        assert_eq!(after.header.title, "Defer Renamed");
+        assert_eq!(after.messages.len(), 2);
+        assert!(after
+            .messages
+            .iter()
+            .any(|m| m.payload.get("content").and_then(Value::as_str) == Some("from peer")));
+
+        // Closing the turn also drains any newly queued merge under the session lock.
+        let rec2 = ChatSyncRecord {
+            messages: vec![ChatSyncMessage {
+                id: "r2".into(),
+                ts_ms: 2100,
+                turn_id: "rt2".into(),
+                seq: 0,
+                payload: json!({ "type": "message", "role": "user", "content": "after close" }),
+            }],
+            updated_ms: 2100,
+            ..rec
+        };
+        assert!(matches!(
+            apply_remote_chat_locked(&cfg, &rec2, false).unwrap(),
+            ChatApplyOutcome::Deferred
+        ));
+        assert_eq!(pending_merge_count(&cfg, id), 1);
+        // Replace turn_open with usage (closed turn) and drain.
+        let mut lines = read_jsonl(&path);
+        lines.retain(|v| v.get("type").and_then(Value::as_str) != Some("turn_open"));
+        lines.push(json!({ "type": "usage", "input": 1, "output": 1 }));
+        write_jsonl(&path, &lines);
+        let drained2 = drain_pending_merges_for_session(&cfg, id, false).unwrap();
+        assert!(drained2);
+        assert_eq!(pending_merge_count(&cfg, id), 0);
+        let final_chat = parse_local_session(&path, id, &cfg).unwrap();
+        assert!(!final_chat.has_open_turn);
+        assert!(final_chat.messages.iter().any(|m| m
+            .payload
+            .get("content")
+            .and_then(Value::as_str)
+            == Some("after close")));
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn sync_merge_preserves_unknown_headers_and_turn_open() {
+        let cfg = temp_cfg("unknown-headers");
+        let id = "shell-headers-1";
+        let path = session_path(&cfg, id);
+        write_jsonl(
+            &path,
+            &[
+                json!({
+                    "id": id,
+                    "title": "Local Title",
+                    "created": 1000,
+                    "cwd": "/home/user/local-project",
+                    "model": "local-model-x",
+                    "engine": "native",
+                    "pinned": true,
+                    "archived": false,
+                    "customUnknownFlag": { "nested": 42 }
+                }),
+                json!({
+                    "type": "message", "role": "user", "content": "hi",
+                    "syncId": "u1", "syncTs": 1000, "syncTurn": "t1", "syncSeq": 0
+                }),
+                json!({ "type": "turn_open", "turn": "t1", "extra": "keep" }),
+            ],
+        );
+        let remote = ChatSyncRecord {
+            id: id.into(),
+            header: Some(ChatSyncHeader {
+                id: id.into(),
+                title: "Remote Title".into(),
+                created: 1000,
+                model: "remote-model-y".into(),
+                renamed: true,
+                title_updated_ms: 5000,
+                forked_from: String::new(),
+            }),
+            messages: vec![ChatSyncMessage {
+                id: "r1".into(),
+                ts_ms: 2000,
+                turn_id: "rt1".into(),
+                seq: 0,
+                payload: json!({ "type": "message", "role": "user", "content": "remote msg" }),
+            }],
+            updated_ms: 5000,
+            deleted: false,
+            deleted_at_ms: 0,
+        };
+        let outcome = apply_remote_chat_locked(&cfg, &remote, true).unwrap();
+        assert!(matches!(outcome, ChatApplyOutcome::Applied(_, _)));
+
+        let lines = read_jsonl(&path);
+        let hdr = &lines[0];
+        assert_eq!(hdr["title"], "Remote Title");
+        assert_eq!(hdr["cwd"], "/home/user/local-project");
+        assert_eq!(hdr["model"], "local-model-x");
+        assert_eq!(hdr["engine"], "native");
+        assert_eq!(hdr["pinned"], true);
+        assert_eq!(hdr["archived"], false);
+        assert_eq!(hdr["customUnknownFlag"], json!({ "nested": 42 }));
+        assert!(lines.iter().any(
+            |l| l.get("type").and_then(Value::as_str) == Some("turn_open")
+                && l.get("extra").and_then(Value::as_str) == Some("keep")
+        ));
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn sync_merge_preserves_local_inline_images_and_paths() {
+        let cfg = temp_cfg("preserve-local");
+        let id = "shell-media-1";
+        let path = session_path(&cfg, id);
+        let big_img = format!("data:image/png;base64,{}", "A".repeat(300 * 1024));
+        let cfg_str = cfg.display().to_string();
+        let local_path_text = format!(
+            "The file photo.png is on this computer at {cfg_str}/sessions/{id}/attach/photo.png. Check it."
+        );
+        write_jsonl(
+            &path,
+            &[
+                json!({
+                    "id": id,
+                    "engine": "native",
+                    "title": "Media",
+                    "created": 1000,
+                    "cwd": cfg_str
+                }),
+                json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        { "type": "input_text", "text": local_path_text },
+                        { "type": "input_image", "image_url": big_img }
+                    ],
+                    "syncId": "img-1",
+                    "syncTs": 1100,
+                    "syncTurn": "t1",
+                    "syncSeq": 0
+                }),
+                json!({ "type": "usage", "input": 10, "output": 5 }),
+            ],
+        );
+
+        let parsed = parse_local_session(&path, id, &cfg).expect("parsed");
+        let (wire_msgs, deferred) = exportable_wire_messages(&parsed, &path, &cfg);
+        assert!(!deferred);
+        let wire_json = serde_json::to_string(&wire_msgs).unwrap();
+        assert!(
+            wire_json.contains(OLD_IMAGE_PLACEHOLDER),
+            "wire copy should replace >256 KiB inline image"
+        );
+        assert!(
+            !wire_json.contains(&cfg_str),
+            "wire copy must scrub local config_dir path"
+        );
+
+        // Local file and merge round-trip with wire copy must preserve full raw local image & path.
+        let rec = ChatSyncRecord {
+            id: id.into(),
+            header: Some(export_wire_header(&parsed, &cfg)),
+            messages: wire_msgs,
+            updated_ms: 2000,
+            deleted: false,
+            deleted_at_ms: 0,
+        };
+        let outcome = apply_remote_chat_locked(&cfg, &rec, false).unwrap();
+        assert!(matches!(outcome, ChatApplyOutcome::NoOp(_)));
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(
+            disk.contains(&big_img),
+            "local inline image must stay intact"
+        );
+        assert!(
+            disk.contains(&local_path_text),
+            "local filesystem path must stay intact"
+        );
+        assert!(!disk.contains(OLD_IMAGE_PLACEHOLDER));
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn sync_legacy_message_ids_remain_stable_after_upgrade() {
+        let cfg = temp_cfg("legacy-ids");
+        let id = "shell-legacy-1";
+        let path = session_path(&cfg, id);
+        write_jsonl(
+            &path,
+            &[
+                json!({ "id": id, "engine": "native", "title": "Legacy", "created": 1000 }),
+                json!({ "type": "message", "role": "user", "content": "hello legacy" }),
+                json!({ "type": "message", "role": "assistant", "content": "hi there" }),
+                json!({ "type": "usage", "input": 3, "output": 2 }),
+            ],
+        );
+        let first = parse_local_session(&path, id, &cfg).unwrap();
+        let ids_first: Vec<String> = first.messages.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(ids_first.len(), 3);
+
+        // Appending a later turn must never change the IDs computed for earlier legacy turns.
+        let mut lines = read_jsonl(&path);
+        lines.push(json!({
+            "type": "message",
+            "role": "user",
+            "content": "second question",
+            "syncId": "new-u2",
+            "syncTs": 2000,
+            "syncTurn": "t2",
+            "syncSeq": 0
+        }));
+        lines.push(json!({ "type": "usage", "input": 5, "output": 4 }));
+        write_jsonl(&path, &lines);
+
+        let second = parse_local_session(&path, id, &cfg).unwrap();
+        for old_id in &ids_first {
+            assert!(
+                second.messages.iter().any(|m| &m.id == old_id),
+                "legacy id {old_id} changed after upgrade: {:?}",
+                second.messages.iter().map(|m| &m.id).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            second.messages.iter().any(|m| m.id == "new-u2"),
+            "stamped new-u2 id must be preserved even when grouped with unstamped usage"
+        );
+        let _ = fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn sync_duplicate_identical_user_messages_both_preserved() {
+        let cfg = temp_cfg("dup-user");
+        let id = "shell-dup-user-1";
+        let path = session_path(&cfg, id);
+        write_jsonl(
+            &path,
+            &[
+                json!({ "id": id, "engine": "native", "title": "DupUser", "created": 1000 }),
+                json!({
+                    "type": "message", "role": "user", "content": "retry",
+                    "syncId": "u1", "syncTs": 1000, "syncTurn": "t1", "syncSeq": 0
+                }),
+                json!({
+                    "type": "message", "role": "assistant", "content": "first try",
+                    "syncId": "a1", "syncTs": 1050, "syncTurn": "t1", "syncSeq": 1
+                }),
+                json!({
+                    "type": "usage", "input": 1, "output": 1,
+                    "syncId": "g1", "syncTs": 1060, "syncTurn": "t1", "syncSeq": 2
+                }),
+                json!({
+                    "type": "message", "role": "user", "content": "retry",
+                    "syncId": "u2", "syncTs": 2000, "syncTurn": "t2", "syncSeq": 0
+                }),
+                json!({
+                    "type": "message", "role": "assistant", "content": "second try",
+                    "syncId": "a2", "syncTs": 2050, "syncTurn": "t2", "syncSeq": 1
+                }),
+                json!({
+                    "type": "usage", "input": 1, "output": 1,
+                    "syncId": "g2", "syncTs": 2060, "syncTurn": "t2", "syncSeq": 2
+                }),
+            ],
+        );
+
+        let mut parsed = parse_local_session(&path, id, &cfg).unwrap();
+        let repaired = repair_provable_partial_duplicates(&mut parsed, &cfg);
+        assert!(
+            repaired.is_empty(),
+            "two legitimate identical user messages must never be deduplicated: {repaired:?}"
+        );
+        let retries = parsed
+            .messages
+            .iter()
+            .filter(|m| m.payload.get("content").and_then(Value::as_str) == Some("retry"))
+            .count();
+        assert_eq!(retries, 2);
+
+        // Merge round-trip keeps both.
+        let rec = ChatSyncRecord {
+            id: id.into(),
+            header: Some(export_wire_header(&parsed, &cfg)),
+            messages: parsed.messages.clone(),
+            updated_ms: 3000,
+            deleted: false,
+            deleted_at_ms: 0,
+        };
+        let (merged, _) = merge_chat_with_config(Some(parsed), &rec, &cfg, &BTreeMap::new());
+        let retries_after = merged
+            .messages
+            .iter()
+            .filter(|m| m.payload.get("content").and_then(Value::as_str) == Some("retry"))
+            .count();
+        assert_eq!(retries_after, 2);
+        let _ = fs::remove_dir_all(&cfg);
     }
 }

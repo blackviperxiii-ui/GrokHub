@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getFleetLinks,
   getFleetService,
+  getSyncRecoveryStatus,
   setFleetService,
   syncFleetPeer,
   unpairFleetPeer,
   type FleetLink,
   type FleetServiceView,
+  type SyncRecoveryPhase,
+  type SyncRecoveryStatus,
 } from "../../api";
 import { startPoll } from "../poll/startPoll";
 import { Toggle } from "../../Toggle";
@@ -28,7 +31,15 @@ export const SYNC_STATE_LABELS: Record<NonNullable<FleetLink["syncState"]>, stri
   synced: "Synced",
   offline_queued: "Queued offline",
   paused: "Sync paused (memory locked)",
+  recovering: "Resyncing",
   error: "Sync error",
+};
+
+export const RECOVERY_PHASE_LABELS: Record<SyncRecoveryPhase, string> = {
+  healthy: "Healthy",
+  recovering: "Recovering",
+  resyncing: "Resyncing",
+  pausedError: "Paused (needs attention)",
 };
 
 export const BACKGROUND_SERVICE_LABEL = "Keep paired links running when app is quit";
@@ -114,6 +125,7 @@ export function FleetLinksCard({
 }) {
   const [links, setLinks] = useState<FleetLink[] | null>(null);
   const [service, setService] = useState<FleetServiceView | null>(null);
+  const [recovery, setRecovery] = useState<SyncRecoveryStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FleetLinkFilter>("all");
@@ -135,6 +147,16 @@ export function FleetLinksCard({
       },
       () => {
         if (seq === seqRef.current) setLinks((prev) => prev ?? []);
+      },
+    );
+    getSyncRecoveryStatus().then(
+      (status) => {
+        if (seq === seqRef.current) {
+          setRecovery(status);
+        }
+      },
+      () => {
+        if (seq === seqRef.current) setRecovery(null);
       },
     );
   }, []);
@@ -208,12 +230,46 @@ export function FleetLinksCard({
     }
   }
 
-  if ((links === null || links.length === 0) && service === null) {
+  const showRecovery = recovery !== null && recovery.phase !== "healthy";
+
+  if ((links === null || links.length === 0) && service === null && !showRecovery) {
     return null;
   }
 
   return (
     <div className="fleet-links-panel" aria-label="Persistent fleet links">
+      {showRecovery && recovery && (
+        <div
+          className={`fleet-recovery-banner${recovery.phase === "pausedError" ? " fleet-recovery-banner--error" : ""}`}
+          role="status"
+          aria-live="polite"
+        >
+          <p className="fleet-recovery-line">
+            {recovery.phase === "pausedError"
+              ? "Sync paused — local data repair needs attention"
+              : "Sync data was repaired; resyncing with your devices"}
+          </p>
+          {recovery.records.length > 0 && (
+            <details className="fleet-recovery-details">
+              <summary>Details</summary>
+              <ul className="fleet-recovery-list">
+                {recovery.records.map((rec, idx) => (
+                  <li key={`${rec.quarantinedName}-${idx}`} className="fleet-recovery-item">
+                    <span className="fleet-recovery-store">{rec.storeName}</span>
+                    <span className="fleet-recovery-state">
+                      {RECOVERY_PHASE_LABELS[rec.phase]}
+                    </span>
+                    <code className="fleet-recovery-file" title={rec.quarantinedName}>
+                      {rec.quarantinedName}
+                    </code>
+                    {rec.detail && <span className="fleet-recovery-detail">{rec.detail}</span>}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </div>
+      )}
       {links && links.length > 0 && (
         <>
           <div className="fleet-links-toolbar">

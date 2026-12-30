@@ -277,6 +277,7 @@ pub mod skills_hub;
 pub mod slash;
 pub mod small_talk;
 pub mod sqlite_wal;
+pub mod sync_recovery;
 pub mod ssrf;
 pub mod stardew_saves;
 pub mod startup_apps;

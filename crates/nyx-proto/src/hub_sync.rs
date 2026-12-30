@@ -143,6 +143,37 @@ pub struct BlobChunk {
     pub data_b64: String,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Generation UUIDs for a peer's two sync logs (`amr/sync-meta.json` and
+/// `mesh-sync-items.json`). Optional for backwards compatibility with legacy peers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncLogIds {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<String>,
+}
+
+/// Explicit reset directive returned when a peer's `logId` changed or a
+/// requester's cursor is ahead of the sender's current log.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetRequired {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amr_log_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_log_id: Option<String>,
+    #[serde(default)]
+    pub reset_amr: bool,
+    #[serde(default)]
+    pub reset_items: bool,
+}
+
 /// Incremental encrypted sync delta emitted by `/v1/sync/delta?since=<cursor>`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -151,6 +182,12 @@ pub struct AmrDelta {
     pub source_device_id: String,
     pub since_cursor: u64,
     pub next_cursor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amr_log_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_log_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub snapshot: bool,
     #[serde(default)]
     pub nodes: Vec<AmrSyncNode>,
     #[serde(default)]
@@ -383,6 +420,9 @@ mod tests {
             source_device_id: "hub-1".into(),
             since_cursor: 2,
             next_cursor: 5,
+            amr_log_id: Some("11111111-1111-4111-8111-111111111111".into()),
+            items_log_id: Some("22222222-2222-4222-8222-222222222222".into()),
+            snapshot: true,
             nodes: vec![AmrSyncNode {
                 id: "fact-tea".into(),
                 markdown: String::new(),
@@ -420,6 +460,9 @@ mod tests {
             source_device_id: "hub-a".into(),
             since_cursor: 0,
             next_cursor: 3,
+            amr_log_id: None,
+            items_log_id: None,
+            snapshot: false,
             chats: vec![ChatSyncRecord {
                 id: "shell-chat-1".into(),
                 header: Some(ChatSyncHeader {

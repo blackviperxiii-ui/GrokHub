@@ -252,10 +252,7 @@ impl Device {
     fn set_main_and_opt_out(&self, main_id: &str, opted_out: &[&str]) {
         let mut tabs = serde_json::Map::new();
         for id in opted_out {
-            tabs.insert(
-                (*id).into(),
-                serde_json::json!({ "syncDisabled": true }),
-            );
+            tabs.insert((*id).into(), serde_json::json!({ "syncDisabled": true }));
         }
         let body = serde_json::json!({
             "mainId": main_id,
@@ -315,20 +312,33 @@ impl<'a> Direct<'a> {
 }
 
 impl PeerLink for Direct<'_> {
-    fn pull(&mut self, since: SyncCursor, max_bytes: usize) -> Result<PulledPage, MeshError> {
+    fn pull(
+        &mut self,
+        since: SyncCursor,
+        expected: &crate::hub_sync::SyncLogIds,
+        max_bytes: usize,
+    ) -> Result<PulledPage, MeshError> {
         if self.fail_after_pulls == Some(self.pulled.len()) {
             return Err(MeshError::Failed("link dropped".into()));
         }
-        let page = export_page(
+        let exp = if expected.amr.is_some() || expected.items.is_some() {
+            Some(expected)
+        } else {
+            None
+        };
+        let page = export_page_with_expected(
             &self.peer.store,
             &self.peer.dir,
             since,
+            exp,
             &self.peer.id,
             self.now,
             max_bytes,
         )?;
         self.pulled.push(page.delta.clone());
         Ok(PulledPage {
+            amr_log_id: page.delta.amr_log_id.clone(),
+            items_log_id: page.delta.items_log_id.clone(),
             delta: page.delta,
             next: page.next,
             more: page.more,
@@ -384,8 +394,8 @@ impl Cursors {
         page_bytes: usize,
     ) -> Result<SyncRun, MeshError> {
         let key = (me.id.clone(), peer.id.clone());
-        let mut cursors = self.0.get(&key).copied().unwrap_or_default();
-        let mut saved = cursors;
+        let mut cursors = self.0.get(&key).cloned().unwrap_or_default();
+        let mut saved = cursors.clone();
         let now = link.now;
         let out = sync_with_peer(
             &me.replica(),
@@ -393,7 +403,7 @@ impl Cursors {
             &mut cursors,
             now,
             page_bytes,
-            &mut |c, _| saved = *c,
+            &mut |c, _| saved = c.clone(),
         );
         self.0.insert(key, saved);
         out
@@ -1171,8 +1181,15 @@ fn main_chats_never_sync_in_either_direction() {
     assert!(!mesh_chat::session_path(&a.dir, "shell-main-bbbb").exists());
 
     // Old-peer payload delivered directly to apply_page is still filtered.
-    let mut page = export_page(&a.store, &a.dir, SyncCursor::default(), &a.id, now, PAGE_BYTES)
-        .unwrap();
+    let mut page = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now,
+        PAGE_BYTES,
+    )
+    .unwrap();
     page.delta.chats.push(crate::hub_sync::ChatSyncRecord {
         id: "shell-main-oldpeer".into(),
         header: Some(crate::hub_sync::ChatSyncHeader {
@@ -1227,7 +1244,10 @@ fn opted_out_chat_and_attachments_do_not_sync_or_relay() {
     assert!(mesh_chat::session_path(&b.dir, "shell-live").exists());
     assert!(!mesh_chat::session_path(&b.dir, "shell-paused").exists());
     assert!(b.read_attach("shell-paused", "secret.bin").is_none());
-    assert_eq!(b.read_attach("shell-live", "ok.txt").unwrap(), b"live-bytes");
+    assert_eq!(
+        b.read_attach("shell-live", "ok.txt").unwrap(),
+        b"live-bytes"
+    );
 
     // Three-device relay: B must not forward the excluded chat to C.
     let mut bc = Cursors::default();
@@ -1255,6 +1275,7 @@ fn opted_out_chat_and_attachments_do_not_sync_or_relay() {
             deleted_at_ms: now + 50,
         }],
         attachments: vec![],
+        ..Default::default()
     };
     apply_page(&a.store, &a.dir, &tomb, now + 50).unwrap();
     assert!(mesh_chat::session_path(&a.dir, "shell-paused").exists());
@@ -1300,7 +1321,9 @@ fn excluding_previously_synced_chat_creates_no_tombstones() {
 
     // Seed an old item log entry for Main, then exclude both chats.
     {
-        let mut log = read_item_log(&a.dir).unwrap();
+        let mut log = read_or_recover_item_log(&a.dir, now)
+            .map(|(log, _, _)| log)
+            .unwrap();
         bump_item(
             &mut log,
             &ItemKind::Chat.key("shell-main-old"),
@@ -1315,9 +1338,9 @@ fn excluding_previously_synced_chat_creates_no_tombstones() {
     let wire = serde_json::to_string(&after.pulled).unwrap();
     assert!(
         !after.pulled.iter().any(|d| {
-            d.chats.iter().any(|c| {
-                (c.id == "shell-main-old" || c.id == "shell-regular") && c.deleted
-            })
+            d.chats
+                .iter()
+                .any(|c| (c.id == "shell-main-old" || c.id == "shell-regular") && c.deleted)
         }),
         "exclusion must not emit deletion tombstones: {wire}"
     );
@@ -1390,9 +1413,15 @@ fn reenabled_chat_syncs_missed_changes_both_ways() {
     assert_eq!(a.read_attach("shell-resume", "b.bin").unwrap(), b"attach-b");
     assert_eq!(b.read_attach("shell-resume", "a.bin").unwrap(), b"attach-a");
 
-    let before = read_item_log(&a.dir).unwrap().cursor;
+    let before = read_or_recover_item_log(&a.dir, now)
+        .map(|(log, _, _)| log)
+        .unwrap()
+        .cursor;
     refresh_items(&a.dir, now + 30).unwrap();
-    let after = read_item_log(&a.dir).unwrap().cursor;
+    let after = read_or_recover_item_log(&a.dir, now)
+        .map(|(log, _, _)| log)
+        .unwrap()
+        .cursor;
     assert_eq!(before, after, "quiet refresh must not re-bump resume");
 }
 
@@ -1427,12 +1456,16 @@ fn excluded_attachment_blobs_are_not_served_or_written() {
     let unique_sha = mesh_chat::sha256_bytes(unique);
     let shared_sha = mesh_chat::sha256_bytes(shared);
 
-    assert!(mesh_chat::read_local_blob_chunk(&a.dir, &unique_sha, 0, 1024)
-        .unwrap()
-        .is_none());
-    assert!(mesh_chat::read_local_blob_chunk(&a.dir, &shared_sha, 0, 1024)
-        .unwrap()
-        .is_some());
+    assert!(
+        mesh_chat::read_local_blob_chunk(&a.dir, &unique_sha, 0, 1024)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        mesh_chat::read_local_blob_chunk(&a.dir, &shared_sha, 0, 1024)
+            .unwrap()
+            .is_some()
+    );
 
     mesh_chat::add_pending_attachment(
         &a.dir,
@@ -1487,5 +1520,481 @@ fn regular_chat_titled_main_and_legacy_store_still_sync() {
     assert_eq!(
         b.read_chat_texts("shell-named-main")[0],
         "titled main still syncs"
+    );
+}
+
+#[test]
+fn sync_item_log_reset_triggers_snapshot() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_chat(
+        "shell-keep",
+        "Keep",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("initial message", "ok", 1100)],
+    );
+    let mut cur = Cursors::default();
+    let run1 = cur.sync(&b, &a, now);
+    assert_eq!(run1.applied.chats_applied, 1);
+    assert!(mesh_chat::session_path(&b.dir, "shell-keep").exists());
+
+    // Delete a different chat on A so B holds a tombstone for it.
+    a.write_chat(
+        "shell-gone",
+        "Gone",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("bye", "ok", 1100)],
+    );
+    cur.sync(&b, &a, now + 10);
+    mesh_chat::remove_session_files(&a.dir, "shell-gone").unwrap();
+    cur.sync(&b, &a, now + 20);
+    let b_log_before = read_or_recover_item_log(&b.dir, now + 20)
+        .map(|(l, _, _)| l)
+        .unwrap();
+    assert!(b_log_before
+        .items
+        .get(&ItemKind::Chat.key("shell-gone"))
+        .and_then(|m| m.gone_at_ms)
+        .is_some());
+
+    // Rotate A's item log UUID and add a new chat — simulating fresh/rebuilt item log.
+    let old_log_id = current_log_state(&a.store, &a.dir, now + 25)
+        .unwrap()
+        .items_log_id;
+    let rotated_log_id = rotate_item_log_id(&a.dir).unwrap();
+    assert_ne!(old_log_id, rotated_log_id);
+    a.write_chat(
+        "shell-after-reset",
+        "After Reset",
+        1000,
+        "/home/user/a",
+        true,
+        now + 40,
+        &[("fresh log chat", "ok", now + 45)],
+    );
+    let new_state = current_log_state(&a.store, &a.dir, now + 50).unwrap();
+    assert_ne!(old_log_id, new_state.items_log_id);
+
+    // B detects the logId mismatch, resets its items cursor to 0, snapshots cleanly,
+    // keeps existing tombstones, and does NOT treat absence as deletion.
+    let run2 = cur.sync(&b, &a, now + 60);
+    assert!(run2.snapshot_reset);
+    assert!(mesh_chat::session_path(&b.dir, "shell-keep").exists());
+    assert!(mesh_chat::session_path(&b.dir, "shell-after-reset").exists());
+    let b_log_after = read_or_recover_item_log(&b.dir, now + 60)
+        .map(|(l, _, _)| l)
+        .unwrap();
+    assert!(b_log_after
+        .items
+        .get(&ItemKind::Chat.key("shell-gone"))
+        .and_then(|m| m.gone_at_ms)
+        .is_some());
+}
+
+#[test]
+fn sync_amr_meta_reset_triggers_snapshot() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.remember("fact-1", "first memory", "2026-12-20T00:00:00Z");
+    let mut cur = Cursors::default();
+    let run1 = cur.sync(&b, &a, now);
+    assert_eq!(run1.applied.memory.added, 1);
+
+    let old_id = a.store.sync_log_id().unwrap();
+    let new_id = a.store.rotate_sync_log_id().unwrap();
+    assert_ne!(old_id, new_id);
+    a.remember("fact-2", "after amr reset", "2026-12-20T00:01:00Z");
+
+    let run2 = cur.sync(&b, &a, now + 20);
+    assert!(run2.snapshot_reset);
+    let b_ids: Vec<String> = b
+        .store
+        .export_delta_since(0, &b.id)
+        .unwrap()
+        .nodes
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    assert!(b_ids.contains(&"fact-1".to_string()));
+    assert!(b_ids.contains(&"fact-2".to_string()));
+}
+
+#[test]
+fn sync_logid_legacy_peer_does_not_loop() {
+    struct LegacyPeer<'a> {
+        peer: &'a Device,
+        now: u64,
+        pulls: usize,
+    }
+    impl PeerLink for LegacyPeer<'_> {
+        fn pull(
+            &mut self,
+            since: SyncCursor,
+            _expected: &crate::hub_sync::SyncLogIds,
+            max_bytes: usize,
+        ) -> Result<PulledPage, MeshError> {
+            self.pulls += 1;
+            let mut page = export_page(
+                &self.peer.store,
+                &self.peer.dir,
+                since,
+                &self.peer.id,
+                self.now,
+                max_bytes,
+            )?;
+            // Strip logId fields to simulate a pre-Sync-01 legacy peer.
+            page.delta.amr_log_id = None;
+            page.delta.items_log_id = None;
+            Ok(PulledPage {
+                delta: page.delta,
+                next: page.next,
+                more: page.more,
+                amr_log_id: None,
+                items_log_id: None,
+            })
+        }
+        fn push(&mut self, page: &SyncPage) -> Result<PushReceipt, MeshError> {
+            let report = apply_page(&self.peer.store, &self.peer.dir, &page.delta, self.now)?;
+            Ok(PushReceipt {
+                missing_blobs: report.missing_blobs,
+            })
+        }
+        fn pull_blob_chunk(
+            &mut self,
+            _sha256: &str,
+            _offset: u64,
+            _max_bytes: usize,
+        ) -> Result<BlobChunk, MeshError> {
+            Err(MeshError::Unavailable("none".into()))
+        }
+        fn push_blob_chunk(&mut self, _chunk: &BlobChunk) -> Result<(), MeshError> {
+            Ok(())
+        }
+    }
+
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.remember("fact-legacy", "from old peer", "2026-12-20T00:00:00Z");
+    let mut cursors = PeerCursors::default();
+    let mut link = LegacyPeer {
+        peer: &a,
+        now,
+        pulls: 0,
+    };
+    let run1 = sync_with_peer(
+        &b.replica(),
+        &mut link,
+        &mut cursors,
+        now,
+        PAGE_BYTES,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert!(!run1.snapshot_reset);
+    assert!(cursors.legacy_peer);
+    assert_eq!(link.pulls, 1);
+
+    let run2 = sync_with_peer(
+        &b.replica(),
+        &mut link,
+        &mut cursors,
+        now + 10,
+        PAGE_BYTES,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert!(!run2.snapshot_reset);
+    assert!(cursors.legacy_peer);
+    assert_eq!(link.pulls, 2, "legacy peer must never loop on resets");
+}
+
+#[test]
+fn sync_interrupted_snapshot_resumes_without_losing_data() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    for i in 0..8 {
+        a.write_chat(
+            &format!("shell-snap-{i}"),
+            &format!("Snap {i}"),
+            1000,
+            "/home/user/a",
+            true,
+            1000 + i,
+            &[(&"x".repeat(400), &"y".repeat(400), 1100 + i)],
+        );
+    }
+    let mut cur = Cursors::default();
+    // Initial sync with tiny page budget.
+    let mut initial = Direct::to(&a, now);
+    cur.sync_over(&b, &a, &mut initial, MIN_PAGE_BYTES).unwrap();
+
+    // Rotate A's item log to force snapshot reset, then drop after 1 pulled page.
+    rotate_item_log_id(&a.dir).unwrap();
+    a.write_chat(
+        "shell-snap-new",
+        "Snap New",
+        1000,
+        "/home/user/a",
+        true,
+        now + 20,
+        &[("fresh after reset", "ok", now + 25)],
+    );
+    let mut dropping = Direct::to(&a, now + 30);
+    dropping.fail_after_pulls = Some(1);
+    let err = cur.sync_over(&b, &a, &mut dropping, MIN_PAGE_BYTES);
+    assert!(err.is_err());
+
+    let key = (b.id.clone(), a.id.clone());
+    assert!(
+        cur.0[&key].snapshot_in_progress,
+        "interrupted snapshot must persist snapshot_in_progress"
+    );
+
+    // Reconnect and finish the snapshot without losing any chat.
+    let mut resumed = Direct::to(&a, now + 40);
+    let run = cur.sync_over(&b, &a, &mut resumed, MIN_PAGE_BYTES).unwrap();
+    assert!(!cur.0[&key].snapshot_in_progress || run.more_pending);
+    for i in 0..8 {
+        assert!(mesh_chat::session_path(&b.dir, &format!("shell-snap-{i}")).exists());
+    }
+    assert!(mesh_chat::session_path(&b.dir, "shell-snap-new").exists());
+}
+
+#[test]
+fn sync_corrupt_item_log_quarantines_and_rebuilds() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_chat(
+        "shell-healthy",
+        "Healthy",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("healthy chat", "ok", 1100)],
+    );
+    b.write_chat(
+        "shell-local-b",
+        "Local B",
+        1000,
+        "/home/user/b",
+        true,
+        1000,
+        &[("local chat survives", "ok", 1100)],
+    );
+
+    // Corrupt B's item log with invalid JSON containing a fake bogus row.
+    let items_path = b.dir.join(ITEMS_FILE);
+    std::fs::write(&items_path, b"{\"items\":{\"chat:shell-poison\":BROKEN").unwrap();
+
+    let mut cur = Cursors::default();
+    let run = cur.sync(&b, &a, now);
+    assert_eq!(run.applied.chats_applied, 1);
+    assert!(mesh_chat::session_path(&b.dir, "shell-healthy").exists());
+    assert!(mesh_chat::session_path(&b.dir, "shell-local-b").exists());
+
+    let quarantined: Vec<_> = std::fs::read_dir(&b.dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&format!("{ITEMS_FILE}.corrupt.")))
+        .collect();
+    assert_eq!(quarantined.len(), 1);
+
+    let rebuilt = read_or_recover_item_log(&b.dir, now + 10)
+        .map(|(l, _, _)| l)
+        .unwrap();
+    assert!(!rebuilt.log_id.is_empty());
+    assert!(
+        !rebuilt.items.contains_key("chat:shell-poison"),
+        "corrupt rows must never be salvaged into the rebuilt log"
+    );
+}
+
+#[test]
+fn sync_corrupt_amr_meta_recovers() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.remember("fact-peer", "from healthy peer", "2026-12-20T00:00:00Z");
+    b.remember("fact-old-b", "local memory on b", "2026-12-20T00:00:00Z");
+
+    let meta_path = b.dir.join("amr").join("sync-meta.json");
+    std::fs::write(&meta_path, b"{corrupt sync meta").unwrap();
+
+    // Opening/reading triggers quarantine + fresh logId + outbound pause.
+    let new_log_id = b.store.sync_log_id().unwrap();
+    assert!(!new_log_id.is_empty());
+    let quarantined: Vec<_> = std::fs::read_dir(b.dir.join("amr"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("sync-meta.json.corrupt."))
+        .collect();
+    assert_eq!(quarantined.len(), 1);
+    assert!(sync_recovery::is_outbound_paused(&b.dir));
+
+    // Syncing from healthy peer reconciles and clears the recovery pause.
+    let mut cur = Cursors::default();
+    let _ = cur.sync(&b, &a, now);
+    assert!(!sync_recovery::is_outbound_paused(&b.dir));
+    let b_ids: Vec<String> = b
+        .store
+        .export_delta_since(0, &b.id)
+        .unwrap()
+        .nodes
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    assert!(b_ids.contains(&"fact-peer".to_string()));
+}
+
+#[test]
+fn sync_sqlite_quick_check_quarantines_corrupt_db() {
+    let now = crate::now_ms();
+    let dev = Device::new("sqlite-check");
+    crate::sqlite_wal::reset_startup_check_for_tests(&dev.dir);
+
+    // Create corrupt session_search.sqlite + -wal + -shm sidecars.
+    let search_db = dev.dir.join("session_search.sqlite");
+    std::fs::write(&search_db, b"NOT A SQLITE DATABASE HEADER").unwrap();
+    std::fs::write(dev.dir.join("session_search.sqlite-wal"), b"wal-junk").unwrap();
+    std::fs::write(dev.dir.join("session_search.sqlite-shm"), b"shm-junk").unwrap();
+
+    // Create corrupt amr/index.sqlite + -wal + -shm sidecars.
+    let amr_db = dev.dir.join("amr").join("index.sqlite");
+    std::fs::write(&amr_db, b"NOT A SQLITE DATABASE HEADER").unwrap();
+    std::fs::write(dev.dir.join("amr").join("index.sqlite-wal"), b"wal-junk").unwrap();
+    std::fs::write(dev.dir.join("amr").join("index.sqlite-shm"), b"shm-junk").unwrap();
+
+    let report = crate::sqlite_wal::run_startup_sync_db_checks(&dev.dir, Some(&dev.store), now)
+        .unwrap_or_default();
+    assert!(
+        report.iter().any(|o| matches!(
+            o,
+            crate::sqlite_wal::SqliteCheckOutcome::QuarantinedAndRebuilt { .. }
+        )),
+        "expected corruption recovery outcomes: {report:?}"
+    );
+
+    let cfg_quarantined: Vec<_> = std::fs::read_dir(&dev.dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("session_search.sqlite") && n.contains(".corrupt."))
+        .collect();
+    assert_eq!(
+        cfg_quarantined.len(),
+        3,
+        "db, -wal, and -shm must be quarantined together: {cfg_quarantined:?}"
+    );
+
+    let amr_quarantined: Vec<_> = std::fs::read_dir(dev.dir.join("amr"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("index.sqlite") && n.contains(".corrupt."))
+        .collect();
+    assert_eq!(
+        amr_quarantined.len(),
+        3,
+        "amr index db, -wal, and -shm must be quarantined together: {amr_quarantined:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_permission_error_does_not_quarantine() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let now = crate::now_ms();
+    let dev = Device::new("perm-err");
+    // Seed healthy files.
+    refresh_items(&dev.dir, now).unwrap();
+    let _ = dev.store.sync_log_id().unwrap();
+
+    let items_path = dev.dir.join(ITEMS_FILE);
+    let meta_path = dev.dir.join("amr").join("sync-meta.json");
+
+    // Skip when running as root (chmod 000 still readable by root).
+    let uid = unsafe { libc_geteuid() };
+    if uid == 0 {
+        return;
+    }
+
+    std::fs::set_permissions(&items_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::set_permissions(&meta_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let items_res = read_or_recover_item_log(&dev.dir, now + 10);
+    let meta_res = dev.store.sync_log_id();
+
+    // Restore permissions BEFORE assertions so Temp cleanup always succeeds.
+    std::fs::set_permissions(&items_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(&meta_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(items_res.is_err(), "unreadable item log must return Err");
+    assert!(meta_res.is_err(), "unreadable sync-meta must return Err");
+
+    let any_quarantined = std::fs::read_dir(&dev.dir)
+        .unwrap()
+        .chain(std::fs::read_dir(dev.dir.join("amr")).unwrap())
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+    assert!(
+        !any_quarantined,
+        "I/O permission errors must never quarantine files"
+    );
+}
+
+#[cfg(unix)]
+unsafe fn libc_geteuid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+
+#[test]
+fn sync_crash_between_apply_and_cursor_save_is_idempotent() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.remember("fact-idem", "survives replay", "2026-12-20T00:00:00Z");
+    a.write_chat(
+        "shell-idem",
+        "Idempotent",
+        1000,
+        "/home/user/a",
+        true,
+        1000,
+        &[("replay safe", "yes", 1100)],
+    );
+
+    // Pull and apply page, simulating a crash before cursor persistence.
+    let page = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    let r1 = apply_page(&b.store, &b.dir, &page.delta, now).unwrap();
+    assert_eq!(r1.chats_applied, 1);
+    assert_eq!(r1.memory.added, 1);
+
+    // Re-sync from cursor 0: must be completely idempotent with zero duplicates.
+    let mut cur = Cursors::default();
+    let r2 = cur.sync(&b, &a, now + 10);
+    assert_eq!(r2.applied.chats_applied, 0);
+    assert_eq!(r2.applied.memory.added, 0);
+    assert_eq!(
+        b.read_chat_texts("shell-idem"),
+        vec!["replay safe".to_string(), "yes".to_string()]
     );
 }

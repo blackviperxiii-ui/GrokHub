@@ -6323,6 +6323,8 @@ pub fn run() {
             #[cfg(desktop)]
             fleet_service::get_fleet_links,
             #[cfg(desktop)]
+            fleet_service::get_sync_recovery_status,
+            #[cfg(desktop)]
             fleet_service::unpair_fleet_peer,
             #[cfg(desktop)]
             fleet_service::sync_fleet_peer,
