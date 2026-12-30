@@ -150,6 +150,24 @@ describe("toast model", () => {
     expect(visibleToasts(state, notices).map((n) => n.text)).toEqual(["mail failed", "sync failed", "notes failed"]);
   });
 
+  it("an Undo toast still shows when three waiting failures fill the stack; the oldest failure keeps its bell entry", () => {
+    let notices = NO_NOTICES;
+    for (const [i, words] of ["mail failed", "sync failed", "notes failed"].entries()) {
+      notices = pushNotice(notices, "error", words, i * 5_000, { priority: "critical" });
+    }
+    let state = syncToasts(NO_TOASTS, notices);
+    notices = pushToastOnly(notices, "info", 'Forgot "Drinks green tea"', 20_000, {
+      action: { kind: "undoForget", label: "Undo", id: "mem-1" },
+    });
+    state = syncToasts(state, notices);
+    expect(visibleToasts(state, notices).map((n) => n.text)).toEqual(["sync failed", "notes failed", 'Forgot "Drinks green tea"']);
+    expect(notices.items.filter((n) => !n.toastOnly).map((n) => n.text)).toContain("mail failed");
+    // Once it has shown, the echo makes room like any other toast.
+    notices = pushNotice(notices, "success", "Digest finished", 40_000, TOAST);
+    state = syncToasts(state, notices);
+    expect(visibleToasts(state, notices).map((n) => n.text)).toEqual(["sync failed", "notes failed", "Digest finished"]);
+  });
+
   it("the burst guard never drops the echo of a click, which is nowhere but its toast", () => {
     let notices = NO_NOTICES;
     for (const [i, words] of ["one done", "two done", "three done", "four done"].entries()) {

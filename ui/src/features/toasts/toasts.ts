@@ -62,10 +62,16 @@ export function syncToasts(state: ToastState, notices: Notices, bellOpen = false
   }
   const byId = new Map(notices.items.map((n) => [n.id, n]));
   ids = ids.filter((id) => byId.has(id));
-  // Over the limit the oldest goes first, but a toast that waits to be dismissed outlasts the rest.
+  // Over the limit the oldest goes first, but a toast that waits to be dismissed
+  // outlasts the rest, and the echo of a click is never dropped before it has
+  // shown: it is nowhere else, while a waiting toast is still in the bell.
+  const unshown = (n: Notice) => n.toastOnly === true && n.id > state.lastSeenId;
   while (ids.length > MAX_TOASTS) {
-    const oldest = ids.find((id) => !isSticky(byId.get(id)!)) ?? ids[0];
-    ids = ids.filter((id) => id !== oldest);
+    const gone =
+      ids.find((id) => !isSticky(byId.get(id)!) && !unshown(byId.get(id)!)) ??
+      ids.find((id) => !byId.get(id)!.toastOnly) ??
+      ids[0];
+    ids = ids.filter((id) => id !== gone);
   }
   return { ids, lastSeenId, raisedAt };
 }
