@@ -1,1 +1,0 @@
-- Game tuning now needs a performance or settings ask, so planning a game night gets no hardware checklist, and cancelled checklist items no longer start a loop of retried replies.
