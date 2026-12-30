@@ -3997,7 +3997,8 @@ describe("Chat history", () => {
       ),
     ).toBe(false);
     expect(JSON.stringify(items)).not.toContain("<harness_ledger>");
-    expect(JSON.stringify(items)).not.toContain("<standing_rules>");
+    // A normal ask may mention the tag name in prose; only artifact bubbles
+    // are forbidden (checked via startsWith above).
     const roof = items.find(
       (i) => i.kind === "assistant" && "text" in i && i.text.startsWith("Roof done"),
     );
