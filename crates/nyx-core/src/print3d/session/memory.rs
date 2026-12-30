@@ -56,10 +56,10 @@ pub fn calibrated_tune(
         }
         let Some(c) = saved else { continue };
         for (key, value, unit) in [
-            (SettingKey::FlowRatio, c.flow_ratio, ""),
+            (SettingKey::FilamentFlowRatio, c.flow_ratio, ""),
             (SettingKey::MaxFlow, c.max_volumetric_speed, " mm³/s"),
             (SettingKey::FilamentShrink, c.shrinkage_pct, "%"),
-            (SettingKey::FilamentShrinkZ, c.shrinkage_z_pct, "%"),
+            (SettingKey::FilamentShrinkageZ, c.shrinkage_z_pct, "%"),
         ] {
             let Some(value) = value else { continue };
             if let Err(why) = engine_takes(engine, key, &value.into()) {

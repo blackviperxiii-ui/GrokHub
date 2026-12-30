@@ -68,10 +68,10 @@ impl Calibration {
             return Err("Pressure advance must be a number from 0 to 2.".into());
         }
         for (key, value) in [
-            (SettingKey::FlowRatio, self.flow_ratio),
+            (SettingKey::FilamentFlowRatio, self.flow_ratio),
             (SettingKey::MaxFlow, self.max_volumetric_speed),
             (SettingKey::FilamentShrink, self.shrinkage_pct),
-            (SettingKey::FilamentShrinkZ, self.shrinkage_z_pct),
+            (SettingKey::FilamentShrinkageZ, self.shrinkage_z_pct),
         ] {
             if let Some(number) = value {
                 key.check(&SettingValue::Number(number), self.nozzle)?;
