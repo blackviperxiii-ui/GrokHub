@@ -3333,7 +3333,9 @@ const FOLLOW_UP_SCORE: f32 = 112.0;
 
 /// The chip that answers how the last turn ended leads the row, over every
 /// boost the others got: what went wrong is known, what comes next is a guess.
-/// "Set up AI" still comes first when nothing can answer.
+/// "Set up AI" still comes first when nothing can answer. It also moves to the
+/// front of the pool, so [`uniq_by_value`] keeps it over a habit or a feature
+/// offer that has the same label.
 fn lead_with_turn_outcome(chips: &mut [QuickChip], input: &ChipInput<'_>) {
     let id = if input.last_truncated {
         "last-truncated"
@@ -3348,9 +3350,15 @@ fn lead_with_turn_outcome(chips: &mut [QuickChip], input: &ChipInput<'_>) {
         return;
     }
     let top = chips.iter().map(|c| c.score).fold(0.0_f32, f32::max);
-    if let Some(c) = chips.iter_mut().find(|c| c.id == id) {
-        c.score = top + 1.0;
+    if let Some(at) = chips.iter().position(|c| c.id == id) {
+        chips[at].score = top + 1.0;
+        chips[..=at].rotate_right(1);
     }
+}
+
+/// Whether `id` is a chip [`lead_with_turn_outcome`] puts first.
+pub fn is_turn_outcome_chip(id: &str) -> bool {
+    matches!(id, "last-truncated" | "err-diagnose" | "last-tool-failed")
 }
 
 /// Right after a reply, its one-tap follow-ups ([`reply_suggestions`]) lead
@@ -5359,6 +5367,40 @@ mod tests {
         let whole = row_of(|_| {}, &chat);
         assert_eq!(find(&whole, "last-truncated"), None);
         assert!(find(&whole, "mid-continue").is_some());
+    }
+
+    #[test]
+    fn a_learned_continue_never_replaces_the_cut_off_chip() {
+        let chat = [
+            msg("user", "write the setup guide"),
+            msg("assistant", "Step one: plug in the drive. Step two: open"),
+        ];
+        let mut mem = ChipMemory::default();
+        let habit = chip(
+            "my-continue",
+            "Continue",
+            "Keep going with the plan.",
+            ChipKind::Chat,
+            50.0,
+            "",
+        );
+        for at in 1..=6 {
+            remember_chip_click(&mut mem, &habit, None, at, 10);
+        }
+        let row = |truncated| {
+            let mut i = input(&chat, "", &mem, &[], &[]);
+            i.usage_messages = 20;
+            i.max = CHIP_HARD_MAX;
+            i.last_truncated = truncated;
+            build_quick_chips(i)
+        };
+        // The habit is in the pool when nothing was cut off.
+        assert!(row(false)
+            .iter()
+            .any(|c| c.value == "Keep going with the plan."));
+        let cut = row(true);
+        assert_eq!(cut[0].id, "last-truncated", "{:?}", ids(&cut));
+        assert_eq!(cut.iter().filter(|c| c.label == "Continue").count(), 1);
     }
 
     #[test]

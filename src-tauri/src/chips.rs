@@ -264,13 +264,23 @@ pub fn follow_ups_wanted(btw: bool, stop: &str) -> bool {
     !btw && stop != "cancelled" && stop != crate::agent::HALTED
 }
 
-/// Whether the page that asked can act on a chip. A browser has no Print Lab.
+/// Whether a page with Print Lab can act on a chip.
 fn can_show(chip: &QuickChip) -> bool {
     wire(chip, "").is_some()
 }
 
-fn can_show_remote(chip: &QuickChip) -> bool {
+fn can_show_without_print_lab(chip: &QuickChip) -> bool {
     wire(chip, "").is_some_and(|c| c.view != Some("print-lab"))
+}
+
+/// The chips the page that asked can act on. Print Lab opens on a desktop
+/// only: not in a paired browser, and not in the phone app.
+fn shows(remote: bool, caps: &crate::capabilities::Capabilities) -> fn(&QuickChip) -> bool {
+    if caps.print_lab && !remote {
+        can_show
+    } else {
+        can_show_without_print_lab
+    }
 }
 
 /// What the page asks a row for.
@@ -410,11 +420,7 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
             ..ChipSignals::default()
         },
         extra: ask.extra,
-        can_show: if ask.remote {
-            can_show_remote
-        } else {
-            can_show
-        },
+        can_show: shows(ask.remote, &crate::capabilities::current()),
     })
 }
 
@@ -422,12 +428,16 @@ fn pool(mem: &ChipMemory, ask: &RowAsk<'_>) -> Vec<QuickChip> {
 /// did. The lane only breaks near ties: an on-lane chip gains at most two
 /// thirds of a tenth of the top score, so a much stronger suggestion is never
 /// pushed down for being off-lane, and the ranker weighs the leaned score
-/// like any other, so the row it logs is the row that shows.
+/// like any other, so the row it logs is the row that shows. A chip that leads
+/// for how the last turn ended gains as much as any on-lane chip, so it stays
+/// first.
 pub fn lean(chips: &mut [QuickChip], lane: Lane) {
     let top = chips.iter().map(|c| c.score).fold(0.0_f32, f32::max);
     let step = (top * 0.1).max(f32::EPSILON) / 3.0;
     for c in chips.iter_mut() {
-        c.score += step * f32::from(2 - lane_rank(c, lane));
+        let leads = c.score == top && nyx_core::is_turn_outcome_chip(&c.id);
+        let rank = if leads { 0 } else { lane_rank(c, lane) };
+        c.score += step * f32::from(2 - rank);
     }
     chips.sort_by(|a, b| b.score.total_cmp(&a.score));
 }
@@ -1537,6 +1547,20 @@ mod tests {
     }
 
     #[test]
+    fn the_lane_never_lifts_a_chip_over_the_cut_off_one() {
+        let turns = [
+            ("user", "implement the parser"),
+            ("assistant", "```\nfn parse() {\n    let error ="),
+        ];
+        let last = LastTurn {
+            truncated: true,
+            ..LastTurn::default()
+        };
+        let shown = row_for(&turns, last, &[], &[], false);
+        assert_eq!(shown[0].id, "last-truncated", "{shown:?}");
+    }
+
+    #[test]
     fn chips_the_page_cannot_do_leave_no_gap_in_the_row() {
         let top = |id: &str, value: &str, kind| QuickChip {
             label: id.into(),
@@ -1570,6 +1594,16 @@ mod tests {
         };
         assert!(has(false));
         assert!(!has(true));
+    }
+
+    #[test]
+    fn the_phone_app_has_no_print_lab_chip() {
+        let open = &nyx_core::parse_chip_trailer("open|printlab|Open Print Lab")[0];
+        let on = |os| shows(false, &crate::capabilities::for_env(os, false))(open);
+        assert_eq!(
+            ["linux", "windows", "macos", "android", "ios"].map(on),
+            [true, true, true, false, false]
+        );
     }
 
     #[test]
