@@ -38,30 +38,42 @@ export function pickedWords(settings: SettingState[], tuned: TuneReport | null, 
 }
 
 /** One click for a good setup, and what the AI looked at and chose. */
-export function AutoTuneCard({ settings, analysis, tuned, tuning, running = false, goal, waiting, onTune, children }: {
+export function AutoTuneCard({ settings, hasModel, analysis, analysisError, tuned, tuning, running = false, goal, syncing, onTune, children }: {
   settings: SettingState[];
-  analysis?: ModelAnalysis;
+  /** A model is picked, so there is a mesh to measure. */
+  hasModel: boolean;
+  /** What the app measured. Not there until it has. */
+  analysis?: ModelAnalysis | null;
+  /** Why the model couldn't be measured. */
+  analysisError?: string;
   tuned: TuneReport | null;
   tuning: boolean;
   /** The one-click run is on, and tunes by itself. */
   running?: boolean;
   goal: TuneGoal;
-  /** Why it can't tune yet. */
-  waiting: string | null;
+  /** The app doesn't know what is picked now, so a tune would be about something else. */
+  syncing: boolean;
   onTune: (goal: TuneGoal) => void;
   /** The changes and warnings, one by one. */
   children?: ReactNode;
 }) {
   const id = useId();
+  // A big mesh takes a while, and nothing else waits for it.
+  const measuring = hasModel && !analysis && !analysisError;
+  const waiting = !syncing ? null
+    : measuring ? "Auto-Tune is ready once the mesh is measured. Everything else works meanwhile."
+    : "Syncing the plate and presets…";
   return (
     <section className="auto-tune" aria-label="AI Auto-Tune">
-      <button type="button" className="auto-tune-go" disabled={tuning || running || waiting !== null}
+      <button type="button" className="auto-tune-go" disabled={tuning || running || syncing}
         aria-describedby={`${id}-summary`} onClick={() => onTune(goal)}>
         <Sparkles size={16} aria-hidden="true" />
         {tuning ? "Measuring your model…" : "Auto-Tune for Best Print"}
       </button>
       <div id={`${id}-summary`} className="auto-tune-summary" aria-live="polite">
+        {measuring && <p><span className="studio-pill" data-tone="busy">Measuring mesh…</span></p>}
         {analysis && <p>{measuredWords(analysis)}</p>}
+        {analysisError && <p className="auto-tune-unmeasured">Couldn&apos;t measure this model. {analysisError}</p>}
         <p>{waiting ?? pickedWords(settings, tuned, goal)}</p>
         {tuned?.learned?.map((text) => <p key={text} className="auto-tune-learned">{text}</p>)}
         {tuned?.adjusted.map((text) => <p key={text}>{text}</p>)}

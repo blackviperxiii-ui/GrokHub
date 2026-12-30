@@ -231,9 +231,11 @@
   background: var(--panel);
 }
 
+/* Three tabs and their badges go onto a second row before any is cut short. */
 .studio-tabs {
   display: flex;
   flex: none;
+  flex-wrap: wrap;
   margin: var(--space-8);
 }
 
@@ -288,7 +290,13 @@
 }
 
 .studio-job {
+  min-width: 0;
   scroll-margin-block: 130px;
+}
+
+/* A slicer's error can hold a path with nowhere to break. */
+.studio-job p {
+  overflow-wrap: anywhere;
 }
 
 .studio-actions {
@@ -352,6 +360,21 @@
   color: var(--muted);
   font-size: var(--font-caption);
   line-height: var(--lh-caption);
+}
+
+/* The pill sits on its own line, and the words under it keep their place. */
+.auto-tune-summary .studio-pill {
+  justify-self: start;
+}
+
+.auto-tune-summary .auto-tune-unmeasured {
+  color: var(--amber);
+}
+
+/* Every button in the card shows where the keyboard is, inside the card's edge. */
+.auto-tune :is(button, summary):focus-visible {
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
 }
 
 .auto-tune .slice-session {
@@ -598,6 +621,12 @@ button.setting-revert {
   height: 100%;
 }
 
+/* Without the chat's column the inspector can be narrower, so a laptop keeps
+   the canvas beside it. */
+.print-lab[data-studio="rail"] .studio {
+  grid-template-columns: minmax(0, 1fr) clamp(340px, 28cqi, 520px);
+}
+
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-head {
   grid-column: 1 / -1;
 }
@@ -616,11 +645,42 @@ button.setting-revert {
   height: max(260px, 100cqh - 210px);
 }
 
+/* Its height is the room the strip's long error is measured against. */
+.print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-inspector {
+  container: studio-inspector / size;
+}
+
 .print-lab:is([data-studio="wide"], [data-studio="rail"]) .studio-scroll {
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   scrollbar-gutter: stable;
+}
+
+/* On a laptop the header's fields take the stacked page's sizes, so the
+   printer and CFS pills stay on its one row. */
+@container print-panel (max-width: 1180px) {
+  .print-lab[data-studio="rail"] .studio-files {
+    flex-basis: 640px;
+  }
+
+  .print-lab[data-studio="rail"] .studio-head .slice-field {
+    flex-basis: 140px;
+  }
+
+  .print-lab[data-studio="rail"] .studio-head .slice-wide {
+    flex-basis: 210px;
+  }
+
+  .print-lab[data-studio="rail"] .studio-head .slice-slot {
+    flex-basis: 120px;
+  }
+}
+
+/* The buttons below don't lie over this scroll area, so what is scrolled to
+   needs no room kept clear for them, and fits a short laptop window whole. */
+.print-lab:is([data-studio="wide"], [data-studio="rail"]) :is(.send-approval, .studio-job) {
+  scroll-margin-block: var(--space-8);
 }
 
 .studio-chat {
@@ -754,6 +814,45 @@ button.setting-revert {
 .studio-flow-percent {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+.studio-flow-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4) var(--space-8);
+}
+
+/* "Copied" takes the room "Copy error" had, so the buttons beside it stay put. */
+.studio-flow-copy {
+  min-width: 7.5em;
+}
+
+.studio-flow-more summary {
+  width: fit-content;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  font-size: var(--font-caption);
+  cursor: pointer;
+}
+
+/* All of a long error, wrapped to the strip. Past this height it scrolls by
+   itself, so the strip never pushes the buttons under it off the window. Beside
+   the canvas the height comes from the inspector, which leaves room for the
+   tabs, the strip's own buttons and the main button on a short laptop. */
+.studio-flow-more pre {
+  max-height: min(30vh, 16rem, max(4.5rem, 100cqh - 27rem));
+  margin: var(--space-4) 0 0;
+  padding: var(--space-8);
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 .studio-foot > .studio-flow:has(~ div:not([hidden])) {

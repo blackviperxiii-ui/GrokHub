@@ -141,9 +141,11 @@ export interface FormRun {
 const CHECKING_PLATE = "Checking the plate…";
 const UNSAFE = "A safety warning stops this slice. Use its fix, or change that setting.";
 
-/** Changes a waste setting from outside the form. */
+/** What the studio around the form asks of it. */
 export interface SliceFormHandle {
   changeWaste: (next: WasteReduction) => void;
+  /** Starts the one-click run again. Returns why it can't start now, or null once it has. */
+  prepare: () => string | null;
 }
 
 interface PlateProps {
@@ -281,8 +283,9 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
     }
   }
 
+  const model = board.plate.items[0]?.model ?? source;
   const live = useSlicerSession(picked ? {
-    model: board.plate.items[0]?.model ?? source,
+    model,
     plate: layoutNeeded && report.kind === "ready" ? report.layout : [],
     machine, printer: held?.name ?? null, process, preset, presetSettings, purpose, waste,
     supports: ownSupports,
@@ -295,6 +298,10 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
   } : null, adopt);
   // The shared setup is still taking in the last change.
   const settling = live.session !== null && !live.current;
+  // What was measured is of the model the app last answered for. Another one is measured first.
+  const [measuredOf, setMeasuredOf] = useState<string | null>(null);
+  if (live.synced && measuredOf !== model) setMeasuredOf(model);
+  const shape = measuredOf === model ? live.session : null;
   const others = Object.fromEntries((live.session?.settings ?? [])
     .flatMap((s) => (s.source === "preset" || s.value === null || OWN_FIELDS.has(s.key) ? [] : [[s.key, s.value]])));
   const everything: SliceOverrides = { ...others, ...overrides };
@@ -315,24 +322,6 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
     () => onInputs?.({ model: source, key, waste: { flushIntoInfill, flushIntoSupport, reducePurgeVolume } }),
     [source, key, flushIntoInfill, flushIntoSupport, reducePurgeVolume, onInputs],
   );
-  useImperativeHandle(handle, () => ({
-    changeWaste: (to) => {
-      if (live.session === null) {
-        onWaste?.(to);
-        return;
-      }
-      const edits: Record<string, SettingValue | null> = {};
-      if (to.flushIntoInfill !== flushIntoInfill) edits.flushIntoInfill = to.flushIntoInfill;
-      if (to.flushIntoSupport !== flushIntoSupport) edits.flushIntoSupport = to.flushIntoSupport;
-      if (to.reducePurgeVolume !== reducePurgeVolume) {
-        // A prime volume of one's own would win over the reduced one.
-        if (to.reducePurgeVolume && everything.primeVolume !== undefined) edits.primeVolume = null;
-        onWaste?.({ ...waste, reducePurgeVolume: to.reducePurgeVolume });
-      }
-      if (Object.keys(edits).length > 0) live.edit(edits);
-    },
-  }));
-
   function setField(key: string, shown: OverrideDraft) {
     setDraft(shown);
     const read = readOverrides(shown, nozzle);
@@ -416,7 +405,35 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
     }
   });
   // Tuning can clear a safety warning, so one doesn't hold the run back.
-  const canPrepare = flow === null && !live.tuning && live.synced && !settling && (why === null || why === UNSAFE);
+  const startable = why === null || why === UNSAFE;
+  const canPrepare = flow === null && !live.tuning && live.synced && !settling && startable;
+  useImperativeHandle(handle, () => ({
+    changeWaste: (to) => {
+      if (live.session === null) {
+        onWaste?.(to);
+        return;
+      }
+      const edits: Record<string, SettingValue | null> = {};
+      if (to.flushIntoInfill !== flushIntoInfill) edits.flushIntoInfill = to.flushIntoInfill;
+      if (to.flushIntoSupport !== flushIntoSupport) edits.flushIntoSupport = to.flushIntoSupport;
+      if (to.reducePurgeVolume !== reducePurgeVolume) {
+        // A prime volume of one's own would win over the reduced one.
+        if (to.reducePurgeVolume && everything.primeVolume !== undefined) edits.primeVolume = null;
+        onWaste?.({ ...waste, reducePurgeVolume: to.reducePurgeVolume });
+      }
+      if (Object.keys(edits).length > 0) live.edit(edits);
+    },
+    prepare: () => {
+      if (run && canPrepare) {
+        prepare();
+        return null;
+      }
+      if (flow !== null) return "It is already running.";
+      if (live.tuning) return "Auto-Tune is still working. Try again when it is done.";
+      if (!startable && why !== CHECKING_PLATE) return why;
+      return "The model and presets are still getting ready. Try again in a moment.";
+    },
+  }));
 
   if (options.filaments.length === 0) {
     return <p role="alert">No bundled filament fits this printer and nozzle. Pick another nozzle.</p>;
@@ -506,8 +523,8 @@ function Presets({ options, machine, printer, source, waste, board, blocked, blo
         )}
       </Place>
 
-      <AutoTuneCard settings={settings} analysis={live.session?.analysis} tuned={live.tuned} tuning={live.tuning} running={flow !== null} goal={goal}
-        waiting={!live.synced ? "Getting the model and presets ready…" : null}
+      <AutoTuneCard settings={settings} hasModel={model !== "" && !live.refused} analysis={shape?.analysis} analysisError={shape?.analysisError}
+        tuned={live.tuned} tuning={live.tuning} running={flow !== null} goal={goal} syncing={!live.synced}
         onTune={(to) => void live.tune(to)}>
         {live.session && (
           <SessionNotes settings={settings} warnings={advanced ? warningsElsewhere(warnings, groups) : warnings}
