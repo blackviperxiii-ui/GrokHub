@@ -53,15 +53,51 @@ pub struct AnalysisSource {
     pub transform: Option<PlateMatrix>,
 }
 
+/// Open and non-manifold edges found while measuring the mesh.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshIssues {
+    /// Edges with exactly one face (open shell / hole).
+    pub open_edges: usize,
+    /// Edges with more than two faces.
+    pub non_manifold_edges: usize,
+}
+
+/// What one plate of a multi-plate project looks like on its own.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlateAnalysis {
+    pub size_mm: Point,
+    pub fits_bed: Option<bool>,
+    pub fits_bed_rotated: Option<bool>,
+    pub triangles: usize,
+    pub bodies: usize,
+    pub floating_bodies: usize,
+    pub overhangs: Overhangs,
+    pub flat_undersides: FlatUndersides,
+    pub bridges: Bridges,
+    pub stance: Stance,
+    pub thin: Thin,
+    pub joints: Joints,
+    pub mesh_issues: MeshIssues,
+    pub sloped_top_area_mm2: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelAnalysis {
     pub size_mm: Point,
     /// `None` when the printer gives no build volume.
     pub fits_bed: Option<bool>,
+    /// Whether a Z-rotation in 15° steps would fit the XY bed. `None` without a bed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fits_bed_rotated: Option<bool>,
     pub triangles: usize,
     /// Pieces that don't touch each other.
     pub bodies: usize,
+    /// Bodies whose lowest point sits above the bed.
+    #[serde(default)]
+    pub floating_bodies: usize,
     /// Filaments the file itself asks for.
     pub filaments: usize,
     pub overhangs: Overhangs,
@@ -70,8 +106,14 @@ pub struct ModelAnalysis {
     pub stance: Stance,
     pub thin: Thin,
     pub joints: Joints,
+    /// Open or non-manifold edges that repair should fix.
+    #[serde(default)]
+    pub mesh_issues: MeshIssues,
     /// Faces that slope gently upward, where layers show as steps.
     pub sloped_top_area_mm2: f64,
+    /// Each plate on its own, when a 3MF (or similar) has more than one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_plate: Vec<PlateAnalysis>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -268,19 +310,64 @@ impl Mesh {
         mesh
     }
 
-    /// Turn a body that was saved inside out.
+    /// Turn a body that was saved inside out. Open shells have no reliable
+    /// signed volume, so they are left alone.
     fn face_outward(&mut self) {
+        let edges = self.edges();
+        let mut open = vec![false; self.body_count];
+        for faces in edges.values() {
+            if faces.len() == 2 {
+                continue;
+            }
+            // An open or non-manifold edge belongs to every body that owns a face on it.
+            for &face in faces {
+                open[self.bodies[face]] = true;
+            }
+        }
         let mut volumes = vec![0.0; self.body_count];
         for (face, body) in self.faces.iter().zip(&self.bodies) {
+            if open[*body] {
+                continue;
+            }
             let [a, b, c] = face.map(|n| self.points[n]);
             volumes[*body] += dot(a, cross(b, c));
         }
         for n in 0..self.faces.len() {
-            if volumes[self.bodies[n]] < -1e-6 {
+            let body = self.bodies[n];
+            if open[body] {
+                continue;
+            }
+            if volumes[body] < -1e-6 {
                 self.faces[n].swap(1, 2);
                 self.normals[n] = self.normals[n].map(|v| -v);
             }
         }
+    }
+
+    /// Open edges (one face) and non-manifold edges (more than two).
+    fn mesh_issues(&self) -> MeshIssues {
+        let mut issues = MeshIssues::default();
+        for faces in self.edges().values() {
+            match faces.len() {
+                1 => issues.open_edges += 1,
+                n if n > 2 => issues.non_manifold_edges += 1,
+                _ => {}
+            }
+        }
+        issues
+    }
+
+    /// Bodies whose lowest point sits above the bed.
+    fn floating_bodies(&self, bed: f64) -> usize {
+        let mut low = vec![f64::INFINITY; self.body_count];
+        for (face, body) in self.faces.iter().zip(&self.bodies) {
+            for &corner in face {
+                low[*body] = low[*body].min(self.points[corner][2]);
+            }
+        }
+        low.into_iter()
+            .filter(|z| z.is_finite() && *z > bed + BED_MM)
+            .count()
     }
 
     fn corners(&self, face: usize) -> Triangle {
@@ -686,6 +773,70 @@ fn meets([a, b, c]: Triangle, origin: Point, direction: Point) -> Option<f64> {
     (x >= -1e-9 && y >= -1e-9 && x + y <= 1.0 + 1e-9).then(|| dot(v, q) / det)
 }
 
+/// Face indices to sample for thin walls and joints: uniform stride plus
+/// smaller-area faces and near-bed / inter-body overlap regions.
+fn thin_sample_faces(mesh: &Mesh) -> Vec<usize> {
+    let total = mesh.faces.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let step = total.div_ceil(SAMPLES).max(1);
+    let mut picked: Vec<usize> = (0..total).step_by(step).collect();
+    let mut seen: std::collections::HashSet<usize> = picked.iter().copied().collect();
+    let push = |n: usize, picked: &mut Vec<usize>, seen: &mut std::collections::HashSet<usize>| {
+        if seen.insert(n) {
+            picked.push(n);
+        }
+    };
+    // Smaller faces first — pins and hinges hide in dense meshes.
+    let mut by_area: Vec<usize> = (0..total).collect();
+    by_area.sort_by(|&a, &b| mesh.areas[a].total_cmp(&mesh.areas[b]));
+    let prefer = SAMPLES / 3;
+    for &n in by_area.iter().take(prefer) {
+        push(n, &mut picked, &mut seen);
+    }
+    let (min, max) = mesh.bounds();
+    let bed = min[2];
+    let near_bed = bed + (max[2] - bed).clamp(LAYER1_MM, 5.0);
+    // Body XY boxes for overlap sampling.
+    let mut body_min = vec![[f64::INFINITY; 2]; mesh.body_count];
+    let mut body_max = vec![[f64::NEG_INFINITY; 2]; mesh.body_count];
+    for n in 0..total {
+        let body = mesh.bodies[n];
+        for p in mesh.corners(n) {
+            body_min[body][0] = body_min[body][0].min(p[0]);
+            body_min[body][1] = body_min[body][1].min(p[1]);
+            body_max[body][0] = body_max[body][0].max(p[0]);
+            body_max[body][1] = body_max[body][1].max(p[1]);
+        }
+    }
+    let overlaps = |a: usize, b: usize| {
+        body_min[a][0] <= body_max[b][0] + JOINT_MM
+            && body_min[b][0] <= body_max[a][0] + JOINT_MM
+            && body_min[a][1] <= body_max[b][1] + JOINT_MM
+            && body_min[b][1] <= body_max[a][1] + JOINT_MM
+    };
+    let mut near: Vec<usize> = Vec::new();
+    for n in 0..total {
+        let center = mesh.center(n);
+        let low = center[2] <= near_bed;
+        let body = mesh.bodies[n];
+        let overlap = (0..mesh.body_count).any(|other| other != body && overlaps(body, other));
+        if low || overlap {
+            near.push(n);
+        }
+    }
+    // Stride through near-bed / overlap faces so the budget stays bounded.
+    let near_step = near.len().div_ceil(SAMPLES / 2).max(1);
+    for &n in near.iter().step_by(near_step) {
+        push(n, &mut picked, &mut seen);
+        if picked.len() >= SAMPLES * 2 {
+            break;
+        }
+    }
+    picked
+}
+
 /// Walls, pins and joints, measured with rays from faces all over the model.
 fn thin_and_joints(mesh: &Mesh, tree: &Tree) -> (Thin, Joints) {
     const WALL_MM: f64 = 3.0;
@@ -698,7 +849,7 @@ fn thin_and_joints(mesh: &Mesh, tree: &Tree) -> (Thin, Joints) {
             *slot = Some(value);
         }
     };
-    for n in (0..mesh.faces.len()).step_by(mesh.faces.len().div_ceil(SAMPLES).max(1)) {
+    for n in thin_sample_faces(mesh) {
         let (center, normal) = (mesh.center(n), mesh.normals[n]);
         let faces_back = |hit: usize| dot(mesh.normals[hit], normal) < -0.9;
         let inward = normal.map(|v| -v);
@@ -733,6 +884,24 @@ fn thin_and_joints(mesh: &Mesh, tree: &Tree) -> (Thin, Joints) {
         }
     }
     (thin, joints)
+}
+
+/// Whether the XY footprint fits the bed after a Z-rotation in 15° steps.
+fn fits_bed_rotated(size: Point, points: &[Point], bed: Point) -> bool {
+    const EPS: f64 = 1e-3;
+    if size[2] > bed[2] + EPS {
+        return false;
+    }
+    if size[0] <= bed[0] + EPS && size[1] <= bed[1] + EPS {
+        return true;
+    }
+    directions().any(|d| {
+        let across = [-d[1], d[0]];
+        let (low, high) = spread(points.iter().copied(), d);
+        let (alo, ahi) = spread(points.iter().copied(), across);
+        let (w, h) = (high - low, ahi - alo);
+        w <= bed[0] + EPS && h <= bed[1] + EPS
+    })
 }
 
 type Segment = ([f64; 2], [f64; 2]);
@@ -994,11 +1163,15 @@ fn measure_with(
         .filter(|n| (0.3..0.999).contains(&mesh.normals[*n][2]))
         .map(|n| mesh.areas[n])
         .sum();
+    let fits_bed = bed.map(|bed| (0..3).all(|i| size[i] <= bed[i] + 1e-3));
+    let fits_bed_rotated = bed.map(|bed| fits_bed_rotated(size, &mesh.points, bed));
     Ok(ModelAnalysis {
         size_mm: size.map(tidy),
-        fits_bed: bed.map(|bed| (0..3).all(|i| size[i] <= bed[i] + 1e-3)),
+        fits_bed,
+        fits_bed_rotated,
         triangles: count,
         bodies: mesh.body_count,
+        floating_bodies: mesh.floating_bodies(min[2]),
         filaments,
         overhangs: hanging,
         flat_undersides: flat,
@@ -1006,7 +1179,9 @@ fn measure_with(
         stance: stance(&mesh, min[2]),
         thin,
         joints,
+        mesh_issues: mesh.mesh_issues(),
         sloped_top_area_mm2: tidy(sloped),
+        per_plate: Vec::new(),
     })
 }
 
@@ -1071,7 +1246,28 @@ fn load(source: &AnalysisSource) -> Result<(Vec<Plate>, usize), String> {
 }
 
 impl ModelAnalysis {
+    /// Snapshot of this plate without nested per-plate lists.
+    fn as_plate(&self) -> PlateAnalysis {
+        PlateAnalysis {
+            size_mm: self.size_mm,
+            fits_bed: self.fits_bed,
+            fits_bed_rotated: self.fits_bed_rotated,
+            triangles: self.triangles,
+            bodies: self.bodies,
+            floating_bodies: self.floating_bodies,
+            overhangs: self.overhangs.clone(),
+            flat_undersides: self.flat_undersides.clone(),
+            bridges: self.bridges.clone(),
+            stance: self.stance.clone(),
+            thin: self.thin.clone(),
+            joints: self.joints.clone(),
+            mesh_issues: self.mesh_issues.clone(),
+            sloped_top_area_mm2: self.sloped_top_area_mm2,
+        }
+    }
+
     /// The two plates of one project as one, with the worse of each.
+    #[allow(dead_code)] // Kept for aggregate project views / future plate summaries.
     fn and(self, other: Self) -> Self {
         let least = |a: Option<f64>, b: Option<f64>| a.into_iter().chain(b).min_by(f64::total_cmp);
         let (steady, shaky) = if self.stance.height_to_base > other.stance.height_to_base {
@@ -1082,8 +1278,13 @@ impl ModelAnalysis {
         Self {
             size_mm: [0, 1, 2].map(|i| self.size_mm[i].max(other.size_mm[i])),
             fits_bed: self.fits_bed.zip(other.fits_bed).map(|(a, b)| a && b),
+            fits_bed_rotated: self
+                .fits_bed_rotated
+                .zip(other.fits_bed_rotated)
+                .map(|(a, b)| a || b),
             triangles: self.triangles + other.triangles,
             bodies: self.bodies + other.bodies,
+            floating_bodies: self.floating_bodies + other.floating_bodies,
             filaments: self.filaments.max(other.filaments),
             overhangs: Overhangs {
                 steepest_deg: self
@@ -1123,7 +1324,13 @@ impl ModelAnalysis {
                 ),
                 articulated: self.joints.articulated || other.joints.articulated,
             },
+            mesh_issues: MeshIssues {
+                open_edges: self.mesh_issues.open_edges + other.mesh_issues.open_edges,
+                non_manifold_edges: self.mesh_issues.non_manifold_edges
+                    + other.mesh_issues.non_manifold_edges,
+            },
             sloped_top_area_mm2: tidy(self.sloped_top_area_mm2 + other.sloped_top_area_mm2),
+            per_plate: Vec::new(),
         }
     }
 }
@@ -1136,14 +1343,18 @@ pub fn analyze(sources: &[AnalysisSource], bed: Option<Point>) -> Result<ModelAn
         sources,
         bed,
         layer1_clearance_mm(DEFAULT_NOZZLE_MM, DEFAULT_BRIM_MM, DEFAULT_BRIM_GAP_MM),
+        None,
     )
 }
 
 /// Measure with a first-layer clearance scaled to the nozzle and brim.
+/// `plate` picks which plate of a multi-plate 3MF becomes the top-level summary;
+/// `None` keeps the first plate so unrelated plates are not conflated.
 pub fn analyze_with(
     sources: &[AnalysisSource],
     bed: Option<Point>,
     clearance: f64,
+    plate: Option<usize>,
 ) -> Result<ModelAnalysis, String> {
     let mut plates: Vec<Plate> = vec![Vec::new()];
     let mut filaments = 1;
@@ -1161,10 +1372,17 @@ pub fn analyze_with(
         .filter(|plate| !plate.is_empty())
         .map(|plate| measure_with(plate, filaments, bed, clearance))
         .collect::<Result<_, _>>()?;
-    measured
-        .into_iter()
-        .reduce(ModelAnalysis::and)
-        .ok_or("This model has no shape to measure.".into())
+    if measured.is_empty() {
+        return Err("This model has no shape to measure.".into());
+    }
+    let per_plate: Vec<PlateAnalysis> = measured.iter().map(ModelAnalysis::as_plate).collect();
+    let index = plate.unwrap_or(0).min(measured.len() - 1);
+    let mut top = measured[index].clone();
+    // Single-source plates on the build plate stay merged via append into plates[0].
+    // Multi-plate 3MFs keep each plate's own summary so print-in-place on plate 2
+    // cannot suppress supports needed on plate 1.
+    top.per_plate = per_plate;
+    Ok(top)
 }
 
 #[cfg(test)]
