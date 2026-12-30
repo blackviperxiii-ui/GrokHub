@@ -1,0 +1,1 @@
+- Shell tool: `elevated: true` pops the native OS admin prompt (Windows UAC, macOS password dialog, Linux pkexec) instead of giving up on admin commands; unelevated access-denied failures hint to retry with it.

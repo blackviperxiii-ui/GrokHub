@@ -561,6 +561,15 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         .get("is_background")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let elevated = args
+        .get("elevated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if elevated && background {
+        return ToolOutput::err(
+            "elevated: true cannot run in the background; drop is_background and try again.",
+        );
+    }
     if !background {
         // Asking `stop` first lets a halt seen there reach the tasks.
         let halted = || {
