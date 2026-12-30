@@ -100,20 +100,26 @@ fn the_appimage_the_deb_the_mac_app_and_the_windows_installer_update_themselves(
         &dir
     ));
     assert_eq!(
-        manifest_target("linux", None, bin, &dir),
+        manifest_target("linux", None, bin, &dir, "x86_64"),
         None,
         "clone install must not force the AppImage target"
     );
     let _ = std::fs::remove_file(dir.join("source"));
     assert_eq!(
-        manifest_target("linux", None, bin, &dir),
+        manifest_target("linux", None, bin, &dir, "x86_64"),
         Some("linux-x86_64-appimage")
     );
     assert_eq!(
-        manifest_target("linux", Some("/home/user/Apps/loadout.AppImage"), bin, &dir),
+        manifest_target(
+            "linux",
+            Some("/home/user/Apps/loadout.AppImage"),
+            bin,
+            &dir,
+            "x86_64"
+        ),
         Some("linux-x86_64-appimage")
     );
-    assert_eq!(manifest_target("linux", None, usr, &dir), None);
+    assert_eq!(manifest_target("linux", None, usr, &dir, "x86_64"), None);
     assert!(updatable(
         "windows",
         None,
@@ -149,7 +155,7 @@ fn an_unstamped_windows_build_takes_the_nsis_entry() {
     std::fs::create_dir_all(&dir).expect("dir");
     let exe = Path::new("C:/Users/user/AppData/Local/Nyx Agent/nyx-agent.exe");
     assert_eq!(
-        manifest_target("windows", None, exe, &dir),
+        manifest_target("windows", None, exe, &dir, "x86_64"),
         Some("windows-x86_64-nsis")
     );
     assert_eq!(
@@ -157,17 +163,18 @@ fn an_unstamped_windows_build_takes_the_nsis_entry() {
             "windows",
             Some("/home/user/Apps/loadout.AppImage"),
             exe,
-            &dir
+            &dir,
+            "x86_64"
         ),
         Some("windows-x86_64-nsis")
     );
     std::fs::write(dir.join("source"), format!("{}\n", dir.display())).expect("receipt");
     assert_eq!(
-        manifest_target("windows", None, exe, &dir),
+        manifest_target("windows", None, exe, &dir, "x86_64"),
         Some("windows-x86_64-nsis")
     );
     // macOS keeps the stamped bundle type.
-    assert_eq!(manifest_target("macos", None, exe, &dir), None);
+    assert_eq!(manifest_target("macos", None, exe, &dir, "x86_64"), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -364,6 +371,115 @@ fn download_pct_is_none_until_the_size_is_known() {
     assert_eq!(download_pct(50, Some(200)), Some(25));
     assert_eq!(download_pct(200, Some(200)), Some(100));
     assert_eq!(download_pct(250, Some(200)), Some(100));
+}
+
+#[test]
+fn download_progress_emits_only_when_the_percent_changes() {
+    let mut last = None;
+    let samples = [None, None, Some(0), Some(0), Some(1), Some(1), Some(100)];
+    let mut emitted = Vec::new();
+    for pct in samples {
+        if progress_advanced(&mut last, pct) {
+            emitted.push(pct);
+        }
+    }
+    assert_eq!(emitted, vec![Some(0), Some(1), Some(100)]);
+}
+
+#[test]
+fn manifest_target_picks_nsis_and_appimage_keys_for_x86_64_and_aarch64() {
+    let dir = std::env::temp_dir().join(format!("shell-update-arch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let bin = Path::new("/home/user/.local/bin/grokhub-shell");
+    let win = Path::new("C:/Users/user/AppData/Local/Nyx Agent/nyx-agent.exe");
+    assert_eq!(
+        manifest_target("windows", None, win, &dir, "x86_64"),
+        Some("windows-x86_64-nsis")
+    );
+    assert_eq!(
+        manifest_target("windows", None, win, &dir, "aarch64"),
+        Some("windows-aarch64-nsis")
+    );
+    assert_eq!(manifest_target("windows", None, win, &dir, "x86"), None);
+    assert_eq!(
+        manifest_target("linux", None, bin, &dir, "x86_64"),
+        Some("linux-x86_64-appimage")
+    );
+    assert_eq!(
+        manifest_target("linux", None, bin, &dir, "aarch64"),
+        Some("linux-aarch64-appimage")
+    );
+    assert_eq!(
+        manifest_target(
+            "linux",
+            Some("/home/user/Apps/loadout.AppImage"),
+            bin,
+            &dir,
+            "aarch64"
+        ),
+        Some("linux-aarch64-appimage")
+    );
+    assert_eq!(manifest_target("linux", None, bin, &dir, "arm"), None);
+    assert_eq!(
+        manifest_target(
+            "linux",
+            None,
+            Path::new("/usr/bin/grokhub-shell"),
+            &dir,
+            "aarch64"
+        ),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rollback_target_uses_appimage_or_a_prebuilt_user_install() {
+    let dir = std::env::temp_dir().join(format!("shell-update-rollback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("bin");
+    let exe = bin_dir.join("grokhub-shell");
+    std::fs::write(&exe, b"prebuilt").expect("exe");
+    let appimage = dir.join("Nyx.AppImage");
+    std::fs::write(&appimage, b"appimage").expect("appimage");
+    let config = dir.join("config");
+    std::fs::create_dir_all(&config).expect("config");
+
+    assert_eq!(
+        rollback_target(Some(appimage.as_path()), &exe, &config),
+        Some(appimage.clone())
+    );
+    assert_eq!(rollback_target(None, &exe, &config), Some(exe.clone()));
+    assert_eq!(
+        rollback_target(Some(Path::new("")), &exe, &config),
+        Some(exe.clone()),
+        "an empty APPIMAGE path falls through to the user install"
+    );
+
+    let clone = dir.join("my-clone");
+    std::fs::create_dir_all(&clone).expect("clone");
+    std::fs::write(config.join("source"), format!("{}\n", clone.display())).expect("receipt");
+    assert_eq!(rollback_target(None, &exe, &config), None);
+    assert_eq!(
+        rollback_target(Some(appimage.as_path()), &exe, &config),
+        Some(appimage)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(desktop)]
+#[test]
+fn clear_staged_invalidates_the_download_epoch() {
+    plugin::clear_staged();
+    let epoch = plugin::staged_epoch();
+    assert!(plugin::staged_epoch_holds(epoch));
+    assert_eq!(plugin::phase(), UpdatePhase::Idle);
+    plugin::clear_staged();
+    assert!(!plugin::staged_epoch_holds(epoch));
+    assert_ne!(plugin::staged_epoch(), epoch);
+    assert_eq!(plugin::phase(), UpdatePhase::Idle);
 }
 
 #[cfg(desktop)]

@@ -1,12 +1,15 @@
-//! Rolls a self-update of the AppImage back when the new version can't stay
-//! up. Before the updater replaces the AppImage, [`prepare`] keeps a copy of
-//! the running one beside it and writes `update-pending.json`. Each start of
-//! the new version counts a launch ([`on_launch`]) until it has run for
+//! Rolls a self-update back when the new version can't stay up. Before the
+//! updater replaces the running file, [`prepare`] keeps a copy of it beside
+//! the target and writes `update-pending.json`. Each start of the new
+//! version counts a launch ([`on_launch`]) until it has run for
 //! [`HEALTHY_AFTER`] ([`mark_healthy`]). When two starts in a row never got
-//! that far, the next start puts the old AppImage back and runs it.
+//! that far, the next start puts the old file back and runs it.
 //!
-//! Windows installs through its own installer, which keeps no copy to go
-//! back to, so this covers the AppImage only.
+//! Callers pass the path to keep: a Linux AppImage or a prebuilt user
+//! install. The pending file, launch counter, and [`HEALTHY_AFTER`] stay
+//! path-agnostic so a later Windows or macOS rollback can reuse them.
+//! This change does not add Windows or macOS rollback: those installs
+//! currently keep no copy to go back to.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,9 +30,9 @@ pub struct Pending {
     pub from: String,
     /// The version the update installs.
     pub to: String,
-    /// The AppImage the updater replaces.
+    /// The file the updater replaces.
     pub target: PathBuf,
-    /// The copy of the old AppImage.
+    /// The copy of the old file.
     pub backup: PathBuf,
     /// Starts of `to` that haven't reached [`HEALTHY_AFTER`] yet.
     pub launches: u32,
@@ -45,7 +48,7 @@ pub enum Step {
     Drop,
     /// The new version started again: save the higher count.
     Count(Pending),
-    /// The new version failed too often: put the old AppImage back.
+    /// The new version failed too often: put the old file back.
     Restore(Pending),
 }
 
@@ -85,7 +88,7 @@ fn forget(config_dir: &Path, p: Option<&Pending>) {
     let _ = std::fs::remove_file(pending_path(config_dir));
 }
 
-/// The copy's path, beside the AppImage so restoring it is a rename.
+/// The copy's path, beside the target so restoring it is a rename.
 pub fn backup_path(target: &Path) -> PathBuf {
     let mut name = target.file_name().unwrap_or_default().to_os_string();
     name.push(".previous");
@@ -127,7 +130,7 @@ pub fn abandon(config_dir: &Path) {
     forget(config_dir, load(config_dir).as_ref());
 }
 
-/// At start, before anything else. `Some(path)` when the old AppImage was
+/// At start, before anything else. `Some(path)` when the old file was
 /// put back: run it instead of this one.
 pub fn on_launch(config_dir: &Path, running: &str) -> Option<PathBuf> {
     let pending = load(config_dir);
@@ -213,10 +216,14 @@ mod tests {
     }
 
     #[test]
-    fn the_backup_sits_beside_the_appimage() {
+    fn the_backup_sits_beside_the_target() {
         assert_eq!(
             backup_path(Path::new("/home/user/Apps/App.AppImage")),
             PathBuf::from("/home/user/Apps/App.AppImage.previous")
+        );
+        assert_eq!(
+            backup_path(Path::new("/home/user/.local/bin/grokhub-shell")),
+            PathBuf::from("/home/user/.local/bin/grokhub-shell.previous")
         );
     }
 
@@ -234,7 +241,7 @@ mod tests {
         let app = dir.join("bin/grokhub-shell");
         std::fs::write(&app, "old build").unwrap();
         prepare(&dir, &app, "3.5.0-beta.1116", "3.5.0-beta.1117").unwrap();
-        // The updater writes the new AppImage over the old one.
+        // The updater writes the new file over the old one.
         std::fs::write(&app, "new build").unwrap();
         assert_eq!(on_launch(&dir, "3.5.0-beta.1117"), None);
         assert_eq!(on_launch(&dir, "3.5.0-beta.1117"), None);

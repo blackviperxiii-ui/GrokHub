@@ -13,7 +13,7 @@
 //! `scripts/install.sh --channel` writes too, so the two are one setting.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nyx_core::release_verify::{
@@ -80,6 +80,18 @@ pub enum UpdatePhase {
 pub fn download_pct(done: u64, total: Option<u64>) -> Option<u8> {
     let total = total.filter(|n| *n > 0)?;
     Some(((done.saturating_mul(100)) / total).min(100) as u8)
+}
+
+/// Whether a download percent should go out on [`PROGRESS_EVENT`]. Stores
+/// `pct` in `last` when it changed, so a later chunk with the same percent
+/// is skipped.
+pub fn progress_advanced(last: &mut Option<u8>, pct: Option<u8>) -> bool {
+    if *last == pct {
+        false
+    } else {
+        *last = pct;
+        true
+    }
 }
 
 /// `3.5.0-beta.47` on Beta, `3.5.0` on Stable.
@@ -209,21 +221,46 @@ fn clone_source(config_dir: &Path) -> Option<String> {
 ///   by the key, so forcing the key is safe for stamped builds too.
 /// - Linux: the AppImage entry for a running AppImage or a prebuilt user
 ///   install, never `linux-x86_64-deb`.
+///
+/// `arch` is `std::env::consts::ARCH` (`x86_64` or `aarch64`). Any other
+/// value returns `None`.
 pub fn manifest_target(
     os: &str,
     appimage: Option<&str>,
     exe: &Path,
     config_dir: &Path,
+    arch: &str,
 ) -> Option<&'static str> {
-    match os {
-        "windows" => Some("windows-x86_64-nsis"),
-        "linux"
+    match (os, arch) {
+        ("windows", "x86_64") => Some("windows-x86_64-nsis"),
+        ("windows", "aarch64") => Some("windows-aarch64-nsis"),
+        ("linux", "x86_64")
             if appimage.is_some_and(|p| !p.trim().is_empty())
                 || user_prebuilt_linux(exe, config_dir) =>
         {
             Some("linux-x86_64-appimage")
         }
+        ("linux", "aarch64")
+            if appimage.is_some_and(|p| !p.trim().is_empty())
+                || user_prebuilt_linux(exe, config_dir) =>
+        {
+            Some("linux-aarch64-appimage")
+        }
         _ => None,
+    }
+}
+
+/// The file to copy before install so a failed start can roll back.
+/// `$APPIMAGE` when that path is a file; otherwise the running exe for a
+/// prebuilt user install under `…/bin`.
+pub fn rollback_target(appimage: Option<&Path>, exe: &Path, config_dir: &Path) -> Option<PathBuf> {
+    if let Some(path) = appimage.filter(|p| p.is_file()) {
+        return Some(path.to_path_buf());
+    }
+    if user_prebuilt_linux(exe, config_dir) && exe.is_file() {
+        Some(exe.to_path_buf())
+    } else {
+        None
     }
 }
 
@@ -436,6 +473,30 @@ pub mod plugin {
     static STAGED: Mutex<Option<Staged>> = Mutex::new(None);
     static PHASE: Mutex<UpdatePhase> = Mutex::new(UpdatePhase::Idle);
     static DOWNLOAD_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Bumped by [`clear_staged`] so an in-flight download of the previous
+    /// channel cannot commit its bytes or overwrite [`PHASE`].
+    static STAGED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn epoch_now() -> u64 {
+        STAGED_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn epoch_holds(epoch: u64) -> bool {
+        epoch_now() == epoch
+    }
+
+    /// Current staged-package generation. Tests capture this, then call
+    /// [`clear_staged`], and expect it to change.
+    #[cfg(test)]
+    pub(crate) fn staged_epoch() -> u64 {
+        epoch_now()
+    }
+
+    /// Whether `epoch` is still the generation [`download`] captured.
+    #[cfg(test)]
+    pub(crate) fn staged_epoch_holds(epoch: u64) -> bool {
+        epoch_holds(epoch)
+    }
 
     struct DownloadGuard;
 
@@ -452,9 +513,14 @@ pub mod plugin {
     }
 
     /// Clear any staged package and return to idle (used when switching channels).
+    /// Increments [`STAGED_EPOCH`] first so a download that started on the
+    /// previous channel discards its bytes.
     pub fn clear_staged() {
-        *STAGED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *PHASE.lock().unwrap_or_else(|e| e.into_inner()) = UpdatePhase::Idle;
+        let mut staged = STAGED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
+        STAGED_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *staged = None;
+        *phase = UpdatePhase::Idle;
     }
 
     /// What the chat strip and Updates page show right now.
@@ -468,6 +534,21 @@ pub mod plugin {
             *slot = next.clone();
         }
         let _ = app.emit(PROGRESS_EVENT, &next);
+    }
+
+    /// Like [`set_phase`], but only while `epoch` is still current. Holds the
+    /// phase lock across the check so [`clear_staged`] cannot land Idle and
+    /// then lose it to a stale download.
+    fn set_phase_for(app: &AppHandle, epoch: u64, next: UpdatePhase) -> bool {
+        {
+            let mut slot = PHASE.lock().unwrap_or_else(|e| e.into_inner());
+            if !epoch_holds(epoch) {
+                return false;
+            }
+            *slot = next.clone();
+        }
+        let _ = app.emit(PROGRESS_EVENT, &next);
+        true
     }
 
     /// The update the channel's newest release offers this build, if any.
@@ -528,7 +609,13 @@ pub mod plugin {
         // user installs (Arch/CachyOS) take the AppImage entry, not
         // linux-x86_64-deb.
         let os = std::env::consts::OS;
-        if let Some(target) = manifest_target(os, appimage.as_deref(), &exe, config_dir) {
+        if let Some(target) = manifest_target(
+            os,
+            appimage.as_deref(),
+            &exe,
+            config_dir,
+            std::env::consts::ARCH,
+        ) {
             builder = builder.target(target);
         }
         let updater = builder.build().map_err(|e| e.to_string())?;
@@ -557,32 +644,55 @@ pub mod plugin {
         if matches!(phase(), UpdatePhase::Downloading { .. }) {
             return Err("an update is already downloading".into());
         }
+        let epoch = epoch_now();
         let update = check(app, config_dir)
             .await?
             .ok_or("no update to download")?;
+        if !epoch_holds(epoch) {
+            return Ok(());
+        }
         let version = update.version.clone();
         // Drop any earlier ready package so Retry always fetches fresh bytes.
-        *STAGED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        set_phase(
+        {
+            let mut staged = STAGED.lock().unwrap_or_else(|e| e.into_inner());
+            if !epoch_holds(epoch) {
+                return Ok(());
+            }
+            *staged = None;
+        }
+        if !set_phase_for(
             app,
+            epoch,
             UpdatePhase::Downloading {
                 version: version.clone(),
                 pct: None,
             },
-        );
+        ) {
+            return Ok(());
+        }
 
         let progress_app = app.clone();
         let progress_version = version.clone();
         let mut done = 0u64;
+        // The opening Downloading emit already showed `pct: None`.
+        let mut last_pct: Option<u8> = None;
         let bytes = update
             .download(
                 |chunk, total| {
+                    if !epoch_holds(epoch) {
+                        return;
+                    }
                     done = done.saturating_add(chunk as u64);
-                    set_phase(
+                    let pct = download_pct(done, total);
+                    if !progress_advanced(&mut last_pct, pct) {
+                        return;
+                    }
+                    set_phase_for(
                         &progress_app,
+                        epoch,
                         UpdatePhase::Downloading {
                             version: progress_version.clone(),
-                            pct: download_pct(done, total),
+                            pct,
                         },
                     );
                 },
@@ -590,21 +700,35 @@ pub mod plugin {
             )
             .await;
 
+        if !epoch_holds(epoch) {
+            return Ok(());
+        }
         match bytes {
             Ok(bytes) => {
-                *STAGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Staged { update, bytes });
-                set_phase(app, UpdatePhase::Ready { version });
+                {
+                    let mut staged = STAGED.lock().unwrap_or_else(|e| e.into_inner());
+                    if !epoch_holds(epoch) {
+                        return Ok(());
+                    }
+                    *staged = Some(Staged { update, bytes });
+                }
+                if !set_phase_for(app, epoch, UpdatePhase::Ready { version }) {
+                    return Ok(());
+                }
                 Ok(())
             }
             Err(e) => {
                 let note = format!("Couldn't download the update: {e}");
-                set_phase(
+                if !set_phase_for(
                     app,
+                    epoch,
                     UpdatePhase::Failed {
                         version: Some(version),
                         note: note.clone(),
                     },
-                );
+                ) {
+                    return Ok(());
+                }
                 Err(note)
             }
         }
@@ -620,12 +744,14 @@ pub mod plugin {
             .take()
             .ok_or_else(|| "no update ready to restart into".to_string())?;
         let remote = staged.update.version.clone();
-        // An AppImage keeps a copy of itself, so a new version that can't
-        // stay up is rolled back (crate::update_rollback). Without the copy
-        // the update still installs.
-        let appimage = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from);
-        if let Some(target) = appimage.as_deref().filter(|p| p.is_file()) {
-            if let Err(e) = crate::update_rollback::prepare(config_dir, target, &version(), &remote)
+        // An AppImage, or a prebuilt user install under `…/bin`, keeps a copy
+        // of itself, so a new version that can't stay up is rolled back
+        // (crate::update_rollback). Without the copy the update still installs.
+        let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+        let exe = std::env::current_exe().unwrap_or_default();
+        if let Some(target) = rollback_target(appimage.as_deref(), &exe, config_dir) {
+            if let Err(e) =
+                crate::update_rollback::prepare(config_dir, &target, &version(), &remote)
             {
                 eprintln!("update rollback prepare failed: {e}");
                 crate::update_rollback::abandon(config_dir);
