@@ -1,1 +1,0 @@
-- Quick chips: a failed turn offers a fix, a reply cut off at the length limit offers Continue, a failed tool step or a diff gets its own chip, the row fills all three slots, playful starters stay out of errors and code, and a reply can open Print Lab.

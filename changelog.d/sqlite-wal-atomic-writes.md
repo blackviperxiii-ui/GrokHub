@@ -1,3 +1,0 @@
-- Chat search, memory and the 3D model index no longer fail when two parts of the app use them at the same time.
-- A crash while the memory index is upgraded or rebuilt keeps the old index instead of losing rows.
-- Steam news choices and the update channel are saved whole or not at all, so a crash can't leave an empty file.

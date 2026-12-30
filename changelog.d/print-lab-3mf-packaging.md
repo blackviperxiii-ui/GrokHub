@@ -1,1 +1,0 @@
-- Print Lab: packing a sliced 3MF replaces old plate G-code, multi-plate G-code is read in plate order even when a package also holds names such as `plate_1_backup.gcode`, 3MF metadata matches without regard to case, and STL files with NaN or infinite vertices are rejected.

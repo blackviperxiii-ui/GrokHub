@@ -1,1 +1,0 @@
-- Unsent chat messages now survive switching chats and restarting the app, and closing the window asks before losing unsaved Workboard card edits and notes, Automations, Journal and Playbooks edits.

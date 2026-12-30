@@ -1,1 +1,0 @@
-- Print Lab: switching a sliced file resets the G-code preview plate and travel toggle, and Active Print Pause or Resume runs in one click.
