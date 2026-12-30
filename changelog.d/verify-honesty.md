@@ -1,1 +1,0 @@
-- Coding turns now show NOT VERIFIED when no check exists for edited files, recognize more test commands, share one test planner with Chat Test, and include raw output and pytest, Jest, and Go failures in verification retries.

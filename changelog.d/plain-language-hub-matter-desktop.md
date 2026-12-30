@@ -1,1 +1,0 @@
-- Settings: replace Network details, Thread USB adapter, and Bot Desktop jargon with plain wording.

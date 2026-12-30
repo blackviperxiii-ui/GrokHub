@@ -1,1 +1,0 @@
-- Local models: split GGUF downloads resume each part, fetch every part of a series, show which part is running, and install only once all parts pass their SHA-256 check. A file that fails its checksum is quarantined.
