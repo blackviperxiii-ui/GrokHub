@@ -620,9 +620,19 @@ struct TurnState {
     zero_tool_action: bool,
     /// Models already tried on this turn's zero-tool escalate ladder.
     tried_escalate_models: Vec<String>,
+    /// Mid-turn project folder bind from [`crate::tools::project_folder`].
+    /// Preview, prompt, checkpoints, tools, and verification use this when set.
+    workspace_live: Option<std::path::PathBuf>,
 }
 
 impl TurnState {
+    /// Effective workspace for this turn: mid-turn bind, else the LoopIn path.
+    pub(crate) fn workspace<'a>(&'a self, fallback: &'a Path) -> &'a Path {
+        self.workspace_live
+            .as_deref()
+            .unwrap_or(fallback)
+    }
+
     fn new(
         input: &LoopIn<'_>,
         user_text: &str,
@@ -768,6 +778,7 @@ impl TurnState {
             zero_tool_guard: ZeroToolGuard::default(),
             zero_tool_action: false,
             tried_escalate_models: Vec::new(),
+            workspace_live: None,
         }
     }
 }
@@ -851,7 +862,7 @@ fn flush_turn_disk(
         at.saturating_sub(thoughts.from),
         &thoughts.marks.borrow().thoughts,
     );
-    let cwd = input.workspace.display().to_string();
+    let cwd = state.workspace(input.workspace).display().to_string();
     let _ = crate::session::append_turn_progress(
         input.conversation_id,
         &cwd,

@@ -1,1 +1,0 @@
-- Agent loop: refuse zero-tool fake-action promises, bind or create a project folder mid-turn, and hide standing-rules blocks from Chat.

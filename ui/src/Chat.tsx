@@ -90,7 +90,13 @@ import { ATTACH_MAX, AttachButton, AttachChips, useAttachments } from "./AttachC
 import { ProjectFilePicker } from "./features/composer-attach/ProjectFilePicker";
 import { activeFileMention, hasUnattachedMention, insertFileMention } from "./features/composer-attach/mentions";
 import { chatProjectFiles } from "./features/projects/api";
-import { openProjectPicker, ProjectChip, ProjectHeader, useChatProject } from "./features/projects/ProjectChip";
+import {
+  noteProjectBound,
+  openProjectPicker,
+  ProjectChip,
+  ProjectHeader,
+  useChatProject,
+} from "./features/projects/ProjectChip";
 import { ProjectResumeChip } from "./features/projects/ProjectResumeChip";
 import { ChatActionBar, ChatActionCard, type ChatActionItem } from "./features/chat-actions/ChatActions";
 import { chatTurnMark } from "./features/chat-actions/api";
@@ -2744,6 +2750,13 @@ function ChatInner({
       if (onScreen && event.kind === "todos") {
         setSessionTodos({ chat: id, todos: event.todos });
         return;
+      }
+      if (
+        event.kind === "tool" &&
+        (event.status === "completed" || event.status === "done") &&
+        (event.title === "project_folder" || event.title.startsWith("project_folder "))
+      ) {
+        noteProjectBound(id);
       }
       // An event that lands after the turn ended must not reopen it.
       if (!runningChats.current.has(id)) return;
