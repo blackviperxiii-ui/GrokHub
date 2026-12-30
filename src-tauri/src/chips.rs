@@ -572,6 +572,44 @@ pub fn settle_hidden(
     nyx_core::save_chip_memory(dir, &mem).is_ok()
 }
 
+/// Undo or "Don't suggest again" on the chip `surface` just hid.
+#[tauri::command]
+pub(crate) async fn settle_hidden_chip(
+    app: tauri::AppHandle,
+    surface: String,
+    id: String,
+    answer: HiddenAnswer,
+    clock: crate::automations::Clock,
+) -> Result<bool, String> {
+    settle_hidden_chip_from(app, surface, id, answer, clock, false).await
+}
+
+/// [`settle_hidden_chip`] for the desktop or, `remote`, a paired browser.
+pub(crate) async fn settle_hidden_chip_from(
+    app: tauri::AppHandle,
+    surface: String,
+    id: String,
+    answer: HiddenAnswer,
+    clock: crate::automations::Clock,
+    remote: bool,
+) -> Result<bool, String> {
+    crate::off_main(move || {
+        use tauri::Manager;
+        let state = app.state::<crate::ShellState>();
+        let local = crate::now_clock(clock);
+        settle_hidden(
+            &state.config_dir,
+            &state.chip_rows,
+            &surface,
+            &id,
+            answer,
+            (local.hour as u8, local.now_ms),
+            remote,
+        )
+    })
+    .await
+}
+
 /// Whether the reply's chips block goes in the chat's rules now: Settings
 /// → Suggestions is on and the block hasn't been losing to the local chips.
 pub fn trailer_on(dir: &Path, suggestions: bool, now_ms: u64) -> bool {
