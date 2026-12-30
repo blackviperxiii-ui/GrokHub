@@ -116,11 +116,11 @@ pub fn evaluate_with(
 /// Jaccard and containment, and character 4-gram overlap. An imperative that
 /// adds a new next step is kept even when it shares topic nouns.
 pub fn is_echo(proposal: &str, source: &str) -> bool {
-    if legacy_echoes_source(proposal, source) {
-        return true;
-    }
     if novel_action(proposal, source) {
         return false;
+    }
+    if legacy_echoes_source(proposal, source) {
+        return true;
     }
 
     let src_raw = raw_words(source);
@@ -158,9 +158,11 @@ pub fn legacy_echoes_source(proposal: &str, source: &str) -> bool {
 /// Third-person talk about the person, written as if to a case file.
 pub fn is_third_person_user_narration(text: &str) -> bool {
     let lower = collapse_ws(&text.to_ascii_lowercase());
+    if the_user_narrates(&lower) {
+        return true;
+    }
     const NEEDLES: &[&str] = &[
         "check if user",
-        "the user",
         "user feels",
         "user wants",
         "user is",
@@ -168,7 +170,7 @@ pub fn is_third_person_user_narration(text: &str) -> bool {
         "fire them",
         "their employer",
     ];
-    NEEDLES.iter().any(|n| lower.contains(n))
+    NEEDLES.iter().any(|n| contains_word_phrase(&lower, n))
 }
 
 /// True when the line asks for a next step the person can take.
@@ -186,7 +188,13 @@ pub fn has_actionable_value(text: &str) -> bool {
 /// Deterministic local classifier. No model call.
 pub fn classify_sensitivity(text: &str) -> Sensitivity {
     let lower = text.to_ascii_lowercase();
-    if SENSITIVE.iter().any(|n| contains_phrase(&lower, n)) {
+    if pip_is_personal(text, &lower) || panic_is_personal(&lower) {
+        return Sensitivity::PersonalSensitive;
+    }
+    if SENSITIVE
+        .iter()
+        .any(|n| *n != "pip" && *n != "panic" && contains_phrase(&lower, n))
+    {
         Sensitivity::PersonalSensitive
     } else {
         Sensitivity::Normal
@@ -302,8 +310,14 @@ fn raw_words(s: &str) -> Vec<String> {
 fn content_tokens(s: &str) -> Vec<String> {
     raw_words(s)
         .into_iter()
-        .filter(|w| w.len() >= 2 && !is_stopword(w))
-        .map(|w| stem(&w))
+        .filter(|w| !is_stopword(w))
+        .map(|w| {
+            if w.chars().all(|c| c.is_ascii_digit()) {
+                w
+            } else {
+                stem(&w)
+            }
+        })
         .collect()
 }
 
@@ -455,10 +469,108 @@ fn has_artifact(lower: &str) -> bool {
 
 fn contains_phrase(hay: &str, needle: &str) -> bool {
     if needle.chars().any(|c| c.is_whitespace()) {
-        hay.contains(needle)
+        contains_word_phrase(hay, needle)
     } else {
         contains_word(hay, needle)
     }
+}
+
+fn contains_word_phrase(hay: &str, needle: &str) -> bool {
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(needle) {
+        let start = from + i;
+        let end = start + needle.len();
+        let before_ok = hay[..start]
+            .chars()
+            .next_back()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        let after_ok = hay[end..]
+            .chars()
+            .next()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+        if from >= hay.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn the_user_narrates(lower: &str) -> bool {
+    let needle = "the user";
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(needle) {
+        let start = from + i;
+        let end = start + needle.len();
+        let before_ok = lower[..start]
+            .chars()
+            .next_back()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        let after_ok = lower[end..]
+            .chars()
+            .next()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        if before_ok && after_ok {
+            let next = lower[end..]
+                .split(|c: char| !c.is_alphanumeric())
+                .find(|w| !w.is_empty())
+                .unwrap_or("");
+            if !THE_USER_OBJECT.contains(&next) {
+                return true;
+            }
+        }
+        from = start + 1;
+        if from >= lower.len() {
+            break;
+        }
+    }
+    false
+}
+
+fn pip_is_personal(original: &str, lower: &str) -> bool {
+    if pip_technical(lower) {
+        return false;
+    }
+    original
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == "PIP")
+        || contains_word(lower, "pip")
+            && (contains_word_phrase(lower, "on a pip")
+                || contains_word_phrase(lower, "on pip")
+                || contains_word_phrase(lower, "pip plan")
+                || contains_word_phrase(lower, "performance improvement"))
+}
+
+fn pip_technical(lower: &str) -> bool {
+    contains_word_phrase(lower, "pip install")
+        || contains_word(lower, "pip3")
+        || contains_word(lower, "python")
+        || contains_word(lower, "pypi")
+        || lower.contains("requirements.txt")
+}
+
+fn panic_is_personal(lower: &str) -> bool {
+    if panic_technical(lower) {
+        return false;
+    }
+    contains_word(lower, "panic")
+        || contains_word(lower, "panicking")
+        || contains_word(lower, "panicked")
+        || contains_word_phrase(lower, "panic attack")
+}
+
+fn panic_technical(lower: &str) -> bool {
+    contains_word(lower, "rust")
+        || contains_word_phrase(lower, "kernel panic")
+        || contains_word_phrase(lower, "panicked at")
+        || contains_word(lower, "unwrap")
 }
 
 fn contains_word(hay: &str, word: &str) -> bool {
@@ -499,6 +611,32 @@ const STOPWORDS: &[&str] = &[
     "my", "we", "our", "you", "your", "it", "its", "this", "that", "these", "those", "do", "does",
     "did", "so", "than", "then", "too", "very", "can", "will", "just", "about", "into", "before",
     "after", "more", "done", "getting", "get", "got",
+];
+
+const THE_USER_OBJECT: &[&str] = &[
+    "interface",
+    "interfaces",
+    "name",
+    "names",
+    "account",
+    "accounts",
+    "id",
+    "ids",
+    "input",
+    "session",
+    "settings",
+    "data",
+    "guide",
+    "flow",
+    "experience",
+    "story",
+    "research",
+    "testing",
+    "profile",
+    "permission",
+    "role",
+    "field",
+    "fields",
 ];
 
 const SENSITIVE: &[&str] = &[
@@ -707,5 +845,83 @@ mod tests {
         let source = "the K2 bed mesh is off before the next print";
         let paraphrase = "K2 bed mesh is off before next print";
         assert!(is_echo(paraphrase, source));
+    }
+
+    #[test]
+    fn novel_action_is_not_an_echo_even_with_a_shared_four_word_window() {
+        let source = "My K2 bed mesh is off before the next print";
+        let proposal = "Run K2 bed mesh calibration before the next print";
+        assert!(legacy_echoes_source(proposal, source));
+        assert!(!is_echo(proposal, source));
+        match evaluate_with(Surface::NeedsAttention, proposal, &[source], false) {
+            QualityVerdict::Accept { sensitivity, .. } => {
+                assert_eq!(sensitivity, Sensitivity::Normal);
+            }
+            QualityVerdict::Reject(r) => panic!("{r:?}"),
+        }
+    }
+
+    #[test]
+    fn programming_pip_and_panic_are_not_personal() {
+        assert_eq!(
+            classify_sensitivity("Run pip install requests"),
+            Sensitivity::Normal
+        );
+        assert_eq!(
+            classify_sensitivity("Fix the Rust panic in startup"),
+            Sensitivity::Normal
+        );
+        for line in ["Run pip install requests", "Fix the Rust panic in startup"] {
+            match evaluate(Surface::NeedsAttention, line) {
+                QualityVerdict::Accept { sensitivity, .. } => {
+                    assert_eq!(sensitivity, Sensitivity::Normal, "{line}");
+                }
+                QualityVerdict::Reject(r) => panic!("{line}: {r:?}"),
+            }
+        }
+        assert_eq!(
+            classify_sensitivity("Follow up after they were put on a PIP"),
+            Sensitivity::PersonalSensitive
+        );
+        let r = reasons(evaluate(
+            Surface::NeedsAttention,
+            "Follow up after they were put on a PIP",
+        ));
+        assert!(
+            r.contains(&RejectReason::SensitiveOnAmbientSurface),
+            "{r:?}"
+        );
+        assert_eq!(
+            classify_sensitivity("Check in after a panic attack"),
+            Sensitivity::PersonalSensitive
+        );
+    }
+
+    #[test]
+    fn user_interface_and_username_are_not_third_person_narration() {
+        assert!(!is_third_person_user_narration("Review the user interface"));
+        assert!(!is_third_person_user_narration(
+            "Update the username validation"
+        ));
+        for line in [
+            "Review the user interface",
+            "Update the username validation",
+        ] {
+            match evaluate(Surface::NeedsAttention, line) {
+                QualityVerdict::Accept { .. } => {}
+                QualityVerdict::Reject(r) => panic!("{line}: {r:?}"),
+            }
+        }
+        assert!(is_third_person_user_narration(SHOT_OVERWHELM));
+        assert!(is_third_person_user_narration(SHOT_FIRE));
+        assert!(is_third_person_user_narration(
+            "Ask whether the user wants a quieter morning brief"
+        ));
+    }
+
+    #[test]
+    fn dedup_key_keeps_single_digit_identifiers() {
+        assert_ne!(dedup_key("Review PR #1"), dedup_key("Review PR #2"));
+        assert_eq!(dedup_key("Review PR #1"), dedup_key("review pr 1"));
     }
 }
