@@ -3447,18 +3447,14 @@ mod tests {
         };
         assert_eq!(forget_message(id, what).unwrap(), Forgotten::Removed);
         let info = load_session(id).unwrap();
+        // Compaction summary / standing-rules artifacts stay model-only in the
+        // transcript view; the kept ask is what the person still sees.
         assert_eq!(
             message_pairs(&info)
                 .into_iter()
                 .map(|(_, text)| text)
                 .collect::<Vec<_>>(),
-            [
-                format!(
-                    "{}\n[image]",
-                    crate::compact::message_text(&summary_of("Dock."))
-                ),
-                "and the bar\n[image]".to_string()
-            ],
+            ["and the bar\n[image]".to_string()],
             "the reply is gone"
         );
         let times = user_turn_times(&info);
@@ -3879,7 +3875,6 @@ mod tests {
         assert_eq!(
             shown(id),
             pairs(&[
-                ("user", "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation."),
                 ("thought", "Roof first."),
                 ("thought", "Roof checked."),
                 ("user", "now the roof"),
@@ -3892,8 +3887,9 @@ mod tests {
         };
         assert_eq!(forget_message(id, what).unwrap(), Forgotten::Removed);
         let after = shown(id);
-        assert_eq!(after.len(), 2, "{after:?}");
-        assert_eq!(after[1], ("user".to_string(), "now the roof".to_string()));
+        // Summary artifact is hidden; with the reply gone only the ask remains.
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_eq!(after[0], ("user".to_string(), "now the roof".to_string()));
     }
 
     #[test]

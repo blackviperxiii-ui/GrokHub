@@ -154,8 +154,13 @@ pub fn tier_for_turn(
     heavy_skill: bool,
 ) -> LocalTier {
     let tokens = (text.len() as u64).div_ceil(4);
-    let action_turn = super::action_intent::classify(text, &[]).is_some();
-    let escalated = action_turn
+    // Card/task agentic asks escalate to Standard. Ordinary coding ("fix typo")
+    // stays on the Light↔Standard hot-swap from steer/difficulty/size alone.
+    let agentic_turn = matches!(
+        super::action_intent::classify(text, &[]).as_ref().map(|i| i.kind),
+        Some(super::action_intent::ActionKind::Agentic)
+    );
+    let escalated = agentic_turn
         || heavy_skill
         || steer == ladder::Steer::Harder
         || pick.is_some_and(|p| p.moved == ladder::Move::Up)

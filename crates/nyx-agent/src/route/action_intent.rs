@@ -458,6 +458,37 @@ fn short_promise_ack(lower: &str) -> bool {
 }
 
 fn promise_future_tense(lower: &str) -> bool {
+    // Progressive "I'm working on…" is a promise by itself (no extra verb).
+    const WORKING: &[&str] = &[
+        "i'm working on ",
+        "im working on ",
+        "i am working on ",
+        "we're working on ",
+        "were working on ",
+    ];
+    if WORKING.iter().any(|l| lower.contains(l)) {
+        return true;
+    }
+    // Bare progressive openings with timing ("Starting the lookup now.") —
+    // kept out of drive::announced PRESENT verbs so "Working on the tests."
+    // after a close-check does not spuriously climb.
+    const PROGRESSIVE: &[&str] = &[
+        "starting ",
+        "finishing ",
+        "building ",
+        "creating ",
+        "implementing ",
+        "completing ",
+        "handling ",
+        "checking ",
+        "running ",
+        "looking ",
+    ];
+    let timed = lower.contains(" now") || lower.contains(" again");
+    if timed && PROGRESSIVE.iter().any(|p| lower.starts_with(p) || lower.contains(&format!(". {p}")))
+    {
+        return true;
+    }
     const LEADS: &[&str] = &[
         "i'll ",
         "i will ",
@@ -468,8 +499,6 @@ fn promise_future_tense(lower: &str) -> bool {
         "give me a moment",
         "one moment",
         "starting now",
-        "i'm working on ",
-        "im working on ",
     ];
     LEADS.iter().any(|l| lower.contains(l)) && contains_action_verb(lower)
 }
@@ -503,6 +532,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::type_complexity)]
     fn action_intent_table_observed_user_and_go_aheads() {
         let cases: &[(&[&str], &str, Option<(ActionKind, bool)>)] = &[
             (
@@ -629,3 +659,5 @@ mod tests {
         );
     }
 }
+
+

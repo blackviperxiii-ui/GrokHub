@@ -362,14 +362,6 @@ const PRESENT_ACTION_VERBS: &[(&str, &str)] = &[
     ("reloading", "reload it"),
     ("searching", "search for it"),
     ("looking", "look into it"),
-    ("working", "work on it"),
-    ("finishing", "finish it"),
-    ("building", "build it"),
-    ("creating", "create it"),
-    ("starting", "start it"),
-    ("implementing", "implement it"),
-    ("completing", "complete it"),
-    ("handling", "handle it"),
 ];
 
 /// Action verbs following `"let me"`, `"i'll"`, `"i will"`, `"i'm going to"`,

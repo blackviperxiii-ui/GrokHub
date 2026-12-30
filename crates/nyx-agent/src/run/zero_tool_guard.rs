@@ -30,10 +30,11 @@ fn blocked_user_message() -> String {
     "I haven't started. I still couldn't run a tool for this — say what's missing or connect what the task needs.".to_string()
 }
 
-fn bad_zero_tool_reply(last_assistant: &str, evidence: usize) -> bool {
-    let promise = crate::route::action_intent::is_zero_tool_promise(last_assistant);
-    let done_claim = crate::drive::unbacked_done(last_assistant, evidence).is_some();
-    (promise || done_claim) && !crate::route::action_intent::is_valid_zero_tool_ending(last_assistant)
+fn bad_zero_tool_reply(last_assistant: &str) -> bool {
+    // Done-claims stay on finalize's unbacked_done path (UNBACKED_DONE_NOTE)
+    // so one reply never consumes both retries. Promises use this guard.
+    crate::route::action_intent::is_zero_tool_promise(last_assistant)
+        && !crate::route::action_intent::is_valid_zero_tool_ending(last_assistant)
 }
 
 pub(super) fn handle(
@@ -62,7 +63,7 @@ pub(super) fn handle(
         state.zero_tool_guard = ZeroToolGuard::Clarified;
         return None;
     }
-    if !bad_zero_tool_reply(last_assistant, state.evidence) {
+    if !bad_zero_tool_reply(last_assistant) {
         return None;
     }
 
