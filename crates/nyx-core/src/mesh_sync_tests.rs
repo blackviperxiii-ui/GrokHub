@@ -1878,7 +1878,7 @@ fn sync_skill_bundle_rejects_bad_paths() {
         updated_ms: 2,
         enabled: true,
         helpers: Some(vec![crate::hub_sync::SkillHelperFile {
-            rel_path: "/tmp/abs.txt".into(),
+            rel_path: "/var/abs.txt".into(),
             size: 1,
             sha256: String::new(),
             data_b64: "YQ==".into(),
