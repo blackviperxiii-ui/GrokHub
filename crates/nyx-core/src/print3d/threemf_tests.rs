@@ -2,7 +2,9 @@ use std::io::{Cursor, Write};
 
 use super::plate::Scratch;
 use super::split::{split_oversized, HostDrivers, SplitJob, SplitRoute};
-use super::threemf::{measure_3mf, read_3mf_bytes, read_obj, MeshData};
+use super::threemf::{
+    measure_3mf, profile_3mf, read_3mf_bytes, read_3mf_slice_with, read_obj, read_stl, MeshData,
+};
 
 const CORE: &str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
 const RELS: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#;
@@ -301,4 +303,129 @@ fn an_obj_face_with_a_notch_keeps_its_shape() {
         read(&crossed, "1 2 3 4").unwrap_err(),
         "invalid obj, line 5: a face crosses itself"
     );
+}
+
+fn zip_files(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut zip = zip::ZipWriter::new(Cursor::new(&mut bytes));
+    for (name, body) in files {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(body).unwrap();
+    }
+    zip.finish().unwrap();
+    bytes
+}
+
+fn model_package(more: &[(&str, &[u8])]) -> Vec<u8> {
+    let model = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><model unit="millimeter" xmlns="{CORE}"><resources>{}</resources><build><item objectid="1"/></build></model>"#,
+        solid(1, [10.0, 10.0, 10.0])
+    );
+    let mut files: Vec<(&str, &[u8])> = vec![
+        ("[Content_Types].xml", TYPES.as_bytes()),
+        ("_rels/.rels", RELS.as_bytes()),
+        ("3D/3dmodel.model", model.as_bytes()),
+    ];
+    files.extend(more.iter().copied());
+    zip_files(&files)
+}
+
+#[test]
+fn plate_gcode_is_ordered_by_plate_number_not_by_name() {
+    let bytes = model_package(&[
+        ("Metadata/plate_10.gcode", b";LAYER_CHANGE\n; plate ten\n"),
+        ("Metadata/plate_2.gcode", b";LAYER_CHANGE\n; plate two\n"),
+        ("Metadata/slice_info.config", b"<config/>"),
+    ]);
+    let info = read_3mf_bytes(&bytes).unwrap();
+    assert_eq!(
+        info.gcode_entries,
+        ["Metadata/plate_2.gcode", "Metadata/plate_10.gcode"]
+    );
+    let (gcode, slice_info) = read_3mf_slice_with(&bytes, |reader| {
+        let mut text = String::new();
+        std::io::Read::read_to_string(reader, &mut text).unwrap();
+        text
+    })
+    .unwrap()
+    .unwrap();
+    assert!(gcode.contains("plate two"), "{gcode}");
+    assert!(!gcode.contains("plate ten"), "{gcode}");
+    assert_eq!(slice_info.as_deref(), Some("<config/>"));
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+#[test]
+fn profile_reads_lowercase_metadata_and_case_variant_thumbnails() {
+    let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/><Relationship Target="/metadata/cover.png" Id="rel1" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"/></Relationships>"#;
+    let model = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><model unit="millimeter" xmlns="{CORE}"><resources>{}</resources><build><item objectid="1"/></build></model>"#,
+        solid(1, [10.0, 10.0, 10.0])
+    );
+    let bytes = zip_files(&[
+        ("[Content_Types].xml", TYPES.as_bytes()),
+        ("_rels/.rels", rels),
+        ("3D/3dmodel.model", model.as_bytes()),
+        (
+            "metadata/model_settings.config",
+            br#"<config><metadata key="Title" value="From model"/></config>"#,
+        ),
+        (
+            "metadata/project_settings.config",
+            br#"{"ProfileTitle":"From project"}"#,
+        ),
+        ("Metadata/Cover.PNG", PNG),
+    ]);
+    let profile = profile_3mf(&bytes).unwrap();
+    assert_eq!(profile.title.as_deref(), Some("From model"));
+    assert_eq!(profile.profile_title.as_deref(), Some("From project"));
+    assert_eq!(profile.thumbnails.len(), 1);
+    assert_eq!(profile.thumbnails[0].entry, "Metadata/Cover.PNG");
+    assert_eq!(profile.thumbnails[0].data, PNG);
+}
+
+fn ascii_triangle(vertices: &str) -> String {
+    format!("solid t\nfacet normal 0 0 0\nouter loop\n{vertices}endloop\nendfacet\nendsolid t\n")
+}
+
+fn binary_triangle(vertices: [[f32; 3]; 3]) -> Vec<u8> {
+    let mut bytes = vec![0u8; 80];
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 12]);
+    for vertex in vertices {
+        for value in vertex {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    bytes.extend_from_slice(&[0u8; 2]);
+    bytes
+}
+
+#[test]
+fn stl_vertices_that_are_not_finite_are_rejected() {
+    let dir = Scratch::new().unwrap();
+    let read = |name: &str, bytes: &[u8]| {
+        let path = dir.0.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        read_stl(&path)
+    };
+    let ascii_ok = ascii_triangle("vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\n");
+    assert_eq!(
+        read("ok.stl", ascii_ok.as_bytes()).unwrap().triangles.len(),
+        1
+    );
+    let binary_ok = binary_triangle([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    assert_eq!(read("ok-bin.stl", &binary_ok).unwrap().triangles.len(), 1);
+
+    let ascii_nan = ascii_triangle("vertex NaN 0 0\nvertex 1 0 0\nvertex 0 1 0\n");
+    assert!(read("nan.stl", ascii_nan.as_bytes()).is_err());
+    let ascii_inf = ascii_triangle("vertex inf 0 0\nvertex 1 0 0\nvertex 0 1 0\n");
+    assert!(read("inf.stl", ascii_inf.as_bytes()).is_err());
+
+    let binary_nan = binary_triangle([[f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    assert!(read("nan-bin.stl", &binary_nan).is_err());
+    let binary_inf = binary_triangle([[f32::INFINITY, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    assert!(read("inf-bin.stl", &binary_inf).is_err());
 }

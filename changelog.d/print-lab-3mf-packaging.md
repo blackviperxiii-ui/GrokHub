@@ -1,0 +1,1 @@
+- Print Lab: packing a sliced 3MF replaces old plate G-code, multi-plate G-code is read in plate order, 3MF metadata matches without regard to case, and STL files with NaN or infinite vertices are rejected.

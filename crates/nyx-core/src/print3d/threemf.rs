@@ -136,7 +136,7 @@ fn inspect_gcode_entries(bytes: &[u8]) -> (Vec<String>, Option<JobFacts>) {
             entries.push(name);
         }
     }
-    entries.sort();
+    entries.sort_by(|a, b| cmp_plate_gcode(a, b));
     let facts = entries.first().and_then(|first| {
         let file = archive.by_name(first).ok()?;
         JobFacts::from_gcode(BufReader::new(file)).ok().flatten()
@@ -354,6 +354,9 @@ fn parse_binary_stl(bytes: &[u8], name: Option<String>) -> Result<MeshData, Stri
                 f32::from_le_bytes([rec[off + 4], rec[off + 5], rec[off + 6], rec[off + 7]]) as f64;
             let z = f32::from_le_bytes([rec[off + 8], rec[off + 9], rec[off + 10], rec[off + 11]])
                 as f64;
+            if ![x, y, z].iter().all(|v| v.is_finite()) {
+                return Err("binary stl vertex is not a finite number".into());
+            }
             vertices.push([x, y, z]);
         }
         triangles.push([base, base + 1, base + 2]);
@@ -393,6 +396,9 @@ fn parse_ascii_stl(text: &str, name: Option<String>) -> Result<MeshData, String>
             .ok_or("ascii stl vertex missing z")?
             .parse()
             .map_err(|e| format!("ascii stl vertex z: {e}"))?;
+        if ![x, y, z].iter().all(|v| v.is_finite()) {
+            return Err("ascii stl vertex is not a finite number".into());
+        }
         let idx = vertices.len();
         vertices.push([x, y, z]);
         face.push(idx);
@@ -431,7 +437,7 @@ pub fn read_3mf_slice_with<T>(
             entries.push((name, i));
         }
     }
-    entries.sort();
+    entries.sort_by(|a, b| cmp_plate_gcode(&a.0, &b.0));
     let Some((_, index)) = entries.first() else {
         return Ok(None);
     };
@@ -658,10 +664,10 @@ pub(crate) fn profile_3mf_with_mesh(
                 metadata.extend(found);
             }
         } else if matches!(
-            name.as_str(),
-            "Metadata/model_settings.config"
-                | "Metadata/slice_info.config"
-                | "Metadata/Slic3r_PE_model.config"
+            name.to_ascii_lowercase().as_str(),
+            "metadata/model_settings.config"
+                | "metadata/slice_info.config"
+                | "metadata/slic3r_pe_model.config"
         ) {
             let xml = profile_text(&mut archive, i, &mut budget)?;
             let mut object: Option<String> = None;
@@ -738,7 +744,7 @@ pub(crate) fn profile_3mf_with_mesh(
             for (k, v) in values {
                 slicer_metadata.entry(k).or_insert(v);
             }
-        } else if name == "Metadata/project_settings.config" {
+        } else if name.eq_ignore_ascii_case("Metadata/project_settings.config") {
             let json = profile_text(&mut archive, i, &mut budget)?;
             if let Ok(value) =
                 serde_json::from_str::<serde_json::Value>(json.trim_start_matches('\u{feff}'))
@@ -789,7 +795,7 @@ pub(crate) fn profile_3mf_with_mesh(
             "Metadata/thumbnail.jpg",
             "3D/3dmodel.png",
         ]) {
-            if let Some(i) = names.iter().position(|n| n == reference) {
+            if let Some(i) = names.iter().position(|n| n.eq_ignore_ascii_case(reference)) {
                 if !chosen.iter().any(|(_, c)| *c == i) {
                     chosen.push((None, i));
                 }
@@ -1007,6 +1013,23 @@ fn plate_number(name: &str) -> Option<u32> {
         return None;
     }
     number.parse().ok()
+}
+
+/// Plate index of `Metadata/plate_<n>.gcode`, if the name has one.
+fn plate_gcode_index(name: &str) -> Option<u32> {
+    let lower = name.to_ascii_lowercase();
+    lower
+        .strip_prefix("metadata/plate_")?
+        .strip_suffix(".gcode")?
+        .parse()
+        .ok()
+}
+
+fn cmp_plate_gcode(a: &str, b: &str) -> std::cmp::Ordering {
+    match (plate_gcode_index(a), plate_gcode_index(b)) {
+        (Some(left), Some(right)) => left.cmp(&right).then_with(|| a.cmp(b)),
+        _ => a.cmp(b),
+    }
 }
 
 type ColorObjectId = (String, String);
