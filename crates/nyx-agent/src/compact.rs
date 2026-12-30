@@ -2853,7 +2853,8 @@ mod tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         run_loop(&input, history, "go", None, &mut |_| {})
     }
 
@@ -3670,7 +3671,8 @@ mod tests {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
         assert_eq!(out.stop, crate::run::StopReason::EndTurn);
         assert!(out.compacted);

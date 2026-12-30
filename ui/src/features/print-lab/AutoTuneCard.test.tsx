@@ -1,7 +1,187 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { AutoTuneCard, articulatedWords, measuredWords } from "./AutoTuneCard";
-import type { ModelAnalysis, SettingState } from "./sessionApi";
+import { AutoTuneCard, articulatedWords, measuredWords, pickedWords } from "./AutoTuneCard";
+import type { ModelAnalysis, SettingState, TuneGoal, TuneReport } from "./sessionApi";
+
+const CUBE: ModelAnalysis = {
+  sizeMm: [20.4, 20, 119.6], fitsBed: true, bodies: 1, overhangs: { steepestDeg: 0, unsupportedAreaMm2: 0 },
+  stance: { heightToBase: 1 }, thin: { thinnestWallMm: null }, joints: { printInPlace: false },
+};
+const PRESET: SettingState[] = [
+  { key: "walls", label: "Walls", group: "strength", value: 2, source: "preset" },
+  { key: "infill", label: "Infill", group: "strength", value: 15, source: "preset" },
+];
+const TUNED: SettingState[] = [
+  { key: "walls", label: "Walls", group: "strength", value: 6, source: "user", recommended: { value: 4, why: "Four walls carry the load." } },
+  { key: "infill", label: "Infill", group: "strength", value: 25, source: "ai", why: "The lid needs it.", preset: 15 },
+  { key: "layerHeight", label: "Layer height", group: "quality", value: 0.16, source: "ai", why: "Thin layers hide the steps.", preset: 0.2 },
+];
+const REPORT: TuneReport = { applied: [], keptUser: [], adjusted: [] };
+
+type Props = Parameters<typeof AutoTuneCard>[0];
+
+function card(change: Partial<Props> = {}) {
+  const onTune = vi.fn<(goal: TuneGoal) => void>();
+  const view = render(
+    <AutoTuneCard settings={PRESET} hasModel analysis={CUBE} tuned={null} tuning={false} goal="balanced" syncing={false} onTune={onTune} {...change} />,
+  );
+  const region = screen.getByRole("region", { name: "AI Auto-Tune" });
+  const lines = () => [...region.querySelectorAll(".auto-tune-summary > p")].map((p) => p.textContent);
+  return { ...view, onTune, region, lines, go: within(region).getByRole("button", { name: /Auto-Tune for Best Print|Measuring your model…/ }) };
+}
+
+describe("AutoTuneCard", () => {
+  it("with nothing picked, says what a tune does and shows no measuring", () => {
+    const { lines, go } = card({ settings: [], hasModel: false, analysis: undefined });
+    expect(lines()).toEqual(["Auto-Tune measures the model and picks layers, walls, infill, supports and temperatures for it."]);
+    expect(screen.queryByText("Measuring mesh…")).toBeNull();
+    expect(go).toBeEnabled();
+  });
+
+  it("shows a measuring pill while the picked model has no measurements, and holds the tune until the app has caught up", () => {
+    const { lines, go, rerender, onTune } = card({ analysis: undefined, syncing: true });
+    expect(lines()).toEqual([
+      "Measuring mesh…",
+      "Auto-Tune is ready once the mesh is measured. Everything else works meanwhile.",
+    ]);
+    expect(screen.getByText("Measuring mesh…")).toHaveClass("studio-pill");
+    expect(screen.getByText("Measuring mesh…")).toHaveAttribute("data-tone", "busy");
+    expect(go).toBeDisabled();
+
+    // The app answered without the measurements, which a tune takes itself.
+    rerender(<AutoTuneCard settings={PRESET} hasModel analysis={null} tuned={null} tuning={false} goal="balanced" syncing={false} onTune={onTune} />);
+    expect(lines()).toEqual([
+      "Measuring mesh…",
+      "Auto-Tune measures the model and picks layers, walls, infill, supports and temperatures for it.",
+    ]);
+    expect(go).toBeEnabled();
+
+    rerender(<AutoTuneCard settings={PRESET} hasModel analysis={CUBE} tuned={null} tuning={false} goal="balanced" syncing={false} onTune={onTune} />);
+    expect(screen.queryByText("Measuring mesh…")).toBeNull();
+    expect(lines()[0]).toBe("Your model: 20 × 20 × 120 mm and nothing that needs supports.");
+  });
+
+  it("tells syncing the presets apart from measuring the mesh", () => {
+    const { lines, go } = card({ syncing: true });
+    expect(lines()).toEqual(["Your model: 20 × 20 × 120 mm and nothing that needs supports.", "Syncing the plate and presets…"]);
+    expect(screen.queryByText("Measuring mesh…")).toBeNull();
+    expect(go).toBeDisabled();
+  });
+
+  it("says why a model couldn't be measured, in place of the pill", () => {
+    const { lines, go } = card({ analysis: null, analysisError: "This model has no shape to measure." });
+    expect(lines()).toEqual([
+      "Couldn't measure this model. This model has no shape to measure.",
+      "Auto-Tune measures the model and picks layers, walls, infill, supports and temperatures for it.",
+    ]);
+    expect(screen.queryByText("Measuring mesh…")).toBeNull();
+    expect(go).toBeEnabled();
+  });
+
+  it("tuned, counts the AI's settings for the goal and the ones the person kept", () => {
+    const { lines } = card({ settings: TUNED, tuned: REPORT, goal: "strength" });
+    expect(lines()).toEqual([
+      "Your model: 20 × 20 × 120 mm and nothing that needs supports.",
+      "The AI picked 2 settings for a strong part. The setting you chose yourself stays as you left it.",
+    ]);
+  });
+
+  it("tuned with nothing to change, says the setup already suits the goal", () => {
+    const { lines } = card({ tuned: REPORT, goal: "quality" });
+    expect(lines()[1]).toBe("This setup already suits the best finish. Nothing had to change.");
+  });
+
+  it("lists what past prints taught, then what the tune had to adjust", () => {
+    const { lines, region } = card({
+      settings: TUNED,
+      tuned: {
+        ...REPORT,
+        learned: ["Stardust PLA had stringing on a recent print, so this tune allows for it."],
+        adjusted: ["Layer height went from 0.12 to 0.16 mm, the thinnest this nozzle prints.", "Supports stay on for the 62° overhang."],
+      },
+    });
+    expect(lines().slice(2)).toEqual([
+      "Stardust PLA had stringing on a recent print, so this tune allows for it.",
+      "Layer height went from 0.12 to 0.16 mm, the thinnest this nozzle prints.",
+      "Supports stay on for the 62° overhang.",
+    ]);
+    expect(within(region).getByText(/^Stardust PLA/)).toHaveClass("auto-tune-learned");
+    expect(within(region).getByText(/^Supports stay on/)).not.toHaveClass("auto-tune-learned");
+  });
+
+  it("tunes for the goal on one click, and from the keyboard", async () => {
+    const user = userEvent.setup();
+    const { go, onTune } = card({ goal: "speed" });
+    await user.click(go);
+    expect(onTune).toHaveBeenCalledTimes(1);
+    expect(onTune).toHaveBeenLastCalledWith("speed");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    await user.tab();
+    await user.tab({ shift: true });
+    expect(go).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(onTune).toHaveBeenCalledTimes(2);
+  });
+
+  it("can't be started twice: not while it tunes, and not while the one-click run tunes for it", async () => {
+    const user = userEvent.setup();
+    const { go, onTune, rerender } = card({ tuning: true });
+    expect(go).toHaveTextContent("Measuring your model…");
+    expect(go).toBeDisabled();
+    await user.click(go);
+    rerender(<AutoTuneCard settings={PRESET} hasModel analysis={CUBE} tuned={null} tuning={false} running goal="balanced" syncing={false} onTune={onTune} />);
+    expect(go).toHaveTextContent("Auto-Tune for Best Print");
+    expect(go).toBeDisabled();
+    await user.click(go);
+    expect(onTune).not.toHaveBeenCalled();
+  });
+
+  it("is a named region whose button is described by a polite live summary, with no second live region inside", () => {
+    const { region, go } = card({ analysis: undefined, syncing: true });
+    const summary = region.querySelector(".auto-tune-summary")!;
+    expect(summary).toHaveAttribute("aria-live", "polite");
+    expect(go).toHaveAttribute("type", "button");
+    expect(go.getAttribute("aria-describedby")).toBe(summary.id);
+    expect(go).toHaveAccessibleDescription(
+      "Measuring mesh… Auto-Tune is ready once the mesh is measured. Everything else works meanwhile.",
+    );
+    // The pill is read once, by the summary that holds it.
+    expect(summary.querySelector("[role='status'], [role='alert'], [aria-live]")).toBeNull();
+    expect(go.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+  });
+
+  it("puts the changes and warnings it is given after the summary", () => {
+    const { region } = card({ children: <section aria-label="Changed settings"><button type="button">Undo all</button></section> });
+    const notes = within(region).getByRole("region", { name: "Changed settings" });
+    expect(region.querySelector(".auto-tune-summary")!.compareDocumentPosition(notes) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(region.querySelector(".auto-tune-summary")).not.toContainElement(notes);
+  });
+});
+
+describe("what the card says", () => {
+  it("names everything measured that matters for the print", () => {
+    expect(measuredWords({
+      sizeMm: [300, 120.5, 40], fitsBed: false, bodies: 3, overhangs: { steepestDeg: 61.6, unsupportedAreaMm2: 12 },
+      stance: { heightToBase: 4 }, thin: { thinnestWallMm: 0.84 }, joints: { printInPlace: false },
+    })).toBe("Your model: 300 × 121 × 40 mm, too big for this printer, 3 separate pieces, overhangs up to 62° that hang in the air, tall on a narrow base and walls as thin as 0.8 mm.");
+    expect(measuredWords({ ...CUBE, bodies: 4, joints: { printInPlace: true } }))
+      .toBe("Your model: 20 × 20 × 120 mm, joints that print in place and nothing that needs supports.");
+  });
+
+  it("counts one and many, with and without a tune", () => {
+    const ai = (n: number): SettingState[] => Array.from({ length: n }, (_, i) => ({ key: `k${i}`, label: `K${i}`, group: "g", value: i, source: "ai" as const }));
+    const own = (n: number): SettingState[] => Array.from({ length: n }, (_, i) => ({ key: `u${i}`, label: `U${i}`, group: "g", value: i, source: "user" as const }));
+    expect(pickedWords(ai(1), null, "balanced")).toBe("The AI picked 1 setting.");
+    expect(pickedWords(ai(3), REPORT, "speed")).toBe("The AI picked 3 settings for a fast print.");
+    expect(pickedWords([...ai(1), ...own(2)], REPORT, "balanced"))
+      .toBe("The AI picked 1 setting for a balanced print. The 2 settings you chose yourself stay as you left them.");
+    expect(pickedWords(own(1), null, "balanced"))
+      .toBe("Auto-Tune measures the model and picks layers, walls, infill, supports and temperatures for it. The setting you chose yourself stays as you left it.");
+  });
+});
 
 const star: ModelAnalysis = {
   sizeMm: [28, 28, 40],
@@ -29,7 +209,7 @@ describe("Auto-Tune articulated summary", () => {
 
   it("shows the summary line on the card", () => {
     render(
-      <AutoTuneCard settings={brimOff} analysis={star} tuned={null} tuning={false} goal="quality" waiting={null} onTune={vi.fn()} />,
+      <AutoTuneCard settings={brimOff} hasModel analysis={star} tuned={null} tuning={false} goal="quality" syncing={false} onTune={vi.fn()} />,
     );
     expect(screen.getByText(/This model has 4 parts that need to move, so the brim stays off/)).toBeVisible();
   });

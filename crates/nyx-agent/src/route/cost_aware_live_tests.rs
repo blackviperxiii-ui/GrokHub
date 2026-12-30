@@ -507,7 +507,8 @@ fn run_turn(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = crate::run::run_loop(&input, &mut history, ask, None, &mut |_| {});
     (out.stop, history)

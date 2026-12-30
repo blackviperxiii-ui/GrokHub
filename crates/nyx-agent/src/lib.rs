@@ -74,6 +74,8 @@ pub mod package_age;
 pub mod perm;
 pub mod personal_evolve;
 pub mod plan_room;
+pub mod plan_run;
+pub mod plan_migration;
 mod plan_skills;
 pub mod plugins;
 mod post_check;
@@ -266,9 +268,12 @@ pub use session::{
     RunGuard, SessionHead, SessionInfo, ShownRow, TurnOrigin, TurnThought, UserKind, UserLine,
     FORGET_BUSY, INTERRUPTED_HERE,
 };
+pub use plan_migration::migrate_sessions as migrate_plan_sessions;
+pub use plan_run::{begin_run as begin_plan_run, end_run as end_plan_run, PlanRunCtx};
 pub use session_tools::{
-    cancel_open_todos, match_workflow, seed_from_card, seed_from_workflow, seed_session_from_card,
-    seed_session_from_workflow, set_todo_status, todos_for, TodoItem,
+    cancel_open_todos, chat_plan_for, chat_projection, mark_plan_done, match_workflow,
+    retire_finished_for_chat, seed_from_card, seed_from_workflow, seed_session_from_card,
+    seed_session_from_workflow, set_todo_status, todos_for, StoredPlan, TodoItem,
 };
 pub use skills::{
     active_always_on, active_builtin_bodies, builtin_names, builtin_text,

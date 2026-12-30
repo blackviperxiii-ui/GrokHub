@@ -370,7 +370,8 @@ fn run_prompt(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut events = Vec::new();
     crate::perm::clear_conversation("conv");
@@ -425,7 +426,8 @@ fn chat_turn(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut events = Vec::new();
     run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
@@ -909,7 +911,8 @@ fn run_helper(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut events = Vec::new();
     crate::perm::clear_conversation("conv-helper");
@@ -1229,7 +1232,8 @@ fn a_read_only_step_runs_low_and_a_spent_budget_climbs_one_rung() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(
         &input,
@@ -1275,6 +1279,7 @@ fn a_read_only_step_runs_low_and_a_spent_budget_climbs_one_rung() {
     let input = LoopIn {
         client: &client,
         conversation_id: &conv2,
+        plan: Default::default(),
         ..input
     };
     let mut history = Vec::new();
@@ -1343,7 +1348,8 @@ fn a_reply_a_check_sends_back_climbs_the_next_step_one_rung() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(
         &input,
@@ -1415,7 +1421,8 @@ fn effort_run(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "fix the handler", None, &mut |_| {});
     crate::session_tools::invalidate_todos(&conv);
@@ -1715,7 +1722,8 @@ fn loop_on(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "read note.txt", None, &mut |_| {});
     (out, history)
@@ -1881,7 +1889,8 @@ fn a_refused_mcp_schema_is_sent_bare_and_the_step_goes_again_once() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "poke it", None, &mut |_| {});
     assert_eq!(out.stop, StopReason::EndTurn);
@@ -1978,7 +1987,8 @@ fn a_run_has_no_token_cap_and_stops_only_when_it_gets_nowhere() {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         let mut history = Vec::new();
         let mut texts = Vec::new();
         let out = run_loop(&input, &mut history, "go", None, &mut |ev| {
@@ -2150,7 +2160,8 @@ fn run_allowed(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     (out, history)
@@ -2699,7 +2710,8 @@ fn post_compact_hook_runs_only_after_success() {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         let mut history = vec![msg("user", "earlier work")];
         let pass = compact::run_compact_pass(
             &input,
@@ -2778,7 +2790,8 @@ fn background_compaction_rechecks_model_long_context_threshold() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = vec![msg("user", "old ask"), msg("assistant", "old reply")];
     let key = crate::prefix_guard::run_key(session, 1, None);
     crate::compact::bg::forget(&key);
@@ -2864,7 +2877,8 @@ fn context_overflow_compaction_clears_stale_prompt_mark() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let ask = "continue";
     let mut history = vec![msg("user", "earlier work"), msg("user", ask)];
     let mut state = TurnState::new(&input, ask, false, None, false, 1);
@@ -2974,7 +2988,8 @@ fn a_compaction_makes_every_look_new_again() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
@@ -3063,7 +3078,8 @@ fn helper_run(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
@@ -3487,7 +3503,8 @@ fn a_stale_edit_refusal_lets_the_read_it_asks_for_run_again() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     assert_eq!(out.stop, StopReason::EndTurn);
@@ -3932,7 +3949,8 @@ fn loop_refuses_write_injects_steer_and_guards_repeat_cancel_halt_cap() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     assert_eq!(out.stop, StopReason::MaxTurns);
@@ -4108,7 +4126,8 @@ fn once_on(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let mut events = Vec::new();
@@ -4229,7 +4248,8 @@ fn efforts_for(tag: &str, steps: Vec<ScriptTurn>, permits: &Answer) -> Vec<Optio
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(
         &input,
@@ -4376,7 +4396,8 @@ fn hosted_search_is_off_in_read_only_and_unattended_sessions() {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         let mut history = Vec::new();
         run_loop(
             &input,
@@ -4483,7 +4504,8 @@ fn grok_x_post_link_routes_straight_to_x_search_with_zero_duckduckgo_calls() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut events = Vec::new();
     run_loop(
@@ -4586,7 +4608,8 @@ fn local_only_and_offline_modes_make_zero_online_calls() {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         let mut history = Vec::new();
         let (mut state, _trace, _recall) = super::prepare::prepare_turn_context(
             &input,
@@ -4676,7 +4699,8 @@ fn local_only_and_offline_modes_make_zero_online_calls() {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         let mut history = Vec::new();
         let (mut state, _trace, _recall) = super::prepare::prepare_turn_context(
             &input,
@@ -5193,7 +5217,8 @@ fn drive(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let mut events = Vec::new();
@@ -6427,7 +6452,8 @@ fn a_casual_hangout_turn_offers_no_tools_and_reruns_with_tools_on_a_search_call(
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        };
+            plan: Default::default(),
+};
         let mut history = Vec::new();
         let mut events = Vec::new();
         run_loop(&input, &mut history, "hey how are you", None, &mut |ev| {
@@ -6659,7 +6685,8 @@ fn a_local_coding_turn_offers_only_code_tools() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     run_loop(
         &input,
@@ -6724,7 +6751,8 @@ fn a_local_coding_turn_offers_only_code_tools() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     run_loop(&input, &mut history, "hey how are you", None, &mut |_| {});
     let empty: Vec<Vec<String>> = vec![vec![]];
@@ -7230,7 +7258,8 @@ fn notice_is_injected_once_on_the_next_turn() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     assert_eq!(out.stop, StopReason::EndTurn);
@@ -7335,7 +7364,8 @@ fn after_a_resume_prompt_a_steer_is_the_last_user_item() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     crate::perm::clear_conversation("resume-steer-last");
     let out = run_loop(&input, &mut history, resume, None, &mut |_| {});
@@ -7689,7 +7719,8 @@ fn halt_stops_the_run_and_its_tasks_and_monitors() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     assert_eq!(out.stop, StopReason::Halted);
@@ -7781,7 +7812,8 @@ fn automation_turn(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, user_text, None, &mut |_| {});
     assert_eq!(out.stop, StopReason::EndTurn);
@@ -7924,7 +7956,8 @@ fn a_background_read_only_run_refuses_non_readonly_tools() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
@@ -8019,7 +8052,8 @@ fn pre_tool_hook_deny_blocks_and_allow_lets_a_soft_write_run() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
@@ -8104,7 +8138,8 @@ fn pre_tool_hook_deny_blocks_and_allow_lets_a_soft_write_run() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_ev| {});
     assert_eq!(out.stop, StopReason::EndTurn);
@@ -8158,7 +8193,8 @@ fn run_drive_in(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, "scan my computer", None, &mut |ev| {
@@ -9066,7 +9102,8 @@ fn run_local_script(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
@@ -9292,7 +9329,7 @@ fn written_todo_write_updates_the_list() {
         assert_eq!(rows[0].status, "in_progress");
         assert!(events.iter().any(|event| matches!(
             event,
-            LoopEvent::Todos(items)
+            LoopEvent::Todos { todos: items, .. }
                 if items.len() == 1
                     && items[0].id == "1"
                     && items[0].content == "fetch the card"
@@ -9323,6 +9360,24 @@ fn a_written_call_runs_only_from_the_reply_itself() {
     let calls = promote_written_calls(&format!("<think>Read it.</think>{call}"), &offered);
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].arguments, "{\"path\":\"a.rs\"}");
+}
+
+#[test]
+fn a_plain_shell_command_tag_promotes_to_run_terminal_command() {
+    let offered = ["run_terminal_command".to_string()];
+    let leaked = r#"<shell_command>cd "$env:USERPROFILE\Desktop\ts-harness"; node --test</shell_command>"#;
+    let calls = promote_written_calls(leaked, &offered);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "run_terminal_command");
+    let args: serde_json::Value = serde_json::from_str(&calls[0].arguments).unwrap();
+    assert_eq!(
+        args["command"].as_str(),
+        Some(r#"cd "$env:USERPROFILE\Desktop\ts-harness"; node --test"#)
+    );
+    // Not offered → not promoted (handle_written_calls nudges instead).
+    assert!(promote_written_calls(leaked, &[]).is_empty());
+    // Code fence stays an example.
+    assert!(promote_written_calls(&format!("```\n{leaked}\n```"), &offered).is_empty());
 }
 
 #[test]
@@ -9704,7 +9759,8 @@ fn talk_turn(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut events = Vec::new();
     let out = run_loop(&input, history, text, None, &mut |ev| events.push(ev));
     (out, events)
@@ -9869,7 +9925,8 @@ fn a_file_read_twice_is_trimmed_once_with_one_named_prefix_break() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, "check the log", None, &mut |ev| {
@@ -11042,7 +11099,8 @@ fn the_next_request_carries_the_sealed_reasoning_before_its_call() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "look", None, &mut |_| {});
     assert_eq!(out.stop, StopReason::EndTurn);
@@ -11129,7 +11187,8 @@ fn two_turn_image_edit_replays_tool_call_id_without_previous_response_id() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let turn1 = run_loop(&input, &mut history, "draw a fox", None, &mut |_| {});
     assert_eq!(turn1.stop, StopReason::EndTurn);
@@ -11184,7 +11243,8 @@ fn run_conv(client: &dyn ModelClient, dir: &std::path::Path, conv: &str, ask: &s
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     crate::perm::clear_conversation(conv);
     run_loop(&input, &mut Vec::new(), ask, None, &mut |_| {})
 }
@@ -11444,7 +11504,8 @@ fn run_honesty_turn(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut events = Vec::new();
     crate::perm::clear_conversation("conv");
@@ -11715,7 +11776,8 @@ fn a_steer_sent_while_the_edit_check_runs_reaches_the_next_model_call() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     crate::perm::clear_conversation("conv");
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
@@ -11810,7 +11872,8 @@ fn a_steer_sent_during_the_close_check_reaches_the_next_model_call() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(
         &input,
@@ -12593,7 +12656,8 @@ fn edit_verify_local_escalation_runs_once_before_exhausted_terminal_state() {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        },
+            plan: Default::default(),
+},
         &mut history,
         "fix bug",
         None,
@@ -12880,7 +12944,8 @@ fn heavy_skill_failed_read_replaces_ungrounded_walkthrough() {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        },
+            plan: Default::default(),
+},
         &mut history,
         "/qa-walkthrough",
         None,
@@ -13022,7 +13087,8 @@ fn code_goal_script(
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        },
+            plan: Default::default(),
+},
         &mut history,
         goal,
         None,
@@ -13187,7 +13253,8 @@ fn scripted_code_turn_use_notion_connection_calls_notion_first_without_read_file
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        },
+            plan: Default::default(),
+},
         &mut history,
         "use the notion connection to get my card",
         None,
@@ -13272,7 +13339,8 @@ fn announced_action_regression_replay_runs_on_second_step() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     input.conversation_id = &conv;
     let out = run_loop(
         &input,
@@ -13513,7 +13581,8 @@ fn mcp_search_miss_followed_by_handback_triggers_connection_reload_replay() {
             shared_client: None,
             shared_permits: None,
             shared_desktop: None,
-        },
+            plan: Default::default(),
+},
         &mut history,
         "Get my card from Notion",
         None,
@@ -14516,7 +14585,8 @@ fn climb_to_step_four(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let cause = "tool `read_file` failed twice with the same error";
     let mut tracker = crate::stall::StallTracker::default();
     let mut step_model = None;
@@ -14879,7 +14949,8 @@ fn run_asked(
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
@@ -15018,7 +15089,8 @@ fn ended_run(client: &dyn ModelClient, dir: &std::path::Path, conv: &str) -> Loo
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     run_loop(&input, &mut history, "go", None, &mut |_| {})
 }
@@ -15499,7 +15571,8 @@ fn local_model_steps_and_tool_outputs_are_checkpointed() {
         shared_client: None,
         shared_permits: None,
         shared_desktop: None,
-    };
+        plan: Default::default(),
+};
     let mut history = Vec::new();
     let out = run_loop(
         &input,

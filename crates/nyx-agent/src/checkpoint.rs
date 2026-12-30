@@ -1034,10 +1034,15 @@ fn owes_findings(brief: Option<&Brief>, evidence: usize) -> bool {
 /// has not covered in its checklist (an item completed or cancelled whose text
 /// names it). Empty for other runs and before the run did any tool work.
 pub fn uncovered(brief: Option<&Brief>, todos: &[TodoItem], evidence: usize) -> Vec<String> {
+    // Chat-only / scheduling turns never nudge todo_write for done-list gaps.
+    if todos.is_empty() && brief.is_some_and(|b| b.done.is_empty()) {
+        return Vec::new();
+    }
     let Some(b) = brief.filter(|b| {
         evidence > 0
             && b.care >= Care::Careful
             && matches!(b.intent, Intent::Task | Intent::Repair | Intent::Research)
+            && !b.done.is_empty()
     }) else {
         return Vec::new();
     };

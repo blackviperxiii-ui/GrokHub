@@ -292,6 +292,12 @@ export function SlicerTab({
     setFlow(null);
   }
 
+  /** Starts the run that stopped once more, or says why it can't start now. */
+  function retryRun() {
+    const blocked = form.current ? form.current.prepare() : "The slice settings are still loading. Try again in a moment.";
+    if (blocked !== null) setFlow({ kind: "stopped", id: ++runs.current, reason: blocked });
+  }
+
   function show(next: RailTab) {
     if (next === "send") setFlow((now) => (now?.kind === "ready" && !now.repairNote ? null : now));
     if (next !== "chat") setPane(next);
@@ -537,6 +543,7 @@ export function SlicerTab({
               percent={running && shownFlow.kind === "running" && job.id > shownFlow.after ? job.percent : null}
               onCancel={cancelRun}
               onReview={rail === "send" ? undefined : () => show("send")}
+              onRetry={retryRun}
               onDismiss={() => setFlow(null)}
             />
           )}

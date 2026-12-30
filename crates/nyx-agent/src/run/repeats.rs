@@ -260,7 +260,8 @@ pub(super) fn after_tool_batch(
         // A checkpoint between phases: name the Brief's done items still uncovered, once per change.
         state.checkpoint_at = state.evidence;
         let due = if input.depth == 0
-            && crate::session_tools::self_update::active(input.conversation_id)
+            && (crate::session_tools::self_update::active(input.conversation_id)
+                || crate::plan_run::no_playbook_todos(input.conversation_id))
         {
             Vec::new()
         } else {
