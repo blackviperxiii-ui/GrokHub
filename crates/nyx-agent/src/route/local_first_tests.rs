@@ -306,7 +306,7 @@ fn a_long_history_is_judged_by_its_trimmed_size_and_stays_as_it_was() {
     assert_eq!(sent, before);
     // Asking twice cuts nothing for later: a real fit still starts clean.
     assert!(local_fit::would_fit(&sent, 8_192));
-    let (roomy, done) = local_fit::fit(&sent, 262_144);
+    let (roomy, done) = local_fit::fit(&sent, 262_144, false, false);
     assert_eq!(done.turns_dropped, 0);
     assert_eq!(roomy.input.len(), 122);
 }

@@ -6710,6 +6710,7 @@ fn a_local_coding_turn_offers_only_code_tools() {
             "lsp".to_string(),
             "write".to_string(),
             "search_replace".to_string(),
+            "multi_edit".to_string(),
             "run_terminal_command".to_string(),
             "board_cards".to_string(),
             "todo_write".to_string(),
@@ -9966,6 +9967,104 @@ fn a_file_read_twice_is_trimmed_once_with_one_named_prefix_break() {
     assert_eq!(breaks.len(), 1, "{breaks:?}");
     assert_eq!(breaks[0].reason, crate::prefix_guard::Reason::Trim);
     assert_eq!(breaks[0].part, crate::prefix_guard::Part::Input);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_long_turn_is_trimmed_again_once_tool_outputs_add_a_quarter_of_the_window() {
+    let dir = workspace("trim-again");
+    let body: String = (0..200).map(|i| format!("log line {i:03} ok\n")).collect();
+    std::fs::write(dir.join("a.log"), &body).unwrap();
+    std::fs::write(dir.join("b.log"), body.replace("log line", "run line")).unwrap();
+    let conv = format!("trim-again-{}", std::process::id());
+    let read =
+        |id: &str, file: &str| call(id, "read_file", &format!(r#"{{"target_file":"{file}"}}"#));
+    // One turn: a.log twice, the short note.txt twice, then b.log.
+    let script = scripted(vec![
+        turn("", vec![read("a1", "a.log")]),
+        turn("", vec![read("a2", "a.log")]),
+        turn("", vec![read("n1", "note.txt")]),
+        turn("", vec![read("n2", "note.txt")]),
+        turn("", vec![read("b1", "b.log")]),
+        turn("Both logs are all ok.", Vec::new()),
+    ]);
+    let (cancel, steer) = (CancelToken::new(), SteerQueue::new());
+    let input = LoopIn {
+        client: &script,
+        workspace: &dir,
+        model: "grok-4.7",
+        effort: Some("low"),
+        system: "sys",
+        conversation_id: &conv,
+        max_turns: 0,
+        usage_base: Usage::default(),
+        cancel: &cancel,
+        steer: &steer,
+        halt: &NeverHalt,
+        gate: Gate::phase_readonly(),
+        desktop: None,
+        permits: &gate::ClosedPermits,
+        perms: None,
+        // A trim is due from 40% of this window (1_040 tokens), a second
+        // one a quarter of it (650) after the first, and a compaction at 85%.
+        context_length: 2_600,
+        tasks: None,
+        depth: 0,
+        agent_id: None,
+        shared_client: None,
+        shared_permits: None,
+        shared_desktop: None,
+    };
+    let mut history = Vec::new();
+    let mut events = Vec::new();
+    let out = run_loop(&input, &mut history, "check both logs", None, &mut |ev| {
+        events.push(ev)
+    });
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(!events
+        .iter()
+        .any(|ev| matches!(ev, LoopEvent::Compact { .. })));
+    let output = |items: &[InputItem], id: &str| -> Option<String> {
+        items.iter().find_map(|item| match item {
+            InputItem::FunctionCallOutput { call_id, output } if call_id == id => {
+                Some(output.clone())
+            }
+            _ => None,
+        })
+    };
+    let dropped = |tool: &str, by: &str| {
+        format!(
+            "[Output dropped: {tool} ran again later with the same arguments \
+             (call {by}). Use that result.]"
+        )
+    };
+    let seen = script.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 6);
+    // The second read of a.log takes the turn past 40%: the first is dropped.
+    assert_eq!(output(&seen[2], "a1"), Some(dropped("read_file", "a2")));
+    // The second read of note.txt adds a few tokens to a turn still past
+    // 40%. One trim already ran, and a quarter of the window has not come
+    // in since, so the repeat stays and the cached prompt holds.
+    assert_eq!(output(&seen[4], "n1").as_deref(), Some("1|hello native\n"));
+    assert_eq!(seen[4][..seen[3].len()], seen[3][..]);
+    // b.log brings that quarter: the turn is trimmed a second time.
+    assert_eq!(output(&seen[5], "n1"), Some(dropped("read_file", "n2")));
+    assert_eq!(output(&seen[5], "n2").as_deref(), Some("1|hello native\n"));
+    assert_eq!(output(&history, "n1"), Some(dropped("read_file", "n2")));
+    // Two trims, each a named break, in one turn.
+    let key = crate::prefix_guard::run_key(&conv, 0, None);
+    crate::prefix_guard::assert_no_unexpected_break(&key);
+    let reasons: Vec<_> = crate::prefix_guard::breaks(&key)
+        .into_iter()
+        .map(|b| b.reason)
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            crate::prefix_guard::Reason::Trim,
+            crate::prefix_guard::Reason::Trim
+        ]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
