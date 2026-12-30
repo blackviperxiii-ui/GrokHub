@@ -1751,6 +1751,44 @@ fn sync_personal_locations_requires_opt_in() {
 }
 
 #[test]
+fn sync_personal_locations_late_opt_in_delivers_with_preserved_cursors() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_app_json(serde_json::json!({
+        "theme": "dark",
+        "personalLocations": [{"name": "Harbor"}],
+        "syncPersonalLocations": true
+    }));
+    a.write_skill("alpha", "Say alpha.");
+    b.write_app_json(serde_json::json!({ "theme": "light" }));
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert!(
+        b.skill_text("alpha").unwrap().contains("Say alpha."),
+        "skills still sync while locations are withheld"
+    );
+    assert!(
+        b.app_json().get("personalLocations").is_none(),
+        "locations withheld while B has not opted in"
+    );
+    let pushed_before = cur.0.get(&(a.id.clone(), b.id.clone())).copied();
+    let pulled_before = cur.0.get(&(b.id.clone(), a.id.clone())).copied();
+    assert!(pushed_before.is_some() || pulled_before.is_some());
+    // Opt in on B without resetting cursors — previously withheld locations
+    // must still arrive.
+    b.write_app_json(serde_json::json!({
+        "theme": "light",
+        "syncPersonalLocations": true
+    }));
+    cur.sync(&b, &a, now + 1);
+    assert_eq!(
+        b.app_json()["personalLocations"][0]["name"],
+        "Harbor",
+        "late opt-in must deliver locations without a cursor reset"
+    );
+}
+
+#[test]
 fn sync_sanitize_windows_unc_linux_macos_paths_preserves_urls_and_local_copy() {
     let cfg = std::env::temp_dir().join(format!("sanitize-{}", std::process::id()));
     fs::create_dir_all(&cfg).unwrap();
@@ -2053,6 +2091,74 @@ fn sync_expired_cursor_returns_snapshot_without_resurrection() {
     assert!(
         b.skill_text("alpha").is_none(),
         "snapshot must not resurrect"
+    );
+}
+
+#[test]
+fn sync_receiver_handles_cursor_expired_without_resurrecting_gc_tombstones() {
+    let now = crate::now_ms();
+    let (a, b) = (Device::new("a"), Device::new("b"));
+    a.write_skill("alpha", "Say alpha.");
+    a.write_skill("keep", "Keep me.");
+    let mut cur = Cursors::default();
+    cur.sync(&b, &a, now);
+    assert!(b.skill_text("alpha").is_some());
+    assert!(b.skill_text("keep").is_some());
+
+    // A deletes alpha; refresh stamps a tombstone, then GC removes it from the
+    // item log so a full snapshot no longer carries an archive record.
+    fs::remove_dir_all(a.dir.join("skills/alpha")).unwrap();
+    let _ = export_page(
+        &a.store,
+        &a.dir,
+        SyncCursor::default(),
+        &a.id,
+        now + 1,
+        PAGE_BYTES,
+    )
+    .unwrap();
+    crate::sync_gc::note_peer(&a.dir, &b.id);
+    let log_raw = fs::read_to_string(a.dir.join(ITEMS_FILE)).unwrap();
+    let mut log: ItemLog = serde_json::from_str(&log_raw).unwrap();
+    let rev = log.items.get("skill:alpha").map(|m| m.rev).unwrap();
+    let gone_at = log.items.get("skill:alpha").and_then(|m| m.gone_at_ms);
+    crate::sync_gc::record_ack(&a.dir, &b.id, rev, 0, now);
+    let mut gc_map = std::collections::BTreeMap::new();
+    gc_map.insert("skill:alpha".into(), (rev, gone_at));
+    let later = now + crate::sync_gc::GC_FALLBACK_MS + 5;
+    let removed = crate::sync_gc::collect_tombstones(&a.dir, &mut gc_map, later);
+    assert!(removed.contains(&"skill:alpha".to_string()));
+    log.items.remove("skill:alpha");
+    fs::write(a.dir.join(ITEMS_FILE), serde_json::to_vec_pretty(&log).unwrap()).unwrap();
+
+    let page = export_page_for(
+        &a.store,
+        &a.dir,
+        SyncCursor { amr: 0, items: 1 },
+        &a.id,
+        later,
+        PAGE_BYTES,
+        Some(b.id.as_str()),
+        &crate::hub_sync::SyncCaps {
+            chat_state: true,
+            personal_locations: false,
+        },
+    )
+    .unwrap();
+    assert!(page.delta.cursor_expired);
+    assert!(
+        !page.delta.skills.iter().any(|s| s.name == "alpha"),
+        "GC'd tombstone must be absent from the snapshot"
+    );
+    apply_page_from(&b.store, &b.dir, &page.delta, later, &a.id).unwrap();
+    assert!(
+        b.skill_text("alpha").is_none(),
+        "receiver must drop GC'd remote skill on cursor_expired"
+    );
+    assert!(
+        b.skill_text("keep")
+            .is_some_and(|t| t.contains("Keep me.")),
+        "live snapshot skills stay"
     );
 }
 

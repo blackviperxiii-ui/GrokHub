@@ -26,7 +26,8 @@
 - Devices fleet links, `src-tauri/src/chat_tabs.rs` stamps, `HttpPeerLink` caps.
 ## Non-obvious
 - Delete that observed the current HLC wins; a concurrent edit is kept as `{id}-conflict-{ts}`.
-- `personalLocations` travels only when both sides set `syncPersonalLocations`. Device-local prefs stay local.
+- `personalLocations` travels only when both sides set `syncPersonalLocations`. Device-local prefs stay local. A late receiver opt-in re-emits withheld locations even when the items cursor already passed them (`held_by` stops repeat sends).
+- `cursor_expired` snapshots export without `skip_echo`; receivers reconcile omitted remote skills/chats so GC'd tombstones cannot resurrect.
 - Skill body and enabled use independent HLCs. Attachment blob failure retries; outbound push still runs.
 - Lock order: policy gate → item-log → pending; never hold the policy gate across network I/O.
 ## See also

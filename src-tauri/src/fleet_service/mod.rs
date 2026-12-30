@@ -507,7 +507,7 @@ pub(crate) async fn get_sync_personal_locations(
             false,
         ))
     })
-    .await
+    .await?
 }
 
 #[tauri::command]
