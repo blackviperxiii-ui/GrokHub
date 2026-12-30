@@ -70,4 +70,29 @@ describe("Studio scroll", () => {
     expect(getComputedStyle(page).overflowY).toBe("auto");
     expect(getComputedStyle(page.querySelector(".studio-plate")!).overflowY).not.toBe("auto");
   });
+
+  it("bounds Prepare-to-print Details scrolling inside its own pre without trapping page scroll", () => {
+    const page = mountStudio("wide");
+    const inspector = page.querySelector(".studio-inspector")!;
+    const foot = document.createElement("div");
+    foot.className = "studio-foot";
+    foot.innerHTML = `
+      <section class="studio-flow" data-kind="stopped">
+        <div class="studio-flow-row"><p role="alert">Stopped before the print.</p></div>
+        <details class="studio-flow-details" open>
+          <summary>Details</summary>
+          <div class="studio-flow-details-body">
+            <pre><code>retraction_distances_when_cut: 30 not in range [10, 18]</code></pre>
+          </div>
+        </details>
+      </section>
+    `;
+    inspector.appendChild(foot);
+    const pre = foot.querySelector("pre")!;
+    const style = getComputedStyle(pre);
+    expect(style.overflowY).toBe("auto");
+    expect(style.overflowX).toBe("hidden");
+    expect(style.overscrollBehavior).toBe("contain");
+    expect(style.whiteSpace).toBe("pre-wrap");
+  });
 });

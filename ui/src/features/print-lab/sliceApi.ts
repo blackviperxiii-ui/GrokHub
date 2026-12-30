@@ -80,6 +80,14 @@ export interface SliceRequest {
   skipCalibration?: boolean;
 }
 
+export interface SettingRepair {
+  key: string;
+  label: string;
+  oldValue: string;
+  newValue: string;
+  reason: string;
+}
+
 export type SliceState =
   | { state: "running"; percent: number | null; message: string }
   | {
@@ -106,8 +114,10 @@ export type SliceState =
       }[];
       calibration: boolean;
       keepSlots?: boolean;
+      repairNote?: string;
+      repairs?: SettingRepair[];
     }
-  | { state: "failed"; error: string }
+  | { state: "failed"; error: string; details?: string }
   | { state: "stopped" };
 
 export type SliceJob = { id: number; model: string } & SliceState;

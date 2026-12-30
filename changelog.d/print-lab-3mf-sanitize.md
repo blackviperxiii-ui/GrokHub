@@ -1,0 +1,1 @@
+- Print Lab: sanitize foreign and out-of-range 3MF slicer settings before running OrcaSlicer, retry validation failures at most once, and show plain-words slice errors with expandable raw CLI output.

@@ -263,8 +263,8 @@
   border: 1px solid #e7e9ea;
   border-radius: 8px;
   background: var(--bg, #0f1114);
-  /* Clears the button bar that stays at the bottom of a small window. */
-  scroll-margin-block: 130px;
+  /* Clears the button bar (plus any Prepare-to-print note) at the bottom of a small window. */
+  scroll-margin-block: 210px;
 }
 
 .send-approval h4 {
