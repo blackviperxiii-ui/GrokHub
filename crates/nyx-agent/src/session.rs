@@ -421,11 +421,12 @@ pub fn history_generation() -> u64 {
 
 /// Notify listeners that session files changed outside `session.rs` (for example, mesh sync).
 pub fn notify_history_changed() {
-    bump_history();
+    history_gen().fetch_add(1, Ordering::Relaxed);
 }
 
 fn bump_history() {
-    history_gen().fetch_add(1, Ordering::Relaxed);
+    notify_history_changed();
+    nyx_core::sync_signal::local_write();
 }
 
 fn tombstoned(id: &str) -> bool {
@@ -1887,7 +1888,9 @@ fn kept_to_top_map(records: &[Record], comp_i: usize) -> HashMap<usize, usize> {
         .rposition(|r| matches!(r, Record::Usage { .. }))
         .map_or(0, |u| u + 1);
     let mut map = HashMap::new();
-    let pair_region = |kept_js: &[usize], range: std::ops::Range<usize>, map: &mut HashMap<usize, usize>| {
+    let pair_region = |kept_js: &[usize],
+                       range: std::ops::Range<usize>,
+                       map: &mut HashMap<usize, usize>| {
         let tops: Vec<usize> = records[range.clone()]
             .iter()
             .enumerate()
@@ -1898,9 +1901,9 @@ fn kept_to_top_map(records: &[Record], comp_i: usize) -> HashMap<usize, usize> {
             let Some(target) = items.get(j) else {
                 continue;
             };
-            if let Some(pos) = tops[..left].iter().rposition(|&ti| {
-                matches!(&records[ti], Record::Item(item) if shows_same(item, target))
-            }) {
+            if let Some(pos) = tops[..left].iter().rposition(
+                |&ti| matches!(&records[ti], Record::Item(item) if shows_same(item, target)),
+            ) {
                 map.insert(j, tops[pos]);
                 left = pos;
             }
@@ -3601,9 +3604,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "continue
-[image]".to_string(),
+[image]"
+                    .to_string(),
                 "continue
-[image]".to_string(),
+[image]"
+                    .to_string(),
             ]
         );
         // Forget the earlier "continue" (later=1 from the end of model asks).
@@ -3622,7 +3627,8 @@ mod tests {
         assert_eq!(
             asks,
             ["continue
-[image]".to_string()],
+[image]"
+                .to_string()],
             "later continue must survive: {asks:?}"
         );
         assert!(

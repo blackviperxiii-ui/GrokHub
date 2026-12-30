@@ -153,9 +153,7 @@ fn read_from_db(conn: &rusqlite::Connection) -> Result<ItemLog, String> {
                     ItemMeta {
                         rev: r.get::<_, i64>(1)? as u64,
                         digest: r.get(2)?,
-                        gone_at_ms: r
-                            .get::<_, Option<i64>>(3)?
-                            .map(|v| v as u64),
+                        gone_at_ms: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
                     },
                 ))
             })
@@ -171,7 +169,9 @@ fn read_from_db(conn: &rusqlite::Connection) -> Result<ItemLog, String> {
             .prepare("SELECT session_id, generation FROM chat_resume")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            })
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (sid, generation) = row.map_err(|e| e.to_string())?;
@@ -244,7 +244,7 @@ pub fn items_sqlite_path(config_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     #[test]
     fn sync_item_log_storage_migration_preserves_logid() {
         let dir = std::env::temp_dir().join(format!(
@@ -257,8 +257,11 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let mut log = ItemLog::default();
-        log.cursor = 42;
+        let mut log = ItemLog {
+            cursor: 42,
+            applied_sync_resume_generation: 3,
+            ..ItemLog::default()
+        };
         log.items.insert(
             "chat:shell-abc".into(),
             ItemMeta {
@@ -275,7 +278,6 @@ mod tests {
                 gone_at_ms: Some(99),
             },
         );
-        log.applied_sync_resume_generation = 3;
         log.applied_chat_resume_generations
             .insert("shell-abc".into(), 2);
 
@@ -283,7 +285,10 @@ mod tests {
         crate::work_file::write_private_atomic(&json_path(&dir), &body).unwrap();
 
         assert!(ensure_migrated(&dir).unwrap());
-        assert!(!json_path(&dir).is_file(), "legacy JSON removed after verify");
+        assert!(
+            !json_path(&dir).is_file(),
+            "legacy JSON removed after verify"
+        );
         assert!(sqlite_path(&dir).is_file());
 
         let loaded = read_item_log(&dir).unwrap();

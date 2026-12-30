@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({
   unpairFleetPeer: vi.fn<(hubId: string) => Promise<FleetLink[]>>(),
   getFleetService: vi.fn<() => Promise<FleetServiceView>>(),
   setFleetService: vi.fn<(on: boolean) => Promise<FleetServiceView>>(),
+  onSyncApplied: vi.fn(() => Promise.resolve(() => {})),
 }));
 
 vi.mock("../../api", () => api);

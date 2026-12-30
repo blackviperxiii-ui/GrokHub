@@ -177,10 +177,22 @@ pub fn edit(config_dir: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> 
     let _in_process = IN_PROCESS.lock().unwrap_or_else(|e| e.into_inner());
     let _file = lock_file(config_dir)?;
     let mut map = read(config_dir)?;
+    let synced = |map: &Map<String, Value>| {
+        SAFE_APP_PREF_KEYS
+            .iter()
+            .map(|key| map.get(*key).cloned())
+            .collect::<Vec<_>>()
+    };
+    let before = synced(&map);
     change(&mut map);
     single_voice(&mut map);
+    let wakes_sync = synced(&map) != before;
     let text = serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?;
-    crate::pulse_writer::write_atomic(&path(config_dir), &text)
+    crate::pulse_writer::write_atomic(&path(config_dir), &text)?;
+    if wakes_sync {
+        crate::sync_signal::local_write();
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getFleetLinks,
   getFleetService,
+  onSyncApplied,
   setFleetService,
   syncFleetPeer,
   unpairFleetPeer,
@@ -25,6 +26,7 @@ export const LINK_STATUS_LABELS: Record<FleetLink["status"], string> = {
 
 export const SYNC_STATE_LABELS: Record<NonNullable<FleetLink["syncState"]>, string> = {
   idle: "Waiting to sync",
+  syncing: "Syncing…",
   synced: "Synced",
   offline_queued: "Queued offline",
   paused: "Sync paused (memory locked)",
@@ -143,7 +145,20 @@ export function FleetLinksCard({
     if (!shown) return;
     refresh();
     getFleetService().then(setService, () => setService(null));
-    return startPoll(refresh, { intervalMs: LINK_POLL_MS });
+    const stopPoll = startPoll(refresh, { intervalMs: LINK_POLL_MS });
+    let stopListen: (() => void) | undefined;
+    let dropped = false;
+    void onSyncApplied(() => {
+      refresh();
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stopListen = unlisten;
+    }).catch(() => {});
+    return () => {
+      dropped = true;
+      stopPoll();
+      stopListen?.();
+    };
   }, [refresh, refreshKey, shown]);
 
   const filtered = useMemo(() => {

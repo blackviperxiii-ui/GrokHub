@@ -9,6 +9,7 @@ import {
   getHaltKeys,
   getLibrary,
   getSettings,
+  onSyncApplied,
   saveSettings,
   setApiKey,
   setAutostart,
@@ -199,6 +200,25 @@ export function Settings({
         if (seq === loadSeq.current) fail(err);
       },
     );
+    let stop: (() => void) | undefined;
+    let dropped = false;
+    void onSyncApplied((applied) => {
+      if (!applied.prefs) return;
+      const nextSeq = ++loadSeq.current;
+      getSettings().then(
+        (next) => {
+          if (nextSeq === loadSeq.current) setSettings(next);
+        },
+        () => {},
+      );
+    }).then((unlisten) => {
+      if (dropped) unlisten();
+      else stop = unlisten;
+    }).catch(() => {});
+    return () => {
+      dropped = true;
+      stop?.();
+    };
   }, [fail, shown, landed]);
 
   function retryLoad() {

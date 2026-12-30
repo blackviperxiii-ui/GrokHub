@@ -1,0 +1,1 @@
+- Sync 04: scan cache, ranged blobs with resumable chunk bitmaps, lazy attachments, SQLite item log, one AMR backup and FTS rebuild per pass, event-driven wakes with battery/gaming throttle, live Settings/memory reload, and LAN→Tailscale→Relay transport upgrades with typed connection errors.

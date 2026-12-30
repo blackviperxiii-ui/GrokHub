@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::mesh_chat::{self, BLOB_CHUNK_BYTES, BLOBS_DIR, MAX_ATTACHMENT_BYTES};
+use crate::mesh_chat::{self, BLOBS_DIR, BLOB_CHUNK_BYTES, MAX_ATTACHMENT_BYTES};
 
 pub const BLOB_INDEX_FILE: &str = "mesh-blob-index.json";
 /// Auto-pull attachments at or below this size (1 MiB).
@@ -141,11 +141,7 @@ pub fn record(config_dir: &Path, sha256: &str, path: &Path, now_ms: u64) {
 }
 
 /// Read only `[offset, offset+max_bytes)` via seek (no full-file read).
-pub fn read_range(
-    path: &Path,
-    offset: u64,
-    max_bytes: usize,
-) -> Result<(Vec<u8>, u64), String> {
+pub fn read_range(path: &Path, offset: u64, max_bytes: usize) -> Result<(Vec<u8>, u64), String> {
     let mut file = File::open(path).map_err(|e| format!("open blob: {e}"))?;
     let total = file
         .metadata()
@@ -170,7 +166,7 @@ pub fn chunk_count(total_size: u64) -> usize {
     if total_size == 0 {
         return 0;
     }
-    ((total_size + BLOB_CHUNK_BYTES as u64 - 1) / BLOB_CHUNK_BYTES as u64) as usize
+    total_size.div_ceil(BLOB_CHUNK_BYTES as u64) as usize
 }
 
 pub fn chunk_index(offset: u64) -> usize {
@@ -208,7 +204,7 @@ pub struct ChunkBitmap {
 
 impl ChunkBitmap {
     pub fn new(chunks: usize) -> Self {
-        let bytes = (chunks + 7) / 8;
+        let bytes = chunks.div_ceil(8);
         Self {
             bits: vec![0u8; bytes],
         }
@@ -240,7 +236,8 @@ impl ChunkBitmap {
     }
 
     pub fn from_base64(s: &str) -> Option<Self> {
-        let bits = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s.trim()).ok()?;
+        let bits =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s.trim()).ok()?;
         Some(Self { bits })
     }
 }
@@ -331,10 +328,9 @@ pub fn write_chunk_at(
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(part, fs::Permissions::from_mode(0o600));
         }
-        if total_size > 0 {
-            file.set_len(total_size)
-                .map_err(|e| format!("resize partial blob: {e}"))?;
-        }
+        // Grow with writes (and seeks for out-of-order chunks). Do not
+        // pre-size to total_size: that made incomplete parts look finished.
+        let _ = total_size;
         file.seek(SeekFrom::Start(0))
             .map_err(|e| format!("seek: {e}"))?;
         file.write_all(data)
@@ -343,13 +339,11 @@ pub fn write_chunk_at(
     }
     let mut file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(part)
         .map_err(|e| format!("open partial blob: {e}"))?;
-    if file.metadata().map(|m| m.len()).unwrap_or(0) < total_size {
-        file.set_len(total_size)
-            .map_err(|e| format!("resize partial blob: {e}"))?;
-    }
+    let _ = total_size;
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("seek: {e}"))?;
     file.write_all(data)
@@ -444,13 +438,15 @@ pub fn now_ms() -> u64 {
 
 /// Whether an attachment should auto-pull on metadata apply.
 pub fn should_auto_pull(size: u64) -> bool {
-    size <= LAZY_AUTO_PULL_MAX_BYTES && size <= MAX_ATTACHMENT_BYTES
+    // LAZY_AUTO_PULL_MAX_BYTES is below the attachment cap, so one check.
+    let _ = MAX_ATTACHMENT_BYTES;
+    size <= LAZY_AUTO_PULL_MAX_BYTES
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-        use std::io::Write;
+    use std::io::Write;
 
     #[test]
     fn sync_blob_index_reads_only_requested_range() {
@@ -484,7 +480,10 @@ mod tests {
         let (chunk, total) = read_range(&found, offset, 64 * 1024).unwrap();
         assert_eq!(total, data.len() as u64);
         assert_eq!(chunk.len(), 64 * 1024);
-        assert_eq!(&chunk[..], &data[offset as usize..offset as usize + 64 * 1024]);
+        assert_eq!(
+            &chunk[..],
+            &data[offset as usize..offset as usize + 64 * 1024]
+        );
         assert!(
             blob_bytes_read() <= 64 * 1024 + 4096,
             "must not read the whole file; got {}",

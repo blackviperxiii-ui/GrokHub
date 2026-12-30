@@ -1572,13 +1572,31 @@ pub fn receive_blob_chunk(
 
     crate::mesh_blob_index::write_chunk_at(&part, chunk.offset, &decoded, chunk.total_size)?;
 
-    if bitmap.bits.is_empty() && chunks_n > 0 {
-        bitmap = crate::mesh_blob_index::ChunkBitmap::new(chunks_n);
-    }
-    if chunks_n > 0 {
+    // Only mark a chunk complete when writes have reached the end of its
+    // span. Do not persist an empty bitmap: sequential mid-chunk progress
+    // resumes from the part file's length instead.
+    let chunk_start = (idx as u64) * BLOB_CHUNK_BYTES as u64;
+    let chunk_end = chunk_start
+        .saturating_add(BLOB_CHUNK_BYTES as u64)
+        .min(chunk.total_size);
+    let covers_chunk = end >= chunk_end;
+    if chunks_n > 0 && covers_chunk {
+        if bitmap.bits.is_empty() {
+            bitmap = crate::mesh_blob_index::ChunkBitmap::new(chunks_n);
+        }
         bitmap.set(idx);
         if idx < manifest.chunk_hashes.len() {
-            manifest.chunk_hashes[idx] = chunk_hash;
+            use std::io::Seek;
+            let span_len = chunk_end.saturating_sub(chunk_start) as usize;
+            let mut full = vec![0u8; span_len];
+            let mut file = fs::File::open(&part).map_err(|e| format!("open part: {e}"))?;
+            file.seek(std::io::SeekFrom::Start(chunk_start))
+                .map_err(|e| format!("seek part: {e}"))?;
+            file.read_exact(&mut full)
+                .map_err(|e| format!("read part span: {e}"))?;
+            manifest.chunk_hashes[idx] = crate::mesh_blob_index::chunk_sha256(&full);
+        } else {
+            let _ = chunk_hash;
         }
         crate::mesh_blob_index::save_bitmap(config_dir, &chunk.sha256, &bitmap)?;
         crate::mesh_blob_index::save_manifest(config_dir, &chunk.sha256, &manifest)?;
@@ -1605,8 +1623,14 @@ pub fn receive_blob_chunk(
         .map_err(|e| format!("read completed blob: {e}"))?;
     if all.len() as u64 != chunk.total_size || sha256_bytes(&all) != chunk.sha256 {
         let _ = fs::remove_file(&part);
-        let _ = fs::remove_file(crate::mesh_blob_index::bitmap_path(config_dir, &chunk.sha256));
-        let _ = fs::remove_file(crate::mesh_blob_index::manifest_path(config_dir, &chunk.sha256));
+        let _ = fs::remove_file(crate::mesh_blob_index::bitmap_path(
+            config_dir,
+            &chunk.sha256,
+        ));
+        let _ = fs::remove_file(crate::mesh_blob_index::manifest_path(
+            config_dir,
+            &chunk.sha256,
+        ));
         return Err("attachment blob hash mismatch".into());
     }
 
@@ -1625,7 +1649,9 @@ pub fn receive_blob_chunk(
             crate::mesh_blob_index::now_ms(),
         );
         let mut cache = crate::mesh_scan_cache::load(config_dir);
-        cache.invalidate_path(&crate::mesh_scan_cache::ScanCache::rel_key(config_dir, &dest));
+        cache.invalidate_path(&crate::mesh_scan_cache::ScanCache::rel_key(
+            config_dir, &dest,
+        ));
         let _ = crate::mesh_scan_cache::save(config_dir, &cache);
         written_targets.push((
             target.session_id.clone(),
@@ -1635,8 +1661,14 @@ pub fn receive_blob_chunk(
         ));
     }
     let _ = fs::remove_file(&part);
-    let _ = fs::remove_file(crate::mesh_blob_index::bitmap_path(config_dir, &chunk.sha256));
-    let _ = fs::remove_file(crate::mesh_blob_index::manifest_path(config_dir, &chunk.sha256));
+    let _ = fs::remove_file(crate::mesh_blob_index::bitmap_path(
+        config_dir,
+        &chunk.sha256,
+    ));
+    let _ = fs::remove_file(crate::mesh_blob_index::manifest_path(
+        config_dir,
+        &chunk.sha256,
+    ));
     list.retain(|p| p.sha256 != chunk.sha256);
     write_pending_locked(config_dir, &list)?;
     Ok(BlobReceiveOutcome {

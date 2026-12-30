@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 thread_local! {
     static PASS_DEPTH: Cell<u32> = const { Cell::new(0) };
     static AMR_BACKUP_DONE: Cell<bool> = const { Cell::new(false) };
-    static FTS_DIRTY: RefCell<BTreeSet<String>> = RefCell::new(BTreeSet::new());
+    static FTS_DIRTY: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
     static FTS_FULL: Cell<bool> = const { Cell::new(false) };
     static CATCHUP: Cell<bool> = const { Cell::new(false) };
     static REFRESH_DONE: Cell<bool> = const { Cell::new(false) };

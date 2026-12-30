@@ -515,8 +515,7 @@ fn apply_resume_bumps(
                 }
             }
         }
-        log.applied_chat_resume_generations
-            .insert(id, resume_gen);
+        log.applied_chat_resume_generations.insert(id, resume_gen);
         dirty = true;
     }
     if policy.sync_resume_generation > log.applied_sync_resume_generation {
@@ -980,9 +979,8 @@ pub fn apply_page(
             }
             let header_id = rec.header.as_ref().map(|h| h.id.as_str());
             if !crate::chat_sync_policy::chat_sync_allowed(&policy, &rec.id)
-                || header_id.is_some_and(|hid| {
-                    !crate::chat_sync_policy::chat_sync_allowed(&policy, hid)
-                })
+                || header_id
+                    .is_some_and(|hid| !crate::chat_sync_policy::chat_sync_allowed(&policy, hid))
             {
                 continue;
             }
@@ -1361,7 +1359,11 @@ pub fn sync_with_peer(
             break;
         }
         let page = link.pull(cursors.pulled, page_bytes)?;
-        let report = apply_page(me.store, me.config_dir, &page.delta, now_ms)?;
+        let report = {
+            // Peer data must not wake a local-write sync loop.
+            let _remote = crate::sync_signal::remote_apply();
+            apply_page(me.store, me.config_dir, &page.delta, now_ms)?
+        };
         run.pages_pulled += 1;
         cursors.pulled = page.next;
         save(cursors, &report);
@@ -1437,10 +1439,7 @@ pub fn sync_with_peer(
                         let n = crate::mesh_blob_index::chunk_count(probe.total_size);
                         for i in 0..n {
                             if !bitmap.get(i) {
-                                next_offsets.push(
-                                    (i as u64)
-                                        * mesh_chat::BLOB_CHUNK_BYTES as u64,
-                                );
+                                next_offsets.push((i as u64) * mesh_chat::BLOB_CHUNK_BYTES as u64);
                             }
                         }
                     }
@@ -1495,6 +1494,7 @@ pub fn sync_with_peer(
         }
     }
     run.pages_pushed = pushed;
+    crate::sync_signal::remote_applied(crate::sync_signal::Applied::of(&run.applied), catchup);
     Ok(run)
 }
 
@@ -1508,9 +1508,9 @@ fn strip_excluded_from_page(config_dir: &Path, page: &mut SyncPage) {
                 .as_ref()
                 .is_none_or(|h| crate::chat_sync_policy::chat_sync_allowed(&policy, &h.id))
     });
-    page.delta.attachments.retain(|a| {
-        crate::chat_sync_policy::chat_sync_allowed(&policy, &a.session_id)
-    });
+    page.delta
+        .attachments
+        .retain(|a| crate::chat_sync_policy::chat_sync_allowed(&policy, &a.session_id));
 }
 
 fn merge_report(total: &mut ApplyReport, page: ApplyReport) {
