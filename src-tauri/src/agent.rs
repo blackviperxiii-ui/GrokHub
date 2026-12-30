@@ -38,6 +38,8 @@ fn casual_plan_turn(text: &str) -> bool {
             planned_tools: 0,
             plan_mode: false,
             prior: None,
+            // No chat history in scope here; empty matches AskContext::default().
+            prior_user: &[],
         },
     );
     // A money or health decision can read as everyday chat. It is not casual.
