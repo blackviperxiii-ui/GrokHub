@@ -1547,7 +1547,7 @@ mod tests {
         assert!(!slot.on);
         let shown = slot.row.as_ref().unwrap();
         assert_eq!((shown.id.as_str(), shown.state), (CODER, "download"));
-        assert_eq!(slot.size.as_deref(), Some("9.0 GB"));
+        assert_eq!(slot.size.as_deref(), Some("8.4 GB"));
         assert_eq!(slot.note, None);
         let l = off.lineup.unwrap();
         assert!(!l.ids.iter().any(|id| id == CODER));
