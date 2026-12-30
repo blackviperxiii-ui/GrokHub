@@ -1,1 +1,0 @@
-- Code graph and repo map: detect edits even when file size and modification time stay the same, update only affected graph edges, and select files by focus, recent changes, and Git history when a workspace exceeds the file limit.

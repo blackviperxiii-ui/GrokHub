@@ -1,1 +1,0 @@
-- Auto keeps casual chat on your computer: it starts an installed local model instead of using the cloud, judges a long chat by its trimmed size, and comes back after a cloud turn. Keep Local now holds for the rest of the chat, and the footer names the real reason when a reply uses the cloud.

@@ -1,2 +1,0 @@
-- OpenRouter Free: pick "Free — automatic" or one free model in the chat box. The list of free models comes from OpenRouter itself, and a turn moves to the next free model when one is gone, down or busy. Free mode never uses a paid model or paid add-on.
-- OpenRouter Free: Settings → AI models shows the free models in the order they are tried, with a Refresh button and a Yes / No switch for models that keep prompts but don't train on them. Models that train on prompts stay out when your OpenRouter account says so.

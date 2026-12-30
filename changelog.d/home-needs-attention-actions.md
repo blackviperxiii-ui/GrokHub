@@ -1,1 +1,0 @@
-- Home: Open in chat, Pause print, Resume print and Resume run in Needs attention act on one click. Pause, Resume and Cancel print now go straight to the printer and show its real answer, with Try again when something fails; Cancel print still asks once. Resume run now continues the run in its chat.

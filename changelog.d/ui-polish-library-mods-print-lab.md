@@ -1,1 +1,0 @@
-- Polished Library, Mods, and Print Lab secondary tabs (Filament Ledger, Print History, Halot Resin, and Model Library) with cohesive card surfaces, aligned toolbars, refined active/hover states, responsive split panes, and framed empty/loading states without nested scroll traps.
