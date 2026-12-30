@@ -116,7 +116,8 @@ pub struct PastPrints {
     /// How much of the warping in `seen` was on this printer. The rest was on
     /// another one, which says less about this one.
     pub warped_here: usize,
-    /// The problems in `seen` that only Vision Guard reported.
+    /// The problems in `seen` that Vision Guard reported at least once and
+    /// the person hasn't answered.
     pub by_vision: BTreeSet<Outcome>,
 }
 
