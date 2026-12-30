@@ -1,5 +1,13 @@
 import { errorText } from "./errorText";
-import { Fragment, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   getFeedPrompt,
   getPulse,
@@ -22,6 +30,7 @@ import {
   type PulseChip,
   type PulseIdea,
   type PulsePage,
+  type PulsePost,
   type PulseReviewDone,
   type PulseTidyPreview,
 } from "./api";
@@ -31,6 +40,13 @@ import { externalUrlOk, openExternal } from "./external";
 import { FeedCard, IdeaRow, SkeletonRows } from "./FeedCard";
 import { SavedPage } from "./SavedPage";
 import { PulsePrints } from "./features/pulse-prints/PulsePrints";
+import {
+  groupPulseByLocalDay,
+  pulseDayMarkers,
+  recheckPulseClock,
+  usePulseClock,
+  type PulseDayMarker,
+} from "./pulseDays";
 import { FixWindow } from "./PulseFix";
 import { LiveWindow } from "./PulseLive";
 import { startPoll } from "./features/poll/startPoll";
@@ -54,6 +70,8 @@ export const UNDO_NOTE = "Restored.";
 export const SKILL_ADDED = "Skill added. It is on the Skills page.";
 export const FOR_YOU_LABEL = "For You";
 export const DAY_END = "That's all for today";
+/** Shown in Today's place when the feed has posts but none dated today. */
+export const NO_POSTS_TODAY = "No posts yet today";
 export const ADD_INTERESTS = "Add interests";
 export const IGNORED_NOTE = "Hidden for now.";
 /** While Pulse is open, how often it looks for new posts. */
@@ -100,6 +118,27 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
 }
 
 type Tab = "feed" | "ideas" | "saved" | "prints";
+
+/** Before the first page lands: one shared empty feed, so grouping stays memoized. */
+const NO_POSTS: readonly PulsePost[] = [];
+
+/** A day heading, the day-end divider or the empty-today line, as a feed list row.
+ * None of them is a tab stop, so j/k and Tab pass straight over. */
+function DayMarker({ marker }: { marker: PulseDayMarker }) {
+  if (marker.kind === "divider") {
+    return (
+      <li className="day-end" role="separator" aria-label={DAY_END}>
+        {DAY_END}
+      </li>
+    );
+  }
+  if (marker.kind === "emptyToday") return <li className="day-empty">{NO_POSTS_TODAY}</li>;
+  return (
+    <li className="day-head" data-day={marker.key}>
+      <h3>{marker.label}</h3>
+    </li>
+  );
+}
 
 /** The Feed instructions sheet: one free-text box, Cancel and Save. */
 function Instructions({
@@ -338,6 +377,8 @@ export function Pulse({
   /** A look that found the page: the first-look error, if any, goes with it. */
   const landed = useCallback(
     (next: PulsePage) => {
+      // A page that arrives on a new day is grouped for that day at once.
+      recheckPulseClock();
       setPage(next);
       if (failedLoad.current) {
         failedLoad.current = false;
@@ -411,6 +452,9 @@ export function Pulse({
   // New posts land in the background; look once a minute while Pulse is open.
   useEffect(() => {
     return startPoll(() => {
+      // The date or the time zone may have changed since the last look; this
+      // regroups the posts already loaded even when the look below fails.
+      recheckPulseClock();
       if (acting.current) return;
       const seq = loadSeq.current;
       getPulse().then(
@@ -422,8 +466,14 @@ export function Pulse({
     }, { intervalMs: REFRESH_MS });
   }, [landed]);
 
-  const total = page?.feed.length ?? 0;
-  const today = page?.today ?? 0;
+  // The backend ranks the feed; which calendar day a post is shown under
+  // comes from its own timestamp in the viewer's time zone. Everything below
+  // (paging, selection, j/k, deep links, dwell) reads this one order.
+  const clock = usePulseClock();
+  const feed = page?.feed ?? NO_POSTS;
+  const days = useMemo(() => groupPulseByLocalDay(feed, clock.nowMs), [feed, clock]);
+  const markers = useMemo(() => pulseDayMarkers(days.groups), [days]);
+  const total = days.ordered.length;
   // Without IntersectionObserver nothing can tell when the end is in view, so every post shows.
   const shown = typeof IntersectionObserver === "undefined" ? total : paged;
   const more = tab === "feed" && shown < total;
@@ -437,7 +487,7 @@ export function Pulse({
     return () => seen.disconnect();
   }, [more, shown]);
 
-  const visibleFeed = page?.feed.slice(0, shown) ?? [];
+  const visibleFeed = days.ordered.slice(0, shown);
   const activeIndex = (() => {
     if (!selected || visibleFeed.length === 0) return -1;
     const exact = visibleFeed.findIndex((p) => p.id === selected.id);
@@ -468,7 +518,7 @@ export function Pulse({
 
   useEffect(() => {
     if (!focus || !page || handledFocus.current === focus) return;
-    const index = page.feed.findIndex((post) => post.id === focus.id);
+    const index = days.ordered.findIndex((post) => post.id === focus.id);
     const idea = page.ideas.some((group) => group.ideas.some((item) => item.id === focus.id));
     const wanted: Tab | null = index >= 0 ? "feed" : idea ? "ideas" : null;
     const timer = window.setTimeout(() => {
@@ -513,7 +563,7 @@ export function Pulse({
     }, 0);
     return () => window.clearTimeout(timer);
     // focusCard reads the current DOM; the listed values determine when the target renders.
-  }, [focus, page, tab, shown, landed]);
+  }, [focus, page, days, tab, shown, landed]);
 
   function togglePostOpen(post: { id: string; review?: string }) {
     setOpenById((prev) => ({
@@ -950,6 +1000,10 @@ export function Pulse({
           {page === null && !note && !loadFailed && <SkeletonRows />}
           {visibleFeed.map((post, i) => (
             <Fragment key={post.id}>
+              {markers.map(
+                (marker) =>
+                  marker.at === i && <DayMarker key={`${marker.kind}-${marker.at}`} marker={marker} />,
+              )}
               <FeedCard
                 post={post}
                 busy={busy}
@@ -992,13 +1046,15 @@ export function Pulse({
                 onUndo={() => void apply(() => pulseDoneUndo(post.id))}
                 onStop={() => void apply(() => pulseDoneStop())}
               />
-              {i === today - 1 && i < total - 1 && (
-                <li className="day-end" role="separator">
-                  {DAY_END}
-                </li>
-              )}
             </Fragment>
           ))}
+          {/* A marker past the last post shows once every post does. */}
+          {!more &&
+            total > 0 &&
+            markers.map(
+              (marker) =>
+                marker.at === total && <DayMarker key={`${marker.kind}-${marker.at}`} marker={marker} />,
+            )}
           {more && (
             <li ref={end} className="card post feed-card skeleton" aria-hidden="true">
               <span className="skeleton-line wide" />

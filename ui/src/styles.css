@@ -5791,6 +5791,22 @@ a.feed-title:focus-visible {
   padding: 8px 0;
 }
 
+/* A day's heading and the empty-today line: quiet rows of the feed list. */
+.pulse .day-head,
+.pulse .day-empty {
+  list-style: none;
+  min-width: 0;
+  font-size: var(--font-body);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.pulse .day-head h3 {
+  margin: 0;
+  font: inherit;
+  color: inherit;
+}
+
 .feed-empty {
   display: flex;
   flex-direction: column;
@@ -12800,7 +12816,10 @@ fieldset.channel label {
   flex-wrap: wrap;
 }
 
-.pulse.page-shell .day-end {
+/* Day rows span the whole feed, so each day starts on its own row. */
+.pulse.page-shell .day-end,
+.pulse.page-shell .day-head,
+.pulse.page-shell .day-empty {
   grid-column: 1 / -1;
 }
 
@@ -12844,6 +12863,12 @@ fieldset.channel label {
     grid-auto-flow: dense;
     gap: var(--page-gap);
     align-items: start;
+  }
+
+  /* Dense packing would pull a later day's card up into a gap above the
+     day-end divider. The feed fills rows in order and leaves the gap. */
+  .pulse.page-shell .rows.feed {
+    grid-auto-flow: row;
   }
 }
 

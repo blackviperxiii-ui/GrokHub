@@ -63,6 +63,7 @@ import {
   DWELL_MS,
   DWELL_RATIO,
   LOAD_RETRY_MS,
+  NO_POSTS_TODAY,
   PAGE_SIZE,
   PULSE_SHORTCUTS,
   Pulse,
@@ -70,6 +71,29 @@ import {
   SKILL_ADDED,
   SAVED_NOTE,
 } from "./Pulse";
+
+/** The frozen clock for these tests. The fixture post is six minutes old, a
+ * gap no time zone's midnight falls inside (offsets step by a quarter hour),
+ * so it is dated today wherever the tests run. */
+const NOW = Date.UTC(2026, 9, 26, 15, 10);
+const DAY_MS = 86_400_000;
+
+/** A local wall-clock time as Unix ms, so the day a post falls on is the same in every zone. */
+function at(y: number, m: number, d: number, h = 12, min = 0, s = 0, milli = 0): number {
+  return new Date(y, m - 1, d, h, min, s, milli).getTime();
+}
+
+/** The feed list top to bottom, the way the page reads: cards by title, day rows marked. */
+function rows(): string[] {
+  const feed = screen.getByRole("list", { name: "Pulse feed" });
+  return Array.from(feed.children).map((li) => {
+    if (li.matches(".day-end")) return `--- ${li.getAttribute("aria-label")} ---`;
+    if (li.matches(".day-head")) return `# ${li.textContent}`;
+    if (li.matches(".day-empty")) return `(${li.textContent})`;
+    if (li.matches(".skeleton")) return "…";
+    return li.getAttribute("aria-label") ?? "?";
+  });
+}
 
 function post(over: Partial<PulsePost> = {}): PulsePost {
   return {
@@ -182,16 +206,40 @@ function setHidden(hidden: boolean) {
 }
 
 
+/** A browser drops focus from an element that is moved in the DOM (the move
+ * is a remove and an insert). jsdom keeps it, so tests of a reorder do what
+ * the browser does; React then hands focus back at the end of its commit. */
+function blurOnMove() {
+  for (const method of ["insertBefore", "appendChild"] as const) {
+    const real = Node.prototype[method] as (this: Node, ...args: Node[]) => Node;
+    vi.spyOn(Node.prototype, method).mockImplementation(function (this: Node, ...args: Node[]) {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && active !== document.body && args[0].isConnected && args[0].contains(active)) {
+        active.blur();
+      }
+      return real.apply(this, args);
+    } as never);
+  }
+}
+
+function resetMocks() {
+  for (const fn of Object.values(api)) fn.mockReset();
+  api.pulseImage.mockImplementation((name) => Promise.resolve(`data:image/jpeg;base64,${name}`));
+  ext.openExternal.mockReset();
+  ext.openExternal.mockResolvedValue();
+}
+
 describe("Pulse", () => {
   beforeEach(() => {
-    for (const fn of Object.values(api)) fn.mockReset();
-    api.pulseImage.mockImplementation((name) => Promise.resolve(`data:image/jpeg;base64,${name}`));
-    ext.openExternal.mockReset();
-    ext.openExternal.mockResolvedValue();
+    resetMocks();
+    // Only the date is frozen: timers stay real unless a test fakes them too.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
   });
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -679,19 +727,29 @@ describe("Pulse", () => {
     expect(within(card).queryByRole("button", { name: "Open in Settings" })).not.toBeInTheDocument();
   });
 
-  it("today's set ends with That's all for today, then the older posts", async () => {
+  it("today's posts end with That's all for today, then yesterday's under its heading", async () => {
     api.getPulse.mockResolvedValue({
       ...PAGE,
-      feed: [post(), post({ id: "old", title: "Older post" })],
+      feed: [post(), post({ id: "old", title: "Older post", createdAt: NOW - DAY_MS })],
       today: 1,
     });
     render(<Pulse onRun={() => {}} />);
     await screen.findByRole("listitem", { name: "Older post" });
-    const items = screen.getAllByRole("listitem").map((li) => li.getAttribute("aria-label"));
-    expect(items).toEqual([TITLE, "Older post"]);
-    const end = screen.getByRole("separator");
+    expect(rows()).toEqual([TITLE, `--- ${DAY_END} ---`, "# Yesterday", "Older post"]);
+    const end = screen.getByRole("separator", { name: DAY_END });
     expect(end).toHaveTextContent(DAY_END);
+    expect(end).not.toHaveAttribute("tabindex");
     expect(end.previousElementSibling).toHaveAttribute("aria-label", TITLE);
+    const heading = screen.getByRole("heading", { level: 3, name: "Yesterday" });
+    expect(heading.parentElement).toBe(end.nextElementSibling);
+    expect(heading.parentElement).not.toHaveAttribute("tabindex");
+  });
+
+  it("the fixture post is dated today, so a plain page has no day rows", async () => {
+    api.getPulse.mockResolvedValue(PAGE);
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: TITLE });
+    expect(rows()).toEqual([TITLE]);
   });
 
   it("the weather note opens Personal locations", async () => {
@@ -1908,19 +1966,20 @@ describe("Pulse", () => {
       feed: [
         post({ id: "rust", title: "Rust notes" }),
         post({ id: "food", title: "Pasta dough" }),
-        post({ id: "older", title: "Earlier update" }),
+        post({ id: "older", title: "Earlier update", createdAt: NOW - DAY_MS }),
       ],
       today: 2,
     });
     render(<Pulse onRun={() => {}} />);
     expect(await screen.findByText("Rust notes")).toBeInTheDocument();
     const feed = screen.getByRole("list", { name: "Pulse feed" });
-    const rows = Array.from(feed.children);
-    expect(rows).toHaveLength(4);
-    expect(rows[0]).toHaveTextContent("Rust notes");
-    expect(rows[1]).toHaveTextContent("Pasta dough");
-    expect(rows[2]).toHaveTextContent(DAY_END);
-    expect(rows[3]).toHaveTextContent("Earlier update");
+    const listed = Array.from(feed.children);
+    expect(listed).toHaveLength(5);
+    expect(listed[0]).toHaveTextContent("Rust notes");
+    expect(listed[1]).toHaveTextContent("Pasta dough");
+    expect(listed[2]).toHaveTextContent(DAY_END);
+    expect(listed[3]).toHaveTextContent("Yesterday");
+    expect(listed[4]).toHaveTextContent("Earlier update");
     expect(screen.queryByRole("toolbar", { name: "Filter by area" })).not.toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Variety" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Balanced" })).not.toBeInTheDocument();
@@ -1936,5 +1995,539 @@ describe("Pulse", () => {
     await userEvent.click(within(card).getByRole("menuitem", { name: "More like this" }));
     expect(api.pulseAct).toHaveBeenCalledWith("post-1", "moreLike");
     expect(MORE_LIKE_POST_NOTE).toContain("posts");
+  });
+});
+
+// The day rows come from each post's own timestamp in the viewer's zone, not
+// from `page.today` (the backend's curated count). Times here are local
+// wall-clock times, so every check holds whatever zone the tests run in.
+describe("Pulse day groups", () => {
+  /** Dec 29, 2026, 10:29 PM local: the moment of the report this fixes. */
+  const REPORTED = at(2026, 12, 29, 22, 29);
+  const DIVIDER = `--- ${DAY_END} ---`;
+
+  const today = (n: number, over: Partial<PulsePost> = {}) =>
+    post({ id: `t${n}`, title: `Today ${n}`, createdAt: at(2026, 12, 29, n), ...over });
+  const yesterday = (n: number, over: Partial<PulsePost> = {}) =>
+    post({ id: `y${n}`, title: `Yesterday ${n}`, createdAt: at(2026, 12, 28, n), ...over });
+  const sunday = (n: number, over: Partial<PulsePost> = {}) =>
+    post({ id: `s${n}`, title: `Sunday ${n}`, createdAt: at(2026, 12, 27, n), ...over });
+  const page = (feed: PulsePost[], curated = feed.length): PulsePage => ({
+    ...PAGE,
+    feed,
+    today: curated,
+  });
+
+  beforeEach(() => {
+    resetMocks();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(REPORTED);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows all 20 of today's posts above That's all for today, and only older posts below", async () => {
+    const alert = today(9, {
+      id: "alert",
+      title: "Winter Storm Warning",
+      source: "NWS",
+      weatherKind: "alert",
+      weatherSeverity: "Severe",
+      weatherAlertActive: true,
+    });
+    const game = { source: "Helldivers 2" };
+    // The backend's order: its curated twelve (two per source at most), then
+    // "older", where it puts the same source's third and fourth posts and
+    // today's overflow in among the earlier days.
+    const curated = [alert, today(1, game), today(2, game), ...[5, 6, 7, 8, 10, 11, 12, 13, 14].map((n) => today(n))];
+    const rest = [
+      yesterday(8),
+      today(3, game),
+      sunday(10),
+      today(4, game),
+      yesterday(20),
+      ...[15, 16, 17, 18, 19, 20].map((n) => today(n)),
+      sunday(15),
+    ];
+    api.getPulse.mockResolvedValue(page([...curated, ...rest], curated.length));
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: "Sunday 15" });
+
+    const todays = [
+      "Winter Storm Warning",
+      ...[1, 2, 5, 6, 7, 8, 10, 11, 12, 13, 14, 3, 4, 15, 16, 17, 18, 19, 20].map((n) => `Today ${n}`),
+    ];
+    expect(todays).toHaveLength(20);
+    expect(rows()).toEqual([
+      ...todays,
+      DIVIDER,
+      "# Yesterday",
+      "Yesterday 20",
+      "Yesterday 8",
+      "# Sunday, Dec 27",
+      "Sunday 15",
+      "Sunday 10",
+    ]);
+    expect(screen.getAllByRole("separator")).toHaveLength(1);
+    const end = screen.getByRole("separator", { name: DAY_END });
+    const before = (el: Element) =>
+      Boolean(el.compareDocumentPosition(end) & Node.DOCUMENT_POSITION_FOLLOWING);
+    for (const title of todays) {
+      expect(before(screen.getByRole("listitem", { name: title }))).toBe(true);
+    }
+    for (const title of ["Yesterday 20", "Yesterday 8", "Sunday 15", "Sunday 10"]) {
+      expect(before(screen.getByRole("listitem", { name: title }))).toBe(false);
+    }
+    // All four posts from the one source are today's.
+    for (const n of [1, 2, 3, 4]) {
+      const card = screen.getByRole("listitem", { name: `Today ${n}` });
+      expect(before(card)).toBe(true);
+    }
+  });
+
+  it("loading shows the skeleton only", () => {
+    api.getPulse.mockReturnValue(new Promise(() => {}));
+    const { container } = render(<Pulse onRun={() => {}} />);
+    const feed = screen.getByRole("list", { name: "Pulse feed" });
+    expect(feed).toHaveAttribute("aria-busy", "true");
+    expect(rows()).toEqual(["…", "…", "…"]);
+    expect(screen.queryByRole("separator")).not.toBeInTheDocument();
+    expect(container.querySelector(".day-head, .day-empty")).toBeNull();
+  });
+
+  it("an empty feed shows the empty state and no day rows", async () => {
+    api.getPulse.mockResolvedValue(page([]));
+    render(<Pulse onRun={() => {}} onOpenInterests={() => {}} />);
+    expect(await screen.findByText(FEED_EMPTY)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: ADD_INTERESTS })).toBeInTheDocument();
+    expect(rows()).toEqual([]);
+    expect(screen.queryByText(NO_POSTS_TODAY)).not.toBeInTheDocument();
+  });
+
+  it("with nothing posted today, says so once and starts at the older day's heading", async () => {
+    // The backend still calls both posts its curated set: under 24 hours old.
+    api.getPulse.mockResolvedValue(page([yesterday(23), sunday(9)], 1));
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: "Yesterday 23" });
+    expect(rows()).toEqual([
+      `(${NO_POSTS_TODAY})`,
+      "# Yesterday",
+      "Yesterday 23",
+      "# Sunday, Dec 27",
+      "Sunday 9",
+    ]);
+    expect(screen.queryByRole("separator")).not.toBeInTheDocument();
+    expect(screen.getByText(NO_POSTS_TODAY)).not.toHaveAttribute("role");
+  });
+
+  it("a feed that is all today has no divider, with more than 12 posts and one source", async () => {
+    const feed = Array.from({ length: 14 }, (_, i) => today(i + 1, { source: "Rust Blog" }));
+    api.getPulse.mockResolvedValue(page(feed, 12));
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: "Today 14" });
+    expect(rows()).toEqual(feed.map((p) => p.title));
+    expect(screen.queryByRole("separator")).not.toBeInTheDocument();
+    expect(screen.queryByText(DAY_END)).not.toBeInTheDocument();
+  });
+
+  it("an earlier day's post the backend ranked first still goes below the divider", async () => {
+    // 11 PM yesterday is under 24 hours old, so the backend curates it as "today".
+    api.getPulse.mockResolvedValue(page([yesterday(23), today(9), today(1)], 3));
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: "Yesterday 23" });
+    expect(rows()).toEqual(["Today 9", "Today 1", DIVIDER, "# Yesterday", "Yesterday 23"]);
+  });
+
+  it("a post with no usable date goes last under Date unavailable", async () => {
+    api.getPulse.mockResolvedValue(
+      page([post({ id: "undated", title: "No date", createdAt: 0 }), today(9), yesterday(9)]),
+    );
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: "No date" });
+    expect(rows()).toEqual([
+      "Today 9",
+      DIVIDER,
+      "# Yesterday",
+      "Yesterday 9",
+      "# Date unavailable",
+      "No date",
+    ]);
+  });
+
+  it("when today ends at the page boundary, the divider waits for the older post", async () => {
+    installMockIO();
+    const feed = [
+      ...Array.from({ length: PAGE_SIZE }, (_, i) => today(i + 1)),
+      yesterday(9),
+    ];
+    api.getPulse.mockResolvedValue(page(feed, PAGE_SIZE));
+    const { container } = render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: `Today ${PAGE_SIZE}` });
+    // Ten posts and the loading row: no divider or heading hangs above it.
+    expect(rows()).toEqual([...feed.slice(0, PAGE_SIZE).map((p) => p.title), "…"]);
+    expect(screen.queryByRole("separator")).not.toBeInTheDocument();
+    expect(container.querySelector(".day-head")).toBeNull();
+
+    const end = container.querySelector("li.feed-card.skeleton")!;
+    await vi.waitFor(() => expect(observers.some((o) => o.els.has(end))).toBe(true));
+    act(() => trigger(end, 1));
+    await screen.findByRole("listitem", { name: "Yesterday 9" });
+    expect(rows()).toEqual([
+      ...feed.slice(0, PAGE_SIZE).map((p) => p.title),
+      DIVIDER,
+      "# Yesterday",
+      "Yesterday 9",
+    ]);
+  });
+
+  it("a day that runs past the page keeps one heading when the next page loads", async () => {
+    installMockIO();
+    const older = Array.from({ length: PAGE_SIZE + 2 }, (_, i) => yesterday(23 - i));
+    api.getPulse.mockResolvedValue(page([today(9), ...older]));
+    const { container } = render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: "Yesterday 23" });
+    expect(rows()).toEqual([
+      "Today 9",
+      DIVIDER,
+      "# Yesterday",
+      ...older.slice(0, PAGE_SIZE - 1).map((p) => p.title),
+      "…",
+    ]);
+
+    const end = container.querySelector("li.feed-card.skeleton")!;
+    await vi.waitFor(() => expect(observers.some((o) => o.els.has(end))).toBe(true));
+    act(() => trigger(end, 1));
+    await screen.findByRole("listitem", { name: older.at(-1)!.title });
+    expect(rows()).toEqual(["Today 9", DIVIDER, "# Yesterday", ...older.map((p) => p.title)]);
+    expect(screen.getAllByRole("heading", { name: "Yesterday" })).toHaveLength(1);
+    expect(screen.getAllByRole("separator")).toHaveLength(1);
+  });
+
+  it("at local midnight today's posts move under Yesterday, keeping focus, the open card and the page count", async () => {
+    installMockIO();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(at(2026, 12, 29, 23, 58));
+    const feed = [
+      today(21, { more: "The full report." }),
+      // The last and first milliseconds either side of midnight.
+      today(23, { id: "last-ms", title: "Last ms of Dec 29", createdAt: at(2026, 12, 29, 23, 59, 59, 999) }),
+      ...Array.from({ length: PAGE_SIZE }, (_, i) => today(i + 1)),
+      yesterday(9),
+    ];
+    api.getPulse.mockResolvedValue(page(feed));
+    const { container } = render(<Pulse onRun={() => {}} />);
+    const open = await screen.findByRole("listitem", { name: "Today 21" });
+    // Load the second page, open a card and focus another.
+    const end = container.querySelector("li.feed-card.skeleton")!;
+    await vi.waitFor(() => expect(observers.some((o) => o.els.has(end))).toBe(true));
+    act(() => trigger(end, 1));
+    await screen.findByRole("listitem", { name: "Yesterday 9" });
+    await userEvent.click(within(open).getByRole("button", { name: "Show more" }));
+    expect(within(open).getByText("The full report.")).toBeInTheDocument();
+    const focused = screen.getByRole("listitem", { name: "Today 3" });
+    act(() => focused.focus());
+    blurOnMove();
+    expect(rows()).toEqual([
+      "Today 21",
+      "Last ms of Dec 29",
+      ...Array.from({ length: PAGE_SIZE }, (_, i) => `Today ${i + 1}`),
+      `--- ${DAY_END} ---`,
+      "# Yesterday",
+      "Yesterday 9",
+    ]);
+
+    // The poll right at midnight brings a post made at 00:00:00.000.
+    const firstMs = post({ id: "first-ms", title: "First ms of Dec 30", createdAt: at(2026, 12, 30, 0) });
+    api.getPulse.mockResolvedValue(page([firstMs, ...feed]));
+    await act(() => vi.advanceTimersByTimeAsync(3 * 60_000));
+    await screen.findByRole("listitem", { name: "First ms of Dec 30" });
+    expect(rows()).toEqual([
+      "First ms of Dec 30",
+      `--- ${DAY_END} ---`,
+      "# Yesterday",
+      "Last ms of Dec 29",
+      "Today 21",
+      ...Array.from({ length: PAGE_SIZE }, (_, i) => `Today ${PAGE_SIZE - i}`),
+      "# Monday, Dec 28",
+      "Yesterday 9",
+    ]);
+    // Same card elements, moved: focus, the open report and the page count stay.
+    expect(screen.getByRole("listitem", { name: "Today 3" })).toBe(focused);
+    expect(focused).toHaveFocus();
+    expect(within(open).getByText("The full report.")).toBeInTheDocument();
+    expect(container.querySelector("li.feed-card.skeleton")).toBeNull();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("regrouping leaves focus alone when it is outside the feed", async () => {
+    api.getPulse.mockResolvedValue(page([today(20), today(9), yesterday(9)]));
+    render(<Pulse onRun={() => {}} />);
+    const card = await screen.findByRole("listitem", { name: "Today 9" });
+    act(() => card.focus());
+    const elsewhere = screen.getByRole("button", { name: "Keyboard shortcuts" });
+    act(() => elsewhere.focus());
+    blurOnMove();
+    vi.setSystemTime(at(2026, 12, 30, 7));
+    act(() => void window.dispatchEvent(new Event("focus")));
+    expect(rows().slice(0, 4)).toEqual([`(${NO_POSTS_TODAY})`, "# Yesterday", "Today 20", "Today 9"]);
+    expect(elsewhere).toHaveFocus();
+
+    // Focus dropped to nothing (a click on empty space) is also left alone.
+    act(() => card.focus());
+    act(() => card.blur());
+    await act(async () => {});
+    vi.setSystemTime(at(2026, 12, 31, 7));
+    act(() => void window.dispatchEvent(new Event("focus")));
+    expect(rows()[1]).toBe("# Tuesday, Dec 29");
+    expect(document.body).toHaveFocus();
+    vi.restoreAllMocks();
+  });
+
+  it("at midnight with nothing new and a failing refresh, regroups the loaded posts into the empty-today state", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(at(2026, 12, 29, 23, 59, 30));
+    api.getPulse.mockResolvedValueOnce(page([today(20), today(9), yesterday(9)]));
+    api.getPulse.mockRejectedValue(new Error("offline"));
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: "Today 20" });
+    expect(rows()).toEqual(["Today 20", "Today 9", `--- ${DAY_END} ---`, "# Yesterday", "Yesterday 9"]);
+
+    await act(() => vi.advanceTimersByTimeAsync(31_000));
+    expect(rows()).toEqual([
+      `(${NO_POSTS_TODAY})`,
+      "# Yesterday",
+      "Today 20",
+      "Today 9",
+      "# Monday, Dec 28",
+      "Yesterday 9",
+    ]);
+    // The refresh that failed says nothing: the loaded posts stay, silently.
+    await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS));
+    expect(api.getPulse.mock.calls.length).toBeGreaterThan(1);
+    expect(rows()).toHaveLength(6);
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    vi.useRealTimers();
+  });
+
+  it("back from sleep days later, regroups on focus without waiting for a refresh", async () => {
+    api.getPulse.mockResolvedValue(page([today(20), yesterday(9)]));
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: "Today 20" });
+    expect(rows()).toEqual(["Today 20", `--- ${DAY_END} ---`, "# Yesterday", "Yesterday 9"]);
+    const looks = api.getPulse.mock.calls.length;
+
+    // Three days pass with no timer run, as in a sleeping laptop.
+    vi.setSystemTime(at(2027, 1, 1, 8));
+    act(() => void window.dispatchEvent(new Event("focus")));
+    expect(rows()).toEqual([
+      `(${NO_POSTS_TODAY})`,
+      "# Tuesday, Dec 29, 2026",
+      "Today 20",
+      "# Monday, Dec 28, 2026",
+      "Yesterday 9",
+    ]);
+    expect(api.getPulse.mock.calls.length).toBe(looks);
+  });
+
+  it("back from a hidden window, regroups when it shows again", async () => {
+    api.getPulse.mockResolvedValue(page([today(20), yesterday(9)]));
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: "Today 20" });
+    try {
+      act(() => setHidden(true));
+      vi.setSystemTime(at(2026, 12, 30, 7));
+      expect(rows()[0]).toBe("Today 20");
+      act(() => setHidden(false));
+      expect(rows().slice(0, 3)).toEqual([`(${NO_POSTS_TODAY})`, "# Yesterday", "Today 20"]);
+    } finally {
+      setHidden(false);
+    }
+  });
+
+  it("an active alert from an earlier day leads under Active alerts, with Today headed below it", async () => {
+    const storm = yesterday(18, {
+      id: "storm",
+      title: "Ice Storm Warning",
+      source: "NWS",
+      weatherKind: "alert",
+      weatherSeverity: "Severe",
+      weatherAlertActive: true,
+    });
+    const expired = yesterday(6, {
+      id: "expired",
+      title: "Wind Advisory",
+      source: "NWS",
+      weatherKind: "alert",
+      weatherAlertActive: false,
+    });
+    api.getPulse.mockResolvedValue(page([storm, today(9), expired, yesterday(12)]));
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: "Ice Storm Warning" });
+    expect(rows()).toEqual([
+      "# Active alerts",
+      "Ice Storm Warning",
+      "# Today",
+      "Today 9",
+      `--- ${DAY_END} ---`,
+      "# Yesterday",
+      "Yesterday 12",
+      "Wind Advisory",
+    ]);
+  });
+
+  it("once the alert expires, the next page puts it back under its own day", async () => {
+    const storm = yesterday(18, { id: "storm", title: "Ice Storm Warning", weatherKind: "alert", weatherAlertActive: true });
+    api.getPulse.mockResolvedValue(page([storm, yesterday(12)]));
+    api.pulseAct.mockResolvedValue(page([{ ...storm, weatherAlertActive: false }, yesterday(12)]));
+    render(<Pulse onRun={() => {}} />);
+    const card = await screen.findByRole("listitem", { name: "Ice Storm Warning" });
+    // No posts today: the line sits where Today would, under the alerts.
+    expect(rows()).toEqual([
+      "# Active alerts",
+      "Ice Storm Warning",
+      `(${NO_POSTS_TODAY})`,
+      "# Yesterday",
+      "Yesterday 12",
+    ]);
+    await userEvent.click(within(card).getByRole("button", { name: "Like" }));
+    await vi.waitFor(() =>
+      expect(rows()).toEqual([`(${NO_POSTS_TODAY})`, "# Yesterday", "Ice Storm Warning", "Yesterday 12"]),
+    );
+  });
+
+  it("hiding the last post from today switches to the empty-today state, and Undo brings the mix back", async () => {
+    const last = today(9, { topic: "Rust" });
+    const mixed = page([last, yesterday(9)]);
+    api.getPulse.mockResolvedValue(mixed);
+    api.pulseAct.mockImplementation(async (_id, what) =>
+      what === "undoLess" ? mixed : page([yesterday(9)]),
+    );
+    render(<Pulse onRun={() => {}} />);
+    const card = await screen.findByRole("listitem", { name: "Today 9" });
+    expect(rows()).toEqual(["Today 9", `--- ${DAY_END} ---`, "# Yesterday", "Yesterday 9"]);
+
+    await userEvent.click(within(card).getByRole("button", { name: "More" }));
+    await userEvent.click(within(card).getByRole("menuitem", { name: "Less of Rust" }));
+    await vi.waitFor(() =>
+      expect(rows()).toEqual([`(${NO_POSTS_TODAY})`, "# Yesterday", "Yesterday 9"]),
+    );
+    expect(screen.queryByRole("separator")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(api.pulseAct).toHaveBeenLastCalledWith("t9", "undoLess");
+    await vi.waitFor(() =>
+      expect(rows()).toEqual(["Today 9", `--- ${DAY_END} ---`, "# Yesterday", "Yesterday 9"]),
+    );
+  });
+
+  it("dismissing or snoozing the last post from today leaves no empty heading or divider", async () => {
+    const last = today(9, { snooze: true });
+    api.getPulse.mockResolvedValue(page([last, yesterday(9), sunday(9)]));
+    api.pulseAct.mockImplementation(async (_id, what) =>
+      what === "snooze" ? page([yesterday(9), sunday(9)]) : page([sunday(9)]),
+    );
+    render(<Pulse onRun={() => {}} />);
+    const card = await screen.findByRole("listitem", { name: "Today 9" });
+    await userEvent.click(within(card).getByRole("button", { name: "More" }));
+    await userEvent.click(within(card).getByRole("menuitem", { name: "Snooze" }));
+    expect(api.pulseAct).toHaveBeenLastCalledWith("t9", "snooze");
+    await vi.waitFor(() =>
+      expect(rows()).toEqual([
+        `(${NO_POSTS_TODAY})`,
+        "# Yesterday",
+        "Yesterday 9",
+        "# Sunday, Dec 27",
+        "Sunday 9",
+      ]),
+    );
+    // Dismissing a whole earlier day takes its heading with it.
+    const older = screen.getByRole("listitem", { name: "Yesterday 9" });
+    await userEvent.click(within(older).getByRole("button", { name: "Dismiss" }));
+    expect(api.pulseAct).toHaveBeenLastCalledWith("y9", "dismiss");
+    await vi.waitFor(() =>
+      expect(rows()).toEqual([`(${NO_POSTS_TODAY})`, "# Sunday, Dec 27", "Sunday 9"]),
+    );
+  });
+
+  it("j and k step through the displayed order, over the day rows", async () => {
+    // Backend order differs from what shows: an older post leads, a day is out of time order.
+    api.getPulse.mockResolvedValue(page([yesterday(6), today(9), sunday(9), yesterday(20), today(1)]));
+    render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: "Sunday 9" });
+    const shown = ["Today 9", "Today 1", "Yesterday 20", "Yesterday 6", "Sunday 9"];
+    expect(rows()).toEqual([
+      "Today 9",
+      "Today 1",
+      `--- ${DAY_END} ---`,
+      "# Yesterday",
+      "Yesterday 20",
+      "Yesterday 6",
+      "# Sunday, Dec 27",
+      "Sunday 9",
+    ]);
+    const feed = screen.getByRole("list", { name: "Pulse feed" });
+    // One tab stop: the first displayed card. Day rows are never tab stops.
+    expect(Array.from(feed.querySelectorAll("li[tabindex='0']")).map((li) => li.getAttribute("aria-label"))).toEqual([
+      "Today 9",
+    ]);
+    expect(feed.querySelectorAll(".day-end[tabindex], .day-head[tabindex], .day-empty[tabindex]")).toHaveLength(0);
+
+    for (const title of shown) {
+      await userEvent.keyboard("j");
+      expect(screen.getByRole("listitem", { name: title })).toHaveFocus();
+    }
+    await userEvent.keyboard("j");
+    expect(screen.getByRole("listitem", { name: "Sunday 9" })).toHaveFocus();
+    for (const title of [...shown].reverse().slice(1)) {
+      await userEvent.keyboard("k");
+      expect(screen.getByRole("listitem", { name: title })).toHaveFocus();
+    }
+    // The DOM order of the cards is the displayed order.
+    expect(
+      Array.from(feed.querySelectorAll("[data-card-id]")).map((li) => li.getAttribute("aria-label")),
+    ).toEqual(shown);
+  });
+
+  it("a deep link pages to the post's displayed place, not its place in the backend list", async () => {
+    installMockIO();
+    // First in the backend's list, last on the page: it is the oldest.
+    const target = sunday(9);
+    const feed = [target, ...Array.from({ length: PAGE_SIZE + 2 }, (_, i) => today(i + 1))];
+    api.getPulse.mockResolvedValue(page(feed));
+    const { rerender } = render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: "Today 1" });
+    expect(screen.queryByRole("listitem", { name: "Sunday 9" })).not.toBeInTheDocument();
+    expect(rows()).toHaveLength(PAGE_SIZE + 1);
+
+    rerender(<Pulse onRun={() => {}} focus={{ id: "s9", n: 1 }} />);
+    const card = await screen.findByRole("listitem", { name: "Sunday 9" });
+    await vi.waitFor(() => expect(card).toHaveFocus());
+    expect(rows()).toEqual([
+      ...feed.slice(1).map((p) => p.title),
+      `--- ${DAY_END} ---`,
+      "# Sunday, Dec 27",
+      "Sunday 9",
+    ]);
+  });
+
+  it("Saved, For You and 3D Prints do not get day rows", async () => {
+    api.getPulse.mockResolvedValue(page([today(9), yesterday(9)]));
+    api.pulseSaved.mockResolvedValue([]);
+    const { container } = render(<Pulse onRun={() => {}} />);
+    await screen.findByRole("listitem", { name: "Today 9" });
+    expect(container.querySelectorAll(".day-end, .day-head")).toHaveLength(2);
+    await userEvent.click(screen.getByRole("button", { name: "For You" }));
+    expect(container.querySelectorAll(".day-end, .day-head, .day-empty")).toHaveLength(0);
+    expect(screen.getByRole("listitem", { name: "I can tidy the workboard" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Saved", pressed: false }));
+    expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
+    expect(container.querySelectorAll(".day-end, .day-head, .day-empty")).toHaveLength(0);
   });
 });
