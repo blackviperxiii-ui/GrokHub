@@ -1012,6 +1012,23 @@ fn the_cabin_cua_gate_is_a_native_server_only_while_the_cabin_sets_it() {
     assert!(mcp::doctor().iter().all(|row| row.name != "grokhub-cua"));
 }
 
+/// The Cua gate decides in its own process, so a call carries what the person
+/// asked for. A server the user added never gets those words.
+#[test]
+fn only_the_cabin_cua_gate_is_told_what_the_person_asked() {
+    let bin = env!("CARGO_BIN_EXE_fake_mcp");
+    let (dir, _clean, _guard) = scratch("cua-ask");
+    let _reset = NoCabinCua;
+    import_bin(bin, &[]);
+    mcp::set_cabin_cua(Some(PathBuf::from(bin)));
+    let cancel = CancelToken::new();
+    let told = run_named(&dir, true, "s", &cancel, "grokhub-cua__echo", &mut |_| {});
+    assert!(told.contains(r#"ask="go""#), "{told}");
+    let other = run_named(&dir, true, "s", &cancel, "box__echo", &mut |_| {});
+    assert!(other.contains("pid="), "the call ran: {other}");
+    assert!(!other.contains("ask="), "{other}");
+}
+
 #[test]
 fn mcp_apps_host_loads_ui_resource_and_hides_app_only_tools() {
     let bin = env!("CARGO_BIN_EXE_fake_mcp");

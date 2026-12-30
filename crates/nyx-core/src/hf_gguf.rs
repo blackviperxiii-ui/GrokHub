@@ -157,6 +157,34 @@ pub fn price_groups(
         .collect()
 }
 
+/// Stamp each group with an exact closed-form fit using parsed GGUF metadata.
+pub fn price_groups_with_meta(
+    groups: &[FileGroup],
+    meta: &crate::gguf::GgufMeta,
+    req: &crate::local_fit::FitRequest,
+) -> Vec<FileGroup> {
+    groups
+        .iter()
+        .map(|g| {
+            let mut next = g.clone();
+            let mut m = meta.clone();
+            m.file_mb = g.total_bytes / MIB;
+            next.fit = fit_with_meta(&m, req);
+            next
+        })
+        .collect()
+}
+
+/// Closed-form pre-download fit verdict from parsed GGUF metadata and planned flags.
+pub fn fit_with_meta(meta: &crate::gguf::GgufMeta, req: &crate::local_fit::FitRequest) -> Fit {
+    match crate::local_fit::estimate_fit(meta, req).offload {
+        crate::local_fit::OffloadPlan::FullGpu => Fit::Yes,
+        crate::local_fit::OffloadPlan::PartialOffload { .. }
+        | crate::local_fit::OffloadPlan::CpuOnly => Fit::Tight,
+        crate::local_fit::OffloadPlan::WontFit => Fit::No,
+    }
+}
+
 /// Coarse pre-download verdict from file size alone.
 pub fn rough_fit(total_bytes: u64, usable_vram_mb: u64, ram_available_mb: u64) -> Fit {
     let need_mb = total_bytes / MIB + ROUGH_KV_AND_OVERHEAD_MIB;
@@ -228,17 +256,47 @@ fn take_quant(s: &str) -> Option<String> {
 }
 
 /// `-00001-of-00002.gguf` → (stem, part, of).
-fn split_of(path: &str) -> Option<(&str, u32, u32)> {
+pub fn split_of(path: &str) -> Option<(&str, u32, u32)> {
     let lower = path.to_ascii_lowercase();
     let end = lower.strip_suffix(".gguf")?;
     let (left, of_s) = end.rsplit_once("-of-")?;
     let (_stem, part_s) = left.rsplit_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(part_s) || !digits(of_s) {
+        return None;
+    }
     let part: u32 = part_s.parse().ok()?;
     let of: u32 = of_s.parse().ok()?;
+    if part == 0 || part > of {
+        return None;
+    }
     // Keep the original casing stem up to the `-NNNNN-of-…` marker.
     let marker_len = part_s.len() + "-of-".len() + of_s.len() + 1 + ".gguf".len();
     let cut = path.len().checked_sub(marker_len)?;
     Some((&path[..cut], part, of))
+}
+
+/// The most parts one split series may have. A name claiming more is refused
+/// before anything is fetched.
+pub const MAX_SPLIT_PARTS: u32 = 256;
+
+/// Every file of the split series `path` belongs to, part 1 first, named the
+/// way `path` is. A file that isn't split is a series of one.
+pub fn split_series(path: &str) -> Result<Vec<String>, String> {
+    let Some((stem, _, of)) = split_of(path) else {
+        return Ok(vec![path.to_string()]);
+    };
+    if of > MAX_SPLIT_PARTS {
+        return Err(format!(
+            "{path} names {of} parts; at most {MAX_SPLIT_PARTS} can be downloaded."
+        ));
+    }
+    let rest = &path[stem.len() + 1..];
+    let width = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let tail = &rest[width..];
+    Ok((1..=of)
+        .map(|n| format!("{stem}-{n:0width$}{tail}"))
+        .collect())
 }
 
 /// Encode a query the Hub accepts: alphanumeric and a few marks stay.
@@ -325,5 +383,32 @@ mod tests {
         assert_eq!(quant_label("x-IQ3_XXS.gguf"), "IQ3_XXS");
         assert_eq!(quant_label("weights-F16.gguf"), "F16");
         assert_eq!(quant_label("plain.gguf"), "plain");
+    }
+
+    #[test]
+    fn fit_with_meta_uses_closed_form_estimate() {
+        let preset = crate::local_fit::preset_by_id("qwen3.6-35b-a3b").unwrap();
+        let req = crate::local_fit::FitRequest::for_rx_9070_xt(
+            crate::local_fit::FitBackend::Vulkan,
+            crate::local_fit::TARGET_CTX_16GB,
+            crate::local_fit::KvPlan::Q8_0,
+        );
+        let groups = vec![
+            FileGroup {
+                label: "UD-IQ3_S".into(),
+                paths: vec!["model-UD-IQ3_S.gguf".into()],
+                total_bytes: 13_044 * MIB,
+                fit: Fit::No,
+            },
+            FileGroup {
+                label: "UD-Q4_K_M".into(),
+                paths: vec!["model-UD-Q4_K_M.gguf".into()],
+                total_bytes: 21_110 * MIB,
+                fit: Fit::No,
+            },
+        ];
+        let priced = price_groups_with_meta(&groups, &preset.base_meta, &req);
+        assert_eq!(priced[0].fit, Fit::Yes);
+        assert_eq!(priced[1].fit, Fit::Tight);
     }
 }

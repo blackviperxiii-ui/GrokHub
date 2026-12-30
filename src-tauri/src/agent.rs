@@ -14,7 +14,7 @@ use nyx_agent::{
     AuthKind, CancelToken, DesktopOps, ElicitInbox, ElicitNote, Engine, EngineParts, Gate,
     HaltCheck, ModelClient, NativeEngine, NoCards, PermAnswer, PermMode, PermitWait, SteerQueue,
 };
-use nyx_core::wire::{AcpEvent, ElicitChoice};
+use nyx_core::wire::{AcpEvent, ElicitChoice, Thought, ThoughtSource};
 use serde::Serialize;
 
 /// The cabin's attended chat gate in the mode Settings picked. A soft step
@@ -73,7 +73,7 @@ pub fn system_prompt_for(
     chips: bool,
 ) -> String {
     let volatile = volatile_tail(&nyx_agent::perm::config_dir(), conversation_id);
-    // A Code tab session (its push guard is on) codes with dedicated engineering rules
+    // A project chat (its push guard is on) codes with dedicated engineering rules
     // and bundled skills always loaded, without chat personality or no-code/diff bans.
     // Normal Chat sessions are isolated from repo/coding rules, workspace paths,
     // `AGENTS.md`/`CLAUDE.md`, and repo facts.
@@ -176,11 +176,19 @@ pub enum UiEvent {
     /// The current attempt's text is dropped. The page cuts the streaming
     /// bubble back to the text from before that attempt.
     DraftDropped,
+    /// The reply stopped partway. The page keeps the words and says so under
+    /// them. `resuming`: it goes on by itself.
+    Interrupted {
+        resuming: bool,
+    },
     /// The model's thinking as it streams: shown above the reply, open or
     /// folded, and never part of the reply. The chat saves it for the chat
     /// view only (`history::Role::Thought`).
     Thought {
         text: String,
+        /// Set when the words are a provider's summary, or when it hid them.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<ThoughtSource>,
     },
     Tool {
         id: String,
@@ -267,6 +275,12 @@ pub enum UiEvent {
         /// together (`Findings::do_all`).
         do_all: Option<Vec<String>>,
     },
+    /// Output a running shell command just wrote, for the open tool row `id`.
+    /// The tool event that ends the call replaces it with the whole result.
+    ToolOutput {
+        id: String,
+        chunk: String,
+    },
     /// A panel the agent drew with `show_panel` (generative UI): the checked
     /// spec, keyed by the call that made it. A button on it names an action
     /// the page sends back as a turn; nothing runs from the panel itself.
@@ -303,6 +317,18 @@ pub enum UiEvent {
         under_bar: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
+        /// `local` or `cloud` for the per-message pill.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<String>,
+        /// Route reason code for the pill tooltip.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Plain-English why, when the router already worded it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+        /// Paid model tokens this turn is estimated to have saved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_tokens: Option<u64>,
     },
     /// A report something on this computer wrote into the chat after its
     /// reply ended, such as a screen recording's diagnosis. It is saved as
@@ -330,7 +356,7 @@ pub enum UiEvent {
     /// A background helper finished and this idle chat is starting a turn
     /// to read the notice. The page marks the chat running before the reply.
     Awake,
-    /// Code tab local-only preflight confirm when a heavy skill would run on a weak local model.
+    /// Project chat local-only preflight confirm when a heavy skill would run on a weak local model.
     HeavySkillConfirm {
         id: String,
         skill: String,
@@ -352,6 +378,9 @@ pub enum UiEvent {
         helper: Option<String>,
         attempt: u32,
         state: String,
+        /// How long a known wait takes, for the countdown.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wait_ms: Option<u64>,
     },
     /// Session token totals. The chat footer shows them on a helper run.
     /// Not saved as reply text.
@@ -563,7 +592,8 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
     Some(match event {
         AcpEvent::Text(text) => UiEvent::Text { text },
         AcpEvent::DraftDropped => UiEvent::DraftDropped,
-        AcpEvent::Thought(text) => UiEvent::Thought { text },
+        AcpEvent::Interrupted { resuming } => UiEvent::Interrupted { resuming },
+        AcpEvent::Thought(Thought { text, source }) => UiEvent::Thought { text, source },
         AcpEvent::Tool(card) => UiEvent::Tool {
             picture: made_picture(&card.kind, &card.status, &card.detail),
             video: made_video(&card.kind, &card.status, &card.detail),
@@ -586,6 +616,7 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             stop: stop_reason,
             worked: false,
         },
+        AcpEvent::ToolOutput { id, chunk } => UiEvent::ToolOutput { id, chunk },
         AcpEvent::Plan(text) => UiEvent::Plan { text },
         AcpEvent::Todos(todos) => UiEvent::Todos { todos },
         AcpEvent::Findings(body) => findings_event(&body),
@@ -624,10 +655,12 @@ pub fn ui_event(event: AcpEvent) -> Option<UiEvent> {
             helper,
             attempt,
             state,
+            wait_ms,
         } => UiEvent::Retry {
             helper,
             attempt,
             state,
+            wait_ms,
         },
         AcpEvent::Usage(usage) => UiEvent::Usage {
             input_tokens: usage.input_tokens,
@@ -692,7 +725,7 @@ pub struct Route {
     pub voice_session: Option<nyx_agent::voice_session::VoiceConfig>,
     /// Settings → Behavior → Suggestions: follow-ups after each reply.
     pub suggestions: bool,
-    /// A session the Code tab's agent window started: it plans first and
+    /// A session a project chat started: it plans first and
     /// hands its tasks to helpers.
     pub lead: bool,
 }
@@ -703,6 +736,7 @@ struct Job {
     typed: nyx_core::Typed,
     /// Files from the composer (`crate::attach`), in order.
     attachments: Vec<crate::attach::Staged>,
+    print_lab_view: Option<crate::print_lab::context::ContextRequest>,
     route: Route,
     /// When the person sent it: a Halt after this stops the turn.
     asked_ms: u64,
@@ -1026,9 +1060,24 @@ impl Session {
         route: Route,
         emit: Box<dyn FnMut(UiEvent) + Send>,
     ) -> Result<String, String> {
+        self.prompt_with_print_lab(text, typed, attachments, route, None, emit)
+    }
+
+    /// [`Session::prompt_typed`] with the Print Lab selection of this turn.
+    pub(crate) fn prompt_with_print_lab(
+        &self,
+        text: &str,
+        typed: nyx_core::Typed,
+        attachments: Vec<crate::attach::Staged>,
+        route: Route,
+        print_lab_view: Option<crate::print_lab::context::ContextRequest>,
+        emit: Box<dyn FnMut(UiEvent) + Send>,
+    ) -> Result<String, String> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err("Type a message first.".into());
         }
+        let print_lab_view =
+            print_lab_view.or_else(|| crate::turns::print_lab_view(&self.config_dir, &self.id));
         // The resume is the window's own text; anything else the person
         // typed is a new goal step, and either way the resume is spent.
         let resume = self.resume_due.swap(false, Ordering::SeqCst) && text.trim() == RESUME_TEXT;
@@ -1048,6 +1097,7 @@ impl Session {
                 text: text.to_string(),
                 typed,
                 attachments,
+                print_lab_view,
                 route,
                 asked_ms: nyx_core::now_ms(),
                 episode: seed,
@@ -1300,6 +1350,40 @@ pub fn save_report(chat: &str, cwd: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Save a background run's result into `chat` once. `None` when the chat is
+/// in a turn: the result stays in the background store until the turn ends.
+pub fn save_background_result(
+    chat: &str,
+    key: &str,
+    text: &str,
+) -> Result<Option<nyx_agent::BackgroundSave>, String> {
+    let mut late = late();
+    let entry = late.entry(chat.to_string()).or_default();
+    if entry.running {
+        return Ok(None);
+    }
+    let result = nyx_agent::record_background_result(chat, key, text);
+    if matches!(
+        result,
+        Ok(nyx_agent::BackgroundSave::Saved | nyx_agent::BackgroundSave::AlreadySaved)
+    ) {
+        entry.reload = true;
+    }
+    if !entry.reload && entry.pending.is_empty() {
+        late.remove(chat);
+    }
+    result.map(Some)
+}
+
+#[cfg(test)]
+pub(crate) fn background_test_turn(chat: &str, running: bool) {
+    if running {
+        turn_starts(chat);
+    } else {
+        turn_ends(chat);
+    }
+}
+
 /// Save a handled user + assistant exchange (e.g., chat model benching) into
 /// `chat` and mark any live engine to reload its history before its next turn.
 pub fn save_bench_exchange(
@@ -1343,19 +1427,21 @@ fn turn_starts(chat: &str) -> bool {
 
 /// The turn is saved: the reports that came meanwhile go in after it.
 fn turn_ends(chat: &str) {
-    let mut late = late();
-    let Some(entry) = late.get_mut(chat) else {
-        return;
-    };
-    entry.running = false;
-    for (cwd, text) in std::mem::take(&mut entry.pending) {
-        if write_report(chat, &cwd, &text).is_ok() {
-            entry.reload = true;
+    {
+        let mut late = late();
+        if let Some(entry) = late.get_mut(chat) {
+            entry.running = false;
+            for (cwd, text) in std::mem::take(&mut entry.pending) {
+                if write_report(chat, &cwd, &text).is_ok() {
+                    entry.reload = true;
+                }
+            }
+            if !entry.reload {
+                late.remove(chat);
+            }
         }
     }
-    if !entry.reload {
-        late.remove(chat);
-    }
+    crate::bg_runs::durable::turn_ended(chat);
 }
 
 /// The model badge for `conversation_id`'s reply, on-device or cloud, taken
@@ -1367,6 +1453,10 @@ fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEve
     let model = nyx_agent::route::local_live::take_model(conversation_id);
     let under_bar = nyx_agent::route::local_live::take_under_bar(conversation_id);
     let warning = nyx_agent::route::local_live::take_warning(conversation_id);
+    let place = nyx_agent::route::local_live::take_place(conversation_id);
+    let reason = nyx_agent::route::local_live::take_reason_code(conversation_id);
+    let why = nyx_agent::route::local_live::take_why(conversation_id);
+    let saved = nyx_agent::route::cost_aware::tokens_saved(conversation_id);
     // Empty badge text is only kept so a warning-only turn still emits.
     if text.is_empty() && warning.is_none() {
         return None;
@@ -1376,6 +1466,10 @@ fn model_line_event(session: SessionMode, conversation_id: &str) -> Option<UiEve
         model,
         under_bar,
         warning,
+        place,
+        reason,
+        why,
+        saved_tokens: (saved > 0).then_some(saved),
     })
 }
 
@@ -1445,6 +1539,45 @@ fn keep_thought_event(show_thinking: bool, code_session: bool) -> bool {
     show_thinking || code_session
 }
 
+/// Resolves `@symbol:Name` for a project chat: tries LSP `workspace/symbol`
+/// first, then ctags, then the local tree-sitter code graph so it works even
+/// without an LSP or ctags binary installed.
+fn resolve_chat_symbol(
+    config_dir: &std::path::Path,
+    conversation_id: &str,
+    workspace: &std::path::Path,
+    name: &str,
+) -> Option<String> {
+    let lsp_locs =
+        nyx_agent::lsp_workspace_symbol_locations(workspace, Some(conversation_id), name);
+    let mut snippets = Vec::new();
+    for (rel, line) in lsp_locs {
+        if let Some(snippet) = nyx_core::at_context::read_symbol_snippet(workspace, &rel, line) {
+            snippets.push(snippet);
+            if snippets.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if !snippets.is_empty() {
+        return Some(snippets.join("\n\n"));
+    }
+    if let Some(ctags) = nyx_core::at_context::resolve_symbol_ctags(workspace, name) {
+        return Some(ctags);
+    }
+    let req = nyx_agent::code_graph::ExploreRequest {
+        query: name.to_string(),
+        mode: nyx_agent::code_graph::ExploreMode::Symbol,
+        include_source: true,
+        ..Default::default()
+    };
+    let rendered = nyx_agent::code_graph::explore(workspace, config_dir, &req).ok()?;
+    if rendered.contains("No symbol matched") {
+        return None;
+    }
+    Some(rendered)
+}
+
 fn serve(worker: Worker, jobs: Receiver<Job>) {
     let Worker {
         id: conversation_id,
@@ -1472,6 +1605,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             text,
             typed,
             attachments,
+            print_lab_view,
             route,
             asked_ms,
             episode,
@@ -1491,14 +1625,19 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 continue;
             }
         };
-        // `@file:` / `@folder:` / `@diff` / `@staged` / `@git:N` / `@url:` that
-        // the person typed expand into the turn only in Code/Lead sessions; normal
-        // Chat sessions never expand workspace files or git state.
+        // `@file:` / `@folder:` / `@symbol:` / `@diff` / `@staged` / `@git:N` / `@url:`
+        // that the person typed expand into the turn only in Code/Lead sessions; normal
+        // Chat sessions never expand workspace files, symbols, or git state.
         let code_session = nyx_agent::code_guard::is_set(&conversation_id) || route.lead;
         nyx_agent::code_guard::set_chat_only(&conversation_id, !code_session);
         let message = crate::attach::Composed {
             text: if code_session {
-                nyx_core::at_context::attach_at_context(&message.text, &typed, &route.workspace)
+                nyx_core::at_context::attach_at_context_with(
+                    &message.text,
+                    &typed,
+                    &route.workspace,
+                    |name, cwd| resolve_chat_symbol(&config_dir, &conversation_id, cwd, name),
+                )
             } else {
                 message.text
             },
@@ -1541,11 +1680,11 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             };
         // The chips block stays in the rules on btw turns too, so the cached
         // prompt doesn't change with the mode; a btw reply's chips are dropped.
-        // Code tab sessions never ask for reply chips (and strip any that leak).
+        // Project chats never ask for reply chips (and strip any that leak).
         let chips_on = !code_session
             && crate::chips::trailer_on(&config_dir, route.suggestions, nyx_core::now_ms());
         // The agent steps the voice per turn by this chat's id once it is registered.
-        // Code tab sessions stay personality-free.
+        // Project chats stay personality-free.
         if !code_session {
             if let Some(voice) = route.voice_session {
                 nyx_agent::voice_session::register(&conversation_id, voice);
@@ -1558,10 +1697,12 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             &conversation_id,
             chips_on,
         );
-        // Show thinking is off until Settings turns it on. Code still streams
-        // thoughts. The index is this turn's own rules, so an echoed sentence
+        // Show thinking is on until Settings turns it off. Code always streams
+        // its thoughts. The router asks a model for its thinking to match.
+        // The index is this turn's own rules, so an echoed sentence
         // can be removed from the reply and from a thought.
         let show_thinking = crate::settings::load(&config_dir).show_thinking;
+        nyx_agent::route::policy::set_show_thinking(show_thinking);
         let echo = nyx_core::prompt_echo_index(&[system.as_str()]);
         let gate = shell_gate(route.mode, route.desktop, route.session);
         // A lead session's turn reads and works in one go; a side answer on
@@ -1600,6 +1741,10 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     halted: Arc::clone(&halted),
                 })
             });
+            plan.set_shows_thinking(nyx_agent::claude_plan::shows_thinking(
+                &cli,
+                Some(&route.workspace),
+            ));
             plan.set_cli(cli);
             // Read-only for a side answer, as the native gate is. It shows
             // no card: each call Claude Code asks about is answered at once
@@ -1690,6 +1835,7 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
         let mut trailer = nyx_core::ChipTrailerFilter::default();
         // Thought stream also strips `<chips>` so markup never reaches the UI.
         let mut thought_trailer = nyx_core::ChipTrailerFilter::default();
+        let mut thought_source = None;
         // Game goal lines are read at the end and never shown.
         let mut markers = nyx_core::objectives::MarkerFilter::default();
         // A tool call the model wrote as text never shows (LO-51).
@@ -1713,7 +1859,24 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
             0
         };
         let pictures: Vec<&str> = message.images.iter().map(String::as_str).collect();
-        let ran = engine.prompt_pictures(&message.text, &pictures, &mut |event| {
+        let sent = crate::turns::with_print_lab(
+            &config_dir,
+            &conversation_id,
+            print_lab_view.as_ref(),
+            message.text.clone(),
+        );
+        let ran = engine.prompt_pictures(&sent, &pictures, &mut |event| {
+            let event = match event {
+                AcpEvent::Unsteered(texts) if crate::turns::is_print_lab_chat(&conversation_id) => {
+                    AcpEvent::Unsteered(
+                        texts
+                            .iter()
+                            .map(|t| crate::turns::without_print_lab(t))
+                            .collect(),
+                    )
+                }
+                other => other,
+            };
             if let AcpEvent::Unsteered(texts) = &event {
                 let _ = crate::held_followups::append(&config_dir, &conversation_id, texts);
             }
@@ -1772,8 +1935,25 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                 // Thinking goes to the page only: the reply, the recap and
                 // the saved chat never see it. Strip chip trailers so raw
                 // `<chips>` markup never lands in the thought process.
-                UiEvent::Thought { text } => {
+                UiEvent::Thought { text, source } => {
                     if !keep_thought_event(show_thinking, code_session) {
+                        return;
+                    }
+                    // What the filter holds back belongs to the thinking
+                    // it came with.
+                    if *source != thought_source {
+                        let (tail, _) = thought_trailer.finish();
+                        let tail = nyx_core::strip_prompt_echo(&tail, &echo);
+                        if !tail.is_empty() {
+                            emit(UiEvent::Thought {
+                                text: tail,
+                                source: thought_source,
+                            });
+                        }
+                        thought_source = *source;
+                    }
+                    if *source == Some(ThoughtSource::Redacted) {
+                        emit(ui);
                         return;
                     }
                     *text = thought_trailer.feed(text);
@@ -1806,7 +1986,10 @@ fn serve(worker: Worker, jobs: Receiver<Job>) {
                     if !thought_tail.is_empty() && keep_thought_event(show_thinking, code_session) {
                         let text = nyx_core::strip_prompt_echo(&thought_tail, &echo);
                         if !text.is_empty() {
-                            emit(UiEvent::Thought { text });
+                            emit(UiEvent::Thought {
+                                text,
+                                source: thought_source,
+                            });
                         }
                     }
                     let (tail, block) = trailer.finish();
@@ -2058,7 +2241,10 @@ mod tests {
     fn show_thinking_off_drops_the_hangout_thought_and_on_keeps_that_one_card() {
         let line = "I should follow the chip format and the Sarcastic Sidekick rules.";
         let events = vec![
-            UiEvent::Thought { text: line.into() },
+            UiEvent::Thought {
+                text: line.into(),
+                source: None,
+            },
             UiEvent::Text {
                 text: "Rough week, sorry you're sick.".into(),
             },
@@ -2074,7 +2260,7 @@ mod tests {
         let thoughts: Vec<_> = on
             .iter()
             .filter_map(|event| match event {
-                UiEvent::Thought { text } => Some(text.as_str()),
+                UiEvent::Thought { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -2086,6 +2272,72 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// Thinks in two pieces, waits until both were shown, then answers.
+    struct ThinksFirst {
+        shown: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ModelClient for ThinksFirst {
+        fn stream(
+            &self,
+            _: &ResponsesRequest,
+            _: &CancelToken,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            let shown = self.shown.lock().expect("shown");
+            for piece in ["Rain is ", "likely."] {
+                sink(StreamEvent::ReasoningDelta(piece.into()));
+                shown
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|_| ClientError::Protocol("the thought was held back".into()))?;
+            }
+            sink(StreamEvent::TextDelta("Take a coat.".into()));
+            Ok(TurnOutput {
+                text: "Take a coat.".into(),
+                reasoning: "Rain is likely.".into(),
+                ..TurnOutput::default()
+            })
+        }
+    }
+
+    #[test]
+    fn an_ordinary_chat_shows_thoughts_while_the_model_thinks_with_untouched_settings() {
+        let (workspace, config) = (temp_dir("thinks-ws"), temp_dir("thinks-cfg"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = Session::spawn_with("shell-thinks-test", config.clone(), fake_desktop);
+        let route = Route {
+            client: Arc::new(ThinksFirst {
+                shown: Mutex::new(rx),
+            }),
+            auth_kind: AuthKind::ApiKey,
+            workspace,
+            mode: PermMode::Auto,
+            desktop: false,
+            session: SessionMode::Chat,
+            voice: String::new(),
+            voice_session: None,
+            suggestions: true,
+            lead: false,
+        };
+        let seen = Arc::new(Mutex::new(String::new()));
+        let page = Arc::clone(&seen);
+        let result = session.prompt(
+            "do I need a coat?",
+            Vec::new(),
+            route,
+            Box::new(move |event| {
+                if let UiEvent::Thought { text, .. } = event {
+                    page.lock().expect("page").push_str(&text);
+                    let _ = tx.send(());
+                }
+            }),
+        );
+        nyx_agent::route::policy::set_show_thinking(false);
+        assert_eq!(result, Ok("end_turn".to_string()));
+        assert_eq!(*seen.lock().expect("page"), "Rain is likely.");
+        let _ = std::fs::remove_dir_all(&config);
     }
 
     fn scripted_turn(
@@ -2104,6 +2356,8 @@ mod tests {
 
     /// Asks for one tool call, then answers with the tool's output.
     struct OneTool {
+        /// What the person typed for the turn.
+        ask: &'static str,
         name: &'static str,
         arguments: String,
         requests: Mutex<Vec<ResponsesRequest>>,
@@ -2111,7 +2365,12 @@ mod tests {
 
     impl OneTool {
         fn new(name: &'static str, arguments: serde_json::Value) -> Arc<Self> {
+            Self::asked("do the thing", name, arguments)
+        }
+
+        fn asked(ask: &'static str, name: &'static str, arguments: serde_json::Value) -> Arc<Self> {
             Arc::new(Self {
+                ask,
                 name,
                 arguments: arguments.to_string(),
                 requests: Mutex::new(Vec::new()),
@@ -2261,6 +2520,7 @@ mod tests {
         ));
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
+        let ask = client.ask;
         let route = Route {
             client,
             auth_kind: AuthKind::ApiKey,
@@ -2276,7 +2536,7 @@ mod tests {
         let runner = Arc::clone(&session);
         let result = std::thread::spawn(move || {
             runner.prompt(
-                "do the thing",
+                ask,
                 Vec::new(),
                 route,
                 Box::new(move |event| sink.lock().expect("events").push(event)),
@@ -3065,6 +3325,14 @@ mod tests {
             json,
             serde_json::json!({"kind": "tool", "id": "call-1", "title": "read_file", "status": "completed", "detail": "ok"})
         );
+        let live = ui_event(AcpEvent::ToolOutput {
+            id: "call-1".into(),
+            chunk: "one\n".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(live).expect("json"),
+            serde_json::json!({"kind": "toolOutput", "id": "call-1", "chunk": "one\n"})
+        );
         let clip = if cfg!(windows) {
             r"C:\Users\me\media\video-1.mp4"
         } else {
@@ -3092,6 +3360,10 @@ mod tests {
                 model: None,
                 under_bar: false,
                 warning: None,
+                place: None,
+                reason: None,
+                why: None,
+                saved_tokens: None,
             })
             .expect("json"),
             serde_json::json!({"kind": "modelLine", "text": "Gemma 4 E2B"})
@@ -3102,6 +3374,10 @@ mod tests {
                 model: Some("qwen3-coder-14b-heretic-q4_k_m".into()),
                 under_bar: true,
                 warning: None,
+                place: None,
+                reason: None,
+                why: None,
+                saved_tokens: None,
             })
             .expect("json"),
             serde_json::json!({
@@ -3126,6 +3402,10 @@ mod tests {
                 model: None,
                 under_bar: false,
                 warning: None,
+                place: None,
+                reason: None,
+                why: None,
+                saved_tokens: None,
             })
         );
         assert_eq!(model_line_event(SessionMode::Chat, id), None, "taken once");
@@ -3146,6 +3426,10 @@ mod tests {
                 model: Some("grok-4.7".into()),
                 under_bar: false,
                 warning: None,
+                place: Some("cloud".into()),
+                reason: None,
+                why: None,
+                saved_tokens: None,
             })
         );
         nyx_agent::route::local_live::keep_line(
@@ -3163,6 +3447,10 @@ mod tests {
                 model: Some("nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m".into()),
                 under_bar: false,
                 warning: None,
+                place: None,
+                reason: None,
+                why: None,
+                saved_tokens: None,
             })
         );
         nyx_agent::route::local_live::note_cloud_reply(id, "grok-4.7");
@@ -3192,7 +3480,10 @@ mod tests {
         );
         assert_eq!(
             ui_event(AcpEvent::Thought("hmm".into())),
-            Some(UiEvent::Thought { text: "hmm".into() })
+            Some(UiEvent::Thought {
+                text: "hmm".into(),
+                source: None,
+            })
         );
         assert_eq!(
             ui_event(AcpEvent::Unsteered(vec!["then deploy".into()])),
@@ -3225,7 +3516,11 @@ mod tests {
             serde_json::json!({"kind": "awake"})
         );
         assert_eq!(
-            serde_json::to_value(UiEvent::Thought { text: "hmm".into() }).expect("json"),
+            serde_json::to_value(UiEvent::Thought {
+                text: "hmm".into(),
+                source: None,
+            })
+            .expect("json"),
             serde_json::json!({"kind": "thought", "text": "hmm"})
         );
         let json = serde_json::to_value(UiEvent::Permission {
@@ -3812,29 +4107,51 @@ mod tests {
         assert!(!desk_ran("type hello from off"));
     }
 
+    /// A send and a raw disk write typed on the desktop: nothing can back
+    /// them up, so each runs only when the person asked for it. No card opens.
     #[test]
-    fn a_risky_desktop_step_runs_in_always_with_no_card() {
-        // A send and a raw disk write typed on the desktop both run.
-        for (label, cmd) in [
-            ("desk-send", "sendmail user@example.com < report.txt"),
-            ("desk-disk", "parted /dev/sdb mklabel gpt"),
+    fn a_risky_desktop_step_runs_in_always_only_when_asked_and_with_no_card() {
+        for (label, ask, cmd, refusal) in [
+            (
+                "desk-send",
+                "Send report.txt to user@example.com",
+                "sendmail user@example.com < report.txt",
+                "hard-class send: Send cannot be backed up and the user has not asked for it in this turn. Nothing was run.",
+            ),
+            (
+                "desk-disk",
+                "Partition /dev/sdb as gpt",
+                "parted /dev/sdb mklabel gpt",
+                "hard-class irreversible_os: Irreversible OS cannot be backed up and the user has not asked for it in this turn. Nothing was run.",
+            ),
         ] {
-            let (workspace, config) = (
-                temp_dir(&format!("{label}-ws")),
-                temp_dir(&format!("{label}-cfg")),
-            );
-            let client = OneTool::new("type", serde_json::json!({"text": cmd}));
-            let run = start_desk(
-                PermMode::Always,
-                true,
-                Arc::clone(&client),
-                &workspace,
-                &config,
-            );
-            assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
-            assert!(no_card(&run.events), "{label}");
+            let turn = |label: &str, client: &Arc<OneTool>| {
+                let (workspace, config) = (
+                    temp_dir(&format!("{label}-ws")),
+                    temp_dir(&format!("{label}-cfg")),
+                );
+                let run = start_desk(
+                    PermMode::Always,
+                    true,
+                    Arc::clone(client),
+                    &workspace,
+                    &config,
+                );
+                assert_eq!(run.result.join().expect("join"), Ok("end_turn".to_string()));
+                assert!(no_card(&run.events), "{label}");
+            };
+            let args = serde_json::json!({ "text": cmd });
+
+            let unasked = OneTool::new("type", args.clone());
+            turn(&format!("{label}-unasked"), &unasked);
+            assert!(!desk_ran(&format!("type {cmd}")), "{label}");
+            let output = unasked.tool_output().expect("a result");
+            assert!(output.contains(refusal), "{label}: {output}");
+
+            let asked = OneTool::asked(ask, "type", args);
+            turn(label, &asked);
             assert!(desk_ran(&format!("type {cmd}")), "{label}");
-            assert_eq!(client.tool_output().as_deref(), Some("typed"), "{label}");
+            assert_eq!(asked.tool_output().as_deref(), Some("typed"), "{label}");
         }
     }
 
@@ -4587,7 +4904,7 @@ mod tests {
         assert!(user.contains(&resumed.prompt), "{user}");
     }
 
-    /// Code tab Resume: the prompt comes from the session's plan, which the
+    /// Project chat Resume: the prompt comes from the session's plan, which the
     /// model wrote, so its `@` references stay text too.
     #[test]
     fn a_code_tab_resume_prompt_reads_no_reference() {
@@ -4621,7 +4938,7 @@ mod tests {
         assert_eq!(
             prompt,
             format!(
-                "Continue this Code tab session where it left off.\nGoal: Tidy the repo\n\
+                "Continue this project chat where it left off.\nGoal: Tidy the repo\n\
                  Next: Read @file:{} and @file:mine.txt first",
                 outside.display()
             )
@@ -4782,7 +5099,7 @@ mod tests {
         );
     }
 
-    /// The same for the Code tab's Resume, whose prompt the session's plan
+    /// The same for project chat's Resume, whose prompt the session's plan
     /// gives.
     #[test]
     fn a_code_tab_resume_prompt_sent_again_reads_no_reference() {
@@ -4815,7 +5132,7 @@ mod tests {
         assert_eq!(
             prompt,
             format!(
-                "Continue this Code tab session where it left off.\nGoal: Tidy the repo\n\
+                "Continue this project chat where it left off.\nGoal: Tidy the repo\n\
                  Next: Read @file:{} and @file:mine.txt first",
                 outside.display()
             )

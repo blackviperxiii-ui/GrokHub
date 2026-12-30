@@ -39,7 +39,7 @@ Each phase is one PR into `beta`, or smaller.
 | 2 | Tauri desktop shell (`src-tauri/`, `ui/`) next to egui: chat, settings, tray | Linux, Windows and macOS bundles build. A tauri-driver smoke test sends a chat to a mocked model server and renders the reply |
 | 3 | Desktop parity: Pulse, Automations, approvals and consent, memory, MCP, computer-use | Approval-gate tests show that risky actions block without an OK on all three desktop OSes |
 | 4 | Android and iOS | Emulator and simulator smoke tests (sign-in mocked, chat round-trip) pass. Capability flags hide desktop-only features |
-| 5 | Web, using the chosen backend | `vite build` passes, a Playwright chat round-trip against the mocked backend passes, and no secret is kept in browser storage |
+| 5 | Web, using the chosen backend | `vite build` passes, a Playwright chat round-trip against the mocked backend passes, and the pairing code is never kept in browser storage |
 | 6 | Release: `cargo xtask bump` and CHANGELOG artifact lines for the new platforms | A tag dry-run produces every artifact, signed where secrets exist |
 | 7 | Rework the open backlog items for the new app | Each open item has a decision (rewrite, merge or close) recorded. The egui QA items were triaged on 2026-10-24 and folded into the recode item |
 
@@ -422,88 +422,56 @@ the same hard gate as the cabin (`src-tauri/src/agent.rs`).
   and Chat reopening the last chat. The smoke test opens History (under More),
   checks a saved chat from the run, searches, and reopens the row in Chat.
 
-**3i, the Code tab.** A Code page for the project folder. Its logic is the
-`nyx-code` crate (`crates/nyx-code`), which the egui cabin's Code tab
-uses too; the shell wraps it in the `code_*` commands
-(`src-tauri/src/lib.rs`) and the pages in `ui/src/Code*.tsx`.
+**3i, project chat.** Coding happens in Chat with a project attached. The
+logic is the `nyx-code` crate (`crates/nyx-code`); the shell wraps it in the
+`code_*` commands (`src-tauri/src/commands/code.rs`), which kept their names
+when the Code page this phase first shipped was removed (#3046). That page is
+described in [the archive](../archive/code-tab.md).
 
-- Desktops only. The capability report's `code` flag is off on phones, the
-  web app doesn't show the page, and no Code tab command is in
-  `WEB_COMMANDS`.
-- Read only: the branch, up to 500 changed files, one file's diff (the first
-  256 KB), and the built-in skills with what overrides them. Review puts a
-  prompt in Chat that asks the agent to look over the uncommitted changes.
-- What runs with no confirm:
-  - Tests, Deploy, Push and Open PR run on the click; the rails below
-    decide what can run. Deploy is off until it is turned on for the
-    project in Settings → Code. A click runs only the command the section
-    showed: if the branch or the deploy command changed since, nothing
-    runs. A `mode` saved by an older build loads and is ignored.
-  - New branch, an editor save and opening the terminal.
-- What asks first: committing, reverting a commit and deleting a secret.
-- What is always refused:
-  - A push of `main`, of the repo's default branch (read from the local
-    `origin/HEAD`), or of a branch protected in Settings → Code.
-  - A force-push, and deleting a branch. The app builds every git and gh
-    argument itself and never passes a force, mirror, delete or prune flag.
-  - A push from a detached HEAD, with no `origin` remote, or of a branch
-    name git wouldn't take as a plain name (one that starts with `-`, for
-    one). A host other than GitHub is refused until it is turned on in
-    Settings. A PR opens on GitHub only, and not when
-    the branch already has one open.
-  - In the editor: a path outside the project (`..`, a link that leads out,
-    a link whose target is missing), anything in `.git`, a file over 512 KB
-    or not UTF-8 text, a save into something that isn't a plain file, and a
-    save after the project folder changed ("The project folder changed
-    since this file was opened. Nothing was saved.").
-  - A secret name that changes how programs run (`PATH`, `HOME`, `SHELL`,
-    `TERM`, `GIT_TERMINAL_PROMPT`, anything starting `LD_` or `DYLD_`).
-  - A second test run or deploy while one is running.
-- Git hooks do not run. The app's own push and new-branch calls run git with
-  hooks and fsmonitor off (`nyx_core::git_cmd`), so a repo's `pre-push`
-  hook is passed over. The command on the confirm card is the git command
-  without those switches. A rejected push is reported, never retried.
-- Stop, beside a running test or deploy, ends the run and everything it
-  started (`code_run_stop`). Quitting the app ends it too. The cabin has no
-  Stop button; quitting the cabin ends the run.
-- Secrets. Only the names are saved (`code-secrets.json` in the config
-  folder); the values live in the OS keychain and never come back to the
-  window. A deploy gets them as environment variables and stops before it
-  runs when a listed secret has no value. Test runs and the terminal don't
-  get them. Test and deploy output and the Activity list show a value as
-  `[redacted]`, along with key-shaped tokens.
-- Editor. Opens and saves one text file at a time inside the project. A file
-  whose line endings are all CRLF keeps them on save, and a save with
-  nothing changed writes nothing. Not yet: a save doesn't check whether the
-  file changed on disk since it was opened.
-- Terminal. The user's own shell on a pseudo-terminal, started in the
-  project folder, one at a time; it keeps running while another tab is
-  shown and ends with Close terminal.
-  - Output passes through a filter before it reaches the window. It hides
-    the project's secret values as they were in the keychain when the
-    terminal opened (one saved later is hidden after the terminal is closed
-    and opened again) and key-shaped tokens (`sk-`, `xai-`, `ghp_`,
-    `github_pat_`, `gho_`, `ghu_`, `ghs_`, and the word after `Bearer`).
-  - The filter reads what the shell prints. A value that reaches the screen
-    a piece at a time, like one typed by hand, is not hidden.
-  - Commands typed there, `git push` included, are not checked by the push
-    guard, and the tab says so.
-  - Input never waits for the shell. When the program in it isn't reading,
-    a paste is refused with "The terminal is busy. Try again when the
-    program is reading input."; after the shell ended, with "The terminal
-    has ended." One paste is at most 65,536 bytes.
-- Activity. `code-activity.jsonl` in the config folder gets one line per
-  push, PR, new branch, blocked attempt, deploy, secret change (the name
-  only), editor save (path and size) and terminal opening or closing, never
-  what was typed or shown. The tab lists this project's newest 50. Test
-  runs are not in it.
-- Tests: Rust tests in `crates/nyx-code` cover the push guard and its
-  commands, the remembered test and deploy commands, Stop, the secret store
-  and the redactors, the editor's path rules and the terminal.
-  `no_code_tab_command_is_a_web_command` (`src-tauri/src/remote.rs`) reads
-  the window's handler list and fails when a Code command is on the web
-  list. vitest covers the pages. The smoke test walks the Code tab: projects,
-  the agent window, and Helpers ship (review, commit, push, Open PR).
+- Desktops only. The capability report's `code` flag is off on phones, and no
+  `code_*` command is in `WEB_COMMANDS`.
+- Attaching: the composer's Project chip (`ui/src/features/projects`) and the
+  palette's **Attach project in Chat** keep the folder with the chat
+  (`src-tauri/src/projects/chat.rs`). Saved Code sessions become chats with
+  their folder attached at launch (`src-tauri/src/code_sessions.rs`).
+- Review surface (no built-in file editor): edit files in an external editor
+  and review, accept/reject hunks, keep, undo, or rewind edits through the
+  **Changes** card (`/changes` or `/diff`).
+- Mentions, picker, and resume: project chats support `@file:rel/path` (with a
+  composer file picker and inline `@file:` autocomplete), `@symbol:Name`
+  (definition snippets via LSP `workspace/symbol`, `ctags`, or the local code
+  graph), and a **Resume session** chip when a checkpoint exists (falling back
+  to git repo status otherwise). Typing `@file` without a project shows an
+  inline hint to attach one.
+- Actions: `ChatActionBar` (`ui/src/features/chat-actions`) has Changes,
+  Review, Test and Ship (`/diff` aliases `/changes` and `/commit` aliases
+  `/ship`; without a git project, those slash commands show disabled with a
+  tooltip). Each adds a card to the chat.
+- Places in output: `OutputText` (`ui/src/features/code`) links each
+  `path:line` in test and tool output. `code_file_range` and
+  `code_open_editor` (`crates/nyx-code/src/locate.rs`) read the lines around it
+  or start the person's editor. Neither asks first, and neither opens a path on
+  another computer.
+- What runs with no confirm: Test, and the agent's own `git push` when the
+  push guard lets it through.
+- What asks first: Undo of a file, and Ship's Commit, Push and Open PR.
+- What is always refused: a push of `main`, of the repo's default branch or
+  of a branch protected in Settings → Code; a force-push; deleting a branch;
+  a Ship push, or the agent's `git push origin HEAD`, from a detached HEAD;
+  a push with no `origin` remote; and the agent
+  merging a pull request or merging into a protected branch
+  (`crates/nyx-code/src/chat_merge.rs`). A host other than GitHub is refused
+  until it is turned on. A PR opens on GitHub only.
+- Git hooks do not run on the app's own push, commit and new-branch calls
+  (`nyx_core::git_cmd`). A rejected push is reported, never retried.
+- Helpers: `HelperStrip` in Chat shows the chat's helpers with Steer and Stop.
+  The Running now page (`ui/src/Agents.tsx`) also lists helper work to merge
+  or discard.
+- Tests: Rust tests in `crates/nyx-code` cover the push guard, the merge
+  guard, the commit and push checks, test runs and the redactors.
+  `no_code_tab_command_is_a_web_command` (`src-tauri/src/remote.rs`) fails
+  when a `code_*` command is on the web list. vitest covers the chip, the
+  action cards, the strip and the Running now page.
 
 Phase 3 met its accept line: risky desktop steps wait for an OK in the Rust
 gate tests on all three desktop OSes, and the smoke test confirms it on
@@ -561,9 +529,18 @@ the browser holds no key.
 - The browser first shows the pairing screen (`ui/src/Pair.tsx`). A pairing
   link `…/#code=<code>` pairs without typing, and the code is taken off the
   address at once.
-- The code lives in memory only, never in localStorage, sessionStorage,
-  IndexedDB or a cookie. Requests use `credentials: "omit"`, and a reload
-  asks to pair again.
+- The pairing code lives in memory only, never in localStorage,
+  sessionStorage, IndexedDB or a cookie. Requests use `credentials: "omit"`.
+- **Remember this phone** on the pairing screen is ticked by default. After
+  pairing, the browser swaps the code for a long-lived token of its own and
+  keeps it in localStorage (`nyx.web.remembered_token`), so a reload connects
+  without asking. With the box unticked no new token is saved, and a reload
+  asks to pair again. The browser deletes the token when the desktop refuses
+  it.
+- Anyone who can use a remembered browser can use its token. A pairing link or
+  QR code connects at once with the box ticked. So on a shared or borrowed
+  device, type the code by hand with the box unticked, or use **Forget** on
+  the desktop's Devices page afterwards.
 - The web app gets chat (with tool approvals), automations, memory and
   connectors (`WEB` in `api.ts`). Settings shows the desktop's model, folder,
   approvals and whether a key is saved, read-only. Settings and the key are
@@ -571,8 +548,10 @@ the browser holds no key.
 - `ui/e2e/web.mjs` is the smoke test. A mocked desktop serves `ui/dist` and
   the API on one origin. Chromium opens the pairing link, sends a chat,
   allows the tool the mock asks for, and gets the reply. It then checks the
-  browser stores are empty and that a reload asks to pair again. The shell
-  CI job runs it on Linux.
+  browser stores are empty and that a reload asks to pair again. The mock
+  has no `/remember`, so no token is saved there. The Rust tests in
+  `src-tauri/src/remote.rs` cover remembered phones. The shell CI job runs
+  the smoke test on Linux.
 
 **Remote protocol v1.** The desktop serves the built UI and this API on one
 origin, so there's no CORS.
@@ -581,7 +560,10 @@ origin, so there's no CORS.
 |---------|------|-------|
 | `GET /remote/v1/hello` | none | `{"kind": "grokhub-remote", "version": 1}` |
 | `POST /remote/v1/call/<command>`, a JSON body of the command's arguments (the same names as `invoke`) | `Authorization: Bearer <code>` | `{"ok": true, "value": …, "seq": N}` or `{"ok": false, "error": "<message>", "seq": N}`; 401 for a wrong code |
+| `POST /remote/v1/remember` | `Authorization: Bearer <code>` | `{"ok": true, "token": "<token>", …}`, or `{"ok": true, "alreadyRemembered": true}` when called with a token |
 | `GET /remote/v1/events`, optionally `Last-Event-ID: <id>` | `Authorization: Bearer <code>` | `text/event-stream`; each frame is `id: <n>` then `data: {"event": "chat://event", "payload": …}` |
+
+A remembered phone's token works in place of `<code>` in every row.
 
 Event ids count up from 1. A new stream starts with an id-only frame naming
 the newest id. When a stream drops, the page reopens it every second with
@@ -606,14 +588,26 @@ Local AI and desktop control.
 report).
 
 - Turning it on serves `ui/dist` (the shell's own embedded UI) and the API
-  above over HTTPS on port 4620 of every interface, with a fresh 48-character pairing
-  code. Settings shows the LAN and localhost pairing links. The code is never
-  saved, so turning web access off or quitting GrokHub ends every pairing,
-  and the next start needs a new code.
+  above over HTTPS on port 4620, with a fresh 48-character pairing code. It listens
+  on this computer only, unless LAN access is allowed in Settings; then it
+  listens on every interface and Settings shows LAN links too. The code is never
+  saved, so turning web access off or quitting GrokHub ends every pairing
+  made with it, and the next start needs a new code. A remembered phone
+  connects again with its token once web access is back on, as long as it
+  opens the same address (a browser stores the token per address).
 - After 30 minutes with no paired browser calling, opening a stream or
   getting a chat event, the code is swapped for a new one. That ends every
   stream and forgets the browsers' chats, so each browser pairs again with
-  the new code, which Settings shows (it re-reads every 30 seconds).
+  the new code, which Settings shows (it re-reads every 30 seconds). While
+  any phone is remembered, the code still changes but open streams and chats
+  are kept.
+- Remembered phones are listed on the Devices page, up to 16; past that the
+  least recently used goes. The desktop saves only a SHA-256 hash of each
+  token, in `{config}/web-access/remembered-phones.json`. A token has no
+  expiry date. **Forget** ends one phone's token at once. It also closes
+  every browser's event stream and web chats; the other browsers stay paired
+  and reconnect. Signing out every browser ends all tokens and makes a new
+  code.
 - The code is compared in constant time. Only the commands listed above run;
   the rest get `ok: false`. Pages carry a strict CSP (`connect-src 'self'`,
   `frame-ancestors 'none'`), `nosniff` and `no-referrer`. Bodies are capped
@@ -623,7 +617,8 @@ report).
   stop or close only those, so a chat in the window stays in the window.
 - The event stream writes its own chunks and flushes each event, because
   tiny_http's chunked writer holds 8 KB. Turning web access off ends the
-  stream, so a paired page drops back to the pairing screen.
+  stream, and an open page keeps trying to reconnect. Once web access is back
+  on, a remembered page reconnects and any other drops to the pairing screen.
 - `ui/e2e/smoke.mjs` gets a web step (`SMOKE_WEB=1`, on in the Linux CI
   job). Settings turns web access on in the real shell, and Chromium pairs
   from the localhost link and chats through the shell's engine and the mock

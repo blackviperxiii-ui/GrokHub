@@ -197,6 +197,14 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     targetText: "Activity",
   },
   {
+    id: "behavior-thinking-open",
+    section: "behavior",
+    label: "Keep thinking open",
+    help: "Leave finished thinking open instead of folding it when the answer starts.",
+    keywords: ["thinking", "thoughts", "expand", "collapse"],
+    targetText: "Keep thinking open",
+  },
+  {
     id: "behavior-dock-panels",
     section: "behavior",
     label: "Dockable panels",
@@ -211,6 +219,14 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     help: "Leave both empty for no quiet hours. Quiet hours hold back Pulse digests and suggestions.",
     keywords: ["quiet hours", "quiet", "do not disturb", "dnd"],
     targetText: "Quiet hours start",
+  },
+  {
+    id: "behavior-creative-moments",
+    section: "behavior",
+    label: "Creative Moments",
+    help: "Surprise pictures in Chat, inspired by your chats, games and interests.",
+    keywords: ["creative moments", "surprise pictures", "pictures", "images", "cloud pictures"],
+    targetText: "Creative Moments",
   },
   {
     id: "behavior-self-improve",
@@ -323,7 +339,7 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     section: "playbooks",
     label: "Playbooks",
     help: "How the agent works through a task: look first, then safe steps, then risky ones, with a backup and check.",
-    keywords: ["playbooks", "steps", "toml"],
+    keywords: ["playbooks", "steps", "toml", "new playbook", "draft"],
     targetText: "Playbooks",
   },
   {
@@ -455,6 +471,17 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     requires: (c) => Boolean(c.autoSetup),
   },
 
+  // Slicer engines
+  {
+    id: "slicer-engines",
+    section: "slicerEngines",
+    label: "Slicer engines",
+    help: "Install, update, remove or choose the slicers Print Lab can use, and pick the default.",
+    keywords: ["slicer", "3d print", "creality print", "prusaslicer", "bambu studio", "cura", "orcaslicer", "gcode"],
+    targetText: "OrcaSlicer",
+    requires: (c) => Boolean(c.printLab && !c.remote),
+  },
+
   // Code
   {
     id: "code-git-hosts",
@@ -551,6 +578,15 @@ const RAW_ENTRIES: readonly RawEntry[] = [
     requires: (c) => c.localAi,
   },
   {
+    id: "local-ai-route-mode",
+    section: "localAi",
+    label: "Where replies run",
+    help: "Auto, Always Local, or Prefer Cloud.",
+    keywords: ["routing", "local first", "always local", "prefer cloud"],
+    targetText: "Where replies run",
+    requires: (c) => c.localAi,
+  },
+  {
     id: "local-ai-tidy-typos",
     section: "localAi",
     label: "Tidy typos on this computer (can change wording)",
@@ -571,11 +607,38 @@ const RAW_ENTRIES: readonly RawEntry[] = [
 
   // AI models
   {
+    id: "ai-models-openrouter",
+    section: "aiModels",
+    label: "Connect OpenRouter",
+    help: "Use free AI models with a free OpenRouter account. Connect, reconnect or disconnect, and see today's free requests.",
+    keywords: ["openrouter", "free models", "connect", "disconnect"],
+    targetText: "OpenRouter",
+    requires: (c) => c.localAi,
+  },
+  {
+    id: "ai-models-openrouter-free",
+    section: "aiModels",
+    label: "Free models and their order",
+    help: "The free OpenRouter models in the order they are tried, Refresh, and whether models that keep prompts may answer.",
+    keywords: ["free models", "privacy", "retain", "train on prompts", "refresh", "fallback"],
+    targetText: "OpenRouter",
+    requires: (c) => c.localAi,
+  },
+  {
+    id: "ai-models-openrouter-efficiency",
+    section: "aiModels",
+    label: "Reuse saved answers for repeated tasks",
+    help: "Keep free models' answers to background tasks that repeat, see how many free requests that saved, or clear them.",
+    keywords: ["efficiency", "saved answers", "cache", "clear", "free requests"],
+    targetText: "OpenRouter",
+    requires: (c) => c.localAi,
+  },
+  {
     id: "ai-models-providers",
     section: "aiModels",
-    label: "AI providers & OpenRouter",
+    label: "Other AI providers",
     help: "Add provider saves the key to your keyring. Manage providers, benched models, and routing.",
-    keywords: ["provider", "providers", "openrouter", "chatgpt", "benched", "routing"],
+    keywords: ["provider", "providers", "chatgpt", "benched", "routing"],
     targetText: "Providers",
     requires: (c) => c.localAi,
   },

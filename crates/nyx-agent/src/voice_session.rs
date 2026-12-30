@@ -223,7 +223,7 @@ fn resume_note(conversation_id: &str, ask: &str) -> String {
 /// [`turn_block`]. Returns the note (empty for a background run). Every
 /// foreground chat gets the conversation core's cue, registered or not, so
 /// the core holds in both shells; a registered chat's voice lines come first.
-/// A Code tab chat keeps its work voice when the person is frustrated or
+/// A project chat keeps its work voice when the person is frustrated or
 /// urgent: no steady cue. A go-on turn also
 /// carries the earlier ask and the open to-do rows.
 pub fn step(conversation_id: &str, view: TurnView) -> String {

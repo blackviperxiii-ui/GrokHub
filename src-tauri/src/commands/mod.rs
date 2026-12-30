@@ -21,6 +21,7 @@ pub(crate) mod personal_locations;
 pub(crate) mod personalities;
 pub(crate) mod privacy;
 pub(crate) mod pulse;
+pub(crate) mod route_mode;
 pub(crate) mod skills;
 pub(crate) mod updates;
 pub(crate) mod workboard;

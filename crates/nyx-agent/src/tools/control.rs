@@ -185,14 +185,28 @@ pub fn output(tasks: Option<&Arc<TaskHub>>, args: &Value) -> ToolOutput {
     }
 }
 
+#[cfg(test)]
 pub fn kill(tasks: Option<&Arc<TaskHub>>, args: &Value) -> ToolOutput {
-    let Some(tasks) = tasks else {
-        return ToolOutput::err("background tasks are not available on this run");
-    };
+    kill_with_session(tasks, None, args)
+}
+
+pub fn kill_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
+    kill_with_session(ctx.tasks.as_ref(), ctx.session, args)
+}
+
+fn kill_with_session(
+    tasks: Option<&Arc<TaskHub>>,
+    session: Option<&str>,
+    args: &Value,
+) -> ToolOutput {
     let Some(id) = task_id(args) else {
         return ToolOutput::err("task_id is required");
     };
-    match tasks.kill(&id) {
+    let result = match tasks {
+        Some(tasks) => tasks.kill(&id),
+        None => crate::tasks::kill_without_hub(session, &id),
+    };
+    match result {
         Ok(text) => ToolOutput::ok(text),
         Err(err) => ToolOutput::err(with_id_hint(err)),
     }
@@ -697,6 +711,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         };
         let made = dispatch(
             &ctx,
@@ -897,6 +912,7 @@ mod tests {
                 tasks: None,
                 owner: None,
                 session: Some(session),
+                live: None,
             };
             let out = dispatch(&ctx, name, args);
             assert!(!out.failed, "{}", out.text);
@@ -976,6 +992,7 @@ mod tests {
                 tasks: None,
                 owner: None,
                 session,
+                live: None,
             };
             dispatch(&ctx, name, args)
         };
@@ -1091,6 +1108,7 @@ mod tests {
             tasks: None,
             owner,
             session,
+            live: None,
         }
     }
 
@@ -1177,6 +1195,7 @@ mod tests {
             tasks: Some(Arc::clone(&hub)),
             owner: None,
             session: Some(&session),
+            live: None,
         };
 
         let started = crate::tools::dispatch(&ctx, "monitor", r#"{"command":"git status"}"#);
@@ -1190,6 +1209,127 @@ mod tests {
 
         crate::code_guard::set_chat_only(&session, false);
         hub.halt_all();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_kill_works_without_task_hub() {
+        let root = scratch("kill-without-hub");
+        let session = format!("kill-no-hub-{}", std::process::id());
+        let hub = crate::tasks::hub_for(&session);
+        let launch = crate::tools::shell::Launch::new(
+            &root,
+            if cfg!(windows) {
+                "ping -n 30 127.0.0.1 >nul"
+            } else {
+                "sleep 30"
+            },
+            &serde_json::json!({}),
+        );
+        let id = hub.spawn_for(&root, &launch, None).expect("spawn task");
+
+        // Dispatch kill_command_or_subagent with tasks: None (no TaskHub handle on ToolCtx).
+        let stop = || false;
+        let ctx = ToolCtx {
+            workspace: &root,
+            desktop: None,
+            stop: &stop,
+            tasks: None,
+            owner: None,
+            session: Some(&session),
+            live: None,
+        };
+        let killed = crate::tools::dispatch(
+            &ctx,
+            "kill_command_or_subagent",
+            &serde_json::json!({ "task_id": id }).to_string(),
+        );
+        assert!(!killed.failed, "kill without hub failed: {}", killed.text);
+        assert!(
+            killed.text.to_ascii_lowercase().contains("kill")
+                || killed.text.to_ascii_lowercase().contains("stop"),
+            "unexpected kill output: {}",
+            killed.text
+        );
+
+        // Also confirm an unrelated session cannot kill this task without a hub.
+        let other = format!("other-session-{}", std::process::id());
+        let other_ctx = ToolCtx {
+            session: Some(&other),
+            ..ctx
+        };
+        let denied = crate::tools::dispatch(
+            &other_ctx,
+            "kill_command_or_subagent",
+            &serde_json::json!({ "task_id": id }).to_string(),
+        );
+        assert!(
+            denied.failed,
+            "other session must not see task: {}",
+            denied.text
+        );
+
+        hub.halt_all();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_kill_without_hub_rejects_ambiguous_linked_child_task_ids() {
+        let root = scratch("kill-ambig-children");
+        let parent = format!("kill-parent-{}", std::process::id());
+        let child_a = format!("kill-child-a-{}", std::process::id());
+        let child_b = format!("kill-child-b-{}", std::process::id());
+        crate::tasks::link_child(&parent, &child_a);
+        crate::tasks::link_child(&parent, &child_b);
+        let hub_a = crate::tasks::hub_for(&child_a);
+        let hub_b = crate::tasks::hub_for(&child_b);
+        let cmd = if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >nul"
+        } else {
+            "sleep 30"
+        };
+        let launch = crate::tools::shell::Launch::new(&root, cmd, &serde_json::json!({}));
+        let id_a = hub_a.spawn_for(&root, &launch, None).expect("spawn a");
+        let id_b = hub_b.spawn_for(&root, &launch, None).expect("spawn b");
+        assert_eq!(id_a, id_b, "both child hubs allocate local t1");
+
+        let stop = || false;
+        let ctx = ToolCtx {
+            workspace: &root,
+            desktop: None,
+            stop: &stop,
+            tasks: None,
+            owner: None,
+            session: Some(&parent),
+            live: None,
+        };
+        let res = crate::tools::dispatch(
+            &ctx,
+            "kill_command_or_subagent",
+            &serde_json::json!({ "task_id": id_a }).to_string(),
+        );
+        assert!(res.failed, "ambiguous child id must fail: {}", res.text);
+        assert!(
+            res.text
+                .contains("matches multiple linked background sessions"),
+            "expected ambiguity error, got: {}",
+            res.text
+        );
+
+        // Killing via the specific child session still works cleanly.
+        let child_ctx = ToolCtx {
+            session: Some(&child_a),
+            ..ctx
+        };
+        let ok = crate::tools::dispatch(
+            &child_ctx,
+            "kill_command_or_subagent",
+            &serde_json::json!({ "task_id": id_a }).to_string(),
+        );
+        assert!(!ok.failed, "specific child kill failed: {}", ok.text);
+
+        hub_a.halt_all();
+        hub_b.halt_all();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

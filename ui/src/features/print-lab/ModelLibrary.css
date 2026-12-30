@@ -1,0 +1,335 @@
+.print-lab-library {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--elev-1);
+  padding: var(--space-16);
+  margin-bottom: var(--space-12);
+}
+
+.print-lab-library[data-dragging="true"] {
+  border-color: var(--red);
+  background: color-mix(in srgb, var(--red-wash) 45%, var(--panel));
+  outline: 2px dashed var(--red);
+  outline-offset: -4px;
+}
+
+.print-lab-library-head,
+.print-lab-library-actions,
+.print-lab-library-edit > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.print-lab-library:not([data-collapsed="true"]) .print-lab-library-head {
+  padding-bottom: var(--space-12);
+  border-bottom: 1px solid var(--border);
+}
+
+.print-lab-library-head h3 {
+  margin: 0 auto 0 0;
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  font-weight: 600;
+}
+
+.print-lab-library-filters {
+  display: grid;
+  grid-template-columns: minmax(min(100%, 220px), 1.6fr) repeat(3, minmax(min(100%, 140px), 1fr));
+  gap: var(--space-12);
+  align-items: end;
+  margin-top: var(--space-12);
+}
+
+@container print-panel (max-width: 680px) {
+  .print-lab-library-filters {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  }
+}
+
+.print-lab-library-filters label,
+.print-lab-library-edit label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  font-weight: 500;
+  color: var(--muted);
+  min-width: 0;
+}
+
+.print-lab-library input,
+.print-lab-library select {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  font-weight: 400;
+  color: var(--text);
+  background: var(--bg);
+}
+
+.print-lab-library-hint {
+  margin: var(--space-12) 0 var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.print-lab-library-empty {
+  margin: var(--space-8) 0;
+  padding: var(--space-16);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+}
+
+.print-lab-library-list {
+  min-width: 0;
+}
+
+.print-lab-library-list h4 {
+  margin: var(--space-12) 0 var(--space-8);
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  overflow-wrap: anywhere;
+}
+
+.print-lab-library-list h4 span {
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.print-lab-library-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr));
+  gap: var(--space-12);
+  margin: 0 0 var(--space-8);
+  padding: 0;
+  list-style: none;
+}
+
+.print-lab-library-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--space-8);
+  min-width: 0;
+  padding: var(--space-12);
+  background: var(--raised);
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-sm);
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    background-color var(--t-fast) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .print-lab-library-card:hover {
+    border-color: color-mix(in srgb, var(--red) 55%, var(--border));
+  }
+}
+
+.print-lab-library-card[data-selected="true"] {
+  border-color: var(--red);
+  background: color-mix(in srgb, var(--selected) 80%, var(--raised));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--red) 35%, transparent);
+}
+
+:root[data-theme="light"] .print-lab-library-card[data-selected="true"] {
+  background: var(--red-wash);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .print-lab-library-card[data-selected="true"] {
+    background: var(--red-wash);
+  }
+}
+
+.print-lab-library .print-lab-library-open {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.print-lab-library-thumb {
+  display: flex;
+  flex: 0 0 64px;
+  align-items: center;
+  justify-content: center;
+  width: 64px;
+  height: 64px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: var(--font-caption);
+  font-weight: 600;
+}
+
+.print-lab-library-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.print-lab-library-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: var(--space-2);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.print-lab-library-info strong {
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  color: var(--text);
+}
+
+.print-lab-library-actions {
+  margin-top: auto;
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--border);
+}
+
+.print-lab-library-edit {
+  margin-top: var(--space-4);
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--border);
+}
+
+.print-lab-library-edit p {
+  margin: 0 0 var(--space-8);
+  overflow-wrap: anywhere;
+}
+
+.print-lab-library-edit label {
+  margin-bottom: var(--space-8);
+}
+
+.print-lab-library[data-collapsed="true"] {
+  padding: var(--space-8) var(--space-12);
+  margin-bottom: var(--space-8);
+}
+
+.print-lab-library[data-collapsed="true"] .print-lab-library-head {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.print-lab-library[data-collapsed="true"] .print-lab-library-head h3 {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.print-lab-library-active {
+  flex: 1 1 0;
+  padding-left: var(--space-12);
+  border-left: 1px solid var(--border);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.print-lab-library-count,
+.print-lab-library .print-lab-library-toggle {
+  flex: none;
+  white-space: nowrap;
+}
+
+.print-lab-library-count {
+  font-size: var(--font-caption);
+  color: var(--muted);
+}
+
+.print-lab-library[data-collapsed="true"] .print-lab-library-toggle {
+  padding: var(--space-4) var(--space-12);
+  font-size: var(--font-caption);
+}
+
+@media (max-width: 480px) {
+  .print-lab-library[data-collapsed="true"] .print-lab-library-head {
+    gap: var(--space-8);
+  }
+
+  .print-lab-library-active {
+    padding-left: 0;
+    border-left: 0;
+  }
+
+  .print-lab-library[data-collapsed="true"] .print-lab-library-head h3 {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+.print-lab-workbench,
+.print-lab-workbench-tools {
+  display: contents;
+}
+
+/* Show the 3D view directly below the collapsed library, keeping all controls below it. */
+.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) {
+  display: flex;
+  flex-direction: column;
+}
+
+.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) > .print-lab-library {
+  order: -3;
+}
+
+.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) > [role="alert"],
+.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) .print-lab-workbench-tools > [role="alert"] {
+  order: -2;
+}
+
+.print-lab-viewport:has(> .print-lab-library[data-collapsed="true"]) .print-lab-scene {
+  order: -1;
+}
+
+/* With room for both, a loaded 3D view stands beside the tools that change it. */
+@container print-panel (min-width: 1100px) {
+  .print-lab-viewport .print-lab-workbench:has(> .print-lab-scene) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(360px, 38cqi, 680px);
+    gap: 16px;
+    align-items: start;
+  }
+
+  .print-lab-viewport .print-lab-workbench-tools {
+    display: block;
+  }
+}

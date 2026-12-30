@@ -9,6 +9,8 @@ fn gpu(name: &str, vram_mb: u64) -> Gpu {
         integrated: false,
         unified: false,
         driver: String::new(),
+        device_id: None,
+        gfx: None,
     }
 }
 
@@ -259,6 +261,10 @@ fn values_are_clamped_and_idle_unload_follows_never_unload() {
             never_unload: true,
             allow_apps: vec![" vlc.exe ".into(), "VLC.exe".into(), "".into()],
             deny_apps: vec!["blender".into()],
+            threads_batch: None,
+            n_cpu_moe: None,
+            split_gpus: false,
+            numa: "Distribute".into(),
         },
         ..LocalAiConfig::default()
     }
@@ -279,6 +285,10 @@ fn values_are_clamped_and_idle_unload_follows_never_unload() {
             ctx: Some(2_048),
             threads: Some(16),
             kv: Some(local_autoconfig::KvType::Q4),
+            threads_batch: None,
+            n_cpu_moe: None,
+            one_gpu: true,
+            numa: Some(nyx_agent::route::local_load::Numa::Distribute),
         }
     );
     assert_eq!(wild.own_files, ["/m/a.gguf"]);
@@ -1317,4 +1327,12 @@ fn a_measured_speed_shows_one_decimal() {
     let mut bench = BenchCache::new();
     bench.insert(m.id.to_string(), 6.11616933660476);
     assert_eq!(speed(&p, m, &bench), "6.1 tok/s measured");
+}
+
+#[test]
+fn default_idle_timeout_is_twenty_minutes() {
+    let cfg = LocalAiConfig::default();
+    assert_eq!(cfg.manual.idle_minutes, 20);
+    assert_eq!(cfg.idle_unload_secs(), local_perf::IDLE_UNLOAD_SECS);
+    assert_eq!(cfg.idle_unload_secs(), 1_200);
 }

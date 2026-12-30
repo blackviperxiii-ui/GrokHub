@@ -810,7 +810,15 @@ fn a_sensitive_route_keeps_the_previous_clean_example_but_does_not_teach() {
         ..RouteCall::default()
     };
     let decision = live::decide(&dir, &call, 2_000);
-    live::route_log(&dir, &call, &decision, &RouteDone { ok: true, ..RouteDone::default() });
+    live::route_log(
+        &dir,
+        &call,
+        &decision,
+        &RouteDone {
+            ok: true,
+            ..RouteDone::default()
+        },
+    );
     assert_eq!(pending_turn(key), Some(clean_turn));
     assert!(!bank_path(&dir).exists());
 

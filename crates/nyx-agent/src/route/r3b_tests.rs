@@ -19,6 +19,7 @@ use nyx_core::model_registry::store::save_registry;
 use nyx_core::model_registry::{
     CatalogSource, Credential, Listing, ModelMeta, ModelState, Prices, Registry, SourceKind,
 };
+use nyx_core::wire::Thought;
 
 use super::learn::RegistryFilters;
 use super::log::{route_records, ROUTE_TAIL_LINES};
@@ -40,6 +41,11 @@ use crate::harness::{
     grant_destination, read_egress, revoke_grant, test_dir, DataClass, UserClick,
 };
 use crate::CancelToken;
+
+#[path = "no_endpoint_tests.rs"]
+mod no_endpoint_tests;
+#[path = "thinking_tests.rs"]
+mod thinking_tests;
 
 /// An obvious fake, never a real key.
 const KEY: &str = "sk-abcdefghijklmnopqrstuv";
@@ -378,6 +384,8 @@ fn base_urls_are_https_hosts_and_xai_is_built_in() {
         kind: ProviderKind::Anthropic,
         base_url: "https://api.anthropic.com".into(),
         added_at: 0,
+        free_only: false,
+        pick: None,
     };
     assert_eq!(
         (a.models_url(), a.call_url()),
@@ -950,7 +958,8 @@ fn claude_5_6_never_turns_thinking_off_and_gets_no_strict_schema() {
         assert_eq!(body["output_config"], json!({"effort": "low"}), "{model}");
         assert_eq!(body["max_tokens"], json!(32_000), "{model}");
         let wire = body.to_string();
-        for banned in ["\"thinking\"", "\"strict\"", "output_format", "json_schema"] {
+        assert_eq!(body["thinking"]["type"], "adaptive", "{model}");
+        for banned in ["disabled", "\"strict\"", "output_format", "json_schema"] {
             assert!(!wire.contains(banned), "{model}: {banned} in {wire}");
         }
         // A normal effort passes through untouched.
@@ -1009,7 +1018,7 @@ fn a_thinking_summary_that_arrives_whole_still_reaches_the_chat() {
         "conv-1:12",
         &CancelToken::new(),
         &mut |ev| {
-            if let StreamEvent::ReasoningDelta(t) = ev {
+            if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                 thought.push(t);
             }
         },
@@ -1378,7 +1387,7 @@ fn or_stream_call(
         &CancelToken::new(),
         &mut |ev| match ev {
             StreamEvent::TextDelta(t) => shown.push(t),
-            StreamEvent::ReasoningDelta(t) => thought.push(t),
+            StreamEvent::ReasoningDelta(Thought { text: t, .. }) => thought.push(t),
             _ => {}
         },
     )
@@ -1531,8 +1540,8 @@ fn a_streamed_openrouter_failure_follows_the_shown_rules() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Failover PR 10: an OpenAI-compatible host other than OpenRouter keeps
-/// the whole-reply call, its answer one delta, with no stream asked for.
+/// An OpenAI-compatible host that answers a stream request in one body: its
+/// answer still reaches the chat, as one delta.
 #[test]
 fn a_custom_openai_compatible_host_keeps_the_whole_reply() {
     let dir = test_dir("custom-host-whole");
@@ -1570,7 +1579,7 @@ fn a_custom_openai_compatible_host_keeps_the_whole_reply() {
     let body: serde_json::Value = serde_json::from_str(&wire.posts.lock().unwrap()[0]).unwrap();
     assert_eq!(
         (&body["stream"], body.get("stream_options")),
-        (&json!(false), None)
+        (&json!(true), Some(&json!({"include_usage": true})))
     );
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1748,7 +1757,7 @@ fn openrouter_sign_in_buys_a_key_with_pkce_and_saves_nothing_itself() {
     let wire = Arc::new(KeyWire::default());
     providers::use_transport_for(&dir, wire.clone());
     let seen = Arc::new(Mutex::new(String::new()));
-    let key = providers::openrouter_key(
+    let key = providers::openrouter::browser_key(
         &dir,
         &approving_browser("good-code", seen.clone()),
         std::time::Duration::from_secs(10),
@@ -1758,7 +1767,7 @@ fn openrouter_sign_in_buys_a_key_with_pkce_and_saves_nothing_itself() {
     assert_eq!(key.as_str(), KEY);
     let link = seen.lock().unwrap().clone();
     assert!(
-        link.starts_with("https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A"),
+        link.starts_with("https://openrouter.ai/auth?callback_url=http%3A%2F%2Flocalhost%3A"),
         "{link}"
     );
     assert!(
@@ -1799,7 +1808,7 @@ fn openrouter_sign_in_buys_a_key_with_pkce_and_saves_nothing_itself() {
     );
     assert!(!providers::has_key(&dir, "openrouter") && providers::load_providers(&dir).is_empty());
     // A code OpenRouter refuses buys nothing.
-    let err = providers::openrouter_key(
+    let err = providers::openrouter::browser_key(
         &dir,
         &approving_browser("bad-code", seen),
         std::time::Duration::from_secs(10),
@@ -1817,7 +1826,7 @@ fn offline_only_opens_no_openrouter_page() {
     providers::use_transport_for(&dir, wire.clone());
     let _on = nyx_core::offline::force_for_thread(true);
     let opened = Mutex::new(Vec::<String>::new());
-    let err = providers::openrouter_key(
+    let err = providers::openrouter::browser_key(
         &dir,
         &|link: &str| {
             opened.lock().unwrap().push(link.to_string());
@@ -2233,7 +2242,7 @@ fn two_back_to_back_turns_load_the_local_model_once_and_note_it_once() {
             &chat("keep-warm-1", &["hey"]),
             &CancelToken::new(),
             &mut |ev| {
-                if let StreamEvent::ReasoningDelta(t) = ev {
+                if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                     thought.push_str(&t);
                 }
             },
@@ -2365,7 +2374,7 @@ fn a_refused_grok_key_retries_the_turn_on_the_local_model() {
         &chat("auth-local-1", &["hey"]),
         &CancelToken::new(),
         &mut |ev| {
-            if let StreamEvent::ReasoningDelta(t) = ev {
+            if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                 thought.push_str(&t);
             }
         },
@@ -2424,7 +2433,7 @@ fn missing_grok_creds_route_chat_to_the_local_model() {
         &chat("no-keys-1", &["hey"]),
         &CancelToken::new(),
         &mut |ev| {
-            if let StreamEvent::ReasoningDelta(t) = ev {
+            if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                 thought.push_str(&t);
             }
         },
@@ -2475,7 +2484,7 @@ fn an_18_plus_chat_keeps_answering_after_its_local_model_is_unloaded() {
             &CancelToken::new(),
             &mut |ev| match ev {
                 StreamEvent::TextDelta(t) => shown.push_str(&t),
-                StreamEvent::ReasoningDelta(t) => thought.push_str(&t),
+                StreamEvent::ReasoningDelta(Thought { text: t, .. }) => thought.push_str(&t),
                 StreamEvent::RateWait(_) | StreamEvent::DraftDropped => {}
             },
             class,
@@ -2776,6 +2785,7 @@ fn set_routing_with_zdr_sends_provider_zdr_and_never_a_sort_or_a_models_list() {
         &mut b,
         &Routing {
             data: "allow".into(),
+            ..Routing::default()
         },
     );
     assert_eq!(
@@ -2785,7 +2795,13 @@ fn set_routing_with_zdr_sends_provider_zdr_and_never_a_sort_or_a_models_list() {
     // An old saved setting with a sort and a fallback keeps only its data part.
     let old: Routing =
         serde_json::from_value(json!({"sort": "price", "fallback": true, "data": "zdr"})).unwrap();
-    assert_eq!(old, Routing { data: "zdr".into() });
+    assert_eq!(
+        old,
+        Routing {
+            data: "zdr".into(),
+            ..Routing::default()
+        }
+    );
     // Set as the cabin sets it, a real call to openrouter.ai carries zdr and
     // nothing else of OpenRouter's routing.
     let (dir, wire) = setup("r3b-routing-zdr");
@@ -3525,7 +3541,7 @@ fn a_chats_session_id_is_a_hash_of_its_id_never_its_text() {
     assert!(providers::openrouter_session_id("  ").is_none());
     // With no backup and no conversation, only the provider field is added.
     let mut b = json!({"model": "vendor/a"});
-    providers::apply_openrouter_picks(&mut b, None, "");
+    providers::apply_openrouter_picks(&mut b, &[], "");
     assert_eq!(b, json!({"model": "vendor/a"}));
 }
 
@@ -3838,7 +3854,7 @@ fn the_switch_line_shows_on_work_turns_and_never_on_small_talk() {
             &CancelToken::new(),
             &mut |ev| match ev {
                 StreamEvent::TextDelta(t) => shown.push_str(&t),
-                StreamEvent::ReasoningDelta(t) => thought.push_str(&t),
+                StreamEvent::ReasoningDelta(Thought { text: t, .. }) => thought.push_str(&t),
                 StreamEvent::RateWait(_) | StreamEvent::DraftDropped => {}
             },
             "chat:default",
@@ -3968,73 +3984,18 @@ fn probe_setup(label: &str, status: u16, body: &str) -> (PathBuf, Arc<ProbeWire>
     (dir, wire, reg)
 }
 
-fn tally(reg: &Registry) -> (u32, u32, u32) {
-    let p = reg.get(TRIAL_MODEL).unwrap().probation.clone().unwrap();
-    (p.calls, p.ok, p.probes)
-}
-
 #[test]
-fn a_tryout_probe_counts_a_tool_call_that_answers_and_one_that_does_not() {
-    let call = r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"record_number","arguments":"{\"n\":7}"}}]}}]}"#;
-    let (dir, wire, mut reg) = probe_setup("trial-probe-pass", 200, call);
-    assert_eq!(super::trial::run_probes(&dir, &mut reg, NOW), 1);
-    assert_eq!(tally(&reg), (1, 1, 1));
-    // The probe goes as the model's own answer: no backup, a small cap, the tool.
-    let sent: serde_json::Value = serde_json::from_str(&wire.sent.lock().unwrap()[0]).unwrap();
-    assert!(sent.get("models").is_none(), "{sent}");
-    assert_eq!(sent["max_tokens"], json!(512));
-    assert!(sent.to_string().contains("record_number"));
-    // The second of the day is the text probe; a third waits for tomorrow.
-    super::trial::run_probes(&dir, &mut reg, NOW + 1);
-    assert_eq!(tally(&reg), (2, 1, 2));
-    assert_eq!(super::trial::run_probes(&dir, &mut reg, NOW + 2), 0);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn a_limit_on_a_probe_counts_against_the_account_not_the_model() {
-    let (dir, wire, mut reg) = probe_setup(
-        "trial-probe-limit",
-        429,
-        r#"{"error":{"code":429,"message":"Rate limit exceeded: free-models-per-day"}}"#,
-    );
-    assert_eq!(super::trial::run_probes(&dir, &mut reg, NOW), 1);
-    assert_eq!(tally(&reg), (0, 0, 0));
-    assert_eq!(wire.sent.lock().unwrap().len(), 1);
-    // A server error is the model's.
-    let (dir2, _wire, mut reg2) = probe_setup("trial-probe-502", 502, r#"{"error":{"code":502}}"#);
-    super::trial::run_probes(&dir2, &mut reg2, NOW);
-    assert_eq!(tally(&reg2), (1, 0, 1));
-    for d in [dir, dir2] {
-        let _ = std::fs::remove_dir_all(d);
-    }
-}
-
-#[test]
-fn no_grant_means_no_probe() {
-    let dir = test_dir("trial-probe-nogrant");
-    providers::use_vault_for(&dir, Arc::new(MemoryVault::default()));
-    let wire = Arc::new(ProbeWire {
-        status: 200,
-        body: OR_REPLY.into(),
-        sent: Mutex::new(Vec::new()),
+fn a_refresh_asks_a_free_model_on_tryout_for_nothing() {
+    let (dir, wire, _) = probe_setup("trial-no-probe", 200, OR_REPLY);
+    super::refresh::run_refresh(&super::refresh::RefreshJob {
+        config_dir: dir.clone(),
+        sources: Vec::new(),
+        credential: Default::default(),
+        named: Vec::new(),
+        default_model: String::new(),
+        now_ms: NOW + 7 * 60 * 60 * 1000,
+        xai_bearer: None,
     });
-    providers::use_transport_for(&dir, wire.clone());
-    add_provider(&dir, OR_URL, KEY, NOW).unwrap();
-    let or = |ids: &[&str]| {
-        Listing::new(
-            SourceKind::OpenAiCompatible,
-            ids.iter().map(|id| ModelMeta::bare(id)).collect(),
-        )
-    };
-    let mut reg = Registry::default();
-    reg.apply_refresh(&[or(&["openrouter/vendor/old:free"])], &[], NOW);
-    reg.apply_refresh(
-        &[or(&["openrouter/vendor/old:free", TRIAL_MODEL])],
-        &[],
-        NOW,
-    );
-    assert_eq!(super::trial::run_probes(&dir, &mut reg, NOW), 0);
     assert!(wire.sent.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -4485,7 +4446,7 @@ fn picture_turn(id: &str, xai: &dyn ModelClient) -> PictureTurn {
         &req,
         &CancelToken::new(),
         &mut |ev| {
-            if let StreamEvent::ReasoningDelta(t) = ev {
+            if let StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                 thought.push_str(&t);
             }
         },
@@ -5436,13 +5397,14 @@ fn openrouter_free_policy_refused_escapes_to_another_cloud_or_local() {
     );
 
     // Other cloud is down: this computer's model takes the turn.
-    // Cold local so light chat still tries OpenRouter first.
+    // Prefer Cloud, so this light chat tries OpenRouter before its own model.
     let dir_local = test_dir("or-free-policy-local");
     providers::use_vault_for(&dir_local, Arc::new(MemoryVault::default()));
     let wire_local = Arc::new(FreeFailWire::policy());
     providers::use_transport_for(&dir_local, wire_local.clone());
     let _cfg_local = crate::perm::ConfigGuard::set(&dir_local);
     save_registry(&dir_local, &free_fleet(true)).unwrap();
+    super::route_mode::save(&dir_local, super::route_mode::RouteMode::PreferCloud).unwrap();
     grant_openrouter(&dir_local);
     let _on = super::local::ForceOn::with(Some(Arc::new(ColdLocalChat)));
     let local = live::stream_routed(

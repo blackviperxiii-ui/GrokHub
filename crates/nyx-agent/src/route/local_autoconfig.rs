@@ -10,11 +10,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nyx_core::gguf::{self, GgufMeta};
-use nyx_core::local_profile::{self, Backend, LocalProfile};
+use nyx_core::gpu_list;
+use nyx_core::local_profile::{self, Backend, Gpu, LocalProfile};
 use nyx_core::local_setup::{self, LocalModel};
 use serde::{Deserialize, Serialize};
 
+use super::local_load::{self, LoadMode, Numa};
+use super::local_moe::{self, ExpertPart};
+use super::local_oom::OomReport;
 use super::local_spec::{self, DraftArgs};
+use super::local_vision::ProjectorRefusal;
 
 /// What the governor allows right now. `Unload` never launches, so it isn't here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -99,7 +104,7 @@ impl KvType {
     }
 
     /// Quality rank for ties (higher is better).
-    fn quality_rank(self) -> u8 {
+    pub(super) fn quality_rank(self) -> u8 {
         match self {
             KvType::Q8 => 2,
             KvType::Q8kQ4v => 1,
@@ -124,6 +129,14 @@ pub struct Overrides {
     pub ctx: Option<u32>,
     pub threads: Option<u32>,
     pub kv: Option<KvType>,
+    /// Advanced: prompt-processing threads, up to every logical CPU (SMT).
+    pub threads_batch: Option<u32>,
+    /// Advanced: MoE layers whose experts stay in RAM.
+    pub n_cpu_moe: Option<u32>,
+    /// Keep a model on the biggest GPU instead of splitting it across cards.
+    pub one_gpu: bool,
+    /// Advanced: spread threads over NUMA nodes, on machines with several.
+    pub numa: Option<Numa>,
 }
 
 /// Where weights and experts sit at runtime.
@@ -151,6 +164,9 @@ pub struct LaunchArgs {
     pub all_layers: u32,
     /// MoE: layers whose experts stay in RAM (`--n-cpu-moe`).
     pub n_cpu_moe: Option<u32>,
+    /// MoE: how much of the last of those layers' experts stays on the GPU
+    /// after all (`-ot`). Set only by the computed plan.
+    pub expert_part: Option<ExpertPart>,
     /// Exact total MoE expert tensor size in MiB from GGUF (`ffn_*_exps`).
     pub experts_mb: Option<u64>,
     /// Computed `(ngl, n_cpu_moe)` fallback if `--fit on` fails or is benched slow.
@@ -162,8 +178,11 @@ pub struct LaunchArgs {
     /// does not: the CPU is the compute there, not the feeder.
     pub cpu_threads: u32,
     pub threads_batch: Option<u32>,
+    /// Logical prompt batch (`--batch-size`); `None` when the engine lacks it.
+    pub batch: Option<u32>,
     pub flash_attn: bool,
-    pub mlock: bool,
+    /// How the model file is read; see [`LaunchArgs::load_mode`].
+    pub load: LoadMode,
     /// SSD table shard path (`--load-mode mmap --lazy-mode on --ple <path>`).
     pub ple: Option<PathBuf>,
     /// Windows ROCm table-row override (`-ot per_layer_token_embd=CPU` + env vars).
@@ -207,6 +226,16 @@ impl ProjectorArgs {
     }
 }
 
+impl ProjectorArgs {
+    /// It loads on the GPU beside `launch`: with any layer there, and also
+    /// beside a CPU launch when the engine can't keep it off (see
+    /// [`Self::to_args`]).
+    fn loads_on_gpu(&self, launch: &LaunchArgs) -> bool {
+        let on_cpu = launch.cpu_only || (!launch.fit && launch.ngl == 0);
+        !(on_cpu && self.off_gpu_flag)
+    }
+}
+
 /// Share added on top of a projector's file for its compute buffer.
 pub const PROJECTOR_BUFFER_PCT: u64 = 15;
 
@@ -226,11 +255,37 @@ impl LaunchArgs {
             && self.n_cpu_moe.is_none()
     }
 
+    /// The planned load mode, where it still holds: a launch cut back since
+    /// (layers moved to RAM, a CPU retry) maps the weights again, and an SSD
+    /// table always needs the map.
+    pub fn load_mode(&self) -> LoadMode {
+        match self.load {
+            _ if self.ple.is_some() => LoadMode::Mmap,
+            LoadMode::NoMmap if self.runs_on_cpu() || self.placement != Placement::Gpu => {
+                LoadMode::Auto
+            }
+            mode => mode,
+        }
+    }
+
+    /// True when this launch runs on the CPU backend or fell back to it.
+    pub fn runs_on_cpu(&self) -> bool {
+        self.cpu_only || self.backend == Backend::Cpu
+    }
+
+    /// Placement precedence: `--fit on`, else explicit `-ngl`, then
+    /// `--n-cpu-moe` and `-ot` for the experts that stay in RAM.
     pub fn to_args(&self) -> Vec<String> {
-        let mut a = if self.fit && !self.cpu_only {
+        let cpu = self.runs_on_cpu();
+        let mut a = if self.fit && !cpu {
             vec!["--fit".to_string(), "on".into()]
         } else {
-            vec!["-ngl".to_string(), self.ngl.to_string()]
+            let ngl = if cpu {
+                0
+            } else {
+                self.ngl.min(self.all_layers)
+            };
+            vec!["-ngl".to_string(), ngl.to_string()]
         };
         a.extend([
             "-c".into(),
@@ -244,35 +299,45 @@ impl LaunchArgs {
             "--flash-attn".into(),
             if self.flash_attn { "on" } else { "off" }.into(),
         ]);
-        if !self.fit || self.cpu_only {
-            if let Some(n) = self.n_cpu_moe {
+        // One `-ot`, comma-separated: the engine warns about a repeated flag.
+        let mut overrides = Vec::new();
+        if !cpu && !self.fit && self.ngl > 0 {
+            let (whole, split) = local_moe::expert_flags(self);
+            if let Some(n) = whole {
                 a.extend(["--n-cpu-moe".into(), n.to_string()]);
             }
+            overrides.extend(split);
         }
         if let Some(t) = self.threads_batch {
             a.extend(["--threads-batch".into(), t.to_string()]);
         }
+        if let Some(b) = self.batch {
+            a.extend(["--batch-size".into(), b.to_string()]);
+        }
+        if let Some(mode) = self.load_mode().value() {
+            a.extend(["--load-mode".into(), mode.into()]);
+        }
         if let Some(ple) = &self.ple {
-            // SSD table rows stream lazily via mmap + --ple; never combine with mlock.
+            // SSD table rows stream lazily via mmap + --ple.
             a.extend([
-                "--load-mode".into(),
-                "mmap".into(),
                 "--lazy-mode".into(),
                 "on".into(),
                 "--ple".into(),
                 ple.display().to_string(),
             ]);
-        } else if self.mlock {
-            // The pinned engine folds `--mlock` into the load mode.
-            a.extend(["--load-mode".into(), "mmap+mlock".into()]);
         }
-        if self.rocm_table {
-            a.extend(["-ot".into(), "per_layer_token_embd=CPU".into()]);
+        if self.rocm_table && !cpu {
+            overrides.push("per_layer_token_embd=CPU".into());
+        }
+        if !overrides.is_empty() {
+            a.extend(["-ot".into(), overrides.join(",")]);
         }
         if let Some(split) = self
             .tensor_split
             .as_ref()
-            .filter(|_| !self.cpu_only && (self.fit || self.ngl > 0))
+            // `--fit on` shares the layers out itself and gives up when a
+            // split is set.
+            .filter(|_| !cpu && !self.fit && self.ngl > 0)
         {
             let s: Vec<String> = split.iter().map(u64::to_string).collect();
             a.extend(["--split-mode".into(), "layer".into()]);
@@ -283,13 +348,14 @@ impl LaunchArgs {
             a.extend(d.to_args());
         }
         if let Some(v) = &self.projector {
-            let on_cpu = self.cpu_only || (!self.fit && self.ngl == 0);
+            let on_cpu = cpu || (!self.fit && self.ngl == 0);
             a.extend(v.to_args(on_cpu));
         }
-        if self.cpu_only {
+        if cpu {
             // `-ngl 0` alone still lets the GPU take big matmuls; this keeps
             // the engine off every GPU device.
             a.extend(["--device".into(), "none".into()]);
+            a = super::local_flags::cpu_args(&a);
         } else if let Some(dev) = &self.device {
             a.extend(["--device".into(), dev.clone()]);
         }
@@ -300,9 +366,15 @@ impl LaunchArgs {
 
 /// Whether relaunching `running` as `next` would change anything that
 /// matters: the same flags, or (with every layer on the GPU in both) only
-/// the CPU thread counts differ, which a whole-GPU launch barely uses.
+/// the CPU thread counts differ, which a whole-GPU launch barely uses. The
+/// prompt cache's cap follows free RAM, and a relaunch to move it would drop
+/// the very cache it is for. The load mode follows free RAM too, and is spent
+/// once the model is loaded.
 pub fn same_launch(running: &LaunchArgs, next: &LaunchArgs) -> bool {
-    if running == next {
+    let mut next = next.clone();
+    next.run.slots.cache_ram_mb = running.run.slots.cache_ram_mb;
+    next.load = running.load;
+    if *running == next {
         return true;
     }
     running.whole_on_gpu()
@@ -311,7 +383,7 @@ pub fn same_launch(running: &LaunchArgs, next: &LaunchArgs) -> bool {
             threads: next.threads,
             threads_batch: next.threads_batch,
             ..running.clone()
-        } == *next
+        } == next
 }
 
 /// Exact MoE expert tensor MiB when GGUF parsed them, else `EXPERT_SHARE_PCT` of `file_mb`.
@@ -331,18 +403,13 @@ pub fn launch_need_mb(meta: &GgufMeta, l: &LaunchArgs) -> (u64, u64) {
     if l.cpu_only || l.placement == Placement::Cpu || (!l.fit && l.ngl == 0) {
         return (0, meta.file_mb + kv + over);
     }
-    let blocks = u64::from(meta.block_count.max(1));
-    let experts = expert_share_mb(meta);
     let weights_gpu = if let Some(n) = l.n_cpu_moe {
-        let on_gpu = blocks.saturating_sub(u64::from(n).min(blocks));
-        meta.file_mb - experts + experts * on_gpu / blocks
+        local_moe::weights_on_gpu_mb(meta, (l.ngl, l.all_layers), n, l.expert_part)
     } else if l.fit && l.placement == Placement::Split {
         if let Some((fb_ngl, Some(fb_moe))) = l.fallback_offload {
-            let on_gpu = blocks.saturating_sub(u64::from(fb_moe).min(blocks));
-            let base = (meta.file_mb - experts) + experts * on_gpu / blocks;
-            base * u64::from(fb_ngl.min(l.all_layers)) / u64::from(l.all_layers.max(1))
+            local_moe::weights_on_gpu_mb(meta, (fb_ngl, l.all_layers), fb_moe, l.expert_part)
         } else {
-            meta.file_mb - experts
+            meta.file_mb - expert_share_mb(meta)
         }
     } else {
         meta.file_mb * u64::from(l.ngl.min(l.all_layers)) / u64::from(l.all_layers.max(1))
@@ -350,8 +417,41 @@ pub fn launch_need_mb(meta: &GgufMeta, l: &LaunchArgs) -> (u64, u64) {
     (weights_gpu + kv + over, meta.file_mb - weights_gpu + 512)
 }
 
-/// RAM a warm relaunch leaves to the OS on top of both servers.
-const BESIDE_RAM_RESERVE_MB: u64 = 2_048;
+/// What a token costs a mixture of experts launched as `l`; a `--fit on`
+/// launch is judged by its computed placement.
+fn launch_cost(meta: &GgufMeta, l: &LaunchArgs, ram_cost: f64) -> f64 {
+    let (ngl, n) = l.fallback_offload.unwrap_or((l.ngl, l.n_cpu_moe));
+    let layers = (ngl, l.all_layers);
+    local_moe::token_cost(meta, layers, n.unwrap_or(0), l.expert_part, ram_cost)
+}
+
+/// MB of RAM the engine's prompt cache may grow to for launch `l`: from what
+/// `state` lets a launch use of the RAM free now, minus what `l` itself loads
+/// there, its drafter and projector (`beside_mb`) included. A GPU without its
+/// own memory (Apple Silicon, an integrated GPU) takes its share from the
+/// same RAM.
+pub fn prompt_cache_mb(
+    p: &LocalProfile,
+    meta: &GgufMeta,
+    l: &LaunchArgs,
+    state: GovState,
+    beside_mb: u64,
+) -> u64 {
+    let (gpu, ram) = launch_need_mb(meta, l);
+    let own_vram = p.device_plan().gpus.iter().any(|g| !g.unified);
+    let need = if !own_vram {
+        gpu + ram + beside_mb
+    } else if gpu == 0 {
+        ram + beside_mb
+    } else {
+        ram
+    };
+    super::local_flags::cache_ram_mb(budgets(p, Backend::Cpu, state).1, need)
+}
+
+/// RAM a warm relaunch, or a sidecar beside the chat model, leaves to the OS
+/// on top of both.
+pub const BESIDE_RAM_RESERVE_MB: u64 = 2_048;
 
 /// A launch needing `need` (GPU, RAM) MB fits in what is free `now`, with a
 /// 10% margin; an unknown reading never fits.
@@ -371,6 +471,7 @@ pub fn on_cpu(prev: &LaunchArgs) -> LaunchArgs {
         placement: Placement::Cpu,
         ngl: 0,
         n_cpu_moe: None,
+        expert_part: None,
         fallback_offload: None,
         rocm_table: false,
         device: None,
@@ -382,13 +483,26 @@ pub fn on_cpu(prev: &LaunchArgs) -> LaunchArgs {
             })
         }),
         cpu_only: true,
+        // The weights just moved into RAM: let the system page them.
+        load: LoadMode::Auto,
         threads: prev.cpu_threads,
-        run: run_with_slots(1),
+        batch: prev.batch.map(|b| b.min(local_profile::BATCH_DEFAULT)),
+        run: super::local_flags::RunFlags {
+            slots: super::local_flags::Slots {
+                // The weights just moved into the RAM the cache was sized from.
+                cache_ram_mb: prev.run.slots.cache_ram_mb.map(|_| 0),
+                match_chat: prev.run.slots.match_chat,
+                ..run_with_slots(1).slots
+            },
+            numa: prev.run.numa,
+            ..Default::default()
+        },
         ..prev.clone()
     }
 }
 
 /// Drop `--fit on` to the computed explicit `-ngl` / `--n-cpu-moe` fallback.
+/// The engine fits by default, so the explicit plan turns fitting off.
 pub fn fallback_from_fit(prev: &LaunchArgs) -> LaunchArgs {
     let (ngl, n_cpu_moe) = prev.fallback_offload.unwrap_or(if prev.cpu_only {
         (0, None)
@@ -403,12 +517,15 @@ pub fn fallback_from_fit(prev: &LaunchArgs) -> LaunchArgs {
     } else {
         Placement::Gpu
     };
+    let mut run = prev.run.clone();
+    run.fit_off = true;
     LaunchArgs {
         fit: false,
         placement,
         ngl,
-        n_cpu_moe,
+        n_cpu_moe: n_cpu_moe.filter(|_| ngl > 0),
         fallback_offload: None,
+        run,
         ..prev.clone()
     }
 }
@@ -421,7 +538,7 @@ pub fn set_gaming_test(on: bool) {
     GAMING_TEST.store(on, Ordering::SeqCst);
 }
 
-fn gaming_test() -> bool {
+pub(super) fn gaming_test() -> bool {
     GAMING_TEST.load(Ordering::SeqCst)
 }
 
@@ -450,9 +567,9 @@ pub fn gaming_launch_in(
         threads,
         threads_batch: prev.threads_batch.map(|t| {
             if state == GovState::Throttle {
-                t.max(threads)
+                t
             } else {
-                (t / 2).max(threads)
+                (t / 2).max(threads).min(t)
             }
         }),
         ..on_cpu(prev)
@@ -566,17 +683,23 @@ fn ctx_steps(
     state: GovState,
     want: Option<u32>,
     coding: bool,
+    tier: Option<u32>,
 ) -> impl Iterator<Item = u32> + use<> {
     let model_max = if meta.context_length > 0 {
         meta.context_length
     } else {
         PROMPT_FLOOR_CTX
     };
-    let cap = state
-        .ctx_cap_for(coding)
-        .min(model_max)
-        .min(want.unwrap_or(u32::MAX));
-    CTX_STEPS.into_iter().filter(move |c| *c <= cap.max(4_096))
+    let state_cap = match (tier, state) {
+        (Some(t), GovState::Throttle) => t.min(state.ctx_cap_for(coding)),
+        (Some(t), _) => t,
+        (None, _) => state.ctx_cap_for(coding),
+    };
+    let cap = state_cap.min(model_max).min(want.unwrap_or(u32::MAX));
+    let plus = tier.filter(|t| *t >= 262_144).map(|_| 262_144);
+    plus.into_iter()
+        .chain(CTX_STEPS)
+        .filter(move |c| *c <= cap.max(4_096))
 }
 
 /// What a launch loads beside the model: the drafter it must load with,
@@ -590,6 +713,8 @@ struct Beside<'a> {
     coding: bool,
     catalog: Option<&'a LocalModel>,
     ple: Option<PathBuf>,
+    /// The hardware tier's context ceiling ([`super::hardware_profiler`]).
+    tier_ctx: Option<u32>,
 }
 
 /// MB one model (or drafter) takes at `ctx`: its file, KV cache and buffers.
@@ -699,6 +824,7 @@ pub fn autoconfig(
             coding: false,
             catalog: None,
             ple: None,
+            tier_ctx: None,
         },
     )
 }
@@ -726,6 +852,7 @@ pub fn autoconfig_coding(
             coding: true,
             catalog: None,
             ple: None,
+            tier_ctx: None,
         },
     )
 }
@@ -741,11 +868,18 @@ fn autoconfig_beside(
     beside: Beside<'_>,
 ) -> LaunchArgs {
     let reserve = beside.drafter;
-    let (gpu_mb, ram_mb) = budgets(p, backend, state);
-    let steps: Vec<u32> = ctx_steps(meta, state, o.ctx, beside.coding).collect();
+    let (mut gpu_mb, ram_mb) = budgets(p, backend, state);
+    if gpu_mb > 0 && (reserve.is_some() || beside.mtp) {
+        // A pair must leave this much over (see `local_spec::fits`).
+        gpu_mb = gpu_mb
+            .saturating_sub(nyx_core::local_draft::ROOM_MARGIN_MB)
+            .max(1);
+    }
+    let tier = beside.tier_ctx.filter(|_| o.ctx.is_none());
+    let steps: Vec<u32> = ctx_steps(meta, state, o.ctx, beside.coding, tier).collect();
     let base_floor = Q8_FLOOR_CTX
         .min(meta.context_length.max(4_096))
-        .min(o.ctx.unwrap_or(u32::MAX).max(4_096));
+        .min(o.ctx.or(tier).unwrap_or(u32::MAX).max(4_096));
     let cap_top = steps.first().copied().unwrap_or(4_096);
     let floor = if beside.coding {
         CODING_CTX_TARGET.min(cap_top).max(4_096)
@@ -774,7 +908,18 @@ fn autoconfig_beside(
         CPU_CTX_CAP
     };
     let capped: Vec<u32> = steps.iter().copied().filter(|c| *c <= cap).collect();
+    // A mixture of experts trades its context and cache against the experts
+    // left on the GPU; a dense model takes the longest context.
     let (ctx, kv) = full
+        .or_else(|| {
+            (gpu_mb > 0 && meta.is_moe())
+                .then(|| {
+                    let cost = local_moe::ram_cost(p);
+                    moe_grid(meta, &beside, &capped, (gpu_mb, ram_mb), o.kv, &slots, cost)
+                })
+                .and_then(|points| local_moe::choose(&points, PROMPT_FLOOR_CTX.min(cap_top)))
+                .map(|p| (p.ctx, p.kv))
+        })
         .or_else(|| pick_ctx(meta, &beside, &capped, gpu_mb + ram_mb, floor, o.kv, &slots))
         .unwrap_or((4_096, o.kv.unwrap_or(KvType::Q4)));
     let all_layers = meta.block_count + 1;
@@ -786,13 +931,20 @@ fn autoconfig_beside(
     // The drafter (and a projector) sit on the GPU beside a whole model, so
     // the layers get what they leave.
     let gpu_left = gpu_mb.saturating_sub(beside.mb(meta, ctx, kv, seqs));
-    let (computed_ngl, computed_n_cpu_moe) = offload(meta, gpu_left, ctx, kv, seqs);
+    let (computed_ngl, computed_n_cpu_moe, computed_part) = offload(meta, gpu_left, ctx, kv, seqs);
     // Windows driver-reported free VRAM may include shared memory. Use the
     // explicit offload calculated from the OS dedicated-memory budget instead.
+    // Precedence: automatic fit, then explicit layers, then expert placement.
+    // Either manual placement turns automatic fitting off.
     let windows_dedicated = p.os == "windows" && p.gpus.iter().any(|g| g.discrete());
+    let manual_moe = o
+        .n_cpu_moe
+        .filter(|_| meta.is_moe() && gpu_mb > 0)
+        .map(|n| n.min(meta.block_count));
     let fit = !windows_dedicated
         && gpu_mb > 0
         && o.ngl.is_none()
+        && manual_moe.is_none()
         && (beside.catalog.is_some_and(|m| m.fit) || (meta.is_moe() && meta.file_mb > gpu_mb));
     let (ngl, n_cpu_moe, fallback_offload, placement) = if fit {
         let p = if computed_n_cpu_moe.is_some() || computed_ngl < all_layers {
@@ -807,15 +959,25 @@ fn autoconfig_beside(
             p,
         )
     } else {
-        let ngl = o.ngl.map_or(computed_ngl, |n| n.min(all_layers));
+        let ngl = match (o.ngl, manual_moe) {
+            (Some(n), _) => n.min(all_layers),
+            // The user placed the experts; the remaining weights go to the GPU.
+            (None, Some(_)) => all_layers,
+            (None, None) => computed_ngl,
+        };
+        let moe = match manual_moe {
+            Some(_) if ngl == 0 => None,
+            Some(n) => Some(n),
+            None => computed_n_cpu_moe,
+        };
         let p = if ngl == 0 {
             Placement::Cpu
-        } else if ngl < all_layers || computed_n_cpu_moe.is_some() {
+        } else if ngl < all_layers || moe.is_some_and(|n| n > 0 || manual_moe.is_none()) {
             Placement::Split
         } else {
             Placement::Gpu
         };
-        (ngl, computed_n_cpu_moe, None, p)
+        (ngl, moe, None, p)
     };
     let ple = beside.ple.clone().or_else(|| {
         beside
@@ -823,11 +985,6 @@ fn autoconfig_beside(
             .and_then(|m| m.disk_shard())
             .map(|s| PathBuf::from(s.file))
     });
-    let mlock = if ple.is_some() {
-        false
-    } else {
-        p.free_ram_mb.is_some_and(|free| free > 2 * meta.file_mb)
-    };
     let rocm_table = cfg!(target_os = "windows") && backend == Backend::Rocm && ple.is_some();
     let experts_mb = (meta.expert_bytes > 0).then(|| meta.expert_mb().min(meta.file_mb));
     let pick = |cpu_only: bool| {
@@ -838,24 +995,43 @@ fn autoconfig_beside(
     };
     let threads = pick(placement == Placement::Cpu);
     let cpu_threads = pick(true);
-    LaunchArgs {
+    let batch_threads = p.cpu.batch_threads();
+    // The engine uses --threads for prompt batches when --threads-batch is
+    // unset, so a manual --threads above the core count needs a cap too.
+    let threads_batch = match o.threads_batch {
+        Some(t) => Some(t.clamp(1, p.cpu.logical.max(1))),
+        None if state == GovState::RampUp => Some(batch_threads),
+        None if threads > batch_threads || cpu_threads > batch_threads => Some(batch_threads),
+        None => None,
+    };
+    let batch = p.batch_size(backend);
+    let mut run = run_with_slots(seqs);
+    run.fit_off = manual_moe.is_some() && ngl > 0;
+    if batch < local_profile::BATCH_DEFAULT {
+        run.ubatch = Some(batch);
+    }
+    let mut args = LaunchArgs {
         backend,
         fit,
         placement,
         ngl,
         all_layers,
         n_cpu_moe,
+        // On a `--fit on` launch it belongs to the fallback; the user's own
+        // layer count is taken as it is.
+        expert_part: computed_part.filter(|_| o.ngl.is_none() && manual_moe.is_none()),
         experts_mb,
         fallback_offload,
         ctx,
         kv,
         threads,
         cpu_threads,
-        threads_batch: (state == GovState::RampUp).then_some(p.cpu.logical.max(1)),
+        threads_batch,
+        batch: Some(batch),
         // llama.cpp refuses a quantized V cache without flash attention, and
         // the CPU backend runs it too.
         flash_attn: true,
-        mlock,
+        load: LoadMode::Auto,
         ple,
         rocm_table,
         device: None,
@@ -872,9 +1048,35 @@ fn autoconfig_beside(
         },
         draft: None,
         cpu_only: false,
-        run: run_with_slots(seqs),
+        run,
         projector: None,
+    };
+    args.load = load_for(p, meta, &args, state, beside.mb(meta, ctx, kv, seqs));
+    args
+}
+
+/// The load mode for `l`, with `beside_mb` loaded next to the model.
+fn load_for(
+    p: &LocalProfile,
+    meta: &GgufMeta,
+    l: &LaunchArgs,
+    state: GovState,
+    beside_mb: u64,
+) -> LoadMode {
+    let (gpu, mut need_ram_mb) = launch_need_mb(meta, l);
+    if l.backend == Backend::Metal {
+        need_ram_mb += gpu;
     }
+    local_load::plan(local_load::LoadPlan {
+        windows: p.os == "windows",
+        backend: l.backend,
+        placement: l.placement,
+        need_ram_mb: need_ram_mb + beside_mb,
+        lock_mb: need_mb(meta, l.ctx, l.kv, l.run.seqs()) + beside_mb,
+        ram_mb: p.ram_mb,
+        free_ram_mb: p.free_ram_mb,
+        shared: state == GovState::Throttle,
+    })
 }
 
 /// Engine flags with `n` slots (unified KV past one); [`planned`] keeps only
@@ -890,46 +1092,100 @@ pub fn run_with_slots(n: u32) -> super::local_flags::RunFlags {
     }
 }
 
-/// `-ngl` and `--n-cpu-moe` for the GPU memory left after KV and buffers.
-fn offload(meta: &GgufMeta, gpu_mb: u64, ctx: u32, kv: KvType, seqs: u32) -> (u32, Option<u32>) {
+/// Every cache type and context of a mixture of experts that fits the GPU
+/// and RAM together, each with the fewest expert layers in RAM it can run
+/// with (more would only be slower) and what a token then costs.
+fn moe_grid(
+    meta: &GgufMeta,
+    beside: &Beside<'_>,
+    steps: &[u32],
+    (gpu_mb, ram_mb): (u64, u64),
+    kv: Option<KvType>,
+    slots: &dyn Fn(u32) -> u32,
+    ram_cost: f64,
+) -> Vec<local_moe::Point> {
+    let all = meta.block_count + 1;
+    let mut out = Vec::new();
+    for kv in [KvType::Q8, KvType::Q8kQ4v, KvType::Q4]
+        .into_iter()
+        .filter(|k| kv.is_none_or(|want| want == *k))
+    {
+        for &ctx in steps {
+            if !fits(meta, beside, ctx, kv, gpu_mb + ram_mb, slots) {
+                continue;
+            }
+            let seqs = slots(ctx);
+            let left = gpu_mb.saturating_sub(beside.mb(meta, ctx, kv, seqs));
+            let (ngl, n, part) = offload(meta, left, ctx, kv, seqs);
+            out.push(local_moe::Point {
+                ctx,
+                kv,
+                draft: beside.drafter.is_some() || beside.mtp,
+                cost: local_moe::token_cost(meta, (ngl, all), n.unwrap_or(0), part, ram_cost),
+            });
+        }
+    }
+    out
+}
+
+/// `-ngl`, `--n-cpu-moe` and the split layer's part for the GPU memory left
+/// after KV and buffers.
+fn offload(
+    meta: &GgufMeta,
+    gpu_mb: u64,
+    ctx: u32,
+    kv: KvType,
+    seqs: u32,
+) -> (u32, Option<u32>, Option<ExpertPart>) {
     let all = meta.block_count + 1;
     let blocks = u64::from(meta.block_count.max(1));
     let room = gpu_mb.saturating_sub(kv_mb_for(meta, ctx, kv, seqs) + overhead_mb(ctx));
     if gpu_mb == 0 {
-        return (0, None);
+        return (0, None, None);
     }
     if room >= meta.file_mb {
-        return (all, None);
+        return (all, None, None);
     }
     if meta.is_moe() {
-        let experts = expert_share_mb(meta);
-        let dense = meta.file_mb - experts;
+        let dense = meta.file_mb - expert_share_mb(meta);
         if room >= dense {
-            let per_layer = (experts / blocks).max(1);
-            let on_gpu = (room - dense) / per_layer;
-            let cpu_layers = blocks.saturating_sub(on_gpu);
-            return (all, Some(u32::try_from(cpu_layers).unwrap_or(u32::MAX)));
+            let (n, part) = local_moe::place_experts(meta, room - dense);
+            return (all, Some(n), part);
         }
     }
     let per_layer = (meta.file_mb / blocks).max(1);
     let n = (room / per_layer).min(u64::from(all));
-    (u32::try_from(n).unwrap_or(0), None)
+    (u32::try_from(n).unwrap_or(0), None, None)
 }
 
-/// Load-log lines that mean the launch ran out of memory.
+/// Load-log lines that mean the launch ran out of memory. A refused memory
+/// lock says so too, but the engine carries on without it.
 pub fn oom_in_log(log: &str) -> bool {
     let l = log.to_ascii_lowercase();
-    [
+    let keys = [
         "out of memory",
         "failed to allocate",
         "unable to allocate",
         "cudamalloc failed",
         "hipmalloc failed",
         "erroroutofdevicememory",
+        "erroroutofhostmemory",
+        "bad_alloc",
+        "bad allocation",
         "insufficient memory",
-    ]
-    .iter()
-    .any(|k| l.contains(k))
+        "outofmemory",
+        "out_of_memory",
+        "out_of_device_memory",
+        "out_of_host_memory",
+        "cudaerrormemoryallocation",
+        "hiperrormemoryallocation",
+        "cannot allocate memory",
+        "not enough memory",
+        "insufficientmemory",
+    ];
+    l.lines()
+        .filter(|line| !line.contains("failed to mlock") && !line.contains("failed to virtuallock"))
+        .any(|line| keys.iter().any(|k| line.contains(k)))
 }
 
 /// Out-of-memory retries before dropping to a smaller model.
@@ -941,13 +1197,61 @@ pub enum Retry {
     SmallerModel,
 }
 
-/// After the `attempt`th out-of-memory failure: shed a draft model first, drop
-/// `--fit on`, shrink large context windows, then step down GPU layers (for
-/// MoE, step more layers' experts into RAM), up to [`MAX_OOM_RETRIES`] times
-/// before asking for a smaller model.
-pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
+/// The last try for a mixture of experts: every expert in RAM and half its
+/// layers on the CPU. Slow, but its few active experts keep it usable, where
+/// a dense model split like that is not. `None` when this isn't less than
+/// what `prev` already put on the GPU.
+fn partial_cpu(prev: &LaunchArgs) -> Option<LaunchArgs> {
+    let moe = prev.experts_mb.is_some() || prev.n_cpu_moe.is_some();
+    if !moe || prev.runs_on_cpu() || (!prev.fit && prev.ngl < 2) {
+        return None;
+    }
+    let mut next = fallback_from_fit(prev);
+    next.ngl = (next.ngl / 2).max(1);
+    next.n_cpu_moe = Some(prev.all_layers.saturating_sub(1));
+    next.expert_part = None;
+    next.placement = Placement::Split;
+    next.ctx = prev.ctx.min(CPU_CTX_CAP);
+    next.draft = None;
+    Some(next)
+}
+
+/// A mixture of experts with whole layers on the CPU, not only experts in RAM.
+pub(super) fn is_partial_cpu(l: &LaunchArgs) -> bool {
+    !l.fit && !l.runs_on_cpu() && l.ngl > 0 && l.ngl < l.all_layers && l.n_cpu_moe.is_some()
+}
+
+/// After the `attempt`th out-of-memory failure, which the engine's log told
+/// as `oom`: shed a draft model first, drop `--fit on`, shrink large context
+/// windows, then step down GPU layers (for MoE, step more layers' experts
+/// into RAM, by what the failed allocation asked for). After
+/// [`MAX_OOM_RETRIES`] times a mixture of experts tries once more partly on
+/// the CPU; then a smaller model is asked for.
+pub fn after_oom(prev: &LaunchArgs, attempt: u8, oom: &OomReport) -> Retry {
+    // Memory is tighter than planned: the next try locks none of it.
+    let mut unlocked = prev.clone();
+    if prev.load == LoadMode::Locked {
+        unlocked.load = LoadMode::Auto;
+    }
+    let prev = &unlocked;
     if attempt > MAX_OOM_RETRIES {
-        return Retry::SmallerModel;
+        // Moving more of the model to RAM can't help when RAM ran out.
+        return partial_cpu(prev)
+            .filter(|_| attempt == MAX_OOM_RETRIES + 1 && !oom.host)
+            .map_or(Retry::SmallerModel, |l| Retry::Again(Box::new(l)));
+    }
+    // A larger prompt batch is the cheapest thing to give back.
+    if prev.batch.is_some_and(|b| b > local_profile::BATCH_DEFAULT)
+        || prev
+            .run
+            .ubatch
+            .is_some_and(|u| u > local_profile::BATCH_DEFAULT)
+    {
+        let mut next = prev.clone();
+        next.batch = prev.batch.map(|b| b.min(local_profile::BATCH_DEFAULT));
+        next.run.ubatch = prev.run.ubatch.map(|u| u.min(local_profile::BATCH_DEFAULT));
+        next.run.tune = None;
+        return Retry::Again(Box::new(next));
     }
     if prev.draft.is_some() {
         return Retry::Again(Box::new(LaunchArgs {
@@ -965,7 +1269,7 @@ pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
             ..prev.clone()
         }));
     }
-    if prev.ngl == 0 {
+    if prev.ngl == 0 || oom.host {
         if prev.ctx > 4_096 || prev.kv != KvType::Q4 {
             return Retry::Again(Box::new(LaunchArgs {
                 ctx: (prev.ctx / 2).max(4_096),
@@ -976,9 +1280,18 @@ pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
         return Retry::SmallerModel;
     }
     let blocks = prev.all_layers.saturating_sub(1);
-    if let Some(n) = prev.n_cpu_moe.filter(|n| *n < blocks) {
+    let whole_moe = prev.experts_mb.is_some() && prev.ngl >= prev.all_layers;
+    // Experts of a layer that isn't on the GPU are in RAM already.
+    let off_gpu = prev.all_layers.saturating_sub(prev.ngl);
+    let in_ram = prev
+        .n_cpu_moe
+        .map(|n| n.max(off_gpu))
+        .or(whole_moe.then_some(0));
+    if let Some(n) = in_ram.filter(|n| *n < blocks) {
         return Retry::Again(Box::new(LaunchArgs {
-            n_cpu_moe: Some((n + (blocks / 10).max(1)).min(blocks)),
+            n_cpu_moe: Some((n + oom.expert_layers(prev.experts_mb, blocks)).min(blocks)),
+            expert_part: None,
+            placement: Placement::Split,
             ..prev.clone()
         }));
     }
@@ -992,7 +1305,10 @@ pub fn after_oom(prev: &LaunchArgs, attempt: u8) -> Retry {
     };
     Retry::Again(Box::new(LaunchArgs {
         ngl,
-        n_cpu_moe: None,
+        // The experts stay in RAM: back on the GPU they would take far more
+        // than the layers just given up.
+        n_cpu_moe: prev.n_cpu_moe.filter(|_| ngl > 0),
+        expert_part: None,
         placement,
         ..prev.clone()
     }))
@@ -1019,6 +1335,9 @@ pub struct Tuned {
     /// Clean starts at these caps since they were set or last grew.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub clean: u8,
+    /// Logical prompt batch of the launch that recovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<u32>,
 }
 
 fn is_zero(n: &u8) -> bool {
@@ -1045,6 +1364,7 @@ pub fn grow(t: &Tuned, all_layers: u32) -> Option<Tuned> {
         kv: t.kv,
         cpu_only: false,
         clean: 0,
+        batch: t.batch,
     };
     let free = next.ngl >= all_layers && next.n_cpu_moe.is_none() && next.ctx >= ctx_max;
     (!free).then_some(next)
@@ -1089,6 +1409,15 @@ pub fn device_label(p: &LocalProfile, backend: Backend) -> String {
 }
 
 pub fn tune_key(model: &Path, model_bytes: u64, p: &LocalProfile, backend: Backend) -> String {
+    format!(
+        "{}|b{}",
+        legacy_tune_key(model, model_bytes, p, backend),
+        p.base_batch(backend)
+    )
+}
+
+/// The key before batches were part of it.
+fn legacy_tune_key(model: &Path, model_bytes: u64, p: &LocalProfile, backend: Backend) -> String {
     let plan = p.device_plan();
     let device = device_label(p, backend);
     let driver = plan
@@ -1104,11 +1433,158 @@ pub fn tune_key(model: &Path, model_bytes: u64, p: &LocalProfile, backend: Backe
     format!("{file}:{model_bytes}|{device}|{}|{driver}", backend.label())
 }
 
+/// Carry an earlier memory cap over to the key that includes the batch, so
+/// an upgrade doesn't forget that this model ran out of memory.
+fn migrate_tuned(dir: &Path, legacy: &str, key: &str) {
+    let mut all = load_tuned(dir);
+    if let Some(old) = all.remove(legacy) {
+        all.entry(key.to_string()).or_insert(old);
+        if let Ok(json) = serde_json::to_string_pretty(&all) {
+            let _ = std::fs::write(dir.join(AUTOTUNE_FILE), json);
+        }
+    }
+}
+
+/// Rewrite a tuning key (or a performance key built on it) for the backend
+/// that actually loaded the model. Returns `None` for keys of another shape.
+pub(crate) fn key_for_backend(key: &str, backend: Backend) -> Option<String> {
+    let (prefix, rest) = match key.strip_prefix(super::local_tune::LOADED_KEY_PREFIX) {
+        Some(rest) => (super::local_tune::LOADED_KEY_PREFIX, rest),
+        None => ("", key),
+    };
+    let parts: Vec<&str> = rest.splitn(5, '|').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let known = [
+        Backend::Cuda,
+        Backend::Rocm,
+        Backend::Metal,
+        Backend::Vulkan,
+        Backend::Sycl,
+        Backend::Cpu,
+    ];
+    if !known.iter().any(|b| b.label() == parts[2]) {
+        return None;
+    }
+    let device = if backend == Backend::Cpu {
+        "cpu".to_string()
+    } else if parts[1] == "cpu" {
+        launch_profile().map_or_else(|| parts[1].to_string(), |p| device_label(&p, backend))
+    } else {
+        parts[1].to_string()
+    };
+    let mut out = format!(
+        "{prefix}{}|{device}|{}|{}",
+        parts[0],
+        backend.label(),
+        parts[3]
+    );
+    if let Some(mode) = parts.get(4) {
+        out.push('|');
+        let (batch, rest) = match mode.split_once('|') {
+            Some((batch, rest)) => (batch, Some(rest)),
+            None => (*mode, None),
+        };
+        let target = if batch == "b256" || batch == "b512" {
+            if backend == Backend::Cpu {
+                Some(local_profile::BATCH_DEFAULT)
+            } else {
+                launch_profile().map(|p| p.base_batch(backend))
+            }
+        } else {
+            None
+        };
+        match target {
+            Some(b) => out.push_str(&format!("b{b}")),
+            None => out.push_str(batch),
+        }
+        if let Some(rest) = rest {
+            out.push('|');
+            out.push_str(rest);
+        }
+    }
+    Some(out)
+}
+
+/// Whether a tuning key names `backend` on a GPU.
+pub(crate) fn key_is_gpu_backend(key: &str, backend: Backend) -> bool {
+    let rest = key
+        .strip_prefix(super::local_tune::LOADED_KEY_PREFIX)
+        .unwrap_or(key);
+    let parts: Vec<&str> = rest.splitn(5, '|').collect();
+    parts.len() >= 4 && backend != Backend::Cpu && parts[2] == backend.label()
+}
+
 pub fn load_tuned(dir: &Path) -> BTreeMap<String, Tuned> {
-    std::fs::read_to_string(dir.join(AUTOTUNE_FILE))
+    let all: BTreeMap<String, Tuned> = std::fs::read_to_string(dir.join(AUTOTUNE_FILE))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Older builds saved a CPU fallback under the GPU key it started from.
+    let mut out = BTreeMap::new();
+    let mut moved = Vec::new();
+    for (key, t) in all {
+        let gpu = [
+            Backend::Cuda,
+            Backend::Rocm,
+            Backend::Metal,
+            Backend::Vulkan,
+            Backend::Sycl,
+        ]
+        .into_iter()
+        .any(|b| key_is_gpu_backend(&key, b));
+        match key_for_backend(&key, Backend::Cpu).filter(|_| t.cpu_only && gpu) {
+            Some(cpu) => moved.push((cpu, t)),
+            None => {
+                out.insert(key, t);
+            }
+        }
+    }
+    for (key, t) in moved {
+        out.entry(key).or_insert(t);
+    }
+    out
+}
+
+/// The engine planned on `planned` but loaded the model on the CPU: move the
+/// records saved under `planned` to the CPU. `whole_backend` is true when the
+/// backend library itself didn't load, so every model ran on the CPU.
+pub(crate) fn relabel_cpu_tuning(dir: &Path, key: &str, planned: Backend, whole_backend: bool) {
+    if planned == Backend::Cpu {
+        return;
+    }
+    let model = key.split('|').next().unwrap_or(key);
+    let matches = |k: &str| {
+        let rest = k
+            .strip_prefix(super::local_tune::LOADED_KEY_PREFIX)
+            .unwrap_or(k);
+        key_is_gpu_backend(k, planned) && (whole_backend || rest.split('|').next() == Some(model))
+    };
+    let all = load_tuned(dir);
+    let mut out = BTreeMap::new();
+    let mut moved = Vec::new();
+    for (k, mut t) in all {
+        if matches(&k)
+            && let Some(cpu) = key_for_backend(&k, Backend::Cpu)
+        {
+            t.cpu_only = true;
+            t.ngl = 0;
+            t.n_cpu_moe = None;
+            moved.push((cpu, t));
+        } else {
+            out.insert(k, t);
+        }
+    }
+    if !moved.is_empty() {
+        for (k, t) in moved {
+            out.entry(k).or_insert(t);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&out) {
+            let _ = std::fs::write(dir.join(AUTOTUNE_FILE), json);
+        }
+    }
+    super::local_tune::relabel_cpu(dir, &matches);
 }
 
 pub fn save_tuned(dir: &Path, key: &str, t: &Tuned) -> Result<(), String> {
@@ -1120,14 +1596,20 @@ pub fn save_tuned(dir: &Path, key: &str, t: &Tuned) -> Result<(), String> {
 }
 
 /// A stored launch caps the fresh plan: never more layers or context than ran.
-pub fn apply_tuned(args: LaunchArgs, t: &Tuned) -> LaunchArgs {
+pub fn apply_tuned(mut args: LaunchArgs, t: &Tuned) -> LaunchArgs {
+    if let Some(b) = t.batch {
+        args.batch = args.batch.map(|a| a.min(b.max(1)));
+        if let Some(a) = args.batch {
+            args.run.ubatch = args.run.ubatch.map(|u| u.min(a));
+        }
+    }
     if t.cpu_only {
         return on_cpu(&LaunchArgs {
             ctx: args.ctx.min(t.ctx),
             ..args
         });
     }
-    let ngl = args.ngl.min(t.ngl);
+    let ngl = args.ngl.min(t.ngl).min(args.all_layers);
     let ctx = args.ctx.min(t.ctx);
     // A prior OOM tune caps quality: never climb above what ran.
     let kv = args.kv.worse(t.kv);
@@ -1136,6 +1618,8 @@ pub fn apply_tuned(args: LaunchArgs, t: &Tuned) -> LaunchArgs {
         (None, Some(b)) if args.ngl >= t.ngl => Some(b),
         (a, _) => a,
     };
+    // The record says how many layers ran, not that a part more did.
+    let expert_part = args.expert_part.filter(|_| t.n_cpu_moe.is_none());
     let has_cap = ngl < args.all_layers || n_cpu_moe.is_some();
     let fit = args.fit && !has_cap;
     let placement = if args.cpu_only || (!fit && ngl == 0) {
@@ -1146,6 +1630,9 @@ pub fn apply_tuned(args: LaunchArgs, t: &Tuned) -> LaunchArgs {
         Placement::Gpu
     };
     let fallback_offload = if fit { args.fallback_offload } else { None };
+    if args.fit && !fit {
+        args.run.fit_off = true;
+    }
     LaunchArgs {
         fit,
         placement,
@@ -1153,6 +1640,7 @@ pub fn apply_tuned(args: LaunchArgs, t: &Tuned) -> LaunchArgs {
         ctx,
         kv,
         n_cpu_moe,
+        expert_part,
         fallback_offload,
         ..args
     }
@@ -1165,6 +1653,8 @@ struct Live {
     overrides: Overrides,
     /// The cabin's live free-memory read, taken at every launch.
     free_probe: Option<Arc<dyn Fn() -> FreeNow + Send + Sync>>,
+    /// The same read for each card, for a plan across several.
+    card_probe: Option<CardProbe>,
     /// Free VRAM once the running model was resident (MB): what is left with
     /// our own model loaded, so only someone else's use counts as a drop.
     launch_free_vram_mb: Option<u64>,
@@ -1195,23 +1685,35 @@ pub fn set_free_probe(probe: Arc<dyn Fn() -> FreeNow + Send + Sync>) {
     }
 }
 
+/// Free VRAM (MB) of each of the given cards, `None` when one can't be read.
+type CardProbe = Arc<dyn Fn(&[Gpu]) -> Option<Vec<u64>> + Send + Sync>;
+
+/// The live read of each card on its own, for a plan across several. The sum
+/// in [`FreeNow`] can't say which of them a game is using.
+pub fn set_card_probe(probe: CardProbe) {
+    if let Ok(mut l) = live().lock() {
+        l.card_probe = Some(probe);
+    }
+}
+
 /// The profile with its free memory replaced by a live reading. Free VRAM
 /// goes to the plan's GPUs in proportion to their size.
-pub fn with_free_now(mut p: LocalProfile, now: FreeNow) -> LocalProfile {
+pub fn with_free_now(p: LocalProfile, now: FreeNow) -> LocalProfile {
+    with_free_cards(p, now, None)
+}
+
+/// [`with_free_now`], with what each card of the plan has free when known.
+fn with_free_cards(mut p: LocalProfile, now: FreeNow, cards: Option<&[u64]>) -> LocalProfile {
     if let Some(vram) = now.vram_free_mb {
-        let plan = p.device_plan();
-        let total: u64 = plan.gpus.iter().map(|g| g.vram_mb).sum();
+        let plan = p.device_plan().gpus;
+        let shares = gpu_list::share_free(&plan, vram, cards);
         for g in p.gpus.iter_mut() {
-            if plan
-                .gpus
+            if let Some((_, share)) = plan
                 .iter()
-                .any(|pg| pg.name == g.name && pg.vram_mb == g.vram_mb)
+                .zip(&shares)
+                .find(|(pg, _)| pg.name == g.name && pg.vram_mb == g.vram_mb)
             {
-                let share = vram
-                    .saturating_mul(g.vram_mb)
-                    .checked_div(total)
-                    .unwrap_or(vram);
-                g.free_vram_mb = Some(share.min(g.vram_mb));
+                g.free_vram_mb = Some(*share);
             }
         }
     }
@@ -1283,6 +1785,7 @@ pub fn free_now() -> FreeNow {
 pub(crate) fn reset_free_probe() {
     if let Ok(mut l) = live().lock() {
         l.free_probe = None;
+        l.card_probe = None;
         l.launch_free_vram_mb = None;
         l.before_launch = FreeNow::default();
         l.own = FreeNow::default();
@@ -1327,6 +1830,7 @@ fn live() -> &'static Mutex<Live> {
             state: GovState::Normal,
             overrides: Overrides::default(),
             free_probe: None,
+            card_probe: None,
             launch_free_vram_mb: None,
             before_launch: FreeNow::default(),
             own: FreeNow::default(),
@@ -1351,6 +1855,58 @@ pub(crate) fn forget_profile() {
     }
 }
 
+/// `gpus` as a launch of the engine `binary` uses them: without the
+/// discrete cards that engine can't drive, and only the biggest one when the
+/// user turned splitting off.
+fn usable_gpus(gpus: Vec<Gpu>, binary: Option<&Path>, one_gpu: bool) -> Vec<Gpu> {
+    if gpus.iter().filter(|g| g.discrete()).count() < 2 {
+        return gpus;
+    }
+    let files = binary.map(engine_files).unwrap_or_default();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let gpus = gpu_list::for_engine(gpus, &local_profile::engine_backends(&files));
+    if one_gpu {
+        gpu_list::one_discrete(gpus)
+    } else {
+        gpus
+    }
+}
+
+/// `gpus` as the installed engine and the saved settings use them. For the
+/// model picker, which reads the hardware on its own.
+pub fn launch_gpus(gpus: Vec<Gpu>) -> Vec<Gpu> {
+    if gpus.iter().filter(|g| g.discrete()).count() < 2 {
+        return gpus;
+    }
+    let one_gpu = live().lock().is_ok_and(|l| l.overrides.one_gpu);
+    usable_gpus(gpus, installed_engine().as_deref(), one_gpu)
+}
+
+/// Whether the installed engine could split a model across two or more of
+/// `gpus`, whatever the user chose.
+pub fn can_split(gpus: Vec<Gpu>) -> bool {
+    let usable = usable_gpus(gpus, installed_engine().as_deref(), false);
+    gpu_list::plan_discrete(&usable).len() > 1
+}
+
+fn installed_engine() -> Option<PathBuf> {
+    let dir = tune_dir()?;
+    nyx_core::runtime_download::find_engine(dir.parent()?)
+}
+
+/// [`profile`] with the GPUs a launch uses ([`launch_gpus`]), for planning
+/// and for the keys of records about launches. [`profile`] lists every GPU.
+pub fn launch_profile() -> Option<LocalProfile> {
+    let mut p = profile()?;
+    p.gpus = launch_gpus(p.gpus);
+    Some(p)
+}
+
+/// The GPUs a launch runs on now, in plan order.
+pub(crate) fn launch_gpus_now() -> Vec<Gpu> {
+    launch_profile().map_or_else(Vec::new, |p| p.device_plan().gpus)
+}
+
 /// The cabin's hardware read, once it has one.
 pub fn profile() -> Option<LocalProfile> {
     live().lock().ok()?.profile.clone()
@@ -1360,6 +1916,11 @@ pub fn set_state(s: GovState) {
     if let Ok(mut l) = live().lock() {
         l.state = s;
     }
+}
+
+/// The hardware has been read, so [`profile`] has it.
+pub(super) fn has_profile() -> bool {
+    live().lock().is_ok_and(|l| l.profile.is_some())
 }
 
 /// The governor state launches plan in.
@@ -1460,6 +2021,13 @@ pub fn launch_with(
     Ok(Some((args, key, dir)))
 }
 
+/// The context window [`launch_for`] would give `model`, without starting it.
+/// `None` before the hardware is read or when the header can't be;
+/// `Some(None)` when the model can't fit this computer at all.
+pub(super) fn planned_window(binary: &Path, model: &Path) -> Option<Option<u64>> {
+    planned(binary, model, None).map(|p| p.too_big.is_none().then_some(u64::from(p.args.ctx)))
+}
+
 /// Where a vision launch that didn't fit was sized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pool {
@@ -1480,6 +2048,15 @@ pub struct PairRefusal {
     pub state: GovState,
     /// The launch planned the model on a GPU (an iGPU too).
     pub on_gpu: bool,
+}
+
+/// Why [`vision_fit`] refused a vision launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisionRefusal {
+    /// No matching projector to load.
+    Projector(ProjectorRefusal),
+    /// The model and its projector don't fit together.
+    Room(PairRefusal),
 }
 
 /// The refusal of a vision launch planned as `a` on `p` (its free memory already
@@ -1573,24 +2150,28 @@ fn planned(binary: &Path, model: &Path, free: Option<FreeNow>) -> Option<Plannin
     planned_as(binary, model, free, false, None)
 }
 
-/// Why a launch with a vision projector didn't plan; the caller loads the
-/// model without one, or a smaller model that has one.
-pub const NO_PROJECTOR: &str = "no vision projector for this model is on disk";
+/// The hardware or the model's header couldn't be read, so a vision launch
+/// has no plan; the caller loads the model without its projector.
+pub const VISION_UNPLANNED: &str = "the model couldn't be planned with its vision projector";
 /// A vision launch that doesn't fit: the walk tries a smaller model.
 pub const PROJECTOR_NO_ROOM: &str =
     "there isn't room for the model and its vision projector together";
 
-/// The vision projector a launch of `model` loads: the catalog's projector
-/// file beside the model, when this engine lists `--mmproj` and has never
-/// refused it with this model ([`super::local_vision::refused`]).
-pub fn projector_args(binary: &Path, model: &Path) -> Option<ProjectorArgs> {
-    let file = super::local_vision::projector_file(model)?;
+/// The vision projector a launch of `model` loads: the catalog's paired file
+/// beside the model ([`super::local_vision::projector_for`]), when this
+/// engine lists `--mmproj` and has never refused it with this model
+/// ([`super::local_vision::refused`]).
+pub fn projector_args(binary: &Path, model: &Path) -> Result<ProjectorArgs, ProjectorRefusal> {
+    let file = super::local_vision::projector_for(model)?;
     let options = super::local_flags::engine_options(binary);
-    if !options.contains("--mmproj") || super::local_vision::refused(binary, model) {
-        return None;
+    if !options.contains("--mmproj") {
+        return Err(ProjectorRefusal::EngineTooOld);
     }
-    let bytes = std::fs::metadata(&file).ok()?.len();
-    Some(ProjectorArgs {
+    if super::local_vision::refused(binary, model) {
+        return Err(ProjectorRefusal::EngineRefused);
+    }
+    let bytes = std::fs::metadata(&file).map_or(0, |m| m.len());
+    Ok(ProjectorArgs {
         file,
         mb: projector_mb(bytes),
         off_gpu_flag: options.contains("--no-mmproj-offload"),
@@ -1599,13 +2180,14 @@ pub fn projector_args(binary: &Path, model: &Path) -> Option<ProjectorArgs> {
 
 /// [`launch_with`] with `model`'s vision projector beside it and its
 /// drafter when it fits. A model that doesn't fit with the projector is
-/// refused ([`PROJECTOR_NO_ROOM`]): the walk tries a smaller model.
+/// refused ([`PROJECTOR_NO_ROOM`]): the walk tries a smaller model. So is a
+/// projector that isn't the pinned one ([`ProjectorRefusal`]).
 pub fn vision_launch_with(
     binary: &Path,
     model: &Path,
     free: Option<FreeNow>,
 ) -> Result<Option<Planned>, String> {
-    let projector = projector_args(binary, model).ok_or(NO_PROJECTOR)?;
+    let projector = projector_args(binary, model).map_err(|e| e.to_string())?;
     let Some(p) = planned_as(binary, model, free, false, Some(&projector)) else {
         return Ok(None);
     };
@@ -1615,6 +2197,7 @@ pub fn vision_launch_with(
     if !p.projector_fits {
         return Err(PROJECTOR_NO_ROOM.into());
     }
+    super::local_vision::verify_projector(model).map_err(|e| e.to_string())?;
     local_spec::launched(&p.plan, &p.dir);
     Ok(Some((p.args, p.key, p.dir)))
 }
@@ -1622,24 +2205,24 @@ pub fn vision_launch_with(
 /// Whether a vision launch of `model` fits as a fresh start would see
 /// memory (`free`), planned as [`vision_launch_with`] would but launching
 /// nothing. `Ok` also before the hardware read (the start decides then);
-/// `Err` says where it was sized, or `None` without a projector to load.
-pub fn vision_fit(
-    binary: &Path,
-    model: &Path,
-    free: Option<FreeNow>,
-) -> Result<(), Option<PairRefusal>> {
-    let projector = projector_args(binary, model).ok_or(None)?;
-    match planned_as(binary, model, free, false, Some(&projector)) {
-        Some(p) if !p.projector_fits => Err(p.projector_refusal),
-        _ => Ok(()),
+/// `Err` says where it was sized, or why there is no projector to load.
+pub fn vision_fit(binary: &Path, model: &Path, free: Option<FreeNow>) -> Result<(), VisionRefusal> {
+    let projector = projector_args(binary, model).map_err(VisionRefusal::Projector)?;
+    let room =
+        planned_as(binary, model, free, false, Some(&projector)).and_then(|p| p.projector_refusal);
+    if let Some(room) = room {
+        return Err(VisionRefusal::Room(room));
     }
+    super::local_vision::verify_projector(model)
+        .map(|_| ())
+        .map_err(VisionRefusal::Projector)
 }
 
 /// [`replan_for`] keeping the running launch's vision projector, so a
 /// governor restart with the same plan keeps it loaded. `None` when it no
 /// longer fits.
 pub fn replan_vision_for(binary: &Path, model: &Path) -> Option<Planned> {
-    let projector = projector_args(binary, model)?;
+    let projector = projector_args(binary, model).ok()?;
     planned_as(binary, model, Some(replan_free()), false, Some(&projector))
         .filter(|p| p.projector_fits)
         .map(|p| (p.args, p.key, p.dir))
@@ -1650,9 +2233,72 @@ pub fn replan_vision_for(binary: &Path, model: &Path) -> Option<Planned> {
 pub fn vision_view(binary: &Path, on_disk: &[(&'static LocalModel, PathBuf)]) -> Vec<&'static str> {
     on_disk
         .iter()
-        .filter(|(_, path)| projector_args(binary, path).is_some())
+        .filter(|(_, path)| projector_args(binary, path).is_ok())
         .map(|(m, _)| m.id)
         .collect()
+}
+
+/// The GPU backends `binary` carries that run on `p`.
+pub(super) fn usable_backends(p: &LocalProfile, binary: &Path) -> Vec<Backend> {
+    let files = engine_files(binary);
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let available = local_profile::engine_backends(&files);
+    let first = backend_for(p, binary);
+    // Only Vulkan can be pinned beside the engine's own pick.
+    let mut out: Vec<Backend> = [first, Backend::Vulkan]
+        .into_iter()
+        .filter(|b| {
+            *b != Backend::Cpu
+                && available.contains(b)
+                && local_profile::choose_backend(p, &[*b], &|_| true) == *b
+        })
+        .collect();
+    out.dedup();
+    out
+}
+
+/// [`backend_for`] for the profiler's view.
+pub(super) fn planned_backend(p: &LocalProfile, binary: &Path) -> Backend {
+    backend_for(p, binary)
+}
+
+/// The presets the profiler may try on `model` now.
+pub(super) fn profiler_candidates(
+    binary: &Path,
+    model: &Path,
+    (base, key, dir): &Planned,
+    calibration: Option<&super::local_profiler::Calibration>,
+) -> Option<Vec<super::local_profiler::Preset>> {
+    let (p, state, overrides, card_probe) = {
+        let l = live().lock().ok()?;
+        (
+            l.profile.clone()?,
+            l.state,
+            l.overrides.clone(),
+            l.card_probe.clone(),
+        )
+    };
+    let p = LocalProfile {
+        gpus: usable_gpus(p.gpus, Some(binary), overrides.one_gpu),
+        ..p
+    };
+    let plan = p.device_plan().gpus;
+    let cards = card_probe
+        .filter(|_| plan.len() > 1)
+        .and_then(|read| read(&plan));
+    let p = with_free_cards(p, free_now(), cards.as_deref());
+    #[cfg(windows)]
+    let p = crate::device::windows_vram::limit_profile(p);
+    let meta = gguf::read_meta(model).ok()?;
+    let options = super::local_flags::engine_options(binary);
+    let env = super::local_profiler::Envelope {
+        options: &options,
+        profile: &p,
+        overrides: &overrides,
+        capped: load_tuned(dir).contains_key(key),
+        spare_mb: super::local_profiler::spare_mb(&p, &meta, base, state, 0),
+    };
+    Some(super::local_profiler::candidates(base, &env, calibration))
 }
 
 /// The backend a launch of `binary` uses on `p`.
@@ -1687,7 +2333,7 @@ pub fn note_started(l: &LaunchArgs) {
     }
 }
 
-/// Never score a launch on a different backend, or under an arm whose
+/// The tuning tag under the backend that loaded. Never score an arm whose
 /// flags no longer match after planning/recovery.
 pub(crate) fn observed_tune_tag(
     l: &LaunchArgs,
@@ -1700,12 +2346,18 @@ pub(crate) fn observed_tune_tag(
     } else {
         l.backend
     };
-    (backend == expected
-        && tag.routed == routed
+    if !(tag.routed == routed
         && tag.arm.slots == l.run.seqs()
         && tag.arm.draft == l.draft.is_some()
         && tag.arm.ubatch == l.run.ubatch.unwrap_or(super::local_tune::UBATCH_DEFAULT))
-    .then(|| tag.clone())
+    {
+        return None;
+    }
+    let mut tag = tag.clone();
+    if backend != expected {
+        tag.key = key_for_backend(&tag.key, backend)?;
+    }
+    Some(tag)
 }
 
 pub(crate) fn note_started_loaded(l: &LaunchArgs, backend: Backend) {
@@ -1757,9 +2409,66 @@ pub fn note_slow_gpu(model: &Path, decode_tok_s: f64) -> Option<String> {
     }
     let cpu_est = catalog_model_for(model)?.tok_s.cpu;
     let why = super::local_backend::too_slow_for_a_gpu(backend, decode_tok_s, cpu_est)?;
-    let p = profile()?;
+    let p = launch_profile()?;
     note_backend_failed(&p, backend, &why);
     Some(why)
+}
+
+/// The Vulkan device to select when another GPU backend failed, so the
+/// engine doesn't pick the failed backend again.
+pub(crate) fn vulkan_device(binary: &Path) -> String {
+    let devices = super::local_flags::list_devices_text(binary);
+    let gpus = profile().map(|p| p.gpus).unwrap_or_default();
+    if let Some(d) = super::local_flags::vulkan_dgpu_device(&gpus, &devices) {
+        return d;
+    }
+    let parsed = super::local_flags::parse_vulkan_devices(&devices);
+    let hardware: Vec<_> = parsed
+        .iter()
+        .filter(|(_, desc)| {
+            let d = desc.to_ascii_lowercase();
+            !(d.contains("llvmpipe") || d.contains("lavapipe") || d.contains("swiftshader"))
+        })
+        .collect();
+    hardware
+        .iter()
+        .find(|(_, desc)| gpus.iter().any(|g| !g.integrated && desc.contains(&g.name)))
+        .or_else(|| hardware.first())
+        .map(|(id, _)| id.clone())
+        .unwrap_or_else(|| "Vulkan0".to_string())
+}
+
+/// Whether `binary` carries a Vulkan backend that hasn't failed recently.
+pub(crate) fn vulkan_available(binary: &Path) -> bool {
+    let files = engine_files(binary);
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    if !local_profile::engine_backends(&files).contains(&Backend::Vulkan) {
+        return false;
+    }
+    match (launch_profile(), tune_dir()) {
+        (Some(p), Some(dir)) => {
+            let build = dir
+                .parent()
+                .and_then(nyx_core::runtime_download::installed_build);
+            !super::local_backend::failed(
+                &dir,
+                &super::local_backend::key(&p, build, Backend::Vulkan),
+                nyx_core::now_ms(),
+            )
+        }
+        _ => true,
+    }
+}
+
+/// `prev` on Vulkan, pinned to a Vulkan device.
+pub(crate) fn on_vulkan(prev: &LaunchArgs, binary: &Path) -> LaunchArgs {
+    let mut next = prev.clone();
+    next.backend = Backend::Vulkan;
+    next.rocm_table = false;
+    next.tensor_split = None;
+    next.device = Some(vulkan_device(binary));
+    next.run.tune = None;
+    next
 }
 
 /// Remember that `backend` failed on this machine and engine, so the next
@@ -1768,14 +2477,32 @@ pub fn note_backend_failed(p: &LocalProfile, backend: Backend, why: &str) {
     if backend == Backend::Cpu {
         return;
     }
-    let Some(dir) = tune_dir() else {
-        return;
-    };
+    if let Some((dir, key)) = backend_key(p, backend) {
+        let _ = super::local_backend::mark_failed(&dir, &key, why, nyx_core::now_ms());
+    }
+}
+
+/// Where `backend`'s verdict on this machine is kept, and its key.
+fn backend_key(p: &LocalProfile, backend: Backend) -> Option<(PathBuf, String)> {
+    let dir = tune_dir()?;
     let build = dir
         .parent()
         .and_then(nyx_core::runtime_download::installed_build);
     let key = super::local_backend::key(p, build, backend);
-    let _ = super::local_backend::mark_failed(&dir, &key, why, nyx_core::now_ms());
+    Some((dir, key))
+}
+
+/// `backend` failed on this machine lately, so launches skip it.
+pub(super) fn backend_failed(p: &LocalProfile, backend: Backend) -> bool {
+    backend_key(p, backend)
+        .is_some_and(|(dir, key)| super::local_backend::failed(&dir, &key, nyx_core::now_ms()))
+}
+
+/// Let `backend` be tried again before its failure expires.
+pub(super) fn forget_backend_failed(p: &LocalProfile, backend: Backend) {
+    if let Some((dir, key)) = backend_key(p, backend) {
+        super::local_backend::forget(&dir, &key);
+    }
 }
 
 /// [`draft_plan`] for `model` in the gaming setup, whether a game runs or not.
@@ -1792,7 +2519,7 @@ fn planned_as(
     gaming: bool,
     projector: Option<&ProjectorArgs>,
 ) -> Option<Planning> {
-    let (p, dir, state, o, probe) = {
+    let (p, dir, state, o, probe, card_probe) = {
         let l = live().lock().ok()?;
         (
             l.profile.clone()?,
@@ -1800,19 +2527,37 @@ fn planned_as(
             l.state,
             l.overrides.clone(),
             l.free_probe.clone(),
+            l.card_probe.clone(),
         )
+    };
+    let p = LocalProfile {
+        gpus: usable_gpus(p.gpus, Some(binary), o.one_gpu),
+        ..p
     };
     // Plan against the memory free right now, not the probe's at setup.
     let now = free.unwrap_or_else(|| probe.as_ref().map(|f| f()).unwrap_or_default());
-    let p = with_free_now(p, now);
+    let plan = p.device_plan().gpus;
+    let cards = card_probe
+        .filter(|_| plan.len() > 1)
+        .and_then(|read| read(&plan));
+    let p = with_free_cards(p, now, cards.as_deref());
     #[cfg(windows)]
     let p = crate::device::windows_vram::limit_profile(p);
     let mut meta = gguf::read_meta(model).ok()?;
-    let backend = backend_for(&p, binary);
+    let backend =
+        super::local_profiler::forced_backend().unwrap_or_else(|| backend_for(&p, binary));
     let bytes = gguf::model_bytes(model);
     let key = tune_key(model, bytes, &p, backend);
+    migrate_tuned(&dir, &legacy_tune_key(model, bytes, &p, backend), &key);
+    if backend != Backend::Cpu {
+        // Earlier CPU fallbacks saved under a GPU key now load as CPU records.
+        migrate_tuned(
+            &dir,
+            &legacy_tune_key(model, bytes, &p, Backend::Cpu),
+            &tune_key(model, bytes, &p, Backend::Cpu),
+        );
+    }
     let flags = local_spec::help_flags(binary);
-    let device = device_label(&p, backend);
     let projector_mb = projector.map_or(0, |v| v.mb);
     let coding = is_coding_model(model);
     let catalog = catalog_model_for(model);
@@ -1858,7 +2603,8 @@ fn planned_as(
             Some(off) => local_spec::Pairing::Unpaired(off.clone()),
             None => local_spec::pairing(&flags, model, &meta, &dir, device),
         };
-        let pairing = pairing_on(&device);
+        // The verdict is kept under the launch's own tune key.
+        let pairing = pairing_on(&key);
         let beside = Beside {
             drafter: pairing.reserve(),
             mtp: pairing.is_mtp(),
@@ -1866,6 +2612,7 @@ fn planned_as(
             coding,
             catalog,
             ple: ple.clone(),
+            tier_ctx: super::hardware_profiler::ctx_ceiling(),
         };
         let args = autoconfig_beside(&p, &meta, backend, state, &o, beside);
         let mut args = match load_tuned(&dir).get(&key) {
@@ -1893,11 +2640,25 @@ fn planned_as(
         }
         if args.backend == Backend::Vulkan && !args.cpu_only {
             let devices = super::local_flags::list_devices_text(binary);
-            args.device = super::local_flags::vulkan_dgpu_device(&p.gpus, &devices);
+            // A split launch gets all its cards from the engine's list when
+            // it starts (`local_flags::pin_launch`).
+            args.device = args
+                .tensor_split
+                .is_none()
+                .then(|| super::local_flags::vulkan_dgpu_device(&p.gpus, &devices))
+                .flatten();
+            let files = engine_files(binary);
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let other_gpu = local_profile::engine_backends(&files)
+                .into_iter()
+                .any(|b| !matches!(b, Backend::Cpu | Backend::Vulkan));
+            if args.device.is_none() && other_gpu {
+                args.device = Some(vulkan_device(binary));
+            }
         }
         // The drafter's room check counts the projector too.
         args.projector = projector.cloned().map(Box::new);
-        let mut plan = launch(&args, &device, pairing);
+        let mut plan = launch(&args, &key, pairing);
         args.draft = plan.draft.clone().map(Box::new);
         // Gaming mode: a game holds the GPU, so the model runs on the CPU
         // with half the threads and the game keeps its frame rate. Its
@@ -1926,6 +2687,7 @@ fn planned_as(
                     coding,
                     catalog,
                     ple: ple.clone(),
+                    tier_ctx: super::hardware_profiler::ctx_ceiling(),
                 };
                 let ram = autoconfig_beside(&p, &meta, Backend::Cpu, state, &capped, beside);
                 args.ctx = ram.ctx;
@@ -1954,8 +2716,42 @@ fn planned_as(
             ..plan
         };
         (args, plan) = size(Some(&off));
+    } else if matches!(plan.decision, Decision::NeedsTest | Decision::Held(_)) {
+        // Until the speed test measures the pair, the model has the room to
+        // itself.
+        (args, plan) = size(Some(&plan));
+    } else if plan.decision == Decision::On
+        && meta.is_moe()
+        && args.placement == Placement::Split
+        && !local_spec::forced()
+    {
+        // The drafter pushed experts into RAM, which can cost more than its
+        // guesses save.
+        let off = local_spec::Plan {
+            decision: Decision::Off(local_spec::DRAFT_COSTS_EXPERTS),
+            draft: None,
+            ..plan.clone()
+        };
+        let alone = size(Some(&off));
+        let point = |a: &LaunchArgs, gain: f64| local_moe::Point {
+            ctx: a.ctx,
+            kv: a.kv,
+            draft: a.draft.is_some(),
+            cost: launch_cost(&meta, a, local_moe::ram_cost(&p)) / gain,
+        };
+        let gain = plan
+            .key
+            .as_deref()
+            .and_then(|k| local_spec::measured_gain(&dir, k))
+            .unwrap_or(1.0);
+        if !local_moe::draft_pays(point(&args, gain), point(&alone.0, 1.0)) {
+            (args, plan) = alone;
+        }
     }
     let options = super::local_flags::engine_options(binary);
+    if !options.contains("-ot") {
+        args.expert_part = None;
+    }
     // A tuned or gaming launch may have cut the context or left the GPU:
     // never more slots than memory was planned for, nor than now fit.
     let on_cpu = args.cpu_only || (!args.fit && args.ngl == 0);
@@ -1963,7 +2759,7 @@ fn planned_as(
         .run
         .seqs()
         .min(super::local_flags::slot_count(state, args.ctx, on_cpu));
-    let slots = super::local_flags::slots(&options, n, p.free_ram_mb);
+    let slots = super::local_flags::slots(&options, n, 0);
     let shared = state == GovState::Throttle;
     // Kept up under Throttle, it shares the machine: no spinning threads,
     // low priority, and short GPU submissions so other apps' frames wait less.
@@ -1975,23 +2771,99 @@ fn planned_as(
         Default::default()
     };
     args.run.slots = slots;
+    args.run.numa = local_load::numa(o.numa, nyx_core::local_sysmem::numa_nodes(), &options);
     // The engine defaults to fit on, even for unset arguments in an explicit
     // launch. Do not let it undo the Windows dedicated-budget plan.
     args.run.fit_off = (mtp_fit_off || (p.os == "windows" && p.gpus.iter().any(|g| g.discrete())))
         && options.contains("--fit");
-    if !shared {
-        tune(&mut args, &options, &dir, &key, state, &p, (binary, model));
+    if !options.contains("--batch-size") {
+        args.batch = None;
+    }
+    let capped = load_tuned(&dir).contains_key(&key);
+    let (gpu_used, _) = launch_need_mb(&meta, &args);
+    let projector_used = args.projector.as_ref().map_or(0, |v| v.mb);
+    let draft_used = args.draft.as_ref().map_or(0, |d| {
+        d.model
+            .as_deref()
+            .map_or(0, |m| gguf::model_bytes(m).div_ceil(1024 * 1024))
+    });
+    let large = state == GovState::RampUp
+        && !capped
+        && args.whole_on_gpu()
+        && args
+            .batch
+            .is_some_and(|b| b >= local_profile::BATCH_DEFAULT)
+        && options.contains("--ubatch-size")
+        && p.large_batch_fits(args.backend, gpu_used + projector_used + draft_used);
+    let profiled = (!shared && !in_game)
+        .then(|| {
+            let env = super::local_profiler::Envelope {
+                options: &options,
+                profile: &p,
+                overrides: &o,
+                capped,
+                spare_mb: super::local_profiler::spare_mb(
+                    &p,
+                    &meta,
+                    &args,
+                    state,
+                    projector_used + draft_used,
+                ),
+            };
+            super::local_profiler::planned(&dir, &key, &args, &env)
+        })
+        .flatten();
+    if let Some(next) = profiled {
+        args = next;
+    } else if !shared {
+        tune(
+            &mut args,
+            &options,
+            &dir,
+            &key,
+            state,
+            &p,
+            (binary, model),
+            large,
+        );
+    }
+    if let Some(b) = args.batch {
+        if args
+            .run
+            .ubatch
+            .is_some_and(|u| u > local_profile::BATCH_DEFAULT)
+            && large
+        {
+            args.batch = Some(local_profile::BATCH_LARGE);
+        } else if b < local_profile::BATCH_DEFAULT && options.contains("--ubatch-size") {
+            args.run.ubatch = Some(args.run.ubatch.map_or(b, |u| u.min(b)));
+        }
+    }
+    // Tuned caps and gaming moved weights since the launch was sized. A game
+    // needs its RAM back, so nothing is locked beside it.
+    let load_state = if in_game { GovState::Throttle } else { state };
+    args.load = load_for(&p, &meta, &args, load_state, projector_used + draft_used);
+    // The prompt cache gets RAM last, from what the final launch leaves.
+    if args.run.slots.cache_ram_mb.is_some() {
+        let beside = projector_used + draft_used;
+        args.run.slots.cache_ram_mb = Some(prompt_cache_mb(&p, &meta, &args, state, beside));
     }
     // With a projector, the whole launch must fit what the state allows. A
     // pair with a drafter file passed its own room check above, the
     // projector counted; a model alone (or with its own heads) is checked
-    // here.
-    let projector_fits =
-        projector.is_none() || args.draft.as_ref().is_some_and(|d| d.model.is_some()) || {
+    // here. A projector that loads on the GPU must also fit in GPU memory
+    // by itself: spare RAM is no room for it there.
+    let projector_fits = projector.is_none_or(|v| {
+        let (gpu, _) = budgets(&p, backend, state);
+        if v.loads_on_gpu(&args) && gpu > 0 && v.mb > gpu {
+            return false;
+        }
+        args.draft.as_ref().is_some_and(|d| d.model.is_some()) || {
             let (gpu, ram) = budgets(&p, args.backend, state);
             let seqs = args.run.seqs();
             need_mb(&meta, args.ctx, args.kv, seqs) + projector_mb <= gpu + ram
-        };
+        }
+    });
     let projector_refusal = (!projector_fits).then(|| refusal_of(&p, &args, state, now));
     let too_big = too_big_for_machine(&p, &meta, ple.is_some());
     Some(Planning {
@@ -2007,6 +2879,7 @@ fn planned_as(
 
 /// Runs the auto-tune arm for this device × model × mode on `args` (see
 /// [`super::local_tune`]); Throttle launches are never tuned.
+#[allow(clippy::too_many_arguments)]
 fn tune(
     args: &mut LaunchArgs,
     options: &std::collections::BTreeSet<String>,
@@ -2015,25 +2888,37 @@ fn tune(
     state: GovState,
     p: &LocalProfile,
     (binary, model): (&Path, &Path),
+    large: bool,
 ) {
     use super::local_tune::{self as t, Arm};
-    let ram_free_mb = p.free_ram_mb;
+    let limit = args.batch.unwrap_or(t::UBATCH_DEFAULT);
     let base = Arm {
         slots: args.run.seqs(),
         draft: args.draft.is_some(),
-        ubatch: args.run.ubatch.unwrap_or(t::UBATCH_DEFAULT),
+        ubatch: args.run.ubatch.unwrap_or(t::UBATCH_DEFAULT).min(limit),
     };
-    let cands = t::candidates(base, options.contains("--ubatch-size"));
+    let mut cands = t::candidates(base, options.contains("--ubatch-size"));
+    cands.retain(|c| c.ubatch <= limit);
+    // Only a dedicated GPU in Ramp-up with spare memory tries the larger
+    // batch; the tuner promotes it once it measures faster.
+    if large {
+        cands.push(Arm {
+            slots: base.slots,
+            draft: base.draft,
+            ubatch: local_profile::UBATCH_LARGE,
+        });
+    }
     let engine = dir
         .parent()
         .and_then(nyx_core::runtime_download::installed_build);
     // Compare arms within the same config envelope. Slots and microbatch
     // intentionally vary; different memory/compute settings do not share scores.
-    let embed = (options.contains("--models-preset") && super::local_preset::can_preserve_placement(args))
-        .then(|| super::local_preset::models_dir_for(model))
-        .flatten()
-        .and_then(super::local_preset::discover_embedding_model)
-        .filter(|file| file != model);
+    let embed = (options.contains("--models-preset")
+        && super::local_preset::can_preserve_placement(args))
+    .then(|| super::local_preset::models_dir_for(model))
+    .flatten()
+    .and_then(super::local_preset::discover_embedding_model)
+    .filter(|file| file != model);
     let routed = embed.is_some();
     let fingerprint = |path: &Path| {
         let metadata = std::fs::metadata(path).ok()?;
@@ -2065,11 +2950,22 @@ fn tune(
         args.placement,
         args.ngl,
         args.n_cpu_moe,
-        args.device,
+        args.device
+            .as_ref()
+            .map(|_| super::local_flags::devices::stable_device_identity(p)),
         args.fit,
         args.threads,
         args.threads_batch,
     );
+    // Added only when set, so what other launches learned keeps its key.
+    let scope = match args.expert_part.filter(|_| !args.fit) {
+        Some(part) => format!("{scope}|{part:?}"),
+        None => scope,
+    };
+    let scope = match args.run.numa {
+        Some(numa) => format!("{scope}|{numa:?}"),
+        None => scope,
+    };
     let key = t::performance_key(key, &scope);
     // Only the explicitly long request class reliably predicts heavy
     // prefill on a new process. Absence of a request (e.g. a prewarm),
@@ -2081,7 +2977,7 @@ fn tune(
     .then_some(t::Workload::LongPrefill);
     let arm = t::current_for(dir, &key, &cands, base, work);
     if arm.slots != base.slots {
-        args.run.slots = super::local_flags::slots(options, arm.slots, ram_free_mb);
+        args.run.slots = super::local_flags::slots(options, arm.slots, 0);
     }
     if options.contains("--ubatch-size") {
         args.run.ubatch = Some(arm.ubatch);
@@ -2101,6 +2997,18 @@ pub fn is_coding_model(model: &Path) -> bool {
         .is_some_and(|m| local_setup::use_case(m.id) == local_setup::UseCase::Coding)
 }
 
+/// Resolve device pins for the process that is about to start, including
+/// unplanned fallbacks and the router child that runs a draft model.
+pub(crate) fn pin_launch(
+    binary: &Path,
+    args: &mut Vec<String>,
+    launch: Option<&LaunchArgs>,
+    bare_cpu: bool,
+    options: &std::collections::BTreeSet<String>,
+) -> super::local_flags::devices::DevicePin {
+    super::local_flags::devices::pin_launch(binary, args, launch, bare_cpu, options)
+}
+
 /// The catalog row for a model file, for [`next_smaller`].
 pub fn catalog_model_for(model: &Path) -> Option<&'static LocalModel> {
     let name = model.file_name()?.to_str()?;
@@ -2111,4 +3019,4 @@ pub fn catalog_model_for(model: &Path) -> Option<&'static LocalModel> {
 
 #[cfg(test)]
 #[path = "local_autoconfig_tests.rs"]
-mod tests;
+pub(crate) mod tests;

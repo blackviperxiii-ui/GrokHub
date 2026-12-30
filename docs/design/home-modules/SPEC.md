@@ -70,7 +70,11 @@ Repo sources: `local_governor` + `app/local_signals.rs` (thermal, memory, power,
 5. Swap/reorder: drag slot tiles onto each other, or use ↑↓ within the same size class. Moving between size classes is only allowed when the module supports the target size.
 6. Footer: **Reset to default** (with a confirm), **Cancel**, **Save**. Save writes the config and Home re-lays out at once. Esc/✕ = Cancel.
 
-**Default (Mission Control / deck slide 09):** L = Objectives dashboard (objectives + weekly streak + coach), M1 = PC Loadout, S1 = Up Next (cover cards); S2–S4 hidden. XP bar on. Chips = Fix my stutter / Find a duo tonight / Free up storage / Plan my week.
+**Default (Command Center):** L = Workboard, M1 = Decisions, M2 = PC Rig, S1 = Objectives, S2 = Recent Chats, S3 = Automations, S4 = Up Next. A fresh install and **Reset to default** in Edit Home use this preset; Reset saves it in one click. Layouts already saved keep their tiles. In the desktop app, Edit Home saves a dragged or keyboard-moved order when the user selects **Save**.
+
+**Contextual tiles:** after the saved core tiles, Home shows a printer tile while a print is running, paused or failed; a runs tile while a run has failed or is blocked; and a Pulse tile while there are unread ideas. Each disappears when its condition ends. The Decisions tile lists pending chat approvals and questions from the decision inbox along with Workboard decisions.
+
+**Mission Control (deck slide 09):** L = Objectives dashboard (objectives + weekly streak + coach), M1 = PC Loadout, S1 = Up Next (cover cards); S2–S4 hidden. XP bar on. Chips = Fix my stutter / Find a duo tonight / Free up storage / Plan my week.
 **Presets:** Streamer/Social (L Clips, M Squad + Pulse, S Upload (Stream) · Ping · Sent-to-cloud (Connection) · Daily Drop). Performance/Tuning (L PC Loadout, M Speeds + Game Mode, S FPS · Storage · AI usage · Updates).
 
 **Persistence:** `{config}/home_layout.json` next to `card_prefs.json` (per OS user/profile; synced with profile if sync is on): `{ "version":2, "preset":"mission_control", "large":"objectives", "medium":["pc_loadout"], "small":["up_next", null, null, null]  (exactly 4; null = hidden), "xp_bar":true, "module_cfg":{ "<id>":{…} } }`. Unknown/removed ids → slot falls back to the default module; v1 files: keep large/medium, take the first 4 smalls, pad with defaults; bad file → default + toast, file backed up `.bak`.

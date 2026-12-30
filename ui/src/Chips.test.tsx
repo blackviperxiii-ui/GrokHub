@@ -146,7 +146,7 @@ describe("QuickChips", () => {
     expect(Math.abs(chipCenter - stripCenter)).toBeLessThanOrEqual(1);
   });
 
-  it("keeps the chip strip snug under the chat tabs on the 8px gap", () => {
+  it("keeps a page's strip on the 8px gap under its header", () => {
     expect(stylesCss).toMatch(/\.chat-tabs\s*\{[^}]*padding:\s*0 0 8px/s);
     expect(stylesCss).not.toMatch(
       /\.chat-tabs\s*\{[^}]*border-bottom:\s*1px solid/s,
@@ -211,7 +211,7 @@ describe("QuickChips", () => {
     expect(container.querySelectorAll(".quick-chip")).toHaveLength(2);
   });
 
-  it("keeps the composer rect identical when adding 1, then 3, then 5 chips", () => {
+  it("keeps what is under a reserved strip in place when adding 1, then 3, then 5 chips", () => {
     function Frame({ chips }: { chips: StripChip[] }) {
       return (
         <div className="chat" style={{ display: "flex", flexDirection: "column", height: 400, width: 480 }}>

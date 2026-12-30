@@ -29,10 +29,10 @@ retries = 1
 filter = 'test(/^tools::lsp::tests::/) | test(=subagent::tests::a_helpers_language_server_stops_when_the_helper_ends)'
 test-group = 'serial'
 
-# A latency budget: it times route decide/choose and harness decide at p95.
+# Latency budgets: they time route decide/choose and harness decide at p95.
 # Next to other tests on a loaded Windows runner the p95 measured the
 # neighbours, not the code (route:choose 10.4 ms against 10 ms, beta
-# d488c85c), so it runs with the whole runner to itself.
+# d488c85c), so each runs with the whole runner to itself.
 [[profile.default.overrides]]
-filter = 'test(=route::speed_bench_tests::decide_and_harness_decide_stay_inside_their_budgets)'
+filter = 'test(=route::speed_bench_tests::decide_and_harness_decide_stay_inside_their_budgets) | test(=route::stages_tests::a_staged_decision_takes_under_five_milliseconds)'
 threads-required = 'num-cpus'

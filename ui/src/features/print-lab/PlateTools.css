@@ -1,0 +1,84 @@
+.print-lab-plate {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 10px;
+}
+
+.print-lab-plate-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+
+.print-lab-plate button[aria-pressed="true"] {
+  font-weight: 600;
+  outline: 2px solid #4c8dff;
+  outline-offset: -2px;
+}
+
+.print-lab-plate-controls {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.print-lab-plate-legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.print-lab-plate-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.print-lab-plate-field input {
+  width: 120px;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.print-lab-plate-field select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.print-lab-plate-field input[aria-invalid="true"] {
+  outline: 2px solid #e5534b;
+}
+
+.print-lab-plate-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  overflow-wrap: anywhere;
+}
+
+.print-lab-plate-note {
+  margin: 0;
+  align-self: center;
+}
+
+@media (max-width: 480px) {
+  .print-lab-plate-field {
+    flex: 1 1 80px;
+  }
+  .print-lab-plate-field:has(select) {
+    flex-basis: 100%;
+  }
+  .print-lab-plate-field input {
+    width: 100%;
+  }
+}

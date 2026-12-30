@@ -1,0 +1,150 @@
+/* The OpenRouter card, in Settings → AI models and on the first-run welcome. */
+
+.openrouter {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-12);
+  min-width: 0;
+}
+
+.openrouter p {
+  margin: 0;
+  line-height: var(--lh-prose);
+}
+
+.openrouter > button.primary,
+.openrouter > button {
+  align-self: flex-start;
+}
+
+.openrouter-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-height: 32px;
+}
+
+.openrouter .openrouter-head h3 {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-family: var(--font-family-display);
+  font-size: var(--font-prose);
+  line-height: var(--lh-prose);
+}
+
+/* Connected, the card holds two columns, so it takes the whole row. */
+.settings-cards > .openrouter:has(.free-roster) {
+  grid-column: 1 / -1;
+}
+
+/* On an ultrawide a full row would stretch its lines, so the other cards stand
+   beside it. */
+@container (min-width: 2600px) {
+  .settings-cards > .openrouter:has(.free-roster) {
+    grid-column: span 2;
+    grid-row: span 2;
+  }
+}
+
+/* The account and its day next to the free models, one above the other where
+   both don't fit. */
+.openrouter-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+  grid-template-rows: auto 1fr;
+  align-items: start;
+  gap: var(--space-16) var(--space-24);
+  min-width: 0;
+}
+
+/* What follows the list fills the room beside it. */
+.openrouter-columns > .free-roster {
+  grid-row: span 2;
+}
+
+.openrouter-columns > div {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-12);
+  min-width: 0;
+}
+
+.openrouter-saves {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.openrouter .openrouter-saves label.switch {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-12);
+  text-align: left;
+}
+
+.openrouter-saves input {
+  flex: none;
+}
+
+.openrouter-head > .badge {
+  margin-left: auto;
+}
+
+.openrouter-menu {
+  position: relative;
+  display: flex;
+}
+
+.openrouter-menu > button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+}
+
+.openrouter-menu > .feed-menu {
+  top: 100%;
+  right: 0;
+  left: auto;
+}
+
+.openrouter .openrouter-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+  min-width: 0;
+  width: 100%;
+}
+
+.openrouter-row input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.openrouter .openrouter-models {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--space-8);
+}
+
+.openrouter-models select {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.first-run .openrouter {
+  padding: var(--space-12);
+  border-radius: max(var(--radius-xs), calc(var(--r-outer) - var(--pad) - var(--bw)));
+  background: color-mix(in srgb, var(--raised) 82%, transparent);
+}

@@ -15,6 +15,8 @@ export interface Hunk {
   /** The `@@ -a,b +c,d @@` line, or "" for a diff that has none. */
   header: string;
   lines: DiffLine[];
+  /** The hunk as git wrote it, header included: how the backend finds it again. */
+  raw: string;
 }
 
 export interface ParsedDiff {
@@ -29,9 +31,9 @@ export interface SplitRow {
   new: DiffLine | null;
 }
 
-export const DIFF_RANGES: readonly { id: DiffRange; label: string }[] = [
+/** The ranges Changes offers. */
+export const DIFF_RANGES: readonly { id: Exclude<DiffRange, "uncommitted">; label: string }[] = [
   { id: "turn", label: "Last turn" },
-  { id: "uncommitted", label: "Uncommitted" },
   { id: "branch", label: "Branch vs base" },
 ];
 
@@ -53,20 +55,21 @@ export function parseDiff(text: string): ParsedDiff {
   for (const line of lines) {
     const head = HUNK.exec(line);
     if (head) {
-      hunk = { header: line, lines: [] };
+      hunk = { header: line, lines: [], raw: line };
       hunks.push(hunk);
       oldNo = Number(head[1]);
       newNo = Number(head[2]);
       continue;
     }
     if (!hunk && GIT_HEADER.test(line)) continue;
+    if (hunk) hunk.raw += `\n${line}`;
     const kind = SIGN[line[0] ?? ""];
     if (!kind || (!hunk && kind === "meta")) {
       if (line.trim()) notes.push(line);
       continue;
     }
     if (!hunk) {
-      hunk = { header: "", lines: [] };
+      hunk = { header: "", lines: [], raw: line };
       hunks.push(hunk);
     }
     const body = line.slice(1);

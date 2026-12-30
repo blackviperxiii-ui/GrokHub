@@ -107,6 +107,8 @@ pub struct RunFlags {
     pub vk_nodes_per_submit: Option<u32>,
     /// Start the child below normal priority (nice 10, `BELOW_NORMAL`).
     pub low_priority: bool,
+    /// `--numa`, when the user set it on a machine with several nodes.
+    pub numa: Option<super::local_load::Numa>,
     /// Server slots and the prompt cache, on every launch.
     pub slots: Slots,
     /// The auto-tune arm this launch runs, when it is tuned.
@@ -121,12 +123,34 @@ pub struct Slots {
     pub kv_unified: Option<bool>,
     pub cache_reuse: Option<u32>,
     pub cache_ram_mb: Option<u64>,
+    /// `--no-cache-idle-slots`: a background call leaves the chat's slot
+    /// alone. By default the engine empties every idle slot of a unified pool
+    /// when a request starts, and a second tab or a save then finds nothing.
+    pub keep_idle: bool,
+    /// `--slot-prompt-similarity` [`SAME_CHAT`].
+    pub match_chat: bool,
 }
 
 /// Smallest prompt chunk worth shifting back into place from the cache.
 pub const CACHE_REUSE: u32 = 256;
-/// The engine's own default host prompt cache; never more than a quarter of free RAM.
-pub const CACHE_RAM_MAX_MB: u64 = 8_192;
+/// How much of a prompt a slot must already hold to count as the same chat.
+/// Two tabs share only their system prompt, which the engine's own 0.1 takes
+/// for a match: it then never looks in the RAM cache for the tab's history.
+pub const SAME_CHAT: &str = "0.5";
+/// A smaller prompt cache holds no useful chat, so it is turned off.
+pub const CACHE_RAM_MIN_MB: u64 = 256;
+
+/// `--cache-ram`: half of the RAM a launch may still use (`ram_mb`) once its
+/// weights, KV and buffers (`need_mb`) are in. The engine fills it only as
+/// chats need it; the other half stays with the rest of the machine.
+pub fn cache_ram_mb(ram_mb: u64, need_mb: u64) -> u64 {
+    let half = ram_mb.saturating_sub(need_mb) / 2;
+    if half < CACHE_RAM_MIN_MB {
+        0
+    } else {
+        half
+    }
+}
 
 /// Slots for a launch in `state` with `ctx` tokens: one when the machine is
 /// shared, the context is short or the model runs on the CPU; else two, or
@@ -145,14 +169,15 @@ pub fn slot_count(state: GovState, ctx: u32, on_cpu: bool) -> u32 {
 /// [`Slots`] for `n` slots, each flag only when `options` lists it. One slot
 /// keeps its KV to itself; more share one unified pool, so an idle slot's
 /// room goes to the busy one.
-pub fn slots(options: &BTreeSet<String>, n: u32, ram_free_mb: Option<u64>) -> Slots {
+pub fn slots(options: &BTreeSet<String>, n: u32, cache_ram_mb: u64) -> Slots {
     let has = |f: &str| options.contains(f);
     Slots {
         parallel: has("--parallel").then_some(n),
         kv_unified: (has("--kv-unified") && has("--no-kv-unified")).then_some(n > 1),
         cache_reuse: has("--cache-reuse").then_some(CACHE_REUSE),
-        cache_ram_mb: has("--cache-ram")
-            .then(|| ram_free_mb.map_or(CACHE_RAM_MAX_MB, |f| (f / 4).min(CACHE_RAM_MAX_MB))),
+        cache_ram_mb: has("--cache-ram").then_some(cache_ram_mb),
+        keep_idle: n > 1 && has("--no-cache-idle-slots"),
+        match_chat: has("--slot-prompt-similarity"),
     }
 }
 
@@ -172,6 +197,7 @@ pub fn shared(options: &BTreeSet<String>, backend: Backend, on_gpu: bool) -> Run
         ubatch: (on_gpu && has("--ubatch-size")).then_some(SHARED_UBATCH),
         vk_nodes_per_submit: (on_gpu && backend == Backend::Vulkan).then_some(SHARED_VK_NODES),
         low_priority: true,
+        numa: None,
         slots: Slots::default(),
         tune: None,
     }
@@ -193,6 +219,9 @@ impl RunFlags {
         if let Some(u) = self.ubatch {
             a.extend(["--ubatch-size".to_string(), u.to_string()]);
         }
+        if let Some(n) = self.numa {
+            a.extend(["--numa".to_string(), n.value().to_string()]);
+        }
         let s = &self.slots;
         if let Some(n) = s.parallel {
             a.extend(["--parallel".to_string(), n.to_string()]);
@@ -208,6 +237,15 @@ impl RunFlags {
         if let Some(mb) = s.cache_ram_mb {
             a.extend(["--cache-ram".to_string(), mb.to_string()]);
         }
+        if s.keep_idle {
+            a.push("--no-cache-idle-slots".to_string());
+        }
+        if s.match_chat {
+            a.extend([
+                "--slot-prompt-similarity".to_string(),
+                SAME_CHAT.to_string(),
+            ]);
+        }
         a
     }
 
@@ -222,6 +260,173 @@ impl RunFlags {
             .map(|n| ("GGML_VK_MAX_NODES_PER_SUBMIT", n.to_string()))
             .into_iter()
             .collect()
+    }
+}
+
+/// `args` without GPU placement flags, keeping the engine on the CPU with
+/// `-ngl 0 --device none`.
+pub fn cpu_args(args: &[String]) -> Vec<String> {
+    const VALUED: &[&str] = &[
+        "-ngl",
+        "--gpu-layers",
+        "--n-gpu-layers",
+        "-dev",
+        "--device",
+        "-sm",
+        "--split-mode",
+        "-ts",
+        "--tensor-split",
+        "-mg",
+        "--main-gpu",
+        "-ncmoe",
+        "--n-cpu-moe",
+        "-ncffn",
+        "--n-cpu-ffn",
+        "-ot",
+        "--override-tensor",
+        "--moe-cache-mib",
+        "-fit",
+        "--fit",
+        "-fitt",
+        "--fit-target",
+        "-fitc",
+        "--fit-ctx",
+        "--spec-draft-device",
+        "-devd",
+        "--device-draft",
+        "--spec-draft-ngl",
+        "-ngld",
+        "--gpu-layers-draft",
+        "--n-gpu-layers-draft",
+    ];
+    const BARE: &[&str] = &[
+        "-cmoe",
+        "--cpu-moe",
+        "-kvo",
+        "--kv-offload",
+        "--mmproj-offload",
+    ];
+    let mut out = Vec::with_capacity(args.len() + 4);
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if VALUED.contains(&a) {
+            i += 2;
+            continue;
+        }
+        let inline = a
+            .split_once('=')
+            .is_some_and(|(name, _)| VALUED.contains(&name));
+        if !inline && !BARE.contains(&a) {
+            out.push(args[i].clone());
+        }
+        i += 1;
+    }
+    out.extend(["-ngl", "0", "--device", "none"].map(String::from));
+    out
+}
+
+/// A router preset with every model on the CPU.
+pub fn cpu_preset(text: &str) -> String {
+    const GPU_KEYS: &[&str] = &[
+        "ngl",
+        "gpu-layers",
+        "n-gpu-layers",
+        "dev",
+        "device",
+        "sm",
+        "split-mode",
+        "ts",
+        "tensor-split",
+        "mg",
+        "main-gpu",
+        "ncmoe",
+        "n-cpu-moe",
+        "cmoe",
+        "cpu-moe",
+        "ot",
+        "override-tensor",
+        "fit",
+        "fit-target",
+        "fit-ctx",
+        "spec-draft-device",
+        "device-draft",
+        "devd",
+        "spec-draft-ngl",
+        "gpu-layers-draft",
+        "n-gpu-layers-draft",
+        "ngld",
+        "kv-offload",
+        "kvo",
+        "mmproj-offload",
+    ];
+    let mut out = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            out.push_str(line);
+            out.push_str("\nn-gpu-layers = 0\ndevice = none\n");
+            continue;
+        }
+        if let Some((k, _)) = t.split_once('=')
+            && GPU_KEYS.contains(&k.trim())
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Whether a child environment variable configures a GPU backend.
+pub fn is_gpu_env(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    [
+        "HIP_",
+        "HSA_",
+        "ROCR_",
+        "ROCM_",
+        "VK_",
+        "GGML_VK",
+        "GGML_HIP",
+        "GGML_ROCM",
+        "GGML_CUDA",
+        "CUDA_",
+        "GGML_METAL",
+        "GGML_SYCL",
+    ]
+    .iter()
+    .any(|p| n.starts_with(p))
+        || matches!(
+            n.as_str(),
+            "LLAMA_ARG_DEVICE"
+                | "LLAMA_ARG_N_GPU_LAYERS"
+                | "LLAMA_ARG_MAIN_GPU"
+                | "LLAMA_ARG_SPLIT_MODE"
+                | "LLAMA_ARG_TENSOR_SPLIT"
+                | "LLAMA_ARG_N_CPU_MOE"
+                | "LLAMA_ARG_CPU_MOE"
+                | "LLAMA_ARG_OVERRIDE_TENSOR"
+                | "LLAMA_ARG_FIT"
+                | "LLAMA_ARG_FIT_TARGET"
+                | "LLAMA_ARG_FIT_CTX"
+                | "LLAMA_ARG_KV_OFFLOAD"
+                | "LLAMA_ARG_OP_OFFLOAD"
+                | "LLAMA_ARG_MMPROJ_OFFLOAD"
+        )
+}
+
+/// Remove GPU settings from a CPU child's environment, both those this
+/// launch set and those it would inherit.
+pub fn clear_gpu_env(cmd: &mut Command) {
+    let names: BTreeSet<std::ffi::OsString> = std::env::vars_os()
+        .map(|(k, _)| k)
+        .chain(cmd.get_envs().map(|(k, _)| k.to_os_string()))
+        .filter(|k| k.to_str().is_some_and(is_gpu_env))
+        .collect();
+    for k in names {
+        cmd.env_remove(k);
     }
 }
 
@@ -247,11 +452,14 @@ pub fn hip_visible_env(
     gpus: &[Gpu],
     is_set: impl Fn(&str) -> bool,
 ) -> Vec<(&'static str, String)> {
-    if backend != Backend::Rocm || is_set("HIP_VISIBLE_DEVICES") {
+    if backend != Backend::Rocm || is_set("HIP_VISIBLE_DEVICES") || is_set("ROCR_VISIBLE_DEVICES") {
         return Vec::new();
     }
     hip_discrete_devices(gpus)
-        .map(|d| vec![("HIP_VISIBLE_DEVICES", d)])
+        .map(|d| {
+            let indices: Vec<u32> = d.split(',').filter_map(|i| i.parse().ok()).collect();
+            devices::hip_pin_env(&indices, cfg!(target_os = "windows"))
+        })
         .unwrap_or_default()
 }
 
@@ -296,6 +504,7 @@ pub fn list_devices_text(binary: &Path) -> Arc<str> {
     }
     let mut cmd = nyx_core::proc_util::command(binary);
     cmd.arg("--list-devices");
+    crate::route::local_engine_ab::apply_env(&mut cmd, binary);
     let Some(o) = nyx_core::proc_util::capture_within(&mut cmd, PROBE_TIMEOUT, PROBE_CAP) else {
         return Arc::from("");
     };
@@ -441,6 +650,9 @@ pub fn lower_priority(pid: u32) {
     }
     let _ = pid;
 }
+
+#[path = "local_flags_devices.rs"]
+pub(crate) mod devices;
 
 #[cfg(test)]
 #[path = "local_flags_tests.rs"]

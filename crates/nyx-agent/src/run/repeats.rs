@@ -7,7 +7,7 @@ use crate::tools::{self, ToolOutput};
 use crate::{FunctionCall, InputItem};
 
 use super::events::{cabin_note, note_steer, stop_with_note, user_message};
-use super::{LoopEvent, LoopIn, StopReason};
+use super::{strikes, LoopEvent, LoopIn, StopReason};
 
 /// How many times the same call (name and arguments) may run before the next
 /// one is refused. Refused calls and waits on a task still running don't
@@ -76,13 +76,13 @@ pub(super) fn note_repeat(
         }
         crate::stall::Did::Nothing | crate::stall::Did::Looked | crate::stall::Did::Worked => {}
     }
-    if let Some(raw) = crate::compact::path_from_write_call(&call.name, &call.arguments)
-        .filter(|_| tools::seen::is_refusal(&output.text))
-    {
-        if let Ok(file) = tools::reach(workspace, &raw) {
-            repeats
-                .counts
-                .retain(|key, _| !reads_file(key, workspace, &file));
+    if tools::seen::is_refusal(&output.text) {
+        for raw in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
+            if let Ok(file) = tools::reach(workspace, &raw) {
+                repeats
+                    .counts
+                    .retain(|key, _| !reads_file(key, workspace, &file));
+            }
         }
     }
     let seen = repeats.counts.entry(key).or_insert(0);
@@ -207,17 +207,40 @@ pub(super) fn after_tool_batch(
     batch_schema_repair: bool,
     batch_schema_plain: bool,
     step_ran_start: usize,
-    ran: &[crate::post_check::Ran],
+    kept: &super::Kept,
     state: &mut super::TurnState,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Option<StopReason> {
-    let step_ran = &ran[step_ran_start.min(ran.len())..];
+    let step_ran = &kept.ran[step_ran_start.min(kept.ran.len())..];
     state.last_step_failed = step_ran.iter().any(|r| !r.ok);
     state.missed_mcp_server = missed_mcp_in_batch(step_ran);
+    let struck = if strikes::counts(state) {
+        let replies: Vec<(&crate::post_check::Ran, &str)> = step_ran
+            .iter()
+            .map(|r| (r, strikes::output_of(history, r)))
+            .collect();
+        let finished = crate::post_check::finished_commands(&kept.ran, step_ran_start);
+        let schema_miss = if batch_schema_repair || batch_schema_plain {
+            Some(strikes::last_schema_miss(history))
+        } else if state.step_on_free {
+            strikes::misfit(&replies, &state.last_tools)
+        } else {
+            None
+        };
+        state
+            .strikes
+            .note_reply(&replies, &finished, schema_miss, denied_in_reply.is_some())
+            // A second miss that ends the turn is reason enough to hand it on.
+            .or(batch_schema_plain.then_some(strikes::CALLS))
+    } else {
+        None
+    };
     if batch_schema_repair {
         state.schema_repairs = state.schema_repairs.saturating_add(1);
     }
-    if batch_schema_plain {
+    let handed_off = struck
+        .is_some_and(|why| strikes::hand_off(input, history, &kept.modified_paths, why, state));
+    if batch_schema_plain && !handed_off {
         return Some(state.end(super::EndCause::SchemaGaveUp, StopReason::EndTurn));
     }
     if let Some(trip) = state.breaker.record(denied_in_reply.is_some()) {
@@ -236,11 +259,29 @@ pub(super) fn after_tool_batch(
     {
         // A checkpoint between phases: name the Brief's done items still uncovered, once per change.
         state.checkpoint_at = state.evidence;
-        let due = crate::checkpoint::uncovered(
-            state.brief.as_ref(),
-            &crate::session_tools::todos_for(input.conversation_id),
-            state.evidence,
-        );
+        let due = if input.depth == 0
+            && crate::session_tools::self_update::active(input.conversation_id)
+        {
+            Vec::new()
+        } else {
+            let todos = crate::session_tools::todos_for(input.conversation_id);
+            let mut gaps = crate::checkpoint::Gaps {
+                uncovered: crate::checkpoint::uncovered(
+                    state.brief.as_ref(),
+                    &todos,
+                    state.evidence,
+                ),
+                ..Default::default()
+            };
+            if let Some(drive) = state.drive.as_mut() {
+                drive.note_cancelled(state.brief.as_ref(), &todos, "");
+                drive.settle(&mut gaps);
+                if !gaps.uncovered.is_empty() && gaps.uncovered != state.checkpoint_due {
+                    drive.remind(&todos);
+                }
+            }
+            gaps.uncovered
+        };
         if !due.is_empty() && due != state.checkpoint_due {
             let gaps = crate::checkpoint::Gaps {
                 uncovered: due.clone(),
@@ -314,12 +355,13 @@ pub(super) fn after_tool_batch(
         // A status line from the app, not the model's words: it shows as a
         // thought, stays out of the saved reply and never goes back to the
         // model.
-        on_event(LoopEvent::Thought(note));
+        on_event(LoopEvent::Thought(note.into()));
     }
     for note in input.steer.drain() {
         note_steer(input, &note);
         state.repeats.clear();
         state.stall_tracker.reset();
+        state.strikes.reset();
         history.push(user_message(&note, None));
     }
     None

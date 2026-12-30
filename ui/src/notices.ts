@@ -17,7 +17,16 @@ export type NoticeAction =
   /** Puts the cards the Workboard tidy archived back in Todo. */
   | { kind: "undoSweep"; label: string }
   /** Undoes a soft-deleted Personal memory card within the Undo toast window. */
-  | { kind: "undoForget"; label: string; id: string };
+  | { kind: "undoForget"; label: string; id: string }
+  /** Undoes a reversible Home Command Center triage action within the toast window. */
+  | { kind: "undoHomeTriage"; label: string; id: string }
+  /** The plan nudge's Details: opens Settings → Account. */
+  | { kind: "planDetails"; label: string }
+  /** The plan nudge's Not now. */
+  | { kind: "planMute"; label: string }
+  /** The free cloud question's Yes and No. */
+  | { kind: "freeCloudYes"; label: string }
+  | { kind: "freeCloudNo"; label: string };
 
 export interface Notice {
   id: number;
@@ -28,8 +37,14 @@ export interface Notice {
   /** The same words in a row fold into one entry, shown "(x2)". */
   count: number;
   action?: NoticeAction;
+  /** The No beside a Yes / No notice's `action`. Such a notice raises no toast. */
+  decline?: NoticeAction;
   /** Where it came from, shown under the words: "Chat: Trip plans", "Workboard". */
   from?: string;
+  /** Optional custom toast lifetime (ms). */
+  durationMs?: number;
+  /** Echoes the user's own click (with its Undo): a toast, never kept in the menu. */
+  toastOnly?: boolean;
 }
 
 export interface Notices {
@@ -41,11 +56,20 @@ export interface Notices {
 
 /** The bell keeps this many; the oldest drop. */
 export const NOTICE_CAP = 50;
+/** As many toast-only entries as can be on screen at once. */
+const TOAST_ONLY_CAP = 3;
 
 export const NO_NOTICES: Notices = { items: [], unread: 0, next: 1 };
 
 function sameAction(a?: NoticeAction, b?: NoticeAction): boolean {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+/** Caps history and toast-only entries apart, so clicks never push history out. */
+function capped(items: Notice[]): Notice[] {
+  let toasts = 0;
+  let kept = 0;
+  return items.filter((n) => (n.toastOnly ? ++toasts <= TOAST_ONLY_CAP : ++kept <= NOTICE_CAP));
 }
 
 /** Adds a notification, newest first. The same kind, words, place and button
@@ -57,18 +81,49 @@ export function pushNotice(
   now: number,
   action?: NoticeAction,
   from?: string,
+  durationMs?: number,
+  decline?: NoticeAction,
 ): Notices {
   const top = notices.items[0];
-  if (top && top.kind === kind && top.text === text && top.from === from && sameAction(top.action, action)) {
-    const folded = { ...top, at: now, count: top.count + 1 };
+  if (top && !top.toastOnly && top.kind === kind && top.text === text && top.from === from && sameAction(top.action, action) && sameAction(top.decline, decline)) {
+    const folded: Notice = {
+      ...top,
+      at: now,
+      count: top.count + 1,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    };
     return { ...notices, items: [folded, ...notices.items.slice(1)], unread: Math.max(notices.unread, 1) };
   }
-  const notice: Notice = { id: notices.next, kind, text, at: now, count: 1, action, from };
+  const notice: Notice = {
+    id: notices.next,
+    kind,
+    text,
+    at: now,
+    count: 1,
+    action,
+    ...(decline ? { decline } : {}),
+    from,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  };
   return {
-    items: [notice, ...notices.items].slice(0, NOTICE_CAP),
+    items: capped([notice, ...notices.items]),
     unread: Math.min(notices.unread + 1, NOTICE_CAP),
     next: notices.next + 1,
   };
+}
+
+/** Shows a toast for something the user just clicked: not unread, not in the menu. */
+export function pushToastOnly(
+  notices: Notices,
+  kind: NoticeKind,
+  text: string,
+  now: number,
+  action?: NoticeAction,
+  from?: string,
+  durationMs?: number,
+): Notices {
+  const notice: Notice = { id: notices.next, kind, text, at: now, count: 1, action, from, durationMs, toastOnly: true };
+  return { ...notices, items: capped([notice, ...notices.items]), next: notices.next + 1 };
 }
 
 /** Opening the menu reads them all. */
@@ -84,10 +139,23 @@ export function clearNotices(notices: Notices): Notices {
  * without it. Buttons that open something stay, since opening twice is fine. */
 export function spendAction(notices: Notices, id: number): Notices {
   const kind = notices.items.find((n) => n.id === id)?.action?.kind;
-  if (kind !== "undoSweep" && kind !== "undoForget") return notices;
+  if (kind !== "undoSweep" && kind !== "undoForget" && kind !== "undoHomeTriage") return notices;
   return {
     ...notices,
     items: notices.items.map((n) => (n.id === id ? { ...n, action: undefined } : n)),
+  };
+}
+
+/** An answered Yes / No notice leaves the menu, and the unread count with it. */
+export function removeNotice(notices: Notices, id: number): Notices {
+  const kept = notices.items.filter((n) => !n.toastOnly);
+  const at = kept.findIndex((n) => n.id === id);
+  if (at < 0) return notices;
+  return {
+    ...notices,
+    items: notices.items.filter((n) => n.id !== id),
+    // Newest first, so the unread ones are the first `unread`.
+    unread: at < notices.unread ? notices.unread - 1 : notices.unread,
   };
 }
 

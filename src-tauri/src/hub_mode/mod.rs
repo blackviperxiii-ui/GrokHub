@@ -132,7 +132,10 @@ fn browse_lan() -> (LanScan, String) {
 fn browse_lan() -> (LanScan, String) {
     match home_lan::scan(home_lan::DEFAULT_SCAN_WINDOW) {
         Ok(scan) => (scan, String::new()),
-        Err(e) => (LanScan::default(), format!("Couldn't browse the LAN: {e}")),
+        Err(e) => (
+            LanScan::default(),
+            format!("Couldn't check your home network: {e}"),
+        ),
     }
 }
 

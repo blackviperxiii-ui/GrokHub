@@ -7,6 +7,10 @@
 //! parsers for each OS's raw output live here too, so they are tested from
 //! fixtures. Everything in this module is pure.
 
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant};
+
 use crate::local_profile::{PowerInfo, Thermal};
 
 /// How hard the sidecar may run. Ordered from least to most load.
@@ -600,6 +604,160 @@ pub fn parse_vmrss_mb(status: &str) -> Option<u64> {
     let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb / 1_024)
+}
+
+/// Background pictures need this long without keyboard or mouse input.
+pub const BACKGROUND_IMAGE_IDLE_SECS: u64 = 300;
+/// Background pictures start only below this GPU utilization.
+pub const BACKGROUND_IMAGE_GPU_PCT: u8 = 15;
+
+/// Why a background picture may not run now. Unknown readings fail closed.
+pub fn background_image_hold(s: &Signals) -> Option<&'static str> {
+    if !s
+        .idle_secs
+        .is_some_and(|idle| idle >= BACKGROUND_IMAGE_IDLE_SECS)
+    {
+        return Some("waiting for five minutes without input");
+    }
+    if !s.power.as_ref().is_some_and(|p| p.on_ac && !p.power_saver) {
+        return Some("waiting for AC power");
+    }
+    if !s
+        .external_gpu_pct
+        .is_some_and(|pct| pct < BACKGROUND_IMAGE_GPU_PCT)
+    {
+        return Some("waiting for the graphics card to be free");
+    }
+    if s.game == Some(true) || s.fullscreen == Some(true) {
+        return Some("a game or fullscreen app is running");
+    }
+    if matches!(s.thermal, Thermal::Serious | Thermal::Critical) || s.os_pressure == Some(true) {
+        return Some("the computer is under heat or memory pressure");
+    }
+    None
+}
+
+#[derive(Default)]
+struct VramState {
+    image: Option<ThreadId>,
+    preempted: bool,
+    /// Local models starting or waiting for the background picture to end.
+    models: usize,
+}
+
+/// Exclusive graphics memory for a background picture and its safety check.
+/// A local model that needs the memory cancels the picture and waits until
+/// the picture's processes have exited.
+pub struct VramLock {
+    state: Mutex<VramState>,
+    changed: Condvar,
+}
+
+pub static VRAM: VramLock = VramLock::new();
+
+impl Default for VramLock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VramLock {
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(VramState {
+                image: None,
+                preempted: false,
+                models: 0,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, VramState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn try_image(&self) -> Option<VramImage<'_>> {
+        let mut s = self.lock();
+        if s.image.is_some() || s.models > 0 {
+            return None;
+        }
+        s.image = Some(thread::current().id());
+        s.preempted = false;
+        Some(VramImage { lock: self })
+    }
+
+    /// A background picture holds the memory and another thread owns it.
+    pub fn held_by_other(&self) -> bool {
+        let s = self.lock();
+        s.image.is_some_and(|id| id != thread::current().id())
+    }
+
+    pub fn owned_here(&self) -> bool {
+        self.lock().image == Some(thread::current().id())
+    }
+
+    /// Cancel the background picture, if one runs on another thread, and wait
+    /// for it to release the memory. The permit keeps a new background picture
+    /// from starting until the local model has started.
+    pub fn enter_model(&self, wait: bool) -> Result<VramModel<'_>, String> {
+        let mut s = self.lock();
+        let me = thread::current().id();
+        if s.image.is_some_and(|id| id != me) {
+            if !wait {
+                return Err("a background picture is using the graphics card".into());
+            }
+            s.preempted = true;
+            s.models += 1;
+            let end = Instant::now() + Duration::from_secs(30);
+            while s.image.is_some() {
+                let now = Instant::now();
+                if now >= end {
+                    s.models -= 1;
+                    return Err("the background picture did not release the graphics card".into());
+                }
+                s = self
+                    .changed
+                    .wait_timeout(s, end - now)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            return Ok(VramModel { lock: self });
+        }
+        s.models += 1;
+        Ok(VramModel { lock: self })
+    }
+}
+
+pub struct VramImage<'a> {
+    lock: &'a VramLock,
+}
+
+impl VramImage<'_> {
+    pub fn preempted(&self) -> bool {
+        self.lock.lock().preempted
+    }
+}
+
+impl Drop for VramImage<'_> {
+    fn drop(&mut self) {
+        let mut s = self.lock.lock();
+        s.image = None;
+        s.preempted = false;
+        self.lock.changed.notify_all();
+    }
+}
+
+pub struct VramModel<'a> {
+    lock: &'a VramLock,
+}
+
+impl Drop for VramModel<'_> {
+    fn drop(&mut self) {
+        let mut s = self.lock.lock();
+        s.models -= 1;
+        self.lock.changed.notify_all();
+    }
 }
 
 #[cfg(test)]

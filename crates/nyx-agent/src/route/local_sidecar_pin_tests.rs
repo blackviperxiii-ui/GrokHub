@@ -132,10 +132,7 @@ fn a_pinned_split_model_comes_back_from_quarantine_loads_and_answers() {
     local_gov::reset_for_test();
     super::super::local_scale::clear_room();
     let (dir, models) = pinned_dir("pin-restore-answers");
-    passing_shard(
-        &models.join("quarantine").join(SPLIT_SHARDS[0]),
-        4_096,
-    );
+    passing_shard(&models.join("quarantine").join(SPLIT_SHARDS[0]), 4_096);
     clear_refusals();
 
     let fake = FakeServer::start(None);

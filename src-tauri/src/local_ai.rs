@@ -51,8 +51,21 @@ pub struct Manual {
     pub ngl: Option<u32>,
     pub ctx: Option<u32>,
     pub threads: Option<u32>,
+    /// Prompt-processing threads; may use SMT threads. Unset keeps them at
+    /// the performance cores.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads_batch: Option<u32>,
+    /// MoE layers whose experts stay in RAM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n_cpu_moe: Option<u32>,
+    /// Split a model across two or more graphics cards; off keeps it on the
+    /// biggest one.
+    pub split_gpus: bool,
     /// `auto`, `q8` or `q4`.
     pub kv: String,
+    /// `auto` (the engine's default), `distribute` or `isolate`. Shown and
+    /// used only on machines with several NUMA nodes.
+    pub numa: String,
     /// Minutes without a request before the model unloads.
     pub idle_minutes: u32,
     /// Idle unload never fires (`local_perf` gets `u64::MAX`).
@@ -69,8 +82,12 @@ impl Default for Manual {
             ngl: None,
             ctx: None,
             threads: None,
+            threads_batch: None,
+            n_cpu_moe: None,
+            split_gpus: true,
             kv: "auto".into(),
-            idle_minutes: 10,
+            numa: "auto".into(),
+            idle_minutes: 20,
             never_unload: false,
             allow_apps: Vec::new(),
             deny_apps: Vec::new(),
@@ -150,9 +167,11 @@ impl LocalAiConfig {
     pub fn clamped(mut self, max_threads: u32) -> Self {
         let m = &mut self.manual;
         m.kv = one_of(&m.kv, &["auto", "q8", "q4"]);
+        m.numa = one_of(&m.numa, &["auto", "distribute", "isolate"]);
         m.ngl = m.ngl.map(|n| n.min(NGL_MAX));
         m.ctx = m.ctx.map(|c| c.clamp(CTX_MIN, CTX_MAX));
         m.threads = m.threads.map(|t| t.clamp(1, max_threads.max(1)));
+        m.threads_batch = m.threads_batch.map(|t| t.clamp(1, max_threads.max(1)));
         m.idle_minutes = m.idle_minutes.clamp(1, IDLE_MAX_MIN);
         m.allow_apps = app_list(&m.allow_apps);
         m.deny_apps = app_list(&m.deny_apps);
@@ -190,11 +209,15 @@ impl LocalAiConfig {
             ngl: m.ngl,
             ctx: m.ctx,
             threads: m.threads,
+            threads_batch: m.threads_batch,
+            n_cpu_moe: m.n_cpu_moe,
+            one_gpu: !m.split_gpus,
             kv: match m.kv.as_str() {
                 "q8" => Some(local_autoconfig::KvType::Q8),
                 "q4" => Some(local_autoconfig::KvType::Q4),
                 _ => None,
             },
+            numa: nyx_agent::route::local_load::Numa::parse(&m.numa),
         }
     }
 }
@@ -576,14 +599,13 @@ pub fn check_fingerprint_at_startup(config_dir: &Path) -> bool {
 }
 
 impl Machine {
-    /// The picker's view. Integrated GPUs share RAM and are left out; a disk
-    /// that couldn't be read never hides a model.
+    /// The picker's view: the graphics cards a launch uses. Integrated GPUs
+    /// share RAM and are left out; a disk that couldn't be read never hides a
+    /// model.
     pub fn profile(&self) -> Profile {
-        let discrete: Vec<&Gpu> = self
-            .gpus
-            .iter()
-            .filter(|g| g.discrete() && g.vram_mb > 0)
-            .collect();
+        let gpus = local_autoconfig::launch_gpus(self.gpus.clone());
+        let plan = nyx_core::gpu_list::plan_discrete(&gpus);
+        let discrete: Vec<&Gpu> = plan.iter().filter(|g| g.vram_mb > 0).collect();
         let main = discrete.iter().copied().max_by_key(|g| g.vram_mb);
         let amd_windows = cfg!(windows) && main.is_some_and(|g| g.vendor == lp::GpuVendor::Amd);
         Profile {
@@ -603,7 +625,10 @@ impl Machine {
 /// files its first-load measurement under: the live hardware profile's when
 /// there is one, else the one this reading gives.
 pub fn bench_machine_key(m: &Machine) -> String {
-    bench_key_from(m, nyx_agent::route::local_autoconfig::profile().as_ref())
+    bench_key_from(
+        m,
+        nyx_agent::route::local_autoconfig::launch_profile().as_ref(),
+    )
 }
 
 fn bench_key_from(m: &Machine, live: Option<&lp::LocalProfile>) -> String {
@@ -683,6 +708,7 @@ fn speed(p: &Profile, m: &LocalModel, bench: &BenchCache) -> String {
         Memory::Unified => m.tok_s.unified,
         Memory::System => m.tok_s.cpu,
     };
+    let est = bench.estimate(p, m, est);
     format!("about {est} tok/s")
 }
 
@@ -939,7 +965,11 @@ pub struct LocalAiView {
     pub status: Status,
     pub picker: Picker,
     pub limits: Vec<String>,
+    /// Two or more graphics cards can share a model, so Advanced offers it.
+    pub can_split_gpus: bool,
     pub max_threads: u32,
+    /// NUMA nodes with CPUs; the NUMA setting shows above 1.
+    pub numa_nodes: u32,
     /// Pinned llama.cpp install: Get engine when missing.
     pub engine: EngineInfo,
     /// Catalog draft pair for the selected model, when not on disk yet.
@@ -960,15 +990,40 @@ pub struct LocalAiView {
     pub forced_label: Option<String>,
     /// Last failed preferred-model load; cleared on Auto or a good load.
     pub load_error: Option<String>,
+    /// One-click fixes for the last model that ran out of memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_fix: Option<nyx_agent::route::local_oom::Offer>,
     /// Preferred model is loading right now.
     pub loading_model: bool,
     /// Active unload/load step when a model transition is in progress.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loading_step: Option<local_sidecar::LoadStep>,
+    /// The GPU backend failed and the model runs on another backend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_notice: Option<local_sidecar::GpuNotice>,
+    /// Vulkan or ROCm, and why. Only on a computer that can compare them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_compare: Option<String>,
+    /// Actionable recovery buttons for the last load/crash error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crash_advice: Option<nyx_agent::route::local_crash::CrashAdvice>,
+    /// Structured Local Doctor report for Settings → Local AI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doctor: Option<DoctorSummary>,
     /// Quiet badge when this weak client borrows a paired host's GPU.
     #[cfg(desktop)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_gpu: Option<crate::hub_join::HostGpuBadge>,
+}
+
+/// Serializable summary of [`nyx_agent::route::local_doctor::Report`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorSummary {
+    pub verdict: String,
+    pub summary: String,
+    pub details: nyx_agent::route::local_doctor::DoctorDetails,
+    pub facts: Vec<String>,
 }
 
 /// The running-model rows and their two controls.
@@ -1055,12 +1110,12 @@ pub fn set_preferred(config_dir: &Path, preferred: &str) -> Result<LocalAiView, 
     )
 }
 
-fn set_preferred_with(
+fn set_preferred_with<T>(
     config_dir: &Path,
     preferred: &str,
     ensure: impl FnOnce(&Path) -> Result<local_sidecar::PreferredEnsure, String>,
-    refresh: impl FnOnce(&Path) -> LocalAiView,
-) -> Result<LocalAiView, String> {
+    refresh: impl FnOnce(&Path) -> T,
+) -> Result<T, String> {
     let preferred = preferred.trim().to_string();
     let mut config = load(config_dir).clamped(max_threads());
     config.preferred_model = preferred.clone();
@@ -1097,6 +1152,10 @@ fn set_preferred_with(
     }
     Ok(refresh(config_dir))
 }
+
+#[path = "local_ai_memory_fix.rs"]
+mod memory_fix;
+pub use memory_fix::apply_memory_fix;
 
 #[cfg(unix)]
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
@@ -1413,8 +1472,44 @@ fn view_with(
             }
         })
     };
+    let memory_fix = crate::local_use::is_on(config_dir)
+        .then(|| nyx_agent::route::local_oom::offer(config_dir))
+        .flatten();
+    let doc_report = nyx_agent::route::local_doctor::diagnose(config_dir);
+    let vk_hint = doc_report
+        .details
+        .vulkan_missing_hint
+        .as_deref()
+        .map(|pkg| format!("Install {pkg} and rescan to run local models on your GPU."));
+    let is_moe = forced_catalog
+        .or(loaded_catalog)
+        .is_some_and(|m| m.badges.contains(&"moe"));
+    let crash_advice = load_error.as_deref().map(|err| {
+        let log = local_sidecar::latest_server_log(config_dir);
+        let advice = nyx_agent::route::local_crash::classify(err, &log, vk_hint.as_deref(), is_moe);
+        memory_fix::crash_advice(advice, memory_fix.as_ref())
+    });
+    let doctor_verdict = match &doc_report.verdict {
+        nyx_agent::route::local_doctor::Verdict::Ready => "ready",
+        nyx_agent::route::local_doctor::Verdict::Loading => "loading",
+        nyx_agent::route::local_doctor::Verdict::Off => "off",
+        nyx_agent::route::local_doctor::Verdict::NoEngine => "noEngine",
+        nyx_agent::route::local_doctor::Verdict::NoModel => "noModel",
+        nyx_agent::route::local_doctor::Verdict::Paused(_) => "paused",
+        nyx_agent::route::local_doctor::Verdict::Breaker(_) => "breaker",
+        nyx_agent::route::local_doctor::Verdict::Degraded(_) => "degraded",
+        nyx_agent::route::local_doctor::Verdict::StartFailed(_) => "startFailed",
+    }
+    .to_string();
+    let doctor = Some(DoctorSummary {
+        verdict: doctor_verdict,
+        summary: doc_report.summary(),
+        details: doc_report.details,
+        facts: doc_report.facts,
+    });
     LocalAiView {
         limits: limits(machine, std::env::consts::OS, &env),
+        can_split_gpus: local_autoconfig::can_split(machine.gpus.clone()),
         engine,
         draft_offer,
         draft_offers,
@@ -1426,11 +1521,17 @@ fn view_with(
         status,
         picker,
         max_threads: max_threads(),
+        numa_nodes: nyx_core::local_sysmem::numa_nodes(),
         model_choices,
         forced_label,
         load_error,
+        memory_fix,
         loading_model,
         loading_step,
+        gpu_notice: local_sidecar::gpu_notice(),
+        engine_compare: nyx_agent::route::local_engine_ab::view(config_dir),
+        crash_advice,
+        doctor,
         #[cfg(desktop)]
         host_gpu: crate::hub_join::current_host_gpu_badge(),
     }
@@ -1477,6 +1578,16 @@ pub fn speed_test(config_dir: &Path) -> Result<String, String> {
         maybe_invalidate_on_load_error(config_dir, err);
     }
     result
+}
+
+/// Time the model on the Vulkan and the ROCm engine and use the faster.
+pub fn compare_engines(config_dir: &Path) -> Result<String, String> {
+    if !crate::local_use::is_on(config_dir) {
+        return Err(
+            "Turn on Use Local AI on this computer first, then compare the engines.".into(),
+        );
+    }
+    nyx_agent::route::local_engine_ab::run(config_dir, &crate::local_engine::HttpEngineFetch)
 }
 
 /// Why the speed test won't run while Use Local AI on this computer is off.
@@ -1531,6 +1642,8 @@ pub(crate) fn view_isolated(config_dir: &Path) -> LocalAiView {
         button: String::new(),
         progress: None,
         error: None,
+        needs_update: false,
+        outdated: false,
     };
     view_with(
         config_dir,

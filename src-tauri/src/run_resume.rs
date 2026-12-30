@@ -45,6 +45,14 @@ pub fn live_count() -> usize {
     live().len()
 }
 
+/// Running resumed workboard runs right now as `(card_id, title)` pairs.
+pub fn active_runs() -> Vec<(String, String)> {
+    live()
+        .iter()
+        .map(|(id, (title, _))| (id.clone(), title.clone()))
+        .collect()
+}
+
 /// `/bg`'s lines for resumed runs going now.
 pub fn status_lines() -> Vec<String> {
     live()
@@ -138,7 +146,8 @@ pub fn prepare(
         Some(job) => crate::automations::gate_for(config_dir, job, gate),
         None => gate,
     };
-    let live = Live::claim(id, &card.title, others)?;
+    let mut live = Live::claim(id, &card.title, others)?;
+    live.config = Some(config_dir.to_path_buf());
     let running = match &automation {
         Some(job) => Some(Running::claim(&job.id)?),
         None => None,
@@ -212,6 +221,7 @@ pub fn prepare(
 struct Live {
     id: String,
     stop: CancelToken,
+    config: Option<std::path::PathBuf>,
 }
 
 impl Live {
@@ -233,6 +243,7 @@ impl Live {
         Ok(Self {
             id: id.to_string(),
             stop,
+            config: None,
         })
     }
 }
@@ -240,7 +251,17 @@ impl Live {
 impl Drop for Live {
     fn drop(&mut self) {
         live().remove(&self.id);
+        if let Some(config) = self.config.take() {
+            crate::bg_runs::durable::capacity_released(config);
+        }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn hold_for_test(config: &Path, id: &str) -> impl Drop + use<> {
+    let mut held = Live::claim(id, "Resumed card", 0).unwrap();
+    held.config = Some(config.to_path_buf());
+    held
 }
 
 /// Run a prepared resume to its end, and settle its card: done, or

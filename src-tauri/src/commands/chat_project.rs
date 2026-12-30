@@ -102,6 +102,124 @@ fn detach_folder(state: &ShellState, conversation_id: &str) -> Result<(), String
     Ok(())
 }
 
+const MAX_PROJECT_FILES: usize = 80;
+const WALK_FILE_CAP: usize = 2000;
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "__pycache__",
+];
+
+/// Lists relative paths in the chat's attached project folder, filtered by `query`.
+#[tauri::command]
+pub(crate) async fn chat_project_files(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    query: Option<String>,
+) -> Result<Vec<String>, String> {
+    let dir = chat::folder(&state.config_dir, &conversation_id)
+        .ok_or_else(|| "Attach a project to this chat first.".to_string())?;
+    let needle = query.unwrap_or_default();
+    off_main(move || list_project_files(&dir, &needle)).await
+}
+
+pub(crate) fn list_project_files(root: &Path, query: &str) -> Vec<String> {
+    let mut files = git_project_files(root).unwrap_or_else(|| walk_project_files(root));
+    let q = query.trim().to_ascii_lowercase();
+    if !q.is_empty() {
+        files.retain(|p| p.to_ascii_lowercase().contains(&q));
+        files.sort_by(|a, b| {
+            let a_base = a.rsplit('/').next().unwrap_or(a).to_ascii_lowercase();
+            let b_base = b.rsplit('/').next().unwrap_or(b).to_ascii_lowercase();
+            let a_rank = if a_base.starts_with(&q) {
+                0u8
+            } else if a_base.contains(&q) {
+                1u8
+            } else {
+                2u8
+            };
+            let b_rank = if b_base.starts_with(&q) {
+                0u8
+            } else if b_base.contains(&q) {
+                1u8
+            } else {
+                2u8
+            };
+            a_rank.cmp(&b_rank).then_with(|| a.cmp(b))
+        });
+    } else {
+        files.sort();
+    }
+    files.dedup();
+    files.truncate(MAX_PROJECT_FILES);
+    files
+}
+
+fn git_project_files(root: &Path) -> Option<Vec<String>> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let mut cmd = nyx_core::git_cmd::git();
+    cmd.current_dir(root)
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"]);
+    let stdout = nyx_core::proc_util::output_within(
+        &mut cmd,
+        std::time::Duration::from_secs(3),
+        512 * 1024,
+    )?;
+    let files: Vec<String> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| l.replace('\\', "/"))
+        .take(WALK_FILE_CAP)
+        .collect();
+    Some(files)
+}
+
+fn walk_project_files(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if ft.is_dir() {
+                if !SKIP_DIRS.contains(&name_str.as_ref()) {
+                    subdirs.push(path);
+                }
+            } else if ft.is_file() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                    if out.len() >= WALK_FILE_CAP {
+                        return out;
+                    }
+                }
+            }
+        }
+        subdirs.sort();
+        subdirs.reverse();
+        stack.extend(subdirs);
+    }
+    out
+}
+
 pub(crate) fn attach_folder(
     state: &ShellState,
     conversation_id: &str,

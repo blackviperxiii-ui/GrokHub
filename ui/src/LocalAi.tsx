@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
 import { errorText } from "./errorText";
 import {
   cancelLocalDrafterDownload,
   cancelLocalEngineDownload,
   checkModelFile,
+  compareLocalEngines,
   getLocalAi,
   onLocalDrafterEvent,
   onLocalEngineEvent,
@@ -31,6 +32,11 @@ import {
   type LocalManual,
   type LocalModelLoadEvent,
 } from "./api";
+import { RouteModeDial } from "./features/route-mode/RouteModeDial";
+import { GpuFallbackNotice } from "./features/gpu-fallback/GpuFallback";
+import { LocalHistoryPanel } from "./features/local-metrics/LocalHistory";
+import { LocalMetricsPanel } from "./features/local-metrics/LocalMetrics";
+import { LocalProfiler } from "./features/local-profiler/LocalProfiler";
 import { ModelLibrary, type LibraryFocus } from "./ModelLibrary";
 import { DownloadProgress, GlowBar, pctOf } from "./Progress";
 import { Toggle } from "./Toggle";
@@ -38,6 +44,11 @@ import { useCardFocus, useModalFocus } from "./ui";
 import { VoiceRouteSettings } from "./VoiceRouteSettings";
 import { WakeWordSettings } from "./WakeWordSettings";
 import { PRODUCT_NAME } from "./brand";
+import { MemoryFix } from "./features/memory-fix/MemoryFix";
+import { applyMemoryFix, type MemoryFixId } from "./features/memory-fix/memoryFixApi";
+import { CrashAdviceCard } from "./features/local-crash/CrashAdviceCard";
+import { DoctorPanel } from "./features/local-crash/DoctorPanel";
+import type { CrashActionKind } from "./features/local-crash/types";
 import "./features/fleet/Fleet.css";
 import "./features/settings/Settings.css";
 
@@ -159,9 +170,12 @@ export function resetLocalAiViewCache() {
 export function LocalAi({
   focus,
   onOpenStore,
+  refusedTasks,
 }: {
   focus?: LibraryFocus;
   onOpenStore?: () => void;
+  /** The refused-task switch, shown among the cards here. */
+  refusedTasks?: ReactNode;
 } = {}) {
   const [view, setView] = useState<LocalAiView | null>(() => cachedLocalAiView);
   const [draft, setDraft] = useState<LocalAiConfig | null>(() => cachedLocalAiView?.config ?? null);
@@ -204,7 +218,7 @@ export function LocalAi({
   const [ctxText, setCtxText] = useState(() => numText(cachedLocalAiView?.config.manual.ctx));
   const [threadsText, setThreadsText] = useState(() => numText(cachedLocalAiView?.config.manual.threads));
   const [idleText, setIdleText] = useState(() =>
-    cachedLocalAiView ? String(cachedLocalAiView.config.manual.idleMinutes) : "10",
+    cachedLocalAiView ? String(cachedLocalAiView.config.manual.idleMinutes) : "20",
   );
   /** The Get or Resume label to show again once a download stops. */
   const idleButton = useRef("");
@@ -275,11 +289,35 @@ export function LocalAi({
     if (!edited) return show(next);
     keepForm(next);
   });
+  const checkedEngineOnOpen = useRef(false);
   useEffect(() => {
+    let active = true;
     getLocalAi().then(
-      (next) => refresh(next),
+      (next) => {
+        refresh(next);
+        if (
+          !active ||
+          checkedEngineOnOpen.current ||
+          !next.engine.needsUpdate ||
+          next.engine.progress ||
+          next.engine.state === "downloading"
+        ) {
+          return;
+        }
+        checkedEngineOnOpen.current = true;
+        startLocalEngineDownload().then(
+          (started) => {
+            if (started.state !== "downloading") idleButton.current = started.button;
+            setEngine(started);
+          },
+          (err: unknown) => setNote({ text: errorText(err), error: true, scope: "engine" }),
+        );
+      },
       (err: unknown) => setNote({ text: errorText(err), error: true }),
     );
+    return () => {
+      active = false;
+    };
   }, []);
 
   const retry = () => {
@@ -318,6 +356,9 @@ export function LocalAi({
     let stop: (() => void) | undefined;
     let dropped = false;
     void onLocalModelLoad?.((event) => {
+      if ((event.phase as string) === "gpu_fallback") {
+        return;
+      }
       if (event.phase === "idle") {
         setLiveLoadStep(null);
       } else {
@@ -361,6 +402,9 @@ export function LocalAi({
   if (!view || !draft) {
     return (
       <section className="local-ai" aria-label="Local AI">
+        {/* Not while reading: the card would remount among the others and drop
+            the focus a Settings search just put on it. */}
+        {note?.error && refusedTasks && <div className="settings-cards">{refusedTasks}</div>}
         <div className="local-empty-state">
           <p className={noteClass} role="status">
             {note?.text ?? "Reading this PC's hardware…"}
@@ -556,6 +600,107 @@ export function LocalAi({
     }
   }
 
+  function fixMemory(fix: MemoryFixId) {
+    return runAction("memoryFix", async () => {
+      try {
+        const next = await applyMemoryFix(fix);
+        show(next);
+        if (next.loadError) fail(next.loadError);
+        else if (next.memoryFix) fail(next.memoryFix.line);
+        else tell("Fixed: the model is loaded.");
+      } catch (err) {
+        fail(cleanBlockedText(err));
+      }
+    });
+  }
+
+  function handleCrashAction(kind: CrashActionKind) {
+    switch (kind) {
+      case "lowerContext":
+        if (view?.memoryFix) {
+          void fixMemory("lowerContext");
+        } else {
+          const cur = viewRef.current?.config;
+          if (!cur) return;
+          const nextCtx = Math.max(4096, Math.floor((cur.manual.ctx ?? 16384) / 2));
+          void runAction("crashFix", async () => {
+            try {
+              const next = await saveLocalAi({
+                ...cur,
+                manual: { ...cur.manual, ctx: nextCtx },
+              });
+              show(next);
+              tell(`Context lowered to ${nextCtx}.`);
+            } catch (err) {
+              fail(cleanBlockedText(err));
+            }
+          });
+        }
+        break;
+      case "moreExpertsInRam":
+        if (view?.memoryFix) {
+          void fixMemory("moreExpertsInRam");
+        } else {
+          const cur = viewRef.current?.config;
+          if (!cur) return;
+          const nextMoe = (cur.manual.nCpuMoe ?? 0) + 4;
+          void runAction("crashFix", async () => {
+            try {
+              const next = await saveLocalAi({
+                ...cur,
+                manual: { ...cur.manual, nCpuMoe: nextMoe },
+              });
+              show(next);
+              tell(`Moved ${nextMoe} MoE layers to RAM.`);
+            } catch (err) {
+              fail(cleanBlockedText(err));
+            }
+          });
+        }
+        break;
+      case "switchSmallerModel":
+        if (view?.memoryFix) {
+          void fixMemory("smallerModel");
+        } else {
+          void pickModel("");
+        }
+        break;
+      case "switchToVulkan":
+        void getEngine();
+        break;
+      case "runOnCpu": {
+        const cur = viewRef.current?.config;
+        if (!cur) return;
+        void runAction("crashFix", async () => {
+          try {
+            const next = await saveLocalAi({
+              ...cur,
+              manual: { ...cur.manual, ngl: 0 },
+            });
+            show(next);
+            tell("Switched to CPU mode (GPU layers set to 0).");
+          } catch (err) {
+            fail(cleanBlockedText(err));
+          }
+        });
+        break;
+      }
+      case "retryStart":
+        if (viewRef.current?.config.preferredModel) {
+          void pickModel(viewRef.current.config.preferredModel);
+        } else {
+          void rescan();
+        }
+        break;
+      case "rescanHardware":
+        void rescan();
+        break;
+      case "backToAuto":
+        void pickModel("");
+        break;
+    }
+  }
+
   function unloadNow() {
     return runAction("unloadNow", async () => {
       try {
@@ -594,6 +739,17 @@ export function LocalAi({
         const started = await startLocalEngineDownload();
         if (started.state !== "downloading") idleButton.current = started.button;
         setEngine(started);
+      } catch (err) {
+        fail(cleanBlockedText(err), "engine");
+      }
+    });
+  }
+
+  function compareEngines() {
+    return runAction("compareEngines", async () => {
+      try {
+        await compareLocalEngines();
+        setView(await getLocalAi());
       } catch (err) {
         fail(cleanBlockedText(err), "engine");
       }
@@ -719,221 +875,315 @@ export function LocalAi({
 
   return (
     <section className="local-ai" aria-label="Local AI">
-      <div className="local-status-row">
-        <div className="local-status-summary">
-          <p className="local-status">{status}</p>
-          {view.hostGpu && (
-            <span
-              className="fleet-pill fleet-pill--live"
-              title={`Borrowing ${view.hostGpu.hubName} (${view.hostGpu.tier} · ${view.hostGpu.model})`}
-            >
-              Using Host GPU
-            </span>
-          )}
-        </div>
-        <button
-          type="button"
-          className="quiet local-rescan"
-          onClick={() => void rescan()}
-          disabled={rescanning}
-        >
-          {rescanning ? "Rescanning…" : "Rescan"}
-        </button>
-      </div>
-      <div className="local-running" aria-label="Running now">
-        <div className="local-running-copy">
-          {view.running.lines.map((line) => (
-            <p key={line} className="note">
-              {line}
-            </p>
-          ))}
-          <p className="note">{view.running.dynamicHint}</p>
-        </div>
-        <div className="local-running-actions">
-          <button
-            type="button"
-            className="quiet"
-            onClick={() => void keepLoaded(!view.running.keptLoaded)}
-            disabled={!view.localUse.on || Boolean(pendingActions.keepLoaded)}
-            aria-busy={Boolean(pendingActions.keepLoaded)}
-          >
-            {view.running.keptLoaded ? "Let it unload" : "Keep loaded"}
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            onClick={() => void dynamic(!view.running.dynamic)}
-            disabled={Boolean(pendingActions.dynamic)}
-            aria-busy={Boolean(pendingActions.dynamic)}
-          >
-            {view.running.dynamic ? "Turn off Dynamic" : "Turn on Dynamic"}
-          </button>
-          {view.running.loaded && (
+      <div className="settings-cards">
+        <div className="settings-group">
+          <div className="local-status-row">
+            <div className="local-status-summary">
+              <p className="local-status">{status}</p>
+              {view.hostGpu && (
+                <span
+                  className="fleet-pill fleet-pill--live"
+                  title={`Borrowing ${view.hostGpu.hubName} (${view.hostGpu.tier} · ${view.hostGpu.model})`}
+                >
+                  Using Host GPU
+                </span>
+              )}
+            </div>
             <button
               type="button"
-              className="quiet"
-              onClick={() => void unloadNow()}
-              disabled={Boolean(pendingActions.unloadNow)}
-              aria-busy={Boolean(pendingActions.unloadNow)}
+              className="quiet local-rescan"
+              onClick={() => void rescan()}
+              disabled={rescanning}
             >
-              Unload now
-            </button>
-          )}
-        </div>
-        {note?.scope === "running" && (
-          <p className={noteClass} role="status">
-            {note.text}
-          </p>
-        )}
-      </div>
-      <div className="local-use" role="group" aria-label="Use Local AI">
-        <Toggle
-          checked={view.localUse.on}
-          disabled={Boolean(pendingActions.localUse)}
-          onChange={(on) => void switchLocal(on)}
-        >
-          Use Local AI on this computer
-        </Toggle>
-        <p className="note">{view.localUse.hint}</p>
-        {note?.scope === "localUse" && (
-          <p className={noteClass} role="status">
-            {note.text}
-          </p>
-        )}
-      </div>
-      <div className="local-preferred" role="group" aria-label="Local model">
-        <label>
-          Local model
-          <select
-            aria-label="Local model"
-            value={pendingPreferred ?? (config.preferredModel || "")}
-            disabled={(!view.localUse.on && !config.preferredModel) || switchingStep !== null}
-            onChange={(e) => void pickModel(e.target.value)}
-          >
-            <option value="">Auto</option>
-            {config.preferredModel &&
-              !view.modelChoices.some((c) => c.id === config.preferredModel) && (
-                <option value={config.preferredModel}>
-                  {view.forcedLabel || config.preferredModel}
-                </option>
-              )}
-            {view.modelChoices.map((choice) => (
-              <option key={choice.id} value={choice.id}>
-                {choice.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <p className="note">
-          Auto keeps normal routing. Picking a model force-loads it and uses it
-          everywhere instead of online models.
-        </p>
-        {(() => {
-          const activeLoadStep = liveLoadStep ?? switchingStep ?? view.loadingStep ?? null;
-          const isLoadingModel =
-            view.loadingModel ||
-            switchingStep !== null ||
-            (liveLoadStep !== null && liveLoadStep.phase !== "idle");
-          if (!isLoadingModel) return null;
-          const loadStatusText = activeLoadStep?.label
-            ? activeLoadStep.label.endsWith("…")
-              ? activeLoadStep.label
-              : `${activeLoadStep.label}…`
-            : "Loading the selected local model…";
-          return (
-            <div className="local-preferred-progress">
-              <GlowBar
-                frac={activeLoadStep?.phase === "unloading" ? 0.25 : 0.65}
-                label={loadStatusText}
-                tone="progress"
-              />
-              <p className="note local-preferred-loading" role="status">
-                {loadStatusText}
-              </p>
-            </div>
-          );
-        })()}
-        {view.loadError && (
-          <div className="local-preferred-error" role="alert">
-            <p className="note error">{view.loadError}</p>
-            <button type="button" className="quiet" onClick={() => void pickModel("")}>
-              Back to Auto
+              {rescanning ? "Rescanning…" : "Rescan"}
             </button>
           </div>
-        )}
-        {view.forcedLabel && !view.loadError && (
-          <p className="note local-forced-chip" aria-label={`Local: ${view.forcedLabel}`}>
-            Local: {view.forcedLabel}
-            {view.running.loaded && view.status.model !== view.forcedLabel ? " (pending)" : ""}
-          </p>
-        )}
-      </div>
-      <div className="local-tidy" role="group" aria-label="Typo tidy">
-        <Toggle
-          checked={view.tidy.on}
-          disabled={(!view.tidy.available && !view.tidy.on) || Boolean(pendingActions.tidy)}
-          onChange={(on) => void tidy(on)}
-        >
-          Tidy typos on this computer (can change wording)
-        </Toggle>
-        <p className="note">{view.tidy.hint}</p>
-        {note?.scope === "tidy" && (
-          <p className={noteClass} role="status">
-            {note.text}
-          </p>
-        )}
-      </div>
-      {view.limits.length > 0 && (
-        <div className="local-limits">
-          <p className="note">Detection is limited on this PC:</p>
-          <ul>
-            {view.limits.map((l) => (
-              <li key={l} className="note">
-                {l}
-              </li>
-            ))}
-          </ul>
+          <div className="local-running" aria-label="Running now">
+            <div className="local-running-copy">
+              {view.running.lines.map((line) => (
+                <p key={line} className="note">
+                  {line}
+                </p>
+              ))}
+              <p className="note">{view.running.dynamicHint}</p>
+            </div>
+            {(view.localUse.on || view.running.loaded) && <LocalMetricsPanel />}
+            <div className="local-running-actions">
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => void keepLoaded(!view.running.keptLoaded)}
+                disabled={!view.localUse.on || Boolean(pendingActions.keepLoaded)}
+                aria-busy={Boolean(pendingActions.keepLoaded)}
+              >
+                {view.running.keptLoaded ? "Let it unload" : "Keep loaded"}
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => void dynamic(!view.running.dynamic)}
+                disabled={Boolean(pendingActions.dynamic)}
+                aria-busy={Boolean(pendingActions.dynamic)}
+              >
+                {view.running.dynamic ? "Turn off Dynamic" : "Turn on Dynamic"}
+              </button>
+              {view.running.loaded && (
+                <button
+                  type="button"
+                  className="quiet"
+                  onClick={() => void unloadNow()}
+                  disabled={Boolean(pendingActions.unloadNow)}
+                  aria-busy={Boolean(pendingActions.unloadNow)}
+                >
+                  Unload now
+                </button>
+              )}
+            </div>
+            {note?.scope === "running" && (
+              <p className={noteClass} role="status">
+                {note.text}
+              </p>
+            )}
+            <LocalHistoryPanel />
+          </div>
         </div>
-      )}
-      <div className="local-engine" aria-label="Local engine">
-        <h3>Local engine</h3>
-        <p className="note">{engine.hint || "Checking the local engine…"}</p>
-        {engine.progress && (
-          <DownloadProgress
-            line={engine.progress.line}
-            pct={downloadPct(engine.progress.done, engine.progress.total)}
-            label="Local engine download progress"
-            className="local-engine-progress"
+        <div className="settings-group">
+          <div className="local-use" role="group" aria-label="Use Local AI">
+            <Toggle
+              checked={view.localUse.on}
+              disabled={Boolean(pendingActions.localUse)}
+              onChange={(on) => void switchLocal(on)}
+            >
+              Use Local AI on this computer
+            </Toggle>
+            <p className="note">{view.localUse.hint}</p>
+            {note?.scope === "localUse" && (
+              <p className={noteClass} role="status">
+                {note.text}
+              </p>
+            )}
+          </div>
+          <RouteModeDial />
+          <div className="local-preferred" role="group" aria-label="Local model">
+            <label>
+              Local model
+              <select
+                aria-label="Local model"
+                value={pendingPreferred ?? (config.preferredModel || "")}
+                disabled={(!view.localUse.on && !config.preferredModel) || switchingStep !== null}
+                onChange={(e) => void pickModel(e.target.value)}
+              >
+                <option value="">Auto</option>
+                {config.preferredModel &&
+                  !view.modelChoices.some((c) => c.id === config.preferredModel) && (
+                    <option value={config.preferredModel}>
+                      {view.forcedLabel || config.preferredModel}
+                    </option>
+                  )}
+                {view.modelChoices.map((choice) => (
+                  <option key={choice.id} value={choice.id}>
+                    {choice.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="note">
+              Auto keeps normal routing. Picking a model force-loads it and uses it
+              everywhere instead of online models.
+            </p>
+            {(() => {
+              const activeLoadStep = liveLoadStep ?? switchingStep ?? view.loadingStep ?? null;
+              const isLoadingModel =
+                view.loadingModel ||
+                switchingStep !== null ||
+                (liveLoadStep !== null && liveLoadStep.phase !== "idle");
+              if (!isLoadingModel) return null;
+              const pct =
+                typeof activeLoadStep?.progressPct === "number" &&
+                Number.isFinite(activeLoadStep.progressPct)
+                  ? Math.min(100, Math.max(0, Math.round(activeLoadStep.progressPct)))
+                  : null;
+              const baseStatusText = activeLoadStep?.label
+                ? activeLoadStep.label.endsWith("…")
+                  ? activeLoadStep.label
+                  : `${activeLoadStep.label}…`
+                : "Loading the selected local model…";
+              const loadStatusText =
+                pct !== null && !baseStatusText.includes("%")
+                  ? `${baseStatusText.replace(/…$/, "")} (${pct}%)…`
+                  : baseStatusText;
+              const loadFrac =
+                pct !== null
+                  ? pct / 100
+                  : activeLoadStep?.phase === "unloading"
+                    ? 0.25
+                    : activeLoadStep?.phase === "installing_engine"
+                      ? 0.35
+                      : activeLoadStep?.phase === "compiling_kernels"
+                        ? 0.8
+                        : activeLoadStep?.phase === "warming_up"
+                          ? 0.95
+                          : 0.65;
+              return (
+                <div className="local-preferred-progress">
+                  <GlowBar
+                    frac={loadFrac}
+                    label={loadStatusText}
+                    tone="progress"
+                  />
+                  <p className="note local-preferred-loading" role="status">
+                    {loadStatusText}
+                  </p>
+                </div>
+              );
+            })()}
+            {view.crashAdvice ? (
+              <CrashAdviceCard
+                advice={view.crashAdvice}
+                busy={Boolean(pendingActions.crashFix || pendingActions.memoryFix || pendingActions.engine)}
+                onAction={handleCrashAction}
+              />
+            ) : (
+              view.loadError && (
+                <div className="local-preferred-error" role="alert">
+                  <p className="note error">{view.loadError}</p>
+                  <button type="button" className="quiet" onClick={() => void pickModel("")}>
+                    Back to Auto
+                  </button>
+                </div>
+              )
+            )}
+            {view.memoryFix && (
+              <MemoryFix
+                offer={view.memoryFix}
+                busy={Boolean(pendingActions.memoryFix)}
+                onFix={(fix) => void fixMemory(fix)}
+              />
+            )}
+            {view.forcedLabel && !view.loadError && (
+              <p className="note local-forced-chip" aria-label={`Local: ${view.forcedLabel}`}>
+                Local: {view.forcedLabel}
+                {view.running.loaded && view.status.model !== view.forcedLabel ? " (pending)" : ""}
+              </p>
+            )}
+          </div>
+        </div>
+        <div className="settings-group">
+          <div className="local-tidy" role="group" aria-label="Typo tidy">
+            <Toggle
+              checked={view.tidy.on}
+              disabled={(!view.tidy.available && !view.tidy.on) || Boolean(pendingActions.tidy)}
+              onChange={(on) => void tidy(on)}
+            >
+              Tidy typos on this computer (can change wording)
+            </Toggle>
+            <p className="note">{view.tidy.hint}</p>
+            {note?.scope === "tidy" && (
+              <p className={noteClass} role="status">
+                {note.text}
+              </p>
+            )}
+          </div>
+          <Toggle checked={config.pauseForGames} onChange={(on) => void togglePauseForGames(on)}>
+            Pause while gaming or a fullscreen app is in front
+          </Toggle>
+          <Toggle checked={config.autoSwitchTooSlow} onChange={(on) => void toggleAutoSwitchTooSlow(on)}>
+            Switch to a faster model when this one is too slow
+          </Toggle>
+        </div>
+        <div className="settings-stack">
+          <div className="local-engine" aria-label="Local engine">
+            <h3>Local engine</h3>
+            <GpuFallbackNotice view={view} />
+            {view.doctor && <DoctorPanel doctor={view.doctor} />}
+            <p className="note">{engine.hint || "Checking the local engine…"}</p>
+            {engine.progress && (
+              <DownloadProgress
+                line={engine.progress.line}
+                pct={downloadPct(engine.progress.done, engine.progress.total)}
+                label="Local engine download progress"
+                className="local-engine-progress"
+              />
+            )}
+            {engine.error && (
+              <p className="note error local-engine-error" role="status">
+                {engine.error}
+              </p>
+            )}
+            {engine.button && (
+              <button
+                type="button"
+                className="quiet get-engine"
+                disabled={Boolean(pendingActions.engine)}
+                aria-busy={Boolean(pendingActions.engine)}
+                onClick={() => void getEngine()}
+              >
+                {engine.button}
+              </button>
+            )}
+            {view.engineCompare && (
+              <>
+                <p className="note" role="status">
+                  {view.engineCompare}
+                </p>
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={!view.localUse.on || Boolean(pendingActions.compareEngines)}
+                  aria-busy={Boolean(pendingActions.compareEngines)}
+                  onClick={() => void compareEngines()}
+                >
+                  {pendingActions.compareEngines ? "Comparing…" : "Compare Vulkan and ROCm"}
+                </button>
+              </>
+            )}
+            {note?.scope === "engine" && (
+              <p className={noteClass} role="status">
+                {note.text}
+              </p>
+            )}
+          </div>
+          <LocalProfiler
+            enabled={view.localUse.on}
+            revision={`${view.config.preferredModel ?? ""}:${engine.state}:${view.modelChoices.length}:${JSON.stringify(view.config.manual)}`}
+            onChanged={() => void getLocalAi().then(keepForm).catch(() => undefined)}
           />
-        )}
-        {engine.error && (
-          <p className="note error local-engine-error" role="status">
-            {engine.error}
-          </p>
-        )}
-        {engine.button && (
-          <button
-            type="button"
-            className="quiet get-engine"
-            disabled={Boolean(pendingActions.engine)}
-            aria-busy={Boolean(pendingActions.engine)}
-            onClick={() => void getEngine()}
-          >
-            {engine.button}
-          </button>
-        )}
-        {note?.scope === "engine" && (
-          <p className={noteClass} role="status">
-            {note.text}
-          </p>
+          <VoiceRouteSettings />
+        </div>
+        <WakeWordSettings />
+        {(refusedTasks || onOpenStore || view.limits.length > 0) && (
+          <div className="settings-stack">
+            {refusedTasks}
+            {onOpenStore && (
+              <div className="card store-link-card" aria-label="Skill & pack store">
+                <div className="skill-row-head">
+                  <div>
+                    <div className="card-title">Skill &amp; pack store</div>
+                    <div className="card-status">
+                      Browse verified skills, workflow packs, and offline knowledge packs.
+                    </div>
+                  </div>
+                  <button type="button" className="quiet" onClick={onOpenStore}>
+                    Open skill &amp; pack store
+                  </button>
+                </div>
+              </div>
+            )}
+            {view.limits.length > 0 && (
+              <div className="local-limits">
+                <p className="note">Detection is limited on this PC:</p>
+                <ul>
+                  {view.limits.map((l) => (
+                    <li key={l} className="note">
+                      {l}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
         )}
       </div>
-      <Toggle checked={config.pauseForGames} onChange={(on) => void togglePauseForGames(on)}>
-        Pause while gaming or a fullscreen app is in front
-      </Toggle>
-      <Toggle checked={config.autoSwitchTooSlow} onChange={(on) => void toggleAutoSwitchTooSlow(on)}>
-        Switch to a faster model when this one is too slow
-      </Toggle>
       {/* A running download keeps its progress and Cancel in view. */}
       {(draftProgress || paused) && draftBlock}
       <details className="local-advanced">
@@ -1044,6 +1294,19 @@ export function LocalAi({
                 <option value="q4">Q4</option>
               </select>
             </label>
+            {(view.numaNodes ?? 1) > 1 && (
+              <label>
+                {`NUMA (${view.numaNodes} memory nodes)`}
+                <select
+                  value={manual.numa ?? "auto"}
+                  onChange={(e) => setManual({ numa: e.target.value })}
+                >
+                  <option value="auto">Engine default</option>
+                  <option value="distribute">Spread over every node</option>
+                  <option value="isolate">Stay on one node</option>
+                </select>
+              </label>
+            )}
             <label>
               Unload after idle (minutes)
               <input
@@ -1054,6 +1317,14 @@ export function LocalAi({
               />
             </label>
           </div>
+          {view.canSplitGpus && (
+            <Toggle
+              checked={manual.splitGpus !== false}
+              onChange={(on) => setManual({ splitGpus: on })}
+            >
+              Split a model across graphics cards
+            </Toggle>
+          )}
           <h3>Apps</h3>
           <label>
             Never pause for these apps (one per line)
@@ -1103,23 +1374,6 @@ export function LocalAi({
             {note.text}
           </p>
         )}
-      <VoiceRouteSettings />
-      <WakeWordSettings />
-      {onOpenStore && (
-        <div className="card store-link-card" aria-label="Skill & pack store">
-          <div className="skill-row-head">
-            <div>
-              <div className="card-title">Skill &amp; pack store</div>
-              <div className="card-status">
-                Browse verified skills, workflow packs, and offline knowledge packs.
-              </div>
-            </div>
-            <button type="button" className="quiet" onClick={onOpenStore}>
-              Open skill &amp; pack store
-            </button>
-          </div>
-        </div>
-      )}
       <ModelLibrary focus={focus} />
     </section>
   );

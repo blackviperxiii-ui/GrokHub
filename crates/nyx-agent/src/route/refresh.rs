@@ -46,6 +46,8 @@ pub struct RefreshJob<'a> {
 pub struct RefreshDone {
     pub events: Vec<RegistryEvent>,
     pub errors: Vec<String>,
+    /// The sources that gave no list.
+    pub failed: Vec<SourceKind>,
     pub gb_version: Option<String>,
     /// A not-found or redirect was seen: refresh again soon.
     pub signal: bool,
@@ -230,10 +232,14 @@ pub fn run_refresh(job: &RefreshJob<'_>) -> RefreshDone {
     let dir = &job.config_dir;
     let mut listings = Vec::new();
     let mut errors = Vec::new();
+    let mut failed = Vec::new();
     for s in &job.sources {
         match s.fetch() {
             Ok(l) => listings.push(l),
-            Err(e) => errors.push(format!("{}: {e}", s.kind().as_str())),
+            Err(e) => {
+                errors.push(format!("{}: {e}", s.kind().as_str()));
+                failed.push(s.kind());
+            }
         }
     }
     let gb_version = listings.iter().find_map(|l| l.gb_version.clone());
@@ -258,9 +264,7 @@ pub fn run_refresh(job: &RefreshJob<'_>) -> RefreshDone {
         &job.default_model,
         job.now_ms,
     );
-    // Failover step 9: a few probes for free models on tryout, then every
-    // tryout judged and close expiries logged.
-    super::trial::run_probes(dir, &mut reg, job.now_ms);
+    // Failover step 9: every tryout judged and close expiries logged.
     let judged = super::trial::judge(dir, &mut reg, job.now_ms);
     for ev in &judged {
         let _ = append_span(dir, &event_span(ev));
@@ -273,6 +277,7 @@ pub fn run_refresh(job: &RefreshJob<'_>) -> RefreshDone {
     RefreshDone {
         events,
         errors,
+        failed,
         gb_version,
         signal,
         profiles_written,

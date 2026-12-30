@@ -12,11 +12,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::model_download::{Control, Progress};
-use crate::proc_util::{capture_cancellable, command, CaptureOutcome};
+use crate::proc_util::{capture_cancellable, CaptureOutcome};
 use crate::runtime_download::{Fetch, Outcome, PlatformAsset};
 use crate::ssrf::runtime_download_url_ok;
 use crate::tool_engine::{Build, Tool};
 
+use super::engines::{launch, EngineId};
 use super::threemf::{read_3mf, ThreeMfInfo};
 
 /// Pinned OrcaSlicer release version.
@@ -112,11 +113,16 @@ pub struct SliceRequest {
     pub machine_profile: Option<PathBuf>,
     pub process_profile: Option<PathBuf>,
     pub filament_profiles: Vec<PathBuf>,
+    /// Color changes at set heights, as `--load-custom-gcodes` JSON.
+    pub custom_gcodes: Option<PathBuf>,
     /// `0` slices all plates; `1..` slices a single plate.
     pub plate: u32,
     pub arrange: Option<bool>,
     pub orient: Option<bool>,
     pub allow_rotations: Option<bool>,
+    pub convert_unit: bool,
+    /// Fail on a slicing warning that is otherwise only logged. 2.5 and newer.
+    pub strict: bool,
     pub datadir: Option<PathBuf>,
     pub timeout: Duration,
 }
@@ -130,10 +136,13 @@ impl Default for SliceRequest {
             machine_profile: None,
             process_profile: None,
             filament_profiles: Vec::new(),
+            custom_gcodes: None,
             plate: 0,
             arrange: None,
             orient: None,
             allow_rotations: None,
+            convert_unit: false,
+            strict: false,
             datadir: None,
             timeout: Duration::from_secs(300),
         }
@@ -144,25 +153,37 @@ impl Default for SliceRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SliceError {
     InvalidRequest(String),
+    /// The program wasn't started, and why.
+    Refused(String),
     Cancelled,
     TimedOut,
     SpawnFailed(String),
-    Failed { detail: String },
+    Failed {
+        detail: String,
+    },
     MissingOutput(PathBuf),
     InvalidOutput(String),
 }
 
+impl SliceError {
+    /// The error with the name of the slicer that ran.
+    pub fn from_engine(&self, name: &str) -> String {
+        match self {
+            Self::InvalidRequest(msg) => format!("invalid slice request: {msg}"),
+            Self::Refused(why) => why.clone(),
+            Self::Cancelled => "slicing cancelled".into(),
+            Self::TimedOut => "slicing timed out".into(),
+            Self::SpawnFailed(msg) => format!("failed to launch {name}: {msg}"),
+            Self::Failed { detail } => format!("{name} failed: {detail}"),
+            Self::MissingOutput(p) => format!("{name} did not create {}", p.display()),
+            Self::InvalidOutput(msg) => format!("invalid sliced 3MF output: {msg}"),
+        }
+    }
+}
+
 impl std::fmt::Display for SliceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidRequest(msg) => write!(f, "invalid slice request: {msg}"),
-            Self::Cancelled => write!(f, "slicing cancelled"),
-            Self::TimedOut => write!(f, "slicing timed out"),
-            Self::SpawnFailed(msg) => write!(f, "failed to launch OrcaSlicer: {msg}"),
-            Self::Failed { detail } => write!(f, "OrcaSlicer failed: {detail}"),
-            Self::MissingOutput(p) => write!(f, "OrcaSlicer did not create {}", p.display()),
-            Self::InvalidOutput(msg) => write!(f, "invalid sliced 3MF output: {msg}"),
-        }
+        f.write_str(&self.from_engine("OrcaSlicer"))
     }
 }
 
@@ -182,6 +203,42 @@ pub struct SliceResult {
 struct RawResultJson {
     return_code: Option<i64>,
     error_string: Option<String>,
+}
+
+/// The code OrcaSlicer ended with. Its errors are -1 to -102, which Windows can
+/// report as an unsigned 32-bit number and Linux and macOS cut to 8 bits.
+pub(super) fn signed_exit(code: i64) -> i64 {
+    match code {
+        0x8000_0000..=0xFFFF_FFFF => code - 0x1_0000_0000,
+        154..=255 => code - 256,
+        _ => code,
+    }
+}
+
+/// What a code OrcaSlicer ended with means, for when it says nothing else.
+pub(super) fn exit_text(code: i64) -> String {
+    let code = signed_exit(code);
+    let why = match code {
+        -1 => "it couldn't use its working folders",
+        -2 => "it didn't take the options it was given",
+        -3 => "it couldn't find a file it needs",
+        -5 | -17 => "the presets don't fit together",
+        -6 => "it couldn't read the model",
+        -14 => "it ran out of memory",
+        -18 => "the settings have a value it doesn't take",
+        -21 => "the models don't fit on the plate",
+        -50 => "no model is fully inside the print volume",
+        -51 => "the settings don't work for these models",
+        -52 => "a model is partly outside the print volume",
+        -61 => "a filament can't print on this build plate",
+        -62 => "the filaments need temperatures that are too far apart",
+        -63 | -64 => "the models are too close to each other",
+        -100 => "slicing failed",
+        -101 => "the print paths of two models cross",
+        -102 => "part of the print is where the printer can't reach",
+        _ => return format!("it ended with code {code}"),
+    };
+    format!("{why} (code {code})")
 }
 
 fn join_profile_list(paths: &[&Path], flag: &str) -> Result<String, SliceError> {
@@ -231,6 +288,12 @@ pub fn build_cli_args(req: &SliceRequest) -> Result<Vec<OsString>, SliceError> {
     if let Some(orient) = req.orient {
         args.push(OsString::from(format!("--orient={}", u8::from(orient))));
     }
+    if req.convert_unit {
+        args.push(OsString::from("--convert-unit"));
+    }
+    if req.strict {
+        args.push(OsString::from("--strict"));
+    }
     if let Some(allow_rot) = req.allow_rotations {
         args.push(OsString::from(format!(
             "--allow-rotations={}",
@@ -263,6 +326,10 @@ pub fn build_cli_args(req: &SliceRequest) -> Result<Vec<OsString>, SliceError> {
             "--load-filaments",
         )?));
     }
+    if let Some(path) = &req.custom_gcodes {
+        args.push(OsString::from("--load-custom-gcodes"));
+        args.push(path.as_os_str().to_os_string());
+    }
     let out_dir = resolve_output_dir(req);
     if let Some(dir) = &out_dir {
         args.push(OsString::from("--outputdir"));
@@ -284,29 +351,6 @@ pub fn build_cli_args(req: &SliceRequest) -> Result<Vec<OsString>, SliceError> {
         args.push(input.as_os_str().to_os_string());
     }
     Ok(args)
-}
-
-#[cfg(target_os = "linux")]
-fn linux_launch_binary(binary: &Path) -> (PathBuf, bool) {
-    let app_run = binary
-        .parent()
-        .map(|p| p.join("squashfs-root/AppRun"))
-        .filter(|p| p.is_file());
-    if let Some(run) = app_run {
-        return (run, false);
-    }
-    let is_appimage = binary
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
-        || binary
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "orca-slicer");
-    (
-        binary.to_path_buf(),
-        is_appimage && !Path::new("/dev/fuse").exists(),
-    )
 }
 
 /// Build `--export-stls` args. OrcaSlicer CLI has no plane-cut action.
@@ -336,15 +380,8 @@ pub fn export_stls(
     fs::create_dir_all(output_dir)
         .map_err(|e| SliceError::InvalidRequest(format!("create outputdir: {e}")))?;
     let args = export_stls_args(input, output_dir)?;
-    #[cfg(target_os = "linux")]
-    let (launch, extract_and_run) = linux_launch_binary(binary);
-    #[cfg(not(target_os = "linux"))]
-    let (launch, extract_and_run) = (binary.to_path_buf(), false);
-    let mut cmd = command(&launch);
-    cmd.args(&args);
-    if extract_and_run {
-        cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
-    }
+    let mut cmd = launch::command_for(EngineId::OrcaSlicer, binary, None, &args)
+        .map_err(SliceError::Refused)?;
     let captured = match capture_cancellable(&mut cmd, timeout, STDOUT_CAP, cancelled) {
         CaptureOutcome::Completed(c) => c,
         CaptureOutcome::Cancelled => return Err(SliceError::Cancelled),
@@ -379,6 +416,90 @@ pub fn export_stls(
     Ok(parts)
 }
 
+/// A preparation action that exports a model without slicing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlateOperation {
+    Save,
+    Orient,
+    Arrange,
+    ConvertUnit,
+}
+
+fn preparation_request(req: &SliceRequest, operation: PlateOperation) -> SliceRequest {
+    SliceRequest {
+        strict: false,
+        arrange: Some(operation == PlateOperation::Arrange),
+        orient: Some(operation == PlateOperation::Orient),
+        convert_unit: operation == PlateOperation::ConvertUnit,
+        ..req.clone()
+    }
+}
+
+/// Arguments that orient, arrange or convert a model and export it as 3MF.
+pub fn build_prepare_args(
+    req: &SliceRequest,
+    operation: PlateOperation,
+) -> Result<Vec<OsString>, SliceError> {
+    if operation == PlateOperation::Save {
+        return Err(SliceError::InvalidRequest(
+            "saving a manual transform does not run OrcaSlicer".into(),
+        ));
+    }
+    let mut args = build_cli_args(&preparation_request(req, operation))?;
+    args.remove(0); // Export the prepared model without slicing it.
+    Ok(args)
+}
+
+/// Run OrcaSlicer on copies of the inputs and write a new, unsliced 3MF.
+pub fn prepare_copy(
+    binary: &Path,
+    req: &SliceRequest,
+    operation: PlateOperation,
+    cancelled: impl Fn() -> bool,
+) -> Result<SliceResult, SliceError> {
+    build_prepare_args(req, operation)?;
+    let out_dir = resolve_output_dir(req);
+    let output = match (&out_dir, req.output_3mf.is_relative()) {
+        (Some(dir), true) => dir.join(
+            req.output_3mf
+                .file_name()
+                .unwrap_or(req.output_3mf.as_os_str()),
+        ),
+        _ => req.output_3mf.clone(),
+    };
+    if fs::symlink_metadata(&output).is_ok() {
+        return Err(SliceError::InvalidRequest(
+            "the prepared copy needs a new output file".into(),
+        ));
+    }
+    let scratch = super::plate::Scratch::new().map_err(SliceError::InvalidRequest)?;
+    let mut prepared = preparation_request(req, operation);
+    prepared.inputs.clear();
+    for (i, input) in req.inputs.iter().enumerate() {
+        let ext = input
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "stl" | "3mf" | "obj") {
+            return Err(SliceError::InvalidRequest(format!(
+                "OrcaSlicer preparation does not read this file: {}",
+                input.display()
+            )));
+        }
+        let dir = scratch.0.join((i + 1).to_string());
+        fs::create_dir(&dir)
+            .map_err(|e| SliceError::InvalidRequest(format!("create input copy: {e}")))?;
+        let copy = dir.join(input.file_name().unwrap_or_default());
+        fs::copy(input, &copy)
+            .map_err(|e| SliceError::InvalidRequest(format!("copy input: {e}")))?;
+        prepared.inputs.push(copy);
+    }
+    let args = build_prepare_args(&prepared, operation)?;
+    run_cli(binary, &prepared, args, cancelled)
+}
+
 /// Run OrcaSlicer CLI strictly out-of-process with cooperative cancellation.
 pub fn slice_headless(
     binary: &Path,
@@ -386,6 +507,15 @@ pub fn slice_headless(
     cancelled: impl Fn() -> bool,
 ) -> Result<SliceResult, SliceError> {
     let args = build_cli_args(req)?;
+    run_cli(binary, req, args, cancelled)
+}
+
+fn run_cli(
+    binary: &Path,
+    req: &SliceRequest,
+    args: Vec<OsString>,
+    cancelled: impl Fn() -> bool,
+) -> Result<SliceResult, SliceError> {
     let out_dir = resolve_output_dir(req);
     if let Some(dir) = &out_dir {
         fs::create_dir_all(dir)
@@ -400,16 +530,8 @@ pub fn slice_headless(
         _ => req.output_3mf.clone(),
     };
 
-    #[cfg(target_os = "linux")]
-    let (launch, extract_and_run) = linux_launch_binary(binary);
-    #[cfg(not(target_os = "linux"))]
-    let (launch, extract_and_run) = (binary.to_path_buf(), false);
-
-    let mut cmd = command(&launch);
-    cmd.args(&args);
-    if extract_and_run {
-        cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
-    }
+    let mut cmd = launch::command_for(EngineId::OrcaSlicer, binary, None, &args)
+        .map_err(SliceError::Refused)?;
 
     let captured = match capture_cancellable(&mut cmd, req.timeout, STDOUT_CAP, cancelled) {
         CaptureOutcome::Completed(c) => c,
@@ -425,15 +547,17 @@ pub fn slice_headless(
         .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
 
-    if !captured.success {
-        let from_json = result_json
-            .as_ref()
-            .and_then(|v| serde_json::from_value::<RawResultJson>(v.clone()).ok())
-            .and_then(|r| {
-                r.error_string
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| r.return_code.map(|c| format!("return_code={c}")))
-            });
+    // It can end well after an error, and then only its result file says so.
+    let result = result_json
+        .as_ref()
+        .and_then(|v| serde_json::from_value::<RawResultJson>(v.clone()).ok());
+    let failed = result.as_ref().and_then(|r| r.return_code).unwrap_or(0) != 0;
+    if !captured.success || failed {
+        let from_json = result.and_then(|r| {
+            r.error_string
+                .filter(|s| !s.is_empty())
+                .or_else(|| r.return_code.filter(|c| *c != 0).map(exit_text))
+        });
         let detail = from_json
             .or_else(|| {
                 (!captured.stderr.trim().is_empty()).then(|| captured.stderr.trim().to_string())
@@ -441,7 +565,8 @@ pub fn slice_headless(
             .or_else(|| {
                 (!captured.stdout.trim().is_empty()).then(|| captured.stdout.trim().to_string())
             })
-            .unwrap_or_else(|| "non-zero exit status".into());
+            .or_else(|| captured.code.map(|c| exit_text(c.into())))
+            .unwrap_or_else(|| "it crashed".into());
         return Err(SliceError::Failed { detail });
     }
 

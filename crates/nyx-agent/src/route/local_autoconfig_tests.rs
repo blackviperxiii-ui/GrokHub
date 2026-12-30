@@ -11,6 +11,8 @@ fn gpu(vendor: GpuVendor, name: &str, vram_mb: u64, free: Option<u64>) -> Gpu {
         integrated: false,
         unified: false,
         driver: "580.95.05".into(),
+        device_id: None,
+        gfx: None,
     }
 }
 
@@ -66,6 +68,7 @@ fn dense_12b() -> GgufMeta {
         key_length_swa: 0,
         value_length_swa: 0,
         full_attention_interval: 0,
+        ..GgufMeta::default()
     }
 }
 
@@ -189,6 +192,7 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q8k_q4v() {
             ngl: 49,
             all_layers: 49,
             n_cpu_moe: None,
+            expert_part: None,
             experts_mb: None,
             fallback_offload: None,
             ctx: 8_192,
@@ -197,7 +201,7 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q8k_q4v() {
             cpu_threads: 6,
             threads_batch: None,
             flash_attn: true,
-            mlock: true,
+            load: LoadMode::Auto,
             ple: None,
             rocm_table: false,
             device: None,
@@ -206,11 +210,12 @@ fn a_12_gb_gpu_keeps_the_whole_12b_on_the_gpu_with_q8k_q4v() {
             cpu_only: false,
             run: run_with_slots(1),
             projector: None,
+            batch: Some(512),
         }
     );
     assert_eq!(
         a.to_args().join(" "),
-        "-ngl 49 -c 8192 --threads 4 --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on --load-mode mmap+mlock --parallel 1 --no-kv-unified --cache-prompt"
+        "-ngl 49 -c 8192 --threads 4 --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on --batch-size 512 --parallel 1 --no-kv-unified --cache-prompt"
     );
 }
 
@@ -289,8 +294,8 @@ fn cpu_only_runs_no_gpu_layers_and_keeps_context_short() {
         None,
     );
     assert_eq!(
-        (a.ngl, a.ctx, a.kv, a.threads, a.flash_attn, a.mlock),
-        (0, 8_192, KvType::Q8, 4, true, false)
+        (a.ngl, a.ctx, a.kv, a.threads, a.flash_attn, a.load),
+        (0, 8_192, KvType::Q8, 4, true, LoadMode::Auto)
     );
     // A q8_0 V cache needs flash attention on, or llama-server won't load.
     assert!(a.to_args().windows(2).any(|w| w == ["--flash-attn", "on"]));
@@ -322,14 +327,14 @@ fn moe_on_a_16_gb_gpu_keeps_every_layer_and_moves_experts_to_ram() {
     );
     assert_eq!(
         a.to_args().join(" "),
-        "--fit on -c 16384 --threads 8 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --load-mode mmap+mlock --parallel 2 --kv-unified --cache-prompt"
+        "--fit on -c 16384 --threads 8 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --batch-size 512 --load-mode mmap+mlock --parallel 2 --kv-unified --cache-prompt"
     );
     let fb = fallback_from_fit(&a);
     assert_eq!(
         (fb.fit, fb.placement, fb.ngl, fb.n_cpu_moe),
         (false, Placement::Split, 31, Some(14))
     );
-    // Idle: 90% of memory, every P-core, all threads for prompt batches.
+    // Idle: 90% of memory, every P-core for generation and prompt batches.
     let r = autoconfig(
         &p,
         &moe_26b(),
@@ -341,7 +346,7 @@ fn moe_on_a_16_gb_gpu_keeps_every_layer_and_moves_experts_to_ram() {
     assert!(r.fit);
     assert_eq!(
         (r.fallback_offload, r.threads, r.threads_batch),
-        (Some((31, Some(10))), 16, Some(32))
+        (Some((31, Some(10))), 16, Some(16))
     );
 }
 
@@ -402,6 +407,110 @@ fn two_gpus_split_the_31b_by_vram() {
     );
 }
 
+fn mixed_cards() -> LocalProfile {
+    machine(
+        vec![
+            gpu(GpuVendor::Nvidia, "RTX 4090", 24_576, Some(24_000)),
+            gpu(GpuVendor::Nvidia, "RTX 3060", 12_288, Some(12_000)),
+        ],
+        131_072,
+        Some(100_000),
+        CpuInfo::new(32, 16, 0, CpuSimd::Avx2),
+    )
+}
+
+#[test]
+fn uneven_gpus_split_by_their_free_vram() {
+    let a = autoconfig(
+        &mixed_cards(),
+        &dense_31b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(a.tensor_split, Some(vec![24_000, 12_000]));
+    let args = a.to_args().join(" ");
+    assert!(
+        args.contains("--split-mode layer --tensor-split 24000,12000"),
+        "{args}"
+    );
+    // The engine's own fit refuses to run with a split set.
+    let fit = LaunchArgs { fit: true, ..a };
+    let args = fit.to_args().join(" ");
+    assert!(args.contains("--fit on"), "{args}");
+    assert!(!args.contains("--tensor-split"), "{args}");
+    assert!(!args.contains("--split-mode"), "{args}");
+}
+
+#[test]
+fn a_game_on_one_card_shrinks_only_that_cards_share() {
+    let free = FreeNow {
+        vram_free_mb: Some(24_000),
+        ram_free_mb: None,
+    };
+    let split = |cards: Option<&[u64]>| {
+        with_free_cards(mixed_cards(), free, cards)
+            .device_plan()
+            .tensor_split
+    };
+    assert_eq!(split(Some(&[12_000, 12_000])), Some(vec![12_000, 12_000]));
+    assert_eq!(split(None), Some(vec![16_000, 8_000]));
+}
+
+#[test]
+fn an_exhausted_card_takes_no_layers_at_launch() {
+    let free = FreeNow {
+        vram_free_mb: Some(12_000),
+        ram_free_mb: None,
+    };
+    let p = with_free_cards(mixed_cards(), free, Some(&[0, 12_000]));
+    let a = autoconfig(
+        &p,
+        &dense_31b(),
+        Backend::Cuda,
+        GovState::Normal,
+        &Overrides::default(),
+        None,
+    );
+    assert_eq!(a.tensor_split, Some(vec![0, 12_000]));
+    let args = LaunchArgs { fit: false, ..a }.to_args().join(" ");
+    assert!(args.contains("--tensor-split 0,12000"), "{args}");
+}
+
+#[test]
+fn a_launch_plans_on_the_cards_its_engine_can_drive() {
+    let dir = std::env::temp_dir().join(format!("gh-usable-gpus-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("llama-server");
+    std::fs::write(&bin, b"").unwrap();
+    std::fs::write(dir.join("libggml-cuda.so"), b"").unwrap();
+    let names = |gpus: Vec<Gpu>| gpus.into_iter().map(|g| g.name).collect::<Vec<_>>();
+    // A CUDA engine beside a bigger AMD card.
+    let hybrid = vec![
+        gpu(GpuVendor::Nvidia, "RTX 3060", 12_288, None),
+        gpu(GpuVendor::Amd, "Radeon RX 7900 XTX", 24_576, None),
+    ];
+    assert_eq!(
+        names(usable_gpus(hybrid.clone(), Some(&bin), false)),
+        ["RTX 3060"]
+    );
+    std::fs::write(dir.join("libggml-vulkan.so"), b"").unwrap();
+    assert_eq!(
+        names(usable_gpus(hybrid, Some(&bin), false)),
+        ["RTX 3060", "Radeon RX 7900 XTX"]
+    );
+    // Splitting turned off keeps the biggest card and no split.
+    let mut p = mixed_cards();
+    p.gpus = usable_gpus(p.gpus, Some(&bin), true);
+    assert_eq!(p.gpus.len(), 1);
+    let plan = p.device_plan();
+    assert_eq!(plan.gpus[0].name, "RTX 4090");
+    assert_eq!(plan.tensor_split, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn overrides_are_clamped_to_the_model_and_the_cpu() {
     let a = autoconfig(
@@ -414,6 +523,10 @@ fn overrides_are_clamped_to_the_model_and_the_cpu() {
             ctx: Some(4_096),
             threads: Some(99),
             kv: None,
+            threads_batch: None,
+            n_cpu_moe: None,
+            one_gpu: false,
+            numa: None,
         },
         None,
     );
@@ -422,13 +535,13 @@ fn overrides_are_clamped_to_the_model_and_the_cpu() {
 
 #[test]
 fn a_drafter_is_reserved_before_the_context_is_sized() {
-    // A 12 GB card with 12,000 MB free: 9,600 MB to plan for.
+    // 12,640 MB free: 10,112 MB to plan for, 9,600 of it for a pair.
     let p = machine(
         vec![gpu(
             GpuVendor::Nvidia,
-            "NVIDIA GeForce RTX 3060",
-            12_288,
-            Some(12_000),
+            "NVIDIA GeForce RTX 4080",
+            16_384,
+            Some(12_640),
         )],
         32_768,
         Some(24_000),
@@ -501,7 +614,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
     let mut ngls = Vec::new();
     let mut cur = a.clone();
     for attempt in 1..=3 {
-        match after_oom(&cur, attempt) {
+        match after_oom(&cur, attempt, &OomReport::default()) {
             Retry::Again(next) => {
                 ngls.push(next.ngl);
                 cur = *next;
@@ -510,14 +623,20 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         }
     }
     assert_eq!(ngls, [44, 39, 35]);
-    assert_eq!(after_oom(&cur, 4), Retry::SmallerModel);
+    assert_eq!(
+        after_oom(&cur, 4, &OomReport::default()),
+        Retry::SmallerModel
+    );
     let cpu = LaunchArgs {
         ngl: 0,
         ctx: 4_096,
         kv: KvType::Q4,
         ..cur.clone()
     };
-    assert_eq!(after_oom(&cpu, 1), Retry::SmallerModel);
+    assert_eq!(
+        after_oom(&cpu, 1, &OomReport::default()),
+        Retry::SmallerModel
+    );
     // A CPU launch with a larger context shrinks context and KV first before giving up.
     let cpu_big_ctx = LaunchArgs {
         ngl: 0,
@@ -525,7 +644,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         kv: KvType::Q8,
         ..cur
     };
-    let Retry::Again(shrunk_cpu) = after_oom(&cpu_big_ctx, 1) else {
+    let Retry::Again(shrunk_cpu) = after_oom(&cpu_big_ctx, 1, &OomReport::default()) else {
         panic!("expected context shrink before SmallerModel");
     };
     // OOM ladder steps Q8 → q8K+q4V before full q4/q4.
@@ -542,7 +661,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         })),
         ..a.clone()
     };
-    let Retry::Again(shed) = after_oom(&drafted, 1) else {
+    let Retry::Again(shed) = after_oom(&drafted, 1, &OomReport::default()) else {
         panic!("expected drafter shed on first OOM");
     };
     assert!(shed.draft.is_none());
@@ -565,7 +684,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
     );
     // First OOM drops `--fit on` to the computed fallback (31, Some(14)),
     // second OOM steps MoE offload to (31, Some(17)).
-    let step1 = match after_oom(&moe, 1) {
+    let step1 = match after_oom(&moe, 1, &OomReport::default()) {
         Retry::Again(next) => {
             assert!(!next.fit);
             assert_eq!((next.ngl, next.n_cpu_moe), (31, Some(14)));
@@ -573,7 +692,7 @@ fn out_of_memory_backs_off_three_times_then_asks_for_a_smaller_model() {
         }
         Retry::SmallerModel => panic!("MoE gave up on fit fallback"),
     };
-    match after_oom(&step1, 2) {
+    match after_oom(&step1, 2, &OomReport::default()) {
         Retry::Again(next) => assert_eq!((next.ngl, next.n_cpu_moe), (31, Some(17))),
         Retry::SmallerModel => panic!("MoE gave up"),
     }
@@ -618,11 +737,11 @@ fn autotune_records_cap_the_next_plan_per_model_device_and_driver() {
     );
     assert_eq!(
         key,
-        "gemma-4-12B-it-Q4_K_M.gguf:7381382944|NVIDIA GeForce RTX 4070|CUDA|580.95.05"
+        "gemma-4-12B-it-Q4_K_M.gguf:7381382944|NVIDIA GeForce RTX 4070|CUDA|580.95.05|b512"
     );
     assert_eq!(
         tune_key(Path::new("/m/x.gguf"), 1, &p, Backend::Cpu),
-        "x.gguf:1|cpu|CPU|580.95.05"
+        "x.gguf:1|cpu|CPU|580.95.05|b512"
     );
     assert!(load_tuned(&dir).is_empty());
     let t = Tuned {
@@ -632,6 +751,7 @@ fn autotune_records_cap_the_next_plan_per_model_device_and_driver() {
         kv: KvType::Q4,
         cpu_only: false,
         clean: 0,
+        batch: None,
     };
     save_tuned(&dir, &key, &t).unwrap();
     assert_eq!(load_tuned(&dir).get(&key), Some(&t));
@@ -649,7 +769,7 @@ fn autotune_records_cap_the_next_plan_per_model_device_and_driver() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-fn tiny_gguf() -> Vec<u8> {
+pub(crate) fn tiny_gguf() -> Vec<u8> {
     let mut kv = Vec::new();
     let mut put_key = |k: &str, t: u32| {
         kv.extend((k.len() as u64).to_le_bytes());
@@ -705,6 +825,77 @@ fn launch_for_reads_the_header_the_engine_and_the_stored_profile() {
     // A file that isn't GGUF falls back to the one-shot defaults.
     std::fs::write(&model, b"not gguf").unwrap();
     assert_eq!(launch_for(&binary, &model), Ok(None));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The window a cold computer is judged by is the one its model then loads
+/// with, on every kind of machine.
+#[test]
+fn a_cold_window_is_the_one_the_launch_gets_on_every_machine() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("grokhub-cold-window-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let binary = root.join("bin").join("llama-server");
+    std::fs::write(&binary, b"").unwrap();
+    let model = root.join("tiny.gguf");
+    // The tiny model, trained for 32,768 tokens.
+    let mut gguf = tiny_gguf();
+    let key = b"llama.context_length";
+    let at = gguf.windows(key.len()).position(|w| w == key).unwrap() + key.len() + 4;
+    gguf[at..at + 4].copy_from_slice(&32_768u32.to_le_bytes());
+    std::fs::write(&model, gguf).unwrap();
+    assert_eq!(
+        planned_window(&binary, &model),
+        None,
+        "no hardware read yet"
+    );
+
+    let cpu = || CpuInfo::new(8, 4, 0, CpuSimd::Avx2);
+    let nvidia = |mb| vec![gpu(GpuVendor::Nvidia, "NVIDIA", mb, Some(mb - 500))];
+    let mac = vec![Gpu {
+        unified: true,
+        ..gpu(GpuVendor::Apple, "Apple M3 Pro", 22_937, None)
+    }];
+    for (name, engine, p) in [
+        (
+            "cpu only",
+            None,
+            machine(vec![], 16_384, Some(10_000), cpu()),
+        ),
+        (
+            "low vram",
+            Some("libggml-cuda.so"),
+            machine(nvidia(4_096), 16_384, Some(10_000), cpu()),
+        ),
+        (
+            "high vram",
+            Some("libggml-cuda.so"),
+            machine(nvidia(24_576), 65_536, Some(50_000), cpu()),
+        ),
+        (
+            "unified",
+            Some("libggml-metal.so"),
+            machine(mac, 32_768, Some(24_000), cpu()),
+        ),
+    ] {
+        let engine = engine.map(|f| root.join("bin").join(f));
+        if let Some(f) = &engine {
+            std::fs::write(f, b"").unwrap();
+        }
+        set_profile(p, root.join("local"));
+        let cold = planned_window(&binary, &model);
+        let (args, ..) = launch_for(&binary, &model).unwrap().expect("planned");
+        assert_eq!(cold, Some(Some(u64::from(args.ctx))), "{name}");
+        assert!(
+            args.ctx > 4_096 && args.ctx <= 32_768,
+            "{name}: {}",
+            args.ctx
+        );
+        if let Some(f) = &engine {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -767,6 +958,7 @@ fn a_remembered_cpu_fallback_keeps_the_next_start_off_the_gpu() {
         kv: gpu.kv,
         cpu_only: true,
         clean: 0,
+        batch: None,
     };
     save_tuned(&dir, "k", &t).unwrap();
     let next = apply_tuned(gpu, load_tuned(&dir).get("k").unwrap());
@@ -889,6 +1081,7 @@ fn whole_gpu_12b() -> LaunchArgs {
         ngl: 49,
         all_layers: 49,
         n_cpu_moe: None,
+        expert_part: None,
         experts_mb: None,
         fallback_offload: None,
         ctx: 16_384,
@@ -897,7 +1090,7 @@ fn whole_gpu_12b() -> LaunchArgs {
         cpu_threads: 8,
         threads_batch: Some(16),
         flash_attn: true,
-        mlock: false,
+        load: Default::default(),
         ple: None,
         rocm_table: false,
         device: None,
@@ -906,6 +1099,7 @@ fn whole_gpu_12b() -> LaunchArgs {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     }
 }
 
@@ -935,6 +1129,146 @@ fn a_whole_gpu_launch_that_only_changes_threads_is_the_same_launch() {
         ..partial.clone()
     };
     assert!(!same_launch(&partial, &partial_fewer));
+}
+
+#[test]
+fn a_launch_that_only_changes_how_the_file_is_read_is_the_same_launch() {
+    let locked = LaunchArgs {
+        load: LoadMode::Locked,
+        ..whole_gpu_12b()
+    };
+    assert!(same_launch(&whole_gpu_12b(), &locked));
+    let mut spread = whole_gpu_12b();
+    spread.run.numa = Some(Numa::Distribute);
+    assert!(!same_launch(&whole_gpu_12b(), &spread));
+}
+
+/// The load flags `a` starts the engine with.
+fn load_flags(a: &LaunchArgs) -> String {
+    let args = a.to_args();
+    let at = args.iter().position(|x| x == "--load-mode");
+    at.map_or(String::new(), |i| args[i..i + 2].join(" "))
+}
+
+#[test]
+fn load_flags_follow_the_os_the_backend_and_the_room_in_ram() {
+    let cpu = || CpuInfo::new(16, 8, 0, CpuSimd::Avx2);
+    let card = |vendor| vec![gpu(vendor, "GPU", 16_384, Some(15_500))];
+    let flags = |os, gpus, backend, meta: &GgufMeta, (ram, free)| {
+        let p = LocalProfile {
+            os,
+            ..machine(gpus, ram, Some(free), cpu())
+        };
+        let state = GovState::Normal;
+        load_flags(&autoconfig(
+            &p,
+            meta,
+            backend,
+            state,
+            &Overrides::default(),
+            None,
+        ))
+    };
+    let (small, big) = (dense_4b(), moe_26b());
+    let desk = (65_536, 50_000);
+    let nv = || card(GpuVendor::Nvidia);
+    let amd = || card(GpuVendor::Amd);
+    let arc = || card(GpuVendor::Intel);
+    // Wholly on the GPU.
+    assert_eq!(
+        flags("windows", nv(), Backend::Cuda, &small, desk),
+        "--load-mode none"
+    );
+    assert_eq!(
+        flags("windows", arc(), Backend::Vulkan, &small, desk),
+        "--load-mode none"
+    );
+    assert_eq!(flags("linux", nv(), Backend::Cuda, &small, desk), "");
+    assert_eq!(flags("linux", arc(), Backend::Sycl, &small, desk), "");
+    assert_eq!(flags("linux", amd(), Backend::Vulkan, &small, desk), "");
+    assert_eq!(
+        flags("linux", amd(), Backend::Rocm, &small, desk),
+        "--load-mode none"
+    );
+    // Experts in RAM, with room to lock them and without.
+    for os in ["windows", "linux"] {
+        let locked = "--load-mode mmap+mlock";
+        assert_eq!(flags(os, nv(), Backend::Cuda, &big, desk), locked, "{os}");
+        assert_eq!(
+            flags(os, nv(), Backend::Cuda, &big, (16_384, 12_000)),
+            "",
+            "{os}"
+        );
+        // The CPU alone, down to a laptop the model doesn't fit.
+        assert_eq!(
+            flags(os, vec![], Backend::Cpu, &small, desk),
+            locked,
+            "{os}"
+        );
+        assert_eq!(
+            flags(os, vec![], Backend::Cpu, &small, (8_192, 6_000)),
+            "",
+            "{os}"
+        );
+        let paged = flags(os, vec![], Backend::Cpu, &small, (8_192, 2_000));
+        assert_eq!(paged, "--load-mode mmap", "{os}");
+    }
+    // Apple Silicon runs from the mapped file in the memory it shares.
+    let mac = |ram: u64| {
+        vec![Gpu {
+            unified: true,
+            ..gpu(GpuVendor::Apple, "Apple GPU", ram * 7 / 10, None)
+        }]
+    };
+    assert_eq!(
+        flags("macos", mac(65_536), Backend::Metal, &small, desk),
+        "--load-mode mmap+mlock"
+    );
+    assert_eq!(
+        flags(
+            "macos",
+            mac(16_384),
+            Backend::Metal,
+            &small,
+            (16_384, 9_000)
+        ),
+        ""
+    );
+}
+
+#[test]
+fn a_launch_cut_back_after_planning_maps_its_weights_again() {
+    let unmapped = LaunchArgs {
+        load: LoadMode::NoMmap,
+        ..whole_gpu_12b()
+    };
+    assert_eq!(load_flags(&unmapped), "--load-mode none");
+    let split = LaunchArgs {
+        ngl: 30,
+        placement: Placement::Split,
+        ..unmapped.clone()
+    };
+    assert_eq!(load_flags(&split), "");
+    assert_eq!(load_flags(&on_cpu(&unmapped)), "");
+    let locked = LaunchArgs {
+        load: LoadMode::Locked,
+        ..split
+    };
+    assert_eq!(load_flags(&locked), "--load-mode mmap+mlock");
+    assert_eq!(load_flags(&on_cpu(&locked)), "");
+    let Retry::Again(next) = after_oom(&locked, 1, &OomReport::default()) else {
+        panic!("a first out-of-memory failure tries again");
+    };
+    assert_eq!(load_flags(&next), "");
+}
+
+#[test]
+fn numa_reaches_the_engine_and_survives_a_move_to_the_cpu() {
+    let mut a = whole_gpu_12b();
+    a.run.numa = Some(Numa::Isolate);
+    let has = |l: &LaunchArgs| l.to_args().windows(2).any(|w| w == ["--numa", "isolate"]);
+    assert!(has(&a));
+    assert!(has(&on_cpu(&a)));
 }
 
 #[test]
@@ -1003,7 +1337,7 @@ fn the_running_models_own_memory_is_added_back_for_a_fresh_plan() {
 }
 
 /// Tests that set the global profile run one at a time.
-static LIVE_TESTS: Mutex<()> = Mutex::new(());
+pub(crate) static LIVE_TESTS: Mutex<()> = Mutex::new(());
 
 #[cfg(unix)]
 #[test]
@@ -1068,6 +1402,7 @@ fn an_out_of_memory_cap_grows_back_a_step_after_two_clean_starts() {
         kv: KvType::Q8,
         cpu_only: false,
         clean: 0,
+        batch: None,
     };
     save_tuned(&dir, "k", &capped).unwrap();
     clean_start(&dir, "k", 31).unwrap();
@@ -1082,6 +1417,7 @@ fn an_out_of_memory_cap_grows_back_a_step_after_two_clean_starts() {
             kv: KvType::Q8,
             cpu_only: false,
             clean: 0,
+            batch: None,
         })
     );
     // Once nothing is capped any more, the record goes.
@@ -1092,6 +1428,7 @@ fn an_out_of_memory_cap_grows_back_a_step_after_two_clean_starts() {
         kv: KvType::Q8,
         cpu_only: false,
         clean: 1,
+        batch: None,
     };
     save_tuned(&dir, "k", &near).unwrap();
     clean_start(&dir, "k", 31).unwrap();
@@ -1216,7 +1553,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
         .unwrap()
         .expect("the model plans alone");
     assert_eq!(blind.draft, None);
-    // A resident pair whose own 1,000 MB of VRAM leaves 1,000 free reads
+    // A resident pair whose own 1,400 MB of VRAM leaves 1,000 free reads
     // as no room against the probe alone, and fits once its own memory is
     // added back, as a fresh start of it (or a speed test) would see.
     let probe = |vram: u64| {
@@ -1225,7 +1562,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
             ram_free_mb: Some(24_000),
         }));
     };
-    probe(2_000);
+    probe(2_400);
     clear_resident();
     probe(1_000);
     mark_resident();
@@ -1246,10 +1583,43 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     set_profile(card(1_563, 24_000), root.join("local"));
     let (short, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
     assert!(short.draft.is_none());
-    // 1,700 MiB free gives 1,360: the genuine F16-reserved pair fits at
-    // 4,096 tokens but not 8,192, so the target shrinks before drafting.
+    // 1,700 MiB free gives 1,360: the pair fits at 4,096 tokens, but not with
+    // 512 MB left over, so the drafter stays off.
     set_profile(card(1_700, 24_000), root.join("local"));
-    let (args, key, dir) = launch_for(&binary, &model).unwrap().expect("planned");
+    let (tight, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert_eq!((tight.ctx, tight.draft), (8_192, None));
+    assert_eq!(local_spec::draft_status(), Some(no_room.clone()));
+    // 2,340 MiB free gives 1,872: room for the pair and the 512 MB. Untested,
+    // the model has it to itself.
+    set_profile(card(2_340, 24_000), root.join("local"));
+    let (untested, key, dir) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert_eq!((untested.ctx, untested.draft), (8_192, None));
+    assert_eq!(
+        local_spec::draft_status(),
+        Some(("Gemma 4 E4B draft model".to_string(), Decision::NeedsTest))
+    );
+    // Its speed test kept it: the genuine F16-reserved pair fits at 4,096
+    // tokens but not 8,192, so the target shrinks before drafting.
+    let verdict = |keep| {
+        nyx_core::local_draft::save_verdict(
+            &dir,
+            &nyx_core::local_draft::verdict_key(
+                &local_spec::verdict_device(&key, &dir),
+                G12B_FILE,
+                G12B_MTP,
+            ),
+            nyx_core::local_draft::Verdict {
+                keep,
+                acceptance: 0.6,
+                gain: if keep { 1.3 } else { 0.9 },
+                retest_at: None,
+                plain_tok_s: None,
+            },
+        )
+        .unwrap();
+    };
+    verdict(true);
+    let (args, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
     assert_eq!(
         (args.ngl, args.all_layers, args.ctx, args.kv),
         (17, 17, 4_096, KvType::Q8)
@@ -1265,7 +1635,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     );
     assert_eq!(
         local_spec::draft_status(),
-        Some(("Gemma 4 E4B draft model".to_string(), Decision::NeedsTest))
+        Some(("Gemma 4 E4B draft model".to_string(), Decision::On))
     );
     // An older out-of-memory record capped the layers: a pair ignores the
     // cap (it would refuse it on every launch) but keeps the context cap.
@@ -1276,6 +1646,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
         kv: KvType::Q8,
         cpu_only: false,
         clean: 0,
+        batch: None,
     };
     save_tuned(&dir, &key, &capped).unwrap();
     let (paired, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
@@ -1296,8 +1667,9 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
         ))
     );
     set_overrides(Overrides::default());
-    // In the gaming setup the pair moves to RAM: a 1,360 MiB budget
-    // leaves room at 4,096 tokens after reserving the F16 draft KV.
+    // In the gaming setup the pair moves to RAM. Untested there, the model
+    // keeps the whole 1,360 MiB budget; once kept, the budget leaves room at
+    // 4,096 tokens after reserving the F16 draft KV.
     std::fs::remove_file(dir.join(AUTOTUNE_FILE)).unwrap();
     set_profile(card(6_000, 1_700), root.join("local"));
     let (gpu, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
@@ -1308,7 +1680,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     let (gaming, _, _) = gaming.unwrap().expect("planned");
     assert_eq!(
         (gaming.ngl, gaming.cpu_only, gaming.ctx, gaming.kv),
-        (0, true, 4_096, KvType::Q8)
+        (0, true, 8_192, KvType::Q8)
     );
     assert_eq!(gaming.draft, None, "untested heads wait during a game");
     nyx_core::local_draft::save_verdict(
@@ -1323,6 +1695,7 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
             acceptance: 0.6,
             gain: 1.3,
             retest_at: None,
+            plain_tok_s: None,
         },
     )
     .unwrap();
@@ -1330,24 +1703,10 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
     let gaming = launch_for(&binary, &model);
     set_gaming_test(false);
     let (gaming, _, _) = gaming.unwrap().expect("planned");
+    assert_eq!(gaming.ctx, 4_096, "the context makes room for the heads");
     assert_eq!(gaming.draft.map(|d| d.on_gpu), Some(false));
     // A standing verdict against the heads: the model loads alone.
-    let device = "NVIDIA GeForce RTX";
-    nyx_core::local_draft::save_verdict(
-        &dir,
-        &nyx_core::local_draft::verdict_key(
-            &local_spec::verdict_device(device, &dir),
-            G12B_FILE,
-            G12B_MTP,
-        ),
-        nyx_core::local_draft::Verdict {
-            keep: false,
-            acceptance: 0.2,
-            gain: 0.9,
-            retest_at: None,
-        },
-    )
-    .unwrap();
+    verdict(false);
     let (alone, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
     assert_eq!((alone.ctx, alone.draft), (8_192, None));
     forget_draft_status();
@@ -1356,6 +1715,22 @@ fn a_pair_that_does_not_fit_starts_the_model_alone_and_one_that_does_loads_its_d
         l.tune_dir = None;
     }
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// The speed test kept the pair of `model` in this launch's profile.
+#[cfg(unix)]
+fn keep_pair(binary: &Path, model: &Path) {
+    let key = draft_plan(binary, model)
+        .and_then(|p| p.key)
+        .expect("a pair");
+    let keep = nyx_core::local_draft::Verdict {
+        keep: true,
+        acceptance: 0.6,
+        gain: 1.3,
+        retest_at: None,
+        plain_tok_s: None,
+    };
+    nyx_core::local_draft::save_verdict(&tune_dir().unwrap(), &key, keep).unwrap();
 }
 
 #[cfg(unix)]
@@ -1381,8 +1756,12 @@ fn a_vram_short_pair_sends_no_draft_flags_to_the_engine() {
     };
     let heads = root.join("drafters").join(G12B_MTP);
     let heads = heads.to_string_lossy();
-    // Room for both: the heads go out with their draft flags.
-    let paired = argv(1_700);
+    // Untested, the pair has room but the model starts alone.
+    let untested = argv(2_340);
+    assert!(!untested.iter().any(|a| *a == heads), "{untested:?}");
+    keep_pair(&binary, &model);
+    // Kept by its speed test: the heads go out with their draft flags.
+    let paired = argv(2_340);
     assert!(paired.windows(2).any(|w| w == ["--fit", "off"]));
     assert!(
         paired
@@ -1583,6 +1962,7 @@ fn vision_rig(label: &str, mb: u64) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
         .unwrap()
         .set_len(mb * 1024 * 1024)
         .unwrap();
+    super::super::local_vision::trust_projector(&file);
     (root, binary, model, file)
 }
 
@@ -1598,11 +1978,12 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
         }));
     };
     let probe = |vram: u64| free(vram, 24_000);
-    // 1,700 MB free plans for 1,360: the F16-reserved pair fits at the
-    // shortest context, and the pair with a 230 MB projector doesn't, so the
+    // 2,340 MB free plans for 1,872: the F16-reserved pair fits at the
+    // shortest context with 512 MB to spare, and the pair with a 230 MB projector doesn't, so the
     // vision launch keeps its projector and starts without the drafter.
-    set_profile(card(1_700, 24_000), root.join("local"));
-    probe(1_700);
+    set_profile(card(2_340, 24_000), root.join("local"));
+    probe(2_340);
+    keep_pair(&binary, &model);
     let (alone, _, _) = launch_for(&binary, &model)
         .unwrap()
         .expect("the pair plans");
@@ -1625,7 +2006,7 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
     );
     assert_eq!(
         vision_fit(&binary, &model, None),
-        Err(Some(PairRefusal {
+        Err(VisionRefusal::Room(PairRefusal {
             pool: Pool::Vram,
             free_mb: Some(400),
             state: GovState::Normal,
@@ -1650,10 +2031,13 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
     super::super::local_vision::note_refused(&binary, &model);
     assert_eq!(
         vision_launch_with(&binary, &model, None),
-        Err(NO_PROJECTOR.to_string())
+        Err("this local engine couldn't load this model's vision projector".to_string())
     );
     assert_eq!(vision_view(&binary, &[]), Vec::<&str>::new());
-    assert_eq!(vision_fit(&binary, &model, None), Err(None));
+    assert_eq!(
+        vision_fit(&binary, &model, None),
+        Err(VisionRefusal::Projector(ProjectorRefusal::EngineRefused))
+    );
     std::fs::remove_file(
         root.join("local")
             .join(super::super::local_vision::REFUSED_FILE),
@@ -1662,7 +2046,7 @@ fn a_vision_launch_counts_its_projector_and_drops_a_drafter_that_does_not_fit() 
     std::fs::remove_file(&file).unwrap();
     assert_eq!(
         vision_launch_with(&binary, &model, None),
-        Err(NO_PROJECTOR.to_string())
+        Err("this model's vision projector (mmproj-Huihui-gemma-4-E4B-it-abliterated-BF16.gguf) isn't on disk; download it to read pictures".to_string())
     );
     reset_free_probe();
     forget_profile();
@@ -1705,6 +2089,7 @@ fn coding_36l(file_mb: u64) -> GgufMeta {
         key_length_swa: 0,
         value_length_swa: 0,
         full_attention_interval: 0,
+        ..GgufMeta::default()
     }
 }
 
@@ -1841,6 +2226,7 @@ fn apply_tuned_preserves_n_cpu_moe_when_ngl_is_at_least_tuned() {
         kv: args.kv,
         cpu_only: false,
         clean: 0,
+        batch: None,
     };
     let out = apply_tuned(args.clone(), &tuned);
     assert_eq!(out.n_cpu_moe, Some(12));
@@ -1904,7 +2290,7 @@ fn s4_ac1_fit_on_for_big_catalog_and_fallback_drops_fit_to_explicit_offload() {
     assert!(!fb.fit);
     assert_eq!(fb.placement, Placement::Split);
     let fb_flags = fb.to_args();
-    assert!(!fb_flags.iter().any(|f| f == "--fit"));
+    assert!(fb_flags.windows(2).any(|w| w == ["--fit", "off"]));
     assert!(fb_flags.windows(2).any(|w| w == ["-ngl", "37"]));
     assert!(fb_flags.iter().any(|f| f == "--n-cpu-moe"));
 }
@@ -1946,6 +2332,7 @@ fn s4_ac2_measured_expert_bytes_beat_80pct_heuristic_for_large_moe() {
         key_length_swa: 0,
         value_length_swa: 0,
         full_attention_interval: 0,
+        ..GgufMeta::default()
     };
     let a = autoconfig(
         &p,
@@ -1967,7 +2354,7 @@ fn s4_ac2_measured_expert_bytes_beat_80pct_heuristic_for_large_moe() {
 #[test]
 fn s4_ac3_disk_shard_emits_lazy_mmap_ple_and_never_mlock() {
     let mut a = whole_gpu_12b();
-    a.mlock = true;
+    a.load = LoadMode::Locked;
     let ple = nyx_core::test_support::shell::tmp_path("big-ple", "big-ple.gguf");
     a.ple = Some(ple.clone());
     let flags = a.to_args();
@@ -2376,8 +2763,9 @@ fn split_gguf_metadata_only_first_shard_sizes_total_bytes_and_disables_mlock() {
         &Overrides::default(),
         None,
     );
-    assert!(
-        !args.mlock,
+    assert_ne!(
+        args.load,
+        LoadMode::Locked,
         "24 GB free RAM < 2 * 20 GB split GGUF must never enable mlock"
     );
     let key_a = tune_key(&s1, gguf::model_bytes(&s1), &p, Backend::Cuda);
@@ -2574,12 +2962,12 @@ fn oom_ladder_steps_through_q8k_q4v_before_full_q4() {
             None,
         )
     };
-    let Retry::Again(step1) = after_oom(&base, 1) else {
+    let Retry::Again(step1) = after_oom(&base, 1, &OomReport::default()) else {
         panic!("expected rung step from q8");
     };
     assert_eq!((step1.ctx, step1.kv), (16_384, KvType::Q8kQ4v));
 
-    let Retry::Again(step2) = after_oom(&step1, 2) else {
+    let Retry::Again(step2) = after_oom(&step1, 2, &OomReport::default()) else {
         panic!("expected rung step from q8k_q4v");
     };
     assert_eq!((step2.ctx, step2.kv), (8_192, KvType::Q4));
@@ -2590,7 +2978,7 @@ fn oom_ladder_steps_through_q8k_q4v_before_full_q4() {
         ngl: 49,
         ..base.clone()
     };
-    let Retry::Again(cut) = after_oom(&big, 1) else {
+    let Retry::Again(cut) = after_oom(&big, 1, &OomReport::default()) else {
         panic!("expected large-ctx OOM shrink");
     };
     assert_eq!((cut.ctx, cut.kv), (32_768, KvType::Q8kQ4v));
@@ -2784,7 +3172,14 @@ fn only_the_expected_loaded_backend_and_exact_arm_supply_timing() {
             .arm,
         arm
     );
-    assert!(observed_tune_tag(&launch, Backend::Cpu, false).is_none());
+    assert_eq!(
+        observed_tune_tag(&launch, Backend::Cpu, false).unwrap().key,
+        format!(
+            "workload-launch-v4|model.gguf:{}|cpu|CPU|{}|b512|Normal",
+            gguf::model_bytes(&model),
+            p.gpus[0].driver
+        )
+    );
     assert!(observed_tune_tag(&launch, Backend::Rocm, true).is_none());
     launch.run.ubatch = Some(256);
     assert!(observed_tune_tag(&launch, Backend::Rocm, false).is_none());
@@ -2800,4 +3195,236 @@ fn a_dense_split_under_five_tok_s_is_logged_and_a_fast_or_full_gpu_run_is_not() 
     );
     assert_eq!(slow_split_reason(true, model, 6.1), None);
     assert_eq!(slow_split_reason(false, model, 2.0), None);
+}
+
+#[cfg(test)]
+#[path = "local_launch_golden_tests.rs"]
+mod launch_golden_tests;
+
+#[cfg(unix)]
+pub(crate) fn rx_9070_xt_for_sidecar() -> LocalProfile {
+    machine(
+        vec![gpu(
+            GpuVendor::Amd,
+            "AMD Radeon RX 9070 XT",
+            16_384,
+            Some(16_000),
+        )],
+        32_768,
+        Some(24_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    )
+}
+
+/// The prompt cache's cap for the launch this machine would get, as planned
+/// for `state`.
+fn cache_mb(p: &LocalProfile, meta: &GgufMeta, backend: Backend, state: GovState) -> u64 {
+    let l = autoconfig(p, meta, backend, state, &Overrides::default(), None);
+    prompt_cache_mb(p, meta, &l, state, 0)
+}
+
+#[test]
+fn the_prompt_cache_takes_half_the_ram_the_launch_leaves_on_any_machine() {
+    let cpu = |ram, free| machine(vec![], ram, free, CpuInfo::new(8, 4, 0, CpuSimd::Avx2));
+    let on = |p: &LocalProfile, state| cache_mb(p, &dense_4b(), Backend::Cpu, state);
+
+    // A laptop with nothing left over turns the cache off.
+    assert_eq!(on(&cpu(8_192, Some(3_000)), GovState::Normal), 0);
+    // More free RAM, more cache, with no ceiling.
+    let small = on(&cpu(16_384, Some(12_000)), GovState::Normal);
+    let mid = on(&cpu(65_536, Some(48_000)), GovState::Normal);
+    let big = on(&cpu(262_144, Some(240_000)), GovState::Normal);
+    assert!((256..5_000).contains(&small), "{small}");
+    assert!(mid > small && big > 80_000, "{small} {mid} {big}");
+    // The cache and the launch together stay inside what the state allows.
+    for (free, state, pct) in [
+        (12_000, GovState::Normal, 80),
+        (48_000, GovState::Throttle, 50),
+        (240_000, GovState::RampUp, 90),
+    ] {
+        let p = cpu(262_144, Some(free));
+        let l = autoconfig(
+            &p,
+            &dense_4b(),
+            Backend::Cpu,
+            state,
+            &Overrides::default(),
+            None,
+        );
+        let need = launch_need_mb(&dense_4b(), &l).1;
+        let cache = prompt_cache_mb(&p, &dense_4b(), &l, state, 0);
+        assert_eq!(cache, (free * pct / 100 - need) / 2, "{free}");
+    }
+    // Free RAM unknown: installed RAM minus the OS reserve stands in.
+    assert_eq!(
+        on(&cpu(32_768, None), GovState::Normal),
+        on(
+            &cpu(32_768, Some(32_768 - RAM_RESERVE_MB)),
+            GovState::Normal
+        )
+    );
+}
+
+#[test]
+fn weights_in_a_cards_own_memory_leave_ram_to_the_prompt_cache_and_shared_memory_does_not() {
+    let card = rtx_4070_laptop();
+    let whole = whole_gpu_12b();
+    // 24,000 free * 80%, minus the 512 MB a whole-GPU launch keeps in RAM.
+    assert_eq!(
+        prompt_cache_mb(&card, &dense_12b(), &whole, GovState::Normal, 0),
+        (19_200 - 512) / 2
+    );
+    // The same launch on unified memory pays for its weights and KV there.
+    let mac = LocalProfile {
+        gpus: vec![Gpu {
+            unified: true,
+            ..gpu(GpuVendor::Apple, "Apple M3 Pro", 22_937, None)
+        }],
+        ..card.clone()
+    };
+    let (gpu_mb, ram_mb) = launch_need_mb(&dense_12b(), &whole);
+    assert_eq!(
+        prompt_cache_mb(&mac, &dense_12b(), &whole, GovState::Normal, 1_000),
+        (19_200 - gpu_mb - ram_mb - 1_000) / 2
+    );
+    // So does an integrated GPU.
+    let igpu = LocalProfile {
+        gpus: vec![Gpu {
+            integrated: true,
+            ..gpu(GpuVendor::Intel, "Intel Iris Xe", 0, None)
+        }],
+        ..card
+    };
+    assert_eq!(
+        prompt_cache_mb(&igpu, &dense_12b(), &whole, GovState::Normal, 0),
+        (19_200 - gpu_mb - ram_mb) / 2
+    );
+}
+
+#[test]
+fn free_ram_moving_the_prompt_cache_cap_does_not_relaunch_the_model() {
+    let mut running = whole_gpu_12b();
+    running.run.slots.cache_ram_mb = Some(9_000);
+    let mut next = running.clone();
+    next.run.slots.cache_ram_mb = Some(4_000);
+    assert!(same_launch(&running, &next));
+    next.ctx /= 2;
+    assert!(!same_launch(&running, &next));
+    // The CPU fallback after a GPU crash gives the cache's RAM to the weights.
+    assert_eq!(on_cpu(&running).run.slots.cache_ram_mb, Some(0));
+}
+
+#[path = "local_moe_launch_tests.rs"]
+mod moe_launch_tests;
+
+#[cfg(unix)]
+#[test]
+fn a_vision_launch_refuses_another_models_projector() {
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, binary, model, file) = vision_rig("vision-mismatch", 200);
+    set_profile(card(8_000, 24_000), root.join("local"));
+    set_free_probe(Arc::new(|| FreeNow {
+        vram_free_mb: Some(8_000),
+        ram_free_mb: Some(24_000),
+    }));
+    assert!(vision_launch_with(&binary, &model, None).is_ok());
+    // The file is swapped for one of another size.
+    std::fs::write(&file, b"another model's projector").unwrap();
+    let mismatch = ProjectorRefusal::Mismatch("mmproj-Huihui-gemma-4-E4B-it-abliterated-BF16.gguf");
+    assert_eq!(
+        vision_launch_with(&binary, &model, None),
+        Err(mismatch.to_string())
+    );
+    assert_eq!(
+        vision_fit(&binary, &model, None),
+        Err(VisionRefusal::Projector(mismatch)),
+        "the running model isn't stopped for it"
+    );
+    // The model itself still starts, without a projector.
+    let (alone, _, _) = launch_for(&binary, &model).unwrap().expect("planned");
+    assert_eq!(alone.projector, None);
+    reset_free_probe();
+    forget_profile();
+    forget_draft_status();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_projector_goes_on_the_gpu_only_where_gpu_memory_holds_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let _one = LIVE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    // A 1,000 MB file takes 1,150 MB loaded.
+    let (root, binary, model, _) = vision_rig("vision-tiers", 1_000);
+    let older = root.join("bin").join("older").join("llama-server");
+    std::fs::create_dir_all(older.parent().unwrap()).unwrap();
+    std::fs::write(
+        &older,
+        "#!/bin/sh\ncat <<'EOF'\n--mmproj FILE   path to a multimodal projector file\nEOF\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&older, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(older.with_file_name("libggml-cuda.so"), b"").unwrap();
+    let plan = |engine: &Path, vram: u64| {
+        set_profile(card(vram, 24_000), root.join("local"));
+        set_free_probe(Arc::new(move || FreeNow {
+            vram_free_mb: Some(vram),
+            ram_free_mb: Some(24_000),
+        }));
+        vision_launch_with(engine, &model, None).map(|p| {
+            let args = p.expect("planned").0.to_args();
+            let has = |f: &str| args.iter().any(|a| a == f);
+            (has("--mmproj"), has("--no-mmproj-offload"))
+        })
+    };
+    // 1,000 MB of VRAM free plans for 800: the projector stays in RAM with
+    // the model, and an engine that can't keep it there refuses.
+    assert_eq!(plan(&binary, 1_000), Ok((true, true)));
+    assert_eq!(plan(&older, 1_000), Err(PROJECTOR_NO_ROOM.to_string()));
+    for vram in [4_000, 6_000, 8_000, 12_000, 16_000, 24_000] {
+        assert_eq!(plan(&binary, vram), Ok((true, false)), "{vram} MB free");
+        assert_eq!(plan(&older, vram), Ok((true, false)), "{vram} MB free");
+    }
+    reset_free_probe();
+    forget_profile();
+    forget_draft_status();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn the_hardware_tiers_context_ceiling_bounds_the_launch() {
+    let mut big = machine(
+        vec![gpu(GpuVendor::Nvidia, "test GPU", 49_152, Some(48_000))],
+        131_072,
+        Some(100_000),
+        CpuInfo::new(16, 8, 0, CpuSimd::Avx2),
+    );
+    big.os = "linux";
+    let launch = |tier_ctx, o: &Overrides| {
+        autoconfig_beside(
+            &big,
+            &dense_4b(),
+            Backend::Cuda,
+            GovState::Normal,
+            o,
+            Beside {
+                tier_ctx,
+                ..Default::default()
+            },
+        )
+    };
+    let plain = Overrides::default();
+    assert_eq!(launch(None, &plain).ctx, 32_768);
+    assert_eq!(launch(Some(131_072), &plain).ctx, 131_072);
+    assert_eq!(launch(Some(4_096), &plain).ctx, 4_096);
+    let args = launch(Some(65_536), &plain).to_args().join(" ");
+    assert!(
+        args.contains("--cache-type-k q8_0 --cache-type-v q8_0"),
+        "{args}"
+    );
+    let user = Overrides {
+        ctx: Some(16_384),
+        ..Overrides::default()
+    };
+    assert_eq!(launch(Some(8_192), &user).ctx, 16_384);
 }

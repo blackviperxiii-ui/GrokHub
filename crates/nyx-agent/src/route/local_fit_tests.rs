@@ -326,7 +326,7 @@ fn an_unknown_window_falls_back_to_the_conservative_safe_window() {
 
 const CODE_ASK: &str = "In two sentences, what does src/router.rs do? Read the file first.";
 
-/// A Code tab session's first ask as the cabin composes it: the chat prompt
+/// A project chat's first ask as the cabin composes it: the chat prompt
 /// with the always-on skills in their section and the repo's AGENTS.md
 /// (this checkout's own, as on a real repo).
 fn code_tab_request(id: &str) -> ResponsesRequest {

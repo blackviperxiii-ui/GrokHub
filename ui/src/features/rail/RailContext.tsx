@@ -90,6 +90,7 @@ function specsEqual(a: RailCardSpec, b: RailCardSpec): boolean {
   return (
     a.id === b.id &&
     a.priority === b.priority &&
+    a.displayPriority === b.displayPriority &&
     a.value === b.value &&
     a.hasContent === b.hasContent &&
     a.minHeight === b.minHeight &&
@@ -269,7 +270,7 @@ export function RailProvider({
         visible: spec.hasContent && effectiveBounds.width >= RAIL_MIN_WIDTH,
         mode: "compact",
         height: spec.minHeight,
-        order: spec.priority,
+        order: spec.displayPriority ?? spec.priority,
         omitFiller: false,
         narrow,
       };
@@ -328,6 +329,7 @@ export function useRailSlot(spec: RailCardSpec): RailSlotState {
     actions,
     spec.id,
     spec.priority,
+    spec.displayPriority,
     spec.value,
     spec.hasContent,
     spec.minHeight,
@@ -343,7 +345,7 @@ export function useRailSlot(spec: RailCardSpec): RailSlotState {
         visible: spec.hasContent,
         mode: "expanded",
         height: spec.maxHeight,
-        order: spec.priority,
+        order: spec.displayPriority ?? spec.priority,
         omitFiller: false,
         narrow: false,
       };

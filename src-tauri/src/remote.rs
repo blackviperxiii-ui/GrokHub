@@ -3,9 +3,10 @@
 //! device can use this computer's GrokHub (`ui/src/transport.ts`). The
 //! protocol is in docs/cross-platform/README.md (Phase 5).
 //!
-//! - Every API call and the event stream need the pairing code, a fresh
+//! - Every API call and the event stream need a remembered phone's token or
+//!   the pairing code, a fresh
 //!   random one each time web access turns on. It's never saved, so quitting
-//!   GrokHub or turning web access off ends every pairing. After [`IDLE`]
+//!   GrokHub or turning web access off ends every pairing made with it. After [`IDLE`]
 //!   with no paired browser using it, the code is swapped for a new one and
 //!   every short-lived browser has to pair again. A remembered phone keeps
 //!   its token, streams, and chats.
@@ -107,6 +108,8 @@ pub const WEB_COMMANDS: &[&str] = &[
     // The decision inbox: a browser sees and answers only its own chats' asks.
     "decision_inbox",
     "answer_inbox",
+    "agent_inbox",
+    "agent_inbox_action",
     "reply_pick",
     // Pasted or dropped files only; the picker and paths stay on the computer.
     "stage_attachment",
@@ -2032,6 +2035,8 @@ mod tests {
             "delete_personality",
             "get_playbooks",
             "save_playbook",
+            "draft_playbook",
+            "cancel_playbook_draft",
             "duplicate_playbook",
             "reset_playbook",
             "workflow_save",
@@ -2168,6 +2173,16 @@ mod tests {
             "wait_openrouter_sign_in",
             "stop_openrouter_sign_in",
             "openrouter_sign_in_status",
+            "start_openrouter_code_sign_in",
+            "finish_openrouter_code_sign_in",
+            "connect_openrouter_key",
+            "disconnect_openrouter",
+            "check_openrouter",
+            "free_requests",
+            "local_model_ready",
+            "pick_openrouter_model",
+            "refresh_openrouter_models",
+            "set_openrouter_retain",
             "chatgpt_plan_status",
             "start_chatgpt_sign_in",
             "wait_chatgpt_sign_in",
@@ -2188,7 +2203,7 @@ mod tests {
         }
     }
 
-    /// Every Code tab command runs code, pushes, deploys or reads the project
+    /// Every project chat command runs code, pushes, deploys or reads the project
     /// on the computer: none is a web command. The names are read from the
     /// window's own handler list, so a new one is covered the day it is added.
     #[test]
@@ -2212,9 +2227,21 @@ mod tests {
             "code_range_diff",
             "code_range_undo",
             "code_range_keep",
+            "code_range_hunk",
+            "code_range_undo_all",
+            "code_rewind_steps",
+            "code_rewind_restore",
             "code_projects",
             "code_ship_run",
             "code_new_branch",
+            "code_revert_list",
+            "code_revert_plan",
+            "code_revert_run",
+            "code_conflicts",
+            "code_conflict_pick",
+            "code_conflict_resolved",
+            "code_session_left",
+            "code_session_resume",
             "save_code_ship",
         ] {
             assert!(code.contains(&name), "{name} is missing from {code:?}");
@@ -2227,8 +2254,6 @@ mod tests {
             "code_project_link_remote",
             "code_project_set_branch",
             "code_project_rules",
-            "code_session_left",
-            "code_session_resume",
             "code_repo",
             "code_diff",
             "code_builtins",
@@ -2236,9 +2261,6 @@ mod tests {
             "claude_sessions_list",
             "claude_session_import",
             "claude_session_pick",
-            "code_revert_list",
-            "code_revert_plan",
-            "code_revert_run",
         ] {
             assert!(
                 !handlers
@@ -2265,11 +2287,13 @@ mod tests {
     /// its own handler list, so a new one is refused the day it is added.
     #[test]
     fn only_the_reviewed_commands_are_on_the_web_list() {
-        const REVIEWED: [&str; 121] = [
+        const REVIEWED: [&str; 124] = [
             "add_automation",
             "add_memory",
             "add_personal_fact",
             "add_suggested_automation",
+            "agent_inbox",
+            "agent_inbox_action",
             "answer_elicit",
             "answer_inbox",
             "apply_memory_raw_tidy",
@@ -2339,6 +2363,7 @@ mod tests {
             "pulse_remind",
             "pulse_restore_saved",
             "pulse_saved",
+            "pulse_set_variety",
             "pulse_tidy_move",
             "pulse_tidy_preview",
             "pulse_unsave",

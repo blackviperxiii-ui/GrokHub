@@ -34,10 +34,11 @@ describe("LivingWall", () => {
 
   it("says why a save failed and keeps the old state", async () => {
     api.getLivingWall.mockResolvedValue({ on: true });
-    api.setLivingWall.mockRejectedValue("app.json: read-only");
+    api.setLivingWall.mockRejectedValue(new Error("app.json: read-only"));
     render(<LivingWall />);
     await userEvent.click(await screen.findByRole("switch", { name: LIVING_WALL_TITLE }));
-    expect(await screen.findByRole("status")).toHaveTextContent("app.json: read-only");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^app\.json: read-only$/);
+    expect(screen.getByRole("switch", { name: LIVING_WALL_TITLE })).toBeEnabled();
     expect(screen.getByRole("switch", { name: LIVING_WALL_TITLE })).toHaveAttribute("aria-checked", "true");
   });
 

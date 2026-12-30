@@ -793,15 +793,6 @@
   border: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
 }
 
-.workboard.page-shell .work-chat-line {
-  padding: var(--space-4) var(--space-8);
-  border-radius: var(--radius-xs);
-}
-
-.workboard.page-shell .work-chat-line.user {
-  background: color-mix(in srgb, var(--raised) 85%, var(--bg));
-}
-
 .workboard.page-shell .work-triage {
   gap: var(--space-8);
 }
@@ -1531,11 +1522,21 @@
 }
 
 .workflows .workflow-editor,
+.playbooks .playbook-new,
 .playbooks .playbook-editor {
   gap: var(--space-12);
   padding: var(--space-16);
   border-color: color-mix(in srgb, var(--red) 42%, var(--border));
   box-shadow: var(--elev-2);
+}
+
+.playbooks .playbooks-new-row {
+  display: flex;
+}
+
+.playbooks .playbook-new,
+.playbooks .playbook-editor {
+  height: auto;
 }
 
 .workflows .workflow-editor-title {

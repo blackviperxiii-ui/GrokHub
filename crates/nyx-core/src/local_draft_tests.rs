@@ -402,11 +402,13 @@ fn the_bench_keeps_a_drafter_at_40_percent_and_10_percent_faster() {
         tok_s: 20.0,
         drafted: 0,
         accepted: 0,
+        ..Default::default()
     };
     let fast = Timing {
         tok_s: 28.0,
         drafted: 200,
         accepted: 124,
+        ..Default::default()
     };
     let v = judge(&plain, &fast);
     assert!(v.keep);
@@ -423,6 +425,7 @@ fn the_bench_keeps_a_drafter_at_40_percent_and_10_percent_faster() {
             tok_s: 21.0,
             drafted: 200,
             accepted: 150,
+            ..Default::default()
         },
     );
     assert!(!flat.keep);
@@ -437,6 +440,7 @@ fn the_bench_keeps_a_drafter_at_40_percent_and_10_percent_faster() {
             tok_s: 30.0,
             drafted: 200,
             accepted: 70,
+            ..Default::default()
         },
     );
     assert!(!wild.keep);
@@ -447,6 +451,7 @@ fn the_bench_keeps_a_drafter_at_40_percent_and_10_percent_faster() {
             tok_s: 22.0,
             drafted: 100,
             accepted: 40,
+            ..Default::default()
         },
     );
     assert!(edge.keep, "{edge:?}");
@@ -456,13 +461,15 @@ fn the_bench_keeps_a_drafter_at_40_percent_and_10_percent_faster() {
 
 #[test]
 fn timings_come_from_the_servers_reply() {
-    let body = r#"{"choices":[{"message":{"content":"hi"}}],"timings":{"predicted_n":128,"predicted_per_second":31.5,"draft_n":96,"draft_n_accepted":61}}"#;
+    let body = r#"{"choices":[{"message":{"content":"hi"}}],"timings":{"prompt_n":40,"cache_n":10,"predicted_n":128,"predicted_per_second":31.5,"draft_n":96,"draft_n_accepted":61}}"#;
     assert_eq!(
         parse_timings(body),
         Some(Timing {
             tok_s: 31.5,
             drafted: 96,
-            accepted: 61
+            accepted: 61,
+            reply_tokens: 128,
+            context_tokens: 50,
         })
     );
     assert_eq!(
@@ -470,7 +477,8 @@ fn timings_come_from_the_servers_reply() {
         Some(Timing {
             tok_s: 12.0,
             drafted: 0,
-            accepted: 0
+            accepted: 0,
+            ..Default::default()
         })
     );
     assert_eq!(parse_timings(r#"{"choices":[]}"#), None);
@@ -495,6 +503,7 @@ fn verdicts_are_kept_per_device_and_pair() {
         acceptance: 0.6,
         gain: 1.3,
         retest_at: None,
+        plain_tok_s: None,
     };
     save_verdict(&dir, &key, v).unwrap();
     save_verdict(&dir, "cpu|a|b", Verdict { keep: false, ..v }).unwrap();
@@ -639,6 +648,7 @@ fn live_replies_turn_a_drafter_off_only_after_twenty_poor_ones() {
         tok_s: 30.0,
         drafted: 100,
         accepted: 30,
+        ..Default::default()
     };
     let mut live = Live::default();
     // Replies that drafted nothing don't count.
@@ -647,11 +657,11 @@ fn live_replies_turn_a_drafter_off_only_after_twenty_poor_ones() {
         accepted: 0,
         ..poor
     };
-    assert_eq!(live.add(&plain, 0), None);
+    assert_eq!(live.add(&plain, None, 0), None);
     for _ in 1..LIVE_REPLIES {
-        assert_eq!(live.add(&poor, 0), None);
+        assert_eq!(live.add(&poor, None, 0), None);
     }
-    let v = live.add(&poor, 1_000).expect("off after twenty");
+    let v = live.add(&poor, None, 1_000).expect("off after twenty");
     assert!(!v.keep && (v.acceptance - 0.3).abs() < 1e-9);
     assert_eq!(v.retest_at, Some(1_000 + RETEST_SECS));
     assert!(!v.standing(1_000 + RETEST_SECS), "due for a new test");
@@ -662,14 +672,88 @@ fn live_replies_turn_a_drafter_off_only_after_twenty_poor_ones() {
         ..poor
     };
     for _ in 0..LIVE_REPLIES {
-        assert_eq!(live.add(&good, 0), None);
+        assert_eq!(live.add(&good, None, 0), None);
+    }
+}
+
+/// The measured MTP regression: 37.48 tok/s drafted, 45.14 alone.
+#[test]
+fn a_pair_17_percent_slower_is_a_regression_however_many_guesses_it_kept() {
+    let at = |tok_s| Timing {
+        tok_s,
+        drafted: 100,
+        accepted: 77,
+        ..Default::default()
+    };
+    let v = judge(&at(45.14), &at(37.48));
+    assert!(!v.keep && v.regressed(), "{v:?}");
+    assert_eq!(v.plain_tok_s, Some(45.14));
+    assert_eq!(
+        verdict_line("Gemma 4 26B heads", &v),
+        "Gemma 4 26B heads made replies 17% slower (77% of its guesses were kept), so Nyx Agent turned it off."
+    );
+    assert!(!judge(&at(100.0), &at(84.0)).regressed(), "16% slower");
+    assert!(judge(&at(100.0), &at(83.0)).regressed(), "17% slower");
+    // Off for a week, then tested again; other results stand.
+    assert_eq!(v.with_retest(1_000).retest_at, Some(605_800));
+    assert_eq!(
+        judge(&at(45.0), &at(45.0)).with_retest(1_000).retest_at,
+        None
+    );
+    // A pair that never ran has no speed to judge.
+    let unmeasured = Verdict { gain: 0.0, ..v };
+    assert!(!unmeasured.regressed());
+}
+
+#[test]
+fn ten_slow_live_replies_turn_a_kept_pair_off_though_its_guesses_are_kept() {
+    let slow = Timing {
+        tok_s: 37.48,
+        drafted: 100,
+        accepted: 77,
+        reply_tokens: 200,
+        context_tokens: 500,
+    };
+    let mut live = Live::default();
+    // Too short, or after a long chat: neither compares with the speed test.
+    for other in [
+        Timing {
+            reply_tokens: 31,
+            ..slow
+        },
+        Timing {
+            context_tokens: 2_049,
+            ..slow
+        },
+    ] {
+        for _ in 0..9 {
+            assert_eq!(live.add(&other, Some(45.14), 0), None);
+        }
+    }
+    let mut live = Live::default();
+    for _ in 0..9 {
+        assert_eq!(live.add(&slow, Some(45.14), 0), None);
+    }
+    let v = live
+        .add(&slow, Some(45.14), 1_000)
+        .expect("off at the tenth");
+    assert!(!v.keep && v.regressed(), "{v:?}");
+    assert_eq!(v.retest_at, Some(1_000 + RETEST_SECS));
+    // As fast as alone, or without a plain speed to compare with, it stays.
+    let even = Timing {
+        tok_s: 45.14,
+        ..slow
+    };
+    for _ in 0..40 {
+        assert_eq!(live.add(&even, Some(45.14), 0), None);
+        assert_eq!(live.add(&slow, None, 0), None);
     }
 }
 
 #[test]
 fn a_verdict_saved_before_retests_still_loads_and_stands() {
     let v: Verdict = serde_json::from_str(r#"{"keep":true,"acceptance":0.6,"gain":1.3}"#).unwrap();
-    assert_eq!(v.retest_at, None);
+    assert_eq!((v.retest_at, v.plain_tok_s), (None, None));
     assert!(v.standing(u64::MAX));
 }
 
@@ -742,6 +826,7 @@ fn concurrent_verdict_saves_keep_all_entries() {
                     acceptance: 0.6,
                     gain: 1.3,
                     retest_at: None,
+                    plain_tok_s: None,
                 };
                 save_verdict(&d, &format!("dev|m{i}|d{i}"), v).unwrap();
             })

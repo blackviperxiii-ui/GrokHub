@@ -37,6 +37,11 @@ exactly what you need and stopping.";
 /// takes the route the refusal named.
 pub const REDIRECT_REFUSALS: u32 = 48;
 
+/// Consecutive steps hitting the exact same redirect alternative before the
+/// model gets [`REDIRECT_NOTE`] early. The run still goes on: only
+/// [`REDIRECT_REFUSALS`] makes such steps count toward the stop.
+pub const SAME_REDIRECT_ESCALATE: u32 = 3;
+
 /// What the chat shows when the run stops at [`STOP_AFTER`].
 pub const STOP_NOTE: &str = "I stopped here: my last steps kept failing, repeating or finding \
 nothing new. Say continue with a hint (or what changed) and I'll try a different way.";
@@ -76,11 +81,10 @@ impl Did {
             return Self::Nothing;
         }
         match name {
-            "write"
-            | "search_replace"
-            | crate::tools::control::MERGE_WORK
-            | "spawn_subagent"
-            | "send_subagent_message" => Self::Changed,
+            n if crate::tools::file_ops::is_file_change(n) => Self::Changed,
+            crate::tools::control::MERGE_WORK | "spawn_subagent" | "send_subagent_message" => {
+                Self::Changed
+            }
             TASK_READ if waited(arguments, &output.text) => Self::Waited,
             "run_terminal_command" => shell(arguments),
             "screenshot" => Self::Looked,
@@ -164,6 +168,12 @@ pub struct Stall {
     redirected_calls: usize,
     /// Steps in a row of nothing but such refusals.
     redirected_steps: u32,
+    /// Alternative keys seen on this step's redirected refusals.
+    step_redirect_keys: Vec<String>,
+    /// Last step's redirect alternative key and how many consecutive steps
+    /// repeated that exact same alternative.
+    last_redirect_key: Option<String>,
+    same_redirect_streak: u32,
 }
 
 impl Stall {
@@ -183,14 +193,35 @@ impl Stall {
     /// A call of the step was turned back and the refusal named another route
     /// (a code-only tool in Chat, a command outside the user's PC, a tool the
     /// job does not offer). The model is redirected, not stalled.
+    #[cfg(test)]
     pub fn note_redirected(&mut self) {
         self.redirected_calls += 1;
+    }
+
+    /// Tag a redirected refusal with its alternative key (e.g. tool name or
+    /// refusal class). Repeating the exact same alternative
+    /// [`SAME_REDIRECT_ESCALATE`] steps in a row brings the redirect note
+    /// early, without counting toward the stop.
+    pub fn note_redirected_for(&mut self, alternative_key: &str) {
+        self.redirected_calls += 1;
+        let key = alternative_key.trim();
+        if !key.is_empty() {
+            self.step_redirect_keys.push(key.to_string());
+        }
+    }
+
+    /// True when the last step hit [`SAME_REDIRECT_ESCALATE`] consecutive
+    /// repeats of the same redirect alternative.
+    #[cfg(test)]
+    pub fn repeated_same_redirect(&self) -> bool {
+        self.same_redirect_streak >= SAME_REDIRECT_ESCALATE
     }
 
     /// The step's `calls` all ended, refused ones too.
     pub fn after_step(&mut self, calls: usize) -> Verdict {
         let worked = std::mem::take(&mut self.worked);
         let redirected = std::mem::take(&mut self.redirected_calls);
+        let step_keys = std::mem::take(&mut self.step_redirect_keys);
         let waits = std::mem::take(&mut self.waits);
         let news = std::mem::take(&mut self.news);
         if worked {
@@ -198,13 +229,37 @@ impl Stall {
             self.redirected = false;
             self.quiet = 0;
             self.redirected_steps = 0;
+            self.last_redirect_key = None;
+            self.same_redirect_streak = 0;
             return Verdict::Go;
         }
         if redirected > 0 && redirected >= calls {
             self.redirected_steps = self.redirected_steps.saturating_add(1);
+            let same_alt_escalate =
+                if !step_keys.is_empty() && step_keys.iter().all(|k| k == &step_keys[0]) {
+                    let key = &step_keys[0];
+                    if self.last_redirect_key.as_deref() == Some(key.as_str()) {
+                        self.same_redirect_streak = self.same_redirect_streak.saturating_add(1);
+                    } else {
+                        self.last_redirect_key = Some(key.clone());
+                        self.same_redirect_streak = 1;
+                    }
+                    self.same_redirect_streak >= SAME_REDIRECT_ESCALATE
+                } else {
+                    self.last_redirect_key = None;
+                    self.same_redirect_streak = 0;
+                    false
+                };
+            if same_alt_escalate && !self.redirected {
+                self.redirected = true;
+                return Verdict::Redirect(REDIRECT_NOTE);
+            }
             if self.redirected_steps <= REDIRECT_REFUSALS {
                 return Verdict::Go;
             }
+        } else {
+            self.last_redirect_key = None;
+            self.same_redirect_streak = 0;
         }
         // A step that only waited leaves the count as it was, until such
         // steps have brought nothing new for long.
@@ -241,12 +296,7 @@ impl Stall {
 fn failure_target(tool: &str, args: &str) -> String {
     let value: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
     crate::tools::tool_path_arg(tool, &value)
-        .or_else(|| {
-            value
-                .get("command")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        })
+        .or_else(|| crate::tools::shell::command_with_dir(&value))
         .unwrap_or_else(|| args.trim().to_string())
         .trim()
         .to_string()
@@ -361,7 +411,7 @@ impl StallTracker {
     }
 
     /// Move up one rung for a stall the run loop saw outside the tracker, such
-    /// as the Code tab's failure streak or idle clock.
+    /// as project chat's failure streak or idle clock.
     pub fn note_external(&mut self, cause: &str) -> RecoveryStep {
         self.advance(cause, 1)
     }
@@ -410,7 +460,8 @@ impl StallTracker {
             // nothing about the route.
             if output
                 .error_kind
-                .is_some_and(crate::tools::ToolErrorKind::is_transient) {
+                .is_some_and(crate::tools::ToolErrorKind::is_transient)
+            {
                 return None;
             }
             // A kind's first line is the same generic hint for every target,
@@ -419,7 +470,13 @@ impl StallTracker {
             let (how, key_target) = match output.error_kind {
                 Some(kind) => (kind.as_str().to_string(), target.clone()),
                 None => (
-                    output.text.lines().next().unwrap_or("error").trim().to_string(),
+                    output
+                        .text
+                        .lines()
+                        .next()
+                        .unwrap_or("error")
+                        .trim()
+                        .to_string(),
                     String::new(),
                 ),
             };
@@ -449,12 +506,37 @@ impl StallTracker {
         }
 
         self.failures.remove(&(tool.trim().to_string(), target));
-        self.failures.remove(&(tool.trim().to_string(), String::new()));
+        self.failures
+            .remove(&(tool.trim().to_string(), String::new()));
         if matches!(did, Did::Changed | Did::Worked) {
             self.ladder_rung = 0;
             self.pending_hint = None;
         }
         None
+    }
+
+    /// [`Self::note_call`] for one call of a parallel batch, with `recovery` shared
+    /// by the whole batch. Every outcome is recorded, but the ladder moves one rung
+    /// at most: the model wrote these calls together, before it saw any hint.
+    pub fn note_batched_call(
+        &mut self,
+        tool: &str,
+        args: &str,
+        did: Did,
+        output: &ToolOutput,
+        recovery: &mut Option<RecoveryStep>,
+    ) {
+        let rung = self.ladder_rung;
+        let hint = self.pending_hint.clone();
+        let cause = self.last_cause.clone();
+        let step = self.note_call(tool, args, did, output);
+        if recovery.is_none() {
+            *recovery = step;
+        } else if step.is_some() {
+            self.ladder_rung = rung;
+            self.pending_hint = hint;
+            self.last_cause = cause;
+        }
     }
 
     /// Observe round-end todo counts. Only advances when open todos exist with zero completions.
@@ -591,6 +673,40 @@ mod tests {
         }
         assert_eq!(verdicts.first(), Some(&Verdict::Go));
         assert_eq!(verdicts.last(), Some(&Verdict::Stop));
+    }
+
+    #[test]
+    fn repeated_same_alternative_redirects_escalate_early() {
+        let mut stall = Stall::default();
+        for _ in 0..(SAME_REDIRECT_ESCALATE - 1) {
+            stall.note_redirected_for("scope:repo_map");
+            assert_eq!(stall.after_step(1), Verdict::Go);
+            assert!(!stall.repeated_same_redirect());
+        }
+        stall.note_redirected_for("scope:repo_map");
+        assert_eq!(stall.after_step(1), Verdict::Redirect(REDIRECT_NOTE));
+        assert!(stall.repeated_same_redirect());
+
+        // Switching to a different alternative resets the same-alternative streak.
+        stall.note_redirected_for("scope:lsp");
+        assert_eq!(stall.after_step(1), Verdict::Go);
+        assert!(!stall.repeated_same_redirect());
+    }
+
+    #[test]
+    fn the_same_redirect_over_and_over_gets_one_early_note_and_the_usual_bound() {
+        let mut stall = Stall::default();
+        let verdicts: Vec<Verdict> = (0..60)
+            .map(|_| {
+                stall.note_redirected_for("repeat:read_file");
+                stall.after_step(1)
+            })
+            .collect();
+        let at = |want: Verdict| -> Vec<usize> {
+            (1..=60).filter(|n| verdicts[n - 1] == want).collect()
+        };
+        assert_eq!(at(Verdict::Redirect(REDIRECT_NOTE)), [3]);
+        assert_eq!(at(Verdict::Stop), [60]);
     }
 
     #[test]

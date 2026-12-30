@@ -208,17 +208,83 @@ pub struct TodoWire {
     pub verification: Option<TodoVerification>,
 }
 
+/// How a provider gave its thinking, when that isn't the model's own words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThoughtSource {
+    /// The provider's summary of the thinking.
+    Summary,
+    /// The provider hid the thinking and said so. There are no words.
+    Redacted,
+}
+
+/// A piece of thinking, or one of the app's own notes shown among it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Thought {
+    pub text: String,
+    /// `None` for the model's own words and for the app's notes.
+    pub source: Option<ThoughtSource>,
+}
+
+impl Thought {
+    pub fn summary(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            source: Some(ThoughtSource::Summary),
+        }
+    }
+
+    pub fn redacted() -> Self {
+        Self {
+            text: String::new(),
+            source: Some(ThoughtSource::Redacted),
+        }
+    }
+
+    pub fn is_redacted(&self) -> bool {
+        self.source == Some(ThoughtSource::Redacted)
+    }
+
+    /// Nothing to show: no words, and no word that they were hidden.
+    pub fn is_blank(&self) -> bool {
+        self.text.trim().is_empty() && !self.is_redacted()
+    }
+}
+
+impl From<String> for Thought {
+    fn from(text: String) -> Self {
+        Self { text, source: None }
+    }
+}
+
+impl From<&str> for Thought {
+    fn from(text: &str) -> Self {
+        text.to_string().into()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AcpEvent {
     Ready {
         session_id: String,
     },
-    Thought(String),
+    Thought(Thought),
     Text(String),
     /// The current attempt's streamed text is dropped. The host cuts the
     /// reply back to its length before that attempt.
     DraftDropped,
+    /// The reply stopped partway; what was shown of it stays. `resuming`: it
+    /// goes on by itself.
+    Interrupted {
+        resuming: bool,
+    },
     Tool(ToolCard),
+    /// Output a running shell command just wrote, for the open tool row
+    /// `id`. The [`AcpEvent::Tool`] that ends the call replaces it.
+    ToolOutput {
+        id: String,
+        chunk: String,
+    },
     Plan(String),
     /// Live todo list snapshot emitted whenever `todo_write` or workflow seeding runs.
     Todos(Vec<TodoWire>),
@@ -267,11 +333,13 @@ pub enum AcpEvent {
         replaced_text: Option<String>,
     },
     /// A rate-limit wait on the lead turn (`helper` empty) or one helper.
-    /// `state` is `retrying`, `recovered`, or `cleared`.
+    /// `state` is `retrying`, `recovered`, or `cleared`. `wait_ms` is how long
+    /// a known wait takes.
     Retry {
         helper: Option<String>,
         attempt: u32,
         state: String,
+        wait_ms: Option<u64>,
     },
     Done {
         stop_reason: String,
@@ -896,7 +964,7 @@ pub fn parse_session_update(params: &Value) -> Option<AcpEvent> {
             if t.is_empty() {
                 None
             } else {
-                Some(AcpEvent::Thought(t))
+                Some(AcpEvent::Thought(t.into()))
             }
         }
         "tool_call" | "tool_call_update" => Some(AcpEvent::Tool(parse_tool_card(update))),

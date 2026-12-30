@@ -36,12 +36,20 @@ describe("parseDiff", () => {
     ]);
   });
 
+  it("keeps each hunk as git wrote it, so the backend can find it again", () => {
+    expect(parseDiff(GIT).hunks.map((h) => h.raw)).toEqual([
+      "@@ -3,4 +3,4 @@ export function app() {\n const a = 1;\n-const foo = 2;\n+const bar = 2;\n return a;",
+      "@@ -20 +20,2 @@\n }\n+export default app;\n\\ No newline at end of file",
+    ]);
+  });
+
   it("reads a diff with no @@ line as one hunk from line 1", () => {
     const { notes, hunks } = parseDiff("-old\n+new\n");
     expect(notes).toEqual([]);
     expect(hunks).toEqual([
       {
         header: "",
+        raw: "-old\n+new",
         lines: [
           { kind: "del", text: "old", old: 1, new: null },
           { kind: "add", text: "new", old: null, new: 1 },

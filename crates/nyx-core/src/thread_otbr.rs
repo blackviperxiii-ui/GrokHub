@@ -495,17 +495,17 @@ pub fn dongle_suggestions() -> Vec<DongleSuggestion> {
     vec![
         DongleSuggestion {
             name: "Home Assistant Connect ZBT-2".into(),
-            note: "First choice: dedicated USB IDs and official OpenThread RCP firmware.".into(),
+            note: "First choice: dedicated USB IDs and official Thread adapter firmware.".into(),
         },
         DongleSuggestion {
             name: "Home Assistant Connect ZBT-1 (SkyConnect)".into(),
-            note: "Second choice: Silicon Labs EFR32MG21 with official OpenThread RCP firmware."
+            note: "Second choice: Silicon Labs EFR32MG21 with official Thread adapter firmware."
                 .into(),
         },
         DongleSuggestion {
             name: "Nordic nRF52840 Dongle".into(),
             note:
-                "Developer option: requires USB_trans RCP firmware built with -DOT_BOOTLOADER=USB."
+                "Developer option: requires USB Thread adapter firmware built with -DOT_BOOTLOADER=USB."
                     .into(),
         },
     ]
@@ -596,7 +596,7 @@ pub fn decide_otbr(
                 message: "Use your existing Google or Apple border router. Nyx Agent cannot run a Thread border router on Windows because OpenThread Border Router has no native Windows port and Docker Desktop cannot send IPv6 Router Advertisements onto the LAN. If you have no border router yet, use WSL2 (with usbipd-win) or a cheap Raspberry Pi.".into(),
                 options: vec![
                     "Use your existing Google or Apple border router (Nest Hub, Apple TV, or HomePod)".into(),
-                    "WSL2 with usbipd-win (attach USB RCP to Linux inside WSL2)".into(),
+                    "WSL2 with usbipd-win (attach a Thread USB adapter to Linux inside WSL2)".into(),
                     "A cheap Raspberry Pi running OpenThread Border Router or Home Assistant".into(),
                 ],
             },
@@ -605,7 +605,7 @@ pub fn decide_otbr(
 
     if has_thread_devices {
         return OtbrDecision::SuggestDongle {
-            message: "Thread devices were found, but no Thread border router or USB Thread radio is present. Plug in a Thread RCP dongle (or use an Apple/Google border router).".into(),
+            message: "Thread devices were found, but no Thread border router or Thread USB adapter is plugged in. Plug in a Thread USB adapter (or use an Apple/Google border router).".into(),
             recommendations: dongle_suggestions(),
         };
     }
@@ -1111,6 +1111,8 @@ mod tests {
                 assert!(message.contains("WSL2"));
                 assert!(message.contains("Raspberry Pi"));
                 assert_eq!(options.len(), 3);
+                assert!(options.iter().any(|o| o.contains("Thread USB adapter")));
+                assert!(options.iter().all(|o| !o.contains("RCP")));
             }
             other => panic!("expected WindowsUnsupported, got {other:?}"),
         }
@@ -1119,10 +1121,14 @@ mod tests {
         let suggest = decide_otbr(TargetOs::Linux, &empty, &[], true, false, false, "eth0");
         match suggest {
             OtbrDecision::SuggestDongle {
-                recommendations, ..
+                message,
+                recommendations,
             } => {
+                assert!(message.contains("Thread USB adapter"));
+                assert!(!message.contains("RCP"));
                 assert!(recommendations.iter().any(|d| d.name.contains("ZBT-2")));
                 assert!(recommendations.iter().any(|d| d.name.contains("ZBT-1")));
+                assert!(recommendations.iter().all(|d| !d.note.contains("RCP")));
             }
             other => panic!("expected SuggestDongle, got {other:?}"),
         }

@@ -374,6 +374,8 @@ fn rx_9070_xt(os: &'static str) -> nyx_core::local_profile::LocalProfile {
             integrated: false,
             unified: false,
             driver: String::new(),
+            device_id: None,
+            gfx: None,
         }],
         cpu: CpuInfo::new(32, 16, 0, nyx_core::local_picker::CpuSimd::Avx2),
         ram_mb: 65_536,
@@ -422,4 +424,17 @@ fn the_windows_budget_reads_as_live_free_vram_and_counts_the_loaded_model() {
     assert_eq!(room_vram_mb(Some(p), now, 4_466), Some(9_000));
     assert_eq!(os_room_mb(Some(&rx_9070_xt("windows"))), None);
     assert_eq!(os_room_mb(Some(&rx_9070_xt("linux"))), None);
+}
+
+#[test]
+fn the_windows_budget_counts_only_the_cards_a_model_runs_on() {
+    let mut p = rx_9070_xt("windows");
+    p.gpus[0].free_vram_mb = Some(3_000);
+    let mut other = p.gpus[0].clone();
+    other.vendor = nyx_core::local_profile::GpuVendor::Nvidia;
+    other.name = "NVIDIA GeForce RTX 3060".into();
+    other.vram_mb = 12_288;
+    other.free_vram_mb = Some(11_000);
+    p.gpus.push(other);
+    assert_eq!(os_room_mb(Some(&p)), Some(3_000));
 }

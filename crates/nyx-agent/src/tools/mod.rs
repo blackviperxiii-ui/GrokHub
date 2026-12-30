@@ -1,5 +1,6 @@
 //! Workspace tools. `execute` stays read-only. `dispatch` runs the gated set.
 
+mod apply_patch;
 pub(crate) mod batch;
 pub(crate) mod blender;
 pub(crate) mod board_cards;
@@ -11,6 +12,8 @@ pub(crate) mod control;
 mod defs;
 mod desktop;
 pub(crate) mod fence;
+pub(crate) mod file_ops;
+pub(crate) mod free_modes;
 mod glob;
 mod grep;
 pub(crate) mod hangout;
@@ -20,12 +23,14 @@ pub(crate) mod home_matter;
 mod html_md;
 mod list_dir;
 pub(crate) mod local_ai;
-mod lock;
+pub(crate) mod lock;
 pub(crate) mod lsp;
 pub(crate) mod media;
 mod models_check;
 pub(crate) mod mods;
+mod multi_edit;
 pub(crate) mod output_budget;
+mod patch;
 mod pc_scope;
 pub(crate) mod ports;
 pub(crate) mod preference;
@@ -48,16 +53,22 @@ mod show_panel;
 pub(crate) mod spool;
 pub(crate) mod taint;
 pub(crate) mod talk;
+pub(crate) mod term_text;
 mod web_fetch;
 pub(crate) mod web_search;
 pub(crate) mod workspace_tools;
 mod write;
 
+#[cfg(test)]
+mod file_tools_tests;
+
 pub use registry::Settings as DeferredToolsSettings;
 #[cfg(test)]
-pub(crate) use schema_check::PLAIN_SCHEMA_ERROR;
-pub(crate) use schema_check::{schema_message, schema_miss};
-pub use set::{chat_code_tool_refusal, is_code_only_tool};
+pub(crate) use schema_check::unsupported_keywords;
+pub(crate) use schema_check::{
+    local_schema_miss, schema_message, PLAIN_SCHEMA_ERROR, SCHEMA_GAVE_UP, SCHEMA_MISS_START,
+};
+pub use set::{chat_code_tool_refusal, is_code_only_tool, is_project_nav_tool, PROJECT_NAV_TOOLS};
 pub use set::{
     schemas_for_job, tool_set_for_kind, tool_set_refusal, ToolSet, CHAT_CODE_TOOL_REFUSED,
     CHAT_FILE_TOOLS, CODE_ONLY_TOOLS, PC_TOOLS, TOOL_SET_OUTSIDE,
@@ -317,6 +328,8 @@ pub struct ToolCtx<'a> {
     pub owner: Option<&'a str>,
     /// Chat session id for deferred tool schema state (R4).
     pub session: Option<&'a str>,
+    /// Shows a shell command's output while it runs, on the calling thread.
+    pub live: Option<&'a dyn Fn(term_text::LiveChunk)>,
 }
 
 pub fn tool_schemas() -> Vec<Value> {
@@ -382,6 +395,7 @@ pub fn execute(workspace: &Path, session: &str, name: &str, arguments: &str) -> 
         tasks: None,
         owner: None,
         session: Some(session),
+        live: None,
     };
     dispatch_readonly(&ctx, name, &args)
 }
@@ -397,6 +411,8 @@ pub fn dispatch_for_job(
     arguments: &str,
     set: Option<&ToolSet>,
 ) -> ToolOutput {
+    #[cfg(test)]
+    output_budget::note_dispatch();
     if let Some(session) = ctx.session {
         registry::bind_session(session);
     }
@@ -435,31 +451,50 @@ pub fn dispatch_for_job(
     if name == show_panel::SHOW_PANEL {
         return show_panel::run(&args);
     }
+    if crate::temporal_memory::is_tool(name) {
+        return crate::self_manage::run_native(name, &args, ctx.session);
+    }
     if is_readonly(name) {
         return dispatch_readonly(ctx, name, &args);
     }
+    let sliced = print3d::prepare::SlicedFiles::before(name);
+    let output = dispatch_writing(ctx, set, name, &args);
+    sliced.announce(name);
+    output
+}
+
+fn dispatch_writing(
+    ctx: &ToolCtx<'_>,
+    set: Option<&ToolSet>,
+    name: &str,
+    args: &Value,
+) -> ToolOutput {
     if crate::self_manage::self_tool(name).is_some() {
         // Path E: the loop already asked `harness::decide` (via `decide_with`).
-        return crate::self_manage::run_native(name, &args, ctx.session);
+        return crate::self_manage::run_native(name, args, ctx.session);
     }
-    if let Some(output) = crate::mcp::try_dispatch(name, &args, ctx.stop) {
+    if let Some(output) = crate::mcp::try_dispatch(name, args, ctx.stop) {
         return output;
     }
     match name {
-        "write" => write::run(ctx.workspace, ctx.session, &args),
-        "search_replace" => search_replace::run(ctx.workspace, ctx.session, &args),
-        "run_terminal_command" => run_shell_in(ctx, &args),
-        "kill_command_or_subagent" => control::kill(ctx.tasks.as_ref(), &args),
-        control::MERGE_WORK => control::merge(ctx, &args),
-        "monitor" => control::monitor(ctx, &args),
-        "scheduler_create" => control::scheduler_create(&args, ctx.session),
-        "scheduler_delete" => control::scheduler_delete(&args),
-        ptc::NAME => ptc::run(ctx, &args),
-        run_routine::NAME => run_routine::run(ctx, &args),
-        save_routine::NAME => save_routine::run(ctx, &args),
-        "connection_delete" => connections::delete(&args),
-        local_ai::SELFTEST => local_ai::selftest(&args),
-        mods::PREPARE => mods::run(name, &args),
+        file_ops::APPLY_PATCH => apply_patch::run(ctx.workspace, ctx.session, args),
+        file_ops::DELETE_FILE => file_ops::run_delete(ctx.workspace, ctx.session, args),
+        file_ops::MULTI_EDIT => multi_edit::run(ctx.workspace, ctx.session, args),
+        file_ops::RENAME_PATH => file_ops::run_rename(ctx.workspace, ctx.session, args),
+        "write" => write::run(ctx.workspace, ctx.session, args),
+        "search_replace" => search_replace::run(ctx.workspace, ctx.session, args),
+        "run_terminal_command" => run_shell_in(ctx, args),
+        "kill_command_or_subagent" => control::kill_in(ctx, args),
+        control::MERGE_WORK => control::merge(ctx, args),
+        "monitor" => control::monitor(ctx, args),
+        "scheduler_create" => control::scheduler_create(args, ctx.session),
+        "scheduler_delete" => control::scheduler_delete(args),
+        ptc::NAME => ptc::run(ctx, args),
+        run_routine::NAME => run_routine::run(ctx, args),
+        save_routine::NAME => save_routine::run(ctx, args),
+        "connection_delete" => connections::delete(args),
+        local_ai::SELFTEST => local_ai::selftest(args),
+        mods::PREPARE => mods::run(name, args),
         home_assistant::CALL_SERVICE
         | home_assistant::SET_POWER
         | home_assistant::SET_LEVEL
@@ -471,28 +506,33 @@ pub fn dispatch_for_job(
         | home_assistant::CLOSE_COVER
         | home_assistant::ARM
         | home_assistant::DISARM
-        | home_assistant::RUN_SCENE => home_assistant::run(name, &args),
+        | home_assistant::RUN_SCENE => home_assistant::run(name, args),
+        print3d::prepare::REPAIR | print3d::prepare::SLICE => {
+            print3d::prepare::run(ctx, name, args)
+        }
+        print3d::tune::TUNE => print3d::tune::run(ctx, args),
+        print3d::ledger::WRITE => print3d::ledger::run(ctx, name, args),
         print3d::ADD | print3d::UPLOAD | print3d::START | print3d::CONTROL => {
-            print3d::run(ctx, set, name, &args)
+            print3d::run(ctx, set, name, args)
         }
         blender::RUN_SCRIPT | blender::PREVIEW | blender::INSTALL_BRIDGE => {
-            blender::run(ctx, name, &args)
+            blender::run(ctx, name, args)
         }
-        cad::COMPILE | cad::GEN3D | cad::REPAIR_EXPORT => cad::run(ctx, name, &args),
-        crate::repair::APPLY_TOOL => crate::repair::apply_tool_run(&args),
-        crate::repair::UNDO_TOOL => crate::repair::undo_tool_run(&args),
-        "web_fetch" => web_fetch::run_with_ports(&args, ctx.workspace),
-        "web_search" => web_search::run_with_ports(&args, ctx.stop),
+        cad::COMPILE | cad::GEN3D | cad::REPAIR_EXPORT => cad::run(ctx, name, args),
+        crate::repair::APPLY_TOOL => crate::repair::apply_tool_run(args),
+        crate::repair::UNDO_TOOL => crate::repair::undo_tool_run(args),
+        "web_fetch" => web_fetch::run_with_ports(args, ctx.workspace),
+        "web_search" => web_search::run_with_ports(args, ctx.stop),
         "image_generate" | "image_edit" | "video_generate" | "video_edit" | "video_extend" => {
-            media::run_with_ports(name, &args, ctx.stop)
+            media::run_with_ports(name, args, ctx.stop)
         }
         LOOK_AT_SCREEN => match run_desktop(ctx) {
-            Some(desktop) => fence_desktop("screenshot", desktop.look(&args)),
+            Some(desktop) => fence_desktop("screenshot", desktop.look(args)),
             None => ToolOutput::err("There is no screen to look at here."),
         },
         "screenshot" | "screen_controls" | "click" | "set_control_text" | "move" | "drag"
         | "scroll" | "type" | "key" => match run_desktop(ctx) {
-            Some(desktop) => fence_desktop(name, desktop.call(name, &args)),
+            Some(desktop) => fence_desktop(name, desktop.call(name, args)),
             None => ToolOutput::err(*nyx_core::desktop_mcp::OFF_MSG),
         },
         other => {
@@ -522,10 +562,24 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if !background {
+        // Asking `stop` first lets a halt seen there reach the tasks.
+        let halted = || {
+            (ctx.stop)();
+            ctx.tasks
+                .as_ref()
+                .is_some_and(|hub| hub.is_halted_everywhere())
+        };
         // Where background tasks are on, a command that outlives its timeout
         // keeps running as one instead of being killed.
         let Some(tasks) = ctx.tasks.as_ref() else {
-            return shell::run_adoptable(ctx.workspace, ctx.session, args, ctx.stop, None);
+            return shell::run_adoptable(
+                ctx.workspace,
+                ctx.session,
+                args,
+                (ctx.stop, &halted),
+                None,
+                ctx.live,
+            );
         };
         let command = args
             .get("command")
@@ -533,7 +587,14 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
             .unwrap_or("")
             .to_string();
         let mut adopt = |proc| tasks.adopt(proc, ctx.workspace, &command, ctx.owner);
-        return shell::run_adoptable(ctx.workspace, ctx.session, args, ctx.stop, Some(&mut adopt));
+        return shell::run_adoptable(
+            ctx.workspace,
+            ctx.session,
+            args,
+            (ctx.stop, &halted),
+            Some(&mut adopt),
+            ctx.live,
+        );
     }
     let Some(tasks) = ctx.tasks.as_ref() else {
         return ToolOutput::err("background tasks are not available on this run");
@@ -546,10 +607,15 @@ fn run_shell_in(ctx: &ToolCtx<'_>, args: &Value) -> ToolOutput {
     if command.is_empty() {
         return ToolOutput::err("command is required");
     }
+    let run_in = match shell::working_dir(ctx.workspace, args) {
+        Ok(dir) => dir,
+        Err(why) => return ToolOutput::err(why),
+    };
     // Snapshot first, as a foreground command does, so `/rewind step` can
     // undo what it does to the tree.
     crate::file_checkpoint::before_shell(ctx.workspace, command);
-    match tasks.spawn_for(ctx.workspace, command, ctx.owner) {
+    let launch = shell::Launch::new(run_in.as_deref().unwrap_or(ctx.workspace), command, args);
+    match tasks.spawn_for(ctx.workspace, &launch, ctx.owner) {
         Ok(id) => ToolOutput::ok(format!("task id: {id}\nstatus: running")),
         Err(err) => ToolOutput::err(err),
     }
@@ -587,6 +653,9 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
     if name == show_panel::SHOW_PANEL {
         return show_panel::run(args);
     }
+    if matches!(name, "recall_memory" | "pulse_read") {
+        return crate::self_manage::run_native(name, args, ctx.session);
+    }
     match name {
         "read_file" => read_file::run(ctx.workspace, ctx.session, args),
         board_cards::NAME => board_cards::run(ctx.workspace, args),
@@ -620,6 +689,10 @@ fn dispatch_readonly(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
         | home_assistant::LIST_DEVICES
         | home_assistant::GET_STATE
         | home_assistant::LIST_SERVICES => home_assistant::run(name, args),
+        print3d::prepare::MODELS | print3d::prepare::INSPECT | print3d::prepare::PROFILES => {
+            print3d::prepare::run(ctx, name, args)
+        }
+        print3d::ledger::READ | print3d::ledger::HISTORY => print3d::ledger::run(ctx, name, args),
         print3d::PRINTERS | print3d::STATUS | print3d::PREFLIGHT => {
             print3d::run(ctx, None, name, args)
         }
@@ -663,24 +736,23 @@ pub fn args_parse(arguments: &str) -> bool {
 
 /// File and shell tools. A chat with no folder cannot run them.
 pub fn needs_workspace(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file"
-            | "list_dir"
-            | "grep"
-            | "glob"
-            | "lsp"
-            | "repo_map"
-            | "code_explore"
-            | "write"
-            | "search_replace"
-            | "run_terminal_command"
-            | "run_tool_script"
-            | "blender_run_script"
-            | cad::COMPILE
-            | cad::GEN3D
-            | cad::REPAIR_EXPORT
-    )
+    file_ops::is_file_change(name)
+        || matches!(
+            name,
+            "read_file"
+                | "list_dir"
+                | "grep"
+                | "glob"
+                | "lsp"
+                | "repo_map"
+                | "code_explore"
+                | "run_terminal_command"
+                | "run_tool_script"
+                | "blender_run_script"
+                | cad::COMPILE
+                | cad::GEN3D
+                | cad::REPAIR_EXPORT
+        )
 }
 
 /// No folder was picked, or the path is not a directory on disk.
@@ -811,7 +883,7 @@ pub fn full_path(raw: &str) -> Option<PathBuf> {
 /// are applied as the walk goes, every folder or file that exists is
 /// canonicalized, and a dangling symlink is followed to its target. What
 /// does not exist yet is kept as written.
-fn canonical_prefix(path: &Path) -> PathBuf {
+pub(crate) fn canonical_prefix(path: &Path) -> PathBuf {
     /// Symlinks followed before the rest is kept as written, as the OS caps
     /// a chain of links.
     const MAX_HOPS: usize = 40;
@@ -973,7 +1045,7 @@ pub(crate) fn dry_imagine_body(args: &Value) -> Result<Value, String> {
     Ok(media::build_media_call("image_generate", args)?.body)
 }
 
-pub use media::{imagine_client, run_media_tool, ImagineApi, ImagineSource};
+pub use media::{creative_cloud_image, imagine_client, run_media_tool, ImagineApi, ImagineSource};
 pub use show_panel::SHOW_PANEL;
 
 /// `web_fetch` and `web_search` outside a turn that installed the network:
@@ -1014,10 +1086,17 @@ pub fn str_field(v: &Value, key: &str) -> String {
 
 /// Path-touching tools that may surface nested folder rules.
 pub(crate) fn is_path_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file" | "list_dir" | "grep" | "lsp" | "search_replace" | "write"
-    )
+    file_ops::is_file_change(name) || matches!(name, "read_file" | "list_dir" | "grep" | "lsp")
+}
+
+/// Every path a path tool's call names: one, or all that a file change
+/// touches.
+pub(crate) fn tool_paths(name: &str, args: &Value) -> Vec<String> {
+    if file_ops::is_file_change(name) {
+        file_ops::changed_paths(name, args)
+    } else {
+        tool_path_arg(name, args).into_iter().collect()
+    }
 }
 
 /// Raw path argument for a path tool, if any.
@@ -1027,8 +1106,7 @@ pub(crate) fn tool_path_arg(name: &str, args: &Value) -> Option<String> {
     let keys: &[&str] = match name {
         "read_file" => &["target_file", "path", "file_path"],
         "list_dir" | "grep" | "lsp" => &["path"],
-        "search_replace" => &["file_path", "path", "target_file"],
-        "write" => &["path", "file_path", "target_file"],
+        "write" | "search_replace" => file_ops::path_keys(name),
         _ => return None,
     };
     for key in keys {
@@ -1229,6 +1307,7 @@ mod tests {
             tasks: Some(crate::tasks::TaskHub::new("tools-bg")),
             owner: None,
             session: None,
+            live: None,
         };
         let out = dispatch(
             &ctx,
@@ -1526,6 +1605,7 @@ mod tests {
                 tasks: None,
                 owner: None,
                 session,
+                live: None,
             };
             ["click", "look_at_screen"]
                 .iter()
@@ -1603,6 +1683,7 @@ mod tests {
                 tasks: None,
                 owner: None,
                 session,
+                live: None,
             };
             let out = dispatch(&ctx, run_routine::NAME, r#"{"name":"open-notes"}"#);
             let said: Vec<&str> = out.text.lines().collect();
@@ -1656,6 +1737,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some("chat-ws-test"),
+            live: None,
         };
         let wrote = dispatch(
             &ctx,
@@ -1680,6 +1762,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: None,
+            live: None,
         };
         dispatch(&ctx, tool, &args.to_string())
     }
@@ -1707,7 +1790,10 @@ mod tests {
             let name = store.file_name().unwrap();
             let sneaky = store.parent().unwrap().join("nope").join("..").join(name);
             let out = write_to(&cfg, &ws, &sneaky);
-            assert!(out.failed, "write tool should refuse to change consent files");
+            assert!(
+                out.failed,
+                "write tool should refuse to change consent files"
+            );
             assert_eq!(out.text, "only your click changes the consent files");
             assert_eq!(std::fs::read_to_string(&store).unwrap(), "{}");
             assert!(!store.parent().unwrap().join("nope").exists());
@@ -1848,9 +1934,15 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&marks).unwrap(), "notes.md\n");
         // A project's own files of these names are fine.
         let out = write_to(&cfg, &ws, &ws.join("trusted_folders.json"));
-        assert!(!out.failed, "write tool should write the project trusted_folders.json");
+        assert!(
+            !out.failed,
+            "write tool should write the project trusted_folders.json"
+        );
         let out = write_to(&cfg, &ws, &ws.join("grokhub/tainted-files"));
-        assert!(!out.failed, "write tool should write the project grokhub/tainted-files");
+        assert!(
+            !out.failed,
+            "write tool should write the project grokhub/tainted-files"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1891,6 +1983,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some(&scratch_id),
+            live: None,
         };
         let out = dispatch_readonly(
             &ctx,

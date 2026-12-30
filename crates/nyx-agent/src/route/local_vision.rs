@@ -8,7 +8,9 @@
 //! instead of failing.
 //!
 //! The projector is the catalog's `projector` row for the chat model, its
-//! file beside the model's. It loads only for a chat whose newest message
+//! file beside the model's, at the row's pinned size and SHA-256
+//! ([`verify_projector`]): another model's projector is refused, never
+//! loaded. It loads only for a chat whose newest message
 //! carries a picture ([`PictureGuard`]); an engine that refused it with a
 //! model keeps a lasting record ([`note_refused`]), so it isn't tried again
 //! until the engine changes.
@@ -29,8 +31,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use base64::Engine as _;
+use nyx_core::local_setup::{LocalModel, ModelKind};
 use nyx_core::model_registry::profile::ModelProfile;
 use nyx_core::model_registry::Registry;
 
@@ -143,13 +147,139 @@ pub fn waited() -> bool {
     PICTURE.with(Cell::get) == Picture::Waited
 }
 
-/// The catalog's vision projector for the chat model in `model`, when its
-/// file sits beside the model's (projectors download to the models folder).
-pub fn projector_file(model: &Path) -> Option<PathBuf> {
+/// Why a chat model has no vision projector to load. A picture launch is
+/// refused with this instead of loading a projector made for another model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectorRefusal {
+    /// The catalog pairs no projector with this model.
+    NotPaired,
+    /// Its projector (this file) isn't beside the model.
+    Missing(&'static str),
+    /// The file has the projector's name but isn't the pinned one: another
+    /// model's projector, or a damaged download.
+    Mismatch(&'static str),
+    /// The projector couldn't be read to check it.
+    Unreadable(&'static str),
+    /// This engine doesn't list `--mmproj`.
+    EngineTooOld,
+    /// This engine refused the projector with this model before ([`refused`]).
+    EngineRefused,
+}
+
+impl std::fmt::Display for ProjectorRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotPaired => write!(f, "this model has no vision projector, so it can't read pictures"),
+            Self::Missing(file) => write!(
+                f,
+                "this model's vision projector ({file}) isn't on disk; download it to read pictures"
+            ),
+            Self::Mismatch(file) => write!(
+                f,
+                "the vision projector {file} isn't the one made for this model; delete it and download it again"
+            ),
+            Self::Unreadable(file) => write!(f, "the vision projector {file} couldn't be read"),
+            Self::EngineTooOld => write!(f, "this local engine is too old to load a vision projector"),
+            Self::EngineRefused => write!(f, "this local engine couldn't load this model's vision projector"),
+        }
+    }
+}
+
+/// A projector file as it was when its SHA-256 was checked, and whether it
+/// matched. A changed file is checked again.
+type Checked = (u64, Option<std::time::SystemTime>, bool);
+static CHECKED: Mutex<BTreeMap<PathBuf, Checked>> = Mutex::new(BTreeMap::new());
+
+fn stamp(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let md = std::fs::metadata(path).ok()?;
+    md.is_file().then(|| (md.len(), md.modified().ok()))
+}
+
+/// The kept SHA-256 verdict on `path`, when the file hasn't changed since.
+fn checked(path: &Path, (len, modified): (u64, Option<std::time::SystemTime>)) -> Option<bool> {
+    let all = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    all.get(path)
+        .filter(|(l, m, _)| (*l, *m) == (len, modified))
+        .map(|(_, _, ok)| *ok)
+}
+
+fn keep_checked(path: &Path, (len, modified): (u64, Option<std::time::SystemTime>), ok: bool) {
+    CHECKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf(), (len, modified, ok));
+}
+
+/// Tests: count a stand-in projector file as the pinned one.
+#[cfg(all(test, unix))]
+pub(crate) fn trust_projector(path: &Path) {
+    keep_checked(path, stamp(path).expect("projector file"), true);
+}
+
+/// The catalog's projector row for the chat model in `model`, when the two
+/// rows name each other.
+fn projector_row(model: &Path) -> Option<&'static LocalModel> {
     let row = super::local_autoconfig::catalog_model_for(model)?;
-    let v = nyx_core::local_setup::model_by_id(row.projector?)?;
+    nyx_core::local_setup::model_by_id(row.projector?)
+        .filter(|v| v.kind == ModelKind::VisionProjector && v.pairs_with == Some(row.id))
+}
+
+/// The projector paired with the chat model in `model`: the catalog's file
+/// beside the model's (projectors download to the models folder), at its
+/// pinned size. Cheap enough for the planner; [`verify_projector`] also
+/// checks the hash, and a file that failed it is refused here from then on.
+pub fn projector_for(model: &Path) -> Result<PathBuf, ProjectorRefusal> {
+    let v = projector_row(model).ok_or(ProjectorRefusal::NotPaired)?;
     let path = model.with_file_name(v.file);
-    path.is_file().then_some(path)
+    check_size(&path, v)?;
+    Ok(path)
+}
+
+fn check_size(path: &Path, v: &LocalModel) -> Result<(), ProjectorRefusal> {
+    let at = stamp(path).ok_or(ProjectorRefusal::Missing(v.file))?;
+    match checked(path, at) {
+        Some(true) => Ok(()),
+        None if v.bytes.is_none_or(|b| b == at.0) => Ok(()),
+        None => Err(mismatched(path, at, v)),
+        Some(false) => Err(ProjectorRefusal::Mismatch(v.file)),
+    }
+}
+
+/// [`projector_for`], with the file's SHA-256 checked against the catalog's
+/// pin. The hash is read once per file per run, before anything loaded is
+/// stopped for the picture.
+pub fn verify_projector(model: &Path) -> Result<PathBuf, ProjectorRefusal> {
+    let v = projector_row(model).ok_or(ProjectorRefusal::NotPaired)?;
+    let path = model.with_file_name(v.file);
+    verify_file(&path, v)?;
+    Ok(path)
+}
+
+fn verify_file(path: &Path, v: &LocalModel) -> Result<(), ProjectorRefusal> {
+    check_size(path, v)?;
+    let at = stamp(path).ok_or(ProjectorRefusal::Missing(v.file))?;
+    if checked(path, at) == Some(true) {
+        return Ok(());
+    }
+    let sha = nyx_core::model_download::sha256_file(path)
+        .map_err(|_| ProjectorRefusal::Unreadable(v.file))?;
+    if !sha.eq_ignore_ascii_case(v.sha256) {
+        return Err(mismatched(path, at, v));
+    }
+    keep_checked(path, at, true);
+    Ok(())
+}
+
+/// Remember that `path` isn't the pinned projector, and log it this once.
+fn mismatched(
+    path: &Path,
+    at: (u64, Option<std::time::SystemTime>),
+    v: &LocalModel,
+) -> ProjectorRefusal {
+    keep_checked(path, at, false);
+    let why = ProjectorRefusal::Mismatch(v.file);
+    super::local_health::log("vision_off", Some(&why.to_string()));
+    why
 }
 
 /// Where the lasting record of projectors an engine refused lives, in the
@@ -498,6 +628,13 @@ fn clip_description(text: &str) -> Option<String> {
 
 fn describe_local(url: &str) -> Option<String> {
     let rt = super::local::runtime()?;
+    describe_with_local(rt.as_ref(), describe_input(url))
+}
+
+fn describe_with_local(
+    rt: &dyn super::local::LocalRuntime,
+    input: Vec<InputItem>,
+) -> Option<String> {
     if !rt.sees_pictures() {
         return None;
     }
@@ -505,7 +642,7 @@ fn describe_local(url: &str) -> Option<String> {
     let req = ResponsesRequest {
         model: "local".into(),
         effort: Some("low".into()),
-        input: describe_input(url),
+        input,
         conversation_id: HELPER_CLASS.into(),
         tools: Vec::new(),
         hosted_search: false,
@@ -516,6 +653,10 @@ fn describe_local(url: &str) -> Option<String> {
 }
 
 fn describe_online(url: &str, adult: bool) -> Option<String> {
+    describe_online_input(describe_input(url), adult)
+}
+
+fn describe_online_input(input: Vec<InputItem>, adult: bool) -> Option<String> {
     if !online_describe_allowed(adult) {
         return None;
     }
@@ -529,7 +670,7 @@ fn describe_online(url: &str, adult: bool) -> Option<String> {
     let req = ResponsesRequest {
         model: DEFAULT_MODEL.into(),
         effort: Some("low".into()),
-        input: describe_input(url),
+        input,
         conversation_id: HELPER_CLASS.into(),
         tools: Vec::new(),
         hosted_search: false,
@@ -549,15 +690,107 @@ fn describe_online(url: &str, adult: bool) -> Option<String> {
 }
 
 fn describe_input(url: &str) -> Vec<InputItem> {
+    picture_input(
+        url,
+        "Describe this picture for a model that cannot see it. Name the visible controls, the text, and where they sit. Keep it short.",
+    )
+}
+
+fn picture_input(url: &str, prompt: &str) -> Vec<InputItem> {
     vec![InputItem::Message {
         role: "user".into(),
         content: vec![
-            ContentPart::InputText(
-                "Describe this picture for a model that cannot see it. Name the visible controls, the text, and where they sit. Keep it short.".into(),
-            ),
+            ContentPart::InputText(prompt.to_string()),
             ContentPart::InputImage(url.to_string()),
         ],
     }]
+}
+
+/// Whether an installed local model can read pictures. Does not start a model.
+fn local_model_vision_installed() -> bool {
+    if !super::local::available() {
+        return false;
+    }
+    if super::local_sidecar::loaded().is_some_and(|l| {
+        l.launch.as_ref().is_some_and(|a| a.projector.is_some()) || projector_for(&l.model).is_ok()
+    }) {
+        return true;
+    }
+    let dir = crate::perm::app_config_dir();
+    let Some(paths) = super::local_sidecar::resolve_paths(&dir) else {
+        return false;
+    };
+    projector_for(&paths.model).is_ok()
+        || super::local_sidecar::on_disk(&dir)
+            .iter()
+            .any(|(_, model)| projector_for(model).is_ok())
+}
+
+/// Whether model tagging has a configured vision model. Does not start a model
+/// or contact an online service.
+pub fn model_vision_available(config_dir: &Path) -> bool {
+    local_model_vision_installed() || helper_enabled_in(config_dir)
+}
+
+/// Tag a rendered 3D model through `background:vision`: the local llama.cpp
+/// vision model first, then the online helper only when the user enabled it.
+/// `Ok(None)` means no vision model is available right now.
+pub fn tag_model(
+    config_dir: &Path,
+    png: &[u8],
+    prompt: &str,
+    online: &dyn Fn() -> Option<Box<dyn ModelClient>>,
+) -> Result<Option<nyx_core::pulse_models::visual::VisualTags>, String> {
+    let url = nyx_core::pulse_models::visual::data_url(png);
+    let local = || {
+        if !local_model_vision_installed() {
+            return None;
+        }
+        if super::local_sidecar::in_flight() > 0 || super::local_sidecar::code_holds_sidecar() {
+            return None;
+        }
+        let _picture = PictureGuard::set(true);
+        let rt = super::local::runtime()?;
+        describe_with_local(rt.as_ref(), picture_input(&url, prompt))
+    };
+    let remote = || {
+        if !helper_enabled_in(config_dir) || nyx_core::offline::enabled() {
+            return None;
+        }
+        // A busy local model should be retried later rather than sending the
+        // picture online.
+        if local_model_vision_installed()
+            && (super::local_sidecar::in_flight() > 0 || super::local_sidecar::code_holds_sidecar())
+        {
+            return None;
+        }
+        let client = online()?;
+        let cancel = CancelToken::default();
+        let _scope = HelperScope::bind(client.as_ref(), &cancel);
+        describe_online_input(picture_input(&url, prompt), false)
+    };
+    tag_with(local, remote)
+}
+
+fn tag_with(
+    local: impl FnOnce() -> Option<String>,
+    remote: impl FnOnce() -> Option<String>,
+) -> Result<Option<nyx_core::pulse_models::visual::VisualTags>, String> {
+    use nyx_core::pulse_models::visual::VisualTags;
+    let mut error = None;
+    if let Some(reply) = local() {
+        match VisualTags::parse(&reply) {
+            Ok(tags) => return Ok(Some(tags)),
+            Err(e) => error = Some(e),
+        }
+    }
+    if let Some(reply) = remote() {
+        return VisualTags::parse(&reply).map(Some);
+    }
+    match error {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
 }
 
 /// Same gates as [`reads_online`]: never an 18+ turn, Local only, sensitive
@@ -659,6 +892,66 @@ mod tests {
 
     fn img() -> ContentPart {
         ContentPart::InputImage("data:image/png;base64,YQ==".into())
+    }
+
+    #[test]
+    fn only_the_pinned_projector_of_this_model_is_loaded() {
+        let dir = crate::harness::test_dir("projector-pin");
+        let e4b = nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-q4_k").unwrap();
+        let model = dir.join(e4b.file);
+        const FILE: &str = "mmproj-Huihui-gemma-4-E4B-it-abliterated-BF16.gguf";
+        let place = |mb: u64| {
+            let f = std::fs::File::create(dir.join(FILE)).unwrap();
+            f.set_len(mb).unwrap();
+        };
+        assert_eq!(
+            projector_for(&model),
+            Err(ProjectorRefusal::Missing(FILE)),
+            "nothing on disk"
+        );
+        // The E2B's projector, saved under the E4B's name.
+        place(986_833_408);
+        assert_eq!(projector_for(&model), Err(ProjectorRefusal::Mismatch(FILE)));
+        assert_eq!(
+            projector_for(&model).unwrap_err().to_string(),
+            "the vision projector mmproj-Huihui-gemma-4-E4B-it-abliterated-BF16.gguf isn't the one made for this model; delete it and download it again"
+        );
+        // Its own size passes the quick check, and a replaced file is read again.
+        place(991_552_000);
+        assert_eq!(projector_for(&model), Ok(dir.join(FILE)));
+        // A model the catalog pairs with nothing has none, whatever is beside it.
+        assert_eq!(
+            projector_for(&dir.join("browsed-vlm-Q4_K_M.gguf")),
+            Err(ProjectorRefusal::NotPaired)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_projector_of_the_right_size_and_the_wrong_hash_is_refused_for_good() {
+        let dir = crate::harness::test_dir("projector-hash");
+        let row = LocalModel {
+            bytes: Some(9),
+            // sha256("projector")
+            sha256: "0f12166cd5d87ffdea9fac1f51ec96cb283f95e1e6b6dc35e14e15f2bad2ff69",
+            ..*nyx_core::local_setup::model_by_id("gemma-4-e4b-it-abliterated-mmproj").unwrap()
+        };
+        let good = dir.join("good.gguf");
+        std::fs::write(&good, b"projector").unwrap();
+        assert_eq!(verify_file(&good, &row), Ok(()));
+        let bad = dir.join("bad.gguf");
+        std::fs::write(&bad, b"imposter!").unwrap();
+        assert_eq!(check_size(&bad, &row), Ok(()), "the size alone looks right");
+        let refused = Err(ProjectorRefusal::Mismatch(row.file));
+        assert_eq!(verify_file(&bad, &row), refused);
+        assert_eq!(check_size(&bad, &row), refused, "the planner skips it now");
+        // Downloading it again clears the verdict.
+        std::fs::remove_file(&bad).unwrap();
+        assert_eq!(
+            check_size(&bad, &row),
+            Err(ProjectorRefusal::Missing(row.file))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -891,6 +1184,41 @@ mod tests {
             input[0],
             user(vec![ContentPart::InputText(BLIND_NOTE.into())])
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_tagging_prefers_local_vision_and_uses_fallback_only_when_needed() {
+        let local = r#"{"subject":"dragon","style":"organic","purpose":"decorative","print_technology":"resin","tags":["miniature"]}"#;
+        let online = r#"{"subject":"hook","style":"simple","purpose":"functional","print_technology":"fdm","tags":["wall"]}"#;
+        let got = tag_with(
+            || Some(local.into()),
+            || panic!("local result needs no fallback"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(got.subject, "dragon");
+        let got = tag_with(|| None, || Some(online.into())).unwrap().unwrap();
+        assert_eq!(got.subject, "hook");
+        let got = tag_with(|| Some("unreadable".into()), || Some(online.into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.subject, "hook");
+        assert_eq!(tag_with(|| None, || None).unwrap(), None);
+        assert!(tag_with(|| Some("unreadable".into()), || None).is_err());
+    }
+
+    #[test]
+    fn model_tagging_without_a_vision_model_sends_nothing_online() {
+        let dir =
+            std::env::temp_dir().join(format!("grokhub-model-vision-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        let result = tag_model(&dir, b"image", "identify", &|| {
+            panic!("online vision is disabled")
+        });
+        assert_eq!(result.unwrap(), None);
+        assert!(!model_vision_available(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

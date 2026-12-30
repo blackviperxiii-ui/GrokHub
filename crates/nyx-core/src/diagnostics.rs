@@ -219,7 +219,10 @@ pub fn desktop_dir() -> Option<PathBuf> {
     let platform = dirs::desktop_dir()
         .filter(|_| dirs::home_dir().as_deref() == Some(home.as_path()))
         .filter(|d| d != &home);
-    Some(platform.unwrap_or_else(|| home.join("Desktop")))
+    let dir = platform.unwrap_or_else(|| home.join("Desktop"));
+    #[cfg(any(test, feature = "test-support"))]
+    let dir = crate::test_support::files_root::refuse_real(dir);
+    Some(dir)
 }
 
 /// The user's Downloads folder, found the same way as [`desktop_dir`].
@@ -228,7 +231,10 @@ pub fn downloads_dir() -> Option<PathBuf> {
     let platform = dirs::download_dir()
         .filter(|_| dirs::home_dir().as_deref() == Some(home.as_path()))
         .filter(|d| d != &home);
-    Some(platform.unwrap_or_else(|| home.join("Downloads")))
+    let dir = platform.unwrap_or_else(|| home.join("Downloads"));
+    #[cfg(any(test, feature = "test-support"))]
+    let dir = crate::test_support::files_root::refuse_real(dir);
+    Some(dir)
 }
 
 /// The user's Documents folder, found the same way as [`desktop_dir`]
@@ -238,7 +244,10 @@ pub fn documents_dir() -> Option<PathBuf> {
     let platform = dirs::document_dir()
         .filter(|_| dirs::home_dir().as_deref() == Some(home.as_path()))
         .filter(|d| d != &home);
-    Some(platform.unwrap_or_else(|| home.join("Documents")))
+    let dir = platform.unwrap_or_else(|| home.join("Documents"));
+    #[cfg(any(test, feature = "test-support"))]
+    let dir = crate::test_support::files_root::refuse_real(dir);
+    Some(dir)
 }
 
 /// Folders a sync client uploads: the OneDrive roots Windows names in the
@@ -307,6 +316,8 @@ pub fn diagnostics_zip_path(at: SystemTime) -> Result<PathBuf, String> {
     let dir = pick_diagnostics_dir(desktop, downloads, home, &sync_roots_from_env()).ok_or_else(
         || "Not saved: your Desktop, Downloads and home folder all sync to the cloud".to_string(),
     )?;
+    #[cfg(any(test, feature = "test-support"))]
+    let dir = crate::test_support::files_root::refuse_real(dir);
     Ok(dir.join(diagnostics_zip_name(at)))
 }
 
@@ -503,7 +514,7 @@ fn is_key_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
 }
 
-fn is_credential_key(key: &str) -> bool {
+pub fn is_credential_key(key: &str) -> bool {
     // `max_tokens` / `tokens_used` count tokens; they are not a token.
     let key = key.to_ascii_lowercase().replace("tokens", "");
     CREDENTIAL_KEYS.iter().any(|k| key.contains(k))
@@ -852,6 +863,58 @@ pub fn write_diagnostics_zip(path: &Path, export: &DiagnosticsExport) -> Result<
     zip.write_all(md.as_bytes())
         .map_err(|e| format!("zip md write: {e}"))?;
     zip.finish().map_err(|e| format!("zip finish: {e}"))?;
+    Ok(path)
+}
+
+/// Where another export named `<app>-<kind>-<stamp>.<ext>` goes: the same
+/// folder as a diagnostics bundle.
+pub fn export_path_in(
+    config: &Path,
+    at: SystemTime,
+    kind: &str,
+    ext: &str,
+) -> Result<PathBuf, String> {
+    let name = diagnostics_zip_name(at).replacen("-diagnostics-", &format!("-{kind}-"), 1);
+    Ok(diagnostics_zip_path_in(config, at)?
+        .with_file_name(name)
+        .with_extension(ext))
+}
+
+fn export_file(path: &Path) -> Result<(std::fs::File, PathBuf), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("export folder: {e}"))?;
+    }
+    create_new_numbered(path)
+}
+
+/// Write `files` into a new zip at `path`, numbering the name if it's taken.
+pub fn write_export_zip(path: &Path, files: &[(&str, String)]) -> Result<PathBuf, String> {
+    let (file, path) = export_file(path)?;
+    let written = (|| {
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, body) in files {
+            zip.start_file(*name, opts).map_err(|e| e.to_string())?;
+            zip.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        zip.finish().map(drop).map_err(|e| e.to_string())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("export zip: {e}"));
+    }
+    Ok(path)
+}
+
+/// Write `body` to a new file at `path`, numbering the name if it's taken.
+pub fn write_export_file(path: &Path, body: &str) -> Result<PathBuf, String> {
+    let (mut file, path) = export_file(path)?;
+    if let Err(e) = file.write_all(body.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("export file: {e}"));
+    }
     Ok(path)
 }
 
@@ -1542,12 +1605,18 @@ mod tests {
             diagnostics_place(&config, &path),
             DiagnosticsPlace::Diagnostics
         );
-        // A files folder inside OneDrive is skipped for the old chain.
+        // A files folder inside OneDrive is skipped for the old chain, here in
+        // a home of this test's own.
+        let home = root.join("home");
+        let _home = crate::test_support::files_root::pin_home(&home);
         let synced = root.join("OneDrive").join("Nyx Agent");
         crate::user_files::set_files_root(&config, &synced).unwrap();
-        if let Ok(other) = diagnostics_zip_path_in(&config, at) {
-            assert!(!other.starts_with(&synced), "{other:?}");
-        }
+        let other = diagnostics_zip_path_in(&config, at).unwrap();
+        assert_eq!(other.parent(), Some(home.join("Desktop").as_path()));
+        assert_eq!(
+            diagnostics_place(&config, &other),
+            DiagnosticsPlace::Desktop
+        );
         assert!(!synced.join("Diagnostics").exists());
         let _ = std::fs::remove_dir_all(&root);
     }

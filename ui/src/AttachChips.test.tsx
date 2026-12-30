@@ -210,6 +210,18 @@ describe("composer attachments", () => {
     expect(api.sendChat).not.toHaveBeenCalled();
   });
 
+  it("a 3D model past the picture limit attaches, and one past Print Lab's does not", async () => {
+    api.stageAttachment.mockResolvedValue(staged("part.STL", { kind: "model", label: "3D model part.STL" }));
+    render(<Chat onOpenSettings={() => {}} />);
+    paste([new File([new Uint8Array(8 * 1024 * 1024 + 1)], "part.STL")]);
+    expect(await screen.findByText("3D model part.STL")).toBeVisible();
+    const huge = new File(["x"], "huge.stl");
+    Object.defineProperty(huge, "size", { value: 32 * 1024 * 1024 + 1 });
+    paste([huge]);
+    expect(await screen.findByText("huge.stl: file is too large")).toBeVisible();
+    expect(api.stageAttachment).toHaveBeenCalledTimes(1);
+  });
+
   it("the web app refuses a file over 700 KB before sending it, and has no +", async () => {
     render(<Chat onOpenSettings={() => {}} remote />);
     expect(screen.queryByRole("button", { name: "Attach files" })).toBeNull();
@@ -338,8 +350,29 @@ describe("composer attachments", () => {
 
     await userEvent.type(screen.getByLabelText("Message"), "what is this{Enter}");
     await waitFor(() => expect(api.sendChat).toHaveBeenCalled());
-    const bubble = screen.getByText(/what is this\s+Picture shot\.png/);
-    expect(bubble.querySelector("img.sent-picture")).toHaveAttribute("src", thumb);
+    const sentImg = screen.getByRole("img", { name: "Picture shot.png" });
+    expect(sentImg).toHaveClass("sent-picture");
+    expect(sentImg).toHaveAttribute("src", thumb);
+    expect(sentImg).toHaveAttribute("alt", "Picture shot.png");
+  });
+
+  it("sent pictures without labels fall back to numbered alt text", async () => {
+    const thumb1 = "data:image/png;base64,AAAA";
+    const thumb2 = "data:image/png;base64,BBBB";
+    api.stageAttachment
+      .mockResolvedValueOnce(staged("one.png", { label: "", thumb: thumb1 }))
+      .mockResolvedValueOnce(staged("two.png", { label: "", thumb: thumb2 }));
+    render(<Chat onOpenSettings={() => {}} />);
+    paste([
+      new File([new Uint8Array([0x89, 0x50])], "one.png", { type: "image/png" }),
+      new File([new Uint8Array([0x89, 0x50])], "two.png", { type: "image/png" }),
+    ]);
+    await waitFor(() => expect(api.stageAttachment).toHaveBeenCalledTimes(2));
+
+    await userEvent.type(screen.getByLabelText("Message"), "compare these{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalled());
+    expect(screen.getByRole("img", { name: "Picture 1 you sent" })).toHaveAttribute("src", thumb1);
+    expect(screen.getByRole("img", { name: "Picture 2 you sent" })).toHaveAttribute("src", thumb2);
   });
 
   it("an eleventh file is refused without asking the desktop", async () => {

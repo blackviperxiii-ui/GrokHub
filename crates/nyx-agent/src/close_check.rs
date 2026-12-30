@@ -712,7 +712,9 @@ mod tests {
             "run_terminal_command",
             &serde_json::json!({ "command": command }).to_string(),
             ok,
-            output, None)
+            output,
+            None,
+        )
     }
 
     #[test]
@@ -722,7 +724,9 @@ mod tests {
                 "search_replace",
                 r#"{"file_path":"src/handler.rs","old_string":"a","new_string":"b"}"#,
                 true,
-                "ok", None),
+                "ok",
+                None,
+            ),
             shell("git status", true, "exit 0\nnothing to commit"),
             shell(
                 "cargo test -p app",

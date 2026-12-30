@@ -36,6 +36,7 @@ pub mod chat_trials;
 pub mod chat_zoom;
 pub mod chips;
 pub mod claude_chat;
+mod clipboard;
 mod code_agent;
 mod code_keep;
 mod code_sessions;
@@ -54,13 +55,16 @@ pub mod command_box;
 #[cfg(desktop)]
 pub(crate) mod companions;
 pub mod dialogue_reflect;
-// The Code tab's logic lives in nyx-code (shared with the cabin); the
+// Project chat's logic lives in nyx-code (shared with the cabin); the
 // old module names stay so the commands below and settings read the same.
 pub use nyx_code::activity as code_activity;
 pub use nyx_code::commit as code_commit;
+pub use nyx_code::conflict as code_conflict;
+pub use nyx_code::locate as code_locate;
 pub use nyx_code::push as code_push;
 pub use nyx_code::range as code_range;
 pub use nyx_code::repo as code;
+pub use nyx_code::rollback as code_rollback;
 pub use nyx_code::runs as code_runs;
 pub use nyx_code::secrets as code_secrets;
 pub use nyx_code::ship as code_ship;
@@ -69,6 +73,8 @@ pub mod battlenet;
 mod board_watch;
 mod board_watch_cmd;
 pub mod connectors;
+#[cfg(desktop)]
+pub mod creative_moments;
 pub mod credential;
 #[cfg(desktop)]
 pub mod desktop_nyx;
@@ -86,6 +92,7 @@ pub mod game_companion;
 pub mod game_watch;
 pub mod games;
 pub mod goals;
+pub mod halot;
 #[cfg(desktop)]
 pub mod headless_service;
 mod held_followups;
@@ -94,6 +101,7 @@ pub(crate) mod helper_asks;
 mod helper_loop;
 pub mod history;
 pub mod home;
+pub mod home_center;
 #[cfg(desktop)]
 mod home_fps;
 pub mod home_tiles;
@@ -119,7 +127,9 @@ pub mod local_ai;
 pub mod local_engine;
 #[cfg(desktop)]
 mod local_governor;
+mod local_metrics;
 mod local_model_checks;
+mod local_profiler;
 mod local_use;
 mod mcp_app_frame;
 #[cfg(test)]
@@ -141,7 +151,9 @@ pub mod nyx;
 mod priority_tier;
 mod profile;
 mod prompt_tidy;
+mod route_mode;
 pub use nyx_agent::xai_keychain as oauth;
+pub mod cfs_tray;
 pub mod chatgpt_sign_in;
 mod composer_ghost;
 #[cfg(desktop)]
@@ -154,6 +166,7 @@ pub mod hub_mode;
 pub mod learn_skill;
 pub mod onboard;
 pub mod opener;
+pub mod openrouter_account;
 pub mod openrouter_sign_in;
 #[cfg(desktop)]
 pub(crate) mod os_extras;
@@ -163,10 +176,13 @@ pub mod pc_files_run;
 pub mod pc_health;
 pub mod pc_helpers;
 pub mod permissions;
+pub mod personal_locations;
 pub mod personality;
+mod playbook_draft;
 pub mod playbooks;
 pub mod plugins;
 pub mod print_lab;
+pub mod printer_controls;
 pub mod privacy;
 pub mod proactive;
 pub mod project_hooks;
@@ -176,7 +192,9 @@ pub mod pulse_auto;
 pub mod pulse_digests;
 pub mod pulse_feed;
 pub mod pulse_live;
-pub mod personal_locations;
+#[cfg(desktop)]
+pub(crate) mod pulse_models;
+pub(crate) mod pulse_prints;
 pub mod pulse_weather;
 pub mod queue;
 pub mod remote;
@@ -210,6 +228,7 @@ pub mod skill_install;
 pub mod skills;
 pub mod slash;
 pub mod slash_ops;
+pub mod slicer_engines;
 pub mod spend_cards;
 pub mod startup_timing;
 mod steam_checks;
@@ -296,6 +315,8 @@ pub struct SettingsView {
     pub has_api_key: bool,
     /// Signed in with Grok: who, when xAI said.
     pub signed_in: Option<oauth::SignedIn>,
+    /// An added provider can answer chats, so no xAI sign-in is needed.
+    pub provider_ready: bool,
     /// The folder picked in Settings, empty for the default.
     pub workspace: String,
     /// The folder the agent actually works in.
@@ -331,6 +352,10 @@ pub struct SettingsView {
     pub retry_refused_locally: bool,
     /// Billing team / blocked status line from returned xAI metadata only.
     pub billing_note: Option<String>,
+    /// Settings → Account → Your plan: work your plan's models couldn't cover.
+    pub plan_usage: Option<String>,
+    /// Settings → Defaults warning when `prefix_cache.toml` sets `old_notes = "every_turn"`.
+    pub prefix_cache_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -343,11 +368,10 @@ struct ChatEvent<'a> {
 fn view(settings: &ShellSettings) -> SettingsView {
     let signed_in = oauth::signed_in(&oauth::Keychain);
     let has_api_key = credential::has_key();
-    let billing_note = spend_cards::billing_note(
-        &nyx_agent::perm::app_config_dir(),
-        signed_in.is_some(),
-        has_api_key,
-    );
+    let app_dir = nyx_agent::perm::app_config_dir();
+    let billing_note = spend_cards::billing_note(&app_dir, signed_in.is_some(), has_api_key);
+    let prefix_cache_warning =
+        nyx_agent::prefix_cache::config_warning(&app_dir).map(str::to_string);
     SettingsView {
         close_to_tray: settings.close_to_tray,
         has_api_key,
@@ -355,6 +379,11 @@ fn view(settings: &ShellSettings) -> SettingsView {
             .as_ref()
             .and_then(|_| spend_cards::plan_note_now()),
         signed_in,
+        provider_ready: !nyx_agent::route::providers::usable(
+            &app_dir,
+            nyx_agent::route::providers::CALL_DATA,
+        )
+        .is_empty(),
         workspace: settings.workspace.clone(),
         workspace_path: agent::workspace_for(&settings.workspace)
             .display()
@@ -374,6 +403,8 @@ fn view(settings: &ShellSettings) -> SettingsView {
         grok_cli_proxy_paused: nyx_agent::providers::grok_cli_proxy::is_paused(nyx_core::now_ms()),
         retry_refused_locally: settings.retry_refused_locally,
         billing_note,
+        plan_usage: spend_cards::plan_usage(),
+        prefix_cache_warning,
     }
 }
 
@@ -904,7 +935,7 @@ fn engine_op(
     origin: nyx_agent::web_origin::RunOrigin,
 ) -> Result<Option<slash::Effect>, String> {
     let notice = |text: String| Ok(Some(slash::Effect::Notice { text }));
-    // Typed in a Code tab session, the work runs in that session's folder.
+    // Typed in a project chat, the work runs in that session's folder.
     let own_folder = conversation_id.and_then(|id| own_folder(state, id));
     // Work started from a scratch chat runs as scratch too: no memory in, none out.
     let scratch = conversation_id.is_some_and(nyx_agent::scratch::is_scratch);
@@ -916,7 +947,7 @@ fn engine_op(
         slash::Op::Bg(task) | slash::Op::Send(task) => {
             let settings = current(state);
             let route = route(&settings, agent::SessionMode::Chat, &state.config_dir)?;
-            let title = bg_runs::start(
+            let title = bg_runs::start_in_chat(
                 state.config_dir.clone(),
                 route.client,
                 nyx_agent::route::host::chat_start().0,
@@ -924,6 +955,7 @@ fn engine_op(
                 task,
                 scratch,
                 origin,
+                conversation_id,
             )?;
             let sent = matches!(op, slash::Op::Send(_));
             notice(bg_runs::started_text(sent, &title))
@@ -1285,6 +1317,7 @@ async fn send_chat(
     clock: Option<automations::Clock>,
     untyped: Option<Vec<String>>,
     reply_to: Option<nyx_core::chat_meta::ReplyRef>,
+    print_lab_view: Option<print_lab::context::ContextRequest>,
 ) -> Result<String, String> {
     set_last_chat(&state, &conversation_id);
     // A message you send ends a Halt's hold on the background passes.
@@ -1348,6 +1381,7 @@ async fn send_chat(
         mode,
         attachments: attachments.unwrap_or_default(),
         clock,
+        print_lab_view,
     };
     chat_turn(app, &state, conversation_id, turn, current(&state)).await
 }
@@ -1382,6 +1416,8 @@ pub(crate) struct Turn {
     pub(crate) attachments: Vec<String>,
     /// The page's local clock, for the day a finished step's XP lands on.
     pub(crate) clock: Option<automations::Clock>,
+    /// The model and printer the Print Lab page showed when this was sent.
+    pub(crate) print_lab_view: Option<print_lab::context::ContextRequest>,
 }
 
 /// The chat the window has open, reopened at the next launch; empty for none.
@@ -1438,7 +1474,12 @@ pub(crate) async fn chat_turn(
         mode,
         attachments,
         clock,
+        print_lab_view,
     } = turn;
+    turns::remember_print_lab(&state.config_dir, &conversation_id, print_lab_view.clone());
+    let print_lab_view = print_lab_view
+        .filter(|_| turns::is_print_lab_chat(&conversation_id))
+        .or_else(|| turns::print_lab_view(&state.config_dir, &conversation_id));
     // Kept with the chat when some of the message isn't the person's, so it
     // reads no more than this when it is sent again.
     turns::note_sent(&state.config_dir, &conversation_id, &text, &typed)?;
@@ -1601,7 +1642,7 @@ pub(crate) async fn chat_turn(
         } else {
             route.workspace = work;
         }
-        // Code tab sessions keep chat personality out of the system prompt and
+        // Project chats keep chat personality out of the system prompt and
         // the per-turn voice flow.
         if coding {
             route.voice.clear();
@@ -1632,11 +1673,12 @@ pub(crate) async fn chat_turn(
             })
         });
         let board_dir = config_dir.clone();
-        let stop = session.prompt_typed(
+        let stop = session.prompt_with_print_lab(
             &text,
             typed,
             files,
             route,
+            print_lab_view,
             Box::new(move |event| {
                 inbox::note(&id, &event);
                 #[cfg(desktop)]
@@ -1783,24 +1825,24 @@ fn model_resume(conversation_id: String) -> Option<model_wait::Resume> {
     model_wait::take_resume(&conversation_id)
 }
 
-/// The upgrade nudge card over the chat box, if one is due.
+/// The upgrade nudge for the Notifications menu, if one is due.
 #[tauri::command]
 fn budget_card() -> Option<spend_cards::CardView> {
     spend_cards::current()
 }
 
-/// A click on the upgrade nudge card.
+/// A click on the upgrade nudge.
 #[tauri::command]
 async fn answer_budget_card(
     state: State<'_, ShellState>,
     key: String,
     primary: bool,
-) -> Result<spend_cards::Answered, String> {
+) -> Result<(), String> {
     let dir = state.config_dir.clone();
     off_main(move || spend_cards::answer(&dir, &key, primary, nyx_core::now_ms())).await?
 }
 
-/// Every minute: checks the upgrade nudge's facts for the budget card.
+/// Every minute: checks the upgrade nudge's facts.
 fn start_budget_tally(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(
@@ -2012,10 +2054,35 @@ fn cancel_chat(state: State<'_, ShellState>, conversation_id: String) {
 /// Steer now from the Activity menu: the queued words join the running
 /// reply at its next step. False when that chat has no reply running.
 #[tauri::command]
-fn steer_chat(state: State<'_, ShellState>, conversation_id: String, text: String) -> bool {
+fn steer_chat(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+    text: String,
+    print_lab_view: Option<print_lab::context::ContextRequest>,
+) -> bool {
     // A research line needs a turn of its own, so it stays in line.
     if nyx_agent::research::is_command(&text) {
         return false;
+    }
+    if turns::is_print_lab_chat(&conversation_id) {
+        let session = state
+            .chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&conversation_id)
+            .cloned();
+        let Some(session) = session.filter(|s| s.busy() && !text.trim().is_empty()) else {
+            return false;
+        };
+        turns::remember_print_lab(&state.config_dir, &conversation_id, print_lab_view.clone());
+        // Read the printer without holding the chats lock.
+        let text = turns::with_print_lab(
+            &state.config_dir,
+            &conversation_id,
+            print_lab_view.as_ref(),
+            text,
+        );
+        return session.steer(&text);
     }
     state
         .chats
@@ -2562,7 +2629,7 @@ fn chip_row(
     let surface = match surface {
         chips::HOME => chips::HOME,
         chips::PALETTE => chips::PALETTE,
-        chips::CODE => chips::CODE,
+        chips::CODE | "project" => chips::CODE,
         _ => chips::COMPOSER,
     };
     let dir = &state.config_dir;
@@ -2982,7 +3049,7 @@ fn workspace(state: &ShellState) -> PathBuf {
     agent::workspace_for(&current(state).workspace)
 }
 
-/// The folder a line typed in `conversation_id` works in: a Code tab
+/// The folder a line typed in `conversation_id` works in: a project chat
 /// session's own, else the app's.
 /// `/sync` and `/inhabit` ask this computer's hub, which a browser can't reach.
 #[cfg(desktop)]
@@ -3760,6 +3827,7 @@ fn web_send(
         mode: arg::<Option<agent::SessionMode>>(args, "mode")?,
         attachments: arg::<Option<Vec<String>>>(args, "attachments")?.unwrap_or_default(),
         clock: arg::<Option<automations::Clock>>(args, "clock")?,
+        print_lab_view: arg::<Option<print_lab::context::ContextRequest>>(args, "printLabView")?,
     };
     // The same refusal as `agent::Session::prompt`, before a worker starts.
     if turn.text.trim().is_empty() && turn.attachments.is_empty() {
@@ -3872,7 +3940,12 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
             cancel_chat(state, own(args)?);
             Ok(Value::Null)
         }
-        "steer_chat" => out(steer_chat(state, drive(args)?, arg(args, "text")?)),
+        "steer_chat" => out(steer_chat(
+            state,
+            drive(args)?,
+            arg(args, "text")?,
+            arg(args, "printLabView")?,
+        )),
         "load_held_followups" => out(block_on(commands::held_followups::load_held_followups(
             state,
             drive(args)?,
@@ -4220,6 +4293,11 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
                 "get_home_layout" => out(block_on(home_read(home, home::layout_page))?),
                 "get_home_slot" => {
                     let module = module.unwrap_or_default();
+                    if module == "what_to_play"
+                        && args.get("reroll").and_then(serde_json::Value::as_bool) == Some(true)
+                    {
+                        home_tiles::reroll_what_to_play();
+                    }
                     out(block_on(home_read(home, move |src| {
                         home::slot_tile(&module, src)
                     }))?)
@@ -4357,6 +4435,15 @@ pub(crate) fn remote_call(app: &AppHandle, command: &str, args: &Value) -> Resul
                 arg(args, "approve")?,
             )?)
         }
+        "agent_inbox" => out(bg_runs::durable::remote_inbox(&state.config_dir, |chat| {
+            web.owns(chat)
+        })?),
+        "agent_inbox_action" => out(bg_runs::durable::remote_action(
+            &state.config_dir,
+            arg(args, "id")?,
+            arg(args, "action")?,
+            |chat| web.owns(chat),
+        )?),
         "reply_pick" => {
             reply_pick(state, arg(args, "key")?);
             Ok(Value::Null)
@@ -4784,9 +4871,13 @@ fn build_main_window(app: &tauri::App) -> tauri::Result<()> {
     let builder = builder.decorations(!capabilities::current().window_controls);
     // A start at login stays in the tray when closing keeps it there.
     #[cfg(desktop)]
-    let builder = builder.visible(!os_extras::starts_hidden(
+    #[cfg(desktop)]
+    let state = app.state::<ShellState>();
+    #[cfg(desktop)]
+    let builder = builder.visible(!shell_update::window_starts_hidden(
+        &state.config_dir,
         std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()),
-        current(&app.state::<ShellState>()).close_to_tray && capabilities::current().tray,
+        current(&state).close_to_tray && capabilities::current().tray,
     ));
     #[cfg(windows)]
     let builder = webview2_driver_overrides(builder);
@@ -4806,6 +4897,13 @@ fn allow_microphone(window: &tauri::WebviewWindow) {
     use webkit2gtk::glib::prelude::{Cast, ObjectExt};
     use webkit2gtk::{PermissionRequestExt, UserMediaPermissionRequest, WebViewExt};
     let _ = window.with_webview(|webview| {
+        // WebKitGTK disables WebRTC by default. The Print Lab chamber camera
+        // receives video; local camera devices remain denied below.
+        if let Some(settings) = WebViewExt::settings(&webview.inner()) {
+            if settings.find_property("enable-webrtc").is_some() {
+                settings.set_property("enable-webrtc", true);
+            }
+        }
         webview.inner().connect_permission_request(|_, request| {
             let Some(media) = request.downcast_ref::<UserMediaPermissionRequest>() else {
                 return false;
@@ -5026,7 +5124,11 @@ pub fn run() {
                 let running = shell_update::version();
                 if let Some(old) = update_rollback::on_launch(&config_dir, &running) {
                     let mut cmd = nyx_core::proc_util::command(&old);
-                    cmd.args(std::env::args_os().skip(1));
+                    let visible_update = shell_update::take_update_restart(&config_dir);
+                    cmd.args(std::env::args_os().skip(1).filter(|arg| {
+                        !(visible_update
+                            && os_extras::at_login([arg.to_string_lossy().into_owned()]))
+                    }));
                     let _ = cmd.spawn();
                     std::process::exit(0);
                 }
@@ -5040,6 +5142,7 @@ pub fn run() {
             let t_tidy = std::time::Instant::now();
             catalog_refresh::tidy(&config_dir);
             startup_timing::mark_step_if_slow("catalog_refresh_tidy", t_tidy);
+            error_reports::drop_test_fixtures(&config_dir);
             let t_settings = std::time::Instant::now();
             let loaded = settings::load(&config_dir);
             nyx_agent::providers::grok_cli_proxy::set_enabled(loaded.grok_cli_proxy);
@@ -5160,6 +5263,7 @@ pub fn run() {
                 chat_pick: Mutex::default(),
             });
             startup_timing::mark("state_managed");
+            bg_runs::durable::setup(app.handle());
             {
                 let load_handle = app.handle().clone();
                 nyx_agent::route::local_sidecar::set_load_step_observer(std::sync::Arc::new(
@@ -5168,6 +5272,10 @@ pub fn run() {
                     },
                 ));
             }
+            nyx_agent::route::local_engine_ab::set_fetcher(Box::new(|| {
+                Box::new(local_engine::HttpEngineFetch)
+            }));
+            print_lab::register_agent_tools(app.handle());
             #[cfg(desktop)]
             home_tiles::start_warmer(app.state::<ShellState>().config_dir.clone());
             #[cfg(desktop)]
@@ -5271,7 +5379,7 @@ pub fn run() {
             // The internet log, when it's on and the cabin isn't running.
             #[cfg(desktop)]
             net_watch::start(app.state::<ShellState>().config_dir.clone());
-            // Code-tab board watcher. Off until a project turns it on.
+            // Project-chat board watcher. Off until a project turns it on.
             #[cfg(desktop)]
             board_watch::start(app.state::<ShellState>().config_dir.clone());
             // Game launch cards, the ping and the note offer after a game.
@@ -5310,6 +5418,8 @@ pub fn run() {
                     move || background_busy(&watched),
                     move || chat_client(&proactive_dir).is_ok(),
                 );
+                proactive::conversations::start(app.handle().clone(), background_busy);
+                creative_moments::start(app.handle().clone(), background_busy);
             }
             // The local indexers read the scopes allowed in Permissions.
             #[cfg(desktop)]
@@ -5503,12 +5613,25 @@ pub fn run() {
             voice_live::voice_reply_feed,
             voice_live::voice_reply_finish,
             voice_live::voice_reply_hush,
+            voice_live::voice_pieces,
             voice_live::voice_speak,
             voice_live::get_voice_route,
             voice_live::set_voice_route,
             answer_elicit,
             helper_questions,
             decision_inbox,
+            bg_runs::durable::agent_inbox,
+            bg_runs::durable::agent_inbox_action,
+            #[cfg(desktop)]
+            proactive::conversations::proactive_conversations,
+            #[cfg(desktop)]
+            proactive::conversations::proactive_conversations_dial,
+            #[cfg(desktop)]
+            proactive::conversations::proactive_conversations_action,
+            #[cfg(desktop)]
+            creative_moments::creative_moments,
+            #[cfg(desktop)]
+            creative_moments::creative_moments_action,
             answer_inbox,
             reply_pick,
             cancel_chat,
@@ -5627,11 +5750,23 @@ pub fn run() {
             commands::code::code_range_diff,
             commands::code::code_range_undo,
             commands::code::code_range_keep,
+            commands::code::code_range_hunk,
+            commands::code::code_range_undo_all,
+            commands::code::code_rewind_steps,
+            commands::code::code_rewind_restore,
             commands::code::code_test_plan,
+            commands::code::code_file_range,
+            commands::code::code_open_editor,
             commands::code::code_test_run,
             commands::code::code_ship_plan,
             commands::code::code_ship_run,
             commands::code::code_new_branch,
+            commands::code::code_revert_list,
+            commands::code::code_revert_plan,
+            commands::code::code_revert_run,
+            commands::code::code_conflicts,
+            commands::code::code_conflict_pick,
+            commands::code::code_conflict_resolved,
             commands::code::code_activity_list,
             answer_heavy_skill_confirm,
             answer_reasoning_where_confirm,
@@ -5644,7 +5779,10 @@ pub fn run() {
             commands::chat_project::chat_project_attach,
             commands::chat_project::chat_project_pick,
             commands::chat_project::chat_project_detach,
+            commands::chat_project::chat_project_files,
             commands::code::code_session_plan,
+            commands::code::code_session_left,
+            commands::code::code_session_resume,
             commands::code::get_code_ship,
             commands::code::save_code_ship,
             commands::code::vstack_sync_status,
@@ -5692,6 +5830,8 @@ pub fn run() {
             commands::personalities::delete_personality,
             commands::skills::get_playbooks,
             commands::skills::save_playbook,
+            commands::skills::draft_playbook,
+            commands::skills::cancel_playbook_draft,
             commands::skills::duplicate_playbook,
             commands::skills::reset_playbook,
             commands::skills::get_plugins,
@@ -5817,6 +5957,20 @@ pub fn run() {
             commands::models::wait_openrouter_sign_in,
             commands::models::stop_openrouter_sign_in,
             commands::models::openrouter_sign_in_status,
+            commands::models::start_openrouter_code_sign_in,
+            commands::models::finish_openrouter_code_sign_in,
+            commands::models::connect_openrouter_key,
+            commands::models::disconnect_openrouter,
+            commands::models::check_openrouter,
+            commands::models::free_requests,
+            commands::models::local_model_ready,
+            commands::models::pick_openrouter_model,
+            commands::models::refresh_openrouter_models,
+            commands::models::set_openrouter_retain,
+            commands::models::set_reuse_saved_answers,
+            commands::models::clear_saved_answers,
+            commands::models::set_free_cloud,
+            commands::models::ask_free_cloud,
             commands::models::chatgpt_plan_status,
             commands::models::start_chatgpt_sign_in,
             commands::models::wait_chatgpt_sign_in,
@@ -5831,6 +5985,10 @@ pub fn run() {
             commands::models::save_web_search,
             commands::models::save_brave_key,
             commands::models::get_local_ai,
+            local_metrics::get_local_metrics,
+            local_metrics::get_local_history,
+            local_metrics::export_local_diagnostics,
+            local_metrics::export_local_benches,
             commands::models::rescan_local_ai,
             commands::models::save_local_ai,
             commands::models::start_local_engine_download,
@@ -5840,10 +5998,19 @@ pub fn run() {
             commands::models::reset_local_ai,
             commands::models::check_model_file,
             commands::models::run_local_speed_test,
+            commands::models::compare_local_engines,
+            local_profiler::get_local_profiler,
+            local_profiler::run_local_profiler,
+            local_profiler::stop_local_profiler,
+            local_profiler::reset_local_profiler,
             commands::models::set_local_keep_loaded,
             commands::models::set_local_preferred,
+            commands::models::apply_memory_fix,
             commands::models::set_local_dynamic,
             commands::models::set_local_use,
+            commands::route_mode::get_route_mode,
+            commands::route_mode::set_route_mode,
+            commands::route_mode::note_route_override,
             commands::models::set_prompt_tidy,
             commands::models::unload_local_model,
             commands::models::get_model_library,
@@ -6092,6 +6259,9 @@ pub fn run() {
             get_home,
             home::get_home_layout,
             home::get_home_slot,
+            home_center::get_home_center,
+            home_center::get_home_center_snapshot,
+            home_center::dismiss_home_open_loop,
             get_pc_snapshot,
             startup_timing::ui_ready,
             get_mission,
@@ -6183,17 +6353,101 @@ pub fn run() {
             mods_install::mods_cancel,
             mods_install::mods_installed,
             print_lab::print_lab_fleet,
+            print_lab::fleet::print_lab_add_printer,
+            print_lab::fleet::print_lab_remove_printer,
+            print_lab::fleet::print_lab_discover_printers,
             print_lab::print_lab_telemetry,
+            print_lab::print_lab_context,
+            print_lab::camera::print_lab_camera_offer,
+            print_lab::camera::print_lab_camera_snapshot,
+            print_lab::camera::print_lab_camera_save_snapshot,
+            clipboard::copy_clipboard_image,
+            print_lab::vision::print_lab_vision_start,
+            print_lab::vision::print_lab_vision_frame,
+            print_lab::vision::print_lab_vision_dismiss,
+            print_lab::vision::print_lab_vision_stop,
             print_lab::print_lab_models,
             print_lab::print_lab_preview,
-            print_lab::print_lab_filament,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_next,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_save_render,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_render_failed,
+            #[cfg(desktop)]
+            pulse_models::pulse_models_tag,
+            print_lab::ledger::print_lab_filament,
+            print_lab::ledger::print_lab_save_spool,
+            print_lab::ledger::print_lab_remove_spool,
+            print_lab::ledger::print_lab_save_resin,
+            print_lab::ledger::print_lab_remove_resin,
+            print_lab::ledger::print_lab_print_history,
+            print_lab::ledger::print_lab_count_print,
+            print_lab::ledger::print_lab_rate_print,
+            print_lab::ledger::print_lab_clone_slice,
+            print_lab::ledger::print_lab_read_clone,
             print_lab::print_lab_ensure_mesh_worker,
+            print_lab::print_lab_inspect_mesh,
+            print_lab::print_lab_cancel_mesh_inspection,
+            print_lab::print_lab_repair_mesh,
             print_lab::print_lab_split,
             print_lab::print_lab_import,
             print_lab::print_lab_import_artifact,
+            print_lab::library::print_lab_import_dropped,
+            pulse_prints::pulse_print3d_open,
+            print_lab::library::print_lab_rename_model,
+            print_lab::library::print_lab_delete_model,
+            print_lab::trash::print_lab_trash,
+            print_lab::trash::print_lab_restore_model,
+            print_lab::trash::print_lab_purge_model,
+            print_lab::plate::print_lab_plate_setup,
+            print_lab::plate::print_lab_plate_save,
+            print_lab::plate::print_lab_plate_install_slicer,
+            slicer_engines::slicer_engines_list,
+            slicer_engines::slicer_engines_redetect,
+            slicer_engines::slicer_engine_install,
+            slicer_engines::slicer_engine_cancel,
+            slicer_engines::slicer_engine_remove,
+            slicer_engines::slicer_engine_set_default,
+            slicer_engines::slicer_engine_set_path,
+            slicer_engines::slicer_engine_browse,
+            print_lab::slice::print_lab_slicer_catalog,
+            print_lab::slice::print_lab_slicer_options,
+            print_lab::slice::print_lab_slice_start,
+            print_lab::slice::print_lab_slice_status,
+            print_lab::slice::print_lab_slice_cancel,
+            print_lab::state::print_lab_session_sync,
+            print_lab::state::print_lab_session_edit,
+            print_lab::state::print_lab_session_tune,
+            print_lab::state::print_lab_session_tab,
+            print_lab::state::print_lab_session_model,
+            print_lab::state::print_lab_session_revert,
+            print_lab::state::print_lab_session_fix,
+            print_lab::send::print_lab_send_inspect,
+            print_lab::send::print_lab_send_upload,
+            print_lab::send::print_lab_send_prepare_print,
+            print_lab::send::print_lab_send_approve_print,
+            print_lab::send::print_lab_send_discard_card,
+            cfs_tray::cfs_tray_edit,
+            printer_controls::printer_control_prepare,
+            printer_controls::printer_control_approve,
+            printer_controls::printer_control_discard,
             print_lab::print_lab_open_folder,
             print_lab::print_lab_blender_previews,
             print_lab::blender_status,
+            halot::halot_printers,
+            halot::halot_status,
+            halot::halot_pick,
+            halot::halot_select_data,
+            halot::halot_prepare,
+            halot::halot_approve,
+            halot::halot_discard,
+            halot::halot_credential,
+            print_lab::print_lab_uvtools_status,
+            print_lab::print_lab_resin_inspect,
+            print_lab::print_lab_resin_extract_layers,
+            print_lab::print_lab_resin_layer,
+            print_lab::print_lab_resin_convert,
             home_turn_on,
             home_setup,
             home_setup_steps,
@@ -6241,8 +6495,10 @@ pub fn run() {
 /// memory is written, a test run or deploy is stopped, and the on-device
 /// model server is stopped so it doesn't outlive the app.
 fn quit_steps() {
+    bg_runs::durable::exiting();
     nyx_core::learn::hub::flush();
     code_runs::stop();
+    nyx_agent::route::local_sidecar::save_kv_at_exit();
     nyx_agent::route::local_sidecar::stop_global();
     // Its X server would outlive the app otherwise.
     bot_screen::stop();
@@ -6327,7 +6583,9 @@ mod command_tests {
                 "turns::note_sent(&state.config_dir, &conversation_id, &text, &typed)?;",
             ))
             .expect("chat_turn notes the message");
-        let runs = turn.find("session.prompt_typed(").expect("the turn runs");
+        let runs = turn
+            .find("session.prompt_with_print_lab(")
+            .expect("the turn runs");
         assert!(noted < runs, "{turn}");
         let handoff = turn
             .find(&squeeze("crate::chat_handoff::with_context("))
@@ -6367,7 +6625,7 @@ mod command_tests {
         let last_ask = turn.rfind("\"needs_confirm\"").expect("an ask stops");
         let take = at("let files = state.trays.take(&conversation_id, &attachments)?;");
         let began = at("card_chat::turn_began(&conversation_id);");
-        let runs = at("session.prompt_typed(");
+        let runs = at("session.prompt_with_print_lab(");
         assert!(last_ask < take && take < began && began < runs, "{turn}");
         assert_eq!(turn.matches("state.trays.take(").count(), 1, "{turn}");
         let queued = item_after(&src, "fn start_card_queue(");

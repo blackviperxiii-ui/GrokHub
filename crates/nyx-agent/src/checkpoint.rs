@@ -30,6 +30,7 @@ use nyx_core::talk::TalkStyle;
 use crate::brain::{Brief, Care, Intent};
 use crate::lru_map::LruMap;
 use crate::session_tools::TodoItem;
+use crate::tools::file_ops::Leaves;
 
 // File shadow checkpoints live in `file_checkpoint` (this module is Brain 2
 // verify gaps). Re-export so call sites can use `checkpoint::before_write`.
@@ -452,23 +453,33 @@ fn is_code(path: &str) -> bool {
 fn classify(name: &str, args: &Value) -> Vec<Step> {
     let one = |step| vec![step];
     match name {
-        "write" | "search_replace" => {
-            let path = path_arg(args, &["path", "file_path", "target_file"]);
-            let lower = path.to_ascii_lowercase();
-            // A copy written next to a system file (`/etc/fstab.bak`) is a backup;
-            // other workspace files are ordinary changes, whatever their name.
-            if (lower.ends_with(".bak") || lower.ends_with(".orig")) && system_path(&lower) {
-                return one(Step::Backup);
-            }
-            one(Step::Change {
-                system: system_path(&path),
-                needs: if is_code(&path) {
-                    Needs::Run
-                } else {
-                    Needs::Reread
-                },
-                what: path,
-            })
+        n if crate::tools::file_ops::is_file_change(n) => {
+            crate::tools::file_ops::changes(n, args)
+                .into_iter()
+                .map(|(path, leaves)| {
+                    let lower = path.to_ascii_lowercase();
+                    // A copy written next to a system file (`/etc/fstab.bak`) is a backup;
+                    // other workspace files are ordinary changes, whatever their name.
+                    if leaves == Leaves::File
+                        && (lower.ends_with(".bak") || lower.ends_with(".orig"))
+                        && system_path(&lower)
+                    {
+                        return Step::Backup;
+                    }
+                    Step::Change {
+                        system: system_path(&path),
+                        needs: if is_code(&path) {
+                            Needs::Run
+                        } else if leaves == Leaves::File {
+                            Needs::Reread
+                        } else {
+                            // Nothing is there to read again.
+                            Needs::Look
+                        },
+                        what: path,
+                    }
+                })
+                .collect()
         }
         "read_file" => one(Step::Reread(path_arg(
             args,
@@ -1053,6 +1064,170 @@ pub fn uncovered(brief: Option<&Brief>, todos: &[TodoItem], evidence: usize) -> 
         .collect()
 }
 
+/// Words of a done item too common to tie a cancelled row to it.
+const LOOSE_SKIP: &[&str] = &[
+    "the",
+    "is",
+    "it",
+    "a",
+    "an",
+    "in",
+    "of",
+    "and",
+    "to",
+    "or",
+    "on",
+    "by",
+    "for",
+    "from",
+    "this",
+    "its",
+    "that",
+    "with",
+    "no",
+    "not",
+    "are",
+    "one",
+    "out",
+    "read",
+    "found",
+    "made",
+    "agreed",
+    "fit",
+    "fits",
+    "confirmed",
+    "verified",
+    "user",
+    "clear",
+    "named",
+    "asked",
+    "change",
+    "applied",
+    "done",
+    "result",
+    "checked",
+];
+
+/// Ways a model says a checklist item does not belong to this ask.
+const MISMATCH_PHRASES: &[&str] = &[
+    "n/a",
+    "not applicable",
+    "doesn't apply",
+    "does not apply",
+    "don't apply",
+    "do not apply",
+    "didn't apply",
+    "not relevant",
+    "irrelevant",
+    "unrelated",
+    "mismatch",
+    "mismatched",
+    "out of scope",
+    "not needed",
+    "isn't needed",
+    "aren't needed",
+    "unnecessary",
+    "doesn't fit",
+    "does not fit",
+    "don't fit",
+    "do not fit",
+    "wrong playbook",
+    "wrong checklist",
+    "off topic",
+    "off-topic",
+    "not what was asked",
+    "isn't what was asked",
+    "not part of",
+];
+
+/// What a reply calls the list it was handed.
+const RUBRIC_WORDS: &[&str] = &[
+    "checklist",
+    "playbook",
+    "rubric",
+    "done list",
+    "done-list",
+    "todo list",
+    "steps for this turn",
+    "cover list",
+];
+
+fn lowered(text: &str) -> String {
+    text.to_lowercase().replace('\u{2019}', "'")
+}
+
+fn says_mismatch(text: &str) -> bool {
+    let t = lowered(text);
+    MISMATCH_PHRASES.iter().any(|p| t.contains(p))
+}
+
+fn loose_keys(text: &str) -> Vec<String> {
+    lowered(text)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 2 && !LOOSE_SKIP.contains(w))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether a cancelled row names `item`, even loosely worded.
+fn cancels(row: &TodoItem, item: &str) -> bool {
+    let keys = loose_keys(item);
+    let said = loose_keys(&row.content);
+    let hits = keys.iter().filter(|k| said.contains(k)).count();
+    if keys.is_empty() {
+        return lowered(&row.content).contains(&lowered(item));
+    }
+    // One telling word ties it when the row also says why it was dropped,
+    // or when the item has only one or two.
+    hits >= 2 || (hits == 1 && (keys.len() <= 2 || says_mismatch(&row.content)))
+}
+
+/// The Brief's done items this run dropped by cancelling checklist rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Dropped {
+    /// Every item: the list as a whole does not fit the ask.
+    pub all: bool,
+    items: Vec<String>,
+}
+
+impl Dropped {
+    /// `cancelled` are the rows this run cancelled; `reminded` is whether a
+    /// reminder about the done list had already gone out before them.
+    pub fn of(brief: Option<&Brief>, cancelled: &[&TodoItem], reply: &str, reminded: bool) -> Self {
+        let Some(b) = brief.filter(|b| !b.done.is_empty()) else {
+            return Self::default();
+        };
+        let said = lowered(reply);
+        let about_rubric = RUBRIC_WORDS.iter().any(|w| said.contains(w));
+        let items: Vec<String> = b
+            .done
+            .iter()
+            .filter(|item| cancelled.iter().any(|row| cancels(row, item)))
+            .cloned()
+            .collect();
+        let row_says = cancelled.iter().any(|row| {
+            let text = lowered(&row.content);
+            let flagged =
+                says_mismatch(&row.content) || row.decisions.iter().any(|d| says_mismatch(d));
+            let names_rubric = RUBRIC_WORDS.iter().any(|w| text.contains(w));
+            names_rubric || (flagged && (!items.is_empty() || reminded))
+        });
+        let all = (about_rubric && says_mismatch(reply))
+            || row_says
+            || (!items.is_empty() && (says_mismatch(reply) || about_rubric || reminded))
+            || (reminded && !cancelled.is_empty() && says_mismatch(reply));
+        Self { all, items }
+    }
+
+    pub fn any(&self) -> bool {
+        self.all || !self.items.is_empty()
+    }
+
+    pub fn covers(&self, item: &str) -> bool {
+        self.all || self.items.iter().any(|i| i == item)
+    }
+}
+
 /// What the run still owes before it may end, beyond its checklist's open items.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Gaps {
@@ -1456,6 +1631,29 @@ mod tests {
     /// The changes still waiting on a check, oldest first.
     fn names(f: &Fresh) -> Vec<&str> {
         f.unchecked().iter().map(|(w, _)| w.as_str()).collect()
+    }
+
+    #[test]
+    fn a_removed_file_is_checked_by_a_look_not_a_re_read() {
+        let mut f = Fresh::default();
+        f.note("delete_file", &json!({ "path": "old.md" }));
+        f.note("rename_path", &json!({ "from": "a.md", "to": "b.md" }));
+        assert_eq!(
+            f.unchecked(),
+            [
+                ("old.md".to_string(), Needs::Look),
+                ("a.md".to_string(), Needs::Look),
+                ("b.md".to_string(), Needs::Reread),
+            ]
+        );
+        f.note("run_terminal_command", &json!({ "command": "ls" }));
+        assert_eq!(names(&f), ["b.md"]);
+        f.note("read_file", &json!({ "path": "b.md" }));
+        assert_eq!(names(&f), Vec::<&str>::new());
+        // Code still needs a run, moved or not.
+        f.note("rename_path", &json!({ "from": "a.rs", "to": "b.rs" }));
+        assert!(f.unchecked().iter().all(|(_, needs)| *needs == Needs::Run));
+        assert_eq!(names(&f), ["a.rs", "b.rs"]);
     }
 
     #[test]

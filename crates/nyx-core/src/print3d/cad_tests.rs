@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,7 +11,9 @@ use std::thread;
 use std::time::Duration;
 
 use crate::matter_sidecar::installer_forbids;
+use crate::test_support::http::read_request;
 use crate::test_support::mesh_worker::FakeWorker;
+use crate::test_support::TEST_BED_MM;
 use crate::tool_engine;
 
 use super::cad::{
@@ -27,7 +29,6 @@ use super::gen3d::{
 };
 use super::mesh_worker::{MeshInspect, MeshWorkerClient, WorkerLaunch};
 use super::slicer::{slice_repaired, SliceError, SliceRequest};
-use super::split::K2_PLUS_BUILD_MM;
 use super::threemf::{read_3mf, write_3mf, MeshData};
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -220,7 +221,7 @@ fn mandatory_repair_gate_accepts_watertight_and_rejects_bad_or_oversized_meshes(
         &mut ok_worker,
         &raw,
         &repaired_path,
-        K2_PLUS_BUILD_MM,
+        TEST_BED_MM,
         Duration::from_secs(5),
         || false,
     )
@@ -267,7 +268,7 @@ fn mandatory_repair_gate_accepts_watertight_and_rejects_bad_or_oversized_meshes(
         &mut leaky,
         &raw,
         &dir.join("leaky.stl"),
-        K2_PLUS_BUILD_MM,
+        TEST_BED_MM,
         Duration::from_secs(5),
         || false,
     );
@@ -281,7 +282,7 @@ fn mandatory_repair_gate_accepts_watertight_and_rejects_bad_or_oversized_meshes(
         &mut big,
         &raw,
         &dir.join("big.stl"),
-        K2_PLUS_BUILD_MM,
+        TEST_BED_MM,
         Duration::from_secs(5),
         || false,
     );
@@ -298,7 +299,7 @@ fn mandatory_repair_gate_accepts_watertight_and_rejects_bad_or_oversized_meshes(
         &mut zero,
         &raw,
         &dir.join("zero.stl"),
-        K2_PLUS_BUILD_MM,
+        TEST_BED_MM,
         Duration::from_secs(5),
         || false,
     );
@@ -313,8 +314,10 @@ fn mandatory_repair_gate_accepts_watertight_and_rejects_bad_or_oversized_meshes(
 
 #[test]
 fn bracket_spec_parsing_and_script_generation() {
-    let spec =
-        parse_bracket_spec("make an 80x50x45mm L-bracket with 6mm wall and M5 holes, no gusset");
+    let spec = parse_bracket_spec(
+        "make an 80x50x45mm L-bracket with 6mm wall and M5 holes, no gusset",
+        TEST_BED_MM,
+    );
     assert_eq!(spec.width_mm, 80.0);
     assert_eq!(spec.depth_mm, 50.0);
     assert_eq!(spec.height_mm, 45.0);
@@ -460,7 +463,7 @@ fn closed_loop_recovers_from_compile_repair_and_vlm_critique() {
         max_iterations: 5,
         render_preview: true,
         require_visual_review: true,
-        ..Default::default()
+        ..CadLoopConfig::new(TEST_BED_MM)
     };
     let outcome = run_cad_loop(&cfg, &mut drivers, || false).unwrap();
     assert!(outcome.converged);
@@ -570,9 +573,7 @@ fn spawn_fake_comfyui(stl_bytes: Vec<u8>) -> (String, thread::JoinHandle<()>) {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
-            let mut req_buf = vec![0u8; 8192];
-            let n = stream.read(&mut req_buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let req = read_request(&mut stream);
             let first_line = req.lines().next().unwrap_or("");
             let path = first_line.split_whitespace().nth(1).unwrap_or("/");
             let (status, ctype, body): (&str, &str, Vec<u8>) = if path == "/system_stats" {
@@ -631,7 +632,7 @@ fn gen3d_loopback_comfyui_runs_mandatory_repair_and_exports_3mf() {
         7,
         &dir.join("work"),
         &out_3mf,
-        K2_PLUS_BUILD_MM,
+        TEST_BED_MM,
         &mut worker,
         Duration::from_secs(5),
         || false,
@@ -696,6 +697,7 @@ fn live_openscad_bracket_loop_exports_watertight_3mf() {
         blender: None,
         preview_size: 256,
         critique: None,
+        build_volume_mm: TEST_BED_MM,
     };
     let outcome = run_cad_loop(
         &CadLoopConfig {
@@ -703,11 +705,10 @@ fn live_openscad_bracket_loop_exports_watertight_3mf() {
             prompt: "60x40x35mm L-bracket with 5mm wall, M4 holes, and corner gusset".into(),
             work_dir: dir.join("work"),
             output_3mf: out_3mf.clone(),
-            build_volume_mm: K2_PLUS_BUILD_MM,
             max_iterations: 2,
             render_preview: false,
             require_visual_review: false,
-            ..Default::default()
+            ..CadLoopConfig::new(TEST_BED_MM)
         },
         &mut drivers,
         || false,
@@ -760,6 +761,7 @@ fn live_build123d_bracket_loop_exports_step_and_watertight_3mf() {
         blender: None,
         preview_size: 256,
         critique: None,
+        build_volume_mm: TEST_BED_MM,
     };
     let outcome = run_cad_loop(
         &CadLoopConfig {
@@ -768,11 +770,10 @@ fn live_build123d_bracket_loop_exports_step_and_watertight_3mf() {
             work_dir: dir.join("work"),
             output_3mf: out_3mf.clone(),
             output_step: Some(out_step.clone()),
-            build_volume_mm: K2_PLUS_BUILD_MM,
             max_iterations: 2,
             render_preview: false,
             require_visual_review: false,
-            ..Default::default()
+            ..CadLoopConfig::new(TEST_BED_MM)
         },
         &mut drivers,
         || false,

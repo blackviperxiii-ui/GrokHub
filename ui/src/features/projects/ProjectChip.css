@@ -102,9 +102,39 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: var(--mono, monospace);
+  font-family: ui-monospace, monospace;
 }
 
 .chat-project-branch {
-  font-family: var(--mono, monospace);
+  font-family: ui-monospace, monospace;
 }
+
+.chat-project-resume {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  font-size: 0.85rem;
+}
+
+.chat-project-resume-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.chat-project-resume-summary {
+  min-width: 0;
+  flex: 1 1 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted, inherit);
+}
+
+.chat-project-resume-dismiss {
+  flex-shrink: 0;
+}
+

@@ -58,7 +58,7 @@ impl RefLatch {
     }
 }
 
-// When set (Code tab local-only), only `use_case = coding` models may run
+// When set (project chat local-only), only `use_case = coding` models may run
 // or stand in — never Hermes / general chat. Thread-local so concurrent
 // requests and governor background ticks never cross-contaminate.
 thread_local! {
@@ -125,7 +125,7 @@ impl Drop for HeavyNoDowngradeGuard {
     }
 }
 
-/// Pin or clear the Code-tab coding-only latch for this thread.
+/// Pin or clear the project-chat coding-only latch for this thread.
 pub fn set_coding_only(on: bool) {
     latch_set(&CODING_ONLY, on);
 }
@@ -163,6 +163,17 @@ pub fn set_non_coding_only(on: bool) {
 /// True while normal Chat must stay on non-coding local models only.
 pub fn non_coding_only() -> bool {
     latch_get(&NON_CODING_ONLY)
+}
+
+/// Whether a chat's load must stay off coding models: the router didn't pick
+/// one for this turn, and a general chat model is installed to run instead.
+pub(super) fn chat_avoids_coders(config_dir: &Path, requested: &str) -> bool {
+    !super::local::is_coding_local_id(requested)
+        && (super::local_sidecar::on_disk(config_dir)
+            .iter()
+            .any(|(m, _)| local_setup::use_case(m.id) != local_setup::UseCase::Coding)
+            || super::local_sidecar::resolve_paths(config_dir)
+                .is_none_or(|p| !super::local_autoconfig::is_coding_model(&p.model)))
 }
 
 /// Clears this guard's hold on [`non_coding_only`] when dropped.
@@ -480,6 +491,9 @@ pub struct Now<'a> {
     /// ([`super::switch_cost::local_load_rate`]). `None` before any load:
     /// a swap then only has to beat [`BEST_MARGIN`].
     pub load_ms_per_gb: Option<u64>,
+    /// The hardware tier's model ([`super::hardware_profiler`]): automatic
+    /// step-ups go no bigger than it.
+    pub tier_model: Option<&'static LocalModel>,
 }
 
 /// Why a refused model isn't tried again yet.
@@ -924,6 +938,7 @@ fn target(n: &Now<'_>) -> (PathBuf, Option<StandIn>) {
                 .on_disk
                 .iter()
                 .filter(|(m, p)| m.run_mb > home.run_mb && coding_ok(m) && !n.refused.contains(p))
+                .filter(|(m, _)| within_tier(n, m))
                 .filter(|(m, _)| fits(m, &room, resident, local_scale::HEADROOM_MB))
                 .filter(|(m, _)| speed(m, &room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S)
                 .max_by_key(|(m, _)| m.run_mb);
@@ -1057,6 +1072,19 @@ fn chat_target(
     };
     let why = (m.id != home.id).then_some(StandIn::Asked(tier, source));
     Some((p.clone(), why))
+}
+
+/// Chat and reasoning models past the tier's model stay out of automatic
+/// step-ups; specialist models have their own sizes.
+fn within_tier(n: &Now<'_>, m: &LocalModel) -> bool {
+    let Some(tier) = n.tier_model else {
+        return true;
+    };
+    m.run_mb <= tier.run_mb
+        || !matches!(
+            local_setup::use_case(m.id),
+            local_setup::UseCase::GeneralChat | local_setup::UseCase::Reasoning
+        )
 }
 
 /// MB `m` needs with its vision projector beside it, from the catalog.
@@ -1226,6 +1254,7 @@ fn may_run(
     match room {
         Some(room) if m.run_mb > home.run_mb => {
             !n.scale.saving
+                && within_tier(n, m)
                 && local_scale::performance_ready(room)
                 && fits(m, room, resident, local_scale::HEADROOM_MB)
                 && speed(m, room, resident) >= local_scale::PERFORMANCE_FLOOR_TOK_S

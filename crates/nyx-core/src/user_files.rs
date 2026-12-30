@@ -76,17 +76,25 @@ fn write_folders(config: &Path, f: &FoldersFile) -> std::io::Result<()> {
 }
 
 /// Where your files go when nothing was chosen yet: `<Documents>/<product>`,
-/// else `<home>/<product>`, else a `files` folder in the config folder.
+/// else `<home>/<product>`, else a `files` folder in the config folder. A test
+/// run has to pin it under the temp folder (`test_support::files_root`).
 pub fn default_files_root(config: &Path) -> PathBuf {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(pinned) = crate::test_support::files_root::pinned() {
+        return crate::test_support::files_root::refuse_real(pinned);
+    }
     let picked = default_files_root_in(
         crate::documents_dir().filter(|d| d.is_dir()),
         crate::user_home(),
         config,
         crate::brand::product_name(),
     );
-    keep_older_folder(picked, config, crate::brand::LEGACY_PRODUCT_NAMES, |p| {
+    let root = keep_older_folder(picked, config, crate::brand::LEGACY_PRODUCT_NAMES, |p| {
         p.is_dir()
-    })
+    });
+    #[cfg(any(test, feature = "test-support"))]
+    let root = crate::test_support::files_root::refuse_real(root);
+    root
 }
 
 /// The product was renamed (Loadout, then Nyx Agent). When the folder named
@@ -141,12 +149,15 @@ fn folder_safe(name: &str) -> String {
 /// Where your files go: the folder chosen in Settings (or remembered on first
 /// use), else [`default_files_root`].
 pub fn files_root(config: &Path) -> PathBuf {
-    read_folders(config)
+    let root = read_folders(config)
         .files_root
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| default_files_root(config))
+        .unwrap_or_else(|| default_files_root(config));
+    #[cfg(any(test, feature = "test-support"))]
+    let root = crate::test_support::files_root::refuse_real(root);
+    root
 }
 
 /// True when the user picked the folder (Settings) rather than the default.
@@ -204,6 +215,8 @@ pub fn check_files_root(config: &Path, dir: &Path) -> Result<(), FolderProblem> 
     if !dir.is_absolute() {
         return Err(FolderProblem::NotAbsolute);
     }
+    #[cfg(any(test, feature = "test-support"))]
+    crate::test_support::files_root::refuse_real(dir.to_path_buf());
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     std::fs::create_dir_all(dir).map_err(|e| FolderProblem::CantCreate(e.to_string()))?;
     if canon(dir).starts_with(canon(config)) {

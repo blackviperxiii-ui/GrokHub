@@ -71,6 +71,9 @@ pub struct PulseMeta {
     /// Pulse Weather card: daily forecast or an NWS alert.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weather: Option<WeatherCardMeta>,
+    /// A printable model found through an official discovery API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print3d: Option<crate::pulse_print3d::CardInfo>,
 }
 
 /// Paint fields for a Pulse Weather card.
@@ -407,6 +410,9 @@ pub fn topic_area(text: &str) -> String {
 
 /// Human label for Less / Mute on a card.
 pub fn preference_label(card: &UpdateCard) -> String {
+    if let Some(subject) = crate::pulse_print3d::value_of(&card.pulse.traits, "subject") {
+        return subject.to_string();
+    }
     if let Some(because) = card
         .pulse
         .because
@@ -434,6 +440,9 @@ pub fn preference_words(card: &UpdateCard) -> Vec<String> {
             out.push(clean.to_string());
         }
     };
+    if let Some(subject) = crate::pulse_print3d::value_of(&card.pulse.traits, "subject") {
+        return vec![subject.to_string()];
+    }
     if let Some(because) = card.pulse.because.as_deref() {
         push(because, &mut out);
     }
@@ -1436,9 +1445,9 @@ pub fn feed_posts(cards: &[UpdateCard], inputs: &PulseInputs) -> Vec<UpdateCard>
 
 // pings
 
-/// Pulse may raise at most this many OS notifications a day; the rest wait
-/// on the page.
-pub const PINGS_PER_DAY: u32 = 3;
+/// Pulse reminders and proactive conversations share at most this many
+/// notifications a day; the rest wait on the page.
+pub const PINGS_PER_DAY: u32 = crate::proactive::outreach::MAX_TOASTS_PER_DAY;
 
 /// What a Pulse ping asks about the moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1496,6 +1505,13 @@ impl PingGate {
         self.sent = self.sent_on(ask.day) + 1;
         self.day = ask.day.to_string();
         true
+    }
+
+    /// Give back a reserved ping when its chat could not be created.
+    pub fn refund(&mut self, day: &str) {
+        if self.day == day {
+            self.sent = self.sent.saturating_sub(1);
+        }
     }
 
     /// The day's count from a sibling of `proactive.json`, or a fresh gate.
@@ -4142,7 +4158,7 @@ mod tests {
     }
 
     #[test]
-    fn pulse_pings_only_when_time_sensitive_never_in_game_and_three_a_day() {
+    fn pulse_pings_only_when_time_sensitive_never_in_game_and_two_a_day() {
         let ask = |time_sensitive, game_running, quiet_hours, day| PingAsk {
             time_sensitive,
             game_running,
@@ -4154,11 +4170,11 @@ mod tests {
         assert!(!gate.take(&ask(true, true, false, "2026-11-06")));
         assert!(!gate.take(&ask(true, false, true, "2026-11-06")));
         assert_eq!(gate.sent_on("2026-11-06"), 0);
-        for _ in 0..3 {
+        for _ in 0..2 {
             assert!(gate.take(&ask(true, false, false, "2026-11-06")));
         }
         assert!(!gate.take(&ask(true, false, false, "2026-11-06")));
-        assert_eq!(gate.sent_on("2026-11-06"), 3);
+        assert_eq!(gate.sent_on("2026-11-06"), 2);
         assert!(gate.take(&ask(true, false, false, "2026-11-07")));
         assert_eq!(gate.sent_on("2026-11-07"), 1);
     }

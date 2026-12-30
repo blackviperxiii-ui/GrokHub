@@ -133,6 +133,7 @@ pub fn start(home: PathBuf, config_dir: PathBuf) {
             let d = super::read_device(&home, &profile);
             apply_to_router(&d, true);
             store(d);
+            crate::route::hardware_profiler::start(&config_dir, &profile);
             loop {
                 std::thread::sleep(RELOOK);
                 relook(&profile);

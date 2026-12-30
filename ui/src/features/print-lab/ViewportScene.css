@@ -1,0 +1,76 @@
+.print-lab-stage {
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  height: max(62vh, 440px);
+  max-height: 90vh;
+  margin: 0 0 12px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 10px;
+  background: #121417;
+}
+
+.print-lab-stage[data-artifact] {
+  height: 240px;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+/* Shown as a popover, so these also undo the browser's popover box. */
+.print-lab-stage[data-expanded] {
+  display: block;
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+.print-lab-stage-canvas {
+  touch-action: none;
+}
+
+.print-lab-stage-views {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  max-width: calc(100% - 20px);
+}
+
+/* The stage is dark in every theme, so its controls are too. */
+.print-lab-stage-views button {
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid #3a414c;
+  border-radius: 6px;
+  background: rgb(18 20 23 / 80%);
+  color: #d7dbe0;
+  font-size: var(--font-caption);
+}
+
+.print-lab-stage-views button:hover {
+  border-color: #4c8dff;
+}
+
+.print-lab-stage-hint {
+  position: absolute;
+  bottom: 8px;
+  left: 12px;
+  max-width: calc(100% - 24px);
+  margin: 0;
+  color: #9aa3ae;
+  font-size: var(--font-caption);
+  pointer-events: none;
+}

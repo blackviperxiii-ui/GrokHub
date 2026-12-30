@@ -22,6 +22,23 @@ pub const HEAL_BACKOFF_MS: [u64; 3] = [0, 250, 1_000];
 /// Store file under the config dir.
 pub const STORE_FILE: &str = "error-reports.json";
 
+/// Reports the app's own tests once left in real stores: fingerprint,
+/// category, message and stack, as stored.
+const TEST_FIXTURES: [(&str, ErrorCategory, &str, &str); 2] = [
+    (
+        "eacbaae75651e99c",
+        ErrorCategory::Ui,
+        "boom at [path] [redacted] [email]",
+        "stack [path]",
+    ),
+    (
+        "ed204666e9291338",
+        ErrorCategory::Tauri,
+        "command failed",
+        "at src/lib.rs",
+    ),
+];
+
 /// Where the error came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -401,6 +418,16 @@ impl ReportStore {
         while self.reports.len() > REPORT_CAP {
             self.reports.remove(0);
         }
+    }
+
+    /// Drops the reports in [`TEST_FIXTURES`]; true when there were any. Every
+    /// field has to match, because a real error can say "command failed" too.
+    pub fn drop_test_fixtures(&mut self) -> bool {
+        let before = self.reports.len();
+        self.reports.retain(|r| {
+            !TEST_FIXTURES.contains(&(&r.fingerprint, r.category, &r.message, &r.stack))
+        });
+        self.reports.len() != before
     }
 
     pub fn by_fingerprint_mut(&mut self, fp: &str) -> Option<&mut ErrorReport> {

@@ -63,6 +63,7 @@ const api = vi.hoisted(() => ({
   }),
   takeSkillInstallOffer: vi.fn(() => Promise.resolve(null)),
   onSkillInstallOffer: vi.fn(() => Promise.resolve(() => {})),
+  setFreeCloud: vi.fn(() => Promise.resolve({})),
   workboardSweepUndo: vi.fn(() => Promise.resolve({})),
   listChats: vi.fn((): Promise<ChatRow[]> => Promise.resolve([{ id: "shell-c9", title: "Trip plans", created: 1, updated: 2 }])),
   shareSchedulerClock: vi.fn(() => Promise.resolve()),
@@ -421,6 +422,7 @@ describe("App", () => {
     try {
       render(<App />);
       await screen.findByRole("button", { name: "Pulse" });
+      await openPage("Chat");
       expect(await screen.findByRole("alert")).toHaveTextContent("This page hit a snag. Try again to reload just this page.");
       expect(screen.getByRole("navigation", { name: "Views" })).toBeInTheDocument();
       expect(screen.getByRole("banner")).toBeInTheDocument();
@@ -431,15 +433,14 @@ describe("App", () => {
     }
   });
 
-  it("opens on Chat with Home as the first tab, and Home's tile opens Objectives", async () => {
+  it("opens on Home as the first tab, and Home's tile opens Objectives", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
     await screen.findByRole("button", { name: "Pulse" });
     expect(rail()[0]).toBe("Home");
-    expect(view("Chat")).toHaveAttribute("aria-current", "page");
-    expect(screen.queryByText(/Home page/)).toBeNull();
+    expect(view("Home")).toHaveAttribute("aria-current", "page");
+    expect(view("Chat")).not.toHaveAttribute("aria-current", "page");
     expect(rail()).not.toContain("Objectives");
-    await userEvent.click(screen.getByRole("button", { name: "Home" }));
     expect(await screen.findByText("Home page for the last chat")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Objectives tile" }));
     await userEvent.click(await screen.findByRole("button", { name: "Objectives page" }));
@@ -881,6 +882,7 @@ describe("App", () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
     await screen.findByRole("button", { name: "Pulse" });
+    await openPage("Chat");
     await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
     expect(await screen.findByText("Settings for a desktop at account")).toBeVisible();
   });
@@ -1253,6 +1255,173 @@ describe("App", () => {
     expect(menu).toHaveTextContent("Back to Hades · What changed since you last played: Patch 1.1.");
   });
 
+  describe("Creative Moments", () => {
+    const desktop = window as unknown as Record<string, unknown>;
+    let answered: boolean;
+    let listeners: Map<string, (event: unknown) => void>;
+    const invoke = vi.fn(async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
+      if (command === "plugin:event|listen") {
+        listeners.set(String(args?.event), args?.handler as (event: unknown) => void);
+        return 1;
+      }
+      if (command === "plugin:event|unlisten") return null;
+      if (command === "creative_moments_action") answered = true;
+      if (command.startsWith("creative_moments")) {
+        return { enabled: args?.action === "enable", cloud: false, answered, cloudImageCents: 2 };
+      }
+      throw new Error(`not mocked: ${command}`);
+    });
+
+    beforeEach(() => {
+      answered = false;
+      listeners = new Map();
+      invoke.mockClear();
+      desktop.__TAURI_INTERNALS__ = { invoke, transformCallback: (fn: unknown) => fn };
+      desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+      api.getCapabilities.mockResolvedValue(DESKTOP);
+      return () => {
+        delete desktop.__TAURI_INTERNALS__;
+        delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+      };
+    });
+
+    it.each([
+      ["Yes", "enable"],
+      ["No", "mute"],
+    ])("asks once in a notification, and %s clears it", async (name, action) => {
+      render(<App />);
+      const ask = await screen.findByRole("complementary", { name: "Creative Moments" });
+      expect(ask.closest("main")).toBeNull();
+      await userEvent.click(within(ask).getByRole("button", { name }));
+      await waitFor(() => expect(screen.queryByRole("complementary", { name: "Creative Moments" })).toBeNull());
+      expect(invoke).toHaveBeenCalledWith("creative_moments_action", { action }, undefined);
+    });
+
+    it("puts a picture shared in another chat in the bell, which opens that chat", async () => {
+      answered = true;
+      render(<App />);
+      await waitFor(() => expect(listeners.has("creative-moments")).toBe(true));
+      await screen.findByRole("navigation", { name: "Views" });
+      const share = (conversationId: string) =>
+        act(() =>
+          listeners.get("creative-moments")?.({
+            payload: { conversationId, picture: "/home/user/media/creative-1.png", caption: "For you.", atMs: 1 },
+          }),
+        );
+      await userEvent.click(within(screen.getByRole("navigation", { name: "Views" })).getByRole("button", { name: "Chat" }));
+      act(() => viewedChatHandler.current?.("shell-here"));
+      share("shell-here");
+      expect(screen.queryByRole("button", { name: "Notifications, 1 new" })).toBeNull();
+
+      share("shell-other");
+      await userEvent.click(screen.getByRole("button", { name: "Notifications, 1 new" }));
+      const menu = screen.getByRole("region", { name: "Notifications" });
+      expect(menu).toHaveTextContent("shared a new picture with you.");
+      await userEvent.click(within(menu).getByRole("button", { name: "Open picture" }));
+      expect(await screen.findByText("Opened shell-other")).toBeInTheDocument();
+    });
+  });
+
+  describe("the plan nudge", () => {
+    const desktop = window as unknown as Record<string, unknown>;
+    const TITLE = "A bigger Grok plan includes more capacity for this kind of work. Want details?";
+    const invoke = vi.fn(async (command: string): Promise<unknown> => {
+      // Unanswered as far as the shell knows, so any second look would show it again.
+      if (command === "budget_card") return { title: TITLE, primary: "Details", secondary: "Not now" };
+      if (command === "answer_budget_card") return null;
+      if (command === "plugin:event|listen") return 1;
+      if (command === "plugin:event|unlisten") return null;
+      throw new Error(`not mocked: ${command}`);
+    });
+    const calls = (command: string) => invoke.mock.calls.filter(([c]) => c === command);
+
+    beforeEach(() => {
+      invoke.mockClear();
+      desktop.__TAURI_INTERNALS__ = { invoke, transformCallback: (fn: unknown) => fn };
+      desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+      api.getCapabilities.mockResolvedValue(DESKTOP);
+      return () => {
+        delete desktop.__TAURI_INTERNALS__;
+        delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+      };
+    });
+
+    async function openBell() {
+      await userEvent.click(await screen.findByRole("button", { name: "Notifications, 1 new" }));
+      return screen.getByRole("region", { name: "Notifications" });
+    }
+
+    it.each([
+      ["Not now", false],
+      ["Details", true],
+    ])("lands in the bell once, and %s clears it", async (name, primary) => {
+      render(<App />);
+      await screen.findByRole("button", { name: "Notifications, 1 new" });
+      expect(screen.queryByText(TITLE)).toBeNull(); // No toast: only the bell's number.
+      const menu = await openBell();
+      expect(within(menu).getAllByRole("listitem")).toHaveLength(1);
+      expect(menu).toHaveTextContent(TITLE);
+      await userEvent.click(within(menu).getByRole("button", { name }));
+      expect(invoke).toHaveBeenCalledWith("answer_budget_card", { key: "nudge", primary }, undefined);
+      expect(screen.queryByText(TITLE)).toBeNull();
+      expect(screen.getByRole("button", { name: "Notifications" })).toBeVisible();
+      expect(calls("answer_budget_card")).toHaveLength(1);
+    });
+
+    it("Clear all counts as Not now", async () => {
+      render(<App />);
+      const menu = await openBell();
+      await userEvent.click(within(menu).getByRole("button", { name: "Clear all" }));
+      expect(invoke).toHaveBeenCalledWith("answer_budget_card", { key: "nudge", primary: false }, undefined);
+      expect(screen.queryByText(TITLE)).toBeNull();
+    });
+  });
+
+  describe("the free cloud question", () => {
+    const desktop = window as unknown as Record<string, unknown>;
+    const TEXT =
+      "Nyx Agent can use free cloud models to reduce costs when local models aren't the best fit. Use free cloud models?";
+    const invoke = vi.fn(async (command: string): Promise<unknown> => {
+      if (command === "ask_free_cloud") return "now";
+      if (command === "plugin:event|listen") return 1;
+      if (command === "plugin:event|unlisten") return null;
+      throw new Error(`not mocked: ${command}`);
+    });
+
+    beforeEach(() => {
+      api.setFreeCloud.mockClear();
+      desktop.__TAURI_INTERNALS__ = { invoke, transformCallback: (fn: unknown) => fn };
+      desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+      api.getCapabilities.mockResolvedValue(DESKTOP);
+      return () => {
+        delete desktop.__TAURI_INTERNALS__;
+        delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+      };
+    });
+
+    it.each([
+      ["Yes", true],
+      ["No", false],
+    ])("waits in the bell, and %s saves the answer without another notice", async (name, on) => {
+      render(<App />);
+      await userEvent.click(await screen.findByRole("button", { name: "Notifications, 1 new" }));
+      const menu = screen.getByRole("region", { name: "Notifications" });
+      expect(menu).toHaveTextContent(TEXT);
+      await userEvent.click(within(menu).getByRole("button", { name }));
+      expect(api.setFreeCloud.mock.calls).toEqual([[on]]);
+      expect(screen.queryByText(TEXT)).toBeNull();
+      expect(screen.getByRole("button", { name: "Notifications" })).toBeVisible();
+    });
+
+    it("clearing the bell answers nothing", async () => {
+      render(<App />);
+      await userEvent.click(await screen.findByRole("button", { name: "Notifications, 1 new" }));
+      await userEvent.click(within(screen.getByRole("region", { name: "Notifications" })).getByRole("button", { name: "Clear all" }));
+      expect(screen.queryByText(TEXT)).toBeNull();
+      expect(api.setFreeCloud).not.toHaveBeenCalled();
+    });
+  });
+
   it("puts a scheduled run's result in the bell, not the chat, with a follow-up", async () => {
     api.getCapabilities.mockResolvedValue(DESKTOP);
     ranHandlers.length = 0;
@@ -1350,6 +1519,7 @@ describe("App", () => {
     try {
       render(<App />);
       await waitFor(() => expect(chatHandlers.length).toBeGreaterThan(0));
+      await openPage("Chat");
       act(() => viewedChatHandler.current?.("shell-c9"));
       function finish(id: string, worked: boolean, stop = "end_turn") {
         act(() => {
@@ -1383,6 +1553,7 @@ describe("App", () => {
       render(<App />);
       await waitFor(() => expect(remoteHandlers.length).toBeGreaterThan(0));
       await waitFor(() => expect(screen.queryByRole("button", { name: "Halt" })).toBeNull());
+      await openPage("Chat");
       act(() => viewedChatHandler.current?.("shell-c9"));
       function complete(id: string) {
         act(() => {
@@ -1499,7 +1670,7 @@ describe("App", () => {
     }
   });
 
-  it("hides Settings: Code in the command palette until Code in a project has been used", async () => {
+  it("hides Settings: Code in the command palette until Attach project in Chat has been used", async () => {
     api.getCapabilities.mockResolvedValue({ ...DESKTOP, code: true });
     render(<App />);
     await screen.findByRole("navigation", { name: "Views" });
@@ -1507,11 +1678,12 @@ describe("App", () => {
     await userEvent.keyboard("{Control>}k{/Control}");
     let paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });
     expect(within(paletteDialog).queryByRole("option", { name: "Settings: Code" })).toBeNull();
+    expect(within(paletteDialog).queryByRole("option", { name: "Code in a project" })).toBeNull();
     await userEvent.keyboard("{Escape}");
 
     await userEvent.keyboard("{Control>}k{/Control}");
     paletteDialog = await screen.findByRole("dialog", { name: "Command palette" });
-    await userEvent.click(within(paletteDialog).getByRole("option", { name: "Code in a project" }));
+    await userEvent.click(within(paletteDialog).getByRole("option", { name: "Attach project in Chat" }));
     expect(view("Chat")).toHaveAttribute("aria-current", "page");
 
     await userEvent.keyboard("{Control>}k{/Control}");

@@ -1,3 +1,4 @@
+import { Check } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import type { ElicitAction, ElicitChoice, ReplyChipData } from "./api";
 import { externalUrlOk } from "./external";
@@ -21,6 +22,8 @@ export type ElicitItem = {
   chips?: ReplyChipData[];
   /** "ended": the turn stopped before anyone answered; "halted": Halt stopped it. */
   answer: ElicitAction | "ended" | "halted" | null;
+  /** The option picked, where the page keeps it past the card's own state. */
+  chose?: string;
   /** A helper asked; it waits past the end of the reply. */
   helper?: boolean;
 };
@@ -48,6 +51,7 @@ export function ElicitCard({
 }) {
   const [value, setValue] = useState("");
   const [picked, setPicked] = useState<string | null>(null);
+  const chosen = picked ?? item.chose ?? null;
   const options = item.options ?? [];
   const chips = item.chips ?? [];
 
@@ -85,7 +89,7 @@ export function ElicitCard({
   return (
     <div className="card elicit" role="group" aria-label={title}>
       <div className="card-title">{title}</div>
-      <pre className="card-detail plain">{message}</pre>
+      <p className="card-detail-line plain elicit-message">{message}</p>
       {item.mode === "url" && item.url && (
         <p className="card-detail-line">
           {externalUrlOk(item.url) ? (
@@ -96,9 +100,14 @@ export function ElicitCard({
         </p>
       )}
       {item.answer ? (
-        <p className="card-answer">
-          {item.answer === "accept" && picked ? `You chose: ${picked}` : ANSWERS[item.answer]}
-        </p>
+        item.answer === "accept" && chosen ? (
+          <div className="elicit-chosen">
+            <Check className="elicit-check" size={16} strokeWidth={2} aria-hidden />
+            <p className="card-answer">{`You chose: ${chosen}`}</p>
+          </div>
+        ) : (
+          <p className="card-answer">{ANSWERS[item.answer]}</p>
+        )
       ) : (
         <>
           {chips.length > 0 ? (

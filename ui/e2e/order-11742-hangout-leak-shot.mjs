@@ -234,7 +234,7 @@ try {
   await shot(after.page, "after-hangout");
   const afterText = await after.page.locator("body").innerText();
   const afterDom = await after.page.locator("body").textContent();
-  const thoughts = await after.page.locator('[data-role="thought"]').count();
+  const thoughts = await after.page.locator('[data-role="trace"]').count();
   const feeling = await after.page.getByRole("button", { name: "feeling better" }).count();
   const toggle = await defaultsShot(after.page, "after-show-thinking");
   if ((await toggle.getAttribute("aria-checked")) !== "false") {

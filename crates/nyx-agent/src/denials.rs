@@ -30,11 +30,30 @@ pub fn stop_note(in_a_row: bool) -> String {
 }
 
 /// Whether a refusal counts as a denial: a person's no, a deny rule, the
-/// judge, or a hard-class or floor stop. A read-only phase or an unknown
-/// tool name is a mistake to correct, not a no.
+/// judge, or a hard-class or floor stop. A refusal that only corrects the call
+/// ([`CORRECTIONS`]) or names a read-only phase is not a no. Anything else
+/// counts: a hook or a Code session's guard gives its reason in its own words,
+/// so a list of denials would miss theirs.
 pub fn is_denial(refusal: &str) -> bool {
-    !(refusal.contains(crate::gate::READ_ONLY_PHASE) || refusal.starts_with("unknown tool `"))
+    !(refusal.contains(crate::gate::READ_ONLY_PHASE)
+        || CORRECTIONS.iter().any(|start| refusal.starts_with(start)))
 }
+
+/// How the refusals begin that turn a call back to be made another way: a wrong
+/// name, no folder, a tool outside the job or chat, a repeat, arguments off
+/// their schema, a reply cut off, or a call after a failed one.
+const CORRECTIONS: &[&str] = &[
+    "unknown tool `",
+    crate::gate::NO_WORKSPACE_START,
+    crate::tools::TOOL_SET_OUTSIDE,
+    crate::tools::CHAT_CODE_TOOL_REFUSED,
+    crate::run::REPEAT_REPLAN,
+    crate::tools::SCHEMA_MISS_START,
+    crate::tools::PLAIN_SCHEMA_ERROR,
+    crate::tools::SCHEMA_GAVE_UP,
+    crate::run::TRUNCATED_TOOL,
+    crate::gate::NOT_EXECUTED,
+];
 
 #[derive(Debug, Default)]
 pub struct Breaker {
@@ -97,7 +116,37 @@ mod tests {
     fn mistakes_are_not_denials() {
         assert!(!is_denial(&crate::gate::readonly_refusal("write")));
         assert!(!is_denial("unknown tool `wrtie`"));
-        assert!(is_denial(&crate::gate::user_rejected("write")));
-        assert!(is_denial(&crate::gate::unattended_deny("write")));
+        for correction in [
+            crate::gate::NO_WORKSPACE,
+            "No workspace in this chat: folder `/gone` does not exist on disk. Pick a folder.",
+            &crate::tools::tool_set_refusal("write"),
+            &crate::tools::chat_code_tool_refusal("lsp"),
+            &crate::run::repeat_refusal("read_file"),
+            &crate::tools::schema_message(false, "missing path"),
+            &crate::tools::schema_message(true, "missing path"),
+            crate::tools::SCHEMA_GAVE_UP,
+            crate::run::TRUNCATED_TOOL,
+            crate::gate::NOT_EXECUTED,
+        ] {
+            assert!(!is_denial(correction), "{correction}");
+        }
+    }
+
+    #[test]
+    fn every_kind_of_no_is_a_denial() {
+        for no in [
+            &crate::gate::user_rejected("write"),
+            &crate::gate::unattended_deny("write"),
+            &crate::gate::mcp_policy_deny("box__send"),
+            &crate::gate::physical_refusal("print3d_start"),
+            "Auto mode blocked `run_terminal_command`: it deletes the home folder",
+            // A hook's or a guard's own words.
+            "Denied by hook",
+            "Pushing to main is not allowed here.",
+            "not run: this repository is frozen",
+            nyx_core::desktop_mcp::LOCK_MSG,
+        ] {
+            assert!(is_denial(no), "{no}");
+        }
     }
 }

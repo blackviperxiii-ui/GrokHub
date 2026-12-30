@@ -19,6 +19,8 @@ use crate::mcp::{self, ElicitView};
 use crate::tools::ToolOutput;
 use crate::{CancelToken, LoopEvent, Usage};
 
+pub(crate) mod self_update;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TodoItem {
     pub id: String,
@@ -62,7 +64,7 @@ pub fn schemas() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "todo_write",
-            "description": "Replace the session todo list (the work ledger). Set merge to true to update rows by id. After each step's tools finish, merge that row completed with a short finding and set the next in_progress. Do not batch checkoffs at turn end. Status is pending, in_progress, waiting_user, waiting_external, completed, cancelled, or failed.",
+            "description": "Replace the session todo list (ledger); merge=true updates rows by id. After each step, merge it completed with a short finding and set the next in_progress; don't batch checkoffs at the end. Status: pending, in_progress, waiting_user, waiting_external, completed, cancelled, failed. Never call enter_plan_mode or exit_plan_mode.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -215,6 +217,7 @@ pub fn forget_session(session: &str) {
     if session.is_empty() {
         return;
     }
+    self_update::forget(session);
     todo_cache()
         .lock()
         .unwrap_or_else(|err| err.into_inner())
@@ -248,13 +251,20 @@ fn read_sidecar_todos(session: &str) -> Option<Vec<TodoItem>> {
 }
 
 fn load_todos(session: &str) -> Vec<TodoItem> {
-    if let Some(sidecar) = read_sidecar_todos(session) {
-        return sidecar;
-    }
-    let Ok(info) = crate::session::load_session(session) else {
-        return Vec::new();
+    let rows = if let Some(sidecar) = read_sidecar_todos(session) {
+        sidecar
+    } else {
+        let Ok(info) = crate::session::load_session(session) else {
+            return Vec::new();
+        };
+        replay_todos(&info.input())
     };
-    replay_todos(&info.input())
+    if self_update::saved_self_update(session, &rows) {
+        // Keep an empty sidecar so the old checklist is not replayed from history.
+        persist_todos(session, &[]);
+        return Vec::new();
+    }
+    rows
 }
 
 fn replay_todos(items: &[crate::InputItem]) -> Vec<TodoItem> {
@@ -283,6 +293,14 @@ fn todo_write(session: &str, arguments: &str, on_event: &mut dyn FnMut(LoopEvent
         _ => return ToolOutput::err("todo_write arguments must be a JSON object"),
     };
     let mut current = todos_for(session);
+    if self_update::active(session) {
+        if let Err(err) = apply_todos(&mut current.clone(), &value) {
+            return ToolOutput::err(err);
+        }
+        // Preserve the existing plan so a restart does not replay this ignored write.
+        persist_todos(session, &current);
+        return ToolOutput::ok(self_update::IGNORED_WRITE);
+    }
     if let Err(err) = apply_todos(&mut current, &value) {
         return ToolOutput::err(err);
     }
@@ -325,7 +343,7 @@ fn finding_line(name: &str, failed: bool, output: &str) -> String {
 /// Record one finished tool on the row that is `in_progress` right now, so a
 /// later `todo_write` merge can keep those lines as the step's review notes.
 pub(crate) fn note_tool_on_active_step(session: &str, name: &str, failed: bool, output: &str) {
-    if session.is_empty() || is_session_tool(name) {
+    if session.is_empty() || is_session_tool(name) || self_update::active(session) {
         return;
     }
     let mut rows = todos_for(session);
@@ -389,7 +407,7 @@ pub(crate) fn begin_step_work(session: &str) {
 /// step `in_progress`. Findings already on the row stay. Returns whether the
 /// list changed.
 pub(crate) fn check_off_finished_steps(session: &str, on_event: &mut dyn FnMut(LoopEvent)) -> bool {
-    if session.is_empty() {
+    if session.is_empty() || self_update::active(session) {
         return false;
     }
     let work = step_work()
@@ -2245,5 +2263,190 @@ mod tests {
         assert_eq!(merged[0].findings, vec!["read_file (ok): port = 8080"]);
         assert_eq!(merged[1].status, "in_progress");
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+}
+
+#[cfg(test)]
+mod project_navigation_tests {
+    use super::*;
+    use crate::gate::{ClosedPermits, Gate, PermMode};
+    use crate::run::{HaltCheck, LoopIn, SteerQueue};
+    use crate::{ClientError, FunctionCall, InputItem, ModelClient, ResponsesRequest, TurnOutput};
+    use std::sync::Arc;
+
+    struct Never;
+    impl HaltCheck for Never {
+        fn halted(&self) -> bool {
+            false
+        }
+    }
+
+    struct Recorder {
+        requests: Mutex<Vec<Vec<Value>>>,
+        call: Option<&'static str>,
+    }
+
+    impl ModelClient for Recorder {
+        fn stream(
+            &self,
+            req: &ResponsesRequest,
+            _cancel: &CancelToken,
+            _sink: &mut dyn FnMut(crate::StreamEvent),
+        ) -> Result<TurnOutput, ClientError> {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(req.tools.clone());
+            if requests.len() == 1 {
+                if let Some(name) = self.call {
+                    return Ok(TurnOutput {
+                        calls: vec![FunctionCall {
+                            call_id: "nav-1".into(),
+                            name: name.into(),
+                            arguments: "{}".into(),
+                        }],
+                        ..Default::default()
+                    });
+                }
+            }
+            Ok(TurnOutput {
+                text: "The project has a library and a main file.".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn turn(
+        tag: &str,
+        model: &str,
+        project: bool,
+        call: Option<&'static str>,
+    ) -> (Vec<Vec<Value>>, Vec<InputItem>) {
+        let dir = crate::harness::test_dir(tag);
+        let _cfg = crate::perm::ConfigGuard::set(&dir);
+        std::fs::write(dir.join("lib.rs"), "pub fn alpha() -> i32 { 7 }\n").unwrap();
+        crate::tools::registry::set_enabled_for_tests(Some(true));
+        let session = format!("{tag}-{}", std::process::id());
+        if project {
+            crate::code_guard::set(&session, Some(Arc::new(|_, _, _| None)));
+            crate::code_guard::set_project_chat(&session, true);
+        } else {
+            crate::code_guard::set_chat_only(&session, true);
+        }
+        let local = model.starts_with("local:");
+        let _device = crate::route::live::StepOnDeviceForTests::set(local);
+        let client = Recorder {
+            requests: Mutex::new(Vec::new()),
+            call,
+        };
+        let cancel = CancelToken::new();
+        let steer = SteerQueue::new();
+        let input = LoopIn {
+            client: &client,
+            workspace: &dir,
+            model: if local { "gpt-oss:20b" } else { model },
+            effort: None,
+            system: "",
+            conversation_id: &session,
+            max_turns: 3,
+            usage_base: Usage::default(),
+            cancel: &cancel,
+            steer: &steer,
+            halt: &Never,
+            gate: Gate {
+                mode: PermMode::Always,
+                readonly_session: false,
+                attended: true,
+                desktop: false,
+            },
+            desktop: None,
+            permits: &ClosedPermits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+        };
+        let mut history = Vec::new();
+        crate::run_loop(
+            &input,
+            &mut history,
+            "Inspect the source files in this project and explain the alpha function",
+            None,
+            &mut |_| {},
+        );
+        crate::code_guard::set(&session, None);
+        crate::code_guard::set_project_chat(&session, false);
+        crate::code_guard::set_chat_only(&session, false);
+        crate::tools::registry::set_enabled_for_tests(None);
+        let _ = std::fs::remove_dir_all(&dir);
+        (client.requests.into_inner().unwrap(), history)
+    }
+
+    fn names(tools: &[Value]) -> Vec<&str> {
+        tools.iter().filter_map(|t| t["name"].as_str()).collect()
+    }
+
+    #[test]
+    fn local_and_frontier_project_chats_offer_navigation_tools() {
+        for (tag, model) in [
+            ("nav-local-project", "local:qwen"),
+            ("nav-frontier-project", "grok-4.7"),
+        ] {
+            let (requests, _) = turn(tag, model, true, None);
+            assert!(!requests.is_empty(), "{model}: no request");
+            let offered = names(&requests[0]);
+            for tool in ["repo_map", "code_explore", "lsp"] {
+                assert_eq!(
+                    offered.iter().filter(|n| **n == tool).count(),
+                    1,
+                    "{model}: expected {tool} once in {offered:?}"
+                );
+            }
+            let todo = requests[0]
+                .iter()
+                .find(|t| t["name"] == "todo_write")
+                .expect("todo_write");
+            let description = todo["description"].as_str().unwrap();
+            assert!(
+                description.contains("Never call enter_plan_mode or exit_plan_mode"),
+                "{model}: {description}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_local_and_frontier_chats_refuse_navigation_tools() {
+        for (tag, model) in [
+            ("nav-local-plain", "local:qwen"),
+            ("nav-frontier-plain", "grok-4.7"),
+        ] {
+            for (i, tool) in ["repo_map", "code_explore", "lsp"].into_iter().enumerate() {
+                let (requests, history) = turn(&format!("{tag}-{i}"), model, false, Some(tool));
+                assert!(!requests.is_empty(), "{model}: no request");
+                for request in &requests {
+                    let offered = names(request);
+                    for hidden in ["repo_map", "code_explore", "lsp"] {
+                        assert!(!offered.contains(&hidden), "{model}: {offered:?}");
+                    }
+                }
+                let out = tests_output(&history);
+                assert!(
+                    out.contains(&format!("chat_code_tool_refused: `{tool}`")),
+                    "{model} {tool}: {out}"
+                );
+            }
+        }
+    }
+    fn tests_output(items: &[crate::InputItem]) -> String {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                crate::InputItem::FunctionCallOutput { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }

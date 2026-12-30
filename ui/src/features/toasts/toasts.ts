@@ -26,13 +26,14 @@ export interface ToastState {
 export const NO_TOASTS: ToastState = { ids: [], seen: null };
 
 export function toastDuration(notice: Notice): number {
-  return notice.action ? TOAST_ACTION_MS : TOAST_MS;
+  return notice.durationMs ?? (notice.action ? TOAST_ACTION_MS : TOAST_MS);
 }
 
 /** Raises a toast when the newest notice is one not yet shown, or folded
-    another repeat into the one on screen (its count went up). */
+    another repeat into the one on screen (its count went up). A Yes / No
+    notice waits in the bell instead, so it never pops up over the page. */
 export function syncToasts(state: ToastState, notices: Notices): ToastState {
-  const top = notices.items[0];
+  const top = notices.items.find((n) => !n.decline);
   if (!top || (state.seen?.id === top.id && state.seen.count === top.count)) return state;
   const ids = [...state.ids.filter((id) => id !== top.id), top.id].slice(-MAX_TOASTS);
   return { ids, seen: { id: top.id, count: top.count } };

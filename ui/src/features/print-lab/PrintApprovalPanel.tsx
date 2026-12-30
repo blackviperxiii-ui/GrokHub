@@ -1,7 +1,8 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { PanelCard } from "../../PanelCard";
 import type { ElicitItem } from "../../Modes";
 import type { ElicitAction, PanelSpec } from "../../api";
+import type { PrinterControlCard } from "./printerControlsApi";
 
 /** Only the native printer elicitation is restyled. A model-authored show_panel
  * can never manufacture a printer permit, even if its action has this name. */
@@ -48,8 +49,47 @@ export function PrintApprovalPanel({ item, onAnswer }: {
   const spec = printPreflightSpec(item.message, pending);
   if (!pending) return <section className="card elicit" aria-label="Print pre-flight approval">
     <div className="card-title">Print pre-flight approval</div>
-    <pre className="card-detail plain">{item.message}</pre>
+    <p className="card-detail-line plain elicit-message">{item.message}</p>
     <p role="status">{picked ? `You chose: ${picked}` : item.answer === "accept" ? "Approval sent." : "Not approved."}</p>
   </section>;
   return <PanelCard id={item.id} spec={spec} onAction={answer} onDismiss={() => answer("not_now")} />;
+}
+
+/** Asks before a control that can't be undone, such as canceling a print. The
+ * backend spends the stored card on the first approval. */
+export function PrinterControlApproval({ card, sending, disabled, onApprove, onDecline }: {
+  card: PrinterControlCard;
+  sending: boolean;
+  disabled: boolean;
+  onApprove: () => void;
+  onDecline: () => void;
+}) {
+  const heading = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    heading.current?.focus();
+  }, [card.id]);
+
+  return (
+    <div
+      ref={heading}
+      className="printer-control-approval"
+      role="group"
+      aria-label={`Approve printer control for ${card.printer}`}
+      tabIndex={-1}
+    >
+      <h4>{card.title}</h4>
+      <p>{card.printer} ({card.address})</p>
+      <ul>
+        {card.details.map((detail, index) => <li key={index}>{detail}</li>)}
+      </ul>
+      <div className="printer-controls-row">
+        <button type="button" disabled={sending || disabled} onClick={onApprove}>
+          {sending ? "Sending…" : `Approve: ${card.confirm}`}
+        </button>
+        <button type="button" className="quiet" disabled={sending} onClick={onDecline}>
+          Not now
+        </button>
+      </div>
+    </div>
+  );
 }

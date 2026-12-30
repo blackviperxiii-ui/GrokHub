@@ -1256,7 +1256,7 @@ const PASSWORD_WITH: &[&str] = &[
 ];
 
 /// `a` and `b` within `gap` words of each other.
-fn near(tokens: &[&str], a: &[&str], b: &[&str], gap: usize) -> bool {
+pub(super) fn near(tokens: &[&str], a: &[&str], b: &[&str], gap: usize) -> bool {
     tokens.iter().enumerate().any(|(i, w)| {
         a.contains(w)
             && tokens[i.saturating_sub(gap)..(i + gap + 1).min(tokens.len())]
@@ -1571,14 +1571,7 @@ fn score(f: &Features, cx: &AskContext) -> BTreeMap<AskKind, f64> {
             0.0
         },
     );
-    s.insert(
-        AskKind::Chat,
-        if f.casual_reaction {
-            6.0
-        } else {
-            1.5
-        },
-    );
+    s.insert(AskKind::Chat, if f.casual_reaction { 6.0 } else { 1.5 });
     s.insert(AskKind::Creative, f.creative as f64 * 3.0);
     s.insert(
         AskKind::Explain,
@@ -1782,6 +1775,42 @@ fn is_follow_up(f: &Features, best: f64, best_kind: AskKind) -> bool {
 const RESUME_HEAD: &str = "Resuming workboard card ";
 const SKILL_HEAD: &str = "Active skill ";
 const SKILL_LAST: &str = "\n## Verify";
+
+/// The ask is about the chat as a whole ("recap this conversation"), so an
+/// answer from a trimmed one would be wrong.
+pub(super) fn needs_whole_chat(text: &str) -> bool {
+    const WHOLE: &[&str] = &[
+        "this chat",
+        "our chat",
+        "whole chat",
+        "entire chat",
+        "full chat",
+        "this conversation",
+        "our conversation",
+        "whole conversation",
+        "entire conversation",
+        "full conversation",
+        "this thread",
+        "whole thread",
+        "entire thread",
+        "everything we",
+        "everything i said",
+        "everything i told you",
+    ];
+    const READ: &[&str] = &[
+        "summar",
+        "recap",
+        "tldr",
+        "tl;dr",
+        "review",
+        "go over",
+        "go back over",
+        "look back",
+        "list ",
+    ];
+    let text = own_words(text).to_lowercase();
+    WHOLE.iter().any(|w| text.contains(w)) && READ.iter().any(|w| text.contains(w))
+}
 
 /// The words the user typed: `text` without a leading resume or skill block.
 /// Those blocks describe the work, not the ask, so the read never weighs them.
@@ -2158,7 +2187,10 @@ mod tests {
         let line = "lol no i said boo because that error that came back saying you couldnt run the local model due to context issues";
         let r = read(line, &none);
         assert_eq!(r.kind, AskKind::Chat, "rules={:?}", r.rules);
-        assert!(r.rules.iter().any(|id| id == "ask:chat" || id == "ask:casual_reaction"));
+        assert!(r
+            .rules
+            .iter()
+            .any(|id| id == "ask:chat" || id == "ask:casual_reaction"));
         assert!(
             r.effort < HIGH,
             "casual follow-up must not be high-effort reasoning (effort={})",

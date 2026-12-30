@@ -195,7 +195,7 @@ fn detect_slicers() -> Vec<Slicer> {
     }
 }
 
-/// Size a model (when small enough) and post its card; no preview picture.
+/// Size a model (when small enough) and prepare its card.
 fn offer(file: md::ModelFile) -> md::ModelOffer {
     let mut offer = md::ModelOffer {
         dims: None,
@@ -210,7 +210,7 @@ fn offer(file: md::ModelFile) -> md::ModelOffer {
     offer
 }
 
-fn models_tick(
+pub(crate) fn models_tick(
     config_dir: &Path,
     dir: &Path,
     seen: &mut BTreeSet<String>,
@@ -218,11 +218,39 @@ fn models_tick(
     now: u64,
     slicer: Option<&Slicer>,
 ) -> usize {
+    if let Err(e) = nyx_core::pulse_models::ModelIndex::scan_configured_in(config_dir, Some(dir)) {
+        eprintln!("model index: {e}");
+    }
+    let index = match nyx_core::pulse_models::ModelIndex::open(
+        &config_dir.join(nyx_core::pulse_models::DB_FILE),
+    ) {
+        Ok(index) => {
+            if let Err(e) = index.remember_downloads(dir) {
+                eprintln!("model previews: {e}");
+            }
+            Some(index)
+        }
+        Err(e) => {
+            eprintln!("model previews: {e}");
+            None
+        }
+    };
     let mut posted = 0;
     for file in md::scan_new(dir, seen, first) {
-        let card = offer(file).card(slicer, now);
+        let mut card = offer(file.clone()).card(slicer, now);
+        if let Some(index) = &index {
+            if let Err(e) = crate::pulse_models::prepare_card(config_dir, index, &file, &mut card) {
+                eprintln!("model previews: {e}");
+            }
+        }
         if crate::pulse::add_post(config_dir, card).unwrap_or(false) {
             posted += 1;
+        }
+    }
+    // A render may have finished while the cards were being posted.
+    if let Some(index) = &index {
+        if let Err(e) = crate::pulse_models::sync_cards(config_dir, index, None) {
+            eprintln!("model previews: {e}");
         }
     }
     posted
@@ -586,7 +614,18 @@ pub fn beat(config_dir: &Path, pid: u32, now: u64, run: &mut Run) -> Did {
     {
         run.print_ms = now;
         let agent = agent();
-        did.print_posted = print_tick(config_dir, now, &|p| fetch_status(&agent, p), &|p| {
+        let fetch = |p: &SavedPrinter| {
+            let status = fetch_status(&agent, p)?;
+            if let Ok(at) = p.endpoint.parse::<std::net::SocketAddr>() {
+                let printing = matches!(
+                    status.state,
+                    pa::PrintState::Printing | pa::PrintState::Paused | pa::PrintState::Filament
+                );
+                crate::print_lab::ledger::saw_at(config_dir, at, printing);
+            }
+            Some(status)
+        };
+        did.print_posted = print_tick(config_dir, now, &fetch, &|p| {
             cache_snapshot(config_dir, &agent, p)
         });
     }

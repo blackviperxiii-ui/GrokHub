@@ -747,6 +747,38 @@ pub fn run_media_tool(
     execute_with(name, args, api, stop, Some(media_dir))
 }
 
+/// One cloud picture for Creative Moments. Unlike [`run_media_tool`], a
+/// signed-out client never falls through to the on-device engine.
+pub fn creative_cloud_image(
+    prompt: &str,
+    api: &dyn ImagineApi,
+    stop: &dyn Fn() -> bool,
+    media_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    if !api.ready() {
+        return Err("Imagine is not signed in.".into());
+    }
+    api.signs()?;
+    let args = json!({
+        "prompt": prompt,
+        "model": nyx_core::creative_moments::CLOUD_MODEL,
+        "n": 1,
+        "resolution": "1k",
+        "aspect_ratio": "1:1",
+        "quality": "low",
+    });
+    let out = execute_with("image_generate", &args, api, stop, Some(media_dir));
+    if out.failed {
+        return Err(out.text);
+    }
+    out.text
+        .lines()
+        .filter_map(|line| line.strip_prefix("IMAGINE: "))
+        .map(|p| std::path::PathBuf::from(p.trim()))
+        .find(|p| p.parent() == Some(media_dir) && p.is_file())
+        .ok_or_else(|| "Imagine sent no saved picture.".into())
+}
+
 #[cfg(test)]
 pub(crate) fn execute(name: &str, args: &Value, api: &dyn ImagineApi) -> ToolOutput {
     let (dir, _cfg) = tests::scratch_config();

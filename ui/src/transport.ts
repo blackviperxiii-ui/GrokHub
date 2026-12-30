@@ -5,8 +5,9 @@
 // server-sent event stream. The protocol is in docs/cross-platform/README.md.
 //
 // The pairing code is a secret. It lives in this module's memory only, never
-// in localStorage, sessionStorage, IndexedDB or a cookie, so a reload asks for
-// it again.
+// in localStorage, sessionStorage, IndexedDB or a cookie. "Remember this phone"
+// swaps it for a revocable token kept in localStorage, so a reload reconnects;
+// without that, a reload asks for the code again.
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { PRODUCT_NAME } from "./brand";
@@ -333,6 +334,24 @@ export async function call<T>(command: string, args?: Record<string, unknown>): 
   }
   if (!reply.ok) throw reply.error;
   return reply.value;
+}
+
+/**
+ * Runs a command that answers with a file's raw bytes. Tauri hands them over as
+ * an ArrayBuffer, or as a list of numbers when the webview refuses its protocol.
+ */
+export async function callBytes(command: string, args?: Record<string, unknown>): Promise<ArrayBuffer> {
+  const reply = await call<unknown>(command, args);
+  if (reply instanceof ArrayBuffer) return reply;
+  if (Array.isArray(reply)) return Uint8Array.from(reply as number[]).buffer;
+  throw new Error("The app sent that file in a form this page can't read.");
+}
+
+/** Runs a shell command whose whole input is a file's raw bytes, with anything
+ * else about it in `headers`. */
+export async function sendBytes<T>(command: string, bytes: ArrayBuffer, headers: Record<string, string>): Promise<T> {
+  if (!inShell()) throw new Error(`Open ${PRODUCT_NAME} on your computer to do that.`);
+  return invoke<T>(command, bytes, { headers });
 }
 
 /** Listens for a GrokHub event, in the shell or from the paired desktop. */

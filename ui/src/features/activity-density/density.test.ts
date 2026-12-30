@@ -26,6 +26,10 @@ describe("hiddenRows", () => {
     expect([...hiddenRows(turn, "hide-successful")]).toEqual([4]);
   });
 
+  it("Hide successful keeps a saved call that never gave a result", () => {
+    expect([...hiddenRows([{ kind: "tool", status: "unfinished" }], "hide-successful")]).toEqual([]);
+  });
+
   it("Hide successful also hides a saved tool-names line", () => {
     expect([...hiddenRows([{ kind: "tools" }], "hide-successful")]).toEqual([0]);
   });

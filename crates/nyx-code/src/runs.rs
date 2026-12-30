@@ -1,4 +1,4 @@
-//! Code tab test runs and the deploy runner they share. Nothing asks: a run
+//! Project chat test runs and the deploy runner they share. Nothing asks: a run
 //! starts on the click. The last test command run in a project is kept, so
 //! the Tests box offers it again and the Tasks panel's checks name it.
 
@@ -36,7 +36,7 @@ impl Kind {
     }
 }
 
-/// What the Code tab shows before a test run: the command to use.
+/// What project chat shows before a test run: the command to use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
@@ -120,37 +120,9 @@ pub fn repo_key(root: &Path, remote: Option<&str>) -> String {
 
 /// The default test command for this folder, or empty if we can't tell.
 pub fn detect_test_command(dir: &Path) -> String {
-    if dir.join("Cargo.toml").is_file() {
-        return "cargo test".into();
-    }
-    if dir.join("package.json").is_file() && package_has_test(dir) {
-        if dir.join("pnpm-lock.yaml").is_file() {
-            return "pnpm test".into();
-        }
-        if dir.join("yarn.lock").is_file() {
-            return "yarn test".into();
-        }
-        return "npm test".into();
-    }
-    if dir.join("go.mod").is_file() {
-        return "go test ./...".into();
-    }
-    String::new()
-}
-
-fn package_has_test(dir: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(dir.join("package.json")) else {
-        return false;
-    };
-    serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| {
-            v.get("scripts")?
-                .get("test")?
-                .as_str()
-                .map(|s| !s.trim().is_empty())
-        })
-        .unwrap_or(false)
+    nyx_agent::edit_verify::plan_verification(dir, &[])
+        .map(|plan| plan.command)
+        .unwrap_or_default()
 }
 
 fn remembered_command(store: &Store, kind: Kind, repo_key: &str) -> Option<String> {
@@ -240,6 +212,23 @@ pub fn plan(config_dir: &Path, workspace: &Path, command: Option<&str>) -> Resul
         remembered,
         command,
     })
+}
+
+/// Chat Test uses the same planner as automatic edit verification. An explicit
+/// command wins; a remembered command is used when the planner finds none.
+pub fn plan_chat(
+    config_dir: &Path,
+    workspace: &Path,
+    command: Option<&str>,
+    conversation_id: Option<&str>,
+) -> Result<Plan, String> {
+    let mut result = plan(config_dir, workspace, command)?;
+    if command.is_none_or(|c| c.trim().is_empty())
+        && let Some(shared) = nyx_agent::edit_verify::chat_test_plan(conversation_id, workspace)
+    {
+        result.command = shared.command;
+    }
+    Ok(result)
 }
 
 /// Run the test command in the workspace, with no confirm, and keep it as
@@ -605,6 +594,36 @@ mod tests {
         let dir = temp_dir("npm-empty");
         std::fs::write(dir.join("package.json"), r#"{"name":"demo"}"#).unwrap();
         assert_eq!(detect_test_command(&dir), "");
+    }
+
+    #[test]
+    fn chat_plan_uses_shared_planner_and_falls_back_to_remembered_command() {
+        let config = temp_dir("chat-plan-config");
+        let work = temp_dir("chat-plan-work");
+        let key = project_key(&work);
+        remember(&config, Kind::Test, &key, "sh custom-check.sh").unwrap();
+
+        assert_eq!(
+            plan_chat(&config, &work, None, Some("conv"))
+                .unwrap()
+                .command,
+            "sh custom-check.sh"
+        );
+
+        std::fs::write(work.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        let shared = plan_chat(&config, &work, None, Some("conv")).unwrap();
+        assert_eq!(shared.command, "pytest -q");
+        assert_eq!(shared.remembered.as_deref(), Some("sh custom-check.sh"));
+        assert_eq!(
+            plan(&config, &work, None).unwrap().command,
+            "sh custom-check.sh"
+        );
+        assert_eq!(
+            plan_chat(&config, &work, Some("pytest tests/one.py"), Some("conv"))
+                .unwrap()
+                .command,
+            "pytest tests/one.py"
+        );
     }
 
     #[test]

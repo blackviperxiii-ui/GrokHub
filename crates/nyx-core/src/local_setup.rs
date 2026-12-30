@@ -232,6 +232,8 @@ pub struct LocalModel {
     /// The file's pinned SHA-256 (its LFS oid).
     pub sha256: &'static str,
     pub download_mb: u64,
+    /// The file's exact size, when the row pins it (every vision projector).
+    pub bytes: Option<u64>,
     pub quant: &'static str,
     pub license: &'static str,
     pub badges: &'static [&'static str],
@@ -378,6 +380,8 @@ struct CatalogRow {
     sha256: Option<String>,
     #[serde(default)]
     download_mb: Option<u64>,
+    #[serde(default)]
+    bytes: Option<u64>,
     quant: String,
     license: String,
     #[serde(default)]
@@ -655,6 +659,7 @@ fn to_parsed(r: CatalogRow) -> Option<(LocalModel, UseCase)> {
             remote_file: r.remote_file.map(leak),
             sha256,
             download_mb,
+            bytes: r.bytes,
             quant: leak(r.quant),
             license: leak(r.license),
             license_url: r.license_url.filter(|s| !s.trim().is_empty()).map(leak),
@@ -1533,6 +1538,10 @@ mod tests {
         for v in &projectors {
             let t = model_by_id(v.pairs_with.unwrap()).unwrap();
             assert_eq!(t.projector, Some(v.id), "{}", v.id);
+            // Pinned by hash and exact size, which the launcher checks.
+            assert_eq!(v.sha256.len(), 64, "{}", v.id);
+            let mb = v.bytes.unwrap().div_ceil(1 << 20);
+            assert!(mb.abs_diff(v.download_mb) <= 1, "{}: {mb} MB", v.id);
             // Gemma repos share `mmproj-model-bf16.gguf`; Unsloth ships
             // `mmproj-BF16.gguf`. Muse and Ministral ship their own names.
             if v.id.starts_with("gemma-") {
@@ -2038,7 +2047,7 @@ bytes = 9
     #[test]
     fn big_rows_stay_outside_the_standard_12_model_cap() {
         let (v_base, catalog) = parse_catalog(CATALOG_TOML).expect("bundled catalog loads");
-        assert_eq!(v_base, 24);
+        assert_eq!(v_base, 27);
         assert!(
             standard_models_in(&catalog).count() <= STANDARD_MODEL_CAP,
             "standard chat models stay within the 12-model cap"
@@ -2222,18 +2231,37 @@ place = "disk"
             }
         }
 
-        // The uncensored Qwen4-35B-A3B is one pinned AtomicChat file, an
+        // The uncensored Qwen4-35B-A3B is one pinned AtomicChat build, an
         // optional pool candidate that no lineup preselects.
         let q4u = model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").expect("uncensored qwen4 row");
         assert_eq!(q4u.kind, ModelKind::Big);
         assert_eq!(q4u.repo, "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF");
         assert_eq!(
             q4u.revision,
-            Some("cad1f6be6a0dfaf5fa1fbdd47b2f7a18dd547681")
+            Some("95e7771c7eddf10c46201b6f425bf03d353b175c")
         );
+        // Two parts, both counted in memory: a "disk" part would launch with `--ple`.
+        let parts: Vec<_> = q4u
+            .shards
+            .iter()
+            .map(|s| (s.file, s.sha256, s.bytes, s.place))
+            .collect();
         assert_eq!(
-            q4u.sha256,
-            "3081f7e216cc65e1d07073a7df90917a175cc1d36a00b6f2aac5676d2d3ec683"
+            parts,
+            [
+                (
+                    "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
+                    "783b5d4598a9ee4f171f9a5d72396ec992c4f76d076c804d22f149a438d9aace",
+                    24_496_398_624,
+                    ShardPlace::Mem,
+                ),
+                (
+                    "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf",
+                    "4efe6316660dd33f098820555c7f94b5c4d8c895421185b228314be08c8fd651",
+                    14_080_315_584,
+                    ShardPlace::Mem,
+                ),
+            ]
         );
         assert_eq!(q4u.download_mb, 36_790);
         assert_eq!(q4u.min_llama_build, Some(12_969));
@@ -2300,7 +2328,7 @@ place = "disk"
             crate::model_download::download_url(
                 model_by_id("qwen4-35b-a3b-uncensored-q4_k_m").unwrap()
             ),
-            "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/cad1f6be6a0dfaf5fa1fbdd47b2f7a18dd547681/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf"
+            "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/95e7771c7eddf10c46201b6f425bf03d353b175c/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"
         );
     }
 

@@ -189,7 +189,7 @@ pub fn lines(l: &LocalLive) -> Vec<String> {
                 None => format!("Draft model: {drafter} is on."),
             },
             Decision::NeedsTest => format!(
-                "Draft model: {drafter} is on; its speed test is pending and runs on its own when the computer is idle."
+                "Draft model: {drafter} is off until a speed test shows it helps here; the test runs on its own when the computer is idle."
             ),
             Decision::Held(why) => format!(
                 "Draft model: {drafter} is held back until its speed test passes, because {why}; the test runs on its own when the computer is idle."
@@ -290,7 +290,7 @@ pub fn routing_reason(rules: &[String], handoff_rule: Option<&str>) -> &'static 
     } else if has("voice:local_only") {
         "voice replies are set to local only"
     } else if has("code:local_only") {
-        "Code tab is set to local models only"
+        "this project chat is set to local models only"
     } else if has("local:coding_first") {
         "trying local coding model first (escalates if verification fails)"
     } else if let Some(h) = handoff_rule {
@@ -304,6 +304,8 @@ pub fn routing_reason(rules: &[String], handoff_rule: Option<&str>) -> &'static 
         }
     } else if has("local:cloud_down") {
         "online models were unavailable"
+    } else if has("stage3:loop_lock") {
+        "finishing the task on the model that started it"
     } else {
         "selected for on-device execution"
     }
@@ -352,6 +354,12 @@ static ROUTE_REASON: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new(
 static UNDER_BAR: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
 /// Non-routing warning under the badge (e.g. picture wasn't read).
 static WARN_LINE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// `local` or `cloud` for the reply's pill.
+static LAST_PLACE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// Route reason code for the pill tooltip.
+static LAST_CODE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// Plain-English reason kept beside the code.
+static LAST_WHY: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 pub fn note_route_reason(conversation_id: &str, reason: &str) {
     if let Ok(mut map) = ROUTE_REASON.lock() {
@@ -361,6 +369,30 @@ pub fn note_route_reason(conversation_id: &str, reason: &str) {
 
 pub fn take_route_reason(conversation_id: &str) -> Option<String> {
     ROUTE_REASON.lock().ok()?.remove(conversation_id)
+}
+
+pub fn note_place(conversation_id: &str, place: &str) {
+    if let Ok(mut map) = LAST_PLACE.lock() {
+        map.insert(conversation_id.to_string(), place.to_string());
+    }
+}
+
+pub fn take_place(conversation_id: &str) -> Option<String> {
+    LAST_PLACE.lock().ok()?.remove(conversation_id)
+}
+
+pub fn note_reason_code(conversation_id: &str, code: &str) {
+    if let Ok(mut map) = LAST_CODE.lock() {
+        map.insert(conversation_id.to_string(), code.to_string());
+    }
+}
+
+pub fn take_reason_code(conversation_id: &str) -> Option<String> {
+    LAST_CODE.lock().ok()?.remove(conversation_id)
+}
+
+pub fn take_why(conversation_id: &str) -> Option<String> {
+    LAST_WHY.lock().ok()?.remove(conversation_id)
 }
 
 /// Mark that this chat's on-device reply ran a heavy skill under the 30B bar
@@ -420,6 +452,28 @@ fn slow_hint(
     Some(slow_line(t, split))
 }
 
+/// The model the no-room line was last said for, like [`SLOW_SAID`].
+static NO_ROOM_SAID: Mutex<Option<String>> = Mutex::new(None);
+
+/// The line for a drafter left off `model`'s launch for want of memory, once
+/// per loaded model (`said` holds the last one).
+fn no_room_hint(
+    said: &mut Option<String>,
+    model: &str,
+    status: Option<&(String, Decision)>,
+) -> Option<String> {
+    let (drafter, Decision::Off(local_spec::DRAFT_NO_ROOM)) = status? else {
+        return None;
+    };
+    if said.as_deref() == Some(model) {
+        return None;
+    }
+    *said = Some(model.to_string());
+    Some(format!(
+        "{drafter} was left off: there isn't enough free memory for it beside {model}, so replies run at the model's own speed."
+    ))
+}
+
 /// What to try instead of a dense model split with the CPU: the next smaller
 /// catalog model, else a smaller quant of the added file.
 fn smaller_than(model: Option<&local_setup::LocalModel>) -> String {
@@ -439,11 +493,17 @@ pub fn take_warning(conversation_id: &str) -> Option<String> {
 /// (a later step of the same turn replaces it). With nothing loaded there
 /// is no on-device line; the caller keeps a cloud one with [`note_cloud_reply`].
 pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
-    let _reason = take_route_reason(conversation_id);
+    if let Some(reason) = take_route_reason(conversation_id) {
+        if let Ok(mut map) = LAST_WHY.lock() {
+            map.insert(conversation_id.to_string(), reason);
+        }
+    }
+    note_place(conversation_id, "local");
     let Some(l) = local_sidecar::loaded() else {
         forget_line(conversation_id);
         return;
     };
+    super::local_oom::ran(&l.model);
     let catalog = super::local_swap::catalog_for(&l.model);
     let name = catalog.map_or_else(
         || {
@@ -458,8 +518,8 @@ pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
         conversation_id,
         catalog.map_or_else(|| name.clone(), |m| m.id.to_string()),
     );
-    let draft = local_spec::draft_status()
-        .is_some_and(|(_, d)| matches!(d, Decision::On | Decision::NeedsTest));
+    let status = local_spec::draft_status();
+    let draft = status.as_ref().is_some_and(|(_, d)| *d == Decision::On);
     // What runs decides whether the ask got its tier, not the running
     // model's label: a plan that keeps the model the ask wanted leaves the
     // label of whatever loaded it.
@@ -482,7 +542,11 @@ pub fn note_reply(conversation_id: &str, ask: Option<(AskOutcome, PathBuf)>) {
             split.as_deref(),
         )
     });
-    if let (Some(line), Ok(mut warns)) = (slow, WARN_LINE.lock()) {
+    let no_room = NO_ROOM_SAID
+        .lock()
+        .ok()
+        .and_then(|mut said| no_room_hint(&mut said, &name, status.as_ref()));
+    if let (Some(line), Ok(mut warns)) = (slow.or(no_room), WARN_LINE.lock()) {
         warns.entry(conversation_id.to_string()).or_insert(line);
     }
     if let Ok(mut kinds) = LAST_KIND.lock() {
@@ -502,6 +566,7 @@ pub fn note_cloud_reply(conversation_id: &str, model_id: &str) {
         .unwrap_or_else(|| model_id.to_string());
     keep_line(conversation_id, name);
     keep_model(conversation_id, model_id.to_string());
+    note_place(conversation_id, "cloud");
 }
 
 /// Keep the id of the model that answered `conversation_id`'s turn, until
@@ -563,11 +628,21 @@ pub fn forget_line(conversation_id: &str) {
     if let Ok(mut models) = LAST_MODEL.lock() {
         models.remove(conversation_id);
     }
+    if let Ok(mut places) = LAST_PLACE.lock() {
+        places.remove(conversation_id);
+    }
+    if let Ok(mut codes) = LAST_CODE.lock() {
+        codes.remove(conversation_id);
+    }
+    if let Ok(mut why) = LAST_WHY.lock() {
+        why.remove(conversation_id);
+    }
 }
 
 /// The line for `conversation_id`'s turn that just ended, once: it clears,
 /// so a later turn that ran elsewhere shows none.
 pub fn take_line(conversation_id: &str) -> Option<String> {
+    super::route_mode::end_turn(conversation_id);
     LAST_LINE.lock().ok()?.remove(conversation_id)
 }
 
@@ -622,6 +697,21 @@ pub fn must_stay_here(conversation_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_draft_model_without_room_is_said_once_per_model() {
+        let status = |why| ("X draft model".to_string(), Decision::Off(why));
+        let no_room = status(local_spec::DRAFT_NO_ROOM);
+        let mut said = None;
+        assert_eq!(
+            no_room_hint(&mut said, "Gemma 4 E4B", Some(&no_room)).as_deref(),
+            Some("X draft model was left off: there isn't enough free memory for it beside Gemma 4 E4B, so replies run at the model's own speed.")
+        );
+        assert_eq!(no_room_hint(&mut said, "Gemma 4 E4B", Some(&no_room)), None);
+        assert!(no_room_hint(&mut said, "Gemma 4 E2B", Some(&no_room)).is_some());
+        let tools = status(local_spec::TOOLS_OFF);
+        assert_eq!(no_room_hint(&mut None, "Gemma 4 E4B", Some(&tools)), None);
+    }
+
     #[test]
     fn routing_reason_and_chat_line_explain_why_local_was_used() {
         assert_eq!(
@@ -777,7 +867,7 @@ mod tests {
         };
         assert_eq!(
             lines(&needs)[4],
-            "Draft model: X is on; its speed test is pending and runs on its own when the computer is idle."
+            "Draft model: X is off until a speed test shows it helps here; the test runs on its own when the computer is idle."
         );
         let no_room = LocalLive {
             draft: Some(("X".into(), Decision::NoRoom, None)),

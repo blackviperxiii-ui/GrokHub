@@ -15,10 +15,10 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use nyx_core::model_registry::discover::split_provider_model;
-use nyx_core::model_registry::store::{load_quota, load_registry};
+use nyx_core::model_registry::store::load_registry;
 use nyx_core::model_registry::{Credential, Registry};
 
-use super::providers::{self, ProviderKind, ProviderState, TrialProbe};
+use super::providers::{self, ProviderKind, ProviderState};
 use crate::client::ClientError;
 use crate::harness::ConsentLedger;
 
@@ -115,7 +115,7 @@ pub fn test_model(reg: &Registry, provider_id: &str) -> Option<String> {
 /// Run the check. `live` false reads only what's saved (no network).
 pub fn run(config_dir: &Path, live: bool, now_ms: u64) -> Check {
     let reg = load_registry(config_dir);
-    let quota = load_quota(config_dir);
+    let quota = super::quota::standing(config_dir, now_ms);
     let ledger = ConsentLedger::load(config_dir);
     let providers = providers::load_providers(config_dir)
         .into_iter()
@@ -138,7 +138,7 @@ pub fn run(config_dir: &Path, live: bool, now_ms: u64) -> Check {
                 .map(|model| {
                     let began = Instant::now();
                     let span = format!("check:{now_ms}:{}", p.id);
-                    match providers::probe_model(config_dir, &model, TrialProbe::Text, &span) {
+                    match providers::probe_model(config_dir, &model, &span) {
                         Ok(true) => Wire::Replied(began.elapsed().as_millis()),
                         Ok(false) => Wire::Odd(began.elapsed().as_millis()),
                         Err(e) => wire_of(&e),

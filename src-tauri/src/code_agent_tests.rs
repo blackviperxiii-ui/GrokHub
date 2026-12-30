@@ -10,7 +10,7 @@ fn the_skills_block_carries_every_bundled_skill_in_full() {
     let cfg = std::env::temp_dir().join(format!("code-agent-cfg-{}", std::process::id()));
     let _config = nyx_agent::perm::ConfigGuard::set(&cfg);
     let block = skills_block();
-    assert!(block.starts_with("## Coding skills (always on in the Code tab)\n\n"));
+    assert!(block.starts_with("## Coding skills (always on in a project chat)\n\n"));
     for name in [
         "qa-walkthrough",
         "av-qa-walkthrough",
@@ -78,6 +78,21 @@ fn front_matter_is_dropped_and_a_plain_body_kept() {
         "# X\nDo it."
     );
     assert_eq!(body("# Plain\n"), "# Plain");
+}
+
+#[test]
+fn a_push_in_a_working_directory_is_read_as_the_cd_it_stands_for() {
+    let dir = std::env::temp_dir().join(format!("code-agent-wd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let ask = |args: &str| check(&dir, "run_terminal_command", args, &dir);
+    let typed = ask(&shell("cd '/srv/other' && git push origin code/x"));
+    assert!(matches!(typed, Some(Decision::Refuse(_))), "{typed:?}");
+    let named = serde_json::json!({
+        "command": "git push origin code/x",
+        "working_directory": "/srv/other",
+    });
+    assert_eq!(ask(&named.to_string()), typed);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -174,7 +189,7 @@ fn a_code_session_prompt_drops_chat_personality() {
     assert!(coding.contains(SKILLS_HEAD));
     assert!(
         !coding.contains(voice),
-        "Code tab must not carry chat personality: {coding}"
+        "project chat must not carry chat personality: {coding}"
     );
     bind(&dir, "code-agent-no-voice", false);
     let plain = crate::agent::system_prompt_for(&dir, false, voice, "code-agent-no-voice", false);
@@ -182,7 +197,7 @@ fn a_code_session_prompt_drops_chat_personality() {
     let _ = std::fs::remove_dir_all(&cfg);
 }
 
-/// Order 0.109: Code tab knows it is Nyx; Assigned-to-Nyx cards are yours.
+/// Order 0.109: project chat knows it is Nyx; Assigned-to-Nyx cards are yours.
 #[test]
 fn a_code_session_prompt_names_nyx_as_identity() {
     let cfg = std::env::temp_dir().join(format!("code-agent-nyx-cfg-{}", std::process::id()));

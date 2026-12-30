@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
-pub const SCHEMA_VERSION: &str = "2";
+pub const SCHEMA_VERSION: &str = "3";
 
 const DDL: &str = "
 PRAGMA foreign_keys = ON;
@@ -40,11 +40,13 @@ CREATE TABLE edges (
   kind       TEXT NOT NULL CHECK (kind IN ('calls','imports','extends','contains','references')),
   line       INTEGER NOT NULL,
   import_path TEXT,
-  import_orig TEXT
+  import_orig TEXT,
+  soft       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX edges_dst ON edges(dst_symbol, kind);
 CREATE INDEX edges_src ON edges(src_symbol, kind);
 CREATE INDEX edges_dst_name ON edges(dst_name);
+CREATE INDEX edges_src_file ON edges(src_file, dst_name);
 CREATE VIRTUAL TABLE symbols_fts USING fts5(name, qualified, signature, content='symbols', content_rowid='id');
 CREATE TRIGGER symbols_fts_ai AFTER INSERT ON symbols BEGIN
   INSERT INTO symbols_fts(rowid, name, qualified, signature)
@@ -93,6 +95,10 @@ fn try_open(path: &Path) -> Result<Connection, String> {
             let _: i64 = conn
                 .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
                 .map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS edges_src_file ON edges(src_file, dst_name);",
+            )
+            .map_err(|e| e.to_string())?;
             Ok(conn)
         }
         Some(_) => Err("schema version mismatch".into()),

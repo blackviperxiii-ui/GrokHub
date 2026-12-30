@@ -1,0 +1,154 @@
+.slice-form,
+.slice-job {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 10px;
+  min-width: 0;
+}
+
+.slice-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
+}
+
+.slice-field {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.slice-wide {
+  flex-basis: 260px;
+}
+
+.slice-field select,
+.slice-field input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.slice-field input[aria-invalid="true"] {
+  outline: 2px solid #e5534b;
+}
+
+.slice-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+}
+
+.slice-note,
+.slice-job p {
+  margin: 0;
+}
+
+.slice-note {
+  color: var(--muted);
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.slice-job progress {
+  width: 100%;
+}
+
+.slice-path {
+  overflow-wrap: anywhere;
+}
+
+.slice-slot {
+  flex: 0 1 120px;
+}
+
+.slice-between {
+  align-items: center;
+  justify-content: space-between;
+}
+
+.slice-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.slice-presets button {
+  flex: 1 1 auto;
+  padding-inline: 8px;
+}
+
+.simple-field,
+.simple-checks {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.simple-check {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 0 6px;
+}
+
+.simple-check .slice-note {
+  grid-column: 1 / -1;
+  padding-left: 24px;
+}
+
+.slice-go {
+  font-weight: 600;
+}
+
+.slice-session {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.slice-session p,
+.slice-session ul {
+  margin: 0;
+  padding: 0;
+}
+
+.slice-session ul {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+}
+
+.slice-session li,
+.slice-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.slice-session li > span,
+.slice-warning > span {
+  flex: 1 1 260px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.slice-session > button {
+  justify-self: start;
+}
+
+.slice-warning {
+  padding-left: 10px;
+  border-left: 3px solid #d9a441;
+}
+
+.slice-warning[data-severity="block"] {
+  border-left-color: #e5534b;
+}

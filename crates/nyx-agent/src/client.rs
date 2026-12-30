@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use nyx_core::wire::{Thought, ThoughtSource};
 use serde_json::{json, Value};
 
 use crate::harness::{guard_egress, DataClass, EgressReq, GateOutcome, XAI_MODEL_ENDPOINTS};
@@ -88,6 +89,12 @@ pub enum ContentPart {
 
 /// The `type` of a provider's reasoning item ([`InputItem::provider_reasoning`]).
 pub const PROVIDER_REASONING: &str = "reasoning_details";
+/// Type of the reasoning item that holds one Anthropic `thinking` or
+/// `redacted_thinking` block, exactly as it came, in `block`.
+pub const ANTHROPIC_THINKING: &str = "anthropic_thinking";
+/// Type of the reasoning item that holds the `thoughtSignature` Gemini put on
+/// a function call.
+pub const GEMINI_SIGNATURE: &str = "gemini_signature";
 
 /// Output items of xAI's hosted tools: `web_search_call`, `x_search_call`,
 /// `custom_tool_call`, and `image_generation_call`. They go back with the next
@@ -240,9 +247,10 @@ pub fn pair_orphan_calls(history: &mut Vec<InputItem>) -> usize {
 impl InputItem {
     /// A [`InputItem::Reasoning`] from one item's JSON text, or `None` when it is
     /// neither a JSON object of type `reasoning` with a non-empty
-    /// `encrypted_content` (xAI), a hosted search call ([`is_hosted_call`]), nor
-    /// one of type [`PROVIDER_REASONING`] with a non-empty `reasoning_details`
-    /// list (an OpenAI-compatible provider).
+    /// `encrypted_content` (xAI, OpenAI), a hosted search call
+    /// ([`is_hosted_call`]), nor something a provider must get back: a
+    /// [`PROVIDER_REASONING`] list, an [`ANTHROPIC_THINKING`] block or a
+    /// [`GEMINI_SIGNATURE`].
     pub fn reasoning(raw: &str, model: &str) -> Option<InputItem> {
         let value: Value = serde_json::from_str(raw).ok()?;
         let sealed = is_hosted_call(&value)
@@ -256,6 +264,18 @@ impl InputItem {
                     .get("reasoning_details")
                     .and_then(Value::as_array)
                     .is_some_and(|d| !d.is_empty()),
+                Some(ANTHROPIC_THINKING) => {
+                    let block = &value["block"];
+                    let seal = match block["type"].as_str() {
+                        Some("thinking") => &block["signature"],
+                        Some("redacted_thinking") => &block["data"],
+                        _ => &Value::Null,
+                    };
+                    seal.as_str().is_some_and(|s| !s.is_empty())
+                }
+                Some(GEMINI_SIGNATURE) => value["thoughtSignature"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
                 _ => false,
             };
         sealed.then(|| InputItem::Reasoning {
@@ -284,15 +304,20 @@ impl InputItem {
     /// The `reasoning_details` this item carries for `model`, when it is a
     /// provider's and that model wrote it.
     pub fn reasoning_details(&self, model: &str) -> Option<Value> {
-        let InputItem::Reasoning { raw, model: wrote } = self else {
+        let (mut v, wrote) = self.reasoning_of(PROVIDER_REASONING)?;
+        wrote
+            .eq_ignore_ascii_case(model.trim())
+            .then(|| v["reasoning_details"].take())
+    }
+
+    /// This item's JSON when it is a reasoning item of type `kind`, and the
+    /// model that wrote it.
+    pub fn reasoning_of(&self, kind: &str) -> Option<(Value, &str)> {
+        let InputItem::Reasoning { raw, model } = self else {
             return None;
         };
-        if !wrote.eq_ignore_ascii_case(model.trim()) {
-            return None;
-        }
-        let mut v: Value = serde_json::from_str(raw).ok()?;
-        (v.get("type").and_then(Value::as_str) == Some(PROVIDER_REASONING))
-            .then(|| v["reasoning_details"].take())
+        let v: Value = serde_json::from_str(raw).ok()?;
+        (v["type"] == kind).then_some((v, model.as_str()))
     }
 
     /// xAI-only opaque items: server compaction and encrypted reasoning.
@@ -429,10 +454,22 @@ pub struct CompactOutput {
     pub dropped_message_count: u64,
 }
 
+/// An id for a tool call that came without one: `prefix`, then a part no other
+/// call has, so a chat never holds two calls under one id.
+pub(crate) fn fresh_call_id(prefix: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}{now:x}-{next}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     TextDelta(String),
-    ReasoningDelta(String),
+    ReasoningDelta(Thought),
     /// xAI asked to slow down: the call waits this long, then tries again.
     RateWait(Duration),
     /// The text this call already streamed is withdrawn: an online refusal
@@ -474,6 +511,8 @@ impl HostedUsage {
 pub struct TurnOutput {
     pub text: String,
     pub reasoning: String,
+    /// How the provider gave `reasoning`.
+    pub reasoning_source: Option<ThoughtSource>,
     /// xAI sealed reasoning ([`InputItem::Reasoning`]), in order, tagged with the
     /// model that wrote it. It goes into the history ahead of this turn's reply.
     pub reasoning_items: Vec<InputItem>,
@@ -501,6 +540,31 @@ pub struct SearchMeta {
 }
 
 impl TurnOutput {
+    /// Adds streamed thinking to the turn's own copy of it.
+    pub(crate) fn think(&mut self, thought: &Thought) {
+        self.reasoning.push_str(&thought.text);
+        self.reasoning_source = thought.source;
+    }
+
+    /// The whole turn's thinking, for a reply that didn't stream it: its
+    /// words, then a mark when the provider hid some.
+    pub(crate) fn thoughts(&self) -> Vec<Thought> {
+        let words = Thought {
+            text: self.reasoning.clone(),
+            source: self.reasoning_source,
+        };
+        let hidden = self.reasoning_items.iter().any(|item| {
+            item.reasoning_of(ANTHROPIC_THINKING)
+                .is_some_and(|(v, _)| v["block"]["type"] == "redacted_thinking")
+        });
+        let mark = hidden.then(Thought::redacted);
+        (!words.is_blank())
+            .then_some(words)
+            .into_iter()
+            .chain(mark)
+            .collect()
+    }
+
     pub fn search_sources(&self) -> &[String] {
         self.search_meta
             .as_deref()
@@ -598,6 +662,13 @@ pub enum ClientError {
         message: String,
     },
     Cancelled,
+    /// OpenRouter's free models can't take this call, and no paid one may
+    /// stand in. Never retried: the gate ([`crate::route`]'s `free_gate`) did.
+    FreePool(nyx_core::model_registry::free_budget::FreeStop),
+    /// The provider behind this one free model is busy. Another may answer.
+    FreeModelBusy {
+        rest_ms: u64,
+    },
     Protocol(String),
 }
 
@@ -635,6 +706,8 @@ impl std::fmt::Display for ClientError {
                 write!(f, "the model declined to answer: {message}")
             }
             ClientError::Cancelled => write!(f, "cancelled"),
+            ClientError::FreePool(stop) => write!(f, "{}", stop.message()),
+            ClientError::FreeModelBusy { .. } => write!(f, "this free model is busy"),
             ClientError::Protocol(msg) => write!(f, "{msg}"),
         }
     }
@@ -1389,7 +1462,9 @@ impl XaiClient {
         // EgressGuard (Spike-4a): api.x.ai is a default model host, so this
         // logs one `egress.jsonl` line and goes. Loopback test servers are local.
         let data = [DataClass::Chat, DataClass::Personal];
-        let egress = guard_egress(&crate::perm::config_dir(), &EgressReq::new(url, &data));
+        let config_dir = crate::perm::config_dir();
+        crate::route::free_roster::check_paid_service(&crate::perm::app_config_dir(), url)?;
+        let egress = guard_egress(&config_dir, &EgressReq::new(url, &data));
         if let GateOutcome::Park { reason, .. } | GateOutcome::Refuse { reason } = egress {
             return Err(ClientError::Protocol(reason));
         }
@@ -1604,6 +1679,10 @@ impl XaiClient {
         let config_dir = crate::perm::app_config_dir();
         if !crate::ws_mode::enabled_at(&config_dir) {
             return None;
+        }
+        if let Err(stopped) = crate::route::free_roster::check_paid_service(&config_dir, &self.url)
+        {
+            return Some(Err(stopped));
         }
         // The same EgressGuard as HTTP, for the same endpoint.
         let data = [DataClass::Chat, DataClass::Personal];
@@ -1873,6 +1952,8 @@ impl ModelClient for XaiClient {
                 | ClientError::RateLimited { .. }
                 | ClientError::PaymentRequired { .. }
                 | ClientError::Refused { .. }
+                | ClientError::FreePool(_)
+                | ClientError::FreeModelBusy { .. }
                 | ClientError::Protocol(_),
             ) => crate::circuit_breaker::global().record_success(&cb_key),
             Err(
@@ -2102,7 +2183,7 @@ pub(crate) fn classify_transport(msg: String) -> ClientError {
 /// The text in `pending` that is whole UTF-8, leaving the start of a
 /// character a read cut in half for the next read. A byte that can never be
 /// UTF-8 decodes as U+FFFD right away.
-fn take_utf8(pending: &mut Vec<u8>) -> String {
+pub(crate) fn take_utf8(pending: &mut Vec<u8>) -> String {
     // The last character's lead byte sits at most 3 bytes from the end; keep
     // that character back when it is unfinished, whatever came before it.
     let lead = (pending.len().saturating_sub(4)..pending.len())
@@ -2272,6 +2353,7 @@ pub(crate) fn fold_events(
     let TurnOutput {
         text,
         reasoning,
+        reasoning_source,
         reasoning_items,
         calls,
         usage,
@@ -2288,7 +2370,8 @@ pub(crate) fn fold_events(
                 sink(StreamEvent::TextDelta(delta));
             }
             SseEvent::ReasoningDelta(delta) => {
-                reasoning.push_str(&delta);
+                reasoning.push_str(&delta.text);
+                *reasoning_source = delta.source;
                 sink(StreamEvent::ReasoningDelta(delta));
             }
             SseEvent::FunctionCall(call) => calls.push(call),

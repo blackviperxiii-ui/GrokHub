@@ -126,7 +126,9 @@ pub(super) fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> 
         token: "t".into(),
         binary: PathBuf::from("llama-server"),
         model: PathBuf::from("m.gguf"),
-        embedding_model: None,
+        embed: None,
+        _embed_hold: None,
+        _pool: None,
         routed: false,
         launch_log: None,
         loaded_backend: Mutex::new(None),
@@ -142,6 +144,7 @@ pub(super) fn idle_child_sidecar(idle_unload_secs: u64, last_used_secs: u64) -> 
         refused: Default::default(),
         in_flight: Arc::new(AtomicUsize::new(0)),
         health_timeout: HEALTH_TIMEOUT,
+        managed: None,
     }
 }
 
@@ -402,7 +405,9 @@ fn a_picture_loads_a_model_that_can_see_it_and_one_that_can_keeps_it() {
     let mid = file("gemma-4-e4b-it-abliterated-q4_k");
     let small = file("gemma-4-e2b-it-abliterated-q4_k");
     let mid_eyes = file("gemma-4-e4b-it-abliterated-mmproj");
-    file("gemma-4-e2b-it-abliterated-mmproj");
+    let small_eyes = file("gemma-4-e2b-it-abliterated-mmproj");
+    super::super::local_vision::trust_projector(&mid_eyes);
+    super::super::local_vision::trust_projector(&small_eyes);
     let mut side = idle_child_sidecar(600, unix_secs());
     side.model = mid.clone();
     side.binary = binary;
@@ -453,6 +458,7 @@ fn a_picture_loads_a_model_that_can_see_it_and_one_that_can_keeps_it() {
     // waits for it, then loads the model that can, past it.
     side.launch = None;
     std::fs::write(&mid_eyes, b"gguf").unwrap();
+    super::super::local_vision::trust_projector(&mid_eyes);
     let held = busy();
     assert_eq!(in_flight(), 1);
     let _picture = PictureGuard::set(true);
@@ -723,6 +729,7 @@ fn gpu_launch() -> LaunchArgs {
         ngl: 49,
         all_layers: 49,
         n_cpu_moe: Some(4),
+        expert_part: None,
         experts_mb: None,
         fallback_offload: None,
         ctx: 8192,
@@ -731,7 +738,7 @@ fn gpu_launch() -> LaunchArgs {
         cpu_threads: 4,
         threads_batch: None,
         flash_attn: true,
-        mlock: false,
+        load: Default::default(),
         ple: None,
         rocm_table: false,
         device: None,
@@ -740,6 +747,7 @@ fn gpu_launch() -> LaunchArgs {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     }
 }
 
@@ -1018,8 +1026,12 @@ fn a_picture_keeps_the_running_model_when_the_launch_planner_refuses_every_visio
     };
     let mid = place("gemma-4-e4b-it-abliterated-q4_k", Some(&tiny_gguf()));
     let small = place("gemma-4-e2b-it-abliterated-q4_k", Some(&tiny_gguf()));
-    place("gemma-4-e4b-it-abliterated-mmproj", None);
-    place("gemma-4-e2b-it-abliterated-mmproj", None);
+    for id in [
+        "gemma-4-e4b-it-abliterated-mmproj",
+        "gemma-4-e2b-it-abliterated-mmproj",
+    ] {
+        super::super::local_vision::trust_projector(&place(id, None));
+    }
     let mut side = idle_child_sidecar(600, unix_secs());
     side.model = mid.clone();
     side.binary = binary;
@@ -1089,7 +1101,7 @@ fn a_picture_waits_only_while_a_model_that_can_see_it_could_load() {
         p
     };
     let mid = place("gemma-4-e4b-it-abliterated-q4_k");
-    place("gemma-4-e4b-it-abliterated-mmproj");
+    super::super::local_vision::trust_projector(&place("gemma-4-e4b-it-abliterated-mmproj"));
     let mut side = idle_child_sidecar(600, unix_secs());
     side.model = mid.clone();
     side.binary = binary;
@@ -1347,6 +1359,7 @@ fn llama_command_passes_api_key_only_in_child_environment() {
         ngl: 0,
         all_layers: 1,
         n_cpu_moe: None,
+        expert_part: None,
         experts_mb: None,
         fallback_offload: None,
         ctx: 4096,
@@ -1355,7 +1368,7 @@ fn llama_command_passes_api_key_only_in_child_environment() {
         cpu_threads: 2,
         threads_batch: None,
         flash_attn: false,
-        mlock: false,
+        load: Default::default(),
         ple: None,
         rocm_table: false,
         device: None,
@@ -1364,6 +1377,7 @@ fn llama_command_passes_api_key_only_in_child_environment() {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     };
     for args in [
         llama_args(Path::new("/m.gguf"), "127.0.0.1", 4711),
@@ -1398,8 +1412,13 @@ fn llama_args_with_perf_include_gpu_defaults() {
         disk_kind: nyx_core::local_profile::DiskKind::Unknown,
         ram_speed_mhz: None,
     });
-    let args = llama_args_with_perf(Path::new("/m.gguf"), "127.0.0.1", 9, &perf);
-    assert!(args.windows(2).any(|w| w == ["-ngl", "99"]));
+    let dir = crate::harness::test_dir("perf-gguf-layers");
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("m.gguf");
+    std::fs::write(&model, crate::route::local_autoconfig::tests::tiny_gguf()).unwrap();
+    let args = llama_args_with_perf(&model, "127.0.0.1", 9, &perf);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(args.windows(2).any(|w| w == ["-ngl", "17"]));
     assert!(args.windows(2).any(|w| w == ["-c", "16384"]));
     assert!(args.windows(2).any(|w| w == ["--flash-attn", "on"]));
 }
@@ -1413,6 +1432,7 @@ fn s4_ac4_rocm_table_emits_token_embd_cpu_override_and_windows_env() {
         ngl: 31,
         all_layers: 31,
         n_cpu_moe: None,
+        expert_part: None,
         experts_mb: Some(12_000),
         fallback_offload: Some((31, Some(10))),
         ctx: 16_384,
@@ -1421,7 +1441,7 @@ fn s4_ac4_rocm_table_emits_token_embd_cpu_override_and_windows_env() {
         cpu_threads: 8,
         threads_batch: None,
         flash_attn: true,
-        mlock: true,
+        load: super::super::local_load::LoadMode::Locked,
         ple: Some(std::path::PathBuf::from("/m-ple.gguf")),
         rocm_table: true,
         device: None,
@@ -1430,6 +1450,7 @@ fn s4_ac4_rocm_table_emits_token_embd_cpu_override_and_windows_env() {
         cpu_only: false,
         run: Default::default(),
         projector: None,
+        batch: None,
     };
     let args = llama_args_with_launch(Path::new("/m.gguf"), "127.0.0.1", 8080, &launch);
     assert!(
@@ -2012,6 +2033,53 @@ fn the_reload_beside_a_game_loads_its_pick_on_the_cpu_only_when_nothing_runs() {
     assert!(matches!(co_run_plan(false), Plan::Keep));
 }
 
+/// The engine is started with load flags its own `--help` lists, never with
+/// the other spelling, which would stop it before it loads.
+#[cfg(unix)]
+#[test]
+fn the_engine_starts_with_the_load_flags_its_help_lists() {
+    use std::os::unix::fs::PermissionsExt;
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, help, want, never) in [
+        (
+            "new",
+            "-lm,   --load-mode MODE   loading mode\n          - dio: DirectIO",
+            "--load-mode mmap+mlock",
+            "--mlock",
+        ),
+        ("old", "--mlock   keep it in RAM", "--mlock", "--load-mode"),
+        ("neither", "--threads N   threads", "--threads 2", "mlock"),
+    ] {
+        let dir = crate::harness::test_dir(&format!("sidecar-load-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, model) = (dir.join("llama-server"), dir.join("m.gguf"));
+        let seen = dir.join("args.txt");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --help ]; then cat <<'EOF'\n{help}\nEOF\nexit 0; fi\necho \"$@\" > {}\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&model, tiny_gguf_bytes()).unwrap();
+        let mut launch = crate::route::local_pair_fit::orch_launch(
+            &nyx_core::gguf::read_meta(&model).unwrap(),
+            4_096,
+            autoconfig::KvType::Q8,
+            Some(1),
+        );
+        launch.threads = 2;
+        launch.load = super::super::local_load::LoadMode::Locked;
+        assert!(spawn_and_wait_for_test(&bin, &model, Some(&launch), false));
+        let args = std::fs::read_to_string(&seen).unwrap();
+        assert!(args.contains(want), "{name}: {args}");
+        assert!(!args.contains(never), "{name}: {args}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn while_a_game_holds_the_gpu_a_new_request_starts_the_model_on_the_cpu() {
@@ -2113,7 +2181,19 @@ fn a_death_names_its_reason_from_the_log_and_the_exit() {
             signal(11)
         )
         .as_deref(),
-        Some("it crashed (segmentation fault) (last log line: load_tensors: loading model)")
+        Some("the Vulkan GPU backend failed: it crashed (segmentation fault) (ggml_vulkan: Found 1 Vulkan devices:)")
+    );
+    assert_eq!(
+        death_reason(
+            "ggml_cuda_init: found 1 ROCm devices (Total VRAM: 16368 MiB):\n",
+            code(1)
+        )
+        .as_deref(),
+        Some("the ROCm GPU backend failed: it exited with code 1 (ggml_cuda_init: found 1 ROCm devices (Total VRAM: 16368 MiB):)")
+    );
+    assert_eq!(
+        death_reason("ggml_cuda_init: found 1 CUDA devices:\n", None).as_deref(),
+        Some("the CUDA GPU backend failed (ggml_cuda_init: found 1 CUDA devices:)")
     );
     assert_eq!(
         death_reason("gguf_init_from_file: invalid magic characters 'xxxx'\n", code(1)).as_deref(),
@@ -2141,6 +2221,26 @@ fn a_death_names_its_reason_from_the_log_and_the_exit() {
         death_reason(&long, None),
         Some(format!("it exited (last log line: {}…)", "x".repeat(160)))
     );
+}
+
+#[test]
+fn compiling_kernels_detection_handles_tensile_hiprtc_vulkan_and_completion() {
+    assert!(log_says_compiling_kernels(
+        "rocBLAS: loading TensileLibrary_lazy_gfx1201.dat\n"
+    ));
+    assert!(log_says_compiling_kernels(
+        "hiprtc: compiling kernel gemm_f16\n"
+    ));
+    assert!(log_says_compiling_kernels(
+        "ggml_vulkan: compiling shaders for device 0\n"
+    ));
+    assert!(!log_says_compiling_kernels(
+        "error: failed to load TensileLibrary.dat\n"
+    ));
+    assert!(!log_says_compiling_kernels(
+        "rocBLAS: loading TensileLibrary_lazy_gfx1201.dat\nmain: server is listening on http://127.0.0.1:8080\n"
+    ));
+    assert!(!log_says_compiling_kernels(""));
 }
 
 #[cfg(unix)]
@@ -2221,10 +2321,9 @@ fn select_launch_args_only_reports_embedding_model_when_router_mode_launches() {
         "--models-preset PATH",
     );
     assert!(routed_on);
-    assert_eq!(
-        emb_on.as_deref(),
-        Some(super::super::local_preset::SLOT_EMBED)
-    );
+    let emb_on = emb_on.expect("an embeddings slot");
+    assert_eq!(emb_on.id, "embed");
+    assert!(emb_on.room.is_err(), "no room is promised without a plan");
     assert!(args_on.iter().any(|a| a == "--models-preset"));
     assert!(
         args_on.windows(2).any(|w| w == ["--models-max", "1"]),
@@ -2245,7 +2344,6 @@ fn select_launch_args_only_reports_embedding_model_when_router_mode_launches() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
 fn tiny_gguf_bytes() -> Vec<u8> {
     let mut gguf = Vec::new();
     gguf.extend_from_slice(b"GGUF");
@@ -2258,6 +2356,36 @@ fn tiny_gguf_bytes() -> Vec<u8> {
     gguf.extend_from_slice(&("llama".len() as u64).to_le_bytes());
     gguf.extend_from_slice(b"llama");
     gguf
+}
+
+#[test]
+fn embeddings_are_refused_with_the_reason_when_the_chat_model_leaves_no_room() {
+    use super::super::local_resident::{Kind, Mem, Slice};
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let ask = || super::super::local_http::embed_local(&["hi".to_string()]);
+    assert_eq!(ask(), Err("no resident local embedding model".to_string()));
+    let mut side = idle_child_sidecar(600, unix_secs());
+    side.embed = Some(EmbedSlot {
+        id: "embed".into(),
+        room: Err("it needs 900 MB and the chat model leaves 300 MB".into()),
+    });
+    *global_slot().lock().unwrap() = Some(side);
+    assert_eq!(
+        ask(),
+        Err("it needs 900 MB and the chat model leaves 300 MB".to_string())
+    );
+    if let Some(side) = global_slot().lock().unwrap().as_mut() {
+        side.embed = Some(EmbedSlot {
+            id: "embed".into(),
+            room: Ok(Slice {
+                kind: Kind::Embeddings,
+                mem: Mem::ram(900),
+            }),
+        });
+    }
+    assert_eq!(sidecar_embedding_endpoint().unwrap().2, "embed");
+    stop_global();
 }
 
 #[test]
@@ -2883,6 +3011,229 @@ fn forced_preferred_pick_never_falls_back_to_smaller_stand_in() {
 }
 
 #[test]
+fn a_fallback_chain_walks_past_a_pinned_model_that_runs_out_of_memory() {
+    use super::super::local_oom;
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    local_gov::reset_for_test();
+    super::super::local_scale::clear_room();
+
+    let dir = crate::harness::test_dir("oom-chain");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::write(dir.join("bin").join(llama_server_name()), b"stub").unwrap();
+    let file = |name: &str| {
+        let p = dir.join("models").join(name);
+        std::fs::write(&p, b"GGUF").unwrap();
+        p
+    };
+    let (q4, q3) = (file("my-app-Q4_K_M.gguf"), file("my-app-Q3_K_M.gguf"));
+    let paths = serde_json::json!({ "preferredModel": q4, "ownFiles": [q4, q3] });
+    std::fs::write(dir.join("local_ai.json"), paths.to_string()).unwrap();
+    clear_paths_cache();
+    clear_refusals();
+
+    let tried = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let tried_ref = Arc::clone(&tried);
+    let too_large = q4.clone();
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        tried_ref.lock().unwrap().push(paths.model.clone());
+        if paths.model == too_large {
+            return Err(format!("{OUT_OF_MEMORY} even with fewer GPU layers."));
+        }
+        let mut s = idle_child_sidecar(600, unix_secs());
+        s.binary = paths.binary.clone();
+        s.model = paths.model.clone();
+        Ok(s)
+    }));
+    local_oom::arm_chain_for_test(&[&q4, &q3]);
+    ensure_preferred(&dir).expect("the chain loads a model");
+    assert_eq!(tried.lock().unwrap().as_slice(), &[q4, q3.clone()]);
+    assert_eq!(loaded().expect("resident").model, q3);
+    assert_eq!(
+        local_oom::chain_end(),
+        Some(q3.to_string_lossy().into_owned())
+    );
+
+    stop_global();
+    clear_paths_cache();
+    local_gov::reset_for_test();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A drafter only ever loads inside its model's own server: no file from the
+/// catalog's draft models can be picked as a chat model or a second server's.
+#[test]
+fn a_catalog_draft_model_is_never_a_server_of_its_own() {
+    let drafters: Vec<_> = nyx_core::local_setup::local_models()
+        .iter()
+        .filter_map(|m| ld::pair_for_file(m.file))
+        .map(|p| p.drafter)
+        .collect();
+    assert!(!drafters.is_empty());
+    for d in drafters {
+        assert!(!d.is_chat(), "{}", d.id);
+        assert!(helper_gguf(Path::new(d.file)), "{}", d.file);
+    }
+}
+
+/// A drafting server never answers a tool request: the same model starts
+/// again without its drafter, once. Background work gets no server until then.
+#[test]
+fn tool_use_restarts_a_drafting_server_without_its_drafter() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    local_gov::reset_for_test();
+    super::super::local_scale::clear_room();
+    let _on = crate::route::local::ForceOn::with(None);
+
+    let dir = crate::harness::test_dir("tools-drop-draft");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    let bin = dir.join("bin").join(llama_server_name());
+    std::fs::write(&bin, b"stub").unwrap();
+    let model = dir.join("models").join("gemma-4-26b-a4b.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+    std::fs::write(
+        dir.join("local_ai.json"),
+        serde_json::json!({
+            "preferredModel": model.to_string_lossy(),
+            "ownFiles": [model.to_string_lossy()],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    clear_paths_cache();
+    clear_refusals();
+    let profile = autoconfig::profile();
+    let tune_dir = autoconfig::tune_dir();
+    autoconfig::set_profile(
+        nyx_core::local_profile::LocalProfile {
+            os: "linux",
+            arch: "x86_64",
+            gpus: vec![],
+            cpu: nyx_core::local_profile::CpuInfo::new(
+                8,
+                4,
+                0,
+                nyx_core::local_picker::CpuSimd::Avx2,
+            ),
+            ram_mb: 32_768,
+            free_ram_mb: Some(24_000),
+            power: Default::default(),
+            thermal: nyx_core::local_profile::Thermal::Nominal,
+            free_disk_mb: 500_000,
+            disk_kind: nyx_core::local_profile::DiskKind::Unknown,
+            ram_speed_mhz: None,
+        },
+        dir.join("local"),
+    );
+
+    let drafting = |model: &Path| {
+        let mut side = idle_child_sidecar(600, unix_secs());
+        side.binary = bin.clone();
+        side.model = model.to_path_buf();
+        side.launch = Some(LaunchArgs {
+            draft: Some(Box::new(super::super::local_spec::DraftArgs {
+                kind: ld::DraftKind::Mtp,
+                model: Some(PathBuf::from("/home/user/models/drafters/heads.gguf")),
+                on_gpu: true,
+                flags: Default::default(),
+            })),
+            ..gpu_launch()
+        });
+        *global_slot().lock().unwrap() = Some(side);
+    };
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&starts);
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let mut s = idle_child_sidecar(600, unix_secs());
+        s.binary = paths.binary.clone();
+        s.model = paths.model.clone();
+        s.launch = Some(gpu_launch());
+        Ok(s)
+    }));
+    let drafts = || {
+        global_slot()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(Sidecar::drafting)
+    };
+
+    // Plain chat keeps the drafting server.
+    drafting(&model);
+    let drafted = |b: Busy| b.endpoint().expect("an endpoint").drafting;
+    assert!(drafted(acquire(&dir).expect("a server")));
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+
+    // A tool request restarts it without the drafter, once.
+    super::super::local_spec::note_tools();
+    for _ in 0..2 {
+        assert!(!drafted(acquire(&dir).expect("a server")));
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(drafts(), Some(false));
+
+    // Background work doesn't cut the reply still running on it.
+    drafting(&model);
+    let reply = busy();
+    {
+        let _bg =
+            super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Background);
+        assert_eq!(acquire(&dir).err().as_deref(), Some(DROPPING_DRAFT));
+    }
+    assert_eq!(drafts(), Some(true));
+    assert!(local_gov::restart_due());
+    // Nor does a chat's: it gives up, and the next one gets the restart.
+    local_gov::reset_for_test();
+    assert!(drafting_a_reply());
+    {
+        let _pin = crate::perm::ConfigGuard::set(&dir);
+        assert_eq!(
+            crate::route::local::no_runtime_msg(),
+            "The on-device model is still writing another reply. Try again in a moment."
+        );
+    }
+    // A restart that is due waits for the reply too, and stays due.
+    local_gov::request_restart();
+    tick_governor();
+    assert_eq!(drafts(), Some(true));
+    assert!(local_gov::restart_due());
+    local_gov::reset_for_test();
+    assert_eq!(acquire(&dir).err().as_deref(), Some(DROPPING_DRAFT));
+    assert_eq!(drafts(), Some(true));
+    assert!(local_gov::restart_due());
+    drop(reply);
+    assert!(!drafting_a_reply());
+    assert!(!drafted(acquire(&dir).expect("a server")));
+    assert_eq!(drafts(), Some(false));
+
+    // Only a background job on it: a chat doesn't give up for that.
+    local_gov::reset_for_test();
+    drafting(&model);
+    let job = {
+        let _bg =
+            super::super::local_scale::NeedGuard::set(super::super::local_scale::Need::Background);
+        busy()
+    };
+    assert!(!drafting_a_reply());
+    assert!(!drafted(acquire(&dir).expect("a server")));
+    drop(job);
+
+    stop_global();
+    clear_paths_cache();
+    local_gov::reset_for_test();
+    if let Some((p, d)) = profile.zip(tune_dir) {
+        autoconfig::set_profile(p, d);
+    } else {
+        autoconfig::forget_profile();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn ensure_preferred_drains_background_work_and_defers_cleanly_while_reply_runs() {
     let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     stop_global();
@@ -3163,4 +3514,308 @@ fn only_the_current_chat_child_can_reject_a_tuning_arm() {
         &format!("{chat}\n{chat_oom}\n{new_chat}"),
         true
     ));
+}
+
+#[test]
+fn health_timeout_scales_by_model_size_and_first_load_backend() {
+    let size_16g = 16u64 << 30;
+    let rocm_cold = health_timeout_for(size_16g, Some(Backend::Rocm), true);
+    let rocm_warm = health_timeout_for(size_16g, Some(Backend::Rocm), false);
+    let vulkan_cold = health_timeout_for(size_16g, Some(Backend::Vulkan), true);
+    let cuda_cold = health_timeout_for(size_16g, Some(Backend::Cuda), true);
+    let metal_cold = health_timeout_for(size_16g, Some(Backend::Metal), true);
+    let cpu_warm = health_timeout_for(size_16g, Some(Backend::Cpu), false);
+
+    assert!(
+        rocm_cold > rocm_warm,
+        "ROCm first load ({rocm_cold:?}) must exceed warm ROCm load ({rocm_warm:?})"
+    );
+    assert!(
+        rocm_cold > vulkan_cold && vulkan_cold > cuda_cold && cuda_cold > metal_cold,
+        "backend cold compile ordering: rocm={rocm_cold:?} vulkan={vulkan_cold:?} cuda={cuda_cold:?} metal={metal_cold:?}"
+    );
+    assert!(rocm_warm > cpu_warm);
+    assert_eq!(
+        health_timeout_for(200u64 << 30, Some(Backend::Rocm), true),
+        HEALTH_TIMEOUT_FIRST_LOAD_MAX
+    );
+    assert_eq!(
+        health_timeout_for(200u64 << 30, Some(Backend::Cpu), false),
+        HEALTH_TIMEOUT_MAX
+    );
+}
+
+#[test]
+fn parse_health_response_and_log_progress_distinguish_loading_from_ready() {
+    assert_eq!(parse_health_response(200, "ok"), HealthProbe::Ready);
+    assert_eq!(
+        parse_health_response(200, r#"{"status":"ok"}"#),
+        HealthProbe::Ready
+    );
+    assert_eq!(
+        parse_health_response(503, r#"{"status":"loading model","progress":0.42}"#),
+        HealthProbe::Loading {
+            progress_pct: Some(42)
+        }
+    );
+    assert_eq!(
+        parse_health_response(
+            503,
+            r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#
+        ),
+        HealthProbe::Loading { progress_pct: None }
+    );
+    assert_eq!(
+        parse_health_response(200, r#"{"status":"loading model","progress":0.73}"#),
+        HealthProbe::Loading {
+            progress_pct: Some(73)
+        }
+    );
+    assert_eq!(
+        parse_health_response(200, r#"{"status":"warming up"}"#),
+        HealthProbe::Loading { progress_pct: None }
+    );
+    assert!(matches!(
+        parse_health_response(200, r#"{"status":"error"}"#),
+        HealthProbe::Unhealthy(_)
+    ));
+    assert!(matches!(
+        parse_health_response(401, "unauthorized"),
+        HealthProbe::Unhealthy(_)
+    ));
+
+    let log = "llm_load_tensors: offloaded 20/40 layers to GPU\n....................";
+    assert_eq!(log_load_progress_pct(log), Some(45));
+    assert_eq!(
+        log_load_progress_pct("llama_model_load: progress = 0.81"),
+        Some(81)
+    );
+}
+
+#[test]
+fn wait_healthy_waits_for_not_ready_health_and_emits_load_percent() {
+    use std::io::Write;
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock health server");
+    let port = listener.local_addr().unwrap().port();
+    let token = random_token();
+    let token_srv = token.clone();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_srv = Arc::clone(&polls);
+
+    let srv = std::thread::spawn(move || {
+        listener.set_nonblocking(false).ok();
+        let responses = [
+            (
+                "503 Service Unavailable",
+                r#"{"status":"loading model","progress":0.25}"#,
+            ),
+            ("200 OK", r#"{"status":"loading model","progress":0.68}"#),
+            ("200 OK", r#"{"status":"warming up"}"#),
+            ("200 OK", r#"{"status":"ok"}"#),
+        ];
+        for (code, body) in responses {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let req = fake_server::read_http_request(&mut stream).expect("read req");
+            assert!(req.contains(&format!("Bearer {token_srv}")));
+            polls_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = format!(
+                "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let seen = Arc::new(Mutex::new(Vec::<(String, Option<u8>)>::new()));
+    let seen_cb = Arc::clone(&seen);
+    set_load_step_observer(Arc::new(move |step| {
+        seen_cb
+            .lock()
+            .unwrap()
+            .push((step.phase.clone(), step.progress_pct));
+    }));
+
+    let mut side = idle_child_sidecar(1_200, unix_secs());
+    side.port = port;
+    side.token = token;
+    side.health_timeout = Duration::from_secs(5);
+
+    side.wait_healthy()
+        .expect("becomes ready once /health reports status ok");
+    srv.join().unwrap();
+
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        4,
+        "must wait through 503, 200-loading, and warming-up before declaring ready"
+    );
+    let steps = seen.lock().unwrap().clone();
+    assert!(
+        steps.contains(&("loading".into(), Some(25))),
+        "expected 25% load step: {steps:?}"
+    );
+    assert!(
+        steps.contains(&("loading".into(), Some(68))),
+        "expected 68% load step: {steps:?}"
+    );
+    assert!(
+        steps.contains(&("warming_up".into(), Some(99))),
+        "expected warming_up step before ready: {steps:?}"
+    );
+    side.stop();
+}
+
+#[test]
+fn idle_unload_frees_model_and_next_request_reloads_cleanly() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("idle-unload-reload");
+    let bin_dir = dir.join("bin");
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    let bin = bin_dir.join(llama_server_name());
+    let model = models_dir.join("test-model.gguf");
+    std::fs::write(&bin, b"fake-bin").unwrap();
+    std::fs::write(&model, b"GGUF").unwrap();
+    clear_paths_cache();
+
+    let starts = Arc::new(AtomicUsize::new(0));
+    let starts_cb = Arc::clone(&starts);
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        starts_cb.fetch_add(1, Ordering::SeqCst);
+        let mut s = idle_child_sidecar(1_200, unix_secs());
+        s.binary = paths.binary.clone();
+        s.model = paths.model.clone();
+        Ok(s)
+    }));
+
+    // Initial request loads the model.
+    let first = acquire(&dir).expect("first load succeeds");
+    drop(first);
+    let first_pid = global_pid().expect("sidecar resident after first load");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+    // Age past the 20-minute default idle timeout and tick idle unload.
+    let stale = unix_secs().saturating_sub(super::super::local_perf::IDLE_UNLOAD_SECS + 5);
+    if let Some(side) = global_slot().lock().unwrap().as_ref() {
+        side.last_used_secs.store(stale, Ordering::SeqCst);
+    }
+    LAST_DONE_SECS.store(stale, Ordering::SeqCst);
+    LAST_NEEDED_SECS.store(0, Ordering::SeqCst);
+    tick_idle_unload();
+    assert_eq!(
+        global_pid(),
+        None,
+        "idle unload must stop the model and release memory"
+    );
+
+    // Next request reloads cleanly on demand.
+    let second = acquire(&dir).expect("clean reload after idle unload");
+    drop(second);
+    let second_pid = global_pid().expect("sidecar reloaded on next request");
+    assert_ne!(second_pid, first_pid);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+
+    stop_global();
+    clear_paths_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chat_acquire_waits_during_engine_install_and_proceeds_when_ready() {
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("engine-install-wait");
+    let bin_dir = dir.join("bin");
+    let models_dir = dir.join("models");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    let bin = bin_dir.join(llama_server_name());
+    let model = models_dir.join("test-model.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+    clear_paths_cache();
+
+    let guard = begin_engine_install();
+    assert!(engine_installing());
+    assert_eq!(runtime(&dir), Runtime::Loading);
+    assert!(
+        assets_present(&dir),
+        "model on disk + installing engine counts as assets_present so chats queue"
+    );
+
+    let _hook = set_test_start_hook(Box::new(move |paths| {
+        let mut s = idle_child_sidecar(1_200, unix_secs());
+        s.binary = paths.binary.clone();
+        s.model = paths.model.clone();
+        Ok(s)
+    }));
+
+    let dir_t = dir.clone();
+    let waiter = std::thread::spawn(move || acquire(&dir_t).map(drop));
+
+    let spin_until = Instant::now() + Duration::from_secs(2);
+    while engine_waiters() < 1 && Instant::now() < spin_until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        engine_waiters(),
+        1,
+        "chat must wait behind engine install lock"
+    );
+    assert!(!waiter.is_finished());
+
+    // Finish installing the engine binary and release the lock.
+    std::fs::write(&bin, b"fake-bin").unwrap();
+    guard.finish_ready();
+
+    waiter
+        .join()
+        .unwrap()
+        .expect("chat proceeds cleanly once engine is Ready");
+    assert!(global_pid().is_some());
+
+    stop_global();
+    clear_paths_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preflight_vram_check_refuses_start_when_another_app_exhausts_vram_and_ram() {
+    struct ResetFreeProbe;
+    impl Drop for ResetFreeProbe {
+        fn drop(&mut self) {
+            autoconfig::reset_free_probe();
+        }
+    }
+
+    let _one = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    stop_global();
+    let dir = crate::harness::test_dir("preflight-vram-refuse");
+    let bin = dir.join(llama_server_name());
+    let model = dir.join("big-model.gguf");
+    std::fs::write(&bin, b"fake-bin").unwrap();
+    // Valid minimal GGUF so safety validation passes and start_planned reaches
+    // the preflight free VRAM/RAM gate (estimate_launch_mem adds 512 MB runtime
+    // overhead + 256 MB host RAM, exceeding the 400 MB VRAM / 500 MB RAM free).
+    std::fs::write(&model, tiny_gguf_bytes()).unwrap();
+
+    let _reset = ResetFreeProbe;
+    autoconfig::set_free_probe(Arc::new(|| autoconfig::FreeNow {
+        vram_free_mb: Some(400),
+        ram_free_mb: Some(500),
+    }));
+
+    let err = start_planned(&SidecarPaths { binary: bin, model }, None)
+        .expect_err("must refuse before spawning when another app leaves too little VRAM and RAM");
+    assert!(
+        err.contains("Not enough free"),
+        "expected actionable preflight refusal message: {err}"
+    );
+
+    drop(_reset);
+    let _ = std::fs::remove_dir_all(&dir);
 }

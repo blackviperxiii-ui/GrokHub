@@ -1,25 +1,19 @@
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   addAiProvider,
   allowAiProvider,
   getAiModels,
-  openRouterSignInStatus,
   removeAiProvider,
   saveBraveKey,
   saveWebSearch,
-  startOpenRouterSignIn,
-  stopOpenRouterSignIn,
   unbenchAiModel,
-  waitOpenRouterSignIn,
   type AiModelsView,
   type AiWebSearch,
-  type OpenRouterSignIn,
-  type OpenRouterSignInStatus,
 } from "./api";
-import { copyText } from "./features/clipboard/copyText";
 import { ConfirmRow, StatusLine, useNote } from "./ui";
 import { ClaudePlanCard } from "./ClaudePlan";
 import { ChatGptPlanCard } from "./features/chatgpt-plan/ChatGptPlanCard";
+import { OpenRouterSection } from "./features/openrouter/OpenRouterSection";
 import { PRODUCT_NAME } from "./brand";
 
 export const AUTO_NOTE = `${PRODUCT_NAME} picks the model for you. Add your own provider only if you want to.`;
@@ -40,14 +34,6 @@ export const BACKEND_HINT =
 export const SEARXNG_NOTE =
   "Your SearXNG server can be on the internet, this computer (http://localhost:8888) or your own network (http://192.168.1.5:8888). It must allow JSON results (?format=json).";
 export const BRAVE_SET = "A Brave Search key is in your keyring. Paste a new one to replace it, or remove it.";
-export const OPENROUTER_NOTE = "No key to paste: sign in on OpenRouter's page and it hands over a new key.";
-export const OPENROUTER_WAIT = "Waiting for OpenRouter. Finish signing in in your browser.";
-export const OPENROUTER_BY_HAND = "Your browser didn't open. Open this link to sign in:";
-export const OPENROUTER_REOPEN = "No OpenRouter tab, or closed it? Open this link:";
-export const OPENROUTER_STOPPED = "Sign-in stopped. Nothing was saved.";
-/** The shell's wait ends with these when the page stopped it, or a newer page took it over. */
-const STOPPED = "OpenRouter sign-in stopped";
-const WAITED_ELSEWHERE = "This sign-in moved to a newer page.";
 export const BRAVE_UNSET = "Paste a Brave Search API key. It stays in your keyring, never in app.json.";
 
 /** Settings → AI models → Web search: the backend, a SearXNG URL, a Brave key. */
@@ -205,24 +191,13 @@ export function AiModels() {
   const [key, setKey] = useState("");
   const [removing, setRemoving] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [signIn, setSignIn] = useState<OpenRouterSignIn | null>(null);
   const { note, ok, fail } = useNote();
-  // A browser sign-in this page waits for.
-  const signingIn = useRef(false);
-  // The newest follow(): only it may end the waiting state on this page.
-  const followed = useRef(0);
   const gone = useRef(false);
 
-  // Settings unmounts this page when another section is picked. Leaving stops
-  // a sign-in, so no key is saved for a page nobody sees.
   useEffect(() => {
     gone.current = false;
     return () => {
       gone.current = true;
-      if (signingIn.current) {
-        signingIn.current = false;
-        stopOpenRouterSignIn().catch(() => undefined);
-      }
     };
   }, []);
 
@@ -272,82 +247,6 @@ export function AiModels() {
     if (await run(() => addAiProvider(baseUrl, sent))) setBaseUrl("");
   }
 
-  async function startSignIn() {
-    setBusy(true);
-    let started: OpenRouterSignIn;
-    try {
-      started = await startOpenRouterSignIn();
-    } catch (err) {
-      fail(err);
-      return;
-    } finally {
-      setBusy(false);
-    }
-    await follow(started);
-  }
-
-  /** Wait for a sign-in that reached the browser, then show the saved provider. */
-  async function follow(started: OpenRouterSignIn) {
-    if (gone.current) {
-      stopOpenRouterSignIn().catch(() => undefined);
-      return;
-    }
-    const me = ++followed.current;
-    signingIn.current = true;
-    setSignIn(started);
-    ok(null);
-    let next: AiModelsView;
-    try {
-      next = await waitOpenRouterSignIn();
-    } catch (err) {
-      // A newer wait on this page has the sign-in now, and keeps its state.
-      if (me !== followed.current) return;
-      signingIn.current = false;
-      if (gone.current) return;
-      setSignIn(null);
-      // Another page has it now: nothing to say here.
-      if (String(err) === WAITED_ELSEWHERE) return;
-      if (String(err) === STOPPED) ok(OPENROUTER_STOPPED);
-      else fail(err);
-      return;
-    }
-    if (me !== followed.current) return;
-    signingIn.current = false;
-    if (gone.current) return;
-    setSignIn(null);
-    apply(next);
-  }
-
-  function stopSignIn() {
-    stopOpenRouterSignIn().catch(fail);
-  }
-
-  // A page that was reloaded mid sign-in picks up the sign-in that still waits.
-  const pickUp = useEffectEvent((found: OpenRouterSignInStatus) => {
-    if (found.waiting) void follow(found.waiting);
-  });
-  useEffect(() => {
-    let live = true;
-    openRouterSignInStatus().then(
-      (found) => {
-        if (live) pickUp(found);
-      },
-      () => undefined,
-    );
-    return () => {
-      live = false;
-    };
-  }, []);
-
-  async function copyLink(url: string) {
-    if (await copyText(url)) {
-      ok("Link copied.");
-    } else {
-      fail("Couldn't copy. Select the link and copy it.");
-    }
-  }
-
-
   if (!view) {
     return (
       <section className="ai-models" aria-label="AI models">
@@ -369,6 +268,8 @@ export function AiModels() {
     );
   }
 
+  // OpenRouter has its own section.
+  const others = view.providers.filter((p) => p.id !== "openrouter");
   return (
     <section className="ai-models" aria-label="AI models">
       <StatusLine note={note} />
@@ -379,109 +280,82 @@ export function AiModels() {
         <p className="note warn">{SEARXNG_HIDDEN}</p>
       )}
 
-      <ClaudePlanCard />
-      <ChatGptPlanCard />
-
-      <h3>Other AI providers</h3>
-      <p className="note">
-        Bring your own key for OpenRouter, Anthropic or another provider. A provider stays off until you add its key and allow where chats go.
-      </p>
-      <p className="note">
-        {KEY_NOTE} {ALLOW_NOTE}
-      </p>
-      <ul className="rows" aria-label="Providers">
-        {view.providers.length === 0 && <li className="empty">No other providers yet.</li>}
-        {view.providers.map((p) => (
-          <li key={p.id} className="card" aria-label={p.id}>
-            <div className="card-head">
-              <div className="card-title">{p.dest}</div>
-              <span className="badge">{p.ready ? "On" : "Off"}</span>
-            </div>
-            <div className="card-status">{providerLine(p)}</div>
-            <div className="card-buttons">
-              {p.hasKey && !p.ready && (
-                <button type="button" disabled={busy || signIn !== null} onClick={() => void run(() => allowAiProvider(p.id))}>
-                  Allow {p.dest}
-                </button>
-              )}
-              <button type="button" className="quiet" disabled={busy} onClick={() => setRemoving(p.id)}>
-                Remove
-              </button>
-            </div>
-            {removing === p.id && (
-              <ConfirmRow
-                question={`Remove ${p.id}?`}
-                detail="Its key leaves the keyring. Its permission stays until you revoke it in Settings → Permissions."
-                action="Remove"
-                busy={busy}
-                onConfirm={() => {
-                  setRemoving(null);
-                  void run(() => removeAiProvider(p.id));
-                }}
-                onCancel={() => setRemoving(null)}
-              />
-            )}
-          </li>
-        ))}
-      </ul>
-      <div className="card-buttons">
-        <button
-          type="button"
-          className={view.providers.some((p) => p.id === "openrouter") ? "quiet" : undefined}
-          disabled={busy || signIn !== null}
-          onClick={() => void startSignIn()}
-        >
-          {view.providers.some((p) => p.id === "openrouter") ? "Sign in to OpenRouter again" : "Sign in with OpenRouter"}
-        </button>
-        <span className="note">{OPENROUTER_NOTE}</span>
+      <div className="settings-cards">
+        <OpenRouterSection view={view.openrouter} onView={setView} reload={() => void load()} />
+        <ClaudePlanCard />
+        <ChatGptPlanCard />
+        <div className="settings-group">
+          <h3>Other AI providers</h3>
+          <p className="note">
+            Bring your own key for Anthropic or another provider. A provider stays off until you add its key and allow where chats go.
+          </p>
+          <p className="note">
+            {KEY_NOTE} {ALLOW_NOTE}
+          </p>
+          <ul className="rows" aria-label="Providers">
+            {others.length === 0 && <li className="empty">No other providers yet.</li>}
+            {others.map((p) => (
+              <li key={p.id} className="card" aria-label={p.id}>
+                <div className="card-head">
+                  <div className="card-title">{p.dest}</div>
+                  <span className="badge">{p.ready ? "On" : "Off"}</span>
+                </div>
+                <div className="card-status">{providerLine(p)}</div>
+                <div className="card-buttons">
+                  {p.hasKey && !p.ready && (
+                    <button type="button" disabled={busy} onClick={() => void run(() => allowAiProvider(p.id))}>
+                      Allow {p.dest}
+                    </button>
+                  )}
+                  <button type="button" className="quiet" disabled={busy} onClick={() => setRemoving(p.id)}>
+                    Remove
+                  </button>
+                </div>
+                {removing === p.id && (
+                  <ConfirmRow
+                    question={`Remove ${p.id}?`}
+                    detail="Its key leaves the keyring. Its permission stays until you revoke it in Settings → Permissions."
+                    action="Remove"
+                    busy={busy}
+                    onConfirm={() => {
+                      setRemoving(null);
+                      void run(() => removeAiProvider(p.id));
+                    }}
+                    onCancel={() => setRemoving(null)}
+                  />
+                )}
+              </li>
+            ))}
+          </ul>
+          <p className="note">{ADD_NOTE}</p>
+          <form
+            className="card-buttons"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (busy || !baseUrl.trim() || !key.trim()) return;
+              void startAdd();
+            }}
+          >
+            <input
+              aria-label="Provider address"
+              placeholder="https://api.anthropic.com"
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+            />
+            <input
+              type="password"
+              autoComplete="off"
+              aria-label="Provider API key"
+              placeholder="API key"
+              value={key}
+              onChange={(e) => setKey(e.target.value)}
+            />
+            <button type="submit" disabled={busy || !baseUrl.trim() || !key.trim()}>
+              Add provider
+            </button>
+          </form>
+        </div>
       </div>
-      {signIn && (
-        <div className="card-buttons">
-          <span>{OPENROUTER_WAIT}</span>
-          <button type="button" className="quiet" onClick={stopSignIn}>
-            Stop signing in
-          </button>
-        </div>
-      )}
-      {signIn && signIn.url && (
-        <div className="card-buttons" role="group" aria-label="Open OpenRouter by hand">
-          <span>
-            {signIn.opened ? OPENROUTER_REOPEN : OPENROUTER_BY_HAND}
-            {!signIn.opened && signIn.why ? ` (${signIn.why})` : ""}
-          </span>
-          <input readOnly aria-label="OpenRouter sign-in link" value={signIn.url} onFocus={(e) => e.target.select()} />
-          <button type="button" className="quiet" onClick={() => void copyLink(signIn.url)}>
-            Copy link
-          </button>
-        </div>
-      )}
-      <p className="note">{ADD_NOTE}</p>
-      <form
-        className="card-buttons"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (busy || signIn !== null || !baseUrl.trim() || !key.trim()) return;
-          void startAdd();
-        }}
-      >
-        <input
-          aria-label="Provider address"
-          placeholder="https://openrouter.ai/api/v1"
-          value={baseUrl}
-          onChange={(e) => setBaseUrl(e.target.value)}
-        />
-        <input
-          type="password"
-          autoComplete="off"
-          aria-label="Provider API key"
-          placeholder="API key"
-          value={key}
-          onChange={(e) => setKey(e.target.value)}
-        />
-        <button type="submit" disabled={busy || signIn !== null || !baseUrl.trim() || !key.trim()}>
-          Add provider
-        </button>
-      </form>
 
       <details className="settings-advanced">
         <summary>Advanced</summary>

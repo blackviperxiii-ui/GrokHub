@@ -139,9 +139,7 @@ impl SessionMetrics {
         let switched = !c.last_model.is_empty() && !model.is_empty() && c.last_model != model;
         if switched {
             c.switches = c.switches.saturating_add(1);
-            c.reuncached_tokens = c
-                .reuncached_tokens
-                .saturating_add(facts.reuncached_tokens);
+            c.reuncached_tokens = c.reuncached_tokens.saturating_add(facts.reuncached_tokens);
             if facts.load_ms > 0 {
                 c.load_ms_sum = c.load_ms_sum.saturating_add(facts.load_ms);
                 c.load_ms_n = c.load_ms_n.saturating_add(1);

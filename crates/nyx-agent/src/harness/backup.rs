@@ -5,8 +5,9 @@
 //! `MergeWork` in Slice 1) create a verified backup under
 //! `{config_dir}/backups/<action-id>/` before executing instead of parking an
 //! approval card. Uncoverable classes (`Money`, `Send`, `Credentials`,
-//! `OutsideValue`, `Ship`, `PhysicalAccess`) never auto-backup: each runs on
-//! its rail (`harness/rails.rs`), which lets the step through or refuses it.
+//! `OutsideValue`, `Ship`, `PhysicalAccess`) never auto-backup:
+//! [`super::approval::decide`] runs one only with the person's explicit
+//! consent and refuses it otherwise.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -165,7 +166,7 @@ pub fn backup_strategy_for(class: HardClass, arguments: &str) -> BackupStrategy 
 
 /// Whether raw disk/partition/bootloader/secure-erasure commands lack a local
 /// reversible snapshot (e.g. `shred`, `parted`, `fdisk`, `grub-install`, `/boot/`).
-/// A hard step that matches runs with no backup.
+/// A hard step that matches needs the person's explicit consent to run.
 pub fn is_raw_block_or_boot_command(arguments: &str) -> bool {
     let lower = arguments.to_ascii_lowercase();
     [
@@ -1450,11 +1451,22 @@ pub fn extract_action_targets(
 ) -> Vec<PathBuf> {
     let mut targets = Vec::new();
     let parsed: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
+    // A command's own paths start at the folder it runs in.
+    let run_in = parsed
+        .get("working_directory")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| resolve_path(dir, workspace));
+    let run_in = run_in.as_deref().or(workspace);
 
     for key in ["path", "file_path", "target_path", "target"] {
         if let Some(raw) = parsed.get(key).and_then(|v| v.as_str()) {
             push_resolved_target(&mut targets, raw, workspace);
         }
+    }
+    for raw in crate::tools::file_ops::changed_paths(tool, &parsed) {
+        push_resolved_target(&mut targets, &raw, workspace);
     }
     if let Some(arr) = parsed.get("paths").and_then(|v| v.as_array()) {
         for raw in arr.iter().filter_map(|v| v.as_str()) {
@@ -1468,7 +1480,7 @@ pub fn extract_action_targets(
         .and_then(|v| v.as_str())
     {
         for raw in super::hard::delete_targets(cmd) {
-            push_resolved_target(&mut targets, &raw, workspace);
+            push_resolved_target(&mut targets, &raw, run_in);
         }
         // Fallback token scan for `Remove-Item`, `del`, `rmdir`, `unlink`, config file edits.
         for tok in split_shell_words(cmd) {
@@ -1483,7 +1495,7 @@ pub fn extract_action_targets(
             ) {
                 continue;
             }
-            if let Some(ws) = workspace {
+            if let Some(ws) = run_in {
                 let candidate = resolve_path(clean, Some(ws));
                 if candidate.exists() && !targets.contains(&candidate) {
                     targets.push(candidate);
@@ -1555,7 +1567,9 @@ fn push_resolved_target(out: &mut Vec<PathBuf>, raw: &str, workspace: Option<&Pa
     }
 }
 
-fn resolve_path(raw: &str, workspace: Option<&Path>) -> PathBuf {
+/// `raw` as a path: `~` is the home folder, and a relative path is inside
+/// `workspace`.
+pub(crate) fn resolve_path(raw: &str, workspace: Option<&Path>) -> PathBuf {
     let expanded = if raw == "~" {
         home_dir().unwrap_or_else(|| PathBuf::from(raw))
     } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
@@ -2357,20 +2371,27 @@ mod tests {
     }
 
     #[test]
-    fn uncoverable_classes_never_auto_backup_and_run_plainly() {
+    fn uncoverable_classes_never_auto_backup_and_need_consent() {
         for class in UNCOVERABLE_CLASSES {
             assert_eq!(backup_strategy(class), BackupStrategy::Uncoverable);
             assert!(!is_auto_backup_covered(class));
         }
-        for name in ["hard_send_stub", "hard_money_stub"] {
-            assert_eq!(
-                decide(Step::Tool {
-                    name,
-                    arguments: "{}",
-                }),
-                GateOutcome::Allow,
-                "{name}"
+        for (name, ask) in [
+            ("hard_send_stub", "Send the summary to the team"),
+            ("hard_money_stub", "Pay the invoice"),
+        ] {
+            let step = Step::Tool {
+                name,
+                arguments: "{}",
+            };
+            let refused = decide(step);
+            assert!(
+                matches!(&refused, GateOutcome::Refuse { reason } if reason.contains("cannot be backed up")),
+                "{name}: {refused:?}"
             );
+            assert!(!refused.needs_user());
+            let _ask = crate::harness::provenance::ask_for_test(ask);
+            assert_eq!(decide(step), GateOutcome::Allow, "{name}");
         }
     }
 
@@ -2622,11 +2643,17 @@ mod tests {
                 ..
             }
         ));
-        let boot_gate = decide(Step::Tool {
+        let boot = Step::Tool {
             name: "run_terminal_command",
             arguments: r#"{"command":"sudo grub-install --target=x86_64-efi"}"#,
-        });
-        assert_eq!(boot_gate, GateOutcome::Allow);
+        };
+        assert!(matches!(
+            decide(boot),
+            GateOutcome::Refuse { reason } if reason.contains("cannot be backed up")
+        ));
+        let _ask =
+            crate::harness::provenance::ask_for_test("Run sudo grub-install --target=x86_64-efi");
+        assert_eq!(decide(boot), GateOutcome::Allow);
     }
 
     #[test]
@@ -2780,6 +2807,15 @@ SERVICE_NAME: Spooler
             HardClass::Delete,
             "run_terminal_command",
             del_args,
+            Some(&ws),
+            &cfg,
+        );
+        assert_eq!(targets, vec![file.clone()]);
+        // A relative target starts at the folder the command runs in.
+        let targets = extract_action_targets(
+            HardClass::Delete,
+            "run_terminal_command",
+            r#"{"command":"rm -rf \"a file.txt\"","working_directory":"dir with spaces"}"#,
             Some(&ws),
             &cfg,
         );

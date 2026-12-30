@@ -6,6 +6,7 @@
 //!   shown, never used to pick a protocol: an Ender-3 V3 SE and an Ender-3
 //!   V3 KE differ by one letter and share no protocol.
 //! - [`snapshot`] reads status and the CFS. It never writes.
+//! - [`printer_log`] reads the prints it remembers. It never writes.
 //! - [`preflight`] turns a snapshot and the sliced job into checks and, when
 //!   none fails, a [`Receipt`].
 //! - [`start`] and [`act`] are the only ways to heat, move or change a print.
@@ -24,6 +25,7 @@ mod control;
 mod discover;
 mod fleet;
 mod halot;
+mod history;
 mod http;
 mod job;
 mod marlin;
@@ -40,19 +42,34 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub use cfs::{BoxKind, Cfs, MaterialBox, Slot, SlotRef, SlotState};
-pub use control::{
-    act, allowed, slot_fault, start, upload, watch_slots, Action, ActionPermit, Axes, ControlError,
-    Pace, Sent, SlotPlan, SlotWatch, StartPermit, UserTap, TAP_TTL,
+pub use cfs::{
+    BoxKind, Cfs, MaterialBox, MaterialEdit, Slot, SlotDetails, SlotRef, SlotState, UNMAPPED_MARK,
 };
-pub use discover::{discover, Found, SCAN_WINDOW};
+pub use control::{
+    act, allowed, modify_material, slot_fault, start, upload, watch_slots, Action, ActionPermit,
+    Axes, ControlDraft, ControlError, MaterialDraft, MaterialPermit, Pace, Sent, SlotPlan,
+    SlotWatch, StartPermit, UserTap, TAP_TTL,
+};
+pub use discover::{discover, probe_leads, Discovered, Found, MAX_DISCOVERED, SCAN_WINDOW};
 pub use fleet::{Fleet, FleetPrinter, FLEET_FILE};
-pub use job::{JobFacts, ToolNeed};
+pub(crate) use history::past_job;
+pub use history::{
+    copy_job_file, printer_log, GramsFrom, JobEnd, PastJob, PrinterLog, ToolUse, Totals,
+};
+pub use http::camera_offer;
+pub use job::{JobFacts, ToolNeed, MANUAL_PA_NOTE};
 pub use preflight::{
-    hides, preflight, Check, Feed, Preflight, PreflightAsk, Receipt, SelfTest, Verdict, RECEIPT_TTL,
+    hides, preflight, suggest_cfs_mapping, Check, Feed, Preflight, PreflightAsk, Receipt, SelfTest,
+    SlotSuggestion, Verdict, RECEIPT_TTL,
+};
+pub use preflight::{
+    HalotAction, HalotConfirmation, HalotDraft, HalotFile, HalotOutcome, HALOT_OVERWRITE_WARNING,
 };
 pub use router::{probe, Bucket, Fingerprint, ProbeError};
-pub use telemetry::{snapshot, JobState, Limits, Snapshot, Telemetry, Temp};
+pub use stock::format_error;
+pub use telemetry::{
+    snapshot, BoxStatus, ExcludeObject, JobState, Limits, Snapshot, Telemetry, Temp,
+};
 
 /// The ports each protocol listens on. Only tests and a port-forwarded
 /// printer change them.
@@ -114,6 +131,12 @@ impl std::fmt::Debug for Target {
 }
 
 #[cfg(test)]
+mod cfs_tests;
+#[cfg(test)]
 mod fake;
+#[cfg(test)]
+mod history_tests;
+#[cfg(test)]
+mod printer_controls_tests;
 #[cfg(test)]
 mod tests;

@@ -107,10 +107,20 @@ pub enum TileState {
 pub enum TileAction {
     /// Start a new chat with this ask (one of the fixed Home asks).
     Ask { ask: String },
+    /// Accept a Pulse idea and open its text as an editable chat draft.
+    DraftIdea { id: String, text: String },
     /// Open an existing chat.
     OpenChat { id: String },
     /// Go to a page: `pulse`, `library`, `board`, `playbooks`...
-    Nav { page: String },
+    Nav {
+        page: String,
+        /// The item on that page to open.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        entity_id: Option<String>,
+        /// A subpage or anchor within the page.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        anchor_id: Option<String>,
+    },
     /// Open a Settings section by its id.
     Settings { section: String },
     /// Run a playbook by id, through the same gates as anywhere else.
@@ -151,7 +161,19 @@ impl TileAction {
     }
 
     pub fn nav(page: &str) -> Self {
-        Self::Nav { page: page.into() }
+        Self::Nav {
+            page: page.into(),
+            entity_id: None,
+            anchor_id: None,
+        }
+    }
+
+    pub fn nav_to(page: &str, entity_id: &str) -> Self {
+        Self::Nav {
+            page: page.into(),
+            entity_id: Some(entity_id.into()),
+            anchor_id: None,
+        }
     }
 
     pub fn settings(section: &str) -> Self {
@@ -327,13 +349,13 @@ pub struct Fit {
     pub buttons: usize,
 }
 
-/// Small shows the text alone; Medium about four rows and two buttons;
-/// Large about eight rows and three buttons.
+/// Small shows two rows or one primary action; Medium about four rows and
+/// two buttons; Large about eight rows and three buttons.
 pub fn fit(size: ModuleSize) -> Fit {
     match size {
         ModuleSize::Small => Fit {
-            rows: 0,
-            buttons: 0,
+            rows: 2,
+            buttons: 1,
         },
         ModuleSize::Medium => Fit {
             rows: 4,
@@ -435,7 +457,8 @@ mod tests {
             fit(ModuleSize::Medium),
             fit(ModuleSize::Large),
         );
-        assert_eq!((s.rows, s.buttons), (0, 0));
+        assert_eq!((s.rows, s.buttons), (2, 1));
+        assert!(s.rows < m.rows && s.buttons < m.buttons);
         assert!(m.rows < l.rows && m.buttons < l.buttons);
     }
 
@@ -452,6 +475,23 @@ mod tests {
         assert_eq!(j["progress"], 100);
         assert_eq!(j["buttons"][0]["action"]["kind"], "retry");
         assert_eq!(j["updatedMs"], 5);
+        assert_eq!(
+            serde_json::to_value(TileAction::nav("pulse")).unwrap(),
+            serde_json::json!({"kind": "nav", "page": "pulse"})
+        );
+        assert_eq!(
+            serde_json::to_value(TileAction::nav_to("pulse", "card-7")).unwrap(),
+            serde_json::json!({"kind": "nav", "page": "pulse", "entityId": "card-7"})
+        );
+        assert_eq!(
+            serde_json::to_value(TileAction::Nav {
+                page: "print-lab".into(),
+                entity_id: None,
+                anchor_id: Some("printers".into()),
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "nav", "page": "print-lab", "anchorId": "printers"})
+        );
         let play = serde_json::to_value(TileAction::Play { app_id: 570 }).unwrap();
         assert_eq!(play["kind"], "play");
         assert_eq!(play["appId"], 570);

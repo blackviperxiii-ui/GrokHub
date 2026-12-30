@@ -1,0 +1,431 @@
+//! Auto keeps casual chat on this computer: cold or warm, whatever kind of
+//! model is installed, however long the chat is and wherever its last turn
+//! went. Hard work still leaves, and every casual turn that leaves says why.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
+
+use nyx_core::hardware_tier::HardwareTier;
+use nyx_core::model_registry::store::{load_registry, save_registry};
+use nyx_core::model_registry::{Listing, ModelMeta, Prices, SourceKind};
+use serde_json::{json, Value};
+
+use super::chat_online_first_tests::{
+    non_holdout_session, setup_env, CodeSessionGuard, CountingLocalRt, HolderGuard,
+};
+use super::hardware_profiler::PlanForTests;
+use super::live::{self, RouteCall};
+use super::local::{self, ForceOn, LocalRuntime};
+use super::local_sidecar::{self, SidecarHolder};
+use super::route_mode::{self, RouteMode, TurnOverride};
+use super::stages_tests::plan;
+use super::{local_fit, Route};
+use crate::client::{ContentPart, InputItem, ResponsesRequest};
+
+const NOW: u64 = 1_000_000;
+const POKING: &str = "everyone at spacexi is just casually poking the bear...";
+const HOWS_YOUR_DAY: &str = "for sure so hows your day going so far";
+const HARD: &str = "Refactor the payment service and the ledger across every crate in the repo, \
+    migrate the database schema without downtime, and fix the race condition in the worker pool";
+const CODER: &str = "qwen2.5-coder-7b-instruct-q4_k_m";
+const GENERAL: &str = "gemma-4-e2b-it-abliterated-q4_k";
+
+/// An installed model that isn't loaded yet.
+struct ColdRt;
+impl LocalRuntime for ColdRt {
+    fn classify(&self, _t: &str, l: &[&str]) -> Result<Value, String> {
+        Ok(json!({ "label": l[0], "score": 0.9 }))
+    }
+    fn summarize(&self, _t: &str, _m: u32) -> Result<Value, String> {
+        Ok(json!({ "summary": "x" }))
+    }
+    fn difficulty(&self, _t: &str) -> Result<Value, String> {
+        Ok(json!({ "d": 0.4 }))
+    }
+    fn chat_stream(
+        &self,
+        _m: &[local::ChatMessage],
+        d: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        d("ok");
+        Ok("ok".into())
+    }
+    fn warmed(&self) -> bool {
+        false
+    }
+}
+
+fn cold_device() -> ForceOn {
+    ForceOn::with(Some(Arc::new(ColdRt)))
+}
+
+fn warm_device() -> ForceOn {
+    ForceOn::with(Some(Arc::new(CountingLocalRt {
+        calls: Arc::new(AtomicUsize::new(0)),
+    })))
+}
+
+/// The on-device server is up with `model` loaded, until dropped.
+struct Loaded;
+impl Loaded {
+    fn set(model: &str) -> Self {
+        let file = nyx_core::local_setup::model_by_id(model)
+            .expect("in the catalog")
+            .file;
+        local_sidecar::plant_model_for_test(&Path::new("/home/user/models").join(file));
+        Self
+    }
+}
+impl Drop for Loaded {
+    fn drop(&mut self) {
+        local_sidecar::stop_global();
+    }
+}
+
+/// An ordinary chat, signed in to a paid cloud, with `models` installed.
+struct Chat {
+    dir: PathBuf,
+    session: String,
+    _guards: (crate::perm::ConfigGuard, HolderGuard, PlanForTests),
+}
+
+impl Chat {
+    fn new(name: &str, models: &[&str]) -> Self {
+        let dir = setup_env(name, true, false, false, None);
+        let mut reg = load_registry(&dir);
+        let mut rows: Vec<ModelMeta> = local::TIERS.iter().map(|t| local::tier_meta(t)).collect();
+        rows.extend(models.iter().map(|id| ModelMeta {
+            id: (*id).into(),
+            context_length: Some(32_768),
+            tool_calling: Some(true),
+            prices: Prices::default(),
+            ..ModelMeta::default()
+        }));
+        reg.apply_refresh(&[Listing::new(SourceKind::Local, rows)], &[], 2);
+        save_registry(&dir, &reg).unwrap();
+        super::table::rebuild(&dir, None, true, NOW);
+        let guards = (
+            crate::perm::ConfigGuard::set(&dir),
+            HolderGuard::set(None),
+            PlanForTests::set(plan(HardwareTier::Tier1)),
+        );
+        Self {
+            session: non_holdout_session(name),
+            dir,
+            _guards: guards,
+        }
+    }
+
+    fn say<'a>(&'a self, turn: u64, text: &'a str) -> RouteCall<'a> {
+        RouteCall {
+            provider: "xai",
+            class: "chat:default",
+            model: "grok-4.3",
+            session: &self.session,
+            turn_id: Some(turn),
+            text,
+            ctx_tokens: 900,
+            providers: true,
+            needs_tools: true,
+            ..RouteCall::default()
+        }
+    }
+
+    fn route(&self, call: &RouteCall<'_>) -> Route {
+        let route = live::decide(&self.dir, call, NOW).route;
+        route_mode::end_turn(&self.session);
+        route
+    }
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[track_caller]
+fn here(route: &Route, model: &str) {
+    assert!(!route.no_route, "{:?}", route.rule_ids);
+    assert_eq!(
+        (route.provider.as_str(), route.model.as_str()),
+        ("local", model),
+        "{:?}",
+        route.rule_ids
+    );
+}
+
+/// The reply came from the cloud, and its footer names `reason`.
+#[track_caller]
+fn away(route: &Route, reason: &str) {
+    assert!(!route.no_route, "{:?}", route.rule_ids);
+    assert_ne!(route.provider, "local", "{:?}", route.rule_ids);
+    assert_eq!(
+        route_mode::reason_code(&route.rule_ids, false),
+        reason,
+        "{:?}",
+        route.rule_ids
+    );
+}
+
+/// A saved chat of `turns` long exchanges that ends in `ask`.
+fn long_chat(session: &str, turns: usize, ask: &str) -> ResponsesRequest {
+    let say = |role: &str, text: String| InputItem::Message {
+        role: role.into(),
+        content: vec![ContentPart::InputText(text)],
+    };
+    let mut input = vec![say("system", "You are Nyx.".into())];
+    for i in 0..turns {
+        input.push(say("user", format!("question {i} {}", "word ".repeat(400))));
+        input.push(say(
+            "assistant",
+            format!("answer {i} {}", "word ".repeat(400)),
+        ));
+    }
+    input.push(say("user", ask.into()));
+    ResponsesRequest {
+        model: "grok-4.3".into(),
+        effort: None,
+        input,
+        conversation_id: session.into(),
+        tools: Vec::new(),
+        hosted_search: false,
+        call_timeout: None,
+        text_format: None,
+    }
+}
+
+#[test]
+fn both_reported_messages_stay_here_cold_and_warm() {
+    for (i, text) in [POKING, HOWS_YOUR_DAY].into_iter().enumerate() {
+        let chat = Chat::new(&format!("lf-reported-{i}"), &[GENERAL]);
+        {
+            let _cold = cold_device();
+            let route = chat.route(&chat.say(1, text));
+            here(&route, GENERAL);
+            assert!(
+                route.rule_ids.iter().any(|r| r == "stage3:cold_load"),
+                "{:?}",
+                route.rule_ids
+            );
+        }
+        let _warm = warm_device();
+        let _loaded = Loaded::set(GENERAL);
+        let route = chat.route(&chat.say(2, text));
+        here(&route, GENERAL);
+        assert!(
+            route.rule_ids.iter().any(|r| r == "stage3:fits"),
+            "{:?}",
+            route.rule_ids
+        );
+    }
+}
+
+#[test]
+fn a_computer_that_was_never_profiled_still_answers_casual_chat() {
+    let chat = Chat::new("lf-unprofiled", &[GENERAL]);
+    drop(PlanForTests::set(plan(HardwareTier::Tier1)));
+    assert!(super::hardware_profiler::current().is_none());
+    let _cold = cold_device();
+    here(&chat.route(&chat.say(1, HOWS_YOUR_DAY)), GENERAL);
+}
+
+#[test]
+fn keep_local_on_a_coder_keeps_the_next_casual_turn_here_too() {
+    let chat = Chat::new("lf-keep", &[CODER]);
+    let sent = long_chat(&chat.session, 40, POKING);
+    let tokens = crate::compact::estimate_input_tokens(&sent.input);
+    assert!(tokens > 16_000, "{tokens}");
+    let long = |turn, text| RouteCall {
+        ctx_tokens: tokens,
+        request: Some(&sent),
+        ..chat.say(turn, text)
+    };
+    let _warm = warm_device();
+    {
+        // Code has the model, so this turn went to the cloud.
+        let _code = CodeSessionGuard::set("lf-keep-code");
+        local_sidecar::set_holder(SidecarHolder::Code);
+        away(&chat.route(&long(1, POKING)), "local:busy_code");
+        local_sidecar::clear_holder();
+    }
+    assert!(live::session_model(&chat.session).is_some());
+    route_mode::note_override(&chat.dir, &chat.session, TurnOverride::KeepLocal).unwrap();
+    assert_eq!(live::session_model(&chat.session), None);
+
+    let _loaded = Loaded::set(CODER);
+    here(&chat.route(&long(2, POKING)), CODER);
+    here(&chat.route(&long(3, HOWS_YOUR_DAY)), CODER);
+}
+
+#[test]
+fn keep_local_drops_a_frontier_retry_that_never_ran() {
+    let chat = Chat::new("lf-keep-retry", &[GENERAL]);
+    let _warm = warm_device();
+    let _loaded = Loaded::set(GENERAL);
+    route_mode::note_override(&chat.dir, &chat.session, TurnOverride::RetryFrontier).unwrap();
+    route_mode::note_override(&chat.dir, &chat.session, TurnOverride::KeepLocal).unwrap();
+    for turn in 1..3 {
+        let _turn = super::escalate::TurnScope::begin(&chat.session);
+        here(&chat.route(&chat.say(turn, HOWS_YOUR_DAY)), GENERAL);
+    }
+}
+
+#[test]
+fn a_long_history_is_judged_by_its_trimmed_size_and_stays_as_it_was() {
+    let chat = Chat::new("lf-trim", &[GENERAL]);
+    let sent = long_chat(&chat.session, 60, HOWS_YOUR_DAY);
+    let before = sent.clone();
+    let tokens = crate::compact::estimate_input_tokens(&sent.input);
+    // Far past Tier 1's 32,768-token ceiling.
+    assert!(tokens > 60_000, "{tokens}");
+    let _cold = cold_device();
+    let call = RouteCall {
+        ctx_tokens: tokens,
+        request: Some(&sent),
+        ..chat.say(1, HOWS_YOUR_DAY)
+    };
+    here(&chat.route(&call), GENERAL);
+    assert_eq!(sent, before);
+    // Asking twice cuts nothing for later: a real fit still starts clean.
+    assert!(local_fit::would_fit(&sent, 8_192));
+    let (roomy, done) = local_fit::fit(&sent, 262_144);
+    assert_eq!(done.turns_dropped, 0);
+    assert_eq!(roomy.input.len(), 122);
+}
+
+#[test]
+fn an_ask_that_needs_more_than_the_window_leaves_and_says_so() {
+    let chat = Chat::new("lf-needs-all", &[GENERAL]);
+    let _cold = cold_device();
+    for (turn, ask) in [
+        (1, "summarize this whole chat for me".to_string()),
+        (
+            2,
+            format!("what do you think of this? {}", "la ".repeat(60_000)),
+        ),
+    ] {
+        let sent = long_chat(&chat.session, 60, &ask);
+        let call = RouteCall {
+            ctx_tokens: crate::compact::estimate_input_tokens(&sent.input),
+            request: Some(&sent),
+            ..chat.say(turn, &ask)
+        };
+        away(&chat.route(&call), "stage2:context");
+    }
+}
+
+#[test]
+fn any_installed_model_takes_casual_chat() {
+    let coder = Chat::new("lf-only-coder", &[CODER]);
+    {
+        let _cold = cold_device();
+        here(&coder.route(&coder.say(1, HOWS_YOUR_DAY)), CODER);
+    }
+    drop(coder);
+
+    let both = Chat::new("lf-both", &[CODER, GENERAL]);
+    {
+        let _cold = cold_device();
+        here(&both.route(&both.say(1, HOWS_YOUR_DAY)), GENERAL);
+    }
+    // A coder that is already loaded answers rather than swap.
+    let _warm = warm_device();
+    let _loaded = Loaded::set(CODER);
+    here(&both.route(&both.say(2, HOWS_YOUR_DAY)), CODER);
+}
+
+#[test]
+fn with_no_local_model_the_footer_says_so() {
+    let chat = Chat::new("lf-none", &[]);
+    let _off = ForceOn::with(None);
+    away(
+        &chat.route(&chat.say(1, HOWS_YOUR_DAY)),
+        "local:none_installed",
+    );
+}
+
+#[test]
+fn a_casual_turn_after_a_cloud_turn_comes_back_at_any_length() {
+    for tokens in [2_000, 15_999, 16_000, 40_000] {
+        let chat = Chat::new(&format!("lf-back-{tokens}"), &[GENERAL]);
+        let _cold = cold_device();
+        // Each exchange of `long_chat` is about 1,000 tokens.
+        let sent = long_chat(&chat.session, tokens as usize / 1_000, HOWS_YOUR_DAY);
+        let at = |turn, text| RouteCall {
+            ctx_tokens: tokens,
+            request: Some(&sent),
+            ..chat.say(turn, text)
+        };
+        let first = chat.route(&at(1, HARD));
+        assert_eq!(first.provider, "xai", "{tokens}: {:?}", first.rule_ids);
+        assert!(live::session_model(&chat.session).is_some());
+        here(&chat.route(&at(2, HOWS_YOUR_DAY)), GENERAL);
+        let again = chat.route(&at(3, HARD));
+        assert_eq!(again.provider, "xai", "{tokens}: {:?}", again.rule_ids);
+        here(&chat.route(&at(4, POKING)), GENERAL);
+    }
+}
+
+#[test]
+fn earlier_pictures_and_tool_output_do_not_send_a_text_turn_away() {
+    let chat = Chat::new("lf-old-media", &[GENERAL]);
+    let _cold = cold_device();
+    let mut sent = long_chat(&chat.session, 2, HOWS_YOUR_DAY);
+    sent.input.splice(
+        1..1,
+        [
+            InputItem::Message {
+                role: "user".into(),
+                content: vec![
+                    ContentPart::InputText("what is in these?".into()),
+                    ContentPart::InputImage("data:image/png;base64,AAAA".into()),
+                    ContentPart::InputImage("data:image/png;base64,AAAA".into()),
+                    ContentPart::InputImage("data:image/png;base64,AAAA".into()),
+                ],
+            },
+            InputItem::FunctionCallOutput {
+                call_id: "c1".into(),
+                output: "log line\n".repeat(30_000),
+            },
+        ],
+    );
+    let (text, picture) = live::last_user_text(&sent.input);
+    assert_eq!((text.as_str(), picture), (HOWS_YOUR_DAY, false));
+    let call = RouteCall {
+        ctx_tokens: crate::compact::estimate_input_tokens(&sent.input),
+        needs_image: picture,
+        request: Some(&sent),
+        ..chat.say(1, HOWS_YOUR_DAY)
+    };
+    here(&chat.route(&call), GENERAL);
+}
+
+#[test]
+fn hard_work_still_leaves_and_always_local_never_does() {
+    let chat = Chat::new("lf-hard", &[GENERAL]);
+    let _warm = warm_device();
+    let _loaded = Loaded::set(GENERAL);
+    let hard = chat.route(&chat.say(1, HARD));
+    assert_eq!(hard.provider, "xai", "{:?}", hard.rule_ids);
+
+    route_mode::save(&chat.dir, RouteMode::AlwaysLocal).unwrap();
+    for (turn, text) in [(2, HARD), (3, HOWS_YOUR_DAY)] {
+        here(&chat.route(&chat.say(turn, text)), GENERAL);
+    }
+    route_mode::save(&chat.dir, RouteMode::Auto).unwrap();
+    let private = RouteCall {
+        sensitive: true,
+        ..chat.say(4, HARD)
+    };
+    here(&chat.route(&private), GENERAL);
+}
+
+#[test]
+fn always_local_starts_a_coder_when_it_is_the_only_model() {
+    let chat = Chat::new("lf-always-coder", &[CODER]);
+    let _cold = cold_device();
+    route_mode::save(&chat.dir, RouteMode::AlwaysLocal).unwrap();
+    here(&chat.route(&chat.say(1, HOWS_YOUR_DAY)), CODER);
+}

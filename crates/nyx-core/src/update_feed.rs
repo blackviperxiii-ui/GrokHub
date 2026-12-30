@@ -5526,6 +5526,22 @@ https://xstack.grok.me/post ZEPHYRTAIL"
             crate::pulse_sources::item_card(&ranked, at),
             "Rust 1.99.0",
         ));
+        {
+            use crate::pulse_print3d as p3;
+            let settings = p3::Settings::default();
+            let query = p3::Query {
+                subject: "dragon".into(),
+                traits: vec!["print3d:subject:dragon".into()],
+                score: 1.0,
+            };
+            let body = r#"{"items":[{"name":"Articulated dragon","html_url":"https://github.com/maker/dragon","owner":{"login":"maker"}}]}"#;
+            let found = p3::parse(p3::Provider::Github, body, &query, &settings).unwrap();
+            rows.push((
+                "discovery_card",
+                p3::discovery_card(&found[0], at),
+                "Articulated dragon",
+            ));
+        }
         let written = crate::pulse_writer::Written {
             title: "Async closures are stable in Rust 1.99".into(),
             snippet: "Stable [now](https://blog.rust-lang.org/).".into(),

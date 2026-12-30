@@ -572,6 +572,7 @@ pub fn apply_and_save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nyx_core::wire::Thought;
 
     #[test]
     fn parses_plain_word_bench_and_unbench_commands() {
@@ -874,7 +875,9 @@ mod tests {
             &crate::CancelToken::new(),
             &mut |ev| match ev {
                 crate::client::StreamEvent::TextDelta(t) => shown.push_str(&t),
-                crate::client::StreamEvent::ReasoningDelta(t) => thought.push_str(&t),
+                crate::client::StreamEvent::ReasoningDelta(Thought { text: t, .. }) => {
+                    thought.push_str(&t)
+                }
                 crate::client::StreamEvent::RateWait(_)
                 | crate::client::StreamEvent::DraftDropped => {}
             },
@@ -906,7 +909,7 @@ mod tests {
             &req,
             &crate::CancelToken::new(),
             &mut |ev| {
-                if let crate::client::StreamEvent::ReasoningDelta(t) = ev {
+                if let crate::client::StreamEvent::ReasoningDelta(Thought { text: t, .. }) = ev {
                     cold_thought.push_str(&t);
                 }
             },

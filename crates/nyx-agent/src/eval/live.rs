@@ -1503,7 +1503,8 @@ fn one_try(
     let misses = anything.map_or_else(Vec::new, |shape| {
         let undone = shape.undo.and_then(|file| {
             let first = crate::file_checkpoint::list_steps(&conversation_id)
-                .first()?
+                .into_iter()
+                .find(|step| !step.files.is_empty())?
                 .step;
             crate::file_checkpoint::restore_step(&conversation_id, first).ok()?;
             std::fs::read_to_string(home.join(file)).ok()

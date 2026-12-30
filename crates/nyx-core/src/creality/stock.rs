@@ -152,6 +152,14 @@ impl JsonSocket {
     }
 }
 
+/// What [`Session::history`] heard.
+pub(super) struct Remembered {
+    pub jobs: Vec<Value>,
+    pub files: Vec<Value>,
+    /// The fields the running totals come in.
+    pub totals: Value,
+}
+
 /// One connection, with every field the printer has sent on it so far.
 pub(super) struct Session {
     socket: JsonSocket,
@@ -228,6 +236,16 @@ impl Session {
         Cfs::parse(self.state.get("boxsInfo")?)
     }
 
+    /// A field from the frames read so far.
+    pub(super) fn field(&self, key: &str) -> Option<&Value> {
+        self.state.get(key)
+    }
+
+    /// Forget a field, so the next wait answers only for new frames.
+    pub(super) fn forget(&mut self, key: &str) {
+        self.state.remove(key);
+    }
+
     /// The printer's entry for the sliced file `name`: its full path and what
     /// it knows about the job.
     pub(super) fn file(&mut self, name: &str) -> Option<Value> {
@@ -247,6 +265,42 @@ impl Session {
             .cloned()
     }
 
+    /// The prints it remembers, with the files it has now.
+    pub(super) fn history(&mut self) -> Option<Remembered> {
+        for key in ["historyList", "retGcodeFileInfo2"] {
+            self.forget(key);
+        }
+        // K1 firmware answers only when all of these are asked for at once.
+        self.socket
+            .send(&json!({"method": "get", "params": {
+                "reqGcodeFile": 1, "reqGcodeList": 1, "reqHistory": 1,
+                "reqElapseVideoList": 1, "reqPrintObjects": 1, "reqMaterialBoxsInfo": 1,
+            }}))
+            .ok()?;
+        self.pump(REPLY, |s| {
+            s.state.contains_key("historyList") && s.state.contains_key("retGcodeFileInfo2")
+        })
+        .ok()?;
+        for (list, ask) in [
+            ("historyList", "reqHistory"),
+            ("retGcodeFileInfo2", "reqGcodeFile"),
+        ] {
+            if self.field(list).is_none() {
+                self.get(ask).ok()?;
+                self.pump(REPLY, |s| s.state.contains_key(list)).ok()?;
+            }
+        }
+        let mut list = |key: &str| match self.state.remove(key) {
+            Some(Value::Array(all)) => Some(all),
+            _ => None,
+        };
+        Some(Remembered {
+            jobs: list("historyList")?,
+            files: list("retGcodeFileInfo2").unwrap_or_default(),
+            totals: Value::Object(std::mem::take(&mut self.state)),
+        })
+    }
+
     pub(super) fn model(&self) -> Option<String> {
         let model = self.state.get("model")?.as_str()?.trim();
         (!model.is_empty()).then(|| model.to_string())
@@ -254,10 +308,7 @@ impl Session {
 
     /// The fault code on the last frames, when there is one.
     pub(super) fn fault(&self) -> Option<String> {
-        let err = self.state.get("err")?;
-        let code = err.get("errcode").map_or_else(|| num(err), num)?;
-        let key = err.get("key").and_then(num).unwrap_or(0.0);
-        (code != 0.0).then(|| format!("printer fault {code} (key {key})"))
+        self.state.get("err").and_then(format_error)
     }
 
     /// Forget an old fault, so [`Self::fault`] answers for what comes next.
@@ -268,6 +319,72 @@ impl Session {
     pub(super) fn telemetry(&self) -> Telemetry {
         telemetry(&self.state, self.fault())
     }
+}
+
+fn raw_fault_value(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty() && trimmed != "0").then(|| trimmed.to_string());
+    }
+    let n = num(v)?;
+    if n == 0.0 {
+        return None;
+    }
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        Some(format!("{}", n as i64))
+    } else {
+        Some(n.to_string())
+    }
+}
+
+fn known_cfs_error(code_or_key: &str) -> Option<&'static str> {
+    let upper = code_or_key.trim().to_ascii_uppercase();
+    let stripped = upper
+        .strip_prefix("FR")
+        .or_else(|| upper.strip_prefix("FB"))
+        .or_else(|| upper.strip_prefix("CM"))
+        .or_else(|| upper.strip_prefix("TR"))
+        .unwrap_or(upper.as_str());
+    match (upper.as_str(), stripped) {
+        ("FR2835", _) | (_, "2835") => Some("CFS filament cutter fault"),
+        ("FR2836", _) | (_, "2836") => Some("CFS filament runout or feed blocked"),
+        ("FR2843", _) | (_, "2843") => Some("CFS filament slot or feed error"),
+        ("FR2849", _) | (_, "2849") => Some("CFS filament tangle or buffer jam"),
+        ("FR2850", _) | (_, "2850") => Some("CFS filament retract failed"),
+        ("FR2851", _) | (_, "2851") => Some("CFS filament load failed"),
+        ("CM2784", _) | (_, "2784") => Some("CFS communication error"),
+        ("TR2860", _) | (_, "2860") => Some("CFS RFID tag read error"),
+        _ => None,
+    }
+}
+
+/// Format a printer or CFS error payload (`err` from WS `:9999` or Moonraker
+/// `box`). Known CFS codes include a short description; unknown codes fall back
+/// to the raw `errcode`/`key` text.
+pub fn format_error(err: &Value) -> Option<String> {
+    let (errcode, key) = match err {
+        Value::Object(map) => (
+            map.get("errcode").and_then(raw_fault_value),
+            map.get("key").and_then(raw_fault_value),
+        ),
+        Value::String(_) => (None, raw_fault_value(err)),
+        Value::Null | Value::Bool(false) | Value::Array(_) => return None,
+        _ => (raw_fault_value(err), None),
+    };
+    let raw = match (errcode.as_deref(), key.as_deref()) {
+        (Some(c), Some(k)) => format!("errcode {c}, key {k}"),
+        (Some(c), None) => format!("errcode {c}"),
+        (None, Some(k)) => format!("key {k}"),
+        (None, None) => return None,
+    };
+    let desc = key
+        .as_deref()
+        .and_then(known_cfs_error)
+        .or_else(|| errcode.as_deref().and_then(known_cfs_error));
+    Some(match desc {
+        Some(text) => format!("{text} ({raw})"),
+        None => format!("printer fault: {raw}"),
+    })
 }
 
 /// Read the merged frames. `lightSw` is the light (a `led` key means nothing

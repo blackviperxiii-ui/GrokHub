@@ -15,6 +15,7 @@ const api = vi.hoisted(() => ({
 vi.mock("./api", () => api);
 vi.mock("./Chat", () => ({ newConversationId: () => "shell-new" }));
 
+import stylesCss from "./styles.css?raw";
 import { Journal, JOURNAL_EMPTY } from "./Journal";
 
 function question(over: Partial<JournalQuestion> = {}): JournalQuestion {
@@ -270,5 +271,30 @@ describe("Journal", () => {
     expect(api.journalToMission).not.toHaveBeenCalled();
     expect(card("Keep Imagine?").queryByRole("button", { name: "Open mission" })).toBeNull();
     expect(card("Keep Imagine?").queryByRole("button", { name: "To Workboard" })).toBeNull();
+  });
+
+  it("lays open and finished questions out in card grids with their actions on the bottom edge", async () => {
+    api.getJournal.mockResolvedValue({
+      active: [question(), question({ id: "q2", question: "Move the review?", options: [] })],
+      history: [question({ id: "q3", question: "Rename it?", status: "Abandoned", active: false })],
+    });
+    render(
+      <>
+        <style>{stylesCss}</style>
+        <Journal onMission={() => {}} />
+      </>,
+    );
+    const open = await screen.findByRole("listitem", { name: "Ship the shell first?" });
+    await userEvent.click(screen.getByText("History (1)"));
+    const done = screen.getByRole("listitem", { name: "Rename it?" });
+    for (const item of [open, done]) {
+      expect(getComputedStyle(item.parentElement!).display).toBe("grid");
+      expect(getComputedStyle(item.parentElement!).getPropertyValue("--grid-min")).toBe("360px");
+      expect(getComputedStyle(item.lastElementChild!).marginTop).toBe("auto");
+    }
+    expect(open.parentElement!.children).toHaveLength(2);
+    // Remove sits beside its option, not under it.
+    const option = within(open).getByRole("button", { name: "Remove option Yes" }).parentElement!;
+    expect(getComputedStyle(option).flexDirection).toBe("row");
   });
 });

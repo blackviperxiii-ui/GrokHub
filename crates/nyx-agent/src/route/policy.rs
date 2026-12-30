@@ -142,6 +142,30 @@ pub const CLASS_TABLE: &[ClassRow] = &[
     ),
 ];
 
+static SHOW_THINKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Settings → Defaults → Show thinking, as the running app has it.
+pub fn set_show_thinking(on: bool) {
+    SHOW_THINKING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a step in `class` has thoughts the person sees: all but the app's
+/// own work.
+pub fn shows_thinking(class: &str) -> bool {
+    let own = class.starts_with("background:") || class.starts_with("routine:");
+    !own && SHOW_THINKING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The rung a step in `class` is sent at. One whose thoughts are shown
+/// always reasons a little: `none` would leave the person nothing to read.
+pub fn shown_rung(class: &str, rung: usize) -> usize {
+    if shows_thinking(class) {
+        rung.max(super::LOW_RUNG)
+    } else {
+        rung
+    }
+}
+
 /// R3a: a class's band with its self-tuned start merged over the table row,
 /// clamped inside the floor and ceiling ([`super::ladder::Band::tuned`]).
 pub fn tuned_band(row: &ClassRow, bump: u8, tuning: &super::tune::Tuning) -> super::ladder::Band {
@@ -360,6 +384,15 @@ pub fn fits_any_cost(
     if fit.needs_tools && effective_tool_adapter(id, Some(rec), profile) == "none" {
         return false;
     }
+    // OpenRouter refuses a tool request to a model whose listing has no tools.
+    if fit.needs_tools
+        && rec.meta.tool_calling == Some(false)
+        && rec
+            .sources
+            .contains(&nyx_core::model_registry::SourceKind::OpenAiCompatible)
+    {
+        return false;
+    }
     if !fit.grok_build
         && rec
             .meta
@@ -403,28 +436,7 @@ pub fn approved(reg: &Registry, id: &str, grok_build: bool, spend: &Spend) -> bo
     }
 }
 
-/// A model that answers something other than a chat (a safety classifier,
-/// an embedding or rerank model): Auto never adds it to its pool. Matched on
-/// whole words of the id (`llama-guard-4`, `text-embedding-3`), so
-/// `vanguard-70b` stays a chat model; the router also leaves out a model
-/// whose listing says it answers in something other than text.
-pub fn utility_model(id: &str) -> bool {
-    const WORDS: [&str; 10] = [
-        "safety",
-        "guard",
-        "moderation",
-        "embed",
-        "embedding",
-        "embeddings",
-        "rerank",
-        "reranker",
-        "shield",
-        "shieldgemma",
-    ];
-    id.to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|w| WORDS.contains(&w))
-}
+pub use nyx_core::model_registry::discover::utility_model;
 
 /// A model on a provider you added (R3b), not xAI: only its own sources list it.
 pub fn is_new_provider(reg: &Registry, id: &str) -> bool {

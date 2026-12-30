@@ -81,6 +81,69 @@ fn set_held(session: &str, model: Option<&str>) {
     }
 }
 
+/// Why the rest of a turn runs on a frontier model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frontier {
+    /// The user asked for this turn on one.
+    Retry,
+    /// The device model struck out ([`crate::run`]).
+    StruckOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pinned {
+    NextTurn,
+    ThisTurn(Frontier),
+}
+
+static FRONTIER: std::sync::Mutex<std::collections::BTreeMap<String, Pinned>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn frontier() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, Pinned>> {
+    FRONTIER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Retry on Frontier: `session`'s next turn, and only that one, goes to a
+/// frontier model.
+pub fn retry_on_frontier(session: &str) {
+    frontier().insert(session.to_string(), Pinned::NextTurn);
+}
+
+/// Finish `session`'s running turn on a frontier model (released by
+/// [`TurnScope`]).
+pub(crate) fn strike_out(session: &str) {
+    frontier().insert(session.to_string(), Pinned::ThisTurn(Frontier::StruckOut));
+}
+
+/// Why `session`'s running turn is on a frontier model, if it was sent there.
+pub fn frontier_turn(session: &str) -> Option<Frontier> {
+    match frontier().get(session) {
+        Some(Pinned::ThisTurn(why)) => Some(*why),
+        _ => None,
+    }
+}
+
+/// Drop a frontier retry that hasn't run, and the stronger model a stalled
+/// turn was moved to.
+pub(super) fn forget(session: &str) {
+    frontier().remove(session);
+    set_held(session, None);
+}
+
+fn begin_frontier(session: &str) {
+    let mut pins = frontier();
+    if pins.remove(session) == Some(Pinned::NextTurn) {
+        pins.insert(session.to_string(), Pinned::ThisTurn(Frontier::Retry));
+    }
+}
+
+fn end_frontier(session: &str) {
+    let mut pins = frontier();
+    if matches!(pins.get(session), Some(Pinned::ThisTurn(_))) {
+        pins.remove(session);
+    }
+}
+
 /// One top-level turn: the router steers to the step-4 model only inside it,
 /// and a refused task stays on this computer's model only inside it
 /// ([`super::refusal_retry::hold`]).
@@ -89,6 +152,7 @@ pub struct TurnScope(String);
 impl TurnScope {
     pub fn begin(session: &str) -> Self {
         set_held(session, None);
+        begin_frontier(session);
         super::refusal_retry::release(session);
         super::refusal_retry::clear_refused_without_local(session);
         super::refusal_retry::enter_scope(session);
@@ -104,6 +168,7 @@ pub fn hold(session: &str, model: &str) {
 impl Drop for TurnScope {
     fn drop(&mut self) {
         set_held(&self.0, None);
+        end_frontier(&self.0);
         super::refusal_retry::release(&self.0);
         super::refusal_retry::leave_scope(&self.0);
     }
@@ -142,14 +207,21 @@ fn registry() -> std::sync::Arc<Registry> {
     super::live::snapshot(&crate::perm::config_dir()).0
 }
 
+/// `Local only`, a preferred local model or Offline only keeps this session
+/// on the device.
+pub(super) fn local_only(config_dir: &std::path::Path, conversation_id: &str) -> bool {
+    crate::code_panel::session_local_only(conversation_id)
+        || crate::code_panel::app_wide_local_only(config_dir)
+        || super::local_sidecar::preferred_set(config_dir)
+        || nyx_core::offline::enabled()
+        || super::route_mode::load(config_dir) == super::route_mode::RouteMode::AlwaysLocal
+        || super::route_mode::last_steer(conversation_id).force_local
+}
+
 /// Step 4 for this session: stays on device under `Local only` or offline.
 pub fn stronger_route(conversation_id: &str, current: &str) -> Option<String> {
     let dir = crate::perm::config_dir();
-    let local_only = crate::code_panel::session_local_only(conversation_id)
-        || crate::code_panel::app_wide_local_only(&dir)
-        || super::local_sidecar::preferred_set(&dir)
-        || nyx_core::offline::enabled();
-    pick_stronger(&registry(), current, local_only)
+    pick_stronger(&registry(), current, local_only(&dir, conversation_id))
 }
 
 #[cfg(test)]

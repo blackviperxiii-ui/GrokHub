@@ -236,6 +236,37 @@ fn detect_with(cli: &Path, cwd: Option<&Path>) -> ClaudePlan {
     }
 }
 
+/// Whether `cli` can be told to put its thinking in what it prints. Newer
+/// models leave it out unless asked, and an older Claude Code quits on a flag
+/// it doesn't know, so it is asked once per installed file. Its help doesn't
+/// list the flag; a command it does run shows it is known. Ask it signed in.
+pub fn shows_thinking(cli: &Path, cwd: Option<&Path>) -> bool {
+    type Seen = std::collections::HashMap<(PathBuf, Option<std::time::SystemTime>), bool>;
+    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let at = std::fs::metadata(cli).and_then(|m| m.modified()).ok();
+    let key = (cli.to_path_buf(), at);
+    let known = |seen: &Option<Seen>| seen.as_ref().and_then(|s| s.get(&key).copied());
+    if let Some(known) = known(&SEEN.lock().unwrap_or_else(|e| e.into_inner())) {
+        return known;
+    }
+    let mut args = THINKING_DISPLAY.to_vec();
+    args.extend(["auth", "status"]);
+    let shows = ask(cli, &args, cwd).is_some();
+    // No reply can also be a slow computer or a lapsed sign-in. It is the flag
+    // only when the same command runs without it.
+    if !shows && ask(cli, &["auth", "status"], cwd).is_none() {
+        return false;
+    }
+    SEEN.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default()
+        .insert(key, shows);
+    shows
+}
+
+/// The flag [`shows_thinking`] looks for, and its value.
+const THINKING_DISPLAY: [&str; 2] = ["--thinking-display", "summarized"];
+
 /// This computer's Claude Code, found and asked.
 pub fn detect() -> ClaudePlan {
     find().map_or(ClaudePlan::Missing, |cli| detect_at(&cli))
@@ -251,6 +282,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_older_claude_that_quits_on_the_thinking_flag_is_not_given_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("thinking-flag");
+        let write = |name: &str, script: &str| {
+            let cli = dir.join(name);
+            std::fs::write(&cli, script).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            cli
+        };
+        let new = write(
+            "new",
+            "#!/bin/sh\n[ \"$*\" = '--thinking-display summarized auth status' ] || exit 1\necho '{}'\n",
+        );
+        let old = write(
+            "old",
+            "#!/bin/sh\n[ \"$*\" = 'auth status' ] && echo '{}' && exit 0\necho \"error: unknown option '$1'\" >&2\nexit 1\n",
+        );
+        assert!(shows_thinking(&new, None));
+        assert!(!shows_thinking(&old, None));
+
+        // Signed in only in one folder: the "no" from elsewhere isn't kept.
+        let here = write("here", "#!/bin/sh\n[ -f signed-in ] && echo '{}'\n");
+        std::fs::write(dir.join("signed-in"), "").unwrap();
+        assert!(!shows_thinking(&here, Some(Path::new("/"))));
+        assert!(shows_thinking(&here, Some(&dir)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

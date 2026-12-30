@@ -1,6 +1,6 @@
 //! Lean coding tool profile for local models (Order 27 / local-first item 8).
 //!
-//! A local coding turn (Code tab, or a Task / Repair Brief) sends only the
+//! A local coding turn (project-bound Chat, or a Task / Repair Brief) sends only the
 //! code tools below and a lean fixed prompt. Frontier and Hangout chat-only
 //! turns are unchanged. `repo_map` is allowlisted so it appears once that
 //! tool is registered; until then schemas simply omit it.
@@ -51,6 +51,7 @@ pub const CODING_TOOLS: &[&str] = &[
     "get_command_or_subagent_output",
     "repo_map",
     "code_explore",
+    "lsp",
     "write",
     "search_replace",
     "run_terminal_command",
@@ -67,7 +68,7 @@ pub fn tool_set() -> ToolSet {
     ToolSet::only_strict(CODING_TOOLS.iter().copied())
 }
 
-/// Code tab local turns: coding tools plus MCP connectors (Notion and the
+/// Local turns in project-bound Chat: coding tools plus MCP connectors (Notion and the
 /// rest) so Command Center cards are reachable.
 pub fn tool_set_for_session(session: &str) -> ToolSet {
     let set = tool_set();
@@ -79,7 +80,7 @@ pub fn tool_set_for_session(session: &str) -> ToolSet {
 }
 
 /// True when this turn should use the lean coding profile: a local model on
-/// a Code tab session or a Task / Repair Brief.
+/// a project-bound Chat or a Task / Repair Brief.
 pub fn wants(session: &str, model: &str, brief: Option<&Brief>) -> bool {
     if crate::code_guard::is_chat_only(session) {
         return false;
@@ -97,7 +98,7 @@ pub fn wants(session: &str, model: &str, brief: Option<&Brief>) -> bool {
 }
 
 /// Drop every tool outside [`CODING_TOOLS`] (Order 27 local path).
-/// When `keep_mcp` is set (Code tab), keep MCP discovery and `server__tool`
+/// When `keep_mcp` is set (project-bound Chat), keep MCP discovery and `server__tool`
 /// names so connectors such as Notion stay available.
 pub fn filter_tools_keeping_mcp(tools: &mut Vec<serde_json::Value>, keep_mcp: bool) {
     tools.retain(|t| {
@@ -186,7 +187,7 @@ pub fn prefer_notion_mcp_first(tools: &mut Vec<serde_json::Value>, ask: &str) {
     prefer_connector_mcp_first(tools, ask, Some("notion"));
 }
 
-/// True when this on-device request is a coding turn (Code tab or Task/Repair).
+/// True when this on-device request is a coding turn (project-bound Chat or Task/Repair).
 pub fn wants_on_device(session: &str) -> bool {
     if crate::code_guard::is_chat_only(session) {
         return false;
@@ -303,6 +304,7 @@ mod tests {
                 "get_command_or_subagent_output",
                 "repo_map",
                 "code_explore",
+                "lsp",
                 "write",
                 "search_replace",
                 "run_terminal_command",
@@ -310,13 +312,13 @@ mod tests {
                 "board_cards",
             ]
         );
-        assert_eq!(CODING_TOOLS_LIVE, 12);
+        assert_eq!(CODING_TOOLS_LIVE, 13);
         assert!(CODING_TOOLS.contains(&"repo_map"));
         assert!(CODING_TOOLS.contains(&"code_explore"));
     }
 
     #[test]
-    fn local_task_and_code_tab_want_lean_chat_does_not() {
+    fn local_task_and_project_chat_want_lean_chat_does_not() {
         assert!(wants("s", "local:qwen", Some(&brief(Intent::Task))));
         assert!(wants("s", "local:qwen", Some(&brief(Intent::Repair))));
         assert!(!wants("s", "local:qwen", Some(&brief(Intent::Chat))));
@@ -419,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn code_tab_coding_set_keeps_mcp_connectors() {
+    fn project_chat_coding_set_keeps_mcp_connectors() {
         crate::code_guard::set("code-mcp", Some(std::sync::Arc::new(|_, _, _| None)));
         let set = tool_set_for_session("code-mcp");
         for name in CODING_TOOLS {
@@ -511,6 +513,7 @@ mod tests {
                 "get_command_or_subagent_output",
                 "repo_map",
                 "code_explore",
+                "lsp",
                 "write",
                 "search_replace",
                 "run_terminal_command",
@@ -574,7 +577,7 @@ mod tests {
         let names: Vec<&str> = schemas.iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(
             names.contains(&"notion__notion-search") && names.contains(&"notion__notion-fetch"),
-            "expected Notion MCP tools in local-only Code schema list: {names:?}"
+            "expected Notion MCP tools in local-only project-bound Chat schema list: {names:?}"
         );
     }
 }

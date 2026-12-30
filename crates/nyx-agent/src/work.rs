@@ -6668,6 +6668,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some("chat"),
+            live: None,
         };
         let ask = |key: &str| {
             let args = serde_json::json!({ "work": key }).to_string();

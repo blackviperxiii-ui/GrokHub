@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Before/after Hallmark shots: Order 0.110 Used N tools row + ThoughtCard in Chat.
-// Before = wall of ToolCards / Tools ran (beta). After = collapsed Used N tools + Thought.
+// Before/after Hallmark shots: Order 0.110 the thinking and tool tree in Chat.
+// Before = wall of ToolCards / Tools ran (beta). After = one folded tree.
 //
 //   SHOTS_OUT=/cursor/stores/bc-2fda8179-105b-4d42-8cd4-02d15ad229ee/media/order-0.110 \
 //     SHOTS_MODE=after node e2e/order-0110-used-tools-shot.mjs
@@ -120,9 +120,9 @@ async function openSurface(surface) {
 }
 
 async function expandTools(page) {
-  const tools = page.locator('[data-role="tools"]');
+  const tools = page.locator('[data-role="trace"]');
   if ((await tools.count()) === 0) return false;
-  const btn = tools.first().getByRole("button", { name: "Expand" });
+  const btn = tools.first().locator('.thought-head button[aria-expanded="false"]');
   if (await btn.count()) await btn.click();
   await sleep(300);
   return true;
@@ -150,7 +150,7 @@ async function shotSurface(surface, prefix) {
           fullPage: false,
         });
         // Collapse again for the next size's collapsed shot baseline.
-        const collapse = page.locator('[data-role="tools"]').first().getByRole("button", { name: "Collapse" });
+        const collapse = page.locator('[data-role="trace"]').first().locator('.thought-head button[aria-expanded="true"]');
         if (await collapse.count()) await collapse.click();
         await sleep(200);
       }
@@ -188,8 +188,8 @@ try {
   }
   const body = bodies.join("\n");
   if (MODE === "after") {
-    if (!body.includes("Used 3 tools") && !body.includes("Used 1 tool")) {
-      throw new Error("after shot missing Used N tools label");
+    if (!body.includes("Thought · 3 tools")) {
+      throw new Error("after shot missing the Thought · 3 tools label");
     }
     if (body.includes("Tools ran:")) {
       throw new Error("after shot still shows Tools ran:");

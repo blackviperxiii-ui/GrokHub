@@ -74,7 +74,10 @@ pub(super) fn execute_tool_batch(
         .map(|call| repair_shell_lookup(input, call))
         .collect();
     let mut call_i = 0usize;
-    let schema_forced = {
+    let on_device = crate::route::live::step_on_device()
+        || crate::route::local::is_local(input.model)
+        || crate::route::local_worker::on_worker();
+    let schema_forced = crate::route::local_worker::force_schema_check_for_turn(on_device) || {
         #[cfg(test)]
         {
             crate::route::live::schema_check_forced()
@@ -84,9 +87,7 @@ pub(super) fn execute_tool_batch(
             false
         }
     };
-    let local_turn = crate::route::live::step_on_device()
-        || crate::route::local::is_local(input.model)
-        || schema_forced;
+    let local_turn = on_device || schema_forced;
     let mut batch_schema_repair = false;
     let mut batch_schema_plain = false;
     let step_ran_start = kept.ran.len();
@@ -106,7 +107,8 @@ pub(super) fn execute_tool_batch(
             continue;
         }
         if local_turn {
-            let malformed = tools::schema_miss(&state.last_tools, &call.name, &call.arguments);
+            let malformed =
+                tools::local_schema_miss(&state.last_tools, &call.name, &call.arguments);
             crate::route::session_metrics::note_local_tool(
                 config_dir,
                 input.conversation_id,
@@ -115,7 +117,8 @@ pub(super) fn execute_tool_batch(
             );
             if let Some(why) = malformed {
                 let msg = tools::schema_message(state.schema_repairs >= 1, &why);
-                if state.schema_repairs >= 1 {
+                let give_up = state.schema_repairs >= 1;
+                if give_up {
                     batch_schema_plain = true;
                 } else {
                     batch_schema_repair = true;
@@ -124,6 +127,18 @@ pub(super) fn execute_tool_batch(
                 emit_tool(on_event, &tool_id(call), call, "failed", &output.text, None);
                 push_refusal(history, input.conversation_id, call, output);
                 call_i += 1;
+                if give_up {
+                    // The turn ends here, so nothing later in the reply runs.
+                    abandon_calls(
+                        &calls,
+                        call_i,
+                        tools::SCHEMA_GAVE_UP,
+                        history,
+                        input.conversation_id,
+                        on_event,
+                    );
+                    break;
+                }
                 continue;
             }
         }
@@ -137,6 +152,8 @@ pub(super) fn execute_tool_batch(
                     &mut always,
                     &mut state.repeats,
                     &mut state.stall,
+                    &mut state.stall_tracker,
+                    &mut state.step_model,
                     &mut state.nested_agents,
                     &mut state.evidence,
                     &mut kept.ran,
@@ -148,14 +165,19 @@ pub(super) fn execute_tool_batch(
                     &mut state.usage,
                     on_event,
                 ) {
-                    ReadonlyBatchOutcome::Ran(n) => {
-                        skill_track.note_calls(&calls[call_i..call_i + n]);
-                        call_i += n;
+                    ReadonlyBatchOutcome::Ran { blocked } => {
+                        skill_track.note_calls(&calls[call_i..call_i + run_len]);
+                        call_i += run_len;
                         if input.cancel.is_cancelled() {
                             return BatchStepResult::Stop(StopReason::Cancelled);
                         }
                         if stop_for_halt(input) {
                             return BatchStepResult::Stop(StopReason::Halted);
+                        }
+                        if let Some(msg) = blocked {
+                            return stop_blocked(
+                                &calls, call_i, &msg, history, input, state, on_event,
+                            );
                         }
                         continue;
                     }
@@ -220,8 +242,8 @@ pub(super) fn execute_tool_batch(
                     call_i += 1;
                     continue;
                 }
-                PreGateOutcome::Redirected => {
-                    state.stall.note_redirected();
+                PreGateOutcome::Redirected(key) => {
+                    state.stall.note_redirected_for(&key);
                     call_i += 1;
                     continue;
                 }
@@ -324,11 +346,7 @@ pub(super) fn execute_tool_batch(
         if !refused && call.name == "run_terminal_command" {
             if let Some(cmd) = serde_json::from_str::<serde_json::Value>(&call.arguments)
                 .ok()
-                .and_then(|v| {
-                    v.get("command")
-                        .and_then(|c| c.as_str())
-                        .map(str::to_string)
-                })
+                .and_then(|v| tools::shell::command_with_dir(&v))
             {
                 state.edit_verify.note_manual_command(&cmd, !output.failed);
             }
@@ -348,8 +366,8 @@ pub(super) fn execute_tool_batch(
                 &call.name,
                 &serde_json::from_str(&call.arguments).unwrap_or_default(),
             );
-            if let Some(path) = crate::compact::path_from_write_call(&call.name, &call.arguments) {
-                state.edit_verify.note_edit(&path);
+            for path in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
+                state.edit_verify.note_edit_in(input.workspace, &path);
                 if !kept.modified_paths.iter().any(|p| p == &path) {
                     kept.modified_paths.push(path);
                 }
@@ -469,20 +487,7 @@ pub(super) fn execute_tool_batch(
         }
         if let Some(msg) = stall_blocked {
             if !cancelled && !halted {
-                call_i += 1;
-                abandon_calls(
-                    &calls,
-                    call_i,
-                    &msg,
-                    history,
-                    input.conversation_id,
-                    on_event,
-                );
-                // Model-facing Blocked text stays out of chat; show a plain line.
-                stop_with_note(history, on_event, nyx_core::FRIENDLY_BLOCKED.to_string());
-                return BatchStepResult::Stop(
-                    state.end(super::EndCause::StallBlocked, StopReason::MaxTurns),
-                );
+                return stop_blocked(&calls, call_i + 1, &msg, history, input, state, on_event);
             }
         }
         if let Some(reason) = stop {
@@ -517,10 +522,27 @@ pub(super) fn execute_tool_batch(
     }
 }
 
+/// Ends the turn when stall recovery ran out: the reply's calls from `from`
+/// on get `msg` instead of running.
+fn stop_blocked(
+    calls: &[FunctionCall],
+    from: usize,
+    msg: &str,
+    history: &mut Vec<InputItem>,
+    input: &LoopIn<'_>,
+    state: &mut super::TurnState,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> BatchStepResult {
+    abandon_calls(calls, from, msg, history, input.conversation_id, on_event);
+    // Model-facing Blocked text stays out of chat; show a plain line.
+    stop_with_note(history, on_event, nyx_core::FRIENDLY_BLOCKED.to_string());
+    BatchStepResult::Stop(state.end(super::EndCause::StallBlocked, StopReason::MaxTurns))
+}
+
 enum PreGateOutcome {
     RefusedAndContinue,
     /// Turned back with the route to take named in the refusal.
-    Redirected,
+    Redirected(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -563,7 +585,7 @@ fn check_pre_gate_policy(
     // and takes no backup or snapshot.
     if let Some(refusal) = scope_refusal(input, call) {
         refuse_call(&refusal, history, on_event);
-        return Some(PreGateOutcome::Redirected);
+        return Some(PreGateOutcome::Redirected(format!("scope:{}", call.name)));
     }
     // Before the gate: a request that would be refused after a yes
     // (a helper's, or one for work the lead may not merge) must not
@@ -579,8 +601,8 @@ fn check_pre_gate_policy(
     }
     if repeats.count(&key) >= REPEAT_LIMIT {
         // Shown in the chat too, so a stalled step isn't silent.
-        refuse_call(super::REPEAT_REPLAN, history, on_event);
-        return Some(PreGateOutcome::RefusedAndContinue);
+        refuse_call(&super::repeat_refusal(&call.name), history, on_event);
+        return Some(PreGateOutcome::Redirected(format!("repeat:{}", call.name)));
     }
     None
 }
@@ -636,7 +658,7 @@ fn gate_tool_call(
         input.perms,
     );
     let base = refuse_without_workspace(&call.name, input.workspace, base);
-    // A Code tab session's own guard (its push guard) after the gate.
+    // A project chat's own guard (its push guard) after the gate.
     let base = crate::code_guard::apply(
         input.conversation_id,
         &call.name,
@@ -702,7 +724,8 @@ fn gate_tool_call(
 /// the tool call it stands for, with the same call id. The gate, the hooks
 /// and the tool's own checks then see the real call, and nothing runs in a
 /// shell. Each repair is counted for the model that wrote the call. Any
-/// other call comes back as it was.
+/// other call comes back as it was, less a `working_directory` that only
+/// names the workspace.
 fn repair_shell_lookup(input: &LoopIn<'_>, call: &FunctionCall) -> FunctionCall {
     let repaired = (call.name == "run_terminal_command")
         .then(|| serde_json::from_str::<serde_json::Value>(&call.arguments).ok())
@@ -713,7 +736,7 @@ fn repair_shell_lookup(input: &LoopIn<'_>, call: &FunctionCall) -> FunctionCall 
                 .and_then(tools::shell::lookup_in_shell)
         });
     let Some((tool, args)) = repaired else {
-        return call.clone();
+        return tools::shell::drop_workspace_dir(input.workspace, call);
     };
     let model = crate::route::handoff::last_served(input.conversation_id)
         .unwrap_or_else(|| input.model.to_string());
@@ -774,6 +797,9 @@ fn push_result(
         call_id: call.call_id.clone(),
         output: output.text,
     });
+    if let Some(item) = history.last() {
+        super::background_checkpoint::output(conversation_id, item);
+    }
     if let Some(url) = output.image_data_url {
         history.push(InputItem::Message {
             role: "user".into(),
@@ -845,7 +871,8 @@ fn refuse_without_workspace(name: &str, workspace: &Path, decision: Decision) ->
                 || (raw.len() >= 2 && raw.as_bytes()[1] == b':');
             let shown = nyx_core::canonical_session_cwd(&raw, windows);
             Decision::Refuse(format!(
-                "No workspace in this chat: folder `{shown}` does not exist on disk. Pick a folder in Chat or Settings → Workspace (or create it), then try again."
+                "{}: folder `{shown}` does not exist on disk. Pick a folder in Chat or Settings → Workspace (or create it), then try again.",
+                gate::NO_WORKSPACE_START
             ))
         }
     } else {
@@ -1031,7 +1058,7 @@ fn abandon_calls(
     }
 }
 
-/// Before a tool call executes in a Code tab session, back up whenever the call
+/// Before a tool call executes in a project chat, back up whenever the call
 /// is a risky-looking action. Nonstop sessions take their work-branch
 /// checkpoint instead, which is the same kind of saved backup.
 fn prepare_code_panel_backup(
@@ -1064,34 +1091,38 @@ fn prepare_code_panel_backup(
                 kind,
                 &label,
             ) {
-                on_event(LoopEvent::Thought(format!(
-                    "Checkpointed {} before {} ({}).",
-                    entry.id,
-                    kind.label(),
-                    entry.ref_value
-                )));
+                on_event(LoopEvent::Thought(
+                    format!(
+                        "Checkpointed {} before {} ({}).",
+                        entry.id,
+                        kind.label(),
+                        entry.ref_value
+                    )
+                    .into(),
+                ));
             }
         } else if let Ok(entry) =
             crate::code_panel::create_backup(&cfg_dir, effective_ws, kind, &label)
         {
-            on_event(LoopEvent::Thought(format!(
-                "Saved backup {} before {} ({}).",
-                entry.id,
-                kind.label(),
-                entry.ref_value
-            )));
+            on_event(LoopEvent::Thought(
+                format!(
+                    "Saved backup {} before {} ({}).",
+                    entry.id,
+                    kind.label(),
+                    entry.ref_value
+                )
+                .into(),
+            ));
         }
     }
-    if matches!(call.name.as_str(), "write" | "search_replace") {
-        if let Some(raw) = crate::compact::path_from_write_call(&call.name, &call.arguments) {
-            let p = std::path::PathBuf::from(&raw);
-            let full = if p.is_absolute() {
-                p
-            } else {
-                effective_ws.join(p)
-            };
-            edited_files.insert(full.to_string_lossy().replace('\\', "/"));
-        }
+    for raw in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
+        let p = std::path::PathBuf::from(&raw);
+        let full = if p.is_absolute() {
+            p
+        } else {
+            effective_ws.join(p)
+        };
+        edited_files.insert(full.to_string_lossy().replace('\\', "/"));
     }
 }
 
@@ -1120,11 +1151,14 @@ fn note_tool(
     });
     let auto_backup_id = match auto_backup_id {
         Some(Ok(manifest)) => {
-            on_event(LoopEvent::Thought(format!(
-                "Auto-backup {} ready ({}).",
-                manifest.action_id,
-                manifest.strategy.label()
-            )));
+            on_event(LoopEvent::Thought(
+                format!(
+                    "Auto-backup {} ready ({}).",
+                    manifest.action_id,
+                    manifest.strategy.label()
+                )
+                .into(),
+            ));
             // Typed shell deletes: FileSnapshot then remove targets (keystrokes
             // alone never delete). Skip the GUI type call so smoke/CI do not
             // stall in a re-plan loop with the folder still present.
@@ -1134,11 +1168,14 @@ fn note_tool(
                 match crate::harness::execute_file_snapshot_delete(&config_dir, &manifest.action_id)
                 {
                     Ok(msg) => {
-                        on_event(LoopEvent::Thought(format!(
-                            "Auto-backup {} applied ({})",
-                            manifest.action_id,
-                            manifest.strategy.label()
-                        )));
+                        on_event(LoopEvent::Thought(
+                            format!(
+                                "Auto-backup {} applied ({})",
+                                manifest.action_id,
+                                manifest.strategy.label()
+                            )
+                            .into(),
+                        ));
                         let _ = crate::harness::prune_backups(
                             &config_dir,
                             crate::harness::DEFAULT_BUDGET_BYTES,
@@ -1187,9 +1224,9 @@ fn note_tool(
         &call.arguments,
     );
     let dispatched = if holds {
-        send_once(input, gate, call, on_event)
+        send_once(input, gate, call, id, on_event)
     } else {
-        Ok(dispatch_tool_call(input, gate, call, on_event))
+        Ok(dispatch_tool_call(input, gate, call, id, on_event))
     };
     let (mut output, mut usage) = match dispatched {
         Ok(done) => done,
@@ -1208,7 +1245,7 @@ fn note_tool(
         if !holds {
             let first_kind = kind;
             let (retried_out, did_retry) = tools::retry_transient_once(output, || {
-                let (retried, extra) = dispatch_tool_call(input, gate, call, on_event);
+                let (retried, extra) = dispatch_tool_call(input, gate, call, id, on_event);
                 usage.add(&extra);
                 note_tool_error_span(
                     input.conversation_id,
@@ -1292,7 +1329,7 @@ fn finish_tool_output(
     if !output.failed && tools::is_path_tool(&call.name) {
         let args: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
-        if let Some(raw) = tools::tool_path_arg(&call.name, &args) {
+        for raw in tools::tool_paths(&call.name, &args) {
             if let Ok(path) = tools::reach(input.workspace, &raw) {
                 let note = nested.notes_for(input.workspace, &path);
                 if !note.is_empty() {
@@ -1360,7 +1397,10 @@ fn finish_tool_output(
 }
 
 enum ReadonlyBatchOutcome {
-    Ran(usize),
+    /// Every call ran. `blocked` is set when their outputs used up stall recovery.
+    Ran {
+        blocked: Option<String>,
+    },
     Fallback,
     Stop(StopReason),
 }
@@ -1412,6 +1452,8 @@ fn run_readonly_tool_batch(
     always: &mut bool,
     repeats: &mut Repeats,
     stall: &mut crate::stall::Stall,
+    stall_tracker: &mut crate::stall::StallTracker,
+    step_model: &mut Option<String>,
     nested_agents: &mut crate::prompt::NestedAgents,
     evidence: &mut usize,
     ran: &mut Vec<crate::post_check::Ran>,
@@ -1529,12 +1571,14 @@ fn run_readonly_tool_batch(
             tasks: tasks.clone(),
             owner,
             session: Some(session),
+            live: None,
         };
         let set = turn_tool_set(session, input.model);
         tools::registry::note_tool_used(session, &call.name);
         tools::dispatch_for_job(&ctx, &call.name, &call.arguments, set.as_ref())
     });
 
+    let mut recovery = None;
     for (slot, (call, id, pre_context)) in prepared.into_iter().enumerate() {
         let output = raw_outputs[slot].clone();
         let (mut output, extra_usage) = finish_tool_output(
@@ -1576,7 +1620,7 @@ fn run_readonly_tool_batch(
                 &call.name,
                 &serde_json::from_str(&call.arguments).unwrap_or_default(),
             );
-            if let Some(path) = crate::compact::path_from_write_call(&call.name, &call.arguments) {
+            for path in tools::file_ops::changed_paths_in(&call.name, &call.arguments) {
                 if !modified_paths.iter().any(|p| p == &path) {
                     modified_paths.push(path);
                 }
@@ -1588,10 +1632,16 @@ fn run_readonly_tool_batch(
         let did = crate::stall::Did::of(&call.name, &call.arguments, &output);
         note_repeat(repeats, input.workspace, call, &output, did);
         stall.note(did, &output);
+        stall_tracker.note_batched_call(&call.name, &call.arguments, did, &output, &mut recovery);
         push_output(history, input.conversation_id, call, output);
     }
 
-    ReadonlyBatchOutcome::Ran(calls.len())
+    let blocked =
+        match recovery.map(|step| escalate_on_stall(stall_tracker, step, input, step_model)) {
+            Some(crate::stall::RecoveryStep::Blocked(msg)) => Some(msg),
+            _ => None,
+        };
+    ReadonlyBatchOutcome::Ran { blocked }
 }
 
 /// Trail span for a structured tool failure. `retried` marks the second attempt
@@ -1619,6 +1669,7 @@ fn dispatch_tool_call(
     input: &LoopIn<'_>,
     gate: &mut Gate,
     call: &FunctionCall,
+    id: &str,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> (ToolOutput, Usage) {
     let attended = gate.attended;
@@ -1628,14 +1679,6 @@ fn dispatch_tool_call(
     let tasks = input.tasks.clone();
     let halt = input.halt;
     let _budget = tools::output_budget::bind(input.context_length);
-    let ctx = ToolCtx {
-        workspace: input.workspace,
-        desktop: input.desktop,
-        stop: &|| input.cancel.is_cancelled() || stop_for_halt(input),
-        tasks: input.tasks.clone(),
-        owner: input.agent_id,
-        session: Some(input.conversation_id),
-    };
     let halted = || halt.halted() || tasks.as_ref().is_some_and(|hub| hub.is_halted());
     // A job's tool set (or the lean coding set on a local coding turn) holds
     // for the tools the loop runs itself too: a helper, a message to an
@@ -1694,8 +1737,26 @@ fn dispatch_tool_call(
     }) {
         return done;
     }
+    // A question card and a command's live output both go out while the tool
+    // runs, from this thread.
+    let on_event = std::cell::RefCell::new(on_event);
+    let live = |chunk: tools::term_text::LiveChunk| {
+        (*on_event.borrow_mut())(LoopEvent::ToolOutput {
+            id: id.to_string(),
+            chunk,
+        });
+    };
+    let ctx = ToolCtx {
+        workspace: input.workspace,
+        desktop: input.desktop,
+        stop: &|| stop_for_halt(input) || input.cancel.is_cancelled(),
+        tasks: input.tasks.clone(),
+        owner: input.agent_id,
+        session: Some(input.conversation_id),
+        live: Some(&live),
+    };
     let mut emit_card = |view: crate::mcp::ElicitView| {
-        on_event(LoopEvent::Elicit(view));
+        (*on_event.borrow_mut())(LoopEvent::Elicit(view));
     };
     let mut wait_card = |eid: &str| crate::mcp::wait_elicit(&session, eid, &cancel, &halted);
     let output =
@@ -1712,6 +1773,7 @@ fn send_once(
     input: &LoopIn<'_>,
     gate: &mut Gate,
     call: &FunctionCall,
+    id: &str,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Result<(ToolOutput, Usage), ToolOutput> {
     use crate::harness::side_effects::{self, Start};
@@ -1725,8 +1787,9 @@ fn send_once(
     };
     claim.dispatched();
     let wire = side_effects::wire_key(claim.key());
-    let (out, usage) =
-        crate::mcp::idem::pinned(&wire, || dispatch_tool_call(input, gate, call, on_event));
+    let (out, usage) = crate::mcp::idem::pinned(&wire, || {
+        dispatch_tool_call(input, gate, call, id, on_event)
+    });
     claim.ended(side_effects::ended_from(
         out.failed,
         out.error_kind == Some(ToolErrorKind::Timeout),
@@ -1794,12 +1857,20 @@ pub(super) fn action_line(name: &str, arguments: &str) -> String {
                 })
             })
             .or_else(|| field("url")),
+        "run_terminal_command" => tools::shell::command_with_dir(&value)
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty()),
         // `message` is what gets sent when both are set.
         "send_subagent_message" if field("message").is_some() => None,
         // Who gets the work, then the work.
         "message_agent" => field("agent")
             .zip(field("message"))
             .map(|(agent, message)| format!("{agent}: {message}")),
+        // Every file it touches, not the start of a long patch.
+        "apply_patch" | "rename_path" => {
+            let paths = tools::file_ops::changed_paths(tool, &value);
+            (!paths.is_empty()).then(|| paths.join(", "))
+        }
         _ if name.contains("__") && crate::self_manage::self_tool(name).is_none() => {
             lone_field(&value)
         }
@@ -1850,8 +1921,9 @@ fn card_fields(tool: &str) -> &'static [&'static str] {
         "read_file" => &["target_file"],
         "list_dir" | "grep" | "glob" | "repo_map" | "lsp" | "skill" => &["path"],
         "code_explore" => &["query", "path"],
-        "write" => &["path", "file_path", "target_file"],
-        "search_replace" => &["file_path", "path", "target_file"],
+        "write" | "search_replace" | "multi_edit" | "delete_file" => {
+            tools::file_ops::path_keys(tool)
+        }
         "run_terminal_command" | "monitor" => &["command"],
         "web_fetch" => &["url"],
         "type" | "send_subagent_message" => &["text"],

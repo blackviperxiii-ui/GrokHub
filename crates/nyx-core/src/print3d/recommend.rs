@@ -1,0 +1,286 @@
+//! Settings for a goal, worked out from the model's shape, the filaments and
+//! the printer. Each pick says why in plain words.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::profiles::{brim_by_default, SettingKey, SettingValue};
+use super::safety::{is_soft, Job};
+
+/// What the person wants most from the print.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Goal {
+    #[default]
+    Balanced,
+    Quality,
+    Speed,
+    Strength,
+}
+
+/// One value the AI chose, and why.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pick {
+    pub value: SettingValue,
+    pub why: String,
+}
+
+pub type Picks = BTreeMap<SettingKey, Pick>;
+
+/// Picks that differ from what the presets already say.
+pub(super) struct Picker<'a> {
+    pub(super) job: &'a Job<'a>,
+    picks: Picks,
+}
+
+impl Picker<'_> {
+    pub(super) fn now(&self, key: SettingKey) -> Option<SettingValue> {
+        self.job.profiles.setting(key)
+    }
+
+    pub(super) fn number(&self, key: SettingKey) -> Option<f64> {
+        self.now(key)?.number()
+    }
+
+    /// The value with what was already picked over the preset.
+    pub(super) fn picked_number(&self, key: SettingKey) -> Option<f64> {
+        let picked = self.picks.get(&key).and_then(|p| p.value.number());
+        picked.or_else(|| self.number(key))
+    }
+
+    pub(super) fn set(
+        &mut self,
+        key: SettingKey,
+        value: impl Into<SettingValue>,
+        why: impl Into<String>,
+    ) {
+        let value = value.into();
+        let fits = self.job.profiles.check_setting(key, &value).is_ok();
+        if fits && self.now(key).as_ref() != Some(&value) {
+            let why = why.into();
+            self.picks.insert(key, Pick { value, why });
+        }
+    }
+
+    pub(super) fn at_least(&mut self, key: SettingKey, least: f64, why: &str) {
+        if self.number(key).is_none_or(|now| now < least) {
+            self.set(key, least, why);
+        }
+    }
+
+    fn at_most(&mut self, key: SettingKey, most: f64, why: &str) {
+        if self.number(key).is_none_or(|now| now > most) {
+            self.set(key, most, why);
+        }
+    }
+}
+
+/// A share of the nozzle, in whole hundredths of a millimetre.
+fn of_nozzle(nozzle: f64, share: f64) -> f64 {
+    (nozzle * share * 100.0).round() / 100.0
+}
+
+/// The settings for a goal, with what past prints taught. What a safety check
+/// would add, such as supports and a brim, comes from [`Job::check`] and not
+/// from here.
+pub fn recommend(goal: Goal, job: &Job<'_>) -> Picks {
+    let mut p = Picker {
+        job,
+        picks: Picks::new(),
+    };
+    pick_for(goal, &mut p);
+    p.learn();
+    p.picks
+}
+
+fn pick_for(goal: Goal, p: &mut Picker<'_>) {
+    use SettingKey as K;
+    let job = p.job;
+    let nozzle = job.profiles.nozzle();
+    let materials = job.profiles.materials();
+    let soft = materials.iter().any(|m| is_soft(m));
+    match goal {
+        Goal::Balanced => {
+            p.set(
+                K::InfillPattern,
+                "gyroid",
+                "Gyroid is equally strong in every direction and never crosses its own lines, so the nozzle doesn't knock into it.",
+            );
+        }
+        Goal::Quality => {
+            p.at_most(
+                K::LayerHeight,
+                of_nozzle(nozzle, 0.3),
+                "Thinner layers hide the lines and follow curves more closely.",
+            );
+            p.at_most(
+                K::OuterWallSpeed,
+                80.0,
+                "A slower outer wall rings less at corners.",
+            );
+            p.set(
+                K::WallOrder,
+                "innerOuterInner",
+                "The outer wall rests on an inner one and still lands before the last, which keeps it smooth and true to size.",
+            );
+            p.set(
+                K::Seam,
+                "aligned",
+                "One straight seam is easy to turn away from view.",
+            );
+        }
+        Goal::Speed => {
+            p.at_least(
+                K::LayerHeight,
+                of_nozzle(nozzle, 0.6),
+                "Thicker layers mean fewer of them, which saves the most time.",
+            );
+            p.at_most(
+                K::Infill,
+                10.0,
+                "Less infill prints faster and is enough for a part that carries no load.",
+            );
+            p.at_most(
+                K::Walls,
+                2.0,
+                "Two walls are the fewest that still close cleanly.",
+            );
+        }
+        Goal::Strength => {
+            p.at_least(
+                K::Walls,
+                5.0,
+                "Walls carry most of the load, so more of them add more strength than infill does.",
+            );
+            p.at_least(
+                K::Infill,
+                30.0,
+                "Denser infill keeps the walls from buckling.",
+            );
+            p.set(
+                K::InfillPattern,
+                "gyroid",
+                "Gyroid is equally strong in every direction.",
+            );
+            p.at_least(
+                K::TopLayers,
+                5.0,
+                "More top layers spread a load over the infill.",
+            );
+            p.at_least(K::BottomLayers, 5.0, "More bottom layers stiffen the base.");
+        }
+    }
+    if soft {
+        p.at_most(
+            K::OuterWallSpeed,
+            30.0,
+            "TPU stretches in the extruder when it is pushed fast.",
+        );
+        p.at_most(
+            K::InnerWallSpeed,
+            40.0,
+            "TPU stretches in the extruder when it is pushed fast.",
+        );
+        p.set(
+            K::Calibration,
+            false,
+            "Calibration lines smear in TPU, so the numbers they give are wrong.",
+        );
+    }
+    if materials.len() > 1 {
+        if job.mixes_light_and_dark() {
+            p.set(
+                K::FlushIntoInfill,
+                false,
+                "The dark filament would show through the light one's walls.",
+            );
+        } else {
+            p.set(
+                K::FlushIntoInfill,
+                true,
+                "Color changes flush into infill nobody sees, so less goes to waste.",
+            );
+        }
+        p.set(
+            K::FlushIntoSupport,
+            true,
+            "Color changes flush into supports that come off anyway.",
+        );
+    }
+    let Some(a) = job.analysis else {
+        return;
+    };
+    if a.overhangs.area_mm2 > 0.0 {
+        p.set(
+            K::OverhangSlowdown,
+            true,
+            format!(
+                "The model leans out up to {:.0}°, and slower overhangs have time to cool.",
+                a.overhangs.steepest_deg
+            ),
+        );
+    }
+    if a.overhangs.unsupported_area_mm2 > 25.0 && !a.joints.print_in_place {
+        let flat = a.flat_undersides.area_mm2 > a.overhangs.unsupported_area_mm2 * 0.5;
+        if flat {
+            p.set(
+                K::SupportStyle,
+                "normal",
+                "Flat undersides rest better on normal supports than on the tips of a tree.",
+            );
+        } else {
+            p.set(
+                K::SupportStyle,
+                "organic",
+                "Organic trees touch curved overhangs in few places, so they peel off and leave less behind.",
+            );
+        }
+    }
+    // Slicers refuse layers of changing height with tree supports.
+    let supported = a.overhangs.unsupported_area_mm2 > 25.0 && !a.joints.print_in_place
+        || p.now(K::Supports).is_some_and(|v| v.is_on());
+    let trees = match p.picks.get(&K::SupportStyle) {
+        Some(pick) => pick.value.choice() != Some("normal"),
+        None => job.profiles.trees(),
+    };
+    if goal == Goal::Quality
+        && !(supported && trees)
+        && materials.len() == 1
+        && a.sloped_top_area_mm2 > 100.0
+    {
+        p.set(
+            K::AdaptiveLayers,
+            true,
+            "Layers get thinner only where the model slopes, so curves look smooth without slowing the rest.",
+        );
+    }
+    let narrow = a.thin.thinnest_wall_mm.is_some_and(|w| w < nozzle * 3.0);
+    if let Some(wall) = a.thin.thinnest_wall_mm.filter(|_| narrow) {
+        p.at_most(
+            K::OuterWallSpeed,
+            60.0,
+            &format!("The thinnest wall is {wall} mm, and it wobbles when printed fast."),
+        );
+    }
+    if let Some(gap) = a.joints.tightest_gap_mm {
+        p.at_least(
+            K::ElephantFoot,
+            0.15,
+            &format!("Joints {gap} mm apart fuse when the first layer squashes outward."),
+        );
+        p.at_least(
+            K::Infill,
+            25.0,
+            "Printed joints need solid parts to snap free.",
+        );
+    }
+    if materials.iter().any(|m| brim_by_default(m)) {
+        p.at_most(
+            K::PartFan,
+            30.0,
+            "ABS and ASA split between layers when they cool too fast.",
+        );
+    }
+}

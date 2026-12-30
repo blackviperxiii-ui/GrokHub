@@ -1,14 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { chipOutcome, quickChips, type ChipSurface, type QuickChip, type SessionMode } from "./api";
 import { dialogOpen } from "./chatKeys";
+import { CHIP_ROW_MAX, ChipItem } from "./features/composer-chips/ChipItem";
+import { ComposerChips } from "./features/composer-chips/ComposerChips";
 import { onGameSession } from "./gameSession";
 import { revealItem, usePeek } from "./peek";
 
-/** Alt+1..3 still map to the first three chips; the strip may show more and wrap. */
-export const CHIP_ROW_MAX = 3;
+export { CHIP_ROW_MAX, HIDE_TIP } from "./features/composer-chips/ChipItem";
 /** How long the box sits still before its row is asked for again. */
 export const DRAFT_SETTLE_MS = 250;
-export const HIDE_TIP = "Hide this suggestion";
 
 /** One item in the shared QuickChips strip (engine, reply, or offer). */
 export type StripChip = {
@@ -47,15 +47,18 @@ function toStrip(chip: QuickChip): StripChip {
   };
 }
 
-/** One shared strip of quick / suggestion / fix chips: centered under the
- * tab or header, never under the composer. Chips wrap into more centered
- * rows. Add/remove motion is CSS; Reduce motion turns it off. */
+/** One shared set of quick / suggestion / fix chips. By default a centered
+ * strip under a page's header, wrapping into more centered rows. Chat's
+ * `composer` variant sits in the composer's button row instead, on one line
+ * with `+N` for the chips that don't fit. Add/remove motion is CSS; Reduce
+ * motion turns it off. */
 export function QuickChips({
   chips,
   label = "Suggestions",
   busy = false,
   keys = true,
   reserve = false,
+  variant = "default",
   onTap,
   onHide,
 }: {
@@ -65,6 +68,7 @@ export function QuickChips({
   keys?: boolean;
   /** Keep one-row height while empty so the first chip does not push content. */
   reserve?: boolean;
+  variant?: "default" | "composer";
   onTap: (chip: StripChip) => void;
   onHide?: (chip: StripChip) => void;
 }) {
@@ -94,7 +98,9 @@ export function QuickChips({
       return;
     }
     const list = event.currentTarget;
-    const buttons = Array.from(list.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+    const buttons = Array.from(
+      list.querySelectorAll<HTMLButtonElement>(".quick-chip-item:not([hidden]) > button:not(:disabled)"),
+    );
     const from = buttons.indexOf(document.activeElement as HTMLButtonElement);
     if (from < 0 || buttons.length === 0) return;
     const dir: 1 | -1 = event.key === "ArrowRight" || event.key === "End" ? 1 : -1;
@@ -108,10 +114,18 @@ export function QuickChips({
     if (to === from) return;
     const next = buttons[to];
     next.focus({ preventScroll: true });
+    // Every chip in the composer's row is in full view: nothing to reveal.
+    if (variant === "composer") return;
     const item = next.closest<HTMLElement>(".quick-chip-item");
     const items = Array.from(list.children) as HTMLElement[];
     const itemIdx = item ? items.indexOf(item) : -1;
     if (itemIdx >= 0) revealItem(list, itemIdx, dir, "x");
+  }
+
+  if (variant === "composer") {
+    return (
+      <ComposerChips chips={chips} label={label} busy={busy} onKeyDown={onKeyDown} onTap={onTap} onHide={onHide} />
+    );
   }
 
   return (
@@ -124,42 +138,9 @@ export function QuickChips({
       aria-hidden={!open ? true : undefined}
     >
       <div ref={row} className="quick-chips-items" onKeyDown={onKeyDown}>
-        {chips.map((chip, slot) => {
-          const hideable = chip.hideable !== false && Boolean(onHide);
-          const tip =
-            chip.title ??
-            (slot < CHIP_ROW_MAX ? `${chip.label}  (Alt+${slot + 1})` : chip.label);
-          return (
-            <span key={chip.id} className="quick-chip-item">
-              <button
-                type="button"
-                className={
-                  chip.quiet
-                    ? "quick-chip quiet"
-                    : chip.primary
-                      ? "quick-chip primary"
-                      : "quick-chip"
-                }
-                title={tip}
-                disabled={busy}
-                onClick={() => onTap(chip)}
-              >
-                {chip.label}
-              </button>
-              {hideable && (
-                <button
-                  type="button"
-                  className="quick-chip-hide"
-                  aria-label={`Hide ${chip.label}`}
-                  title={HIDE_TIP}
-                  onClick={() => onHide?.(chip)}
-                >
-                  ×
-                </button>
-              )}
-            </span>
-          );
-        })}
+        {chips.map((chip, slot) => (
+          <ChipItem key={chip.id} chip={chip} slot={slot} busy={busy} onTap={onTap} onHide={onHide && ((it) => onHide(it))} />
+        ))}
       </div>
     </div>
   );

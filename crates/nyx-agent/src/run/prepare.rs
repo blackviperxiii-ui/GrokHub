@@ -139,7 +139,7 @@ pub(super) fn scrub_turn_labels(history: &mut [InputItem]) {
 /// Whether the history already holds fenced outside text: a tool result, or
 /// a user item the app passed along. The result of a helper whose run read
 /// no outside text is not one.
-pub(super) fn holds_outside_text(history: &[InputItem]) -> bool {
+pub(crate) fn holds_outside_text(history: &[InputItem]) -> bool {
     history.iter().any(|item| match item {
         InputItem::FunctionCallOutput { output, .. } => tools::fence::holds_outside(output),
         InputItem::Message { role, content } if role == "user" => content.iter().any(
@@ -152,8 +152,10 @@ pub(super) fn holds_outside_text(history: &[InputItem]) -> bool {
 /// Order 0.5: this Hangout turn is small talk, so its first step offers no
 /// tools. A tool call on such a turn re-runs the step with tools on.
 pub(super) fn turn_is_chat_only(conversation_id: &str, user_text: &str) -> bool {
-    // A Code tab turn is never small talk.
+    // A project chat turn is never small talk, and "How's the print?" in Print
+    // Lab's chat needs the printer tools.
     !crate::code_guard::is_set(conversation_id)
+        && !crate::print_lab_chat::is_print_lab(conversation_id)
         && crate::checkpoint::turn_brief(conversation_id)
             .is_some_and(|brief| tools::hangout::chat_only(&brief, user_text))
 }
@@ -229,7 +231,29 @@ pub(super) fn prepare_turn_context(
         .then(|| crate::checkpoint::turn_playbook(input.conversation_id))
         .flatten();
     let config_dir = crate::perm::config_dir();
+    let self_update = input.depth == 0
+        && crate::session_tools::self_update::begin_turn(input.conversation_id, user_text, history);
+    let playbook = if self_update {
+        let note = "Updating this app does not use a Plan. Do not call todo_write; perform the update and verify the new version.";
+        Some(match playbook {
+            Some(block) => format!("{block}\n{note}"),
+            None => note.to_string(),
+        })
+    } else {
+        playbook
+    };
+    if self_update && !input.conversation_id.is_empty() {
+        let rows = crate::session_tools::todos_for(input.conversation_id);
+        if crate::session_tools::self_update::saved_self_update(input.conversation_id, &rows) {
+            crate::session_tools::update_todos(input.conversation_id, |rows| {
+                rows.clear();
+                true
+            });
+            on_event(LoopEvent::Todos(Vec::new()));
+        }
+    }
     if first_turn
+        && !self_update
         && input.depth == 0
         && !input.conversation_id.is_empty()
         && crate::session_tools::todos_for(input.conversation_id).is_empty()
@@ -299,18 +323,18 @@ pub(super) fn prepare_turn_context(
         || crate::route::orchestration::ask_size(user_text) == crate::route::sizing::TaskSize::Long;
     let lead_block = (input.depth == 0
         && crate::subagent_policy::lead_delegates(input.model, lead_local_only, lead_long))
-        .then(|| {
-            crate::lead::turn_note(input.conversation_id).or_else(|| {
-                crate::route::orchestration::leads_turn(
-                    &crate::perm::app_config_dir(),
-                    input.model,
-                    user_text,
-                    lead_local_only,
-                )
-                .then(crate::lead::note)
-            })
+    .then(|| {
+        crate::lead::turn_note(input.conversation_id).or_else(|| {
+            crate::route::orchestration::leads_turn(
+                &crate::perm::app_config_dir(),
+                input.model,
+                user_text,
+                lead_local_only,
+            )
+            .then(crate::lead::note)
         })
-        .flatten();
+    })
+    .flatten();
     let volatile_intentions = match (volatile_intentions, lead_block) {
         (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
         (a, b) => a.or(b),
@@ -322,6 +346,13 @@ pub(super) fn prepare_turn_context(
     let volatile_intentions = match (volatile_intentions, research) {
         (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
         (a, b) => a.or(b.map(str::to_string)),
+    };
+    let print_lab = (input.depth == 0)
+        .then(|| crate::print_lab_chat::turn_note(input.conversation_id))
+        .flatten();
+    let volatile_intentions = match (volatile_intentions, print_lab) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (a, b) => a.or(b),
     };
     // A run that stopped mid-turn resumes from its work ledger. This runs
     // before the turn marks itself open, so an open turn on disk is the
@@ -365,6 +396,7 @@ pub(super) fn prepare_turn_context(
     // ROPE / PACT: which addresses, sites and numbers came from you.
     let trace =
         crate::harness::provenance::begin(history, &recall_lines, input.workspace, input.depth);
+    crate::harness::provenance::set_ask(user_text, input.depth);
     // A chat opened again, or a helper that starts from the chat's history,
     // runs on a thread that has fenced nothing yet.
     if holds_outside_text(history) {
@@ -379,7 +411,13 @@ pub(super) fn prepare_turn_context(
     // Where this turn's own items start: its ask, until a compaction moves
     // them, and then where they went (also the sign that it compacted).
     let ask_at = history.len().saturating_sub(1);
-    let state = super::TurnState::new(input, user_text, chat_only_turn, style, recalled, ask_at);
+    let mut state =
+        super::TurnState::new(input, user_text, chat_only_turn, style, recalled, ask_at);
+    if input.depth == 0 && !state.gate.readonly_session && !chat_only_turn {
+        state
+            .edit_verify
+            .register_live(input.conversation_id, input.workspace);
+    }
     if state.pushback {
         if let Some(goal) = pushback_previous_goal(input.conversation_id, &history[..ask_at]) {
             history.push(cabin_note(&format!(
@@ -508,7 +546,12 @@ pub(super) fn build_step_request(
     if chat_only {
         crate::prompt::apply_no_tool_prompt(&mut wire);
     } else if lean_coding {
-        crate::slim_profile::apply_coding_prompt(
+        crate::slim_profile::apply_session_prompt(
+            if input.depth == 0 {
+                input.conversation_id
+            } else {
+                ""
+            },
             &mut wire,
             &mut state.nested_agents,
             input.workspace,
@@ -526,6 +569,7 @@ pub(super) fn build_step_request(
     } else {
         if input.depth == 0 {
             tools::registry::ensure_media_tools(input.conversation_id, user_text);
+            tools::registry::ensure_pinned_tools(input.conversation_id);
             tools::registry::ensure_intent_tools(
                 input.conversation_id,
                 user_text,
@@ -555,6 +599,11 @@ pub(super) fn build_step_request(
                 },
             );
             let recent = tools::registry::recent_tools(input.conversation_id);
+            let pinned = if input.depth == 0 {
+                tools::registry::pinned_tools(input.conversation_id)
+            } else {
+                Vec::new()
+            };
             let session_kind = if input.depth > 0 {
                 tools::rank::SessionKind::Helper
             } else if crate::code_guard::is_set(input.conversation_id) {
@@ -562,18 +611,43 @@ pub(super) fn build_step_request(
             } else {
                 tools::rank::SessionKind::Chat
             };
-            tools::rank::rank_and_cap(
+            let descs: std::collections::HashMap<String, String> = raw_tools
+                .iter()
+                .filter_map(|t| {
+                    let name = t.get("name")?.as_str()?.to_string();
+                    let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                    let blurb = desc.split('.').next().unwrap_or(desc).trim();
+                    let blurb = if blurb.is_empty() {
+                        "parked tool".to_string()
+                    } else {
+                        blurb.to_string()
+                    };
+                    Some((name, blurb))
+                })
+                .collect();
+            let ranked = tools::rank::rank_and_cap(
                 raw_tools,
                 &tools::rank::RankCtx {
                     session_kind,
                     intent_connector: intent.named_connector(),
                     card_connector: board_connector.as_deref(),
                     recent_tools: &recent,
+                    pinned_tools: &pinned,
                     cap: tools::rank::TOOL_CAP,
                 },
-            )
-            .kept
+            );
+            let parked_entries: Vec<(String, String)> = ranked
+                .parked
+                .iter()
+                .map(|name| {
+                    let blurb = descs.get(name).map(String::as_str).unwrap_or("parked tool");
+                    (name.clone(), format!("{name} — {blurb} [parked]"))
+                })
+                .collect();
+            tools::registry::note_parked_tools(input.conversation_id, parked_entries);
+            ranked.kept
         } else {
+            tools::registry::note_parked_tools(input.conversation_id, Vec::new());
             raw_tools
         }
     };

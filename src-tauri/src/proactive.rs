@@ -24,6 +24,9 @@ use nyx_core::proactive::{self as pro, Candidate, ProactiveBudget};
 use nyx_core::scheduler_lease::{read_lease, shell_may_fire};
 use nyx_core::UpdateCard;
 
+#[cfg(desktop)]
+pub(crate) mod conversations;
+
 /// The budget file, shared with the cabin.
 pub const BUDGET_FILE: &str = "proactive.json";
 /// The proactive span log MindCheck reads, shared with the cabin.
@@ -211,6 +214,10 @@ pub fn tick(
 ) -> Result<Vec<UpdateCard>, String> {
     if !shell_may_fire(read_lease(config_dir).as_ref(), pid, now_ms) {
         return Ok(Vec::new());
+    }
+    // Consolidation and private local drafts only; no delivery or external changes.
+    if let Err(e) = nyx_agent::temporal_memory::maintain(config_dir, now_ms) {
+        eprintln!("temporal memory: {e}");
     }
     let goals = Listed(
         pro::CandidateSource::Objectives,

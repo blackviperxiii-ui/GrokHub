@@ -366,7 +366,7 @@ pub fn row_error(m: &LocalModel, out: &Outcome) -> Option<RowError> {
         Outcome::BadChecksum => Some(RowError {
             step: Step::Verify.label(),
             message: format!(
-                "{} didn't match its published checksum, so it was deleted. Download it again to start over.",
+                "{} didn't match its published checksum, so the file was moved to the quarantine folder and not installed. Download it again to start over.",
                 m.name
             ),
             detail: failed_at(Step::Verify),

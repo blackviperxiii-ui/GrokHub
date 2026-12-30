@@ -7,13 +7,16 @@
 //!
 //! Adding a provider saves its key to the keyring at once; the key is never
 //! returned or logged. A new provider stays off until its Allow button grants
-//! its destination.
+//! its destination. OpenRouter has its own section (`openrouter_account`),
+//! where Connect does both.
 
 use std::path::Path;
 
 use nyx_agent::harness::{self as hx, ConsentLedger, UserClick};
 use nyx_agent::route::providers::{self, Provider, ProviderState};
 use serde::Serialize;
+
+use crate::openrouter_account::{self, OpenRouterView};
 
 /// How many rows each class shows in the routing table.
 const TABLE_ROWS: usize = 5;
@@ -74,6 +77,8 @@ pub struct AiModelsView {
     pub locked: String,
     /// Web search for OpenRouter and Local AI chats.
     pub web_search: WebSearchView,
+    /// The OpenRouter section.
+    pub openrouter: OpenRouterView,
     /// What the last action did, in plain words.
     pub status: String,
 }
@@ -228,6 +233,7 @@ pub fn view(config_dir: &Path, status: &str) -> AiModelsView {
         table_built_at,
         locked,
         web_search: web_search_view(config_dir),
+        openrouter: openrouter_account::view(config_dir, nyx_core::now_ms()),
         status: status.to_string(),
     }
 }
@@ -680,14 +686,15 @@ mod tests {
     #[test]
     fn saving_searxng_writes_app_json_without_legacy_spend_keys() {
         let config = dir("web-searx");
-        let v = save_web_search(&config, "searxng", "  https://searx.example  ").unwrap();
+        // A literal address avoids depending on the machine's DNS.
+        let v = save_web_search(&config, "searxng", "  https://192.168.1.5  ").unwrap();
         assert_eq!(v.status, "Saved.");
         assert_eq!(v.web_search.backend, "searxng");
-        assert_eq!(v.web_search.searxng_url, "https://searx.example");
+        assert_eq!(v.web_search.searxng_url, "https://192.168.1.5");
         let app = read_app_json(&config);
         assert_eq!(
             app["webSearch"],
-            json!({ "backend": "searxng", "searxngUrl": "https://searx.example" })
+            json!({ "backend": "searxng", "searxngUrl": "https://192.168.1.5" })
         );
         assert!(app.get("legacyCeiling").is_none());
     }

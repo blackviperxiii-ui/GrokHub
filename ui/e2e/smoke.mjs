@@ -423,8 +423,7 @@ async function clickStill(s, el, what) {
  * the turn runs). */
 async function turnOver(s, text) {
   await waitFor(`the reply ${JSON.stringify(text)} and Send`, async () => {
-    // Only the Chat tab's own log and composer: the Code tab's agent window
-    // has a second pair once that tab has opened.
+    // Only the Chat page's own log and composer.
     const replies = await wd("POST", `${s}/elements`, {
       using: "css selector",
       value: "section[aria-label='Chat'] .bubble.assistant:not(.streaming)",
@@ -1843,13 +1842,13 @@ async function desktop(s, config) {
   });
   // Approvals live in Settings → Defaults.
   await section(s, "Defaults");
-  const approvals = await waitFor("the approvals pick", () => find(s, ".settings > form select"));
+  const approvals = await waitFor("the approvals pick", () => find(s, ".settings form select"));
   const always = await wd("POST", `${s}/element/${approvals}/element`, {
     using: "css selector",
     value: "option[value='always']",
   });
   await wd("POST", `${s}/element/${always[ELEMENT]}/click`, {});
-  await click(s, ".settings > form button[type='submit']");
+  await click(s, ".settings form button[type='submit']");
   await waitFor("the saved switch", () => {
     const saved = JSON.parse(readFileSync(join(config, "shell.json"), "utf8"));
     return saved.desktopControl === true && saved.approvals === "always";

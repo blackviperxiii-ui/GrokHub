@@ -89,6 +89,10 @@ def emit(doc):
         f"schema = {doc['schema']}",
         f"updated = {_value(doc['updated'])}",
     ]
+    if doc.get("retired"):
+        out.append(f"retired = {_value(doc['retired'])}")
+    if doc.get("free_chain"):
+        out.append(f"free_chain = {_value(doc['free_chain'])}")
     for row in doc["model"]:
         extra = sorted(set(row) - set(FIELDS))
         if extra:
@@ -202,12 +206,15 @@ def drift(doc, listing, today):
         for f in LISTED:
             if f in facts and f not in pinned and row.get(f) != facts[f]:
                 changes.append((key, f, row.get(f), facts[f]))
-    new_free = sorted(
-        m for m, r in listing.items() if _is_free(m) and m not in known and _wants(m, r)
-    )
-    new_paid = sorted(
-        m for m, r in listing.items() if not _is_free(m) and m not in known and _wants(m, r)
-    )
+    retired = set(doc.get("retired", []))
+    # Floating aliases can change the underlying model without changing
+    # the id. They never get a separate set of measured routing priors.
+    candidates = [
+        m for m, r in listing.items()
+        if m not in known and m not in retired and not m.startswith("~") and _wants(m, r)
+    ]
+    new_free = sorted(m for m in candidates if _is_free(m))
+    new_paid = sorted(m for m in candidates if not _is_free(m))
     return {
         "changes": changes,
         "mirror_drift": mirror_drift,

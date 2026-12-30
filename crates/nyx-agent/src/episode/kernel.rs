@@ -266,6 +266,9 @@ pub fn run_episode(
             Err(_) if k.halt.halted() || k.cancel.is_cancelled() => continue,
             Err(err) => return run.out(EpisodeStop::Error(err), String::new()),
         };
+        for thought in turn.thoughts() {
+            on_event(LoopEvent::Thought(thought));
+        }
         on_event(LoopEvent::Usage(run.usage.clone()));
         if turn.truncated {
             if turn.out_of_budget() {
@@ -900,6 +903,9 @@ impl Run<'_, '_> {
     /// Run a desktop or read tool once (the gate already said yes) and
     /// observe after a desktop act.
     fn execute(&mut self, call: &FunctionCall) -> (ToolOutput, Option<bool>) {
+        // `clipped` keeps the head and tail of this for the prompt. A smaller
+        // read would lose the tail before it gets there.
+        let _budget = tools::output_budget::bind(tools::output_budget::FULL_CONTEXT_TOKENS);
         let stop = || self.k.halt.halted();
         let ctx = ToolCtx {
             workspace: self.k.workspace,
@@ -908,6 +914,7 @@ impl Run<'_, '_> {
             tasks: None,
             owner: None,
             session: Some(&self.ep.chat_id),
+            live: None,
         };
         let journal = crate::harness::desktop_journal::begin(
             self.k.config_dir,
@@ -1079,11 +1086,14 @@ impl Run<'_, '_> {
                     &call.arguments,
                 ) {
                     Ok(manifest) => {
-                        on_event(LoopEvent::Thought(format!(
-                            "Auto-backup {} verified ({}).",
-                            manifest.action_id,
-                            manifest.strategy.label()
-                        )));
+                        on_event(LoopEvent::Thought(
+                            format!(
+                                "Auto-backup {} verified ({}).",
+                                manifest.action_id,
+                                manifest.strategy.label()
+                            )
+                            .into(),
+                        ));
                         if crate::harness::is_typed_delete_tool(&call.name)
                             && manifest.strategy == crate::harness::BackupStrategy::FileSnapshot
                         {
@@ -1219,6 +1229,10 @@ impl Run<'_, '_> {
 
     /// [`Self::verdict`] on args already hinted ([`Self::hinted`]).
     fn verdict_on(&self, call: &FunctionCall, hinted: Option<&Value>) -> GateOutcome {
+        // The episode's goal is the task the person gave it.
+        let _ask = (!crate::harness::provenance::has_ask_override()
+            && crate::harness::provenance::current().is_none())
+        .then(|| crate::harness::provenance::with_ask(&self.ep.goal));
         if call.name == tools::control::MERGE_WORK {
             return GateOutcome::Refuse {
                 reason: MERGE_NOT_HERE.into(),
@@ -1256,7 +1270,7 @@ impl Run<'_, '_> {
             self.k.workspace,
             self.k.perms,
         );
-        // A Code tab session's own guard (its push guard) after the gate.
+        // A project chat's own guard (its push guard) after the gate.
         match crate::code_guard::apply(
             &self.ep.chat_id,
             &call.name,

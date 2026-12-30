@@ -6,7 +6,7 @@ use tauri::{AppHandle, State};
 use crate::claude_chat;
 use crate::{
     ai_models, capabilities, chatgpt_sign_in, local_ai, local_engine, local_use, model_library,
-    off_main, opener, openrouter_sign_in, prompt_tidy, ShellState,
+    off_main, opener, openrouter_account, openrouter_sign_in, prompt_tidy, ShellState,
 };
 
 #[tauri::command]
@@ -64,19 +64,21 @@ pub(crate) async fn add_ai_provider(
 }
 
 /// Opens OpenRouter's sign-in page in the browser, or hands back the link of
-/// the one that waits. The key it brings back is saved like a pasted one
-/// (`wait_openrouter_sign_in`).
+/// the one that waits. `wait_openrouter_sign_in` ends with it connected.
 #[tauri::command]
 pub(crate) async fn start_openrouter_sign_in(
     state: State<'_, ShellState>,
 ) -> Result<openrouter_sign_in::SignInStarted, String> {
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
     let dir = state.config_dir.clone();
-    off_main(move || openrouter_sign_in::start(&dir, opener::open)).await?
+    off_main(move || {
+        openrouter_sign_in::start(&dir, opener::open, openrouter_account::other_ai(&dir))
+    })
+    .await?
 }
 
-/// Waits for the browser sign-in to end: the page with the key saved, or why
-/// it wasn't.
+/// Waits for the browser sign-in to end: the page with OpenRouter connected,
+/// or why it isn't.
 #[tauri::command]
 pub(crate) async fn wait_openrouter_sign_in() -> Result<ai_models::AiModelsView, String> {
     capabilities::needs(capabilities::current().local_ai, "AI models")?;
@@ -95,6 +97,154 @@ pub(crate) async fn openrouter_sign_in_status() -> Result<openrouter_sign_in::Si
 #[tauri::command]
 pub(crate) async fn stop_openrouter_sign_in() -> Result<(), String> {
     off_main(openrouter_sign_in::stop).await
+}
+
+/// Opens OpenRouter's page that shows a code to paste, for a browser that
+/// can't come back to this computer.
+#[tauri::command]
+pub(crate) async fn start_openrouter_code_sign_in(
+    state: State<'_, ShellState>,
+) -> Result<openrouter_sign_in::SignInStarted, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_sign_in::start_code(&dir, opener::open)).await?
+}
+
+/// Trades the pasted code in and connects OpenRouter.
+#[tauri::command]
+pub(crate) async fn finish_openrouter_code_sign_in(
+    state: State<'_, ShellState>,
+    code: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || {
+        openrouter_sign_in::finish_code(&dir, &code, openrouter_account::other_ai(&dir))
+    })
+    .await?
+}
+
+/// Connects OpenRouter with a key the person has, once OpenRouter knows it.
+#[tauri::command]
+pub(crate) async fn connect_openrouter_key(
+    state: State<'_, ShellState>,
+    key: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_sign_in::paste_key(&dir, &key, openrouter_account::other_ai(&dir)))
+        .await?
+}
+
+/// Removes OpenRouter's key and grant and what was read about the account.
+#[tauri::command]
+pub(crate) async fn disconnect_openrouter(
+    state: State<'_, ShellState>,
+) -> Result<ai_models::AiModelsView, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::disconnect(&dir)).await?
+}
+
+/// Reads the OpenRouter account again. Asks nothing of a model.
+#[tauri::command]
+pub(crate) async fn check_openrouter(
+    state: State<'_, ShellState>,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::check(&dir)).await?
+}
+
+/// Today's free OpenRouter requests, for the composer of a chat one answers.
+#[tauri::command]
+pub(crate) async fn free_requests(
+    state: State<'_, ShellState>,
+    conversation_id: String,
+) -> Result<Option<openrouter_account::FreeRequests>, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::free_requests(&dir, &conversation_id, nyx_core::now_ms()))
+        .await
+}
+
+/// Whether this computer's own model could take a message now.
+#[tauri::command]
+pub(crate) async fn local_model_ready() -> Result<bool, String> {
+    off_main(nyx_agent::route::local::on_device_installed_ready).await
+}
+
+/// Picks Auto ("auto"), "Free — automatic" ("free") or one OpenRouter model.
+#[tauri::command]
+pub(crate) async fn pick_openrouter_model(
+    state: State<'_, ShellState>,
+    choice: String,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::pick(&dir, &choice)).await?
+}
+
+/// Reads OpenRouter's list of free models; `due` only when it is old. Asks
+/// nothing of a model.
+#[tauri::command]
+pub(crate) async fn refresh_openrouter_models(
+    state: State<'_, ShellState>,
+    due: bool,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::refresh_models(&dir, due)).await?
+}
+
+/// Whether free models that keep prompts, but don't train on them, may answer.
+#[tauri::command]
+pub(crate) async fn set_openrouter_retain(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::set_retain(&dir, on)).await?
+}
+
+/// Whether Auto may answer with free cloud models to save cost.
+#[tauri::command]
+pub(crate) async fn set_free_cloud(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::set_free_cloud(&dir, on)).await?
+}
+
+/// Keep free models' answers to repeated tasks, or stop.
+#[tauri::command]
+pub(crate) async fn set_reuse_saved_answers(
+    state: State<'_, ShellState>,
+    on: bool,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::set_reuse_answers(&dir, on)).await?
+}
+
+/// Drop the answers kept for repeated tasks.
+#[tauri::command]
+pub(crate) async fn clear_saved_answers(
+    state: State<'_, ShellState>,
+) -> Result<ai_models::AiModelsView, String> {
+    capabilities::needs(capabilities::current().local_ai, "AI models")?;
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::clear_saved_answers(&dir)).await?
+}
+
+/// Whether to ask about free cloud models, which happens once per person.
+#[tauri::command]
+pub(crate) async fn ask_free_cloud(
+    state: State<'_, ShellState>,
+) -> Result<openrouter_account::FreeCloudAsk, String> {
+    let dir = state.config_dir.clone();
+    off_main(move || openrouter_account::ask_free_cloud(&dir)).await?
 }
 
 /// ChatGPT plan status: signed in or not, whether OpenAI is allowed, models.
@@ -340,6 +490,16 @@ pub(crate) async fn set_local_preferred(
 }
 
 #[tauri::command]
+pub(crate) async fn apply_memory_fix(
+    state: State<'_, ShellState>,
+    fix: nyx_agent::route::local_oom::MemoryFix,
+) -> Result<local_ai::LocalAiView, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::apply_memory_fix(&dir, fix)).await?
+}
+
+#[tauri::command]
 pub(crate) async fn unload_local_model(
     state: State<'_, ShellState>,
 ) -> Result<local_ai::LocalAiView, String> {
@@ -419,13 +579,14 @@ pub(crate) async fn list_hf_gguf_files(
 
 #[tauri::command]
 pub(crate) async fn download_hf_gguf(
+    app: AppHandle,
     state: State<'_, ShellState>,
     repo: String,
     path: String,
 ) -> Result<String, String> {
     capabilities::needs(capabilities::current().local_ai, "Local AI")?;
     let dir = state.config_dir.clone();
-    off_main(move || model_library::download_hf(&dir, &repo, &path)).await?
+    off_main(move || model_library::download_hf(&app, &dir, &repo, &path)).await?
 }
 
 #[tauri::command]
@@ -433,6 +594,13 @@ pub(crate) async fn run_local_speed_test(state: State<'_, ShellState>) -> Result
     capabilities::needs(capabilities::current().local_ai, "Local AI")?;
     let dir = state.config_dir.clone();
     off_main(move || local_ai::speed_test(&dir)).await?
+}
+
+#[tauri::command]
+pub(crate) async fn compare_local_engines(state: State<'_, ShellState>) -> Result<String, String> {
+    capabilities::needs(capabilities::current().local_ai, "Local AI")?;
+    let dir = state.config_dir.clone();
+    off_main(move || local_ai::compare_engines(&dir)).await?
 }
 
 #[tauri::command]

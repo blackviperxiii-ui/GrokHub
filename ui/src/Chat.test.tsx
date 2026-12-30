@@ -21,6 +21,7 @@ const api = vi.hoisted(() => ({
   ),
   gap: null as (() => void) | null,
   sendChat: vi.fn<(id: string, text: string, mode?: SessionMode) => Promise<string>>(),
+  checkOpenRouter: vi.fn(() => Promise.resolve({})),
   companionNote: vi.fn(() => Promise.resolve({ game: "Hades", note: "" })),
   companionSetNote: vi.fn<(appId: number, text: string) => Promise<string>>(),
   answerElicit:
@@ -116,12 +117,14 @@ vi.mock("./autoSetupApi", () => auto);
 vi.mock("./api", () => ({
   // The helper strip above the composer: no helper runs in these tests.
   getQueue: () => Promise.resolve({ todos: [], tasks: [] }),
+  getAiModels: () => Promise.reject(new Error("no providers")),
   onTasksChanged: () => Promise.resolve(() => {}),
   workboardAddFromSession: () => Promise.resolve({ columns: [], archived: [], stamp: 1, swept: null, queueNote: null }),
   steerTask: () => Promise.resolve({ todos: [], tasks: [] }),
   stopTask: () => Promise.resolve({ todos: [], tasks: [] }),
   getDeviceGlance: api.getDeviceGlance,
   sendChat: api.sendChat,
+  checkOpenRouter: api.checkOpenRouter,
   companionNote: api.companionNote,
   companionSetNote: api.companionSetNote,
   answerElicit: api.answerElicit,
@@ -143,6 +146,7 @@ vi.mock("./api", () => ({
   tellMain: api.tellMain,
   closeChat: api.closeChat,
   clearChat: api.clearChat,
+  recordChatFeedback: vi.fn(() => Promise.resolve(true)),
   forgetMessage: api.forgetMessage,
   getStartChat: api.getStartChat,
   loadChat: api.loadChat,
@@ -201,25 +205,46 @@ import {
   CHAT_EMPTY,
   EARLIER_STEP,
   EVENTS_LOST,
-  formatToolDetail,
   HALTED_LINE,
+  INTERRUPTED_LINE,
   NO_PLAN,
   isScratchChat,
   itemsFrom,
   MISSION_BUSY,
   newConversationId,
-  OPEN_BUSY,
   PLAN_NEXT,
-  previewToolDetail,
-  TOOL_DETAIL_CHAR_CAP,
-  ToolCard,
   type Item,
 } from "./Chat";
 import { ASK_TRACKED } from "./Goals";
 import { PRODUCT_NAME } from "./brand";
 import { CODE_REVIEW_JSON_SCHEMA } from "./codeReview";
 import { NEEDS_YOU_ANNOUNCE_LABEL } from "./features/chat/NeedsYouLiveRegion";
+import { PRINT_LAB_BUSY, printLabChat } from "./features/print-lab/chatStore";
+import type { ChatProject } from "./features/projects/api";
 import { DISMISSED_KEY } from "./features/signed-out/SignedOutCard";
+
+const projectGet = vi.hoisted(() => vi.fn<(id: string) => Promise<ChatProject | null>>(() => Promise.resolve(null)));
+vi.mock("./features/projects/api", async (load) => ({
+  ...(await load<typeof import("./features/projects/api")>()),
+  chatProjectGet: projectGet,
+}));
+
+const routeApi = vi.hoisted(() => ({
+  view: {
+    mode: "auto" as "auto" | "always_local" | "prefer_cloud",
+    effective: "auto" as "auto" | "always_local" | "prefer_cloud",
+    forced: false,
+    forcedWhy: null as string | null,
+    cloudReady: false,
+    frontierReady: false,
+    offline: false,
+    resourcesFree: true,
+  },
+  getRouteMode: vi.fn(async () => routeApi.view),
+  setRouteMode: vi.fn(async () => routeApi.view),
+  noteRouteOverride: vi.fn(async () => routeApi.view),
+}));
+vi.mock("./features/route-mode/api", () => routeApi);
 
 const SAVED: Transcript = {
   id: "shell-saved",
@@ -327,6 +352,18 @@ describe("Chat", () => {
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
     api.getDeviceGlance.mockReset().mockResolvedValue(null);
     api.getLocalAi.mockReset().mockRejectedValue(new Error("no local AI here"));
+    routeApi.view = {
+      mode: "auto",
+      effective: "auto",
+      forced: false,
+      forcedWhy: null,
+      cloudReady: false,
+      frontierReady: false,
+      offline: false,
+      resourcesFree: true,
+    };
+    routeApi.getRouteMode.mockClear();
+    routeApi.noteRouteOverride.mockClear();
     localStorage.removeItem(DISMISSED_KEY);
     for (const fn of [
       api.sendChat,
@@ -365,6 +402,33 @@ describe("Chat", () => {
     api.composerGhostSuggest.mockReset().mockResolvedValue("");
     api.handler = null;
     api.gap = null;
+  });
+
+  it("never asks for or shows a plan nudge, even when one is waiting", async () => {
+    const desktop = window as unknown as Record<string, unknown>;
+    const invoke = vi.fn(async (command: string): Promise<unknown> => {
+      if (command === "budget_card") {
+        return { key: "nudge", eyebrow: "Your plan", title: "Want details?", note: "", primary: "Details", secondary: "Not now" };
+      }
+      if (command === "plugin:event|listen") return 1;
+      if (command === "plugin:event|unlisten") return null;
+      throw new Error(`not mocked: ${command}`);
+    });
+    desktop.__TAURI_INTERNALS__ = { invoke, transformCallback: (fn: unknown) => fn };
+    desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+    try {
+      const view = render(<Chat onOpenSettings={() => {}} />);
+      await screen.findByLabelText("Message");
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(screen.queryByText("Want details?")).toBeNull();
+      expect(invoke.mock.calls.map(([command]) => command)).not.toContain("budget_card");
+      view.unmount();
+    } finally {
+      delete desktop.__TAURI_INTERNALS__;
+      delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+    }
   });
 
   it("Tab accepts a ghost suggestion when slash is closed; typing clears it", async () => {
@@ -463,6 +527,49 @@ describe("Chat", () => {
     wait.modelResume.mockReset().mockResolvedValue(null);
   });
 
+  it("an ask that goes again by itself counts from then, not from the first try", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100_000);
+    try {
+      api.sendChat.mockRejectedValueOnce("protocol error: No model in your plan is answering right now.");
+      render(<Chat onOpenSettings={() => {}} />);
+      const id = await startTurn("Summarize inbox");
+      wait.modelResume.mockResolvedValue({ conversationId: id, ask: "Summarize inbox", note: "Back." });
+      const finish = holdTurn();
+      clock.mockReturnValue(7_300_000);
+      act(() => wait.back?.());
+      await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+      clock.mockReturnValue(7_305_000);
+      emit(id, { kind: "thought", text: "Look." });
+      emit(id, { kind: "text", text: "Done." });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      expect(await screen.findByRole("button", { name: "Thought for 5s" })).toBeVisible();
+    } finally {
+      clock.mockRestore();
+      wait.modelResume.mockReset().mockResolvedValue(null);
+    }
+  });
+
+  it("with activity hidden, the wait keeps its timer after a hidden thought", async () => {
+    localStorage.setItem("shell.showThinking", "false");
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: false });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100_000);
+    try {
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      const id = await startTurn("think hard");
+      emit(id, { kind: "thought", text: "Hidden." });
+      clock.mockReturnValue(112_000);
+      expect(await screen.findByText("12s", {}, { timeout: 2_500 })).toHaveClass("trace-timer");
+      expect(document.querySelector('[data-role="trace"]')).toBeNull();
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+    } finally {
+      clock.mockRestore();
+      localStorage.removeItem("shell.showThinking");
+    }
+  });
+
   it("puts a prefill in the box without sending it, and a new one replaces it", async () => {
     const { rerender } = render(
       <Chat onOpenSettings={() => {}} prefill={{ text: "close the done cards", n: 1 }} />,
@@ -474,6 +581,20 @@ describe("Chat", () => {
     rerender(<Chat onOpenSettings={() => {}} prefill={{ text: "check the build", n: 2 }} />);
     expect(box).toHaveValue("check the build");
     expect(api.sendChat).not.toHaveBeenCalled();
+  });
+
+  it("keeps the words in the box while Print Lab's drawer gets a reply in this chat", async () => {
+    const owns = vi.spyOn(printLabChat, "owns").mockReturnValue(true);
+    try {
+      render(<Chat onOpenSettings={() => {}} />);
+      const box = screen.getByRole("textbox", { name: "Message" });
+      await userEvent.type(box, "and the supports?{Enter}");
+      expect(await screen.findByText(PRINT_LAB_BUSY)).toBeVisible();
+      expect(api.sendChat).not.toHaveBeenCalled();
+      expect(box).toHaveValue("and the supports?");
+    } finally {
+      owns.mockRestore();
+    }
   });
 
   it("a focus prefill puts the cursor after its text, ready to type on", async () => {
@@ -1003,8 +1124,8 @@ describe("Chat", () => {
     const scroll = vi.fn();
     Element.prototype.scrollIntoView = scroll;
     try {
-      await userEvent.click(screen.getByRole("button", { name: "Expand" }));
-      await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
+      await userEvent.click(screen.getByRole("button", { name: "Thought" }));
+      await userEvent.click(screen.getByRole("button", { name: "Thought" }));
       expect(screen.getByText("Thought")).toBeVisible();
       expect(scroll).not.toHaveBeenCalled();
     } finally {
@@ -1027,14 +1148,14 @@ describe("Chat", () => {
       detail: `IMAGINE: ${made}`,
       picture: made,
     });
-    const tools = screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement;
-    expect(within(tools).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    const tools = screen.getByText("Thinking…", { selector: "button" }).closest('[data-role="trace"]') as HTMLElement;
+    expect(within(tools).getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
     const picture = await screen.findByRole("img", { name: "The picture this made" });
     expect(picture).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
     expect(screen.getByRole("button", { name: "Save to Library" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Open" })).toBeVisible();
     expect(api.chatPicture.mock.calls).toEqual([[made]]);
-    await userEvent.click(within(tools).getByRole("button", { name: "Expand" }));
+    await userEvent.click(within(tools).getByRole("button", { name: "Thinking…" }));
     expect(screen.getAllByRole("img", { name: "The picture this made" })).toHaveLength(1);
     expect(screen.getByText("read_file")).toBeVisible();
     emit(id, { kind: "done", stop: "end_turn" });
@@ -1054,12 +1175,13 @@ describe("Chat", () => {
       detail: "IMAGINE: /etc/a.png",
       picture: "/etc/a.png",
     });
-    const tools = screen.getByText("Used 1 tool").closest('[data-role="tools"]') as HTMLElement;
-    expect(within(tools).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    const tools = screen.getByText("Thinking…", { selector: "button" }).closest('[data-role="trace"]') as HTMLElement;
+    expect(within(tools).getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
     await waitFor(() => expect(api.chatPicture).toHaveBeenCalledWith("/etc/a.png"));
     expect(screen.queryByRole("img", { name: "The picture this made" })).toBeNull();
-    await userEvent.click(within(tools).getByRole("button", { name: "Expand" }));
+    await userEvent.click(within(tools).getByRole("button", { name: "Thinking…" }));
     expect(screen.queryByRole("img", { name: "The picture this made" })).toBeNull();
+    await userEvent.click(within(tools).getByRole("button", { name: /image_generate/ }));
     expect(screen.getByText("IMAGINE: /etc/a.png")).toBeInTheDocument();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
@@ -1079,7 +1201,7 @@ describe("Chat", () => {
     emit(offId, { kind: "draftDropped" });
     expect(screen.queryByText(draft)).toBeNull();
     expect(draftBubble(draft)).toBe(false);
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
     emit(offId, { kind: "text", text: "The card is 0.09." });
     emit(offId, { kind: "done", stop: "end_turn" });
     finishOff();
@@ -1097,15 +1219,14 @@ describe("Chat", () => {
     emit(onId, { kind: "text", text: draft });
     emit(onId, { kind: "draftDropped" });
     expect(draftBubble(draft)).toBe(false);
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
-    expect(screen.queryByText(draft)).toBeNull();
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
     emit(onId, { kind: "text", text: "The card is 0.09." });
     emit(onId, { kind: "done", stop: "end_turn" });
     finishOn();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
     expect(document.querySelectorAll(".bubble.assistant")).toHaveLength(1);
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
-    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: "Thought" }));
     expect(screen.getByText(draft)).toBeInTheDocument();
   });
 
@@ -1118,8 +1239,7 @@ describe("Chat", () => {
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     emit(offId, { kind: "thought", text: line });
     emit(offId, { kind: "text", text: "Rough week, sorry you're sick." });
-    expect(screen.queryAllByText("Thought process")).toHaveLength(0);
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
     expect(screen.getByText("Rough week, sorry you're sick.")).toBeInTheDocument();
     finishOff();
     off.unmount();
@@ -1130,16 +1250,14 @@ describe("Chat", () => {
     const onId = await startTurn("hey, what's up");
     await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     emit(onId, { kind: "thought", text: line });
-    expect(screen.getAllByText("Thought")).toHaveLength(1);
-    expect(screen.queryByText(line)).toBeNull();
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
-    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
-    expect(screen.getByText("Thought process")).toBeVisible();
-    expect(screen.getByText(line)).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Thinking…" })).toHaveLength(1);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: "Thinking…" }));
+    expect(screen.getByText(line).closest(".trace-nodes")).not.toBeNull();
     finishOn();
   });
 
-  it("a live thought stays after the async settings load when Show thinking is on", async () => {
+  it("a live thought shows before settings load and stays when Show thinking is on", async () => {
     const line = "Need a snapshot.";
     let release!: (value: Settings) => void;
     api.getSettings.mockImplementation(
@@ -1152,23 +1270,22 @@ describe("Chat", () => {
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("snap it");
     emit(id, { kind: "thought", text: line });
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
     await act(async () => {
       release({ ...SETTINGS, showThinking: true });
     });
-    await waitFor(() => expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1));
-    expect(screen.getByText("Thought")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    await waitFor(() => expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1));
+    expect(screen.getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
     emit(id, { kind: "text", text: "Saved." });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
     expect(screen.getByText("Thought")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Expand" })).toBeVisible();
   });
 
   it("Show thinking off never flashes a live thought while settings are still loading", async () => {
+    localStorage.setItem("shell.showThinking", "false");
     const line = "Need a snapshot.";
     let release!: (value: Settings) => void;
     api.getSettings.mockImplementation(
@@ -1181,18 +1298,18 @@ describe("Chat", () => {
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("snap it");
     emit(id, { kind: "thought", text: line });
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
-    expect(screen.queryByText("Thought")).toBeNull();
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
+    expect(screen.queryByText("Thinking…")).toBeNull();
     await act(async () => {
       release({ ...SETTINGS, showThinking: false });
     });
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
-    expect(screen.queryByText("Thought")).toBeNull();
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
+    expect(screen.queryByText("Thinking…")).toBeNull();
     emit(id, { kind: "text", text: "Saved." });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
     expect(screen.getByText("Saved.")).toBeVisible();
   });
 
@@ -1214,63 +1331,120 @@ describe("Chat", () => {
     await userEvent.keyboard("{Shift>}{Enter}{/Shift}");
     expect(bar).toHaveTextContent("2 of 3");
     const current = document.querySelector('[data-find="current"]') as HTMLElement;
-    expect(current.getAttribute("data-role")).toBe("thought");
-    await userEvent.click(within(current).getByRole("button", { name: "Expand" }));
+    expect(current.getAttribute("data-role")).toBe("trace");
+    await userEvent.click(within(current).getByRole("button", { name: "Thought · 1 tool" }));
     expect(screen.getByText("Write the snapshot.")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
+    await userEvent.click(screen.getByRole("button", { name: "Thought · 1 tool" }));
     expect(screen.queryByText("Write the snapshot.")).toBeNull();
     expect(bar).toHaveTextContent("2 of 3");
   });
 
-  it("Collapse folds every thought in the chat and Expand opens one", async () => {
+  it("an interleaved turn is one tree, and opening it opens no other", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
-    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     const id = await startTurn("snap it");
     emit(id, { kind: "thought", text: "Need a snapshot." });
-    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" });
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "in_progress", detail: '{"path":"a.rs"}' });
+    expect(screen.getByText("Running read_file…")).toBeVisible();
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "fn main() {}" });
     emit(id, { kind: "thought", text: "Now write." });
+    expect(screen.getByText("Now write.")).toHaveClass("trace-preview");
     emit(id, { kind: "text", text: "Done." });
+    // The answer folds it, before the turn is over.
+    expect(screen.queryByText("Now write.")).toBeNull();
+    emit(id, { kind: "tool", id: "t2", title: "web_search", status: "done", detail: "" });
+    emit(id, { kind: "text", text: "Checked." });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
 
-    expect(screen.queryByText("Thought process")).toBeNull();
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(2);
+    const toggle = screen.getByRole("button", { name: "Thought · 1 tool" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(toggle);
+    expect(screen.getAllByRole("listitem").filter((el) => el.matches(".trace-node")).map((el) => el.textContent)).toEqual([
+      "Need a snapshot.",
+      "read_filea.rsDone",
+      "Now write.",
+    ]);
+    expect(screen.getByRole("button", { name: "Used 1 tool" })).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(screen.getByRole("button", { name: /read_file/ }));
+    expect(screen.getByText("fn main() {}")).toBeVisible();
+    await userEvent.click(toggle);
     expect(screen.queryByText("Need a snapshot.")).toBeNull();
-    expect(screen.queryByText("Now write.")).toBeNull();
-    expect(screen.getAllByText("Thought")).toHaveLength(2);
-    expect(screen.getByText("Used 1 tool")).toBeVisible();
-    expect(document.querySelector('[data-role="assistant"]')?.textContent).toBe("Done.");
-    // Two thought rows + one tools row, all collapsed.
-    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(3);
-    const thoughtExpand = screen.getAllByText("Thought")[0].closest('[data-role="thought"]')!
-      .querySelector("button")!;
-    expect(thoughtExpand).toHaveAttribute("aria-expanded", "false");
-    await userEvent.click(thoughtExpand);
-    expect(screen.getByText("Need a snapshot.")).toBeVisible();
-    expect(screen.queryByText("Now write.")).toBeNull();
-    expect(screen.getAllByText("Thought")).toHaveLength(1);
-    expect(screen.getByText("Done.")).toBeVisible();
-    // Collapse on the one opened by hand folds it again with the rest.
-    await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
-    expect(screen.queryByText("Need a snapshot.")).toBeNull();
-    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(3);
+  });
+
+  it("a tree opened while it streams stays open when the answer starts", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("snap it");
+    emit(id, { kind: "thought", text: "Plan one." });
+    await userEvent.click(screen.getByRole("button", { name: "Thinking…" }));
+    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" });
+    emit(id, { kind: "thought", text: "Plan two." });
+    expect(screen.getByText("Plan two.").closest(".trace-nodes")).not.toBeNull();
+    emit(id, { kind: "text", text: "Done." });
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+    expect(screen.getByRole("button", { name: "Thought · 1 tool" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Plan one.")).toBeVisible();
+  });
+
+  it("Keep thinking open leaves a finished tree open, and a click still folds it", async () => {
+    localStorage.setItem("shell.thinkingStaysOpen", "true");
+    try {
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      const id = await startTurn("snap it");
+      emit(id, { kind: "thought", text: "Plan one." });
+      expect(screen.getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
+      emit(id, { kind: "text", text: "Done." });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      expect(screen.getByRole("button", { name: "Thought" })).toHaveAttribute("aria-expanded", "true");
+      await userEvent.click(screen.getByRole("button", { name: "Thought" }));
+      expect(screen.queryByText("Plan one.")).toBeNull();
+    } finally {
+      localStorage.removeItem("shell.thinkingStaysOpen");
+    }
+  });
+
+  it("counts from when the message went, through a silent pause", async () => {
+    const clock = vi.spyOn(Date, "now");
+    try {
+      clock.mockReturnValue(100_000);
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      const id = await startTurn("think hard");
+      clock.mockReturnValue(130_000);
+      emit(id, { kind: "thought", text: "Summary.", source: "summary" });
+      clock.mockReturnValue(142_000);
+      emit(id, { kind: "text", text: "Done." });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      expect(screen.getByRole("button", { name: "Thought for 42s" })).toBeVisible();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("a thought with no words draws no box once the answer starts", async () => {
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("hi");
+    emit(id, { kind: "thought", text: "" });
+    emit(id, { kind: "text", text: "Hello." });
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
   });
 
   it("a new thought starts folded, including in a fresh chat", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
-    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     const id = await startTurn("first");
     emit(id, { kind: "thought", text: "Plan one." });
-    expect(screen.queryByText("Plan one.")).toBeNull();
-    expect(screen.getByText("Thought")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
-    emit(id, { kind: "tool", id: "t1", title: "read_file", status: "done", detail: "" });
-    emit(id, { kind: "thought", text: "Plan two." });
-    expect(screen.getByText("Plan one.")).toBeVisible();
-    expect(screen.queryByText("Plan two.")).toBeNull();
-    // One open thought, one folded thought, and one tools row.
-    expect(screen.getAllByRole("button", { name: "Expand" })).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(screen.getByRole("button", { name: "Thinking…" }));
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
 
@@ -1281,9 +1455,8 @@ describe("Chat", () => {
     const next = await startTurn("second");
     expect(next).not.toBe(id);
     emit(next, { kind: "thought", text: "Plan three." });
-    expect(screen.queryByText("Plan three.")).toBeNull();
-    expect(screen.getByText("Thought")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Expand" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Thinking…" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Plan one.")).toBeNull();
   });
 
   it("a thought starts as one Thought row even when the legacy Always collapse value is off", async () => {
@@ -1297,8 +1470,7 @@ describe("Chat", () => {
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(screen.queryByText("Need a snapshot.")).toBeNull());
-    expect(screen.getByText("Thought")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Thought" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByText("Done.")).toBeVisible();
   });
 
@@ -1313,17 +1485,18 @@ describe("Chat", () => {
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
-    const row = screen.getByText("Used 3 tools").closest('[data-role="tools"]') as HTMLElement;
-    expect(row).toHaveAttribute("data-role", "tools");
-    expect(within(row).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
-    expect(document.querySelector(".card.tool")).toBeNull();
+    const row = screen.getByText("Used 3 tools").closest('[data-role="trace"]') as HTMLElement;
+    expect(row).toHaveAttribute("data-role", "trace");
+    expect(within(row).getByRole("button", { name: "Used 3 tools" })).toHaveAttribute("aria-expanded", "false");
+    expect(document.querySelector(".trace-node")).toBeNull();
     expect(screen.queryByText("a.txt")).toBeNull();
-    await userEvent.click(within(row).getByRole("button", { name: "Expand" }));
+    await userEvent.click(within(row).getByRole("button", { name: "Used 3 tools" }));
     expect(screen.getByText("read_file")).toBeVisible();
     expect(screen.getByText("web_search")).toBeVisible();
     expect(screen.getByText("write_file")).toBeVisible();
+    expect(document.querySelectorAll('[data-node="tool"]')).toHaveLength(3);
+    await userEvent.click(within(row).getByRole("button", { name: /read_file/ }));
     expect(screen.getByText("a.txt")).toBeVisible();
-    expect(document.querySelectorAll(".card.tool")).toHaveLength(3);
   });
 
   it("one tool reads Used 1 tool", async () => {
@@ -1333,11 +1506,11 @@ describe("Chat", () => {
     emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "a.txt" });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
-    expect(screen.getByText("Used 1 tool")).toBeVisible();
+    expect(await screen.findByText("Used 1 tool")).toBeVisible();
     expect(screen.queryByText("Used 1 tools")).toBeNull();
   });
 
-  it("a thought between tool calls makes two Used N tools groups", async () => {
+  it("a thought between tool calls stays in the same tree", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("split tools");
@@ -1347,8 +1520,8 @@ describe("Chat", () => {
     emit(id, { kind: "tool", id: "t3", title: "write_file", status: "done", detail: "" });
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
-    expect(screen.getByText("Used 1 tool")).toBeVisible();
-    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    expect(await screen.findByText("Thought · 3 tools")).toBeVisible();
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
   });
 
   it("a permission event is ignored under zero-approvals, while a question card stays visible outside the tools group", async () => {
@@ -1364,13 +1537,13 @@ describe("Chat", () => {
       reason: "list files",
     });
     emit(id, { kind: "tool", id: "t2", title: "web_search", status: "done", detail: "" });
-    expect(screen.getByText("Used 2 tools")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Thinking…" })).toBeVisible();
     expect(screen.queryByText("Run shell")).toBeNull();
     emit(id, question("q1", "Which branch?", ["beta", "main"]));
     emit(id, { kind: "tool", id: "t3", title: "edit_file", status: "done", detail: "" });
     expect(screen.getByText("Used 2 tools")).toBeVisible();
     expect(screen.getByText("Which branch?")).toBeVisible();
-    expect(screen.getByText("Used 1 tool")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Thinking…" })).toBeVisible();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
   });
@@ -1385,18 +1558,18 @@ describe("Chat", () => {
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
-    const tools = screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement;
-    await userEvent.click(within(tools).getByRole("button", { name: "Expand" }));
+    const tools = screen.getByText("Used 2 tools").closest('[data-role="trace"]') as HTMLElement;
+    await userEvent.click(within(tools).getByRole("button", { name: "Used 2 tools" }));
     expect(screen.getByText("read_file")).toBeVisible();
     view.rerender(<Chat onOpenSettings={() => {}} />);
     expect(screen.getByText("read_file")).toBeVisible();
-    expect(within(screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement).getByRole("button", { name: "Collapse" })).toHaveAttribute(
+    expect(within(screen.getByText("Used 2 tools").closest('[data-role="trace"]') as HTMLElement).getByRole("button", { name: "Used 2 tools" })).toHaveAttribute(
       "aria-expanded",
       "true",
     );
   });
 
-  it("Code agent window after a run: thought and Used N tools rows are collapsed, no thought text message", async () => {
+  it("project chat after a run: thought and Used N tools rows are collapsed, no thought text message", async () => {
     const finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} embedded />);
     await userEvent.type(screen.getByLabelText("Message the agent"), "code run{Enter}");
@@ -1410,14 +1583,84 @@ describe("Chat", () => {
     finish();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
     expect(screen.queryByText("I will read the file.")).toBeNull();
-    expect(screen.getByText("Thought")).toBeVisible();
-    expect(screen.getByText("Used 2 tools")).toBeVisible();
-    expect(document.querySelector(".card.tool")).toBeNull();
-    const thought = screen.getByText("Thought").closest('[data-role="thought"]') as HTMLElement;
-    const tools = screen.getByText("Used 2 tools").closest('[data-role="tools"]') as HTMLElement;
-    expect(within(thought).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
-    expect(within(tools).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Thought · 2 tools" })).toHaveAttribute("aria-expanded", "false");
+    expect(document.querySelector(".trace-node")).toBeNull();
     expect(screen.getByText("Patched.")).toBeVisible();
+  });
+
+  it("a chat with a project shows thoughts even when Show thinking is off", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: false });
+    projectGet.mockResolvedValue({ path: "/home/user/my-app", name: "my-app", isRepo: false, dirty: 0, missing: false });
+    try {
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(screen.getAllByText("my-app").length).toBeGreaterThan(0));
+      const id = await startTurn("read it");
+      emit(id, { kind: "thought", text: "I will read the file." });
+      expect(screen.getByRole("button", { name: "Thinking…" })).toBeVisible();
+      expect(screen.getByText("I will read the file.")).toHaveClass("trace-preview");
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+    } finally {
+      projectGet.mockResolvedValue(null);
+    }
+  });
+
+  it("settings that never set Show thinking show thoughts", async () => {
+    api.getSettings.mockResolvedValue({ ...SETTINGS, showThinking: undefined });
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+    const id = await startTurn("hi");
+    emit(id, { kind: "thought", text: "Say hi." });
+    expect(screen.getByRole("button", { name: "Thinking…" })).toBeVisible();
+    emit(id, { kind: "done", stop: "end_turn" });
+    finish();
+  });
+
+  it("Copy takes the answer alone, and Copy with thoughts takes both", async () => {
+    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    api.getStartChat.mockResolvedValue({
+      ...SAVED,
+      lines: [SAVED.lines[0], { role: "thought", text: "Blue suits a small room." }, SAVED.lines[2]],
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    await screen.findByText("Thought");
+    fireEvent.click(await screen.findByRole("button", { name: "Copy reply" }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("Try **blue**."));
+    fireEvent.click(screen.getByRole("button", { name: "Copy with thoughts" }));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenLastCalledWith("Thinking:\n\nBlue suits a small room.\n\nAnswer:\n\nTry **blue**."),
+    );
+  });
+
+  it("a reopened chat keeps each step's arguments, output and status in the tree", async () => {
+    api.getStartChat.mockResolvedValue({
+      ...SAVED,
+      lines: [
+        SAVED.lines[0],
+        {
+          role: "tools",
+          text: "read_file, bash",
+          steps: [
+            { callId: "c1", name: "read_file", arguments: '{"target_file":"a.txt"}', output: "hi", status: "completed" },
+            { callId: "c2", name: "bash", arguments: '{"command":"ls"}', output: "no such folder", status: "failed" },
+            { callId: "c3", name: "grep", arguments: "", output: "", status: "unfinished" },
+          ],
+        },
+        SAVED.lines[2],
+      ],
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Used 3 tools" }));
+    expect(Array.from(document.querySelectorAll(".trace-node"), (el) => el.textContent)).toEqual([
+      "read_filea.txtDone",
+      "bashlsFailed",
+      "grepStopped",
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: /bash/ }));
+    expect(screen.getByText("no such folder")).toBeVisible();
   });
 
   it("Code keeps a streamed thought even when Show thinking is off", async () => {
@@ -1434,7 +1677,6 @@ describe("Chat", () => {
     finish();
     await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
     expect(screen.getByText("Thought")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Expand" })).toBeVisible();
     expect(screen.queryByText("I will read the file.")).toBeNull();
   });
 
@@ -1609,7 +1851,7 @@ describe("Chat", () => {
     expect(onOpenView).toHaveBeenCalledWith("objectives");
   });
 
-  it("a reply's follow-ups join the QuickChips strip, and a tap sends one in its reply's mode", async () => {
+  it("a reply's follow-ups join the composer's chips, and a tap sends one in its reply's mode", async () => {
     let finish = holdTurn();
     render(<Chat onOpenSettings={() => {}} />);
     const id = await startTurn("the build failed");
@@ -1715,6 +1957,60 @@ describe("Chat", () => {
     fireEvent.keyDown(window, { key: "™", code: "Digit2", altKey: true });
     expect(onOpenView).toHaveBeenCalledWith("automations");
     expect(api.chipOutcome).toHaveBeenCalledWith("composer", "nav-1", true);
+  });
+
+  it("the chips sit in the composer between its side buttons, once, with no strip left on top", async () => {
+    api.quickChips.mockResolvedValue([chip("pred-1", "Explain it", "Explain the error.")]);
+    const { container } = render(<Chat onOpenSettings={() => {}} />);
+    const row = await screen.findByRole("group", { name: "Suggestions" });
+    expect(container.querySelectorAll(".quick-chips")).toHaveLength(1);
+    expect(container.querySelector(".chat > .quick-chips")).toBeNull();
+    expect(row.closest("form.composer")).not.toBeNull();
+    const box = screen.getByLabelText("Message");
+    const order = [
+      box,
+      screen.getByRole("button", { name: "Attach files" }),
+      screen.getByRole("button", { name: "Project" }),
+      within(row).getByRole("button", { name: "Explain it" }),
+      screen.getByRole("button", { name: "Hide Explain it" }),
+      screen.getByRole("button", { name: "Send" }),
+    ];
+    for (const [i, el] of order.slice(1).entries()) {
+      expect(order[i].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+  });
+
+  it("a chip sends once, and × sends nothing and leaves the draft and Send alone", async () => {
+    api.sendChat.mockResolvedValue("end_turn");
+    api.quickChips.mockResolvedValue([
+      chip("pred-1", "Explain it", "Explain the error."),
+      chip("pred-2", "Add a test", "Add a test."),
+    ]);
+    render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "my draft");
+    api.quickChips.mockResolvedValue([]);
+    await userEvent.click(await screen.findByRole("button", { name: "Hide Explain it" }));
+    expect(api.chipOutcome.mock.calls).toEqual([["composer", "pred-1", false]]);
+    await userEvent.click(await screen.findByRole("button", { name: "Hide Add a test" }));
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Suggestions" })).toBeNull());
+    expect(api.sendChat).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Message")).toHaveValue("my draft");
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+  });
+
+  it("while a reply streams the chips stay, turned off, and Stop still works", async () => {
+    api.quickChips.mockResolvedValue([chip("pred-1", "Explain it", "Explain the error.")]);
+    const finish = holdTurn();
+    render(<Chat onOpenSettings={() => {}} />);
+    await screen.findByRole("group", { name: "Suggestions" });
+    await startTurn("the build failed");
+    expect(await screen.findByRole("button", { name: "Explain it" })).toBeDisabled();
+    fireEvent.keyDown(window, { code: "Digit1", altKey: true });
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
+    const stop = within(document.querySelector<HTMLElement>("form.composer")!).getByRole("button", { name: "Stop" });
+    await userEvent.click(stop);
+    expect(api.cancelChat).toHaveBeenCalledTimes(1);
+    finish();
   });
 
   it("a reply without follow-ups and an empty row show no chips", async () => {
@@ -2348,6 +2644,45 @@ describe("Chat", () => {
     expect(openSettings).toHaveBeenCalledTimes(1);
   });
 
+  it("a used-up free day keeps the message and sends it again only on Send now", async () => {
+    const stop = "Today's free OpenRouter requests are used up. Your message is kept.";
+    api.sendChat.mockReset().mockRejectedValueOnce(stop).mockResolvedValueOnce("end_turn");
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("Summarize inbox");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/are used up\. Your message is kept\. They come back at /);
+    act(() => wait.back?.());
+    expect(api.sendChat).toHaveBeenCalledTimes(1);
+    await userEvent.click(screen.getByRole("button", { name: "Send now" }));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.sendChat.mock.calls[1].slice(0, 2)).toEqual([id, "Summarize inbox"]);
+    expect(screen.getAllByText("Summarize inbox")).toHaveLength(1);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("an account that owes credit is checked first, then the message goes again", async () => {
+    const stop =
+      "OpenRouter says this account owes credit, so its free models are paused too. Your message is kept.";
+    api.checkOpenRouter.mockClear();
+    api.sendChat.mockReset().mockRejectedValueOnce(stop).mockResolvedValueOnce("end_turn");
+    render(<Chat onOpenSettings={() => {}} />);
+    await startTurn("Summarize inbox");
+    await userEvent.click(await screen.findByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(api.checkOpenRouter).toHaveBeenCalledTimes(1);
+    expect(api.checkOpenRouter.mock.invocationCallOrder[0]).toBeLessThan(api.sendChat.mock.invocationCallOrder[1]);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("a send that throws says why in plain words, and the next message goes", async () => {
+    api.sendChat.mockRejectedValueOnce(new Error("invoke failed: disk full\n    at save (src/api.ts:42:9)")).mockResolvedValue("end_turn");
+    render(<Chat onOpenSettings={() => {}} />);
+    await userEvent.type(screen.getByLabelText("Message"), "hi{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^disk full$/);
+    await userEvent.type(screen.getByLabelText("Message"), "again{Enter}");
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("Start new chat closes the old conversation and starts a fresh one without a duplicate composer New chat button", async () => {
     api.sendChat.mockResolvedValue("end_turn");
     render(<Chat onOpenSettings={() => {}} />);
@@ -2521,47 +2856,204 @@ describe("Chat", () => {
       "reply:Reply 1.",
       "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
       "reply:Reply 2.",
+      "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
       "reply:Reply 3.",
       "badge:Grok 4.7",
       "reply:Reply 4.",
+      "badge:Grok 4.7",
       "reply:Reply 5.",
       "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
     ];
 
-    it("Hangout and Chat (not embedded) show the badge under replies 1, 3 and 5 only", async () => {
+    it("Hangout and Chat (not embedded) show a pill under every reply", async () => {
       render(<Chat onOpenSettings={() => {}} />);
       await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
       for (const [i, who] of FIVE.entries()) await answer("Message", `ask ${i + 1}`, i + 1, who);
       expect(onPage()).toEqual(FIVE_ON_PAGE);
       const badge = document.querySelector('[data-role="model-badge"]');
-      expect(badge?.tagName).toBe("SPAN");
+      expect(badge?.tagName).toBe("BUTTON");
       expect(badge).toHaveClass("badge", "model-badge");
       expect(badge?.closest(".model-badge-wrap")).not.toBeNull();
     });
 
-    it("Code (embedded) shows the badge under replies 1, 3 and 5 only", async () => {
+    it("Code (embedded) shows a pill under every reply", async () => {
       render(<Chat onOpenSettings={() => {}} embedded />);
       await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
       for (const [i, who] of FIVE.entries()) await answer(AGENT_PLACEHOLDER, `ask ${i + 1}`, i + 1, who);
       expect(onPage()).toEqual(FIVE_ON_PAGE);
     });
 
-    it("a new chat starts over: its first reply shows the badge again", async () => {
+    it("a new chat starts over: its first reply shows the pill again", async () => {
       render(<Chat onOpenSettings={() => {}} />);
       await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
       const first = await answer("Message", "one", 1, QWEN);
       await answer("Message", "two", 2, QWEN);
-      expect(onPage()).toEqual(["reply:Reply 1.", "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B", "reply:Reply 2."]);
+      expect(onPage()).toEqual([
+        "reply:Reply 1.",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
+        "reply:Reply 2.",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
+      ]);
       await waitFor(() => expect(screen.getByRole("button", { name: "Start new chat" })).toBeEnabled());
       await userEvent.click(screen.getByRole("button", { name: "Start new chat" }));
       const next = await answer("Message", "three", 3, QWEN);
       expect(next).not.toBe(first);
       expect(onPage()).toEqual(["reply:Reply 3.", "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B"]);
     });
+
+    it("Retry on Frontier notes the override and re-runs the turn", async () => {
+      routeApi.view = { ...routeApi.view, cloudReady: true, frontierReady: true, resourcesFree: true };
+      routeApi.noteRouteOverride.mockClear();
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, {
+        kind: "modelLine",
+        text: "Gemma 4 E2B",
+        model: "gemma",
+        place: "local",
+        reason: "local:default",
+      });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      await userEvent.click(await screen.findByRole("button", { name: "Retry on Frontier" }));
+      await waitFor(() => expect(routeApi.noteRouteOverride).toHaveBeenCalledWith(id, "retry_frontier"));
+      await waitFor(() => expect(api.sendChat.mock.calls.length).toBeGreaterThan(1));
+    });
+
+    it.each([
+      {
+        place: "cloud",
+        text: "Grok 4.7",
+        reason: "local:busy_code",
+        badge: "Cloud · Grok 4.7. Used the cloud because a project chat is using the local model.",
+        footer: ["Cloud · Grok 4.7"],
+      },
+      {
+        place: "free",
+        text: "GLM 5.3",
+        reason: "cost:free_local_cold",
+        badge: "Free · GLM 5.3. Used a free cloud model — local model wasn't loaded.",
+        footer: ["Free · GLM 5.3", "Retry on Frontier"],
+      },
+    ])("a $place reply shows its badge and reason, with no Keep Local or Route button", async (at) => {
+      // The state that used to show both: an idle computer with a paid model set up.
+      routeApi.view = { ...routeApi.view, cloudReady: true, frontierReady: true, resourcesFree: true };
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      await waitFor(() => expect(routeApi.getRouteMode).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, { kind: "modelLine", text: at.text, model: "m", place: at.place, reason: at.reason });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      const badge = await screen.findByRole("button", { name: at.badge });
+      const line = badge.closest<HTMLElement>('[data-role="model-line"]')!;
+      expect(within(line).getAllByRole("button").map((b) => b.textContent)).toEqual(at.footer);
+      expect(screen.queryByRole("button", { name: "Keep Local" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^Routing:/ })).toBeNull();
+      expect(screen.queryByText(/^Route ·/)).toBeNull();
+    });
+
+    it("hides Retry while Always Local is on", async () => {
+      routeApi.view = {
+        ...routeApi.view,
+        mode: "always_local",
+        effective: "always_local",
+        cloudReady: true,
+        frontierReady: true,
+        resourcesFree: true,
+      };
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      await waitFor(() => expect(routeApi.getRouteMode).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, {
+        kind: "modelLine",
+        text: "Gemma 4 E2B",
+        model: "gemma",
+        place: "local",
+        reason: "mode:always_local",
+      });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
+      expect(screen.queryByText("Cloud isn't signed in")).toBeNull();
+    });
+
+    it("hides Retry while Private chat is in effect", async () => {
+      routeApi.view = {
+        ...routeApi.view,
+        mode: "auto",
+        effective: "always_local",
+        forced: true,
+        forcedWhy: "Private is on, so replies stay on this computer.",
+        cloudReady: false,
+        frontierReady: false,
+        resourcesFree: true,
+      };
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      await waitFor(() => expect(routeApi.getRouteMode).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, {
+        kind: "modelLine",
+        text: "Gemma 4 E2B",
+        model: "gemma",
+        place: "local",
+        reason: "offline:local",
+      });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
+      expect(screen.queryByText("Cloud isn't signed in")).toBeNull();
+    });
+
+    it("hides Retry and says cloud is not signed in", async () => {
+      routeApi.view = { ...routeApi.view, cloudReady: false, frontierReady: false };
+      const finish = holdTurn();
+      render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
+      const id = await startTurn("hello");
+      emit(id, { kind: "text", text: "Hi." });
+      emit(id, {
+        kind: "modelLine",
+        text: "Gemma 4 E2B",
+        model: "gemma",
+        place: "local",
+        reason: "local:no_keys",
+      });
+      emit(id, { kind: "done", stop: "end_turn" });
+      finish();
+      await waitFor(() => expect(document.querySelector(".bubble.assistant.streaming")).toBeNull());
+      expect(screen.queryByRole("button", { name: "Retry on Frontier" })).toBeNull();
+      expect(await screen.findByText("Cloud isn't signed in")).toBeVisible();
+    });
   });
 });
 
 describe("applyEvent", () => {
+  it("a rate-limit wait of a known length carries when it ends", () => {
+    const at = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    let items: Item[] = [{ kind: "user", text: "go" }];
+    items = applyEvent(items, { kind: "retry", attempt: 1, state: "retrying", waitMs: 9_000 });
+    expect(items[1]).toEqual({ kind: "retry", state: "retrying", text: "Rate limited, retrying", until: 10_000 });
+    items = applyEvent(items, { kind: "retry", attempt: 1, state: "recovered" });
+    expect(items[1]).toEqual({ kind: "retry", state: "recovered", text: "Retried after rate limit" });
+    at.mockRestore();
+  });
+
   it("shows one rate-limit line, then the recovered line, and drops a retry that stops", () => {
     let retrying = { kind: "retry" as const, attempt: 1, state: "retrying" as const };
     let again = { kind: "retry" as const, attempt: 2, state: "retrying" as const };
@@ -2685,7 +3177,7 @@ describe("applyEvent", () => {
     expect(items.find((i) => i.kind === "modelLine")?.text).not.toMatch(/Answered by/);
   });
 
-  describe("model badge: the first reply, then only a change of model", () => {
+  describe("model badge: every reply", () => {
     const QWEN = { model: "nvidia-nemotron-labs-cascade-3-30b-a3b-q4_k_m", text: "NVIDIA Nemotron-Labs Cascade-3 30B-A3B" };
     const GROK = { model: "grok-4.7", text: "Grok 4.7" };
 
@@ -2708,18 +3200,20 @@ describe("applyEvent", () => {
             : [],
       );
 
-    it("three replies on one on-device model: one badge, under the first", () => {
+    it("three replies on one on-device model: a badge under each", () => {
       let items: Item[] = [];
       for (const n of [1, 2, 3]) items = reply(items, n, QWEN);
       expect(sequence(items)).toEqual([
         "reply:Reply 1.",
         "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
         "reply:Reply 2.",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
         "reply:Reply 3.",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
       ]);
     });
 
-    it("A, A, B, B, A: badges under replies 1, 3 and 5 only", () => {
+    it("A, A, B, B, A: a badge under every reply", () => {
       let items: Item[] = [];
       [QWEN, QWEN, GROK, GROK, QWEN].forEach((who, i) => {
         items = reply(items, i + 1, who);
@@ -2728,22 +3222,26 @@ describe("applyEvent", () => {
         "reply:Reply 1.",
         "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
         "reply:Reply 2.",
+        "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
         "reply:Reply 3.",
         "badge:Grok 4.7",
         "reply:Reply 4.",
+        "badge:Grok 4.7",
         "reply:Reply 5.",
         "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B",
       ]);
     });
 
-    it("three replies on grok-4.7: one badge, under the first", () => {
+    it("three replies on grok-4.7: a badge under each", () => {
       let items: Item[] = [];
       for (const n of [1, 2, 3]) items = reply(items, n, GROK);
       expect(sequence(items)).toEqual([
         "reply:Reply 1.",
         "badge:Grok 4.7",
         "reply:Reply 2.",
+        "badge:Grok 4.7",
         "reply:Reply 3.",
+        "badge:Grok 4.7",
       ]);
     });
 
@@ -2751,11 +3249,11 @@ describe("applyEvent", () => {
       let before: Item[] = [];
       for (const n of [1, 2]) before = reply(before, n, QWEN);
       const fresh = reply([], 1, QWEN);
-      expect(sequence(before).filter((e) => e.startsWith("badge:"))).toHaveLength(1);
+      expect(sequence(before).filter((e) => e.startsWith("badge:"))).toHaveLength(2);
       expect(sequence(fresh)).toEqual(["reply:Reply 1.", "badge:NVIDIA Nemotron-Labs Cascade-3 30B-A3B"]);
     });
 
-    it("a hidden repeat takes its under-bar marker and warning with it", () => {
+    it("a repeat keeps its own under-bar marker and warning", () => {
       let items = reply([], 1, QWEN);
       items = applyEvent(items, { kind: "text", text: "Reply 2." });
       const again = applyEvent(items, {
@@ -2765,16 +3263,15 @@ describe("applyEvent", () => {
         underBar: true,
         warning: "The picture wasn't read.",
       });
-      expect(again).toEqual(items);
-      const switched = applyEvent(items, {
-        kind: "modelLine",
-        text: GROK.text,
-        model: GROK.model,
-        underBar: true,
-      });
-      expect(switched.filter((item) => item.kind === "modelLine")).toEqual([
+      expect(again.filter((item) => item.kind === "modelLine")).toEqual([
         { kind: "modelLine", text: QWEN.text, model: QWEN.model },
-        { kind: "modelLine", text: GROK.text, model: GROK.model, underBar: true },
+        {
+          kind: "modelLine",
+          text: QWEN.text,
+          model: QWEN.model,
+          underBar: true,
+          warning: "The picture wasn't read.",
+        },
       ]);
     });
   });
@@ -3103,6 +3600,57 @@ describe("Chat history", () => {
     expect(document.querySelector('[data-role="user"]')).toHaveTextContent("https://mine.example/a");
   });
 
+  it("shows a saved Creative Moments picture inline with its caption", async () => {
+    const picture = "/home/user/.config/my-app/sessions/shell-creative/media/creative-1.png";
+    api.chatPicture.mockResolvedValue("data:image/png;base64,iVBORw0KGgo=");
+    api.getStartChat.mockResolvedValue({
+      id: "shell-creative",
+      title: "Weekend",
+      lines: [
+        { role: "user", text: "I played chess today" },
+        { role: "assistant", text: "A little game world for you.", picture },
+      ],
+      earlier: 0,
+    });
+    render(<Chat onOpenSettings={() => {}} />);
+    expect(await screen.findByText("A little game world for you.")).toBeVisible();
+    expect(await screen.findByRole("img", { name: "The picture this made" })).toHaveAttribute(
+      "src",
+      "data:image/png;base64,iVBORw0KGgo=",
+    );
+    expect(api.chatPicture).toHaveBeenCalledWith(picture);
+  });
+
+  it("never shows Creative Moments settings, even on the desktop before Yes or No", async () => {
+    const desktop = window as unknown as Record<string, unknown>;
+    const invoke = vi.fn(async (command: string): Promise<unknown> => {
+      if (command === "creative_moments") return { enabled: true, cloud: true, answered: false, cloudImageCents: 2 };
+      if (command.startsWith("plugin:event|")) return 1;
+      throw new Error(`not mocked: ${command}`);
+    });
+    desktop.__TAURI_INTERNALS__ = { invoke, transformCallback: (fn: unknown) => fn };
+    desktop.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+    try {
+      const { unmount } = render(<Chat onOpenSettings={() => {}} />);
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith(
+          "plugin:event|listen",
+          expect.objectContaining({ event: "creative-moments" }),
+          undefined,
+        ),
+      );
+      await act(() => new Promise<void>((done) => setTimeout(done, 0)));
+      expect(screen.queryByText(/Creative Moments|limit \(\$\)|Cloud spending/)).toBeNull();
+      expect(screen.queryByRole("button", { name: /Creative Moments|Snooze|Mute|Save limits/ })).toBeNull();
+      expect(screen.queryByRole("spinbutton")).toBeNull();
+      expect(invoke.mock.calls.map(([command]) => command)).not.toContain("creative_moments");
+      unmount();
+    } finally {
+      delete desktop.__TAURI_INTERNALS__;
+      delete desktop.__TAURI_EVENT_PLUGIN_INTERNALS__;
+    }
+  });
+
   it("turns a saved chat's lines into bubbles and one muted tools line", () => {
     expect(itemsFrom(SAVED)).toEqual([
       { kind: "user", text: "pick a paint colour" },
@@ -3169,13 +3717,13 @@ describe("Chat history", () => {
     ]);
     api.getStartChat.mockResolvedValue(thought);
     render(<Chat onOpenSettings={() => {}} />);
-    const card = (await screen.findByText("Thought")).closest('[data-role="thought"]');
+    const card = (await screen.findByText("Thought · 2 tools")).closest('[data-role="trace"]');
     const reply = screen.getByText("blue").closest('[data-role="assistant"]');
     expect(card && reply && card.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.queryByText("Blue suits a small room.")).toBeNull();
-    fireEvent.click(within(card as HTMLElement).getByRole("button", { name: "Expand" }));
+    fireEvent.click(within(card as HTMLElement).getByRole("button", { name: "Thought · 2 tools" }));
     expect(screen.getByText("Blue suits a small room.")).toBeVisible();
-    fireEvent.click(within(card as HTMLElement).getByRole("button", { name: "Collapse" }));
+    fireEvent.click(within(card as HTMLElement).getByRole("button", { name: "Thought · 2 tools" }));
     expect(screen.queryByText("Blue suits a small room.")).toBeNull();
   });
 
@@ -3194,18 +3742,19 @@ describe("Chat history", () => {
     api.getStartChat.mockResolvedValue(thought);
     render(<Chat onOpenSettings={() => {}} />);
     expect(await screen.findByText("pick a paint colour")).toBeVisible();
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(1);
     await act(async () => {
       release({ ...SETTINGS, showThinking: true });
     });
-    const card = (await screen.findByText("Thought")).closest('[data-role="thought"]') as HTMLElement;
-    expect(within(card).getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    const card = (await screen.findByText("Thought")).closest('[data-role="trace"]') as HTMLElement;
+    expect(within(card).getByRole("button", { name: "Thought" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("Blue suits a small room.")).toBeNull();
-    fireEvent.click(within(card).getByRole("button", { name: "Expand" }));
+    fireEvent.click(within(card).getByRole("button", { name: "Thought" }));
     expect(screen.getByText("Blue suits a small room.")).toBeVisible();
   });
 
   it("a saved thought never flashes while settings load with Show thinking off", async () => {
+    localStorage.setItem("shell.showThinking", "false");
     const thought: Transcript = {
       ...SAVED,
       lines: [SAVED.lines[0], { role: "thought", text: "Blue suits a small room." }, SAVED.lines[2]],
@@ -3220,11 +3769,11 @@ describe("Chat history", () => {
     api.getStartChat.mockResolvedValue(thought);
     render(<Chat onOpenSettings={() => {}} />);
     expect(await screen.findByText("pick a paint colour")).toBeVisible();
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
     await act(async () => {
       release({ ...SETTINGS, showThinking: false });
     });
-    expect(document.querySelectorAll('[data-role="thought"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-role="trace"]')).toHaveLength(0);
     expect(screen.queryByText("Thought")).toBeNull();
     expect(screen.getByText("blue")).toBeVisible();
   });
@@ -3234,8 +3783,8 @@ describe("Chat history", () => {
     api.sendChat.mockResolvedValue("end_turn");
     render(<Chat onOpenSettings={() => {}} />);
     expect(await screen.findByText("pick a paint colour")).toHaveAttribute("data-role", "user");
-    expect(screen.getByText("Used 2 tools").closest("[data-role]")).toHaveAttribute("data-role", "tools");
-    expect(screen.getByRole("button", { name: "Expand" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("Used 2 tools").closest("[data-role]")).toHaveAttribute("data-role", "trace");
+    expect(screen.getByRole("button", { name: "Used 2 tools" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("Tools ran: read_file, web_search")).toBeNull();
     expect(screen.getByText("blue").closest("[data-role]")).toHaveAttribute("data-role", "assistant");
     await startTurn("and the trim?");
@@ -3313,6 +3862,19 @@ describe("Chat history", () => {
     expect(id).toBeTruthy();
   });
 
+  it.each([
+    ["desktop app", false],
+    ["paired remote", true],
+  ])("a saved reply in the %s has no Listen button", async (_where, remote) => {
+    api.loadChat.mockResolvedValue(SAVED);
+    const { container } = render(
+      <Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} remote={remote} />,
+    );
+    expect(await screen.findByText("blue")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /listen|reading reply aloud/i })).toBeNull();
+    expect(container.querySelector(".msg-speak-btn")).toBeNull();
+  });
+
   it("opening another chat while a reply runs leaves that reply going", async () => {
     const finish = holdTurn();
     api.loadChat.mockResolvedValue(SAVED);
@@ -3321,7 +3883,6 @@ describe("Chat history", () => {
     emit(id, { kind: "text", text: "still writing" });
     rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
     expect(await screen.findByText("pick a paint colour")).toBeVisible();
-    expect(screen.queryByText(OPEN_BUSY)).toBeNull();
     expect(screen.queryByText("hello")).toBeNull();
     expect(api.closeChat).not.toHaveBeenCalled();
     expect(api.loadChat).toHaveBeenCalledWith("shell-saved");
@@ -3341,8 +3902,34 @@ describe("Chat history", () => {
     expect(api.loadChat).toHaveBeenCalledWith("shell-saved");
     await act(async () => finish());
     expect(screen.queryByText("Test back at ya. What's good?")).toBeNull();
-    expect(screen.queryByText(OPEN_BUSY)).toBeNull();
     expect(id).not.toBe("shell-saved");
+  });
+
+  it("a reply that breaks off keeps its words, says so once, and Continue goes on", async () => {
+    let fail: (why: string) => void = () => {};
+    api.sendChat.mockImplementation(() => new Promise<string>((_, reject) => (fail = reject)));
+    render(<Chat onOpenSettings={() => {}} />);
+    const id = await startTurn("tell me a story");
+    emit(id, { kind: "text", text: "Once upon" });
+    emit(id, { kind: "interrupted", resuming: true });
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+    emit(id, { kind: "text", text: "a time" });
+    emit(id, { kind: "interrupted", resuming: false });
+    emit(id, { kind: "error", message: INTERRUPTED_LINE });
+    emit(id, { kind: "done", stop: "error" });
+    await act(async () => fail(INTERRUPTED_LINE));
+    expect(screen.getAllByText("The response was interrupted.").map((el) => el.getAttribute("role"))).toEqual([
+      "status",
+      "status",
+    ]);
+    expect(screen.getByText("Once upon")).toBeVisible();
+    expect(screen.getByText("a time")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    api.sendChat.mockClear();
+    await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledTimes(1));
+    expect(api.sendChat.mock.calls[0]!.slice(0, 2)).toEqual([id, "Continue"]);
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
   });
 
   it("a failed reply's error stays with its chat when another chat is opened", async () => {
@@ -3410,7 +3997,6 @@ describe("Chat history", () => {
     await act(async () => finish());
     rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-saved", n: 1 }} />);
     expect(await screen.findByText("pick a paint colour")).toBeVisible();
-    expect(screen.queryByText(OPEN_BUSY)).toBeNull();
 
     api.sendChat.mockReset().mockRejectedValue("The model stopped answering.");
     await userEvent.type(screen.getByLabelText("Message"), "again{Enter}");
@@ -3418,7 +4004,6 @@ describe("Chat history", () => {
     api.loadChat.mockResolvedValue({ ...SAVED, id: "shell-two", lines: [{ role: "user", text: "second chat" }] });
     rerender(<Chat onOpenSettings={() => {}} open={{ id: "shell-two", n: 2 }} />);
     expect(await screen.findByText("second chat")).toBeVisible();
-    expect(screen.queryByText(OPEN_BUSY)).toBeNull();
   });
 
   it("deleting the open chat in History starts a new one; another chat's delete changes nothing", async () => {
@@ -3732,7 +4317,7 @@ describe("Chat steering", () => {
     await steerMidTurn("Message", "haha ok and the tests too", "Got it, I'll fold that in after this step");
   });
 
-  it("in the Code agent window a message typed during a reply steers it with no waiting line", async () => {
+  it("in a project chat a message typed during a reply steers it with no waiting line", async () => {
     render(<Chat onOpenSettings={() => {}} embedded />);
     await steerMidTurn(
       AGENT_PLACEHOLDER,
@@ -3951,7 +4536,7 @@ describe("Chat steering", () => {
     expect(api.sendChat).toHaveBeenCalledTimes(1);
   });
 
-  it("as the Code tab's agent window it starts on a new session, not the last chat", async () => {
+  it("as an embedded project chat it starts on a new session, not the last chat", async () => {
     api.getStartChat.mockResolvedValue(SAVED);
     const onConversation = vi.fn();
     const onBusy = vi.fn();
@@ -4018,6 +4603,26 @@ describe("Chat steering", () => {
     render(<Chat onOpenSettings={() => {}} />);
     expect(await labels()).toEqual(["Fix my stutter"]);
     expect(api.quickChips.mock.calls.every(([surface]) => surface === "composer")).toBe(true);
+  });
+
+  it("project-attached Chat asks for the code chip surface", async () => {
+    projectGet.mockResolvedValue({
+      path: "/home/user/my-app",
+      name: "my-app",
+      isRepo: false,
+      dirty: 0,
+      missing: false,
+    });
+    api.quickChips.mockImplementation(async (surface: string) =>
+      surface === "code"
+        ? [chip("seed-code-tests", "Run the tests", "Run the tests and tell me what fails.")]
+        : [chip("seed-stutter", "Fix my stutter", "Fix my stutter")],
+    );
+    render(<Chat onOpenSettings={() => {}} />);
+    const group = await screen.findByRole("group", { name: "Suggestions" });
+    await waitFor(() => expect(within(group).getByRole("button", { name: "Run the tests" })).toBeInTheDocument());
+    expect(api.quickChips.mock.calls.some(([surface]) => surface === "code")).toBe(true);
+    projectGet.mockResolvedValue(null);
   });
 
   it("in the agent window words the reply turned away are sent with no mode when it ends", async () => {
@@ -4183,11 +4788,11 @@ describe("Chat activity density", () => {
     await turnWithTools();
     await setDensity("hide-successful");
     expect(screen.getByText("Used 2 tools")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Expand" }));
+    await userEvent.click(screen.getByRole("button", { name: "Used 2 tools" }));
     expect(screen.getByText("grep_files")).toBeVisible();
     expect(screen.getByText("write_file")).toBeVisible();
     expect(screen.queryByText("read_file")).toBeNull();
-    expect(document.querySelectorAll(".card.tool")).toHaveLength(2);
+    expect(document.querySelectorAll('[data-node="tool"]')).toHaveLength(2);
   });
 
   it("Hide successful draws no group when every call succeeded", async () => {
@@ -4196,7 +4801,7 @@ describe("Chat activity density", () => {
     const id = await startTurn("quiet");
     emit(id, { kind: "tool", id: "t1", title: "read_file", status: "completed", detail: "" });
     await setDensity("hide-successful");
-    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
   });
@@ -4206,9 +4811,9 @@ describe("Chat activity density", () => {
     emit(id, { kind: "thought", text: "Checking the rest." });
     emit(id, { kind: "tool", id: "t-last", title: "list_dir", status: "running", detail: "" });
     await setDensity("hide-all");
-    expect(document.querySelector('[data-role="tools"]')).toBeNull();
-    expect(document.querySelector(".card.tool")).toBeNull();
-    expect(document.querySelector('[data-role="thought"]')).toBeNull();
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
+    expect(document.querySelector(".trace-node")).toBeNull();
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
     expect(screen.queryByText("Thought")).toBeNull();
     expect(
       screen.getAllByRole("status").some((el) => (el.textContent || "").includes("Thinking…")),
@@ -4216,7 +4821,7 @@ describe("Chat activity density", () => {
     emit(id, { kind: "done", stop: "end_turn" });
     finish();
     await waitFor(() => expect(screen.queryByText("Thinking…")).toBeNull());
-    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
   });
 
   it("Zen shows only the prompt and the final reply", async () => {
@@ -4227,7 +4832,7 @@ describe("Chat activity density", () => {
     expect(screen.getByText("do things")).toBeVisible();
     expect(screen.getByText("All finished.")).toBeVisible();
     expect(screen.queryByText("Looking around.")).toBeNull();
-    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
   });
 
   it("Zen keeps a reply that finished before a steer", async () => {
@@ -4250,7 +4855,7 @@ describe("Chat activity density", () => {
     expect(screen.getByText("also check tests")).toBeVisible();
     expect(screen.getByText("Second answer.")).toBeVisible();
     expect(screen.queryByText("Midway note.")).toBeNull();
-    expect(document.querySelector('[data-role="tools"]')).toBeNull();
+    expect(document.querySelector('[data-role="trace"]')).toBeNull();
   });
 
   it("the chosen mode is stored and read back after a restart", async () => {
@@ -4287,47 +4892,6 @@ describe("Chat activity density", () => {
     fireEvent.keyDown(findInput, { key: "Enter", isComposing: true });
     fireEvent.keyDown(findInput, { key: "Enter", keyCode: 229 });
     expect(bar).toHaveTextContent("2 of 2");
-  });
-
-  it("truncates long tool output with Show more and pretty-prints JSON in preview and expanded views", async () => {
-    const longBody = `${"x".repeat(TOOL_DETAIL_CHAR_CAP + 40)}TAIL_MARKER_END`;
-    const { unmount } = render(
-      <ToolCard title="read_file" status="completed" detail={longBody} />,
-    );
-    const pre1 = document.querySelector(".card-detail") as HTMLElement;
-    expect(pre1.textContent).not.toContain("TAIL_MARKER_END");
-    expect(pre1.textContent?.endsWith("…")).toBe(true);
-    const showMore1 = screen.getByRole("button", { name: "Show more" });
-    expect(showMore1).toHaveAttribute("aria-expanded", "false");
-    await userEvent.click(showMore1);
-    expect(pre1.textContent).toBe(longBody);
-    expect(screen.getByRole("button", { name: "Show less" })).toHaveAttribute("aria-expanded", "true");
-    unmount();
-
-    const minifiedJson = JSON.stringify({
-      alpha: 1,
-      beta: "two",
-      gamma: true,
-      delta: [10, 20],
-      epsilon: "five",
-      zeta: "six",
-      eta: "seven",
-      theta: "eight",
-      iota: "nine",
-      kappa: "ten",
-    });
-    const prettyJson = formatToolDetail(minifiedJson);
-    expect(prettyJson).toContain('\n  "alpha": 1,');
-    expect(previewToolDetail(prettyJson).truncated).toBe(true);
-
-    render(<ToolCard title="fetch_json" status="completed" detail={minifiedJson} />);
-    const pre2 = document.querySelector(".card-detail") as HTMLElement;
-    // Preview is pretty-printed (indented keys and newlines), not minified.
-    expect(pre2.textContent).toContain('\n  "alpha": 1,');
-    expect(pre2.textContent).not.toContain('"kappa"');
-    await userEvent.click(screen.getByRole("button", { name: "Show more" }));
-    expect(pre2.textContent).toBe(prettyJson);
-    expect(pre2.textContent).toContain('\n  "kappa": "ten"');
   });
 
   it("ignores Enter during IME composition in composer and find bar", async () => {

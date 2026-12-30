@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import * as THREE from "three";
 import { zipSync, type Zippable } from "three/examples/jsm/libs/fflate.module.js";
-import { BedLayout, check3mfArchive, disposeMesh, loadMesh, meshSizeMm } from "./loadMesh";
+import { BedLayout, boundsMm, check3mfArchive, disposeMesh, loadMesh, meshSizeMm } from "./loadMesh";
 
 function bytes(text: string): ArrayBuffer {
   return new TextEncoder().encode(text).buffer as ArrayBuffer;
@@ -121,6 +121,25 @@ describe("3D artifact loader", () => {
       }
     }
     expect(() => check3mfArchive(data)).toThrow(/too large/);
+  });
+  it("measures a model turned, scaled and moved in parts as Three.js does", () => {
+    const material = new THREE.MeshBasicMaterial();
+    const ball = new THREE.Mesh(new THREE.SphereGeometry(5, 9, 7), material);
+    ball.rotation.set(0.3, 0.7, 1.1);
+    ball.position.set(12, -4, 3);
+    const copies = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 2, 3), material, 2);
+    copies.setMatrixAt(0, new THREE.Matrix4().makeTranslation(40, 0, 0));
+    copies.setMatrixAt(1, new THREE.Matrix4().makeTranslation(0, -30, 0));
+    const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, -20), new THREE.Vector3()]));
+    ball.add(line);
+    const root = new THREE.Group().add(ball, copies);
+    root.scale.set(-2, 1, 0.5);
+    root.rotation.set(0.2, 0, 0.9);
+    const { min, max } = boundsMm(root);
+    const expected = new THREE.Box3().setFromObject(root, true);
+    expect(min.distanceTo(expected.min)).toBeLessThan(1e-9);
+    expect(max.distanceTo(expected.max)).toBeLessThan(1e-9);
+    expect(ball.children).toEqual([line]);
   });
   it("refuses a GLTF external buffer instead of fetching it", async () => {
     const fetchMock = vi.fn();

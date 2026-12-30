@@ -23,6 +23,8 @@ const READONLY: &[&str] = &[
     "repo_map",
     "code_explore",
     "board_cards",
+    "recall_memory",
+    "pulse_read",
     "get_command_or_subagent_output",
     "scheduler_list",
     "search_tool",
@@ -51,6 +53,13 @@ const READONLY: &[&str] = &[
     "print3d_printers",
     "print3d_status",
     "print3d_preflight",
+    // Read the filament ledger and a printer's past prints. Neither saves.
+    "print3d_ledger_read",
+    "print3d_history",
+    // Read Print Lab models, mesh checks and slicing presets.
+    "print_lab_models",
+    "print3d_inspect",
+    "print3d_profiles",
     // Reads a model or the open scene; runs nothing the file holds.
     "blender_inspect_scene",
     // Read-only CAD / Gen3D readiness probe.
@@ -61,6 +70,10 @@ const READONLY: &[&str] = &[
 const EDIT: &[&str] = &[
     "write",
     "search_replace",
+    "multi_edit",
+    "apply_patch",
+    "delete_file",
+    "rename_path",
     // Python the model wrote: every rule for a script holds it too
     // (`crate::tools::blender::is_script`).
     "blender_run_script",
@@ -69,6 +82,13 @@ const EDIT: &[&str] = &[
     "cad_compile",
     "cad_gen3d",
     "cad_repair_export",
+    // Repair and slice Print Lab models; both save new copies.
+    "print3d_repair",
+    "print3d_slice",
+    // Changes the settings on the Slicer tab, where the person sees them.
+    "print3d_tune",
+    // Change the filament ledger, or copy a finished print's file here.
+    "print3d_ledger_write",
 ];
 const SHELL: &[&str] = &["run_terminal_command"];
 const CONTROL: &[&str] = &[
@@ -356,6 +376,11 @@ pub fn is_web_lookup(name: &str) -> bool {
     name == WEB_SEARCH || name == WEB_FETCH
 }
 
+/// Whether a tool call can safely run again after a restart.
+pub fn background_step_is_readonly(name: &str) -> bool {
+    is_readonly(name) || crate::self_manage::is_read(name) || is_web_lookup(name)
+}
+
 /// The terminal command tool.
 pub fn is_shell(name: &str) -> bool {
     SHELL.contains(&name)
@@ -453,6 +478,8 @@ pub fn user_cancelled(name: &str) -> String {
 /// Spike-2b: what the steps after a denied hard step in the same batch return.
 pub const NOT_EXECUTED: &str = "Not executed: earlier action failed";
 
+/// How every refusal for a missing folder begins.
+pub(crate) const NO_WORKSPACE_START: &str = "No workspace in this chat";
 /// A tool that needs a folder, and this chat has none.
 pub const NO_WORKSPACE: &str = "No workspace in this chat. Pick a folder, then try this again.";
 
@@ -594,6 +621,24 @@ pub fn class_of(
         workspace,
         policy,
     ) {
+        if crate::harness::is_missing_consent(&why) {
+            // Keep the strict probe's permission refusal when it also refuses
+            // the step. The step remains a hard refusal.
+            if let Decision::Refuse(strict) = decide_with_in(
+                gate,
+                name,
+                arguments,
+                latched_always,
+                desk,
+                workspace,
+                policy,
+                true,
+            ) {
+                if !crate::harness::is_missing_consent(&strict) {
+                    return Class::Refused(strict);
+                }
+            }
+        }
         return Class::Refused(why);
     }
     match decide_with_in(
@@ -632,9 +677,15 @@ fn decide_with_in(
     // MCP / policy. Access is applied by the cabin when building Gate
     // (Readonly ⇒ desktop=false).
     let outcome = crate::harness::decide(crate::harness::Step::Tool { name, arguments });
+    let mut missing_consent = None;
     let auto_backup_covered = match outcome {
         crate::harness::GateOutcome::Refuse { reason } => {
-            return Decision::Refuse(reason);
+            if crate::harness::is_missing_consent(&reason) {
+                missing_consent = Some(reason);
+            } else {
+                return Decision::Refuse(reason);
+            }
+            false
         }
         crate::harness::GateOutcome::AutoBackup { .. } => {
             if gate.readonly_session {
@@ -644,34 +695,44 @@ fn decide_with_in(
         }
         _ => false,
     };
-    if let Some(decision) =
-        crate::mcp::permission_in(gate, name, arguments, latched_always, policy, strict)
-    {
-        return decision;
-    }
-    if name == "monitor" && crate::tasks::monitor_watch_only(arguments) {
-        return Decision::Run;
-    }
-    // Explore is read-only work. It runs in plan mode and while unattended.
-    // A general spawn stays on the normal gate, so it is never looser than the parent.
-    if crate::subagent::spawn_is_explore(name, arguments) {
-        return Decision::Run;
-    }
-    // A routine's steps each meet this gate inside the run, so starting one
-    // asks nothing. Plan mode still refuses it.
-    if name == crate::tools::run_routine::NAME && !gate.readonly_session {
-        return Decision::Run;
-    }
-    let base = if auto_backup_covered && !gate.attended && !strict {
-        Decision::Run
-    } else {
-        decide_in(gate, name, latched_always, desk, strict)
-    };
-    match policy {
-        Some(policy) => {
-            crate::perm::govern_in(base, gate, name, arguments, workspace, policy, strict)
+    let remaining = || {
+        if let Some(decision) =
+            crate::mcp::permission_in(gate, name, arguments, latched_always, policy, strict)
+        {
+            return decision;
         }
-        None => base,
+        if name == "monitor" && crate::tasks::monitor_watch_only(arguments) {
+            return Decision::Run;
+        }
+        // Explore is read-only work. It runs in plan mode and while unattended.
+        // A general spawn stays on the normal gate, so it is never looser than the parent.
+        if crate::subagent::spawn_is_explore(name, arguments) {
+            return Decision::Run;
+        }
+        // A routine's steps each meet this gate inside the run, so starting one
+        // asks nothing. Plan mode still refuses it.
+        if name == crate::tools::run_routine::NAME && !gate.readonly_session {
+            return Decision::Run;
+        }
+        let base = if auto_backup_covered && !gate.attended && !strict {
+            Decision::Run
+        } else {
+            decide_in(gate, name, latched_always, desk, strict)
+        };
+        match policy {
+            Some(policy) => {
+                crate::perm::govern_in(base, gate, name, arguments, workspace, policy, strict)
+            }
+            None => base,
+        }
+    };
+    let decision = remaining();
+    match (missing_consent, decision) {
+        // A refusal by the user's own policy takes precedence: asking for the
+        // action in chat would not allow it.
+        (Some(_), denied @ Decision::Refuse(_)) => denied,
+        (Some(reason), Decision::Run) => Decision::Refuse(reason),
+        (None, decision) => decision,
     }
 }
 
@@ -691,7 +752,7 @@ mod tests {
 
     #[test]
     fn a_code_tab_first_turn_runs_cargo_test() {
-        // The Code tab's first message runs as Chat (not read-only), with an
+        // Project chat's first message runs as Chat (not read-only), with an
         // approvals setting that asks nobody about a soft step.
         let ws = std::path::Path::new("/home/user/my-app");
         let args = r#"{"command":"cargo test"}"#;

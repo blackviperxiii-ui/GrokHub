@@ -62,9 +62,9 @@ fn main() -> ExitCode {
         }
     };
 
-    let out = opts.out.unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(REGRESSIONS_DIR)
-    });
+    let out = opts
+        .out
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(REGRESSIONS_DIR));
     match write_case(&out, &case) {
         Ok(path) => {
             println!("{}", path.display());

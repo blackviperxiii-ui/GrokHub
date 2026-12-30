@@ -119,6 +119,7 @@ export const NyxDock = memo(function NyxDock({
   const slot = useRailSlot({
     id: "nyx",
     priority: 1,
+    displayPriority: -3,
     value: "core",
     hasContent: wide,
     minHeight: 280,

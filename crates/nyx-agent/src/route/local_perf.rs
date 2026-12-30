@@ -8,8 +8,9 @@ use std::sync::{Mutex, OnceLock};
 
 use nyx_core::local_setup::Hardware;
 
-/// Default idle unload: free the model after this many seconds with no calls.
-pub const IDLE_UNLOAD_SECS: u64 = 600;
+/// Default idle unload: free the model (and release VRAM/RAM) after 20 minutes
+/// with no calls (configurable 1–240 min or Never unload).
+pub const IDLE_UNLOAD_SECS: u64 = 1_200;
 
 /// Runtime knobs passed into `llama-server` / context caps.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,7 +267,8 @@ mod tests {
         assert_eq!(d.n_gpu_layers, 99);
         assert_eq!(d.ctx, 16_384);
         assert!(d.flash_attn && d.kv_cache_q8);
-        assert_eq!(d.idle_unload_secs, 600);
+        assert_eq!(d.idle_unload_secs, IDLE_UNLOAD_SECS);
+        assert_eq!(d.idle_unload_secs, 1_200);
         assert_eq!(d.threads, 16);
 
         // NVIDIA 8 GB
@@ -304,9 +306,12 @@ mod tests {
 
     #[test]
     fn idle_unload_fires_after_timeout() {
-        assert!(!idle_unload_due(100, 699, 600));
-        assert!(idle_unload_due(100, 700, 600));
-        assert!(idle_unload_due(100, 1_000, 600));
+        assert!(!idle_unload_due(100, 1_299, IDLE_UNLOAD_SECS));
+        assert!(idle_unload_due(100, 1_300, IDLE_UNLOAD_SECS));
+        assert!(idle_unload_due(100, 2_000, IDLE_UNLOAD_SECS));
+        // Custom configured timeout (e.g. 15 min = 900 s) is honored.
+        assert!(!idle_unload_due(100, 999, 900));
+        assert!(idle_unload_due(100, 1_000, 900));
     }
 
     #[test]

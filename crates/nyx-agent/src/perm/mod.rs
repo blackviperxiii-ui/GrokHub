@@ -454,19 +454,16 @@ fn tool_kind(name: &str) -> Option<Tool> {
         "run_terminal_command" => Some(Tool::Bash),
         "read_file" | "list_dir" => Some(Tool::Read),
         "grep" | "glob" => Some(Tool::Grep),
-        "write" | "search_replace" => Some(Tool::Edit),
+        n if crate::tools::file_ops::is_file_change(n) => Some(Tool::Edit),
         _ => None,
     }
 }
 
 fn command_arg(arguments: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    let text = value.get("command")?.as_str()?.trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    let text = crate::tools::shell::command_with_dir(&value)?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn collect_paths(name: &str, arguments: &str) -> Vec<String> {
@@ -476,11 +473,10 @@ fn collect_paths(name: &str, arguments: &str) -> Vec<String> {
     let keys: &[&str] = match name {
         "read_file" => &["target_file"],
         "list_dir" | "grep" | "glob" => &["path"],
-        "write" => &["path", "file_path", "target_file"],
-        "search_replace" => &["file_path", "path", "target_file"],
-        _ => &[],
+        _ => crate::tools::file_ops::path_keys(name),
     };
-    let mut paths = Vec::new();
+    let mut paths = crate::tools::file_ops::changed_paths(name, &value);
+    paths.retain(|path| path != ".");
     for key in keys {
         if let Some(text) = value.get(*key).and_then(|item| item.as_str()) {
             let text = text.trim();

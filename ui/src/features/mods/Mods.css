@@ -1,25 +1,158 @@
-/* The open mod's drawer beside the list: up to 340 wide, 16 apart. It
- * shrinks before the page scrolls sideways, and on a phone it stacks above
- * the list so the mod the user opened is what they see. */
+/* The open mod's drawer beside the list scales fluidly and shrinks before
+ * the page scrolls sideways; on narrow containers it stacks above the list. */
 .mods-browse.has-drawer {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 340px);
-  gap: 16px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, clamp(300px, 28cqi, 400px));
+  gap: var(--space-16);
   align-items: start;
 }
 
-@container page (max-width: 720px) {
+.mods-drawer.card {
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  gap: var(--space-12);
+  padding: var(--space-16);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--elev-2);
+  position: sticky;
+  top: 0;
+  min-width: 0;
+}
+
+.mods-drawer-head {
+  align-items: flex-start;
+  flex-wrap: nowrap;
+  gap: var(--space-8);
+}
+
+.mods-drawer-head h3 {
+  margin: 0;
+  min-width: 0;
+  font-size: var(--font-prose);
+  line-height: var(--lh-prose);
+  overflow-wrap: anywhere;
+}
+
+.mods-drawer-head button {
+  flex: none;
+}
+
+.mods-drawer-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-8);
+}
+
+.mods-drawer-meta .card-status {
+  margin: 0;
+}
+
+.mods-drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding-top: var(--space-12);
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+
+.mods-section-label {
+  margin: 0;
+  font-family: var(--font-family-display);
+  font-size: var(--font-caption);
+  font-weight: 600;
+  line-height: var(--lh-caption);
+  letter-spacing: var(--tracking-eyebrow);
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.mods-drawer-text {
+  margin: 0;
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  overflow-wrap: anywhere;
+}
+
+.mods-file-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding: var(--space-12);
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  min-width: 0;
+}
+
+.mods-file-item > strong {
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  overflow-wrap: anywhere;
+}
+
+.mods-file-item > .card-status {
+  margin: 0;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.mods-drawer .mods-file-item .mods-row-actions {
+  justify-content: flex-start;
+}
+
+.mods-drawer .empty {
+  margin: 0;
+  padding: var(--space-12);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  text-align: center;
+}
+
+@container page (max-width: 960px) {
   .mods.page-shell .mods-browse.has-drawer {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .mods.page-shell .mods-browse.has-drawer > .mods-drawer {
     order: -1;
+    position: static;
   }
 }
 
 .mods-row-body {
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.mods-row-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-4) var(--space-8);
+  min-width: 0;
+}
+
+.mods-author {
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+}
+
+.mods-row-meta {
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  font-variant-numeric: tabular-nums;
 }
 
 .mods-open-fallback {
@@ -27,7 +160,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-8);
   max-width: 100%;
 }
 
@@ -47,8 +180,22 @@
 
 .mods-rail-head {
   display: flex;
-  justify-content: flex-end;
-  margin-bottom: 8px;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding-bottom: var(--space-8);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 0;
+}
+
+.mods-rail-title {
+  font-family: var(--font-family-display);
+  font-size: var(--font-caption);
+  font-weight: 600;
+  line-height: var(--lh-caption);
+  letter-spacing: var(--tracking-eyebrow);
+  text-transform: uppercase;
+  color: var(--muted);
 }
 
 .mods-rail .mods-rail-head button {
@@ -59,5 +206,58 @@
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 8px;
+  gap: var(--space-8);
+  padding: var(--space-24) var(--space-16);
+  background: var(--panel);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
 }
+
+.mods-empty .empty {
+  margin: 0;
+}
+
+.mods-installed-row {
+  align-self: stretch;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  align-items: center;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--elev-1);
+}
+
+.mods-installed-row[aria-current="true"] {
+  border-color: var(--red);
+  background: color-mix(in srgb, var(--selected) 70%, var(--panel));
+  box-shadow: var(--elev-2);
+}
+
+:root[data-theme="light"] .mods-installed-row[aria-current="true"] {
+  background: var(--red-wash);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .mods-installed-row[aria-current="true"] {
+    background: var(--red-wash);
+  }
+}
+
+.mods-foryou-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  min-width: 0;
+}
+
+.mods-foryou-game {
+  margin: 0;
+  font-size: var(--font-caption);
+  line-height: var(--lh-caption);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+

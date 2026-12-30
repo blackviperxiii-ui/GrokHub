@@ -45,6 +45,7 @@ fn release_checks_model_drafter_mmproj_and_starting() {
         ngl: 0,
         all_layers: 32,
         n_cpu_moe: None,
+        expert_part: None,
         experts_mb: None,
         fallback_offload: None,
         ctx: 4096,
@@ -53,7 +54,7 @@ fn release_checks_model_drafter_mmproj_and_starting() {
         cpu_threads: 4,
         threads_batch: None,
         flash_attn: false,
-        mlock: false,
+        load: Default::default(),
         ple: None,
         rocm_table: false,
         device: None,
@@ -71,6 +72,7 @@ fn release_checks_model_drafter_mmproj_and_starting() {
             mb: 512,
             off_gpu_flag: true,
         })),
+        batch: None,
     };
 
     let resident = Resident {

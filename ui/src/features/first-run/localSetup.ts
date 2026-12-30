@@ -57,14 +57,13 @@ export function plan(view: LocalAiView, library: LibraryView): Plan {
   const id = view.picker.selected;
   const row = rowOf(library, id);
   if (!row) return { kind: "nothing" };
+  const needsEngine = view.engine.state !== "ready" || view.engine.needsUpdate === true;
   if (row.state === "downloaded" || row.state === "inUse") {
-    return view.engine.state === "ready"
-      ? { kind: "ready" }
-      : { kind: "get", id, size: "", engine: true };
+    return needsEngine ? { kind: "get", id, size: "", engine: true } : { kind: "ready" };
   }
   if (row.state === "wontRun") return { kind: "nothing" };
   const size = view.picker.models.find((m) => m.id === id)?.size ?? "";
-  return { kind: "get", id, size, engine: view.engine.state !== "ready" };
+  return { kind: "get", id, size, engine: needsEngine };
 }
 
 /** What the welcome says about the download before it starts: the pick's size,

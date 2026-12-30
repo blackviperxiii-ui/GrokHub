@@ -8,10 +8,10 @@ pub mod adult_guard;
 pub mod agent_tasks;
 pub mod agent_team;
 pub mod amr;
+pub mod anticipation;
 pub mod app_json;
 pub mod app_lock;
 pub mod at_context;
-pub mod anticipation;
 pub mod attach;
 pub mod audio_check;
 pub mod auto_fix;
@@ -24,6 +24,7 @@ pub mod autotune;
 pub mod backup_nudge;
 pub mod battlenet;
 pub mod battlenet_api;
+pub mod bg_runs;
 pub mod bg_task;
 pub mod blender;
 pub mod blueprint_catalog;
@@ -110,9 +111,12 @@ pub mod gguf_scan;
 pub mod git_cmd;
 pub mod goal;
 pub mod governor;
+pub mod gpu_arch;
+pub mod gpu_list;
 pub mod greeting;
 pub mod grok_loop;
 pub mod hands;
+pub mod hardware_tier;
 pub mod harness_view;
 pub mod health;
 pub mod heartbeat;
@@ -131,8 +135,10 @@ pub mod hub_mode;
 pub mod matter_bridge;
 pub mod matter_sidecar;
 pub mod recap;
+pub mod reply_code;
 pub mod thread_otbr;
 pub use nyx_proto::hub_sync;
+pub mod creative_moments;
 pub mod hygiene;
 pub mod ideas;
 pub mod image_engine;
@@ -156,6 +162,7 @@ pub mod learning;
 pub mod live_coaching;
 pub mod local_discover;
 pub mod local_draft;
+pub mod local_fit;
 pub mod local_governor;
 pub mod local_hw_fit;
 pub mod local_model_news;
@@ -166,6 +173,7 @@ pub mod local_refusal;
 pub mod local_setup;
 pub mod local_skills;
 pub mod local_starter;
+pub mod local_sysmem;
 pub mod mcp_catalog;
 pub mod mcp_oauth;
 pub mod md;
@@ -204,13 +212,16 @@ pub mod panel_spec;
 pub mod paths;
 pub mod pc_health;
 pub mod pc_health_advice;
+pub mod pdf_text;
 pub mod personal_locations;
 pub mod personality;
 pub mod pii;
 pub mod pkce;
 pub mod playbook;
+pub mod playbook_draft;
 pub mod print3d;
 pub mod print_alerts;
+pub mod print_ledger;
 pub mod proactive;
 pub mod proactive_auto;
 pub mod proc_util;
@@ -220,6 +231,8 @@ pub mod pulse;
 pub mod pulse_auto;
 pub mod pulse_diversity;
 pub mod pulse_ideas;
+pub mod pulse_models;
+pub mod pulse_print3d;
 pub mod pulse_sources;
 pub mod pulse_starter;
 pub mod pulse_weather;
@@ -239,6 +252,8 @@ pub mod review;
 pub mod review_pass;
 pub mod rewind;
 pub mod rhythm;
+pub mod rocm_engine;
+pub mod route_telemetry;
 pub mod routine;
 pub mod run_metrics;
 pub mod runtime_download;
@@ -274,6 +289,7 @@ pub mod systems_brief;
 pub mod talk;
 pub mod task;
 pub mod telephony;
+pub mod temporal_memory;
 pub mod test_support;
 pub mod thread_tab;
 pub mod tool_engine;
@@ -326,8 +342,8 @@ pub use ask_offers::{
     WINDOW_MS as ASK_OFFER_WINDOW_MS,
 };
 pub use at_context::{
-    find_at_refs, AtKind, AtRef, Typed, ATTACHED_CONTEXT_HEADER, ATTACHED_TOTAL_CAP,
-    FOLDER_ENTRY_CAP, GIT_COMMIT_CAP,
+    attach_at_context_with, find_at_refs, read_symbol_snippet, resolve_symbol_ctags, AtKind, AtRef,
+    Typed, ATTACHED_CONTEXT_HEADER, ATTACHED_TOTAL_CAP, FOLDER_ENTRY_CAP, GIT_COMMIT_CAP,
 };
 pub use attach::{
     append_composer, attach_chip_label, attach_kind, attach_name, attach_prompt_line,
@@ -428,7 +444,7 @@ pub use chat_view::{
     chat_find_step, cluster_gap, collapse_exact_repeat, effective_thought_fold,
     is_skill_saved_mark, is_workload_user, merge_thinking, merge_thinking_capped, message_origin,
     prompt_echo_index, quote_for_reply, refresh_last_stretch, scrolled_off_tail, scrub_thought,
-    session_thoughts_start_collapsed, stretch_saved_skill, strip_known_prompt_echo,
+    session_thoughts_start_collapsed, split_thought, stretch_saved_skill, strip_known_prompt_echo,
     strip_prompt_echo, strip_thinking, thought_body_key, thought_control_act,
     thought_fold_controls, thought_fold_draws, thought_fold_transition, thought_shows_acts,
     thought_shows_label, visible_chat, visible_chat_refs, visible_turn_count,
@@ -586,14 +602,15 @@ pub use imagine::{
     parse_video_job_status, parse_video_request_id, parse_video_url, pick_fresh_seed,
     retired_imagine_model, try_imagine_video_body, validate_video_keyframes, video_bytes_data_uri,
     video_failure_detail, video_moderation_blocked, video_request_body, video_resolution_for,
-    wall_can_paint, wall_curate_seed, wall_due, wall_evict, wall_gif_from_generation, wall_mark_legacy_saved, ImageEditReq,
-    ImageGenerationReq, ImagineKind, ImagineMediaClick, ImagineSpec, ImagineToolboxDock,
-    ImagineVideoOp, ImagineWall, MediaSourceRef, ReferenceAudio, StorageOptions, VideoBodyReq,
-    VideoJobStatus, VideoKeyframe, WallGif, WallSeed, WallSlot, DEFAULT_IMAGINE_MODEL,
-    DEFAULT_VIDEO_MODEL, FALLBACK_IMAGINE_MODEL, FALLBACK_VIDEO_MODEL, IMAGINE_API_ASPECTS,
-    IMAGINE_ASPECTS, IMAGINE_IMAGE_MODELS, IMAGINE_QUALITIES, IMAGINE_STYLES, IMAGINE_TOOLBOX_PAD,
-    IMAGINE_VIDEO_DURS, IMAGINE_VIDEO_MODELS, IMAGINE_VIDEO_RES, IMAGINE_WALL_GAP,
-    MASK_PROMPT_NOTE, MAX_VIDEO_KEYFRAMES, WALL_GIF_EVERY_MS, WALL_GIF_MAX, WALL_SEEDS,
+    wall_can_paint, wall_curate_seed, wall_due, wall_evict, wall_gif_from_generation,
+    wall_mark_legacy_saved, ImageEditReq, ImageGenerationReq, ImagineKind, ImagineMediaClick,
+    ImagineSpec, ImagineToolboxDock, ImagineVideoOp, ImagineWall, MediaSourceRef, ReferenceAudio,
+    StorageOptions, VideoBodyReq, VideoJobStatus, VideoKeyframe, WallGif, WallSeed, WallSlot,
+    DEFAULT_IMAGINE_MODEL, DEFAULT_VIDEO_MODEL, FALLBACK_IMAGINE_MODEL, FALLBACK_VIDEO_MODEL,
+    IMAGINE_API_ASPECTS, IMAGINE_ASPECTS, IMAGINE_IMAGE_MODELS, IMAGINE_QUALITIES, IMAGINE_STYLES,
+    IMAGINE_TOOLBOX_PAD, IMAGINE_VIDEO_DURS, IMAGINE_VIDEO_MODELS, IMAGINE_VIDEO_RES,
+    IMAGINE_WALL_GAP, MASK_PROMPT_NOTE, MAX_VIDEO_KEYFRAMES, WALL_GIF_EVERY_MS, WALL_GIF_MAX,
+    WALL_SEEDS,
 };
 pub use inhabit::{can_inhabit, inhabit_bundle_usable, inhabit_ready, InhabitBundle};
 pub use journal::{

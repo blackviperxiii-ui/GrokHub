@@ -61,10 +61,14 @@ pub struct ShellSettings {
     /// chat. Off until the person turns it on. Same camelCase key as the
     /// cabin (`alwaysCollapseThoughts`).
     pub always_collapse_thoughts: bool,
-    /// Settings → Defaults → Show thinking. Off until the person turns it on,
-    /// so a Hangout reply does not open a Thought process card. A Code
+    /// Settings → Defaults → Show thinking. On by default; the person can
+    /// turn it off, so a Hangout reply opens no Thought process card. A Code
     /// session still shows its thoughts.
     pub show_thinking: bool,
+    /// The one-time move of `show_thinking` to its on-by-default value has
+    /// run. Works as `desktop_control_migrated` does.
+    #[serde(default)]
+    pub show_thinking_migrated: bool,
     /// Settings → Let Grok control the desktop. On by default wherever the
     /// platform can do it; the person can turn it off.
     pub desktop_control: bool,
@@ -380,7 +384,8 @@ impl Default for ShellSettings {
             workspace: String::new(),
             approvals: Approvals::Always,
             always_collapse_thoughts: false,
-            show_thinking: false,
+            show_thinking: true,
+            show_thinking_migrated: true,
             desktop_control: crate::capabilities::current().desktop_control,
             desktop_control_migrated: true,
             bot_desktop: false,
@@ -491,6 +496,12 @@ pub fn load(config_dir: &Path) -> ShellSettings {
         settings.desktop_control_migrated = true;
         let _ = save(config_dir, &settings);
     }
+    // Show thinking became on by default the same way.
+    if readable && !settings.show_thinking_migrated {
+        settings.show_thinking = true;
+        settings.show_thinking_migrated = true;
+        let _ = save(config_dir, &settings);
+    }
     // Adults-only already on from before the 18+ check: that was the person's
     // own opt-in, as the cabin reads it.
     if settings.explicit_personalities {
@@ -580,7 +591,8 @@ mod tests {
                 workspace: String::new(),
                 approvals: Approvals::Always,
                 always_collapse_thoughts: false,
-                show_thinking: false,
+                show_thinking: true,
+                show_thinking_migrated: true,
                 desktop_control: true,
                 desktop_control_migrated: true,
                 bot_desktop: false,
@@ -640,6 +652,7 @@ mod tests {
             approvals: Approvals::Always,
             always_collapse_thoughts: true,
             show_thinking: true,
+            show_thinking_migrated: true,
             desktop_control: true,
             desktop_control_migrated: true,
             bot_desktop: true,
@@ -737,9 +750,36 @@ mod tests {
         assert!(!load(&dir).always_collapse_thoughts);
         std::fs::write(path(&dir), r#"{"alwaysCollapseThoughts":true}"#).expect("write");
         assert!(load(&dir).always_collapse_thoughts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn show_thinking_is_on_and_an_older_off_moves_to_on_once() {
+        let dir = temp_dir("thinking-migrate");
+        assert!(load(&dir).show_thinking, "a new install");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            path(&dir),
+            r#"{"closeToTray":false,"showThinking":false,"desktopControl":false,"desktopControlMigrated":true}"#,
+        )
+        .expect("write");
+        let moved = load(&dir);
+        assert!(moved.show_thinking);
+        assert!(!moved.close_to_tray);
+        assert!(!moved.desktop_control, "a choice the person already made");
+        let raw = std::fs::read_to_string(path(&dir)).expect("read");
+        assert!(raw.contains("\"showThinking\": true"), "{raw}");
+        assert!(raw.contains("\"showThinkingMigrated\": true"), "{raw}");
+        // Turning it off after the move sticks.
+        save(
+            &dir,
+            &ShellSettings {
+                show_thinking: false,
+                ..moved
+            },
+        )
+        .expect("save");
         assert!(!load(&dir).show_thinking);
-        std::fs::write(path(&dir), r#"{"showThinking":true}"#).expect("write");
-        assert!(load(&dir).show_thinking);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -757,7 +797,8 @@ mod tests {
                 workspace: String::new(),
                 approvals: Approvals::Always,
                 always_collapse_thoughts: false,
-                show_thinking: false,
+                show_thinking: true,
+                show_thinking_migrated: true,
                 desktop_control: true,
                 desktop_control_migrated: true,
                 bot_desktop: false,
@@ -869,7 +910,8 @@ mod tests {
                 workspace: String::new(),
                 approvals: Approvals::Auto,
                 always_collapse_thoughts: false,
-                show_thinking: false,
+                show_thinking: true,
+                show_thinking_migrated: true,
                 desktop_control: true,
                 desktop_control_migrated: true,
                 bot_desktop: false,
@@ -913,7 +955,7 @@ mod tests {
     }
 
     /// AC-3: no saved value asks. The old "ask" (and any unknown value)
-    /// loads cleanly as Always, and the Code tab runs `cargo test` on it.
+    /// loads cleanly as Always, and project chat runs `cargo test` on it.
     #[test]
     fn an_old_ask_or_unknown_approvals_value_reads_as_always() {
         let dir = temp_dir("approvals");
@@ -928,7 +970,7 @@ mod tests {
         assert_eq!(load(&dir).approvals, Approvals::Always);
         std::fs::write(path(&dir), r#"{"approvals":"auto"}"#).expect("write");
         assert_eq!(load(&dir).approvals, Approvals::Auto);
-        // The Code tab's gate on the loaded setting: the agent crate's
+        // Project chat's gate on the loaded setting: the agent crate's
         // `a_code_tab_first_turn_runs_cargo_test` runs `cargo test` on it.
         assert_eq!(
             crate::agent::shell_gate(

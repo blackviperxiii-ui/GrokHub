@@ -1,0 +1,324 @@
+/* Home 7: Elevated tile visual system — Fluent 2 / Linear stepped surfaces,
+   crisp hairline borders, Apple HIG concentric radii, semantic status pills,
+   tabular numerals, CSS container queries, subgrid, stretched-link, 5 states. */
+
+:root {
+  --home-tile-pad: 16px;
+  --home-tile-inner-r: 8px;
+  --home-tile-outer-r: calc(var(--home-tile-inner-r) + 6px);
+  --home-surface-1: #121318;
+  --home-surface-2: #181a21;
+  --home-surface-3: #20232d;
+  --home-hairline: color-mix(in srgb, #e5e7eb 14%, transparent);
+  --home-hairline-strong: color-mix(in srgb, #e5e7eb 24%, transparent);
+  --home-pill-live-fg: #6ee7a8;
+  --home-pill-live-bg: rgb(47 158 91 / 0.18);
+  --home-pill-live-border: rgb(74 222 128 / 0.55);
+  --home-pill-warn-fg: #fcd34d;
+  --home-pill-warn-bg: rgb(255 159 26 / 0.16);
+  --home-pill-warn-border: rgb(251 191 36 / 0.58);
+  --home-pill-error-fg: #fca5a5;
+  --home-pill-error-bg: rgb(215 38 61 / 0.2);
+  --home-pill-error-border: rgb(248 113 113 / 0.62);
+  --home-pill-info-fg: #93c5fd;
+  --home-pill-info-bg: rgb(59 130 246 / 0.18);
+  --home-pill-info-border: rgb(96 165 250 / 0.58);
+}
+
+:root[data-theme="light"] {
+  --home-surface-1: #ffffff;
+  --home-surface-2: #f6f7f9;
+  --home-surface-3: #eceef2;
+  --home-hairline: #6b7280;
+  --home-hairline-strong: #4b5563;
+  --home-pill-live-fg: #14532d;
+  --home-pill-live-bg: #dcfce7;
+  --home-pill-live-border: #15803d;
+  --home-pill-warn-fg: #78350f;
+  --home-pill-warn-bg: #fef3c7;
+  --home-pill-warn-border: #b45309;
+  --home-pill-error-fg: #7f1d1d;
+  --home-pill-error-bg: #fee2e2;
+  --home-pill-error-border: #b91c1c;
+  --home-pill-info-fg: #1e3a8a;
+  --home-pill-info-bg: #dbeafe;
+  --home-pill-info-border: #1d4ed8;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    --home-surface-1: #ffffff;
+    --home-surface-2: #f6f7f9;
+    --home-surface-3: #eceef2;
+    --home-hairline: #6b7280;
+    --home-hairline-strong: #4b5563;
+    --home-pill-live-fg: #14532d;
+    --home-pill-live-bg: #dcfce7;
+    --home-pill-live-border: #15803d;
+    --home-pill-warn-fg: #78350f;
+    --home-pill-warn-bg: #fef3c7;
+    --home-pill-warn-border: #b45309;
+    --home-pill-error-fg: #7f1d1d;
+    --home-pill-error-bg: #fee2e2;
+    --home-pill-error-border: #b91c1c;
+    --home-pill-info-fg: #1e3a8a;
+    --home-pill-info-bg: #dbeafe;
+    --home-pill-info-border: #1d4ed8;
+  }
+}
+
+/* Header Customize button */
+.home-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.home-customize-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  min-height: 32px;
+  border: 1px solid var(--home-hairline-strong);
+  border-radius: var(--home-tile-inner-r);
+  background: var(--home-surface-2);
+  color: var(--text);
+  font-size: var(--font-caption);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.home-customize-btn:hover,
+.home-customize-btn:focus-visible {
+  border-color: var(--red);
+  background: var(--home-surface-3);
+}
+
+/* Elevated tiles: stepped surface, 1px hairline border, concentric radii, container queries */
+.home.page-shell .home-tile {
+  position: relative;
+  padding: var(--home-tile-pad);
+  border: 1px solid var(--home-hairline);
+  border-radius: var(--home-tile-outer-r);
+  background: var(--home-surface-1);
+  container-type: inline-size;
+  container-name: tile;
+}
+
+.home.page-shell .home-tile:not(.objective-tile) {
+  border: 1px solid var(--home-hairline);
+  background: linear-gradient(180deg, var(--home-surface-2), var(--home-surface-1));
+}
+
+:root[data-theme="light"] .home.page-shell .home-tile:not(.objective-tile) {
+  border-color: var(--home-hairline);
+  background: var(--home-surface-1);
+}
+
+.home.page-shell .home-tile:hover {
+  border-color: var(--home-hairline-strong);
+}
+
+.home.page-shell .home-tile.objective-tile {
+  border: 1px solid color-mix(in srgb, var(--red) 72%, var(--home-hairline-strong));
+  border-radius: var(--home-tile-outer-r);
+  background:
+    linear-gradient(
+      160deg,
+      color-mix(in srgb, var(--amber) 9%, transparent),
+      color-mix(in srgb, var(--amber) 3%, transparent) 55%,
+      transparent
+    ),
+    var(--home-surface-2);
+}
+
+/* Concentric inner radius for controls & nested frames inside a tile */
+.home.page-shell .home-tile button:not(.home-go),
+.home.page-shell .home-tile .home-row,
+.home.page-shell .home-tile .xp-track {
+  border-radius: var(--home-tile-inner-r);
+}
+
+/* Tile header with Lucide icon + semantic pill */
+.home.page-shell .home-tile h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--font-caption);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.home-tile-heading-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-tile-icon {
+  flex: none;
+  color: var(--muted);
+}
+
+.home-tile.objective-tile .home-tile-icon {
+  color: var(--warn-text);
+}
+
+/* Semantic status pills (WCAG 2.2 AA contrast in dark and light themes) */
+.home-tag {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--home-pill-info-border);
+  background: var(--home-pill-info-bg);
+  color: var(--home-pill-info-fg);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.home-tag.tag-live {
+  border-color: var(--home-pill-live-border);
+  background: var(--home-pill-live-bg);
+  color: var(--home-pill-live-fg);
+}
+
+.home-tag.tag-warn {
+  border-color: var(--home-pill-warn-border);
+  background: var(--home-pill-warn-bg);
+  color: var(--home-pill-warn-fg);
+}
+
+.home-tag.tag-error {
+  border-color: var(--home-pill-error-border);
+  background: var(--home-pill-error-bg);
+  color: var(--home-pill-error-fg);
+}
+
+.home-tag.tag-info {
+  border-color: var(--home-pill-info-border);
+  background: var(--home-pill-info-bg);
+  color: var(--home-pill-info-fg);
+}
+
+/* Tabular numerals on counters, FPS, timers, temps, metrics */
+.home-big,
+.home-count,
+.home-pair > :last-child,
+.home-stale,
+.home-stale-pill,
+.xp-line,
+.tiles-hub-preview-metric,
+.tiles-hub-preview-val {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Stretched-link click-through without nesting interactive controls */
+.home-tile .home-go.home-stretched {
+  position: static;
+}
+
+.home-tile .home-go.home-stretched::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  z-index: 1;
+}
+
+.home-tile .home-buttons,
+.home-tile .home-rows,
+.home-tile .home-tile-retry,
+.home-tile .goal-follow-up {
+  position: relative;
+  z-index: 2;
+}
+
+/* 5 standard tile states */
+.home-tile[data-tile-state="live"] .home-tile-refresh-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--home-pill-live-fg);
+  opacity: 0.75;
+}
+
+.home-tile.is-degraded {
+  opacity: 0.8;
+  border-style: dashed;
+}
+
+.home-tile.is-error {
+  border-color: var(--home-pill-error-border);
+}
+
+.home-tile-state-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 6px;
+}
+
+.home-stale-pill {
+  margin-left: 0;
+  text-transform: none;
+  font-weight: 600;
+}
+
+/* Container Queries: compact tile layout */
+@container tile (max-width: 220px) {
+  .home-tile h3 {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .home-big {
+    font-size: clamp(1.1rem, 8cqi, 1.5rem);
+  }
+}
+
+/* Subgrid support for aligned tile content stacks and gallery cards */
+@supports (grid-template-rows: subgrid) {
+  .home-grid-row {
+    display: contents;
+  }
+
+  .tiles-hub-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 12px;
+  }
+
+  .tiles-hub-card {
+    display: grid;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home.page-shell .home-tile,
+  .home-customize-btn {
+    transition: none;
+  }
+}
+
+:root[data-reduce-motion="true"] .home.page-shell .home-tile,
+:root[data-reduce-motion="true"] .home-customize-btn {
+  transition: none;
+}

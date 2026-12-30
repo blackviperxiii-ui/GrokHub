@@ -7,8 +7,8 @@
 //! load this computer measured.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Why a switch costs no cache this call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

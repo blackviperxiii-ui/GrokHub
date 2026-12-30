@@ -342,7 +342,7 @@ pub fn audio_view(f: &AudioFacts) -> TileView {
         };
         return TileView::ready(text)
             .rows(rows)
-            .button("Voice settings", TileAction::settings("general"));
+            .button("Voice settings", TileAction::settings("localAi"));
     }
     let mic = pick(&f.inputs);
     let out = pick(&f.outputs);
@@ -372,7 +372,7 @@ pub fn audio_view(f: &AudioFacts) -> TileView {
     }
     TileView::ready(text)
         .rows(rows)
-        .button("Voice settings", TileAction::settings("general"))
+        .button("Voice settings", TileAction::settings("localAi"))
 }
 
 /// The streaming app open on this PC, from its process name.
@@ -446,27 +446,30 @@ pub fn stream_view(f: &StreamFacts) -> TileView {
     if f.online.is_none() {
         v = v.button("Watch internet", TileAction::turn_on("net_log"));
     }
-    v.button("Voice settings", TileAction::settings("general"))
+    v.button("Voice settings", TileAction::settings("localAi"))
 }
 
 /// Minutes of play before the Session Timer suggests a break.
 pub const BREAK_MIN: u64 = 90;
 
 /// When the current play session started. Fed one sample at a time with
-/// the running game (a Steam app id, or 0 for a game the guard sees by
-/// process name only); a change of game starts the clock again.
+/// the running game (a Steam app id or another game identity); a change of
+/// game starts the clock again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SessionClock {
-    pub game: Option<u32>,
+pub struct SessionClock<G = u32> {
+    pub game: Option<G>,
     pub started_ms: Option<u64>,
 }
 
-impl SessionClock {
-    pub fn note(&mut self, game: Option<u32>, now: u64) {
+impl<G: PartialEq> SessionClock<G> {
+    /// True when the running game changed.
+    pub fn note(&mut self, game: Option<G>, now: u64) -> bool {
         if game != self.game {
+            self.started_ms = game.as_ref().map(|_| now);
             self.game = game;
-            self.started_ms = game.map(|_| now);
+            return true;
         }
+        false
     }
 }
 
@@ -535,6 +538,8 @@ pub fn hype_line_view(personality: Option<&str>, now: u64) -> TileView {
 /// One Pulse card a feed tile lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedItem {
+    /// The Pulse card's id.
+    pub id: String,
     pub title: String,
     pub at_ms: u64,
     /// The card's first source link, when it has one.
@@ -555,6 +560,7 @@ pub fn feed_items(cards: &[crate::UpdateCard], module: &str) -> Vec<FeedItem> {
         .iter()
         .filter(|c| ours(c) && c.status != crate::UpdateStatus::Dismissed)
         .map(|c| FeedItem {
+            id: c.id.clone(),
             title: c.title.clone(),
             at_ms: c.created_at,
             link: c.citations.first().cloned(),
@@ -597,6 +603,7 @@ pub fn feed_view(module: &str, on: bool, items: &[FeedItem], now: u64) -> TileVi
     };
     let open = |i: &FeedItem| match &i.link {
         Some(url) if url.starts_with("https://") => TileAction::OpenUrl { url: url.clone() },
+        _ if !i.id.is_empty() => TileAction::nav_to("pulse", &i.id),
         _ => TileAction::nav("pulse"),
     };
     let rows = items
@@ -633,9 +640,20 @@ fn until(at: u64, now: u64) -> String {
     }
 }
 
+fn day_part(hour: u32) -> &'static str {
+    match hour {
+        5..=11 => "this morning",
+        12..=16 => "this afternoon",
+        17..=23 => "tonight",
+        _ => "overnight",
+    }
+}
+
 /// The automations due in the next [`TONIGHT_HOURS`], soonest first, from
-/// `(name, next run in unix ms)` pairs of the ones switched on.
-pub fn tonight_view(due: &[(String, u64)], now: u64) -> TileView {
+/// `(name, next run in unix ms)` pairs of the ones switched on. Named for
+/// the part of the local day when every one falls in it.
+pub fn tonight_view(due: &[(String, u64)], clock: crate::organs::LocalClock) -> TileView {
+    let now = clock.now_ms;
     let end = now + TONIGHT_HOURS * 3_600_000;
     let mut soon: Vec<&(String, u64)> = due
         .iter()
@@ -658,10 +676,18 @@ pub fn tonight_view(due: &[(String, u64)], now: u64) -> TileView {
                 .on_tap(TileAction::nav("automations"))
         })
         .collect();
-    let big = match soon.len() {
-        1 => "1 tonight".to_string(),
-        n => format!("{n} tonight"),
+    let current = day_part(clock.hour);
+    let same_part = soon.iter().all(|(_, at)| {
+        let minutes = u64::from(clock.hour) * 60 + u64::from(clock.minute) + (*at - now) / 60_000;
+        let part = day_part(((minutes / 60) % 24) as u32);
+        part == current || (current == "tonight" && part == "overnight" && minutes < 29 * 60)
+    });
+    let when = if same_part {
+        current
+    } else {
+        "in the next 12 hours"
     };
+    let big = format!("{} {when}", soon.len());
     TileView::ready(TileText::new(
         big,
         format!("Next: {first} {}", until(*first_at, now)),
@@ -704,7 +730,7 @@ pub fn waiting_view() -> TileView {
     TileView::empty(
         "Your mic and output device show here",
         "Voice settings",
-        TileAction::settings("general"),
+        TileAction::settings("localAi"),
     )
 }
 
@@ -812,14 +838,27 @@ mod tests {
             ("Weekly report".to_string(), NOW + 30 * hour),
             ("Missed".to_string(), NOW - hour),
         ];
-        let v = tonight_view(&due, NOW);
+        let at = |h: u32| {
+            let mut c = crate::organs::LocalClock::at_offset(NOW, 0);
+            c.hour = h;
+            c.minute = 0;
+            c
+        };
+        let v = tonight_view(&due, at(19));
         assert_eq!(v.text.big, "2 tonight");
+        assert_eq!(tonight_view(&due, at(7)).text.big, "2 this morning");
+        assert_eq!(tonight_view(&due, at(13)).text.big, "2 this afternoon");
+        assert_eq!(tonight_view(&due, at(1)).text.big, "2 overnight");
+        assert_eq!(
+            tonight_view(&due, at(10)).text.big,
+            "2 in the next 12 hours"
+        );
         assert_eq!(v.text.caption, "Next: Raid reminder in 30 min");
         let names: Vec<&str> = v.rows.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(names, ["Raid reminder", "Patch notes digest"]);
         assert_eq!(v.rows[1].value, "in 3 h");
         assert!(v.buttons[0].primary);
-        let empty = tonight_view(&due[2..], NOW);
+        let empty = tonight_view(&due[2..], at(19));
         assert_eq!(empty.state, TileState::Empty);
         assert_eq!(empty.buttons.len(), 1);
         assert_eq!(empty.buttons[0].action, TileAction::ask(HOME_CHIPS[3]));
@@ -893,11 +932,13 @@ mod tests {
         assert_eq!(quiet.text.big, "All caught up");
         let items = [
             FeedItem {
+                id: "card-hades".into(),
                 title: "Hades: 2 to 100%".into(),
                 at_ms: NOW - 3_600_000,
                 link: Some("https://steamcommunity.com/app/1145360/guides/".into()),
             },
             FeedItem {
+                id: "card-older".into(),
                 title: "Older".into(),
                 at_ms: NOW - 86_400_000 * 2,
                 link: Some("javascript:alert(1)".into()),
@@ -909,7 +950,7 @@ mod tests {
         assert!(matches!(v.buttons[0].action, TileAction::OpenUrl { .. }));
         assert_eq!(
             v.rows[1].tap,
-            Some(TileAction::nav("pulse")),
+            Some(TileAction::nav_to("pulse", "card-older")),
             "only https links open"
         );
     }

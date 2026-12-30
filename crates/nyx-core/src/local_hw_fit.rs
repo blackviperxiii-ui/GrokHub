@@ -1,10 +1,8 @@
 //! Hardware fit for the router: which catalog models and added GGUFs can run
 //! here, and about how fast. Pure wrapper over the picker's [`score`],
-//! [`speed_here`], and [`own_speed_on`]. Nothing routes on this yet.
+//! [`BenchCache::speed`], and [`own_speed_on`]. Nothing routes on this yet.
 
-use crate::local_picker::{
-    own_speed_on, score, speed_here, AutoFile, BenchCache, Bucket, Pick, Profile,
-};
+use crate::local_picker::{own_speed_on, score, AutoFile, BenchCache, Bucket, Pick, Profile};
 use crate::local_setup::LocalModel;
 
 /// One model's fit and estimated speed on this machine.
@@ -50,7 +48,7 @@ fn from_pick(profile: &Profile, pick: &Pick, bench: &BenchCache) -> HwFit {
     HwFit {
         id: pick.model.id.to_string(),
         bucket: pick.bucket,
-        est_tok_s: speed_here(profile, pick.model, bench.get(pick.model.id)),
+        est_tok_s: bench.speed(profile, pick.model),
         reason: pick.reason.clone(),
     }
 }

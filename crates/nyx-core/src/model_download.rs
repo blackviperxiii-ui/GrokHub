@@ -8,7 +8,10 @@
 //!
 //! On disk, under the models folder:
 //! - `<file>.part` while it downloads (kept on pause or a failed connection, so it resumes);
-//! - `<file>` once the hash matches;
+//! - `<file>` once the hash matches. A model of several files keeps each
+//!   checked file as its `.part` until all are checked, then moves them in
+//!   together, the entry file last;
+//! - `quarantine/<file>.bad-checksum` for a file whose hash didn't match;
 //! - `installed.json`, the [`Installed`] record of the last chat model (or
 //!   drafter, in its own folder) that finished.
 //!
@@ -25,6 +28,9 @@ use sha2::{Digest, Sha256};
 
 use crate::gguf::GgufExpect;
 use crate::local_setup::{FileCheck, LocalModel, ModelKind};
+
+mod hf;
+pub use hf::{download_hf, hf_file_name, HfDownloaded};
 
 pub const INSTALLED_FILE: &str = "installed.json";
 
@@ -457,13 +463,32 @@ pub fn kind_dir(models_dir: &Path, kind: ModelKind) -> PathBuf {
 
 /// Every file of `m` finished and checked in `dir`.
 pub fn complete(dir: &Path, m: &LocalModel) -> bool {
-    if m.shards.is_empty() {
+    let listed = if m.shards.is_empty() {
         final_path(dir, m).is_file() && m.parts.iter().all(|p| dir.join(p.file).is_file())
     } else {
         m.shards.iter().all(|s| {
             fs::metadata(dir.join(s.file)).is_ok_and(|md| md.is_file() && md.len() == s.bytes)
         }) && m.parts.iter().all(|p| dir.join(p.file).is_file())
+    };
+    listed && series_members(m).is_ok_and(|all| all.iter().all(|f| dir.join(f).is_file()))
+}
+
+/// Every file of each split series `m` names (`-00001-of-00003.gguf`),
+/// whether or not the catalog row lists them all.
+fn series_members(m: &LocalModel) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let files: Vec<&str> = if m.shards.is_empty() {
+        vec![m.file]
+    } else {
+        m.shards.iter().map(|s| s.file).collect()
+    };
+    for f in files {
+        if crate::hf_gguf::split_of(f).is_none() || out.iter().any(|o| o == f) {
+            continue;
+        }
+        out.extend(crate::hf_gguf::split_series(f)?);
     }
+    Ok(out)
 }
 
 /// Bytes already on disk from an unfinished download.
@@ -613,6 +638,19 @@ pub enum Progress {
         total: Option<u64>,
     },
     Verifying,
+    /// A split model moved on to part `index` of `count` (1-based).
+    Part {
+        index: usize,
+        count: usize,
+    },
+}
+
+/// " (part 2/3)" for a split model's progress line; empty otherwise.
+pub fn part_label(part: Option<(usize, usize)>) -> String {
+    match part {
+        Some((index, count)) if count > 1 => format!(" (part {index}/{count})"),
+        _ => String::new(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -624,7 +662,8 @@ pub enum Outcome {
     },
     /// Stopped by Cancel; the `.part` is gone.
     Cancelled,
-    /// The hash didn't match; the `.part` is gone so the next try starts clean.
+    /// The hash didn't match; the file moved to `quarantine/` so the next try
+    /// starts clean.
     BadChecksum,
     /// Network or disk trouble at `step`; the `.part` stays so it resumes.
     Failed {
@@ -833,15 +872,80 @@ pub fn preflight_gguf_url(
     Ok(())
 }
 
+/// The hash one file must match.
+#[derive(Clone, Copy)]
+enum Check<'a> {
+    Sha256(&'a str),
+    GitOid(&'a str),
+}
+
+impl From<FileCheck> for Check<'static> {
+    fn from(c: FileCheck) -> Self {
+        match c {
+            FileCheck::Sha256(h) => Check::Sha256(h),
+            FileCheck::GitOid(o) => Check::GitOid(o),
+        }
+    }
+}
+
+impl<'a> Check<'a> {
+    fn of(self, path: &Path) -> (std::io::Result<String>, &'a str) {
+        match self {
+            Check::Sha256(h) => (sha256_file(path), h),
+            Check::GitOid(o) => (git_oid_file(path), o),
+        }
+    }
+}
+
 /// One file of a model's download.
-struct Item {
-    repo: &'static str,
-    rev: &'static str,
-    remote: &'static str,
-    file: &'static str,
-    check: FileCheck,
+struct Item<'a> {
+    repo: &'a str,
+    rev: &'a str,
+    remote: &'a str,
+    file: &'a str,
+    check: Check<'a>,
     bytes: Option<u64>,
     expect: GgufExpect,
+    /// Stop a body that outgrows what the server announced.
+    capped: bool,
+}
+
+/// Whether `fin` is a finished file of the expected size.
+fn finished(fin: &Path, it: &Item) -> Option<u64> {
+    fs::metadata(fin)
+        .ok()
+        .filter(|md| md.is_file() && it.bytes.is_none_or(|b| md.len() == b))
+        .map(|md| md.len())
+}
+
+fn is_gguf(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+}
+
+/// Move every checked `.part` of `staged` into place. `staged` is in publish
+/// order, the entry file last. When one move fails, the ones already moved go
+/// back to `.part`, so a retry publishes the whole set.
+fn publish(staged: &[PathBuf]) -> Result<(), Outcome> {
+    for (i, fin) in staged.iter().enumerate() {
+        if let Err(e) = fs::rename(part_of(fin), fin) {
+            for done in &staged[..i] {
+                let _ = fs::rename(done, part_of(done));
+            }
+            return Err(Outcome::Failed {
+                step: Step::Download,
+                why: format!("Couldn't finish {}: {e}", fin.display()),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn drop_parts<'f>(dir: &Path, files: impl IntoIterator<Item = &'f str>) {
+    for f in files {
+        let _ = fs::remove_file(part_of(&dir.join(f)));
+    }
 }
 
 /// How a model's GGUF files are checked: what llama.cpp loads (chat, draft,
@@ -890,9 +994,10 @@ pub fn download(
             rev,
             remote: m.remote_name(),
             file: m.file,
-            check: FileCheck::Sha256(m.sha256),
+            check: Check::Sha256(m.sha256),
             bytes: None,
             expect,
+            capped: false,
         }]
     } else {
         // Download continuation shards (2..=N) before shard 1 so the entry
@@ -905,32 +1010,80 @@ pub fn download(
                 rev,
                 remote: s.file,
                 file: s.file,
-                check: FileCheck::Sha256(s.sha256),
+                check: Check::Sha256(s.sha256),
                 bytes: Some(s.bytes),
                 expect,
+                capped: false,
             })
             .collect()
     };
+    // Every part of a split series needs its own catalog SHA-256.
+    let series = match series_members(m) {
+        Ok(all) => all,
+        Err(e) => return failed(Step::Checksum, e),
+    };
+    let remote_series =
+        if m.shards.is_empty() && crate::hf_gguf::split_of(m.remote_name()).is_some() {
+            match crate::hf_gguf::split_series(m.remote_name()) {
+                Ok(all) => all,
+                Err(e) => return failed(Step::Checksum, e),
+            }
+        } else {
+            Vec::new()
+        };
+    let missing = series
+        .iter()
+        .find(|f| !items.iter().any(|it| it.file == *f))
+        .or_else(|| {
+            remote_series
+                .iter()
+                .find(|f| !items.iter().any(|it| it.remote == *f))
+        });
+    if let Some(f) = missing {
+        return failed(
+            Step::Checksum,
+            format!(
+                "The catalog has no SHA-256 for {f}, a part of {}, so it wasn't downloaded.",
+                m.name
+            ),
+        );
+    }
+    let shard_count = items.len();
     items.extend(m.parts.iter().map(|p| Item {
         repo: p.repo,
         rev: "main",
         remote: p.remote_file,
         file: p.file,
-        check: p.check,
+        check: p.check.into(),
         bytes: Some(p.bytes),
         expect,
+        capped: false,
     }));
+    // Every file needs a real SHA-256 from the catalog before any network.
+    for it in &items {
+        if let Check::Sha256(pin) = it.check
+            && !is_sha256_hex(pin)
+        {
+            return failed(
+                Step::Checksum,
+                format!(
+                    "The catalog has no valid SHA-256 for {}, so {} wasn't downloaded.",
+                    it.file, m.name
+                ),
+            );
+        }
+    }
     // A listing that drifted from the pin means a file was swapped upstream:
     // stop before pulling gigabytes that would fail the check anyway. A small
     // git file has no SHA-256 listed; its pinned oid is checked after.
     // Transient network failures (timeout, DNS, reset, 5xx, 429) are retried.
     for it in &items {
-        let FileCheck::Sha256(pin) = it.check else {
+        let Check::Sha256(pin) = it.check else {
             continue;
         };
         match sha256_at_retry(fetch, it.repo, it.rev, it.remote, m.name) {
             // A masked or missing listing hash comes back as this same pin.
-            Ok(h) if h == pin => {}
+            Ok(h) if h.eq_ignore_ascii_case(pin) => {}
             Ok(_) => {
                 return failed(Step::Checksum, format!(
                     "Hugging Face now lists a different file for {} than the one {product} pinned, so it wasn't downloaded.",
@@ -946,52 +1099,55 @@ pub fn download(
         (m.file, m.sha256)
     };
     let upstream = crate::local_setup::official_template_for(m);
+    let multi = items.len() > 1 || !m.shards.is_empty();
     // Check every GGUF header (entry shard first, where chat_template lives)
     // with a bounded Range fetch before pulling any gigabytes.
-    let preflight_order = items.iter().enumerate().rev();
-    for (i, it) in preflight_order {
+    let preflight_order = items.iter().rev();
+    for it in preflight_order {
         let fin = dir.join(it.file);
-        if !fin
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-        {
+        if !is_gguf(&fin) {
             continue;
         }
-        let already_done = (i > 0 || !m.parts.is_empty() || !m.shards.is_empty())
-            && fs::metadata(&fin)
-                .is_ok_and(|md| md.is_file() && it.bytes.is_none_or(|b| md.len() == b));
-        if already_done {
+        if multi && finished(&fin, it).is_some() {
             continue;
         }
         let item_upstream = (it.file == rec_file).then_some(upstream).flatten();
         let url = resolve_url_at(it.repo, it.rev, it.remote);
         if let Err(err) = preflight_gguf_url(fetch, &url, m.name, it.expect, item_upstream) {
             if matches!(err, Outcome::Unsafe { .. }) {
-                for item in &items {
-                    let _ = fs::remove_file(part_of(&dir.join(item.file)));
-                }
+                drop_parts(dir, items.iter().map(|i| i.file));
             }
             return err;
         }
     }
     let mut base = 0;
     let mut main_bytes = 0;
+    let mut staged: Vec<PathBuf> = Vec::new();
     for (i, it) in items.iter().enumerate() {
         let after: u64 = items[i + 1..].iter().filter_map(|x| x.bytes).sum();
         let fin = dir.join(it.file);
         // A multi-file model's finished file (shard or part) was verified
         // before its rename, so keep it when its byte size matches.
-        if (i > 0 || !m.parts.is_empty() || !m.shards.is_empty())
-            && let Ok(md) = fs::metadata(&fin)
-            && md.is_file()
-            && it.bytes.is_none_or(|b| md.len() == b)
-        {
+        if multi && let Some(len) = finished(&fin, it) {
             if it.file == rec_file {
-                main_bytes = md.len();
+                main_bytes = len;
             }
-            base += md.len();
+            base += len;
             continue;
+        }
+        if shard_count > 1 && i < shard_count {
+            let index = match crate::hf_gguf::split_of(it.file) {
+                Some((_, n, of)) if of as usize == shard_count => n as usize,
+                _ => m
+                    .shards
+                    .iter()
+                    .position(|s| s.file == it.file)
+                    .map_or(i + 1, |p| p + 1),
+            };
+            on(Progress::Part {
+                index,
+                count: shard_count,
+            });
         }
         let mut sub = |p: Progress| {
             on(match p {
@@ -1018,10 +1174,23 @@ pub fn download(
                     main_bytes = n;
                 }
                 base += n;
+                staged.push(fin);
             }
             Err(Outcome::Paused { done }) => return Outcome::Paused { done: base + done },
-            Err(o) => return o,
+            Err(o) => {
+                if matches!(o, Outcome::Cancelled | Outcome::Unsafe { .. }) {
+                    drop_parts(dir, items.iter().map(|i| i.file));
+                }
+                return o;
+            }
         }
+    }
+    // The entry file goes in last, so nothing that looks for it finds a
+    // model whose other files are still missing.
+    let entry = dir.join(rec_file);
+    staged.sort_by_key(|f| *f == entry);
+    if let Err(o) = publish(&staged) {
+        return o;
     }
     let rec = Installed {
         id: m.id.into(),
@@ -1060,7 +1229,8 @@ enum PullErr {
     Transient { cause: &'static str, done: u64 },
 }
 
-/// One file: resume its `.part`, check it, rename it into place. Ok is its
+/// One file: resume its `.part` and check it, leaving it as the `.part` for
+/// [`publish`]. Ok is its
 /// size; Err is how it stopped (a pause carries this file's bytes). Transient
 /// open/read failures retry with backoff and a Range resume from the `.part`.
 fn fetch_file(
@@ -1086,11 +1256,20 @@ fn fetch_file(
     }
     let part = part_of(fin);
     let mut have = fs::metadata(&part).map(|md| md.len()).unwrap_or(0);
+    // A `.part` already at full size was checked or finished before a stop:
+    // check it again rather than ask for the bytes past its end.
+    if have > 0 && it.bytes == Some(have) && ctl.state() == 0 {
+        return verify_part(fin, quarantine_root, &part, it, upstream, have, on);
+    }
+    if it.bytes.is_some_and(|b| have > b) {
+        let _ = fs::remove_file(&part);
+        have = 0;
+    }
     let mut last_cause = "timeout";
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
         match pull_bytes(&part, it, name, fetch, ctl, on, have) {
             Ok(done) => {
-                return verify_and_install(fin, quarantine_root, &part, it, upstream, done, on);
+                return verify_part(fin, quarantine_root, &part, it, upstream, done, on);
             }
             Err(PullErr::Fatal(o)) => return Err(o),
             Err(PullErr::Transient { cause, done }) => {
@@ -1136,6 +1315,10 @@ fn pull_bytes(
     let url = resolve_url_at(it.repo, it.rev, it.remote);
     let (mut body, start, total) = match fetch.open(&url, have) {
         Ok(x) => x,
+        Err(e) if have > 0 && http_status(&e) == Some(416) => {
+            // Nothing past the `.part`: it is whole, and verify decides.
+            return Ok(have);
+        }
         Err(e) => {
             return match classify_net(&e) {
                 NetClass::Transient(cause) => Err(PullErr::Transient { cause, done: have }),
@@ -1144,6 +1327,12 @@ fn pull_bytes(
             };
         }
     };
+    if start != 0 && start != have {
+        return fatal(download_other(
+            name,
+            &format!("the server resumed at byte {start} instead of {have}"),
+        ));
+    }
     // Drop a leftover `.reget` from a previous crash before this attempt.
     let _ = fs::remove_file(reget_path(part));
     // Range honored → append. Range ignored with an existing `.part` → stage
@@ -1219,6 +1408,15 @@ fn pull_bytes(
             return fatal(format!("Couldn't write {}: {e}", write_path.display()));
         }
         done += n as u64;
+        if it.capped && done > total.map_or(HF_UNKNOWN_SIZE_CAP, |t| t.saturating_mul(2)) {
+            drop(out);
+            let _ = fs::remove_file(write_path);
+            return fatal(if total.is_some() {
+                "Download grew past the size Hugging Face reported.".into()
+            } else {
+                "Download exceeded the maximum allowed size.".into()
+            });
+        }
         on(Progress::Bytes { done, total });
     }
     if let Err(e) = out.flush() {
@@ -1227,7 +1425,7 @@ fn pull_bytes(
         return fatal(format!("Couldn't write {}: {e}", write_path.display()));
     }
     drop(out);
-    if total.is_some_and(|t| done < t) {
+    if total.or(it.bytes).is_some_and(|t| done < t) {
         // Short body: treat as a dropped connection so the next attempt can
         // Range-resume from the bytes kept on disk.
         return Err(PullErr::Transient {
@@ -1244,7 +1442,23 @@ fn pull_bytes(
     Ok(done)
 }
 
-fn verify_and_install(
+const HF_UNKNOWN_SIZE_CAP: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Where a file that failed its checksum is kept, under the quarantine root.
+pub fn bad_checksum_name(file: &str) -> String {
+    let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    format!("{name}.bad-checksum")
+}
+
+/// Move a file that failed its checksum into `quarantine/`. When it can't be
+/// moved it is removed, so the next try still starts clean.
+fn quarantine_mismatch(path: &Path, root: &Path, file: &str) {
+    if crate::gguf_scan::quarantine_named(path, root, &bad_checksum_name(file)).is_err() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn verify_part(
     fin: &Path,
     quarantine_root: &Path,
     part: &Path,
@@ -1253,21 +1467,12 @@ fn verify_and_install(
     done: u64,
     on: &mut dyn FnMut(Progress),
 ) -> Result<u64, Outcome> {
-    let failed = |why: String| {
-        Err(Outcome::Failed {
-            step: Step::Download,
-            why,
-        })
-    };
     on(Progress::Verifying);
-    let (got, want) = match it.check {
-        FileCheck::Sha256(h) => (sha256_file(part), h),
-        FileCheck::GitOid(o) => (git_oid_file(part), o),
-    };
+    let (got, want) = it.check.of(part);
     match got {
-        Ok(got) if got == want => {}
+        Ok(got) if got.eq_ignore_ascii_case(want) => {}
         Ok(_) => {
-            let _ = fs::remove_file(part);
+            quarantine_mismatch(part, quarantine_root, it.file);
             return Err(Outcome::BadChecksum);
         }
         Err(e) => {
@@ -1277,10 +1482,7 @@ fn verify_and_install(
             });
         }
     }
-    if fin
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    if is_gguf(fin)
         && let Err(err) = crate::gguf_scan::scan_file_detailed(part, it.expect, upstream)
     {
         let fname = fin.file_name().and_then(|n| n.to_str()).unwrap_or(it.file);
@@ -1296,9 +1498,12 @@ fn verify_and_install(
             }),
         };
     }
-    if let Err(e) = fs::rename(part, fin) {
-        return failed(format!("Couldn't finish {}: {e}", fin.display()));
-    }
+    // A good copy replaces an earlier quarantined mismatch of the same file.
+    let _ = fs::remove_file(
+        quarantine_root
+            .join("quarantine")
+            .join(bad_checksum_name(it.file)),
+    );
     Ok(done)
 }
 
@@ -1404,6 +1609,7 @@ mod tests {
             remote_file: None,
             sha256: sha(BODY).leak(),
             download_mb: 1,
+            bytes: None,
             quant: "Q4_K_M",
             license: "Apache-2.0",
             license_url: None,
@@ -1592,13 +1798,17 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_checksum_deletes_the_part_and_installs_nothing() {
+    fn a_bad_checksum_quarantines_the_part_and_installs_nothing() {
         let dir = tmp("badsum");
         let mut srv = FakeServer::new();
         srv.body = b"some other file".to_vec();
         let out = download(&dir, &model(), &srv, &Control::default(), &mut |_| {});
         assert_eq!(out, Outcome::BadChecksum);
         assert!(!dir.join("test.gguf").exists() && partial_bytes(&dir, &model()).is_none());
+        assert_eq!(
+            fs::read(dir.join("quarantine").join("test.gguf.bad-checksum")).unwrap(),
+            b"some other file"
+        );
         assert_eq!(installed(&dir), None);
         let _ = fs::remove_dir_all(dir);
     }
@@ -1941,13 +2151,17 @@ mod tests {
     }
 
     #[test]
-    fn a_part_that_fails_its_pinned_git_oid_is_deleted_and_the_model_is_not_on_disk() {
+    fn a_part_that_fails_its_pinned_git_oid_is_quarantined_and_the_model_is_not_on_disk() {
         let dir = tmp("bad-part");
         let m = speech(FileCheck::GitOid("0000"));
         let out = download(&dir, &m, &files(), &Control::default(), &mut |_| {});
         assert_eq!(out, Outcome::BadChecksum);
         assert!(!complete(&dir, &m));
         assert!(!dir.join("stt/tokens.txt.part").exists());
+        assert_eq!(
+            fs::read(dir.join("quarantine").join("tokens.txt.bad-checksum")).unwrap(),
+            TOK
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2991,7 +3205,7 @@ mod tests {
     }
 
     #[test]
-    fn hash_mismatch_deletes_the_part_and_installs_nothing() {
+    fn hash_mismatch_quarantines_the_part_and_installs_nothing() {
         let dir = tmp("hash-mismatch-ac");
         let mut srv = FakeServer::new();
         srv.body = b"not the pinned bytes!!".to_vec();

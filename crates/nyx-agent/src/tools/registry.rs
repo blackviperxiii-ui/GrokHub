@@ -36,8 +36,22 @@ pub fn toolset_for(name: &str) -> Option<&'static str> {
         }
         "screenshot" | "screen_controls" | "click" | "set_control_text" | "move" | "drag"
         | "scroll" | "type" | "key" => Some("desktop"),
-        "print3d_printers" | "print3d_status" | "print3d_preflight" | "print3d_add"
-        | "print3d_upload" | "print3d_start" | "print3d_control" => Some("print3d"),
+        "print3d_printers"
+        | "print3d_status"
+        | "print3d_preflight"
+        | "print3d_add"
+        | "print3d_upload"
+        | "print3d_start"
+        | "print3d_control"
+        | "print_lab_models"
+        | "print3d_inspect"
+        | "print3d_repair"
+        | "print3d_profiles"
+        | "print3d_slice"
+        | "print3d_tune"
+        | "print3d_ledger_read"
+        | "print3d_ledger_write"
+        | "print3d_history" => Some("print3d"),
         "blender_inspect_scene"
         | "blender_run_script"
         | "blender_render_preview"
@@ -119,6 +133,82 @@ pub(crate) fn recent_tools(session: &str) -> Vec<String> {
     recent_by_session()
         .get(session)
         .cloned()
+        .unwrap_or_default()
+}
+
+/// Tools parked by the 40-tool ranker for each session: `(name, index_line)`.
+fn parked_by_session(
+) -> std::sync::MutexGuard<'static, crate::lru_map::LruMap<Vec<(String, String)>>> {
+    static MAP: Mutex<crate::lru_map::LruMap<Vec<(String, String)>>> =
+        Mutex::new(crate::lru_map::LruMap::new(256));
+    MAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Record tools parked by [`super::rank::rank_and_cap`] for `session` so
+/// `tool_search` can find them and `load_tool_schema` can promote them back.
+pub(crate) fn note_parked_tools(session: &str, entries: Vec<(String, String)>) {
+    if session.is_empty() {
+        return;
+    }
+    let mut map = parked_by_session();
+    if entries.is_empty() {
+        map.remove(session);
+    } else {
+        map.insert(session, entries);
+    }
+}
+
+/// A tool a request held back: its name, how `tool_search` lists it, and what
+/// `load_tool_schema` gives.
+pub(crate) struct Held {
+    pub name: String,
+    pub line: String,
+    pub schema: Value,
+}
+
+/// The tools held back from each session's newest request, by name.
+fn held_by_session(
+) -> std::sync::MutexGuard<'static, crate::lru_map::LruMap<BTreeMap<String, Value>>> {
+    static MAP: Mutex<crate::lru_map::LruMap<BTreeMap<String, Value>>> =
+        Mutex::new(crate::lru_map::LruMap::new(256));
+    MAP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// List `held` with the tools the ranker parked for `session`, so a search
+/// finds them and they load.
+pub(crate) fn hold_back(session: &str, held: Vec<Held>) {
+    if held.is_empty() {
+        held_by_session().remove(session);
+        return;
+    }
+    let mut map = parked_by_session();
+    let list = map.get_or_insert_with(session, Vec::new);
+    let mut schemas = BTreeMap::new();
+    for tool in held {
+        if !list.iter().any(|(n, _)| *n == tool.name) {
+            list.push((tool.name.clone(), tool.line));
+        }
+        schemas.insert(tool.name, tool.schema);
+    }
+    held_by_session().insert(session, schemas);
+}
+
+pub(crate) fn is_parked(session: &str, name: &str) -> bool {
+    if session.is_empty() {
+        return false;
+    }
+    parked_by_session()
+        .get(session)
+        .is_some_and(|list| list.iter().any(|(n, _)| n == name))
+}
+
+fn current_parked_index_lines() -> Vec<String> {
+    let Some(session) = current_session().filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    parked_by_session()
+        .get(&session)
+        .map(|list| list.iter().map(|(_, line)| line.clone()).collect())
         .unwrap_or_default()
 }
 
@@ -233,6 +323,13 @@ fn remember_gate(gate: &Gate) {
         }
         None => LAST_GATE.with(|cell| cell.set(Some(*gate))),
     }
+}
+
+/// Whether this chat was last offered tools in a read-only mode.
+pub(crate) fn session_is_readonly(session: &str) -> bool {
+    gates_by_session()
+        .get(session)
+        .is_some_and(|gate| gate.readonly_session)
 }
 
 /// The gate this chat's tools were offered under, if they were.
@@ -352,6 +449,29 @@ pub fn ensure_media_tools(session: &str, text: &str) {
     }
 }
 
+/// The toolsets Print Lab's chat always has.
+const PRINT_LAB_TOOLSETS: [&str; 3] = ["print3d", "blender", "cad"];
+
+/// The tools pinned to `session`: none, except in Print Lab's own chat.
+pub(crate) fn pinned_tools(session: &str) -> Vec<&'static str> {
+    if !crate::print_lab_chat::is_print_lab(session) {
+        return Vec::new();
+    }
+    all_defs()
+        .map(|def| def.name)
+        .filter(|name| toolset_for(name).is_some_and(|set| PRINT_LAB_TOOLSETS.contains(&set)))
+        .collect()
+}
+
+/// Offers the pinned tools up front, at the volatile tail like
+/// [`ensure_media_tools`]. The gate still decides what each turn is offered,
+/// and every printer action keeps its own approval card.
+pub(crate) fn ensure_pinned_tools(session: &str) {
+    for name in pinned_tools(session) {
+        remember_loaded(session, name);
+    }
+}
+
 const INTENT_MCP_CAP: usize = 12;
 
 /// Pre-load matching connected MCP tools into the session volatile tail when the ask
@@ -416,9 +536,11 @@ fn offer(gate: &Gate, cfg: Settings) -> Offer {
     // Indexed (not eager): deferred rows, plus the demoted ones on Talk, and
     // this workspace's own changes, frozen for the session.
     let indexed = |def: &ToolDef| {
-        (def.defer && !ws.promotes(def.name))
-            || (talk && talk::is_demoted(def.name))
-            || ws.demotes(def.name)
+        !crate::temporal_memory::is_tool(def.name)
+            && !super::defs::offers_project_navigation(&session, def.name)
+            && ((def.defer && !ws.promotes(def.name))
+                || (talk && talk::is_demoted(def.name))
+                || ws.demotes(def.name))
     };
     let rows = offered_defs(gate, chat_only);
     let mut stable: Vec<Value> = rows
@@ -472,7 +594,7 @@ fn offer(gate: &Gate, cfg: Settings) -> Offer {
     };
     remember_index(&index);
     stable.push(tool_search_schema(&index));
-    stable.push(load_tool_schema_schema(&index));
+    stable.push(load_tool_schema_schema());
     let volatile = loaded_names(&session)
         .iter()
         .filter_map(|name| {
@@ -517,6 +639,12 @@ fn legacy_schemas(gate: &Gate, chat_only: bool) -> Vec<Value> {
     tools.push(crate::subagent::spawn_schema());
     if gate.readonly_session {
         tools.extend(web_lookup_defs().map(|def| (def.schema)()));
+        tools.extend(
+            super::defs::workhorse_defs()
+                .iter()
+                .filter(|def| (def.visible)(gate))
+                .map(|def| (def.schema)()),
+        );
         if !chat_only {
             tools.push(super::board_cards::schema());
         }
@@ -528,7 +656,21 @@ fn legacy_schemas(gate: &Gate, chat_only: bool) -> Vec<Value> {
             tools.push((def.schema)());
         }
     }
-    tools.extend(crate::self_manage::native_schemas());
+    tools.extend(
+        crate::self_manage::native_schemas()
+            .into_iter()
+            .filter(|t| {
+                !t["name"]
+                    .as_str()
+                    .is_some_and(crate::temporal_memory::is_tool)
+            }),
+    );
+    tools.extend(
+        super::defs::workhorse_defs()
+            .iter()
+            .filter(|def| (def.visible)(gate))
+            .map(|def| (def.schema)()),
+    );
     if !chat_only {
         tools.push(super::board_cards::schema());
     }
@@ -552,7 +694,11 @@ fn web_lookup_defs() -> impl Iterator<Item = &'static ToolDef> {
 /// Native rows the gate offers: read-only sessions get the read rows plus web lookups.
 fn offered_defs(gate: &Gate, chat_only: bool) -> Vec<&'static ToolDef> {
     let rows: Vec<&'static ToolDef> = if gate.readonly_session {
-        read_defs().iter().chain(web_lookup_defs()).collect()
+        read_defs()
+            .iter()
+            .chain(web_lookup_defs())
+            .chain(super::defs::workhorse_defs())
+            .collect()
     } else {
         all_defs().collect()
     };
@@ -573,6 +719,11 @@ struct SelfRow {
 fn self_rows() -> Vec<SelfRow> {
     crate::self_manage::native_schemas()
         .into_iter()
+        .filter(|t| {
+            !t["name"]
+                .as_str()
+                .is_some_and(crate::temporal_memory::is_tool)
+        })
         .map(|schema| {
             let name = schema["name"].as_str().unwrap_or("").to_string();
             let desc = schema["description"].as_str().unwrap_or("");
@@ -623,14 +774,23 @@ fn index_lines(
     lines.join("\n")
 }
 
-/// Merge live connected MCP tools with the current chat's non-MCP index lines
-/// so `connection_reload` makes newly connected MCP servers searchable mid-turn.
+/// The bound chat, else empty.
+fn on_device_session() -> String {
+    current_session().unwrap_or_default()
+}
+
+/// Merge live connected MCP tools and any tools parked by the 40-tool ranker
+/// with the current chat's non-MCP index lines so `tool_search` can find them.
 fn live_merged_index(frozen: &str) -> String {
     let mut lines: Vec<String> = frozen
         .lines()
         .filter(|line| !line.is_empty() && !is_mcp_index_line(line))
         .map(str::to_string)
         .chain(crate::mcp::index_rows().iter().map(mcp_index_line))
+        .chain(current_parked_index_lines())
+        .chain(crate::local_harness::disclosure::held_lines(
+            &on_device_session(),
+        ))
         .collect();
     lines.sort();
     lines.dedup();
@@ -673,17 +833,16 @@ fn tool_search_schema(index: &str) -> Value {
         "type": "function",
         "name": TOOL_SEARCH,
         "description": format!(
-            "Search deferred native tools by name, blurb, or rare toolset \
-             (cron, image, desktop, print3d, blender, cad). Returns matching index lines; then call \
-             {LOAD_TOOL_SCHEMA} with a name to load its full schema. Empty query \
-             lists rare toolsets ({sets}). Full deferred index:\n{index}"
+            "Search deferred native tools by name, blurb or toolset. Returns matching \
+             index lines; then call {LOAD_TOOL_SCHEMA} with a name to load its full \
+             schema. Empty query lists toolsets ({sets}). Full deferred index:\n{index}"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Substring match against name, blurb, or toolset (e.g. cron, print3d)."
+                    "description": "Substring of a name, blurb or toolset, e.g. cron."
                 },
                 "limit": {
                     "type": "integer",
@@ -696,15 +855,12 @@ fn tool_search_schema(index: &str) -> Value {
     })
 }
 
-fn load_tool_schema_schema(index: &str) -> Value {
-    let sets = toolset_summary(index);
+fn load_tool_schema_schema() -> Value {
     json!({
         "type": "function",
         "name": LOAD_TOOL_SCHEMA,
         "description": format!(
-            "Load the full JSON schema for a deferred native tool by name from \
-             {TOOL_SEARCH}. Rare toolsets stay unloaded until loaded here \
-             ({sets}). Loaded schemas join this chat's volatile tools tail."
+            "Load the full JSON schema for a deferred native tool by name from {TOOL_SEARCH}."
         ),
         "parameters": {
             "type": "object",
@@ -758,9 +914,10 @@ pub fn run_tool_search(args: &Value) -> ToolOutput {
         let talk = talk_shaped(&session, cfg);
         let ws = workspace_plan(&session);
         let indexed = |def: &ToolDef| {
-            (def.defer && !ws.promotes(def.name))
-                || (talk && talk::is_demoted(def.name))
-                || ws.demotes(def.name)
+            !super::defs::offers_project_navigation(&session, def.name)
+                && ((def.defer && !ws.promotes(def.name))
+                    || (talk && talk::is_demoted(def.name))
+                    || ws.demotes(def.name))
         };
         let rows = offered_defs(&gate, chat_only);
         let selfs = self_rows();
@@ -823,9 +980,27 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
     {
         return ToolOutput::err(super::set::chat_code_tool_refusal(name));
     }
+    // The chat may use it, and only the last request went without it.
+    if let Some(session) = current_session() {
+        let held = held_by_session()
+            .get(&session)
+            .and_then(|h| h.get(name).cloned());
+        if let Some(schema) = held {
+            return finish_load(name, schema);
+        }
+    }
     // A read-only chat (plan mode, an ask) is never handed a write schema:
     // the gate would refuse the call, so offering it only wastes a step.
     let readonly = offered_gate().filter(|gate| gate.readonly_session);
+    if readonly.as_ref().is_none_or(|gate| {
+        crate::self_manage::is_read(name)
+            || offered_defs(gate, bound_chat_only())
+                .iter()
+                .any(|d| d.name == name)
+    }) && let Some(schema) = crate::local_harness::disclosure::reveal(&on_device_session(), name)
+    {
+        return finish_load(name, schema);
+    }
     // KB-02/KB-04: the `work_*` tools are in neither the stable list nor the
     // index; they load by name only.
     if let Some(schema) = crate::self_manage::work::schema(name) {
@@ -834,8 +1009,24 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
         }
         return finish_load(name, schema);
     }
+    if crate::temporal_memory::is_tool(name) {
+        if readonly.is_some() && !crate::self_manage::is_read(name) {
+            return ToolOutput::err(crate::gate::readonly_refusal(name));
+        }
+        return ToolOutput::err(format!(
+            "`{name}` is always available with its full schema; load_tool_schema is only for deferred tools"
+        ));
+    }
     if crate::self_manage::self_tool(name).is_some() {
+        let session = current_session().unwrap_or_default();
         if crate::self_manage::is_read(name) {
+            if is_parked(&session, name) {
+                note_tool_used(&session, name);
+                return match self_rows().into_iter().find(|r| r.name == name) {
+                    Some(row) => finish_load(name, row.schema),
+                    None => ToolOutput::err(format!("unknown tool `{name}`")),
+                };
+            }
             return ToolOutput::err(format!(
                 "`{name}` is always available with its full schema; load_tool_schema is only for deferred tools"
             ));
@@ -874,6 +1065,11 @@ pub fn run_load_tool_schema(args: &Value) -> ToolOutput {
         if workspace_plan(&session).demotes(name) {
             return finish_load(name, (def.schema)());
         }
+        // Ranked past TOOL_CAP for this turn: promote it via recent_tools and load its schema.
+        if is_parked(&session, name) {
+            note_tool_used(&session, name);
+            return finish_load(name, (def.schema)());
+        }
         return ToolOutput::err(format!(
             "`{name}` is always available with its full schema; load_tool_schema is only for deferred tools"
         ));
@@ -885,6 +1081,7 @@ fn finish_load(name: &str, schema: Value) -> ToolOutput {
     let session = current_session().filter(|s| !s.is_empty());
     if let Some(session) = session {
         remember_loaded(&session, name);
+        crate::local_harness::disclosure::note_loaded(&session, name);
     }
     let text = serde_json::to_string_pretty(&schema).unwrap_or_else(|_| schema.to_string());
     ToolOutput::ok(text)
@@ -1131,6 +1328,17 @@ mod tests {
     /// (+93 bytes -> chat/agent 16_686, plan/ask 11_930; background stays under).
     /// `cad` adds its tag and four deferred index lines (+295 bytes -> chat/agent 16_981,
     /// +73 bytes -> plan/ask 12_003; background stays under).
+    /// Print Lab's five preparation tools add their index lines (+341 bytes ->
+    /// chat/agent, +207 plan/ask). `tool_search` and `load_tool_schema` listed
+    /// the toolsets three times; once, plus shorter blurbs, pays for them, so no
+    /// budget moved.
+    /// Five eager memory, Pulse, and follow-up tools add +3_190 bytes
+    /// (-> chat/agent 20_171, plan/ask +1_164 -> 13_167; background stays under).
+    /// `multi_edit`, `apply_patch`, `delete_file` and `rename_path` add their
+    /// index lines; short blurbs keep them under, so no budget moved.
+    /// `working_directory` and `pty` on the shell tool, with longer blurbs for
+    /// the two code map tools, add +177 bytes
+    /// (-> chat/agent 20_348; plan/ask and background stay under).
     /// To raise a budget, rerun this test and name the delta in the PR.
     #[test]
     fn eager_schema_payload_stays_within_budget_per_profile() {
@@ -1144,19 +1352,19 @@ mod tests {
                 "chat",
                 profile(PermMode::Auto, false, true),
                 full.clone(),
-                16_981,
+                20_348,
             ),
             (
                 "agent",
                 profile(PermMode::Always, false, true),
                 full.clone(),
-                16_981,
+                20_348,
             ),
             (
                 "plan/ask",
                 profile(PermMode::Auto, true, true),
                 full,
-                12_003,
+                13_167,
             ),
             (
                 "background",
@@ -1358,6 +1566,11 @@ mod tests {
                 "web_search",
                 "look_at_screen",
                 "board_cards",
+                "remember",
+                "forget",
+                "recall_memory",
+                "pulse_read",
+                "follow_up",
                 "todo_write",
                 "ask_user_question",
                 "report_findings",
@@ -1412,8 +1625,9 @@ mod tests {
         assert_eq!(lines, sorted);
         assert_eq!(
             lines.first(),
-            Some(&"automation_create — Create a Nyx Agent automation")
+            Some(&"apply_patch — Apply a patch across files")
         );
+        assert!(lines.contains(&"automation_create — Create a Nyx Agent automation"));
         assert!(lines.contains(&"scheduler_list — List scheduled automations [cron]"));
         assert!(lines.contains(&"screenshot — Capture the desktop screen [desktop]"));
         assert!(lines.contains(&"image_generate — Generate an image with Imagine [image]"));
@@ -1477,6 +1691,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some("conv-dispatch"),
+            live: None,
         };
         begin_turn("conv-dispatch");
         let loaded = crate::tools::dispatch(&ctx, LOAD_TOOL_SCHEMA, r#"{"name":"scheduler_list"}"#);
@@ -1894,10 +2109,10 @@ mod tests {
             assert!(offered.iter().any(|n| n == name), "{name}: {offered:?}");
         }
         let mcp: Vec<&String> = offered.iter().filter(|n| n.contains("__")).collect();
-        // Eager `connection_find` and core `code_explore` take preferred
-        // slots, so twenty MCP tools leave thirteen `__` names in the
-        // 42-tool payload.
-        assert_eq!(mcp.len(), 13, "{offered:?}");
+        // Eager `connection_find`, core `code_explore`, and the five memory,
+        // Pulse, and follow-up tools take preferred slots, so twenty MCP
+        // tools leave eight `__` names in the 42-tool payload.
+        assert_eq!(mcp.len(), 8, "{offered:?}");
         assert_eq!(&offered[40..], ["search_tool", "use_tool"], "{offered:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1966,6 +2181,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some(chat_session),
+            live: None,
         };
         let committed = crate::tools::dispatch_for_job(
             &ctx,
@@ -2017,6 +2233,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some(session),
+            live: None,
         };
         let step = crate::file_checkpoint::begin_step(session).unwrap();
         let edited = crate::tools::dispatch_for_job(
@@ -2083,6 +2300,7 @@ mod tests {
             tasks: None,
             owner: None,
             session: Some(chat_session),
+            live: None,
         };
         for forbidden in [
             "repo_map",
@@ -2283,5 +2501,38 @@ mod tests {
                 "{name} must stay Code-only"
             );
         }
+    }
+
+    #[test]
+    fn parked_tool_is_searchable_and_loadable_via_tool_search() {
+        let session = "test-loop-012-parked-tool";
+        crate::tools::begin_deferred_turn(session);
+        note_parked_tools(
+            session,
+            vec![(
+                "diagnose".to_string(),
+                "diagnose — Run workspace diagnostics [parked]".to_string(),
+            )],
+        );
+
+        let search = run_tool_search(&serde_json::json!({ "query": "diagnose" }));
+        assert!(
+            !search.failed && search.text.contains("diagnose") && search.text.contains("[parked]"),
+            "tool_search must surface parked tools: {:?}",
+            search
+        );
+
+        let loaded = run_load_tool_schema(&serde_json::json!({ "name": "diagnose" }));
+        assert!(
+            !loaded.failed && loaded.text.contains("\"diagnose\""),
+            "load_tool_schema must load a parked native tool: {:?}",
+            loaded
+        );
+        assert!(
+            recent_tools(session).iter().any(|name| name == "diagnose"),
+            "loading a parked tool must promote it into recent_tools"
+        );
+
+        note_parked_tools(session, Vec::new());
     }
 }

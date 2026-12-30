@@ -1,0 +1,41 @@
+.creative-prompt {
+  position: fixed;
+  right: 16px;
+  top: max(60px, 3.75rem);
+  z-index: 24;
+  width: min(360px, calc(100vw - 32px));
+  box-sizing: border-box;
+  padding: 12px 16px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--elev-2);
+  font-size: var(--font-body);
+}
+
+/* One at a time: a waiting conversation uses the same corner first. */
+.proactive-conversation ~ .creative-prompt {
+  display: none;
+}
+
+.creative-prompt p {
+  margin: 0 0 8px;
+}
+
+.creative-prompt-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.creative-moment-picture {
+  max-width: 420px;
+  margin: 6px 0 12px;
+}
+
+.creative-moment-picture .card-picture {
+  max-width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+}

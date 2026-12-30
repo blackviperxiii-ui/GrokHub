@@ -267,6 +267,8 @@ impl NativeEngine {
             None => (text, None),
         };
         let anchor = carried.or_else(|| self.card_anchor());
+        let own = nyx_core::at_context::without_print_lab(text);
+        let text = own.as_str();
         let input = crate::brain::BriefInput {
             text,
             files: pictures,
@@ -589,6 +591,9 @@ impl NativeEngine {
         let break_mark = crate::prefix_guard::break_mark();
         let _network = crate::tools::install_network(self.imagine.as_ref(), &self.conversation_id);
         let _origin = crate::harness::OriginScope::enter(self.origin);
+        // Keep the typed message's privacy choice through typo correction and
+        // until the finished turn has been saved.
+        let _memory_turn = crate::temporal_memory::TurnScope::begin(&session, typed);
         let mut meter_used = crate::compact::estimate_input_tokens(&self.history);
         let mut meter_limit = self.context_length;
         let mut shown = crate::held::Shown::new(&session);
@@ -677,6 +682,7 @@ impl NativeEngine {
                 &session, &cwd, &model, &fresh, &thoughts, &delta, meter, typed,
             );
         }
+        let _ = crate::session::note_failed_calls(&session, &shown.marks.failed);
         let stop = match out.stop {
             StopReason::EndTurn => "end_turn".to_string(),
             StopReason::Cancelled => "cancelled".to_string(),
@@ -753,6 +759,7 @@ impl NativeEngine {
         crate::mcp::set_workspace(&self.workspace);
         let _network = crate::tools::install_network(self.imagine.as_ref(), &self.conversation_id);
         let _origin = crate::harness::OriginScope::enter(self.origin);
+        let _memory_turn = crate::temporal_memory::TurnScope::begin(&self.conversation_id, text);
         let clock = nyx_core::now_ms;
         let k = KernelIn {
             client: self.client.as_ref(),
@@ -783,6 +790,8 @@ impl NativeEngine {
         // Values held for the chat leave text, thoughts and tool cards here
         // too, and the thoughts are kept for the save, as in `prompt`.
         let mut shown = crate::held::Shown::new(&session);
+        let _ask =
+            crate::harness::provenance::with_ask(if open && seed.resume { &ep.goal } else { text });
         let out = crate::episode::run_episode(&k, ep, view, &mut |ev| {
             let ev = match ev {
                 LoopEvent::Usage(u) => {
@@ -903,6 +912,10 @@ impl NativeEngine {
             return false;
         }
         let output = {
+            let _budget = crate::tools::output_budget::bind(
+                self.context_length
+                    .max(crate::tools::output_budget::MIN_CONTEXT_TOKENS),
+            );
             let _origin = crate::harness::OriginScope::enter(self.origin);
             let cancel = self.cancel.clone();
             let stop = move || cancel.is_cancelled();
@@ -913,6 +926,7 @@ impl NativeEngine {
                 tasks: None,
                 owner: None,
                 session: Some(&session),
+                live: None,
             };
             crate::tools::dispatch(&ctx, &call.name, &call.arguments)
         };
@@ -1164,6 +1178,7 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
     Some(match ev {
         LoopEvent::Text(text) => AcpEvent::Text(text),
         LoopEvent::DraftDropped => AcpEvent::DraftDropped,
+        LoopEvent::Interrupted { resuming } => AcpEvent::Interrupted { resuming },
         LoopEvent::Thought(text) => AcpEvent::Thought(text),
         LoopEvent::Tool {
             id,
@@ -1208,6 +1223,10 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
                 .collect(),
         ),
         LoopEvent::Findings(body) => AcpEvent::Findings(body),
+        LoopEvent::ToolOutput { id, chunk } => AcpEvent::ToolOutput {
+            id,
+            chunk: chunk.text,
+        },
         LoopEvent::Panel { id, spec } => AcpEvent::Panel { id, spec },
         LoopEvent::Unverified {
             paths,
@@ -1240,10 +1259,12 @@ fn to_acp(ev: LoopEvent, kind: AuthKind, session: &str, used: u64, limit: u64) -
             helper,
             attempt,
             state,
+            wait_ms,
         } => AcpEvent::Retry {
             helper,
             attempt,
             state: state.as_str().to_string(),
+            wait_ms,
         },
         LoopEvent::Elicit(view) => AcpEvent::Elicit(ElicitAsk {
             rpc_id: serde_json::Value::String(view.id.clone()),
@@ -1562,7 +1583,7 @@ mod tests {
         let events = events.into_inner().unwrap();
         assert!(events
             .iter()
-            .any(|ev| matches!(ev, AcpEvent::Thought(t) if t == "think")));
+            .any(|ev| matches!(ev, AcpEvent::Thought(t) if t.text == "think")));
         assert!(events
             .iter()
             .any(|ev| matches!(ev, AcpEvent::Text(t) if t == "hello")));

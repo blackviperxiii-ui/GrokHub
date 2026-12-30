@@ -101,42 +101,52 @@ export function Privacy({ readOnly = false }: { readOnly?: boolean }) {
 
   return (
     <div className="privacy" role="group" aria-label="Privacy & data">
-      <Toggle checked={page.offlineOnly} onChange={(on) => void offline(on)}>
-        Offline only
-      </Toggle>
-      <p className="note">{OFFLINE_NOTE}</p>
-      <p className="note">Encrypted memory: {page.encryptedNote}</p>
-      <h2>Your files</h2>
-      <p className="note">
-        <code>{page.filesFolder}</code>
-      </p>
-      <p className="note">{FILES_NOTE}</p>
-      <p className="note">{DIAGNOSTICS_PRIVACY_NOTE}</p>
-      {page.canOpenFolder && (
-        <div className="card-buttons">
-          <button type="button" className="quiet" onClick={() => void openFolder(openFilesFolder)}>
-            Open
-          </button>
-          <button type="button" className="quiet" onClick={() => void changeFiles()}>
-            Change…
-          </button>
+      <div className="settings-cards">
+        <div className="settings-group">
+          <h2>Online access</h2>
+          <Toggle checked={page.offlineOnly} onChange={(on) => void offline(on)}>
+            Offline only
+          </Toggle>
+          <p className="note">{OFFLINE_NOTE}</p>
+          <p className="note">Encrypted memory: {page.encryptedNote}</p>
         </div>
-      )}
-      {page.canOpenFolder && <Storage key={page.filesFolder} />}
-      <p className="note">
-        Your data lives in <code>{page.dataFolder}</code>.
-      </p>
-      {page.canOpenFolder && (
-        <button type="button" className="quiet" onClick={() => void openFolder()}>
-          Open data folder
-        </button>
-      )}
+        <div className="settings-group">
+          <h2>Your files</h2>
+          <p className="note">
+            <code>{page.filesFolder}</code>
+          </p>
+          <p className="note">{FILES_NOTE}</p>
+          <p className="note">{DIAGNOSTICS_PRIVACY_NOTE}</p>
+          {page.canOpenFolder && (
+            <div className="card-buttons">
+              <button type="button" className="quiet" onClick={() => void openFolder(openFilesFolder)}>
+                Open
+              </button>
+              <button type="button" className="quiet" onClick={() => void changeFiles()}>
+                Change…
+              </button>
+            </div>
+          )}
+        </div>
+        {page.canOpenFolder && <Storage key={page.filesFolder} />}
+        <div className="settings-group">
+          <h2>Your data</h2>
+          <p className="note">
+            Your data lives in <code>{page.dataFolder}</code>.
+          </p>
+          {page.canOpenFolder && (
+            <button type="button" className="quiet" onClick={() => void openFolder()}>
+              Open data folder
+            </button>
+          )}
+        </div>
+        <div className="settings-group">{week}</div>
+      </div>
       {note && (
         <p className="note" role="status">
           {note}
         </p>
       )}
-      {week}
     </div>
   );
 }

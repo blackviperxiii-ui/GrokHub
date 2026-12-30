@@ -30,7 +30,7 @@ fn native(g: &Gate, name: &str, args: &serde_json::Value) -> Decision {
 #[test]
 fn class_table_names_every_tool_once() {
     let names: Vec<&str> = SELF_TOOLS.iter().map(|(n, _)| *n).collect();
-    assert_eq!(names.len(), 21);
+    assert_eq!(names.len(), 26);
     let schema_names: Vec<String> = mcp_tools()
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
@@ -61,6 +61,11 @@ fn class_table_names_every_tool_once() {
             ("pulse_steam", "soft"),
             ("module_setup", "soft"),
             ("know_me_tags", "read"),
+            ("remember", "soft"),
+            ("forget", "soft"),
+            ("recall_memory", "read"),
+            ("pulse_read", "read"),
+            ("follow_up", "soft"),
         ]
     );
     for t in native_schemas() {

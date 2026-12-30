@@ -41,10 +41,7 @@ fn admits_only_small_single_write_short_orders() {
         skip_why(&order(Size::Small, &["a", "b"], 1)),
         Some(SkipWhy::Writes)
     );
-    assert_eq!(
-        skip_why(&order(Size::Small, &[], 9)),
-        Some(SkipWhy::Rounds)
-    );
+    assert_eq!(skip_why(&order(Size::Small, &[], 9)), Some(SkipWhy::Rounds));
 }
 
 #[test]
@@ -72,20 +69,77 @@ fn quant_pref_ranks_q8_above_q4() {
 
 #[test]
 fn tool_grammar_keeps_jinja_only_when_help_lists_it() {
+    let _guard = ToolGrammarCapsGuard::set(ToolGrammarCaps::default());
     let mut with = vec!["--host".into(), "--jinja".into(), "--port".into()];
     let mut known_without = with.clone();
     let mut unknown = with.clone();
     let mut opts = std::collections::BTreeSet::new();
     opts.insert("--jinja".into());
-    apply_tool_grammar(&mut with, &opts);
+    opts.insert("--grammar".into());
+    let caps_with = apply_tool_grammar(&mut with, &opts);
     assert!(with.iter().any(|a| a == "--jinja"));
+    assert!(!caps_with.jinja_stripped);
+    assert!(!caps_with.force_schema_check);
+    assert!(caps_with.accepts_gbnf);
+    assert!(!force_schema_check());
+
     let mut no_jinja = std::collections::BTreeSet::new();
     no_jinja.insert("--threads".into());
-    apply_tool_grammar(&mut known_without, &no_jinja);
+    no_jinja.insert("--grammar".into());
+    let caps_without = apply_tool_grammar(&mut known_without, &no_jinja);
     assert!(!known_without.iter().any(|a| a == "--jinja"));
-    // Empty probe keeps jinja (fail open).
-    apply_tool_grammar(&mut unknown, &std::collections::BTreeSet::new());
+    assert!(caps_without.jinja_stripped);
+    assert!(caps_without.force_schema_check);
+    assert!(caps_without.accepts_gbnf);
+    assert!(jinja_stripped());
+    assert!(force_schema_check());
+    assert!(force_schema_check_for_turn(true));
+    assert!(!force_schema_check_for_turn(false));
+    assert!(accepts_gbnf());
+
+    // Empty probe keeps jinja (fail open) and clears stripped capability flag.
+    let caps_unknown = apply_tool_grammar(&mut unknown, &std::collections::BTreeSet::new());
     assert!(unknown.iter().any(|a| a == "--jinja"));
+    assert!(!caps_unknown.jinja_stripped);
+    assert!(!caps_unknown.force_schema_check);
+    assert!(!force_schema_check());
+    assert!(!force_schema_check_for_turn(true));
+}
+
+#[test]
+fn minimal_tool_call_gbnf_constrains_names_and_required_mode() {
+    assert!(MINIMAL_TOOL_CALL_GBNF.contains("root ::= tool-call | reply-obj"));
+    assert!(MINIMAL_TOOL_CALL_GBNF.contains("tool-call ::="));
+    assert!(MINIMAL_TOOL_CALL_GBNF.contains("object ::="));
+
+    let optional = tool_call_gbnf(&["read_file", "grep"], false);
+    assert!(optional.starts_with("root ::= tool-call | reply-obj\n"));
+    assert!(optional.contains(r#"tool-name ::= ("\"read_file\"" | "\"grep\"") ws"#));
+
+    let required = tool_call_gbnf(&["read_file"], true);
+    assert!(required.starts_with("root ::= tool-call\n"));
+    assert!(required.contains(r#"tool-name ::= ("\"read_file\"") ws"#));
+
+    let mut body = serde_json::json!({
+        "model": "local",
+        "response_format": {"type": "json_schema"},
+        "json_schema": {"type": "object"}
+    });
+    assert!(!apply_tool_call_gbnf(
+        &mut body,
+        &["read_file"],
+        false,
+        false
+    ));
+    assert!(body.get("grammar").is_none());
+    assert!(body.get("response_format").is_some());
+
+    assert!(apply_tool_call_gbnf(&mut body, &["read_file"], true, true));
+    assert!(body.get("response_format").is_none());
+    assert!(body.get("json_schema").is_none());
+    let grammar = body["grammar"].as_str().expect("grammar string");
+    assert!(grammar.starts_with("root ::= tool-call\n"));
+    assert!(grammar.contains(r#"\"read_file\""#));
 }
 
 #[test]

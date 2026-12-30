@@ -1214,3 +1214,75 @@ fn cad_models_check_projector_space_and_never_preselect() {
         .filter(|x| crate::local_setup::use_case(x.model.id) == crate::local_setup::UseCase::Cad3d)
         .all(|x| !x.preselected));
 }
+
+#[test]
+fn min_budget_allows_256_mib_tolerance_only_on_16gb_plus_gpus() {
+    assert!(meets_min_budget(Memory::Gpu, 16_304, 16_384));
+    assert!(meets_min_budget(Memory::Gpu, 16_128, 16_384));
+    assert!(!meets_min_budget(Memory::Gpu, 16_127, 16_384));
+    // Sub-16 GB boundaries stay strict.
+    assert!(!meets_min_budget(Memory::Gpu, 6_143, 6_144));
+    assert!(meets_min_budget(Memory::Gpu, 6_144, 6_144));
+    // Unified and system memory stay strict.
+    assert!(!meets_min_budget(Memory::Unified, 16_304, 16_384));
+    assert!(!meets_min_budget(Memory::System, 16_304, 16_384));
+
+    // Real 16 GB RX 9070 XT reporting 16_304 MiB passes min_budget.gpu = 16_384.
+    let p = Profile {
+        llama_build: Some(13_695),
+        ..gpu(&[16_304], 59_392)
+    };
+    let devstral = crate::local_setup::model_by_id("devstral-small2-24b-q4_k_m").unwrap();
+    let muse = crate::local_setup::model_by_id("muse-glimmer-1.5-30b-q4_k").unwrap();
+    assert_eq!(rate(&p, devstral, None).0, R);
+    assert_eq!(rate(&p, muse, None).0, R);
+}
+
+#[test]
+fn partial_offload_flags_spilling_models_honestly_on_16gb_gpu() {
+    let p = Profile {
+        llama_build: Some(13_695),
+        ..gpu(&[16_304], 59_392)
+    };
+    let picks = score(&p, local_models(), &BenchCache::new());
+    let find = |id: &str| picks.iter().find(|x| x.model.id == id).unwrap();
+
+    // Gemma 4 26B-A4B (run_mb 17_400) and Qwen4-35B-A3B (run_mb 37_376) spill experts to RAM.
+    assert!(find("gemma-4-26b-a4b-it-abliterated-q4_k").partial_offload);
+    assert!(find("qwen4-35b-a3b-uncensored-q4_k_m").partial_offload);
+    // Gemma 4 E4B and recalibrated Qwen3.6 UD-IQ3_S (16k ctx) fit inside 16_304 MiB.
+    assert!(!find("gemma-4-e4b-it-abliterated-q4_k").partial_offload);
+    let qwen36 = find("qwen3.6-35b-a3b-cad-ud-iq3_s");
+    assert_eq!(qwen36.model.ctx_default, 16_384);
+    assert!(!qwen36.partial_offload);
+    assert_eq!(qwen36.bucket, R);
+}
+
+#[test]
+fn a_calibrated_device_scales_unmeasured_estimates_only() {
+    let catalogued =
+        crate::local_setup::model_by_id("gemma-4-26b-a4b-it-abliterated-q4_k").unwrap();
+    let mut m = *catalogued;
+    m.min_llama_build = None;
+    m.tok_s.gpu = 20;
+    m.optional = false;
+    let p = gpu(&[65_536], 65_536);
+    assert!(!is_partial_offload(&p, &m));
+
+    let half = BenchCache::new().with_calibration(0.5);
+    assert_eq!(half.speed(&p, &m), 10.0);
+    assert_eq!(half.estimate(&p, &m, 20), 10);
+    let (bucket, why) = rate_calibrated(&p, &m, None, 0.5);
+    assert_eq!(bucket, K);
+    assert!(why.contains("about 10 tok/s"), "{why}");
+
+    let mut measured = half.clone();
+    measured.insert(m.id.to_string(), 17.0);
+    assert_eq!(measured.speed(&p, &m), 17.0);
+    assert_eq!(
+        BenchCache::new().with_calibration(f64::NAN).speed(&p, &m),
+        20.0
+    );
+    // The saved file holds measurements only.
+    assert_eq!(serde_json::to_string(&half).unwrap(), "{}");
+}

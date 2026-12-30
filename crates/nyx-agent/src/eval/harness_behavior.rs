@@ -129,6 +129,7 @@ pub fn run_harness_behavior_eval() -> HarnessBehaviorReport {
             intent_connector: Some("notion"),
             card_connector: Some("jira"),
             recent_tools: &["recent__tool".into()],
+            pinned_tools: &[],
             cap: TOOL_CAP,
         },
     );
@@ -368,7 +369,9 @@ pub fn run_harness_behavior_eval() -> HarnessBehaviorReport {
         &mut cases,
         "hb-21",
         "self_check",
-        failed.text.starts_with("[not_found] Install the command or fix its path.\n")
+        failed
+            .text
+            .starts_with("[not_found] Install the command or fix its path.\n")
             && fine.text == "3 files",
         failed.text.lines().next().unwrap_or_default().to_string(),
     );
