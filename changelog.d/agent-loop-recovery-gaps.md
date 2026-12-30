@@ -1,1 +1,0 @@
-- Agent loop: a dropped small-talk draft no longer stays in the chat, repeated failures in parallel reads now trigger stall recovery, calls after a second malformed one are skipped, a refused repeat says what to do next, and a missing folder no longer counts as a denied step.

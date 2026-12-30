@@ -1,1 +1,0 @@
-- Local AI: a PC with several graphics cards now lists all of them, NVIDIA and AMD together, and a model that needs more than one card is shared across cards of the same maker by their free memory. Settings → Local AI → Advanced has a switch to keep a model on the biggest card instead.
