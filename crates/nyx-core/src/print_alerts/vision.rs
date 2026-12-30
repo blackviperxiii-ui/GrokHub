@@ -34,9 +34,21 @@ fn extends(long: &str, short: &str) -> bool {
             .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
 }
 
-/// The id under which a server serves `model`: the same name, else a longer or
-/// shorter form of it.
+/// The id under which a server serves `model`. A name with its maker in front
+/// (`maker/model:tag`) has to match whole, since two makers can use one name.
+/// Any other matches by file name, then by a longer or shorter form of it.
 fn served<'a>(ids: &[&'a str], model: &str) -> Option<&'a str> {
+    let full = model.trim().to_ascii_lowercase();
+    if full.contains('/') {
+        return ids
+            .iter()
+            .find(|id| {
+                id.to_ascii_lowercase()
+                    .strip_suffix(&full)
+                    .is_some_and(|front| front.is_empty() || front.ends_with('/'))
+            })
+            .copied();
+    }
     let want = model_key(model);
     ids.iter()
         .find(|id| model_key(id) == want)

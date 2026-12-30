@@ -360,6 +360,18 @@ fn a_served_model_is_found_by_file_path_or_alias_and_never_by_another_name() {
 }
 
 #[test]
+fn a_model_with_a_maker_is_never_swapped_for_another_makers() {
+    let ids = ["vendor-a/eyes:8b", "vendor-b/eyes:8b"];
+    assert_eq!(served(&ids, "vendor-b/eyes:8b"), Some(ids[1]));
+    assert_eq!(served(&ids[..1], "vendor-b/eyes:8b"), None);
+    // Ollama puts the registry in front of a model from another one.
+    assert_eq!(
+        served(&["hf.co/Vendor-B/eyes:8b"], "vendor-b/eyes:8b"),
+        Some("hf.co/Vendor-B/eyes:8b")
+    );
+}
+
+#[test]
 fn a_blank_model_name_is_refused() {
     let config = |model: &str| VisionConfig {
         enabled: true,
