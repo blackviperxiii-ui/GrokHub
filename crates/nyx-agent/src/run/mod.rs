@@ -1042,6 +1042,9 @@ pub(crate) fn run_loop_from(
         stage_post_turn_in_background(input.conversation_id, &out);
     }
     crate::client::pair_orphan_calls(history);
+    if input.depth == 0 {
+        crate::compact::clear_run_context(input.conversation_id);
+    }
     out
 }
 
@@ -1138,6 +1141,7 @@ fn run_turn(
     // Plain root chats checkpoint the ask (and later each tool batch) so a
     // crash keeps the work. Helpers stay end-of-turn only.
     if input.depth == 0 && !input.conversation_id.is_empty() {
+        crate::session_tools::begin_run_evidence(input.conversation_id);
         state.disk_at = Some(state.ask_at);
         flush_turn_disk(input, history, &mut state, thoughts, true);
     }
@@ -1359,10 +1363,7 @@ fn run_turn(
             );
         }
         if !input.conversation_id.is_empty() {
-            // Check the step off here, before the next model turn, so the
-            // plan card crosses it out even when the model batches todo_write.
-            // `todo_write` emits only when the current run's plan content changes.
-            crate::session_tools::check_off_finished_steps(input.conversation_id, on_event);
+            // `todo_write` emits validated `LoopEvent::Todos { todos, plan }` only when plan content changes.
         }
         finalize::attach_post_edit_lsp_diagnostics(
             input,

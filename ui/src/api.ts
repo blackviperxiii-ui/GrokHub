@@ -200,6 +200,8 @@ export interface TodoWire {
   findings?: string[];
   decisions?: string[];
   verification?: { checks?: string[]; verdict: string };
+  kind?: string;
+  evidence?: string;
 }
 
 /** Who started the run that owns a Chat plan (`nyx_core::wire::PlanOrigin`). */
@@ -393,7 +395,7 @@ export type ChatEvent =
       id: string;
       prompt: string;
     }
-  | {
+    | {
       kind: "todos";
       todos: TodoWire[];
       plan?: PlanMeta;
@@ -1258,6 +1260,10 @@ export interface ChatTab {
   archivedAt?: number;
   deletedAt?: number;
   project?: string;
+  /** True when this chat does not sync (Main always; regular chats when opted out). */
+  syncDisabled?: boolean;
+  /** True when sync cannot be enabled (Main and previously received Main copies). */
+  syncLocked?: boolean;
 }
 
 /** Live tabs under the title bar (not archived, not soft-deleted). */
@@ -1279,6 +1285,11 @@ export function chatTabSwitch(id: string): Promise<ChatTab> {
 
 export function chatTabPin(id: string): Promise<boolean> {
   return invoke<boolean>("chat_tab_pin", { id });
+}
+
+/** Opt a regular chat out of (or back into) mesh and manual `/sync`. */
+export function chatTabSetSync(id: string, syncDisabled: boolean): Promise<ChatTab> {
+  return invoke<ChatTab>("chat_tab_set_sync", { id, syncDisabled });
 }
 
 export function chatTabRename(id: string, title: string): Promise<void> {
@@ -3196,6 +3207,8 @@ export interface Mission {
   canAccept: boolean;
   /** The newest outcome is a success, so Undo has something to undo. */
   accepted: boolean;
+  /** Monotonic revision of the backing plan snapshot. */
+  planRevision?: number;
 }
 
 /** This week on the local clock, Monday first. */

@@ -514,8 +514,13 @@ mod tests {
             assert_eq!(super::super::todos_for(s), rows);
 
             assert!(begin_turn(s, "update Nyx Agent", &[]));
-            super::super::note_tool_on_active_step(s, "run_terminal_command", false, "updated");
-            assert!(!super::super::check_off_finished_steps(s, &mut |_| {}));
+            super::super::note_tool_on_active_step(
+                s,
+                "run_terminal_command",
+                r#"{"command":"echo updated"}"#,
+                false,
+                "updated",
+            );
             assert_eq!(super::super::todos_for(s), rows);
 
             super::super::invalidate_todos(s);

@@ -2546,6 +2546,7 @@ fn keep_recent_screenshots(original: &[InputItem], compacted: &mut Vec<InputItem
 #[path = "compact_ledger.rs"]
 mod ledger;
 use ledger::own_head;
+pub(crate) use ledger::{clear_run_context, set_run_context};
 pub(crate) use ledger::{head_line, outside_fences, read_head};
 pub(crate) use ledger::{shell_status, NOT_KEPT};
 

@@ -11,6 +11,7 @@ const api = vi.hoisted(() => ({
   listDeletedChats: vi.fn<() => Promise<ChatTab[]>>(),
   chatTabSwitch: vi.fn<(id: string) => Promise<ChatTab>>(),
   chatTabPin: vi.fn<(id: string) => Promise<boolean>>(),
+  chatTabSetSync: vi.fn<(id: string, syncDisabled: boolean) => Promise<ChatTab>>(),
   chatTabRename: vi.fn<(id: string, title: string) => Promise<void>>(),
   chatTabArchive: vi.fn<(id: string) => Promise<ChatTab>>(),
   chatTabUnarchive: vi.fn<(id: string) => Promise<ChatTab>>(),
@@ -23,22 +24,49 @@ vi.mock("./api", () => api);
 import {
   CHAT_TABS_LABEL,
   ChatTabs,
+  MAIN_NO_SYNC_LABEL,
   MAIN_TAB_HINT,
   NEW_CHAT_TAB,
+  SYNC_OFF_LABEL,
+  SYNC_ON_LABEL,
 } from "./ChatTabs";
 import * as chatTabsModule from "./ChatTabs";
 
-function tab(id: string, title: string, pinned = false, main = false): ChatTab {
-  return { id, title, pinned, updated: 1, main };
+function tab(
+  id: string,
+  title: string,
+  pinned = false,
+  main = false,
+  extra: Partial<ChatTab> = {},
+): ChatTab {
+  return {
+    id,
+    title,
+    pinned,
+    updated: 1,
+    main,
+    syncDisabled: main || !!extra.syncLocked || !!extra.syncDisabled,
+    syncLocked: main || !!extra.syncLocked,
+    ...extra,
+  };
 }
 
 describe("ChatTabs", () => {
+  let liveTabs: ChatTab[];
+
   beforeEach(() => {
-    api.listChatTabs.mockReset().mockResolvedValue([tab("shell-a", "Alpha chat"), tab("shell-b", "Beta chat")]);
+    liveTabs = [tab("shell-a", "Alpha chat"), tab("shell-b", "Beta chat")];
+    api.listChatTabs.mockReset().mockImplementation(async () => liveTabs.map((t) => ({ ...t })));
     api.listArchivedChats.mockReset().mockResolvedValue([]);
     api.listDeletedChats.mockReset().mockResolvedValue([]);
     api.chatTabSwitch.mockReset().mockImplementation(async (id) => tab(id, id));
     api.chatTabPin.mockReset().mockResolvedValue(true);
+    api.chatTabSetSync.mockReset().mockImplementation(async (id, syncDisabled) => {
+      const title = id === "shell-a" ? "Alpha chat" : id === "shell-b" ? "Beta chat" : id;
+      const row = tab(id, title, false, false, { syncDisabled });
+      liveTabs = liveTabs.map((t) => (t.id === id ? { ...t, syncDisabled } : t));
+      return row;
+    });
     api.chatTabArchive.mockReset().mockResolvedValue(tab("shell-a", "Alpha chat"));
     api.chatTabSoftDelete.mockReset().mockResolvedValue(tab("shell-a", "Alpha chat"));
     api.chatTabUnarchive.mockReset().mockResolvedValue(tab("shell-a", "Alpha chat"));
@@ -114,7 +142,7 @@ describe("ChatTabs", () => {
     expect(onClear).toHaveBeenCalledWith("shell-a");
   });
 
-  it("Main shows its mark, keeps its name when empty, and only offers Clear", async () => {
+  it("Main shows its mark, keeps its name when empty, and offers sync info plus Clear", async () => {
     api.listChatTabs.mockResolvedValue([
       tab("shell-main-1", "Main", true, true),
       tab("shell-a", "Alpha chat"),
@@ -137,12 +165,50 @@ describe("ChatTabs", () => {
 
     await userEvent.pointer({ keys: "[MouseRight>]", target: main });
     const menu = await screen.findByRole("menu", { name: "Chat tab" });
-    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Clear chat…"]);
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+      MAIN_NO_SYNC_LABEL,
+      "Clear chat…",
+    ]);
+    expect(within(menu).getByRole("menuitem", { name: MAIN_NO_SYNC_LABEL })).toBeDisabled();
+    expect(within(menu).queryByRole("menuitem", { name: /Pin/i })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: /Don't sync/i })).toBeNull();
     await userEvent.click(within(menu).getByRole("menuitem", { name: /Clear chat/i }));
     await userEvent.click(await screen.findByRole("button", { name: "Clear chat" }));
     expect(onClear).toHaveBeenCalledWith("shell-main-1");
     expect(api.chatTabArchive).not.toHaveBeenCalled();
     expect(api.chatTabSoftDelete).not.toHaveBeenCalled();
+  });
+
+  it("right-click disables sync only for that inactive tab and re-enables it", async () => {
+    render(strip());
+    await screen.findByRole("tab", { name: /Beta chat/i });
+    const menu = await openMenu(/Beta chat/i);
+    await userEvent.click(within(menu).getByRole("menuitem", { name: SYNC_OFF_LABEL }));
+    await waitFor(() => expect(api.chatTabSetSync).toHaveBeenCalledWith("shell-b", true));
+    expect(api.chatTabSetSync).not.toHaveBeenCalledWith("shell-a", expect.anything());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    const beta = await screen.findByRole("tab", { name: /Beta chat/i });
+    await waitFor(() => expect(beta).toHaveClass("not-syncing"));
+    expect(beta).toHaveAttribute("title", expect.stringContaining("Not syncing"));
+    expect(beta).toHaveAttribute("aria-describedby");
+
+    const menu2 = await openMenu(/Beta chat/i);
+    await userEvent.click(within(menu2).getByRole("menuitem", { name: SYNC_ON_LABEL }));
+    await waitFor(() => expect(api.chatTabSetSync).toHaveBeenCalledWith("shell-b", false));
+    await waitFor(() => expect(beta).not.toHaveClass("not-syncing"));
+  });
+
+  it("a failed sync toggle restores state and reports only the error", async () => {
+    const onError = vi.fn();
+    api.chatTabSetSync.mockRejectedValueOnce(new Error("disk full"));
+    render(strip(onError));
+    const menu = await openMenu(/Alpha chat/i);
+    await userEvent.click(within(menu).getByRole("menuitem", { name: SYNC_OFF_LABEL }));
+    await waitFor(() => expect(onError).toHaveBeenCalledWith("disk full"));
+    const alpha = screen.getByRole("tab", { name: /Alpha chat/i });
+    expect(alpha).not.toHaveClass("not-syncing");
   });
 
   it("a failed Clear shows the error instead of throwing", async () => {

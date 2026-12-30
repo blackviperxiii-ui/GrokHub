@@ -53,6 +53,12 @@ pub struct TodoItem {
     pub decisions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<crate::ledger::Verification>,
+    /// Optional completion-evidence kind (`read`, `write`, `test`, `update`, `text`, `any`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Backend-stamped proof summary when completion is validated. The model cannot set this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
 }
 
 pub struct SessionCall<'a> {
@@ -70,7 +76,7 @@ pub fn schemas() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "todo_write",
-            "description": "Replace the session todo list (ledger); merge=true updates rows by id. After each step, merge it completed with a short finding and set the next in_progress; don't batch checkoffs at the end. Status: pending, in_progress, waiting_user, waiting_external, completed, cancelled, failed. Never call enter_plan_mode or exit_plan_mode.",
+            "description": "Replace the session todo list (ledger); merge=true updates rows by id. New action plans start pending/in_progress. Mark a step completed only after its matching tool/work succeeded (with a short finding) and set the next in_progress. Status: pending, in_progress, waiting_user, waiting_external, completed, cancelled, failed. Never call enter_plan_mode or exit_plan_mode.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -85,6 +91,7 @@ pub fn schemas() -> Vec<Value> {
                                 "status": {"type": "string"},
                                 "how": {"type": "string"},
                                 "source": {"type": "string"},
+                                "kind": {"type": "string", "enum": ["read", "write", "test", "update", "text", "any"]},
                                 "findings": {"type": "array", "items": {"type": "string"}},
                                 "decisions": {"type": "array", "items": {"type": "string"}}
                             },
@@ -262,9 +269,7 @@ pub fn chat_plan_for(session: &str) -> Option<StoredPlan> {
     }
     let file = load_sidecar(session);
     file.plans.into_iter().find(|p| {
-        p.meta.origin == PlanOrigin::User
-            && p.meta.state.visible_in_chat()
-            && !p.todos.is_empty()
+        p.meta.origin == PlanOrigin::User && p.meta.state.visible_in_chat() && !p.todos.is_empty()
     })
 }
 
@@ -312,7 +317,12 @@ pub(crate) fn invalidate_todos(session: &str) {
 pub(crate) fn set_todos_in_cache(session: &str, rows: Vec<TodoItem>) {
     let mut file = SidecarFile::default();
     if !rows.is_empty() {
-        let meta = PlanMeta::new(session, "test-run", PlanOrigin::User, Some(PlanTrigger::Composer));
+        let meta = PlanMeta::new(
+            session,
+            "test-run",
+            PlanOrigin::User,
+            Some(PlanTrigger::Composer),
+        );
         file.plans.push(StoredPlan { meta, todos: rows });
     }
     plan_cache()
@@ -321,7 +331,7 @@ pub(crate) fn set_todos_in_cache(session: &str, rows: Vec<TodoItem>) {
         .insert(session.to_string(), file);
 }
 
-/// Remove cached todos and the sidecar file when a session is deleted.
+/// Remove cached todos, run evidence, and the sidecar file when a session is deleted.
 pub fn forget_session(session: &str) {
     if session.is_empty() {
         return;
@@ -332,8 +342,29 @@ pub fn forget_session(session: &str) {
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .remove(session);
+    run_evidence_map()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(session);
     if let Some(path) = todos_sidecar_path(session) {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Monotonic revision number for `session`'s persisted plan snapshot.
+pub fn plan_revision_for(session: &str) -> u64 {
+    if session.is_empty() {
+        return 0;
+    }
+    current_plan(session).map(|p| p.meta.revision).unwrap_or(0)
+}
+
+/// Emit `LoopEvent::Todos` for the current run's active plan if non-empty.
+pub(crate) fn emit_current_todos(session: &str, on_event: &mut dyn FnMut(LoopEvent)) {
+    if let Some(plan) = current_plan(session) {
+        if !plan.todos.is_empty() {
+            emit_todos(on_event, &plan);
+        }
     }
 }
 
@@ -349,7 +380,10 @@ fn prune_finished(plans: &mut Vec<StoredPlan>) {
         .filter(|(_, p)| {
             matches!(
                 p.meta.state,
-                PlanState::Retired | PlanState::Dismissed | PlanState::Completed | PlanState::Stopped
+                PlanState::Retired
+                    | PlanState::Dismissed
+                    | PlanState::Completed
+                    | PlanState::Stopped
             )
         })
         .map(|(i, _)| i)
@@ -357,12 +391,7 @@ fn prune_finished(plans: &mut Vec<StoredPlan>) {
     if finished.len() <= RETAINED_FINISHED_PLANS {
         return;
     }
-    finished.sort_by(|&a, &b| {
-        plans[a]
-            .meta
-            .updated_ms
-            .cmp(&plans[b].meta.updated_ms)
-    });
+    finished.sort_by(|&a, &b| plans[a].meta.updated_ms.cmp(&plans[b].meta.updated_ms));
     let drop_n = finished.len() - RETAINED_FINISHED_PLANS;
     let mut drop_idx: Vec<usize> = finished.into_iter().take(drop_n).collect();
     drop_idx.sort_unstable_by(|a, b| b.cmp(a));
@@ -461,9 +490,18 @@ fn load_sidecar(session: &str) -> SidecarFile {
     }
     if let Some(file) = read_sidecar_file(session) {
         let mut file = file;
+        let turn_open = crate::session::load_session(session)
+            .ok()
+            .is_some_and(|info| crate::session::turn_is_open(&info));
         for plan in &mut file.plans {
             if plan.meta.conversation_id.is_empty() {
                 plan.meta.conversation_id = session.to_string();
+            }
+            if turn_open
+                && plan.meta.origin == PlanOrigin::LegacyUnknown
+                && matches!(plan.meta.state, PlanState::Active | PlanState::Waiting)
+            {
+                plan.todos = reopen_unbacked_legacy_rows(&plan.todos);
             }
         }
         if self_update::saved_self_update(
@@ -523,10 +561,7 @@ fn load_sidecar(session: &str) -> SidecarFile {
         }
         SidecarFile {
             version: PLAN_SIDECAR_VERSION,
-            plans: vec![StoredPlan {
-                meta,
-                todos: rows,
-            }],
+            plans: vec![StoredPlan { meta, todos: rows }],
         }
     };
     let _ = persist_sidecar(session, &file);
@@ -617,24 +652,83 @@ fn upsert_current_rows(
     Ok(plan)
 }
 
-fn replay_todos(items: &[crate::InputItem]) -> Vec<TodoItem> {
-    let mut todos = Vec::new();
-    for item in items {
-        let crate::InputItem::FunctionCall {
-            name, arguments, ..
-        } = item
-        else {
-            continue;
-        };
-        if name != "todo_write" {
+/// For a legacy saved plan whose run is still active or resumable, reopen any
+/// `completed` action row that carries no `evidence`, no `findings`, and no
+/// helper `verification`. Leave genuinely finished historical plans alone.
+fn reopen_unbacked_legacy_rows(rows: &[TodoItem]) -> Vec<TodoItem> {
+    let mut out = rows.to_vec();
+    let has_active = out.iter().any(|r| r.status == "in_progress");
+    let mut promoted = false;
+    for row in &mut out {
+        if row.status != "completed" {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<Value>(arguments) else {
-            continue;
-        };
-        let _ = apply_todos(&mut todos, &value);
+        let backed = row.evidence.is_some()
+            || !row.findings.is_empty()
+            || row.verification.is_some()
+            || infer_required_kind(row) == EvidenceKind::TextOnly;
+        if !backed {
+            row.status = if !has_active && !promoted {
+                promoted = true;
+                "in_progress".to_string()
+            } else {
+                "pending".to_string()
+            };
+        }
+    }
+    out
+}
+
+fn replay_todos(items: &[crate::InputItem]) -> Vec<TodoItem> {
+    let mut todos = Vec::new();
+    let mut evidence = RunEvidence::default();
+    let mut pending_calls: HashMap<String, (String, String)> = HashMap::new();
+    for item in items {
+        match item {
+            crate::InputItem::FunctionCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                if name == "todo_write" {
+                    let Ok(value) = serde_json::from_str::<Value>(arguments) else {
+                        continue;
+                    };
+                    let _ = apply_todos_validated(&mut todos, &value, &mut evidence, false);
+                } else if !is_session_tool(name) {
+                    pending_calls.insert(call_id.clone(), (name.clone(), arguments.clone()));
+                }
+            }
+            crate::InputItem::FunctionCallOutput { call_id, output } => {
+                if let Some((name, arguments)) = pending_calls.remove(call_id) {
+                    let failed = is_replayed_failure(output);
+                    let step_id = todos
+                        .iter()
+                        .find(|r| r.status == "in_progress")
+                        .or_else(|| todos.iter().find(|r| r.status == "pending"))
+                        .map(|r| r.id.clone());
+                    evidence.record(&name, &arguments, step_id, !failed, output);
+                }
+            }
+            _ => {}
+        }
     }
     todos
+}
+
+fn is_replayed_failure(output: &str) -> bool {
+    let trimmed = output.trim_start();
+    trimmed.starts_with("not run:")
+        || trimmed.starts_with("skipped:")
+        || trimmed.starts_with("[not_found]")
+        || trimmed.starts_with("[denied]")
+        || trimmed.starts_with("[bad_arguments]")
+        || trimmed.starts_with("[stale_or_conflict]")
+        || trimmed.starts_with("[timeout]")
+        || trimmed.starts_with("[transient]")
+        || trimmed.starts_with("[missing_credential]")
+        || trimmed.starts_with("[other]")
+        || trimmed.starts_with("exit ") && !trimmed.starts_with("exit 0\n") && trimmed != "exit 0"
 }
 
 fn todo_write(session: &str, arguments: &str, on_event: &mut dyn FnMut(LoopEvent)) -> ToolOutput {
@@ -651,13 +745,29 @@ fn todo_write(session: &str, arguments: &str, on_event: &mut dyn FnMut(LoopEvent
         let _ = upsert_current_rows(session, &current, false);
         return ToolOutput::ok(self_update::IGNORED_WRITE);
     }
-    if let Err(err) = apply_todos(&mut current, &value) {
-        return ToolOutput::err(err);
-    }
+    let rejected = {
+        let mut map = run_evidence_map()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let ev = map.entry(session.to_string()).or_default();
+        match apply_todos_validated(&mut current, &value, ev, false) {
+            Ok(rejected) => rejected,
+            Err(err) => return ToolOutput::err(err),
+        }
+    };
     match store_todos(session, &current) {
         Ok(plan) => {
             emit_todos(on_event, &plan);
-            ToolOutput::ok(render_todos(&current))
+            let mut text = render_todos(&current);
+            if !rejected.is_empty() {
+                let notes: Vec<String> = rejected
+                    .into_iter()
+                    .map(|r| format!("Step {} ({}) is still open: {}.", r.id, r.content, r.reason))
+                    .collect();
+                text.push_str("\n\n");
+                text.push_str(&notes.join("\n"));
+            }
+            ToolOutput::ok(text)
         }
         Err(err) => ToolOutput::err(err),
     }
@@ -721,25 +831,20 @@ pub fn retire_finished_for_chat(session: &str) -> Result<(), String> {
 
 /// Finalize the current run's plan for a stop reason. Returns the transition
 /// event payload when the plan state changed.
-pub fn finalize_plan_for_stop(
-    session: &str,
-    stop: &str,
-) -> Option<StoredPlan> {
+pub fn finalize_plan_for_stop(session: &str, stop: &str) -> Option<StoredPlan> {
     if session.is_empty() {
         return None;
     }
     let mut file = load_sidecar(session);
     let run_id = plan_run::current(session)?.run_id;
-    let idx = file.plans.iter().position(|p| {
-        p.meta.active_run_id == run_id || p.meta.run_id == run_id
-    })?;
+    let idx = file
+        .plans
+        .iter()
+        .position(|p| p.meta.active_run_id == run_id || p.meta.run_id == run_id)?;
     let plan = &mut file.plans[idx];
     if matches!(
         plan.meta.state,
-        PlanState::Completed
-            | PlanState::Stopped
-            | PlanState::Retired
-            | PlanState::Dismissed
+        PlanState::Completed | PlanState::Stopped | PlanState::Retired | PlanState::Dismissed
     ) {
         return None;
     }
@@ -758,11 +863,7 @@ pub fn finalize_plan_for_stop(
     });
     let next = if all_closed {
         PlanState::Completed
-    } else if waiting
-        || stop == "waiting"
-        || stop == "waiting_user"
-        || stop == "waiting_external"
-    {
+    } else if waiting || stop == "waiting" || stop == "waiting_user" || stop == "waiting_external" {
         PlanState::Waiting
     } else if matches!(
         stop,
@@ -857,6 +958,753 @@ fn is_session_tool(name: &str) -> bool {
     matches!(name, "todo_write" | "ask_user_question" | "report_findings")
 }
 
+/// Action kind recorded for run evidence and required to complete a plan step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvidenceKind {
+    ReadSearch,
+    CreateWrite,
+    TestBuild,
+    ConnectorUpdate,
+    UserConfirmation,
+    TextOnly,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EvidenceRecord {
+    seq: u64,
+    step_id: Option<String>,
+    tool: String,
+    target: String,
+    kind: EvidenceKind,
+    ok: bool,
+    meaningful: bool,
+    consumed_by: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct RunEvidence {
+    next_seq: u64,
+    latest_write_seq: u64,
+    records: Vec<EvidenceRecord>,
+}
+
+impl RunEvidence {
+    fn reset(&mut self) {
+        self.next_seq = 0;
+        self.latest_write_seq = 0;
+        self.records.clear();
+    }
+
+    fn record(
+        &mut self,
+        tool: &str,
+        arguments: &str,
+        step_id: Option<String>,
+        ok: bool,
+        output: &str,
+    ) {
+        let kind = classify_tool_evidence(tool, arguments);
+        let meaningful = if kind == EvidenceKind::ReadSearch {
+            read_result_is_meaningful(output)
+        } else {
+            true
+        };
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        if ok && kind == EvidenceKind::CreateWrite {
+            self.latest_write_seq = seq;
+        }
+        let target = extract_target(tool, arguments);
+        self.records.push(EvidenceRecord {
+            seq,
+            step_id,
+            tool: tool.to_string(),
+            target,
+            kind,
+            ok,
+            meaningful,
+            consumed_by: None,
+        });
+    }
+
+    fn record_user_confirmation(&mut self, step_id: &str) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.records.push(EvidenceRecord {
+            seq: self.next_seq,
+            step_id: Some(step_id.to_string()),
+            tool: "user".into(),
+            target: step_id.to_string(),
+            kind: EvidenceKind::UserConfirmation,
+            ok: true,
+            meaningful: true,
+            consumed_by: Some(step_id.to_string()),
+        });
+    }
+
+    fn record_helper_completion(&mut self, step_id: &str, worker: &str) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.records.push(EvidenceRecord {
+            seq: self.next_seq,
+            step_id: Some(step_id.to_string()),
+            tool: format!("helper:{worker}"),
+            target: step_id.to_string(),
+            kind: EvidenceKind::Other,
+            ok: true,
+            meaningful: true,
+            consumed_by: Some(step_id.to_string()),
+        });
+    }
+}
+
+fn run_evidence_map() -> &'static Mutex<HashMap<String, RunEvidence>> {
+    static MAP: OnceLock<Mutex<HashMap<String, RunEvidence>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Start a fresh run evidence buffer for `session` at the start of a new turn.
+/// Previously validated completed steps in the saved plan remain completed on
+/// continue-runs until explicitly reopened or modified.
+pub(crate) fn begin_run_evidence(session: &str) {
+    if session.is_empty() {
+        return;
+    }
+    let mut map = run_evidence_map()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    map.entry(session.to_string()).or_default().reset();
+}
+
+/// Record explicit user confirmation evidence for a manual checkbox toggle.
+fn record_user_confirmation(session: &str, step_id: &str) {
+    if session.is_empty() {
+        return;
+    }
+    let mut map = run_evidence_map()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    map.entry(session.to_string())
+        .or_default()
+        .record_user_confirmation(step_id);
+}
+
+/// Record helper completion evidence for a verified work-order row.
+pub(crate) fn record_helper_completion(session: &str, step_id: &str, worker: &str) {
+    if session.is_empty() {
+        return;
+    }
+    let mut map = run_evidence_map()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    map.entry(session.to_string())
+        .or_default()
+        .record_helper_completion(step_id, worker);
+}
+
+/// Current open step `(id, content)`: the active `in_progress` row, or the
+/// first `pending` row when none is active.
+pub(crate) fn current_open_step(session: &str) -> Option<(String, String)> {
+    if session.is_empty() {
+        return None;
+    }
+    let rows = todos_for(session);
+    rows.iter()
+        .find(|r| r.status == "in_progress")
+        .or_else(|| rows.iter().find(|r| r.status == "pending"))
+        .map(|r| (r.id.clone(), r.content.clone()))
+}
+
+fn read_result_is_meaningful(output: &str) -> bool {
+    let trimmed = output.trim();
+    if trimmed.is_empty() || trimmed == "[]" || trimmed == "{}" {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    !(low == "no results"
+        || low == "no results found"
+        || low == "0 results"
+        || low == "no matching mcp tools"
+        || low.starts_with("no matching ")
+        || low.starts_with("no deferred tools matched")
+        || low.starts_with("no files found")
+        || low.starts_with("no matches"))
+}
+
+fn extract_target(tool: &str, arguments: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(arguments) else {
+        return String::new();
+    };
+    if tool == "use_tool" {
+        if let Some(name) = v.get("name").and_then(Value::as_str) {
+            return name.trim().to_string();
+        }
+    }
+    for key in [
+        "file_path",
+        "target_file",
+        "path",
+        "id",
+        "page_id",
+        "url",
+        "query",
+        "command",
+        "pattern",
+    ] {
+        if let Some(val) = v.get(key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(80).collect();
+            }
+        }
+    }
+    String::new()
+}
+
+fn is_shell_test_or_build(cmd: &str) -> bool {
+    let low = cmd.to_ascii_lowercase();
+    let patterns = [
+        "cargo test",
+        "cargo check",
+        "cargo build",
+        "cargo clippy",
+        "cargo nextest",
+        "npm test",
+        "npm run test",
+        "npm run build",
+        "npm run lint",
+        "pnpm test",
+        "pnpm build",
+        "yarn test",
+        "vitest",
+        "jest",
+        "pytest",
+        "go test",
+        "go build",
+        "tsc ",
+        "eslint",
+        "ruff",
+        "make test",
+        "make build",
+    ];
+    patterns.iter().any(|p| low.contains(p))
+}
+
+fn is_shell_create_or_write(cmd: &str) -> bool {
+    let low = cmd.to_ascii_lowercase();
+    crate::file_checkpoint::changes_files(cmd)
+        || low.contains("mkdir ")
+        || low.contains("touch ")
+        || low.contains("git init")
+        || low.contains("cargo new")
+        || low.contains("cargo init")
+        || low.contains("npm init")
+        || low.contains("cp ")
+        || low.contains("mv ")
+}
+
+fn classify_tool_evidence(tool: &str, arguments: &str) -> EvidenceKind {
+    if is_session_tool(tool) {
+        return EvidenceKind::Other;
+    }
+    if crate::tools::file_ops::is_file_change(tool) {
+        return EvidenceKind::CreateWrite;
+    }
+    if let Some(mcp) = crate::mcp::classify_call(tool, arguments) {
+        return if mcp.read_only {
+            EvidenceKind::ReadSearch
+        } else {
+            EvidenceKind::ConnectorUpdate
+        };
+    }
+    let lower_tool = tool.to_ascii_lowercase();
+    if tool == "use_tool" {
+        if let Ok(v) = serde_json::from_str::<Value>(arguments) {
+            if let Some(target) = v.get("name").and_then(Value::as_str) {
+                let lt = target.to_ascii_lowercase();
+                if lt.contains("update")
+                    || lt.contains("create")
+                    || lt.contains("edit")
+                    || lt.contains("write")
+                    || lt.contains("delete")
+                    || lt.contains("comment")
+                    || lt.contains("post")
+                    || lt.contains("patch")
+                {
+                    return EvidenceKind::ConnectorUpdate;
+                }
+                if lt.contains("fetch")
+                    || lt.contains("get")
+                    || lt.contains("search")
+                    || lt.contains("query")
+                    || lt.contains("list")
+                    || lt.contains("read")
+                {
+                    return EvidenceKind::ReadSearch;
+                }
+            }
+        }
+    }
+    if lower_tool.contains("notion")
+        && (lower_tool.contains("update")
+            || lower_tool.contains("create")
+            || lower_tool.contains("comment")
+            || lower_tool.contains("move")
+            || lower_tool.contains("delete"))
+    {
+        return EvidenceKind::ConnectorUpdate;
+    }
+    if lower_tool.contains("notion")
+        || matches!(
+            tool,
+            "read_file"
+                | "list_dir"
+                | "grep"
+                | "glob"
+                | "lsp"
+                | "repo_map"
+                | "code_explore"
+                | "board_cards"
+                | "web_search"
+                | "web_fetch"
+                | "recall_memory"
+                | "session_search"
+                | "pulse_read"
+                | "scheduler_list"
+                | "tool_search"
+                | "search_tool"
+                | "local_ai_status"
+                | "models_check"
+                | "mods_search"
+                | "mods_detail"
+                | "mods_installed"
+        )
+    {
+        return EvidenceKind::ReadSearch;
+    }
+    if tool == "run_terminal_command" {
+        let cmd = serde_json::from_str::<Value>(arguments)
+            .ok()
+            .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
+        if is_shell_test_or_build(&cmd) {
+            return EvidenceKind::TestBuild;
+        }
+        if is_shell_create_or_write(&cmd) {
+            return EvidenceKind::CreateWrite;
+        }
+        if crate::perm::shell_is_readonly(&cmd) {
+            return EvidenceKind::ReadSearch;
+        }
+        return EvidenceKind::Other;
+    }
+    if tool == "spawn_subagent" || tool == "merge_work" {
+        return EvidenceKind::CreateWrite;
+    }
+    EvidenceKind::Other
+}
+
+fn has_word(haystack: &str, needle: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|w| w == needle)
+}
+
+fn infer_required_kind(item: &TodoItem) -> EvidenceKind {
+    if let Some(kind) = item.kind.as_deref() {
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "read" | "search" => return EvidenceKind::ReadSearch,
+            "write" | "create" | "implement" => return EvidenceKind::CreateWrite,
+            "test" | "build" | "verify" => return EvidenceKind::TestBuild,
+            "update" | "connector" => return EvidenceKind::ConnectorUpdate,
+            "text" | "reasoning" | "summary" => return EvidenceKind::TextOnly,
+            "any" | "other" => return EvidenceKind::Other,
+            _ => {}
+        }
+    }
+    let text =
+        format!("{} {}", item.content, item.how.as_deref().unwrap_or("")).to_ascii_lowercase();
+    let has_any = |words: &[&str]| words.iter().any(|w| has_word(&text, w));
+    let is_external_target = has_any(&[
+        "notion", "card", "issue", "pr", "board", "ticket", "comment", "slack", "email", "github",
+        "jira", "linear",
+    ]);
+    let is_update_verb = has_any(&[
+        "update", "post", "comment", "close", "sync", "notify", "send", "reply", "mark", "submit",
+        "results",
+    ]);
+    if is_external_target
+        && is_update_verb
+        && !has_any(&["read", "fetch", "find", "search", "query", "get", "inspect"])
+    {
+        return EvidenceKind::ConnectorUpdate;
+    }
+    if has_any(&[
+        "test",
+        "tests",
+        "build",
+        "lint",
+        "clippy",
+        "compile",
+        "typecheck",
+        "pytest",
+        "vitest",
+        "verify",
+    ]) {
+        return EvidenceKind::TestBuild;
+    }
+    if has_any(&[
+        "create",
+        "implement",
+        "write",
+        "edit",
+        "patch",
+        "fix",
+        "add",
+        "refactor",
+        "scaffold",
+        "generate",
+        "complete",
+        "wire",
+        "setup",
+        "init",
+        "repo",
+        "repository",
+        "folder",
+        "directory",
+        "file",
+        "files",
+        "code",
+        "coding",
+        "component",
+        "endpoint",
+        "handler",
+        "feature",
+    ]) && !(has_any(&[
+        "read", "fetch", "find", "search", "query", "locate", "inspect", "list", "open",
+    ]) && !has_any(&[
+        "create",
+        "implement",
+        "write",
+        "edit",
+        "patch",
+        "fix",
+        "add",
+        "refactor",
+        "scaffold",
+        "complete",
+        "wire",
+    ])) {
+        return EvidenceKind::CreateWrite;
+    }
+    if has_any(&[
+        "read", "fetch", "find", "search", "query", "locate", "inspect", "list", "open", "lookup",
+        "check", "review",
+    ]) {
+        return EvidenceKind::ReadSearch;
+    }
+    if has_any(&[
+        "plan",
+        "summarize",
+        "summary",
+        "explain",
+        "answer",
+        "outline",
+        "draft",
+        "decide",
+        "reason",
+        "compare",
+        "respond",
+        "final",
+    ]) {
+        return EvidenceKind::TextOnly;
+    }
+    EvidenceKind::Other
+}
+
+fn missing_work_reason(kind: EvidenceKind) -> &'static str {
+    match kind {
+        EvidenceKind::ReadSearch => "no matching read or search result was recorded",
+        EvidenceKind::CreateWrite => "no project files have been created or written",
+        EvidenceKind::TestBuild => "no successful test or build run passed after the latest change",
+        EvidenceKind::ConnectorUpdate => "no successful external update call was recorded",
+        EvidenceKind::TextOnly => "no output or finding exists for this step yet",
+        EvidenceKind::UserConfirmation => "waiting for user confirmation",
+        EvidenceKind::Other => "no successful matching tool evidence was recorded",
+    }
+}
+
+struct RejectedStep {
+    id: String,
+    content: String,
+    reason: String,
+}
+
+fn evidence_matches_step(rec: &EvidenceRecord, candidate: &TodoItem) -> bool {
+    let step_text = format!(
+        "{} {}",
+        candidate.content,
+        candidate.how.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    let target = rec.target.trim().to_ascii_lowercase();
+    if !target.is_empty() {
+        let base = std::path::Path::new(&target)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(target.as_str());
+        return (base.len() >= 3 && step_text.contains(base))
+            || (target.len() >= 3 && step_text.contains(&target));
+    }
+    let tool = rec.tool.trim().to_ascii_lowercase();
+    let spaced = tool.replace(['_', '-'], " ");
+    (tool.len() >= 4 && step_text.contains(&tool))
+        || (spaced.len() >= 4 && step_text.contains(&spaced))
+}
+
+/// Single backend completion check used by `todo_write`, replay, helper
+/// completion, and finalization.
+fn validate_completion(
+    prior: Option<&TodoItem>,
+    candidate: &TodoItem,
+    is_new_plan: bool,
+    evidence: &mut RunEvidence,
+    allow_text_delivery: bool,
+) -> Result<String, String> {
+    if prior.is_some_and(|p| p.status == "completed") {
+        return Ok(prior
+            .and_then(|p| p.evidence.clone())
+            .unwrap_or_else(|| "preserved".into()));
+    }
+    if candidate
+        .verification
+        .as_ref()
+        .is_some_and(|v| v.verdict == "pass")
+    {
+        return Ok("helper:pass".into());
+    }
+    let required = infer_required_kind(candidate);
+    if required == EvidenceKind::TextOnly {
+        let has_output = allow_text_delivery
+            || !candidate.findings.is_empty()
+            || !candidate.decisions.is_empty();
+        if has_output
+            && !(is_new_plan && candidate.findings.is_empty() && candidate.decisions.is_empty())
+        {
+            return Ok("text".into());
+        }
+        return Err(missing_work_reason(required).into());
+    }
+    let step_id = candidate.id.as_str();
+    let single_use = required != EvidenceKind::Other;
+    let lock_read = !(is_new_plan && required == EvidenceKind::Other);
+    let matches_kind = |rec: &EvidenceRecord| -> bool {
+        if !rec.ok
+            || ((single_use
+                || rec.step_id.is_some()
+                || (lock_read && rec.kind == EvidenceKind::ReadSearch))
+                && rec.consumed_by.is_some())
+        {
+            return false;
+        }
+        match required {
+            EvidenceKind::ReadSearch => rec.kind == EvidenceKind::ReadSearch && rec.meaningful,
+            EvidenceKind::CreateWrite => rec.kind == EvidenceKind::CreateWrite,
+            EvidenceKind::TestBuild => {
+                rec.kind == EvidenceKind::TestBuild && rec.seq >= evidence.latest_write_seq
+            }
+            EvidenceKind::ConnectorUpdate => rec.kind == EvidenceKind::ConnectorUpdate,
+            EvidenceKind::UserConfirmation => rec.kind == EvidenceKind::UserConfirmation,
+            EvidenceKind::TextOnly => false,
+            EvidenceKind::Other => true,
+        }
+    };
+    let pick = evidence
+        .records
+        .iter()
+        .position(|r| {
+            r.step_id.as_deref() == Some(step_id)
+                && matches_kind(r)
+                && evidence_matches_step(r, candidate)
+        })
+        .or_else(|| {
+            evidence
+                .records
+                .iter()
+                .position(|r| r.step_id.as_deref() == Some(step_id) && matches_kind(r))
+        })
+        .or_else(|| {
+            evidence.records.iter().position(|r| {
+                if r.step_id.is_some() || !matches_kind(r) {
+                    return false;
+                }
+                if r.kind == EvidenceKind::ReadSearch || required == EvidenceKind::ReadSearch {
+                    if r.seq < evidence.latest_write_seq {
+                        return false;
+                    }
+                    if is_new_plan {
+                        return required != EvidenceKind::ReadSearch
+                            || evidence_matches_step(r, candidate);
+                    }
+                    return prior.is_some_and(|p| p.status == "in_progress")
+                        && evidence_matches_step(r, candidate);
+                }
+                true
+            })
+        })
+        .or_else(|| {
+            evidence.records.iter().position(|r| {
+                r.step_id.is_some()
+                    && r.consumed_by.is_none()
+                    && matches_kind(r)
+                    && evidence_matches_step(r, candidate)
+            })
+        });
+    if let Some(idx) = pick {
+        let rec = &mut evidence.records[idx];
+        if single_use
+            || rec.step_id.is_some()
+            || (lock_read && rec.kind == EvidenceKind::ReadSearch)
+        {
+            rec.consumed_by = Some(candidate.id.clone());
+        }
+        let proof = if rec.target.is_empty() {
+            rec.tool.clone()
+        } else {
+            format!("{}: {}", rec.tool, rec.target)
+        };
+        return Ok(proof);
+    }
+    Err(missing_work_reason(required).into())
+}
+
+/// Complete a final-answer text-only step when a genuine `EndTurn` reply is
+/// delivered. Never completes action steps (read/write/test/update).
+pub(crate) fn complete_final_text_step(
+    session: &str,
+    final_reply: &str,
+    on_event: &mut dyn FnMut(LoopEvent),
+) -> bool {
+    if session.is_empty() || final_reply.trim().is_empty() || self_update::active(session) {
+        return false;
+    }
+    let mut rows = todos_for(session);
+    let open_indices: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r.status.as_str(), "pending" | "in_progress"))
+        .map(|(i, _)| i)
+        .collect();
+    if open_indices.len() != 1 {
+        return false;
+    }
+    let idx = open_indices[0];
+    if infer_required_kind(&rows[idx]) != EvidenceKind::TextOnly {
+        return false;
+    }
+    let mut map = run_evidence_map()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let ev = map.entry(session.to_string()).or_default();
+    let candidate = rows[idx].clone();
+    match validate_completion(Some(&candidate), &candidate, false, ev, true) {
+        Ok(proof) => {
+            rows[idx].status = "completed".into();
+            rows[idx].evidence = Some(proof);
+            drop(map);
+            if let Ok(plan) = store_todos(session, &rows) {
+                emit_todos(on_event, &plan);
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// When a user steer redirects work (for example creating something that was
+/// missing or redoing a step), reopen only the affected completed step(s)
+/// without disturbing unrelated completed reads.
+pub(crate) fn reopen_steps_for_steer(session: &str, steer_text: &str) -> bool {
+    if session.is_empty() || self_update::active(session) {
+        return false;
+    }
+    let low = steer_text.to_ascii_lowercase();
+    let redirects = [
+        "create ",
+        "make ",
+        "build ",
+        "redo",
+        "retry",
+        "re-do",
+        "instead",
+        "actually",
+        "fix ",
+        "update ",
+        "write ",
+        "no test repo",
+        "missing",
+        "wrong",
+        "start over",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+    if !redirects {
+        return false;
+    }
+    let steer_words: Vec<&str> = low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| {
+            w.len() >= 4
+                && !matches!(
+                    *w,
+                    "just"
+                        | "that"
+                        | "this"
+                        | "with"
+                        | "from"
+                        | "have"
+                        | "theres"
+                        | "there"
+                        | "into"
+                        | "make"
+                )
+        })
+        .collect();
+    if steer_words.is_empty() {
+        return false;
+    }
+    let mut rows = todos_for(session);
+    let mut changed = false;
+    let mut any_active = rows.iter().any(|r| r.status == "in_progress");
+    for row in &mut rows {
+        if row.status != "completed" {
+            continue;
+        }
+        let kind = infer_required_kind(row);
+        if kind == EvidenceKind::ReadSearch {
+            continue;
+        }
+        let row_low =
+            format!("{} {}", row.content, row.how.as_deref().unwrap_or("")).to_ascii_lowercase();
+        let hits = steer_words.iter().any(|w| row_low.contains(*w))
+            || (low.contains("create") && kind == EvidenceKind::CreateWrite)
+            || (low.contains("test") && kind == EvidenceKind::TestBuild);
+        if hits {
+            row.status = if !any_active {
+                any_active = true;
+                "in_progress".to_string()
+            } else {
+                "pending".to_string()
+            };
+            row.evidence = None;
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = store_todos(session, &rows);
+    }
+    changed
+}
+
 fn finding_line(name: &str, failed: bool, output: &str) -> String {
     let mark = if failed { "failed" } else { "ok" };
     let head = output
@@ -872,9 +1720,16 @@ fn finding_line(name: &str, failed: bool, output: &str) -> String {
     }
 }
 
-/// Record one finished tool on the row that is `in_progress` right now, so a
-/// later `todo_write` merge can keep those lines as the step's review notes.
-pub(crate) fn note_tool_on_active_step(session: &str, name: &str, failed: bool, output: &str) {
+/// Record one finished tool on the row that is `in_progress` right now (as a
+/// finding note) and into the run's structured evidence ledger. Does NOT
+/// automatically complete the step.
+pub(crate) fn note_tool_on_active_step(
+    session: &str,
+    name: &str,
+    arguments: &str,
+    failed: bool,
+    output: &str,
+) {
     if session.is_empty()
         || is_session_tool(name)
         || self_update::active(session)
@@ -883,11 +1738,26 @@ pub(crate) fn note_tool_on_active_step(session: &str, name: &str, failed: bool, 
         return;
     }
     let mut rows = todos_for(session);
+    let step_id = rows
+        .iter()
+        .find(|row| row.status == "in_progress")
+        .or_else(|| rows.iter().find(|row| row.status == "pending"))
+        .map(|row| row.id.clone());
+    {
+        let mut map = run_evidence_map()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        map.entry(session.to_string()).or_default().record(
+            name,
+            arguments,
+            step_id.clone(),
+            !failed,
+            output,
+        );
+    }
     let Some(row) = rows.iter_mut().find(|row| row.status == "in_progress") else {
         return;
     };
-    let step_id = row.id.clone();
-    let plain = row.worker.is_none();
     let line = finding_line(name, failed, output);
     if !row.findings.iter().any(|found| found == &line) {
         if row.findings.len() >= STEP_FINDING_CAP {
@@ -896,107 +1766,6 @@ pub(crate) fn note_tool_on_active_step(session: &str, name: &str, failed: bool, 
         row.findings.push(line);
         let _ = store_todos(session, &rows);
     }
-    if plain {
-        note_step_work(session, &step_id, failed);
-    }
-}
-
-#[derive(Default)]
-struct StepWork {
-    order: Vec<String>,
-    ok: HashMap<String, bool>,
-    failed: HashMap<String, bool>,
-}
-
-fn step_work() -> &'static Mutex<HashMap<String, StepWork>> {
-    static MAP: OnceLock<Mutex<HashMap<String, StepWork>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn note_step_work(session: &str, id: &str, failed: bool) {
-    let mut map = step_work().lock().unwrap_or_else(|err| err.into_inner());
-    let work = map.entry(session.to_string()).or_default();
-    if !work.order.iter().any(|seen| seen == id) {
-        work.order.push(id.to_string());
-    }
-    if failed {
-        work.failed.insert(id.to_string(), true);
-    } else {
-        work.ok.insert(id.to_string(), true);
-    }
-}
-
-/// Drop the work recorded for this batch. Called when the batch starts so a
-/// stopped run cannot check a step off on the next one.
-pub(crate) fn begin_step_work(session: &str) {
-    if session.is_empty() {
-        return;
-    }
-    step_work()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .remove(session);
-}
-
-/// After a batch, check off each plain step that finished with a successful
-/// tool and no failure, through `todo_write` merge, and mark the next pending
-/// step `in_progress`. Findings already on the row stay. Returns whether the
-/// list changed.
-pub(crate) fn check_off_finished_steps(session: &str, on_event: &mut dyn FnMut(LoopEvent)) -> bool {
-    if session.is_empty()
-        || self_update::active(session)
-        || crate::checkpoint::topic_switch(session)
-    {
-        return false;
-    }
-    let work = step_work()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .remove(session)
-        .unwrap_or_default();
-    if work.order.is_empty() {
-        return false;
-    }
-    let rows = todos_for(session);
-    let mut updates = Vec::new();
-    let mut closed = Vec::new();
-    for id in &work.order {
-        let succeeded = work.ok.get(id).copied().unwrap_or(false);
-        let failed = work.failed.get(id).copied().unwrap_or(false);
-        if !succeeded || failed {
-            continue;
-        }
-        let Some(row) = rows.iter().find(|row| row.id == *id) else {
-            continue;
-        };
-        if row.worker.is_some() || row.status != "in_progress" {
-            continue;
-        }
-        updates.push(json!({"id": id, "status": "completed"}));
-        closed.push(id.clone());
-    }
-    if updates.is_empty() {
-        return false;
-    }
-    let still_active = rows
-        .iter()
-        .any(|row| row.status == "in_progress" && !closed.iter().any(|id| id == &row.id));
-    if !still_active {
-        let after = closed
-            .last()
-            .and_then(|id| rows.iter().position(|row| row.id == *id));
-        let next = rows.iter().enumerate().find(|(index, row)| {
-            row.status == "pending"
-                && row.worker.is_none()
-                && after.is_none_or(|done| *index > done)
-        });
-        if let Some((_, row)) = next {
-            updates.push(json!({"id": row.id, "status": "in_progress"}));
-        }
-    }
-    let args = json!({"merge": true, "todos": updates}).to_string();
-    let out = todo_write(session, &args, on_event);
-    !out.failed
 }
 
 /// Change `session`'s rows in place; `edit` returns whether it changed any.
@@ -1009,6 +1778,7 @@ pub(crate) fn update_todos(session: &str, edit: impl FnOnce(&mut Vec<TodoItem>) 
 }
 
 /// Flip the status of todo row `index` for `session` and persist it.
+/// Explicit user checkbox toggles record `UserConfirmation` evidence.
 pub fn set_todo_status(session: &str, index: usize, status: &str) -> Result<Vec<TodoItem>, String> {
     let Some(state) = State::parse(status) else {
         return Err(format!("unknown todo status `{status}`"));
@@ -1023,6 +1793,13 @@ pub fn set_todo_status(session: &str, index: usize, status: &str) -> Result<Vec<
     };
     if row.status != status {
         row.status = status.to_string();
+        if status == "completed" {
+            let id = row.id.clone();
+            row.evidence = Some("user".into());
+            record_user_confirmation(session, &id);
+        } else {
+            row.evidence = None;
+        }
         store_todos(session, &rows)?;
     }
     Ok(rows)
@@ -1234,6 +2011,7 @@ fn apply_todos(todos: &mut Vec<TodoItem>, value: &Value) -> Result<(), String> {
                 status: state.as_str().to_string(),
                 how: text("how"),
                 source: text("source"),
+                kind: text("kind"),
                 findings: findings.clone().unwrap_or_default(),
                 decisions: decisions.clone().unwrap_or_default(),
                 ..TodoItem::default()
@@ -1255,6 +2033,12 @@ fn apply_todos(todos: &mut Vec<TodoItem>, value: &Value) -> Result<(), String> {
             row.model = prior.model.clone();
             row.rung = prior.rung;
             row.verification = prior.verification.clone();
+            if row.kind.is_none() {
+                row.kind = prior.kind.clone();
+            }
+            if prior.status == "completed" && row.status == "completed" {
+                row.evidence = prior.evidence.clone();
+            }
             if !set_findings {
                 row.findings = prior.findings.clone();
             }
@@ -1286,6 +2070,55 @@ fn apply_todos(todos: &mut Vec<TodoItem>, value: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn apply_todos_validated(
+    todos: &mut Vec<TodoItem>,
+    value: &Value,
+    evidence: &mut RunEvidence,
+    allow_text_delivery: bool,
+) -> Result<Vec<RejectedStep>, String> {
+    let before = todos.clone();
+    let merge = value
+        .get("merge")
+        .and_then(|flag| flag.as_bool())
+        .unwrap_or(false);
+    let is_new_plan = !merge && before.is_empty();
+    apply_todos(todos, value)?;
+    let mut rejected = Vec::new();
+    for row in todos.iter_mut() {
+        if row.status != "completed" {
+            if row.status != "in_progress" {
+                row.evidence = None;
+            }
+            continue;
+        }
+        let prior = before.iter().find(|p| p.id == row.id);
+        match validate_completion(prior, row, is_new_plan, evidence, allow_text_delivery) {
+            Ok(proof) => {
+                row.evidence = Some(proof);
+            }
+            Err(reason) => {
+                row.status = if prior.is_some_and(|p| p.status == "in_progress") {
+                    "in_progress".to_string()
+                } else {
+                    "pending".to_string()
+                };
+                row.evidence = None;
+                rejected.push(RejectedStep {
+                    id: row.id.clone(),
+                    content: row.content.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+    if !rejected.is_empty() && !todos.iter().any(|r| r.status == "in_progress") {
+        if let Some(row) = todos.iter_mut().find(|r| r.status == "pending") {
+            row.status = "in_progress".to_string();
+        }
+    }
+    Ok(rejected)
 }
 
 pub(crate) fn report_findings(arguments: &str, on_event: &mut dyn FnMut(LoopEvent)) -> ToolOutput {
@@ -1694,15 +2527,18 @@ mod tests {
         let cfg = scratch("todocfg");
         let _guard = crate::perm::ConfigGuard::set(&cfg);
         let session = sid("todo");
+        let note = dir.join("note.txt");
+        std::fs::write(&note, "hello\n").unwrap();
         let first = json!({
             "merge": false,
             "todos": [
                 {"id": "a", "content": "open", "status": "pending"},
-                {"id": "b", "content": "work", "status": "in_progress"},
-                {"id": "c", "content": "done", "status": "completed"}
+                {"id": "b", "content": "read note", "status": "in_progress"},
+                {"id": "c", "content": "done", "status": "completed", "kind": "text", "findings": ["noted"]}
             ]
         })
         .to_string();
+        let read_args = json!({"target_file": note.to_string_lossy()}).to_string();
         let second = json!({
             "merge": true,
             "todos": [{"id": "b", "status": "completed"}]
@@ -1714,6 +2550,7 @@ mod tests {
             chat(false, true),
             vec![
                 call("1", "todo_write", &first),
+                call("1b", "read_file", &read_args),
                 call("2", "todo_write", &second),
             ],
             &mut |_| {},
@@ -1724,7 +2561,7 @@ mod tests {
         assert_eq!(rows[0].status, "pending");
         assert_eq!(rows[1].id, "b");
         assert_eq!(
-            rows[1].content, "work",
+            rows[1].content, "read note",
             "merge without content keeps the text"
         );
         assert_eq!(rows[1].status, "completed");
@@ -2391,9 +3228,11 @@ mod tests {
 
         let final_rows = todos_for(&session);
         assert_eq!(final_rows.len(), 3);
-        assert!(
-            final_rows.iter().all(|r| r.status == "completed"),
-            "{final_rows:?}"
+        assert_eq!(final_rows[0].status, "completed", "{final_rows:?}");
+        assert_eq!(final_rows[1].status, "completed", "{final_rows:?}");
+        assert_eq!(
+            final_rows[2].status, "in_progress",
+            "Run unit tests must not complete from search_replace alone: {final_rows:?}"
         );
         assert_eq!(final_rows[0].how.as_deref(), Some("read notes.txt"));
         assert_eq!(final_rows[1].how.as_deref(), Some("edit src/lib.rs"));
@@ -2410,11 +3249,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
-    /// The model writes the plan once and then only runs each step's tool.
-    /// The loop must check that step off before the next model turn, without
-    /// a later `todo_write` batch.
+    /// The model writes the plan once and runs each step's tool. Findings are
+    /// recorded on the active step without blindly auto-checking it off; only
+    /// `todo_write` with matching run evidence completes each step.
     #[test]
-    fn a_scripted_run_checks_steps_off_one_by_one_without_a_final_batch() {
+    fn a_scripted_run_records_findings_without_blind_auto_checkoff_and_validates_todo_write() {
         let dir = scratch("step-checkoff");
         let cfg = scratch("step-checkoff-cfg");
         let _guard = crate::perm::ConfigGuard::set(&cfg);
@@ -2433,14 +3272,15 @@ mod tests {
         let read_args = json!({"target_file": sample.to_string_lossy()}).to_string();
         let write_args =
             json!({"path": dir.join("out.txt").to_string_lossy(), "content": "ok"}).to_string();
-        let edit_args = json!({
-            "path": sample.to_string_lossy(),
-            "old_string": "8080",
-            "new_string": "9090"
+        let close_one = json!({
+            "merge": true,
+            "todos": [
+                {"id": "1", "status": "completed"},
+                {"id": "2", "status": "in_progress"}
+            ]
         })
         .to_string();
 
-        let mut snapshots = Vec::new();
         let (out, _) = run(
             &dir,
             &session,
@@ -2448,48 +3288,39 @@ mod tests {
             vec![
                 call("1", "todo_write", &init),
                 call("2", "read_file", &read_args),
-                call("3", "write", &write_args),
-                call("4", "search_replace", &edit_args),
+                // Trying to complete step 2 (write) after only reading step 1 must fail.
+                call(
+                    "3",
+                    "todo_write",
+                    &json!({"merge": true, "todos": [{"id": "2", "status": "completed"}]})
+                        .to_string(),
+                ),
+                call("4", "todo_write", &close_one),
+                call("5", "write", &write_args),
+                TurnOutput {
+                    text: "Step 1 is done; step 2 wrote out.txt and awaits explicit completion."
+                        .into(),
+                    ..Default::default()
+                },
+                TurnOutput {
+                    text: "Step 1 is done; step 2 wrote out.txt and awaits explicit completion."
+                        .into(),
+                    ..Default::default()
+                },
             ],
-            &mut |ev| {
-                if let LoopEvent::Todos { todos: items, .. } = ev {
-                    snapshots.push(items);
-                }
-            },
+            &mut |_| {},
         );
-        assert_eq!(out.stop, crate::run::StopReason::EndTurn);
-        let first_close = snapshots
-            .iter()
-            .position(|rows| rows[0].status == "completed")
-            .expect("step 1 checked off after its read, not at turn end");
-        assert_eq!(snapshots[first_close][1].status, "in_progress");
-        assert_eq!(snapshots[first_close][2].status, "pending");
         assert!(
-            snapshots[first_close][0]
-                .findings
-                .iter()
-                .any(|line| line.contains("read_file") && line.contains("port")),
-            "step 1 keeps the read result: {:?}",
-            snapshots[first_close][0].findings
+            matches!(
+                out.stop,
+                crate::run::StopReason::EndTurn | crate::run::StopReason::MaxTurns
+            ),
+            "unexpected stop: {:?}",
+            out.stop
         );
-        let second_close = snapshots
-            .iter()
-            .position(|rows| rows[1].status == "completed")
-            .expect("step 2 checked off after its write");
-        assert!(second_close > first_close);
-        assert_eq!(snapshots[second_close][2].status, "in_progress");
-        assert_eq!(snapshots[second_close][0].status, "completed");
-        let third_close = snapshots
-            .iter()
-            .position(|rows| rows[2].status == "completed")
-            .expect("step 3 checked off after its edit");
-        assert!(third_close > second_close);
-
         let final_rows = todos_for(&session);
-        assert!(
-            final_rows.iter().all(|row| row.status == "completed"),
-            "{final_rows:?}"
-        );
+        assert_eq!(final_rows[0].status, "completed");
+        assert!(final_rows[0].evidence.is_some());
         assert!(
             final_rows[0]
                 .findings
@@ -2498,6 +3329,8 @@ mod tests {
             "{:?}",
             final_rows[0].findings
         );
+        // Step 2 stays in_progress because write recorded findings without auto-checkoff.
+        assert_eq!(final_rows[1].status, "in_progress", "{final_rows:?}");
         assert!(
             final_rows[1]
                 .findings
@@ -2506,6 +3339,7 @@ mod tests {
             "{:?}",
             final_rows[1].findings
         );
+        assert_eq!(final_rows[2].status, "pending", "{final_rows:?}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&cfg);
     }
@@ -2577,14 +3411,23 @@ mod tests {
     }
 
     #[test]
-    fn slice1_old_history_without_how_replays_to_same_rows() {
+    fn slice1_old_history_without_how_replays_without_resurrecting_unbacked_completions() {
         let cfg = scratch("s1-replay-cfg");
         let _guard = crate::perm::ConfigGuard::set(&cfg);
         let history = vec![
             crate::InputItem::FunctionCall {
+                call_id: "fc-read".into(),
+                name: "read_file".into(),
+                arguments: r#"{"target_file":"app.log"}"#.into(),
+            },
+            crate::InputItem::FunctionCallOutput {
+                call_id: "fc-read".into(),
+                output: "started ok".into(),
+            },
+            crate::InputItem::FunctionCall {
                 call_id: "fc1".into(),
                 name: "todo_write".into(),
-                arguments: r#"{"todos":[{"id":"1","content":"Read log","status":"completed"},{"id":"2","content":"Restart service","status":"pending"}]}"#.into(),
+                arguments: r#"{"todos":[{"id":"1","content":"Read app.log","status":"completed"},{"id":"2","content":"Restart service","status":"pending"},{"id":"3","content":"Create repo files","status":"completed"}]}"#.into(),
             },
             crate::InputItem::FunctionCall {
                 call_id: "fc2".into(),
@@ -2593,27 +3436,15 @@ mod tests {
             },
         ];
         let replayed = replay_todos(&history);
-        assert_eq!(
-            replayed,
-            vec![
-                TodoItem {
-                    id: "1".into(),
-                    content: "Read log".into(),
-                    status: "completed".into(),
-                    how: None,
-                    source: None,
-                    ..TodoItem::default()
-                },
-                TodoItem {
-                    id: "2".into(),
-                    content: "Restart service".into(),
-                    status: "in_progress".into(),
-                    how: None,
-                    source: None,
-                    ..TodoItem::default()
-                },
-            ]
-        );
+        assert_eq!(replayed[0].id, "1");
+        assert_eq!(replayed[0].content, "Read app.log");
+        assert_eq!(replayed[0].status, "completed");
+        assert!(replayed[0].evidence.is_some());
+        assert_eq!(replayed[1].status, "in_progress");
+        // Unbacked completion in raw todo_write must never resurrect on replay.
+        assert_eq!(replayed[2].id, "3");
+        assert_eq!(replayed[2].status, "pending");
+        assert!(replayed[2].evidence.is_none());
         let _ = std::fs::remove_dir_all(&cfg);
     }
 
@@ -2788,8 +3619,14 @@ mod tests {
                 },
             ],
         );
-        note_tool_on_active_step(&session, "todo_write", false, "ignored");
-        note_tool_on_active_step(&session, "read_file", false, "port = 8080\nmore");
+        note_tool_on_active_step(&session, "todo_write", "{}", false, "ignored");
+        note_tool_on_active_step(
+            &session,
+            "read_file",
+            r#"{"target_file":"config.toml"}"#,
+            false,
+            "port = 8080\nmore",
+        );
         let rows = todos_for(&session);
         assert_eq!(rows[0].findings, vec!["read_file (ok): port = 8080"]);
         assert!(rows[1].findings.is_empty());
@@ -2803,6 +3640,644 @@ mod tests {
         assert_eq!(merged[0].findings, vec!["read_file (ok): port = 8080"]);
         assert_eq!(merged[1].status, "in_progress");
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn new_action_plan_rejects_all_completed_without_evidence() {
+        let mut todos = Vec::new();
+        let mut ev = RunEvidence::default();
+        let rejected = apply_todos_validated(
+            &mut todos,
+            &json!({
+                "todos": [
+                    {"id": "1", "content": "Read card details", "status": "completed"},
+                    {"id": "2", "content": "Create helper repo", "status": "completed"},
+                    {"id": "3", "content": "Run unit tests", "status": "completed"},
+                    {"id": "4", "content": "Update Notion card", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rejected.len(), 4);
+        assert!(todos.iter().all(|t| t.status != "completed"));
+        assert!(todos.iter().any(|t| t.status == "in_progress"));
+    }
+
+    #[test]
+    fn unrelated_read_does_not_complete_write_test_or_update_steps() {
+        let mut todos = vec![
+            TodoItem {
+                id: "1".into(),
+                content: "Create helper repo".into(),
+                status: "in_progress".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "2".into(),
+                content: "Run cargo test".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "3".into(),
+                content: "Update Notion card results".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+        ];
+        let mut ev = RunEvidence::default();
+        ev.record(
+            "read_file",
+            r#"{"target_file":"README.md"}"#,
+            Some("1".into()),
+            true,
+            "readme contents",
+        );
+        let rejected = apply_todos_validated(
+            &mut todos,
+            &json!({
+                "merge": true,
+                "todos": [
+                    {"id": "1", "status": "completed"},
+                    {"id": "2", "status": "completed"},
+                    {"id": "3", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rejected.len(), 3);
+        assert_eq!(todos[0].status, "in_progress");
+        assert_eq!(todos[1].status, "pending");
+        assert_eq!(todos[2].status, "pending");
+    }
+
+    #[test]
+    fn failed_call_does_not_satisfy_completion_but_successful_retry_does() {
+        let mut todos = vec![TodoItem {
+            id: "1".into(),
+            content: "Run unit tests".into(),
+            status: "in_progress".into(),
+            ..TodoItem::default()
+        }];
+        let mut ev = RunEvidence::default();
+        ev.record(
+            "run_terminal_command",
+            r#"{"command":"cargo test"}"#,
+            Some("1".into()),
+            false,
+            "exit 101\ntest failed",
+        );
+        let rej1 = apply_todos_validated(
+            &mut todos,
+            &json!({"merge": true, "todos": [{"id": "1", "status": "completed"}]}),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rej1.len(), 1);
+        assert_eq!(todos[0].status, "in_progress");
+
+        ev.record(
+            "run_terminal_command",
+            r#"{"command":"cargo test"}"#,
+            Some("1".into()),
+            true,
+            "test result: ok. 4 passed",
+        );
+        let rej2 = apply_todos_validated(
+            &mut todos,
+            &json!({"merge": true, "todos": [{"id": "1", "status": "completed"}]}),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert!(rej2.is_empty());
+        assert_eq!(todos[0].status, "completed");
+        assert!(todos[0].evidence.is_some());
+    }
+
+    #[test]
+    fn partial_multi_step_completion_keeps_valid_edits_and_rejects_unbacked_steps() {
+        let mut todos = vec![
+            TodoItem {
+                id: "1".into(),
+                content: "Read config file".into(),
+                status: "in_progress".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "2".into(),
+                content: "Write parser fix".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "3".into(),
+                content: "Run tests".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+        ];
+        let mut ev = RunEvidence::default();
+        ev.record(
+            "read_file",
+            r#"{"target_file":"config.toml"}"#,
+            Some("1".into()),
+            true,
+            "port = 8080",
+        );
+        let rejected = apply_todos_validated(
+            &mut todos,
+            &json!({
+                "merge": true,
+                "todos": [
+                    {"id": "1", "status": "completed"},
+                    {"id": "2", "status": "completed", "how": "Patch parse_config"},
+                    {"id": "3", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(todos[0].status, "completed");
+        assert_eq!(todos[1].status, "in_progress");
+        assert_eq!(todos[1].how.as_deref(), Some("Patch parse_config"));
+        assert_eq!(todos[2].status, "pending");
+        assert_eq!(rejected.len(), 2);
+        assert!(rejected.iter().any(|r| r.id == "2"));
+        assert!(rejected.iter().any(|r| r.id == "3"));
+    }
+
+    #[test]
+    fn read_before_plan_creation_satisfies_read_step() {
+        let mut ev = RunEvidence::default();
+        ev.record(
+            "read_file",
+            r#"{"target_file":"notes.md"}"#,
+            None,
+            true,
+            "important task notes",
+        );
+        let mut todos = Vec::new();
+        let rejected = apply_todos_validated(
+            &mut todos,
+            &json!({
+                "todos": [
+                    {"id": "1", "content": "Read notes.md", "status": "completed"},
+                    {"id": "2", "content": "Implement requested change", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(todos[0].status, "completed");
+        assert_eq!(todos[1].status, "in_progress");
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, "2");
+    }
+
+    #[test]
+    fn text_only_final_step_completes_on_real_end_turn_reply() {
+        let cfg = scratch("textonlycfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let session = sid("textonly");
+        begin_run_evidence(&session);
+        set_todos_in_cache(
+            &session,
+            vec![
+                TodoItem {
+                    id: "1".into(),
+                    content: "Read notes".into(),
+                    status: "completed".into(),
+                    evidence: Some("read_file: notes.md".into()),
+                    ..TodoItem::default()
+                },
+                TodoItem {
+                    id: "2".into(),
+                    content: "Summarize findings for the user".into(),
+                    status: "in_progress".into(),
+                    kind: Some("text".into()),
+                    ..TodoItem::default()
+                },
+            ],
+        );
+        let mut events = Vec::new();
+        let completed = complete_final_text_step(
+            &session,
+            "Here is the concise summary of the notes.",
+            &mut |ev| events.push(ev),
+        );
+        assert!(completed);
+        let rows = todos_for(&session);
+        assert_eq!(rows[1].status, "completed");
+        assert_eq!(rows[1].evidence.as_deref(), Some("text"));
+        assert!(!events.is_empty());
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn manual_checkbox_toggle_records_user_confirmation_and_persists() {
+        let cfg = scratch("manualcfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let session = sid("manual");
+        begin_run_evidence(&session);
+        set_todos_in_cache(
+            &session,
+            vec![TodoItem {
+                id: "1".into(),
+                content: "Create helper repo".into(),
+                status: "in_progress".into(),
+                ..TodoItem::default()
+            }],
+        );
+        let updated = set_todo_status(&session, 0, "completed").unwrap();
+        assert_eq!(updated[0].status, "completed");
+        assert_eq!(updated[0].evidence.as_deref(), Some("user"));
+        let reloaded = read_sidecar_todos(&session).expect("persisted sidecar");
+        assert_eq!(reloaded[0].status, "completed");
+        assert_eq!(reloaded[0].evidence.as_deref(), Some("user"));
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn replay_never_resurrects_rejected_unbacked_completions() {
+        let items = vec![
+            crate::InputItem::FunctionCall {
+                call_id: "c1".into(),
+                name: "todo_write".into(),
+                arguments: json!({
+                    "todos": [
+                        {"id": "1", "content": "Read card", "status": "completed"},
+                        {"id": "2", "content": "Create helper repo", "status": "completed"}
+                    ]
+                })
+                .to_string(),
+            },
+            crate::InputItem::FunctionCallOutput {
+                call_id: "c1".into(),
+                output: "updated".into(),
+            },
+        ];
+        let replayed = replay_todos(&items);
+        assert_eq!(replayed.len(), 2);
+        assert!(replayed.iter().all(|r| r.status != "completed"));
+    }
+
+    #[test]
+    fn steer_reopens_affected_action_step_without_reopening_completed_read() {
+        let cfg = scratch("steercfg");
+        let _guard = crate::perm::ConfigGuard::set(&cfg);
+        let session = sid("steerreopen");
+        begin_run_evidence(&session);
+        set_todos_in_cache(
+            &session,
+            vec![
+                TodoItem {
+                    id: "1".into(),
+                    content: "Read project notes".into(),
+                    status: "completed".into(),
+                    evidence: Some("read_file: notes.md".into()),
+                    ..TodoItem::default()
+                },
+                TodoItem {
+                    id: "2".into(),
+                    content: "Create helper repository".into(),
+                    status: "completed".into(),
+                    evidence: Some("write_file: init".into()),
+                    ..TodoItem::default()
+                },
+            ],
+        );
+        let changed =
+            reopen_steps_for_steer(&session, "Actually create the helper repository first");
+        assert!(changed);
+        let rows = todos_for(&session);
+        assert_eq!(rows[0].status, "completed");
+        assert_eq!(rows[1].status, "in_progress");
+        assert!(rows[1].evidence.is_none());
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn single_read_on_step_one_cannot_complete_step_two() {
+        let mut todos = vec![
+            TodoItem {
+                id: "1".into(),
+                content: "Read card.md".into(),
+                status: "in_progress".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "2".into(),
+                content: "Read other.md".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+        ];
+        let mut ev = RunEvidence::default();
+        ev.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            Some("1".into()),
+            true,
+            "card contents",
+        );
+        let rejected = apply_todos_validated(
+            &mut todos,
+            &json!({
+                "merge": true,
+                "todos": [
+                    {"id": "1", "status": "completed"},
+                    {"id": "2", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(todos[0].status, "completed");
+        assert_eq!(todos[0].evidence.as_deref(), Some("read_file: card.md"));
+        assert_eq!(todos[1].status, "in_progress");
+        assert!(todos[1].evidence.is_none());
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, "2");
+    }
+
+    #[test]
+    fn read_evidence_from_step_one_does_not_complete_unrelated_step_two_alone() {
+        let mut todos = vec![
+            TodoItem {
+                id: "1".into(),
+                content: "Read card.md".into(),
+                status: "in_progress".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "2".into(),
+                content: "Use read_file to inspect config.toml".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+        ];
+        let mut ev = RunEvidence::default();
+        ev.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            Some("1".into()),
+            true,
+            "card contents",
+        );
+        let rejected = apply_todos_validated(
+            &mut todos,
+            &json!({
+                "merge": true,
+                "todos": [
+                    {"id": "2", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(todos[0].status, "in_progress");
+        assert_eq!(todos[1].status, "pending");
+        assert!(todos[1].evidence.is_none());
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, "2");
+    }
+
+    #[test]
+    fn pre_plan_single_read_cannot_complete_two_read_steps() {
+        let mut ev = RunEvidence::default();
+        ev.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            None,
+            true,
+            "card contents",
+        );
+        let mut todos = Vec::new();
+        let rejected = apply_todos_validated(
+            &mut todos,
+            &json!({
+                "todos": [
+                    {"id": "1", "content": "Read card.md", "status": "completed"},
+                    {"id": "2", "content": "Read notes.md", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(todos[0].status, "completed");
+        assert_eq!(todos[0].evidence.as_deref(), Some("read_file: card.md"));
+        assert_eq!(todos[1].status, "in_progress");
+        assert!(todos[1].evidence.is_none());
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].id, "2");
+    }
+
+    #[test]
+    fn pre_plan_read_cannot_complete_unrelated_later_read_step() {
+        let mut ev = RunEvidence::default();
+        ev.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            None,
+            true,
+            "card contents",
+        );
+
+        // Case 1: initial plan tries to complete unrelated read step.
+        let mut initial = Vec::new();
+        let rejected_init = apply_todos_validated(
+            &mut initial,
+            &json!({
+                "todos": [
+                    {"id": "1", "content": "Read other.md", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(initial[0].status, "in_progress");
+        assert!(initial[0].evidence.is_none());
+        assert_eq!(rejected_init.len(), 1);
+        assert_eq!(rejected_init[0].id, "1");
+
+        // Case 2: later merge tries to complete unrelated read step.
+        let mut plan = vec![
+            TodoItem {
+                id: "1".into(),
+                content: "Create helper repo".into(),
+                status: "in_progress".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "2".into(),
+                content: "Read other.md".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+        ];
+        let rejected_merge = apply_todos_validated(
+            &mut plan,
+            &json!({
+                "merge": true,
+                "todos": [
+                    {"id": "2", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan[1].status, "pending");
+        assert!(plan[1].evidence.is_none());
+        assert_eq!(rejected_merge.len(), 1);
+        assert_eq!(rejected_merge[0].id, "2");
+
+        // Case 3: matching read step can still consume the pre-plan read once.
+        let mut matched = vec![
+            TodoItem {
+                id: "1".into(),
+                content: "Read card.md".into(),
+                status: "in_progress".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "2".into(),
+                content: "Read card.md again".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+        ];
+        let rejected_match = apply_todos_validated(
+            &mut matched,
+            &json!({
+                "merge": true,
+                "todos": [
+                    {"id": "1", "status": "completed"},
+                    {"id": "2", "status": "completed"}
+                ]
+            }),
+            &mut ev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(matched[0].status, "completed");
+        assert_eq!(matched[0].evidence.as_deref(), Some("read_file: card.md"));
+        assert_eq!(matched[1].status, "in_progress");
+        assert!(matched[1].evidence.is_none());
+        assert_eq!(rejected_match.len(), 1);
+        assert_eq!(rejected_match[0].id, "2");
+    }
+
+    #[test]
+    fn pre_plan_read_cannot_complete_unrelated_other_pending_or_post_write_step() {
+        // Case 1: pre-plan read cannot satisfy an unrelated in_progress Other step on merge.
+        let mut ev_other = RunEvidence::default();
+        ev_other.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            None,
+            true,
+            "card contents",
+        );
+        let mut other_plan = vec![TodoItem {
+            id: "1".into(),
+            content: "Investigate config.toml".into(),
+            status: "in_progress".into(),
+            kind: Some("other".into()),
+            ..TodoItem::default()
+        }];
+        let rej_other = apply_todos_validated(
+            &mut other_plan,
+            &json!({"merge": true, "todos": [{"id": "1", "status": "completed"}]}),
+            &mut ev_other,
+            false,
+        )
+        .unwrap();
+        assert_eq!(other_plan[0].status, "in_progress");
+        assert!(other_plan[0].evidence.is_none());
+        assert_eq!(rej_other.len(), 1);
+        assert_eq!(rej_other[0].id, "1");
+
+        // Case 2: pre-plan read cannot satisfy a later pending read step even if it mentions the file.
+        let mut ev_pending = RunEvidence::default();
+        ev_pending.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            None,
+            true,
+            "card contents",
+        );
+        let mut pending_plan = vec![
+            TodoItem {
+                id: "1".into(),
+                content: "Create helper".into(),
+                status: "in_progress".into(),
+                ..TodoItem::default()
+            },
+            TodoItem {
+                id: "2".into(),
+                content: "Re-read card.md".into(),
+                status: "pending".into(),
+                ..TodoItem::default()
+            },
+        ];
+        let rej_pending = apply_todos_validated(
+            &mut pending_plan,
+            &json!({"merge": true, "todos": [{"id": "2", "status": "completed"}]}),
+            &mut ev_pending,
+            false,
+        )
+        .unwrap();
+        assert_eq!(pending_plan[1].status, "pending");
+        assert!(pending_plan[1].evidence.is_none());
+        assert_eq!(rej_pending.len(), 1);
+        assert_eq!(rej_pending[0].id, "2");
+
+        // Case 3: pre-plan read cannot satisfy an in_progress read step after a write occurred.
+        let mut ev_write = RunEvidence::default();
+        ev_write.record(
+            "read_file",
+            r#"{"target_file":"card.md"}"#,
+            None,
+            true,
+            "old card contents",
+        );
+        ev_write.record(
+            "write",
+            r#"{"path":"card.md","content":"updated"}"#,
+            Some("w".into()),
+            true,
+            "wrote card.md",
+        );
+        let mut post_write_plan = vec![TodoItem {
+            id: "1".into(),
+            content: "Read card.md".into(),
+            status: "in_progress".into(),
+            ..TodoItem::default()
+        }];
+        let rej_write = apply_todos_validated(
+            &mut post_write_plan,
+            &json!({"merge": true, "todos": [{"id": "1", "status": "completed"}]}),
+            &mut ev_write,
+            false,
+        )
+        .unwrap();
+        assert_eq!(post_write_plan[0].status, "in_progress");
+        assert!(post_write_plan[0].evidence.is_none());
+        assert_eq!(rej_write.len(), 1);
+        assert_eq!(rej_write[0].id, "1");
     }
 
     fn plan_cfg(label: &str) -> (std::path::PathBuf, crate::perm::ConfigGuard) {
@@ -2865,14 +4340,8 @@ mod tests {
         let parent = user_run(&session);
         let child = format!("{session}-child");
         plan_run::inherit_for_child(&session, &child);
-        assert_eq!(
-            plan_run::current(&child).unwrap().run_id,
-            parent.run_id
-        );
-        assert_eq!(
-            plan_run::current(&child).unwrap().origin,
-            PlanOrigin::User
-        );
+        assert_eq!(plan_run::current(&child).unwrap().run_id, parent.run_id);
+        assert_eq!(plan_run::current(&child).unwrap().origin, PlanOrigin::User);
         plan_run::end_run(&session);
         plan_run::end_run(&child);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2917,11 +4386,11 @@ mod tests {
         let _ctx = user_run(&session);
         todo_write(
             &session,
-            &todo_json("1", "Done step", "completed"),
+            &todo_json("1", "Done step", "pending"),
             &mut |_| {},
         );
-        let finished =
-            finalize_plan_for_stop(&session, "end_turn").expect("completed transition");
+        set_todo_status(&session, 0, "completed").unwrap();
+        let finished = finalize_plan_for_stop(&session, "end_turn").expect("completed transition");
         assert_eq!(finished.meta.state, PlanState::Completed);
         // Live Chat may still show the done line; queue/load projection hides it.
         assert!(chat_plan_for(&session).is_some());
@@ -2954,8 +4423,19 @@ mod tests {
         let (dir, _guard) = plan_cfg("no-reemit");
         let session = plan_session("reemit");
         let _ctx = user_run(&session);
-        todo_write(&session, &todo_json("1", "Only step", "completed"), &mut |_| {});
-        assert!(finalize_plan_for_stop(&session, "end_turn").is_some());
+        todo_write(
+            &session,
+            &todo_json("1", "Only step", "pending"),
+            &mut |_| {},
+        );
+        set_todo_status(&session, 0, "completed").unwrap();
+        assert_eq!(
+            finalize_plan_for_stop(&session, "end_turn")
+                .expect("completed transition")
+                .meta
+                .state,
+            PlanState::Completed
+        );
         assert!(
             finalize_plan_for_stop(&session, "end_turn").is_none(),
             "finished plan must not transition again"
@@ -2975,8 +4455,7 @@ mod tests {
             &mut |_| {},
         );
         let plan_id = current_plan(&session).unwrap().meta.plan_id.clone();
-        let stopped =
-            finalize_plan_for_stop(&session, "end_turn").expect("unfinished → stopped");
+        let stopped = finalize_plan_for_stop(&session, "end_turn").expect("unfinished → stopped");
         assert_eq!(stopped.meta.state, PlanState::Stopped);
         assert_eq!(stopped.meta.plan_id, plan_id);
         plan_run::end_run(&session);
@@ -2992,11 +4471,7 @@ mod tests {
         assert_ne!(live.meta.active_run_id, first.run_id);
         assert_eq!(chat_plan_for(&session).unwrap().meta.plan_id, plan_id);
 
-        todo_write(
-            &session,
-            &json!({"merge": true, "todos": [{"id": "1", "status": "completed"}]}).to_string(),
-            &mut |_| {},
-        );
+        set_todo_status(&session, 0, "completed").unwrap();
         assert_eq!(current_plan(&session).unwrap().meta.plan_id, plan_id);
         assert_eq!(todos_for(&session)[0].status, "completed");
         plan_run::end_run(&session);
@@ -3095,10 +4570,7 @@ mod tests {
             &mut |_| {},
         );
         assert!(chat_plan_for(&session).is_none());
-        assert_eq!(
-            current_plan(&session).unwrap().meta.origin,
-            PlanOrigin::Nyx
-        );
+        assert_eq!(current_plan(&session).unwrap().meta.origin, PlanOrigin::Nyx);
         plan_run::end_run(&session);
         let _ = std::fs::remove_dir_all(&dir);
     }

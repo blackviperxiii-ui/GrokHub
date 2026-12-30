@@ -195,9 +195,17 @@ pub(super) fn take_steers(
     let notes = input.steer.drain();
     for note in &notes {
         note_steer(input, note);
-        // The person's word may change what a call finds.
-        repeats.clear();
+        repeats.on_steer(note);
+        crate::session_tools::reopen_steps_for_steer(input.conversation_id, note);
+        crate::compact::set_run_context(
+            input.conversation_id,
+            repeats.latest_steer(),
+            repeats.already_read_summary(),
+        );
         history.push(user_message(note, None));
+        if let Some(summary) = repeats.steer_context_note(input.conversation_id) {
+            history.push(cabin_note(&summary));
+        }
     }
     !notes.is_empty()
 }

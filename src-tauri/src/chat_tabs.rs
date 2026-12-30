@@ -31,6 +31,14 @@ pub const MAIN_TITLE: &str = "Main";
 pub const MAIN_FIXED: &str =
     "Main always stays: it can't be archived, deleted, renamed or unpinned. Clear empties it.";
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct TabMeta {
@@ -38,6 +46,12 @@ struct TabMeta {
     archived_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deleted_at: Option<u64>,
+    /// Local, device-specific: this chat does not leave or enter the mesh.
+    #[serde(default, skip_serializing_if = "is_false")]
+    sync_disabled: bool,
+    /// Resume generation stamped when sync was last re-enabled on this tab.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    sync_resume_generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -48,6 +62,9 @@ struct Store {
     /// The Main chat's session id; none until the first launch makes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     main_id: Option<String>,
+    /// Bumped once whenever any chat is re-enabled for sync.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    sync_resume_generation: u64,
 }
 
 /// One row on the tab strip or a restore menu.
@@ -66,6 +83,12 @@ pub struct ChatTab {
     pub deleted_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// True when this chat does not sync (Main always; regular chats when opted out).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sync_disabled: bool,
+    /// True when sync cannot be enabled (Main and previously received Main copies).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sync_locked: bool,
 }
 
 fn store_path(config_dir: &Path) -> PathBuf {
@@ -88,6 +111,16 @@ fn load_store(config_dir: &Path) -> Store {
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
+}
+
+/// Load the store or return an error when the file exists but is unreadable.
+fn load_store_checked(config_dir: &Path) -> Result<Store, String> {
+    match std::fs::read_to_string(store_path(config_dir)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
+        Err(e) => Err(format!("{STORE_FILE}: {e}")),
+        Ok(raw) if raw.trim().is_empty() => Ok(Store::default()),
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("{STORE_FILE}: {e}")),
+    }
 }
 
 fn save_store(config_dir: &Path, store: &Store) -> Result<(), String> {
@@ -194,9 +227,15 @@ fn make_main(config_dir: &Path, store: &mut Store, now_ms: u64) -> Result<String
     Ok(id)
 }
 
+fn sync_locked_for(id: &str, store: &Store) -> bool {
+    is_main(store, id) || nyx_core::chat_sync_policy::is_main_chat_id(id)
+}
+
 fn row_from(history: &history::ChatRow, store: &Store) -> ChatTab {
     let meta = meta_of(store, &history.id);
     let main = is_main(store, &history.id);
+    let sync_locked = sync_locked_for(&history.id, store);
+    let sync_disabled = sync_locked || meta.is_some_and(|m| m.sync_disabled);
     ChatTab {
         id: history.id.clone(),
         title: history.title.clone(),
@@ -206,6 +245,8 @@ fn row_from(history: &history::ChatRow, store: &Store) -> ChatTab {
         archived_at: meta.and_then(|m| m.archived_at),
         deleted_at: meta.and_then(|m| m.deleted_at),
         project: if main { None } else { history.project.clone() },
+        sync_disabled,
+        sync_locked,
     }
 }
 
@@ -395,11 +436,26 @@ fn purge_expired(config_dir: &Path, store: &mut Store, now_ms: u64) -> Result<Ve
             cleared_main = true;
             continue;
         }
+        let keep_exclusion = store
+            .tabs
+            .get(&id)
+            .is_some_and(|m| m.sync_disabled)
+            || nyx_core::chat_sync_policy::is_main_chat_id(&id);
         if history::delete(config_dir, &id).is_err() {
             continue;
         }
         crate::code_sessions::remove_session_dir(config_dir, &id);
-        store.tabs.remove(&id);
+        if keep_exclusion {
+            // Retain the exclusion marker so late incoming pages cannot recreate
+            // an opted-out chat, and never emit a mesh deletion tombstone.
+            if let Some(meta) = store.tabs.get_mut(&id) {
+                meta.archived_at = None;
+                meta.deleted_at = None;
+                meta.sync_disabled = true;
+            }
+        } else {
+            store.tabs.remove(&id);
+        }
         purged.push(id);
     }
     if !purged.is_empty() || cleared_main {
@@ -409,13 +465,71 @@ fn purge_expired(config_dir: &Path, store: &mut Store, now_ms: u64) -> Result<Ve
 }
 
 fn tidy_meta(store: &mut Store, id: &str) {
-    let empty = store
-        .tabs
-        .get(id)
-        .is_some_and(|m| m.archived_at.is_none() && m.deleted_at.is_none());
+    let empty = store.tabs.get(id).is_some_and(|m| {
+        m.archived_at.is_none()
+            && m.deleted_at.is_none()
+            && !m.sync_disabled
+            && m.sync_resume_generation == 0
+    });
     if empty {
         store.tabs.remove(id);
     }
+}
+
+pub const MAIN_SYNC_FIXED: &str = "Main chat doesn't sync.";
+pub const STORE_UNREADABLE: &str =
+    "Chat tab preferences could not be read. Sync was left unchanged.";
+
+/// Set whether a regular chat syncs. Main can never be enabled. Repeating the
+/// same value is success. Unknown ids and a corrupt store return an error.
+pub fn set_tab_sync(
+    config_dir: &Path,
+    id: &str,
+    sync_disabled: bool,
+) -> Result<ChatTab, String> {
+    let id = shell_id(id)?;
+    ensure_known(config_dir, id)?;
+    nyx_core::chat_sync_policy::with_policy_gate(|| {
+        let _lock = store_lock();
+        let mut store = load_store_checked(config_dir).map_err(|_| STORE_UNREADABLE.to_string())?;
+        if sync_locked_for(id, &store) {
+            if sync_disabled {
+                // Informational: Main is already not syncing.
+                let row = history::list(config_dir)
+                    .into_iter()
+                    .find(|r| r.id == id)
+                    .ok_or_else(|| NO_CHAT.to_string())?;
+                return Ok(row_from(&row, &store));
+            }
+            return Err(MAIN_SYNC_FIXED.into());
+        }
+        let current = store.tabs.get(id).is_some_and(|m| m.sync_disabled);
+        if current == sync_disabled {
+            let row = history::list(config_dir)
+                .into_iter()
+                .find(|r| r.id == id)
+                .ok_or_else(|| NO_CHAT.to_string())?;
+            return Ok(row_from(&row, &store));
+        }
+        let meta = store.tabs.entry(id.to_string()).or_default();
+        meta.sync_disabled = sync_disabled;
+        if !sync_disabled {
+            store.sync_resume_generation = store.sync_resume_generation.saturating_add(1);
+            meta.sync_resume_generation = store.sync_resume_generation;
+        }
+        tidy_meta(&mut store, id);
+        // Keep an exclusion marker entry when disabled even with no archive/delete.
+        if sync_disabled {
+            store.tabs.entry(id.to_string()).or_default().sync_disabled = true;
+        }
+        save_store(config_dir, &store)?;
+        let _ = nyx_core::mesh_chat::remove_pending_for_session(config_dir, id);
+        let row = history::list(config_dir)
+            .into_iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| NO_CHAT.to_string())?;
+        Ok(row_from(&row, &store))
+    })
 }
 
 fn now_ms() -> u64 {
@@ -791,12 +905,73 @@ mod tests {
                 TabMeta {
                     archived_at: None,
                     deleted_at: Some(1_000),
+                    ..Default::default()
                 },
             )]),
+            ..Default::default()
         };
         let purged = purge_expired(&config, &mut store, 1_000 + TRASH_RETAIN_MS).expect("purge");
         assert!(purged.is_empty());
         assert!(config.join("sessions").join("shell-main.jsonl").is_file());
         assert!(!store.tabs.contains_key("shell-main"));
+    }
+
+    #[test]
+    fn chat_sync_preference_persists_across_reload_archive_and_restore() {
+        let config = temp_dir("sync-pref");
+        write_session(&config, "shell-sync-a", "Alpha", 1_000);
+        let row = set_tab_sync(&config, "shell-sync-a", true).expect("disable");
+        assert!(row.sync_disabled);
+        assert!(!row.sync_locked);
+        let listed = list_tabs(&config);
+        assert!(listed.iter().any(|t| t.id == "shell-sync-a" && t.sync_disabled));
+        let archived = archive_tab(&config, "shell-sync-a", 9_000).expect("archive");
+        assert!(archived.sync_disabled);
+        let restored = unarchive_tab(&config, "shell-sync-a").expect("unarchive");
+        assert!(restored.sync_disabled);
+        let soft = soft_delete_tab(&config, "shell-sync-a", 10_000).expect("soft");
+        assert!(soft.sync_disabled);
+        let back = restore_deleted_tab(&config, "shell-sync-a").expect("restore");
+        assert!(back.sync_disabled);
+        let enabled = set_tab_sync(&config, "shell-sync-a", false).expect("enable");
+        assert!(!enabled.sync_disabled);
+        assert!(load_store(&config).sync_resume_generation >= 1);
+    }
+
+    #[test]
+    fn legacy_chat_tab_store_defaults_to_sync_enabled() {
+        let config = temp_dir("sync-legacy");
+        write_session(&config, "shell-legacy-a", "Main", 1_000);
+        std::fs::write(
+            store_path(&config),
+            r#"{"tabs":{},"mainId":null}"#,
+        )
+        .expect("legacy store");
+        let tabs = list_tabs(&config);
+        let row = tabs.iter().find(|t| t.id == "shell-legacy-a").expect("row");
+        assert!(!row.sync_disabled);
+        assert!(!row.sync_locked);
+        assert_eq!(row.title, "Main");
+    }
+
+    #[test]
+    fn main_chat_sync_cannot_be_enabled_and_clear_keeps_main_local() {
+        let config = temp_dir("sync-main");
+        let main = ensure_main(&config, 5_000).expect("main");
+        assert!(main.starts_with("shell-main-"));
+        let tabs = list_tabs(&config);
+        let row = tabs.iter().find(|t| t.main).expect("main row");
+        assert!(row.sync_disabled);
+        assert!(row.sync_locked);
+        let err = set_tab_sync(&config, &main, false).expect_err("cannot enable");
+        assert!(err.contains("doesn't sync"), "{err}");
+        let same = set_tab_sync(&config, &main, true).expect("already off");
+        assert!(same.sync_locked);
+        let fresh = clear_main(&config, 6_000).expect("clear");
+        assert_ne!(fresh, main);
+        assert!(nyx_core::chat_sync_policy::is_main_chat_id(&fresh));
+        let policy = nyx_core::chat_sync_policy::load_policy(&config);
+        assert!(!nyx_core::chat_sync_policy::chat_sync_allowed(&policy, &fresh));
+        assert!(!nyx_core::chat_sync_policy::chat_sync_allowed(&policy, &main));
     }
 }

@@ -125,7 +125,9 @@ fn hello() -> ResponsesRequest {
         effort: Some("high".into()),
         input: vec![InputItem::Message {
             role: "user".into(),
-            content: vec![ContentPart::InputText("fix the typo on line 3 of README.md".into())],
+            content: vec![ContentPart::InputText(
+                "fix the typo on line 3 of README.md".into(),
+            )],
         }],
         conversation_id: "conv-1".into(),
         tools: Vec::new(),
@@ -1635,7 +1637,9 @@ fn a_provider_call_the_table_ranks_first_routes_logs_its_provider_and_the_key_is
     rank_first(&dir, OR_MODEL);
     let input = vec![InputItem::Message {
         role: "user".into(),
-        content: vec![ContentPart::InputText("fix the typo on line 3 of README.md".into())],
+        content: vec![ContentPart::InputText(
+            "fix the typo on line 3 of README.md".into(),
+        )],
     }];
     let call = super::ModelCall::xai(OR_MODEL, Some("medium"), "chat:default", "ep-r3b", input)
         .in_session("chat-r3b");
@@ -2079,10 +2083,7 @@ fn explicit_chats_never_reach_openrouter_or_xai_and_banned_asks_never_leave() {
         "every chat but the 18+ ask and the 18+ voice reached OpenRouter"
     );
     let history = bodies[0].to_string();
-    assert!(
-        history.contains("solve for x: 3x + 7 = 22"),
-        "{history}"
-    );
+    assert!(history.contains("solve for x: 3x + 7 = 22"), "{history}");
     assert!(
         !history.contains("smut") && !history.contains("Here you go"),
         "{history}"
@@ -2608,7 +2609,10 @@ fn a_half_streamed_xai_answer_is_never_finished_by_the_local_model() {
     let mut shown = String::new();
     let out = live::stream_routed(
         &XaiCutOff,
-        &chat("adult-local-cut-off-1", &["fix the typo on line 3 of README.md"]),
+        &chat(
+            "adult-local-cut-off-1",
+            &["fix the typo on line 3 of README.md"],
+        ),
         &CancelToken::new(),
         &mut |ev| {
             if let StreamEvent::TextDelta(t) = ev {

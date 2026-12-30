@@ -243,7 +243,7 @@ describe("Chat message list virtualization", () => {
     expect(log.scrollTop).toBe(120400);
   });
 
-  it("reveals off-screen matches via Find-in-chat, preserves Copy before and after, and keeps steered messages plain", async () => {
+  it("reveals off-screen matches via Find-in-chat, preserves Copy before and after, and renders steered messages without a Steered badge", async () => {
     api.getStartChat.mockResolvedValue({
       id: "chat-virtual-find-copy",
       title: "find copy chat",
@@ -269,6 +269,7 @@ describe("Chat message list virtualization", () => {
     fireEvent.change(composer, { target: { value: "steer now" } });
     fireEvent.keyDown(composer, { key: "Enter" });
     await screen.findByText("steer now");
+    expect(container.querySelector(".steer-badge")).toBeNull();
     expect(screen.queryByText("Steered")).toBeNull();
 
     // Open Find-in-chat and search for off-screen message #7.

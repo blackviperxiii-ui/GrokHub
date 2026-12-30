@@ -128,6 +128,7 @@ pub(super) fn maybe_compact_before_step(
                         folded: state.compacted_once.map_or(0, |kept| kept.folded) + folded,
                     });
                     state.stall.forget_seen();
+                    state.repeats.mark_compacted();
                     state.turns_since_compact = 0;
                     state.prompt_mark = None;
                     // The history is rebuilt: the next trim goes by its size.

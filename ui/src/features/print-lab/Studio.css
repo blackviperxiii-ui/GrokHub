@@ -390,6 +390,10 @@
   color: var(--amber);
 }
 
+.auto-tune-summary .auto-tune-geometry-hint {
+  color: var(--fg, var(--muted));
+}
+
 /* Every button in the card shows where the keyboard is, inside the card's edge. */
 .auto-tune :is(button, summary):focus-visible {
   outline: 2px solid var(--red);

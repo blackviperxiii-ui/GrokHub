@@ -60,7 +60,6 @@ import {
   recordChatFeedback,
   workboardAddFromSession,
   type ChatEvent,
-  type PlanMeta,
   type SendChatPlanCtx,
   type ThoughtSource,
   type ElicitAction,
@@ -139,6 +138,14 @@ import {
 } from "./features/todos/TodoPlan";
 import { ChatPlanContext, type ChatPlanContextValue } from "./features/todos/chatPlanContext";
 import { useSharedMission } from "./ChatSide";
+import {
+  beginPlanPoll,
+  dismissPlan,
+  publishLiveTodos,
+  publishManualToggle,
+  publishPolledTodos,
+  usePlanSnapshot,
+} from "./features/todos/planStore";
 import {
   isPlanSummaryState,
   planDoneLabel,
@@ -1138,7 +1145,6 @@ function LogItem({
         <UserBubble
           text={item.text}
           pictures={item.pictures}
-          steered={item.steered}
           msgId={msgId}
           replyTo={item.replyTo}
           reactions={item.reactions}
@@ -1623,10 +1629,7 @@ function ChatInner({
   "use memo";
   const [conversationId, setConversationId] = useState(newConversationId);
   const [items, setItems] = useState<Item[]>([]);
-  const [sessionTodos, setSessionTodos] = useState<{ chat: string; todos: TodoWire[]; plan?: PlanMeta }>({
-    chat: "",
-    todos: [],
-  });
+  const planSnapshot = usePlanSnapshot(conversationId);
   const [boardSent, setBoardSent] = useState<string | null>(null);
   const [pillOpen, setPillOpen] = useState(false);
   const [planHidden, setPlanHidden] = useState(false);
@@ -1642,14 +1645,14 @@ function ChatInner({
   >({});
   const livePlanRevision = useRef(0);
   const todosLoadGen = useRef(0);
-  const activePlan = sessionTodos.chat === conversationId ? sessionTodos.plan : undefined;
+  const activePlan = planSnapshot && !planSnapshot.dismissed ? planSnapshot.meta ?? undefined : undefined;
   const showChatPlan = shouldShowPlanInChat({
     plan: activePlan,
     conversationId,
     viewingConversationId: conversationId,
     hidden: planHidden,
   });
-  const activeTodos = showChatPlan ? sessionTodos.todos : [];
+  const activeTodos = showChatPlan && planSnapshot ? planSnapshot.todos : [];
   const todoSummary = summarizeTodos(activeTodos);
   const planMissionPage = useSharedMission(
     active && !remote && showChatPlan && todoSummary.total > 0,
@@ -1726,7 +1729,7 @@ function ChatInner({
         if (openNow.current !== chat) return;
         livePlanRevision.current = Math.max(livePlanRevision.current, meta.revision);
         setPlanHidden(true);
-        setSessionTodos({ chat, todos: [], plan: meta });
+        dismissPlan(chat, activePlan.planId, meta);
       },
       () => {
         if (openNow.current !== chat) return;
@@ -2905,21 +2908,24 @@ function ChatInner({
         applyToChat(id, (now) => withHelperEvent(now, event));
         return;
       }
-      if (onScreen && event.kind === "todos") {
+      if (event.kind === "todos") {
         const plan = event.plan;
         if (plan) {
-          if (plan.origin !== "user") return;
-          if (plan.conversationId !== id) return;
-          if (plan.revision < livePlanRevision.current) return;
-          livePlanRevision.current = Math.max(livePlanRevision.current, plan.revision);
-          setPlanHidden(false);
-          setPlanMarkError(null);
-          setDismissedPlanSnapshot((prev) =>
-            prev && prev.chat === id && prev.planId && prev.planId !== plan.planId ? null : prev,
-          );
+          if (plan.origin !== "user" || plan.conversationId !== id) return;
+          if (id === openNow.current) {
+            if (plan.revision < livePlanRevision.current) return;
+            livePlanRevision.current = Math.max(livePlanRevision.current, plan.revision);
+            if (plan.state !== "dismissed" && plan.state !== "retired") {
+              setPlanHidden(false);
+              setPlanMarkError(null);
+            }
+            setDismissedPlanSnapshot((prev) =>
+              prev && prev.chat === id && prev.planId && prev.planId !== plan.planId ? null : prev,
+            );
+          }
         }
         setTodosSettledChat(id);
-        setSessionTodos({ chat: id, todos: event.todos, plan: plan ?? undefined });
+        publishLiveTodos(id, event.todos, plan ?? null);
         return;
       }
       if (
@@ -3004,6 +3010,7 @@ function ChatInner({
     const loadTodos = () => {
       if (dropped) return;
       const gen = todosLoadGen.current;
+      const pollToken = beginPlanPoll(conversationId);
       const req = getQueue?.(conversationId);
       if (!req) return;
       req.then(
@@ -3029,9 +3036,9 @@ function ChatInner({
               conversationId,
               viewingConversationId: conversationId,
             });
-          setSessionTodos({
-            chat: conversationId,
-            todos: visible
+          publishPolledTodos(
+            conversationId,
+            visible
               ? q.todos.map((t) => ({
                   id: t.id,
                   content: t.content,
@@ -3047,8 +3054,9 @@ function ChatInner({
                   verification: t.verification,
                 }))
               : [],
-            plan: plan ?? undefined,
-          });
+            pollToken,
+            plan ?? null,
+          );
         },
         () => {
           if (!dropped && gen === todosLoadGen.current) {
@@ -4640,7 +4648,7 @@ function ChatInner({
           conversationId={conversationId}
           surface="pill"
           linked={boardSent === conversationId}
-          onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next, plan: activePlan })}
+          onTodos={(next) => publishManualToggle(conversationId, next)}
           onAddToBoard={() => {
             void workboardAddFromSession(conversationId).then(
               () => setBoardSent(conversationId),
@@ -4673,7 +4681,7 @@ function ChatInner({
                 conversationId={conversationId}
                 surface="pill"
                 linked={boardSent === conversationId}
-                onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next, plan: activePlan })}
+                onTodos={(next) => publishManualToggle(conversationId, next)}
                 onAddToBoard={() => {
                   void workboardAddFromSession(conversationId).then(
                     () => setBoardSent(conversationId),
@@ -4934,7 +4942,7 @@ function ChatInner({
     remote,
     running: runActive,
     linked: boardSent === conversationId,
-    onTodos: (next) => setSessionTodos({ chat: conversationId, todos: next, plan: activePlan }),
+    onTodos: (next) => publishManualToggle(conversationId, next),
     onAddToBoard: () => {
       void workboardAddFromSession(conversationId).then(
         () => setBoardSent(conversationId),
@@ -4989,7 +4997,7 @@ function ChatInner({
                   conversationId={conversationId}
                   surface="rail"
                   linked={boardSent === conversationId}
-                  onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next, plan: activePlan })}
+                  onTodos={(next) => publishManualToggle(conversationId, next)}
                   onAddToBoard={() => {
                     void workboardAddFromSession(conversationId).then(
                       () => setBoardSent(conversationId),
@@ -5011,7 +5019,7 @@ function ChatInner({
                 todos={activeTodos}
                 conversationId={conversationId}
                 linked={boardSent === conversationId}
-                onTodos={(next) => setSessionTodos({ chat: conversationId, todos: next, plan: activePlan })}
+                onTodos={(next) => publishManualToggle(conversationId, next)}
                 onAddToBoard={() => {
                   void workboardAddFromSession(conversationId).then(
                     () => setBoardSent(conversationId),

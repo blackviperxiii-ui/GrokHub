@@ -371,7 +371,7 @@ fn run_prompt(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let mut events = Vec::new();
     crate::perm::clear_conversation("conv");
@@ -427,7 +427,7 @@ fn chat_turn(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let mut events = Vec::new();
     run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
@@ -912,7 +912,7 @@ fn run_helper(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let mut events = Vec::new();
     crate::perm::clear_conversation("conv-helper");
@@ -1233,7 +1233,7 @@ fn a_read_only_step_runs_low_and_a_spent_budget_climbs_one_rung() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(
         &input,
@@ -1349,7 +1349,7 @@ fn a_reply_a_check_sends_back_climbs_the_next_step_one_rung() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(
         &input,
@@ -1422,7 +1422,7 @@ fn effort_run(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "fix the handler", None, &mut |_| {});
     crate::session_tools::invalidate_todos(&conv);
@@ -1472,13 +1472,13 @@ fn a_checklist_push_keeps_effort_and_a_repeated_unchecked_change_climbs_once() {
             calls_turn(vec![call("t1", "todo_write", todos)]),
             text_turn("Working on it."),
             calls_turn(vec![
-                call("t2", "todo_write", &done("a")),
                 sh("s1", "echo step-a"),
+                call("t2", "todo_write", &done("a")),
             ]),
             text_turn("Still on step b."),
             calls_turn(vec![
-                call("t3", "todo_write", &done("b")),
                 sh("s2", "echo step-b"),
+                call("t3", "todo_write", &done("b")),
             ]),
             text_turn("Both steps are complete."),
         ],
@@ -1504,11 +1504,11 @@ fn a_checklist_push_keeps_effort_and_a_repeated_unchecked_change_climbs_once() {
         vec![
             calls_turn(vec![call("t1", "todo_write", todos), write]),
             text_turn("Working on it."),
-            calls_turn(vec![call("t2", "todo_write", &done("a")), sh("s1", "cd .")]),
+            calls_turn(vec![sh("s1", "cd ."), call("t2", "todo_write", &done("a"))]),
             text_turn("Still on step b."),
             calls_turn(vec![
-                call("t3", "todo_write", &done("b")),
                 sh("s2", "rustc --crate-type lib src/a.rs"),
+                call("t3", "todo_write", &done("b")),
             ]),
             text_turn("Both steps are complete, and it builds."),
         ],
@@ -1723,7 +1723,7 @@ fn loop_on(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "read note.txt", None, &mut |_| {});
     (out, history)
@@ -1890,7 +1890,7 @@ fn a_refused_mcp_schema_is_sent_bare_and_the_step_goes_again_once() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "poke it", None, &mut |_| {});
     assert_eq!(out.stop, StopReason::EndTurn);
@@ -1988,7 +1988,7 @@ fn a_run_has_no_token_cap_and_stops_only_when_it_gets_nowhere() {
             shared_permits: None,
             shared_desktop: None,
             plan: Default::default(),
-};
+        };
         let mut history = Vec::new();
         let mut texts = Vec::new();
         let out = run_loop(&input, &mut history, "go", None, &mut |ev| {
@@ -2030,7 +2030,7 @@ fn a_run_has_no_token_cap_and_stops_only_when_it_gets_nowhere() {
 fn edit_then_check_loops_keep_going_and_a_real_repeat_shows_in_the_chat() {
     let dir = workspace("repeat-edit");
     std::fs::write(dir.join("note.txt"), "x").unwrap();
-    let read = |id: &str| call(id, "read_file", r#"{"target_file":"note.txt"}"#);
+    let read = |id: &str| call(id, "read_file", r#"{"target_file":"a.rs"}"#);
     let write = |id: &str, n: u32| {
         call(
             id,
@@ -2067,7 +2067,7 @@ fn edit_then_check_loops_keep_going_and_a_real_repeat_shows_in_the_chat() {
         answer: PermAnswer::Allow,
         asks: AtomicUsize::new(0),
     };
-    let (out, history, events) = once_for(
+    let (out, history, _events) = once_for(
         &script,
         &dir,
         chat(gate::PermMode::Always, true, false),
@@ -2076,23 +2076,23 @@ fn edit_then_check_loops_keep_going_and_a_real_repeat_shows_in_the_chat() {
         20,
     );
     assert_eq!(out.stop, StopReason::EndTurn);
-    let refused: Vec<String> = history
+    let outputs = tool_outputs(&history);
+    for (n, id) in [(0, "r0"), (1, "r1"), (2, "r2")] {
+        let body = outputs
+            .iter()
+            .find(|(cid, _)| cid == id)
+            .map(|(_, text)| text.as_str())
+            .unwrap_or_default();
+        assert!(body.contains(&format!("v{n}")), "{id} saw {body:?}");
+    }
+    let suppressed: Vec<String> = outputs
         .iter()
-        .filter_map(|item| match item {
-            InputItem::FunctionCallOutput { call_id, output } if output.contains(REPEAT_REPLAN) => {
-                Some(call_id.clone())
-            }
-            _ => None,
-        })
+        .filter(|(_, text)| text.contains(repeats::ALREADY_FETCHED_HINT))
+        .map(|(cid, _)| cid.clone())
         .collect();
-    // r0, r1 and r2 each follow an edit, so none is a repeat. With no edit
-    // after w2, r2 and r3 are two runs of the same check; r4 and r5 are
-    // refused (a refusal doesn't count as a run).
-    assert_eq!(refused, ["r4", "r5"]);
-    assert!(events.iter().any(|ev| matches!(ev,
-        LoopEvent::Tool { name, status, detail, .. }
-            if name == "read_file" && status == "failed" && detail.contains("Stop repeating it")
-    )));
+    // r0, r1 and r2 each follow an edit of a.rs, so each runs fresh. With no edit
+    // after w2, r3, r4 and r5 hit the read cache and return ALREADY_FETCHED_HINT.
+    assert_eq!(suppressed, ["r3", "r4", "r5"]);
     assert_eq!(std::fs::read_to_string(dir.join("a.rs")).unwrap(), "v2");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2161,7 +2161,7 @@ fn run_allowed(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     (out, history)
@@ -2191,8 +2191,34 @@ fn a_shell_edit_lets_the_same_check_run_again_like_a_write_does() {
     let (out, history) = run_allowed(&script, &dir, "repeat-shell-edit", None);
     assert_eq!(out.stop, StopReason::EndTurn);
     assert!(dir.join("a.txt").exists(), "the echoes ran");
-    // Each echo writes a.txt, so the read after it checks something new.
-    assert_eq!(repeat_refused(&history), ["r4", "r5"]);
+    // Each echo invalidates the read cache, so r0, r1, r2 run fresh.
+    // With no shell edit between r2..r5, r3, r4, r5 hit the read cache.
+    let suppressed: Vec<String> = history
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::FunctionCallOutput { call_id, output }
+                if output.contains(repeats::ALREADY_FETCHED_HINT) =>
+            {
+                Some(call_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(suppressed, ["r3", "r4", "r5"]);
+    let fresh_reads: Vec<String> = history
+        .iter()
+        .filter_map(|item| match item {
+            InputItem::FunctionCallOutput { call_id, output }
+                if call_id.starts_with('r')
+                    && !output.contains(repeats::ALREADY_FETCHED_HINT)
+                    && output.contains("hello native") =>
+            {
+                Some(call_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fresh_reads, ["r0", "r1", "r2"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2252,7 +2278,17 @@ fn a_steer_lets_the_same_check_run_again() {
     let script = one_call_steps(calls, Some(steer.clone()));
     let (out, history, _) = run(&script, &dir, 10, &CancelToken::new(), &steer, &NeverHalt);
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(repeat_refused(&history), ["r3"]);
+    let outputs = tool_outputs(&history);
+    assert!(outputs[0].1.contains("hello native"), "{outputs:?}");
+    assert!(outputs[1].1.contains("hello native"), "{outputs:?}");
+    assert!(
+        outputs[2].1.contains(repeats::ALREADY_FETCHED_HINT),
+        "{outputs:?}"
+    );
+    assert!(
+        outputs[3].1.contains(repeats::ALREADY_FETCHED_HINT),
+        "{outputs:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2711,7 +2747,7 @@ fn post_compact_hook_runs_only_after_success() {
             shared_permits: None,
             shared_desktop: None,
             plan: Default::default(),
-};
+        };
         let mut history = vec![msg("user", "earlier work")];
         let pass = compact::run_compact_pass(
             &input,
@@ -2791,7 +2827,7 @@ fn background_compaction_rechecks_model_long_context_threshold() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = vec![msg("user", "old ask"), msg("assistant", "old reply")];
     let key = crate::prefix_guard::run_key(session, 1, None);
     crate::compact::bg::forget(&key);
@@ -2878,7 +2914,7 @@ fn context_overflow_compaction_clears_stale_prompt_mark() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let ask = "continue";
     let mut history = vec![msg("user", "earlier work"), msg("user", ask)];
     let mut state = TurnState::new(&input, ask, false, None, false, 1);
@@ -2989,7 +3025,7 @@ fn a_compaction_makes_every_look_new_again() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
@@ -3079,7 +3115,7 @@ fn helper_run(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
@@ -3504,7 +3540,7 @@ fn a_stale_edit_refusal_lets_the_read_it_asks_for_run_again() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     assert_eq!(out.stop, StopReason::EndTurn);
@@ -3800,29 +3836,32 @@ fn loop_refuses_write_injects_steer_and_guards_repeat_cancel_halt_cap() {
         &SteerQueue::new(),
         &NeverHalt,
     );
-    // The third identical call re-plans instead of ending the run.
+    // The repeated read-only calls return the cached ALREADY_FETCHED_HINT without re-running.
     assert_eq!(out.stop, StopReason::EndTurn);
-    let replans: Vec<&str> = history
+    let cached_hits: Vec<&str> = history
         .iter()
         .filter_map(|item| match item {
-            InputItem::FunctionCallOutput { output, .. } if output.contains(REPEAT_REPLAN) => {
+            InputItem::FunctionCallOutput { output, .. }
+                if output.contains(repeats::ALREADY_FETCHED_HINT) =>
+            {
                 Some(output.as_str())
             }
             _ => None,
         })
         .collect();
-    assert_eq!(replans.len(), 1);
+    assert_eq!(cached_hits.len(), 2);
     let runs = history
         .iter()
         .filter(|item| {
-            matches!(item, InputItem::FunctionCallOutput { output, .. } if !output.contains(REPEAT_REPLAN))
+            matches!(item, InputItem::FunctionCallOutput { output, .. }
+                if !output.contains(repeats::ALREADY_FETCHED_HINT))
         })
         .count();
-    assert_eq!(runs, 2);
+    assert_eq!(runs, 1);
     assert_eq!(
         repeat.seen.lock().unwrap().len(),
         4,
-        "the model got a turn after the re-plan note"
+        "the model got a turn after the cached repeat hint"
     );
 
     let cancel_script = Script {
@@ -3950,7 +3989,7 @@ fn loop_refuses_write_injects_steer_and_guards_repeat_cancel_halt_cap() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     assert_eq!(out.stop, StopReason::MaxTurns);
@@ -4127,7 +4166,7 @@ fn once_on(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let mut events = Vec::new();
@@ -4249,7 +4288,7 @@ fn efforts_for(tag: &str, steps: Vec<ScriptTurn>, permits: &Answer) -> Vec<Optio
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(
         &input,
@@ -4397,7 +4436,7 @@ fn hosted_search_is_off_in_read_only_and_unattended_sessions() {
             shared_permits: None,
             shared_desktop: None,
             plan: Default::default(),
-};
+        };
         let mut history = Vec::new();
         run_loop(
             &input,
@@ -4505,7 +4544,7 @@ fn grok_x_post_link_routes_straight_to_x_search_with_zero_duckduckgo_calls() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let mut events = Vec::new();
     run_loop(
@@ -4609,7 +4648,7 @@ fn local_only_and_offline_modes_make_zero_online_calls() {
             shared_permits: None,
             shared_desktop: None,
             plan: Default::default(),
-};
+        };
         let mut history = Vec::new();
         let (mut state, _trace, _recall) = super::prepare::prepare_turn_context(
             &input,
@@ -4700,7 +4739,7 @@ fn local_only_and_offline_modes_make_zero_online_calls() {
             shared_permits: None,
             shared_desktop: None,
             plan: Default::default(),
-};
+        };
         let mut history = Vec::new();
         let (mut state, _trace, _recall) = super::prepare::prepare_turn_context(
             &input,
@@ -5218,7 +5257,7 @@ fn drive(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let _lsp = crate::tools::lsp::TestResolverGuard::disable_unless_set();
     let mut history = Vec::new();
     let mut events = Vec::new();
@@ -6453,7 +6492,7 @@ fn a_casual_hangout_turn_offers_no_tools_and_reruns_with_tools_on_a_search_call(
             shared_permits: None,
             shared_desktop: None,
             plan: Default::default(),
-};
+        };
         let mut history = Vec::new();
         let mut events = Vec::new();
         run_loop(&input, &mut history, "hey how are you", None, &mut |ev| {
@@ -6686,7 +6725,7 @@ fn a_local_coding_turn_offers_only_code_tools() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     run_loop(
         &input,
@@ -6753,7 +6792,7 @@ fn a_local_coding_turn_offers_only_code_tools() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     run_loop(&input, &mut history, "hey how are you", None, &mut |_| {});
     let empty: Vec<Vec<String>> = vec![vec![]];
@@ -7260,7 +7299,7 @@ fn notice_is_injected_once_on_the_next_turn() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     assert_eq!(out.stop, StopReason::EndTurn);
@@ -7366,7 +7405,7 @@ fn after_a_resume_prompt_a_steer_is_the_last_user_item() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     crate::perm::clear_conversation("resume-steer-last");
     let out = run_loop(&input, &mut history, resume, None, &mut |_| {});
@@ -7721,7 +7760,7 @@ fn halt_stops_the_run_and_its_tasks_and_monitors() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
     assert_eq!(out.stop, StopReason::Halted);
@@ -7814,7 +7853,7 @@ fn automation_turn(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, user_text, None, &mut |_| {});
     assert_eq!(out.stop, StopReason::EndTurn);
@@ -7958,7 +7997,7 @@ fn a_background_read_only_run_refuses_non_readonly_tools() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
@@ -8054,7 +8093,7 @@ fn pre_tool_hook_deny_blocks_and_allow_lets_a_soft_write_run() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |ev| events.push(ev));
@@ -8140,7 +8179,7 @@ fn pre_tool_hook_deny_blocks_and_allow_lets_a_soft_write_run() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "go", None, &mut |_ev| {});
     assert_eq!(out.stop, StopReason::EndTurn);
@@ -8195,7 +8234,7 @@ fn run_drive_in(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, "scan my computer", None, &mut |ev| {
@@ -8244,8 +8283,8 @@ fn a_run_that_stops_early_is_driven_until_the_checklist_is_covered() {
             turn(
                 "",
                 vec![
-                    call("t1", "todo_write", todos),
                     call("r1", "read_file", r#"{"target_file":"note.txt"}"#),
+                    call("t1", "todo_write", todos),
                 ],
             ),
             // Claims it's resolved with "open ports" still open.
@@ -8298,7 +8337,14 @@ fn a_checklist_marked_done_without_any_check_is_pushed_back() {
             turn("Firewall is fine.", Vec::new()),
             turn(
                 "",
-                vec![call("r1", "read_file", r#"{"target_file":"note.txt"}"#)],
+                vec![
+                    call("r1", "read_file", r#"{"target_file":"note.txt"}"#),
+                    call(
+                        "t2",
+                        "todo_write",
+                        r#"{"merge":true,"todos":[{"id":"fw","status":"completed"}]}"#,
+                    ),
+                ],
             ),
             turn("Checked: fine.", Vec::new()),
         ]),
@@ -8309,9 +8355,19 @@ fn a_checklist_marked_done_without_any_check_is_pushed_back() {
     let (out, history, _) = run_drive(&script, &dir, &conv);
     assert_eq!(out.stop, StopReason::EndTurn);
     assert_eq!(script.seen.lock().unwrap().len(), 4);
-    assert_eq!(
-        user_texts(&history)[1],
-        "Marked completed without any check this run: \"firewall\". Run a check that shows each one before you finish."
+    let t1_out = tool_outputs(&history)
+        .into_iter()
+        .find(|(id, _)| id == "t1")
+        .map(|(_, text)| text)
+        .unwrap_or_default();
+    assert!(
+        t1_out.contains("Step fw (firewall) is still open"),
+        "{t1_out}"
+    );
+    assert!(
+        user_texts(&history)[1].starts_with("Not done yet: \"firewall\"."),
+        "{:?}",
+        user_texts(&history)
     );
     crate::session_tools::invalidate_todos(&conv);
     let _ = std::fs::remove_dir_all(&dir);
@@ -9185,7 +9241,7 @@ fn run_local_script(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
@@ -9447,7 +9503,8 @@ fn a_written_call_runs_only_from_the_reply_itself() {
 #[test]
 fn a_plain_shell_command_tag_promotes_to_run_terminal_command() {
     let offered = ["run_terminal_command".to_string()];
-    let leaked = r#"<shell_command>cd "$env:USERPROFILE\Desktop\ts-harness"; node --test</shell_command>"#;
+    let leaked =
+        r#"<shell_command>cd "$env:USERPROFILE\Desktop\ts-harness"; node --test</shell_command>"#;
     let calls = promote_written_calls(leaked, &offered);
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].name, "run_terminal_command");
@@ -9640,9 +9697,10 @@ fn replay_a_feature_ask_that_faked_done_ends_blocked_once() {
     assert_eq!(user_texts(&history).len(), 5);
     assert_eq!(
         user_texts(&history)[1],
-        "Marked completed without any check this run: \"Scan the Steam library\", \"Use it for Pulse\". Run a check that shows each one before you finish."
+        "Not done yet: \"Scan the Steam library\", \"Use it for Pulse\". Continue with the next open item. Mark an item completed only after a tool result shows it. If one is truly blocked (a hard step was refused, hardware or access is missing, or every approach failed), mark it cancelled and say why."
     );
-    let said = "Not done: \"Diagnose image folders\" is still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
+    // The single `list_dir` backs `scan` and cannot be reused to mark `wire` completed.
+    let said = "Not done: \"Use it for Pulse\", \"Diagnose image folders\" are still open. I stopped after 3 re-plans without progress, so none of it is marked done. If this needs something Nyx Agent can't do yet, I can note it as a feature request instead.";
     assert!(
         matches!(history.last(), Some(InputItem::Message { role, content }) if role == "assistant" && content.first() == Some(&ContentPart::InputText(said.into())))
     );
@@ -9842,7 +9900,7 @@ fn talk_turn(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut events = Vec::new();
     let out = run_loop(&input, history, text, None, &mut |ev| events.push(ev));
     (out, events)
@@ -10008,7 +10066,7 @@ fn a_file_read_twice_is_trimmed_once_with_one_named_prefix_break() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, "check the log", None, &mut |ev| {
@@ -10030,14 +10088,25 @@ fn a_file_read_twice_is_trimmed_once_with_one_named_prefix_break() {
     assert_eq!(seen.len(), 3);
     let full = output(&seen[1], "r1").unwrap();
     assert!(full.contains("log line 199 ok"), "{full}");
-    let note = "[Output dropped: read_file ran again later with the same arguments \
-                (call r2). Use that result.]";
-    // Request 2 still carries r1 whole; request 3 carries the trim and r2 stays whole.
+    // Request 2 still carries r1 whole; request 3 suppresses r2 via the read cache
+    // so r1 stays whole with zero prefix breaks.
     assert_eq!(output(&seen[1], "r2"), None);
-    assert_eq!(output(&seen[2], "r1").as_deref(), Some(note));
-    assert_eq!(output(&seen[2], "r2").as_deref(), Some(full.as_str()));
-    assert_eq!(output(&history, "r1").as_deref(), Some(note));
-    assert_eq!(output(&history, "r2").as_deref(), Some(full.as_str()));
+    assert_eq!(output(&seen[2], "r1").as_deref(), Some(full.as_str()));
+    assert!(
+        output(&seen[2], "r2")
+            .as_deref()
+            .is_some_and(|text| text.contains(repeats::ALREADY_FETCHED_HINT)),
+        "{:?}",
+        output(&seen[2], "r2")
+    );
+    assert_eq!(output(&history, "r1").as_deref(), Some(full.as_str()));
+    assert!(
+        output(&history, "r2")
+            .as_deref()
+            .is_some_and(|text| text.contains(repeats::ALREADY_FETCHED_HINT)),
+        "{:?}",
+        output(&history, "r2")
+    );
     assert!(matches!(
         history.last(),
         Some(InputItem::Message { role, .. }) if role == "assistant"
@@ -10045,9 +10114,7 @@ fn a_file_read_twice_is_trimmed_once_with_one_named_prefix_break() {
     let key = crate::prefix_guard::run_key(&conv, 0, None);
     crate::prefix_guard::assert_no_unexpected_break(&key);
     let breaks = crate::prefix_guard::breaks(&key);
-    assert_eq!(breaks.len(), 1, "{breaks:?}");
-    assert_eq!(breaks[0].reason, crate::prefix_guard::Reason::Trim);
-    assert_eq!(breaks[0].part, crate::prefix_guard::Part::Input);
+    assert!(breaks.is_empty(), "{breaks:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -10131,7 +10198,9 @@ fn one_long_turn_is_trimmed_again_once_tool_outputs_add_a_quarter_of_the_window(
     assert_eq!(seen[4][..seen[3].len()], seen[3][..]);
     // b.log brings that quarter: the turn is trimmed a second time.
     assert_eq!(output(&seen[5], "n1"), Some(dropped("read_file", "n2")));
-    assert_eq!(output(&seen[5], "n2").as_deref(), Some("1|hello native\n"));
+    let n2 = output(&seen[5], "n2").expect("n2 kept");
+    assert!(!n2.starts_with("[Output dropped:"), "{n2}");
+    assert!(n2.contains("1|hello native"), "{n2}");
     assert_eq!(output(&history, "n1"), Some(dropped("read_file", "n2")));
     // Two trims, each a named break, in one turn.
     let key = crate::prefix_guard::run_key(&conv, 0, None);
@@ -10217,7 +10286,10 @@ fn a_long_task_gets_progress_notes_only_at_phase_boundaries() {
         .collect();
     assert_eq!(
         notes,
-        ["Finished check services and check packages. Now on boot errors."]
+        [
+            "Finished check services. Now on check packages.",
+            "Finished check packages. Now on boot errors."
+        ]
     );
     // The notes are for the person, not sent back to the model.
     assert_eq!(user_texts(&history), ["scan my computer"]);
@@ -11281,7 +11353,7 @@ fn the_next_request_carries_the_sealed_reasoning_before_its_call() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(&input, &mut history, "look", None, &mut |_| {});
     assert_eq!(out.stop, StopReason::EndTurn);
@@ -11369,7 +11441,7 @@ fn two_turn_image_edit_replays_tool_call_id_without_previous_response_id() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let turn1 = run_loop(&input, &mut history, "draw a fox", None, &mut |_| {});
     assert_eq!(turn1.stop, StopReason::EndTurn);
@@ -11425,7 +11497,7 @@ fn run_conv(client: &dyn ModelClient, dir: &std::path::Path, conv: &str, ask: &s
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     crate::perm::clear_conversation(conv);
     run_loop(&input, &mut Vec::new(), ask, None, &mut |_| {})
 }
@@ -11686,7 +11758,7 @@ fn run_honesty_turn(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let mut events = Vec::new();
     crate::perm::clear_conversation("conv");
@@ -12043,7 +12115,7 @@ fn a_steer_sent_while_the_edit_check_runs_reaches_the_next_model_call() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     crate::perm::clear_conversation("conv");
     let out = run_loop(&input, &mut history, "go", None, &mut |_| {});
@@ -12139,7 +12211,7 @@ fn a_steer_sent_during_the_close_check_reaches_the_next_model_call() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(
         &input,
@@ -12923,7 +12995,7 @@ fn edit_verify_local_escalation_runs_once_before_exhausted_terminal_state() {
             shared_permits: None,
             shared_desktop: None,
             plan: Default::default(),
-},
+        },
         &mut history,
         "fix bug",
         None,
@@ -13211,7 +13283,7 @@ fn heavy_skill_failed_read_replaces_ungrounded_walkthrough() {
             shared_permits: None,
             shared_desktop: None,
             plan: Default::default(),
-},
+        },
         &mut history,
         "/qa-walkthrough",
         None,
@@ -13354,7 +13426,7 @@ fn code_goal_script(
             shared_permits: None,
             shared_desktop: None,
             plan: Default::default(),
-},
+        },
         &mut history,
         goal,
         None,
@@ -13520,7 +13592,7 @@ fn scripted_code_turn_use_notion_connection_calls_notion_first_without_read_file
             shared_permits: None,
             shared_desktop: None,
             plan: Default::default(),
-},
+        },
         &mut history,
         "use the notion connection to get my card",
         None,
@@ -13606,7 +13678,7 @@ fn announced_action_regression_replay_runs_on_second_step() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     input.conversation_id = &conv;
     let out = run_loop(
         &input,
@@ -13848,7 +13920,7 @@ fn mcp_search_miss_followed_by_handback_triggers_connection_reload_replay() {
             shared_permits: None,
             shared_desktop: None,
             plan: Default::default(),
-},
+        },
         &mut history,
         "Get my card from Notion",
         None,
@@ -14852,7 +14924,7 @@ fn climb_to_step_four(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let cause = "tool `read_file` failed twice with the same error";
     let mut tracker = crate::stall::StallTracker::default();
     let mut step_model = None;
@@ -15216,7 +15288,7 @@ fn run_asked(
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let mut events = Vec::new();
     let out = run_loop(&input, &mut history, ask, None, &mut |ev| events.push(ev));
@@ -15356,7 +15428,7 @@ fn ended_run(client: &dyn ModelClient, dir: &std::path::Path, conv: &str) -> Loo
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     run_loop(&input, &mut history, "go", None, &mut |_| {})
 }
@@ -15838,7 +15910,7 @@ fn local_model_steps_and_tool_outputs_are_checkpointed() {
         shared_permits: None,
         shared_desktop: None,
         plan: Default::default(),
-};
+    };
     let mut history = Vec::new();
     let out = run_loop(
         &input,
@@ -16108,7 +16180,8 @@ fn every_well_formed_call_in_a_local_read_only_batch_is_counted() {
 #[test]
 fn refused_repeats_are_redirected_with_a_next_action_and_do_not_stall_the_run() {
     let dir = workspace("repeat-redirect");
-    // Two runs, then one more refused repeat than the stall guard's idle limit.
+    // Initial read runs once; subsequent identical reads return ALREADY_FETCHED_HINT
+    // and persistent offline loop stops cleanly after 3 + 2 suppressed repeats.
     let calls = (0..2 + crate::stall::STOP_AFTER + 1)
         .map(|n| {
             call(
@@ -16121,14 +16194,15 @@ fn refused_repeats_are_redirected_with_a_next_action_and_do_not_stall_the_run() 
     let script = one_call_steps(calls, None);
     let (out, history) = run_allowed(&script, &dir, "repeat-redirect", None);
     assert_eq!(out.stop, StopReason::EndTurn);
-    assert_eq!(out.cause, EndCause::Finished);
-    assert_eq!(repeat_refused(&history).len(), 13);
-    let refusal = &tool_outputs(&history)[2].1;
+    assert_eq!(out.cause, EndCause::RepeatCut);
+    let outputs = tool_outputs(&history);
+    let suppressed = outputs
+        .iter()
+        .filter(|(_, text)| text.contains(repeats::ALREADY_FETCHED_HINT))
+        .count();
     assert!(
-        refusal.contains(
-            "Next: if it worked, use that result; if it failed, fix the path or arguments, or look somewhere else."
-        ),
-        "{refusal}"
+        suppressed >= 5,
+        "expected suppressed cached reads: {outputs:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -16722,4 +16796,397 @@ fn zero_tool_action_stops_when_cancelled_on_retry() {
         note_bodies(&history)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+mod plan_sync_steer_repeat_integration_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct CountingNotion {
+        answer: serde_json::Value,
+        calls: Arc<AtomicUsize>,
+        steer_on_call: Option<(usize, SteerQueue, &'static str)>,
+    }
+
+    impl crate::board_notion::NotionCall for CountingNotion {
+        fn call(
+            &self,
+            _tool: &str,
+            _args: &serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some((target, ref q, msg)) = self.steer_on_call {
+                if n == target {
+                    q.push(msg);
+                }
+            }
+            Ok(self.answer.clone())
+        }
+    }
+
+    fn install_counting_board(
+        calls: Arc<AtomicUsize>,
+        steer_on_call: Option<(usize, SteerQueue, &'static str)>,
+    ) -> (
+        crate::tools::board_cards::BoardForTests,
+        crate::tools::board_cards::NotionForTests,
+    ) {
+        let board = crate::tools::board_cards::BoardForTests::set(Some(
+            nyx_core::board_watch::ProjectBoard::notion(
+                "sample-project",
+                "00000000-0000-4000-8000-000000000099",
+                "Nyx",
+            ),
+        ));
+        let notion = crate::tools::board_cards::NotionForTests::set(Arc::new(CountingNotion {
+            answer: serde_json::json!({
+                "results": [{
+                    "id": "4463a07c-31a2-8118-a88f-ce02b488d1a3",
+                    "Status": "Ready",
+                    "Assigned": "Nyx",
+                    "Name": "Sample ready card",
+                    "url": "https://example.com/cards/sample-ready"
+                }]
+            }),
+            calls,
+            steer_on_call,
+        }));
+        (board, notion)
+    }
+
+    fn run_custom(
+        client: &dyn ModelClient,
+        dir: &std::path::Path,
+        conv: &str,
+        steer: &SteerQueue,
+        max_turns: u32,
+        prompt: &str,
+    ) -> (LoopOut, Vec<InputItem>, Vec<LoopEvent>) {
+        let cancel = CancelToken::new();
+        let halt = NeverHalt;
+        let input = LoopIn {
+            client,
+            workspace: dir,
+            model: "grok-4.7",
+            effort: Some("low"),
+            system: "sys",
+            conversation_id: conv,
+            max_turns,
+            usage_base: Usage::default(),
+            cancel: &cancel,
+            steer,
+            halt: &halt,
+            gate: Gate::phase_readonly(),
+            desktop: None,
+            permits: &gate::ClosedPermits,
+            perms: None,
+            context_length: 0,
+            tasks: None,
+            depth: 0,
+            agent_id: None,
+            shared_client: None,
+            shared_permits: None,
+            shared_desktop: None,
+            plan: crate::plan_run::PlanRunCtx::user(nyx_core::wire::PlanTrigger::Composer),
+        };
+        let mut history = Vec::new();
+        let mut events = Vec::new();
+        crate::perm::clear_conversation(conv);
+        let out = run_loop(&input, &mut history, prompt, None, &mut |ev| {
+            events.push(ev)
+        });
+        (out, history, events)
+    }
+
+    #[test]
+    fn four_step_card_rejects_premature_four_of_four_and_keeps_two_validated_steps() {
+        let cfg = std::env::temp_dir().join(format!("nyx-4step-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cfg);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let _cfg_guard = crate::perm::ConfigGuard::set(&cfg);
+        let dir = workspace("4step-card");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (_b, _n) = install_counting_board(calls.clone(), None);
+        let conv = format!("conv-4step-{}", std::process::id());
+        let steer = SteerQueue::new();
+
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(
+                    vec![call(
+                        "t1",
+                        "todo_write",
+                        &serde_json::json!({
+                            "todos": [
+                                {"id": "1", "content": "Read board cards", "status": "in_progress"},
+                                {"id": "2", "content": "Read note.txt", "status": "pending"},
+                                {"id": "3", "content": "Create helper repo", "status": "pending"},
+                                {"id": "4", "content": "Run unit tests", "status": "pending"}
+                            ]
+                        })
+                        .to_string(),
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::calls(vec![call("r1", "board_cards", "{}")], Usage::default()),
+                ScriptTurn::calls(
+                    vec![call("r2", "read_file", r#"{"target_file":"note.txt"}"#)],
+                    Usage::default(),
+                ),
+                ScriptTurn::calls(
+                    vec![call(
+                        "t2",
+                        "todo_write",
+                        &serde_json::json!({
+                            "merge": true,
+                            "todos": [
+                                {"id": "1", "status": "completed"},
+                                {"id": "2", "status": "completed"},
+                                {"id": "3", "status": "completed"},
+                                {"id": "4", "status": "completed"}
+                            ]
+                        })
+                        .to_string(),
+                    )],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("Steps 1 and 2 are complete; steps 3 and 4 remain open."),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+
+        let (out, history, events) = run_custom(&script, &dir, &conv, &steer, 6, "handle the card");
+        assert!(
+            matches!(out.stop, StopReason::EndTurn | StopReason::MaxTurns),
+            "unexpected stop reason: {:?}",
+            out.stop
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let final_todos = events
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                LoopEvent::Todos { todos: rows, .. } => Some(rows.clone()),
+                _ => None,
+            })
+            .expect("todos emitted");
+        let done_count = final_todos
+            .iter()
+            .filter(|r| r.status == "completed")
+            .count();
+        assert_eq!(
+            done_count, 2,
+            "only validated read steps should complete: {final_todos:?}"
+        );
+        assert_eq!(final_todos[2].status, "in_progress");
+        assert_eq!(final_todos[3].status, "pending");
+
+        let outputs = outputs_of(&history);
+        assert!(
+            outputs.iter().any(|o| o.contains("3") && o.contains("4")),
+            "todo_write tool output should name rejected steps: {outputs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn sequential_and_parallel_repeated_notion_reads_execute_once() {
+        let dir = workspace("repeat-notion");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (_b, _n) = install_counting_board(calls.clone(), None);
+        let conv = format!("conv-repeat-{}", std::process::id());
+        let steer = SteerQueue::new();
+
+        // Seed an open step so the cached hint names it.
+        crate::session_tools::begin_run_evidence(&conv);
+        crate::session_tools::seed_from_card(&nyx_core::BoardCard::new(
+            "Sample card",
+            "Read and verify",
+            "high",
+        ));
+
+        // Turn 1: initial read executes once. Turn 2: sequential duplicate suppressed.
+        // Turn 3: parallel batch with two duplicates suppressed too.
+        let script = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(vec![call("c1", "board_cards", "{}")], Usage::default()),
+                ScriptTurn::calls(
+                    vec![call("c2", "board_cards", r#"{"with_body":false}"#)],
+                    Usage::default(),
+                ),
+                ScriptTurn::calls(
+                    vec![
+                        call("c3", "board_cards", "{}"),
+                        call("c4", "board_cards", r#"{"with_body":false}"#),
+                    ],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("done"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+
+        let (out, history, _) = run_custom(&script, &dir, &conv, &steer, 6, "check board");
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "connector must execute exactly once"
+        );
+
+        let outputs = outputs_of(&history);
+        let hint_hits = outputs
+            .iter()
+            .filter(|o| o.contains(repeats::ALREADY_FETCHED_HINT))
+            .count();
+        assert!(
+            hint_hits >= 2,
+            "expected cached repeat hints, got {outputs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_batch_steer_skips_unstarted_calls_preserves_cache_and_allows_refresh_steer() {
+        let dir = workspace("mid-batch-steer");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let steer = SteerQueue::new();
+        // Push a steer during the first real board_cards call.
+        let (_b, _n) = install_counting_board(
+            calls.clone(),
+            Some((0, steer.clone(), "Skip the rest and read note.txt")),
+        );
+        let conv = format!("conv-midsteer-{}", std::process::id());
+
+        let script = Script {
+            turns: Mutex::new(vec![
+                // Mixed batch of 2 calls runs sequentially: first triggers steer, second must be skipped.
+                ScriptTurn::calls(
+                    vec![
+                        call("b1", "board_cards", "{}"),
+                        call(
+                            "b2",
+                            "todo_write",
+                            r#"{"todos":[{"id":"1","content":"Old plan","status":"pending"}]}"#,
+                        ),
+                    ],
+                    Usage::default(),
+                ),
+                // Follow steer to read note.txt, and try repeating board_cards (still cached!).
+                ScriptTurn::calls(
+                    vec![
+                        call("b3", "read_file", r#"{"target_file":"note.txt"}"#),
+                        call("b4", "board_cards", "{}"),
+                    ],
+                    Usage::default(),
+                ),
+                ScriptTurn::text("followed steer"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+
+        let (out, history, _) = run_custom(&script, &dir, &conv, &steer, 6, "inspect everything");
+        assert_eq!(out.stop, StopReason::EndTurn);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "steer must keep cached read without re-fetching"
+        );
+        let outputs = outputs_of(&history);
+        assert!(
+            outputs
+                .iter()
+                .any(|o| o.contains("skipped: user sent a new instruction")),
+            "second call in batch should be skipped when steer is pending: {outputs:?}"
+        );
+        assert!(
+            outputs
+                .iter()
+                .any(|o| o.contains(repeats::ALREADY_FETCHED_HINT)),
+            "cached read should remain suppressed after non-refresh steer: {outputs:?}"
+        );
+
+        // Now verify an explicit refresh steer DOES allow a fresh connector read.
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let steer2 = SteerQueue::new();
+        let (_b2, _n2) = install_counting_board(
+            calls2.clone(),
+            Some((0, steer2.clone(), "please refresh the board")),
+        );
+        let conv2 = format!("conv-refresh-{}", std::process::id());
+        let script2 = Script {
+            turns: Mutex::new(vec![
+                ScriptTurn::calls(vec![call("r1", "board_cards", "{}")], Usage::default()),
+                ScriptTurn::calls(vec![call("r2", "board_cards", "{}")], Usage::default()),
+                ScriptTurn::text("refreshed"),
+            ]),
+            seen: Mutex::new(Vec::new()),
+            cancel_on_text: false,
+            steer: None,
+        };
+        let (out2, _, _) = run_custom(&script2, &dir, &conv2, &steer2, 5, "check board");
+        assert_eq!(out2.stop, StopReason::EndTurn);
+        assert_eq!(
+            calls2.load(Ordering::SeqCst),
+            2,
+            "refresh steer must allow fresh read"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_and_handoff_preserve_read_cache_and_offline_loop_stops_honestly() {
+        let dir = workspace("compact-loop");
+        let mut r = repeats::Repeats::default();
+        let read_call = call("bc1", "board_cards", "{}");
+        r.note_tool_outcome(
+            &dir,
+            &read_call,
+            &ToolOutput::ok("Card #42 title: Build reliable sync layer. Details: keep Plan and Objectives aligned."),
+            crate::stall::Did::Looked,
+        );
+        r.on_steer("Focus on finishing step 2");
+        r.mark_compacted();
+        r.clear_write_counts_for_handoff();
+
+        // After compaction + handoff, cached read still suppresses and carries excerpt + steer.
+        let hit = r
+            .check_cached_read("c-handoff", &dir, &read_call)
+            .expect("cache must survive compaction and handoff");
+        assert!(hit.text.contains(repeats::ALREADY_FETCHED_HINT));
+        assert!(hit.text.contains("Build reliable sync layer"));
+        assert!(hit.text.contains("Focus on finishing step 2"));
+        assert!(!r.already_read_summary().is_empty());
+
+        // Drive persistent offline loop: 3 suppressed repeats -> Escalate, +2 -> StopHonest.
+        assert_eq!(
+            r.persistent_loop_action(),
+            repeats::PersistentLoopAction::None
+        );
+        let _ = r.check_cached_read("c-handoff", &dir, &read_call);
+        let _ = r.check_cached_read("c-handoff", &dir, &read_call);
+        assert_eq!(
+            r.persistent_loop_action(),
+            repeats::PersistentLoopAction::Escalate
+        );
+        let _ = r.check_cached_read("c-handoff", &dir, &read_call);
+        let _ = r.check_cached_read("c-handoff", &dir, &read_call);
+        assert_eq!(
+            r.persistent_loop_action(),
+            repeats::PersistentLoopAction::StopHonest
+        );
+        let msg = r.honest_loop_stop_message("c-handoff");
+        assert!(msg.contains("repeating the same already-fetched read"));
+        assert!(msg.contains("still open"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
